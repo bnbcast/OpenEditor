@@ -68,7 +68,6 @@ export async function initKeyboardInsets(): Promise<() => void> {
 
     let keyboard: any;
     try {
-      // @ts-ignore - optional native dependency; may be absent on web builds
       const mod = (await import("@capacitor/keyboard")) as any;
       keyboard = mod?.Keyboard ?? mod?.default ?? mod;
     } catch {

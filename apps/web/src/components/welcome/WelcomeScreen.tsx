@@ -264,10 +264,10 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({ initialTab }) => {
   }, [navigate]);
 
   useEffect(() => {
-    if (skipWelcomeScreen && !initialTab && !bandOpen) {
+    if (!phone && skipWelcomeScreen && !initialTab && !bandOpen) {
       navigate("editor");
     }
-  }, [skipWelcomeScreen, initialTab, navigate, bandOpen]);
+  }, [skipWelcomeScreen, initialTab, navigate, bandOpen, phone]);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {

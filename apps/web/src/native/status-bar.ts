@@ -34,7 +34,6 @@ interface StatusBarModule {
 async function loadStatusBarModule(): Promise<StatusBarModule | null> {
   try {
     if (!isNativeMobile()) return null;
-    // @ts-ignore - optional native dependency; may be absent on web builds
     const mod = (await import("@capacitor/status-bar")) as unknown as StatusBarModule;
     return mod ?? null;
   } catch {

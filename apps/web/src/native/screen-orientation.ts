@@ -23,7 +23,6 @@ interface ScreenOrientationPlugin {
 
 async function loadScreenOrientation(): Promise<ScreenOrientationPlugin | null> {
   try {
-    // @ts-ignore - optional native dependency; may be absent on web builds
     const mod = (await import("@capacitor/screen-orientation")) as unknown as {
       ScreenOrientation?: ScreenOrientationPlugin;
       default?: ScreenOrientationPlugin;

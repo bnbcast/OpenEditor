@@ -23,7 +23,6 @@ export function MobileToolDock({ selectionTitle, onTool, onDone, onBack, unavail
         disabled={unavailable.includes(tool.id)} onClick={() => {
           void (async () => {
             try {
-              // @ts-ignore - optional native dependency; may be absent on web builds
               const { Haptics } = await import("@capacitor/haptics");
               await Haptics.selectionChanged?.();
             } catch {}

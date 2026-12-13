@@ -116,6 +116,8 @@ interface ClipComponentProps {
 const AUTO_SCROLL_THRESHOLD = 80;
 const AUTO_SCROLL_SPEED = 10;
 const DRAG_THRESHOLD = 5;
+const LONG_PRESS_MS = 500;
+const LONG_PRESS_CANCEL_DISTANCE = 10;
 
 const ClipComponentImpl: React.FC<ClipComponentProps> = ({
   clip,
@@ -268,6 +270,62 @@ const ClipComponentImpl: React.FC<ClipComponentProps> = ({
   }, [closeDragGroup]);
   const touchGesture = useTimelineTouchGesture();
   const [contextMenuOpen, setContextMenuOpen] = useState(false);
+  // Long-press (touch/pen) opens the same Radix context menu as right-click:
+  // dispatching a `contextmenu` MouseEvent on the trigger is the mechanism
+  // `@openreel/ui`'s ContextMenuTrigger itself uses for keyboard activation,
+  // so it drives the existing Root/onOpenChange state with no parallel menu.
+  const longPressTimerRef = useRef<number | null>(null);
+  const longPressCleanupRef = useRef<(() => void) | null>(null);
+  const suppressLongPressClickRef = useRef(false);
+  const cancelLongPress = useCallback(() => {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+    longPressCleanupRef.current?.();
+    longPressCleanupRef.current = null;
+  }, []);
+  useEffect(() => cancelLongPress, [cancelLongPress]);
+  const handleBodyPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
+    // A stale flag from a press whose click never arrived must not eat this press's click.
+    suppressLongPressClickRef.current = false;
+    touchGesture.bodyPointerDown(event);
+    if (event.pointerType === "mouse" || !event.isPrimary || event.button !== 0) return;
+    cancelLongPress();
+    const { pointerId, clientX, clientY } = event;
+    const onMove = (moveEvent: PointerEvent) => {
+      if (moveEvent.pointerId !== pointerId) return;
+      const dx = moveEvent.clientX - clientX;
+      const dy = moveEvent.clientY - clientY;
+      if (Math.sqrt(dx * dx + dy * dy) > LONG_PRESS_CANCEL_DISTANCE) cancelLongPress();
+    };
+    const onEnd = (endEvent: PointerEvent) => {
+      if (endEvent.pointerId === pointerId) cancelLongPress();
+    };
+    // Capture phase: bodyPointerDown stops React propagation, and a scroll
+    // container may stop later moves before they bubble to window.
+    window.addEventListener("pointermove", onMove, true);
+    window.addEventListener("pointerup", onEnd, true);
+    window.addEventListener("pointercancel", onEnd, true);
+    longPressCleanupRef.current = () => {
+      window.removeEventListener("pointermove", onMove, true);
+      window.removeEventListener("pointerup", onEnd, true);
+      window.removeEventListener("pointercancel", onEnd, true);
+    };
+    longPressTimerRef.current = window.setTimeout(() => {
+      cancelLongPress();
+      // The release click mirrors a tap; swallow it so the press neither
+      // re-selects nor (in blade mode) splits, exactly like a right-click.
+      suppressLongPressClickRef.current = true;
+      clipRef.current?.dispatchEvent(new window.MouseEvent("contextmenu", {
+        bubbles: true,
+        cancelable: true,
+        button: 2,
+        clientX,
+        clientY,
+      }));
+    }, LONG_PRESS_MS);
+  };
   const moveCommitRafRef = useRef<number | null>(null);
   const pendingCommitRef = useRef<(() => void) | null>(null);
 
@@ -317,6 +375,10 @@ const ClipComponentImpl: React.FC<ClipComponentProps> = ({
     e.stopPropagation();
     if (suppressDragReleaseClickRef.current) {
       suppressDragReleaseClickRef.current = false;
+      return;
+    }
+    if (suppressLongPressClickRef.current) {
+      suppressLongPressClickRef.current = false;
       return;
     }
     if (isDragging || isPendingDrag) return;
@@ -1045,7 +1107,7 @@ const ClipComponentImpl: React.FC<ClipComponentProps> = ({
           data-track-badge={trackBadge}
           data-track-role={track.role}
           data-locked={track.locked}
-          onPointerDown={touchGesture.bodyPointerDown}
+          onPointerDown={handleBodyPointerDown}
           onMouseDown={handleMouseDown}
           onKeyDown={(event) => {
             if (track.locked || (event.key !== "Enter" && event.key !== " ")) return;

@@ -10,7 +10,8 @@ import { MOTION_CREATOR_ENABLED } from "../config/features";
  * out of the module graph, avoiding import cycles at startup).
  *
  * Back-button priority (first match consumes the press):
- *   1. An open UI modal          -> close it.
+ *   1. An open UI modal, context menu, settings dialog, or
+ *      scene-detection dialog     -> close it.
  *   2. Any route != welcome/editor -> go to `#/welcome`.
  *   3. Editor route              -> force-save, then go to `#/recent`
  *                                   (stays put if the save fails).
@@ -53,16 +54,42 @@ async function tryIsExporting(): Promise<boolean> {
   }
 }
 
-async function tryCloseActiveModal(): Promise<boolean> {
+async function tryCloseActiveOverlay(): Promise<boolean> {
   try {
     const { useUIStore } = await import("../stores/ui-store");
     const state = useUIStore.getState();
-    if (!state.activeModal || typeof state.closeModal !== "function") return false;
-    state.closeModal();
-    return true;
+    if (state.activeModal && typeof state.closeModal === "function") {
+      state.closeModal();
+      return true;
+    }
+    if (state.contextMenu?.visible === true && typeof state.hideContextMenu === "function") {
+      state.hideContextMenu();
+      return true;
+    }
   } catch {
-    return false;
+    // Fall through to the remaining overlay checks.
   }
+  try {
+    const { useSettingsStore } = await import("../stores/settings-store");
+    const state = useSettingsStore.getState();
+    if (state.settingsOpen && typeof state.closeSettings === "function") {
+      state.closeSettings();
+      return true;
+    }
+  } catch {
+    // Fall through to the remaining overlay checks.
+  }
+  try {
+    const { useSceneDetectionDialogStore } = await import("../stores/scene-detection-dialog-store");
+    const state = useSceneDetectionDialogStore.getState();
+    if (state.clipId && typeof state.close === "function") {
+      state.close();
+      return true;
+    }
+  } catch {
+    // No overlay closed — the caller falls through to route handling.
+  }
+  return false;
 }
 
 /** Returns true only when the save completed; never throws. */
@@ -78,7 +105,6 @@ async function tryForceSave(): Promise<boolean> {
 
 async function hideSplashScreen(): Promise<void> {
   try {
-    // @ts-ignore - optional native dependency; may be absent on web builds
     const mod = (await import("@capacitor/splash-screen")) as unknown as {
       SplashScreen?: { hide: () => Promise<void> };
       default?: { hide: () => Promise<void> };
@@ -105,7 +131,6 @@ let installInFlight: Promise<() => void> | null = null;
 async function install(): Promise<(() => void) | null> {
   let App: CapacitorApp | undefined;
   try {
-    // @ts-ignore - optional native dependency; may be absent on web builds
     const mod = (await import("@capacitor/app")) as unknown as {
       App?: CapacitorApp;
       default?: CapacitorApp;
@@ -122,7 +147,7 @@ async function install(): Promise<(() => void) | null> {
 
   const onBackButton = async (): Promise<void> => {
     try {
-      if (await tryCloseActiveModal()) return;
+      if (await tryCloseActiveOverlay()) return;
 
       const route = currentRoute();
       // Never navigate away mid-export: leaving unmounts the export runner

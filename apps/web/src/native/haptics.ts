@@ -63,7 +63,6 @@ function loadHaptics(): Promise<CapacitorHaptics | null> {
 
   hapticsLoadPromise = (async (): Promise<CapacitorHaptics | null> => {
     try {
-      // @ts-ignore - optional native dependency; may be absent on web builds
       const mod = (await import("@capacitor/haptics")) as unknown as HapticsModule;
       const haptics = mod.Haptics ?? mod.default ?? null;
       if (haptics) cachedHaptics = haptics;

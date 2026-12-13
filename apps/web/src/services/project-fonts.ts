@@ -187,7 +187,8 @@ export function createBrowserFontAvailability(env: BrowserFontEnvironment = {}):
   const online = env.online ?? (typeof navigator === "undefined" || navigator.onLine !== false);
   const bundled = new Set([...initialFamilies].map(normalizeFamily));
   const catalog = new Set(Object.keys(GOOGLE_FONT_SPECS).map(normalizeFamily));
-  const catalogFetchable = false && !isDesktop && online; // Fork: catalog fonts are never fetched remotely (bundled/installed only)
+  const remoteFontFetchEnabled: boolean = false;
+  const catalogFetchable = remoteFontFetchEnabled && !isDesktop && online; // Fork: catalog fonts are never fetched remotely (bundled/installed only)
   let measure: WidthProbeContext | null | undefined = env.measureContext;
   const installedCache = new Map<string, boolean>();
   const widthOf = (font: string): number => {

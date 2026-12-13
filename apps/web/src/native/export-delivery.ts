@@ -109,7 +109,6 @@ function arrayBufferToBase64Chunked(buffer: ArrayBuffer): string {
  * caller can preserve the OPFS temp file for its error path / TTL sweep.
  */
 async function writeExportToCapacitorCache(file: File, safeName: string): Promise<string | null> {
-  // @ts-ignore - optional native dependency; may be absent on web builds
   const mod = (await import("@capacitor/filesystem")) as unknown as FilesystemModule;
   const Filesystem = mod.Filesystem ?? mod.default;
   if (!Filesystem || typeof Filesystem.writeFile !== "function") {
@@ -142,7 +141,6 @@ async function writeExportToCapacitorCache(file: File, safeName: string): Promis
 
 async function shareExportBestEffort(title: string, uri: string): Promise<void> {
   try {
-    // @ts-ignore - optional native dependency; may be absent on web builds
     const mod = (await import("@capacitor/share")) as unknown as ShareModule;
     const Share = mod.Share ?? mod.default;
     if (!Share || typeof Share.share !== "function") {

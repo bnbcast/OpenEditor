@@ -45,6 +45,31 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
 
+      # The emulator runner executes `script:` line-by-line in SEPARATE shells
+      # (observed in run 49120569316: $APK set in one invocation was empty in
+      # the next). Write the test script to a file and invoke it in one line
+      # so variables/state persist within a single bash process.
+      - name: Write emulator test script
+        shell: bash
+        run: |
+          cat > emulator-test.sh <<'EOS'
+          set -euo pipefail
+          APK=$(ls apk/openreel-android-*-release.apk | head -n1)
+          test -n "$APK"
+          echo "Installing $APK"
+          adb install -r "$APK"
+          adb shell pm list packages | grep -F video.openeditor.android
+          adb shell am start -W -n video.openeditor.android/.MainActivity
+          sleep 20
+          PID=$(adb shell pidof video.openeditor.android || true)
+          echo "app pid: ${PID:-none}"
+          test -n "$PID"
+          adb shell dumpsys window windows | grep -i -m2 -E "mCurrentFocus|mFocusedApp" || true
+          adb exec-out screencap -p > launch.png
+          adb logcat -d -t 300 > logcat.txt || true
+          ls -lh launch.png logcat.txt
+          EOS
+
       - name: Install and launch in emulator
         uses: reactivecircus/android-emulator-runner@v2
         with:
@@ -52,21 +77,7 @@ jobs:
           target: google_apis
           arch: x86_64
           profile: pixel_7
-          script: |
-            set -euo pipefail
-            APK=$(ls apk/openreel-android-*-release.apk | head -n1)
-            echo "Installing $APK"
-            adb install -r "$APK"
-            adb shell pm list packages | grep -F video.openeditor.android
-            adb shell am start -W -n video.openeditor.android/.MainActivity
-            sleep 20
-            PID=$(adb shell pidof video.openeditor.android || true)
-            echo "app pid: ${PID:-none}"
-            test -n "$PID"
-            adb shell dumpsys window windows | grep -i -m2 -E "mCurrentFocus|mFocusedApp" || true
-            adb exec-out screencap -p > launch.png
-            adb logcat -d -t 300 > logcat.txt || true
-            ls -lh launch.png logcat.txt
+          script: bash emulator-test.sh
 
       - name: Upload verification evidence
         if: always()

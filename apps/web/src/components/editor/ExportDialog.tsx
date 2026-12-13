@@ -10,6 +10,7 @@ import React, {
 import { hasExportSdrChoice, rememberExportSdrChoice } from "./export-hdr-choice";
 import { useProjectStore } from "../../stores/project-store";
 import { useUIStore } from "../../stores/ui-store";
+import { isNativeMobile } from "../../native/capacitor-bridge";
 import { ExportStemsSection } from "./ExportStemsSection";
 import { ExportPresetManager } from "./ExportPresetManager";
 import { estimatePresetBytes, formatEstimatedSize } from "./export-preset-estimate";
@@ -490,6 +491,8 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
   const [delivery, setDelivery] = useState<ExportDeliveryMode>(
     isDesktop ? "file" : "download",
   );
+  const native = isNativeMobile();
+  const effectiveDelivery: ExportDeliveryMode = native ? "download" : delivery;
   const [capabilityError, setCapabilityError] = useState<string | null>(null);
   const [checkingCapability, setCheckingCapability] = useState(false);
   const sequenceStartTimecode = useProjectStore((state) => state.project.settings.startTimecode);
@@ -1091,10 +1094,10 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
   const handleExport = useCallback(() => {
     const request = buildExportRequest();
     if (!request) return;
-    onExport(request.settings, delivery);
+    onExport(request.settings, effectiveDelivery);
     saveSidecars(request.settings);
     onClose();
-  }, [buildExportRequest, onExport, onClose, delivery, saveSidecars]);
+  }, [buildExportRequest, onExport, onClose, effectiveDelivery, saveSidecars]);
 
   const [usePreviews, setUsePreviews] = useState<boolean>(() => getUseExportPreviews());
   useEffect(() => {
@@ -1125,7 +1128,7 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
       encodeMode: customSettings.encodeMode ?? "balanced",
     };
     if (getExportValidationError(settings, duration)) return;
-    onExport(applyExportSection(settings), delivery);
+    onExport(applyExportSection(settings), effectiveDelivery);
     onClose();
   }, [
     sourceMatch,
@@ -1133,7 +1136,7 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
     duration,
     onExport,
     onClose,
-    delivery,
+    effectiveDelivery,
     applyExportSection,
   ]);
 
@@ -1220,7 +1223,7 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
           fallbackAcknowledged={h264FallbackAcknowledged}
           onAcknowledgeFallback={() => setH264FallbackAcknowledged(true)}
           section={exportSection}
-          delivery={delivery}
+          delivery={effectiveDelivery}
           onAddToQueue={onAddToQueue ? handleAddToQueue : undefined}
         />
       </Suspense>
@@ -3109,44 +3112,52 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
         <DialogFooter className="export-dialog-footer flex-col items-stretch gap-2 border-t border-border px-5 py-3 sm:flex-col sm:items-stretch sm:space-x-0">
           {!isDesktop && (
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-              <div className="flex items-center gap-2">
-                <Label
-                  htmlFor="export-save-video"
-                  className="text-[11px] text-fg-2"
-                >
-                  {t("Save video")}
-                </Label>
-                <Select
-                  value={delivery}
-                  onValueChange={(value) =>
-                    setDelivery(value as ExportDeliveryMode)
-                  }
-                >
-                  <SelectTrigger
-                    id="export-save-video"
-                    className="h-8 w-[220px] text-xs"
-                  >
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {[
-                      { value: "download", label: "Download to this device" },
-                      { value: "file", label: "Choose a file location" },
-                    ].map((option) => (
-                      <SelectItem
-                        key={option.value}
-                        value={option.value}
-                        className="text-xs"
+              {native ? (
+                <p className="text-[11px] text-fg-2">
+                  {t("Save to device — you'll get a share sheet when done")}
+                </p>
+              ) : (
+                <>
+                  <div className="flex items-center gap-2">
+                    <Label
+                      htmlFor="export-save-video"
+                      className="text-[11px] text-fg-2"
+                    >
+                      {t("Save video")}
+                    </Label>
+                    <Select
+                      value={delivery}
+                      onValueChange={(value) =>
+                        setDelivery(value as ExportDeliveryMode)
+                      }
+                    >
+                      <SelectTrigger
+                        id="export-save-video"
+                        className="h-8 w-[220px] text-xs"
                       >
-                        {t(option.label)}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-              <p className="min-w-0 flex-1 text-[11px] text-fg-muted">
-                {t("Choose a file location to stream large exports straight to disk.")}
-              </p>
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {[
+                          { value: "download", label: "Download to this device" },
+                          { value: "file", label: "Choose a file location" },
+                        ].map((option) => (
+                          <SelectItem
+                            key={option.value}
+                            value={option.value}
+                            className="text-xs"
+                          >
+                            {t(option.label)}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  <p className="min-w-0 flex-1 text-[11px] text-fg-muted">
+                    {t("Choose a file location to stream large exports straight to disk.")}
+                  </p>
+                </>
+              )}
             </div>
           )}
           {!isDesktop && (checkingCapability || capabilityError) && (
