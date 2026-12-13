@@ -1,0 +1,466 @@
+# OpenReel — Tauri desktop release guide
+
+How the experimental **Tauri** desktop build (`apps/desktop-tauri`) is built
+and released, how it differs from the Electron build, and how to roll it back.
+
+> **Status: parallel / experimental, not a replacement (yet).** The Electron
+> shell in `apps/desktop` remains the canonical desktop app until Tauri reaches
+> feature parity. Do not delete `apps/desktop` — see
+> [Rollback](#rollback-electron-stays-until-parity) below. The authoritative
+> migration / gap map is `docs/TAURI_MIGRATION.md` (T1); this file covers
+> release mechanics only. For the canonical Electron build, see
+> `docs/BUILDING.md` and `apps/desktop/DISTRIBUTION.md`.
+
+Related docs:
+
+- `apps/desktop-tauri/README.md` — scaffold scope, structure, `frontendDist`
+  and ffmpeg-sidecar staging notes.
+- `docs/TAURI_MIGRATION.md` (T1) — Phase A/B/C gap map and parity tracking.
+- `docs/BUILDING.md` — Electron/web/Android builds and the `v*` release flow.
+
+## How Tauri builds and releases work
+
+### Workflow at a glance
+
+| | |
+| --- | --- |
+| Workflow | `.github/workflows/tauri-desktop.yml` ("Tauri Desktop (Rust)") |
+| App scaffold | `apps/desktop-tauri` (`src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`) |
+| Runner | `windows-latest`, 90-minute timeout |
+| Toolchains | Node 22 + pnpm (version from root `packageManager`); Rust stable, target `x86_64-pc-windows-msvc` |
+| Bundles built | `pnpm exec tauri build --bundles nsis,msi` (manual `tauri build`, not `tauri-apps/tauri-action`) |
+| Publish behaviour | **Never publishes automatically.** Tag builds only ever create/update a **draft** GitHub release; a maintainer reviews and publishes manually. |
+
+The workflow mirrors `.github/workflows/release.yml` (Electron) and
+`.github/workflows/android.yml` deliberately: manual `gh release` steps,
+draft-only releases, and artifact staging with checksums you can verify
+before publishing.
+
+### Triggers: `workflow_dispatch` vs `tauri-v*` tags
+
+| Trigger | Result |
+| --- | --- |
+| `workflow_dispatch` from a branch, `release=false` (default) | Build only. Uploads the workflow artifact `tauri-windows-x64` (7-day retention). **No draft release is created.** |
+| `workflow_dispatch` from a branch, `release=true` | Build only, plus a warning. Draft creation is a no-op from a non-tag ref — dispatch from a `tauri-v*` tag to cut a release. |
+| `workflow_dispatch` from a `tauri-v*` tag ref, `release=true` | Build, create/reuse the draft release for that tag, upload assets to it. |
+| Push of a `tauri-v*` tag | Build, create/reuse the draft release for that tag, upload assets to it. |
+
+`tauri-v*` is its **own tag namespace**, independent of the Electron `v*`
+tags: pushing `v2.0.1` triggers the Electron release workflow, pushing
+`tauri-v2.0.1` triggers this one. Example for the current scaffold version:
+
+```bash
+git tag tauri-v2.0.1
+git push origin tauri-v2.0.1
+```
+
+On a `tauri-v*` tag push, `tauri-desktop.yml` fails fast with its
+“Verify Tauri version matches tag” step (PowerShell/`pwsh`, right after
+checkout) if the tag version does not match the version sources in the
+[version-bump checklist](#version-bump-checklist) below — the same guard
+pattern Electron's `release.yml` uses. The guard runs on tag push only
+and is skipped on `workflow_dispatch`, so check the list manually before
+dispatching from a tag with `release=true`.
+
+### Version bump checklist
+
+Before tagging a Tauri release, set every version below to the same
+`X.Y.Z` and tag in the `tauri-vX.Y.Z` format:
+
+- [ ] `apps/desktop-tauri/src-tauri/Cargo.toml` — `[package]` `version`
+- [ ] `apps/desktop-tauri/src-tauri/tauri.conf.json` — `version`
+- [ ] `package.json` versions — `apps/desktop-tauri/package.json` `version`
+  and the repo-root `package.json` `version` (the repo keeps the version in
+  sync across its `package.json` files — see `docs/BUILDING.md`)
+- [ ] Tag `tauri-vX.Y.Z`, e.g.
+  `git tag tauri-v2.0.1 && git push origin tauri-v2.0.1`
+
+The “Verify Tauri version matches tag” step parses the `tauri-vX.Y.Z` tag
+on tag pushes and fails with a per-file mismatch message if any version
+above differs from the tag (or cannot be read); it is skipped on
+`workflow_dispatch`.
+
+### What the workflow does
+
+1. **Install** — `pnpm install --no-frozen-lockfile`. (Not `--frozen-lockfile`
+   yet: `apps/desktop-tauri` was added without regenerating the root lockfile.
+   Switch back once the lockfile regen is committed — see the comment in the
+   workflow.)
+2. **WASM** — `pnpm build:wasm` (gitignored outputs are absent on a fresh
+   checkout).
+3. **Renderer** — `OPENREEL_DESKTOP=1 pnpm --filter @openreel/web build`
+   (step-level env, `NODE_OPTIONS=--max-old-space-size=6144`), writing to
+   `apps/web/dist`. The workflow then verifies `apps/web/dist/index.html`
+   exists, because `frontendDist` must point at a populated directory.
+4. **ffmpeg sidecar staging** — copies the Electron-fetched binary
+   `apps/desktop/resources/bin/win32-x64/ffmpeg.exe` (fetching it via
+   `pnpm --filter @openreel/desktop fetch:ffmpeg` first if missing) to the
+   target-triple-suffixed name the Tauri bundler requires:
+   `apps/desktop-tauri/src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe`.
+   See “ffmpeg sidecar staging” in `apps/desktop-tauri/README.md`.
+5. **Rust** — `dtolnay/rust-toolchain@stable` with target
+   `x86_64-pc-windows-msvc`, with the Cargo registry/`target` dir cached
+   keyed on `Cargo.lock` (either `apps/desktop-tauri/Cargo.lock` or
+   `apps/desktop-tauri/src-tauri/Cargo.lock`).
+6. **Icons** — `pnpm exec tauri icon ../desktop/build/icon.png` from
+   `apps/desktop-tauri`, then verifies `src-tauri/icons/icon.ico` was
+   generated. `tauri build` fails without it; the committed scaffold only
+   carries `icons/icon.png`.
+7. **Bundle** — `pnpm exec tauri build --bundles nsis,msi` from
+   `apps/desktop-tauri` (`CI=true`, `OPENREEL_DESKTOP=1` repeated so a future
+   `beforeBuildCommand` would inherit desktop mode).
+8. **Stage + checksums** — copies the installers/raw exe flat into
+   `tauri-artifacts/` and writes `SHA256SUMS.txt` over the bare filenames.
+9. **Draft release (tag builds only)** — `gh release create --draft
+   --generate-notes --verify-tag` if the release for the tag does not exist
+   yet, verifies it is still a draft, then `gh release upload --clobber`.
+
+### Draft-release assets
+
+For every tag build the draft release receives (names are the bundler's;
+globs are the workflow's):
+
+| Asset | What it is | Source in the workflow |
+| --- | --- | --- |
+| NSIS installer `*.exe` | **The file end users download and run** (Windows installer, x64) | `src-tauri/target/release/bundle/nsis/*.exe` |
+| MSI installer `*.msi` | Windows Installer package, also staged by the current workflow | `src-tauri/target/release/bundle/msi/*.msi` |
+| Raw app `*.exe` | The unbundled Tauri app executable (no installer; not a substitute for the NSIS install) | `src-tauri/target/release/*.exe` |
+| `SHA256SUMS.txt` | SHA-256 checksums of the staged `.exe`/`.msi` files, bare filenames | generated in `tauri-artifacts/` |
+
+> Note: older planning shorthand described the release as “NSIS exe + raw
+> exe + SHA256SUMS”. The workflow **as committed also builds and uploads the
+> MSI** (`--bundles nsis,msi`). Treat `.github/workflows/tauri-desktop.yml`
+> as the source of truth for the asset list; if that line ever drops the
+> MSI, update this table in the same change.
+
+Verify a download against `SHA256SUMS.txt` before running it, e.g. in
+Git Bash: `sha256sum -c SHA256SUMS.txt`, or in PowerShell compare
+`(Get-FileHash <file> -Algorithm SHA256).Hash` with the listed digest.
+
+### Draft-release review checklist
+
+Before publishing a `tauri-v*` draft manually:
+
+1. Asset names match the table above (NSIS exe present, raw exe present,
+   `SHA256SUMS.txt` present — plus the MSI if that run produced one).
+2. `SHA256SUMS.txt` digests match the downloaded files.
+3. The unsigned-build note (below) is in the release body, SmartScreen
+   instructions included.
+4. Smoke-launch the NSIS install on a clean-ish Windows machine: window
+   opens, editor loads, an export exercises the ffmpeg sidecar. (Launch the
+   raw exe in place as well, but do not treat it as a portable substitute
+   for the installer.)
+5. Confirm you are publishing the **Tauri** `tauri-v*` draft, not an Electron
+   `v*` release (different product name/identifier — see Rollback).
+
+## Signing: unsigned sideload, like the Electron build
+
+`tauri-desktop.yml` wires up **no code-signing secrets** — the build is
+**unsigned**, exactly like the default Electron Windows build when
+`WIN_CSC_LINK`/`WIN_CSC_KEY_PASSWORD` are unset (see `docs/BUILDING.md`).
+Consequences, to state plainly in every Tauri release body:
+
+- Windows SmartScreen will likely show “Windows protected your PC” on first
+  run of the NSIS/MSI/raw exe. That is expected for an unsigned sideload
+  build: only continue from the release page you trust — **More info → Run
+  anyway**.
+- There is no Tauri updater feed in the scaffold (`tauri.conf.json` has no
+  updater block), so updates are manual: download a newer installer from a
+  newer `tauri-v*` release and run it, same posture as this fork's Electron
+  build.
+- The ffmpeg sidecar is **not** separately signed (the Electron macOS build
+  signs its bundled ffmpeg only as part of a signed app bundle; there is no
+  equivalent step here).
+
+If Authenticode signing is ever added, do it as its own reviewed change:
+secrets, signing step, and a rewrite of this section — do not silently start
+signing in an unrelated PR.
+
+## Local development (future — Cargo is absent locally by design)
+
+**Cargo is not installed on the current dev machine, by design.** `cargo`
+and `rustc` are absent from `PATH` here, so no local Tauri compile is
+expected or possible yet; the GitHub workflow above is the way Tauri builds
+today. The commands below are the documented **future** local flow for the
+day someone deliberately installs a Rust toolchain.
+
+Prerequisites (future): Node 22 + pnpm, Rust stable with the
+`x86_64-pc-windows-msvc` target (and, for the Cargo form, the Tauri CLI as a
+Cargo subcommand), plus per the steps below a built renderer and a staged
+ffmpeg sidecar.
+
+```bash
+# 1. JS deps + WASM (repo root)
+pnpm install
+pnpm build:wasm
+
+# 2. Renderer in desktop mode -> apps/web/dist (frontendDist target)
+#    PowerShell: $env:OPENREEL_DESKTOP = "1"   (posix: OPENREEL_DESKTOP=1)
+pnpm --filter @openreel/web build
+
+# 3. Stage the ffmpeg sidecar under its target-triple name
+pnpm --filter @openreel/desktop fetch:ffmpeg
+# copy apps/desktop/resources/bin/win32-x64/ffmpeg.exe to
+# apps/desktop-tauri/src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe
+
+# 4. Icons (CI does this too; tauri build fails without icon.ico)
+#    from apps/desktop-tauri:
+pnpm exec tauri icon ../desktop/build/icon.png
+
+# 5. Dev: Tauri window against the Vite dev server (devUrl http://localhost:5173
+#    in tauri.conf.json; there is no beforeDevCommand, so run the web dev
+#    server yourself first with `pnpm dev` at the root)
+pnpm --filter @openeditor/desktop-tauri dev        # runs `tauri dev`
+# equivalent spellings, from apps/desktop-tauri:
+#   pnpm exec tauri dev
+#   cargo tauri dev                                 # future, once Cargo exists locally
+
+# 6. Bundled local build (no installer publish; mirrors CI step 7 values)
+#    from apps/desktop-tauri:
+pnpm exec tauri build --bundles nsis,msi
+```
+
+## Parity status (per T1 namespace, snapshot 2026-12-14)
+
+Status legend (Tauri side, audited against files on disk, not runtime
+behaviour): **Implemented** = Rust `#[tauri::command]` file present in
+`apps/desktop-tauri/src-tauri/src/commands/` (or `src-tauri/src/`) **and**
+listed in the single `generate_handler!` in `src/lib.rs` at snapshot time;
+**Stub/degraded** = commands registered but partial, deliberately inert,
+plaintext/insecure stand-in, or defined in Rust but not yet registered in
+`lib.rs` (therefore not invocable); **Pending** = no Rust command — the
+bridge (`apps/web/src/desktop/tauri-bridge.ts`) has no backend for it
+(`invokeOrUnavailable(...)` → structured `unavailable: <name>` error, or a
+frontend-only stub). “Implemented” here does **not** mean runtime-verified:
+no local Cargo build was run for this audit (Cargo is absent locally by
+design, see above), and several modules say so in their headers.
+
+Bridge shape coverage: **158/163** callable `window.openreel` methods have a
+shim entry (T29); the remaining 5 plus the `invokeOrUnavailable` names cited
+below are shape-present without a registered Rust backend — do not read
+158/163 as 158 working Rust commands.
+
+Command inventory at snapshot (T100 final recount, 2026-12-14, scripted
+grep of `#[tauri::command]` per file under `src-tauri/src/` vs the single
+`generate_handler!` in `src/lib.rs`): **196 defined occurrences** (195
+unique fn names; `cloud_fetch` is the only duplicate name — functional
+`commands::cloud::cloud_fetch` registered, dead stub
+`commands::system::cloud_fetch` deliberately not). **195 are registered**
+(195 handler entries, no duplicates, **0 registered-but-undefined**,
+0 orphan module files — every on-disk command module is declared in
+`commands/mod.rs`). The sole defined-but-not-registered
+`#[tauri::command]` occurrence is that `system::cloud_fetch` stub; some
+modules additionally carry not-yet-`#[tauri::command]` helper fns (see the
+`mcp` row). An integration wave was landing during the audit (registered
+count moved 160 → 180 → 195 on 2026-12-14 alone), so re-run the grep
+before quoting these numbers. The old “only `ping` is registered”
+scaffold note is obsolete, plus the `dialog`, `shell`, and
+`single-instance` plugins.
+
+Bridge recount (T100, same snapshot, `apps/web/src/desktop/tauri-bridge.ts`
+only): 156 `inv`/`invokeOrUnavailable` call sites, 148 unique command
+names. Plain `inv(...)` — 97 sites / 89 unique, **all** matched to
+registered commands. `invokeOrUnavailable(...)` — 59 sites / 59 unique,
+45 matched, **14 with no registered backend** (14 unique names, none
+defined as a `#[tauri::command]` anywhere): `linked_comp_post`,
+`mcp_ready`, `media_generate_proxy`, `media_transcode`,
+`media_extract_audio_wav`, `media_develop_raw_still`, `media_fetch_url`,
+`media_native_probe`/`native_frame`/`native_stats`,
+`microphone_open_settings`, `plughost_cancel`, `plughost_live_set`,
+`plughost_unblock`. 134 of 148 unique bridge names match a registered
+command; 61 registered commands are not invoked from `tauri-bridge.ts`
+(several are reached from sibling shims, e.g. `plughost_live_open`/`send`
+via `plughost-tauri-live.ts`, `asset_allow_file` via `tauri-asset.ts`, or
+are backend-only). This invoke-name metric is separate from the T29
+158/163 shape-coverage count above; neither implies runtime verification.
+
+| Namespace (T1 §, methods) | Electron (`apps/desktop`) | Tauri status | Rust file(s) / notes |
+| --- | --- | --- | --- |
+| `fs` (§1.1, 17) | Done | **Implemented** (degraded in part) | `commands/fs.rs` (28 cmds registered incl. `fs_lock_project`/`fs_unlock_project`, aliases/extras beyond preload). Remaining gap: `pathForFile` has no Tauri equivalent (bridge returns `""`; dialog/drag-drop paths are the workaround). |
+| `export` (§1.2, 12) | Done | **Stub/degraded** | `commands/ffmpeg.rs` (`export_start`/`export_cancel`), `export_pipe.rs` (4 frame-pipe cmds), `export_args.rs` (1 argv builder), `export_probe.rs` (9 registered: source/GOP/audio probes, Dolby encode, staged-WAV write/chunk/finish). Still deferred in `export_probe.rs` header: `prepareAudioCopy` validates then declines (`{declined: "unavailable: …"}`) and `copyRun` always errors `unavailable:` (smart-render session not ported); staged-WAV registry integration caveats in that header; no MessagePort transfer — bridge `export.start` resolves `{jobId}` only, so the Electron frame backend stalls until its Tauri transport is used end-to-end. |
+| `probeHardware` (§1.3, 1) | Done | **Stub/degraded** | `commands/ffmpeg.rs::probe_hardware` registered, but returns encoders only (`gpuName: ""`, no cpu/memory/GPU list per its header). |
+| `mcp` (§1.4, 10) | Done | **Stub/degraded** | `src/mcp.rs` (3 registered: `mcp_get_status`/`mcp_rotate_token`/`mcp_respond`; loopback server started in `lib.rs` setup) + `commands/mcp_files.rs` (8 defined, 4 registered: `mcp_app_info`, `mcp_files_resolve`(+alias), `mcp_files_place_output`). Defined-but-not-registered at snapshot: `mcp_test_connection`, `mcp_get_client_status`, `mcp_get_policy`/`mcp_set_policy`; `mcp_ready` has no Rust command (bridge fire-and-forget caught); project/watch roots not added to policy. |
+| `watchFolders` (§1.5, 8) | Done | **Stub/degraded** | `commands/media.rs`: `watch_list`/`add`/`remove`/`set_enabled` + `watch_folders_update`/`pick_output`/`retry`/`clear_finished` (+aliases, 24 cmds total in file) registered at snapshot, poller started in `lib.rs` — but semantics remain degraded per header: ingest batches parked (emit-only, no open-project context), export/render emit-only (no render/move/retry pipeline, Phase C), ledger keyed by path+size+mtime not Electron fingerprint. |
+| `mediaBrowser` (§1.6, 9) | Done | **Implemented** | `commands/media.rs` (24 cmds total for this + ingest-stat + watch): `media_places`/`media_list`/`probe_media`/`media_thumbnail` + `media_browser_probe_clip`/`filmstrip`/`preview`/`prepare_import`/`read_xmp`/`write_sidecar` registered at snapshot. |
+| `ingest` (§1.7, 15) | Done | **Implemented** (degraded in part) | `commands/ingest.rs` (11 registered: resolve/proxy-enqueue·list·cancel·retry·ack·concurrency/copy/pick/scan) + `media.rs::ingest_stat`/`ingest_read_bytes` for `stat`/`readProxy`. Deliberate deltas in header: no ffmpeg priority lowering; stale-`.part` sweep by mtime only. |
+| `projectManager` (§1.8, 4) | Done | **Stub/degraded** | `commands/project.rs` (3 of its 5 cmds): `project_estimate`/`project_start`/`project_cancel` registered but copy/collect-only skeleton — transcode/consolidate/trim/proxy modes return `Err("transcode modes not yet ported…")` before copying; no ffprobe planning, disk guard, or `applyPlan` rewrite (textual replace only). |
+| `win` (§1.9, 4) | Done | **Implemented** | `commands/window.rs` (10 registered; minimize/toggle-maximize/close/is-maximized, +drag/title/focus extras). |
+| `media` (§1.10, 9) | Done | **Pending** | No Rust commands for `media_generate_proxy`, `media_transcode`, `media_extract_audio_wav`, `media_develop_raw_still`, `media_fetch_url`, `media_native_probe`/`native_frame`/`native_stats` (bridge `invokeOrUnavailable` for all). Exception: `probeAudioStreams` rides `probe_media` (bridge comment) — not `media.*` parity. |
+| `plugins` (§1.11, 4) | Done | **Implemented** | `commands/plugins.rs` (7 registered: `plugins_list`/`put`/`remove`/`reveal_folder` + `list_info`/`set_enabled`/`open_folder` extras). |
+| `plughost` (§1.12, 14+1) | Done | **Stub/degraded** | `commands/plughost.rs` (7 defined, 6 registered: helper-path/scan/describe/render/ui-spawn/ui-kill; `plughost_probe` defined-not-registered) + `plughost_live.rs` (4). Gaps in headers: no scan-probing/blocklist, no render progress/cancel, UI stdout events not forwarded, Windows helper UI is a stub (inert); live path is one-plugin-per-session with no `plughost_live_set`/lane automation; `plughost_unblock`/`plughost_cancel`/`plughost_live_set` have no Rust command. Missing helper ⇒ structured bypass (by design), but that is not parity. |
+| `aurora` (§1.13, 7) | Done | **Stub/degraded** | `commands/aurora.rs` (6 registered) is a parity stub by its own header: `aurora_probe` → `{available:false}`, all render/session commands reject `AuroraUnavailable`, no session event streams, no native renderer bundled (`resources: []`). Safe only because callers fall back to the JS renderer. |
+| `cloud` (§1.14, 1) | Done | **Implemented** | `commands/cloud.rs::cloud_fetch` (1, registered; functional BYOK proxy replacing the dead `system.rs` stub). Caveat inherited from `services.rs`: keys are read from the plaintext JSON store (see `keychain`). |
+| `crash` (§1.15, 1) | Done | **Implemented** | `commands/system.rs::crash_report` registered (local-only log; `install_crash_hook` called in `lib.rs` setup). Matches the fork’s local-only Electron behaviour; no network collector. |
+| `updater` (§1.16, 3) | Done (disabled) | **Stub/degraded** | `commands/system.rs` (3 registered) is hard-disabled by design: status always `disabled`, download/install always error, `onStatus` is a frontend no-op — mirrors Electron `updatesEnabled=false`; there is no Tauri updater feed. |
+| `lifecycle` (§1.17, 2) | Done | **Implemented** | `commands/window.rs::lifecycle_reply`/`lifecycle_flush_reply` registered; builder-wide close guard + quit routing wired in `lib.rs` (`on_window_event`, `ExitRequested`). |
+| `exportSegments` (§1.18, 8) | Done | **Stub/degraded** | `commands/export_segments.rs` (7 registered session-store cmds) + `segments.rs` (4 spawn/join/cancel/plan-check) + `windows_aux.rs::segment_worker_open`. Gaps in headers: `start` opens no worker windows itself; no encoder probing/`resolveExportArgs`; simplified tiling (no clip/history cuts); `segment_join` is concat-demuxer video-only (no audio mux/chapters/MXF OP-Atom). |
+| `linkedComp` (§1.19, 3) | Done | **Stub/degraded** | `commands/windows_aux.rs`: `linkedcomp_open`/`linkedcomp_close` registered; `linked_comp_post` has no Rust command (bridge fire-and-forget via `invokeOrUnavailable`, caught) — hub relay/envelope validation not ported. |
+| `renderCache` (§1.20, 13) | Done | **Implemented** | `commands/render_cache.rs` (12 registered: consolidated `rendercache_get_settings`/`set_settings`/`dir`/`stats`/`clear` plus `render_cache_open`/`put`/`get`/`delete`/`list`/`stat`/`pick_scratch`, covering all 13 preload methods at snapshot). |
+| `rigging` (§1.21, 2) | Done | **Implemented** (degraded in part) | `commands/rigging.rs` (4 registered incl. aliases `rigging_probe`/`rigging_rig`): probe + headless Blender rig, structured failures. Gaps: https model URLs fail (std-only HTTP, no TLS); bundled Blender is gitignored/not bundled by `tauri.conf.json` (integrator must bundle it). |
+| `keychain` (§1.22, 3) | Done | **Stub/degraded** | `commands/services.rs` (13 cmds; `keychain_get`/`set`/`delete` + extras registered) — but the store is plaintext `openreel-keys.json`, **not** the OS keychain/`safeStorage` (header TODO: move to `keyring`); Electron-stored keys do not carry over. |
+| `fonts` (§1.23, 1) | Done | **Implemented** | `commands/fonts.rs::fonts_brotli_decompress` (1, registered; 64 MiB caps mirrored). Note `services.rs::fonts_list` is a Tauri-only extra listing, not the Electron `brotliDecompress`. |
+| `samples` (§1.24, 2) | Done | **Implemented** | `commands/services.rs::samples_list`/`samples_get` registered. |
+| `language` (§1.25, 1) | Done | **Stub/degraded** | `commands/services.rs::language_set` (+`language_get`) registered and persists `language.json`, but the Electron side effects — dictionary load and native-menu rebuild — are not ported (`menu.rs` header: localisation TODO). |
+| `ollama` (§1.26, 1) | Done | **Implemented** | `commands/services.rs::ollama_probe` registered (loopback HTTP probe; chunked-body handling is best-effort per header). |
+| `microphone` (§1.27, 3) | Done | **Stub/degraded** | `commands/services.rs::microphone_permission_status`/`_request` registered but **stub on Windows** (no std OS-permission API; request triggers no prompt, header TODO); `microphone_open_settings` has no Rust command. |
+| `onboarding` (§1.28, 2) | Done | **Implemented** | `commands/onboarding.rs` (6 registered: `onboarding_get_state`/`set_state` for `get`/`set`, + skip/complete/automation extras). |
+| `automation` (§1.29, value) | Done | **Stub/degraded** | `commands/onboarding.rs::onboarding_automation`/`automation_invoke` registered, but Tauri invoke is async-only: the synchronous preload boolean cannot be reproduced 1:1 (bridge must await/stamp it before first render). |
+| `openFiles` (§1.30, 2) | Done | **Implemented** | `src/openfiles.rs::openfiles_take_queued` registered; argv scan + single-instance forwarding + `openfiles://opened` emit wired in `lib.rs`. macOS `open-file` delivery has no direct equivalent (T1 §4.8). |
+| `onMenuAction` (§1.31, 1) | Done | **Implemented** (event) | `src-tauri/src/menu.rs` (1 registered cmd, `menu_set_labels`) builds the native menu in `lib.rs` and re-emits actions as the `menu://action` event (bridge listens). Localisation rebuild gap is counted under `language` above. |
+| `appleSiliconDownload` (§1.32, value) | Done | **Pending** (frontend-only) | No Rust command; bridge sets `appleSiliconDownload: undefined` (native arm64 build ⇒ permanently undefined per T1 §1.32 — shape parity only). |
+| `publicOrigin` (§1.33, value) | Done | **Implemented** (frontend-only) | No Rust command needed: bridge sets the identical constant `"https://openreel-3pq.pages.dev"` synchronously at install. |
+| `platform` (§1.34, value) | Done | **Implemented** (frontend-only) | No Rust command needed: bridge sets the literal `"desktop"` synchronously (plus a Tauri marker), preserving the ~40 `platform === "desktop"` gates. |
+
+Reading the table: Electron stays canonical until every **Stub/degraded**
+and **Pending** row above is cleared *and* runtime-verified (install,
+launch, export smoke per the draft-release checklist) — file presence in
+this snapshot is not that verification. Tauri-only inventory with no T1
+preload counterpart (not rows above): `assets.rs` (`asset_allow_*`,
+2), `paths.rs` (2), `ping` (1), and the extra commands inside `fs.rs`/
+`services.rs`/`plugins.rs` noted per row.
+
+### Ready-for-CI checklist (T100, 2026-12-14)
+
+First `.github/workflows/tauri-check.yml` run (`cargo test` gate, clippy
+report-only) — expected failure points, checked against current code:
+
+- [x] **T47 `assets.rs` — FIXED.** `app.asset_protocol_scope()` needs the
+  Cargo feature (conf alone is insufficient): `Cargo.toml` now has
+  `tauri = { version = "2", features = ["protocol-asset"] }`, and
+  `tauri.conf.json` carries `withGlobalTauri: true` +
+  `assetProtocol.enable`/scope. (Was a hard E0599 at audit start.)
+- [x] **T47 `plughost_live` Clone — FIXED/avoided.** Event payloads
+  `LiveBlockEvent`/`LiveStatusEvent` derive `Clone + Serialize` (as
+  `emit` requires); `HelperFailure` is `Debug`-only and never cloned
+  (send sites construct fresh errors); sessions are shared as
+  `Arc<LiveSession>` and `PlughostLiveState` is `Default` over an `Arc`
+  map. No `.clone()` on a non-`Clone` type found by grep.
+- [x] **T47 `fs` dialog builder — FIXED/appears correct.**
+  `apply_dialog_options` consumes `FileDialogBuilder<R>` by value and
+  reassigns through `set_title`/`set_directory`/`set_file_name`/
+  `add_filter`; `DialogExt` is imported and the dialog plugin is
+  registered in `lib.rs`. Residual risk is ordinary first-compile noise.
+- [ ] **Ordinary never-compiled-Rust errors — UNKNOWN until run.** All
+  195 registered commands sit in code that has never been compiled
+  locally (Cargo absent by design). Expect a first-run error tail
+  (imports, Tauri 2 API signatures, `menu.rs`/`mcp.rs` wiring) even with
+  the three T47 items fixed; budget iterations against the
+  `tauri-cargo-logs` artifact.
+- [ ] **No committed `Cargo.lock`** under `src-tauri/` and no staged
+  ffmpeg sidecar locally (`binaries/` holds only `.gitkeep`;
+  `icons/icon.ico` is now present). CI mitigates both (sidecar staging
+  step; generated lockfile uploaded as artifact) — commit the generated
+  lock after the first green run before switching to `--locked`.
+- [ ] **Registration drift guard:** re-run the T100 grep before tagging —
+  counts moved repeatedly during 2026-12-14 (160 → 180 → 195 registered)
+  as modules were wired; a half-landed wave can reintroduce
+  registered-but-undefined or orphan-module compile failures.
+
+## Memory rationale and measurement protocol
+
+### Why Tauri *might* use less memory — hypothesis, not a result
+
+- **Electron** ships its own bundled Chromium and Node runtime. Every
+  Electron window is (at least) a browser process, a renderer, a GPU
+  process and utility processes, all from the bundled Chromium.
+- **Tauri** ships a small Rust host and renders through the **operating
+  system's WebView** — on Windows that is the system-installed Microsoft
+  Edge **WebView2** (Evergreen) runtime, *shared* with other apps rather
+  than bundled per-app. No Chromium/Node runtime is duplicated inside the
+  installer.
+
+That suggests a smaller installer and possibly lower idle memory. It is
+**not** a guarantee, and no numbers are claimed in this repo until measured:
+
+- The WebView2 renderer is still Chromium-based, and the editor's own
+  JS/WASM/media working set dominates once a project is loaded, whichever
+  shell hosts it.
+- WebView2's shared-runtime cost is paid by the OS, not counted in the
+  app's own processes — idle-RAM comparisons must state how WebView2 child
+  processes were attributed (below) or they will flatter Tauri.
+- Installer size and idle RAM are different claims; record both, separately.
+
+### Expected measurement protocol (60-second idle private working set)
+
+Run this protocol, on the same machine, before quoting any memory saving:
+
+1. Install both builds (Electron `v*` NSIS and Tauri `tauri-v*` NSIS) at the
+   same app version. Close unrelated apps (especially other WebView2 /
+   Electron apps, which pollute `msedgewebview2` process lists).
+2. Launch **one app at a time**. Open it to the same starting state (e.g.
+   the welcome screen / a fresh empty project — whichever both builds reach
+   identically), start no playback, export, or import, and leave it
+   **idle for 60 seconds** with the screen on.
+3. Record the **private working set after 60s idle**, summing **all**
+   processes belonging to that app instance:
+   - **Task Manager:** *Details* tab → right-click a column header and
+     enable **Private working set** → sum the column over the app's process
+     group (Electron: main + renderer(s) + GPU/utility; Tauri: app process
+     + its WebView2 child processes as grouped under the app).
+   - **PowerShell** (same rule, both apps; adjust names to the installed
+     process names and record which PIDs you included):
+
+     ```powershell
+     Get-Process |
+       Where-Object ProcessName -Match 'OpenEditor|OpenReel|electron|msedgewebview2' |
+       Select-Object ProcessName, Id,
+         @{Name='WorkingSetMB';    Expression={[math]::Round($_.WorkingSet64/1MB,1)}},
+         @{Name='PrivateMemoryMB'; Expression={[math]::Round($_.PrivateMemorySize64/1MB,1)}} |
+       Sort-Object ProcessName, Id
+     ```
+
+     (`PrivateMemorySize64` is the `Get-Process` counterpart of Task
+     Manager's private-memory figure; label columns honestly in your notes
+     rather than renaming one metric as the other.)
+4. Repeat 3 launches per app and record the **median**, not the best run.
+   Note any WebView2 processes you could not attribute to the app — if
+   attribution is ambiguous, record the range instead of silently dropping
+   them.
+5. Log results in this table (and keep the raw per-process listing with the
+   run notes):
+
+| Run | Date / machine (Windows build) | App + version | Idle state | Summed private working set (MB) | Processes counted (names/PIDs) | Notes |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | | Electron `v…` | 60s idle, welcome screen | | | |
+| 2 | | Electron `v…` | 60s idle, welcome screen | | | |
+| 3 | | Electron `v…` | 60s idle, welcome screen | | | |
+| 1 | | Tauri `tauri-v…` | 60s idle, welcome screen | | | |
+| 2 | | Tauri `tauri-v…` | 60s idle, welcome screen | | | |
+| 3 | | Tauri `tauri-v…` | 60s idle, welcome screen | | | |
+
+Also record each NSIS installer's size (MB) from the release assets,
+labelled as installer size — do not present it as a RAM measurement.
+
+## Rollback (Electron stays until parity)
+
+- **Electron remains in the repo until parity.** `apps/desktop` is not
+  deleted, renamed, or repurposed by Tauri work; the Tauri scaffold is
+  additive (`apps/desktop-tauri/` + `tauri-desktop.yml` + these docs).
+- The two shells are independently releasable on separate tag namespaces
+  (`v*` vs `tauri-v*`) and have distinct identities — Electron
+  `video.openreel.desktop` / “OpenReel” vs Tauri `video.openeditor.desktop`
+  / “OpenEditor” (`tauri.conf.json`) — so a Tauri install is not an in-place
+  upgrade of the Electron app, and uninstalling one does not touch the other.
+- **To roll back a Tauri release:** simply do not publish the `tauri-v*`
+  draft (or unpublish/withdraw it if published in error). Users stay on the
+  current Electron `v*` release. No Electron artifact, tag, or workflow is
+  affected, so there is nothing to revert on the Electron side.
+- **To roll back the Tauri work entirely:** revert/remove
+  `apps/desktop-tauri/`, `.github/workflows/tauri-desktop.yml`, and these
+  docs. `apps/desktop` must remain untouched by that revert — if a change
+  to the Tauri scaffold ever requires editing `apps/desktop`, that is a
+  separate, reviewed decision (and a parity-gating one), not part of a
+  routine rollback.
+- Replacement criteria are owned by the T1 map (`docs/TAURI_MIGRATION.md`):
+  Electron is only retired once every namespace row there is `Done` on the
+  Tauri side and the memory protocol above has been run and recorded.
+
+## Troubleshooting quick hits
+
+| Symptom | Likely cause |
+| --- | --- |
+| `frontendDist` / empty-window errors in CI | Renderer build step did not write `apps/web/dist/index.html` — the workflow verifies this and fails fast; check `OPENREEL_DESKTOP=1` was set. |
+| `tauri build` fails on missing `ffmpeg-x86_64-pc-windows-msvc.exe` | Sidecar staging step did not run/copy — `externalBin` requires the triple-suffixed name under `src-tauri/binaries/` (see `apps/desktop-tauri/README.md`). |
+| `tauri build` fails on missing `icon.ico` | Icons step (`tauri icon …`) did not run or could not find the `tauri` bin — it must run from `apps/desktop-tauri` so pnpm resolves `@tauri-apps/cli`. |
+| `pnpm install` “lockfile is not up to date” elsewhere | Known interim state: the Tauri workflow uses `--no-frozen-lockfile` until the root lockfile is regenerated with `apps/desktop-tauri` included. |
+| `cargo: command not found` locally | Expected today — Cargo is absent locally by design; use the GitHub workflow. |
