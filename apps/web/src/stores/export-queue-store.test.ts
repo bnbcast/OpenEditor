@@ -64,6 +64,7 @@ vi.mock("@openreel/core", async (importOriginal) => {
   return { ...actual, getExportEngine: () => ({ cancel: hoisted.cancelEngine }) };
 });
 
+import { deleteBrowserOutput } from "../services/export-queue/export-queue-storage";
 import { addDialogExportToQueue, useExportQueueStore } from "./export-queue-store";
 
 const settings = { width: 640, height: 360, frameRate: 30, format: "mp4" as const, codec: "h264" as const, bitrate: 2000 };
@@ -465,5 +466,107 @@ describe("export queue store", () => {
     expect(seen.activeSequenceId).toBe("seqB");
     expect(seen.timeline.tracks[0].clips[0].id).toBe("cb");
     expect(useExportQueueStore.getState().enqueue({ settings, sequenceId: "gone" })).toBeNull();
+  });
+});
+
+// T303: removing/clearing a finished job must delete its on-disk output via
+// the desktop bridge (`window.openreel.fs.remove`), best-effort, while a
+// browser-storage output must go through OPFS deletion instead - never fs.remove.
+describe("disk-output cleanup on remove / clearFinished", () => {
+  const fsRemove = vi.fn(async (_path: string) => undefined);
+  const diskDone = {
+    output: { filename: "x.mp4", bytes: 10, storage: "disk" as const, path: "/tmp/openreel-export/x.mp4" },
+    framesFromCache: 0,
+  };
+
+  beforeEach(() => {
+    fsRemove.mockReset();
+    fsRemove.mockImplementation(async () => undefined);
+    vi.mocked(deleteBrowserOutput).mockClear();
+    (window as unknown as { openreel: unknown }).openreel = { platform: "desktop", fs: { remove: fsRemove } };
+  });
+
+  afterEach(() => {
+    delete (window as unknown as { openreel?: unknown }).openreel;
+  });
+
+  // Queue one job and run it to completion with the given runner result.
+  const completeOne = async (result: unknown) => {
+    const job = useExportQueueStore.getState().enqueue({ settings, presetLabel: "A" });
+    useExportQueueStore.getState().start();
+    await flush();
+    hoisted.runs[0].resolve(result);
+    await flush();
+    await flush();
+    expect(status()).toEqual(["A:completed"]);
+    return job!.id;
+  };
+
+  it("remove of a disk job calls fs.remove with the output path (and completion alone does not)", async () => {
+    const id = await completeOne(diskDone);
+    expect(fsRemove).not.toHaveBeenCalled();
+
+    useExportQueueStore.getState().remove(id);
+    expect(fsRemove).toHaveBeenCalledTimes(1);
+    expect(fsRemove).toHaveBeenCalledWith("/tmp/openreel-export/x.mp4");
+    expect(vi.mocked(deleteBrowserOutput)).not.toHaveBeenCalled();
+    expect(useExportQueueStore.getState().queue.jobs).toHaveLength(0);
+  });
+
+  it("remove of a browser job does NOT call fs.remove, it deletes the browser output instead", async () => {
+    const id = await completeOne(done);
+    vi.mocked(deleteBrowserOutput).mockClear();
+
+    useExportQueueStore.getState().remove(id);
+    expect(fsRemove).not.toHaveBeenCalled();
+    expect(vi.mocked(deleteBrowserOutput)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(deleteBrowserOutput)).toHaveBeenCalledWith(id, "mp4");
+    expect(useExportQueueStore.getState().queue.jobs).toHaveLength(0);
+  });
+
+  it("clearFinished deletes disk outputs of terminal jobs only, leaves queued jobs (and their files) alone", () => {
+    const store = useExportQueueStore.getState();
+    store.enqueue({ settings, presetLabel: "A" });
+    store.enqueue({ settings, presetLabel: "B" });
+    store.enqueue({ settings, presetLabel: "C" });
+    store.enqueue({ settings, presetLabel: "D" });
+    const disk = (path: string) => ({ filename: path, bytes: 10, storage: "disk" as const, path });
+    const browser = { filename: "d.mp4", bytes: 10, storage: "browser" as const };
+    const jobs = useExportQueueStore.getState().queue.jobs;
+    useExportQueueStore.setState({
+      queue: {
+        paused: true,
+        jobs: [
+          { ...jobs[0], status: "completed", output: disk("/tmp/a.mp4") },
+          { ...jobs[1], status: "failed", output: disk("/tmp/b.mp4") },
+          { ...jobs[2], status: "queued", output: disk("/tmp/c.mp4") },
+          { ...jobs[3], status: "completed", output: browser },
+        ],
+      },
+    });
+    const browserId = jobs[3].id;
+    expect(fsRemove).not.toHaveBeenCalled();
+
+    useExportQueueStore.getState().clearFinished();
+
+    // Terminal disk jobs (completed + failed) are deleted; the queued disk
+    // job keeps its file, and the browser job never touches fs.remove.
+    expect(fsRemove).toHaveBeenCalledTimes(2);
+    expect(fsRemove).toHaveBeenCalledWith("/tmp/a.mp4");
+    expect(fsRemove).toHaveBeenCalledWith("/tmp/b.mp4");
+    expect(fsRemove).not.toHaveBeenCalledWith("/tmp/c.mp4");
+    expect(vi.mocked(deleteBrowserOutput)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(deleteBrowserOutput)).toHaveBeenCalledWith(browserId, "mp4");
+    expect(status()).toEqual(["C:queued"]);
+  });
+
+  it("disk cleanup is best-effort: a rejected fs.remove neither throws nor blocks removing the job", async () => {
+    const id = await completeOne(diskDone);
+    fsRemove.mockRejectedValueOnce(new Error("already gone"));
+
+    expect(() => useExportQueueStore.getState().remove(id)).not.toThrow();
+    expect(fsRemove).toHaveBeenCalledWith("/tmp/openreel-export/x.mp4");
+    expect(useExportQueueStore.getState().queue.jobs).toHaveLength(0);
+    await flush();
   });
 });

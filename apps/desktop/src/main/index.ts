@@ -274,6 +274,9 @@ function createWindow(options: { hidden?: boolean } = {}): BrowserWindow {
     backgroundColor: isMac ? undefined : "#1b1b20",
     titleBarStyle: isMac ? "hiddenInset" : "hidden",
     titleBarOverlay: false,
+    // Windows/Linux: the renderer draws its own menubar, so hide the native
+    // one instead of stacking two menus. It remains reachable with Alt.
+    autoHideMenuBar: isMac ? undefined : true,
     trafficLightPosition: isMac ? { x: 16, y: 14 } : undefined,
     icon: isMac ? undefined : path.join(__dirname, "../../build/icon.png"),
     vibrancy: isMac ? "under-window" : undefined,
@@ -294,6 +297,9 @@ function createWindow(options: { hidden?: boolean } = {}): BrowserWindow {
       ...(hidden ? { backgroundThrottling: false } : {}),
     },
   });
+  // Windows/Linux only (macOS keeps its native system menu): hide the native
+  // menu bar now; autoHideMenuBar above leaves it reachable via Alt.
+  if (!isMac) win.setMenuBarVisibility(false);
   mark("createWindow");
   // Saved bounds went in as constructor options above; apply the maximized flag now, before the
   // window is first shown, and persist later geometry changes (debounced; never-shown hidden

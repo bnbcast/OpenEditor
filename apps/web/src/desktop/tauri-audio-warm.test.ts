@@ -13,8 +13,13 @@ function gesture(type: "pointerdown" | "keydown") {
 }
 
 async function flushMicrotasks() {
-  await Promise.resolve();
-  await Promise.resolve();
+  // Drain a full macrotask turn, not just two microtask ticks: the mock
+  // layer adds hops between play() rejecting and the prod .catch running,
+  // so resuming after two awaits can dispatch the next gesture while
+  // `attempting` is still true (and it is ignored as a concurrent attempt).
+  // Real user gestures are separate tasks, so microtasks always drain
+  // between them; a timer turn reproduces that here.
+  await new Promise<void>((resolve) => setTimeout(resolve, 0));
 }
 
 beforeEach(() => {

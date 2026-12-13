@@ -118,7 +118,7 @@ export async function runStemsJob(job: ExportJob, project: Project, hooks: RunJo
       filename: job.outputName,
       bytes: 0,
       storage: "disk",
-      path: await renameZipToOutputName(fs, path, job.outputName),
+      path: await renameZipToOutputName(fs as unknown as DesktopFsRename, path, job.outputName),
     });
     discard = async () => {
       await fs.releaseTemp?.(path).catch(() => undefined);

@@ -235,7 +235,7 @@ export async function deliverBlobViaCapacitor(blob: Blob, filename: string, shar
   // User-visible Movies/OpenEditor copy before the share sheet, so the
   // export survives a dismissed share (and Cache purge). Best-effort.
   await saveExportToMoviesBestEffort(safeName, file.type);
-  if (uri) await shareExportBestEffort(safeName, uri);
+  if (uri) await shareExportBestEffort(safeName, uri, shareHint);
   return uri;
 }
 
@@ -246,7 +246,7 @@ export async function deliverBlobViaCapacitor(blob: Blob, filename: string, shar
  * writes, closed/aborted rejection), but delivers via Capacitor on close
  * instead of an anchor download. abort() discards the buffer.
  */
-function createMemoryExportWritable(filename: string): FileSystemWritableFileStream {
+function createMemoryExportWritable(filename: string, shareHint?: string): FileSystemWritableFileStream {
   let buffer = new Uint8Array(1024 * 1024);
   let length = 0;
   let cursor = 0;
@@ -318,7 +318,7 @@ function createMemoryExportWritable(filename: string): FileSystemWritableFileStr
       buffer = new Uint8Array(0);
       length = 0;
       cursor = 0;
-      await deliverBlobViaCapacitor(blob, filename);
+      await deliverBlobViaCapacitor(blob, filename, shareHint);
       if (aborted) {
         throw new DOMException("Export cancelled", "AbortError");
       }
@@ -359,11 +359,12 @@ function createMemoryExportWritable(filename: string): FileSystemWritableFileStr
  */
 export async function createCapacitorExportWritable(
   filename: string,
+  shareHint?: string,
 ): Promise<FileSystemWritableFileStream> {
   const root = await getOpfsRoot();
   if (!root) {
     console.warn("[export-delivery] OPFS unavailable; using in-memory fallback");
-    return createMemoryExportWritable(filename);
+    return createMemoryExportWritable(filename, shareHint);
   }
 
   const now = Date.now();
@@ -385,12 +386,12 @@ export async function createCapacitorExportWritable(
   } catch (error) {
     await removeTemp();
     console.warn("[export-delivery] OPFS temp file unavailable; using in-memory fallback", error);
-    return createMemoryExportWritable(filename);
+    return createMemoryExportWritable(filename, shareHint);
   }
   if (typeof fileHandle.createWritable !== "function") {
     await removeTemp();
     console.warn("[export-delivery] OPFS streaming writes unavailable; using in-memory fallback");
-    return createMemoryExportWritable(filename);
+    return createMemoryExportWritable(filename, shareHint);
   }
 
   let writable: FileSystemWritableFileStream;
@@ -399,7 +400,7 @@ export async function createCapacitorExportWritable(
   } catch (error) {
     await removeTemp();
     console.warn("[export-delivery] OPFS createWritable failed; using in-memory fallback", error);
-    return createMemoryExportWritable(filename);
+    return createMemoryExportWritable(filename, shareHint);
   }
 
   let finished = false;
@@ -470,7 +471,7 @@ export async function createCapacitorExportWritable(
           throw new DOMException("Export cancelled", "AbortError");
         }
         if (uri) {
-          await shareExportBestEffort(safeName, uri);
+          await shareExportBestEffort(safeName, uri, shareHint);
         } else {
           console.warn("[export-delivery] Filesystem plugin returned no URI; share sheet skipped");
         }

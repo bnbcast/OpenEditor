@@ -1,0 +1,15 @@
+{
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "OpenEditor",
+        "width": 1600,
+        "height": 900,
+        "titleBarStyle": "Overlay",
+        "trafficLightPosition": { "x": 16, "y": 14 },
+        "decorations": true
+      }
+    ]
+  }
+}

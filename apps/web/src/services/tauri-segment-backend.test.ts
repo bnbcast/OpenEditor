@@ -66,6 +66,9 @@ function installHarness(opts?: {
       const ctx = args.ctx;
       return ["-y", "-f", "rawvideo", "-i", "pipe:0", "-progress", "pipe:2", ctx.outputPath];
     }
+    if (cmd === "export_segments_complete_segment") {
+      return undefined;
+    }
     throw new Error(`unexpected invoke ${cmd}`);
   });
   const init = vi.fn(async () => ({
@@ -234,7 +237,7 @@ describe("TauriSegmentBackend worker mode", () => {
 
   it("fails finalize when ffmpeg reports the wrong frame count", async () => {
     const h = installHarness();
-    h.endInput.mockImplementation(async () => {
+    (h.endInput as any).mockImplementation(async () => {
       h.emitStderr("tauri-segment-sess-1-2", "frame=2\nprogress=end\n");
     });
     const backend = new TauriSegmentBackend(() => "segment", { sessionId: "sess-1", index: 2 });
@@ -296,7 +299,7 @@ describe("TauriSegmentBackend guards", () => {
 
   it("names the missing segmentDir when the shell predates the T81 init fields", async () => {
     const h = installHarness();
-    h.init.mockResolvedValue({ sessionId: "sess-1", jobId: "queue-job-1", settings: {} });
+    (h.init as any).mockResolvedValue({ sessionId: "sess-1", jobId: "queue-job-1", settings: {} });
     const backend = new TauriSegmentBackend(() => "segment", { sessionId: "sess-1", index: 2 });
     await expect(backend.start(settings(), project())).rejects.toThrow(/segmentDir/);
   });

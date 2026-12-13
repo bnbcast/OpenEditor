@@ -184,7 +184,7 @@ public class IntakePlugin extends Plugin {
     }
 
     @SuppressWarnings("deprecation")
-    private static <T> T getParcelableExtra(Intent intent, String key, Class<T> clazz) {
+    private static <T extends android.os.Parcelable> T getParcelableExtra(Intent intent, String key, Class<T> clazz) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             return intent.getParcelableExtra(key, clazz);
         }
@@ -192,11 +192,11 @@ public class IntakePlugin extends Plugin {
     }
 
     @SuppressWarnings("deprecation")
-    private static <T> ArrayList<T> getParcelableArrayListExtra(Intent intent, String key, Class<T> clazz) {
+    private static <T extends android.os.Parcelable> ArrayList<T> getParcelableArrayListExtra(Intent intent, String key, Class<T> clazz) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             return intent.getParcelableArrayListExtra(key, clazz);
         }
-        return intent.getParcelableArrayListExtra(key);
+        return (ArrayList<T>) intent.getParcelableArrayListExtra(key);
     }
 
     private IntakeFile copyToIntake(Uri uri, String intentType) {
