@@ -2,6 +2,8 @@ import { assertCanWriteProject, trackProjectFile } from "./project-lock";
 import type { Project, ProjectSettings } from "@openreel/core";
 import { loadEngineModules } from "./lazy-engines";
 import { v4 as uuidv4 } from "uuid";
+import { isNativeMobile } from "../native/capacitor-bridge";
+import { deliverBlobViaCapacitor } from "../native/export-delivery";
 
 interface FilePickerAcceptType {
   description: string;
@@ -445,9 +447,17 @@ class ProjectManager {
     return snapshot;
   }
 
-  private downloadProject(project: Project): boolean {
+  private async downloadProject(project: Project): Promise<boolean> {
     const data = JSON.stringify(project, null, 2);
     const blob = new Blob([data], { type: "application/json" });
+    // Anchor downloads are a no-op in the Capacitor WebView, so on native
+    // mobile deliver to the app cache + share sheet instead. A delivery
+    // failure rejects (no projectSaved emit) like a failed file write.
+    if (isNativeMobile()) {
+      await deliverBlobViaCapacitor(blob, `${project.name}.oreel`);
+      this.emit("projectSaved", { project });
+      return true;
+    }
     const url = URL.createObjectURL(blob);
 
     const a = document.createElement("a");

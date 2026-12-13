@@ -1,6 +1,7 @@
 /** Browser origins allowed to call the API (CORS) and to open collaboration sockets. */
 export function isAllowedOrigin(origin: string): boolean {
   return (
+    origin === 'https://localhost' || // Capacitor Android APK origin
     /^http:\/\/localhost:\d+$/.test(origin) ||
     /\.openreel-studio\.pages\.dev$/.test(origin) ||
     origin === 'https://openreel-studio.pages.dev' ||

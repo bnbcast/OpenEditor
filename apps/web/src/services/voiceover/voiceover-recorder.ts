@@ -201,9 +201,15 @@ function startMeter(stream: MediaStream): void {
 async function ensureDesktopMicrophone(): Promise<void> {
   const microphone = typeof window !== "undefined" ? window.openreel?.microphone : undefined;
   if (!microphone) return;
+  // Tauri shim (`__tauri`): Rust `microphone_permission_request` is a stub dialog
+  // that grants nothing and returns the same status, so asking on every attempt
+  // just loops the dialog (Windows/macOS status is always "not-determined").
+  // Skip it and let getUserMedia below be the authority; a real denied/restricted
+  // status, if Rust ever reports one, is still honored.
+  const isTauri = (window.openreel as { __tauri?: unknown } | undefined)?.__tauri === true;
   try {
     let status = await microphone.status();
-    if (status === "not-determined") status = await microphone.request();
+    if (status === "not-determined" && !isTauri) status = await microphone.request();
     if (status === "denied" || status === "restricted") {
       throw new VoiceOverError(
         "blocked",

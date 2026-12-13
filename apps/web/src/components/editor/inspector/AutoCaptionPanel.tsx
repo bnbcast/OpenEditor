@@ -1,6 +1,10 @@
-import { Switch, Button, Card, Progress, Select, SelectTrigger, SelectValue, SelectContent, SelectItem } from "@openreel/ui";
-import { useEffect, useState } from "react";
+import { Switch, Button, Card, Input, Progress, Select, SelectTrigger, SelectValue, SelectContent, SelectItem } from "@openreel/ui";
+import { useEffect, useRef, useState } from "react";
+import { SUBTITLE_STYLE_PRESETS } from "@openreel/core";
 import { AlertCircle, Check, ChevronDown, Download, Languages, Loader2, Sparkles } from "@/icons/lucide-compat";
+import { useProjectStore } from "../../../stores/project-store";
+import { useTimelineStore } from "../../../stores/timeline-store";
+import { useUIStore } from "../../../stores/ui-store";
 import { WHISPER_MODELS, isWhisperModelKey } from "../../../workers/whisper-models";
 import { CaptionStyleCards } from "./CaptionStyleCards";
 import { useAutoCaptions, CAPTION_STYLE_PRESETS, WHISPER_LANGUAGES, type AutoCaptionControls, type AutoCaptionOptions } from "./useAutoCaptions";
@@ -24,6 +28,33 @@ export function AutoCaptionControlsPanel({ controls }: { controls: AutoCaptionCo
   const segmentPageCount = Math.max(1, Math.ceil(segments.length / 50));
   const visibleSegmentPage = Math.min(segmentPage, segmentPageCount);
   const visibleSegments = segments.slice((visibleSegmentPage - 1) * 50, visibleSegmentPage * 50);
+  const hasProject = useProjectStore((state) => state.hasOpenProject);
+  const [manualDraft, setManualDraft] = useState("");
+  const [addingManual, setAddingManual] = useState(false);
+  const [manualError, setManualError] = useState("");
+  const manualBusy = useRef(false);
+  const manualBusyNow = addingManual || isTranscribing || isAdding || workerState === "loading";
+  const manualDisabled = !hasProject || !manualDraft.trim() || manualBusyNow || mutationBlocked;
+  const addManualCaption = async () => {
+    const text = manualDraft.trim();
+    const store = useProjectStore.getState();
+    const timeline = useTimelineStore.getState();
+    if (!text || manualBusyNow || manualBusy.current || mutationBlocked || !store.hasOpenProject
+      || timeline.playbackLockedReason || useUIStore.getState().exportState.isExporting) return;
+    manualBusy.current = true; setAddingManual(true); setManualError(""); timeline.pause();
+    const time = timeline.playheadPosition;
+    store.beginHistoryGroup("Add manual caption"); timeline.lockPlayback("Adding caption");
+    try {
+      const created = await store.addSubtitle({ id: crypto.randomUUID(), text, startTime: time, endTime: time + 3,
+        style: SUBTITLE_STYLE_PRESETS[controls.selectedStyle === "pop-words" ? "modern" : controls.selectedStyle] ?? SUBTITLE_STYLE_PRESETS.default,
+        ...(controls.highlightWords ? { animationStyle: "word-by-word" as const } : {}),
+      }, { captionSource: "manual", captionMaxWordsPerLine: controls.maxWordsPerLine ?? 5 });
+      if (!created) throw new Error("Could not add the caption. Try again.");
+      if (controls.referenceTextStyle) useProjectStore.getState().updateTextStyle(created.id, controls.referenceTextStyle);
+      setManualDraft("");
+    } catch (error) { setManualError(error instanceof Error ? error.message : "Could not add the caption."); }
+    finally { store.endHistoryGroup(); timeline.unlockPlayback(); manualBusy.current = false; setAddingManual(false); }
+  };
 
   return (
     <div className="w-full min-w-0 space-y-3">
@@ -99,6 +130,21 @@ export function AutoCaptionControlsPanel({ controls }: { controls: AutoCaptionCo
         <label className="flex items-center justify-between gap-3 text-[10px] text-fg-2"><span>{t("Highlight each word")}</span><Switch aria-label={t("Highlight each word")} checked={controls.highlightWords} onCheckedChange={controls.setHighlightWords} disabled={isTranscribing || isAdding}/></label>
         <label className="flex items-center justify-between gap-3 text-[10px] text-fg-2"><span>{t("Remove filler words (um, uh)")}</span><Switch aria-label={t("Remove filler words from captions")} checked={controls.removeFillers} onCheckedChange={controls.setRemoveFillers} disabled={isTranscribing || isAdding}/></label>
         <p className="text-[9px] text-fg-muted">{t("Filler cleanup changes caption text only. Source audio stays unchanged.")}</p>
+      </Card>
+
+      <Card className="min-w-0 rounded-[7px] border shadow-none border-transparent bg-bg-2 text-fg p-3">
+        <form onSubmit={event => { event.preventDefault(); void addManualCaption(); }} className="space-y-2">
+          <label className="block space-y-1.5">
+            <span className="text-fg-2 font-normal text-[10px]">{t("New caption")}</span>
+            <Input aria-label={t("Manual caption text")} placeholder={t("Type a caption…")} value={manualDraft}
+              onChange={event => setManualDraft(event.currentTarget.value)} disabled={!hasProject || manualBusyNow || mutationBlocked}
+              className="h-8 w-full rounded-[7px] border-border bg-bg-1 px-2.5 text-[12px] text-fg" />
+          </label>
+          <Button type="submit" disabled={manualDisabled} className="inline-flex min-w-0 items-center gap-1.5 rounded-[7px] font-semibold outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50 h-7 px-2.5 text-[12px] bg-accent text-accent-fg hover:bg-accent/90 w-full justify-center">
+            <span className="truncate">{addingManual ? t("Adding caption…") : t("Add caption at playhead")}</span>
+          </Button>
+          {manualError && <p role="alert" className="text-[10px] leading-relaxed text-red-400">{manualError}</p>}
+        </form>
       </Card>
 
       {error && (

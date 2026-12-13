@@ -1,3 +1,5 @@
+import { RAW_FILE_ACCEPT } from "@openreel/core/raw/formats";
+
 // Media picking for native (Capacitor) shells and web.
 //
 // One path everywhere: a plain <input type="file">. In the Android WebView
@@ -9,6 +11,14 @@
 // every media type in one dialog. Cancelling always resolves to [] and
 // never rejects.
 
+/**
+ * `accept` for media pickers. Mirrors the AssetsPanel accept list: the
+ * extension tokens (.mxf, subtitle/project formats, camera RAW) are needed
+ * on Android SAF, where files may be reported as application/octet-stream
+ * or application/mxf and would otherwise be greyed out.
+ */
+export const MEDIA_FILE_ACCEPT = `video/*,audio/*,image/*,.mxf,.prproj,.srt,.vtt,.sbv,.ttml,.dfxp,.itt,.scc,.mcc,.stl,${RAW_FILE_ACCEPT}`;
+
 function pickViaFileInput(): Promise<File[]> {
   return new Promise(resolve => {
     if (typeof document === "undefined" || typeof window === "undefined") {
@@ -17,7 +27,7 @@ function pickViaFileInput(): Promise<File[]> {
     }
     const input = document.createElement("input");
     input.type = "file";
-    input.accept = "video/*,image/*,audio/*";
+    input.accept = MEDIA_FILE_ACCEPT;
     input.multiple = true;
     input.style.position = "fixed";
     input.style.width = "1px";

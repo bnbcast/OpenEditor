@@ -3,6 +3,8 @@ import { Button, Dialog, DialogContent, DialogTitle, ScrollArea, Textarea } from
 import { Square, ArrowUp } from "lucide-react";
 import { useChatStore } from "../../../stores/chat-store";
 import { useVoiceEdit } from "../../../hooks/useVoiceEdit";
+import { isNativeMobile } from "../../../native/capacitor-bridge";
+import { pushMobileSheetClose } from "../../../native/mobile-sheet-stack";
 import { MobileEditorIcon } from "./MobileEditorIcon";
 import "./mobile-tools.css";
 import "./mobile-ai.css";
@@ -36,6 +38,14 @@ export function MobileAISheet({ open, onOpenChange, provider, auxiliary, childre
     const viewport = scrollRef.current?.querySelector<HTMLElement>("[data-radix-scroll-area-viewport]");
     if (viewport) viewport.scrollTop = viewport.scrollHeight;
   }, [open, activity, error, pendingConfirm]);
+  // Register only on `open` changes; use the latest callback via a ref so
+  // inline parent callbacks don't churn (or re-promote) the stack entry.
+  const onOpenChangeRef = useRef(onOpenChange);
+  useEffect(() => { onOpenChangeRef.current = onOpenChange; });
+  useEffect(() => {
+    if (!open) return;
+    return pushMobileSheetClose(() => onOpenChangeRef.current(false));
+  }, [open]);
   const android = /Android/i.test(navigator.userAgent);
   return <Dialog open={open} onOpenChange={onOpenChange}>
     <DialogContent ref={contentRef} hideCloseButton aria-describedby={undefined} className="mobile-editor-sheet mobile-ai-sheet"
@@ -56,7 +66,9 @@ function MobileAIComposer({ draft, onDraftChange, open }: { draft: string; onDra
   const t = useT();
   const status = useChatStore(s => s.status), send = useChatStore(s => s.send), stop = useChatStore(s => s.stop);
   const busy = status === "running" || status === "awaiting_confirm";
-  const voice = useVoiceEdit(open && !busy, text => onDraftChange(current => `${current.trimEnd()} ${text}`.trimStart()));
+  // No SpeechRecognition in the native WebView; hide the mic (and its hint) there entirely.
+  const native = isNativeMobile();
+  const voice = useVoiceEdit(open && !busy && !native, text => onDraftChange(current => `${current.trimEnd()} ${text}`.trimStart()));
   const voiceHint = useId();
   const submit = () => {
     const text = draft.trim();
@@ -70,11 +82,11 @@ function MobileAIComposer({ draft, onDraftChange, open }: { draft: string; onDra
     <div className="mobile-ai-input">
       <Textarea aria-label={t("Describe an edit")} placeholder={t("Describe an edit…")} value={draft} rows={1} onChange={event => onDraftChange(event.currentTarget.value)}
         onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); submit(); } }}/>
-      <Button variant="ghost" className="mobile-ai-mic" aria-label={voice.listening ? t("Stop speaking") : t("Speak your edit")} aria-pressed={voice.listening}
-        aria-describedby={voiceHint} disabled={busy || !voice.supported} onClick={voice.toggle}><MobileEditorIcon name="mic" size={17}/></Button>
+      {!native && <Button variant="ghost" className="mobile-ai-mic" aria-label={voice.listening ? t("Stop speaking") : t("Speak your edit")} aria-pressed={voice.listening}
+        aria-describedby={voiceHint} disabled={busy || !voice.supported} onClick={voice.toggle}><MobileEditorIcon name="mic" size={17}/></Button>}
       <Button className="mobile-ai-send" aria-label={busy ? t("Stop AI edit") : t("Send")} disabled={!busy && !draft.trim()} onClick={busy ? stop : submit}>{busy ? <Square size={14} className="fill-current"/> : <ArrowUp size={17} strokeWidth={2.2}/>}</Button>
     </div>
-    <span id={voiceHint} className="sr-only">{voice.supported ? t("Uses your browser’s speech recognition. Review the text before sending.") : t("Speech input is unavailable in this browser. Type your edit instead.")}</span>
+    {!native && <span id={voiceHint} className="sr-only">{voice.supported ? t("Uses your browser’s speech recognition. Review the text before sending.") : t("Speech input is unavailable in this browser. Type your edit instead.")}</span>}
     {(voice.listening || voice.error) && <p role={voice.error ? "alert" : "status"} className="mobile-ai-voice-status">{voice.error || t("Listening…")}</p>}
   </div>;
 }

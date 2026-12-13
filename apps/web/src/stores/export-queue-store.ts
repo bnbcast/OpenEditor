@@ -438,6 +438,14 @@ export const useExportQueueStore = create<ExportQueueStore>((set, get) => {
     download: async (id) => {
       const job = get().queue.jobs.find((j) => j.id === id);
       if (!job?.output) return;
+      // Disk outputs (desktop Electron/Tauri) have no browser-storage copy to
+      // download: reveal the file in the OS file manager instead, as the
+      // panel's Reveal button does. Falls through to the OPFS read below when
+      // no disk path or reveal API is available.
+      if (job.output.storage === "disk" && job.output.path && window.openreel?.fs?.revealInFolder) {
+        await window.openreel.fs.revealInFolder(job.output.path);
+        return;
+      }
       const ext = jobOutputExt(job);
       const blob = await readBrowserOutput(id, ext);
       if (!blob) {

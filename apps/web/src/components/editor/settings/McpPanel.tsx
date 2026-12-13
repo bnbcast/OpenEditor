@@ -28,6 +28,7 @@ const AllowedRootsEditor: React.FC = () => {
   const [policy, setPolicy] = useState<OpenReelMcpPolicy | null>(null);
   const [draft, setDraft] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [unsupported, setUnsupported] = useState(false);
   const supported = typeof window.openreel?.mcp?.getPolicy === "function";
 
   useEffect(() => {
@@ -38,7 +39,17 @@ const AllowedRootsEditor: React.FC = () => {
       .then((p) => {
         if (alive) setPolicy(p);
       })
-      .catch(() => undefined);
+      .catch((err: unknown) => {
+        // The Tauri shim provides stub bridge methods for commands with no
+        // Rust counterpart (mcp_get_policy has none yet); those reject with
+        // kind "unavailable" / "unavailable: <cmd>". Function presence alone
+        // would otherwise leave this editor stuck on "Loading…", so hide it
+        // exactly as when the bridge method is absent.
+        const kind = (err as { kind?: unknown } | null)?.kind;
+        if (alive && (kind === "unavailable" || (err instanceof Error && err.message.startsWith("unavailable:")))) {
+          setUnsupported(true);
+        }
+      });
     return () => {
       alive = false;
     };
@@ -75,7 +86,7 @@ const AllowedRootsEditor: React.FC = () => {
     setDraft("");
   }, [draft, roots, save]);
 
-  if (!supported) return null;
+  if (!supported || unsupported) return null;
 
   return (
     <div className="space-y-3">

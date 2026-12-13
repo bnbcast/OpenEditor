@@ -5,6 +5,8 @@ import {
   type SidecarFile,
   type Subtitle,
 } from "@openreel/core";
+import { isNativeMobile } from "../native/capacitor-bridge";
+import { deliverBlobViaCapacitor } from "../native/export-delivery";
 
 /** Sidecar caption files an export asks for (range-shifted like the video). */
 export function sidecarFilesFor(
@@ -31,7 +33,29 @@ function browserDownload(file: SidecarFile): void {
 }
 
 /**
- * Save each sidecar file: the desktop app asks where (next to the video), the browser downloads.
+ * Normalize a save-dialog result to a path (or null when cancelled).
+ * The Electron/Tauri `fs.showSaveDialog` bridges resolve to `string | null`,
+ * but a bridge passing through the native Electron dialog shape resolves to
+ * `{ canceled, filePath }` — an object is truthy even when cancelled, so
+ * without this it would reach `openWrite` instead of skipping the file.
+ * Accept the `path` variant too.
+ */
+function saveDialogPath(result: unknown): string | null {
+  if (!result) return null;
+  if (typeof result === "string") return result || null;
+  if (typeof result === "object") {
+    const r = result as { canceled?: unknown; filePath?: unknown; path?: unknown };
+    if (r.canceled) return null;
+    if (typeof r.filePath === "string" && r.filePath) return r.filePath;
+    if (typeof r.path === "string" && r.path) return r.path;
+  }
+  return null;
+}
+
+/**
+ * Save each sidecar file: the desktop app asks where (next to the video), the
+ * browser downloads, and native mobile (Capacitor WebView, where anchor
+ * downloads are a no-op) delivers via the native cache + share sheet.
  * Returns the filenames written.
  */
 export async function saveCaptionSidecars(files: readonly SidecarFile[]): Promise<string[]> {
@@ -40,14 +64,19 @@ export async function saveCaptionSidecars(files: readonly SidecarFile[]): Promis
   for (const file of files) {
     if (fs?.showSaveDialog && fs.openWrite) {
       const ext = file.filename.split(".").pop() ?? "txt";
-      const chosen = await fs.showSaveDialog({
-        defaultPath: file.filename,
-        filters: [{ name: "Caption file", extensions: [ext] }],
-      });
+      const chosen = saveDialogPath(
+        await fs.showSaveDialog({
+          defaultPath: file.filename,
+          filters: [{ name: "Caption file", extensions: [ext] }],
+        }),
+      );
       if (!chosen) continue;
       const handle = await fs.openWrite(chosen);
       await fs.writeChunk(handle, file.bytes, 0);
       await fs.closeWrite(handle);
+    } else if (isNativeMobile()) {
+      const blob = new Blob([file.bytes.slice().buffer as ArrayBuffer], { type: file.mimeType });
+      await deliverBlobViaCapacitor(blob, file.filename);
     } else browserDownload(file);
     saved.push(file.filename);
   }

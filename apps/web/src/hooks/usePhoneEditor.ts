@@ -21,8 +21,14 @@ export function usePhoneEditor(): boolean {
     () => typeof window !== "undefined" && typeof window.matchMedia === "function"
       && QUERIES.some((q) => window.matchMedia(q).matches),
     () => false);
+  if (typeof window === "undefined" || window.openreel?.platform === "desktop") return false;
+  // Native (Capacitor APK/IPA) always uses the phone shell, regardless of
+  // viewport width: large phones, tablets and foldables can exceed the
+  // <=600px portrait / <=500px landscape queries yet still need the phone
+  // layout (orientation inside the shell is handled by usePhoneOrientation).
+  if (isNativeMobile()) return true;
+  // Mobile-web gating is unchanged: UA plus the compact size queries above.
   // A resized desktop browser (including touch laptops) must stay in the
   // desktop workspace. Mobile browsers are redirected at the entry point.
-  return compact && typeof window !== "undefined" && window.openreel?.platform !== "desktop"
-    && typeof navigator !== "undefined" && (isMobileBrowser(navigator) || isNativeMobile());
+  return compact && typeof navigator !== "undefined" && isMobileBrowser(navigator);
 }

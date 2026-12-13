@@ -8,9 +8,11 @@ import {
 /**
  * Transport between the editor and a linked-composition window.
  *
- * Desktop: the main process opens the window and relays messages over IPC
+ * Desktop (Electron): the main process opens the window and relays messages over IPC
  * (`window.openreel.linkedComp`), so the edit reaches the main window's stores
  * through the same bridge as every other desktop feature.
+ * Tauri: the Rust shell opens the window, but it has no relay hub, so messages go
+ * over a BroadcastChannel between the same-origin Tauri webviews instead.
  * Web: a second browser window of the same origin, talking over a BroadcastChannel.
  */
 export interface LinkedCompTransport {
@@ -74,8 +76,38 @@ function broadcastTransport(): LinkedCompTransport {
   };
 }
 
+/** True when `window.openreel` is the Tauri shim (`__tauri`, set only by tauri-bridge.ts), not the Electron preload. */
+function isTauriBridge(): boolean {
+  if (typeof window === "undefined") return false;
+  return (window.openreel as { __tauri?: unknown } | undefined)?.__tauri === true;
+}
+
+function tauriTransport(bridge: NonNullable<NonNullable<Window["openreel"]>["linkedComp"]>): LinkedCompTransport {
+  const broadcast = broadcastTransport();
+  return {
+    async open(compositionId) {
+      try {
+        const opened: unknown = await bridge.open(compositionId);
+        if (opened && typeof opened === "object" && (opened as { ok?: unknown }).ok === false) {
+          return opened as { ok: boolean; message?: string };
+        }
+        // Electron resolves { ok: true }; the Tauri Rust command resolves its window label.
+        return { ok: true };
+      } catch {
+        // The bridge command is unavailable in this shell build: same-origin popup fallback.
+        return broadcast.open(compositionId);
+      }
+    },
+    // No Rust relay hub exists under Tauri, so post/subscribe use the BroadcastChannel
+    // shared by every same-origin webview (tauri://localhost), exactly like the web path.
+    post: (message) => broadcast.post(message),
+    subscribe: (listener) => broadcast.subscribe(listener),
+  };
+}
+
 export function getLinkedCompTransport(): LinkedCompTransport {
   if (override) return override;
   const bridge = typeof window !== "undefined" ? window.openreel?.linkedComp : undefined;
-  return bridge ? desktopTransport(bridge) : broadcastTransport();
+  if (!bridge) return broadcastTransport();
+  return isTauriBridge() ? tauriTransport(bridge) : desktopTransport(bridge);
 }

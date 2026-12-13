@@ -28,7 +28,10 @@ export const KeyframeMarker: React.FC<KeyframeMarkerProps> = ({
 
   const handleMouseDown = useCallback(
     (e: React.MouseEvent) => {
-      if (touchGesture.shouldIgnoreMouse(e)) return false;
+      if (touchGesture.shouldIgnoreMouse(e)) {
+        e.stopPropagation();
+        return false;
+      }
       e.preventDefault();
       e.stopPropagation();
 

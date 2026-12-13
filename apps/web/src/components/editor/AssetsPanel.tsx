@@ -3,7 +3,7 @@ import { WorkspaceStockPanel } from "./WorkspaceStockPanel";
 import { RecordingsPanel } from "./RecordingsPanel";
 import { AudioLibraryIcon } from "@/icons/audio-library";
 import { WorkspaceTextPanel } from "./WorkspaceTextPanel";
-import { Button as ShadcnButton, Input, ScrollArea, DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator } from "@openreel/ui";
+import { Button as ShadcnButton, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, Input, ScrollArea, DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator } from "@openreel/ui";
 import { MoreHorizontal } from "lucide-react";
 import { MediaLibraryIcon } from "@/icons/media-library";
 import { useEditorWorkspaceStore, type AssetSection } from "../../stores/editor-workspace-store";
@@ -1042,13 +1042,19 @@ export const AssetsPanel: React.FC = () => {
     [select],
   );
 
-  // Handle media item deletion
-  const handleDeleteItem = useCallback(
-    async (itemId: string) => {
-      await deleteMedia(itemId);
-    },
-    [deleteMedia],
-  );
+  // Media item deletion asks first (like bin deletion in ProjectPanelBar):
+  // every Delete entry point routes through here and only opens the dialog;
+  // the store call runs unchanged once the user confirms.
+  const [pendingDeleteItem, setPendingDeleteItem] = useState<{ id: string; name: string; clipCount: number } | null>(null);
+
+  const handleDeleteItem = useCallback((itemId: string) => {
+    const { project } = useProjectStore.getState();
+    const item = project.mediaLibrary.items.find((entry) => entry.id === itemId);
+    if (!item) return;
+    let clipCount = 0;
+    for (const track of project.timeline.tracks) for (const clip of track.clips) if (clip.mediaId === itemId) clipCount += 1;
+    setPendingDeleteItem({ id: item.id, name: item.name, clipCount });
+  }, []);
 
   // Handle asset replacement
   const handleReplaceAsset = useCallback(
@@ -1347,7 +1353,7 @@ export const AssetsPanel: React.FC = () => {
             <WorkspaceTabs label="Media sources" value={mediaSource} onChange={(value) => {
               setMediaSource(value);
             }} options={[{value:"project",label:<>{t("Project")} {mediaItems.length > 0 && <span className="workspace-count">{mediaItems.length}</span>}</>},{value:"stock",label:t("Stock")},{value:"recordings",label:t("Recordings")}]} />
-            <div className="flex flex-col flex-1 min-h-0" {...workspaceTabPanel("Media sources",mediaSource)}>{mediaSource === "stock" ? <WorkspaceStockPanel backgrounds={BACKGROUND_PRESETS} onImportBackground={handleImportBackground} generatingBackground={generatingBackground} /> : mediaSource === "recordings" ? <RecordingsPanel items={mediaItems} onVoiceOver={openVoiceOver} onRecord={() => openModal("recorder")} onAddToTimeline={(item) => handleAddToTimeline(item)} onOpenInSource={(item) => openInSourceMonitor(item.id)} /> : <>
+            <div className="flex flex-col flex-1 min-h-0" {...workspaceTabPanel("Media sources",mediaSource)}>{mediaSource === "stock" ? <WorkspaceStockPanel backgrounds={BACKGROUND_PRESETS} onImportBackground={handleImportBackground} generatingBackground={generatingBackground} /> : mediaSource === "recordings" ? <RecordingsPanel items={mediaItems} onVoiceOver={openVoiceOver} onRecord={() => { if (!isNativeMobile()) openModal("recorder"); }} onAddToTimeline={(item) => handleAddToTimeline(item)} onOpenInSource={(item) => openInSourceMonitor(item.id)} /> : <>
             <div className="workspace-media-browser flex flex-col shrink-0">
               <div className="workspace-media-toolbar flex gap-1.5">
                 <label className="workspace-search"><MediaLibraryIcon name="search" /><Input ref={searchInputRef} aria-label={t("Search media")} placeholder={t("Search media")} value={searchQuery} onChange={(event) => setSearchQuery(event.target.value)} /></label>
@@ -1358,7 +1364,7 @@ export const AssetsPanel: React.FC = () => {
                   </DropdownMenuTrigger>
                   <DropdownMenuContent align="end">
                     <DropdownMenuItem onSelect={openVoiceOver}><AudioLibraryIcon name="voiceover" />{t("Record voice-over")}</DropdownMenuItem>
-                    <DropdownMenuItem onSelect={() => openModal("recorder")}><MediaLibraryIcon name="record-start" />{t("Record screen or camera")}</DropdownMenuItem>
+                    {!isNativeMobile() && <DropdownMenuItem onSelect={() => openModal("recorder")}><MediaLibraryIcon name="record-start" />{t("Record screen or camera")}</DropdownMenuItem>}
                   </DropdownMenuContent>
                 </DropdownMenu>
               </div>
@@ -1485,7 +1491,7 @@ export const AssetsPanel: React.FC = () => {
                     </ShadcnButton>
                     {!mediaItems.length && <div className="workspace-other-starts">
                       <h3>{t("OTHER WAYS TO START")}</h3>
-                      <ShadcnButton variant="secondary" className="workspace-start-link" onClick={() => openModal("recorder")}><span className="workspace-start-icon"><MediaLibraryIcon name="record-start" /></span><span>{t("Record screen or camera")}<small>{t("Webcam, screen, or both")}</small></span></ShadcnButton>
+                      {!isNativeMobile() && <ShadcnButton variant="secondary" className="workspace-start-link" onClick={() => openModal("recorder")}><span className="workspace-start-icon"><MediaLibraryIcon name="record-start" /></span><span>{t("Record screen or camera")}<small>{t("Webcam, screen, or both")}</small></span></ShadcnButton>}
                       <ShadcnButton variant="secondary" className="workspace-start-link" onClick={() => setMediaSource("stock")}><span className="workspace-start-icon"><MediaLibraryIcon name="stock-start" /></span><span>{t("Browse stock footage")}<small>{t("Free clips, music and SFX")}</small></span></ShadcnButton>
                       <ShadcnButton variant="secondary" className="workspace-start-link" onClick={() => setActiveTab("recipes")}><span className="workspace-start-icon"><MediaLibraryIcon name="recipe-start" /></span><span>{t("Start from a recipe")}<small>{t("Podcast clip, montage, explainer")}</small></span></ShadcnButton>
                     </div>}
@@ -1623,6 +1629,34 @@ export const AssetsPanel: React.FC = () => {
       </div>
 
       <ProjectPanelDialogs />
+
+      {pendingDeleteItem && (
+        <Dialog open onOpenChange={(open) => !open && setPendingDeleteItem(null)}>
+          <DialogContent className="max-w-[420px] border-border bg-bg-1 text-fg" data-testid="delete-media-dialog">
+            <DialogHeader>
+              <DialogTitle>{t("Delete media \"{name}\"?", { name: pendingDeleteItem.name })}</DialogTitle>
+              <DialogDescription>
+                {pendingDeleteItem.clipCount > 0 && t("Timeline clips affected: {count}. ", { count: pendingDeleteItem.clipCount })}
+                {t("You can undo this.")}
+              </DialogDescription>
+            </DialogHeader>
+            <DialogFooter>
+              <ShadcnButton variant="secondary" data-testid="cancel-delete-media" onClick={() => setPendingDeleteItem(null)}>{t("Cancel")}</ShadcnButton>
+              <ShadcnButton
+                data-testid="confirm-delete-media"
+                variant="destructive"
+                onClick={() => {
+                  const id = pendingDeleteItem.id;
+                  setPendingDeleteItem(null);
+                  void deleteMedia(id);
+                }}
+              >
+                {t("Delete")}
+              </ShadcnButton>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      )}
 
       {aspectRatioDialogData && (
         <AspectRatioMatchDialog

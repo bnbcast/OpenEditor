@@ -13,6 +13,7 @@ import {
   exportFilename,
 } from "../../services/export-runner";
 import { NativeFFmpegBackend } from "../../services/native-ffmpeg-backend";
+import { createTauriBackendIfTauri } from "../../services/tauri-export-backend";
 import { EditorExportControl } from "../../components/editor/EditorExportControl";
 import { getQuickExportPresets, type QuickVideoExportSettings } from "../../services/quick-export-presets";
 import { useTimelineStore } from "../../stores/timeline-store";
@@ -23,6 +24,15 @@ const NO_DRAG = { WebkitAppRegion: "no-drag" } as React.CSSProperties;
 
 const resolveExportOutputPath = (): string =>
   (window as { __openreelExportPath?: string }).__openreelExportPath ?? "";
+
+// Desktop native backend selection: in the Tauri shell
+// (window.openreel.__tauri) prefer createTauriBackendIfTauri() (T21; its
+// buildArgs param defaults to the T43 Rust argv builder — single-arg call
+// here relies on that default). It returns null off-Tauri, so Electron
+// keeps NativeFFmpegBackend exactly as before.
+const nativeBackendFactory = () =>
+  createTauriBackendIfTauri(resolveExportOutputPath) ??
+  new NativeFFmpegBackend(resolveExportOutputPath);
 
 // Native ffmpeg writes the file itself via the resolved output path, so it does
 // not consume the writable stream — a no-op stream satisfies the interface.
@@ -38,6 +48,9 @@ const NOOP_WRITABLE = {
 // for the common H.264/HEVC fast/balanced case. ProRes, AV1, and the
 // software-CRF "Smallest" mode stay on the native ffmpeg backend, and so do
 // HDR, MXF, DNxHR and >8-bit exports (see desktopExportRequiresNativeEncoder).
+// Embedded caption tracks do too: the WebCodecs backend plans the "web" engine,
+// which embeds nothing for CEA-608 or a subtitle track in MOV, while the export
+// dialog (isDesktop) promises the native engine's tx3g / c608 tracks.
 function shouldUseWebCodecs(settings: QuickVideoExportSettings): boolean {
   const hasWebCodecs =
     typeof (globalThis as { VideoEncoder?: unknown }).VideoEncoder !==
@@ -45,6 +58,7 @@ function shouldUseWebCodecs(settings: QuickVideoExportSettings): boolean {
   const mode = settings.encodeMode ?? "balanced";
   return (
     hasWebCodecs &&
+    !settings.captions?.tracks.some((track) => track.embedded !== "none") &&
     !desktopExportRequiresNativeEncoder(settings) &&
     !encoderChoiceForcesNative(settings.encoderChoice, settings.codec) &&
     (settings.codec === "h264" || settings.codec === "h265") &&
@@ -130,7 +144,7 @@ export function DesktopExportButton({ compact = false }: { compact?: boolean } =
                   // so export at the full (matched) resolution — no browser clamp.
                   clampResolution: false,
                 })
-              : new NativeFFmpegBackend(resolveExportOutputPath),
+              : nativeBackendFactory(),
           );
           try {
             await runExport(exportSettings, ext, writable);
@@ -142,15 +156,11 @@ export function DesktopExportButton({ compact = false }: { compact?: boolean } =
             try {
               await writable.abort?.();
             } catch {}
-            setEncoderBackendFactory(
-              () => new NativeFFmpegBackend(resolveExportOutputPath),
-            );
+            setEncoderBackendFactory(() => nativeBackendFactory());
             await runExport(exportSettings, ext, NOOP_WRITABLE);
           }
         } else {
-          setEncoderBackendFactory(
-            () => new NativeFFmpegBackend(resolveExportOutputPath),
-          );
+          setEncoderBackendFactory(() => nativeBackendFactory());
           await runExport(exportSettings, ext, writable);
         }
 

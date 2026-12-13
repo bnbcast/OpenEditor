@@ -81,6 +81,9 @@ export const MarkerIndicator: React.FC<MarkerIndicatorProps> = ({
   const [isEditing, setIsEditing] = React.useState(false);
   const [editedLabel, setEditedLabel] = React.useState(marker.label);
   const [drag, setDrag] = React.useState<{ mode: DragMode; delta: number } | null>(null);
+  const dragStopRef = React.useRef<(() => void) | null>(null);
+
+  React.useEffect(() => () => { dragStopRef.current?.(); dragStopRef.current = null; }, []);
 
   const isRange = (marker.duration ?? 0) > 0;
   const shown = drag
@@ -130,7 +133,10 @@ export const MarkerIndicator: React.FC<MarkerIndicatorProps> = ({
   };
 
   const beginDrag = (mode: DragMode) => (event: React.MouseEvent) => {
-    if (touchGesture.shouldIgnoreMouse(event)) return false;
+    if (touchGesture.shouldIgnoreMouse(event)) {
+      event.stopPropagation();
+      return false;
+    }
     if (event.button !== 0 || !onUpdate) return false;
     event.stopPropagation();
     event.preventDefault();
@@ -164,6 +170,7 @@ export const MarkerIndicator: React.FC<MarkerIndicatorProps> = ({
       setDrag(null);
     };
     stopListening = listenTimelineGesture(touchGesture.pointerId, onMove, onUp, onCancel);
+    dragStopRef.current = stopListening;
   };
 
   const isComment = marker.author !== undefined || marker.status !== undefined;

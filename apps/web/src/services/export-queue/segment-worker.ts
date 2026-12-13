@@ -7,6 +7,7 @@ import { loadEngineModules } from "../lazy-engines";
 import { ensureProjectFonts } from "../project-fonts";
 import { useProjectStore } from "../../stores/project-store";
 import { NativeFFmpegBackend, SegmentAudioBackend } from "../native-ffmpeg-backend";
+import { createTauriSegmentBackendIfTauri } from "../tauri-segment-backend";
 import { hydrateNativePaths } from "../native-path-hydration";
 import { loadSnapshot } from "./export-queue-storage";
 import type { SegmentWorkerRole } from "./segment-worker-protocol";
@@ -67,10 +68,24 @@ export async function runSegmentWorker(sessionId: string, role: SegmentWorkerRol
     } else {
       for (let segment = await bridge.next(sessionId); segment; segment = await bridge.next(sessionId)) {
         const { index, startFrame, endFrame } = segment as { index: number; startFrame: number; endFrame: number };
-        setEncoderBackendFactory(() => new NativeFFmpegBackend(() => "segment", { sessionId, index }));
+        // Tauri path wired (T81): createTauriSegmentBackendIfTauri accepts
+        // this site's segment descriptor ({ sessionId, index }), returns a
+        // TauriSegmentBackend in the Tauri shell and null elsewhere, so
+        // Electron keeps NativeFFmpegBackend segment mode. Join/assemble
+        // is still pending in Rust (export_segments has no assemble step
+        // yet); the finished segment file is exposed via
+        // TauriSegmentBackend.getSegmentOutputPath() for that future join.
+        setEncoderBackendFactory(
+          () =>
+            createTauriSegmentBackendIfTauri({ sessionId, index }) ??
+            new NativeFFmpegBackend(() => "segment", { sessionId, index }),
+        );
         await renderOnce(project, { ...base, segmentWindow: { startFrame, endFrame, role: "video" } });
       }
     }
+    // Ask the shell to close this webview (script window.close() is unreliable in a
+    // Tauri-created window); fall back to the plain call Electron workers have used.
+    await window.openreel?.win?.close()?.catch(() => undefined);
     window.close();
   } catch (error) {
     await bridge.fail(sessionId, error instanceof Error ? error.message : String(error)).catch(() => undefined);

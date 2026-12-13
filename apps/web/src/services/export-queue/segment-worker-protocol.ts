@@ -6,5 +6,10 @@ export const segmentWorkerHash = (sessionId: string, role: SegmentWorkerRole): s
 
 export function segmentWorkerFromHash(hash: string): { sessionId: string; role: SegmentWorkerRole } | null {
   const match = /^#\/export-segment-worker\/([^/]+)\/(video|audio)$/.exec(hash);
-  return match ? { sessionId: decodeURIComponent(match[1]), role: match[2] as SegmentWorkerRole } : null;
+  if (!match) return null;
+  try {
+    return { sessionId: decodeURIComponent(match[1]), role: match[2] as SegmentWorkerRole };
+  } catch {
+    return null;
+  }
 }

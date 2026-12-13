@@ -21,14 +21,15 @@ export function useTimelineTouchGesture() {
     },
     bodyPointerDown(event: ReactPointerEvent) {
       if (!event.pointerType || event.pointerType === "mouse") return;
-      suppressMouseUntil.current = performance.now() + 1000;
+      suppressMouseUntil.current = performance.now() + 300;
       touchTap.current = true;
       // Body taps select through click; native swipes remain timeline scrolling.
       event.stopPropagation();
     },
     start(event: ReactPointerEvent, callback: (event: ReactMouseEvent) => void | boolean) {
+      if (pointerId.current !== null) return;
       if (!event.pointerType || event.pointerType === "mouse") return;
-      suppressMouseUntil.current = performance.now() + 1000;
+      suppressMouseUntil.current = performance.now() + 300;
       touchTap.current = false;
       pointerId.current = event.pointerId;
       captureTarget.current = event.currentTarget;

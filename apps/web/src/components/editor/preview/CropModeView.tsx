@@ -138,7 +138,10 @@ export const CropModeView: React.FC<CropModeViewProps> = ({
   }, [videoSrc, currentTime, mediaType]);
 
   const handleMouseDown = (e: React.MouseEvent, handle: DragHandle) => {
-    if (touchGesture.shouldIgnoreMouse(e)) return false;
+    if (touchGesture.shouldIgnoreMouse(e)) {
+      e.stopPropagation();
+      return false;
+    }
     e.preventDefault();
     e.stopPropagation();
     setIsDragging(true);

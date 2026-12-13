@@ -14,7 +14,7 @@ name = "openreel"
 
 [[env.production.services]]
 binding = "SHARE_SERVICE"
-service = "openreel-cloud"
+service = "openeditor-cloud"
 
 [env.preview]
 name = "openreel-preview"

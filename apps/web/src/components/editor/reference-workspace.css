@@ -1331,6 +1331,10 @@
   background: var(--accent-soft);
 }
 .workspace-native-darwin {
+  /* Electron macOS hiddenInset puts the traffic lights at x=16 (~84px of
+     chrome). Tauri decorations:false renders no native lights, so this is
+     inert there; it keeps the inset correct if that config ever moves to
+     titleBarStyle:"overlay" (the style that leaves the lights visible). */
   padding-left: 84px;
 }
 .workspace-topbar[class*="workspace-native"] > * {
@@ -1339,8 +1343,35 @@
 .workspace-topbar[class*="workspace-native"] .workspace-project {
   -webkit-app-region: drag;
 }
-.workspace-topbar[class*="workspace-native"] input {
+/* Electron: re-assert no-drag on the interactive descendants themselves, not
+   just their direct-child wrappers — menu triggers and the buttons/links
+   nested in .workspace-actions (mode/history/queue/collab/export) must stay
+   clickable inside the header's inline drag region. This also preserves the
+   previous input-only carve-out: the project-name input sits inside the
+   .workspace-project drag sub-region above. Mirrors the button rule in
+   mobile/mobile-editor.css for the phone header. */
+.workspace-topbar[class*="workspace-native"] button,
+.workspace-topbar[class*="workspace-native"] input,
+.workspace-topbar[class*="workspace-native"] select,
+.workspace-topbar[class*="workspace-native"] textarea,
+.workspace-topbar[class*="workspace-native"] a[href],
+.workspace-topbar[class*="workspace-native"] [role="button"] {
   -webkit-app-region: no-drag;
+}
+/* Tauri: data-tauri-drag-region only starts a drag when the mousedown target
+   is the element carrying the attribute itself, so buttons/inputs inside a
+   drag region already stay clickable and need no no-drag marker (unlike
+   Electron's -webkit-app-region above, which would swallow their clicks).
+   This guard only keeps a stray pointer-events:none ancestor rule from ever
+   swallowing them; no such rule applies to topbar descendants today, and
+   Tailwind's :disabled pointer-events-none still outranks this selector. */
+[data-tauri-drag-region] button,
+[data-tauri-drag-region] input,
+[data-tauri-drag-region] select,
+[data-tauri-drag-region] textarea,
+[data-tauri-drag-region] a[href],
+[data-tauri-drag-region] [role="button"] {
+  pointer-events: auto;
 }
 .workspace-timeline-toolbar {
   display: flex;

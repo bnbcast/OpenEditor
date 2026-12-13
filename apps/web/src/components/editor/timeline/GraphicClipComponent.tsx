@@ -54,6 +54,7 @@ const GraphicClipComponentImpl: React.FC<GraphicClipComponentProps> = ({
   const locked = allTracks.find((track) => track.id === instance.trackId)?.locked ?? false;
   const snapSettings = useUIStore((state) => state.snapSettings);
   const [live, setLive] = useState<{ startTime: number; duration: number } | null>(null);
+  const [gestureActive, setGestureActive] = useState(false);
   const gesture = useRef<Gesture | null>(null);
   const moved = useRef(false);
   const liveRef = useRef(live);
@@ -66,11 +67,16 @@ const GraphicClipComponentImpl: React.FC<GraphicClipComponentProps> = ({
   const width = duration * pixelsPerSecond;
 
   const begin = (event: React.MouseEvent, next: Gesture) => {
-    if (touchGesture.shouldIgnoreMouse(event) || locked || event.button !== 0) return false;
+    if (touchGesture.shouldIgnoreMouse(event)) {
+      event.stopPropagation();
+      return false;
+    }
+    if (locked || event.button !== 0) return false;
     event.stopPropagation();
     event.preventDefault();
     gesture.current = next;
     moved.current = false;
+    setGestureActive(true);
     onSelect(anchorId, event.shiftKey || event.metaKey || event.ctrlKey);
     document.body.style.userSelect = "none";
     if (next.kind !== "move") document.body.style.cursor = "ew-resize";
@@ -93,6 +99,7 @@ const GraphicClipComponentImpl: React.FC<GraphicClipComponentProps> = ({
   );
 
   useEffect(() => {
+    if (!gestureActive) return;
     const onMove = (event: MouseEvent) => {
       const current = gesture.current;
       if (!current) return;
@@ -113,6 +120,7 @@ const GraphicClipComponentImpl: React.FC<GraphicClipComponentProps> = ({
       }
     };
     const onUp = () => {
+      setGestureActive(false);
       const current = gesture.current;
       gesture.current = null;
       document.body.style.userSelect = "";
@@ -129,6 +137,7 @@ const GraphicClipComponentImpl: React.FC<GraphicClipComponentProps> = ({
       })();
     };
     const onCancel = () => {
+      setGestureActive(false);
       gesture.current = null;
       document.body.style.userSelect = "";
       document.body.style.cursor = "";
@@ -137,8 +146,10 @@ const GraphicClipComponentImpl: React.FC<GraphicClipComponentProps> = ({
     const stopListening = listenTimelineGesture(touchGesture.pointerId, onMove, onUp, onCancel);
     return () => {
       stopListening();
+      document.body.style.userSelect = "";
+      document.body.style.cursor = "";
     };
-  }, [instance.id, instance.duration, minDuration, pixelsPerSecond, snapTime, touchGesture.pointerId]);
+  }, [gestureActive, instance.id, instance.duration, minDuration, pixelsPerSecond, snapTime, touchGesture.pointerId]);
 
   const introWidth = Math.min(width / 2, intro * pixelsPerSecond);
   const outroWidth = Math.min(width / 2, outro * pixelsPerSecond);

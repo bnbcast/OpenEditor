@@ -10,8 +10,9 @@ import { MOTION_CREATOR_ENABLED } from "../config/features";
  * out of the module graph, avoiding import cycles at startup).
  *
  * Back-button priority (first match consumes the press):
- *   1. An open UI modal, context menu, settings dialog, or
- *      scene-detection dialog     -> close it.
+ *   1. An open mobile sheet (AI / Export / Captions), then an open UI modal,
+ *      context menu, settings dialog, or scene-detection dialog
+ *                                  -> close it.
  *   2. Any route != welcome/editor -> go to `#/welcome`.
  *   3. Editor route              -> force-save, then go to `#/recent`
  *                                   (stays put if the save fails).
@@ -55,6 +56,14 @@ async function tryIsExporting(): Promise<boolean> {
 }
 
 async function tryCloseActiveOverlay(): Promise<boolean> {
+  // Mobile sheets are parent-controlled (no store to read), so they register
+  // close callbacks in the sheet stack; on phones they sit above everything.
+  try {
+    const { closeTopMobileSheet } = await import("./mobile-sheet-stack");
+    if (closeTopMobileSheet()) return true;
+  } catch {
+    // Fall through to the remaining overlay checks.
+  }
   try {
     const { useUIStore } = await import("../stores/ui-store");
     const state = useUIStore.getState();

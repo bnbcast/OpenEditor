@@ -2,7 +2,7 @@
 .editor-phone [data-phone-timeline] .workspace-timeline-content { background: #0b0c0e; }
 .editor-phone [data-phone-timeline] .workspace-timeline-ruler-row { height: 22px; }
 .editor-phone [data-phone-timeline] .workspace-timeline-ruler-row > div { border: 0; background: #0b0c0e; }
-.editor-phone [data-phone-timeline] [data-timeline-ruler] { height: 22px; border: 0; background: #0b0c0e; }
+.editor-phone [data-phone-timeline] [data-timeline-ruler] { height: 22px; border: 0; background: #0b0c0e; padding-right: 6px; }
 .editor-phone [data-phone-timeline] [data-timeline-ruler] > span { top: 6px; font: 500 10px 'JetBrains Mono', monospace; color: #6f737c; }
 .editor-phone [data-phone-timeline] [data-testid="timeline-tracks-scroll"] { background: #0b0c0e; scrollbar-width: none; overscroll-behavior: contain; }
 .editor-phone [data-phone-timeline] [data-testid="timeline-tracks-scroll"]::-webkit-scrollbar { display: none; }

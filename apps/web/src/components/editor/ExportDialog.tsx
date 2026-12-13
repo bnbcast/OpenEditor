@@ -17,11 +17,14 @@ import { estimatePresetBytes, formatEstimatedSize } from "./export-preset-estima
 import { sampleProgramFrame } from "../../services/color-sampling";
 import {
   Download,
-  Settings,
+  Settings2,
   Monitor,
   Archive,
   Globe,
   Music,
+  Music2,
+  Clapperboard,
+  Volume2,
   Star,
   Play,
   Clock,
@@ -220,14 +223,16 @@ const PLATFORM_ICONS: Record<string, PlatformIcon> = {
   YouTube: Youtube,
   Instagram: Instagram,
   Twitter: Twitter,
-  TikTok: Music,
+  TikTok: Music2,
   Facebook: Facebook,
   LinkedIn: Linkedin,
   Broadcast: Monitor,
+  Delivery: Clapperboard,
+  "Dolby Digital": Volume2,
   Web: Globe,
   Archive: Archive,
   Audio: Music,
-  Custom: Settings,
+  Custom: Settings2,
 };
 
 /** The preset's real aspect ratio with the current Program frame cropped (cover) into it. */
@@ -256,12 +261,14 @@ const PresetAspectFrame: React.FC<{
       aria-hidden
     >
       <span
-        className="overflow-hidden rounded-[3px] border border-fg-muted bg-bg-3"
+        className="flex items-center justify-center overflow-hidden rounded-[3px] border border-fg-muted bg-bg-3 text-fg-2"
         style={{ width: w, height: h }}
       >
         {frameUrl ? (
           <img src={frameUrl} alt="" draggable={false} className="h-full w-full object-cover" />
-        ) : null}
+        ) : (
+          <Fallback size={Math.max(10, Math.min(16, Math.min(w, h) - 6))} aria-hidden />
+        )}
       </span>
     </span>
   );
@@ -350,7 +357,7 @@ function useProgramFrameUrl(active: boolean): string | null {
         ctx.putImageData(new ImageData(new Uint8ClampedArray(frame.data), frame.width, frame.height), 0, 0);
         if (!cancelled) setUrl(canvas.toDataURL("image/jpeg", 0.7));
       } catch {
-        // No frame to show: the card keeps the plain outline.
+        // No frame to show: the card keeps its platform-icon fallback.
       }
     })();
     return () => {
@@ -1536,7 +1543,10 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
                 className="grid grid-cols-2 gap-3"
               >
                 {filteredPresets.map((preset) => {
-                  const PlatformIcon = PLATFORM_ICONS[preset.platform] ?? Globe;
+                  const PlatformIcon =
+                    preset.id === "project-settings"
+                      ? Settings2
+                      : (PLATFORM_ICONS[preset.platform] ?? Globe);
                   const isSelected = selectedPreset?.id === preset.id;
                   return (
                     <Label

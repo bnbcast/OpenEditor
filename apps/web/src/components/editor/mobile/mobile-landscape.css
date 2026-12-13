@@ -151,19 +151,37 @@
   padding: 4px 2px;
 }
 
-.editor-phone-landscape .mobile-tool-dock .mobile-tool-button {
-  flex: 0 0 auto;
+/* Shrink-to-fit at 390px tall: the rail has 390-52=338px for 6 tools, so
+ * each button gets a 55px flex slot (500px tall: 73px). Content must fit
+ * that slot — 4px padding + 24px icon + 2px gap + 12.1px label ≈ 42px
+ * (a two-line label ≈ 54px still fits) —
+ * hence the compact icon/label sizes below (the Android portrait rules in
+ * mobile-tools.css set a 32px icon, 12px label and 12px top padding, worth
+ * ≈68px per button, which pushed Find tool off-screen). The extra
+ * .mobile-tool-row class lifts specificity above those (0,3,0) Android
+ * rules regardless of stylesheet order. Below ≈324px viewport height the
+ * 44px min-height + the row's overflow-y:auto take over as a scroll
+ * fallback instead of clipping. */
+.editor-phone-landscape .mobile-tool-dock .mobile-tool-row .mobile-tool-button {
+  flex: 1 1 0;
   width: 100%;
   min-width: 44px;
   min-height: 44px;
   height: auto;
-  padding: 6px 0;
+  padding: 2px 0;
+  gap: 2px;
+  justify-content: center;
 }
 
-.editor-phone-landscape .mobile-tool-dock .mobile-tool-label {
+.editor-phone-landscape .mobile-tool-dock .mobile-tool-row .mobile-tool-icon {
+  height: 24px;
+}
+
+.editor-phone-landscape .mobile-tool-dock .mobile-tool-row .mobile-tool-label {
+  font-size: 11px;
   white-space: normal;
   text-align: center;
-  line-height: 1.15;
+  line-height: 1.1;
 }
 
 /* Selection mode: the horizontal clip heading becomes a vertical stack at

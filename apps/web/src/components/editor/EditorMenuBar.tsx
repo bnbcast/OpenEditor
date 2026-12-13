@@ -47,6 +47,7 @@ import { openAudioChannelsForSelection } from "../../services/audio-channels";
 import { runEnhanceSpeechCommand } from "../../services/enhance-speech";
 import { canResetClipTransform, resetClipTransform } from "../../services/reset-clip-transform";
 import { useT } from "@openreel/i18n/react";
+import { isNativeMobile } from "../../native/capacitor-bridge";
 
 // Reset Transform enablement is a boolean derived from the selection and the project. Reading it
 // as a snapshot keeps the menu bar out of the render that a timeline click triggers: it re-renders
@@ -132,10 +133,10 @@ export function EditorMenuBar({
         action: openMediaImport,
         shortcut: "⌘I",
       },
-      {
+      ...(isNativeMobile() ? [] : [{
         label: t("Record screen or camera…"),
         action: () => ui().openModal("recorder"),
-      },
+      }]),
       null,
       { label: t("Save project…"), action: command("file.save"), shortcut: "⌘S" },
       { label: t("Save project as…"), description: t("Write the project to a new file and keep working in it"), action: command("file.saveAs"), shortcut: "⇧⌘S" },

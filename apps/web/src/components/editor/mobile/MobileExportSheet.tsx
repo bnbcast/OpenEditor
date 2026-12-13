@@ -1,4 +1,4 @@
-import { useRef } from "react";
+import { useEffect, useRef } from "react";
 import {
   Button, Dialog, DialogContent, DialogTitle, Popover, PopoverContent,
   PopoverTrigger, ScrollArea, ToggleGroup, ToggleGroupItem,
@@ -7,6 +7,8 @@ import type { VideoExportSettings } from "@openreel/core";
 import type { ExportDeliveryMode } from "../../../services/export-runner";
 import { getProjectPreview } from "../../../services/project-preview-cache";
 import { useProjectStore } from "../../../stores/project-store";
+import { isNativeMobile } from "../../../native/capacitor-bridge";
+import { pushMobileSheetClose } from "../../../native/mobile-sheet-stack";
 import { MobileEditorIcon } from "./MobileEditorIcon";
 import "./mobile-tools.css";
 import "./mobile-export.css";
@@ -48,6 +50,7 @@ export function MobileExportSheet({ open, onOpenChange, settings, onSettingsChan
   const project = useProjectStore(state => state.project);
   const preview = getProjectPreview(project.id, project.modifiedAt);
   const android = /Android/i.test(navigator.userAgent);
+  const native = isNativeMobile();
   const shortEdge = Math.min(settings.width, settings.height);
   const resolution = [720, 1080, 2160].find(value => Math.abs(shortEdge - value) <= 1);
   const seconds = Math.max(0, Number.isFinite(duration) ? duration : 0);
@@ -55,6 +58,14 @@ export function MobileExportSheet({ open, onOpenChange, settings, onSettingsChan
   // Both rates are kilobits per second. This is an estimate, not the final muxed file size.
   const bytes = ((settings.bitrate || 0) + (settings.audioSettings?.bitrate || 0)) * 1000 * seconds / 8;
   const size = bytes >= 1024 ** 3 ? `${(bytes / 1024 ** 3).toFixed(2)} GB` : `${(bytes / 1024 ** 2).toFixed(1)} MB`;
+  // Register only on `open` changes; use the latest callback via a ref so
+  // inline parent callbacks don't churn (or re-promote) the stack entry.
+  const onOpenChangeRef = useRef(onOpenChange);
+  useEffect(() => { onOpenChangeRef.current = onOpenChange; });
+  useEffect(() => {
+    if (!open) return;
+    return pushMobileSheetClose(() => onOpenChangeRef.current(false));
+  }, [open]);
   return <Dialog open={open} onOpenChange={onOpenChange}>
     <DialogContent ref={contentRef} hideCloseButton aria-describedby={undefined}
       className="mobile-editor-sheet mobile-export-sheet" overlayClassName="mobile-editor-sheet-scrim"
@@ -88,8 +99,6 @@ export function MobileExportSheet({ open, onOpenChange, settings, onSettingsChan
           {error && <p role="alert" className="mobile-export-error">{error}</p>}
           {adjustment && <p role="alert" className="mobile-export-notice">{t("Browser safety limits:")} {adjustment.width}×{adjustment.height} · {adjustment.frameRate} fps.</p>}
           {nativeEncoderRequired && <div className="mobile-export-notice"><p>{t("ProRes, transparency and high bit depth require the desktop encoder.")}</p>{fallbackAcknowledged ? <p>{t("Will export H.264 without transparency.")}</p> : <Button variant="secondary" onClick={onAcknowledgeFallback}>{t("Use H.264 without transparency")}</Button>}</div>}
-          <Button className="mobile-export-primary" disabled={disabled} onClick={onExport}>{checking ? t("Checking encoder…") : delivery === "file" ? t("Choose a file location") : t("Save to device")}</Button>
-          {onAddToQueue && <Button variant="secondary" className="mobile-export-queue" disabled={disabled} onClick={onAddToQueue}>{t("Add to queue")}</Button>}
           <div className="mobile-export-share"><span>{t("Share to")}</span><div>
             {shares.map(share => <Popover key={share.label}><PopoverTrigger asChild><Button variant="ghost" className="mobile-export-share-target" aria-label={t("Export for {label}", { label: share.label })}><span>{share.glyph}</span><span>{t(share.label)}</span></Button></PopoverTrigger>
               <PopoverContent className="mobile-export-share-options" collisionPadding={16}>
@@ -102,6 +111,10 @@ export function MobileExportSheet({ open, onOpenChange, settings, onSettingsChan
           </div></div>
         </div>
       </ScrollArea>
+      <div className="mobile-export-actions">
+        <Button className="mobile-export-primary" disabled={disabled} onClick={onExport}>{checking ? t("Checking encoder…") : native || delivery !== "file" ? t("Save to device") : t("Choose a file location")}</Button>
+        {onAddToQueue && <Button variant="secondary" className="mobile-export-queue" disabled={disabled} onClick={onAddToQueue}>{t("Add to queue")}</Button>}
+      </div>
     </DialogContent>
   </Dialog>;
 }

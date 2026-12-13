@@ -3,6 +3,7 @@ import { Circle, Film, Mic, Plus } from "lucide-react";
 import { isVoiceOverMediaName } from "../../services/voiceover/voiceover-logic";
 import type { MediaItem } from "@openreel/core";
 import { useT } from "@openreel/i18n/react";
+import { isNativeMobile } from "../../native/capacitor-bridge";
 
 /** Projects recorded before takes carried provenance have only the Screen_/Webcam_<timestamp>.webm name. */
 const TAKE_NAME = /^(Screen|Webcam)_\d{8}T\d{6}\.webm$/;
@@ -51,10 +52,12 @@ export function RecordingsPanel({
         <Button variant="secondary" className="h-[30px] w-full gap-1.5 text-[13px]" onClick={onVoiceOver}>
           <Mic size={14} aria-hidden /> {t("Record voice-over")}
         </Button>
-        <Button variant="secondary" className="h-[30px] w-full gap-1.5 text-[13px]" onClick={onRecord}>
-          <Circle size={12} className="fill-red-500 text-red-500" aria-hidden />
-          {t("Record screen or camera")}
-        </Button>
+        {!isNativeMobile() && (
+          <Button variant="secondary" className="h-[30px] w-full gap-1.5 text-[13px]" onClick={onRecord}>
+            <Circle size={12} className="fill-red-500 text-red-500" aria-hidden />
+            {t("Record screen or camera")}
+          </Button>
+        )}
       </div>
       {takes.length ? (
         <div className="workspace-recordings-list" aria-label={t("Recorded takes")}>

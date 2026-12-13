@@ -186,6 +186,13 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({ initialTab }) => {
     (state) => state.setSkipWelcomeScreen,
   );
   const skipWelcomeScreen = useUIStore((state) => state.skipWelcomeScreen);
+  // "Skip on startup" is read once, at mount (the value persisted by
+  // openreel-ui-preferences). Flipping the switch during this session must
+  // stay on this screen — it applies from the next startup — otherwise the
+  // switch unmounts the instant it is turned on (aria-checked reads null,
+  // and the user cannot turn it back off). See App.tsx, which gates the
+  // same way from its own startup snapshot.
+  const skipOnStartupRef = useRef(skipWelcomeScreen === true);
   const { navigate } = useRouter();
   const { track } = useAnalytics();
   const gate = useOnboardingGate();
@@ -194,6 +201,14 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({ initialTab }) => {
   const dismissBand = useCallback(() => {
     if (isDesktopRuntime()) useOnboardingStore.getState().skip("user");
   }, []);
+
+  // "Press Esc to skip" / Open editor: entering the editor route is enough — App
+  // creates/opens the default project there when none is open. dismissBand is a
+  // no-op off desktop, so this also works on the web build (no band there).
+  const handleSkipWelcome = useCallback(() => {
+    dismissBand();
+    navigate("editor");
+  }, [dismissBand, navigate]);
 
   const [viewMode, setViewMode] = useState<ViewMode>(initialTab ?? "home");
   const [creating, setCreating] = useState(false),
@@ -225,13 +240,10 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({ initialTab }) => {
         );
         if (useProjectStore.getState().project.id !== created.id) return;
         // The format is already chosen: keep EmptyProjectStart from asking again (spec 3.4).
+        useOnboardingStore.getState().markFormatChosen(created.id);
         // Choosing a format is the strongest "I know what I want" signal: retire the band, but only now
         // that a project exists (a failed or aborted creation keeps onboarding).
-        if (isDesktopRuntime()) {
-          const onboarding = useOnboardingStore.getState();
-          onboarding.skip("format");
-          onboarding.markFormatChosen(created.id);
-        }
+        if (isDesktopRuntime()) useOnboardingStore.getState().skip("format");
         track(AnalyticsEvents.PROJECT_CREATED, {
           preset: option.preset,
           width: preset.width,

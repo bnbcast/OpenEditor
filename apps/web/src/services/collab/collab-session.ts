@@ -12,6 +12,8 @@ import { translateNow } from "@openreel/i18n/translate";
 const PRESENCE_INTERVAL_MS = 100;
 const PING_INTERVAL_MS = 25_000;
 const MAX_BACKOFF_MS = 15_000;
+/** Reconnect attempts after the first failed socket before giving up (reset on open). */
+const MAX_RECONNECT_ATTEMPTS = 6;
 const NAME_KEY = "openreel.collab.name";
 const USER_KEY = "openreel.collab.userId";
 
@@ -58,6 +60,11 @@ export function normalizeServer(input: string): string | null {
 
 function socketUrl(server: string, roomId: string): string {
   return `${server.replace(/^http/, "ws")}/v1/collab/rooms/${roomId}/ws`;
+}
+
+/** Friendly message instead of the browser's raw "Failed to fetch" / silent endless retry. */
+function unreachableServerMessage(server: string): string {
+  return translateNow("Could not reach the collaboration server at {url}. Check the server address or start your own (see Server…).", { url: server });
 }
 
 export function describeNotice(notice: CollabNotice): { title: string; message?: string; level: "warning" | "error" } | null {
@@ -166,6 +173,9 @@ class CollabSession {
       if (this.stopped) return;
       this.engine.handleClose();
       if (event.code === 4403) return this.fail("This invite is not valid any more.");
+      if (this.attempt >= MAX_RECONNECT_ATTEMPTS) {
+        return this.fail(unreachableServerMessage(this.invite.server));
+      }
       const delay = Math.min(MAX_BACKOFF_MS, 1000 * 2 ** this.attempt++);
       this.reconnectTimer = setTimeout(() => this.connect(), delay);
     };
@@ -260,7 +270,17 @@ function begin(invite: CollabInvite, name: string, adoptCurrentProject: boolean,
 export async function startCollab(options: { name: string; server?: string }): Promise<void> {
   const server = normalizeServer(options.server ?? "");
   if (!server) throw new Error("That server address is not valid.");
-  const response = await fetch(`${server}/v1/collab/rooms`, { method: "POST", headers: { Authorization: `Bearer ${anonymousUserId()}` } });
+  let response: Response;
+  try {
+    response = await fetch(`${server}/v1/collab/rooms`, { method: "POST", headers: { Authorization: `Bearer ${anonymousUserId()}` } });
+  } catch (error) {
+    // Browsers reject unreachable hosts with a bare TypeError ("Failed to fetch");
+    // surface the server URL instead, and let any other failure propagate as-is.
+    if (error instanceof TypeError || (error instanceof Error && error.name === "TypeError")) {
+      throw new Error(unreachableServerMessage(server));
+    }
+    throw error;
+  }
   if (!response.ok) {
     throw new Error(response.status === 503 ? "Collaboration is not available on this server." : response.status === 429 ? "Too many rooms created; try again later." : "Could not create a collaboration room.");
   }

@@ -14,7 +14,10 @@ const isDev = import.meta.env.DEV;
  * rooms, and share lookups silently contacted a third party. Point this at
  * YOUR OWN deployment of apps/cloud if you enable those features.
  */
-export const OPENREEL_CLOUD_URL = "http://localhost:8787";
+const envCloudUrl = import.meta.env.VITE_OPENREEL_CLOUD_URL as string | undefined;
+/** True only when the deployer explicitly configured a cloud URL via VITE_OPENREEL_CLOUD_URL. */
+export const CLOUD_URL_CONFIGURED = Boolean(envCloudUrl?.trim());
+export const OPENREEL_CLOUD_URL = envCloudUrl?.trim() ? envCloudUrl.trim() : "http://localhost:8787";
 
 /** Media shares are served same-origin via /api (Pages Function -> your cloud worker). */
 export const SHARE_API_URL = isDev ? OPENREEL_CLOUD_URL : "/api";

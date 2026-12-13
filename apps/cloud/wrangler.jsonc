@@ -1,13 +1,7 @@
 {
-  "name": "openreel-cloud",
+  "name": "openeditor-cloud",
   "main": "src/index.ts",
   "compatibility_date": "2024-01-01",
-  "routes": [
-    {
-      "pattern": "api.openreel.video",
-      "custom_domain": true
-    }
-  ],
   "ai": {
     "binding": "AI"
   },

@@ -1,6 +1,9 @@
 // Native (Capacitor) export delivery: an OPFS-backed writable sink whose
 // close() copies the finished file into the app Cache directory via the
-// @capacitor/filesystem plugin and then opens the share sheet best-effort.
+// @capacitor/filesystem plugin, mirrors it into the user-visible
+// Movies/OpenEditor media-store collection (OpenEditorMediaStore plugin,
+// best-effort — the cache copy alone is invisible once the share sheet is
+// dismissed), and then opens the share sheet best-effort.
 //
 // Web-safe by construction: no static Capacitor imports. The plugins are
 // loaded with dynamic imports inside close()/share only (mirroring
@@ -41,6 +44,19 @@ type CapacitorShare = {
 type ShareModule = {
   Share?: CapacitorShare;
   default?: CapacitorShare;
+};
+
+type OpenEditorMediaStorePlugin = {
+  saveToMovies: (options: {
+    name: string;
+    sourcePath: string;
+    mimeType?: string;
+  }) => Promise<{ uri?: string; path?: string }>;
+};
+
+type CapacitorBridgeForMediaStore = {
+  Plugins?: { OpenEditorMediaStore?: OpenEditorMediaStorePlugin };
+  registerPlugin?: (name: string) => OpenEditorMediaStorePlugin;
 };
 
 async function getOpfsRoot(): Promise<OpfsDirHandle | null> {
@@ -139,6 +155,40 @@ async function writeExportToCapacitorCache(file: File, safeName: string): Promis
   }
 }
 
+/**
+ * Mirror the just-written cache copy into Movies/OpenEditor via the custom
+ * OpenEditorMediaStore plugin, so the export remains user-visible in
+ * gallery/file-manager apps after the share sheet is dismissed (and after
+ * the OS purges Cache / the OPFS temp is deleted). Reached dynamically
+ * through the global Capacitor bridge — Plugins proxy first, registering
+ * on the fly when the proxy has not landed yet (same pattern as
+ * app-settings.ts). Best-effort: missing plugin/bridge or any rejection
+ * is swallowed and logged; the cache copy and the returned URI are
+ * unaffected.
+ */
+async function saveExportToMoviesBestEffort(safeName: string, mimeType?: string): Promise<void> {
+  try {
+    if (typeof window === "undefined") return;
+    const bridge = (window as unknown as { Capacitor?: CapacitorBridgeForMediaStore }).Capacitor;
+    let plugin = bridge?.Plugins?.OpenEditorMediaStore;
+    if (!plugin && typeof bridge?.registerPlugin === "function") {
+      plugin = bridge.registerPlugin("OpenEditorMediaStore");
+    }
+    if (!plugin || typeof plugin.saveToMovies !== "function") return;
+    const trimmedMime = mimeType?.trim();
+    await plugin.saveToMovies({
+      name: safeName,
+      sourcePath: `exports/${safeName}`,
+      mimeType: trimmedMime ? trimmedMime : undefined,
+    });
+  } catch (error) {
+    console.warn(
+      "[export-delivery] Saving export to Movies/OpenEditor failed; export remains in the app cache",
+      error,
+    );
+  }
+}
+
 async function shareExportBestEffort(title: string, uri: string): Promise<void> {
   try {
     const mod = (await import("@capacitor/share")) as unknown as ShareModule;
@@ -167,6 +217,9 @@ export async function deliverBlobViaCapacitor(blob: Blob, filename: string): Pro
   const safeName = safeExportName(filename);
   const file = blob instanceof File ? blob : new File([blob], safeName, { type: blob.type });
   const uri = await writeExportToCapacitorCache(file, safeName);
+  // User-visible Movies/OpenEditor copy before the share sheet, so the
+  // export survives a dismissed share (and Cache purge). Best-effort.
+  await saveExportToMoviesBestEffort(safeName, file.type);
   if (uri) await shareExportBestEffort(safeName, uri);
   return uri;
 }
@@ -273,6 +326,14 @@ export async function createCapacitorExportWritable(
         if (aborted) {
           // Cancelled while copying: the Cache copy remains (OS may purge
           // Cache), but no share sheet and an AbortError for the runner.
+          throw new DOMException("Export cancelled", "AbortError");
+        }
+        // User-visible Movies/OpenEditor copy before the share sheet, so
+        // the export survives a dismissed share (and Cache purge). It keys
+        // off the known cache-relative path, so it runs even when the
+        // Filesystem plugin returned no URI. Best-effort, never throws.
+        await saveExportToMoviesBestEffort(safeName, file.type);
+        if (aborted) {
           throw new DOMException("Export cancelled", "AbortError");
         }
         if (uri) {

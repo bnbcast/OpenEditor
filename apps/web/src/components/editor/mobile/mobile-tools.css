@@ -27,10 +27,21 @@
 .editor-phone[data-platform="android"] .mobile-clip-heading > span { text-align: left; font-size: 15px; font-weight: 500; }
 .editor-phone[data-platform="android"] .mobile-clip-back { width: 44px; min-width: 44px; height: 44px; min-height: 44px; }
 .mobile-editor-sheet-scrim { background: rgb(0 0 0 / .55); }
-.mobile-editor-sheet { --mobile-sheet-top: calc(200px + env(safe-area-inset-top, 0px)); position: fixed; inset: var(--mobile-sheet-top) 0 0; width: 100%; max-width: none; height: auto; max-height: none; transform: none; display: flex; flex-direction: column; gap: 0; padding: 0 0 env(safe-area-inset-bottom, 0px); border: 0; border-radius: 14px 14px 0 0; background: #1c1d21; color: #e8e9ec; font: 14px -apple-system, 'SF Pro Text', Inter, system-ui, sans-serif; letter-spacing: normal; outline: none; box-shadow: 0 -10px 30px rgb(0 0 0 / .4); }
+.mobile-editor-sheet { --mobile-sheet-top: calc(200px + env(safe-area-inset-top, 0px)); position: fixed; transform: none; display: flex; flex-direction: column; gap: 0; padding: 0 0 env(safe-area-inset-bottom, 0px); border: 0; border-radius: 14px 14px 0 0; background: #1c1d21; color: #e8e9ec; font: 14px -apple-system, 'SF Pro Text', Inter, system-ui, sans-serif; letter-spacing: normal; outline: none; box-shadow: 0 -10px 30px rgb(0 0 0 / .4); }
+/* Anchoring/sizing must beat DialogContent's centered-dialog utilities
+   (left-1/2 top-1/2 w-full max-w-lg [translate:-50%_-50%]) regardless of
+   stylesheet order, hence [data-state] (0,2,0). `transform: none` above
+   does NOT reset the independent `translate` property — without
+   `translate: none` every sheet shifted left by half its width and up by
+   half its height, pushing the heading/Close off-screen. Height is capped
+   at the space below --mobile-sheet-top (<=100dvh) and the ScrollArea body
+   scrolls internally; overflow-y here is only a fallback. Landscape
+   (.editor-phone-landscape, (0,3,0) via :root:has) still overrides
+   inset/width/max-width for the right-side sheet. */
+.mobile-editor-sheet[data-state] { inset: var(--mobile-sheet-top) auto 0 12px; translate: none; width: min(calc(100vw - 24px), 32rem); max-width: calc(100vw - 24px); height: auto; max-height: calc(100dvh - var(--mobile-sheet-top)); overflow-y: auto; overscroll-behavior: contain; }
 .mobile-editor-sheet .mobile-sheet-grabber { flex-shrink: 0; display: flex; justify-content: center; padding-top: 8px; }
 .mobile-sheet-grabber > span { width: 36px; height: 5px; border-radius: 3px; background: #4a4d55; }
-.mobile-editor-sheet .mobile-sheet-heading { display: flex; align-items: center; justify-content: center; position: relative; padding: 8px 16px 12px; flex-shrink: 0; }
+.mobile-editor-sheet .mobile-sheet-heading { display: flex; align-items: center; justify-content: center; position: sticky; top: 0; z-index: 2; background: inherit; padding: 8px 16px 12px; flex-shrink: 0; }
 .mobile-sheet-heading > h2 { margin: 0; font-size: 17px; font-weight: 600; line-height: normal; letter-spacing: normal; }
 .mobile-editor-sheet .mobile-sheet-heading > button { position: absolute; right: 16px; top: 6px; height: 32px; min-height: 32px; min-width: 0; padding: 0; border: 0; border-radius: 4px; font-family: inherit; font-size: 16px; font-weight: 600; line-height: normal; color: #2bd49a; background: transparent; }
 .mobile-sheet-scroll { flex: 1; min-height: 0; overscroll-behavior: contain; }

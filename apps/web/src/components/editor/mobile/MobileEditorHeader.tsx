@@ -9,8 +9,8 @@ import { MobileEditorIcon } from "./MobileEditorIcon";
 import { useT } from "@openreel/i18n/react";
 import { translateNow } from "@openreel/i18n/translate";
 
-export function MobileEditorHeader({onAI, onExport, menu, exportControl, exportLabel = "Export", exportDisabled = false}: {
-  onAI: () => void; onExport: () => void; menu: ReactNode; exportControl?: ReactNode; exportLabel?: string; exportDisabled?: boolean;
+export function MobileEditorHeader({onAI, onExport, menu, exportControl, queueControl, exportLabel = "Export", exportDisabled = false}: {
+  onAI: () => void; onExport: () => void; menu: ReactNode; exportControl?: ReactNode; queueControl?: ReactNode; exportLabel?: string; exportDisabled?: boolean;
 }) {
   const t = useT();
   const project = useProjectStore(state => state.project);
@@ -30,6 +30,7 @@ export function MobileEditorHeader({onAI, onExport, menu, exportControl, exportL
       <ProjectSwitcher menuContent={menu} trigger={<Button variant="ghost" aria-label={t("Project menu")} className="mobile-editor-title-button"><strong>{project.name}</strong><span>{Math.min(project.settings.width, project.settings.height)}p · {project.settings.frameRate} {t("fps ·")} <WorkspaceSaveStatus/></span></Button>}/>
     </div>
     <Button className="mobile-editor-ai" aria-label={t("AI assist")} onClick={onAI}><MobileEditorIcon name="sparkle" size={15}/>AI</Button>
+    {queueControl}
     {exportControl ?? <Button className="mobile-editor-export" disabled={exportDisabled} onClick={onExport}>{exportLabel}</Button>}
   </div>;
 }

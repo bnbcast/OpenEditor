@@ -5,7 +5,7 @@ import { MobileProjectHome } from "./MobileProjectHome";
 const mocks = vi.hoisted(() => ({
   check: vi.fn(), on: vi.fn(), off: vi.fn(), navigate: vi.fn(), error: vi.fn(),
   forceSave: vi.fn(), createNewProject: vi.fn(), recoverFromAutoSave: vi.fn(), importMedia: vi.fn(),
-  openModal: vi.fn(), panel: vi.fn(), section: vi.fn(), settings: vi.fn(),
+  openModal: vi.fn(), panel: vi.fn(), section: vi.fn(), settings: vi.fn(), markFormatChosen: vi.fn(),
   state: { hasOpenProject: true, project: { id: "current" } },
 }));
 vi.mock("../../services/auto-save", () => ({ checkForRecovery: mocks.check, autoSaveManager: {on: mocks.on, off: mocks.off} }));
@@ -13,6 +13,7 @@ vi.mock("../../services/project-preview-cache", () => ({ getProjectPreview: vi.f
 vi.mock("../../stores/project-store", () => ({ useProjectStore: { getState: () => ({...mocks.state, forceSave: mocks.forceSave, createNewProject: mocks.createNewProject, recoverFromAutoSave: mocks.recoverFromAutoSave, importMedia: mocks.importMedia}) } }));
 vi.mock("../../stores/ui-store", () => ({ useUIStore: {getState: () => ({openModal: mocks.openModal, setPanelVisible: mocks.panel, exportState: {isExporting:false}})} }));
 vi.mock("../../stores/editor-workspace-store", () => ({ useEditorWorkspaceStore: {getState: () => ({setSection: mocks.section})} }));
+vi.mock("../../stores/onboarding-store", () => ({ useOnboardingStore: {getState: () => ({markFormatChosen: mocks.markFormatChosen})} }));
 vi.mock("../../stores/settings-store", () => ({ useSettingsStore: Object.assign((select: (state: {settingsOpen: boolean}) => unknown) => select({settingsOpen: false}), {getState: () => ({openSettings: mocks.settings})}) }));
 vi.mock("../../hooks/use-router", () => ({ useRouter: () => ({navigate: mocks.navigate}) }));
 vi.mock("../../stores/notification-store", () => ({ toast: {error: mocks.error} }));
@@ -80,7 +81,8 @@ describe("mobile Projects", () => {
     expect(mocks.navigate).not.toHaveBeenCalled();
   });
 
-  it("retains all three empty formats and saves current work before creating one", async () => {
+  it("retains all three empty formats, saves current work, creates one and marks its format chosen", async () => {
+    mocks.createNewProject.mockImplementationOnce(() => { mocks.state.project.id = "created-project"; });
     render(<MobileProjectHome/>);
     fireEvent.keyDown(screen.getByRole("button", {name: /New project Pick/}), {key: "ArrowDown", code: "ArrowDown"});
     const vertical = await screen.findByRole("menuitem", {name: "Start empty · Vertical · 9:16"});
@@ -89,7 +91,11 @@ describe("mobile Projects", () => {
     fireEvent.click(vertical);
     await waitFor(() => expect(mocks.createNewProject).toHaveBeenCalledWith("New Project", {width: 1080, height: 1920, frameRate: 30}));
     expect(mocks.forceSave.mock.invocationCallOrder[0]).toBeLessThan(mocks.createNewProject.mock.invocationCallOrder[0]);
+    // EmptyProjectStart hides only for the project whose format was marked chosen.
+    expect(mocks.markFormatChosen).toHaveBeenCalledWith("created-project");
+    expect(mocks.createNewProject.mock.invocationCallOrder[0]).toBeLessThan(mocks.markFormatChosen.mock.invocationCallOrder[0]);
     expect(mocks.section).toHaveBeenCalledWith("media");
+    expect(mocks.navigate).toHaveBeenCalledWith("editor");
   });
 
   it("keeps picker cancellation harmless and stops queued imports after a project switch", async () => {

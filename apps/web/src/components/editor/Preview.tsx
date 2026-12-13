@@ -158,6 +158,7 @@ import { snapCanvasPosition } from "./preview/canvas-snapping";
 import { textSelectionLayout } from "./preview/text-selection-layout";
 import { previewFrameSize as fitPreviewFrame, previewViewportSize } from "./preview/preview-frame-layout";
 import { PreviewTransformControls } from "./preview/PreviewTransformControls";
+import { listenTimelineGesture, useTimelineTouchGesture } from "./timeline/touch-gestures";
 import { TextInPlaceEditor } from "./preview/TextInPlaceEditor";
 import { MaskPenButton } from "./preview/MaskPenButton";
 import { ObjectMaskButton } from "./preview/ObjectMaskButton";
@@ -1200,6 +1201,7 @@ export const Preview: React.FC = () => {
     "clip" | "text-clip" | "shape-clip" | null
   >(null);
   const interactionTargetIdRef = useRef<string | null>(null);
+  const previewTouchGesture = useTimelineTouchGesture();
   // Text clip being edited in place on the monitor (double-click a title).
   const [editingTextClipId, setEditingTextClipId] = useState<string | null>(null);
 
@@ -7943,7 +7945,7 @@ export const Preview: React.FC = () => {
       e.preventDefault();
 
       const clip = selectedClip || clipAtPlayhead;
-      if (!clip) return;
+      if (!clip) return false;
 
       const transform = clip.transform || {
         position: { x: 0, y: 0 },
@@ -7977,7 +7979,7 @@ export const Preview: React.FC = () => {
       e.preventDefault();
 
       const clip = selectedClip || clipAtPlayhead;
-      if (!clip) return;
+      if (!clip) return false;
 
       const transform = clip.transform || {
         position: { x: 0, y: 0 },
@@ -8009,7 +8011,7 @@ export const Preview: React.FC = () => {
       e.stopPropagation();
       e.preventDefault();
 
-      if (!activeTextClip) return;
+      if (!activeTextClip) return false;
 
       const { transform } = activeTextClip;
 
@@ -8037,7 +8039,7 @@ export const Preview: React.FC = () => {
       e.stopPropagation();
       e.preventDefault();
 
-      if (!activeTextClip) return;
+      if (!activeTextClip) return false;
 
       const { transform } = activeTextClip;
 
@@ -8066,7 +8068,7 @@ export const Preview: React.FC = () => {
       e.stopPropagation();
       e.preventDefault();
 
-      if (!activeShapeClip) return;
+      if (!activeShapeClip) return false;
 
       const { transform } = activeShapeClip;
 
@@ -8094,7 +8096,7 @@ export const Preview: React.FC = () => {
       e.stopPropagation();
       e.preventDefault();
 
-      if (!activeShapeClip) return;
+      if (!activeShapeClip) return false;
 
       const { transform } = activeShapeClip;
 
@@ -8145,7 +8147,7 @@ export const Preview: React.FC = () => {
   );
 
   const handleMouseMove = useCallback(
-    (e: React.MouseEvent) => {
+    (e: MouseEvent) => {
       if (interactionMode === "none" || !interactionStartRef.current) return;
 
       if (
@@ -8580,50 +8582,21 @@ export const Preview: React.FC = () => {
 
   useEffect(() => {
     if (interactionMode !== "none") {
-      const handleGlobalMouseUp = () => {
-        flushOverlayTransform();
-        let transformCommit: ReturnType<
-          typeof updateClipTransform
-        > | null = null;
-        if (pendingTransformRef.current) {
-          transformCommit = updateClipTransform(
-            pendingTransformRef.current.clipId,
-            pendingTransformRef.current.transform,
-          );
-          pendingTransformRef.current = null;
-        }
-        finishCanvasGesture();
-        if (rafIdRef.current) {
-          cancelAnimationFrame(rafIdRef.current);
-          rafIdRef.current = null;
-        }
-
-        const wasInteracting = isInteractingRef.current;
-        isInteractingRef.current = false;
-        setInteractionMode("none");
-        setActiveHandle(null);
-        interactionStartRef.current = null;
-        setLiveTransform(null);
-
-        if (wasInteracting) {
-          if (transformCommit) {
-            void transformCommit.then(() =>
-              requestPausedFrameRef.current(useTimelineStore.getState().playheadPosition),
-            );
-          } else {
-            requestPausedFrameRef.current(useTimelineStore.getState().playheadPosition);
-          }
-        }
-      };
-
-      window.addEventListener("mouseup", handleGlobalMouseUp);
-      return () => window.removeEventListener("mouseup", handleGlobalMouseUp);
+      // No explicit cancel handler: listenTimelineGesture defaults cancel to
+      // `end`, so a pointercancel commits exactly like mouseup did before
+      // (parity with the previous mouseup/bridge path). A true rollback
+      // would need a dedicated parent onCancel (tracked separately).
+      return listenTimelineGesture(
+        previewTouchGesture.pointerId,
+        handleMouseMove,
+        handleMouseUp,
+      );
     }
   }, [
     interactionMode,
-    updateClipTransform,
-    flushOverlayTransform,
-    finishCanvasGesture,
+    handleMouseMove,
+    handleMouseUp,
+    previewTouchGesture.pointerId,
   ]);
 
   const handleSkipBack = useCallback(() => {
@@ -8946,8 +8919,6 @@ export const Preview: React.FC = () => {
           isMaximized || isFullscreen ? "p-0" : "p-[18px]"
         } ${zoomLevel > 1 ? "overflow-auto" : ""}`}
         data-preview-zoomed={zoomLevel > 1}
-        onMouseMove={interactionMode !== "none" ? handleMouseMove : undefined}
-        onMouseUp={handleMouseUp}
       >
         <div className="workspace-preview-meta"><span>{settings.width}×{settings.height} · {Math.round(previewFrameSize.width / programWidth * 100)}%</span><span>{previewLabelAt(previewLabelIndex, playheadPosition)}</span></div>
         <EmptyProjectStart />
@@ -9104,6 +9075,7 @@ export const Preview: React.FC = () => {
             <div data-video-transform-handles className="absolute pointer-events-none"
               style={{ left: clipBounds.x, top: clipBounds.y, width: clipBounds.width, height: clipBounds.height }}>
               <PreviewTransformControls kind="clip" aspectLocked={lockAspectRatio}
+                touchGesture={previewTouchGesture}
                 onToggleAspect={() => setLockAspectRatio(value => !value)}
                 onMove={handleClipMouseDown} onResize={handleHandleMouseDown}
                 onFocusCanvas={() => containerRef.current?.focus({ preventScroll: true })} />
@@ -9128,6 +9100,7 @@ export const Preview: React.FC = () => {
                   }} />
               )}
               <PreviewTransformControls kind="text" aspectLocked={lockAspectRatio}
+                touchGesture={previewTouchGesture}
                 onToggleAspect={() => setLockAspectRatio(value => !value)}
                 onMove={handleTextClipMouseDown} onResize={handleTextHandleMouseDown}
                 onFocusCanvas={() => containerRef.current?.focus({ preventScroll: true })}
@@ -9166,6 +9139,7 @@ export const Preview: React.FC = () => {
             <div data-shape-transform-handles className="absolute pointer-events-none"
               style={{ left: shapeClipBounds.x, top: shapeClipBounds.y, width: shapeClipBounds.width, height: shapeClipBounds.height }}>
               <PreviewTransformControls kind="graphic" aspectLocked={lockAspectRatio}
+                touchGesture={previewTouchGesture}
                 onToggleAspect={() => setLockAspectRatio(value => !value)}
                 onMove={handleShapeClipMouseDown} onResize={handleShapeHandleMouseDown}
                 onFocusCanvas={() => containerRef.current?.focus({ preventScroll: true })}

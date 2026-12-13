@@ -23,6 +23,7 @@ import { useProjectStore } from "../../stores/project-store";
 import { useTimelineStore } from "../../stores/timeline-store";
 import { mimeForExt, extForFormat } from "../export-runner";
 import { NativeFFmpegBackend } from "../native-ffmpeg-backend";
+import { createTauriBackendIfTauri } from "../tauri-export-backend";
 import { renderCacheService } from "../render-cache-service";
 import { createBrowserOutputSink } from "./export-queue-storage";
 import { ParallelExportCancelled, cancelParallelExport, tryParallelSegmentExport } from "./parallel-segment-export";
@@ -87,6 +88,12 @@ export type EncoderPreference = "prefer-hardware" | "prefer-software";
 
 const webCodecsFactoryFor = (settings: VideoExportSettings, clamp: boolean, encoder: EncoderPreference = "prefer-hardware") => {
   const videoCodec = settings.codec === "h265" ? "hevc" : "avc";
+  // Native fallback when WebCodecs/mediabunny is unavailable; Tauri-aware
+  // (T52, T44 pattern): a Tauri shell gets TauriFFmpegBackend, Electron gets
+  // NativeFFmpegBackend unchanged (factory returns null off-Tauri).
+  const resolveOutputPath = () => (window as { __openreelExportPath?: string }).__openreelExportPath ?? "";
+  const nativeBackend = () =>
+    createTauriBackendIfTauri(resolveOutputPath) ?? new NativeFFmpegBackend(resolveOutputPath);
   return (mediabunny: unknown) =>
     mediabunny
       ? new WebCodecsBackend(mediabunny as ConstructorParameters<typeof WebCodecsBackend>[0], {
@@ -96,12 +103,16 @@ const webCodecsFactoryFor = (settings: VideoExportSettings, clamp: boolean, enco
           videoCodecs: [videoCodec],
           clampResolution: clamp,
         })
-      : new NativeFFmpegBackend(() => (window as { __openreelExportPath?: string }).__openreelExportPath ?? "");
+      : nativeBackend();
 };
+
+/** Whether any caption track asks to be embedded (subtitle or CEA-608) rather than left out of the container. */
+const requestsEmbeddedCaptions = (settings: VideoExportSettings): boolean =>
+  settings.captions?.tracks.some((track) => track.embedded !== "none") ?? false;
 
 /** Whether a desktop export is encoded by the ffmpeg sidecar (the only encode parallel segments use) rather than by WebCodecs. */
 const usesNativeEncoder = (settings: VideoExportSettings): boolean =>
-  desktopExportRequiresNativeEncoder(settings) || settings.encodeMode === "smallest" || settings.codec === "av1" || encoderChoiceForcesNative(settings.encoderChoice, settings.codec);
+  desktopExportRequiresNativeEncoder(settings) || settings.encodeMode === "smallest" || settings.codec === "av1" || encoderChoiceForcesNative(settings.encoderChoice, settings.codec) || requestsEmbeddedCaptions(settings);
 
 async function runParallelIfPossible(job: ExportJob, project: Project, settings: VideoExportSettings, ext: string, hooks: RunJobHooks): Promise<RunJobResult | null> {
   const fs = window.openreel!.fs;
@@ -180,7 +191,8 @@ async function runExportJobWith(engine: ExportEngine, job: ExportJob, project: P
 
   // Desktop: render the timeline in parallel segments in hidden worker windows when it is safe. Frames taken from the
   // preview cache, or an encode that is not the native one, keep the serial path (so parallel and serial agree).
-  if (desktop && !frameSource && usesNativeEncoder(settings)) {
+  // Embedded captions are written by one encode, so they also keep the serial (native) path.
+  if (desktop && !frameSource && usesNativeEncoder(settings) && !requestsEmbeddedCaptions(settings)) {
     const parallel = await runParallelIfPossible(job, project, settings, ext, hooks);
     if (parallel) return parallel;
     checkCancelled();
@@ -196,14 +208,21 @@ async function runExportJobWith(engine: ExportEngine, job: ExportJob, project: P
     const path = await fs.tempFilePath(ext, true);
     const native = usesNativeEncoder(settings);
     (window as { __openreelExportPath?: string }).__openreelExportPath = path;
+    // Tauri-aware native factory (T52, T44 pattern): a Tauri shell gets
+    // TauriFFmpegBackend writing to this job's temp path, Electron keeps
+    // NativeFFmpegBackend unchanged. Used for the native encode and as the
+    // restore factory afterwards, so both sites stay in step.
+    const resolveOutputPath = () => path;
+    const nativeBackendFactory = () =>
+      createTauriBackendIfTauri(resolveOutputPath) ?? new NativeFFmpegBackend(resolveOutputPath);
     if (native) {
-      setEncoderBackendFactory(() => new NativeFFmpegBackend(() => path));
+      setEncoderBackendFactory(nativeBackendFactory);
       writable = NOOP_WRITABLE;
     } else {
       setEncoderBackendFactory(webCodecsFactoryFor(settings, false, encoder));
       writable = await createDiskWritable(path);
     }
-    restoreFactory = () => setEncoderBackendFactory(() => new NativeFFmpegBackend(() => path));
+    restoreFactory = () => setEncoderBackendFactory(nativeBackendFactory);
     finish = async () => ({ filename: job.outputName, bytes: 0, storage: "disk", path });
     discard = async () => {
       await fs.releaseTemp?.(path).catch(() => undefined);

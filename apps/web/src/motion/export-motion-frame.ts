@@ -1,5 +1,6 @@
 import type {
   Clip,
+  EncoderBackend,
   ExportProgress,
   ExportResult,
   MediaItem,
@@ -27,6 +28,7 @@ import {
 } from "../services/export-runner";
 import { createWebMotionAssetResolver } from "./motion-asset-resolver";
 import { NativeFFmpegBackend } from "../services/native-ffmpeg-backend";
+import { createTauriBackendIfTauri } from "../services/tauri-export-backend";
 import { createStoredZip, type ZipStoreEntry } from "./zip-store";
 
 interface RenderMotionCompositionFrameToDataUrlOptions {
@@ -309,6 +311,32 @@ function getDesktopAuroraSequenceBridge() {
   return bridge;
 }
 
+/**
+ * Tauri gate (T31 caveat): the Tauri shim exposes the aurora session methods
+ * but no `aurora.probe` (see desktop/tauri-bridge.ts), and the Rust
+ * `aurora_*` commands reject unavailable — so in a Tauri shell a missing,
+ * rejecting, or `available !== true` probe must not select the native
+ * Aurora candidate; the generic engine path is used instead. Off-Tauri
+ * (Electron/web) availability is unchanged: always true here, and the
+ * existing bridge/candidate checks above decide.
+ */
+async function isNativeAuroraAvailable(): Promise<boolean> {
+  const openreel = window.openreel as unknown as
+    | {
+        __tauri?: unknown;
+        aurora?: { probe?: () => Promise<{ available?: unknown } | null> };
+      }
+    | undefined;
+  if (openreel?.__tauri !== true) return true;
+  const probe = openreel.aurora?.probe;
+  if (typeof probe !== "function") return false;
+  try {
+    return (await probe())?.available === true;
+  } catch {
+    return false;
+  }
+}
+
 function isNativeAuroraSceneLayerCompatible(
   composition: MotionComposition,
   layer: NativeAuroraSceneLayer,
@@ -413,7 +441,9 @@ async function prepareNativeAuroraOutputPath(
 
 async function encodeMotionSceneAudioToNativeBackend(
   project: Project,
-  backend: NativeFFmpegBackend,
+  // Only addAudioBuffer is used here, which both the Electron
+  // NativeFFmpegBackend and the Tauri backend implement.
+  backend: Pick<EncoderBackend, "addAudioBuffer">,
   totalFrames: number,
   onProgress?: (progress: ExportProgress) => void,
 ): Promise<void> {
@@ -482,9 +512,18 @@ async function exportMotionCompositionSceneWithNativeAurora(
     1,
     Math.ceil(composition.duration * composition.frameRate),
   );
-  const backend = new NativeFFmpegBackend(
-    () => (window as { __openreelExportPath?: string }).__openreelExportPath ?? "",
-  );
+  // Tauri-aware (T52, T44 pattern): a Tauri shell gets TauriFFmpegBackend
+  // (invoke pipe transport; this Aurora path only reaches here in Tauri when
+  // the T31 probe gate reports available, and the Tauri subset supports the
+  // SDR MP4 default argv -- other formats reject unsupported there instead
+  // of waiting on a MessagePort Tauri never transfers). Electron gets null
+  // -> NativeFFmpegBackend unchanged. No buildArgs/options were passed here,
+  // so none are forwarded.
+  const resolveOutputPath = () =>
+    (window as { __openreelExportPath?: string }).__openreelExportPath ?? "";
+  const backend =
+    createTauriBackendIfTauri(resolveOutputPath) ??
+    new NativeFFmpegBackend(resolveOutputPath);
   const requestedSessionId = `aurora-export-${composition.id}-${Math.random()
     .toString(36)
     .slice(2, 10)}`;
@@ -679,7 +718,9 @@ export async function exportMotionCompositionScene({
     encodedFormat,
     scale,
   );
-  const nativeCandidate = resolveNativeAuroraExportCandidate(project, composition);
+  const syncNativeCandidate = resolveNativeAuroraExportCandidate(project, composition);
+  const nativeCandidate =
+    syncNativeCandidate && (await isNativeAuroraAvailable()) ? syncNativeCandidate : null;
   if (nativeCandidate) {
     return exportMotionCompositionSceneWithNativeAurora(
       composition,

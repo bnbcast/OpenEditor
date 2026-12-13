@@ -21,6 +21,7 @@ import {
 import type { OpenReelIngestBridge, OpenReelIngestProject, OpenReelProxyJob } from "../types/global";
 import { previewProxyCache } from "../stores/preview-proxy-store";
 import { useProjectStore } from "../stores/project-store";
+import { grantAssetAccessForDirectory, grantAssetAccessForPath } from "../desktop/tauri-asset";
 import { toast } from "../stores/notification-store";
 import { rememberNativePath } from "./native-decode";
 import { projectManager } from "./project-manager";
@@ -129,6 +130,8 @@ export async function refreshFolders(): Promise<void> {
   if (!api) return;
   try {
     const folders = await api.resolveFolders(ingestProject());
+    void grantAssetAccessForDirectory(folders.proxyDir);
+    void grantAssetAccessForDirectory(folders.mediaDir);
     patchState({ folders: { proxyDir: folders.proxyDir, mediaDir: folders.mediaDir, projectSaved: folders.projectSaved } });
   } catch {
     patchState({ folders: null });
@@ -487,6 +490,7 @@ export async function loadDesktopProxy(item: MediaItem): Promise<"ready" | "exte
       return "external";
     }
     if (known?.exists && known.previewable && known.path === ref.path && previewProxyCache.store.getState().entries[item.id]?.status === "ready") return "ready";
+    void grantAssetAccessForPath(playPath);
     const bytes = await api.readProxy(playPath);
     const blob = new Blob([bytes], { type: mimeFor(playPath) });
     const meta = await getMediaEngine().extractMetadata(blob);
@@ -585,6 +589,7 @@ async function fileFromPath(path: string, item: MediaItem): Promise<File> {
   const stat = await api.stat([path]);
   if (!stat[path]?.exists) throw new Error("The file is gone.");
   if (stat[path].size > MAX_RELINK_BYTES) throw new Error("The file is too large to reconnect from here. Use Replace asset and pick it with the file chooser.");
+  void grantAssetAccessForPath(path);
   const bytes = await window.openreel!.fs.readFileBytes(path);
   const name = item.sourceFile?.name ?? fileBaseName(path);
   const file = new File([bytes], name, { type: mediaMimeFor(name), lastModified: item.sourceFile?.lastModified ?? Date.now() });

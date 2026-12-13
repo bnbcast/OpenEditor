@@ -20,6 +20,7 @@ import { runStillExport, type StillExportRequest } from "../still-export";
 import { runExportJob } from "../export-queue/export-queue-runner";
 import { buildVideoExportSettings, type VideoExportRequest } from "./export-options";
 import { NativeFFmpegBackend } from "../native-ffmpeg-backend";
+import { createTauriBackendIfTauri } from "../tauri-export-backend";
 import { createMemoryWritable } from "../memory-writable";
 import { renderMotionCompositionFrameToDataUrl } from "../../motion/export-motion-frame";
 
@@ -134,8 +135,14 @@ function sanitizeName(name: string | undefined): string {
 }
 
 function nativeBackendFactory() {
-  return new NativeFFmpegBackend(
-    () => (window as { __openreelExportPath?: string }).__openreelExportPath ?? "",
+  // Tauri-aware (T52, T44 pattern): a Tauri shell gets TauriFFmpegBackend
+  // (invoke pipe transport, T43 Rust argv builder by default), Electron gets
+  // null -> NativeFFmpegBackend unchanged.
+  const resolveOutputPath = () =>
+    (window as { __openreelExportPath?: string }).__openreelExportPath ?? "";
+  return (
+    createTauriBackendIfTauri(resolveOutputPath) ??
+    new NativeFFmpegBackend(resolveOutputPath)
   );
 }
 

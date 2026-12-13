@@ -13,6 +13,7 @@ import {
   getShareDownloadUrl,
   formatExpiresIn,
   isShareExpired,
+  ShareUnavailableError,
   type ShareInfo,
 } from "../services/share-service";
 import { useT } from "@openreel/i18n/react";
@@ -23,11 +24,40 @@ interface SharePageProps {
 
 type PageStatus = "loading" | "ready" | "expired" | "not-found" | "error";
 
+/**
+ * Infrastructure failures while looking a share up: the typed
+ * ShareUnavailableError from share-service, plus raw network (TypeError)
+ * and JSON parse (SyntaxError) failures from fetch/response.json() that
+ * must never be shown verbatim. The name check covers a mocked/cross-realm
+ * copy of the error class.
+ */
+function isUnavailableShareError(err: unknown): boolean {
+  if (err instanceof ShareUnavailableError) {
+    return true;
+  }
+  if (!(err instanceof Error)) {
+    return false;
+  }
+  if (
+    err.name === "ShareUnavailableError" ||
+    err instanceof TypeError ||
+    err instanceof SyntaxError
+  ) {
+    return true;
+  }
+  // Fetch/parse failure wording varies by engine and is sometimes surfaced
+  // as a plain Error; those are infrastructure failures too, not copy.
+  return /failed to fetch|networkerror|network request failed|load failed|unexpected token|not valid json|failed to get share info/i.test(
+    err.message,
+  );
+}
+
 export const SharePage: React.FC<SharePageProps> = ({ shareId }) => {
   const t = useT();
   const [status, setStatus] = useState<PageStatus>("loading");
   const [shareInfo, setShareInfo] = useState<ShareInfo | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [isShareUnavailable, setIsShareUnavailable] = useState(false);
 
   useEffect(() => {
     const loadShareInfo = async () => {
@@ -46,9 +76,15 @@ export const SharePage: React.FC<SharePageProps> = ({ shareId }) => {
         setShareInfo(info);
         setStatus("ready");
       } catch (err) {
-        if (err instanceof Error && err.message.includes("expired")) {
+        if (isUnavailableShareError(err)) {
+          setIsShareUnavailable(true);
+          setError(null);
+          setStatus("error");
+        } else if (err instanceof Error && err.message.includes("expired")) {
+          setIsShareUnavailable(false);
           setStatus("expired");
         } else {
+          setIsShareUnavailable(false);
           setError(err instanceof Error ? err.message : "Failed to load share");
           setStatus("error");
         }
@@ -142,7 +178,9 @@ export const SharePage: React.FC<SharePageProps> = ({ shareId }) => {
           <div>
             <span className="font-bold text-2xl text-text-primary">{t("Error")}</span>
             <span className="text-[12px] leading-5 font-normal text-text-muted mt-2">
-              {error || t("Something went wrong")}
+              {isShareUnavailable
+                ? t("Sharing is not available on this deployment/server.")
+                : error || t("Something went wrong")}
             </span>
           </div>
           <Button onClick={() => window.location.reload()} type="button" aria-label={t("Try Again")} className="min-w-0 justify-center outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50 h-10 text-[13px] inline-flex items-center gap-2 px-6 py-3 bg-primary hover:bg-primary-hover text-white font-bold rounded-lg transition-colors">

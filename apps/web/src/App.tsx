@@ -186,6 +186,12 @@ function App() {
             return;
           // The New project flow finished: retire onboarding now, not before it could be cancelled.
           if (isDesktopRuntime()) useOnboardingStore.getState().skip("user");
+          // Explicit dimensions in the URL are a chosen format: mark it so the
+          // editor preview doesn't re-ask (bare #/new intentionally still asks).
+          if (parsedDimensions) {
+            const createdId = useProjectStore.getState().project?.id;
+            if (createdId) useOnboardingStore.getState().markFormatChosen(createdId);
+          }
           navigate("editor");
         } catch (error) {
           if (

@@ -525,7 +525,7 @@ export function useAutoCaptions({ clipId, clipIds, sourceTrackId, sourceLabel, m
     selectedStyle, setSelectedStyle: (value: string) => { if (!busyRef.current) { setSelectedStyle(value); onStyleChange?.(value); } },
     selectedModel, handleModelChange, handlePrepareModel, handleTranscribe, handleAddToTimeline,
     modelStatus, segments, error, canTranscribe, referenceTextStyle, referenceStyles, highlightWords, setHighlightWords, removeFillers, setRemoveFillers, cancel,
-    sourceCount: sources.length,
+    sourceCount: sources.length, maxWordsPerLine,
     sourceName: ownerRef.current
       ? ownerRef.current.sourceLabel ?? (ownerRef.current.sources.length === 1 ? ownerRef.current.sources[0].media.name : `${ownerRef.current.sources.length} audio clips`)
       : sourceLabel ?? (sources.length === 1 ? sources[0].media.name : sources.length ? `${sources.length} audio clips` : undefined),

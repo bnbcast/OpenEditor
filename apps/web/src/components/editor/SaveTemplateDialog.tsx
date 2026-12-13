@@ -33,6 +33,7 @@ import {
 import { TEMPLATE_CATEGORIES, type TemplateCategory } from "@openreel/core";
 import { useProjectStore } from "../../stores/project-store";
 import { saveProjectTemplate } from "../../services/project-templates";
+import { CLOUD_URL_CONFIGURED } from "../../config/api-endpoints";
 import { useT } from "@openreel/i18n/react";
 
 interface SaveTemplateDialogProps {
@@ -62,7 +63,7 @@ export function SaveTemplateDialog({
   const [category, setCategory] = useState<TemplateCategory>("custom");
   const [tags, setTags] = useState("");
   const [author, setAuthor] = useState("");
-  const [location, setLocation] = useState<"local" | "cloud">("cloud");
+  const [location, setLocation] = useState<"local" | "cloud">(CLOUD_URL_CONFIGURED ? "cloud" : "local");
   const [phase, setPhase] = useState<Phase>("idle");
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState(false);

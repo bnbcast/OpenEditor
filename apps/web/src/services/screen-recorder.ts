@@ -90,20 +90,28 @@ export class ScreenRecorderService {
 
   async requestPermissions(
     options: RecordingOptions,
-  ): Promise<{ screenStream: MediaStream; webcamStream?: MediaStream }> {
-    const resolution = RESOLUTION_MAP[options.video.resolution];
+    opts: { screen?: boolean } = {},
+  ): Promise<{
+    screenStream: MediaStream | null;
+    webcamStream?: MediaStream;
+  }> {
+    if (opts.screen ?? true) {
+      const resolution = RESOLUTION_MAP[options.video.resolution];
 
-    const displayMediaOptions = {
-      video: {
-        width: { ideal: resolution.width },
-        height: { ideal: resolution.height },
-        frameRate: { ideal: options.video.frameRate },
-      },
-      audio: options.audio.systemAudio,
-    };
+      const displayMediaOptions = {
+        video: {
+          width: { ideal: resolution.width },
+          height: { ideal: resolution.height },
+          frameRate: { ideal: options.video.frameRate },
+        },
+        audio: options.audio.systemAudio,
+      };
 
-    this.screenStream =
-      await navigator.mediaDevices.getDisplayMedia(displayMediaOptions);
+      this.screenStream =
+        await navigator.mediaDevices.getDisplayMedia(displayMediaOptions);
+    } else {
+      this.screenStream = null;
+    }
 
     if (options.audio.microphone) {
       try {
@@ -385,7 +393,11 @@ export class ScreenRecorderService {
     const hasMediaRecorder = typeof MediaRecorder !== "undefined";
     const supportsWebm =
       hasMediaRecorder && MediaRecorder.isTypeSupported("video/webm");
-    return hasDisplayMedia && supportsWebm;
+    // WebView2/Tauri (and Safari) may only support mp4 MediaRecorder
+    // output; getBestMimeType() already falls back to it after webm.
+    const supportsMp4 =
+      hasMediaRecorder && MediaRecorder.isTypeSupported("video/mp4");
+    return hasDisplayMedia && (supportsWebm || supportsMp4);
   }
 
   static getSupportedFeatures(): {

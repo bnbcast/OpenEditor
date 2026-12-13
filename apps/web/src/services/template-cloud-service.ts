@@ -4,7 +4,7 @@ import type {
   ScriptableTemplate,
 } from "@openreel/core";
 
-import { OPENREEL_CLOUD_URL } from "../config/api-endpoints";
+import { CLOUD_URL_CONFIGURED, OPENREEL_CLOUD_URL } from "../config/api-endpoints";
 
 const CLOUD_API_URL = OPENREEL_CLOUD_URL;
 
@@ -20,8 +20,13 @@ export class TemplateCloudService {
   }
 
   async listTemplates(): Promise<CloudTemplate[]> {
+    // Unconfigured cloud (default): skip the network entirely instead of
+    // fetching localhost on every panel open (console noise / APK dead end).
+    if (!CLOUD_URL_CONFIGURED && this.apiUrl === CLOUD_API_URL) return [];
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
     try {
-      const response = await fetch(`${this.apiUrl}/templates`);
+      const response = await fetch(`${this.apiUrl}/templates`, { signal: controller.signal });
       if (!response.ok) {
         throw new Error(`HTTP error! status: ${response.status}`);
       }
@@ -30,6 +35,8 @@ export class TemplateCloudService {
     } catch (error) {
       console.error("Failed to list templates from cloud:", error);
       return [];
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -134,6 +141,7 @@ export class TemplateCloudService {
   async listScriptableTemplates(
     options: { signal?: AbortSignal } = {},
   ): Promise<ScriptableTemplate[]> {
+    if (!CLOUD_URL_CONFIGURED && this.apiUrl === CLOUD_API_URL) return [];
     try {
       const response = await fetch(`${this.apiUrl}/templates/scriptable`, {
         signal: options.signal,

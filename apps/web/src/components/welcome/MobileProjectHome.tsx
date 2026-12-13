@@ -14,10 +14,12 @@ import { useProjectStore } from "../../stores/project-store";
 import { useUIStore } from "../../stores/ui-store";
 import { useSettingsStore } from "../../stores/settings-store";
 import { useEditorWorkspaceStore } from "../../stores/editor-workspace-store";
+import { useOnboardingStore } from "../../stores/onboarding-store";
 import { useRouter } from "../../hooks/use-router";
+import { usePhoneEditor } from "../../hooks/usePhoneEditor";
 import { toast } from "../../stores/notification-store";
 import { isNativeMobile } from "../../native/capacitor-bridge";
-import { pickMediaFiles } from "../../native/media-picker";
+import { pickMediaFiles, MEDIA_FILE_ACCEPT } from "../../native/media-picker";
 import "./mobile-project-home.css";
 
 const TemplateGallery = lazy(() => import("./TemplateGallery").then(m => ({ default: m.TemplateGallery })));
@@ -62,6 +64,11 @@ export function MobileProjectHome({ initialTab }: { initialTab?: "templates" | "
   const { navigate } = useRouter();
   const settingsOpen = useSettingsStore(s => s.settingsOpen);
   const android = /Android/i.test(navigator.userAgent);
+  const nativeMobile = isNativeMobile();
+  const phone = usePhoneEditor();
+  // TourHost renders null on the phone editor and in the native shell, so
+  // the Learn-tab tour button would navigate to the editor and do nothing.
+  const showTourButton = !phone && !nativeMobile;
 
   useEffect(() => {
     setTab(initialTab === "templates" ? "templates" : "projects");
@@ -98,6 +105,8 @@ export function MobileProjectHome({ initialTab }: { initialTab?: "templates" | "
     try {
       await preserveCurrent();
       useProjectStore.getState().createNewProject("New Project", { width: format.width, height: format.height, frameRate: 30 });
+      // The format was chosen here: keep EmptyProjectStart from asking again.
+      useOnboardingStore.getState().markFormatChosen(useProjectStore.getState().project.id);
       useEditorWorkspaceStore.getState().setSection("media");
       navigate("editor");
     } catch { toast.error(translateNow("Project could not be saved"), translateNow("Your current project is still open. Try saving it again.")); }
@@ -174,17 +183,17 @@ export function MobileProjectHome({ initialTab }: { initialTab?: "templates" | "
           <DropdownMenu>
             <DropdownMenuTrigger asChild><Button className="mobile-new-project" disabled={opening !== null}>
               <span className="mobile-new-icon"><MobileHomeIcon name="plus"/></span>
-              <span><strong>{t("New project")}</strong><small>{t("Pick videos and photos from your {source}", { source: android ? t("gallery") : t("library") })}</small></span>
+              <span><strong>{t("New project")}</strong><small>{t("Pick videos, photos and audio from your {source}", { source: android ? t("gallery") : t("library") })}</small></span>
             </Button></DropdownMenuTrigger>
-            <DropdownMenuContent align="start" className="min-w-64">
-              <DropdownMenuItem onSelect={() => void chooseMedia()}>{t("Choose videos and photos…")}</DropdownMenuItem>
+            <DropdownMenuContent align="start" sideOffset={8} collisionPadding={16} className="mobile-new-project-menu">
+              <DropdownMenuItem onSelect={() => void chooseMedia()}>{t("Choose videos, photos and audio…")}</DropdownMenuItem>
               <DropdownMenuSeparator/>
               {formats.map(format => <DropdownMenuItem key={format.label} onSelect={() => void startEmpty(format)}>{t("Start empty · {name}", { name: t(format.label) })}</DropdownMenuItem>)}
             </DropdownMenuContent>
           </DropdownMenu>
-          <Input ref={fileInput} className="sr-only" type="file" tabIndex={-1} multiple accept="video/*,image/*" aria-label={t("Media for a new project")} onChange={e => { const files = Array.from(e.target.files ?? []); e.target.value = ""; void importFiles(files); }}/>
+          <Input ref={fileInput} className="sr-only" type="file" tabIndex={-1} multiple accept={MEDIA_FILE_ACCEPT} aria-label={t("Media for a new project")} onChange={e => { const files = Array.from(e.target.files ?? []); e.target.value = ""; void importFiles(files); }}/>
           <div className="mobile-project-quick">
-            <Button variant="ghost" disabled={opening !== null} onClick={() => void openEditor("record")}><span><MobileHomeIcon name="record"/></span><strong>{t("Record")}</strong><small>{t("Camera or screen")}</small></Button>
+            {!nativeMobile && <Button variant="ghost" disabled={opening !== null} onClick={() => void openEditor("record")}><span><MobileHomeIcon name="record"/></span><strong>{t("Record")}</strong><small>{t("Camera or screen")}</small></Button>}
             <Button variant="ghost" disabled={opening !== null} className="is-ai" onClick={() => void openEditor("ai")}><span><MobileHomeIcon name="ai"/></span><strong>{t("AI edit")}</strong><small>{t("Describe it, we cut it")}</small></Button>
             <Button variant="ghost" onClick={() => setTab("templates")}><span><MobileHomeIcon name="templates"/></span><strong>{t("Templates")}</strong><small>{t("Swap in your clips")}</small></Button>
           </div>
@@ -206,7 +215,7 @@ export function MobileProjectHome({ initialTab }: { initialTab?: "templates" | "
           </section>
         </div> : tab === "templates" ? <div className="mobile-project-secondary"><Suspense fallback={<p role="status">{t("Loading templates…")}</p>}><TemplateGallery onTemplateApplied={() => navigate("editor")}/></Suspense></div> : <section className="mobile-project-learn">
           <PlayCircle size={32}/><h2>{t("Make your first edit")}</h2><p>{t("Import your media, arrange clips on the timeline, add titles and audio, then export your video.")}</p>
-          <Button onClick={() => void openEditor("tour")}>{t("Take the editor tour")}</Button>
+          {showTourButton && <Button onClick={() => void openEditor("tour")}>{t("Take the editor tour")}</Button>}
           <h2>{t("Your project stays editable")}</h2><p>{t("Use Undo to revisit a change. Open a clip’s properties to adjust its text, effects, animation or sound.")}</p>
         </section>}
       </ScrollArea>

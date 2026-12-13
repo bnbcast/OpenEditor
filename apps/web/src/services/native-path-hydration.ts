@@ -13,6 +13,7 @@ import { translateNow } from "@openreel/i18n/translate";
  *     own when the file comes back or is found by Relink from folder), instead of a silent black frame.
  */
 import type { MediaItem } from "@openreel/core";
+import { grantAssetAccessForPath } from "../desktop/tauri-asset";
 import { toast } from "../stores/notification-store";
 import { createMissingMediaItem } from "../utils/media-recovery";
 import { hasRememberedNativePath, rememberNativePath } from "./native-decode";
@@ -29,6 +30,8 @@ export function hydrateNativePaths(items: readonly MediaItem[]): MediaItem[] {
     if (!item.nativeSource || item.isPlaceholder) continue;
     const path = nativePathOf(item);
     if (!path) continue;
+    // Tauri: rebuild the asset grant lost across restarts before any asset: URL use (fire-and-forget; no-op on Electron/web).
+    void grantAssetAccessForPath(path);
     if (item.blob instanceof Blob && !hasRememberedNativePath(item.blob)) rememberNativePath(item.blob, path);
     toVerify.push(item);
   }

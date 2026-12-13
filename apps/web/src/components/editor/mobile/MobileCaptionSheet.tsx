@@ -8,6 +8,7 @@ import { SUBTITLE_STYLE_PRESETS } from "@openreel/core";
 import { useProjectStore } from "../../../stores/project-store";
 import { useTimelineStore } from "../../../stores/timeline-store";
 import { useUIStore } from "../../../stores/ui-store";
+import { pushMobileSheetClose } from "../../../native/mobile-sheet-stack";
 import { WHISPER_MODELS } from "../../../workers/whisper-models";
 import { CAPTION_STYLE_PRESETS, WHISPER_LANGUAGES, type AutoCaptionControls } from "../inspector/useAutoCaptions";
 import { MobileEditorIcon } from "./MobileEditorIcon";
@@ -46,6 +47,14 @@ export function MobileCaptionSheet({ open, onOpenChange, controls: c, manualEdit
       visualViewport.removeEventListener("scroll", updateKeyboardInset);
     };
   }, []);
+  // Register only on `open` changes; use the latest callback via a ref so
+  // inline parent callbacks don't churn (or re-promote) the stack entry.
+  const onOpenChangeRef = useRef(onOpenChange);
+  useEffect(() => { onOpenChangeRef.current = onOpenChange; });
+  useEffect(() => {
+    if (!open) return;
+    return pushMobileSheetClose(() => onOpenChangeRef.current(false));
+  }, [open]);
   const [mode, setMode] = useState("auto");
   const [manualDraft, setManualDraft] = useState("");
   const [addingManual, setAddingManual] = useState(false);

@@ -80,6 +80,30 @@ export function hasWindowLocalRenderState(project: Project): boolean {
 }
 
 /**
+ * Tauri-only worker fan-out. Electron's main opens the hidden worker windows inside `exportSegments.start`
+ * (desktop main/ipc/segment-export.ts: `min(workers, segments)` video + 1 audio); Tauri's
+ * `export_segments_start` deliberately opens none, so the editor — the only side that knows the planned
+ * worker/segment counts — opens them here once the session exists, via `segment_worker_open`
+ * (windows_aux.rs): one indexed video window per worker plus the single audio window, all sharing the
+ * `#/export-segment-worker/<sessionId>/<role>` hash `main.tsx` boots. A rejected open propagates to the
+ * caller's catch, which cancels the session (Rust teardown destroys these windows) instead of leaving a
+ * session with no pullers hanging.
+ */
+async function openTauriSegmentWorkers(sessionId: string, workers: number, segmentCount: number): Promise<void> {
+  const w = window as unknown as {
+    __TAURI__?: { core?: { invoke?: (cmd: string, args?: unknown) => Promise<unknown> } };
+    __TAURI_INTERNALS__?: { invoke?: (cmd: string, args?: unknown) => Promise<unknown> };
+  };
+  const invoke = w.__TAURI__?.core?.invoke ?? w.__TAURI_INTERNALS__?.invoke;
+  if (typeof invoke !== "function") throw new Error("Parallel export needs the Tauri shell to open its worker windows.");
+  const videoWorkers = Math.max(0, Math.min(workers, segmentCount));
+  for (let i = 0; i < videoWorkers; i++) {
+    await invoke("segment_worker_open", { sessionId, role: "video", workerIndex: i });
+  }
+  await invoke("segment_worker_open", { sessionId, role: "audio" });
+}
+
+/**
  * Run the export in parallel segments to `outputPath`. Resolves with null when parallel export does not apply
  * (nothing was started); rejects when it started and failed.
  */
@@ -136,6 +160,12 @@ export async function tryParallelSegmentExport(args: {
     });
     sessionId = started.sessionId;
     activeCancel = () => void segments.cancel(started.sessionId).catch(() => undefined);
+    // Tauri only (the shim's `__tauri` flag, which the Electron preload never sets): `export_segments_start`
+    // opened no windows, so fan them out now that the session exists. Electron already opened its workers
+    // inside `segments.start` above and is left unchanged.
+    if ((bridge as unknown as { __tauri?: unknown }).__tauri === true) {
+      await openTauriSegmentWorkers(started.sessionId, plan.workers, plan.segments.length);
+    }
     for (;;) {
       if (hooks.isCancelled()) {
         activeCancel();

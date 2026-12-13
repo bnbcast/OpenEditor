@@ -87,13 +87,27 @@ async function readBodyCapped(
 
 function getCorsHeaders(request: Request): Record<string, string> {
   const origin = request.headers.get("Origin") ?? "";
-  const allowedOrigin = ALLOWED_ORIGINS.includes(origin) ? origin : ALLOWED_ORIGINS[0];
-  return {
-    "Access-Control-Allow-Origin": allowedOrigin,
+  // Same-origin self-hosted deployments reflect their own origin (like the
+  // shares function); the APK's https://localhost is allowed for BYOK calls
+  // routed through a user-deployed proxy. Unknown cross-origin callers get
+  // NO Access-Control-Allow-Origin (browser blocks the read) instead of an
+  // upstream domain label.
+  let allowedOrigin = "";
+  try {
+    if (origin && origin === new URL(request.url).origin) allowedOrigin = origin;
+  } catch {
+    allowedOrigin = "";
+  }
+  if (!allowedOrigin && (ALLOWED_ORIGINS.includes(origin) || origin === "https://localhost")) {
+    allowedOrigin = origin;
+  }
+  const headers: Record<string, string> = {
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
     "Access-Control-Allow-Headers": "Content-Type, x-proxy-api-key",
     Vary: "Origin",
   };
+  if (allowedOrigin) headers["Access-Control-Allow-Origin"] = allowedOrigin;
+  return headers;
 }
 
 function jsonError(

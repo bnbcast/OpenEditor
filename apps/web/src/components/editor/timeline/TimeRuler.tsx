@@ -258,17 +258,30 @@ export const TimeRuler: React.FC<TimeRulerProps> = ({
       style={{ cursor: isDragging ? "grabbing" : "pointer", touchAction: "none" }}
     >
       <TimelineRange duration={rangeDuration} frameRate={frameRate} pixelsPerSecond={safePixelsPerSecond} />
-      {ticks.map((tick) =>
-        tick.showLabel && tick.time >= 0 ? (
+      {ticks.map((tick) => {
+        if (!tick.showLabel || tick.time < 0) return null;
+        const label = phone
+          ? `${Math.floor(tick.time / 60)}:${String(Math.floor(tick.time % 60)).padStart(2, "0")}`
+          : formatTimecode(Math.max(0, tick.time), frameRate);
+        const rawLeft = tick.time * safePixelsPerSecond + (phone ? -12 : 6);
+        // Keep the label inside the visible ruler width with 6px of right
+        // padding: the last tick can sit at the viewport edge (e.g. "0:08"
+        // in portrait), where its text was clipped by the overflow-hidden
+        // ruler row. Labels are 10px monospace (~6px per character).
+        const labelWidth = label.length * 6 + 2;
+        const left = viewportWidth > 0
+          ? Math.max(scrollX, Math.min(rawLeft, scrollX + viewportWidth - 6 - labelWidth))
+          : rawLeft;
+        return (
           <span
             key={`tick-${tick.time}`}
             className="absolute top-[4px] text-[10px] font-medium text-fg-muted whitespace-nowrap pointer-events-none"
-            style={{ left: `${tick.time * safePixelsPerSecond + (phone ? -12 : 6)}px` }}
+            style={{ left: `${left}px` }}
           >
-            {phone ? `${Math.floor(tick.time / 60)}:${String(Math.floor(tick.time % 60)).padStart(2, "0")}` : formatTimecode(Math.max(0, tick.time), frameRate)}
+            {label}
           </span>
-        ) : null,
-      )}
+        );
+      })}
 
       {markers?.map((marker) => (
         <MarkerIndicator

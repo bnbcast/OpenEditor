@@ -119,8 +119,11 @@ export function segmentExportBlocker(settings: VideoExportSettings): string | nu
   if (settings.colorDepth && settings.colorDepth > 8) return "10-bit output is encoded as one stream.";
   if (settings.upscaling?.enabled) return "AI upscaling keeps state between frames.";
   if (settings.captions) {
-    const embedded = (settings.captions as { tracks?: Array<{ embed?: unknown }> }).tracks;
-    if (Array.isArray(embedded) && embedded.some((track) => track.embed)) return "Embedded captions are written by one encode.";
+    // Field is `embedded` ("none" | "subtitle" | "cea608") — the previous
+    // `embed` check never matched, so embedded captions slipped into
+    // parallel segment export.
+    const embedded = (settings.captions as { tracks?: Array<{ embedded?: unknown }> }).tracks;
+    if (Array.isArray(embedded) && embedded.some((track) => track.embedded && track.embedded !== "none")) return "Embedded captions are written by one encode.";
   }
   if (settings.broadcast) return "Broadcast delivery is written by one encode.";
   if (settings.format !== "mp4" && settings.format !== "mov") return `${settings.format.toUpperCase()} is written by one encode.`;

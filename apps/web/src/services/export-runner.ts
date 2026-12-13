@@ -593,7 +593,8 @@ export function useExportRunner(options: ExportRunnerOptions): UseExportRunner {
           const sourceMedia = finalResult.stats?.sourceMedia;
           const lightLevel = finalResult.stats?.hdrLightLevel;
           const lightNote = lightLevel ? `Measured from the rendered frames: MaxCLL ${lightLevel.maxCll} nits, MaxFALL ${lightLevel.maxFall} nits.` : "";
-          const note = [smartRender?.summary, sourceMedia ? describeExportSource(sourceMedia, window.openreel?.platform === "desktop") : "", lightNote].filter(Boolean).join(" ");
+          const embeddedCaptionWarnings = finalResult.stats?.embeddedCaptions?.warnings ?? [];
+          const note = [smartRender?.summary, sourceMedia ? describeExportSource(sourceMedia, window.openreel?.platform === "desktop") : "", lightNote, ...embeddedCaptionWarnings].filter(Boolean).join(" ");
           if (note) toast.info(translateNow("Export finished"), note);
           reportExportLoudness(finalResult.stats?.loudness);
           activeWritable.current = null;
