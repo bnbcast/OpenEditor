@@ -2,10 +2,8 @@
 
 Scope: the **Capacitor Android build of the web app** (`apps/mobile`,
 `appId video.openeditor.android`, installed APK/AAB from the Android CI
-workflow). This is not the separate native Kotlin/Swift apps described in
-[`MOBILE-PARITY.md`](MOBILE-PARITY.md) and
-[`MOBILE-OFFLINE.md`](MOBILE-OFFLINE.md) — those docs and their guardrails
-(`scripts/check-mobile-offline.mjs` etc.) do not verify this build.
+workflow). This repo ships no separate native Kotlin/Swift apps; the
+Capacitor build below is the only Android build verified here.
 
 Verification has three tiers, and the table below says plainly which tier
 covers each feature:

@@ -4,7 +4,7 @@ User-facing status of the features reviewed in wave 11. Only claims that were ve
 
 ## Status at desktop 1.0.0
 
-Release notes: [releases/v1.0.0.md](releases/v1.0.0.md). Gap status against Premiere: [PREMIERE-GAPS.md](PREMIERE-GAPS.md). Sections below were written wave by wave; where a later wave changed a limit, the section says so or this list does.
+Gap status against Premiere: [PREMIERE-GAPS.md](PREMIERE-GAPS.md). Sections below were written wave by wave; where a later wave changed a limit, the section says so or this list does.
 
 Open at 1.0.0:
 

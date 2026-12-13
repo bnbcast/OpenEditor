@@ -1,14 +1,13 @@
 # OpenReel AI Agent — User Guide
 
 OpenReel can be edited by an AI agent of your choice. The same tool layer powers
-three surfaces:
+two surfaces:
 
 - **Web BYOK chat** — chat with a model inside the browser editor.
-- **Desktop MCP server** — connect external MCP clients (Claude Desktop, Cursor,
+- **Desktop MCP server** — connect external clients (Claude Desktop, Cursor,
   Cline) to the running desktop app.
-- **Headless runner** — edit a stored project from a server/CLI with no app open.
 
-Desktop MCP exposes the [full tool catalog](./AGENT-CAPABILITIES.md). In-app chat works on an isolated draft with a smaller validated set of tools. Ask for available edits with `get_capabilities`. The headless runner can modify project data but needs a live renderer for frame inspection.
+Desktop MCP exposes the [full tool catalog](./AGENT-CAPABILITIES.md). In-app chat works on an isolated draft with a smaller validated set of tools. Ask for available edits with `get_capabilities`.
 
 ## Bring Your Own Key (web & desktop chat)
 
@@ -115,25 +114,6 @@ you re-enable it.
 
 The HTTP transport binds to `127.0.0.1` only and rejects any request without the
 bearer token.
-
-## Headless / automated edits (CLI)
-
-The `@openreel/agent-runner` package edits a stored project with no app open —
-useful for batch edits, "apply this recipe to N projects", and scheduled jobs.
-
-```bash
-openreel-agent \
-  --project ./reel.json \
-  --prompt "Add a title that says Welcome for the first 3 seconds" \
-  --provider anthropic --model claude-sonnet-5-5 \
-  --out ./reel.edited.json
-```
-
-- The API key is read from `OPENREEL_API_KEY` (or `ANTHROPIC_API_KEY` /
-  `OPENAI_API_KEY`) and is used per-request only — never stored or logged.
-- `--dry-run` plans without applying mutations.
-- In-app render/export jobs use the local web or desktop export engine. The
-  headless CLI edits project files but does not submit work to a remote GPU.
 
 ## Safety & limits
 
