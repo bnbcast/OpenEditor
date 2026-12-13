@@ -59,7 +59,6 @@ const retiredFiles = [
   "apps/desktop/src/main/gpu/token-provider.ts",
   "apps/web/src/services/gpu-jobs.ts",
   "apps/web/src/stores/gpu-job-store.ts",
-  "packages/agent-runner/src/gpu-job-runner.ts",
   "packages/core/src/ai/cloud-job-types.ts",
 ];
 for (const file of retiredFiles) {

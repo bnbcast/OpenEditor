@@ -1,0 +1,306 @@
+// Native (Capacitor) export delivery: an OPFS-backed writable sink whose
+// close() copies the finished file into the app Cache directory via the
+// @capacitor/filesystem plugin and then opens the share sheet best-effort.
+//
+// Web-safe by construction: no static Capacitor imports. The plugins are
+// loaded with dynamic imports inside close()/share only (mirroring
+// media-picker.ts), so plain browser builds never fetch them.
+//
+// Sink semantics mirror the OPFS sink in services/export-runner.ts: writes,
+// seeks and truncates delegate to the real OPFS stream (so positional
+// writes and {type:"write"|"seek"|"truncate"} commands behave exactly as
+// the native FileSystemWritableFileStream). Once closed or aborted, every
+// further operation rejects with "Export destination is closed".
+
+const OPFS_TMP_PREFIX = ".openreel-export-";
+const OPFS_TMP_TTL_MS = 60 * 60 * 1000;
+
+type OpfsWriteHandle = FileSystemFileHandle & {
+  createWritable?: (opts?: { keepExistingData?: boolean }) => Promise<FileSystemWritableFileStream>;
+};
+
+type OpfsDirHandle = FileSystemDirectoryHandle & {
+  keys?: () => AsyncIterableIterator<string>;
+};
+
+/** Structural minimum of @capacitor/filesystem used here (data: unknown — see Blob note in writeExportToCapacitorCache). */
+type CapacitorFilesystem = {
+  writeFile: (options: { path: string; data: unknown; directory?: string }) => Promise<{ uri?: string }>;
+};
+
+type FilesystemModule = {
+  Filesystem?: CapacitorFilesystem;
+  Directory?: { Cache?: string };
+  default?: CapacitorFilesystem;
+};
+
+type CapacitorShare = {
+  share: (options: { title?: string; files?: string[] }) => Promise<unknown>;
+};
+
+type ShareModule = {
+  Share?: CapacitorShare;
+  default?: CapacitorShare;
+};
+
+async function getOpfsRoot(): Promise<OpfsDirHandle | null> {
+  try {
+    const storage = navigator.storage as StorageManager & {
+      getDirectory?: () => Promise<OpfsDirHandle>;
+    };
+    if (!storage || typeof storage.getDirectory !== "function") return null;
+    return await storage.getDirectory();
+  } catch {
+    return null;
+  }
+}
+
+/** Same prefix/TTL as the runner's sweep, so either side cleans up the other's orphans. */
+async function sweepStaleOpfsTemps(root: OpfsDirHandle, now: number): Promise<void> {
+  if (typeof root.keys !== "function") return;
+  try {
+    const stale: string[] = [];
+    for await (const name of root.keys()) {
+      if (!name.startsWith(OPFS_TMP_PREFIX)) continue;
+      const stamp = Number(name.slice(OPFS_TMP_PREFIX.length).split("-")[0]);
+      if (Number.isFinite(stamp) && now - stamp > OPFS_TMP_TTL_MS) stale.push(name);
+    }
+    for (const name of stale) {
+      await root.removeEntry(name).catch(() => undefined);
+    }
+  } catch {
+    void 0;
+  }
+}
+
+function safeExportName(filename: string): string {
+  const base = filename.split(/[\\/]/).pop() ?? "";
+  const cleaned = Array.from(base, (ch) => (ch.charCodeAt(0) < 0x20 ? " " : ch))
+    .join("")
+    .trim();
+  return cleaned.length > 0 ? cleaned : "export";
+}
+
+// Bounded conversion chunk: caps the number of arguments spread into
+// String.fromCharCode (no stack overflow on large exports) and is a
+// multiple of 3, so per-chunk btoa() output concatenates to the
+// whole-file encoding (only the final chunk may carry padding).
+const BASE64_CHUNK_BYTES = 48 * 1024;
+
+function arrayBufferToBase64Chunked(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  const chunks: string[] = [];
+  for (let offset = 0; offset < bytes.length; offset += BASE64_CHUNK_BYTES) {
+    const chunk = bytes.subarray(offset, Math.min(offset + BASE64_CHUNK_BYTES, bytes.length));
+    chunks.push(btoa(String.fromCharCode(...chunk)));
+  }
+  return chunks.join("");
+}
+
+/**
+ * Copy the finished OPFS file into Directory.Cache under `exports/<name>`
+ * and return the plugin-reported URI (null if the plugin returns none).
+ * The whole file crosses the WebView->native bridge here; see limits note
+ * in the file header / delivery report.
+ *
+ * Tries a Blob write first (see note below); if that throws — e.g. on a
+ * WebView/plugin version that rejects Blob data — retries with the file
+ * base64-encoded as a string. If both writes fail, rethrows so the
+ * caller can preserve the OPFS temp file for its error path / TTL sweep.
+ */
+async function writeExportToCapacitorCache(file: File, safeName: string): Promise<string | null> {
+  // @ts-ignore - optional native dependency; may be absent on web builds
+  const mod = (await import("@capacitor/filesystem")) as unknown as FilesystemModule;
+  const Filesystem = mod.Filesystem ?? mod.default;
+  if (!Filesystem || typeof Filesystem.writeFile !== "function") {
+    throw new Error("Native filesystem plugin is unavailable, so the export could not be saved.");
+  }
+  const directory = mod.Directory?.Cache ?? "CACHE";
+  const path = `exports/${safeName}`;
+  // Blob data: @capacitor/filesystem's types historically declare string
+  // data only, but Capacitor 8 accepts a Blob at runtime. Routing it
+  // through the local structural type (data: unknown) passes the Blob
+  // natively instead of base64-encoding the entire export in JS. Some
+  // WebViews/plugin versions reject Blob data, so fall back to a
+  // base64 string write (chunked conversion) on failure.
+  try {
+    const result = await Filesystem.writeFile({ path, data: file, directory });
+    return result?.uri ?? null;
+  } catch (blobError) {
+    console.warn("[export-delivery] Blob write to Capacitor cache failed; retrying with base64", blobError);
+    try {
+      const data = arrayBufferToBase64Chunked(await file.arrayBuffer());
+      const result = await Filesystem.writeFile({ path, data, directory });
+      return result?.uri ?? null;
+    } catch (fallbackError) {
+      throw new Error("Failed to save the export to the app cache (both Blob and base64 writes failed).", {
+        cause: fallbackError,
+      });
+    }
+  }
+}
+
+async function shareExportBestEffort(title: string, uri: string): Promise<void> {
+  try {
+    // @ts-ignore - optional native dependency; may be absent on web builds
+    const mod = (await import("@capacitor/share")) as unknown as ShareModule;
+    const Share = mod.Share ?? mod.default;
+    if (!Share || typeof Share.share !== "function") {
+      console.warn("[export-delivery] Share plugin unavailable; export remains in the app cache");
+      return;
+    }
+    await Share.share({ title, files: [uri] });
+  } catch (error) {
+    // Best-effort: the file is already saved in Cache. A dismissed share
+    // sheet also lands here and must not fail a completed export.
+    console.warn("[export-delivery] Share sheet unavailable; export remains in the app cache", error);
+  }
+}
+
+/**
+ * Deliver an already-encoded Blob to the native cache + share sheet.
+ * Used for queued exports (encoded to OPFS by the queue runner, delivered
+ * on user tap). Returns the cache URI, or null if the plugin reports none.
+ * Throws if the native write fails; the caller's OPFS copy (keyed by job
+ * id) is retained by the queue storage, so delivery can be retried.
+ */
+export async function deliverBlobViaCapacitor(blob: Blob, filename: string): Promise<string | null> {
+  if (blob.size === 0) throw new Error("Export produced an empty file");
+  const safeName = safeExportName(filename);
+  const file = blob instanceof File ? blob : new File([blob], safeName, { type: blob.type });
+  const uri = await writeExportToCapacitorCache(file, safeName);
+  if (uri) await shareExportBestEffort(safeName, uri);
+  return uri;
+}
+
+/**
+ * Create a writable sink for native-mobile exports. Bytes stream into an
+ * OPFS temp file during encoding (no in-memory cap); on close() the file
+ * is copied to Directory.Cache (`exports/<filename>`) and shared
+ * best-effort. abort() closes the stream and removes the temp file.
+ *
+ * Throws a descriptive Error (never AbortError) if OPFS is unavailable;
+ * cancellation surfaces as DOMException AbortError from close() when
+ * abort() lands mid-close, matching the runner's contract.
+ */
+export async function createCapacitorExportWritable(
+  filename: string,
+): Promise<FileSystemWritableFileStream> {
+  const root = await getOpfsRoot();
+  if (!root) {
+    throw new Error("Browser storage (OPFS) is unavailable, so the export cannot be written on this device.");
+  }
+
+  const now = Date.now();
+  await sweepStaleOpfsTemps(root, now);
+
+  const tmpName = `${OPFS_TMP_PREFIX}${now}-${Math.random().toString(36).slice(2)}.tmp`;
+  const removeTemp = () => root.removeEntry(tmpName).catch(() => undefined);
+  const safeName = safeExportName(filename);
+
+  let fileHandle: OpfsWriteHandle;
+  try {
+    fileHandle = (await root.getFileHandle(tmpName, { create: true })) as OpfsWriteHandle;
+  } catch (error) {
+    await removeTemp();
+    throw new Error("Temporary export storage (OPFS) is unavailable on this device.", { cause: error });
+  }
+  if (typeof fileHandle.createWritable !== "function") {
+    await removeTemp();
+    throw new Error("Temporary export storage (OPFS) does not support streaming writes on this device.");
+  }
+
+  let writable: FileSystemWritableFileStream;
+  try {
+    writable = await fileHandle.createWritable({ keepExistingData: false });
+  } catch (error) {
+    await removeTemp();
+    throw new Error("Temporary export storage (OPFS) is unavailable on this device.", { cause: error });
+  }
+
+  let finished = false;
+  let aborted = false;
+  const checkOpen = () => {
+    if (finished) throw new Error("Export destination is closed");
+  };
+
+  return {
+    async seek(position: number) {
+      checkOpen();
+      await writable.seek(position);
+    },
+    async write(data: unknown) {
+      checkOpen();
+      await writable.write(data as Parameters<typeof writable.write>[0]);
+    },
+    async truncate(size: number) {
+      checkOpen();
+      await writable.truncate(size);
+    },
+    async close() {
+      checkOpen();
+      finished = true;
+      try {
+        await writable.close();
+      } catch (error) {
+        if (aborted) {
+          await removeTemp();
+          throw new DOMException("Export cancelled", "AbortError");
+        }
+        throw error;
+      }
+      if (aborted) {
+        await removeTemp();
+        throw new DOMException("Export cancelled", "AbortError");
+      }
+      let file: File;
+      try {
+        file = await fileHandle.getFile();
+      } catch (error) {
+        await removeTemp();
+        throw error;
+      }
+      if (file.size === 0) {
+        await removeTemp();
+        throw new Error("Export produced an empty file");
+      }
+      // Only remove the OPFS temp after a successful native write (and
+      // share, which is best-effort and never throws). If the native
+      // write fails entirely, writeExportToCapacitorCache rethrows and
+      // the temp is left behind for the runner's error path / TTL sweep.
+      let nativeWriteSucceeded = false;
+      try {
+        const uri = await writeExportToCapacitorCache(file, safeName);
+        nativeWriteSucceeded = true;
+        if (aborted) {
+          // Cancelled while copying: the Cache copy remains (OS may purge
+          // Cache), but no share sheet and an AbortError for the runner.
+          throw new DOMException("Export cancelled", "AbortError");
+        }
+        if (uri) {
+          await shareExportBestEffort(safeName, uri);
+        } else {
+          console.warn("[export-delivery] Filesystem plugin returned no URI; share sheet skipped");
+        }
+        if (aborted) {
+          throw new DOMException("Export cancelled", "AbortError");
+        }
+      } finally {
+        if (nativeWriteSucceeded) {
+          await removeTemp();
+        }
+      }
+    },
+    async abort() {
+      if (aborted) return;
+      aborted = true;
+      finished = true;
+      try {
+        await writable.abort();
+      } catch {
+        void 0;
+      }
+      await removeTemp();
+    },
+  } as unknown as FileSystemWritableFileStream;
+}

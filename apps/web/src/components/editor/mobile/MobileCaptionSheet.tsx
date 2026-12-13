@@ -33,6 +33,19 @@ export function MobileCaptionSheet({ open, onOpenChange, controls: c, manualEdit
     window.addEventListener("resize", resize);
     return () => window.removeEventListener("resize", resize);
   }, []);
+  const [keyboardInset, setKeyboardInset] = useState(0);
+  useEffect(() => {
+    const visualViewport = typeof window !== "undefined" ? window.visualViewport : null;
+    if (!visualViewport) return;
+    const updateKeyboardInset = () => setKeyboardInset(Math.max(0, window.innerHeight - visualViewport.height - visualViewport.offsetTop));
+    updateKeyboardInset();
+    visualViewport.addEventListener("resize", updateKeyboardInset);
+    visualViewport.addEventListener("scroll", updateKeyboardInset);
+    return () => {
+      visualViewport.removeEventListener("resize", updateKeyboardInset);
+      visualViewport.removeEventListener("scroll", updateKeyboardInset);
+    };
+  }, []);
   const [mode, setMode] = useState("auto");
   const [manualDraft, setManualDraft] = useState("");
   const [addingManual, setAddingManual] = useState(false);
@@ -62,7 +75,7 @@ export function MobileCaptionSheet({ open, onOpenChange, controls: c, manualEdit
     <DialogContent ref={contentRef} hideCloseButton aria-describedby={undefined}
       className="mobile-editor-sheet mobile-caption-sheet" overlayClassName="mobile-caption-scrim"
       data-platform={android ? "android" : "ios"}
-      style={{ "--mobile-sheet-top": `min(${sheetTop}px, calc(100dvh - 320px))` } as CSSProperties}
+      style={{ "--mobile-sheet-top": `min(${sheetTop}px, calc(100dvh - 320px))`, paddingBottom: keyboardInset > 0 ? `calc(env(safe-area-inset-bottom, 0px) + ${keyboardInset}px)` : undefined } as CSSProperties}
       onOpenAutoFocus={event => { event.preventDefault(); contentRef.current?.focus({ preventScroll: true }); }}>
       <div className="mobile-sheet-grabber" aria-hidden><span/></div>
       <div className="mobile-sheet-heading"><DialogTitle>{t("Captions")}</DialogTitle><Button variant="ghost" onClick={() => onOpenChange(false)} aria-label={t("Close captions")}>{android ? <MobileEditorIcon name="close" size={20}/> : t("Done")}</Button></div>

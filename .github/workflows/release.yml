@@ -23,11 +23,22 @@ permissions:
 jobs:
   draft:
     name: Prepare GitHub release
-    if: github.ref_type == 'tag'
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Tag/version guard
+        shell: bash
+        run: |
+          pkg="$(node -p "require('./apps/desktop/package.json').version")"
+          [ "v$pkg" = "$GITHUB_REF_NAME" ] || { echo "::error::tag $GITHUB_REF_NAME != package version $pkg"; exit 1; }
       - name: Create draft for this tag
         env:
           GH_TOKEN: ${{ github.token }}
@@ -41,15 +52,18 @@ jobs:
   build:
     name: Build (windows-latest)
     needs: draft
+    # draft is tag-only; allow dispatch builds (draft skipped) while keeping
+    # tag builds ordered after draft creation.
+    if: ${{ !cancelled() && (needs.draft.result == 'success' || needs.draft.result == 'skipped') }}
     runs-on: windows-latest
     timeout-minutes: 60
     permissions:
       contents: write
-    env:
-      GH_TOKEN: ${{ github.token }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -59,6 +73,13 @@ jobs:
         with:
           node-version: "22"
           cache: "pnpm"
+
+      - name: Tag/version guard
+        if: github.event_name == 'push'
+        shell: bash
+        run: |
+          pkg="$(node -p "require('./apps/desktop/package.json').version")"
+          [ "v$pkg" = "$GITHUB_REF_NAME" ] || { echo "::error::tag $GITHUB_REF_NAME != package version $pkg"; exit 1; }
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -88,13 +109,6 @@ jobs:
           node apps/desktop/scripts/smoke-editor.mjs
           pnpm --filter @openreel/desktop exec vitest run test/mcp-early-request.electron.test.ts
 
-      - name: Tag/version guard
-        if: github.ref_type == 'tag'
-        shell: bash
-        run: |
-          pkg="$(node -p "require('./apps/desktop/package.json').version")"
-          [ "v$pkg" = "$GITHUB_REF_NAME" ] || { echo "::error::tag $GITHUB_REF_NAME != package version $pkg"; exit 1; }
-
       - name: Ensure optional native-helper resource dirs exist
         shell: bash
         run: mkdir -p apps/desktop/resources/plughost apps/desktop/resources/vst3host
@@ -113,6 +127,9 @@ jobs:
             # "" as a cert file ("not a file"); drop it so the unsigned path runs.
             unset CSC_LINK CSC_KEY_PASSWORD
           fi
+          # Builder must not auto-detect a GitHub publish provider from the job
+          # token (no publish: block; updater disabled) — gh upload below keeps it.
+          unset GH_TOKEN GITHUB_TOKEN
           pnpm exec electron-builder --win nsis --x64 --publish never
 
       - name: Upload workflow artifact
@@ -124,14 +141,15 @@ jobs:
           path: |
             apps/desktop/release/OpenReel-*.exe
             apps/desktop/release/*.blockmap
-            apps/desktop/release/latest.yml
 
       - name: Stage installers and updater metadata on GitHub draft release
-        if: github.ref_type == 'tag'
+        if: github.event_name == 'push'
         working-directory: apps/desktop
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           shopt -s nullglob
-          files=(release/OpenReel-*.exe release/latest.yml release/*.blockmap)
+          files=(release/OpenReel-*.exe release/*.blockmap release/latest*.yml)
           gh release upload "$GITHUB_REF_NAME" "${files[@]}" -R "$GITHUB_REPOSITORY" --clobber

@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">OpenEditor</string>
+    <string name="title_activity_main">OpenEditor</string>
+    <string name="package_name">video.openeditor.android</string>
+    <string name="custom_url_scheme">video.openeditor.android</string>
+</resources>

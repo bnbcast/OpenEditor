@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- @capacitor/filesystem Directory.Cache exports (export-delivery writes
+         exports/<name> there and shares the returned Uri immediately). -->
+    <cache-path name="openeditor_exports_cache" path="exports/" />
+    <!-- Native VIEW/SEND intake copies land here before JS import. -->
+    <cache-path name="openeditor_intake_cache" path="intake/" />
+    <!-- Same exports/intake if delivery moves to filesDir / external dirs. -->
+    <files-path name="openeditor_exports_files" path="exports/" />
+    <files-path name="openeditor_intake_files" path="intake/" />
+    <external-cache-path name="openeditor_exports_extcache" path="exports/" />
+    <external-files-path name="openeditor_exports_extfiles" path="exports/" />
+    <!-- BridgeWebChromeClient capture temp files (getExternalFilesDir(Pictures));
+         only reachable via <input capture>, unused by v1 web inputs. -->
+    <external-files-path name="openeditor_capture_pictures" path="Pictures/" />
+</paths>

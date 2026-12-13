@@ -30,6 +30,8 @@ import { useProjectStore } from "./project-store";
 import { useUIStore } from "./ui-store";
 import { toast } from "./notification-store";
 import { extForFormat } from "../services/export-runner";
+import { isNativeMobile } from "../native/capacitor-bridge";
+import { deliverBlobViaCapacitor } from "../native/export-delivery";
 import { renderCacheService } from "../services/render-cache-service";
 import { ExportJobCancelled, cancelRunningExportJob, runExportJob } from "../services/export-queue/export-queue-runner";
 import { cancelRunningStemsJob, runStemsJob } from "../services/export-queue/stems-job-runner";
@@ -440,6 +442,20 @@ export const useExportQueueStore = create<ExportQueueStore>((set, get) => {
       const blob = await readBrowserOutput(id, ext);
       if (!blob) {
         toast.error(translateNow("File not found"), translateNow("The exported file is no longer in browser storage. Retry the export."));
+        return;
+      }
+      if (isNativeMobile()) {
+        // Anchor downloads are a no-op in the Capacitor WebView: deliver via
+        // the native cache + share sheet instead (job files stay in OPFS
+        // until delivery succeeds, so a failure can be retried).
+        try {
+          const uri = await deliverBlobViaCapacitor(blob, job.output.filename);
+          if (!uri) {
+            toast.error(translateNow("Could not share the export"), translateNow("The file is saved in the app cache."));
+          }
+        } catch {
+          toast.error(translateNow("Could not save the export"), translateNow("The exported file is still in the export queue. Try again."));
+        }
         return;
       }
       const url = URL.createObjectURL(blob);

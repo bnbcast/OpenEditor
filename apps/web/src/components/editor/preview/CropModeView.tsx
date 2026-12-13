@@ -4,6 +4,7 @@ import { Button, cn } from "@openreel/ui";
 import { Check, X, Maximize2 } from "@/icons/lucide-compat";
 import type { Clip } from "@openreel/core";
 import { useT } from "@openreel/i18n/react";
+import { listenTimelineGesture, useTimelineTouchGesture } from "../timeline/touch-gestures";
 
 interface CropModeViewProps {
   clip: Clip;
@@ -55,6 +56,7 @@ export const CropModeView: React.FC<CropModeViewProps> = ({
   onCancel,
 }) => {
   const t = useT();
+  const touchGesture = useTimelineTouchGesture();
   const containerRef = useRef<HTMLDivElement>(null);
   const videoDisplayRef = useRef<HTMLVideoElement>(null);
   const imageDisplayRef = useRef<HTMLImageElement>(null);
@@ -136,6 +138,7 @@ export const CropModeView: React.FC<CropModeViewProps> = ({
   }, [videoSrc, currentTime, mediaType]);
 
   const handleMouseDown = (e: React.MouseEvent, handle: DragHandle) => {
+    if (touchGesture.shouldIgnoreMouse(e)) return false;
     e.preventDefault();
     e.stopPropagation();
     setIsDragging(true);
@@ -305,13 +308,19 @@ export const CropModeView: React.FC<CropModeViewProps> = ({
     setDragHandle(null);
   };
 
+  // pointercancel (browser takeover): revert the live crop preview to the
+  // drag-start crop without committing via onCropChange.
+  const handleCancel = () => {
+    setCrop(cropStart);
+    setIsDragging(false);
+    setDragHandle(null);
+  };
+
   useEffect(() => {
     if (isDragging) {
-      window.addEventListener("mousemove", handleMouseMove);
-      window.addEventListener("mouseup", handleMouseUp);
+      const stopListening = listenTimelineGesture(touchGesture.pointerId, handleMouseMove, handleMouseUp, handleCancel);
       return () => {
-        window.removeEventListener("mousemove", handleMouseMove);
-        window.removeEventListener("mouseup", handleMouseUp);
+        stopListening();
       };
     }
   }, [
@@ -319,9 +328,11 @@ export const CropModeView: React.FC<CropModeViewProps> = ({
     dragHandle,
     dragStart,
     cropStart,
+    crop,
     lockedAspect,
     videoSize,
     scale,
+    touchGesture.pointerId,
   ]);
 
   const handleAspectRatio = (ratio: number | null) => {
@@ -469,13 +480,14 @@ export const CropModeView: React.FC<CropModeViewProps> = ({
 
               {/* Crop box */}
               <div
-                className="absolute border-2 border-white pointer-events-auto cursor-move"
+                className="absolute border-2 border-white pointer-events-auto cursor-move touch-none"
                 style={{
                   left: cropPixels.x,
                   top: cropPixels.y,
                   width: cropPixels.width,
                   height: cropPixels.height,
                 }}
+                onPointerDown={(e) => touchGesture.start(e, (mouse) => handleMouseDown(mouse, "center"))}
                 onMouseDown={(e) => handleMouseDown(e, "center")}
               >
                 {/* Rule of thirds grid */}
@@ -526,13 +538,14 @@ export const CropModeView: React.FC<CropModeViewProps> = ({
                 {["nw", "ne", "sw", "se"].map((handle) => (
                   <div
                     key={handle}
-                    className="absolute w-4 h-4 bg-white border-2 border-gray-800 rounded-sm cursor-nwse-resize pointer-events-auto hover:bg-primary transition-colors"
+                    className="absolute w-4 h-4 bg-white border-2 border-gray-800 rounded-sm cursor-nwse-resize pointer-events-auto hover:bg-primary transition-colors touch-none before:absolute before:left-1/2 before:top-1/2 before:h-11 before:w-11 before:min-h-[44px] before:min-w-[44px] before:-translate-x-1/2 before:-translate-y-1/2 before:content-['']"
                     style={{
                       top: handle.includes("n") ? -8 : undefined,
                       bottom: handle.includes("s") ? -8 : undefined,
                       left: handle.includes("w") ? -8 : undefined,
                       right: handle.includes("e") ? -8 : undefined,
                     }}
+                    onPointerDown={(e) => touchGesture.start(e, (mouse) => handleMouseDown(mouse, handle as DragHandle))}
                     onMouseDown={(e) =>
                       handleMouseDown(e, handle as DragHandle)
                     }
@@ -541,19 +554,23 @@ export const CropModeView: React.FC<CropModeViewProps> = ({
 
                 {/* Edge handles */}
                 <div
-                  className="absolute w-16 h-4 bg-white border-2 border-gray-800 rounded-sm cursor-ns-resize pointer-events-auto hover:bg-primary transition-colors -top-2 left-1/2 -translate-x-1/2"
+                  className="absolute w-16 h-4 bg-white border-2 border-gray-800 rounded-sm cursor-ns-resize pointer-events-auto hover:bg-primary transition-colors -top-2 left-1/2 -translate-x-1/2 touch-none before:absolute before:left-1/2 before:top-1/2 before:h-11 before:w-11 before:min-h-[44px] before:min-w-[44px] before:-translate-x-1/2 before:-translate-y-1/2 before:content-['']"
+                  onPointerDown={(e) => touchGesture.start(e, (mouse) => handleMouseDown(mouse, "n"))}
                   onMouseDown={(e) => handleMouseDown(e, "n")}
                 />
                 <div
-                  className="absolute w-16 h-4 bg-white border-2 border-gray-800 rounded-sm cursor-ns-resize pointer-events-auto hover:bg-primary transition-colors -bottom-2 left-1/2 -translate-x-1/2"
+                  className="absolute w-16 h-4 bg-white border-2 border-gray-800 rounded-sm cursor-ns-resize pointer-events-auto hover:bg-primary transition-colors -bottom-2 left-1/2 -translate-x-1/2 touch-none before:absolute before:left-1/2 before:top-1/2 before:h-11 before:w-11 before:min-h-[44px] before:min-w-[44px] before:-translate-x-1/2 before:-translate-y-1/2 before:content-['']"
+                  onPointerDown={(e) => touchGesture.start(e, (mouse) => handleMouseDown(mouse, "s"))}
                   onMouseDown={(e) => handleMouseDown(e, "s")}
                 />
                 <div
-                  className="absolute w-4 h-16 bg-white border-2 border-gray-800 rounded-sm cursor-ew-resize pointer-events-auto hover:bg-primary transition-colors -left-2 top-1/2 -translate-y-1/2"
+                  className="absolute w-4 h-16 bg-white border-2 border-gray-800 rounded-sm cursor-ew-resize pointer-events-auto hover:bg-primary transition-colors -left-2 top-1/2 -translate-y-1/2 touch-none before:absolute before:left-1/2 before:top-1/2 before:h-11 before:w-11 before:min-h-[44px] before:min-w-[44px] before:-translate-x-1/2 before:-translate-y-1/2 before:content-['']"
+                  onPointerDown={(e) => touchGesture.start(e, (mouse) => handleMouseDown(mouse, "w"))}
                   onMouseDown={(e) => handleMouseDown(e, "w")}
                 />
                 <div
-                  className="absolute w-4 h-16 bg-white border-2 border-gray-800 rounded-sm cursor-ew-resize pointer-events-auto hover:bg-primary transition-colors -right-2 top-1/2 -translate-y-1/2"
+                  className="absolute w-4 h-16 bg-white border-2 border-gray-800 rounded-sm cursor-ew-resize pointer-events-auto hover:bg-primary transition-colors -right-2 top-1/2 -translate-y-1/2 touch-none before:absolute before:left-1/2 before:top-1/2 before:h-11 before:w-11 before:min-h-[44px] before:min-w-[44px] before:-translate-x-1/2 before:-translate-y-1/2 before:content-['']"
+                  onPointerDown={(e) => touchGesture.start(e, (mouse) => handleMouseDown(mouse, "e"))}
                   onMouseDown={(e) => handleMouseDown(e, "e")}
                 />
               </div>

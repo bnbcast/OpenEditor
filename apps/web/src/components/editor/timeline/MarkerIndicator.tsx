@@ -16,6 +16,7 @@ import type { Marker } from "@openreel/core";
 import { useT } from "@openreel/i18n/react";
 import { MARKER_COLORS } from "../../../services/marker-commands";
 import { OPEN_COMMENT_COLOR, RESOLVED_COMMENT_COLOR } from "../../../services/review-commands";
+import { listenTimelineGesture, useTimelineTouchGesture } from "./touch-gestures";
 
 type DragMode = "move" | "start" | "end";
 
@@ -75,6 +76,7 @@ export const MarkerIndicator: React.FC<MarkerIndicatorProps> = ({
   onUpdate,
 }) => {
   const t = useT();
+  const touchGesture = useTimelineTouchGesture();
   const [isHovered, setIsHovered] = React.useState(false);
   const [isEditing, setIsEditing] = React.useState(false);
   const [editedLabel, setEditedLabel] = React.useState(marker.label);
@@ -128,20 +130,21 @@ export const MarkerIndicator: React.FC<MarkerIndicatorProps> = ({
   };
 
   const beginDrag = (mode: DragMode) => (event: React.MouseEvent) => {
-    if (event.button !== 0 || !onUpdate) return;
+    if (touchGesture.shouldIgnoreMouse(event)) return false;
+    if (event.button !== 0 || !onUpdate) return false;
     event.stopPropagation();
     event.preventDefault();
     const startX = event.clientX;
     let delta = 0;
     let moved = false;
+    let stopListening = () => {};
     const onMove = (move: MouseEvent) => {
       if (Math.abs(move.clientX - startX) >= DRAG_THRESHOLD_PX) moved = true;
       delta = (move.clientX - startX) / pixelsPerSecond;
       if (moved) setDrag({ mode, delta });
     };
     const onUp = () => {
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
+      stopListening();
       setDrag(null);
       if (!moved) {
         select();
@@ -156,8 +159,11 @@ export const MarkerIndicator: React.FC<MarkerIndicatorProps> = ({
       }
       if (Object.keys(updates).length > 0) onUpdate(marker.id, updates);
     };
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
+    const onCancel = () => {
+      stopListening();
+      setDrag(null);
+    };
+    stopListening = listenTimelineGesture(touchGesture.pointerId, onMove, onUp, onCancel);
   };
 
   const isComment = marker.author !== undefined || marker.status !== undefined;
@@ -217,8 +223,9 @@ export const MarkerIndicator: React.FC<MarkerIndicatorProps> = ({
             data-marker-id={marker.id}
             data-review-status={isComment ? (resolvedComment ? "resolved" : "open") : undefined}
             title={isComment ? tooltip : [marker.label, marker.comment].filter(Boolean).join(": ")}
-            className={`absolute bottom-0 z-10 h-[10px] ${drag ? "cursor-grabbing" : "cursor-grab"}`}
+            className={`absolute bottom-0 z-10 h-[10px] touch-none before:absolute before:bottom-0 before:left-1/2 before:h-11 before:w-11 before:min-h-[44px] before:min-w-[44px] before:-translate-x-1/2 before:content-[''] ${drag ? "cursor-grabbing" : "cursor-grab"}`}
             style={{ left: `${x}px`, width: isRange ? `${barWidth}px` : 0, opacity: resolvedComment ? 0.55 : undefined }}
+            onPointerDown={(event) => touchGesture.start(event, beginDrag("move"))}
             onMouseDown={beginDrag("move")}
             onClick={(event) => event.stopPropagation()}
             onDoubleClick={handleDoubleClick}
@@ -236,14 +243,16 @@ export const MarkerIndicator: React.FC<MarkerIndicatorProps> = ({
                 <div
                   data-testid="marker-handle-start"
                   aria-label={t("Resize marker start")}
-                  className="absolute left-0 top-0 h-full w-[6px] cursor-ew-resize"
+                  className="absolute left-0 top-0 h-full w-[6px] touch-none before:absolute before:bottom-0 before:left-0 before:h-11 before:w-11 before:min-h-[44px] before:min-w-[44px] before:content-[''] cursor-ew-resize"
+                  onPointerDown={(event) => touchGesture.start(event, beginDrag("start"))}
                   onMouseDown={beginDrag("start")}
                   onDoubleClick={(event) => event.stopPropagation()}
                 />
                 <div
                   data-testid="marker-handle-end"
                   aria-label={t("Resize marker end")}
-                  className="absolute right-0 top-0 h-full w-[6px] cursor-ew-resize"
+                  className="absolute right-0 top-0 h-full w-[6px] touch-none before:absolute before:bottom-0 before:right-0 before:h-11 before:w-11 before:min-h-[44px] before:min-w-[44px] before:content-[''] cursor-ew-resize"
+                  onPointerDown={(event) => touchGesture.start(event, beginDrag("end"))}
                   onMouseDown={beginDrag("end")}
                   onDoubleClick={(event) => event.stopPropagation()}
                 />

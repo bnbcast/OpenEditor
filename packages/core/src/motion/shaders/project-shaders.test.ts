@@ -11,7 +11,7 @@ const defA: MotionShaderDef = {
   id: "ai-a-1",
   name: "AI A",
   category: "fill",
-  glsl: "x",
+  glsl: "#version 300 es\nout vec4 fragColor;\nvoid main() { fragColor = vec4(1.0); }",
   params: [],
   origin: "generated",
 };
@@ -20,7 +20,7 @@ const defB: MotionShaderDef = {
   id: "ai-b-1",
   name: "AI B",
   category: "effect",
-  glsl: "y",
+  glsl: "#version 300 es\nuniform sampler2D u_input;\nout vec4 fragColor;\nvoid main() { fragColor = texture(u_input, vec2(0.0)); }",
   params: [],
   origin: "generated",
 };

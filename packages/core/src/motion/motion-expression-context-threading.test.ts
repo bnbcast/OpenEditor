@@ -15,6 +15,9 @@ import { createMotionMask } from "./motion-masks";
 import { getMotionEffectKeyframeProperty } from "./motion-effects";
 import { getMotionTransformAtTime } from "./motion-renderer";
 
+// Trusted in-repo fixtures: opt in to gated code expressions for this file.
+(globalThis as { __OPENREEL_ALLOW_CODE_EXPRESSIONS?: unknown }).__OPENREEL_ALLOW_CODE_EXPRESSIONS = true;
+
 const makeShapeLayer = (
   overrides: Partial<Extract<MotionLayer, { type: "shape" }>> = {},
 ): Extract<MotionLayer, { type: "shape" }> => ({

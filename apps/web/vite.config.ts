@@ -7,6 +7,7 @@ import { desktopPreloadPlugin } from "./vite-plugins/desktop-preload";
 import { ortRuntimePlugin } from "./vite-plugins/ort-runtime";
 
 const isDesktop = process.env.OPENREEL_DESKTOP === "1";
+const isMobile = process.env.OPENREEL_MOBILE === "1";
 
 /**
  * Desktop: the small @openreel/ui components the welcome entry does not use (dialog, dropdown-menu, tabs, slider, toggle, card,
@@ -18,15 +19,19 @@ const isDesktop = process.env.OPENREEL_DESKTOP === "1";
  */
 const DESKTOP_SHARED_UI = /\/packages\/ui\/src\/(components\/(?!(alert|button|label|progress|switch|tooltip|collapsible|context-menu|select)\.tsx$)[^/]+\.tsx|lib\/pointer-lock\.ts)$/;
 
-function desktopHtmlPlugin() {
+function desktopHtmlPlugin(fileBased: boolean) {
   return {
     name: "openreel-desktop-html",
     transformIndexHtml(html: string) {
-      if (!isDesktop) return html;
+      if (!fileBased) return html;
       let out = html
         .replace(/href="\/favicon\.svg"/g, 'href="./favicon.svg"')
+        .replace(/href="\/icons\/favicon-32\.png"/g, 'href="./icons/favicon-32.png"')
+        .replace(/href="\/icons\/favicon-16\.png"/g, 'href="./icons/favicon-16.png"')
         .replace(/href="\/manifest\.json"/g, 'href="./manifest.json"')
-        .replace(/href="\/icons\/icon-192\.png"/g, 'href="./icons/icon-192.png"');
+        .replace(/href="\/icons\/apple-touch-icon\.png"/g, 'href="./icons/apple-touch-icon.png"')
+        .replace(/href="\/icons\/icon-192\.png"/g, 'href="./icons/icon-192.png"')
+        .replace(/href="\/fonts\/google-fonts\.css"/g, 'href="./fonts/google-fonts.css"');
       out = out.replace(
         /<link rel="preconnect"[^>]*>\s*/g,
         "",
@@ -41,8 +46,8 @@ function desktopHtmlPlugin() {
 }
 
 export default defineConfig({
-  base: isDesktop ? "./" : "/",
-  plugins: [react(), desktopHtmlPlugin(), stripFfmpegPlugin(isDesktop), pruneFontsPlugin(isDesktop), desktopPreloadPlugin(isDesktop), ortRuntimePlugin()],
+  base: (isDesktop || isMobile) ? "./" : "/",
+  plugins: [react(), desktopHtmlPlugin(isDesktop || isMobile), stripFfmpegPlugin(isDesktop), pruneFontsPlugin(isDesktop), desktopPreloadPlugin(isDesktop), ortRuntimePlugin()],
   assetsInclude: ["**/*.wasm"],
   resolve: {
     // onnxruntime-web's own switch for "do not bundle the .wasm": every ONNX user fetches the one runtime under ort/ instead.

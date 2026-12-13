@@ -17,7 +17,7 @@
 .mobile-editor-topbar[data-platform="android"] .mobile-editor-icon-button { width: 44px; min-width: 44px; height: 44px; min-height: 44px; }
 .mobile-editor-topbar[data-platform="android"] .mobile-editor-title-button { align-items: flex-start; padding-left: 4px; }
 .mobile-editor-topbar[data-platform="android"] .mobile-editor-title-button > strong { font-size: 18px; font-weight: 400; }
-.mobile-editor-topbar[data-platform="android"] .mobile-editor-ai, .mobile-editor-topbar[data-platform="android"] .mobile-editor-export { height: 40px; min-height: 40px; border-radius: 20px; }
+.mobile-editor-topbar[data-platform="android"] .mobile-editor-ai, .mobile-editor-topbar[data-platform="android"] .mobile-editor-export { height: 44px; min-height: 44px; border-radius: 20px; }
 .mobile-editor-topbar[data-platform="android"] .mobile-editor-export { font-weight: 500; }
 .mobile-editor-topbar .mobile-editor-export[data-export-state="error"] { background: hsl(var(--destructive)); color: hsl(var(--destructive-foreground)); }
 .mobile-preview-transport { height: 48px; flex-shrink: 0; display: flex; align-items: center; padding: 0 12px; background: #0b0c0e; color: #e8e9ec; }

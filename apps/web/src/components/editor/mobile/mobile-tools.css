@@ -58,7 +58,7 @@
 .mobile-editor-sheet[data-platform="android"] .mobile-sheet-grabber > span { width: 32px; height: 4px; background: #5a5d65; }
 .mobile-editor-sheet[data-platform="android"] .mobile-sheet-heading { padding: 12px 16px 14px 24px; justify-content: space-between; }
 .mobile-editor-sheet[data-platform="android"] .mobile-sheet-heading > h2 { font-size: 22px; font-weight: 400; }
-.mobile-editor-sheet[data-platform="android"] .mobile-sheet-heading > button { position: static; height: 40px; min-height: 40px; padding: 0 8px; }
+.mobile-editor-sheet[data-platform="android"] .mobile-sheet-heading > button { position: static; height: 44px; min-height: 44px; min-width: 44px; padding: 0 8px; }
 .mobile-editor-sheet[data-platform="android"] .mobile-tools-search { height: 52px; padding: 0 16px; border-radius: 26px; }
 .mobile-editor-sheet[data-platform="android"] .mobile-recent-tools > button { height: 32px; min-height: 32px; border-radius: 8px; border: 1px solid #4a4d55; background: transparent; }
 .mobile-editor-sheet[data-platform="android"] .mobile-tool-tile-icon { border-radius: 16px; }

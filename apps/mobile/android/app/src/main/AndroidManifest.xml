@@ -1,0 +1,102 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Permissions: template INTERNET kept. RECORD_AUDIO + MODIFY_AUDIO_SETTINGS are a
+         pair: Capacitor's BridgeWebChromeClient requests both for AUDIO_CAPTURE and
+         grants the web request only if BOTH are granted; an undeclared permission is
+         auto-denied by Android. MODIFY_AUDIO_SETTINGS is normal/install-time. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+
+    <!-- Export foreground service preparations: POST_NOTIFICATIONS effective API 33+
+         (request at runtime when the user starts an export; ignore below 33).
+         FOREGROUND_SERVICE API 28+; FOREGROUND_SERVICE_MEDIA_PROCESSING API 34+
+         (normal permissions, no runtime prompt). The <service> declaration itself is
+         added together with the ExportForegroundService class (phase 2). -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROCESSING" />
+
+    <!-- Capability declaration without Play filtering out mic-less devices.
+         No CAMERA permission/feature in v1. No READ_MEDIA_*: the photo picker / SAF
+         file input used by the web code needs no permission. -->
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
+
+    <application
+        android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:supportsRtl="true"
+        android:theme="@style/AppTheme"
+        android:hardwareAccelerated="true"
+        android:largeHeap="true">
+
+        <activity
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode|navigation|density"
+            android:name=".MainActivity"
+            android:label="@string/title_activity_main"
+            android:theme="@style/AppTheme.NoActionBarLaunch"
+            android:launchMode="singleTask"
+            android:exported="true">
+
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+
+            <!-- Intake: "Open with" a media file -> editor (native copies the Uri,
+                 then JS imports). No BROWSABLE by design. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:mimeType="video/*" />
+                <data android:mimeType="image/*" />
+                <data android:mimeType="audio/*" />
+            </intent-filter>
+
+            <!-- Intake: share sheet target. EXTRA_STREAM may be content/file Uri,
+                 so no scheme constraint; match on intent type only. -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="video/*" />
+                <data android:mimeType="image/*" />
+                <data android:mimeType="audio/*" />
+            </intent-filter>
+
+            <!-- Intake: .oreel project by its registered mime (best-effort; many
+                 file managers send */* for unknown extensions). Deliberately NOT
+                 application/json (would claim every JSON file). -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <action android:name="android.intent.action.SEND" />
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:mimeType="application/vnd.openreel.project+json" />
+            </intent-filter>
+
+        </activity>
+
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths"></meta-data>
+        </provider>
+    </application>
+
+    <!-- No <queries> in v1: system share chooser, Photo Picker and file-input
+         launches need no package visibility; the Camera plugin's library manifest
+         already merges an IMAGE_CAPTURE query. -->
+
+</manifest>

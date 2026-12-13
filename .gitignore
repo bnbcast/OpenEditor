@@ -46,6 +46,9 @@ docs/*
 !docs/superpowers/
 !docs/android-port/
 !docs/ui-rewrite/
+!docs/ANDROID_VERIFICATION.md
+!docs/BUILDING.md
+!docs/RELEASE_NOTES_2.0.1.md
 .worktrees/
 # Project-specific
 /public/projects/
@@ -109,3 +112,27 @@ apps/web/playwright-report/
 # VST3 host helper (built from native/vst3host by scripts/build-vst3host.mjs); the MIT-licensed SDK is fetched at build time
 apps/desktop/resources/vst3host/
 apps/desktop/.cache/
+
+# Env files (keep the tracked example)
+.env.*
+!.env.example
+**/.env.*
+!**/.env.example
+
+# Signing/key material — never commit
+*.jks
+*.keystore
+*.pem
+*.key
+*.mobileprovision
+key.properties
+credentials.json
+google-services.json
+apps/mobile/android/keystore.properties
+
+# Installer/archive artifacts
+*.dmg
+*.exe
+*.zip
+.turbo/
+.vite/

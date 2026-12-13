@@ -33,13 +33,14 @@
 .editor-phone [data-phone-track] [data-timeline-clip][aria-pressed="true"] [data-timeline-trim="right"]::before { right: 28px; }
 .editor-phone [data-phone-track] .editor-touch-move { top: 0; opacity: 0; background: transparent; }
 .editor-phone [data-phone-track] .editor-touch-move:focus-visible { opacity: 1; background: #0b0c0e99; }
+.editor-phone [data-phone-track] [data-timeline-clip][aria-pressed="true"] .editor-touch-move { opacity: 1; }
 .editor-phone [data-phone-track] [data-timeline-transition] { position: relative; width: 44px !important; height: 44px !important; margin-left: -22px !important; background: transparent !important; border: 0; color: #0b0c0e; }
 .editor-phone [data-phone-track] [data-timeline-transition]::before { content: ''; position: absolute; width: 20px; height: 20px; border-radius: 5px; background: #e8e9ec; }
 .editor-phone [data-phone-track] [data-timeline-transition] svg { position: relative; width: 12px; height: 12px; }
 .mobile-timeline-playhead { position: absolute; top: 22px; left: calc(50% - 1px); width: 2px; background: #fff; z-index: 50; pointer-events: none; }
 .mobile-timeline-playhead > span { position: absolute; top: -4px; left: -4px; width: 10px; height: 10px; border-radius: 50%; background: #fff; }
 .editor-phone [data-phone-timeline] .mobile-timeline-add { position: absolute; top: 96px; right: 12px; width: 34px; min-width: 34px; height: 34px; min-height: 34px; padding: 0; border-radius: 50%; background: #e8e9ec; color: #0b0c0e; box-shadow: 0 2px 10px #0009; z-index: 60; }
-.editor-phone[data-platform="android"] [data-phone-timeline] .mobile-timeline-add { border-radius: 10px; }
+.editor-phone[data-platform="android"] [data-phone-timeline] .mobile-timeline-add { width: 44px; min-width: 44px; height: 44px; min-height: 44px; border-radius: 10px; }
 .mobile-timeline-hint { position: absolute; left: 50%; transform: translateX(-50%); padding: 7px 12px; border-radius: 16px; border: 1px solid #26282d; background: #1a1b1f; font-size: 12.5px; line-height: normal; color: #a1a4ac; white-space: nowrap; pointer-events: none; }
 .mobile-timeline-options { width: min(358px, calc(100vw - 24px)); padding: 12px; max-height: var(--radix-popover-content-available-height); overflow-y: auto; }
 .mobile-timeline-options .mobile-timeline-import { width: 100%; margin-bottom: 8px; }

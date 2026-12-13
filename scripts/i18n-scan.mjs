@@ -14,7 +14,6 @@ const ts = require(tsPath);
 export const DEFAULT_DIRS = {
   web: ["apps/web/src"],
   studio: ["apps/studio/src"],
-  image: ["apps/image/src"],
   desktop: ["apps/desktop/src"],
   ui: ["packages/ui/src"],
   core: ["packages/core/src/export/encoder-choice.ts"],

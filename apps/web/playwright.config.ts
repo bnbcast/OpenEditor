@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { defineConfig } from "@playwright/test";
+import { defineConfig, devices } from "@playwright/test";
 import { E2E_CHANNEL, GPU_ARGS, NOWEBGPU_ARGS, SOFTWARE_ARGS } from "./e2e/env";
 
 const CI = !!process.env.CI;
@@ -45,7 +45,8 @@ export default defineConfig({
       name: "gpu",
       ...planGrep("gpu"),
       // e2e/soak/* is the opt-in long-form soak (playwright.soak.config.ts), never part of the default run.
-      testIgnore: [/fallback-.*\.spec\.ts$/, /[\\/]soak[\\/]/],
+      // e2e/mobile/* runs only under the mobile-pixel project below.
+      testIgnore: [/fallback-.*\.spec\.ts$/, /[\\/]soak[\\/]/, /[\\/]mobile[\\/]/],
       use: {
         launchOptions: {
           args: GPU_ARGS,
@@ -59,6 +60,7 @@ export default defineConfig({
       name: "fallback-nowebgpu",
       ...planGrep("fallback-nowebgpu"),
       testMatch: /fallback-.*\.spec\.ts$/,
+      testIgnore: /[\\/]mobile[\\/]/,
       use: {
         launchOptions: {
           args: NOWEBGPU_ARGS,
@@ -70,10 +72,25 @@ export default defineConfig({
       name: "fallback-software",
       ...planGrep("fallback-software"),
       testMatch: /fallback-.*\.spec\.ts$/,
+      testIgnore: /[\\/]mobile[\\/]/,
       use: {
         launchOptions: {
           args: SOFTWARE_ARGS,
         },
+      },
+    },
+    {
+      // Pixel 7 emulation (Android UA, touch, narrow viewport) for the specs
+      // under e2e/mobile/: the Capacitor shell gate. A plain Android browser
+      // must still hit MobileBlocker; only a page whose Capacitor global
+      // reports Android (see src/native/capacitor-bridge.ts) reaches
+      // MobileProjectHome. The desktop projects above ignore this directory.
+      name: "mobile-pixel",
+      ...planGrep("mobile-pixel"),
+      testMatch: /[\\/]mobile[\\/].*\.spec\.ts$/,
+      use: {
+        ...devices["Pixel 7"],
+        hasTouch: true,
       },
     },
   ],

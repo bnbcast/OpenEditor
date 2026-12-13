@@ -1,0 +1,250 @@
+name: Android
+
+# Capacitor Android build. Assumes the committed generated project at
+# apps/mobile/android (capacitor.config.ts in apps/mobile, webDir ../web/dist,
+# appId video.openeditor.android) — this workflow does not regenerate it.
+# - workflow_dispatch: build the chosen variant, upload a workflow artifact only
+# - android-vX.Y.Z tag: release build, then upload to a DRAFT GitHub release
+#   (review, then publish manually). No publish happens automatically.
+# Release signing: manual dispatch without secrets falls back to a debug
+# build; android-v* TAG pushes FAIL instead of publishing a debug fallback
+# as a release (all four ANDROID_KEYSTORE_* / ANDROID_KEY_* secrets required).
+
+on:
+  push:
+    tags: ["android-v*"]
+  workflow_dispatch:
+    inputs:
+      variant:
+        description: Build variant
+        required: true
+        default: debug
+        type: choice
+        options:
+          - debug
+          - release
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Android
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      # Tag pushes always build release; manual runs use the chosen variant.
+      ANDROID_VARIANT: ${{ (github.event_name == 'push' || inputs.variant == 'release') && 'release' || 'debug' }}
+      ANDROID_SIGNED: "false"
+    outputs:
+      variant: ${{ steps.keystore.outputs.variant }}
+      signed: ${{ steps.keystore.outputs.signed }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+          cache-dependency-path: |
+            apps/mobile/android/*.gradle
+            apps/mobile/android/app/*.gradle
+            apps/mobile/android/gradle.properties
+            apps/mobile/android/gradle/wrapper/gradle-wrapper.properties
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: "platform-tools platforms;android-36 build-tools;36.0.0"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build WASM modules
+        run: pnpm build:wasm
+
+      - name: Build web app (mobile)
+        run: pnpm --filter @openreel/web build
+        env:
+          OPENREEL_MOBILE: "1"
+          NODE_OPTIONS: --max-old-space-size=6144
+
+      - name: Sync Capacitor Android project
+        working-directory: apps/mobile
+        run: pnpm exec cap sync android
+
+      - name: Resolve version name
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            version="${GITHUB_REF_NAME#android-v}"
+            if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+              echo "::error::Tag $GITHUB_REF_NAME is not android-vX.Y.Z"
+              exit 1
+            fi
+          else
+            version="$(node -p "require('./package.json').version")"
+          fi
+          test -n "$version"
+          echo "OPENREEL_VERSION_NAME=$version" >> "$GITHUB_ENV"
+          echo "version_name=$version" >> "$GITHUB_OUTPUT"
+          echo "Version name: $version (version code: ${{ github.run_number }})"
+
+      # Optional signing: only attempted for a release build. The Gradle signing
+      # config (central edit in app/build.gradle) reads keystore.properties with
+      # storeFile/storePassword/keyAlias/keyPassword keys. If any secret is
+      # missing, warn and fall back to a debug build instead of failing.
+      - name: Decode release keystore (optional)
+        id: keystore
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ "$ANDROID_VARIANT" != "release" ]; then
+            echo "Debug build requested - skipping release signing."
+            echo "ANDROID_SIGNED=false" >> "$GITHUB_ENV"
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "variant=debug" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          missing=0
+          for name in ANDROID_KEYSTORE_BASE64 ANDROID_KEY_ALIAS ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_PASSWORD; do
+            if [ -z "${!name:-}" ]; then
+              echo "::warning::Missing secret $name - falling back to a debug build."
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+              echo "::error::Tag release requires all four Android signing secrets (ANDROID_KEYSTORE_BASE64, ANDROID_KEY_ALIAS, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_PASSWORD). Refusing to publish a debug-signed fallback as a release."
+              exit 1
+            fi
+            echo "ANDROID_VARIANT=debug" >> "$GITHUB_ENV"
+            echo "ANDROID_SIGNED=false" >> "$GITHUB_ENV"
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "variant=debug" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          umask 077
+          keystore_path="$GITHUB_WORKSPACE/apps/mobile/android/release.keystore"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$keystore_path"
+          test -s "$keystore_path"
+          {
+            printf 'storeFile=%s\n' "$keystore_path"
+            printf 'storePassword=%s\n' "$ANDROID_KEYSTORE_PASSWORD"
+            printf 'keyAlias=%s\n' "$ANDROID_KEY_ALIAS"
+            printf 'keyPassword=%s\n' "$ANDROID_KEY_PASSWORD"
+          } > apps/mobile/android/keystore.properties
+          chmod 600 "$keystore_path" apps/mobile/android/keystore.properties
+          echo "ANDROID_SIGNED=true" >> "$GITHUB_ENV"
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+          echo "variant=release" >> "$GITHUB_OUTPUT"
+          echo "Release keystore decoded - signed release build enabled."
+
+      - name: Build Android app
+        working-directory: apps/mobile/android
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x ./gradlew
+          echo "Variant: $ANDROID_VARIANT signed=${ANDROID_SIGNED:-false} version=$OPENREEL_VERSION_NAME code=${{ github.run_number }}"
+          if [ "$ANDROID_VARIANT" = "release" ]; then
+            ./gradlew bundleRelease assembleRelease --no-daemon -POPENREEL_VERSION_CODE=${{ github.run_number }} -POPENREEL_VERSION_NAME="$OPENREEL_VERSION_NAME"
+          else
+            ./gradlew assembleDebug --no-daemon -POPENREEL_VERSION_CODE=${{ github.run_number }} -POPENREEL_VERSION_NAME="$OPENREEL_VERSION_NAME"
+          fi
+
+      - name: Stage artifacts with SHA256 checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p android-artifacts
+          outputs="apps/mobile/android/app/build/outputs"
+          if [ "$ANDROID_VARIANT" = "release" ]; then
+            test -f "$outputs/apk/release/app-release.apk"
+            test -f "$outputs/bundle/release/app-release.aab"
+            cp -v "$outputs/apk/release/app-release.apk" "android-artifacts/openreel-android-${OPENREEL_VERSION_NAME}-release.apk"
+            cp -v "$outputs/bundle/release/app-release.aab" "android-artifacts/openreel-android-${OPENREEL_VERSION_NAME}-release.aab"
+          else
+            test -f "$outputs/apk/debug/app-debug.apk"
+            cp -v "$outputs/apk/debug/app-debug.apk" "android-artifacts/openreel-android-${OPENREEL_VERSION_NAME}-debug.apk"
+          fi
+          (
+            cd android-artifacts
+            shopt -s nullglob
+            staged=(openreel-android-*.apk openreel-android-*.aab)
+            test "${#staged[@]}" -gt 0
+            sha256sum "${staged[@]}" > SHA256SUMS.txt
+          )
+          ls -lh android-artifacts
+          cat android-artifacts/SHA256SUMS.txt
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-${{ steps.keystore.outputs.variant }}-${{ steps.version.outputs.version_name }}
+          if-no-files-found: error
+          retention-days: 7
+          path: android-artifacts/
+
+  # Publish job: the only job with a write token, and tag pushes only. It runs
+  # after a successful build, creates the draft release if needed, and uploads
+  # the staged APK/AAB + SHA256SUMS.txt with --clobber.
+  release:
+    name: Draft GitHub release (Android)
+    if: ${{ github.event_name == 'push' && needs.build.outputs.variant == 'release' && needs.build.outputs.signed == 'true' }}
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download Android artifact
+        uses: actions/download-artifact@v4
+        with:
+          pattern: android-*
+          merge-multiple: true
+          path: android-artifacts
+
+      - name: Create draft release for this tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          if ! gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes
+          fi
+          test "$(gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
+
+      - name: Upload artifacts to draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(android-artifacts/*)
+          test "${#files[@]}" -gt 0
+          gh release upload "$GITHUB_REF_NAME" "${files[@]}" -R "$GITHUB_REPOSITORY" --clobber

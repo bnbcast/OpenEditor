@@ -53,6 +53,7 @@ import { useKieAIStore } from "../../stores/kieai-store";
 import { PreviewProxyBadge, PreviewProxyControls } from "./PreviewProxyControls";
 import { ProxyIngestPanel, ProxyStateBadge } from "./ProxyIngestPanel";
 import { desktopIngestAvailable, relinkFromFolder } from "../../services/desktop-ingest";
+import { isNativeMobile } from "../../native/capacitor-bridge";
 import { stockCreditText } from "../../services/stock-footage";
 import { openInSourceMonitor } from "../../services/source-monitor-commands";
 import { useProjectPanelStore } from "../../stores/project-panel-store";
@@ -1382,14 +1383,16 @@ export const AssetsPanel: React.FC = () => {
                     <span>{t("Missing")}</span>
                     <span className="shrink-0 rounded-full bg-yellow-500 px-1 text-[9.5px] font-bold text-black">{missingAssetsCount}</span>
                   </PanelButton>
-                  <PanelButton
-                    label={t("Relink from Folder")}
-                    onClick={desktopIngestAvailable() ? () => void relinkFromFolder("full") : handleRelinkFromFolder}
-                    className="flex h-5 min-w-0 items-center gap-1 rounded-[4px] border border-yellow-500/40 bg-yellow-500/5 px-1.5 text-[10.5px] font-medium normal-case tracking-normal text-yellow-500 transition-all hover:bg-yellow-500/15"
-                  >
-                    <RefreshCw size={10} className="shrink-0" />
-                    <span>{t("Relink")}</span>
-                  </PanelButton>
+                  {!isNativeMobile() && (
+                    <PanelButton
+                      label={t("Relink from Folder")}
+                      onClick={desktopIngestAvailable() ? () => void relinkFromFolder("full") : handleRelinkFromFolder}
+                      className="flex h-5 min-w-0 items-center gap-1 rounded-[4px] border border-yellow-500/40 bg-yellow-500/5 px-1.5 text-[10.5px] font-medium normal-case tracking-normal text-yellow-500 transition-all hover:bg-yellow-500/15"
+                    >
+                      <RefreshCw size={10} className="shrink-0" />
+                      <span>{t("Relink")}</span>
+                    </PanelButton>
+                  )}
                 </div>
               ) : null}
             />

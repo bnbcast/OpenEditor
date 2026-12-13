@@ -1,5 +1,6 @@
 import React, { useCallback, useState, useEffect, useRef } from "react";
 import type { Keyframe } from "@openreel/core";
+import { listenTimelineGesture, useTimelineTouchGesture } from "./touch-gestures";
 
 interface KeyframeMarkerProps {
   keyframe: Keyframe;
@@ -20,12 +21,14 @@ export const KeyframeMarker: React.FC<KeyframeMarkerProps> = ({
   onMove,
   onDelete,
 }) => {
+  const touchGesture = useTimelineTouchGesture();
   const [isDragging, setIsDragging] = useState(false);
   const [dragStartX, setDragStartX] = useState(0);
   const markerRef = useRef<HTMLDivElement>(null);
 
   const handleMouseDown = useCallback(
     (e: React.MouseEvent) => {
+      if (touchGesture.shouldIgnoreMouse(e)) return false;
       e.preventDefault();
       e.stopPropagation();
 
@@ -35,7 +38,7 @@ export const KeyframeMarker: React.FC<KeyframeMarkerProps> = ({
       setIsDragging(true);
       setDragStartX(e.clientX);
     },
-    [onSelect]
+    [onSelect, touchGesture]
   );
 
   const handleMouseMove = useCallback(
@@ -57,14 +60,12 @@ export const KeyframeMarker: React.FC<KeyframeMarkerProps> = ({
 
   useEffect(() => {
     if (isDragging) {
-      window.addEventListener("mousemove", handleMouseMove);
-      window.addEventListener("mouseup", handleMouseUp);
+      const stopListening = listenTimelineGesture(touchGesture.pointerId, handleMouseMove, handleMouseUp);
       return () => {
-        window.removeEventListener("mousemove", handleMouseMove);
-        window.removeEventListener("mouseup", handleMouseUp);
+        stopListening();
       };
     }
-  }, [isDragging, handleMouseMove, handleMouseUp]);
+  }, [isDragging, handleMouseMove, handleMouseUp, touchGesture.pointerId]);
 
   const handleContextMenu = useCallback(
     (e: React.MouseEvent) => {
@@ -85,13 +86,14 @@ export const KeyframeMarker: React.FC<KeyframeMarkerProps> = ({
   return (
     <div
       ref={markerRef}
-      className={`absolute top-1/2 -translate-y-1/2 cursor-pointer transition-transform hover:scale-110 ${
+      className={`absolute top-1/2 flex h-11 w-11 min-h-[44px] min-w-[44px] touch-none items-center justify-center -translate-y-1/2 cursor-pointer transition-transform hover:scale-110 ${
         isDragging ? "scale-125 z-50" : ""
       }`}
       style={{
         left: xPosition,
         transform: `translate(-50%, -50%) rotate(45deg) ${isDragging ? "scale(1.25)" : ""}`,
       }}
+      onPointerDown={(event) => touchGesture.start(event, handleMouseDown)}
       onMouseDown={handleMouseDown}
       onContextMenu={handleContextMenu}
       onDoubleClick={handleDoubleClick}
@@ -107,7 +109,7 @@ export const KeyframeMarker: React.FC<KeyframeMarkerProps> = ({
       />
 
       {isSelected && (
-        <div className="absolute -bottom-4 left-1/2 -translate-x-1/2 rotate-[-45deg] whitespace-nowrap">
+        <div className="absolute top-[calc(50%+8px)] left-1/2 -translate-x-1/2 rotate-[-45deg] whitespace-nowrap">
           <span className="text-[8px] text-text-muted bg-background-secondary/80 px-1 rounded">
             {keyframe.time.toFixed(2)}s
           </span>

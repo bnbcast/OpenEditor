@@ -6,6 +6,7 @@ Thank you for your interest in contributing to OpenReel! This document provides 
 - [Code of Conduct](#code-of-conduct)
 - [Getting Started](#getting-started)
 - [Development Setup](#development-setup)
+- [Fork builds (GitHub Actions)](#fork-builds-github-actions)
 - [Project Structure](#project-structure)
 - [Coding Standards](#coding-standards)
 - [Making Changes](#making-changes)
@@ -39,6 +40,44 @@ pnpm dev
 
 # 4. Open browser to http://localhost:5173
 ```
+
+### Fork builds (GitHub Actions)
+
+No local release build is required: a fork can produce the web, Windows desktop,
+and Android builds entirely with GitHub Actions. CI uses Node 22 and the pinned
+`pnpm@11.7.0` (`packageManager` in the root `package.json`). The web steps mirror CI:
+
+```bash
+pnpm install --frozen-lockfile
+pnpm build:wasm
+pnpm dev    # web dev server (@openreel/web)
+pnpm build  # build:wasm + web production build
+```
+
+**Windows desktop** — `.github/workflows/release.yml` (Windows runner):
+
+- **Manual:** Actions → *Release Desktop (Windows)* → Run workflow
+  (`workflow_dispatch`) builds and uploads a `windows-installer` workflow
+  artifact only; nothing is published.
+- **Release:** push a `v*` tag matching the version in
+  `apps/desktop/package.json` (e.g. `v2.0.1`); the installer is uploaded to a
+  **draft** GitHub release for manual review/publishing.
+- Unsigned by default and no secrets are required. For optional code signing,
+  set both `WIN_CSC_LINK` and `WIN_CSC_KEY_PASSWORD` as repository secrets.
+
+**Android** — `.github/workflows/android.yml` (Ubuntu runner, builds the
+committed Capacitor project in `apps/mobile`):
+
+- **Manual:** Actions → *Android* → Run workflow and choose a variant
+  (`debug` by default, or `release`); uploads a workflow artifact only.
+- **Release:** push an `android-vX.Y.Z` tag (e.g. `android-v2.0.1`); the
+  build is uploaded to a **draft** GitHub release for manual review/publishing.
+- The mobile web bundle is built with `pnpm --filter @openreel/web build` and
+  `OPENREEL_MOBILE=1`, then synced with `cap sync android` in `apps/mobile`.
+- Release signing is optional. Set all four secrets —
+  `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEY_ALIAS`, `ANDROID_KEYSTORE_PASSWORD`,
+  `ANDROID_KEY_PASSWORD` — for a signed release; if any is missing, CI warns
+  and falls back to a debug build.
 
 ## Project Structure
 

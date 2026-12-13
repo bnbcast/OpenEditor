@@ -16,6 +16,8 @@ import { useSettingsStore } from "../../stores/settings-store";
 import { useEditorWorkspaceStore } from "../../stores/editor-workspace-store";
 import { useRouter } from "../../hooks/use-router";
 import { toast } from "../../stores/notification-store";
+import { isNativeMobile } from "../../native/capacitor-bridge";
+import { pickMediaFiles } from "../../native/media-picker";
 import "./mobile-project-home.css";
 
 const TemplateGallery = lazy(() => import("./TemplateGallery").then(m => ({ default: m.TemplateGallery })));
@@ -126,6 +128,22 @@ export function MobileProjectHome({ initialTab }: { initialTab?: "templates" | "
     } catch { toast.error(translateNow("Could not start the project"), translateNow("Your current project is still available. Try again.")); }
     finally { operation.current = false; setOpening(null); }
   };
+  const chooseMedia = async () => {
+    if (operation.current || opening) return;
+    const native = isNativeMobile();
+    if (!native) { fileInput.current?.click(); return; }
+    // Block re-entry while the OS picker/conversion is in flight: the
+    // button's disabled state keys off `opening` (importFiles sets it too,
+    // but only after the picker returns).
+    setOpening("import");
+    try {
+      const files = await pickMediaFiles().catch(() => [] as File[]);
+      setOpening(null);
+      await importFiles(files);
+    } catch {
+      setOpening(null);
+    }
+  };
   const openDraft = async (save: AutoSaveMetadata) => {
     if (operation.current) return;
     // A draft card for the open project resumes its live state, including unsaved edits.
@@ -159,7 +177,7 @@ export function MobileProjectHome({ initialTab }: { initialTab?: "templates" | "
               <span><strong>{t("New project")}</strong><small>{t("Pick videos and photos from your {source}", { source: android ? t("gallery") : t("library") })}</small></span>
             </Button></DropdownMenuTrigger>
             <DropdownMenuContent align="start" className="min-w-64">
-              <DropdownMenuItem onSelect={() => fileInput.current?.click()}>{t("Choose videos and photos…")}</DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => void chooseMedia()}>{t("Choose videos and photos…")}</DropdownMenuItem>
               <DropdownMenuSeparator/>
               {formats.map(format => <DropdownMenuItem key={format.label} onSelect={() => void startEmpty(format)}>{t("Start empty · {name}", { name: t(format.label) })}</DropdownMenuItem>)}
             </DropdownMenuContent>

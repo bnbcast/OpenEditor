@@ -15,6 +15,10 @@ import {
 } from "./motion-expressions";
 import "./motion-keyframes";
 
+// Code expressions are project-file-controlled and gated off by default;
+// these in-repo test fixtures are trusted, so opt in for this file.
+(globalThis as { __OPENREEL_ALLOW_CODE_EXPRESSIONS?: unknown }).__OPENREEL_ALLOW_CODE_EXPRESSIONS = true;
+
 const makeLayer = (): MotionLayer => ({
   id: "layer-1",
   type: "shape",

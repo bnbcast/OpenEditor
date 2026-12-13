@@ -11,7 +11,7 @@ import {
 // mirrors checkContract in motion-shader-validator.ts without importing the
 // WebGL validation renderer (avoids a cycle through motion-shader-renderer).
 function passesShaderContract(
-  def: Project["generatedShaders"][number],
+  def: NonNullable<Project["generatedShaders"]>[number],
 ): boolean {
   const glsl = def.glsl;
   if (typeof glsl !== "string" || glsl.trim().length === 0) return false;

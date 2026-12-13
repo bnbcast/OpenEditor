@@ -19,6 +19,19 @@ export function MobileAISheet({ open, onOpenChange, provider, auxiliary, childre
     const resize = () => setSheetTop(58 + Math.round(window.innerWidth * 9 / 16));
     window.addEventListener("resize", resize); return () => window.removeEventListener("resize", resize);
   }, []);
+  const [keyboardInset, setKeyboardInset] = useState(0);
+  useEffect(() => {
+    const visualViewport = typeof window !== "undefined" ? window.visualViewport : null;
+    if (!visualViewport) return;
+    const updateKeyboardInset = () => setKeyboardInset(Math.max(0, window.innerHeight - visualViewport.height - visualViewport.offsetTop));
+    updateKeyboardInset();
+    visualViewport.addEventListener("resize", updateKeyboardInset);
+    visualViewport.addEventListener("scroll", updateKeyboardInset);
+    return () => {
+      visualViewport.removeEventListener("resize", updateKeyboardInset);
+      visualViewport.removeEventListener("scroll", updateKeyboardInset);
+    };
+  }, []);
   useEffect(() => {
     const viewport = scrollRef.current?.querySelector<HTMLElement>("[data-radix-scroll-area-viewport]");
     if (viewport) viewport.scrollTop = viewport.scrollHeight;
@@ -27,7 +40,7 @@ export function MobileAISheet({ open, onOpenChange, provider, auxiliary, childre
   return <Dialog open={open} onOpenChange={onOpenChange}>
     <DialogContent ref={contentRef} hideCloseButton aria-describedby={undefined} className="mobile-editor-sheet mobile-ai-sheet"
       overlayClassName="mobile-ai-scrim" data-platform={android ? "android" : "ios"}
-      style={{ "--mobile-sheet-top": `min(${sheetTop}px, calc(100dvh - 320px))` } as CSSProperties}
+      style={{ "--mobile-sheet-top": `min(${sheetTop}px, calc(100dvh - 320px))`, paddingBottom: keyboardInset > 0 ? `calc(env(safe-area-inset-bottom, 0px) + ${keyboardInset}px)` : undefined } as CSSProperties}
       onOpenAutoFocus={event => { event.preventDefault(); contentRef.current?.focus({ preventScroll: true }); }}>
       <div className="mobile-sheet-grabber" aria-hidden><span/></div>
       <div className="mobile-sheet-heading"><DialogTitle>{t("AI assist")}</DialogTitle><Button variant="ghost" aria-label={t("Close AI assist")} onClick={() => onOpenChange(false)}>{android ? <MobileEditorIcon name="close" size={20}/> : t("Done")}</Button></div>

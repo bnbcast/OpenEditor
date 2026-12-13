@@ -13,6 +13,9 @@ import type {
 } from "@openreel/core/motion/types";
 import type { Project } from "@openreel/core/types/project";
 
+// Trusted in-repo fixtures: opt in to gated code expressions for this file.
+(globalThis as { __OPENREEL_ALLOW_CODE_EXPRESSIONS?: unknown }).__OPENREEL_ALLOW_CODE_EXPRESSIONS = true;
+
 interface AddAnimatorData {
   readonly animatorId?: string;
 }

@@ -1,0 +1,301 @@
+/*
+ * Phone landscape (short viewport) — NOT WIRED YET. CSS only.
+ *
+ * TODO (main-agent wiring, deliberately not done in this file):
+ * 1. Toggle `.editor-phone-landscape` on the same `.editor-shell` root that
+ *    receives `.editor-phone` / `.editor-compact` in EditorInterface.tsx.
+ *    Toggle it only for short landscape viewports, e.g.
+ *    matchMedia("(orientation: landscape) and (max-height: 500px)") — the
+ *    breakpoint already used by the short-screen rules in
+ *    editor-responsive.css (@media max-height: 500px, workspace rows
+ *    minmax(120px, 42%), preview shrink-0 hidden) and mobile-tools.css
+ *    (.mobile-editor-sheet --mobile-sheet-top: 52px at max-height: 500px;
+ *    same 52px top in mobile-ai.css / mobile-captions.css at that height).
+ * 2. Import this file AFTER mobile-tools.css / mobile-editor.css /
+ *    editor-responsive.css so equal-specificity landscape rules win the
+ *    cascade. The workspace grid still needs !important (see below).
+ * 3. Mount the tools dock in landscape: EditorInterface renders
+ *    MobileEditorTools only when usePhoneEditor() ((max-width: 600px) …
+ *    portrait-sized) matches, so a landscape-width phone gets
+ *    `.editor-compact` without `.editor-phone` and without the dock.
+ *    This CSS cannot mount it; the toggle in (1) presumably widens that
+ *    condition. Likewise inactive compact panels are [hidden] and the
+ *    grid override below is guarded by [data-compact-panel] so the
+ *    non-compact desktop grid is never forced into two columns.
+ * 4. Sheets are Radix Dialog portals (outside the shell subtree), so a
+ *    plain descendant selector would miss them when the class is only on
+ *    the shell. Sheet rules therefore also use :root:has(…) variants,
+ *    which match wherever the class is toggled (shell, body, or root).
+ *    If wiring puts the class on <body>, the descendant rules alone
+ *    suffice and the :has variants can be dropped.
+ *
+ * Grid facts discovered in EditorInterface.tsx:
+ * - Root sets --media-w, --inspector-w, --chat-w, --tl-height (desktop
+ *   column widths + timeline vh row) and, on phone, --phone-preview-height
+ *   (9/16 of root width). Inline gridStyle: desktop areas
+ *   "rail media mh stage ih inspector" / … / "timeline …" with rows
+ *   minmax(0,1fr) 1px <tl-height>; compact phone is one column with areas
+ *   'stage' '<compactPanel>' ('stage' 'rail' 'media' for media) and rows
+ *   calc(var(--phone-preview-height, 219px) + 48px) …
+ * - --tl-height / --phone-preview-height are row/portrait measures and do
+ *   not rotate into landscape columns, so this file defines local
+ *   --phone-landscape-* column variables instead. The 44% preview column
+ *   mirrors the 42% first-row share of the existing max-height: 500px rule.
+ */
+
+.editor-phone-landscape {
+  --phone-landscape-dock-width: 64px;
+  --phone-landscape-sheet-top: 52px;
+  --phone-landscape-sheet-width: min(420px, 92vw);
+  --phone-landscape-preview-column: minmax(0, 44%);
+  --phone-landscape-panel-column: minmax(0, 1fr);
+}
+
+/* --- Preview | panel side-by-side columns ------------------------------- */
+/* !important overrides the inline gridStyle template on .editor-workspace
+ * (same technique as the max-height: 500px rule in editor-responsive.css).
+ * Inactive panels are [hidden] in compact mode, so only stage + the active
+ * panel participate; the timeline is the default (preview | timeline). */
+.editor-phone-landscape[data-compact-panel] .editor-workspace {
+  grid-template-columns: var(--phone-landscape-preview-column, minmax(0, 44%)) var(--phone-landscape-panel-column, minmax(0, 1fr)) !important;
+  grid-template-rows: minmax(0, 1fr) !important;
+  grid-template-areas: "stage timeline" !important;
+}
+
+.editor-phone-landscape[data-compact-panel="media"] .editor-workspace {
+  grid-template-areas: "stage media" !important;
+}
+
+.editor-phone-landscape[data-compact-panel="inspector"] .editor-workspace {
+  grid-template-areas: "stage inspector" !important;
+}
+
+.editor-phone-landscape[data-compact-panel="chat"] .editor-workspace {
+  grid-template-areas: "stage chat" !important;
+}
+
+/* Column resizers live in the desktop/portrait templates; keep them out of
+ * the two-column landscape template instead of letting them auto-place. */
+.editor-phone-landscape .editor-resizer {
+  display: none !important;
+}
+
+/* TODO: verify before shipping media mode — the portrait media layout puts
+ * the action rail in its own 48px row ('stage' 'rail' 'media'); here it is
+ * hidden so it cannot auto-place, pending a decision on rail actions in
+ * landscape (vertical rail column vs. dock-only actions). */
+.editor-phone-landscape[data-compact-panel="media"] .editor-rail {
+  display: none;
+}
+
+.editor-phone-landscape .editor-stage,
+.editor-phone-landscape [data-tour="preview"] {
+  min-width: 0;
+  min-height: 0;
+}
+
+/* Reserve the fixed right-edge dock rail (below) so the workspace columns
+ * do not run underneath it. The rail starts under the 52px mobile header,
+ * so only the body/panel-heading/tab rows need this inset. */
+.editor-phone-landscape .editor-body {
+  padding-right: var(--phone-landscape-dock-width, 64px);
+}
+
+.editor-phone-landscape .mobile-panel-heading {
+  padding-right: calc(var(--phone-landscape-dock-width, 64px) + 12px);
+}
+
+.editor-phone-landscape .editor-workspace-tabs {
+  padding-right: calc(var(--phone-landscape-dock-width, 64px) + 4px);
+}
+
+/* --- Right-edge dock rail (was the 66px bottom bar) --------------------- */
+/* Fixed rather than in-flow: the shell is flex-col and the dock is its last
+ * in-flow child, so CSS alone cannot move it into a right column without
+ * restructuring the shell. It overlays the reserved padding above and
+ * sits under sheets (Dialog z-index) when one opens. */
+.editor-phone-landscape .mobile-tool-dock {
+  position: fixed;
+  top: var(--phone-landscape-sheet-top, 52px);
+  right: 0;
+  bottom: 0;
+  width: var(--phone-landscape-dock-width, 64px);
+  height: auto !important;
+  border-top: 0;
+  border-left: 1px solid #1f2024;
+  display: flex;
+  flex-direction: column;
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  z-index: 30;
+}
+
+.editor-phone-landscape .mobile-tool-dock.has-selection {
+  height: auto !important;
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.editor-phone-landscape[data-platform="android"] .mobile-tool-dock {
+  background: #16171b;
+  border-left-color: #26272c;
+}
+
+.editor-phone-landscape .mobile-tool-dock .mobile-tool-row {
+  flex: 1 1 auto;
+  min-height: 0;
+  height: auto;
+  flex-direction: column;
+  align-items: stretch;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  padding: 4px 2px;
+}
+
+.editor-phone-landscape .mobile-tool-dock .mobile-tool-button {
+  flex: 0 0 auto;
+  width: 100%;
+  min-width: 44px;
+  min-height: 44px;
+  height: auto;
+  padding: 6px 0;
+}
+
+.editor-phone-landscape .mobile-tool-dock .mobile-tool-label {
+  white-space: normal;
+  text-align: center;
+  line-height: 1.15;
+}
+
+/* Selection mode: the horizontal clip heading becomes a vertical stack at
+ * the top of the rail instead of the 106px two-row portrait block. */
+.editor-phone-landscape .mobile-tool-dock .mobile-clip-heading {
+  height: auto;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 2px;
+}
+
+.editor-phone-landscape .mobile-tool-dock .mobile-clip-heading > span {
+  text-align: center;
+  font-size: 11px;
+  line-height: 1.3;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.editor-phone-landscape .mobile-tool-dock .mobile-clip-back {
+  width: 44px;
+  min-width: 44px;
+  height: 44px;
+  min-height: 44px;
+}
+
+.editor-phone-landscape .mobile-tool-dock .mobile-clip-done {
+  width: 100%;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 4px;
+  font-size: 12px;
+}
+
+/* --- Right side sheet (was the full-width bottom sheet) ----------------- */
+/* inset 52px 0 0 auto = top: 52px, right: 0, bottom: 0, left: auto, which
+ * overrides the bottom-sheet inset var(--mobile-sheet-top) 0 0 and the
+ * per-sheet --mobile-sheet-top variants. Top 52px matches the mobile
+ * header height and the existing max-height: 500px sheet rules. The
+ * :root:has(…) variants cover Dialog portals outside the shell subtree;
+ * var() fallbacks are used because the shell's custom properties are not
+ * ancestors of portal content. */
+.editor-phone-landscape .mobile-editor-sheet,
+:root:has(.editor-phone-landscape) .mobile-editor-sheet {
+  --mobile-sheet-top: 52px;
+  inset: var(--phone-landscape-sheet-top, 52px) 0 0 auto;
+  width: var(--phone-landscape-sheet-width, min(420px, 92vw));
+  max-width: 92vw;
+  border-radius: 14px 0 0 14px;
+  box-shadow: -10px 0 30px rgb(0 0 0 / .4);
+}
+
+.editor-phone-landscape .mobile-editor-sheet[data-platform="android"],
+:root:has(.editor-phone-landscape) .mobile-editor-sheet[data-platform="android"] {
+  border-radius: 28px 0 0 28px;
+}
+
+/* The grabber implies a bottom sheet; a side sheet dismisses from its
+ * heading instead. */
+.editor-phone-landscape .mobile-editor-sheet .mobile-sheet-grabber,
+:root:has(.editor-phone-landscape) .mobile-editor-sheet .mobile-sheet-grabber {
+  display: none;
+}
+
+/* --- Minimum 44px touch targets ----------------------------------------- */
+/* Blanket rule mirrors .editor-compact in editor-responsive.css; the
+ * targeted rules below bump controls whose mobile CSS explicitly sets
+ * smaller sizes (40px transport/topbar icons, 32px header actions,
+ * 40px panel-heading/back buttons) with higher specificity. */
+.editor-phone-landscape button {
+  min-width: 44px;
+  min-height: 44px;
+}
+
+.editor-phone-landscape input[type="range"] {
+  min-height: 44px;
+}
+
+.editor-phone-landscape .mobile-panel-heading button {
+  min-width: 44px;
+  min-height: 44px;
+  padding-inline: 8px;
+}
+
+.editor-phone-landscape .mobile-editor-topbar .mobile-editor-icon-button {
+  width: 44px;
+  min-width: 44px;
+  height: 44px;
+  min-height: 44px;
+}
+
+.editor-phone-landscape .mobile-editor-topbar .mobile-editor-ai,
+.editor-phone-landscape .mobile-editor-topbar .mobile-editor-export,
+.editor-phone-landscape .mobile-editor-topbar .mobile-native-export button {
+  min-width: 44px;
+  min-height: 44px;
+}
+
+.editor-phone-landscape .mobile-preview-transport .mobile-preview-play {
+  width: 44px;
+  min-width: 44px;
+  height: 44px;
+  min-height: 44px;
+}
+
+.editor-phone-landscape .mobile-preview-transport .mobile-preview-actions button {
+  width: 44px;
+  min-width: 44px;
+  height: 44px;
+  min-height: 44px;
+}
+
+.editor-phone-landscape .mobile-preview-transport .mobile-preview-time button {
+  min-width: 44px;
+  min-height: 44px;
+}
+
+/* Sheet buttons live in portals, hence the :has variants. Switches are
+ * excluded: several sheets style [role="switch"] as a small visual track
+ * (e.g. caption toggles) and their hit-area handling belongs with those
+ * components, not a blanket min-height. Segmented tracks grow with their
+ * buttons via the container rules after this one. */
+.editor-phone-landscape .mobile-editor-sheet button:not([role="switch"]),
+:root:has(.editor-phone-landscape) .mobile-editor-sheet button:not([role="switch"]) {
+  min-width: 44px;
+  min-height: 44px;
+}
+
+.editor-phone-landscape .mobile-editor-sheet .mobile-caption-modes,
+.editor-phone-landscape .mobile-editor-sheet .mobile-export-segmented,
+:root:has(.editor-phone-landscape) .mobile-editor-sheet .mobile-caption-modes,
+:root:has(.editor-phone-landscape) .mobile-editor-sheet .mobile-export-segmented {
+  height: auto;
+  min-height: 44px;
+}

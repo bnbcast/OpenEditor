@@ -47,20 +47,9 @@ describe("creation bindings", () => {
     expect(native.bounds).toEqual(cpu.bounds);
   });
 
-  it("loads the compiled native addon (when built) and matches the CPU reference", () => {
-    const addon = loadNativeAddon();
-    if (!addon) {
-      expect(addon).toBeUndefined();
-      return;
-    }
-    expect(addon.orc_version()).toBe("0.1.0");
-    const backend = loadCreationBackend({ autoNative: true });
-    expect(backend.kind).toBe("native");
-    const native = backend.bakeBox(2, 2, 2);
-    const cpu = cpuCreationBackend().bakeBox(2, 2, 2);
-    expect(native.vertexCount).toBe(cpu.vertexCount);
-    expect(native.triangleCount).toBe(cpu.triangleCount);
-    expect(native.bounds).toEqual(cpu.bounds);
+  it("does not auto-discover native addons (fork hardening); CPU fallback is used", () => {
+    expect(loadNativeAddon()).toBeUndefined();
+    expect(loadCreationBackend({ autoNative: true }).kind).toBe("cpu");
   });
 
   it("honors preferCpu even when a native module is injected", () => {

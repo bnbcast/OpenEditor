@@ -720,8 +720,14 @@ export interface OpenReelProjectManagerBridge {
   onEvent(cb: (event: OpenReelProjectManagerEvent) => void): () => void;
 }
 
+interface OpenReelCapacitorGlobal {
+  getPlatform(): string;
+  isNativePlatform(): boolean;
+}
+
 declare global {
   interface Window {
+    Capacitor?: OpenReelCapacitorGlobal;
     openreel?: {
       ingest?: OpenReelIngestBridge;
       projectManager?: OpenReelProjectManagerBridge;

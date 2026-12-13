@@ -695,8 +695,9 @@ export class NativeFFmpegBackend implements EncoderBackend {
         // message's jobId is accepted only with the same-window source check.
         if (event.source !== window) return;
         const data = event.data as { __openreelExportPort?: boolean; jobId?: unknown } | null;
-        if (typeof data?.jobId !== "string") return;
-        if (this.jobId && data.jobId !== this.jobId) return;
+        const jobId = data?.jobId;
+        if (typeof jobId !== "string") return;
+        if (this.jobId && jobId !== this.jobId) return;
         if (data?.__openreelExportPort && event.ports.length > 0) {
           clearTimeout(timeout);
           window.removeEventListener("message", handler);

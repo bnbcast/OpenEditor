@@ -69,11 +69,9 @@ Fixes #(issue number)
 
 ---
 
-**Note:** This PR will be reviewed by Claude AI within 24 hours. Claude will:
+**Note:** This PR will be reviewed by a maintainer. Maintainers will:
 - Run automated checks (TypeScript, tests, linting)
 - Provide detailed code review feedback
 - Approve or request changes
 
-Final approval and merge requires human review from Augustus.
-
-Learn more about our [AI-managed workflow](CLAUDE_WORKFLOW.md).
+Final approval and merge requires maintainer review.

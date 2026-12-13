@@ -4,11 +4,9 @@
 
 OpenReel Video 是一款完全在客户端运行的浏览器视频编辑器：解码、合成、预览和导出都在你的设备上完成，不依赖昂贵的软件或云端转码。仓库同时包含 Electron 桌面端，以及 Studio（效果/滤镜/模板创作）、Image（图片编辑）和 Cloud（市场与协作）等应用。
 
-**[在线编辑器](https://openreel-3pq.pages.dev/)** | **[桌面版下载](https://github.com/Augani/openreel-video/releases/latest)** | **[Android 安装包](https://github.com/Augani/openreel-video/releases/tag/android-v1.0.19)** | **[English](README.md)** | **[贡献指南](CONTRIBUTING.md)** | **[讨论区](https://github.com/Augani/openreel-video/discussions)** | **[Twitter](https://x.com/python_xi)**
+**[桌面版下载](https://github.com/bnbcast/OpenEditor/releases/latest)** | **[English](README.md)** | **[贡献指南](CONTRIBUTING.md)**
 
 在 Mac 上下载前，请先打开 **苹果菜单 → 关于本机**。搭载 Apple 芯片（M 系列）的 Mac 请选择 **arm64.dmg**，搭载 Intel 处理器的 Mac 请选择 **x64.dmg**。在 Apple 芯片上运行 Intel 版本可能会明显拖慢启动和时间线编辑。
-
-我们正在恢复 OpenReel 的常用域名。在此期间，请通过 [Cloudflare 临时网站](https://open-reel.niiyeboah1996.workers.dev/)访问 OpenReel，或使用上方的编辑器和下载链接。[域名恢复进展](https://github.com/Augani/openreel-video/issues/149)
 
 ![代码行数](https://img.shields.io/badge/Lines%20of%20Code-130k+-blue) ![License](https://img.shields.io/badge/License-MIT-green) ![Status](https://img.shields.io/badge/Status-Beta-orange) ![Open Source](https://img.shields.io/badge/Open%20Source-100%25-brightgreen) ![简体中文](https://img.shields.io/badge/UI-%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-brightgreen)
 
@@ -109,8 +107,8 @@ OpenReel Video 是一款完全在客户端运行的浏览器视频编辑器：�
 
 ```bash
 # 克隆仓库
-git clone https://github.com/Augani/openreel-video.git
-cd openreel-video
+git clone https://github.com/bnbcast/OpenEditor.git
+cd OpenEditor
 
 # 安装依赖（需要 Node.js 18+，推荐 22）
 pnpm install
@@ -282,7 +280,7 @@ OpenReel 也是 AI 辅助开源开发的一次实验。Claude AI 参与：
 - **代码审查**：维护质量标准
 - **文档维护**：保持文档更新
 
-人类维护者 Augustus 负责战略方向与重大变更的最终审批。所有代码公开、经过测试，并遵循最佳实践。
+本 Fork 的维护者负责战略方向与重大变更的最终审批。所有代码公开、经过测试，并遵循最佳实践。
 
 **对贡献者意味着：**
 - Issue 通常会很快得到回复（一般在 24 小时内）
@@ -308,7 +306,7 @@ OpenReel 也是 AI 辅助开源开发的一次实验。Claude AI 参与：
 
 ```bash
 # Fork 并克隆
-git clone https://github.com/Augani/openreel-video.git
+git clone https://github.com/bnbcast/OpenEditor.git
 
 # 创建功能分支
 git checkout -b feat/your-feature
@@ -385,16 +383,9 @@ MIT License。可自由用于个人与商业项目。
 
 - **GitHub Issues** — Bug 报告与功能请求
 - **GitHub Discussions** — 问题与社区交流
-- **Twitter/X** — [@python_xi](https://x.com/python_xi)
 
 ---
 
-## $OPENREEL Token
-
-合约地址：`B7wDnfrdtvdG7SCkRjSMJ6LkVwGWvdWrQ75iV8G9pump`
-
----
-
-**由 [@python_xi](https://x.com/python_xi) 与 AI 共同用心打造。**
+**由 OpenReel 社区与 AI 共同用心打造。**
 
 *让每个人都能使用专业视频剪辑。永久免费，永久开源。*

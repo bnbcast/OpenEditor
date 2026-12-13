@@ -38,6 +38,7 @@ import { useKeyboardShortcuts } from "../../hooks/useKeyboardShortcuts";
 import { useEditorInitialization } from "../../hooks/useEditorInitialization";
 import { useCompactEditor } from "../../hooks/useCompactEditor";
 import { usePhoneEditor } from "../../hooks/usePhoneEditor";
+import { usePhoneOrientation } from "../../hooks/usePhoneOrientation";
 import { usePreviewProxyPreference } from "../../hooks/use-preview-proxy-preference";
 import { startProxyIngest } from "../../services/proxy-ingest";
 import { useMediaWaveforms } from "../../hooks/use-media-waveforms";
@@ -45,6 +46,7 @@ import { startAudioRackSync } from "../../services/audio-rack-sync";
 import { startAudioOutputService } from "../../services/audio-output-service";
 import { startLinkedCompHost } from "../../services/linked-comp-host";
 import "./editor-responsive.css";
+import "./mobile/mobile-landscape.css";
 import { useT } from "@openreel/i18n/react";
 
 // Spotlight tours: loaded on the web build (first-run auto-start) or when a tour is requested; never on the desktop first-paint path.
@@ -171,6 +173,7 @@ export const EditorInterface: React.FC = () => {
   const t = useT();
   const compact = useCompactEditor();
   const phone = usePhoneEditor();
+  const { isPhoneLandscape } = usePhoneOrientation();
   const tourRequested = useTourHostRequested();
   const tourHostWanted = tourRequested || (typeof window !== "undefined" && window.openreel?.platform !== "desktop");
   const [compactPanel, setCompactPanel] = useState<"timeline" | "media" | "inspector" | "chat">("timeline");
@@ -378,13 +381,13 @@ export const EditorInterface: React.FC = () => {
   const rootRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const root = rootRef.current;
-    if (!phone || !root) return;
+    if (!phone || isPhoneLandscape || !root) return;
     const resize = () => { if (root.clientWidth > 0) root.style.setProperty("--phone-preview-height", `${Math.round(root.clientWidth * 9 / 16)}px`); };
     resize();
     const observer = new ResizeObserver(resize);
     observer.observe(root);
     return () => observer.disconnect();
-  }, [phone, initialized]);
+  }, [phone, isPhoneLandscape, initialized]);
   const resizeRef = useRef<ResizeTarget | null>(null);
   const [mediaWidth, setMediaWidth] = useDockSize("mediaWidth");
   const [inspectorWidth, setInspectorWidth] = useDockSize("inspectorWidth");
@@ -564,7 +567,7 @@ export const EditorInterface: React.FC = () => {
       ref={rootRef}
       data-compact-panel={compact ? compactPanel : undefined}
       data-platform={phone ? /Android/i.test(navigator.userAgent) ? "android" : "ios" : undefined}
-      className={`editor-shell w-full h-full bg-bg text-fg overflow-hidden font-sans select-none relative z-20 flex flex-col ${compact ? "editor-compact" : ""} ${phone ? "editor-phone" : ""}`}
+      className={`editor-shell w-full h-full bg-bg text-fg overflow-hidden font-sans select-none relative z-20 flex flex-col ${compact ? "editor-compact" : ""} ${phone ? "editor-phone" : ""} ${phone && isPhoneLandscape ? "editor-phone-landscape" : ""}`}
     >
       <Toolbar />
       <ProjectLockBanner />

@@ -2,6 +2,7 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
 import { MobileBlocker, isMobileBrowser, supportsBrowserEditing } from "./components/MobileBlocker";
+import { initNativePlatform, isNativeMobile } from "./native/capacitor-bridge";
 import "./index.css";
 import { AppProviders } from "./components/AppProviders";
 import { registerServiceWorker } from "./services/service-worker";
@@ -21,13 +22,22 @@ followLanguageDictionary();
 const isDesktop =
   typeof window !== "undefined" && window.openreel?.platform === "desktop";
 
-const mobile = !isDesktop && isMobileBrowser(navigator);
-const blocked = mobile || (!isDesktop && !supportsBrowserEditing());
+const nativeMobile = isNativeMobile();
+const mobile = !isDesktop && !nativeMobile && isMobileBrowser(navigator);
+const blocked = mobile || (!isDesktop && !nativeMobile && !supportsBrowserEditing());
 
 if (!blocked) {
   installRawWorker();
   startRawThumbnailSync();
-  void registerServiceWorker();
+  initNativePlatform();
+  // Service workers are a web-shell concern; inside the APK the bundle is
+  // the cache and a stale SW could pin outdated chunks across app updates.
+  if (!isNativeMobile()) void registerServiceWorker();
+  // Native (Capacitor/Android) shell: back-button handling + splash hide. Lazy and
+  // self-guarded (no-ops off native Android); never blocks or breaks web startup.
+  void import("./native/useAndroidBackButton")
+    .then((native) => native.useAndroidBackButton())
+    .catch(() => undefined);
   void initCustomFonts();
 }
 

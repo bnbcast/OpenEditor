@@ -13,27 +13,6 @@ interface CrashReportInput {
   context?: unknown;
 }
 
-function describeError(value: unknown): { message: string; stack?: string } {
-  if (value instanceof Error) {
-    return { message: value.message || value.name || "Error", stack: value.stack };
-  }
-  if (typeof value === "object" && value !== null) {
-    const maybe = value as { message?: unknown; stack?: unknown };
-    if (typeof maybe.message === "string") {
-      return {
-        message: maybe.message,
-        stack: typeof maybe.stack === "string" ? maybe.stack : undefined,
-      };
-    }
-    try {
-      return { message: JSON.stringify(value) };
-    } catch {
-      return { message: String(value) };
-    }
-  }
-  return { message: String(value) };
-}
-
 export function reportError(report: CrashReportInput): void {
   // Local logging only — never transmitted off-device.
   console.error(

@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { prepareObjectRemovalForExport } from "./export-object-removal";
 import { ensureProjectFonts } from "./project-fonts";
 import { toast } from "../stores/notification-store";
+import { isNativeMobile } from "../native/capacitor-bridge";
+import { createCapacitorExportWritable } from "../native/export-delivery";
 import { reportExportLoudness } from "./export-loudness-report";
 import { createExportFrameSource, getUseExportPreviews } from "./export-queue/export-queue-activity";
 import {
@@ -332,6 +334,16 @@ export async function createDownloadWritable(
   mime: string,
   options?: { delivery?: ExportDeliveryMode },
 ): Promise<FileSystemWritableFileStream> {
+  // Native mobile (Capacitor) has no save dialog and no reliable anchor
+  // download: always stream to OPFS and deliver via Filesystem/Share on
+  // close(), regardless of delivery mode. There is no picker to cancel
+  // here, so no AbortError is raised at creation; mid-export cancellation
+  // still surfaces as DOMException AbortError via assertNotCancelled and
+  // the sink's abort()/close() contract.
+  if (isNativeMobile()) {
+    return createCapacitorExportWritable(filename);
+  }
+
   const ext = filename.split(".").pop() || "mp4";
   if (options?.delivery === "download") return createFallbackWritable(filename, mime);
 

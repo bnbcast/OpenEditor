@@ -16,6 +16,9 @@ import {
 } from "./motion-effects";
 import { createMotionExpression, evaluateMotionPropertyValueAtTime } from "./motion-expressions";
 
+// Trusted in-repo fixtures: opt in to gated code expressions for this file.
+(globalThis as { __OPENREEL_ALLOW_CODE_EXPRESSIONS?: unknown }).__OPENREEL_ALLOW_CODE_EXPRESSIONS = true;
+
 const makeLayer = (): MotionLayer => ({
   id: "layer-1",
   type: "shape",

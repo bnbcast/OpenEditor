@@ -18,6 +18,8 @@ import {
   replaceSelectionWithLinkedComposition,
 } from "../../../services/linked-comp-commands";
 import { renderAndReplaceCommand } from "../../../services/linked-comp-render";
+import { listenTimelineGesture, useTimelineTouchGesture } from "./touch-gestures";
+import { TimelineTouchMoveHandle } from "./TimelineTouchMoveHandle";
 
 interface GraphicClipComponentProps {
   instance: GraphicInstance;
@@ -48,6 +50,7 @@ const GraphicClipComponentImpl: React.FC<GraphicClipComponentProps> = ({
   allTracks,
 }) => {
   const t = useT();
+  const touchGesture = useTimelineTouchGesture();
   const locked = allTracks.find((track) => track.id === instance.trackId)?.locked ?? false;
   const snapSettings = useUIStore((state) => state.snapSettings);
   const [live, setLive] = useState<{ startTime: number; duration: number } | null>(null);
@@ -63,7 +66,7 @@ const GraphicClipComponentImpl: React.FC<GraphicClipComponentProps> = ({
   const width = duration * pixelsPerSecond;
 
   const begin = (event: React.MouseEvent, next: Gesture) => {
-    if (locked || event.button !== 0) return;
+    if (touchGesture.shouldIgnoreMouse(event) || locked || event.button !== 0) return false;
     event.stopPropagation();
     event.preventDefault();
     gesture.current = next;
@@ -125,13 +128,17 @@ const GraphicClipComponentImpl: React.FC<GraphicClipComponentProps> = ({
         setLive(null);
       })();
     };
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
-    return () => {
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
+    const onCancel = () => {
+      gesture.current = null;
+      document.body.style.userSelect = "";
+      document.body.style.cursor = "";
+      setLive(null);
     };
-  }, [instance.id, instance.duration, minDuration, pixelsPerSecond, snapTime]);
+    const stopListening = listenTimelineGesture(touchGesture.pointerId, onMove, onUp, onCancel);
+    return () => {
+      stopListening();
+    };
+  }, [instance.id, instance.duration, minDuration, pixelsPerSecond, snapTime, touchGesture.pointerId]);
 
   const introWidth = Math.min(width / 2, intro * pixelsPerSecond);
   const outroWidth = Math.min(width / 2, outro * pixelsPerSecond);
@@ -152,8 +159,12 @@ const GraphicClipComponentImpl: React.FC<GraphicClipComponentProps> = ({
       data-graphic-id={instance.id}
       data-locked={locked}
       data-timeline-interacting={interacting}
-      onClick={(event) => event.stopPropagation()}
-      onMouseDown={(event) => begin(event, { kind: "move", originX: event.clientX, startTime: instance.startTime })}
+      onClick={(event) => {
+        if (touchGesture.consumeTap()) onSelect(anchorId, event.shiftKey || event.metaKey || event.ctrlKey);
+        event.stopPropagation();
+      }}
+      onPointerDown={touchGesture.bodyPointerDown}
+      onMouseDown={(event) => { begin(event, { kind: "move", originX: event.clientX, startTime: instance.startTime }); }}
       onKeyDown={(event) => {
         if (event.key !== "Enter" && event.key !== " ") return;
         event.preventDefault();
@@ -187,15 +198,20 @@ const GraphicClipComponentImpl: React.FC<GraphicClipComponentProps> = ({
           style={{ width: outroWidth, background: "linear-gradient(270deg, rgba(255,255,255,0.28), rgba(255,255,255,0))" }}
         />
       )}
+      {isSelected && !locked && <TimelineTouchMoveHandle label={t("Move graphic")} onPointerDown={(event) => touchGesture.start(event, (e) => begin(e, { kind: "move", originX: e.clientX, startTime: instance.startTime }))} />}
       {(["left", "right"] as const).map((edge) => (
         <div
           key={edge}
           data-timeline-trim={edge}
           aria-label={edge === "left" ? t("Trim start") : t("Trim end")}
+          onPointerDown={(event) =>
+            touchGesture.start(event, (e) =>
+              begin(e, { kind: edge, originX: e.clientX, startTime: instance.startTime, duration: instance.duration }))
+          }
           onMouseDown={(event) =>
             begin(event, { kind: edge, originX: event.clientX, startTime: instance.startTime, duration: instance.duration })
           }
-          className={`absolute ${edge === "left" ? "left-0" : "right-0"} top-0 bottom-0 w-2 cursor-ew-resize z-20 transition-opacity ${
+          className={`absolute ${edge === "left" ? "left-0" : "right-0"} top-0 bottom-0 w-2 min-h-[44px] touch-none cursor-ew-resize z-20 transition-opacity ${
             isSelected ? "opacity-100 bg-accent" : "opacity-0 group-hover:opacity-100 hover:bg-accent/50"
           }`}
         />

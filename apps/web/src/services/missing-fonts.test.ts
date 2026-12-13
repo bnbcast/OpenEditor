@@ -89,10 +89,10 @@ describe("createBrowserFontAvailability", () => {
     expect(a.isInstalled("Foo")).toBe(true);
   });
 
-  it("counts catalog fonts built-in only on web while online", () => {
+  it("never counts catalog fonts built-in via remote fetch (fork: local only)", () => {
     const family = Object.keys(GOOGLE_FONT_SPECS).find((f) => !["Geist", "Geist Mono", "Inter"].includes(f))!;
     const faces = () => [] as Array<{ family: string }>;
-    expect(createBrowserFontAvailability({ isDesktop: false, online: true, fontFaces: faces }).isBuiltIn(family)).toBe(true);
+    expect(createBrowserFontAvailability({ isDesktop: false, online: true, fontFaces: faces }).isBuiltIn(family)).toBe(false);
     expect(createBrowserFontAvailability({ isDesktop: true, online: true, fontFaces: faces }).isBuiltIn(family)).toBe(false);
     expect(createBrowserFontAvailability({ isDesktop: false, online: false, fontFaces: faces }).isBuiltIn(family)).toBe(false);
     expect(createBrowserFontAvailability({ isDesktop: true, fontFaces: faces }).isBuiltIn("Inter")).toBe(true);

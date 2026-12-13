@@ -21,21 +21,23 @@ describe("initAutoUpdater", () => {
     on.mockClear();
   });
 
-  it("wires electron-updater exactly once however many windows are shown", async () => {
+  it("is disabled in this fork: never imports or wires electron-updater", async () => {
     const { initAutoUpdater } = await import("./updater");
     initAutoUpdater();
     initAutoUpdater();
     initAutoUpdater();
-    await vi.waitFor(() => expect(handle).toHaveBeenCalled());
     await new Promise((r) => setTimeout(r, 20));
-    expect(handle).toHaveBeenCalledTimes(2);
-    expect(on).toHaveBeenCalledTimes(6);
+    expect(handle).not.toHaveBeenCalled();
+    expect(on).not.toHaveBeenCalled();
+    expect(mockUpdater.checkForUpdates).not.toHaveBeenCalled();
+    expect(mockUpdater.autoDownload).toBeUndefined();
   });
 
-  it("does not force allowPrerelease, so stable installs stay on stable releases", async () => {
+  it("stays disabled even when packaged (no upstream release polling)", async () => {
     const { initAutoUpdater } = await import("./updater");
     initAutoUpdater();
-    await vi.waitFor(() => expect(mockUpdater.autoDownload).toBe(false));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(handle).not.toHaveBeenCalled();
     expect(mockUpdater.allowPrerelease).toBe(false);
   });
 });
