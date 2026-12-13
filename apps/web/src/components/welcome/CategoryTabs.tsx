@@ -26,6 +26,7 @@ import {
   LayoutGrid,
 } from "@/icons/lucide-compat";
 import { useT } from "@openreel/i18n/react";
+import "./category-tabs.css";
 
 interface Props {
   selectedCategory: SocialMediaCategory | "all";
@@ -74,7 +75,7 @@ const platforms: { name: string; categories: SocialMediaCategory[] }[] = [
   },
 ];
 const platformClass =
-  "h-9 gap-2 rounded-lg border border-border bg-bg-2 px-4 text-sm text-fg-2 data-[state=active]:bg-primary data-[state=active]:text-black [&>.absolute]:rounded-lg [&>.absolute]:bg-primary [&>.absolute]:shadow-none";
+  "template-category-pill h-9 gap-2 rounded-lg border border-border bg-bg-2 px-4 text-sm text-fg-2 data-[state=active]:bg-primary data-[state=active]:text-black [&>.absolute]:rounded-lg [&>.absolute]:bg-primary [&>.absolute]:shadow-none";
 export function CategoryTabs({
   selectedCategory,
   onSelectCategory,
@@ -110,39 +111,39 @@ export function CategoryTabs({
       }}
       className="min-w-0 space-y-3"
     >
-      <div className="max-w-full overflow-x-auto pb-1">
-        <TabsList
-          aria-label={t("Template platforms")}
-          layoutId="template-platforms"
-          className="h-auto min-w-max justify-start gap-2 rounded-none bg-transparent p-0"
-        >
-          <TabsTrigger value="all" className={platformClass}>
-            <LayoutGrid size={14} aria-hidden />
-            {t("All")}
-            <span className="text-xs opacity-60">{categoryStats.all ?? 0}</span>
-          </TabsTrigger>
-          {populated.map((platform) => {
-            const Icon = icons[platform.categories[0]],
-              count = platform.categories.reduce(
-                (sum, category) => sum + (categoryStats[category] ?? 0),
-                0,
-              );
-            return (
-              <TabsTrigger
-                key={platform.name}
-                value={platform.name}
-                className={platformClass}
-              >
-                <Icon size={14} aria-hidden />
-                {platform.name}
-                {count > 0 && (
-                  <span className="text-xs opacity-60">{count}</span>
-                )}
-              </TabsTrigger>
+      {/* The list itself is the horizontal scroller (category-tabs.css) so
+          pills are its direct children and snap-align applies to them. */}
+      <TabsList
+        aria-label={t("Template platforms")}
+        layoutId="template-platforms"
+        className="template-category-scroller flex h-auto w-full justify-start gap-2 rounded-none bg-transparent p-0 pb-1"
+      >
+        <TabsTrigger value="all" className={platformClass}>
+          <LayoutGrid size={14} aria-hidden />
+          {t("All")}
+          <span className="text-xs opacity-60">{categoryStats.all ?? 0}</span>
+        </TabsTrigger>
+        {populated.map((platform) => {
+          const Icon = icons[platform.categories[0]],
+            count = platform.categories.reduce(
+              (sum, category) => sum + (categoryStats[category] ?? 0),
+              0,
             );
-          })}
-        </TabsList>
-      </div>
+          return (
+            <TabsTrigger
+              key={platform.name}
+              value={platform.name}
+              className={platformClass}
+            >
+              <Icon size={14} aria-hidden />
+              {platform.name}
+              {count > 0 && (
+                <span className="text-xs opacity-60">{count}</span>
+              )}
+            </TabsTrigger>
+          );
+        })}
+      </TabsList>
       <TabsContent value="all" className="m-0" />
       {populated.map((platform) => (
         <TabsContent
@@ -151,38 +152,36 @@ export function CategoryTabs({
           className="m-0 min-w-0"
         >
           {platform.categories.length > 1 && (
-            <div className="overflow-x-auto pb-1">
-              <ToggleGroup
-                type="single"
-                aria-label={t("{name} template categories", { name: platform.name })}
-                value={selectedCategory}
-                onValueChange={(value) => {
-                  if (value) onSelectCategory(value as SocialMediaCategory);
-                }}
-                className="min-w-max justify-start gap-2 pl-2"
-              >
-                {platform.categories.map((category) => {
-                  const info = SOCIAL_MEDIA_CATEGORY_INFO.find(
-                      (item) => item.id === category,
-                    ),
-                    Icon = icons[category],
-                    count = categoryStats[category] ?? 0;
-                  return (
-                    <ToggleGroupItem
-                      key={category}
-                      value={category}
-                      className="h-8 gap-2 rounded-md border border-border bg-bg-1 px-3 text-xs text-fg-3 data-[state=on]:border-primary/30 data-[state=on]:bg-primary/20 data-[state=on]:text-primary"
-                    >
-                      <Icon size={12} aria-hidden />
-                      {info?.name ?? category}
-                      {count > 0 && (
-                        <span className="text-[10px] opacity-70">{count}</span>
-                      )}
-                    </ToggleGroupItem>
-                  );
-                })}
-              </ToggleGroup>
-            </div>
+            <ToggleGroup
+              type="single"
+              aria-label={t("{name} template categories", { name: platform.name })}
+              value={selectedCategory}
+              onValueChange={(value) => {
+                if (value) onSelectCategory(value as SocialMediaCategory);
+              }}
+              className="template-category-scroller w-full justify-start gap-2 pb-1 pl-2"
+            >
+              {platform.categories.map((category) => {
+                const info = SOCIAL_MEDIA_CATEGORY_INFO.find(
+                    (item) => item.id === category,
+                  ),
+                  Icon = icons[category],
+                  count = categoryStats[category] ?? 0;
+                return (
+                  <ToggleGroupItem
+                    key={category}
+                    value={category}
+                    className="template-category-pill h-8 gap-2 rounded-md border border-border bg-bg-1 px-3 text-xs text-fg-3 data-[state=on]:border-primary/30 data-[state=on]:bg-primary/20 data-[state=on]:text-primary"
+                  >
+                    <Icon size={12} aria-hidden />
+                    {info?.name ?? category}
+                    {count > 0 && (
+                      <span className="text-[10px] opacity-70">{count}</span>
+                    )}
+                  </ToggleGroupItem>
+                );
+              })}
+            </ToggleGroup>
           )}
         </TabsContent>
       ))}

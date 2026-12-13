@@ -38,9 +38,11 @@ jobs:
           TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "openreel-android-*-release.apk" --dir apk
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "openreel-android-*-release.apk" --pattern "openreel-android-*-release.aab" --pattern "SHA256SUMS.txt" --dir apk
           ls -lh apk
-          sha256sum -c apk/SHA256SUMS.txt 2>/dev/null || true
+          # SHA256SUMS.txt lists bare filenames (generated inside android-artifacts/
+          # in android.yml) covering both .apk and .aab, so verify from inside apk/.
+          (cd apk && sha256sum -c SHA256SUMS.txt)
 
       - name: Enable KVM
         run: |

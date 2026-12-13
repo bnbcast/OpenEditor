@@ -23,6 +23,7 @@
 //!   `available` is emitted as an alias with the same value)
 //! - `microphone_permission_status`  -> `String`              (preload `microphone.status()`)
 //! - `microphone_permission_request` -> `String`              (preload `microphone.request()`; stub, see fn docs)
+//! - `microphone_open_settings`      -> `()`                  (preload `microphone.openSettings()`)
 //!
 //! Shared on-disk state lives in Tauri's `app_data_dir()` (the Electron
 //! `userData` equivalent): the OS keyring (keychain values), plus
@@ -848,7 +849,8 @@ pub async fn ollama_probe() -> OllamaProbeResult {
 // - request: shows an informational dialog (via `tauri-plugin-dialog`, already
 //   registered in `lib.rs`) explaining where to grant access, then re-reports
 //   the status above. The dialog grants nothing by itself. TODO: trigger the
-//   real OS prompt. `microphone.openSettings` from the preload is not ported.
+//   real OS prompt. `microphone.openSettings` is ported below as
+//   `microphone_open_settings`.
 
 fn microphone_status_value() -> &'static str {
     if cfg!(windows) {
@@ -898,4 +900,45 @@ pub async fn microphone_permission_request(app: tauri::AppHandle) -> &'static st
     })
     .await;
     microphone_status_value()
+}
+
+/// Open the OS microphone privacy-settings pane so the user can grant
+/// access. Mirrors preload `microphone.openSettings()` (Electron
+/// `microphoneSettingsUrl` + `shell.openExternal` in
+/// `apps/desktop/src/main/ipc/microphone.ts`):
+/// - Windows: `explorer ms-settings:privacy-microphone` (spawned, never
+///   waited on: `explorer` detaches and its exit code is unreliable).
+/// - macOS: `open -a "System Settings"` with the Privacy_Microphone pane
+///   URL (`x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone`).
+/// - Linux/other Unix: best effort `xdg-open` of the system-settings
+///   entry, ignoring any failure (Electron had no Linux settings URL and
+///   returned `false` there); still `Ok(())`.
+#[tauri::command]
+pub fn microphone_open_settings() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer")
+            .arg("ms-settings:privacy-microphone")
+            .spawn()
+            .map_err(|e| format!("cannot open microphone settings: {e}"))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg("-a")
+            .arg("System Settings")
+            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")
+            .spawn()
+            .map_err(|e| format!("cannot open microphone settings: {e}"))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        // Best effort only: no standard Linux microphone-privacy URI
+        // exists, so ask xdg-open to open the settings entry and ignore
+        // the outcome rather than failing the call.
+        let _ = std::process::Command::new("xdg-open")
+            .arg("org.gnome.Settings.desktop")
+            .spawn();
+    }
+    Ok(())
 }

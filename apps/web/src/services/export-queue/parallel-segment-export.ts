@@ -139,7 +139,7 @@ export async function tryParallelSegmentExport(args: {
   if (!(await saveSnapshot(job.id, project))) return null;
 
   const chaptersMetadata = await chaptersMetadataFor(project, settings, project.timeline.duration);
-  const events: Array<{ sessionId: string; type: string; framesDone?: number; totalFrames?: number; phase?: string; message?: string; encoder?: string; workers?: number }> = [];
+  const events: Array<{ sessionId: string; type: string; framesDone?: number; totalFrames?: number; completed?: number; total?: number; phase?: string; message?: string; encoder?: string; workers?: number }> = [];
   let sessionId: string | null = null;
   let wake: (() => void) | null = null;
   const stop = segments.onEvent((event) => {
@@ -183,9 +183,20 @@ export async function tryParallelSegmentExport(args: {
           return { path: outputPath, workers: plan.workers, segments: plan.segments.length, encoder: event.encoder ?? started.encoder };
         }
         if (event.type === "progress") {
-          if (event.totalFrames) {
-            // Rendering is nearly all of the work; joining and the audio finish are a short tail.
-            const share = Math.min(1, (event.framesDone ?? 0) / event.totalFrames) * 0.97;
+          // Two progress shapes: Electron reports frames (`framesDone`/`totalFrames` + `phase`);
+          // Rust (`export_segments_complete_segment`) reports finished segments
+          // (`completed`/`total`, no frames/phase). Frame fields win when present, so the
+          // Electron payload is read exactly as before; segment counts map onto the same
+          // 0..0.97 rendering share (`completed/total` instead of `framesDone/totalFrames`).
+          const hasFrameProgress = event.framesDone !== undefined || event.totalFrames !== undefined;
+          if (hasFrameProgress) {
+            if (event.totalFrames) {
+              // Rendering is nearly all of the work; joining and the audio finish are a short tail.
+              const share = Math.min(1, (event.framesDone ?? 0) / event.totalFrames) * 0.97;
+              hooks.onProgress(share, `${event.phase ?? "Rendering segments"} (${plan.workers} workers)`);
+            }
+          } else if (event.completed !== undefined && event.total) {
+            const share = Math.min(1, event.completed / event.total) * 0.97;
             hooks.onProgress(share, `${event.phase ?? "Rendering segments"} (${plan.workers} workers)`);
           }
           // Tauri only: Electron's main assembles the segments itself once every segment is complete
@@ -197,8 +208,13 @@ export async function tryParallelSegmentExport(args: {
           // one total-frames progress that must not trigger it: `maybeAssemble` emits it after the
           // segments complete but before the finished-audio promise resolves, then reports
           // "Joining segments" — a completion progress after that point means the audio is done too.
+          // For the Rust segment-count shape, `completed >= total` is that completion signal
+          // (the Rust join re-checks that every planned segment is complete).
           const total = event.totalFrames ?? plan.totalFrames;
-          const allRendered = total > 0 && (event.framesDone ?? 0) >= total && event.phase !== "Rendering audio";
+          const frameAllRendered = hasFrameProgress && total > 0 && (event.framesDone ?? 0) >= total && event.phase !== "Rendering audio";
+          const segmentAllRendered =
+            !hasFrameProgress && (event.total ?? 0) > 0 && (event.completed ?? 0) >= (event.total ?? 0) && event.phase !== "Rendering audio";
+          const allRendered = frameAllRendered || segmentAllRendered;
           if (isTauri && !joinRequested && allRendered) {
             joinRequested = true;
             if (typeof segments.join !== "function") {

@@ -15,10 +15,9 @@ import com.getcapacitor.annotation.CapacitorPlugin;
  * a denied WebView permission cannot be re-granted from inside the page, so the
  * denied voice-over flow deep-links here instead.
  *
- * Registration is the integrator's job, alongside the T115 intake plugin:
- * MainActivity (intentionally untouched by this change) should call
- * {@code registerPlugin(SettingsPlugin.class);} next to the intake plugin's
- * registration. Until then the JS helper no-ops.
+ * Registered in {@code MainActivity} via
+ * {@code registerPlugin(SettingsPlugin.class);} alongside the intake
+ * plugin, before {@code super.onCreate()}.
  */
 @CapacitorPlugin(name = "OpenEditorSettings")
 public class SettingsPlugin extends Plugin {

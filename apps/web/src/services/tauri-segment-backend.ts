@@ -88,15 +88,20 @@
  * 6. `finalize()` ends the pipe input, waits for the ffmpeg exit event and
  *    verifies ffmpeg reported exactly `endFrame - startFrame` frames --
  *    the parity check of Electron's `SegmentSession.complete`, with its
- *    error message. Session-level completion/progress and the join
- *    itself are NOT here: `finalize()` returns `void` per
+ *    error message. Only after that (and temp promotion) it reports the
+ *    segment finished to the Rust session via
+ *    `export_segments_complete_segment` (bridge `exportSegments.completeSegment`
+ *    when present, else direct invoke; T251), which records the index and
+ *    emits the session `progress` event (`{ completed, total }` plus the
+ *    Electron frame fields `framesDone`/`totalFrames`/`phase`, T315). The join
+ *    itself is NOT here: `finalize()` returns `void` per
  *    `EncoderBackend`, and `getSegmentOutputPath()` exposes the finished
  *    segment file at the session path `export_segments_join` (T76)
- *    recomputes. That join exists in Rust and emits `done` on success,
- *    but the Rust store still tracks no per-segment completion and
- *    emits no `progress`, so it cannot verify `allComplete` -- it only
- *    checks the planned segment files exist and trusts the caller to
- *    join only finished segments.
+ *    recomputes. That join exists in Rust and emits `done` on success;
+ *    since T251 it also verifies `allComplete` (every planned index
+ *    reported complete, plan-less sessions excepted) before its
+ *    planned-file existence checks. A failed completion report throws
+ *    out of `finalize()` (see `reportSegmentComplete`).
  *
  * ## Range resolution in `start()`
  *
@@ -153,11 +158,11 @@
  * subset is h264/h265 only, so the `.mov` naming path is ready but the
  * encoder is not). No smart render (the worker already forces
  * `smartRender: false`), no GPU/YUV readback, no embedded captions or
- * chapters (Electron muxes those at join time, not per segment), and no
- * per-segment progress reporting to the session (the Rust session store
- * tracks no per-segment completion and emits no `progress` events --
- * T42 gap; `export_segments_join`, T76, exists and emits `done` on
- * success, but cannot verify every segment finished).
+ * chapters (Electron muxes those at join time, not per segment). Per-segment
+ * completion IS reported to the session at `finalize()` (T251: one
+ * `export_segments_complete_segment` call after the exit + frame-count
+ * verify, which is what makes Rust emit `progress` and lets
+ * `export_segments_join`, T76, verify every planned segment finished).
  *
  * The pipe job id is deterministic -- `tauri-segment-<sessionId>-<index>`
  * -- not the queue job id: `exportSegments.init` returns the queue job id
@@ -968,6 +973,12 @@ export class TauriSegmentBackend implements EncoderBackend {
       // Temp fallback only: move the finished segment to the session
       // path when one is now known (see promoteTempSegmentIfPathKnown).
       await this.promoteTempSegmentIfPathKnown();
+      // T251: exit 0 + exact frame count (+ file placed above) -- tell
+      // the Rust session this segment is done so it emits `progress`
+      // and the join can verify allComplete. Throws on failure (see
+      // reportSegmentComplete) rather than letting finalize() succeed
+      // into a session the join would hang/reject on.
+      await this.reportSegmentComplete();
       if (this.frameCount > 0) {
         console.info(
           `[export] tauri-segment index=${this.resolvedIndex} frames=${this.frameCount} ` +
@@ -1031,6 +1042,44 @@ export class TauriSegmentBackend implements EncoderBackend {
     }
     this.segmentOutputPath = target;
     this.tempSegmentPath = null;
+  }
+
+  /**
+   * Report this segment finished to the Rust session
+   * (`export_segments_complete_segment`, T251): records the index in
+   * `Session.completed` and emits the session `progress` event
+   * (`{ completed, total, framesDone, totalFrames, phase }`). Uses a bridge `exportSegments.completeSegment`
+   * when the shim grows one, else direct invoke -- the same fallback
+   * pattern as the pipe calls below. Called from `finalize()` only
+   * after ffmpeg exited 0 and the exact frame count verified.
+   *
+   * Failure THROWS (wrapped, out of finalize) instead of being logged
+   * and swallowed: a segment the session never hears about would leave
+   * the join failing later with `not all segments complete: X/Y` (or
+   * hanging the editor's done-wait), far from the segment that broke.
+   * Surfacing here fails this worker while its context is intact.
+   */
+  private async reportSegmentComplete(): Promise<void> {
+    if (this.resolvedIndex === null) return;
+    const index = this.resolvedIndex;
+    const sessionId = this.segment.sessionId;
+    try {
+      const bridge = window.openreel?.exportSegments as unknown as
+        | {
+            completeSegment?: (sessionId: string, index: number) => Promise<unknown>;
+          }
+        | undefined;
+      if (typeof bridge?.completeSegment === "function") {
+        await bridge.completeSegment(sessionId, index);
+        return;
+      }
+      await tauriInvoke("export_segments_complete_segment", { sessionId, index });
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new Error(
+        `TauriSegmentBackend: failed to mark segment ${index} complete for session ${sessionId}: ${detail}`,
+      );
+    }
   }
 
   async abort(): Promise<void> {

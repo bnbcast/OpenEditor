@@ -54,6 +54,8 @@ export function MobileExportSheet({ open, onOpenChange, settings, onSettingsChan
   const shortEdge = Math.min(settings.width, settings.height);
   const resolution = [720, 1080, 2160].find(value => Math.abs(shortEdge - value) <= 1);
   const seconds = Math.max(0, Number.isFinite(duration) ? duration : 0);
+  // Nothing to encode yet: the sheet must say so instead of offering a dead export.
+  const emptyTimeline = seconds <= 0;
   const time = `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, "0")}`;
   // Both rates are kilobits per second. This is an estimate, not the final muxed file size.
   const bytes = ((settings.bitrate || 0) + (settings.audioSettings?.bitrate || 0)) * 1000 * seconds / 8;
@@ -100,10 +102,10 @@ export function MobileExportSheet({ open, onOpenChange, settings, onSettingsChan
           {adjustment && <p role="alert" className="mobile-export-notice">{t("Browser safety limits:")} {adjustment.width}×{adjustment.height} · {adjustment.frameRate} fps.</p>}
           {nativeEncoderRequired && <div className="mobile-export-notice"><p>{t("ProRes, transparency and high bit depth require the desktop encoder.")}</p>{fallbackAcknowledged ? <p>{t("Will export H.264 without transparency.")}</p> : <Button variant="secondary" onClick={onAcknowledgeFallback}>{t("Use H.264 without transparency")}</Button>}</div>}
           <div className="mobile-export-share"><span>{t("Share to")}</span><div>
-            {shares.map(share => <Popover key={share.label}><PopoverTrigger asChild><Button variant="ghost" className="mobile-export-share-target" aria-label={t("Export for {label}", { label: share.label })}><span>{share.glyph}</span><span>{t(share.label)}</span></Button></PopoverTrigger>
+            {shares.map(share => <Popover key={share.label}><PopoverTrigger asChild><Button variant="ghost" className="mobile-export-share-target" aria-label={t("Export for {label}", { label: share.label })} title={emptyTimeline ? t("Add a clip to the timeline first") : undefined}><span>{share.glyph}</span><span>{t(share.label)}</span></Button></PopoverTrigger>
               <PopoverContent className="mobile-export-share-options" collisionPadding={16}>
-                <strong>{t("Export for")} {t(share.label)}</strong><p>{t("Save the video, then upload it in")} {t(share.label)}. Your current canvas and framing are preserved.</p>
-                <Button disabled={disabled} onClick={onExport}>{t("Export current settings")}</Button>
+                <strong>{t("Export for")} {t(share.label)}</strong>{emptyTimeline ? <p>{t("Add a clip, text, or graphics to the timeline first. There is nothing to export or share yet.")}</p> : native ? <p>{t("Export the video, then choose")} {t(share.label)} {t("in the share sheet.")} {t("Your current canvas and framing are preserved.")}</p> : <p>{t("Save the video, then upload it in")} {t(share.label)}. {t("Your current canvas and framing are preserved.")}</p>}
+                <Button disabled={disabled || emptyTimeline} title={emptyTimeline ? t("Add a clip to the timeline first") : undefined} onClick={onExport}>{t("Export current settings")}</Button>
                 <Button variant="secondary" onClick={() => onAdvanced(share.platform)}>{t("Choose")} {t(share.label)} {t("preset")}</Button>
               </PopoverContent>
             </Popover>)}
@@ -112,7 +114,7 @@ export function MobileExportSheet({ open, onOpenChange, settings, onSettingsChan
         </div>
       </ScrollArea>
       <div className="mobile-export-actions">
-        <Button className="mobile-export-primary" disabled={disabled} onClick={onExport}>{checking ? t("Checking encoder…") : native || delivery !== "file" ? t("Save to device") : t("Choose a file location")}</Button>
+        <Button className="mobile-export-primary" disabled={disabled || emptyTimeline} title={emptyTimeline ? t("Add a clip to the timeline first") : undefined} onClick={onExport}>{checking ? t("Checking encoder…") : native || delivery !== "file" ? t("Save to device") : t("Choose a file location")}</Button>
         {onAddToQueue && <Button variant="secondary" className="mobile-export-queue" disabled={disabled} onClick={onAddToQueue}>{t("Add to queue")}</Button>}
       </div>
     </DialogContent>

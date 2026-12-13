@@ -607,8 +607,9 @@ export function installTauriBridge(): boolean {
         const status = await inv("microphone_permission_request");
         return status === "unknown" ? "not-determined" : status;
       },
-      // No Rust counterpart (services.rs has status/request only).
-      openSettings: () => invokeOrUnavailable("microphone_open_settings"),
+      // Rust `microphone_open_settings` (services.rs) opens the OS
+      // microphone privacy-settings pane.
+      openSettings: () => inv("microphone_open_settings"),
     },
     samples: {
       list: () => inv("samples_list"),
@@ -678,6 +679,10 @@ export function installTauriBridge(): boolean {
       readFileBytes: (p: string) => inv("fs_read_file_bytes", { path: p }),
       tempFilePath: (ext: string, persist?: boolean) => inv("fs_temp_file_path", { ext, persist }),
       releaseTemp: (p: string) => inv("fs_release_temp", { path: p }),
+      // Rust (commands/fs.rs): fs_rename(fromPath, toPath) is a plain std::fs::rename;
+      // fs_exists(path) never errors (false when absent).
+      rename: (fromPath: string, toPath: string) => inv("fs_rename", { fromPath, toPath }),
+      exists: (p: string) => inv("fs_exists", { path: p }),
       // No Rust counterpart yet (fs.rs "Gaps": project locks need Tauri
       // State + lifecycle hooks; deliberately not faked there).
       lockProject: (p: string) => invokeOrUnavailable("fs_lock_project", { path: p }),
@@ -693,6 +698,8 @@ export function installTauriBridge(): boolean {
       closeWrite: (handleId: string) => inv("fs_close_write", { handleId }),
       abortWrite: (handleId: string) => inv("fs_abort_write", { handleId }),
       revealInFolder: (p: string) => inv("fs_reveal_in_folder", { path: p }),
+      // Rust (commands/fs.rs, registered in lib.rs): fs_remove(path, recursive?, force?).
+      remove: (p: string) => inv("fs_remove", { path: p }),
       pickFiles: async (opts?: any) => {
         try {
           return await inv("fs_pick_files", opts ?? {});
@@ -958,21 +965,73 @@ export function installTauriBridge(): boolean {
         inv("export_write_frame", { jobId, frame: toBytes(frame) }),
       endInput: (jobId: string) => inv("export_end_input", { jobId }),
       cancelPipe: (jobId: string) => inv("export_cancel_pipe", { jobId }),
-      // No Rust counterparts: commands/ffmpeg.rs ports only probe_hardware /
-      // export_start / export_cancel -- the audio-wav/chunk staging, Dolby
-      // encode, source/GOP probes and audio-copy runs are not ported yet.
-      writeAudioWav: (jobId: string, wav: ArrayBuffer) => invokeOrUnavailable("export_write_audio_wav", { jobId, wav }),
-      writeAudioChunk: (jobId: string, chunk: ArrayBuffer, position: number) =>
-        invokeOrUnavailable("export_write_audio_chunk", { jobId, chunk: toBytes(chunk), position }),
-      finishAudio: (jobId: string) => invokeOrUnavailable("export_finish_audio", { jobId }),
-      encodeDolbyAudio: (args: any) => invokeOrUnavailable("export_encode_dolby_audio", args),
+      // Probe / staged-audio commands (commands/export_probe.rs, T88,
+      // registered in lib.rs): plain inv with the Rust camelCase params.
+      // writeAudioWav/writeAudioChunk take the optional Rust `audioWavPath`
+      // (the staged WAV's path; Rust mints its own temp path when omitted);
+      // finishAudio accepts it for symmetry (Rust ignores it once the job
+      // exists). Binary payloads go through toBytes (Vec<u8> params).
+      writeAudioWav: (jobId: string, wav: ArrayBuffer, audioWavPath?: string) =>
+        inv("export_write_audio_wav", { jobId, wav: toBytes(wav), ...(audioWavPath ? { audioWavPath } : {}) }),
+      writeAudioChunk: (jobId: string, chunk: ArrayBuffer, position: number, audioWavPath?: string) =>
+        inv("export_write_audio_chunk", {
+          jobId,
+          chunk: toBytes(chunk),
+          position,
+          ...(audioWavPath ? { audioWavPath } : {}),
+        }),
+      finishAudio: (jobId: string, audioWavPath?: string) =>
+        inv("export_finish_audio", { jobId, ...(audioWavPath ? { audioWavPath } : {}) }),
+      // Rust export_encode_dolby_audio(wav: Vec<u8>, codec, channels,
+      // bitrateKbps, sampleRate, dialnorm) -> Vec<u8>: normalize the WAV
+      // in and the encoded bytes out to the contract's ArrayBuffer.
+      encodeDolbyAudio: async (args: any) => {
+        const encoded: any = await inv("export_encode_dolby_audio", {
+          wav: toBytes(args?.wav),
+          codec: args?.codec,
+          channels: args?.channels,
+          bitrateKbps: args?.bitrateKbps,
+          sampleRate: args?.sampleRate,
+          dialnorm: args?.dialnorm,
+        });
+        const bytes = toBytes(encoded ?? new Uint8Array(0));
+        return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+      },
       cancel: (jobId: string) => inv("export_cancel", { jobId }),
-      probeSource: (path: string) => invokeOrUnavailable("export_probe_source", { path }),
+      probeSource: (path: string) => inv("export_probe_source", { path }),
       probeGopTypes: (path: string, startTime: number, frames: number) =>
-        invokeOrUnavailable("export_probe_gop_types", { path, startTime, frames }),
-      probeAudioSource: (path: string) => invokeOrUnavailable("export_probe_audio_source", { path }),
-      prepareAudioCopy: (jobId: string, plan: any) => invokeOrUnavailable("export_prepare_audio_copy", { jobId, plan }),
-      copyRun: (jobId: string, run: any) => invokeOrUnavailable("export_copy_run", { jobId, ...(run as object) }),
+        inv("export_probe_gop_types", { path, startTime, frames }),
+      probeAudioSource: (path: string) => inv("export_probe_audio_source", { path }),
+      // Rust export_prepare_audio_copy(jobId, plan) resolves { declined }
+      // when the audio must be rendered instead (plan validation, and the
+      // deferred smart-render session) -- the shape beginAudioCopy in
+      // native-ffmpeg-backend.ts expects. Keep that shape if the command
+      // itself is unavailable (unregistered in an older shell, or an
+      // `unavailable:` Err): map it to { declined } so the caller renders
+      // and encodes instead of throwing. Other errors (e.g. SOURCE_CHANGED
+      // from a fuller backend) still propagate.
+      prepareAudioCopy: async (jobId: string, plan: any) => {
+        try {
+          return await inv("export_prepare_audio_copy", { jobId, plan });
+        } catch (error) {
+          const raw: any = error as any;
+          const message =
+            raw && typeof raw === "object" && typeof raw.message === "string" ? raw.message : String(error ?? "");
+          const unavailable =
+            /unavailable/i.test(message) ||
+            (/not\s+found/i.test(message) && (/command/i.test(message) || message.includes("export_prepare_audio_copy")));
+          if (!unavailable) throw error;
+          return { declined: message };
+        }
+      },
+      // Rust export_copy_run(jobId, sourcePath?, sourceStart?,
+      // outputStartFrame?, frames?, sourceSize?, sourceMtimeMs?,
+      // sourceContentHash?) always Errs `unavailable: export_copy_run: ...`
+      // (no smart-render session yet) -- unlike prepareAudioCopy there is
+      // no { declined } shape here: the caller (native-ffmpeg-backend.ts
+      // copyRun) expects { frames } or a throw (SOURCE_CHANGED retries,
+      // anything else propagates), so plain inv surfaces that Err as-is.
+      copyRun: (jobId: string, run: any) => inv("export_copy_run", { jobId, ...(run as object) }),
       // Same drag-drop registry lookup as fs.pathForFile.
       pathForFile,
     },
@@ -1051,24 +1110,53 @@ export function installTauriBridge(): boolean {
     },
 
     media: {
-      // No Rust counterparts (media.rs has no proxy/transcode/extract/raw/
-      // fetch-url/native-decode commands). probeAudioStreams is the one
-      // exception below: probe_media's audioStreams items already match
-      // the renderer contract field-for-field.
-      generateProxy: (args: any) => invokeOrUnavailable("media_generate_proxy", args),
-      transcode: (args: any) => invokeOrUnavailable("media_transcode", args),
-      extractAudioWav: (args: any) => invokeOrUnavailable("media_extract_audio_wav", args),
+      // Rust (commands/media_ops.rs, T273): all eight commands below now
+      // exist there with the preload arg shapes (Tauri maps the Rust
+      // snake_case params to these camelCase keys), so they ride plain
+      // inv. (Declaring `pub mod media_ops;` in commands/mod.rs and
+      // listing them in lib.rs's generate_handler! is the separate
+      // integrator step spelled out in that file's header.)
+      // probeAudioStreams is unchanged: probe_media's audioStreams items
+      // already match the renderer contract field-for-field.
+      generateProxy: (args: any) => inv("media_generate_proxy", args),
+      transcode: (args: any) => inv("media_transcode", args),
+      extractAudioWav: (args: any) => inv("media_extract_audio_wav", args),
       probeAudioStreams: async (args: any) => {
         // Rust (commands/media.rs): probe_media { path } -> MediaProbe
         // { audioStreams: [{ index, codec, channels, sampleRate, language? }] }.
         const probe: any = await inv("probe_media", { path: args?.path ?? args?.srcPath });
         return { streams: Array.isArray(probe?.audioStreams) ? probe.audioStreams : [] };
       },
-      developRawStill: (args: any) => invokeOrUnavailable("media_develop_raw_still", args),
-      fetchUrl: (args: any) => invokeOrUnavailable("media_fetch_url", args),
-      nativeProbe: (args: any) => invokeOrUnavailable("media_native_probe", args),
-      nativeFrame: (args: any) => invokeOrUnavailable("media_native_frame", args),
-      nativeStats: () => invokeOrUnavailable("media_native_stats"),
+      developRawStill: (args: any) => inv("media_develop_raw_still", args),
+      fetchUrl: async (args: any) => {
+        // Rust media_fetch_url { url, maxBytes? } -> { ok, status,
+        // statusText, contentType, body, error?, path?, outPath? }.
+        const result: any = await inv("media_fetch_url", args);
+        if (!result || typeof result !== "object") return result;
+        // `body` is a Rust Vec<u8> (JSON number array over IPC); the
+        // preload contract (global.d.ts) is body: ArrayBuffer, so convert
+        // exactly like cloud_fetch above. Extra path/outPath cache fields
+        // pass through untouched.
+        const { body } = result;
+        const bytes = Array.isArray(body) ? Uint8Array.from(body) : toBytes(body ?? new Uint8Array(0));
+        return {
+          ...result,
+          body: bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+        };
+      },
+      nativeProbe: (args: any) => inv("media_native_probe", args),
+      nativeFrame: async (args: any) => {
+        // Rust media_native_frame { path, time, width?, quality?,
+        // bitDepth? } -> OpenReelNativeFrame | null.
+        const frame: any = await inv("media_native_frame", args);
+        if (!frame || typeof frame !== "object") return frame;
+        // `rgba` is a Rust Vec<u8> (JSON number array over IPC); the
+        // preload contract (global.d.ts) is rgba: Uint8Array, consumed by
+        // native-decode.ts (incl. a Uint16Array view for 16-bit frames,
+        // which toBytes' fresh Uint8Array.from keeps 2-byte aligned).
+        return { ...frame, rgba: toBytes(frame.rgba ?? new Uint8Array(0)) };
+      },
+      nativeStats: () => inv("media_native_stats"),
     },
 
     rigging: {
@@ -1199,17 +1287,22 @@ export function installTauriBridge(): boolean {
           pluginIdPath: (id: string) => plughostPathById.get(id),
         });
       },
-      // No Rust counterparts: commands/plughost_live.rs ports
-      // plughost_live_open/send/close only and documents the missing
-      // plughost_live_set (per-block parameter lanes) and
-      // plughost_live_stats as known gaps.
-      liveSet: (sessionId: string, effectId: string, values?: any, automation?: any) =>
-        invokeOrUnavailable("plughost_live_set", {
-          sessionId,
-          effectId,
-          ...(values ? { values } : {}),
-          ...(automation ? { automation } : {}),
-        }),
+      // Rust (commands/plughost_live.rs `plughost_live_set`; lib.rs
+      // registration pending the integrator): merges params into the
+      // session's stored values, which subsequent block frames carry instead
+      // of {} -- values reach the plugin with the next block, as Electron's
+      // LiveChain.setValues applies them. Single-plugin Rust sessions have
+      // no stage to select, so effectId is unused, and automation lanes are
+      // not evaluated on this path yet (the same known gap as live open).
+      // Electron answers false for an unknown session and never throws here,
+      // so a missing command/session resolves false (as liveClose below).
+      liveSet: async (sessionId: string, _effectId: string, values?: any, _automation?: any) => {
+        try {
+          return await inv("plughost_live_set", { sessionId, params: values ?? {} });
+        } catch {
+          return false;
+        }
+      },
       liveClose: async (sessionId: string) => {
         try {
           closeTauriPlughostLive(sessionId);
@@ -1239,23 +1332,30 @@ export function installTauriBridge(): boolean {
       // verbatim (settings is the settings view { scratchDir,
       // isDefault, capBytes, freeBytes }), consumed pass-through by
       // RenderCachePanel with no transform. The per-project disk store
-      // (open/put/get/delete/list/stat) is not ported -- no counterparts.
+      // (open/put/get/delete/list/stat) is the render_cache_* frame family
+      // in the same Rust file, also registered in lib.rs; its shapes match
+      // the preload except get/usage, mapped below.
       getSettings: () => inv("rendercache_get_settings"),
       pickScratch: () => inv("render_cache_pick_scratch"),
       resetScratch: () => inv("rendercache_set_settings", { partial: { scratchDir: null } }),
       setCap: (capBytes: number) => inv("rendercache_set_settings", { partial: { capBytes } }),
       open: (project: string) => invokeOrUnavailable("render_cache_open", { project }),
-      // No Rust counterpart yet (render_cache.rs ports settings/dir/stats/
-      // clear only -- no T55 frame/store put); keep the assumed invoke name
-      // and normalize the binary arg the same way (Uint8Array over exactly
-      // the caller's bytes, as this already did for ArrayBuffer).
+      // Normalize the binary arg to a Uint8Array over exactly the caller's
+      // bytes (Electron's preload wraps data the same way).
       put: (project: string, key: string, data: ArrayBuffer) =>
         invokeOrUnavailable("render_cache_put", {
           project,
           key,
           data: toBytes(data),
         }),
-      get: (project: string, key: string) => invokeOrUnavailable("render_cache_get", { project, key }),
+      // Rust render_cache_get returns a raw Response (ArrayBuffer on a hit,
+      // JSON null on a miss); the preload contract is Uint8Array | undefined
+      // and DesktopDiskChunkStore.get reads data.buffer/data.byteOffset, so
+      // map null -> undefined and any binary shape -> Uint8Array.
+      get: async (project: string, key: string) => {
+        const data: any = await invokeOrUnavailable("render_cache_get", { project, key });
+        return data == null ? undefined : toBytes(data);
+      },
       delete: (project: string, keys: string[]) => invokeOrUnavailable("render_cache_delete", { project, keys }),
       list: (project: string) => invokeOrUnavailable("render_cache_list", { project }),
       // rendercache_clear returns freed bytes; the renderer contract is
@@ -1268,17 +1368,38 @@ export function installTauriBridge(): boolean {
         await inv("rendercache_clear", { scope: "all" });
         return true;
       },
-      usage: () => inv("rendercache_stats"),
+      // Rust rendercache_stats returns { totalBytes, fileCount }, but the
+      // preload/panel contract is { bytes, projects: [{ key, bytes, files,
+      // touchedAt }] } and RenderCachePanel reads (await usage()).bytes.
+      // No Rust command exposes the per-project breakdown yet (the usage
+      // collector in render_cache.rs is internal only), so projects is []
+      // until one lands; bytes is the exact total.
+      usage: async () => {
+        const stats: any = await inv("rendercache_stats");
+        return {
+          bytes: typeof stats?.bytes === "number" ? stats.bytes : typeof stats?.totalBytes === "number" ? stats.totalBytes : 0,
+          projects: Array.isArray(stats?.projects) ? stats.projects : [],
+        };
+      },
       stat: (paths: string[]) => invokeOrUnavailable("render_cache_stat", { paths }),
     },
 
     watchFolders: (() => {
       // Rust (commands/media.rs, registered in lib.rs): watch_list ->
-      // WatchConfig { enabled, folders: [{ id, path, kind, enabled }] } /
-      // watch_add { folder, kind } -> folder / watch_remove { id } /
-      // watch_set_enabled { enabled } (GLOBAL switch: the panel/preload
-      // contract has no global toggle and its per-folder `paused` patch
-      // must NOT be mapped onto it -- that would pause every folder).
+      // WatchConfig { enabled, folders: [{ id, path, kind, enabled, paused,
+      // bin, presetId, outputDir, createProxies, includeProjects,
+      // processExisting }] } (T166: those Electron config fields are now
+      // persisted on WatchFolder; `paused` is Rust's derived serialised
+      // alias `!enabled`) / watch_add { folder, kind } -> folder /
+      // watch_remove { id } / watch_update { id, patch } -> folder /
+      // watch_pick_output { id } -> { changed, path? } / watch_retry
+      // { itemId } / watch_clear_finished (lib.rs registers both the
+      // short names used here and the watch_folders_* aliases).
+      // watch_set_enabled { enabled } stays the GLOBAL switch: the
+      // panel/preload contract has no global toggle and its per-folder
+      // `paused` patch must NOT be mapped onto it -- that would pause
+      // every folder; `paused` goes through watch_update, where Rust
+      // maps it onto the folder's own `enabled`.
       // Push event: "watch://changed" batches { folderId, kind,
       // state: "waiting"|"ready", files: [{ path, name, size, modifiedMs,
       // extension, change }] }.
@@ -1287,57 +1408,55 @@ export function installTauriBridge(): boolean {
       // a snapshot { folders: [{ config, status }], items } on both
       // list() and onChange(cb) -- Electron main broadcasts that whole
       // snapshot after every mutation and poll. So list()/onChange here
-      // map WatchConfig onto the snapshot shape (Electron manager.ts
-      // defaults for the fields Rust does not store: presetId
-      // "1080p-high", export outputDir "<path>/output", ingest bin
-      // "Watch folder", baselined true -- watch_add baselines before
-      // returning) and synthesize items/status counts from the
-      // watch://changed batches seen since install (Rust emits files
-      // only; "ready" export batches park as "queued" items, there is
-      // no done/failed Phase-C processing in Rust yet).
+      // map WatchConfig onto the snapshot shape directly from the Rust
+      // fields, keeping Electron manager.ts defaults only where Rust
+      // stores null/empty (presetId "1080p-high" when null, export
+      // outputDir "<path>/output" when empty, bin "Watch folder" for
+      // ingest / "" for export when null, baselined true -- watch_add
+      // baselines before returning), and synthesize items/status counts
+      // from the watch://changed batches seen since install (T104; Rust
+      // emits files only; "ready" export batches park as "queued" items).
       //
-      // Fields Rust does not store at all (per-folder paused/bin/
-      // createProxies/presetId/includeProjects/processExisting patches
-      // from update(), and pickOutput's outputDir) are kept in shim
-      // memory only: update()/pickOutput() apply them here and
-      // re-broadcast a mapped snapshot (the panel relies on onChange
-      // to refresh after those calls), but they do not persist in Rust
-      // and the poller ignores them. retry()/clearFinished() likewise
-      // operate on the shim item cache (synthesized items are never
-      // "failed"/finished, so both are normally no-ops, matching
-      // Electron manager semantics for unknown/non-failed items).
+      // update()/pickOutput()/retry()/clearFinished() are real Rust
+      // invokes (T346; no shim-memory overrides): Rust validates and
+      // persists (preset ids, unknown/non-export folder errors, the
+      // pickOutput dialog + outputDir, retry of failed ledger entries
+      // re-emitted as watch://changed, clearFinished ledger prune).
+      // Each successful call re-broadcasts a refetched snapshot because
+      // the panel relies on onChange to refresh after mutations Rust
+      // does not announce via watch://changed; a failed invoke
+      // propagates (no broadcast) so the panel surfaces Rust's message.
       // Renderer add(kind) opens the folder dialog in main under
       // Electron; here the bridge picks the folder (fs_open_dialog
       // directories mode, global dialog as fallback) for watch_add.
-      const overrides = new Map<string, Record<string, any>>();
       const itemsById = new Map<string, any>();
       const subscribers = new Set<(snapshot: any) => void>();
       let offChanged: Unlisten | undefined;
-      const EXPORT_PRESET_IDS = ["mp4", "1080p-high", "1080p-60", "4k", "wav"];
       const FINISHED_STATES = new Set(["done", "failed", "duplicate", "cancelled"]);
 
       const toConfig = (folder: any) => {
         const kind = folder?.kind === "export" || folder?.kind === "render" ? "export" : "ingest";
-        const patch = overrides.get(folder?.id) ?? {};
         const folderPath = typeof folder?.path === "string" ? folder.path : "";
         const sep = folderPath.includes("\\") ? "\\" : "/";
         return {
           id: folder?.id,
           kind,
           path: folder?.path,
-          paused: typeof patch.paused === "boolean" ? patch.paused : folder?.enabled === false,
-          bin: typeof patch.bin === "string" ? patch.bin : kind === "ingest" ? "Watch folder" : "",
-          createProxies: patch.createProxies === true,
-          presetId: typeof patch.presetId === "string" && patch.presetId ? patch.presetId : "1080p-high",
+          // Rust serialises the derived `paused = !enabled` alias;
+          // fall back to `enabled` for payloads that predate it.
+          paused: typeof folder?.paused === "boolean" ? folder.paused : folder?.enabled === false,
+          bin: typeof folder?.bin === "string" ? folder.bin : kind === "ingest" ? "Watch folder" : "",
+          createProxies: folder?.createProxies === true,
+          presetId: typeof folder?.presetId === "string" && folder.presetId ? folder.presetId : "1080p-high",
           outputDir:
-            typeof patch.outputDir === "string" && patch.outputDir
-              ? patch.outputDir
+            typeof folder?.outputDir === "string" && folder.outputDir
+              ? folder.outputDir
               : kind === "export"
                 ? `${folderPath.replace(/[\\/]+$/, "")}${sep}output`
                 : "",
-          includeProjects: patch.includeProjects === true,
+          includeProjects: folder?.includeProjects === true,
           baselined: true,
-          processExisting: patch.processExisting === true,
+          processExisting: folder?.processExisting === true,
         };
       };
 
@@ -1402,11 +1521,6 @@ export function installTauriBridge(): boolean {
         }
       };
 
-      const findFolder = async (id: string) => {
-        const listed: any = await inv("watch_list");
-        return (Array.isArray(listed?.folders) ? listed.folders : []).find((folder: any) => folder?.id === id);
-      };
-
       return {
         list: () => fetchSnapshot(),
         add: async (kind: "ingest" | "export") => {
@@ -1419,41 +1533,41 @@ export function installTauriBridge(): boolean {
           return { added: true, ...(addedFolder?.id ? { id: addedFolder.id } : {}) };
         },
         update: async (id: string, patch: any) => {
-          if (patch?.presetId !== undefined && !EXPORT_PRESET_IDS.includes(patch.presetId)) {
-            throw new Error("Unknown export preset.");
-          }
-          if (!(await findFolder(id))) throw new Error("That watch folder no longer exists.");
-          overrides.set(id, { ...(overrides.get(id) ?? {}), ...(patch ?? {}) });
+          // Rust validates the patch (unknown fields, preset ids) and
+          // the folder id, maps `paused` onto `enabled`, and persists;
+          // its errors propagate to the panel verbatim.
+          await inv("watch_update", { id, patch });
           await broadcast();
         },
         pickOutput: async (id: string) => {
-          const folder = await findFolder(id);
-          if (!folder || !(folder.kind === "export" || folder.kind === "render")) {
-            throw new Error("That watch folder no longer exists.");
-          }
-          const picked = await pickFolder("Choose where rendered files go");
-          if (!picked) return { changed: false };
-          overrides.set(id, { ...(overrides.get(id) ?? {}), outputDir: picked });
-          await broadcast();
-          return { changed: true };
+          // Rust validates the export folder, opens the dialog itself,
+          // and persists outputDir; map its { changed, path? } result
+          // onto the panel/preload { changed } shape.
+          const picked: any = await inv("watch_pick_output", { id });
+          const changed = picked?.changed === true;
+          if (changed) await broadcast();
+          return { changed };
         },
         remove: async (id: string) => {
           await inv("watch_remove", { id });
-          overrides.delete(id);
           for (const [itemId, item] of [...itemsById.entries()]) {
             if (item.folderId === id) itemsById.delete(itemId);
           }
           await broadcast();
         },
         retry: async (itemId: string) => {
-          // Electron retries only "failed" items (silently otherwise);
-          // synthesized Rust-batch items are waiting/queued, so this is
-          // a no-op today and drops the item if one ever is failed.
-          if (itemsById.get(itemId)?.state !== "failed") return;
-          itemsById.delete(itemId);
+          // Rust resolves the selector against its ledger ("<folderId>:<path>",
+          // folder id, or path), resets failed entries to seen, and
+          // re-emits them as watch://changed -- synthesized back into
+          // itemsById by onChange below. Unknown/non-failed targets are
+          // a silent Rust-side no-op (retried: 0), like Electron.
+          await inv("watch_retry", { itemId });
           await broadcast();
         },
         clearFinished: async () => {
+          await inv("watch_clear_finished");
+          // Mirror Rust's ledger prune on the synthesized item cache so
+          // finished items leave the panel snapshot too.
           for (const [itemId, item] of [...itemsById.entries()]) {
             if (FINISHED_STATES.has(item.state)) itemsById.delete(itemId);
           }
@@ -1464,9 +1578,10 @@ export function installTauriBridge(): boolean {
           if (!offChanged) {
             offChanged = sub("watch://changed", async (batch: any) => {
               const folderId = typeof batch?.folderId === "string" ? batch.folderId : undefined;
-              // A shim-paused folder still polls in Rust; suppress its
-              // batches here like Electron's stopped scanner would.
-              if (folderId && overrides.get(folderId)?.paused !== true && Array.isArray(batch?.files)) {
+              // Paused folders are no longer a bridge concern: Rust's
+              // poller honours per-folder `enabled` and emits no batches
+              // for them (previously suppressible only via shim overrides).
+              if (folderId && Array.isArray(batch?.files)) {
                 const state = batch.state === "waiting" ? "waiting" : "queued";
                 for (const file of batch.files) {
                   if (!file || typeof file.path !== "string") continue;
@@ -1595,23 +1710,24 @@ export function installTauriBridge(): boolean {
       fail: (sessionId: string, message: string) =>
         inv("export_segments_fail", { sessionId, message }),
       // Rust shape (commands/export_segments.rs, T76):
-      // export_segments_join { sessionId, outputPath? } ->
+      // export_segments_join { sessionId, jobId?, outputPath?, output? } ->
       // { sessionId, jobId, outputPath, output, path, inputCount,
       // hasAudio, code, stderrTail }. The #[tauri::command] exists and
-      // lib.rs registers it (all eight exportSegments commands), so
-      // invokeOrUnavailable succeeds transparently; it stays because it
-      // converts a hypothetical "command not found" into `unavailable:`.
+      // lib.rs registers it (all eight exportSegments commands, incl.
+      // export_segments_join), so invoke it directly via `inv`.
       // On success Rust emits the session "done" event and settles the
-      // session; it tracks no per-segment completion/progress, so it
-      // only checks the planned segment files exist. Electron has no
-      // join method (main assembles; parallel-segment-export.ts waits
-      // for the "done" event), so accept both (sessionId, outputPath)
-      // and a single { sessionId, outputPath } args object.
+      // session; with a segment plan it refuses until every planned
+      // segment was reported complete, and a plan-less session joins
+      // whatever the dir scan finds. Electron has no join method (main
+      // assembles; parallel-segment-export.ts waits for the "done"
+      // event), so accept both (sessionId, outputPath) and a single
+      // { sessionId, outputPath } args object (args.jobId /
+      // args.output / args.path still normalize onto the Rust params).
       join: (sessionIdOrArgs: any, outputPath?: string) => {
         const args = sessionIdOrArgs && typeof sessionIdOrArgs === "object" ? sessionIdOrArgs : {};
         const sessionId =
           typeof sessionIdOrArgs === "string" ? sessionIdOrArgs : (args.sessionId ?? args.jobId);
-        return invokeOrUnavailable("export_segments_join", {
+        return inv("export_segments_join", {
           sessionId,
           outputPath: outputPath ?? args.outputPath ?? args.output ?? args.path,
         });

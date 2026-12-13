@@ -8,6 +8,7 @@ import { SUBTITLE_STYLE_PRESETS } from "@openreel/core";
 import { useProjectStore } from "../../../stores/project-store";
 import { useTimelineStore } from "../../../stores/timeline-store";
 import { useUIStore } from "../../../stores/ui-store";
+import { isNativeMobile } from "../../../native/capacitor-bridge";
 import { pushMobileSheetClose } from "../../../native/mobile-sheet-stack";
 import { WHISPER_MODELS } from "../../../workers/whisper-models";
 import { CAPTION_STYLE_PRESETS, WHISPER_LANGUAGES, type AutoCaptionControls } from "../inspector/useAutoCaptions";
@@ -22,6 +23,9 @@ const styles = [
   { id: "bold", label: "Bold", sample: "AA" },
   { id: "minimal", label: "Minimal", sample: "aa" },
 ];
+// "fast" is whisper-tiny ("About 100 MB" in whisper-models.ts), the smallest
+// local model; "accurate" (Large V3 Turbo) is "About 760 MB".
+const SMALLEST_WHISPER_MODEL = "fast";
 export function MobileCaptionSheet({ open, onOpenChange, controls: c, manualEditor, words, onWordsChange }: {
   open: boolean; onOpenChange: (open: boolean) => void; controls: AutoCaptionControls;
   manualEditor: ReactNode; words: number; onWordsChange: (value: number) => void;
@@ -55,6 +59,18 @@ export function MobileCaptionSheet({ open, onOpenChange, controls: c, manualEdit
     if (!open) return;
     return pushMobileSheetClose(() => onOpenChangeRef.current(false));
   }, [open]);
+  // Native phones default to the smallest model instead of the shared
+  // large-model default from useAutoCaptions (DEFAULT_WHISPER_MODEL).
+  // One-shot on mount, before any model is loaded or captions generated, so
+  // a later user choice is never overridden and no segments are discarded.
+  const nativeModelDefaultApplied = useRef(false);
+  useEffect(() => {
+    if (nativeModelDefaultApplied.current || !isNativeMobile()) return;
+    nativeModelDefaultApplied.current = true;
+    if (c.selectedModel !== SMALLEST_WHISPER_MODEL && c.workerState === "idle"
+      && !c.isTranscribing && !c.isAdding && !c.segments.length)
+      c.handleModelChange(SMALLEST_WHISPER_MODEL);
+  }, [c.handleModelChange, c.isAdding, c.isTranscribing, c.segments, c.selectedModel, c.workerState]);
   const [mode, setMode] = useState("auto");
   const [manualDraft, setManualDraft] = useState("");
   const [addingManual, setAddingManual] = useState(false);
@@ -97,7 +113,7 @@ export function MobileCaptionSheet({ open, onOpenChange, controls: c, manualEdit
             <Popover><PopoverTrigger asChild><Button variant="secondary" className="mobile-caption-language" aria-label={t("Caption language and model options")}><span>{t("Spoken language")}</span><span>{language} ›</span></Button></PopoverTrigger>
               <PopoverContent className="mobile-caption-options" align="center" collisionPadding={16}>
                 <label>{t("Spoken language")}<Select value={c.selectedLanguage} onValueChange={c.setSelectedLanguage} disabled={busy}><SelectTrigger aria-label={t("Caption language")}><SelectValue/></SelectTrigger><SelectContent>{WHISPER_LANGUAGES.map(item => <SelectItem key={item.code} value={item.code}>{item.name}</SelectItem>)}</SelectContent></Select></label>
-                <label>{t("Local caption model")}<Select value={c.selectedModel} onValueChange={c.handleModelChange} disabled={busy}><SelectTrigger aria-label={t("Local caption model")}><SelectValue/></SelectTrigger><SelectContent>{Object.entries(WHISPER_MODELS).map(([id, model]) => <SelectItem key={id} value={id}>{t(model.label)}</SelectItem>)}</SelectContent></Select></label>
+                <label>{t("Local caption model")}<Select value={c.selectedModel} onValueChange={c.handleModelChange} disabled={busy}><SelectTrigger aria-label={t("Local caption model")}><SelectValue/></SelectTrigger><SelectContent>{Object.entries(WHISPER_MODELS).map(([id, model]) => <SelectItem key={id} value={id}>{`${t(model.label)} · ${model.downloadSize}`}</SelectItem>)}</SelectContent></Select></label>
                 <p>{c.modelStatus}</p>
                 {c.workerState === "idle" && <Button variant="secondary" disabled={busy} onClick={() => void c.handlePrepareModel()}>{t("Download")} {WHISPER_MODELS[c.selectedModel].shortLabel}</Button>}
                 <label>{t("Maximum words per caption")}<Select value={String(words)} onValueChange={value => onWordsChange(Number(value))} disabled={busy}><SelectTrigger aria-label={t("Maximum words per caption")}><SelectValue/></SelectTrigger><SelectContent>{Array.from({ length: 10 }, (_, i) => <SelectItem key={i} value={String(i + 2)}>{i + 2}</SelectItem>)}</SelectContent></Select></label>

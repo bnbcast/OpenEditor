@@ -101,8 +101,8 @@
 //!   equivalent); `plughost_unblock` removes an entry. Still a gap: probe
 //!   crash/timeout and render crash/timeout do not *add* blocklist entries
 //!   here the way Electron's scanner/host-service do — they are reported to
-//!   the caller only (`error` kind), so this file grows only by Electron
-//!   migration/migration-style writes or future wiring.
+//!   the caller only (`error` kind), so entries only arrive via an
+//!   Electron-profile migration or future wiring.
 //! * Render concurrency is capped at `MAX_CONCURRENT_RENDERS` (2, as in
 //!   Electron's host-service `slot()`) via a semaphore in `PlughostState`.
 //! * Render cancellation mirrors Electron's host-service/render.ts: the job
@@ -122,10 +122,11 @@
 //!   there is no `ui-set`. The Windows vst3host helper ships a UI stub
 //!   (`native/vst3host/ui_stub.cpp`), so this is doubly inert on win32 today.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -184,6 +185,14 @@ pub struct PlughostState {
     /// before the helper is spawned, released when the permit guard drops
     /// at the end of the render — Electron host-service's `slot()` queue.
     pub render_semaphore: Arc<tokio::sync::Semaphore>,
+    /// Active offline renders keyed by job id (`jobId`), each with its
+    /// cancellation flag — Electron host-service's `jobs` map
+    /// (`{ cancelled, helper? }`), minus the helper handle: `plughost_cancel`
+    /// only sets the flag, and the render observes it after the slot wait
+    /// and between blocks (see `run_block_loop`). Entries are inserted by
+    /// `plughost_render` before its blocking task starts and removed when
+    /// that task settles.
+    pub active_renders: Mutex<HashMap<String, Arc<AtomicBool>>>,
 }
 
 impl Default for PlughostState {
@@ -191,9 +200,16 @@ impl Default for PlughostState {
         Self {
             ui_sessions: Mutex::new(HashMap::new()),
             render_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_RENDERS)),
+            active_renders: Mutex::new(HashMap::new()),
         }
     }
 }
+
+/// Counter for generated render ids (`render-<pid>-<n>`) when a render
+/// arrives without a `jobId` — Electron requires one, but the Rust invoke
+/// shape historically made it optional, so registration still happens (the
+/// generated id is simply not knowable to a canceller).
+static NEXT_RENDER_ID: AtomicU64 = AtomicU64::new(1);
 
 // ---------------------------------------------------------------------------
 // Failure type (Electron's HelperError kinds, minus the class)
@@ -760,15 +776,30 @@ fn walk_vst3(dir: &Path, depth: usize, found: &mut Vec<PathBuf>) {
 }
 
 /// Finds `*.vst3` bundles (folders, or single files on Windows) under the
-/// standard roots. Never loads or executes plugin code.
+/// standard roots. Never loads or executes plugin code. Bundles on the
+/// persisted blocklist (see the blocklist section at the end of this file)
+/// are filtered out of the result.
 #[tauri::command]
-pub fn plughost_scan() -> PlughostScanResult {
+pub fn plughost_scan(app: tauri::AppHandle) -> PlughostScanResult {
+    let blocked = load_blocklist_for_app(&app);
+    scan_with_blocklist(&blocked)
+}
+
+/// Scan body shared by `plughost_scan` and `plughost_unblock` (Electron's
+/// `host.unblock` = remove + rescan): walk the roots, read bundle facts,
+/// drop blocked entries (version-aware, as in Electron `blocklist.get`),
+/// sort by name then path.
+fn scan_with_blocklist(blocked: &BTreeMap<String, PlughostBlocklistEntry>) -> PlughostScanResult {
     let roots = vst3_search_paths();
     let mut found: Vec<PathBuf> = Vec::new();
     for root in &roots {
         walk_vst3(root, 0, &mut found);
     }
-    let mut plugins: Vec<PlughostScanEntry> = found.iter().map(|p| read_vst3_bundle(p)).collect();
+    let mut plugins: Vec<PlughostScanEntry> = found
+        .iter()
+        .map(|p| read_vst3_bundle(p))
+        .filter(|entry| !scan_entry_is_blocked(blocked, entry))
+        .collect();
     plugins.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.path.cmp(&b.path)));
     PlughostScanResult {
         plugins,
@@ -1065,6 +1096,13 @@ pub struct PlughostRenderRequest {
     /// Planar input channels, channel 0 first.
     pub channels: Vec<Vec<f32>>,
     pub sample_rate: u32,
+    /// Electron `renderArgs.jobId`: registers this render in
+    /// `PlughostState.active_renders` so `plughost_cancel(jobId)` can flag
+    /// it (checked after the slot wait and between blocks). Optional here
+    /// for invoke-shape compatibility — a top-level `jobId` command
+    /// argument wins over this field, and neither means a generated id.
+    #[serde(default)]
+    pub job_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1072,9 +1110,19 @@ pub struct PlughostRenderRequest {
 pub struct PlughostRenderResult {
     /// True only when the audio was actually processed by the plugin.
     pub available: bool,
+    /// Electron `RenderOutcome.ok` (`true` only alongside `available`):
+    /// kept in parallel so the bridge flip can map this shape onto
+    /// Electron's `{ ok, kind?, message?, result? }` without re-deriving it.
+    pub ok: bool,
+    /// Electron `RenderOutcome.kind`: `Some("unavailable")` bypass,
+    /// `Some("cancelled")` when `plughost_cancel` flagged this render,
+    /// `Some("failed")` for every other failure; `None` on success.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
     /// `None` on success; `"unavailable"` = no helper binary (bypass), any
     /// other kind (crash/timeout/protocol/plugin) = fail loudly, mirroring
-    /// Electron's `RenderOutcome` unavailable/failed split.
+    /// Electron's `RenderOutcome` unavailable/failed split. A cancelled
+    /// render uses `error: "cancelled"` (with `kind: "cancelled"` above).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1085,14 +1133,44 @@ pub struct PlughostRenderResult {
     pub latency_samples: u64,
 }
 
+/// Electron `RenderOutcome.kind` for a Rust failure kind: the named
+/// bypass/cancel kinds pass through, everything else is a loud failure.
+fn render_outcome_kind(kind: &str) -> String {
+    match kind {
+        "unavailable" | "cancelled" | "failed" => kind.to_string(),
+        _ => "failed".to_string(),
+    }
+}
+
 fn render_failure(kind: &str, message: String, dry_channels: Vec<Vec<f32>>) -> PlughostRenderResult {
     PlughostRenderResult {
         available: false,
+        ok: false,
+        kind: Some(render_outcome_kind(kind)),
         error: Some(kind.to_string()),
         message: Some(message),
         channels: dry_channels,
         latency_samples: 0,
     }
+}
+
+/// Electron host-service's cancelled outcome —
+/// `{ ok: false, kind: "cancelled", message: "cancelled" }` — in this
+/// file's result shape, with the dry input echoed (as on any failure).
+fn render_cancelled(dry_channels: Vec<Vec<f32>>) -> PlughostRenderResult {
+    PlughostRenderResult {
+        available: false,
+        ok: false,
+        kind: Some("cancelled".to_string()),
+        error: Some("cancelled".to_string()),
+        message: Some("cancelled".to_string()),
+        channels: dry_channels,
+        latency_samples: 0,
+    }
+}
+
+fn render_flag_is_cancelled(flag: &Arc<AtomicBool>) -> bool {
+    flag.load(Ordering::SeqCst)
 }
 
 /// Lane value at `time` (seconds): linear between breakpoints, held outside
@@ -1226,6 +1304,10 @@ fn is_channel_refusal(failure: &HelperFailure) -> bool {
 /// The block loop: feeds `frames + latency` frames (last `latency` are the
 /// silence flush), drops the leading `latency` output frames, and folds a
 /// dual-mono retry back to one channel — `renderThroughHelper` in render.ts.
+/// `cancel_flag` is Electron's `options.signal` (`{ aborted }`): it is
+/// checked at the top of every block iteration, and on abort this returns a
+/// `"cancelled"` failure so the caller kills the helper (render.ts kills it
+/// inline and throws `NativePluginCancelledError`).
 fn run_block_loop(
     helper: &mut OneShotHelper,
     request: &PlughostRenderRequest,
@@ -1233,6 +1315,7 @@ fn run_block_loop(
     input_frames: usize,
     latency_samples: u64,
     mono_to_stereo: bool,
+    cancel_flag: &Arc<AtomicBool>,
 ) -> Result<Vec<Vec<f32>>, HelperFailure> {
     let channel_count = source.len();
     let latency = latency_samples as usize;
@@ -1242,6 +1325,9 @@ fn run_block_loop(
 
     let mut start = 0usize;
     while start < total_frames {
+        if render_flag_is_cancelled(cancel_flag) {
+            return Err(HelperFailure::new("cancelled", "cancelled".to_string()));
+        }
         let count = BLOCK_FRAMES.min(total_frames - start);
         let values = block_parameter_values(&request.values, &request.automation, start, request.sample_rate);
         let changed = changed_parameter_values(&values, &mut held);
@@ -1311,20 +1397,61 @@ fn run_block_loop(
 /// `PlughostState`) and spawn a helper at once — the rest wait inside the
 /// blocking task. The invoke contract (`{ request }` in, result out) is
 /// unchanged; `sessions` is Tauri-injected state, not a frontend argument.
+///
+/// Cancellation (Electron host-service `jobs`): before the blocking task
+/// starts, this render's flag is registered in
+/// `PlughostState.active_renders` under its `jobId` (top-level `jobId`
+/// argument, else `request.jobId`, else a generated id) so a concurrent
+/// `plughost_cancel(jobId)` can flag it while it queues for a render slot
+/// or runs between blocks. The registry entry is removed (only if it is
+/// still this render's flag) once the task settles — Electron's
+/// `jobs.delete(jobId)` in `finally`.
 #[tauri::command]
 pub async fn plughost_render(
     app: tauri::AppHandle,
     sessions: tauri::State<'_, PlughostState>,
     request: PlughostRenderRequest,
+    job_id: Option<String>,
 ) -> PlughostRenderResult {
+    let render_id = resolve_render_id(job_id, request.job_id.as_deref());
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    {
+        let mut active = sessions.active_renders.lock().unwrap_or_else(|p| p.into_inner());
+        active.insert(render_id.clone(), Arc::clone(&cancel_flag));
+    }
     let semaphore = Arc::clone(&sessions.render_semaphore);
     let dry_channels = request.channels.clone();
-    let render_task =
-        tauri::async_runtime::spawn_blocking(move || render_impl(&app, request, &semaphore));
-    match render_task.await {
+    let flag_for_task = Arc::clone(&cancel_flag);
+    let render_task = tauri::async_runtime::spawn_blocking(move || {
+        render_impl(&app, request, &semaphore, &flag_for_task)
+    });
+    let result = match render_task.await {
         Ok(result) => result,
         Err(e) => render_failure("failed", format!("render task failed: {e}"), dry_channels),
+    };
+    {
+        let mut active = sessions.active_renders.lock().unwrap_or_else(|p| p.into_inner());
+        if active.get(&render_id).is_some_and(|flag| Arc::ptr_eq(flag, &cancel_flag)) {
+            active.remove(&render_id);
+        }
     }
+    result
+}
+
+/// The registry key for a render: the caller's `jobId` when non-blank,
+/// otherwise a generated `render-<pid>-<n>` (un-cancellable by name, but
+/// still tracked so `active_renders` always mirrors running renders).
+fn resolve_render_id(job_id: Option<String>, request_job_id: Option<&str>) -> String {
+    for candidate in [job_id.as_deref(), request_job_id] {
+        if let Some(id) = candidate.map(str::trim).filter(|id| !id.is_empty()) {
+            return id.to_string();
+        }
+    }
+    format!(
+        "render-{}-{}",
+        std::process::id(),
+        NEXT_RENDER_ID.fetch_add(1, Ordering::SeqCst)
+    )
 }
 
 /// Blocking render body (see `plughost_render`). Acquires a render permit
@@ -1334,6 +1461,7 @@ fn render_impl(
     app: &tauri::AppHandle,
     request: PlughostRenderRequest,
     render_semaphore: &tokio::sync::Semaphore,
+    cancel_flag: &Arc<AtomicBool>,
 ) -> PlughostRenderResult {
     let dry_channels = request.channels.clone();
 
@@ -1355,6 +1483,8 @@ fn render_impl(
         // Electron returns the (empty) input unchanged without opening a plugin.
         return PlughostRenderResult {
             available: true,
+            ok: true,
+            kind: None,
             error: None,
             message: None,
             channels: dry_channels,
@@ -1397,6 +1527,13 @@ fn render_impl(
         }
     };
 
+    // Electron host-service checks the job flag right after the slot wait,
+    // before any helper exists: a render cancelled while queued for a
+    // permit (or before this body ran) settles as cancelled, never spawning.
+    if render_flag_is_cancelled(cancel_flag) {
+        return render_cancelled(dry_channels);
+    }
+
     // Open (with Electron's mono -> dual-mono retry on a channel refusal).
     let mut mono_to_stereo = false;
     let (mut helper, latency_samples, source): (OneShotHelper, u64, Vec<Vec<f32>>) =
@@ -1424,17 +1561,29 @@ fn render_impl(
                     2,
                 ) {
                     Ok((helper, latency)) => (helper, latency, dual),
+                    // Host-service catch: a flagged job reports cancelled
+                    // whatever the helper failure was.
+                    Err(f) if render_flag_is_cancelled(cancel_flag) => {
+                        let _ = f;
+                        return render_cancelled(dry_channels);
+                    }
                     Err(f) => return render_failure(f.kind, f.message, dry_channels),
                 }
+            }
+            Err(f) if render_flag_is_cancelled(cancel_flag) => {
+                let _ = f;
+                return render_cancelled(dry_channels);
             }
             Err(f) => return render_failure(f.kind, f.message, dry_channels),
         };
 
-    match run_block_loop(&mut helper, &request, &source, input_frames, latency_samples, mono_to_stereo) {
+    match run_block_loop(&mut helper, &request, &source, input_frames, latency_samples, mono_to_stereo, cancel_flag) {
         Ok(channels) => {
             helper.close_gracefully();
             PlughostRenderResult {
                 available: true,
+                ok: true,
+                kind: None,
                 error: None,
                 message: None,
                 channels,
@@ -1442,8 +1591,14 @@ fn render_impl(
             }
         }
         Err(f) => {
+            // Both the between-blocks abort and any other failure kill the
+            // helper; a flagged job settles as cancelled (host-service).
             helper.kill();
-            render_failure(f.kind, f.message, dry_channels)
+            if f.kind == "cancelled" || render_flag_is_cancelled(cancel_flag) {
+                render_cancelled(dry_channels)
+            } else {
+                render_failure(f.kind, f.message, dry_channels)
+            }
         }
     }
 }
@@ -1643,4 +1798,534 @@ pub fn plughost_ui_kill(sessions: tauri::State<'_, PlughostState>, session_id: S
     let _ = child.kill();
     let _ = child.wait();
     true
+}
+
+// ---------------------------------------------------------------------------
+// Persistent blocklist + unblock (Electron's plughost/blocklist.ts + scanner.ts)
+// ---------------------------------------------------------------------------
+//
+// Electron stores its blocklist at `<userData>/plugin-blocklist.json` as
+// `{ "version": 1, "entries": { "<pluginId>": BlocklistEntry, ... } }` where
+// an entry is `{ id, kind: "crash"|"timeout"|"invalid"|"manual", reason,
+// at (epoch ms), count, version? }`. The Tauri port mirrors that format
+// verbatim at `<app_data_dir>/plughost-blocklist.json` (the Tauri profile is
+// a different directory from Electron's `userData`, and `paths.rs` does not
+// migrate this file — the integrator may add it there). Loading also
+// tolerates a bare array of plugin ids/paths or entry objects, and an
+// `{ entries: [...] }` object, normalising both into the canonical map;
+// saving always writes the canonical Electron shape (tmp file + rename,
+// exactly like `PluginBlocklist.save`). A missing/corrupt file loads as
+// empty rather than refusing to scan (Electron `load()`).
+
+/// Blocklist filename inside Tauri's `app_data_dir`.
+pub const BLOCKLIST_FILE_NAME: &str = "plughost-blocklist.json";
+
+/// One blocked plugin (Electron `BlocklistEntry` in blocklist.ts).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlughostBlocklistEntry {
+    pub id: String,
+    /// "crash" | "timeout" | "invalid" | "manual".
+    pub kind: String,
+    pub reason: String,
+    /// Epoch milliseconds when blocked (Electron `Date.now()`); 0 for
+    /// entries normalised from the tolerant array forms.
+    #[serde(default)]
+    pub at: u64,
+    /// How many times the plugin has been blocked.
+    #[serde(default)]
+    pub count: u64,
+    /// Plugin version when blocked: a different version gets a fresh chance
+    /// (Electron `get(id, version)`); omitted by Electron when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Bundle path, only for entries normalised from tolerant array/object
+    /// forms that carry one — Electron never writes this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+/// The on-disk shape (Electron `Stored`): `{ version: 1, entries: {...} }`.
+#[derive(Serialize)]
+struct StoredBlocklist<'a> {
+    version: u32,
+    entries: &'a BTreeMap<String, PlughostBlocklistEntry>,
+}
+
+/// `<app_data_dir>/plughost-blocklist.json`, or `None` when Tauri cannot
+/// resolve the platform app-data dir (scan then runs unfiltered, unblock
+/// still rescans — never a panic, per this file's bypass philosophy).
+fn plughost_blocklist_path(app: &tauri::AppHandle) -> Option<PathBuf> {
+    app.path()
+        .app_data_dir()
+        .ok()
+        .map(|dir| dir.join(BLOCKLIST_FILE_NAME))
+}
+
+/// Loads and normalises a blocklist file; missing/corrupt => empty.
+fn load_blocklist_file(path: &Path) -> BTreeMap<String, PlughostBlocklistEntry> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(_) => return BTreeMap::new(),
+    };
+    let value: Value = match serde_json::from_str(&text) {
+        Ok(value) => value,
+        Err(_) => return BTreeMap::new(),
+    };
+    let mut entries = BTreeMap::new();
+    match &value {
+        // Canonical Electron shape: entries is a record keyed by plugin id.
+        Value::Object(root) => {
+            if let Some(record) = root.get("entries").and_then(Value::as_object) {
+                for (key, raw) in record {
+                    if let Some(entry) = parse_blocklist_entry(Some(key), raw, true) {
+                        entries.insert(key.clone(), entry);
+                    }
+                }
+            } else if let Some(list) = root.get("entries").and_then(Value::as_array) {
+                for raw in list {
+                    if let Some(entry) = parse_blocklist_entry(None, raw, false) {
+                        entries.insert(entry.id.clone(), entry);
+                    }
+                }
+            }
+        }
+        // Tolerant form: a bare array of ids/paths or entry objects.
+        Value::Array(list) => {
+            for raw in list {
+                if let Some(entry) = parse_blocklist_entry(None, raw, false) {
+                    entries.insert(entry.id.clone(), entry);
+                }
+            }
+        }
+        _ => {}
+    }
+    entries
+}
+
+/// One entry from any accepted file form. Canonical record entries are
+/// strict (Electron drops entries without a string `reason` or with an
+/// unknown `kind`, and forces `id` to the record key); array-form entries
+/// are lenient (bare strings become `manual` blocks, a missing kind/reason
+/// defaults instead of dropping).
+fn parse_blocklist_entry(
+    record_key: Option<&str>,
+    raw: &Value,
+    canonical: bool,
+) -> Option<PlughostBlocklistEntry> {
+    if let Some(text) = raw.as_str() {
+        let text = text.trim();
+        if text.is_empty() {
+            return None;
+        }
+        return Some(PlughostBlocklistEntry {
+            // A canonical record forces the id to its key, as below.
+            id: record_key.unwrap_or(text).to_string(),
+            kind: "manual".to_string(),
+            reason: "blocked".to_string(),
+            at: 0,
+            count: 1,
+            version: None,
+            path: None,
+        });
+    }
+    let obj = raw.as_object()?;
+    let kinds = ["crash", "timeout", "invalid", "manual"];
+    let kind = match obj.get("kind").and_then(Value::as_str) {
+        Some(kind) if kinds.contains(&kind) => kind.to_string(),
+        _ if canonical => return None,
+        _ => "manual".to_string(),
+    };
+    let reason = match obj.get("reason").and_then(Value::as_str) {
+        Some(reason) => reason.to_string(),
+        None if canonical => return None,
+        None => "blocked".to_string(),
+    };
+    let id = record_key
+        .map(str::to_string)
+        .or_else(|| obj.get("id").and_then(Value::as_str).map(str::to_string))
+        .or_else(|| obj.get("path").and_then(Value::as_str).map(str::to_string))
+        .filter(|id| !id.trim().is_empty())?;
+    Some(PlughostBlocklistEntry {
+        id,
+        kind,
+        reason,
+        at: obj.get("at").and_then(Value::as_u64).unwrap_or(0),
+        count: obj.get("count").and_then(Value::as_u64).unwrap_or(1),
+        version: obj
+            .get("version")
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string),
+        path: obj
+            .get("path")
+            .and_then(Value::as_str)
+            .filter(|p| !p.is_empty())
+            .map(str::to_string),
+    })
+}
+
+/// Writes the canonical Electron shape via `<file>.<pid>.tmp` + rename
+/// (Electron `save()`); parent dirs are created. Returns false on any I/O
+/// or serialisation failure (the partial tmp file is removed).
+fn save_blocklist_file(path: &Path, entries: &BTreeMap<String, PlughostBlocklistEntry>) -> bool {
+    if let Some(parent) = path.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            return false;
+        }
+    }
+    let stored = StoredBlocklist {
+        version: 1,
+        entries,
+    };
+    let text = match serde_json::to_string_pretty(&stored) {
+        Ok(text) => text,
+        Err(_) => return false,
+    };
+    let tmp = PathBuf::from(format!("{}.{}.tmp", path.display(), std::process::id()));
+    if std::fs::write(&tmp, text).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    if std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    true
+}
+
+fn load_blocklist_for_app(app: &tauri::AppHandle) -> BTreeMap<String, PlughostBlocklistEntry> {
+    plughost_blocklist_path(app)
+        .map(|path| load_blocklist_file(&path))
+        .unwrap_or_default()
+}
+
+/// Electron `PluginBlocklist.get(id, version)`: a block recorded for one
+/// version does not apply to another when both versions are known.
+fn blocklist_entry_for<'a>(
+    entries: &'a BTreeMap<String, PlughostBlocklistEntry>,
+    id: &str,
+    version: Option<&str>,
+) -> Option<&'a PlughostBlocklistEntry> {
+    let entry = entries.get(id)?;
+    if let (Some(blocked_version), Some(current)) = (&entry.version, version) {
+        if blocked_version != current {
+            return None;
+        }
+    }
+    Some(entry)
+}
+
+fn looks_like_plugin_path(text: &str) -> bool {
+    text.contains('\\')
+        || text.contains('/')
+        || text.to_lowercase().ends_with(".vst3")
+}
+
+/// Case-insensitive comparison for path-like keys (Windows bundle paths);
+/// exact otherwise.
+fn same_plugin_key(a: &str, b: &str) -> bool {
+    a == b
+        || (looks_like_plugin_path(a)
+            && looks_like_plugin_path(b)
+            && a.eq_ignore_ascii_case(b))
+}
+
+/// Whether a scanned bundle is blocked: by plugin id (version-aware), by
+/// bundle path (a path-keyed entry), by a stored `path`, or by a path-keyed
+/// entry whose bundle resolves to this plugin's id.
+fn scan_entry_is_blocked(
+    entries: &BTreeMap<String, PlughostBlocklistEntry>,
+    scanned: &PlughostScanEntry,
+) -> bool {
+    if blocklist_entry_for(entries, &scanned.id, scanned.version.as_deref()).is_some() {
+        return true;
+    }
+    if blocklist_entry_for(entries, &scanned.path, scanned.version.as_deref()).is_some() {
+        return true;
+    }
+    entries.iter().any(|(key, stored)| {
+        let version_ok = match (&stored.version, &scanned.version) {
+            (Some(blocked_version), Some(current)) => blocked_version == current,
+            _ => true,
+        };
+        version_ok
+            && (stored.path.as_deref().is_some_and(|p| same_plugin_key(p, &scanned.path))
+                || (looks_like_plugin_path(key)
+                    && read_vst3_bundle(Path::new(key)).id == scanned.id))
+    })
+}
+
+/// Removes every entry matching `id_or_path`: the exact key, a stored
+/// `path`, the id a path resolves to (class id / path hash from
+/// `moduleinfo.json`), or a path key resolving to the given id. Returns
+/// whether anything was removed (Electron `PluginBlocklist.remove`).
+fn remove_blocklist_entry(
+    entries: &mut BTreeMap<String, PlughostBlocklistEntry>,
+    id_or_path: &str,
+) -> bool {
+    let arg = id_or_path.trim();
+    if arg.is_empty() {
+        return false;
+    }
+    let derived_id = read_vst3_bundle(Path::new(arg)).id;
+    let doomed: Vec<String> = entries
+        .iter()
+        .filter(|(key, stored)| {
+            same_plugin_key(key, arg)
+                || key.as_str() == derived_id
+                || stored.path.as_deref().is_some_and(|p| same_plugin_key(p, arg))
+                || (looks_like_plugin_path(key)
+                    && read_vst3_bundle(Path::new(key)).id == arg)
+        })
+        .map(|(key, _)| key.clone())
+        .collect();
+    let removed = !doomed.is_empty();
+    for key in doomed {
+        entries.remove(&key);
+    }
+    removed
+}
+
+/// Result of `plughost_unblock`: Electron's `host.unblock` returns the fresh
+/// scan (`scanNow()` after `blocklist.remove(id)`), so this is that scan
+/// flattened next to whether an entry was actually removed (`removed` is
+/// the underlying `PluginBlocklist.remove` boolean, which Electron discards)
+/// and the argument as passed (`id`). The renderer ignores the value and
+/// rescans (`unblockNativePlugin`), so the extra fields are additive only.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlughostUnblockResult {
+    pub removed: bool,
+    pub id: String,
+    #[serde(flatten)]
+    pub scan: PlughostScanResult,
+}
+
+/// Removes a plugin from the persisted blocklist and rescans (Electron
+/// `PlugHostService.unblock`): `id` is the plugin id the bridge sends; a
+/// bundle path is also accepted (directly, or via the `pluginPath` /
+/// `idOrPath` aliases) and resolves to that bundle's id. The file is only
+/// rewritten when an entry was removed; the returned scan reflects the
+/// post-removal blocklist even if the save failed.
+#[tauri::command]
+pub fn plughost_unblock(
+    app: tauri::AppHandle,
+    id: Option<String>,
+    plugin_id: Option<String>,
+    id_or_path: Option<String>,
+    plugin_path: Option<String>,
+) -> PlughostUnblockResult {
+    let arg = [id, plugin_id, id_or_path, plugin_path]
+        .into_iter()
+        .flatten()
+        .map(|value| value.trim().to_string())
+        .find(|value| !value.is_empty())
+        .unwrap_or_default();
+
+    let mut blocked = load_blocklist_for_app(&app);
+    let removed = remove_blocklist_entry(&mut blocked, &arg);
+    if removed {
+        if let Some(path) = plughost_blocklist_path(&app) {
+            let _ = save_blocklist_file(&path, &blocked);
+        }
+    }
+    PlughostUnblockResult {
+        removed,
+        id: arg,
+        scan: scan_with_blocklist(&blocked),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Render cancellation (Electron host-service `cancel(jobId)`)
+// ---------------------------------------------------------------------------
+
+/// Flags an active render for cancellation (Electron `PlugHostService.cancel`
+/// + the `plughostCancel` IPC handler): `{ jobId }` in, whether the job
+/// existed out. Sets the render's flag; the render then settles as
+/// cancelled after its current block (it checks between blocks, and right
+/// after acquiring a render slot if it was still queued). Unlike Electron —
+/// whose registry also holds the helper process and kills it here — the
+/// Rust registry holds only the flag (see the file header), so an in-flight
+/// block is not interrupted mid-flight.
+///
+/// `{ renderId }` is accepted as an alias for `{ jobId }`; with neither (or
+/// a blank id) this returns false, as Electron does for an unknown job.
+#[tauri::command]
+pub fn plughost_cancel(
+    sessions: tauri::State<'_, PlughostState>,
+    job_id: Option<String>,
+    render_id: Option<String>,
+) -> bool {
+    let id = [job_id, render_id]
+        .into_iter()
+        .flatten()
+        .map(|value| value.trim().to_string())
+        .find(|value| !value.is_empty());
+    let id = match id {
+        Some(id) => id,
+        None => return false,
+    };
+    let active = sessions.active_renders.lock().unwrap_or_else(|p| p.into_inner());
+    match active.get(&id) {
+        Some(flag) => {
+            flag.store(true, Ordering::SeqCst);
+            true
+        }
+        None => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "openreel-plughost-blocklist-{}-{label}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
+
+    fn entry(id: &str, kind: &str, version: Option<&str>) -> PlughostBlocklistEntry {
+        PlughostBlocklistEntry {
+            id: id.to_string(),
+            kind: kind.to_string(),
+            reason: "crashed the helper".to_string(),
+            at: 1_700_000_000_000,
+            count: 2,
+            version: version.map(str::to_string),
+            path: None,
+        }
+    }
+
+    #[test]
+    fn canonical_electron_file_round_trips() {
+        let dir = test_dir("roundtrip");
+        let path = dir.join(BLOCKLIST_FILE_NAME);
+        let mut entries = BTreeMap::new();
+        entries.insert("vst3:AAAA".to_string(), entry("vst3:AAAA", "crash", Some("1.2")));
+        entries.insert("au:xyz".to_string(), entry("au:xyz", "timeout", None));
+        assert!(save_blocklist_file(&path, &entries));
+
+        // Byte-shape mirrors blocklist.ts: { version: 1, entries: {...} }.
+        let text = std::fs::read_to_string(&path).expect("read back");
+        let parsed: Value = serde_json::from_str(&text).expect("valid json");
+        assert_eq!(parsed["version"], json!(1));
+        assert_eq!(parsed["entries"]["vst3:AAAA"]["kind"], json!("crash"));
+        assert_eq!(parsed["entries"]["vst3:AAAA"]["count"], json!(2));
+        assert_eq!(parsed["entries"]["vst3:AAAA"]["version"], json!("1.2"));
+        assert!(parsed["entries"]["au:xyz"].get("version").is_none());
+
+        let loaded = load_blocklist_file(&path);
+        assert_eq!(loaded, entries);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tolerant_array_forms_load_and_canonical_filtering_applies() {
+        let dir = test_dir("tolerant");
+        let path = dir.join(BLOCKLIST_FILE_NAME);
+        std::fs::write(&path, json!(["vst3:BBBB", r"C:\VST3\Bad.vst3"]).to_string())
+            .expect("write array form");
+        let loaded = load_blocklist_file(&path);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded["vst3:BBBB"].kind, "manual");
+
+        // Canonical entries with an unknown kind / non-string reason are
+        // dropped, as in blocklist.ts load().
+        std::fs::write(
+            &path,
+            json!({
+                "version": 1,
+                "entries": {
+                    "good": { "id": "good", "kind": "crash", "reason": "boom", "at": 5, "count": 1 },
+                    "bad-kind": { "id": "bad-kind", "kind": "weird", "reason": "boom" },
+                    "bad-reason": { "id": "bad-reason", "kind": "crash", "reason": 7 }
+                }
+            })
+            .to_string(),
+        )
+        .expect("write canonical form");
+        let loaded = load_blocklist_file(&path);
+        assert!(loaded.contains_key("good"));
+        assert!(!loaded.contains_key("bad-kind"));
+        assert!(!loaded.contains_key("bad-reason"));
+
+        // Missing / corrupt files load empty.
+        assert!(load_blocklist_file(&dir.join("absent.json")).is_empty());
+        std::fs::write(&path, "{not json").expect("write corrupt");
+        assert!(load_blocklist_file(&path).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn scanned(id: &str, path: &str, version: Option<&str>) -> PlughostScanEntry {
+        PlughostScanEntry {
+            id: id.to_string(),
+            name: "Bad".to_string(),
+            vendor: String::new(),
+            version: version.map(str::to_string),
+            path: path.to_string(),
+        }
+    }
+
+    #[test]
+    fn scan_filter_matches_id_path_and_version() {
+        let mut entries = BTreeMap::new();
+        entries.insert("vst3:CCCC".to_string(), entry("vst3:CCCC", "crash", Some("2.0")));
+        entries.insert(r"C:\VST3\Other.vst3".to_string(), entry(r"C:\VST3\Other.vst3", "manual", None));
+
+        // Same version: blocked. Different version: fresh chance (Electron get()).
+        assert!(scan_entry_is_blocked(&entries, &scanned("vst3:CCCC", r"C:\VST3\C.vst3", Some("2.0"))));
+        assert!(!scan_entry_is_blocked(&entries, &scanned("vst3:CCCC", r"C:\VST3\C.vst3", Some("3.0"))));
+        // Path-keyed entry blocks whatever id the scan derives for it.
+        assert!(scan_entry_is_blocked(&entries, &scanned("vst3:ANY", r"C:\VST3\Other.vst3", None)));
+        assert!(!scan_entry_is_blocked(&entries, &scanned("vst3:DDDD", r"C:\VST3\D.vst3", None)));
+    }
+
+    #[test]
+    fn unblock_removes_by_id_and_by_path() {
+        let mut entries = BTreeMap::new();
+        entries.insert("vst3:EEEE".to_string(), entry("vst3:EEEE", "timeout", None));
+        entries.insert(r"C:\VST3\Gone.vst3".to_string(), entry(r"C:\VST3\Gone.vst3", "crash", None));
+
+        assert!(remove_blocklist_entry(&mut entries, "vst3:EEEE"));
+        assert!(!entries.contains_key("vst3:EEEE"));
+        assert!(remove_blocklist_entry(&mut entries, r"c:\vst3\gone.vst3"));
+        assert!(entries.is_empty());
+        assert!(!remove_blocklist_entry(&mut entries, "vst3:EEEE"));
+        assert!(!remove_blocklist_entry(&mut entries, "  "));
+    }
+
+    #[test]
+    fn cancel_resolution_and_cancelled_shape() {
+        assert_eq!(resolve_render_id(Some(" job-1 ".to_string()), Some("job-2")), "job-1");
+        assert_eq!(resolve_render_id(None, Some("job-2")), "job-2");
+        assert!(resolve_render_id(None, None).starts_with("render-"));
+
+        let cancelled = render_cancelled(vec![vec![0.25, -0.5]]);
+        assert!(!cancelled.available);
+        assert!(!cancelled.ok);
+        assert_eq!(cancelled.kind.as_deref(), Some("cancelled"));
+        assert_eq!(cancelled.error.as_deref(), Some("cancelled"));
+        assert_eq!(cancelled.message.as_deref(), Some("cancelled"));
+        assert_eq!(cancelled.channels, vec![vec![0.25, -0.5]]);
+
+        // Registry semantics: unknown job -> false; registered -> flag set.
+        let state = PlughostState::default();
+        let flag = Arc::new(AtomicBool::new(false));
+        state
+            .active_renders
+            .lock()
+            .expect("lock")
+            .insert("job-9".to_string(), Arc::clone(&flag));
+        let active = state.active_renders.lock().expect("lock");
+        let found = active.get("job-9").expect("registered");
+        found.store(true, Ordering::SeqCst);
+        assert!(flag.load(Ordering::SeqCst));
+        drop(active);
+    }
 }

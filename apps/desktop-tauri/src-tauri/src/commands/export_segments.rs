@@ -23,7 +23,7 @@
 //! exportSegments.start(args)                      export_segments_start         flat args object (below)                    { sessionId, jobId, encoder, totalFrames, frameRate, workers, segmentDir, audioWavPath }
 //! exportSegments.init(sessionId)                  export_segments_init          { sessionId }                               { sessionId, jobId, settings, totalFrames, frameRate, segmentDir, audioWavPath, prores }
 //! exportSegments.next(sessionId)                  export_segments_next          { sessionId }                               { index, startFrame, endFrame } | null
-//! (no bridge method yet)                          export_segments_complete_segment { sessionId, index }                    { sessionId, index, completed, total } (emits a "progress" event, see below)
+//! (no bridge method yet)                          export_segments_complete_segment { sessionId, index }                    { sessionId, index, completed, total, framesDone, totalFrames, phase } (emits a "progress" event, see below)
 //! exportSegments.writeAudioChunk(id, chunk, pos)  export_segments_audio_chunk   { sessionId, chunk, position }              void
 //! exportSegments.finishAudio(sessionId)           export_segments_audio_finish  { sessionId }                               { sessionId, jobId, path, audioWavPath }
 //! exportSegments.fail(sessionId, message)         export_segments_fail          { sessionId, message }                      void (emits an "error" event, see below)
@@ -81,6 +81,10 @@
 //! (The shim comment above its `join` still says no command exists yet;
 //! stale comment only — the invoke itself is live.) No further
 //! registration is needed; dedupe if a later merge re-adds the line.
+//! T315 adds no command: progress rides the existing
+//! `export_segments_complete_segment` / `export_segments_audio_finish`
+//! invokes (the latter only gains a Tauri-injected `AppHandle`
+//! parameter, invisible to JS callers).
 //!
 //! ## Semantics ported from Electron
 //!
@@ -125,12 +129,27 @@
 //!   sample rate from `settings.audioSettings` / `start.audio*`, defaults
 //!   2ch/48kHz) by streaming the raw file behind the new header. It never
 //!   prepends a second header in front of a worker-written one.
-//! - Completion (`export_segments_complete_segment`, T251): a finished
-//!   worker reports its segment `index`; the index is recorded in
-//!   `Session.completed` (validated against the plan when one exists)
-//!   and a `{ sessionId, type: "progress", completed, total }` event is
+//! - Completion (`export_segments_complete_segment`, T251; frame
+//!   progress T315): a finished worker reports its segment `index`;
+//!   the index is recorded in `Session.completed` (validated against
+//!   the plan when one exists) and a `{ sessionId, type: "progress",
+//!   completed, total, framesDone, totalFrames, phase }` event is
 //!   emitted on `openreel:exportSegments:event` (`total` = planned
-//!   segment count, 0 for a plan-less session).
+//!   segment count, 0 for a plan-less session; `framesDone` = summed
+//!   `endFrame - startFrame` of the completed segments,
+//!   `totalFrames` = summed planned ranges, == the session total for
+//!   a tiled plan). `phase` follows Electron `maybeAssemble`:
+//!   `"Rendering segments"` while incomplete, `"Rendering audio"`
+//!   once every segment is complete but the WAV is not finished (the
+//!   editor must not join yet), and `"Joining segments"` once both
+//!   are done. `audio_finish` emits that last progress on its first
+//!   finish when the segments already all completed — together these
+//!   are exactly the events the editor's `parallel-segment-export.ts`
+//!   progress branch consumes (`framesDone`/`totalFrames` share +
+//!   the Tauri join trigger on a non-`"Rendering audio"` all-frames
+//!   progress). Join still verifies completeness itself (T251/T76):
+//!   `incomplete_segments_error` is both the `allComplete` predicate
+//!   behind the phase choice and the join gate.
 //! - Join (`export_segments_join`, T76): snapshots the session under the
 //!   lock (rejecting a concurrent join via `Session.joining`; for a
 //!   session with a segment plan, also rejecting unless `completed`
@@ -193,11 +212,14 @@
 //!   only used by callers as a display fallback for the done event.
 //! - Segment completion is caller-reported (T251), not verified here:
 //!   `export_segments_complete_segment` records finished indices and
-//!   emits `progress`, and the join gates on it, but Rust still does not
-//!   check per-segment frame counts (`SegmentSession.complete`
-//!   exactness — the Tauri segment backend verifies the count locally
-//!   before reporting) and emits no Electron-style intermediate
-//!   `progress` phases (`framesDone`/`phase`). It also carries none of Electron `buildAssembleArgs`'s extras
+//!   emits `progress` (T315 `framesDone`/`totalFrames`/`phase`, at
+//!   segment completions and at the audio-finish join-ready point),
+//!   and the join gates on it, but Rust still does not check
+//!   per-segment frame counts (`SegmentSession.complete` exactness —
+//!   the Tauri segment backend verifies the count locally before
+//!   reporting) and has no per-frame `reportProgress` command, so
+//!   progress does not move during a segment the way Electron's
+//!   throttled per-frame updates do. It also carries none of Electron `buildAssembleArgs`'s extras
 //!   (chapters, `hvc1` tag, `-video_track_timescale`, clamped audio
 //!   bitrate, smart-audio copy) and stream-copies audio (`-c:a copy`)
 //!   instead of Electron's AAC/`pcm_s24le` encode — PCM WAV copied into
@@ -449,7 +471,8 @@ pub struct ExportSegmentsJoinResult {
 
 /// Result of `export_segments_complete_segment` (T251): the segment
 /// just marked, plus the running completion counts the `progress`
-/// event carries (`completed` of `total` planned segments).
+/// event carries (`completed` of `total` planned segments, and —
+/// T315 — `framesDone` of `totalFrames` with the event `phase`).
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportSegmentsCompleteSegmentResult {
@@ -457,11 +480,19 @@ pub struct ExportSegmentsCompleteSegmentResult {
     pub index: usize,
     pub completed: usize,
     pub total: usize,
+    pub frames_done: u64,
+    pub total_frames: u64,
+    pub phase: String,
 }
 
 /// Payload of the `progress` variant of
-/// `openreel:exportSegments:event` (T251): per-segment completion
-/// counts, emitted by `export_segments_complete_segment`.
+/// `openreel:exportSegments:event` (T251 segment counts; T315 the
+/// Electron `SegmentEvent::progress` frame fields the editor's
+/// `parallel-segment-export.ts` consumes: `framesDone` /
+/// `totalFrames` drive its progress share and its Tauri join trigger,
+/// `phase` is Electron `maybeAssemble`'s phase name). Emitted by
+/// `export_segments_complete_segment` and by
+/// `export_segments_audio_finish` (the `Joining segments` case).
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ExportSegmentsProgressEvent {
@@ -470,6 +501,9 @@ struct ExportSegmentsProgressEvent {
     event_type: String,
     completed: usize,
     total: usize,
+    frames_done: u64,
+    total_frames: u64,
+    phase: String,
 }
 
 /// Payload of the `done` variant of `openreel:exportSegments:event`
@@ -564,6 +598,62 @@ fn incomplete_segments_error(
         let done = completed.intersection(&planned).count();
         let total = planned.len();
         Some(format!("not all segments complete: {done}/{total}"))
+    }
+}
+
+/// `true` when a planned session has every segment reported complete
+/// (Electron `SegmentSession.allComplete`; the same predicate the join
+/// gate `incomplete_segments_error` enforces, T251/T76). A plan-less
+/// session is never "all complete" here: with no ranges there is no
+/// frame progress to report, and its join gate is skipped anyway.
+fn all_segments_complete(completed: &BTreeSet<usize>, segments: &[ExportSegment]) -> bool {
+    !segments.is_empty() && incomplete_segments_error(completed, segments).is_none()
+}
+
+/// Frames in the completed segments: the sum of
+/// `endFrame - startFrame` over planned segments whose index is in
+/// `completed` (Electron `SegmentSession.framesDone` restricted to
+/// finished segments, which count in full; Rust has no per-frame
+/// `reportProgress`, only segment completions).
+fn frames_done_for(completed: &BTreeSet<usize>, segments: &[ExportSegment]) -> u64 {
+    segments
+        .iter()
+        .filter(|segment| completed.contains(&(segment.index as usize)))
+        .fold(0u64, |frames_done, segment| {
+            frames_done.saturating_add(segment.end_frame.saturating_sub(segment.start_frame))
+        })
+}
+
+/// Effective `totalFrames` for a progress payload: the summed planned
+/// ranges when a plan exists (identical to `Session.total_frames` for
+/// validated/derived tilings, and the value `frames_done_for` reaches
+/// exactly at completion so the frontend's all-rendered check fires),
+/// else the session's stored total (0 for a plan-less session).
+fn effective_total_frames(segments: &[ExportSegment], session_total_frames: u64) -> u64 {
+    if segments.is_empty() {
+        session_total_frames
+    } else {
+        segments
+            .iter()
+            .fold(0u64, |total, segment| {
+                total.saturating_add(segment.end_frame.saturating_sub(segment.start_frame))
+            })
+    }
+}
+
+/// Electron `maybeAssemble` / segment-progress phase names. The
+/// editor (`parallel-segment-export.ts`) treats a progress event with
+/// `framesDone >= totalFrames` as the Tauri join trigger UNLESS the
+/// phase is `"Rendering audio"` — so completion must report that
+/// phase (and must not trigger the join) until the audio WAV is
+/// finished, after which `"Joining segments"` triggers it.
+fn progress_phase(all_complete: bool, audio_finished: bool) -> &'static str {
+    if all_complete && audio_finished {
+        "Joining segments"
+    } else if all_complete {
+        "Rendering audio"
+    } else {
+        "Rendering segments"
     }
 }
 
@@ -1307,10 +1397,12 @@ pub async fn export_segments_next(
 /// T251) — a worker whose segment ffmpeg exited 0 with the exact
 /// expected frame count reports the segment finished. Records the
 /// index in `Session.completed` and emits a `progress` event
-/// (`{ sessionId, type: "progress", completed, total }`). Idempotent:
-/// re-reporting an index re-emits the current counts. With a plan,
-/// an unplanned index is rejected; a plan-less session accepts any
-/// index (its join gate is skipped anyway).
+/// (`{ sessionId, type: "progress", completed, total, framesDone,
+/// totalFrames, phase }`, T315; `framesDone` sums the completed
+/// segments' frame ranges). Idempotent: re-reporting an index
+/// re-emits the current counts. With a plan, an unplanned index is
+/// rejected; a plan-less session accepts any index (its join gate is
+/// skipped anyway).
 #[tauri::command]
 pub async fn export_segments_complete_segment(
     app: AppHandle,
@@ -1323,15 +1415,14 @@ pub async fn export_segments_complete_segment(
         resolve_session_id("export_segments_complete_segment", session_id, job_id)?;
     let index = index
         .ok_or_else(|| "export_segments_complete_segment: index is required".to_string())?;
-    let (completed, total) = {
+    let (completed, total, frames_done, total_frames, phase) = {
         let mut sessions = lock(&state.sessions);
         let session = sessions
             .get_mut(&session_id)
             .filter(|session| !session.settled && !session.cancelled)
             .ok_or_else(|| NOT_RUNNING_MESSAGE.to_string())?;
-        if !session.segments.is_empty()
-            && !planned_segment_indices(&session.segments).contains(&index)
-        {
+        let planned = planned_segment_indices(&session.segments);
+        if !session.segments.is_empty() && !planned.contains(&index) {
             return Err(format!(
                 "export_segments_complete_segment: segment {index} is not in the plan for session {session_id}"
             ));
@@ -1339,14 +1430,24 @@ pub async fn export_segments_complete_segment(
         session.completed.insert(index);
         let total = session.segments.len();
         let completed = if total > 0 {
-            session
-                .completed
-                .intersection(&planned_segment_indices(&session.segments))
-                .count()
+            session.completed.intersection(&planned).count()
         } else {
             session.completed.len()
         };
-        (completed, total)
+        // T315: frame progress for `parallel-segment-export.ts` —
+        // completed ranges summed, against the planned total.
+        let total_frames = effective_total_frames(&session.segments, session.total_frames);
+        let frames_done = frames_done_for(&session.completed, &session.segments);
+        let frames_done = if total_frames > 0 {
+            frames_done.min(total_frames)
+        } else {
+            frames_done
+        };
+        let phase = progress_phase(
+            all_segments_complete(&session.completed, &session.segments),
+            session.audio_finished,
+        );
+        (completed, total, frames_done, total_frames, phase)
     };
     let _ = app.emit(
         EXPORT_SEGMENTS_EVENT,
@@ -1355,6 +1456,9 @@ pub async fn export_segments_complete_segment(
             event_type: "progress".to_string(),
             completed,
             total,
+            frames_done,
+            total_frames,
+            phase: phase.to_string(),
         },
     );
     Ok(ExportSegmentsCompleteSegmentResult {
@@ -1362,6 +1466,9 @@ pub async fn export_segments_complete_segment(
         index,
         completed,
         total,
+        frames_done,
+        total_frames,
+        phase: phase.to_string(),
     })
 }
 
@@ -1424,40 +1531,88 @@ pub async fn export_segments_audio_chunk(
 /// `exportSegments.finishAudio(sessionId)` — close the WAV writer and
 /// finalize the container (see module docs for the adaptive header
 /// handling), returning its path. Idempotent: a second call returns
-/// the same path.
+/// the same path. On the FIRST finish (T315), if every planned
+/// segment is already complete, emits the Electron `maybeAssemble`
+/// `"Joining segments"` progress (`framesDone == totalFrames`) — the
+/// counterpart of `complete_segment`'s `"Rendering audio"` progress,
+/// and the event `parallel-segment-export.ts` treats as its Tauri
+/// join trigger when the audio worker finishes after the segments.
 #[tauri::command]
 pub async fn export_segments_audio_finish(
+    app: AppHandle,
     state: State<'_, ExportSegmentsState>,
     session_id: Option<String>,
     job_id: Option<String>,
 ) -> Result<ExportSegmentsAudioFinishResult, String> {
     let session_id =
         resolve_session_id("export_segments_audio_finish", session_id, job_id)?;
-    let mut sessions = lock(&state.sessions);
-    let session = sessions
-        .get_mut(&session_id)
-        .filter(|session| !session.settled && !session.cancelled)
-        .ok_or_else(|| NOT_RUNNING_MESSAGE.to_string())?;
-    if !session.audio_finished {
-        drop(session.audio_writer.take());
-        session.audio_finished = true;
-        let wav_path = session.audio_wav_path.clone();
-        if let Err(error) =
-            finalize_wav_at_path(&wav_path, session.audio_channels, session.audio_sample_rate)
-        {
-            session.audio_finished = false;
-            return Err(error);
+    // (completed, total, framesDone, totalFrames) of the join-ready
+    // progress to emit once the lock is dropped, if this call is the
+    // first finish and the segments are already all complete.
+    let (result, join_ready) = {
+        let mut sessions = lock(&state.sessions);
+        let session = sessions
+            .get_mut(&session_id)
+            .filter(|session| !session.settled && !session.cancelled)
+            .ok_or_else(|| NOT_RUNNING_MESSAGE.to_string())?;
+        let mut join_ready = None;
+        if !session.audio_finished {
+            drop(session.audio_writer.take());
+            session.audio_finished = true;
+            let wav_path = session.audio_wav_path.clone();
+            if let Err(error) =
+                finalize_wav_at_path(&wav_path, session.audio_channels, session.audio_sample_rate)
+            {
+                session.audio_finished = false;
+                return Err(error);
+            }
+            session.audio_len = std::fs::metadata(&session.audio_wav_path)
+                .map(|metadata| metadata.len())
+                .unwrap_or(session.audio_len);
+            if !session.joining
+                && all_segments_complete(&session.completed, &session.segments)
+            {
+                let total_frames =
+                    effective_total_frames(&session.segments, session.total_frames);
+                let frames_done =
+                    frames_done_for(&session.completed, &session.segments).min(total_frames);
+                if total_frames > 0 && frames_done >= total_frames {
+                    let planned = planned_segment_indices(&session.segments);
+                    join_ready = Some((
+                        session.completed.intersection(&planned).count(),
+                        session.segments.len(),
+                        frames_done,
+                        total_frames,
+                    ));
+                }
+            }
         }
-        session.audio_len = std::fs::metadata(&session.audio_wav_path)
-            .map(|metadata| metadata.len())
-            .unwrap_or(session.audio_len);
+        (
+            ExportSegmentsAudioFinishResult {
+                job_id: session.job_id.clone(),
+                path: session.audio_wav_path.to_string_lossy().into_owned(),
+                audio_wav_path: session.audio_wav_path.to_string_lossy().into_owned(),
+                session_id: session_id.clone(),
+            },
+            join_ready,
+        )
+    };
+    if let Some((completed, total, frames_done, total_frames)) = join_ready {
+        let _ = app.emit(
+            EXPORT_SEGMENTS_EVENT,
+            ExportSegmentsProgressEvent {
+                session_id: session_id.clone(),
+                event_type: "progress".to_string(),
+                completed,
+                total,
+                frames_done,
+                total_frames,
+                // Electron `maybeAssemble` after `audio.finished`.
+                phase: progress_phase(true, true).to_string(),
+            },
+        );
     }
-    Ok(ExportSegmentsAudioFinishResult {
-        job_id: session.job_id.clone(),
-        path: session.audio_wav_path.to_string_lossy().into_owned(),
-        audio_wav_path: session.audio_wav_path.to_string_lossy().into_owned(),
-        session_id,
-    })
+    Ok(result)
 }
 
 /// `exportSegments.fail(sessionId, message)` — a worker failed:
@@ -1930,7 +2085,10 @@ async fn run_export_segments_join(
 
 /// `exportSegments.join(sessionId, outputPath)` — concat the session's
 /// segment files (sorted by index) with `audio.wav` into the output
-/// (the `outputPath` argument, falling back to `start.outputPath`). On
+/// (the `outputPath` argument, falling back to `start.outputPath`).
+/// With a segment plan, refuses until every planned segment was
+/// reported complete (`not all segments complete: X/Y`, T251); a
+/// plan-less session joins whatever the dir scan finds. On
 /// success: emits the `done` event, settles the session, destroys its
 /// worker windows and removes the scratch dir. On failure: clears the
 /// join guard and leaves the session live for retry/`fail`/`cancel`.
@@ -2244,6 +2402,97 @@ mod tests {
             ]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn segment_completion_gate_requires_all_planned_indices() {
+        let segments = vec![
+            ExportSegment {
+                index: 0,
+                start_frame: 0,
+                end_frame: 100,
+            },
+            ExportSegment {
+                index: 1,
+                start_frame: 100,
+                end_frame: 250,
+            },
+        ];
+        let none: BTreeSet<usize> = BTreeSet::new();
+        assert_eq!(
+            incomplete_segments_error(&none, &segments).as_deref(),
+            Some("not all segments complete: 0/2")
+        );
+        assert_eq!(
+            incomplete_segments_error(&BTreeSet::from([0usize]), &segments).as_deref(),
+            Some("not all segments complete: 1/2")
+        );
+        assert_eq!(
+            incomplete_segments_error(&BTreeSet::from([0usize, 1usize]), &segments),
+            None
+        );
+        // Plan-less (dir-scan fallback) sessions skip the gate.
+        assert_eq!(incomplete_segments_error(&none, &[]), None);
+    }
+
+    fn segment(index: u64, start_frame: u64, end_frame: u64) -> ExportSegment {
+        ExportSegment {
+            index,
+            start_frame,
+            end_frame,
+        }
+    }
+
+    #[test]
+    fn progress_frames_sum_completed_segment_ranges() {
+        // T315: framesDone sums only the completed segments' ranges;
+        // totalFrames is the summed planned ranges (which for a tiled
+        // plan equals the session total).
+        let segments = vec![segment(0, 0, 100), segment(1, 100, 250), segment(2, 250, 400)];
+        let completed: BTreeSet<usize> = [0, 2].into_iter().collect();
+        assert_eq!(frames_done_for(&completed, &segments), 100 + 150);
+        assert_eq!(effective_total_frames(&segments, 999), 400);
+        assert_eq!(effective_total_frames(&[], 999), 999);
+        assert!(!all_segments_complete(&completed, &segments));
+
+        let all: BTreeSet<usize> = [0, 1, 2].into_iter().collect();
+        assert_eq!(frames_done_for(&all, &segments), 400);
+        assert!(all_segments_complete(&all, &segments));
+        // Plan-less sessions are never all-complete (no ranges).
+        assert!(!all_segments_complete(&all, &[]));
+    }
+
+    #[test]
+    fn progress_phase_matches_electron_maybe_assemble() {
+        // The editor must not join on "Rendering audio" (frames done
+        // but audio pending); "Joining segments" is its join trigger.
+        assert_eq!(progress_phase(false, false), "Rendering segments");
+        assert_eq!(progress_phase(false, true), "Rendering segments");
+        assert_eq!(progress_phase(true, false), "Rendering audio");
+        assert_eq!(progress_phase(true, true), "Joining segments");
+    }
+
+    #[test]
+    fn progress_event_serializes_the_frontend_shape() {
+        // `parallel-segment-export.ts` reads sessionId/type/
+        // framesDone/totalFrames/phase off `openreel:exportSegments:event`.
+        let event = ExportSegmentsProgressEvent {
+            session_id: "s1".to_string(),
+            event_type: "progress".to_string(),
+            completed: 1,
+            total: 2,
+            frames_done: 100,
+            total_frames: 250,
+            phase: "Rendering segments".to_string(),
+        };
+        let value = serde_json::to_value(&event).unwrap();
+        assert_eq!(value["sessionId"], "s1");
+        assert_eq!(value["type"], "progress");
+        assert_eq!(value["completed"], 1);
+        assert_eq!(value["total"], 2);
+        assert_eq!(value["framesDone"], 100);
+        assert_eq!(value["totalFrames"], 250);
+        assert_eq!(value["phase"], "Rendering segments");
     }
 
     #[test]

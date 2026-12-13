@@ -643,7 +643,7 @@ pub fn relay_comp_message(
 }
 
 // ---------------------------------------------------------------------------
-// Tests (pure label helpers)
+// Tests (pure label helpers + hub relay validation/routing)
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -696,14 +696,14 @@ mod tests {
             (
                 serde_json::json!({
                     "type": "edit", "compositionId": "c1", "baseRevision": 2,
-                    "label": "Edit", "template": template,
+                    "label": "Edit", "template": template.clone(),
                 }),
                 "edit",
             ),
             (
                 serde_json::json!({
                     "type": "state", "compositionId": "c1", "name": "n",
-                    "revision": 3, "template": template, "rejected": "no",
+                    "revision": 3, "template": template.clone(), "rejected": "no",
                 }),
                 "state",
             ),
@@ -724,10 +724,10 @@ mod tests {
             serde_json::json!({ "type": "hello", "compositionId": "has space" }),
             // edit: missing template, non-number baseRevision, over-long label
             serde_json::json!({ "type": "edit", "compositionId": "c1", "baseRevision": 1, "label": "x" }),
-            serde_json::json!({ "type": "edit", "compositionId": "c1", "baseRevision": "1", "label": "x", "template": template }),
-            serde_json::json!({ "type": "edit", "compositionId": "c1", "baseRevision": 1, "label": "x".repeat(201), "template": template }),
+            serde_json::json!({ "type": "edit", "compositionId": "c1", "baseRevision": "1", "label": "x", "template": template.clone() }),
+            serde_json::json!({ "type": "edit", "compositionId": "c1", "baseRevision": 1, "label": "x".repeat(201), "template": template.clone() }),
             // state: missing name, non-object template
-            serde_json::json!({ "type": "state", "compositionId": "c1", "revision": 1, "template": template }),
+            serde_json::json!({ "type": "state", "compositionId": "c1", "revision": 1, "template": template.clone() }),
             serde_json::json!({ "type": "state", "compositionId": "c1", "name": "n", "revision": 1, "template": [1, 2] }),
         ] {
             assert!(

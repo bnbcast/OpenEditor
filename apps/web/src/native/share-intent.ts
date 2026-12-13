@@ -158,6 +158,17 @@ function isProjectIntakeFile(file: IntakeFile): boolean {
 type IntakeToast = (title: string, message?: string) => void;
 type IntakeTranslate = (source: string, vars?: Record<string, string | number>) => string;
 
+/** Blob.text() where the WebView provides it; FileReader elsewhere (older WebViews, jsdom). */
+async function readIntakeText(file: File): Promise<string> {
+  if (typeof file.text === "function") return file.text();
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(reader.error ?? new Error("Could not read the shared file."));
+    reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : "");
+    reader.readAsText(file);
+  });
+}
+
 /**
  * Open a shared project file as the current project — the mobile counterpart
  * of defaultOpenFilesDeps().openProject in services/open-files.ts: parse the
@@ -185,7 +196,7 @@ async function openProjectIntakeFile(intake: IntakeFile, toastError: IntakeToast
       import("../components/onboarding/shell/project-intent"),
       import("../stores/onboarding-store"),
     ]);
-    const project = await projectManager.parseProjectContent(await file.text());
+    const project = await projectManager.parseProjectContent(await readIntakeText(file));
     await intent.withUserProjectCreation(() => replacement.activateOpenedProject({ project, fileHandle: null }));
     onboarding.useOnboardingStore.getState().skip("user");
     window.location.hash = "#/editor";

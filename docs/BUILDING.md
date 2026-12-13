@@ -206,7 +206,7 @@ git push origin v2.0.2
 ```
 
 `release.yml` creates the draft, builds on `windows-latest`, and uploads
-`OpenReel-*.exe`, `*.blockmap`, and `latest*.yml` to it.
+`OpenReel-*.exe` and `*.blockmap` to it.
 
 **Android** — tag must be `android-vX.Y.Z` (the part after `android-v` must match
 `^[0-9]+\.[0-9]+\.[0-9]+$`; the workflow errors otherwise). The tag value becomes

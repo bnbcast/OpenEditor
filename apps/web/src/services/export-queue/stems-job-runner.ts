@@ -22,6 +22,59 @@ export const cancelRunningStemsJob = (): void => {
   activeAbort?.abort();
 };
 
+/** Optional fs surface not present in every shell's bridge yet (Tauri has it; Electron preload does not). */
+interface DesktopFsRename {
+  rename?: (fromPath: string, toPath: string) => Promise<void>;
+  exists?: (path: string) => Promise<boolean>;
+}
+
+/** Basename of `outputName` safe beside the temp zip: no directory parts, illegal or control characters. */
+const sanitizeZipFileName = (outputName: string): string => {
+  const base = outputName.split(/[\\/]/).pop() ?? "";
+  const cleaned = Array.from(base, (ch) => (ch.charCodeAt(0) < 0x20 ? " " : ch))
+    .join("")
+    .replace(/[<>:"/\\|?*]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/[. ]+$/, "");
+  const dot = cleaned.lastIndexOf(".");
+  const stem = (dot > 0 ? cleaned.slice(0, dot) : cleaned)
+    .replace(/^[.\s]+|[.\s]+$/g, "")
+    .slice(0, 120)
+    .trim()
+    .replace(/[. ]+$/, "");
+  const ext = dot > 0 ? cleaned.slice(dot) : "";
+  return stem ? `${stem}${ext}` : "stems.zip";
+};
+
+/**
+ * Move the finished temp zip beside itself under the job's logical `outputName`, so a revealed or
+ * copied artifact carries that name instead of the UUID temp name. Returns the temp path unchanged
+ * when the shell has no rename (Electron) or the rename fails; either way the zip stays usable.
+ */
+const renameZipToOutputName = async (fs: DesktopFsRename, tempPath: string, outputName: string): Promise<string> => {
+  const rename = fs.rename;
+  if (typeof rename !== "function") return tempPath;
+  try {
+    const separator = Math.max(tempPath.lastIndexOf("/"), tempPath.lastIndexOf("\\"));
+    const dir = separator >= 0 ? tempPath.slice(0, separator + 1) : "";
+    const fileName = sanitizeZipFileName(outputName);
+    const dot = fileName.lastIndexOf(".");
+    const stem = dot > 0 ? fileName.slice(0, dot) : fileName;
+    const ext = dot > 0 ? fileName.slice(dot) : "";
+    let candidate = `${dir}${fileName}`;
+    const exists = fs.exists;
+    if (typeof exists === "function") {
+      for (let n = 2; await exists(candidate); n += 1) candidate = `${dir}${stem} (${n})${ext}`;
+    }
+    if (candidate === tempPath) return tempPath;
+    await rename(tempPath, candidate);
+    return candidate;
+  } catch {
+    return tempPath;
+  }
+};
+
 export interface RunStemsResult {
   readonly output: { filename: string; bytes: number; storage: "browser" | "disk"; path?: string };
   readonly stemOutputs: ExportStemOutput[];
@@ -60,7 +113,13 @@ export async function runStemsJob(job: ExportJob, project: Project, hooks: RunJo
     const fs = window.openreel!.fs;
     const path = await fs.tempFilePath("zip", true);
     writable = await createDiskWritable(path);
-    finish = async () => ({ filename: job.outputName, bytes: 0, storage: "disk", path });
+    // finish() runs after writable.close() below, so the rename there moves the closed zip.
+    finish = async () => ({
+      filename: job.outputName,
+      bytes: 0,
+      storage: "disk",
+      path: await renameZipToOutputName(fs, path, job.outputName),
+    });
     discard = async () => {
       await fs.releaseTemp?.(path).catch(() => undefined);
     };

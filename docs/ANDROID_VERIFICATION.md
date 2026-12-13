@@ -75,6 +75,48 @@ Get the APK from the Android workflow run (manual `workflow_dispatch` with
 - Install with `adb install <apk>` (device USB debugging) or by copying the
   APK to the device and allowing installs from that source.
 
+### Emulator verification runbook
+
+Run this only **after** the signed release for the tag is published —
+e.g. `android-v2.0.2`: the `android.yml` tag build creates a *draft*
+release with `openreel-android-2.0.2-release.apk`/`.aab` +
+`SHA256SUMS.txt` (signed builds only); publish that draft first and
+confirm those assets are present. Then:
+
+1. **Dispatch:** Actions → **Android Emulator Verification**
+   (`.github/workflows/android-emulator.yml`, dispatch-only; API 36,
+   Pixel 7 profile, `google_apis`/`x86_64`) → Run workflow with `tag` =
+   `android-v2.0.2`. Explicitly override the workflow default
+   (`android-v2.0.1`) — do not rely on it.
+2. **Checksum (manual):** the download step runs
+   `sha256sum -c apk/SHA256SUMS.txt 2>/dev/null || true` — non-fatal,
+   output suppressed, and only the APK pattern is downloaded — so a
+   green step is **not** checksum proof. Compare the downloaded APK's
+   SHA-256 against the release `SHA256SUMS.txt` yourself and record the
+   digest in the sign-off table before accepting the run.
+3. **Evidence:** download artifact `android-emulator-evidence-android-v2.0.2`
+   (uploaded `if: always()`, 7-day retention): `launch.png`,
+   `offline-launch.png`, `editor-after-new-project.png`, `export-sheet.png`,
+   `after-back.png`, `after-back2.png`, `window_dump*.xml`
+   (`window_dump.xml`, `window_dump_editor.xml`,
+   `window_dump_export_sheet.xml`, `window_dump_after_back.xml`,
+   `window_dump_after_back2.xml`), `logcat.txt`, `offline-logcat.txt`.
+   Judge each phase against its criteria — the script hard-fails on an
+   empty pid, a missing tap target, or a sheet that stays open, but the
+   second BACK is logged/warned only (see table):
+
+   | Phase | Pass criteria |
+   | --- | --- |
+   | Install / launch | `adb install -r` succeeds, `video.openeditor.android` is listed, `.MainActivity` starts, pid non-empty; `launch.png` shows `MobileProjectHome` (Projects/New project), **not** the mobile-web blocker; no `FATAL`/`AndroidRuntime` in `logcat.txt` |
+   | Offline cold start | Airplane mode on → force-stop → cold launch: pid returns, `offline-launch.png` shows home/editor, no `FATAL` in `offline-logcat.txt` (script hard-fails only on empty pid — check the PNG/log yourself); connectivity is restored afterwards |
+   | New-project tap | `New project` found in `window_dump.xml` and tapped; pid still alive; `editor-after-new-project.png` shows the editor (script does not assert editor text — check visually) |
+   | Export sheet | `Export` tapped from `window_dump_editor.xml`; `export-sheet.png` shows the sheet and `window_dump_export_sheet.xml` contains `Save to device` (script hard-fails if absent) |
+   | BACK ×2 | BACK #1 (sheet open): `Save to device` absent from `window_dump_after_back.xml`, `after-back.png` shows editor, pid **survives** (both hard-fail in script). BACK #2 (bare editor): `after-back2.png` / `window_dump_after_back2.xml` show recents/home after save — reviewer-judged only: script merely logs the pid and warns on dump failure, so a green run alone is not BACK #2 proof |
+
+   A green emulator run is real-WebView (tier 2+) evidence for the phases
+   above; it does not replace the manual device pass below (import, touch,
+   captions, export/share, save/reopen still need a real device).
+
 ## Feature checklist
 
 | Feature | Automated evidence | CI artifact proves | Manual device — **manual-only** unless stated |

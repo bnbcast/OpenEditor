@@ -1,0 +1,25 @@
+/* Template category pill strips: when the pills are wider than the viewport
+   the strip scrolls horizontally instead of clipping a pill mid-label. The
+   right-edge fade (28px, as on the workspace panel tabs) marks the cut-off
+   edge as "more this way"; proximity snap rests a pill clear of the edge
+   without trapping a short swipe; the last pill's trailing margin keeps it
+   out of the fade at maximum scroll. */
+.template-category-scroller {
+  overflow-x: auto;
+  scroll-padding-inline: 16px;
+  scroll-snap-type: x proximity;
+  scrollbar-width: none;
+  overscroll-behavior-x: contain;
+  -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 28px), transparent);
+  mask-image: linear-gradient(90deg, #000 calc(100% - 28px), transparent);
+}
+.template-category-scroller::-webkit-scrollbar {
+  display: none;
+}
+.template-category-pill {
+  flex-shrink: 0;
+  scroll-snap-align: start;
+}
+.template-category-scroller > .template-category-pill:last-child {
+  margin-right: 28px;
+}

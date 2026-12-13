@@ -125,7 +125,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use tauri::{AppHandle, Manager as _};
 
 use crate::commands::media::{parse_ffmpeg_probe, resolve_ffmpeg};
@@ -300,13 +300,6 @@ fn fnv1a64(data: &[u8]) -> u64 {
     hash
 }
 
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
 fn modified_ms(meta: &fs::Metadata) -> u64 {
     meta.modified()
         .ok()
@@ -446,7 +439,7 @@ fn ensure_output_file(path: &Path) -> Result<(), String> {
     }
 }
 
-fn preset_lookup<'a>(table: &'a [(&'a str, u64)], preset: &str) -> Option<u64> {
+fn preset_lookup(table: &[(&str, u64)], preset: &str) -> Option<u64> {
     table.iter().find(|(name, _)| *name == preset).map(|(_, v)| *v)
 }
 
@@ -1164,8 +1157,7 @@ pub async fn media_develop_raw_still(
         let ffmpeg = resolve_ffmpeg(&app);
         let args = build_raw_still_ffmpeg_args(&src_path, &out_s);
         let mac_only = "This camera format can only be decoded on macOS (ImageIO). Convert it to DNG to import it here.";
-        let output = run_ffmpeg_ok(&ffmpeg, &args).map_err(|e| format!("{mac_only} (ffmpeg: {e})"))?;
-        let _ = output;
+        run_ffmpeg_ok(&ffmpeg, &args).map_err(|e| format!("{mac_only} (ffmpeg: {e})"))?;
         ensure_output_file(&out).map_err(|e| format!("{mac_only} ({e})"))?;
         // Dimensions from the developed PNG via the media.rs probe parser.
         let probe_args = vec![
@@ -1470,7 +1462,7 @@ fn native_decode_state() -> &'static Mutex<NativeDecodeState> {
 fn cache_get(state: &mut NativeDecodeState, key: &str) -> Option<NativeFrameOut> {
     let frame = state.cache.get(key)?.clone();
     // LRU touch: move to the back.
-    state.order.retain(|k| k != key);
+    state.order.retain(|k| k.as_str() != key);
     state.order.push_back(key.to_string());
     Some(frame)
 }

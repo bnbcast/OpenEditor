@@ -186,6 +186,7 @@ pub fn run() {
             commands::export_segments::export_segments_start,
             commands::export_segments::export_segments_init,
             commands::export_segments::export_segments_next,
+            commands::export_segments::export_segments_complete_segment,
             commands::export_segments::export_segments_audio_chunk,
             commands::export_segments::export_segments_audio_finish,
             commands::export_segments::export_segments_fail,
@@ -261,6 +262,16 @@ pub fn run() {
             commands::media::media_browser_probe_clip,
             commands::media::media_browser_read_xmp,
             commands::media::media_browser_write_sidecar,
+            // commands::media_ops (proxy/transcode/extract, fetch-url,
+            // RAW still, native decode; no `.manage()` state, T343)
+            commands::media_ops::media_generate_proxy,
+            commands::media_ops::media_transcode,
+            commands::media_ops::media_extract_audio_wav,
+            commands::media_ops::media_fetch_url,
+            commands::media_ops::media_develop_raw_still,
+            commands::media_ops::media_native_probe,
+            commands::media_ops::media_native_frame,
+            commands::media_ops::media_native_stats,
             // commands::ingest (proxy queue + verified copy-to-project, T56)
             commands::ingest::ingest_resolve_folders,
             commands::ingest::ingest_proxy_enqueue,
@@ -354,6 +365,7 @@ pub fn run() {
             commands::services::ollama_probe,
             commands::services::microphone_permission_status,
             commands::services::microphone_permission_request,
+            commands::services::microphone_open_settings,
             // commands::system (crash / updater-disabled / cloud status;
             // cloud_fetch intentionally omitted here, see cloud above)
             commands::system::crash_report,
@@ -380,6 +392,7 @@ pub fn run() {
             // menu (localized native-menu rebuild on locale change, menu.rs)
             menu::menu_set_labels,
             // mcp (loopback MCP server control commands)
+            mcp::mcp_ready,
             mcp::mcp_respond,
             mcp::mcp_get_status,
             mcp::mcp_rotate_token,

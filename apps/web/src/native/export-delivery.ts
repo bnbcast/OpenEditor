@@ -46,7 +46,9 @@ type FilesystemModule = {
 };
 
 type CapacitorShare = {
-  share: (options: { title?: string; files?: string[] }) => Promise<unknown>;
+  // dialogTitle is the Android share-chooser heading (@capacitor/share 8);
+  // it labels the sheet only and is not sent to the receiving app.
+  share: (options: { title?: string; dialogTitle?: string; files?: string[] }) => Promise<unknown>;
 };
 
 type ShareModule = {
@@ -197,7 +199,7 @@ async function saveExportToMoviesBestEffort(safeName: string, mimeType?: string)
   }
 }
 
-async function shareExportBestEffort(title: string, uri: string): Promise<void> {
+async function shareExportBestEffort(title: string, uri: string, shareHint?: string): Promise<void> {
   try {
     const mod = (await import("@capacitor/share")) as unknown as ShareModule;
     const Share = mod.Share ?? mod.default;
@@ -205,7 +207,10 @@ async function shareExportBestEffort(title: string, uri: string): Promise<void> 
       console.warn("[export-delivery] Share plugin unavailable; export remains in the app cache");
       return;
     }
-    await Share.share({ title, files: [uri] });
+    // shareHint (e.g. "TikTok") only heads the Android chooser via dialogTitle;
+    // never pass it as `text`, which receiving apps would prefill as a caption.
+    const hint = shareHint?.trim();
+    await Share.share({ title, files: [uri], ...(hint ? { dialogTitle: `Share to ${hint}` } : {}) });
   } catch (error) {
     // Best-effort: the file is already saved in Cache. A dismissed share
     // sheet also lands here and must not fail a completed export.
@@ -219,8 +224,10 @@ async function shareExportBestEffort(title: string, uri: string): Promise<void> 
  * on user tap). Returns the cache URI, or null if the plugin reports none.
  * Throws if the native write fails; the caller's OPFS copy (keyed by job
  * id) is retained by the queue storage, so delivery can be retried.
+ * `shareHint` optionally names the intended destination (e.g. "TikTok") for
+ * the share-sheet heading; existing callers omit it and behaviour is unchanged.
  */
-export async function deliverBlobViaCapacitor(blob: Blob, filename: string): Promise<string | null> {
+export async function deliverBlobViaCapacitor(blob: Blob, filename: string, shareHint?: string): Promise<string | null> {
   if (blob.size === 0) throw new Error("Export produced an empty file");
   const safeName = safeExportName(filename);
   const file = blob instanceof File ? blob : new File([blob], safeName, { type: blob.type });

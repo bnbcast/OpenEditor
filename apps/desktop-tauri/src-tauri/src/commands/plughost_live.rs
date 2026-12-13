@@ -11,6 +11,7 @@
 //! ```text
 //! commands::plughost_live::plughost_live_open,
 //! commands::plughost_live::plughost_live_send,
+//! commands::plughost_live::plughost_live_set,
 //! commands::plughost_live::plughost_live_close,
 //! commands::plughost_live::plughost_live_stats,
 //! ```
@@ -34,6 +35,10 @@
 //!   kind (spawn/timeout/protocol/plugin/failed) means the open failed loudly.
 //! - `plughost_live_send` takes `{ sessionId, chunkBase64 }` — one envelope
 //!   (see below) per call — and returns `Result<(), String>`.
+//! - `plughost_live_set` takes `{ sessionId, params }` (a parameter-values
+//!   object) and returns whether a session existed — the Electron `liveSet`
+//!   boolean. The values merge into the session's stored params and ride on
+//!   every subsequent `block` frame instead of `{}` (see Known gaps).
 //! - `plughost_live_close` takes `{ sessionId }` and returns whether a session
 //!   existed.
 //! - `plughost_live_stats` takes `{ sessionId }` and returns the stats object
@@ -54,7 +59,8 @@
 //! (duplicated `encode_frame`/`read_frame` below — `plughost.rs` keeps its
 //! copies private; lift both to `pub(crate)` when the integrator dedupes).
 //! A live block to the helper is
-//! `{ type: "block", reqId, frames, params: {} }` + planar bytes, `realtime:
+//! `{ type: "block", reqId, frames, params }` (the session's stored live
+//! values, `{}` until set) + planar bytes, `realtime:
 //! true` is set on the `open` request (as Electron's `LiveChain.open`), and
 //! replies are demultiplexed by `reqId`.
 //!
@@ -98,10 +104,12 @@
 //! # Known gaps vs Electron (single-step stub scope — see the agent report)
 //!
 //! * ONE plugin per session. Electron chains up to 8 helpers per rack with
-//!   per-stage parameter automation (`blockParameterValues` per block). Here
-//!   block frames always send `params: {}`: initial `values` go in the
-//!   helper `open` request, but there is no `plughost_live_set` and no lane
-//!   evaluation, so live parameter edits/automation do not reach the plugin.
+//!   per-stage parameter automation (`blockParameterValues` per block, sent
+//!   changed-vs-held). Here `plughost_live_set` merges parameter values into
+//!   the session's stored params (seeded from the open-time `values`) and
+//!   every subsequent block frame carries the full stored map as `params` —
+//!   no changed-vs-held diff and no automation-lane evaluation, so automation
+//!   edits do not reach the plugin, only direct value edits do.
 //! * No in-flight queue caps / drop-and-reset policy beyond the frontend's
 //!   serialised sends: `send` writes the ORPH frame synchronously (a wedged
 //!   helper that stops reading stdin can stall the caller), and replies are
@@ -402,6 +410,9 @@ struct LiveSession {
     /// Send-to-reply ms per emitted block, oldest first (bounded to RTT_WINDOW).
     rtts: Mutex<Vec<f64>>,
     stderr_tail: Arc<Mutex<Vec<u8>>>,
+    /// Stored live parameter values (open-time `values` merged with every
+    /// `plughost_live_set`): sent as `params` on each block frame.
+    params: Mutex<Value>,
     channels: usize,
     block_frames: usize,
 }
@@ -1012,6 +1023,7 @@ fn open_blocking(
         stale_dropped: AtomicU64::new(0),
         rtts: Mutex::new(Vec::new()),
         stderr_tail: spawned.stderr_tail,
+        params: Mutex::new(json!(values.clone().unwrap_or_default())),
         channels,
         block_frames,
     });
@@ -1243,7 +1255,8 @@ pub fn plughost_live_send(
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .insert(req_id, Pending::Block { epoch, seq, started: Instant::now() });
-            let message = json!({ "type": "block", "reqId": req_id, "frames": frames, "params": {} });
+            let params = session.params.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            let message = json!({ "type": "block", "reqId": req_id, "frames": frames, "params": params });
             if let Err(f) = session.write_frame(&message, &audio) {
                 session.pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&req_id);
                 return Err(f.message);
@@ -1348,4 +1361,55 @@ pub fn plughost_live_stats(sessions: tauri::State<'_, PlughostLiveState>, sessio
         failed: session.failure_reason(),
         pids: vec![pid],
     })
+}
+
+// ---------------------------------------------------------------------------
+// Live set (Electron `liveSet` -> `LiveInsertService.setValues`)
+// ---------------------------------------------------------------------------
+
+/// Stores new parameter values for a live session's plugin. Electron has no
+/// set-params ORPH frame: `LiveChain.setValues` only merges into the stage's
+/// base values, and the next `block` request carries them in `params` — this
+/// mirrors that by merging into the session's stored params, which every
+/// subsequent block frame in `plughost_live_send` then sends. Automation
+/// lanes are not evaluated on this path (see module docs), so only direct
+/// values apply. Returns whether a live session with that id exists, the
+/// Electron `liveSet` boolean (`false` for an unknown/failed/closed session
+/// or a non-object `params`).
+/// `invoke('plughost_live_set', { sessionId, params })`.
+#[tauri::command]
+pub fn plughost_live_set(
+    sessions: tauri::State<'_, PlughostLiveState>,
+    session_id: String,
+    params: Value,
+) -> bool {
+    let session = {
+        let map = sessions.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        map.get(&session_id).map(Arc::clone)
+    };
+    let session = match session {
+        Some(session) => session,
+        None => return false,
+    };
+    if session.closed.load(Ordering::SeqCst) || session.failure_reason().is_some() {
+        return false;
+    }
+    let incoming = match params.as_object() {
+        Some(object) => object.clone(),
+        None => return false,
+    };
+    let mut stored = session.params.lock().unwrap_or_else(|p| p.into_inner());
+    if stored.as_object().is_none() {
+        *stored = json!({});
+    }
+    if let Some(object) = stored.as_object_mut() {
+        for (key, value) in incoming {
+            // The helper's `params` is a values record: keep finite numbers
+            // only (Electron's IPC schema is `Record<string, number>`).
+            if value.as_f64().is_some_and(|n| n.is_finite()) {
+                object.insert(key, value);
+            }
+        }
+    }
+    true
 }

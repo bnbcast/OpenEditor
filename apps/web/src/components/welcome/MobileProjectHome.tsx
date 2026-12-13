@@ -217,6 +217,29 @@ export function MobileProjectHome({ initialTab }: { initialTab?: "templates" | "
           <PlayCircle size={32}/><h2>{t("Make your first edit")}</h2><p>{t("Import your media, arrange clips on the timeline, add titles and audio, then export your video.")}</p>
           {showTourButton && <Button onClick={() => void openEditor("tour")}>{t("Take the editor tour")}</Button>}
           <h2>{t("Your project stays editable")}</h2><p>{t("Use Undo to revisit a change. Open a clip’s properties to adjust its text, effects, animation or sound.")}</p>
+          <h2>{t("Tips")}</h2>
+          <ul className="mobile-project-learn-tips">
+            <li>{t("Tap a clip to edit it · Pinch to zoom")}</li>
+            <li>{t("Edit selected clip · trim, captions, audio & effects")}</li>
+            <li>{t("Drag the cut between two clips; one extends, the other trims")}</li>
+          </ul>
+          <h2>{t("Keyboard Shortcuts")}</h2>
+          <div className="mobile-project-learn-shortcuts">
+            {[
+              ["Play / pause", "Space"],
+              ["Shuttle", "J K L"],
+              ["Mark in / out", "I O"],
+              ["Blade tool", "B"],
+              ["Selection tool", "V"],
+              ["Add marker", "M"],
+              ["Undo", "⌘ Z"],
+            ].map(([label, key]) => (
+              <div key={label}>
+                <span>{t(label)}</span>
+                <kbd>{key}</kbd>
+              </div>
+            ))}
+          </div>
         </section>}
       </ScrollArea>
       <nav className="mobile-project-nav" aria-label={t("Main")}>

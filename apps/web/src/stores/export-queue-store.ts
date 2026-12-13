@@ -148,6 +148,24 @@ function liveSnapshotIds(queue: ExportQueueState): Set<string> {
   return new Set(queue.jobs.filter((job) => job.status !== "completed").map((job) => job.id));
 }
 
+/**
+ * Best-effort delete of a finished job's on-disk output (a desktop temp file).
+ * Only shells exposing `fs.remove` can do this (the Tauri bridge maps it to
+ * the registered `fs_remove` command; Electron's preload has no such method,
+ * so this is a no-op there). Never throws and never blocks queue bookkeeping:
+ * a missing file or a failed delete only leaves a temp file behind.
+ */
+function deleteDiskOutput(path: string | undefined): void {
+  if (!path || typeof window === "undefined") return;
+  const fs = window.openreel?.fs as { remove?: (path: string) => Promise<unknown> } | undefined;
+  if (typeof fs?.remove !== "function") return;
+  try {
+    void Promise.resolve(fs.remove(path)).catch(() => undefined);
+  } catch {
+    // Best-effort: swallow synchronous bridge failures too.
+  }
+}
+
 export const useExportQueueStore = create<ExportQueueStore>((set, get) => {
   const apply = (update: (state: ExportQueueState) => ExportQueueState, flush = false) => {
     const next = update(get().queue);
@@ -231,6 +249,8 @@ export const useExportQueueStore = create<ExportQueueStore>((set, get) => {
         // Cancelled (or cancelled and retried) while the last frames were encoding: the file is not wanted.
         if (result.output.storage === "browser") {
           void deleteBrowserOutput(job.id, jobOutputExt(job));
+        } else if (result.output.storage === "disk") {
+          deleteDiskOutput(result.output.path);
         }
         return;
       }
@@ -419,6 +439,7 @@ export const useExportQueueStore = create<ExportQueueStore>((set, get) => {
       if (!job || job.status === "running") return;
       snapshots.delete(id);
       if (job.output?.storage === "browser") void deleteBrowserOutput(id, jobOutputExt(job));
+      else if (job.output?.storage === "disk") deleteDiskOutput(job.output.path);
       apply((s) => removeExportJob(s, id), true);
       void pruneStorage(() => liveSnapshotIds(get().queue));
     },
@@ -429,6 +450,12 @@ export const useExportQueueStore = create<ExportQueueStore>((set, get) => {
       for (const job of get().queue.jobs) {
         if (job.status === "completed" && job.output?.storage === "browser") {
           void deleteBrowserOutput(job.id, jobOutputExt(job));
+        } else if (
+          job.output?.storage === "disk" &&
+          // Terminal statuses are exactly those clearFinishedExportJobs drops.
+          (job.status === "completed" || job.status === "failed" || job.status === "cancelled" || job.status === "interrupted")
+        ) {
+          deleteDiskOutput(job.output.path);
         }
       }
       apply((s) => clearFinishedExportJobs(s), true);

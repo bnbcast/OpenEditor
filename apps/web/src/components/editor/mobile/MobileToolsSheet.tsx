@@ -92,6 +92,13 @@ export function MobileToolsSheet({ open, onOpenChange, onTool, unavailable = [],
   };
   return <Dialog open={open} onOpenChange={onOpenChange}>
     <DialogContent ref={contentRef} hideCloseButton aria-describedby={undefined} className="mobile-editor-sheet mobile-tools-sheet" overlayClassName="mobile-editor-sheet-scrim"
+      // DialogContent's centered-dialog utility ([translate:-50%_-50%]) must not
+      // apply here: the sheet is anchored by inset in mobile-tools.css, and the
+      // -50% shift pushed the left half of the sheet (heading/Close and grid
+      // columns 1-2: Music, Sound FX, Media, Text, Graphics, AI Generate,
+      // Advanced controls) off-screen where tiles could not be tapped at all.
+      // Inline style wins over the utility regardless of cascade layer/order.
+      style={{ translate: "none" }}
       data-platform={/Android/i.test(navigator.userAgent) ? "android" : "ios"} onOpenAutoFocus={event => { event.preventDefault(); contentRef.current?.focus({ preventScroll: true }); }}>
       <div className="mobile-sheet-grabber" aria-hidden onPointerDown={handleSheetDragStart} style={{ touchAction: "none" }}><span/></div>
       <div className="mobile-sheet-heading" onPointerDown={handleSheetDragStart} style={{ touchAction: "none" }}><DialogTitle>{t("All tools")}</DialogTitle><Button variant="ghost" onClick={() => onOpenChange(false)} aria-label={t("Close all tools")}>{/Android/i.test(navigator.userAgent) ? <MobileEditorIcon name="close" size={20}/> : t("Done")}</Button></div>

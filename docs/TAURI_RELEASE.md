@@ -265,69 +265,91 @@ shim entry (T29); the remaining 5 plus the `invokeOrUnavailable` names cited
 below are shape-present without a registered Rust backend — do not read
 158/163 as 158 working Rust commands.
 
-Command inventory at snapshot (T100 final recount, 2026-12-14, scripted
-grep of `#[tauri::command]` per file under `src-tauri/src/` vs the single
-`generate_handler!` in `src/lib.rs`): **196 defined occurrences** (195
+Command inventory at snapshot (T245 recount, 2026-12-14, scripted grep of
+`#[tauri::command]` per file under `src-tauri/src/` vs the single
+`generate_handler!` in `src/lib.rs`): **211 defined occurrences** (210
 unique fn names; `cloud_fetch` is the only duplicate name — functional
 `commands::cloud::cloud_fetch` registered, dead stub
-`commands::system::cloud_fetch` deliberately not). **195 are registered**
-(195 handler entries, no duplicates, **0 registered-but-undefined**,
+`commands::system::cloud_fetch` deliberately not). **197 are registered**
+(197 handler entries, no duplicates, **0 registered-but-undefined**,
 0 orphan module files — every on-disk command module is declared in
-`commands/mod.rs`). The sole defined-but-not-registered
-`#[tauri::command]` occurrence is that `system::cloud_fetch` stub; some
-modules additionally carry not-yet-`#[tauri::command]` helper fns (see the
-`mcp` row). An integration wave was landing during the audit (registered
-count moved 160 → 180 → 195 on 2026-12-14 alone), so re-run the grep
+`commands/mod.rs`, including `media_ops`). Defined-but-not-registered
+(14 paths / 13 unique names, plus the dead `system::cloud_fetch` stub
+whose name *is* registered via `cloud::`): the 8 `media_ops` commands
+(`media_generate_proxy`/`media_transcode`/`media_extract_audio_wav`/
+`media_develop_raw_still`/`media_fetch_url`/`media_native_probe`/
+`media_native_frame`/`media_native_stats`), `linked_comp_post`,
+`mcp_ready`, `plughost_cancel`, `plughost_unblock`, and
+`plughost_live_set`; some modules additionally
+carry not-yet-`#[tauri::command]` helper fns (see the `mcp` row).
+Integration waves were still landing during the audit (registered count
+moved 160 → 180 → 195 → 197 on 2026-12-14 alone, and the
+defined-not-registered list above is new since T60), so re-run the grep
 before quoting these numbers. The old “only `ping` is registered”
 scaffold note is obsolete, plus the `dialog`, `shell`, and
 `single-instance` plugins.
 
-> **Post-T100 wiring update (later 2026-12-14 audit, T60):** since the T100
-> recount below, `export_probe.rs` has been declared in `commands/mod.rs`
-> and its 9 commands registered in `lib.rs`; `mcp_files.rs` grew to 8
-> commands with `mcp_get_policy`/`mcp_set_policy`/`mcp_test_connection`/
-> `mcp_get_client_status` registered; and `plughost_probe` is registered.
-> The registered count therefore exceeds T100's 180 — re-grep before
-> quoting any count in the two T100 paragraphs / inventory above.
+> **Post-T100 wiring update (2026-12-14, T60 + T245 recount):** since the
+> T100 recount below, `export_probe.rs` (9 registered), `mcp_files.rs`
+> (8 registered incl. `mcp_get_policy`/`mcp_set_policy` T89,
+> `mcp_test_connection`, `mcp_get_client_status`), `plughost_probe`,
+> `export_segments_join` (T76; `export_segments.rs` now 9 registered incl.
+> `export_segments_complete_segment` T251), and `fonts_brotli_decompress`
+> (T68) and `microphone_open_settings` (`services.rs`, now 14 registered)
+> have all landed in `lib.rs`. Conversely `media_ops.rs` (8),
+> `linked_comp_post`, `mcp_ready`,
+> `plughost_cancel`/`plughost_unblock`, and `plughost_live_set` are
+> defined in Rust but **not yet registered** — see the inventory above.
+> Re-grep before quoting any count in the two T100 paragraphs / inventory
+> above; this snapshot is dated 2026-12-14 and these counts were still
+> moving on that day.
 
-Bridge recount (T100, same snapshot, `apps/web/src/desktop/tauri-bridge.ts`
-only): 156 `inv`/`invokeOrUnavailable` call sites, 148 unique command
-names. Plain `inv(...)` — 97 sites / 89 unique, **all** matched to
-registered commands. `invokeOrUnavailable(...)` — 59 sites / 59 unique,
-45 matched, **14 with no registered backend** (14 unique names, none
-defined as a `#[tauri::command]` anywhere): `linked_comp_post`,
-`mcp_ready`, `media_generate_proxy`, `media_transcode`,
-`media_extract_audio_wav`, `media_develop_raw_still`, `media_fetch_url`,
+Bridge recount (T245, same methodology, `apps/web/src/desktop/tauri-bridge.ts`
+only): 159 `inv`/`invokeOrUnavailable` call sites, 150 unique command
+names. Plain `inv(...)` — 124 sites / 115 unique, 106 matched to registered
+commands, 9 with no registered backend. `invokeOrUnavailable(...)` —
+35 sites / 35 unique, 31 matched, 4 with no registered backend.
+**13 unique names with no registered backend** (T100's 14 minus
+`microphone_open_settings`, now registered; since T100 all 13 are now
+*defined* as a `#[tauri::command]` somewhere but none is registered in
+`lib.rs`): `linked_comp_post`, `mcp_ready`,
+`media_generate_proxy`, `media_transcode`, `media_extract_audio_wav`,
+`media_develop_raw_still`, `media_fetch_url`,
 `media_native_probe`/`native_frame`/`native_stats`,
-`microphone_open_settings`, `plughost_cancel`, `plughost_live_set`,
-`plughost_unblock`. 134 of 148 unique bridge names match a registered
-command; 61 registered commands are not invoked from `tauri-bridge.ts`
+`plughost_cancel`, `plughost_live_set`,
+`plughost_unblock`. 137 of 150 unique bridge names match a registered
+command; 60 registered commands are not invoked from `tauri-bridge.ts`
 (several are reached from sibling shims, e.g. `plughost_live_open`/`send`
 via `plughost-tauri-live.ts`, `asset_allow_file` via `tauri-asset.ts`, or
-are backend-only). This invoke-name metric is separate from the T29
-158/163 shape-coverage count above; neither implies runtime verification.
+are backend-only). The inv/`invokeOrUnavailable` split moved since T100
+(recorded there as 97/59, 134 matched / 14 unmatched) because registered
+names flipped from `invokeOrUnavailable` to plain `inv(...)` (the
+T41/T63/T197-era flips), plus 2 newly-invoked registered names and the
+`microphone_open_settings` registration. This
+invoke-name metric is separate from the T29 158/163 shape-coverage count
+above; neither implies runtime verification.
 
 | Namespace (T1 §, methods) | Electron (`apps/desktop`) | Tauri status | Rust file(s) / notes |
 | --- | --- | --- | --- |
 | `fs` (§1.1, 17) | Done | **Implemented** (degraded in part) | `commands/fs.rs` (28 cmds registered incl. `fs_lock_project`/`fs_unlock_project`, aliases/extras beyond preload). Remaining gap: `pathForFile` has no Tauri equivalent (bridge returns `""`; dialog/drag-drop paths are the workaround). |
 | `export` (§1.2, 12) | Done | **Stub/degraded** | `commands/ffmpeg.rs` (`export_start`/`export_cancel`), `export_pipe.rs` (4 frame-pipe cmds), `export_args.rs` (1 argv builder), `export_probe.rs` (9 registered: source/GOP/audio probes, Dolby encode, staged-WAV write/chunk/finish). Still deferred in `export_probe.rs` header: `prepareAudioCopy` validates then declines (`{declined: "unavailable: …"}`) and `copyRun` always errors `unavailable:` (smart-render session not ported); staged-WAV registry integration caveats in that header; no MessagePort transfer — bridge `export.start` resolves `{jobId}` only, so the Electron frame backend stalls until its Tauri transport is used end-to-end. |
 | `probeHardware` (§1.3, 1) | Done | **Stub/degraded** | `commands/ffmpeg.rs::probe_hardware` registered, but returns encoders only (`gpuName: ""`, no cpu/memory/GPU list per its header). |
-| `mcp` (§1.4, 10) | Done | **Stub/degraded** | `src/mcp.rs` (3 registered: `mcp_get_status`/`mcp_rotate_token`/`mcp_respond`; loopback server started in `lib.rs` setup) + `commands/mcp_files.rs` (8 registered incl. `mcp_app_info`, `mcp_files_resolve`(+alias), `mcp_files_place_output`, `mcp_get_policy`/`mcp_set_policy`, `mcp_test_connection`, `mcp_get_client_status` — all listed in `lib.rs`). Remaining gap: `mcp_ready` has no Rust command (bridge fire-and-forget caught); policy roots do not yet include open-project/watch roots (see `mcp_files.rs` header). |
-| `watchFolders` (§1.5, 8) | Done | **Stub/degraded** | `commands/media.rs`: `watch_list`/`add`/`remove`/`set_enabled` + `watch_folders_update`/`pick_output`/`retry`/`clear_finished` (+aliases, 24 cmds total in file) registered at snapshot, poller started in `lib.rs` — but semantics remain degraded per header: ingest batches parked (emit-only, no open-project context), export/render emit-only (no render/move/retry pipeline, Phase C), ledger keyed by path+size+mtime not Electron fingerprint. |
+| `mcp` (§1.4, 10) | Done | **Stub/degraded** | `src/mcp.rs` (4 defined, 3 registered: `mcp_get_status`/`mcp_rotate_token`/`mcp_respond`; loopback server started in `lib.rs` setup) + `commands/mcp_files.rs` (8 registered incl. `mcp_app_info`, `mcp_files_resolve`(+alias), `mcp_files_place_output`, `mcp_get_policy`/`mcp_set_policy` (T89), `mcp_test_connection`, `mcp_get_client_status` — all listed in `lib.rs`). Remaining gaps: `mcp_ready` is defined in `mcp.rs` but not yet registered in `lib.rs` (bridge fire-and-forget caught); policy roots do not yet include open-project/watch roots (see `mcp_files.rs` header). |
+| `watchFolders` (§1.5, 8) | Done | **Stub/degraded** | `commands/media.rs`: `watch_list`/`add`/`remove`/`set_enabled` + `watch_folders_update`/`pick_output`/`retry`/`clear_finished` (+aliases, 24 cmds total in file) registered at snapshot, poller started in `lib.rs` — semantics remain degraded per header: ingest batches parked (emit-only, no open-project context); export/render now rendered by the poller itself (simplified libx264 lane, folder preset or defaults, source moved to `done/`/`failed/`) with project files, progress reporting and the `wav` preset still unported; ledger keyed by path+size+mtime not Electron fingerprint. |
 | `mediaBrowser` (§1.6, 9) | Done | **Implemented** | `commands/media.rs` (24 cmds total for this + ingest-stat + watch): `media_places`/`media_list`/`probe_media`/`media_thumbnail` + `media_browser_probe_clip`/`filmstrip`/`preview`/`prepare_import`/`read_xmp`/`write_sidecar` registered at snapshot. |
 | `ingest` (§1.7, 15) | Done | **Implemented** (degraded in part) | `commands/ingest.rs` (11 registered: resolve/proxy-enqueue·list·cancel·retry·ack·concurrency/copy/pick/scan) + `media.rs::ingest_stat`/`ingest_read_bytes` for `stat`/`readProxy`. Deliberate deltas in header: no ffmpeg priority lowering; stale-`.part` sweep by mtime only. |
 | `projectManager` (§1.8, 4) | Done | **Stub/degraded** | `commands/project.rs` (3 of its 5 cmds): `project_estimate`/`project_start`/`project_cancel` registered but copy/collect-only skeleton — transcode/consolidate/trim/proxy modes return `Err("transcode modes not yet ported…")` before copying; no ffprobe planning, disk guard, or `applyPlan` rewrite (textual replace only). |
 | `win` (§1.9, 4) | Done | **Implemented** | `commands/window.rs` (10 registered; minimize/toggle-maximize/close/is-maximized, +drag/title/focus extras). |
-| `media` (§1.10, 9) | Done | **Pending** | No Rust commands for `media_generate_proxy`, `media_transcode`, `media_extract_audio_wav`, `media_develop_raw_still`, `media_fetch_url`, `media_native_probe`/`native_frame`/`native_stats` (bridge `invokeOrUnavailable` for all). Exception: `probeAudioStreams` rides `probe_media` (bridge comment) — not `media.*` parity. |
+| `media` (§1.10, 9) | Done | **Stub/degraded** | `commands/media_ops.rs` now defines all 8 (`media_generate_proxy`, `media_transcode`, `media_extract_audio_wav`, `media_develop_raw_still`, `media_fetch_url`, `media_native_probe`/`native_frame`/`native_stats`) but **none is registered** in `lib.rs`, so the bridge still has no invocable backend for them. Header caveats: `media_fetch_url`/`media_native_frame` byte bodies need bridge `Uint8Array` conversion; native frame is one-shot-per-miss (not Electron's persistent decode streams); RAW stills fall back to ffmpeg off macOS. Exception (unchanged): `probeAudioStreams` rides `probe_media` (bridge comment) — not `media.*` parity. |
 | `plugins` (§1.11, 4) | Done | **Implemented** | `commands/plugins.rs` (7 registered: `plugins_list`/`put`/`remove`/`reveal_folder` + `list_info`/`set_enabled`/`open_folder` extras). |
-| `plughost` (§1.12, 14+1) | Done | **Stub/degraded** | `commands/plughost.rs` (7 registered incl. `plughost_probe`: helper-path/scan/describe/render/ui-spawn/ui-kill) + `plughost_live.rs` (4). Gaps in headers: no scan-probing/blocklist, no render progress/cancel, UI stdout events not forwarded, Windows helper UI is a stub (inert); live path is one-plugin-per-session with no `plughost_live_set`/lane automation; `plughost_unblock`/`plughost_cancel`/`plughost_live_set` have no Rust command. Missing helper ⇒ structured bypass (by design), but that is not parity. |
+| `plughost` (§1.12, 14+1) | Done | **Stub/degraded** | `commands/plughost.rs` (9 defined, 7 registered incl. `plughost_probe`: helper-path/scan/describe/render/ui-spawn/ui-kill) + `plughost_live.rs` (5 defined, 4 registered). `plughost_unblock`/`plughost_cancel`/`plughost_live_set` are now defined in Rust but **not yet registered** in `lib.rs` (cancel is a between-blocks flag, live-set merges direct params only — no lane automation, no in-flight interruption). Remaining gaps in headers: no scan-probing/blocklist parity, no render progress, UI stdout events not forwarded, Windows helper UI is a stub (inert); live path is one-plugin-per-session. Missing helper ⇒ structured bypass (by design), but that is not parity. |
 | `aurora` (§1.13, 7) | Done | **Stub/degraded** | `commands/aurora.rs` (6 registered) is a parity stub by its own header: `aurora_probe` → `{available:false}`, all render/session commands reject `AuroraUnavailable`, no session event streams, no native renderer bundled (`resources: []`). Safe only because callers fall back to the JS renderer. |
 | `cloud` (§1.14, 1) | Done | **Implemented** | `commands/cloud.rs::cloud_fetch` (1, registered; functional BYOK proxy replacing the dead `system.rs` stub). Caveat inherited from `services.rs`: keys are read from the plaintext JSON store (see `keychain`). |
 | `crash` (§1.15, 1) | Done | **Implemented** | `commands/system.rs::crash_report` registered (local-only log; `install_crash_hook` called in `lib.rs` setup). Matches the fork’s local-only Electron behaviour; no network collector. |
 | `updater` (§1.16, 3) | Done (disabled) | **Stub/degraded** | `commands/system.rs` (3 registered) is hard-disabled by design: status always `disabled`, download/install always error, `onStatus` is a frontend no-op — mirrors Electron `updatesEnabled=false`; there is no Tauri updater feed. |
 | `lifecycle` (§1.17, 2) | Done | **Implemented** | `commands/window.rs::lifecycle_reply`/`lifecycle_flush_reply` registered; builder-wide close guard + quit routing wired in `lib.rs` (`on_window_event`, `ExitRequested`). |
-| `exportSegments` (§1.18, 8) | Done | **Stub/degraded** | `commands/export_segments.rs` (7 registered session-store cmds) + `segments.rs` (4 spawn/join/cancel/plan-check) + `windows_aux.rs::segment_worker_open`. Gaps in headers: `start` opens no worker windows itself; no encoder probing/`resolveExportArgs`; simplified tiling (no clip/history cuts); `segment_join` is concat-demuxer video-only (no audio mux/chapters/MXF OP-Atom). |
-| `linkedComp` (§1.19, 3) | Done | **Stub/degraded** | `commands/windows_aux.rs`: `linkedcomp_open`/`linkedcomp_close` registered; `linked_comp_post` has no Rust command (bridge fire-and-forget via `invokeOrUnavailable`, caught) — hub relay/envelope validation not ported. |
+| `exportSegments` (§1.18, 8) | Done | **Stub/degraded** | `commands/export_segments.rs` (9 registered session-store cmds incl. `export_segments_join` (T76) and caller-reported `export_segments_complete_segment` (T251)) + `segments.rs` (4 spawn/join/cancel/plan-check) + `windows_aux.rs::segment_worker_open`. Gaps in header: `start` now opens worker windows best-effort (T102); no encoder probing/`resolveExportArgs`; simplified tiling (no clip/history cuts); join gates on completion for planned sessions but verifies no per-segment frame counts, lacks Electron assemble extras (chapters/`hvc1`/timescale/clamped audio, stream-copies PCM audio); the separate `segments::segment_join` remains concat-demuxer video-only (no audio mux/chapters/MXF OP-Atom). |
+| `linkedComp` (§1.19, 3) | Done | **Stub/degraded** | `commands/windows_aux.rs`: `linkedcomp_open`/`linkedcomp_close` registered; `linked_comp_post` is now defined there (hub relay + envelope validation) but **not yet registered** in `lib.rs` (bridge fire-and-forget via `invokeOrUnavailable`, caught). |
 | `renderCache` (§1.20, 13) | Done | **Implemented** | `commands/render_cache.rs` (12 registered: consolidated `rendercache_get_settings`/`set_settings`/`dir`/`stats`/`clear` plus `render_cache_open`/`put`/`get`/`delete`/`list`/`stat`/`pick_scratch`, covering all 13 preload methods at snapshot). |
 | `rigging` (§1.21, 2) | Done | **Implemented** (degraded in part) | `commands/rigging.rs` (4 registered incl. aliases `rigging_probe`/`rigging_rig`): probe + headless Blender rig, structured failures. Gaps: https model URLs fail (std-only HTTP, no TLS); bundled Blender is gitignored/not bundled by `tauri.conf.json` (integrator must bundle it). |
 | `keychain` (§1.22, 3) | Done | **Stub/degraded** | `commands/services.rs` (13 cmds; `keychain_get`/`set`/`delete` + extras registered) — but the store is plaintext `openreel-keys.json`, **not** the OS keychain/`safeStorage` (header TODO: move to `keyring`); Electron-stored keys do not carry over. |
@@ -352,38 +374,75 @@ preload counterpart (not rows above): `assets.rs` (`asset_allow_*`,
 2), `paths.rs` (2), `ping` (1), and the extra commands inside `fs.rs`/
 `services.rs`/`plugins.rs` noted per row.
 
-### Ready-for-CI checklist (T100, 2026-12-14)
+### Ready-for-CI checklist (T100, 2026-12-14; updated T360)
 
-First `.github/workflows/tauri-check.yml` run (`cargo test` gate, clippy
-report-only) — expected failure points, checked against current code:
+CI state (T360): the first `.github/workflows/tauri-check.yml` run
+(run 1, `65f6e9f`) failed at the renderer `tsc --noEmit` step with
+**25 errors**; run 2 (`bdc31c4`) failed the same step with the
+**remaining 8 errors, all in `tauri-segment-backend.test.ts`** (Mock
+typing + `getSegmentOutputPath`) — fixes landing via **T321/T351/T234**.
+Neither run reached Cargo, so **Cargo compile/test is still unproven**.
 
-- [x] **T47 `assets.rs` — FIXED.** `app.asset_protocol_scope()` needs the
-  Cargo feature (conf alone is insufficient): `Cargo.toml` now has
+Checked against current code:
+
+- [x] **T71 `assets.rs` trait (+ Cargo feature) — FIXED.**
+  `app.asset_protocol_scope()` needs the Cargo feature (conf alone is
+  insufficient): `Cargo.toml` now has
   `tauri = { version = "2", features = ["protocol-asset"] }`, and
   `tauri.conf.json` carries `withGlobalTauri: true` +
   `assetProtocol.enable`/scope. (Was a hard E0599 at audit start.)
-- [x] **T47 `plughost_live` Clone — FIXED/avoided.** Event payloads
+- [x] **T72 `plughost_live` Clone — FIXED/avoided.** Event payloads
   `LiveBlockEvent`/`LiveStatusEvent` derive `Clone + Serialize` (as
   `emit` requires); `HelperFailure` is `Debug`-only and never cloned
   (send sites construct fresh errors); sessions are shared as
   `Arc<LiveSession>` and `PlughostLiveState` is `Default` over an `Arc`
   map. No `.clone()` on a non-`Clone` type found by grep.
-- [x] **T47 `fs` dialog builder — FIXED/appears correct.**
+- [x] **T73 `fs` dialog builder — FIXED/appears correct.**
   `apply_dialog_options` consumes `FileDialogBuilder<R>` by value and
   reassigns through `set_title`/`set_directory`/`set_file_name`/
   `add_filter`; `DialogExt` is imported and the dialog plugin is
   registered in `lib.rs`. Residual risk is ordinary first-compile noise.
-- [ ] **Ordinary never-compiled-Rust errors — UNKNOWN until run.** All
-  195 registered commands sit in code that has never been compiled
-  locally (Cargo absent by design). Expect a first-run error tail
-  (imports, Tauri 2 API signatures, `menu.rs`/`mcp.rs` wiring) even with
-  the three T47 items fixed; budget iterations against the
+- [x] **Media braces — FIXED on `main`.** The brace/syntax errors in
+  `commands/media.rs` are fixed on `main` and are no longer a
+  first-compile blocker for that file.
+- [x] **Handler completeness 195/195 (T90/T125) — CHECKED.** The single
+  `generate_handler!` in `src/lib.rs` lists 195 registered commands and
+  every one is defined (T90 wiring, T125 invoke-name audit; 0
+  registered-but-undefined at the T100 recount). Re-run the grep before
+  tagging in case a later wave drifts the count.
+
+Pending, in order:
+
+- [ ] **Segment-test fix commit (T321/T351/T234).** Fix the remaining
+  8 renderer `tsc` errors in
+  `apps/web/src/services/tauri-segment-backend.test.ts` (Mock typing +
+  `getSegmentOutputPath`) and commit the fix.
+- [ ] **Redispatch `tauri-check`.** Only after the segment-test fix
+  lands: the renderer `tsc` step must pass for the run to reach Cargo.
+- [ ] **Cargo errors triage — UNKNOWN/unproven until that rerun.** Both
+  CI runs so far failed before Cargo, so the first Cargo compile/test
+  has never passed. All 195 registered commands sit in code that has
+  never been compiled locally (Cargo absent by design); expect a
+  first-run error tail (imports, Tauri 2 API signatures,
+  `menu.rs`/`mcp.rs` wiring) and budget iterations against the
   `tauri-cargo-logs` artifact.
-- [ ] **No committed `Cargo.lock`** under `src-tauri/` and no staged
-  ffmpeg sidecar locally (`binaries/` holds only `.gitkeep`;
-  `icons/icon.ico` is now present). CI mitigates both (sidecar staging
-  step; generated lockfile uploaded as artifact) — commit the generated
-  lock after the first green run before switching to `--locked`.
+- [ ] **Cargo.lock commit.** No committed `Cargo.lock` under
+  `src-tauri/` and no staged ffmpeg sidecar locally (`binaries/` holds
+  only `.gitkeep`; `icons/icon.ico` is now present). CI mitigates both
+  (sidecar staging step; generated lockfile uploaded as artifact) —
+  commit the generated lock after the first green run before switching
+  to `--locked`.
+- [ ] **`tauri-desktop` dispatch.** After `tauri-check` is green,
+  dispatch `.github/workflows/tauri-desktop.yml` to build the exe /
+  NSIS + MSI bundles.
+- [ ] **Exe smoke + RAM measure vs Electron baseline.** Smoke-launch
+  the built exe (window opens, editor loads, an export exercises the
+  ffmpeg sidecar), then run the
+  [60-second idle measurement protocol](#memory-rationale-and-measurement-protocol)
+  below and record the result against the Electron baseline of
+  **385 MiB private** (T84, 60-second idle,
+  `ci-logs/memory-electron-baseline.json`). The Tauri exe has not yet
+  been built or memory-measured.
 - [ ] **Registration drift guard:** re-run the T100 grep before tagging —
   counts moved repeatedly during 2026-12-14 (160 → 180 → 195 registered)
   as modules were wired; a half-landed wave can reintroduce

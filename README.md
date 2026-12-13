@@ -17,12 +17,13 @@ upstream phone-home.
 
 ## Downloads
 
-See [GitHub Releases](https://github.com/bnbcast/OpenEditor/releases):
+See the [latest GitHub Release](https://github.com/bnbcast/OpenEditor/releases/latest).
+When 2.0.2 is published, its assets there will be named:
 
-- Windows: `OpenReel-2.0.1-x64.exe` (tag `v2.0.1`) — unsigned build, so
+- Windows: `OpenReel-2.0.2-x64.exe` (tag `v2.0.2`) — unsigned build, so
   Windows SmartScreen will warn; choose *More info → Run anyway* only if you
   trust this repository.
-- Android: `openreel-android-2.0.1-release.apk` (tag `android-v2.0.1`) —
+- Android: `openreel-android-2.0.2-release.apk` (tag `android-v2.0.2`) —
   signed APK for sideloading (allow installs from your browser/file manager
   for this one-time install), plus the `.aab` bundle for Play Store upload
   and `SHA256SUMS.txt` checksums.

@@ -173,7 +173,7 @@ jobs:
             apps/desktop/release/OpenReel-*.exe
             apps/desktop/release/*.blockmap
 
-      - name: Stage installers and updater metadata on GitHub draft release
+      - name: Stage installers on GitHub draft release
         if: github.event_name == 'push'
         working-directory: apps/desktop
         shell: bash
@@ -182,5 +182,5 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          files=(release/OpenReel-*.exe release/*.blockmap release/latest*.yml)
+          files=(release/OpenReel-*.exe release/*.blockmap)
           gh release upload "$GITHUB_REF_NAME" "${files[@]}" -R "$GITHUB_REPOSITORY" --clobber

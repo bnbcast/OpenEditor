@@ -88,13 +88,13 @@ function installHarness(opts?: {
     harnessRef.emitStderr("tauri-segment-sess-1-1", "frame=2\nprogress=end\n");
   });
   harnessRef = {
-    invoke,
-    init,
-    next,
-    startPipe,
-    writeFrame,
-    endInput,
-    cancelPipe,
+    invoke: invoke as any,
+    init: init as any,
+    next: next as any,
+    startPipe: startPipe as any,
+    writeFrame: writeFrame as any,
+    endInput: endInput as any,
+    cancelPipe: cancelPipe as any,
     listeners,
     emitStderr(jobId, text) {
       listeners.get(`ffmpeg://${jobId}/stderr`)?.(text);
@@ -178,7 +178,7 @@ describe("createTauriSegmentBackendIfTauri", () => {
     installHarness();
     const backend = createTauriSegmentBackendIfTauri(() => "segment", { sessionId: "sess-1", index: 2 });
     expect(backend).toBeInstanceOf(TauriSegmentBackend);
-    expect(backend!.getSegmentOutputPath()).toBeNull();
+    expect((backend as unknown as TauriSegmentBackend).getSegmentOutputPath()).toBeNull();
   });
 });
 
@@ -193,6 +193,15 @@ describe("TauriSegmentBackend worker mode", () => {
     expect(h.next).not.toHaveBeenCalled();
     expect(backend.getSegmentOutputPath()).toBe("/data/segment-sessions/sess-1/segment-0002.ts");
 
+    // Spawn (argv build + pipe start) is deferred to the first frame.
+    for (let i = 0; i < 3; i++) {
+      const f = frame();
+      await backend.addVideoFrame(f, i / 30);
+      expect(f.close).toHaveBeenCalled();
+    }
+    expect(h.writeFrame).toHaveBeenCalledTimes(3);
+    expect(backend.getBytesWritten()).toBe(3 * 4 * 2 * 4);
+
     const buildCall = h.invoke.mock.calls.find(([cmd]) => cmd === "export_build_args");
     expect(buildCall).toBeDefined();
     const ctx = buildCall![1].ctx;
@@ -206,14 +215,6 @@ describe("TauriSegmentBackend worker mode", () => {
     expect(h.startPipe.mock.calls[0][0]).toBe("tauri-segment-sess-1-2");
     expect(h.startPipe.mock.calls[0][1]).toContain("pipe:0");
 
-    for (let i = 0; i < 3; i++) {
-      const f = frame();
-      await backend.addVideoFrame(f, i / 30);
-      expect(f.close).toHaveBeenCalled();
-    }
-    expect(h.writeFrame).toHaveBeenCalledTimes(3);
-    expect(backend.getBytesWritten()).toBe(3 * 4 * 2 * 4);
-
     const done = backend.finalize();
     h.emitExit("tauri-segment-sess-1-2", 0);
     await done;
@@ -221,11 +222,14 @@ describe("TauriSegmentBackend worker mode", () => {
     expect(backend.getFramesWritten()).toBe(3);
   });
 
-  it("rejects audio buffers (the session WAV belongs to SegmentAudioBackend)", async () => {
+  it("rejects audio buffers after spawn (the session WAV belongs to SegmentAudioBackend)", async () => {
     installHarness();
     const backend = new TauriSegmentBackend(() => "segment", { sessionId: "sess-1", index: 2 });
     await backend.start(settings(), project());
-    await expect(backend.addAudioBuffer({} as AudioBuffer)).rejects.toThrow(/video role/);
+    // The first frame spawns ffmpeg; audio arriving after spawn cannot
+    // reach the argv (pre-spawn direct-caller audio is staged instead).
+    await backend.addVideoFrame(frame(), 0);
+    await expect(backend.addAudioBuffer({} as AudioBuffer)).rejects.toThrow(/SegmentAudioBackend/);
   });
 
   it("fails finalize when ffmpeg reports the wrong frame count", async () => {
@@ -254,6 +258,8 @@ describe("TauriSegmentBackend pull mode", () => {
 
     expect(h.next).toHaveBeenCalledWith("sess-1");
     expect(backend.getSegmentOutputPath()).toBe("/data/segment-sessions/sess-1/segment-0001.ts");
+    // Spawn (argv build + pipe start) is deferred to the first frame.
+    await backend.addVideoFrame(frame(), 0);
     const ctx = h.invoke.mock.calls.find(([cmd]) => cmd === "export_build_args")![1].ctx;
     expect(ctx.segment).toEqual({ sessionId: "sess-1", index: 1, startFrame: 30, endFrame: 32 });
     expect(h.startPipe.mock.calls[0][0]).toBe("tauri-segment-sess-1-1");

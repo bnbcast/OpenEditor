@@ -4,7 +4,6 @@ import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.net.Uri;
 import android.os.Build;
-import android.os.Environment;
 import android.provider.MediaStore;
 import android.webkit.MimeTypeMap;
 import com.getcapacitor.JSObject;
@@ -30,9 +29,12 @@ import java.util.concurrent.Executors;
  * <p>On Android 10 (API 29) and above this uses scoped storage: inserting
  * into the media collections with a {@code RELATIVE_PATH} needs no storage
  * permission for files this app contributes. The app's minSdk is 24
- * (android/variables.gradle), so every API-29+ column
- * ({@code RELATIVE_PATH}, {@code IS_PENDING}) is guarded by a runtime SDK
- * check and pre-Android-10 devices take the legacy {@code DATA} fallback.
+ * (android/variables.gradle), but pre-Android-10 devices skip MediaStore
+ * entirely (resolving {@code {skipped: true, path: sourcePath}}) instead
+ * of taking a legacy {@code DATA}-path fallback: writing under the public
+ * Movies directory on API 24-28 requires {@code WRITE_EXTERNAL_STORAGE},
+ * which this app does not declare. The export then simply stays in the
+ * app cache, which the caller already treats as the fallback.
  *
  * <p>Primary target is the Video collection in {@code Movies/OpenEditor}
  * (audio/image exports take their matching media collection; anything else
@@ -89,7 +91,10 @@ public class MediaStorePlugin extends Plugin {
      *             absolute path, a {@code file://}/{@code content://} URI, or a
      *             path relative to the app cache directory (e.g.
      *             {@code exports/<name>}, as written by export-delivery.ts).
-     *             Resolves { uri, path } of the media-store copy.
+     *             Resolves { uri, path } of the media-store copy, or — on
+     *             API &lt; 29, where MediaStore is skipped entirely — resolves
+     *             { skipped: true, path: sourcePath } as a no-op success (the
+     *             caller treats this plugin as best-effort and ignores the result).
      */
     @PluginMethod
     public void saveToMovies(PluginCall call) {
@@ -101,6 +106,20 @@ public class MediaStorePlugin extends Plugin {
         String requestedName = sanitizeDisplayName(call.getString("name"));
         String mimeType = call.getString("mimeType");
         String trimmedSourcePath = sourcePath.trim();
+
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            // Pre-Android-10: skip MediaStore entirely. The legacy DATA-path
+            // insert under public Movies/ needs WRITE_EXTERNAL_STORAGE
+            // (API 24-28), which this app does not declare, so it could only
+            // ever SecurityException -> reject. Resolve a no-op success
+            // instead; export-delivery.ts awaits this best-effort call and
+            // ignores the result, keeping the cache copy + share flow.
+            JSObject ret = new JSObject();
+            ret.put("skipped", true);
+            ret.put("path", trimmedSourcePath);
+            call.resolve(ret);
+            return;
+        }
 
         executor.execute(() -> {
             try {
@@ -138,45 +157,28 @@ public class MediaStorePlugin extends Plugin {
 
     private Result saveToMediaCollection(ContentResolver resolver, Source source, String name, String mimeType)
         throws IOException {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-            throw new IOException("Scoped Movies collection requires Android 10 (API 29)+");
-        }
+        // Only reached on API 29+ (see saveToMovies); scoped storage needs no permission.
         return copyIntoCollection(
             resolver,
             primaryCollectionForMime(mimeType),
             source,
             name,
             mimeType,
-            RELATIVE_PATH_VALUE,
-            null
+            RELATIVE_PATH_VALUE
         );
     }
 
     private Result saveToFilesCollection(ContentResolver resolver, Source source, String name, String mimeType)
         throws IOException {
-        File legacyDataFile = null;
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-            // Pre-scoped-storage fallback: address the file by its legacy
-            // DATA path under the public Movies directory. Needs the legacy
-            // external-storage permission on those old devices; if denied,
-            // the insert/copy throws and the call rejects (the caller treats
-            // this plugin as best-effort and keeps the cache copy).
-            File dir = new File(
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES),
-                "OpenEditor"
-            );
-            // Best-effort: mkdirs() result is advisory only; a failed insert below reports the real error.
-            dir.mkdirs();
-            legacyDataFile = new File(dir, name);
-        }
+        // API 29+ fallback only (pre-Q never reaches here; see saveToMovies):
+        // same scoped RELATIVE_PATH insert, into the generic Files collection.
         return copyIntoCollection(
             resolver,
             MediaStore.Files.getContentUri("external"),
             source,
             name,
             mimeType,
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ? RELATIVE_PATH_VALUE : null,
-            legacyDataFile
+            RELATIVE_PATH_VALUE
         );
     }
 
@@ -186,22 +188,19 @@ public class MediaStorePlugin extends Plugin {
         Source source,
         String name,
         String mimeType,
-        String relativePath,
-        File legacyDataFile
+        String relativePath
     ) throws IOException {
-        boolean scoped = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q;
+        // Scoped-storage only (API 29+, enforced in saveToMovies).
         ContentValues values = new ContentValues();
         values.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
         values.put(MediaStore.MediaColumns.MIME_TYPE, mimeType);
         if (source.length > 0) {
             values.put(MediaStore.MediaColumns.SIZE, source.length);
         }
-        if (scoped) {
+        if (relativePath != null) {
             values.put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath);
-            values.put(MediaStore.MediaColumns.IS_PENDING, 1);
-        } else if (legacyDataFile != null) {
-            values.put(MediaStore.MediaColumns.DATA, legacyDataFile.getAbsolutePath());
         }
+        values.put(MediaStore.MediaColumns.IS_PENDING, 1);
 
         Uri uri = resolver.insert(collection, values);
         if (uri == null) {
@@ -233,15 +232,11 @@ public class MediaStorePlugin extends Plugin {
             throw new IOException("Failed to copy export into media store", copyError);
         }
 
-        if (scoped) {
-            ContentValues publish = new ContentValues();
-            publish.put(MediaStore.MediaColumns.IS_PENDING, 0);
-            resolver.update(uri, publish, null, null);
-        }
+        ContentValues publish = new ContentValues();
+        publish.put(MediaStore.MediaColumns.IS_PENDING, 0);
+        resolver.update(uri, publish, null, null);
 
-        String path = scoped && relativePath != null
-            ? relativePath + "/" + name
-            : (legacyDataFile != null ? legacyDataFile.getAbsolutePath() : uri.toString());
+        String path = relativePath != null ? relativePath + "/" + name : uri.toString();
         return new Result(uri.toString(), path);
     }
 
