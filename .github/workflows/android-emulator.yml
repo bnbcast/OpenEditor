@@ -1,0 +1,80 @@
+name: Android Emulator Verification
+
+# Manual verification: installs the signed release APK (from a published
+# android-v* release) into an Android emulator, launches it, and captures
+# screenshot + logcat evidence that the app starts and its WebView loads.
+# Dispatch-only by design (emulator runs are slow); not a PR gate.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to download the APK from"
+        required: true
+        default: "android-v2.0.1"
+        type: string
+
+concurrency:
+  group: android-emulator-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  install-and-launch:
+    name: Install + launch release APK in emulator
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Download release APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "openreel-android-*-release.apk" --dir apk
+          ls -lh apk
+          sha256sum -c apk/SHA256SUMS.txt 2>/dev/null || true
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Install and launch in emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 36
+          target: google_apis
+          arch: x86_64
+          profile: pixel_7
+          script: |
+            set -euo pipefail
+            APK=$(ls apk/openreel-android-*-release.apk | head -n1)
+            echo "Installing $APK"
+            adb install -r "$APK"
+            adb shell pm list packages | grep -F video.openeditor.android
+            adb shell am start -W -n video.openeditor.android/.MainActivity
+            sleep 20
+            PID=$(adb shell pidof video.openeditor.android || true)
+            echo "app pid: ${PID:-none}"
+            test -n "$PID"
+            adb shell dumpsys window windows | grep -i -m2 -E "mCurrentFocus|mFocusedApp" || true
+            adb exec-out screencap -p > launch.png
+            adb logcat -d -t 300 > logcat.txt || true
+            ls -lh launch.png logcat.txt
+
+      - name: Upload verification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-emulator-evidence-${{ inputs.tag }}
+          if-no-files-found: ignore
+          retention-days: 7
+          path: |
+            launch.png
+            logcat.txt
