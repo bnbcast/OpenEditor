@@ -140,6 +140,35 @@ import type {
 /** Delay before electron-updater is loaded after the window is shown; see showWindow in createWindow. */
 const UPDATER_START_DELAY_MS = 5000;
 
+/**
+ * Grace period after `will-quit` for the fire-and-forget async cleanups
+ * (segment-export teardown, MCP close) to settle. If the process is still
+ * alive after it — a lingering socket or child handle is keeping the Node
+ * loop up — exit explicitly so quit completes deterministically.
+ */
+const QUIT_EXIT_FAILSAFE_MS = 3000;
+
+/** Editor windows created by `createWindow`; every other window is auxiliary. */
+const editorWindows = new Set<BrowserWindow>();
+/**
+ * Local mirror of the quit requested in `before-quit`, so the last editor
+ * window to close during a confirmed quit can tear down auxiliary windows.
+ * The unsaved-changes decision itself stays in lifecycle.ts.
+ */
+let quitRequested = false;
+
+/**
+ * Destroy auxiliary windows (segment-export workers, linked compositions)
+ * without waiting for their renderers to unload. Only called once a quit is
+ * confirmed (last editor closed, or `will-quit`), never while the
+ * unsaved-changes prompt is still pending.
+ */
+function destroyAuxiliaryWindows(): void {
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (!editorWindows.has(win) && !win.isDestroyed()) win.destroy();
+  }
+}
+
 const mark = (label: string): void => {
   const ms = Number(process.hrtime.bigint() / 1_000_000n);
   const cpu = process.cpuUsage();
@@ -275,7 +304,15 @@ function createWindow(options: { hidden?: boolean } = {}): BrowserWindow {
     // (packaged builds only) is loaded after the first paint instead of at module load.
     warmEncoderProbe();
   });
-  win.once("closed", () => clearTimeout(showFallback));
+  editorWindows.add(win);
+  win.once("closed", () => {
+    clearTimeout(showFallback);
+    editorWindows.delete(win);
+    // The closing editor has passed the unsaved-changes guard. When it was
+    // the last one during a quit, the quit is confirmed: destroy any
+    // auxiliary windows rather than let a busy worker renderer stall it.
+    if (quitRequested && editorWindows.size === 0) destroyAuxiliaryWindows();
+  });
   win.webContents.once("did-finish-load", () => mark("did-finish-load"));
   registerEditorWindow(win);
   win.webContents.on("did-start-loading", () => openFiles.rendererLoading());
@@ -637,6 +674,7 @@ app.on("window-all-closed", () => {
 // Mark an app-wide quit in progress so the window close guard re-triggers the
 // quit after the user confirms (rather than just closing the window).
 app.on("before-quit", () => {
+  quitRequested = true;
   markQuitting();
 });
 
@@ -645,6 +683,12 @@ app.on("before-quit", () => {
 // at will-quit (after the close guard has resolved) so a cancelled quit does
 // not kill exports.
 app.on("will-quit", () => {
+  // Armed first, while the quit is already confirmed: if any cleanup below
+  // throws or a lingering handle keeps the loop alive, the process still
+  // exits within the grace period instead of hanging with no windows.
+  destroyAuxiliaryWindows();
+  const quitFailsafe = setTimeout(() => app.exit(0), QUIT_EXIT_FAILSAFE_MS);
+  quitFailsafe.unref?.();
   projectLocks.releaseAllSync(fsSync);
   disposeAuroraClient();
   nativeDecodeService().dispose();

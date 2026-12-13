@@ -39,7 +39,7 @@ function requestFromRenderer(
     const onReply = (event: IpcMainEvent, payload: unknown): void => {
       if (event.sender === win.webContents) finish(payload);
     };
-    const timer = setTimeout(() => finish(undefined), timeoutMs);
+    const timer = setTimeout(() => finish(NO_REPLY), timeoutMs);
     ipcMain.on(replyChannel, onReply);
     if (win.isDestroyed()) {
       finish(NO_REPLY);
@@ -74,16 +74,25 @@ async function handleGuardedClose(win: BrowserWindow): Promise<void> {
     return;
   }
 
-  const { response } = await dialog.showMessageBox(win, {
-    type: "warning",
-    buttons: [nativeT("Save"), nativeT("Don't Save"), nativeT("Cancel")],
-    defaultId: 0,
-    cancelId: 2,
-    noLink: true,
-    title: nativeT("Unsaved changes"),
-    message: nativeT("Do you want to save the changes to your project?"),
-    detail: nativeT("Your changes will be lost if you don't save them."),
-  });
+  let response: number;
+  try {
+    ({ response } = await dialog.showMessageBox(win, {
+      type: "warning",
+      buttons: [nativeT("Save"), nativeT("Don't Save"), nativeT("Cancel")],
+      defaultId: 0,
+      cancelId: 2,
+      noLink: true,
+      title: nativeT("Unsaved changes"),
+      message: nativeT("Do you want to save the changes to your project?"),
+      detail: nativeT("Your changes will be lost if you don't save them."),
+    }));
+  } catch (error) {
+    // Fail safe (treat as Cancel): a rejecting dialog must not escape as an
+    // unhandled rejection or leave a quit in progress stuck.
+    console.error("[lifecycle] unsaved-changes dialog failed:", error);
+    quitting = false;
+    return;
+  }
 
   if (response === 2) {
     // Cancelled — abort any in-progress quit so a later close re-prompts.
@@ -112,15 +121,20 @@ async function handleGuardedClose(win: BrowserWindow): Promise<void> {
 
   quitting = false;
   if (!win.isDestroyed()) {
-    await dialog.showMessageBox(win, {
-      type: "error",
-      buttons: [nativeT("OK")],
-      defaultId: 0,
-      title: nativeT("Could not save"),
-      message: nativeT("Your changes could not be saved."),
-      detail:
-        nativeT("Your project is still open so you can try again or save it manually."),
-    });
+    try {
+      await dialog.showMessageBox(win, {
+        type: "error",
+        buttons: [nativeT("OK")],
+        defaultId: 0,
+        title: nativeT("Could not save"),
+        message: nativeT("Your changes could not be saved."),
+        detail:
+          nativeT("Your project is still open so you can try again or save it manually."),
+      });
+    } catch (error) {
+      console.error("[lifecycle] could-not-save dialog failed:", error);
+      quitting = false;
+    }
   }
 }
 

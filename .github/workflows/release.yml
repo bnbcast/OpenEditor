@@ -100,6 +100,10 @@ jobs:
 
       - name: Build main + preload
         run: pnpm --filter @openreel/desktop build:main
+        env:
+          # Fail the release instead of silently shipping without VST3 hosting
+          # if the helper build (CMake + pinned Steinberg SDK fetch) fails.
+          OPENREEL_REQUIRE_VST3HOST: "1"
 
       - name: Verify the AI assistant, Inspector and early MCP requests in Windows Electron
         shell: bash

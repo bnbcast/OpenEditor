@@ -3,7 +3,7 @@ import { app } from "electron";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import type { HardwareInfo } from "../../shared/ipc-contract";
-import { probeEncoders } from "../sidecar/encoder-probe";
+import { getVerifiedEncoders } from "../sidecar/encoder-probe";
 
 const run = promisify(execFile);
 
@@ -166,7 +166,7 @@ export async function collectHardwareInfo(): Promise<HardwareInfo> {
     },
     memory: { totalBytes: os.totalmem(), freeBytes: os.freemem() },
     gpus: await probeGpus(),
-    encoders: await probeEncoders(),
+    encoders: await getVerifiedEncoders(),
     platform: process.platform as HardwareInfo["platform"],
     arch: process.arch,
   };

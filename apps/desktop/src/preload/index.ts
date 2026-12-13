@@ -392,6 +392,8 @@ contextBridge.exposeInMainWorld("openreel", {
         try {
           dirty = handler();
         } catch (error) {
+          // Fail safe: a throwing handler must not be read as "clean".
+          dirty = true;
           console.error("[lifecycle] unsaved query failed:", error);
         }
         ipcRenderer.send(CHANNELS.lifecycleUnsavedReply, dirty);

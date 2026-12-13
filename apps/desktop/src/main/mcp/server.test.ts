@@ -1,4 +1,5 @@
 import { mkdtempSync, readFileSync, readdirSync } from "node:fs";
+import { connect } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -53,5 +54,38 @@ describe("MCP server self-probe", () => {
       expect(JSON.parse(readFileSync(file, "utf8")).token).toBe(getMcpStatus().token);
     }
     expect(readdirSync(dir)).toEqual(["mcp-endpoint.json"]);
+  });
+
+  it("stopMcpServer resolves promptly despite a hung in-flight connection", async () => {
+    const { port } = getMcpStatus();
+    const socket = connect({ host: "127.0.0.1", port });
+    socket.on("error", () => undefined);
+    socket.on("data", () => undefined); // flowing, so the peer's FIN/RST surfaces as `close`
+    await new Promise<void>((resolve, reject) => {
+      socket.once("connect", resolve);
+      socket.once("error", reject);
+    });
+    // A partial request: the server holds the socket awaiting the rest of
+    // the headers, so a plain `server.close()` callback would not fire
+    // until the headers timeout (60 s) — long past any quit budget.
+    socket.write("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 10\r\n\r\n{");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    const started = Date.now();
+    await stopMcpServer();
+    expect(Date.now() - started).toBeLessThan(5_000);
+
+    const closed = await new Promise<boolean>((resolve) => {
+      if (socket.destroyed) return resolve(true);
+      const timer = setTimeout(() => resolve(false), 2_000);
+      socket.once("close", () => {
+        clearTimeout(timer);
+        resolve(true);
+      });
+    });
+    expect(closed).toBe(true);
+    socket.destroy();
+    // Restart so afterEach's stop is exercised on a live server again.
+    await startMcpServer();
   });
 });

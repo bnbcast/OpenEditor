@@ -1,18 +1,44 @@
-import { shell, systemPreferences, session, type Session } from "electron";
+import { app, shell, systemPreferences, session, type Session } from "electron";
 import { z } from "zod";
 import { handle } from "./index";
 import { CHANNELS } from "../../shared/channels";
 import type { MicrophoneAccess } from "../../shared/microphone";
 
-/** Origins the app itself is served from: the packaged `app://` scheme and the Vite dev/preview hosts. */
-export function isTrustedAppOrigin(url: string | undefined | null): boolean {
+export interface TrustedAppOriginOptions {
+  /**
+   * Allow the exact loopback Vite dev/preview origins. Main-process callers pass this only for
+   * unpackaged builds (`!app.isPackaged`); it defaults to `false`, so packaged builds and any
+   * caller that does not opt in trust only `app://openreel`.
+   */
+  allowLoopbackDev?: boolean;
+}
+
+const LOOPBACK_DEV_HOSTS = new Set(["localhost", "127.0.0.1", "::1"]);
+const LOOPBACK_DEV_PORTS = new Set(["5173", "4173"]);
+
+/**
+ * Origins the app itself is served from. Packaged builds trust only `app://openreel`. Dev mode
+ * (`allowLoopbackDev`) additionally trusts the exact Vite origins `http://localhost:5173`,
+ * `http://127.0.0.1:5173`, `http://localhost:4173`, `http://127.0.0.1:4173` (plus `[::1]`
+ * equivalents) — exact `http` scheme and port, matched on origin components only. Any other
+ * loopback port (e.g. a foreign local server on `http://127.0.0.1:5391`) is refused, as are
+ * `https` loopback URLs, embedded credentials, and empty/unparseable URLs.
+ */
+export function isTrustedAppOrigin(
+  url: string | undefined | null,
+  options: TrustedAppOriginOptions = {},
+): boolean {
   if (!url) return false;
   try {
     const parsed = new URL(url);
-    if (parsed.protocol === "app:") return parsed.hostname === "openreel";
-    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
-      return ["localhost", "127.0.0.1", "[::1]"].includes(parsed.hostname);
+    if (parsed.username || parsed.password) return false;
+    if (parsed.protocol === "app:") {
+      return parsed.hostname === "openreel" && !parsed.port;
     }
+    if (!options.allowLoopbackDev || parsed.protocol !== "http:") return false;
+    // WHATWG URL keeps brackets on IPv6 hostnames (`[::1]`); normalize so `::1` matches either way.
+    const hostname = parsed.hostname.toLowerCase().replace(/^\[(.*)\]$/, "$1");
+    return LOOPBACK_DEV_HOSTS.has(hostname) && LOOPBACK_DEV_PORTS.has(parsed.port);
   } catch {
     // fall through
   }
@@ -26,6 +52,11 @@ export interface MediaPermissionRequest {
   mediaTypes?: readonly string[];
   /** macOS TCC state for the microphone; other platforms report "granted". */
   micAccess: MicrophoneAccess;
+  /**
+   * Allow the exact loopback dev origins (see {@link isTrustedAppOrigin}). The permission
+   * handlers set this from `!app.isPackaged`; omitted means `false` (packaged behaviour).
+   */
+  allowLoopbackDev?: boolean;
 }
 
 /**
@@ -35,7 +66,7 @@ export interface MediaPermissionRequest {
  * of silence when macOS or Windows privacy settings block the device.
  */
 export function decidePermission(request: MediaPermissionRequest): boolean {
-  if (!isTrustedAppOrigin(request.requestingUrl)) return false;
+  if (!isTrustedAppOrigin(request.requestingUrl, { allowLoopbackDev: request.allowLoopbackDev ?? false })) return false;
   if (request.permission !== "media") return true;
   const wantsAudio = (request.mediaTypes ?? ["audio"]).includes("audio");
   if (wantsAudio && (request.micAccess === "denied" || request.micAccess === "restricted")) return false;
@@ -94,25 +125,45 @@ export function microphoneSettingsUrl(platform: NodeJS.Platform = process.platfo
   return null;
 }
 
+/**
+ * Whether loopback dev origins may be trusted: only in unpackaged builds. Fails closed when
+ * `app` is unavailable (partial Electron mocks in some test envs), matching the packaged rule.
+ */
+function allowLoopbackDevOrigins(): boolean {
+  return app ? !app.isPackaged : false;
+}
+
 export function installMediaPermissionHandlers(target: Session = session.defaultSession): void {
-  target.setPermissionRequestHandler((webContents, permission, callback, details) => {
+  target.setPermissionRequestHandler((_webContents, permission, callback, details) => {
     const mediaTypes = (details as { mediaTypes?: string[] }).mediaTypes;
     const wantsAudio = permission === "media" && (mediaTypes ?? ["audio"]).includes("audio");
     // Only an audio request depends on the OS microphone state (decidePermission ignores it otherwise), so
     // every other request skips the blocking OS query.
     void (wantsAudio ? requestMicrophoneAccess() : Promise.resolve<MicrophoneAccess>("granted")).then((micAccess) => {
+      // No fallback to the top-level URL when requestingUrl is empty: that would attribute a
+      // request of unknown origin to the trusted top-level page. Frames inside app://openreel
+      // (or a dev origin) carry their own requestingUrl, so legitimate in-app requests are
+      // unaffected; an empty one is denied by decidePermission.
       callback(
-        decidePermission({ permission, requestingUrl: details.requestingUrl || webContents.getURL(), mediaTypes, micAccess }),
+        decidePermission({
+          permission,
+          requestingUrl: details.requestingUrl || "",
+          mediaTypes,
+          micAccess,
+          allowLoopbackDev: allowLoopbackDevOrigins(),
+        }),
       );
     });
   });
-  target.setPermissionCheckHandler((webContents, permission, requestingOrigin, details) => {
+  target.setPermissionCheckHandler((_webContents, permission, requestingOrigin, details) => {
     const mediaType = (details as { mediaType?: string }).mediaType;
     return decidePermission({
       permission,
-      requestingUrl: requestingOrigin || webContents?.getURL() || "",
+      // Same rule as the request handler: never inherit the top-level URL for an empty origin.
+      requestingUrl: requestingOrigin || "",
       mediaTypes: mediaType && mediaType !== "unknown" ? [mediaType] : undefined,
       micAccess: mediaType === "audio" ? readMicrophoneAccessCached() : "granted",
+      allowLoopbackDev: allowLoopbackDevOrigins(),
     });
   });
 }

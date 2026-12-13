@@ -100,14 +100,48 @@ export async function startMcpServer(): Promise<void> {
   recordStartError(null);
 }
 
+/** Upper bound on waiting for the HTTP server's close callback during shutdown. */
+const MCP_SERVER_STOP_TIMEOUT_MS = 1_000;
+
 export async function stopMcpServer(): Promise<void> {
   const current = state;
   state = null;
   teardownRendererBridge();
   removeEndpointFile();
-  if (current) {
-    await new Promise<void>((resolve) => current.running.server.close(() => resolve()));
-  }
+  if (!current) return;
+  const server = current.running.server;
+  await new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = (): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(finish, MCP_SERVER_STOP_TIMEOUT_MS);
+    try {
+      server.close(() => finish());
+    } catch {
+      // Already closed; nothing to wait for.
+      finish();
+      return;
+    }
+    // `close()` alone waits for in-flight requests, and a tool call can pend
+    // until its bridge timeout (30 min for expensive tools) if the renderer
+    // never answers. Shutdown must not wait on it: drop idle sockets and
+    // destroy the rest. Runs synchronously, so a fire-and-forget stop from
+    // `will-quit` still tears the sockets down inside the quit stack.
+    try {
+      server.closeIdleConnections?.();
+    } catch {
+      // Best effort; the timeout above bounds the wait regardless.
+    }
+    try {
+      server.closeAllConnections?.();
+    } catch {
+      // Best effort; the timeout above bounds the wait regardless.
+    }
+  });
 }
 
 export function getMcpStatus(): McpStatus {
