@@ -7226,5 +7226,21 @@
   "◂ Backward": "◂ 后退",
   "● Saved": "● 已保存",
   "● live": "● 实时",
-  "简体中文": "简体中文"
+  "简体中文": "简体中文",
+  "Close {title}": "关闭{title}",
+  "Could not rename this draft. Try again.": "无法重命名此草稿。请重试。",
+  "Close project actions": "关闭项目操作",
+  "Could not open this draft. Try again.": "无法打开此草稿。请重试。",
+  "Could not duplicate this draft. Try again.": "无法复制此草稿。请重试。",
+  "Could not share or export this draft. Try again.": "无法分享或导出此草稿。请重试。",
+  "Share / export package": "分享 / 导出包",
+  "Saving…": "正在保存…",
+  "Delete {name}?": "删除{name}？",
+  "The saved draft will be permanently deleted. This can't be undone.": "已保存的草稿将被永久删除，此操作无法撤销。",
+  "Could not delete this draft. Try again.": "无法删除此草稿。请重试。",
+  "Deleting…": "正在删除…",
+  "Could not share the export": "无法分享导出文件",
+  "The file is saved in the app cache.": "文件已保存在应用缓存中。",
+  "Could not save the export": "无法保存导出文件",
+  "The exported file is still in the export queue. Try again.": "导出文件仍在导出队列中。请重试。"
 }

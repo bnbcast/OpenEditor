@@ -7226,5 +7226,21 @@
   "◂ Backward": "◂ Backward",
   "● Saved": "● Saved",
   "● live": "● live",
-  "简体中文": "简体中文"
+  "简体中文": "简体中文",
+  "Close {title}": "Close {title}",
+  "Could not rename this draft. Try again.": "Could not rename this draft. Try again.",
+  "Close project actions": "Close project actions",
+  "Could not open this draft. Try again.": "Could not open this draft. Try again.",
+  "Could not duplicate this draft. Try again.": "Could not duplicate this draft. Try again.",
+  "Could not share or export this draft. Try again.": "Could not share or export this draft. Try again.",
+  "Share / export package": "Share / export package",
+  "Saving…": "Saving…",
+  "Delete {name}?": "Delete {name}?",
+  "The saved draft will be permanently deleted. This can't be undone.": "The saved draft will be permanently deleted. This can't be undone.",
+  "Could not delete this draft. Try again.": "Could not delete this draft. Try again.",
+  "Deleting…": "Deleting…",
+  "Could not share the export": "Could not share the export",
+  "The file is saved in the app cache.": "The file is saved in the app cache.",
+  "Could not save the export": "Could not save the export",
+  "The exported file is still in the export queue. Try again.": "The exported file is still in the export queue. Try again."
 }
