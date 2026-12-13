@@ -13,10 +13,18 @@
 // seeks and truncates delegate to the real OPFS stream (so positional
 // writes and {type:"write"|"seek"|"truncate"} commands behave exactly as
 // the native FileSystemWritableFileStream). Once closed or aborted, every
-// further operation rejects with "Export destination is closed".
+// further operation rejects with "Export destination is closed". When OPFS
+// is unavailable, createMemoryExportWritable below provides the same
+// semantics from an in-memory buffer instead.
 
 const OPFS_TMP_PREFIX = ".openreel-export-";
 const OPFS_TMP_TTL_MS = 60 * 60 * 1000;
+
+// Cap for the in-memory fallback sink (used only when OPFS is unavailable):
+// the whole export is held in RAM (plus a Blob copy on close), so an
+// unbounded buffer would OOM the WebView. Failing honestly past 256 MB is
+// better than a silent crash/OOM kill with no explanation.
+const MEMORY_FALLBACK_MAX_BYTES = 256 * 1024 * 1024;
 
 type OpfsWriteHandle = FileSystemFileHandle & {
   createWritable?: (opts?: { keepExistingData?: boolean }) => Promise<FileSystemWritableFileStream>;
@@ -225,13 +233,121 @@ export async function deliverBlobViaCapacitor(blob: Blob, filename: string): Pro
 }
 
 /**
+ * In-memory fallback sink, used only when OPFS is unavailable or cannot
+ * provide a writable stream on this device. Mirrors the buffered sink in
+ * services/export-runner.ts (seek/write/truncate commands, positional
+ * writes, closed/aborted rejection), but delivers via Capacitor on close
+ * instead of an anchor download. abort() discards the buffer.
+ */
+function createMemoryExportWritable(filename: string): FileSystemWritableFileStream {
+  let buffer = new Uint8Array(1024 * 1024);
+  let length = 0;
+  let cursor = 0;
+  let finished = false;
+  let aborted = false;
+  const checkOpen = () => {
+    if (finished) throw new Error("Export destination is closed");
+  };
+  const validPosition = (value: number) => {
+    if (!Number.isSafeInteger(value) || value < 0) throw new Error("Invalid export file position");
+  };
+  const grow = (needed: number) => {
+    // Honest cap (see MEMORY_FALLBACK_MAX_BYTES): past 256 MB buffered we
+    // fail with an explanation instead of attempting an unbounded allocation.
+    if (needed > MEMORY_FALLBACK_MAX_BYTES) {
+      throw new Error(
+        "This export exceeds the 256 MB limit for the in-memory fallback because browser storage (OPFS) is unavailable on this device. Try a shorter or lower-quality export.",
+      );
+    }
+    if (needed <= buffer.length) return;
+    const next = new Uint8Array(Math.min(MEMORY_FALLBACK_MAX_BYTES, Math.max(needed, buffer.length * 2)));
+    next.set(buffer.subarray(0, length));
+    buffer = next;
+  };
+  const sink = {
+    async seek(position: number) {
+      checkOpen();
+      validPosition(position);
+      cursor = position;
+    },
+    async write(data: unknown) {
+      checkOpen();
+      if (data && typeof data === "object" && "type" in data && !(data instanceof Blob)) {
+        const command = data as { type: string; data?: unknown; position?: number; size?: number };
+        if (command.type === "seek") return sink.seek(command.position!);
+        if (command.type === "truncate") return sink.truncate(command.size!);
+        if (command.type !== "write") throw new Error("Unsupported export write command");
+        if (command.position !== undefined) await sink.seek(command.position);
+        data = command.data;
+      }
+      const bytes =
+        typeof data === "string"
+          ? new TextEncoder().encode(data)
+          : data instanceof Blob
+            ? new Uint8Array(await data.arrayBuffer())
+            : data instanceof ArrayBuffer
+              ? new Uint8Array(data)
+              : ArrayBuffer.isView(data)
+                ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+                : null;
+      if (!bytes) throw new Error("Unsupported export write data");
+      // abort() may have landed while awaiting a Blob chunk above.
+      checkOpen();
+      const end = cursor + bytes.byteLength;
+      validPosition(end);
+      grow(end);
+      buffer.set(bytes, cursor);
+      length = Math.max(length, end);
+      cursor = end;
+    },
+    async close() {
+      checkOpen();
+      finished = true;
+      if (!length) throw new Error("Export produced an empty file");
+      const blob = new Blob([buffer.slice(0, length)]);
+      // Release the growable buffer before delivery; abort() during
+      // delivery discards the pending delivery result below (the Blob
+      // already handed to the bridge cannot be recalled once written).
+      buffer = new Uint8Array(0);
+      length = 0;
+      cursor = 0;
+      await deliverBlobViaCapacitor(blob, filename);
+      if (aborted) {
+        throw new DOMException("Export cancelled", "AbortError");
+      }
+    },
+    async abort() {
+      if (aborted) return;
+      aborted = true;
+      finished = true;
+      buffer = new Uint8Array(0);
+      length = 0;
+      cursor = 0;
+    },
+    async truncate(size: number) {
+      checkOpen();
+      validPosition(size);
+      grow(size);
+      buffer.fill(0, Math.min(length, size), Math.max(length, size));
+      length = size;
+      cursor = Math.min(cursor, size);
+    },
+  };
+  return sink as unknown as FileSystemWritableFileStream;
+}
+
+/**
  * Create a writable sink for native-mobile exports. Bytes stream into an
  * OPFS temp file during encoding (no in-memory cap); on close() the file
  * is copied to Directory.Cache (`exports/<filename>`) and shared
  * best-effort. abort() closes the stream and removes the temp file.
  *
- * Throws a descriptive Error (never AbortError) if OPFS is unavailable;
- * cancellation surfaces as DOMException AbortError from close() when
+ * If OPFS is unavailable (no getDirectory/getFileHandle/createWritable,
+ * or createWritable throws), falls back to an in-memory buffered sink
+ * (capped at MEMORY_FALLBACK_MAX_BYTES) whose close() delivers the
+ * buffered Blob via deliverBlobViaCapacitor(); abort() discards it.
+ *
+ * Cancellation surfaces as DOMException AbortError from close() when
  * abort() lands mid-close, matching the runner's contract.
  */
 export async function createCapacitorExportWritable(
@@ -239,14 +355,21 @@ export async function createCapacitorExportWritable(
 ): Promise<FileSystemWritableFileStream> {
   const root = await getOpfsRoot();
   if (!root) {
-    throw new Error("Browser storage (OPFS) is unavailable, so the export cannot be written on this device.");
+    console.warn("[export-delivery] OPFS unavailable; using in-memory fallback");
+    return createMemoryExportWritable(filename);
   }
 
   const now = Date.now();
   await sweepStaleOpfsTemps(root, now);
 
   const tmpName = `${OPFS_TMP_PREFIX}${now}-${Math.random().toString(36).slice(2)}.tmp`;
-  const removeTemp = () => root.removeEntry(tmpName).catch(() => undefined);
+  const removeTemp = async () => {
+    try {
+      await root.removeEntry(tmpName);
+    } catch {
+      void 0;
+    }
+  };
   const safeName = safeExportName(filename);
 
   let fileHandle: OpfsWriteHandle;
@@ -254,11 +377,13 @@ export async function createCapacitorExportWritable(
     fileHandle = (await root.getFileHandle(tmpName, { create: true })) as OpfsWriteHandle;
   } catch (error) {
     await removeTemp();
-    throw new Error("Temporary export storage (OPFS) is unavailable on this device.", { cause: error });
+    console.warn("[export-delivery] OPFS temp file unavailable; using in-memory fallback", error);
+    return createMemoryExportWritable(filename);
   }
   if (typeof fileHandle.createWritable !== "function") {
     await removeTemp();
-    throw new Error("Temporary export storage (OPFS) does not support streaming writes on this device.");
+    console.warn("[export-delivery] OPFS streaming writes unavailable; using in-memory fallback");
+    return createMemoryExportWritable(filename);
   }
 
   let writable: FileSystemWritableFileStream;
@@ -266,7 +391,8 @@ export async function createCapacitorExportWritable(
     writable = await fileHandle.createWritable({ keepExistingData: false });
   } catch (error) {
     await removeTemp();
-    throw new Error("Temporary export storage (OPFS) is unavailable on this device.", { cause: error });
+    console.warn("[export-delivery] OPFS createWritable failed; using in-memory fallback", error);
+    return createMemoryExportWritable(filename);
   }
 
   let finished = false;

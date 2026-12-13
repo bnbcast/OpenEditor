@@ -47,6 +47,7 @@ docs/*
 !docs/ANDROID_VERIFICATION.md
 !docs/BUILDING.md
 !docs/RELEASE_NOTES_2.0.1.md
+!docs/RELEASE_NOTES_2.0.2.md
 !docs/TAURI_MIGRATION.md
 !docs/TAURI_RELEASE.md
 apps/web/dist-e2e/

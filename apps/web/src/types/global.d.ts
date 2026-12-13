@@ -944,6 +944,10 @@ declare global {
         writeAudioChunk(sessionId: string, chunk: ArrayBuffer, position: number): Promise<void>;
         finishAudio(sessionId: string): Promise<void>;
         fail(sessionId: string, message: string): Promise<void>;
+        join(
+          sessionId: string,
+          outputPath?: string,
+        ): Promise<{ sessionId: string; jobId: string | null; outputPath: string; output: string; path: string; inputCount: number; hasAudio: boolean; code: number; stderrTail: string }>;
         onEvent(cb: (event: unknown) => void): () => void;
       };
       /** Linked composition windows: the main process opens them and relays messages between windows. */

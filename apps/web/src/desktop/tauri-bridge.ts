@@ -38,9 +38,10 @@
  *   (native-ffmpeg-backend awaits it); here it is a plain invoke resolving
  *   { jobId } only. The dialog/serial path has a Tauri transport
  *   (services/tauri-export-backend.ts over the registered export_pipe
- *   commands), but parallel segments have none (T81/T101): segment-worker.ts
- *   still drives NativeFFmpegBackend + awaitExportPort, which
- *   TauriFFmpegBackend cannot serve (no segment mode).
+ *   commands), and parallel video segments have one too
+ *   (services/tauri-segment-backend.ts, T81, wired in segment-worker.ts
+ *   via createTauriSegmentBackendIfTauri, with the Electron
+ *   NativeFFmpegBackend segment mode as the off-Tauri fallback).
  * - plughost live is implemented single-step (plughost-tauri-live.ts
  *   manufactures a page-side MessagePort; Rust open/send/close/stats are
  *   registered). Multi-step racks still fail closed (steps !== 1 ->
@@ -48,8 +49,13 @@
  *   (no plughost_live_set command).
  * - exportSegments: the T42 session backend (commands/export_segments.rs)
  *   is registered and managed in lib.rs (T74), including
- *   `export_segments_join`, so all eight shim session commands (the seven
- *   session commands plus join(), via invokeOrUnavailable) are invocable.
+ *   `export_segments_join` (T76), so all eight shim session commands (the
+ *   seven session commands plus join(), via invokeOrUnavailable) are
+ *   invocable. Remaining gaps are in the Rust store, not registration:
+ *   it tracks no per-segment completion and emits no `progress` events
+ *   (join emits `done` on success but only checks the planned segment
+ *   files exist), and no caller in apps/web/src invokes join() yet --
+ *   parallel-segment-export.ts waits for `done`.
  * - Load failures before this bridge installs (the entry chunk itself
  *   missing) are undetectable from JS: Tauri 2 has no did-fail-load event
  *   (see `ui_show_load_error` in commands/window.rs). Detection installed
@@ -1226,11 +1232,16 @@ export function installTauriBridge(): boolean {
       // Rust (commands/render_cache.rs): rendercache_get_settings /
       // rendercache_set_settings { partial } / rendercache_clear
       // { scope: "all" | "project", projectId? } / rendercache_stats
-      // (header there lists exactly these frontend equivalents). The
-      // per-project disk store (open/put/get/delete/list/stat) and the
-      // scratch picker dialog wrapper are not ported -- no counterparts.
+      // (header there lists exactly these frontend equivalents), plus
+      // render_cache_pick_scratch {} (T55, registered in lib.rs): the
+      // AppHandle is injected, so no JS args; it runs the folder dialog
+      // and returns Electron's { changed, error, settings } shape
+      // verbatim (settings is the settings view { scratchDir,
+      // isDefault, capBytes, freeBytes }), consumed pass-through by
+      // RenderCachePanel with no transform. The per-project disk store
+      // (open/put/get/delete/list/stat) is not ported -- no counterparts.
       getSettings: () => inv("rendercache_get_settings"),
-      pickScratch: () => invokeOrUnavailable("render_cache_pick_scratch"),
+      pickScratch: () => inv("render_cache_pick_scratch"),
       resetScratch: () => inv("rendercache_set_settings", { partial: { scratchDir: null } }),
       setCap: (capBytes: number) => inv("rendercache_set_settings", { partial: { capBytes } }),
       open: (project: string) => invokeOrUnavailable("render_cache_open", { project }),
@@ -1540,7 +1551,18 @@ export function installTauriBridge(): boolean {
       // resolveFiles / placeOutput / getAppInfo stay on
       // invokeOrUnavailable, unchanged by this flip.
       resolveFiles: (args: any) => invokeOrUnavailable("mcp_files_resolve_files", args),
-      placeOutput: (args: any) => invokeOrUnavailable("mcp_files_place_output", args),
+      // T257: `move` is a Rust keyword, so the Rust parameter is `move_`.
+      // tauri-macros 2.8.1 derives its JS key as `move` (unraw + heck
+      // lowerCamelCase drops the trailing `_`), but dual-send `move_` too:
+      // Tauri looks each arg up independently and ignores unknown keys,
+      // so either spelling binds. `move` (the public arg) wins over an
+      // incoming `move_` alias; `undefined` stays absent after JSON.
+      placeOutput: (args: any) =>
+        invokeOrUnavailable("mcp_files_place_output", {
+          ...args,
+          move: args?.move ?? args?.move_,
+          move_: args?.move ?? args?.move_,
+        }),
       getAppInfo: () => invokeOrUnavailable("mcp_app_info"),
     },
 
@@ -1553,8 +1575,9 @@ export function installTauriBridge(): boolean {
       // export_segments_audio_chunk { sessionId, chunk, position } /
       // export_segments_audio_finish { sessionId } /
       // export_segments_fail { sessionId, message } /
-      // export_segments_cancel { sessionId }. Distinct from the
-      // segment_spawn/join backend in commands/segments.rs.
+      // export_segments_cancel { sessionId } /
+      // export_segments_join { sessionId, outputPath? } (T76, below).
+      // Distinct from the segment_spawn/join backend in commands/segments.rs.
       start: (args: any) => inv("export_segments_start", args),
       cancel: (sessionId: string) => inv("export_segments_cancel", { sessionId }),
       init: (sessionId: string) => inv("export_segments_init", { sessionId }),
@@ -1571,14 +1594,19 @@ export function installTauriBridge(): boolean {
       finishAudio: (sessionId: string) => inv("export_segments_audio_finish", { sessionId }),
       fail: (sessionId: string, message: string) =>
         inv("export_segments_fail", { sessionId, message }),
-      // Intended Rust shape (export_segments.rs T76 docs/struct):
+      // Rust shape (commands/export_segments.rs, T76):
       // export_segments_join { sessionId, outputPath? } ->
       // { sessionId, jobId, outputPath, output, path, inputCount,
-      // hasAudio, code, stderrTail }. No #[tauri::command] fn exists yet
-      // and lib.rs does not register it, so stay on invokeOrUnavailable.
-      // Electron has no join (main assembles; parallel-segment-export.ts
-      // waits for the "done" event), so accept both (sessionId,
-      // outputPath) and a single { sessionId, outputPath } args object.
+      // hasAudio, code, stderrTail }. The #[tauri::command] exists and
+      // lib.rs registers it (all eight exportSegments commands), so
+      // invokeOrUnavailable succeeds transparently; it stays because it
+      // converts a hypothetical "command not found" into `unavailable:`.
+      // On success Rust emits the session "done" event and settles the
+      // session; it tracks no per-segment completion/progress, so it
+      // only checks the planned segment files exist. Electron has no
+      // join method (main assembles; parallel-segment-export.ts waits
+      // for the "done" event), so accept both (sessionId, outputPath)
+      // and a single { sessionId, outputPath } args object.
       join: (sessionIdOrArgs: any, outputPath?: string) => {
         const args = sessionIdOrArgs && typeof sessionIdOrArgs === "object" ? sessionIdOrArgs : {};
         const sessionId =
@@ -1594,12 +1622,26 @@ export function installTauriBridge(): boolean {
     linkedComp: {
       // Rust (commands/windows_aux.rs): linkedcomp_open { compId, title? }
       // -> window label (linked-comp-bridge.ts already handles the string
-      // return). The Electron LinkedCompHub relay is not ported in Rust;
-      // post() keeps its fire-and-forget shape and is swallowed below.
+      // return). post() is the Rust hub relay (`linked_comp_post
+      // { targetLabel, message }`, Electron LinkedCompHub parity): host
+      // messages (state/gone) target that composition's window, comp
+      // messages (hello/edit/closed) target "main", and Rust validates the
+      // envelope, direction, and injected sender label before emitting to
+      // that window only. linked-comp-bridge.ts keeps BroadcastChannel
+      // primary and only reaches this post when it is unavailable/throws;
+      // the invoke keeps its fire-and-forget shape and is swallowed below.
+      // (Registration in lib.rs's generate_handler! is still pending, so
+      // until then this invoke rejects unavailable and is swallowed.)
       open: (compositionId: string) => inv("linkedcomp_open", { compId: compositionId }),
       post: (message: any) => {
-        void invokeOrUnavailable("linked_comp_post", { message }).catch(() => undefined);
+        const compositionId = typeof message?.compositionId === "string" ? message.compositionId : "";
+        const targetLabel =
+          message?.type === "state" || message?.type === "gone" ? `linkedcomp-${compositionId}` : "main";
+        void invokeOrUnavailable("linked_comp_post", { targetLabel, message }).catch(() => undefined);
       },
+      // Rust emits the bare Electron-named alias to the target window (plus
+      // the canonical linkedcomp://message { message, from } event), so
+      // subscribers keep receiving the bare message as before.
       onMessage: (cb: any) => sub("openreel:linkedComp:message", cb),
     },
 

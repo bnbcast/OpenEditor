@@ -526,7 +526,7 @@ export class TauriFFmpegBackend implements EncoderBackend {
       return { embedded: { tracks: 0, warnings: plan.warnings } };
     }
     const payload = plan.payloads[0];
-    if (plan.payloads.length > 1 || payload.kind !== "mov_text") {
+    if (!payload || plan.payloads.length > 1 || payload.kind !== "mov_text") {
       // Unreachable given the checks above (one subtitle track in MP4 plans
       // exactly one mov_text payload); refuse rather than guess.
       throw new Error(

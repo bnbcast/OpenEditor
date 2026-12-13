@@ -13,6 +13,7 @@ public class MainActivity extends BridgeActivity {
         // must therefore happen BEFORE super.onCreate() or it never lands.
         registerPlugin(IntakePlugin.class);
         registerPlugin(MediaStorePlugin.class);
+        registerPlugin(SettingsPlugin.class);
         super.onCreate(savedInstanceState);
     }
 }

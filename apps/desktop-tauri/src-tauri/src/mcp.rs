@@ -4,14 +4,14 @@
 //! ```ignore
 //! mod mcp;
 //! // inside the single generate_handler![...] in lib.rs:
-//! tauri::generate_handler![mcp::mcp_respond, mcp::mcp_get_status, mcp::mcp_rotate_token]
+//! tauri::generate_handler![mcp::mcp_ready, mcp::mcp_respond, mcp::mcp_get_status, mcp::mcp_rotate_token]
 //! // in setup():
 //! let (port, token) = mcp::start_mcp_server(app_handle);
 //! // on shutdown / before exit:
 //! mcp::stop_mcp_server();
 //! ```
-//! Tauri commands exposed by this module: `mcp_respond`, `mcp_get_status`,
-//! `mcp_rotate_token`.
+//! Tauri commands exposed by this module: `mcp_ready`, `mcp_respond`,
+//! `mcp_get_status`, `mcp_rotate_token`.
 //!
 //! Transport contract (mirrors Electron `http-server.ts` / `server.ts`):
 //! - binds `127.0.0.1:0` (loopback only, ephemeral port), plain HTTP/1.1 on a
@@ -28,12 +28,15 @@
 //! `notifications/cancelled` (202), `ping`, `tools/list`, `tools/call`;
 //! anything else is `-32601` (unknown notifications are dropped with 202).
 //!
-//! `tools/call` does **not** execute here. It generates a correlation id,
+//! `tools/call` does **not** execute here. Before emitting it waits up to
+//! 10 s (polling every 100 ms) for the renderer to announce readiness via
+//! `mcp_ready`, then proceeds regardless (bounded queue-until-ready, so a
+//! headless/no-listener call cannot hang on readiness forever; see
+//! `wait_for_renderer_ready`). It then generates a correlation id,
 //! registers a oneshot channel, emits the Tauri event `"mcp://tool-call"`
 //! with payload `{id, method: "tools/call", params: {name, arguments}}`,
 //! and blocks the connection thread up to 120 s waiting for the renderer to
-//! invoke `mcp_respond(id, result)`. Real tool execution lands when the
-//! frontend-side handler for that event is implemented.
+//! invoke `mcp_respond(id, result)`.
 //!
 //! Gaps vs Electron (intentional, tracked for follow-up):
 //! - `tools/list` is static: real names (see `TOOL_NAMES`) with a permissive
@@ -41,9 +44,10 @@
 //!   no renderer `listTools` bridge round-trip as in `renderer-bridge.ts`.
 //! - Uniform 120 s tool-call timeout (Electron `STANDARD_CALL_TIMEOUT_MS`);
 //!   the 30 min budget for `expensive` tools (and its priming) is not ported.
-//! - No window ensuring / queue-until-renderer-ready (Electron creates a
-//!   hidden editor window and queues requests until the renderer announces
-//!   readiness). If no listener is installed the call times out (TIMEOUT).
+//! - No window ensuring (Electron creates a hidden editor window).
+//!   Queue-until-renderer-ready is bounded here: `tools/call` polls `READY`
+//!   for up to 10 s before emitting, then proceeds regardless. If no
+//!   listener is installed the call still times out (TIMEOUT, 120 s).
 //! - No protocol-version negotiation: `initialize` always answers
 //!   `2025-11-25` (Electron negotiates down for older clients).
 //! - `protocolVersion` response carries a short `instructions` string only;
@@ -66,7 +70,7 @@ use std::process;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 use tauri::{AppHandle, Emitter, Manager};
@@ -81,6 +85,11 @@ const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 /// Electron `STANDARD_CALL_TIMEOUT_MS` from `renderer-bridge.ts`.
 const TOOL_CALL_TIMEOUT_MS: u64 = 120_000;
+/// Bounded queue-until-ready budget for `tools/call` (before emit): poll
+/// `READY` for at most this long, then emit anyway.
+const READY_WAIT: Duration = Duration::from_secs(10);
+/// Poll interval while waiting for `READY`.
+const READY_POLL: Duration = Duration::from_millis(100);
 
 struct Running {
     /// Live token; read per request so rotation needs no listener restart
@@ -98,6 +107,15 @@ static LIFECYCLE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static REGISTRY: OnceLock<Mutex<HashMap<String, mpsc::Sender<Value>>>> = OnceLock::new();
 static CALL_COUNTER: AtomicU64 = AtomicU64::new(0);
 static TOKEN_COUNTER: AtomicU64 = AtomicU64::new(0);
+/// Renderer has installed its `mcp://tool-call` listener and announced
+/// readiness via `mcp_ready` (Tauri counterpart of the Electron preload
+/// sending `CHANNELS.mcpReady` at the end of `mcp.onRequest` registration;
+/// the Tauri bridge invokes `"mcp_ready"` fire-and-forget from its
+/// `mcp.onRequest` shim). Sticky for the process lifetime on purpose: the
+/// frontend has no not-ready signal (a reload re-registers, but never
+/// un-announces), and a stop/start of this server must not strand calls
+/// behind a re-announce that may never come.
+static READY: AtomicBool = AtomicBool::new(false);
 
 fn state() -> &'static Mutex<Option<Running>> {
     STATE.get_or_init(|| Mutex::new(None))
@@ -353,15 +371,17 @@ fn accept_loop(
 }
 
 // ---------------------------------------------------------------------------
-// Status / rotation / renderer reply (Tauri commands)
+// Status / rotation / renderer readiness + reply (Tauri commands)
 // ---------------------------------------------------------------------------
 
 fn status_json() -> Value {
     let endpoint_file = endpoint_file_path().display().to_string();
+    let ready = READY.load(Ordering::SeqCst);
     let guard = lock(state());
     match guard.as_ref() {
         Some(running) if !running.shutdown.load(Ordering::SeqCst) => json!({
             "running": true,
+            "ready": ready,
             "url": endpoint_url(running.port),
             "port": running.port,
             // Exposed to the renderer on purpose (same-user local app);
@@ -371,6 +391,7 @@ fn status_json() -> Value {
         }),
         _ => json!({
             "running": false,
+            "ready": ready,
             "url": "",
             "port": 0,
             "token": "",
@@ -379,7 +400,8 @@ fn status_json() -> Value {
     }
 }
 
-/// Current server status: `{running, url, port, token, endpointFile}`.
+/// Current server status: `{running, ready, url, port, token, endpointFile}`
+/// (`ready` is additive: whether the renderer has announced readiness).
 /// Mirrors Electron `getMcpStatus` minus `shimPath` (no shim in the Tauri
 /// shell yet). The token is returned to the same-user renderer only.
 #[tauri::command]
@@ -410,6 +432,20 @@ pub fn mcp_rotate_token() -> Value {
         write_endpoint_file(port, &token);
     }
     status_json()
+}
+
+/// Announce that the renderer has installed its `mcp://tool-call` listener
+/// and is ready to receive tool calls. Tauri counterpart of the Electron
+/// preload sending `CHANNELS.mcpReady` (`openreel:mcp:ready`) at the end of
+/// `mcp.onRequest(handler)` registration, which the Electron main process
+/// uses to queue requests until a listener exists (`renderer-bridge.ts`);
+/// the Tauri bridge (`tauri-bridge.ts`, `mcp.onRequest`) invokes this exact
+/// command name, `"mcp_ready"`, fire-and-forget after subscribing.
+/// Idempotent and sticky (see `READY`): `tools/call` polls it for up to
+/// `READY_WAIT` before emitting, then proceeds regardless.
+#[tauri::command]
+pub fn mcp_ready() -> () {
+    READY.store(true, Ordering::SeqCst);
 }
 
 /// Resolve a pending `tools/call` (also the future `listTools` round-trip,
@@ -759,11 +795,31 @@ fn emit_tool_call(app: &AppHandle, payload: &Value) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+/// Bounded queue-until-ready: poll `READY` every `READY_POLL` for up to
+/// `READY_WAIT`, then return either way. Expiry is not an error — emitting
+/// anyway preserves the pre-existing behavior (the emit is simply lost and
+/// the 120 s `mcp_respond` wait times out) for headless tests / a renderer
+/// that never registers, instead of hanging on readiness indefinitely.
+/// No-op cost when already ready (the steady state).
+fn wait_for_renderer_ready() {
+    let deadline = Instant::now() + READY_WAIT;
+    while !READY.load(Ordering::SeqCst) {
+        if Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(READY_POLL);
+    }
+}
+
 /// Forward a `tools/call` to the renderer and wait (120 s) for
 /// `mcp_respond`. The returned value is always a ready MCP CallToolResult;
 /// bridge failures become `isError` tool results (Electron `core.ts`
 /// `thrownToToolResult`), never JSON-RPC protocol errors.
 fn call_tool_via_renderer(app: &AppHandle, params: &Value) -> Value {
+    // Before emit: queue (bounded) until the renderer's listener exists,
+    // so a call racing app startup is not emitted into the void.
+    wait_for_renderer_ready();
+
     let mut effective_params = params.clone();
     if let Some(object) = effective_params.as_object_mut() {
         object

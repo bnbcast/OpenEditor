@@ -14,9 +14,19 @@
 //! commands::plughost::plughost_describe,
 //! commands::plughost::plughost_probe,
 //! commands::plughost::plughost_render,
+//! commands::plughost::plughost_unblock,
+//! commands::plughost::plughost_cancel,
 //! commands::plughost::plughost_ui_spawn,
 //! commands::plughost::plughost_ui_kill,
 //! ```
+//!
+//! INTEGRATOR TODO (verified 2026-12-14): `lib.rs` registers only the
+//! pre-existing seven plughost commands (helper_path/scan/describe/probe/
+//! render/ui_spawn/ui_kill) — `plughost_unblock` and `plughost_cancel` are
+//! NOT registered yet. Add the two lines above to the single
+//! `generate_handler![...]` in `src/lib.rs` (no lib.rs edits were made by
+//! this change). `PlughostState` is already `.manage(...)`d there, and the
+//! new `active_renders` registry field rides along with it.
 //!
 //! and manage the UI-session state next to the builder:
 //!
@@ -25,14 +35,34 @@
 //! ```
 //!
 //! Frontend (`invoke(...)`) arguments: `plughost_helper_path` takes none
-//! (`AppHandle` is injected by Tauri), `plughost_scan` takes none,
-//! `plughost_describe` takes `{ pluginPath, pluginId?, pluginState? }`,
+//! (`AppHandle` is injected by Tauri), `plughost_scan` takes none
+//! (its `AppHandle` is injected too — it now resolves the blocklist file
+//! under `app_data_dir`), `plughost_describe` takes
+//! `{ pluginPath, pluginId?, pluginState? }`,
 //! `plughost_probe` takes `{ pluginPath }`,
 //! `plughost_render` takes `{ request: { pluginId, pluginPath?, state?,
-//! values, automation, channels, sampleRate } }` (channels are planar
-//! `number[]` per channel), `plughost_ui_spawn` takes `{ sessionId,
-//! pluginPath, pluginId?, title?, pluginState?, values? }` and
-//! `plughost_ui_kill` takes `{ sessionId }`.
+//! values, automation, channels, sampleRate, jobId? }, jobId? }` (channels
+//! are planar `number[]` per channel; `jobId` registers the render for
+//! `plughost_cancel`, Electron `renderArgs.jobId`), `plughost_unblock`
+//! takes `{ id }` (a pluginPath may be passed instead — `{ pluginPath }` /
+//! `{ idOrPath }` are accepted aliases and resolve to the bundle's id),
+//! `plughost_cancel` takes `{ jobId }` (`{ renderId }` alias accepted),
+//! `plughost_ui_spawn` takes `{ sessionId, pluginPath, pluginId?, title?,
+//! pluginState?, values? }` and `plughost_ui_kill` takes `{ sessionId }`.
+//!
+//! # Bridge flip note (tauri-bridge.ts, verified)
+//!
+//! `apps/web/src/desktop/tauri-bridge.ts` already invokes these exact names
+//! through `invokeOrUnavailable` (transparent once registered):
+//! `unblock: (id) => invokeOrUnavailable("plughost_unblock", { id })` and
+//! `cancel: (jobId) => invokeOrUnavailable("plughost_cancel", { jobId })`,
+//! matching Electron preload (`{ id }` / `{ jobId }`). Flipping them to
+//! plain `inv(...)` is therefore optional cleanup, not a rename. One
+//! pre-existing mismatch the integrator still owns: the bridge's
+//! `render: (args) => inv("plughost_render", args)` forwards Electron's
+//! flat `{ jobId, pluginId, ... }` whereas Rust expects the nested
+//! `{ request: { ..., jobId? }, jobId? }` — nest `args` under `request`
+//! (keeping `jobId` reachable via either slot) when wiring cancel.
 //!
 //! # Wire protocol (correction to the task's "NDJSON" shorthand)
 //!
@@ -63,12 +93,30 @@
 //! * Scan listing stays probe-free: `plughost_scan` only walks the VST3
 //!   folders and reads `moduleinfo.json` (never loads a plugin), so it stays
 //!   fast. Probing is on demand via `plughost_probe` (one helper describe per
-//!   bundle, for a UI probe button); there is still no persistent blocklist,
-//!   so a crash/timeout probe result is reported to the caller (kind in
-//!   `error`) rather than remembered here, unlike Electron's scanner.
+//!   bundle, for a UI probe button). There is now a persistent blocklist
+//!   (`app_data/plughost-blocklist.json`, Electron's `{version:1, entries}`
+//!   format) and `plughost_scan` filters blocked bundles out of its result
+//!   (Electron's scanner instead lists them with `status: "blocked"` — the
+//!   Rust scan entry has no status field, so filtering is the port's
+//!   equivalent); `plughost_unblock` removes an entry. Still a gap: probe
+//!   crash/timeout and render crash/timeout do not *add* blocklist entries
+//!   here the way Electron's scanner/host-service do — they are reported to
+//!   the caller only (`error` kind), so this file grows only by Electron
+//!   migration/migration-style writes or future wiring.
 //! * Render concurrency is capped at `MAX_CONCURRENT_RENDERS` (2, as in
 //!   Electron's host-service `slot()`) via a semaphore in `PlughostState`.
-//! * No render progress events, cancellation, or live-insert service.
+//! * Render cancellation mirrors Electron's host-service/render.ts: the job
+//!   flag (`active_renders` in `PlughostState`, keyed by `jobId`) is checked
+//!   after the render-slot wait and between audio blocks; a cancelled
+//!   render kills its helper and returns the cancelled outcome
+//!   (`available: false, ok: false, kind: "cancelled", error: "cancelled",
+//!   message: "cancelled"`, dry channels — Electron's
+//!   `{ ok: false, kind: "cancelled", message: "cancelled" }` in this
+//!   file's existing result shape). `plughost_cancel` returns whether the
+//!   job existed. Electron additionally kills the in-flight helper process
+//!   from `cancel()` itself; here the flag is only observed between blocks,
+//!   so the currently-running block finishes (or times out) first.
+//! * No render progress events or live-insert service.
 //! * UI sessions are spawn/write-`ui-open`/kill only: helper stdout (the
 //!   `paramChanged`/`uiState`/`uiClosed` events) is not forwarded yet, and
 //!   there is no `ui-set`. The Windows vst3host helper ships a UI stub

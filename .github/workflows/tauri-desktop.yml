@@ -403,10 +403,21 @@ jobs:
           shopt -s nullglob
           nsis=("$bundle"/bundle/nsis/*.exe)
           msi=("$bundle"/bundle/msi/*.msi)
-          raw=("$bundle"/*.exe)
+          # Raw app exe only: "$bundle"/*.exe also matches the
+          # ffmpeg-x86_64-pc-windows-msvc.exe sidecar Tauri stages next
+          # to the raw binary (cf. smoke step's ffmpeg* exclusion). The
+          # sidecar ships inside the installers, not as a release asset,
+          # so filter the glob down to openeditor-desktop.exe; the
+          # SHA256SUMS below then covers exactly the staged set.
+          raw=()
+          for exe in "$bundle"/*.exe; do
+            if [ "$(basename "$exe")" = "openeditor-desktop.exe" ]; then
+              raw+=("$exe")
+            fi
+          done
           test "${#nsis[@]}" -gt 0 || { echo "::error::no NSIS installer under $bundle/bundle/nsis"; exit 1; }
           test "${#msi[@]}" -gt 0 || { echo "::error::no MSI under $bundle/bundle/msi"; exit 1; }
-          test "${#raw[@]}" -gt 0 || { echo "::error::no raw app exe under $bundle"; exit 1; }
+          test "${#raw[@]}" -gt 0 || { echo "::error::no raw app exe openeditor-desktop.exe under $bundle"; exit 1; }
           cp -v "${nsis[@]}" "${msi[@]}" "${raw[@]}" tauri-artifacts/
           (
             cd tauri-artifacts
@@ -427,7 +438,7 @@ jobs:
           path: |
             apps/desktop-tauri/src-tauri/target/release/bundle/nsis/*.exe
             apps/desktop-tauri/src-tauri/target/release/bundle/msi/*.msi
-            apps/desktop-tauri/src-tauri/target/release/*.exe
+            apps/desktop-tauri/src-tauri/target/release/openeditor-desktop.exe
             tauri-artifacts/SHA256SUMS.txt
 
       - name: Note on manual release request

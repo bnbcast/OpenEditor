@@ -2,7 +2,10 @@ name: Android Emulator Verification
 
 # Manual verification: installs the signed release APK (from a published
 # android-v* release) into an Android emulator, launches it, and captures
-# screenshot + logcat evidence that the app starts and its WebView loads.
+# screenshot + logcat evidence that the app starts and its WebView loads,
+# including a cold launch in airplane mode (offline-launch.png). Also
+# verifies Android BACK: BACK closes the open export sheet without exiting
+# (app pid survives), then BACK on the editor saves + navigates to recents.
 # Dispatch-only by design (emulator runs are slow); not a PR gate.
 
 on:
@@ -66,8 +69,216 @@ jobs:
           test -n "$PID"
           adb shell dumpsys window windows | grep -i -m2 -E "mCurrentFocus|mFocusedApp" || true
           adb exec-out screencap -p > launch.png
+          echo "Offline launch phase: enabling airplane mode, then cold-starting the app"
+          if ! adb shell cmd connectivity airplane-mode enable; then
+            echo "cmd connectivity airplane-mode enable failed; falling back to settings/svc"
+            adb shell settings put global airplane_mode_on 1 || true
+            adb shell svc wifi disable || true
+            adb shell svc data disable || true
+          fi
+          sleep 2
+          adb shell am force-stop video.openeditor.android
+          sleep 2
+          adb shell am start -W -n video.openeditor.android/.MainActivity
+          sleep 15
+          PID=$(adb shell pidof video.openeditor.android || true)
+          echo "app pid (offline launch): ${PID:-none}"
+          adb exec-out screencap -p > offline-launch.png
+          adb logcat -d -t 300 > offline-logcat.txt || true
+          grep -E "FATAL" offline-logcat.txt || true
+          if [ -z "$PID" ]; then
+            echo "ERROR: app pid empty after offline launch; see offline-launch.png and offline-logcat.txt" >&2
+            adb shell cmd connectivity airplane-mode disable || true
+            adb shell settings put global airplane_mode_on 0 || true
+            adb shell svc wifi enable || true
+            adb shell svc data enable || true
+            exit 1
+          fi
+          adb shell cmd connectivity airplane-mode disable || true
+          adb shell settings put global airplane_mode_on 0 || true
+          adb shell svc wifi enable || true
+          adb shell svc data enable || true
+          sleep 5
+          # Helper parser, written once and reused for every dump below
+          # (nested heredoc inside this heredoc: distinct quoted delimiter
+          # PYEOF vs the outer EOS):
+          #   dump_tool.py find <text> <dump> <out>  -> tap center to <out>
+          #   dump_tool.py assert-present <text> <dump>
+          #   dump_tool.py assert-absent <text> <dump>
+          # Defined before the first tap ('New project') so that tap and the
+          # later BACK/export-sheet phases share the same parser (prefer-
+          # clickable exact text/content-desc match in dump_tool find).
+          cat > dump_tool.py <<'PYEOF'
+          import re, sys
+
+          def load(path):
+              return open(path, encoding="utf-8", errors="ignore").read()
+
+          def attr(tag, name):
+              m = re.search(name + r'="([^"]*)"', tag)
+              return m.group(1) if m else ""
+
+          def node_bounds(tag):
+              m = re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', tag)
+              return tuple(map(int, m.groups())) if m else None
+
+          def nodes(xml):
+              return re.findall(r"<node\b[^>]*>", xml)
+
+          def find_target(xml, target):
+              # Prefer a clickable exact text/content-desc match (the actual
+              # button) over a passive label node carrying the same text.
+              hits = []
+              for tag in nodes(xml):
+                  if attr(tag, "text") == target or attr(tag, "content-desc") == target:
+                      b = node_bounds(tag)
+                      if b:
+                          hits.append((attr(tag, "clickable") != "true", b))
+              hits.sort(key=lambda h: h[0])
+              return hits
+
+          def contains_text(xml, target):
+              return any(target in attr(tag, "text") or target in attr(tag, "content-desc")
+                         for tag in nodes(xml))
+
+          mode = sys.argv[1]
+          if mode == "find":
+              target, dump, out = sys.argv[2], sys.argv[3], sys.argv[4]
+              hits = find_target(load(dump), target)
+              if not hits:
+                  print(f"no node with text/content-desc={target!r} in {dump}")
+                  sys.exit(1)
+              x1, y1, x2, y2 = hits[0][1]
+              cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+              print(f"{target!r} bounds={hits[0][1]} center={cx} {cy} ({len(hits)} candidate(s))")
+              open(out, "w", encoding="utf-8").write(f"{cx} {cy}\n")
+          elif mode == "assert-present":
+              target, dump = sys.argv[2], sys.argv[3]
+              if not contains_text(load(dump), target):
+                  print(f"expected {target!r} in {dump}, not found")
+                  sys.exit(1)
+              print(f"ok: {target!r} present in {dump}")
+          elif mode == "assert-absent":
+              target, dump = sys.argv[2], sys.argv[3]
+              if contains_text(load(dump), target):
+                  print(f"expected {target!r} absent from {dump}, still present")
+                  sys.exit(1)
+              print(f"ok: {target!r} absent from {dump}")
+          else:
+              print(f"unknown mode {mode!r}")
+              sys.exit(2)
+          PYEOF
+          # dump_window/fail_with_evidence are defined before the first
+          # dump so every dump site can fail with evidence instead of
+          # aborting under set -e. dump_window guards each adb step with
+          # || return 1 (set -e is also suppressed for a function invoked
+          # in the if ! ... condition below), so a failed dump/pull/test
+          # returns 1 to the caller rather than exiting the shell.
+          dump_window() {
+            adb shell uiautomator dump /sdcard/window_dump.xml >/dev/null || return 1
+            adb pull /sdcard/window_dump.xml "./$1" || return 1
+            test -s "$1" || return 1
+          }
+          fail_with_evidence() {
+            echo "ERROR: $1"
+            shift
+            for f in "$@"; do
+              echo "--- $f (first 4000 bytes) ---"
+              head -c 4000 "$f" || true
+              echo
+            done
+            adb logcat -d -t 300 > logcat.txt || true
+            exit 1
+          }
+          if ! dump_window window_dump.xml; then
+            fail_with_evidence "uiautomator dump failed before 'New project' tap; window_dump.xml missing/empty" window_dump.xml
+          fi
+          if ! python3 dump_tool.py find "New project" window_dump.xml tap_xy.txt; then
+            echo "ERROR: 'New project' node not found in uiautomator dump; window_dump.xml head:"
+            cat window_dump.xml | head -c 4000 || true
+            echo
+            adb logcat -d -t 300 > logcat.txt || true
+            exit 1
+          fi
+          read -r TAP_X TAP_Y < tap_xy.txt
+          test -n "$TAP_X"
+          test -n "$TAP_Y"
+          echo "Tapping 'New project' at $TAP_X $TAP_Y"
+          adb shell input tap "$TAP_X" "$TAP_Y"
+          sleep 8
+          PID=$(adb shell pidof video.openeditor.android || true)
+          echo "app pid after New project tap: ${PID:-none}"
+          test -n "$PID"
+          adb exec-out screencap -p > editor-after-new-project.png
+          # --- BACK-button export-sheet phase ---
+          # dump_tool.py, dump_window and fail_with_evidence are defined
+          # above (before the 'New project' tap) and reused here for the
+          # editor/export-sheet dumps.
+          # Open the export sheet: tap 'Export' in the editor, then require
+          # the sheet's primary action ('Save to device' on native) in the
+          # dump. HARD FAIL (with dump + screenshot above) if it did not open.
+          echo "BACK phase: tapping 'Export' to open the export sheet"
+          if ! dump_window window_dump_editor.xml; then
+            adb exec-out screencap -p > export-sheet.png || true
+            fail_with_evidence "uiautomator dump failed in editor before tapping Export; see export-sheet.png" window_dump_editor.xml
+          fi
+          if ! python3 dump_tool.py find "Export" window_dump_editor.xml tap_xy.txt; then
+            adb exec-out screencap -p > export-sheet.png || true
+            fail_with_evidence "'Export' button not found in editor dump; see export-sheet.png" window_dump_editor.xml
+          fi
+          read -r TAP_X TAP_Y < tap_xy.txt
+          test -n "$TAP_X"
+          test -n "$TAP_Y"
+          echo "Tapping 'Export' at $TAP_X $TAP_Y"
+          adb shell input tap "$TAP_X" "$TAP_Y"
+          sleep 6
+          adb exec-out screencap -p > export-sheet.png
+          if ! dump_window window_dump_export_sheet.xml; then
+            fail_with_evidence "uiautomator dump failed after tapping Export; see export-sheet.png" window_dump_export_sheet.xml
+          fi
+          if ! python3 dump_tool.py assert-present "Save to device" window_dump_export_sheet.xml; then
+            fail_with_evidence "export sheet did not open ('Save to device' missing after tapping Export); see export-sheet.png" window_dump_export_sheet.xml
+          fi
+          echo "Export sheet open ('Save to device' present)"
+          # BACK #1 with the sheet open: must close ONLY the sheet. The sheet
+          # text must be gone and the app process must still be alive (the
+          # press was consumed by the sheet, not treated as exit/home).
+          echo "BACK phase: BACK with sheet open should close only the sheet"
+          adb shell input keyevent 4
+          sleep 3
+          if ! dump_window window_dump_after_back.xml; then
+            adb exec-out screencap -p > after-back.png || true
+            fail_with_evidence "uiautomator dump failed after BACK (sheet open); see after-back.png" window_dump_after_back.xml
+          fi
+          adb exec-out screencap -p > after-back.png
+          if ! python3 dump_tool.py assert-absent "Save to device" window_dump_after_back.xml; then
+            fail_with_evidence "'Save to device' still present after BACK (sheet did not close); see after-back.png" window_dump_after_back.xml
+          fi
+          PID=$(adb shell pidof video.openeditor.android || true)
+          echo "app pid after BACK (sheet open): ${PID:-none}"
+          if test -z "$PID"; then
+            fail_with_evidence "app process gone after BACK with sheet open (app exited/home?); see after-back.png" window_dump_after_back.xml
+          fi
+          adb shell dumpsys window windows | grep -i -m2 -E "mCurrentFocus|mFocusedApp" || true
+          echo "Sheet closed by BACK, app still running (pid $PID)"
+          # BACK #2 on the bare editor: per useAndroidBackButton this should
+          # force-save and navigate to recents (#/recent). Screenshot + dump
+          # are the evidence; the pid is logged only (the process may stay
+          # alive on recents, so neither death nor survival is asserted).
+          echo "BACK phase: BACK on editor should save + navigate to recents"
+          adb shell input keyevent 4
+          sleep 5
+          adb exec-out screencap -p > after-back2.png
+          dump_window window_dump_after_back2.xml || echo "WARN: uiautomator dump after second BACK failed (see after-back2.png)"
+          if test -s window_dump_after_back2.xml; then
+            grep -o 'text="[^"]*[Rr]ecent[^"]*"' window_dump_after_back2.xml | head -n 5 || true
+          fi
+          PID=$(adb shell pidof video.openeditor.android || true)
+          echo "app pid after second BACK: ${PID:-none} (logged only; process may stay on recents)"
+          test -s after-back2.png
           adb logcat -d -t 300 > logcat.txt || true
-          ls -lh launch.png logcat.txt
+          ls -lh launch.png offline-launch.png editor-after-new-project.png export-sheet.png after-back.png after-back2.png logcat.txt offline-logcat.txt
+          ls -lh window_dump*.xml 2>/dev/null || true
           EOS
 
       - name: Install and launch in emulator
@@ -87,5 +298,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
           path: |
-            launch.png
+            *.png
+            window_dump*.xml
             logcat.txt
+            offline-logcat.txt

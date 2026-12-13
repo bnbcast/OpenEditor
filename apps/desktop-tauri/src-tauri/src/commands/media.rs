@@ -20,6 +20,7 @@
 //! commands::media::watch_add,
 //! commands::media::watch_remove,
 //! commands::media::watch_set_enabled,
+//! commands::media::watch_update,
 //! commands::media::media_browser_filmstrip,
 //! commands::media::media_browser_preview,
 //! commands::media::media_browser_prepare_import,
@@ -52,12 +53,18 @@
 //! invoke<ArrayBuffer>("ingest_read_bytes", { path, maxBytes? })
 //!   // Raw bytes via tauri::ipc::Response (NOT a Vec<u8> JSON number array).
 //! invoke<WatchConfig>("watch_list")
-//!   // WatchConfig { enabled, folders: { id, path, kind, enabled }[] }
+//!   // WatchConfig { enabled, folders: WatchFolder[] }
+//!   // WatchFolder { id, path, kind, enabled, paused: !enabled (derived alias),
+//!   //   bin: string|null, presetId: string|null, outputDir: string|null,
+//!   //   createProxies, includeProjects, processExisting, preset?, output? }
 //! invoke<WatchFolder>("watch_add", { folder, kind, preset?, output?, outputDir?, presetId? })
 //!   // kind: "ingest" | "export" | "render"; preset: { width?, height?, crf? } (export only);
 //!   // output/outputDir: rendered-files directory (default <folder>/output)
 //! invoke<void>("watch_remove", { id })
 //! invoke<WatchConfig>("watch_set_enabled", { enabled })
+//! invoke<WatchFolder>("watch_update", { id, patch })
+//!   // patch: { paused?, enabled?, bin?, createProxies?, presetId?,
+//!   //   includeProjects?, processExisting?, outputDir? } (alias: watch_folders_update)
 //! invoke<FilmstripResult>("media_browser_filmstrip", { clip, count?, width? })
 //!   // { duration, frames: (dataUrl|null)[], path? } -- frames mirror Electron's
 //!   // per-position JPEG data URLs; `path` is a composed tile sheet PNG in cache.
@@ -104,8 +111,14 @@
 //! ## Watch-folder semantics implemented here (and what is parked)
 //!
 //! Persisted (atomic tmp+rename) at `<app_data>/watch-folders.json`:
-//! `{ version: 1, enabled: bool, folders: [{ id, path, kind, enabled }],
+//! `{ version: 1, enabled: bool, folders: [{ id, path, kind, enabled, paused,
+//!    bin, presetId, outputDir, createProxies, includeProjects,
+//!    processExisting, preset?, output? }],
 //!    ledger: { <folderId>: { <path>: { name, size, mtimeMs, at, outcome } } } }`
+//! (`paused` in the file is the derived serialised alias `!enabled`; `enabled`
+//! is canonical on load. Pre-T166 files without the new keys load via serde
+//! defaults, and the legacy T86 `watch-folders-ext.json` sidecar is merged on
+//! load for keys missing from the main file — see `load_watch_store`.)
 //! (Electron used two files, `watch-folders.json` + `watch-folders-ledger.json`; the Rust
 //! store merges them into one, per the task spec.)
 //!
@@ -270,7 +283,7 @@ pub struct IngestStat {
 /// Optional export/render preset stored on a watch folder (`preset` field,
 /// passthrough in `watch_add` / `watch_update`): scale to `width` (and
 /// optionally `height`) when set, encode H.264 at `crf` (default 23).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WatchRenderPreset {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1429,9 +1442,11 @@ fn normalize_watch_kind(kind: &str) -> Option<String> {
 // --- export/render lane (Electron `watch/render.ts`, simplified) ------------
 //
 // Resolution order for a folder's render settings (new fields win, the
-// Electron names kept by T86 in the ext sidecar store are fallbacks):
-//   preset:  folder.preset -> ext "preset" -> ext "presetId" -> defaults
-//   output:  folder.output -> ext "output" -> ext "outputDir" -> <path>/output
+// Electron struct fields / legacy ext sidecar are fallbacks; `load_watch_store`
+// already merges the ext sidecar into the struct fields, so the poller passes
+// no ext entry):
+//   preset:  folder.preset -> folder.presetId -> ext "preset"/"presetId" -> defaults
+//   output:  folder.output -> folder.outputDir -> ext "output"/"outputDir" -> <path>/output
 
 /// Ledger outcomes that must never be processed again for the same file
 /// version (`done`/`failed` written by this lane; `is_finished_outcome` is
@@ -1504,6 +1519,11 @@ fn watch_effective_preset(
     if let Some(preset) = &folder.preset {
         return preset.clone();
     }
+    if let Some(preset_id) = folder.preset_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        return watch_preset_for_preset_id(preset_id);
+    }
+    // Legacy ext sidecar values not merged by `load_watch_store` (the poller
+    // passes `None`: load already folds the ext store into the struct fields).
     if let Some(value) = ext.and_then(|m| m.get("preset")) {
         if let Ok(preset) = parse_watch_preset_value(value) {
             return preset;
@@ -1523,6 +1543,7 @@ fn watch_export_output_dir(
         .output
         .clone()
         .filter(|s| !s.trim().is_empty())
+        .or_else(|| folder.output_dir.clone().filter(|s| !s.trim().is_empty()))
         .or_else(|| watch_ext_string(ext, "output"))
         .or_else(|| watch_ext_string(ext, "outputDir"));
     match configured {
@@ -1609,11 +1630,13 @@ fn build_watch_render_args(src: &Path, out: &Path, preset: &WatchRenderPreset) -
         args.push("-vf".to_string());
         args.push(scale);
     }
-    args.extend(
-        ["-c:v", "libx264", "-crf", crf.to_string().as_str(), "-pix_fmt", "yuv420p", "-movflags", "+faststart"]
-            .iter()
-            .map(|s| s.to_string()),
-    );
+    for arg in ["-c:v", "libx264", "-crf"] {
+        args.push(arg.to_string());
+    }
+    args.push(crf.to_string());
+    for arg in ["-pix_fmt", "yuv420p", "-movflags", "+faststart"] {
+        args.push(arg.to_string());
+    }
     args.push(out.to_string_lossy().into_owned());
     args
 }
@@ -1946,9 +1969,9 @@ pub fn watch_list(app: AppHandle) -> Result<WatchConfig, String> {
 /// symlink resolution failures being errors). Existing files are baselined into the
 /// ledger (not emitted). `kind`: `"ingest"`, `"export"` or `"render"` (= export).
 /// Optional export settings pass through onto the folder JSON: `preset`
-/// (`{ width?, height?, crf? }`) and `output` are stored on the folder itself;
-/// the Electron spellings `outputDir` / `presetId` go to the ext sidecar store
-/// (T86) and are honoured by the poller as fallbacks.
+/// (`{ width?, height?, crf? }`), `output`, and the Electron spellings
+/// `outputDir` / `presetId` are all stored on the folder (empty = unset);
+/// the poller prefers `preset`/`output` and falls back to `presetId`/`outputDir`.
 #[tauri::command]
 pub fn watch_add(
     app: AppHandle,
@@ -1991,16 +2014,17 @@ pub fn watch_add(
     }
     // Baseline scan outside the lock; rechecked under the lock before inserting.
     let baseline_files = scan_folder(Path::new(&real_str), &kind_norm);
+    let non_empty = |value: Option<String>| value.filter(|s| !s.trim().is_empty());
     let created = WatchFolder {
         id: new_folder_id(&real_str),
         path: real_str,
         kind: kind_norm,
         enabled: true,
-        preset: None,
-        output: None,
+        preset,
+        output: non_empty(output),
         bin: None,
-        preset_id: None,
-        output_dir: None,
+        preset_id: non_empty(preset_id),
+        output_dir: non_empty(output_dir),
         create_proxies: false,
         include_projects: false,
         process_existing: false,
@@ -2111,6 +2135,8 @@ fn poll_watch_once(
     let mut present: HashSet<(String, String)> = HashSet::new();
     let mut batches: Vec<WatchChangedEvent> = Vec::new();
     let mut ready_updates: Vec<(String, ScanFile)> = Vec::new();
+    // Settled export/render files awaiting their (synchronous) render below.
+    let mut export_ready: Vec<(WatchFolder, ScanFile)> = Vec::new();
 
     for folder in &active_folders {
         let files = scan_folder(Path::new(&folder.path), &folder.kind);
@@ -2125,6 +2151,13 @@ fn poll_watch_once(
             if let Some(e) = ledger_entry {
                 if e.size == f.size && e.mtime_ms == f.modified_ms {
                     pending.remove(&key);
+                    // Same file version already handled: baseline files stay
+                    // skipped and terminal outcomes (`done`/`failed`/...) are
+                    // never re-rendered. The one exception is an export file
+                    // reset to `seen` by `watch_folders_retry`: re-render it.
+                    if folder.kind != "ingest" && e.outcome == "seen" {
+                        export_ready.push((folder.clone(), f));
+                    }
                     continue;
                 }
             }
@@ -2136,23 +2169,33 @@ fn poll_watch_once(
                     // Unchanged since an earlier poll: the copy has settled. Emit once
                     // and record in the ledger so later polls stay silent.
                     if poll_index > first_poll {
-                        changed_files.push(WatchChangedFile {
-                            path: f.path.clone(),
-                            name: f.name.clone(),
-                            size: f.size,
-                            modified_ms: f.modified_ms,
-                            extension: if f.extension.is_empty() {
-                                None
-                            } else {
-                                Some(f.extension.clone())
-                            },
-                            change: if ledger_entry.is_some() {
-                                "changed".to_string()
-                            } else {
-                                "new".to_string()
-                            },
-                        });
-                        ready_updates.push((folder.id.clone(), f));
+                        if folder.kind == "ingest" {
+                            // Parked: emit "waiting" for the renderer to import.
+                            changed_files.push(WatchChangedFile {
+                                path: f.path.clone(),
+                                name: f.name.clone(),
+                                size: f.size,
+                                modified_ms: f.modified_ms,
+                                extension: if f.extension.is_empty() {
+                                    None
+                                } else {
+                                    Some(f.extension.clone())
+                                },
+                                change: if ledger_entry.is_some() {
+                                    "changed".to_string()
+                                } else {
+                                    "new".to_string()
+                                },
+                                outcome: None,
+                                output_path: None,
+                                error: None,
+                            });
+                            ready_updates.push((folder.id.clone(), f));
+                        } else {
+                            // Export/render: rendered synchronously below; the
+                            // emitted batch carries the done/failed outcome.
+                            export_ready.push((folder.clone(), f));
+                        }
                         pending.remove(&key);
                     }
                 }
@@ -2165,26 +2208,87 @@ fn poll_watch_once(
             batches.push(WatchChangedEvent {
                 folder_id: folder.id.clone(),
                 kind: folder.kind.clone(),
-                // Ingest is parked as "waiting" (no project context in Rust — the
-                // renderer imports it); export/render is "ready" for Phase C.
-                state: if folder.kind == "ingest" {
-                    "waiting".to_string()
-                } else {
-                    "ready".to_string()
-                },
+                // Only ingest reaches this batch: parked as "waiting" (no
+                // project context in Rust — the renderer imports it). Export
+                // batches are built after rendering, below.
+                state: "waiting".to_string(),
+                outcome: None,
                 files: changed_files,
             });
         }
     }
     pending.retain(|key, _| present.contains(key));
 
+    // Export/render lane: render settled files one at a time (Electron's
+    // single render lane), move sources to done/failed/, and queue the
+    // terminal ledger outcomes. Runs outside the store lock; ffmpeg is the
+    // module resolver (`resolve_ffmpeg`). `load_watch_store` has already
+    // merged any legacy ext-sidecar preset/output into the folder fields.
+    let mut export_updates: Vec<(String, ScanFile, String)> = Vec::new();
+    if !export_ready.is_empty() {
+        let ffmpeg = resolve_ffmpeg(app);
+        for (folder, f) in &export_ready {
+            if let Some(e) = snapshot
+                .ledger
+                .get(&folder.id)
+                .and_then(|m| m.get(&f.path))
+            {
+                if e.size == f.size
+                    && e.mtime_ms == f.modified_ms
+                    && watch_outcome_is_terminal(&e.outcome)
+                {
+                    continue;
+                }
+            }
+            let change = if snapshot
+                .ledger
+                .get(&folder.id)
+                .map(|m| m.contains_key(&f.path))
+                .unwrap_or(false)
+            {
+                "changed"
+            } else {
+                "new"
+            };
+            let (outcome, output_path, error) =
+                process_watch_export_file(&ffmpeg, folder, None, f);
+            batches.push(WatchChangedEvent {
+                folder_id: folder.id.clone(),
+                kind: folder.kind.clone(),
+                state: outcome.clone(),
+                outcome: Some(outcome.clone()),
+                files: vec![WatchChangedFile {
+                    path: f.path.clone(),
+                    name: f.name.clone(),
+                    size: f.size,
+                    modified_ms: f.modified_ms,
+                    extension: if f.extension.is_empty() {
+                        None
+                    } else {
+                        Some(f.extension.clone())
+                    },
+                    change: change.to_string(),
+                    outcome: Some(outcome.clone()),
+                    output_path: output_path.map(|p| p.to_string_lossy().into_owned()),
+                    error,
+                }],
+            });
+            export_updates.push((folder.id.clone(), f.clone(), outcome));
+        }
+    }
+
+    // Terminal entries survive pruning: their sources were moved to
+    // done/failed/, so they are absent from `present` by design (a re-dropped
+    // identical file is then recognised as already handled). Non-terminal
+    // entries for vanished files are pruned as before.
     let prune_needed = snapshot.ledger.iter().any(|(folder_id, entries)| {
         active_folders.iter().any(|f| &f.id == folder_id)
-            && entries
-                .keys()
-                .any(|p| !present.contains(&(folder_id.clone(), p.clone())))
+            && entries.iter().any(|(p, e)| {
+                !present.contains(&(folder_id.clone(), p.clone()))
+                    && !watch_outcome_is_terminal(&e.outcome)
+            })
     });
-    if !ready_updates.is_empty() || prune_needed {
+    if !ready_updates.is_empty() || !export_updates.is_empty() || prune_needed {
         let _guard = lock_watch_store();
         let mut store = load_watch_store(&path);
         let at = now_ms();
@@ -2204,10 +2308,29 @@ fn poll_watch_once(
                     },
                 );
         }
+        for (folder_id, f, outcome) in &export_updates {
+            store
+                .ledger
+                .entry(folder_id.clone())
+                .or_default()
+                .insert(
+                    f.path.clone(),
+                    LedgerEntry {
+                        name: f.name.clone(),
+                        size: f.size,
+                        mtime_ms: f.modified_ms,
+                        at,
+                        outcome: outcome.clone(),
+                    },
+                );
+        }
         for folder in &active_folders {
             if let Some(entries) = store.ledger.get_mut(&folder.id) {
                 let folder_id = folder.id.clone();
-                entries.retain(|p, _| present.contains(&(folder_id.clone(), p.clone())));
+                entries.retain(|p, e| {
+                    present.contains(&(folder_id.clone(), p.clone()))
+                        || watch_outcome_is_terminal(&e.outcome)
+                });
             }
         }
         let _ = save_watch_store(&path, &store);
@@ -4673,8 +4796,9 @@ mod media_browser_remaining_tests {
 // Watch folders remaining commands (T86): update / pickOutput / retry /
 // clearFinished (Electron `watch/ipc.ts` handlers + `manager.ts`
 // `update`/`setOutputDir`/`retry`/`clearFinished`, adapted to the simplified
-// Rust store above: `WatchFolder { id, path, kind, enabled }` + path-keyed
-// ledger with `baseline`/`seen` outcomes).
+// Rust store above: `WatchFolder { id, path, kind, enabled, preset?, output?,
+// bin, presetId, outputDir, createProxies, includeProjects,
+// processExisting }` + path-keyed ledger with `baseline`/`seen` outcomes).
 //
 // Registration (integrator, `lib.rs` `generate_handler![...]`):
 //   commands::media::watch_folders_update,
@@ -4698,13 +4822,13 @@ mod media_browser_remaining_tests {
 // per-folder pause goes through `update({ paused })` -> `enabled = !paused`.)
 //
 // Adaptations / honest gaps vs Electron:
-// - Electron config fields `paused bin createProxies presetId
-//   includeProjects processExisting outputDir` have no field on the Rust
-//   `WatchFolder` (T7 shape kept untouched, append-only). `paused` maps onto
-//   `enabled`; the rest merge into a sidecar ext store
-//   (`<app_data>/watch-folders-ext.json`, folderId -> patch object) persisted
-//   atomically under the same lock, until `WatchFolder` is extended.
-//   `watch_list`'s `WatchConfig` therefore does not surface them yet.
+// - Electron config fields `bin createProxies presetId includeProjects
+//   processExisting outputDir` are fields on `WatchFolder` (T166), persisted
+//   in the main store and surfaced by `watch_list`. `paused` is a derived
+//   serialised alias (`!enabled`); `enabled` is canonical and a patch's
+//   `paused` maps onto it. The legacy T86 ext sidecar
+//   (`<app_data>/watch-folders-ext.json`) is merged on load for keys missing
+//   from the main file and is no longer written.
 // - `pickOutput` validates the folder before opening the dialog (Electron
 //   picks first, then `setOutputDir` throws for unknown/non-export folders);
 //   same errors, no wasted dialog. With no `id` (short-form call) it only
@@ -4791,6 +4915,11 @@ struct WatchPatchParsed {
     include_projects: Option<bool>,
     process_existing: Option<bool>,
     output_dir: Option<String>,
+    /// T95 export/render lane: `{ width?, height?, crf? }` (see `WatchRenderPreset`).
+    preset: Option<WatchRenderPreset>,
+    /// T95 short spelling of `outputDir`; relative values resolve against the
+    /// watched folder in the poller. Empty string clears it in `apply_watch_patch`.
+    output: Option<String>,
 }
 
 /// Validate a patch object (Electron `watchFolderPatchSchema.strict()` plus
@@ -4838,6 +4967,12 @@ fn parse_watch_patch(patch: &serde_json::Value) -> Result<WatchPatchParsed, Stri
                 }
                 out.output_dir = Some(s);
             }
+            "preset" => {
+                out.preset = Some(parse_watch_preset_value(value)?);
+            }
+            "output" => {
+                out.output = Some(string_field(key, value)?);
+            }
             other => return Err(format!("Unknown watch folder patch field \"{other}\".")),
         }
     }
@@ -4873,6 +5008,16 @@ fn apply_watch_patch(folder: &mut WatchFolder, patch: &WatchPatchParsed) {
     }
     if let Some(v) = &patch.output_dir {
         folder.output_dir = Some(v.clone());
+    }
+    if let Some(v) = &patch.preset {
+        folder.preset = Some(v.clone());
+    }
+    if let Some(v) = &patch.output {
+        folder.output = if v.trim().is_empty() {
+            None
+        } else {
+            Some(v.clone())
+        };
     }
 }
 
@@ -4987,7 +5132,6 @@ async fn watch_folders_pick_output_inner(
     };
 
     let path = watch_file_path(app)?;
-    let ext_path = watch_ext_file_path(app)?;
     let _guard = lock_watch_store();
     let mut store = load_watch_store(&path);
     let Some(folder) = store.folders.iter().find(|f| f.id == id).cloned() else {
@@ -4996,7 +5140,6 @@ async fn watch_folders_pick_output_inner(
     if folder.kind != "export" {
         return Err("That watch folder no longer exists.".to_string());
     }
-    let mut ext_map = load_watch_ext(&ext_path);
     // Electron `assertUsable` output checks (path comparison only).
     if same_path_key(&picked_str) == same_path_key(&folder.path) {
         return Err(
@@ -5015,11 +5158,7 @@ async fn watch_folders_pick_output_inner(
             );
         }
         if other.kind == "export" {
-            if let Some(out) = ext_map
-                .get(&other.id)
-                .and_then(|m| m.get("outputDir"))
-                .and_then(|v| v.as_str())
-            {
+            if let Some(out) = other.output_dir.as_deref() {
                 if same_path_key(out) == same_path_key(&folder.path) {
                     return Err(
                         "That folder is the output of an export watch folder; watching it would re-process the rendered files."
@@ -5029,11 +5168,11 @@ async fn watch_folders_pick_output_inner(
             }
         }
     }
-    ext_map
-        .entry(id.to_string())
-        .or_default()
-        .insert("outputDir".to_string(), serde_json::Value::String(picked_str.clone()));
-    save_watch_ext(&ext_path, &ext_map)?;
+    let Some(folder_mut) = store.folders.iter_mut().find(|f| f.id == id) else {
+        return Err("That watch folder no longer exists.".to_string());
+    };
+    folder_mut.output_dir = Some(picked_str.clone());
+    save_watch_store(&path, &store)?;
     Ok(WatchPickOutputResult {
         changed: true,
         path: Some(picked_str),
@@ -5216,6 +5355,9 @@ fn watch_folders_retry_inner(
                 modified_ms: mtime,
                 extension: if ext.is_empty() { None } else { Some(ext) },
                 change: "changed".to_string(),
+                outcome: None,
+                output_path: None,
+                error: None,
             };
             match by_folder.iter_mut().find(|(fid, _)| *fid == folder_id) {
                 Some((_, files)) => files.push(file),
@@ -5234,6 +5376,7 @@ fn watch_folders_retry_inner(
                     } else {
                         "ready".to_string()
                     },
+                    outcome: None,
                     files: files.clone(),
                 });
             }
@@ -5369,20 +5512,34 @@ mod watch_remaining_tests {
     }
 
     #[test]
-    fn patch_paused_maps_to_enabled_and_rest_merges_into_ext() {
+    fn patch_paused_maps_to_enabled_and_rest_merges_into_folder() {
+        let out_dir = std::env::temp_dir().to_string_lossy().into_owned();
         let parsed = parse_watch_patch(&serde_json::json!({
             "paused": true, "bin": "Watch folder", "createProxies": true,
-            "presetId": "4k", "includeProjects": true, "processExisting": false
+            "presetId": "4k", "includeProjects": true, "processExisting": false,
+            "outputDir": out_dir
         }))
         .expect("valid patch");
         let mut folder = test_folder("f1", "ingest");
-        let mut ext = serde_json::Map::new();
-        apply_watch_patch(&mut folder, &mut ext, &parsed);
+        apply_watch_patch(&mut folder, &parsed);
         assert!(!folder.enabled, "paused must map to enabled=false");
-        assert_eq!(ext.get("bin").and_then(|v| v.as_str()), Some("Watch folder"));
-        assert_eq!(ext.get("presetId").and_then(|v| v.as_str()), Some("4k"));
-        assert_eq!(ext.get("createProxies").and_then(|v| v.as_bool()), Some(true));
-        assert!(!ext.contains_key("paused"), "paused lives on the folder, not ext");
+        assert_eq!(folder.bin.as_deref(), Some("Watch folder"));
+        assert_eq!(folder.preset_id.as_deref(), Some("4k"));
+        assert_eq!(folder.output_dir.as_deref(), Some(out_dir.as_str()));
+        assert!(folder.create_proxies);
+        assert!(folder.include_projects);
+        assert!(!folder.process_existing);
+        // Serialised Electron shape: derived `paused` alias alongside the
+        // canonical `enabled`, new fields in camelCase.
+        let v = serde_json::to_value(&folder).expect("serialise folder");
+        assert_eq!(v.get("paused").and_then(|x| x.as_bool()), Some(true));
+        assert_eq!(v.get("enabled").and_then(|x| x.as_bool()), Some(false));
+        assert_eq!(v.get("bin").and_then(|x| x.as_str()), Some("Watch folder"));
+        assert_eq!(v.get("presetId").and_then(|x| x.as_str()), Some("4k"));
+        assert_eq!(v.get("outputDir").and_then(|x| x.as_str()), Some(out_dir.as_str()));
+        assert_eq!(v.get("createProxies").and_then(|x| x.as_bool()), Some(true));
+        assert_eq!(v.get("includeProjects").and_then(|x| x.as_bool()), Some(true));
+        assert_eq!(v.get("processExisting").and_then(|x| x.as_bool()), Some(false));
     }
 
     #[test]
@@ -5390,9 +5547,65 @@ mod watch_remaining_tests {
         let parsed = parse_watch_patch(&serde_json::json!({ "paused": true, "enabled": true }))
             .expect("valid patch");
         let mut folder = test_folder("f1", "ingest");
-        let mut ext = serde_json::Map::new();
-        apply_watch_patch(&mut folder, &mut ext, &parsed);
+        apply_watch_patch(&mut folder, &parsed);
         assert!(folder.enabled);
+    }
+
+    #[test]
+    fn load_watch_store_defaults_missing_fields_and_merges_legacy_ext() {
+        let dir = std::env::temp_dir().join(format!(
+            "openreel-t166-watch-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let f1_path = dir.join("f1").to_string_lossy().into_owned();
+        let f2_path = dir.join("f2").to_string_lossy().into_owned();
+        let out_dir = dir.join("out").to_string_lossy().into_owned();
+        // Pre-T166 main shape: no bin/presetId/outputDir/createProxies/
+        // includeProjects/processExisting keys on f1; f2 already carries
+        // bin/createProxies (main must win over the legacy ext for those).
+        let main = serde_json::json!({
+            "version": 1,
+            "enabled": true,
+            "folders": [
+                { "id": "f1", "path": f1_path, "kind": "ingest", "enabled": true },
+                { "id": "f2", "path": f2_path, "kind": "export", "enabled": false,
+                  "bin": "Mine", "createProxies": true }
+            ],
+            "ledger": {}
+        });
+        let ext = serde_json::json!({
+            "f1": { "bin": "Watch folder", "createProxies": true, "presetId": "4k",
+                    "outputDir": out_dir, "includeProjects": true, "processExisting": true },
+            "f2": { "bin": "FromExt", "presetId": "wav" }
+        });
+        let main_path = dir.join("watch-folders.json");
+        fs::write(&main_path, main.to_string()).expect("write main store");
+        fs::write(dir.join("watch-folders-ext.json"), ext.to_string()).expect("write ext store");
+
+        let store = load_watch_store(&main_path);
+        assert_eq!(store.folders.len(), 2);
+        let f1 = &store.folders[0];
+        assert_eq!(f1.bin.as_deref(), Some("Watch folder"));
+        assert_eq!(f1.preset_id.as_deref(), Some("4k"));
+        assert_eq!(f1.output_dir.as_deref(), Some(out_dir.as_str()));
+        assert!(f1.create_proxies);
+        assert!(f1.include_projects);
+        assert!(f1.process_existing);
+        let f2 = &store.folders[1];
+        assert!(!f2.enabled, "enabled stays canonical");
+        assert_eq!(f2.bin.as_deref(), Some("Mine"), "main-file bin wins over ext");
+        assert_eq!(f2.preset_id.as_deref(), Some("wav"), "ext fills missing presetId");
+        assert!(!f2.include_projects, "missing everywhere defaults false");
+        // Serialised shape: `paused` is the derived alias of `enabled`, and
+        // the new fields ride along in camelCase.
+        let v = serde_json::to_value(f2).expect("serialise folder");
+        assert_eq!(v.get("paused").and_then(|x| x.as_bool()), Some(true));
+        assert_eq!(v.get("enabled").and_then(|x| x.as_bool()), Some(false));
+        assert_eq!(v.get("presetId").and_then(|x| x.as_str()), Some("wav"));
+        assert_eq!(v.get("createProxies").and_then(|x| x.as_bool()), Some(true));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -5462,7 +5675,106 @@ mod watch_remaining_tests {
         assert!(resolve_retry_targets(&store, Some("nope"), None).is_empty());
         assert!(resolve_retry_targets(&store, None, Some("nope")).is_empty());
     }
+
+    #[test]
+    fn watch_render_args_default_libx264_crf23_no_scale() {
+        let args = build_watch_render_args(
+            Path::new("in.mov"),
+            Path::new("out.mp4"),
+            &WatchRenderPreset::default(),
+        );
+        assert_eq!(
+            args,
+            vec![
+                "-y", "-nostdin", "-i", "in.mov", "-c:v", "libx264", "-crf", "23",
+                "-pix_fmt", "yuv420p", "-movflags", "+faststart", "out.mp4",
+            ]
+        );
+    }
+
+    #[test]
+    fn watch_render_args_scale_width_and_preset_crf() {
+        let preset = WatchRenderPreset {
+            width: Some(640),
+            height: None,
+            crf: Some(18),
+        };
+        let args = build_watch_render_args(Path::new("in.mov"), Path::new("out.mp4"), &preset);
+        assert!(args.iter().any(|a| a == "scale=640:-2"), "args: {args:?}");
+        assert!(args.iter().any(|a| a == "18"), "args: {args:?}");
+        // Both dimensions fixed -> exact scale; crf clamps to 51.
+        let preset = WatchRenderPreset {
+            width: Some(1280),
+            height: Some(720),
+            crf: Some(99),
+        };
+        let args = build_watch_render_args(Path::new("in.mov"), Path::new("out.mp4"), &preset);
+        assert!(args.iter().any(|a| a == "scale=1280:720"), "args: {args:?}");
+        assert!(args.iter().any(|a| a == "51"), "args: {args:?}");
+        assert!(watch_outcome_is_terminal("done") && watch_outcome_is_terminal("failed"));
+        assert!(!watch_outcome_is_terminal("seen") && !watch_outcome_is_terminal("baseline"));
+    }
+
+    #[test]
+    fn watch_patch_preset_and_output_passthrough() {
+        let parsed = parse_watch_patch(&serde_json::json!({
+            "preset": { "width": 640, "crf": 20 },
+            "output": "rendered"
+        }))
+        .expect("valid preset/output patch");
+        let mut folder = test_folder("f2", "export");
+        apply_watch_patch(&mut folder, &parsed);
+        let preset = folder.preset.expect("preset stored on folder");
+        assert_eq!(preset.width, Some(640));
+        assert_eq!(preset.crf, Some(20));
+        assert_eq!(folder.output.as_deref(), Some("rendered"));
+        // Bad preset shapes are rejected; empty output clears.
+        assert!(parse_watch_patch(&serde_json::json!({ "preset": { "width": "wide" } })).is_err());
+        assert!(parse_watch_patch(&serde_json::json!({ "preset": { "bitrate": 100 } })).is_err());
+        assert!(parse_watch_patch(&serde_json::json!({ "preset": 640 })).is_err());
+        let parsed = parse_watch_patch(&serde_json::json!({ "output": "" })).expect("clear output");
+        apply_watch_patch(&mut folder, &parsed);
+        assert_eq!(folder.output, None);
+    }
+
+    #[test]
+    fn watch_effective_preset_and_output_resolution() {
+        let mut folder = test_folder("f2", "export");
+        // Defaults: no preset, <folder>/output.
+        assert_eq!(watch_effective_preset(&folder, None), WatchRenderPreset::default());
+        assert_eq!(
+            watch_export_output_dir(&folder, None),
+            Path::new(&folder.path).join("output")
+        );
+        // Electron presetId/outputDir fall back when preset/output are unset.
+        folder.preset_id = Some("1080p-high".to_string());
+        folder.output_dir = Some(r"C:\elsewhere\out".to_string());
+        assert_eq!(watch_effective_preset(&folder, None).width, Some(1920));
+        assert_eq!(
+            watch_export_output_dir(&folder, None),
+            PathBuf::from(r"C:\elsewhere\out")
+        );
+        // Explicit preset/output win over the Electron spellings.
+        folder.preset = Some(WatchRenderPreset {
+            width: Some(320),
+            height: None,
+            crf: Some(28),
+        });
+        folder.output = Some("rel-out".to_string());
+        let effective = watch_effective_preset(&folder, None);
+        assert_eq!(effective.width, Some(320));
+        assert_eq!(effective.crf, Some(28));
+        assert_eq!(
+            watch_export_output_dir(&folder, None),
+            Path::new(&folder.path).join("rel-out")
+        );
+    }
 }
+
+
+
+
+
 
 
 

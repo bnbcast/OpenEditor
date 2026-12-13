@@ -18,7 +18,8 @@
 //! Command: `export_build_args(ctx: Value) -> Result<Vec<String>, String>`
 //! `ctx` is T21's `TauriFfmpegArgsContext` as sent by the frontend:
 //! `{ settings, project, outputPath, jobId, width, height, frameRate,
-//!    totalFrames, audioWavPath? }`. `project`/`jobId`/`totalFrames` are
+//!    totalFrames, audioWavPath?, captionSidecarPath?, captionLanguage? }`.
+//! `project`/`jobId`/`totalFrames` are
 //! accepted and unused (the pipe keys jobs by id, ffmpeg counts frames, and
 //! `TauriFFmpegBackend::start` rejects colour-managed/HDR before spawn;
 //! `settings.hdr`/`colorDepth` are re-checked here regardless).
@@ -35,8 +36,21 @@
 //! or vendor `encoderChoice`, Dolby `audioSettings.format` ac3/eac3, and
 //! parallel-segment windows sent WITHOUT a segment ctx (below). By
 //! construction this subset also has no hardware encoders, two-pass, smart
-//! render, raw-YUV420/HDR planar pipe input, embedded captions/chapters,
-//! spherical metadata, or broadcast fields.
+//! render, raw-YUV420/HDR planar pipe input, chapters, spherical metadata,
+//! or broadcast fields.
+//!
+//! EMBEDDED CAPTIONS (B4): when `ctx.captionSidecarPath` is present -- a
+//! temp `.srt` the frontend wrote for ONE embedded `subtitle` track in MP4
+//! (`TauriFFmpegBackend::prepareEmbeddedCaptions` rejects CEA-608, non-MP4
+//! and multi-track requests at `start`, so they never reach this builder) --
+//! the sidecar joins the inputs AFTER `pipe:0` and the optional mixdown WAV,
+//! and the output maps are pinned Electron-style (`captionMuxArgs`):
+//! `-map 0:v:0`, `-map <wav>:a:0` when there is a WAV, `-map <sidecar>:0`,
+//! `-c:s:0 mov_text` and `-metadata:s:s:0 language=<captionLanguage|und>`.
+//! Input indices are computed, not assumed: the sidecar is input 2 with
+//! audio and input 1 without. A sidecar in segment mode is rejected (a
+//! segment is a video-only MPEG-TS piece; embedding there would drop or
+//! duplicate the track) rather than ignored.
 //!
 //! SEGMENT MODE (T81): when `ctx.segment` is present --
 //! `{ sessionId?, index, startFrame, endFrame? }`, sent by
@@ -70,6 +84,7 @@
 //! | `threadQueueSize(w, h)` | same 512 MiB-budget clamp, 4..64 |
 //! | `-y` + rawvideo rgba pipe input | verbatim `-y -f rawvideo -pix_fmt rgba -s WxH -r FPS -thread_queue_size N -i pipe:0` |
 //! | `audioWavPath` (temp WAV, always present on Electron) | `-i ctx.audioWavPath` only when present/non-empty (video-only export otherwise) |
+//! | `captionInputs` (SRT -> mov_text, Electron `captionMuxArgs`) | `-i ctx.captionSidecarPath` when present/non-empty (whole-file MP4 only), then `-map 0:v:0` (+ `-map <wav>:a:0` with audio) `-map <sidecar>:0 -c:s:0 mov_text -metadata:s:s:0 language=<ctx.captionLanguage if 3 lowercase letters, else und>` |
 //! | `audioCodecFor` mp4 -> aac; `audioBitrateKbps` clamped 32..512 | `-c:a aac` (+ `-b:a Nk` when `audioSettings.bitrate` set), with an audio input only |
 //! | mp4 -> `-movflags +faststart`, no `-f` (`explicitMuxerArgs`) | verbatim (muxer inferred from the .mp4 output path) |
 //! | `-progress pipe:2` (`ExportJob` parses stderr) | `-progress pipe:2 -nostats` (`-nostats` is the Tauri addition: keeps stats chatter out of the progress stream) |
@@ -415,6 +430,37 @@ fn build_args(ctx: &Value) -> Result<Vec<String>, String> {
         Some(_) => return Err("ctx.audioWavPath must be a string when present".to_string()),
     };
 
+    // Optional embedded-caption sidecar (temp `.srt` for one `subtitle`
+    // track in MP4; see the module header). Parsed like the WAV above.
+    // A segment carrying one would silently drop it (segments are
+    // video-only MPEG-TS pieces), so refuse instead.
+    let caption_sidecar_path: Option<String> = match ctx.get("captionSidecarPath") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+        Some(Value::String(_)) => None,
+        Some(_) => {
+            return Err("ctx.captionSidecarPath must be a string when present".to_string())
+        }
+    };
+    if segment.is_some() && caption_sidecar_path.is_some() {
+        return Err(
+            "unsupported captionSidecarPath in segment mode yet: export_build_args builds \
+             video-only MPEG-TS segments; embedded captions belong to the whole-file MP4 export"
+                .to_string(),
+        );
+    }
+    // Sidecar language (Electron keeps a 3-letter code, else `und`).
+    let caption_language: String = match ctx.get("captionLanguage") {
+        None | Some(Value::Null) => "und".to_string(),
+        Some(Value::String(s))
+            if s.len() == 3 && s.bytes().all(|b| b.is_ascii_lowercase()) =>
+        {
+            s.clone()
+        }
+        Some(Value::String(_)) => "und".to_string(),
+        Some(_) => return Err("ctx.captionLanguage must be a string when present".to_string()),
+    };
+
     // --- Quality-mode tuning (Electron defaults: quality 80, mode balanced).
     let quality = f64_field(settings, "quality").unwrap_or(80.0);
     let crf = quality_to_crf(is_x265, quality);
@@ -466,6 +512,44 @@ fn build_args(ctx: &Value) -> Result<Vec<String>, String> {
             args.push("-i".to_string());
             args.push(wav.clone());
         }
+    }
+    // Embedded-caption sidecar as the next input (`pipe:0` is 0, the mixdown
+    // WAV is 1 when present, so the sidecar is 2 with audio and 1 without).
+    // Segment + sidecar was rejected above, so this is whole-file only.
+    let audio_input_index: Option<usize> =
+        if segment.is_none() && audio_wav_path.is_some() {
+            Some(1)
+        } else {
+            None
+        };
+    let caption_input_index: Option<usize> = caption_sidecar_path.as_ref().map(|_| {
+        if audio_input_index.is_some() {
+            2
+        } else {
+            1
+        }
+    });
+    if let Some(sidecar) = &caption_sidecar_path {
+        args.push("-i".to_string());
+        args.push(sidecar.clone());
+    }
+    // Pinned stream selection with captions (Electron `captionMuxArgs`):
+    // without it ffmpeg's default selection could skip the subtitle (or
+    // pick the wrong inputs once the sidecar shifted the numbering), which
+    // is exactly the silently-dropped-caption failure this fixes.
+    if let Some(sidecar_index) = caption_input_index {
+        args.push("-map".to_string());
+        args.push("0:v:0".to_string());
+        if let Some(audio_index) = audio_input_index {
+            args.push("-map".to_string());
+            args.push(format!("{audio_index}:a:0"));
+        }
+        args.push("-map".to_string());
+        args.push(format!("{sidecar_index}:0"));
+        args.push("-c:s:0".to_string());
+        args.push("mov_text".to_string());
+        args.push("-metadata:s:s:0".to_string());
+        args.push(format!("language={caption_language}"));
     }
     // SDR colour pipeline, verbatim: the canvas is sRGB, players read
     // untagged HD as BT.709, and ffmpeg's RGB->YUV default is BT.601.
@@ -757,6 +841,91 @@ mod tests {
         assert_eq!(segment_ts_offset(0, 30.0), "2.000000");
         assert_eq!(segment_ts_offset(180, 30.0), "8.000000");
         assert_eq!(segment_ts_offset(30000, 30000.0 / 1001.0), "1003.000000");
+    }
+
+    #[test]
+    fn caption_sidecar_with_audio_maps_input_2_as_mov_text() {
+        let mut ctx = base_ctx();
+        ctx["settings"]["captions"] = json!({
+            "tracks": [{ "captionTrackId": "", "burnIn": true, "sidecar": "none", "embedded": "subtitle" }]
+        });
+        ctx["captionSidecarPath"] = json!("/tmp/captions.srt");
+        ctx["captionLanguage"] = json!("eng");
+        let args = build_args(&ctx).expect("caption sidecar ctx builds");
+        // Inputs: pipe:0 (0), mixdown WAV (1), sidecar (2); maps pin all three.
+        assert!(pair(&args, "-i", "/tmp/captions.srt"));
+        let joined = args.join(" ");
+        assert!(
+            joined.contains(
+                "-map 0:v:0 -map 1:a:0 -map 2:0 -c:s:0 mov_text -metadata:s:s:0 language=eng"
+            ),
+            "{joined}"
+        );
+        // The sidecar input precedes the output options; output path stays last.
+        let sidecar_at = args
+            .iter()
+            .position(|a| a == "/tmp/captions.srt")
+            .expect("sidecar input present");
+        let encode_at = args
+            .iter()
+            .position(|a| a == "-c:v")
+            .expect("-c:v present");
+        assert!(sidecar_at < encode_at, "{joined}");
+        assert_eq!(args.last().map(String::as_str), Some("/tmp/out.mp4"));
+    }
+
+    #[test]
+    fn caption_sidecar_without_audio_maps_input_1_and_defaults_language_und() {
+        let mut ctx = base_ctx();
+        ctx["audioWavPath"] = Value::Null;
+        ctx["captionSidecarPath"] = json!("/tmp/captions.srt");
+        let args = build_args(&ctx).expect("video-only caption ctx builds");
+        let joined = args.join(" ");
+        // No WAV: the sidecar is input 1, and no audio map/codec is emitted.
+        assert!(
+            joined.contains("-map 0:v:0 -map 1:0 -c:s:0 mov_text -metadata:s:s:0 language=und"),
+            "{joined}"
+        );
+        assert!(!pair(&args, "-map", "2:0"), "{joined}");
+        assert!(!args.iter().any(|a| a == "-c:a"), "{joined}");
+    }
+
+    #[test]
+    fn caption_sidecar_bad_language_falls_back_to_und_and_bad_type_is_rejected() {
+        let mut ctx = base_ctx();
+        ctx["captionSidecarPath"] = json!("/tmp/captions.srt");
+        ctx["captionLanguage"] = json!("english");
+        let args = build_args(&ctx).expect("long language still builds");
+        assert!(pair(&args, "-metadata:s:s:0", "language=und"));
+
+        let mut ctx = base_ctx();
+        ctx["captionSidecarPath"] = json!(42);
+        let err = build_args(&ctx).expect_err("non-string sidecar must be rejected");
+        assert!(err.contains("ctx.captionSidecarPath must be a string"), "{err}");
+
+        let mut ctx = base_ctx();
+        ctx["captionSidecarPath"] = json!("/tmp/captions.srt");
+        ctx["captionLanguage"] = json!(42);
+        let err = build_args(&ctx).expect_err("non-string language must be rejected");
+        assert!(err.contains("ctx.captionLanguage must be a string"), "{err}");
+    }
+
+    #[test]
+    fn caption_sidecar_in_segment_mode_is_rejected_not_dropped() {
+        let mut ctx = segment_ctx();
+        ctx["captionSidecarPath"] = json!("/tmp/captions.srt");
+        let err = build_args(&ctx).expect_err("segment + sidecar must be rejected");
+        assert!(
+            err.contains("unsupported captionSidecarPath in segment mode yet"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn no_caption_sidecar_keeps_argv_without_maps() {
+        let args = build_args(&base_ctx()).expect("default ctx builds");
+        assert!(!args.iter().any(|a| a == "-map"), "{}", args.join(" "));
+        assert!(!args.iter().any(|a| a == "mov_text"), "{}", args.join(" "));
     }
 
     #[test]

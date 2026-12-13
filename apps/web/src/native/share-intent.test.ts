@@ -19,8 +19,13 @@ const mocks = vi.hoisted(() => ({
   createNewProject: vi.fn(),
   importMedia: vi.fn(),
   saveForReplacement: vi.fn(),
+  activateOpenedProject: vi.fn(),
+  parseProjectContent: vi.fn(),
+  withUserProjectCreation: vi.fn(),
+  skipOnboarding: vi.fn(),
   setSection: vi.fn(),
   toastError: vi.fn(),
+  toastInfo: vi.fn(),
   fetch: vi.fn(),
 }));
 
@@ -35,12 +40,22 @@ vi.mock("../stores/project-store", () => ({
 }));
 vi.mock("../services/project-replacement", () => ({
   saveCurrentProjectForReplacement: mocks.saveForReplacement,
+  activateOpenedProject: mocks.activateOpenedProject,
+}));
+vi.mock("../services/project-manager", () => ({
+  projectManager: { parseProjectContent: mocks.parseProjectContent },
+}));
+vi.mock("../components/onboarding/shell/project-intent", () => ({
+  withUserProjectCreation: mocks.withUserProjectCreation,
+}));
+vi.mock("../stores/onboarding-store", () => ({
+  useOnboardingStore: { getState: () => ({ skip: mocks.skipOnboarding }) },
 }));
 vi.mock("../stores/editor-workspace-store", () => ({
   useEditorWorkspaceStore: { getState: () => ({ setSection: mocks.setSection }) },
 }));
 vi.mock("../stores/notification-store", () => ({
-  toast: { error: mocks.toastError },
+  toast: { error: mocks.toastError, info: mocks.toastInfo },
 }));
 vi.mock("@openreel/i18n/translate", () => ({
   translateNow: (text: string) => text,
@@ -94,6 +109,12 @@ beforeEach(() => {
     mocks.projectState.id = "new-project";
   });
   mocks.importMedia.mockResolvedValue({ success: true });
+  mocks.parseProjectContent.mockResolvedValue({ id: "opened-project", name: "Film" });
+  mocks.activateOpenedProject.mockImplementation(async (...args: unknown[]) => {
+    const picked = args[0] as { project: { id: string } };
+    mocks.projectState.id = picked.project.id;
+  });
+  mocks.withUserProjectCreation.mockImplementation(async (fn: () => Promise<unknown>) => fn());
   mocks.fetch.mockResolvedValue({
     ok: true,
     status: 200,
@@ -140,6 +161,47 @@ describe("initShareIntents (Android share/open-with intake)", () => {
     const file = mocks.importMedia.mock.calls[0][0] as File;
     expect(file.name).toBe("clip.mp4");
     expect(file.type).toBe("video/mp4");
+    expect(mocks.toastError).not.toHaveBeenCalled();
+  });
+
+  it("opens a .oreel share as the project instead of importing it as media", async () => {
+    mocks.getPendingIntake.mockResolvedValue({
+      files: [{ path: "/cache/intake/film.oreel", name: "film.oreel", mime: "application/vnd.openreel.project+json" }],
+    });
+    await installShareIntents();
+
+    await vi.waitFor(() => expect(mocks.activateOpenedProject).toHaveBeenCalledTimes(1));
+    expect(mocks.fetch).toHaveBeenCalledWith("capacitor-file:/cache/intake/film.oreel");
+    // The fetched File's text is parsed as project content, then activated
+    // as the project (the services/open-files project entry) with no save
+    // target — the intake cache copy is not one.
+    expect(mocks.parseProjectContent).toHaveBeenCalledWith("media");
+    expect(mocks.activateOpenedProject).toHaveBeenCalledWith({
+      project: { id: "opened-project", name: "Film" },
+      fileHandle: null,
+    });
+    expect(mocks.withUserProjectCreation).toHaveBeenCalledTimes(1);
+    expect(mocks.skipOnboarding).toHaveBeenCalledWith("user");
+    expect(mocks.importMedia).not.toHaveBeenCalled();
+    expect(mocks.createNewProject).not.toHaveBeenCalled();
+    expect(window.location.hash).toBe("#/editor");
+    expect(mocks.toastError).not.toHaveBeenCalled();
+  });
+
+  it("imports media shared alongside a project into the opened project", async () => {
+    mocks.getPendingIntake.mockResolvedValue({
+      files: [
+        INTAKE_FILE,
+        { path: "/cache/intake/film.json", name: "film.json", mime: "application/json" },
+      ],
+    });
+    await installShareIntents();
+
+    await vi.waitFor(() => expect(mocks.importMedia).toHaveBeenCalledTimes(1));
+    expect(mocks.activateOpenedProject).toHaveBeenCalledTimes(1);
+    expect(mocks.createNewProject).not.toHaveBeenCalled();
+    const file = mocks.importMedia.mock.calls[0][0] as File;
+    expect(file.name).toBe("clip.mp4");
     expect(mocks.toastError).not.toHaveBeenCalled();
   });
 

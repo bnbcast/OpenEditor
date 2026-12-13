@@ -49,8 +49,9 @@
  *    and idempotent -- `segment-worker.ts` already called it to load the
  *    project snapshot) to learn the session `segmentDir`, then derives
  *    this segment's file with the T42 `Session::segment_path` naming
- *    (`segment-0000.ts`, or `.mov` for ProRes) -- the same path the future
- *    join step recomputes. Current Rust `export_segments_init` /
+ *    (`segment-0000.ts`, or `.mov` for ProRes) -- the same path Rust
+ *    `export_segments_join` (T76) recomputes from the session plan.
+ *    Current Rust `export_segments_init` /
  *    `export_segments_next` return neither `segmentDir` nor
  *    `segmentPath`, so when neither (nor a descriptor path) is present
  *    the segment encodes to a `fs.tempFilePath` temp file instead and
@@ -87,10 +88,15 @@
  * 6. `finalize()` ends the pipe input, waits for the ffmpeg exit event and
  *    verifies ffmpeg reported exactly `endFrame - startFrame` frames --
  *    the parity check of Electron's `SegmentSession.complete`, with its
- *    error message. Session-level completion/progress/done and the join
- *    itself are NOT here (Rust `export_segments` has no assemble step
- *    yet; see T42's gaps): `getSegmentOutputPath()` exposes the finished
- *    segment file for that future join step.
+ *    error message. Session-level completion/progress and the join
+ *    itself are NOT here: `finalize()` returns `void` per
+ *    `EncoderBackend`, and `getSegmentOutputPath()` exposes the finished
+ *    segment file at the session path `export_segments_join` (T76)
+ *    recomputes. That join exists in Rust and emits `done` on success,
+ *    but the Rust store still tracks no per-segment completion and
+ *    emits no `progress`, so it cannot verify `allComplete` -- it only
+ *    checks the planned segment files exist and trusts the caller to
+ *    join only finished segments.
  *
  * ## Range resolution in `start()`
  *
@@ -149,7 +155,9 @@
  * `smartRender: false`), no GPU/YUV readback, no embedded captions or
  * chapters (Electron muxes those at join time, not per segment), and no
  * per-segment progress reporting to the session (the Rust session store
- * has no progress/done events yet -- T42 gap, future join step).
+ * tracks no per-segment completion and emits no `progress` events --
+ * T42 gap; `export_segments_join`, T76, exists and emits `done` on
+ * success, but cannot verify every segment finished).
  *
  * The pipe job id is deterministic -- `tauri-segment-<sessionId>-<index>`
  * -- not the queue job id: `exportSegments.init` returns the queue job id
@@ -375,26 +383,28 @@ function listenTauriEvent(
       typeof internals?.invoke === "function" &&
       typeof internals.transformCallback === "function"
     ) {
+      // Capture the narrowed invoke: property-access narrowing does not
+      // survive into the closures below (TS2722 on `internals.invoke`).
+      const internalsInvoke = internals.invoke;
       let cancelled = false;
       let listenerId: number | undefined;
       const handlerId = internals.transformCallback(deliver);
-      internals
-        .invoke("plugin:event|listen", { event, handler: handlerId })
+      internalsInvoke("plugin:event|listen", { event, handler: handlerId })
         .then((id) => {
           listenerId = id as number;
           if (cancelled) {
-            internals
-              .invoke("plugin:event|unlisten", { event: id })
-              .catch(() => undefined);
+            internalsInvoke("plugin:event|unlisten", { event: id }).catch(
+              () => undefined,
+            );
           }
         })
         .catch(() => undefined);
       return () => {
         cancelled = true;
         if (listenerId !== undefined) {
-          internals
-            .invoke("plugin:event|unlisten", { event: listenerId })
-            .catch(() => undefined);
+          internalsInvoke("plugin:event|unlisten", { event: listenerId }).catch(
+            () => undefined,
+          );
         }
       };
     }
@@ -416,7 +426,8 @@ export class TauriSegmentBackend implements EncoderBackend {
   readonly normalizesProResToH264 = false;
   // Kept true for parity with the other native backends; in the video role
   // the engine renders no audio at all (`segmentWindow.role === "video"`),
-  // so no audio is ever mixed into this backend (it rejects it instead).
+  // so no audio is ever mixed into this backend in the worker role
+  // (direct-caller audio is buffered to a temp WAV instead; see header).
   readonly audioBeforeVideo = true;
   readonly supportsPipelining = true;
   // Frames drain inside ffmpeg stdin; finalize() waits for process exit,
@@ -654,7 +665,7 @@ export class TauriSegmentBackend implements EncoderBackend {
    */
   private async resolveRange(
     settings: VideoExportSettings,
-    sessions: NonNullable<Window["openreel"]>["exportSegments"],
+    sessions: NonNullable<NonNullable<Window["openreel"]>["exportSegments"]>,
   ): Promise<TauriSegmentRange> {
     const { index, startFrame, endFrame } = this.segment;
     const windowRange = settings.segmentWindow;
@@ -930,8 +941,8 @@ export class TauriSegmentBackend implements EncoderBackend {
       if (this.aborted) throw new Error("Tauri segment export cancelled");
       await this.frameChain;
       if (this.failed) throw this.failureError ?? new Error("Tauri segment export failed");
-      // Zero-frame edge: spawn already happened in start(); this only
-      // matters if a future refactor defers it. Kept for T21 parity.
+      // Zero-frame edge (spawn is deferred to closeAudio/first frame):
+      // spawn here so end/exit are real, as in T21.
       await this.ensureSpawned();
       if (this.failed) throw this.failureError ?? new Error("Tauri segment export failed");
       await this.invokeEndInput(this.jobId);
@@ -954,6 +965,9 @@ export class TauriSegmentBackend implements EncoderBackend {
           );
         }
       }
+      // Temp fallback only: move the finished segment to the session
+      // path when one is now known (see promoteTempSegmentIfPathKnown).
+      await this.promoteTempSegmentIfPathKnown();
       if (this.frameCount > 0) {
         console.info(
           `[export] tauri-segment index=${this.resolvedIndex} frames=${this.frameCount} ` +
@@ -965,6 +979,58 @@ export class TauriSegmentBackend implements EncoderBackend {
       this.cleanupListeners();
       this.releaseReadbackBuffers();
     }
+  }
+
+  /**
+   * Temp-fallback promotion: when the segment encoded to a
+   * `fs.tempFilePath` file because init/next exposed no
+   * segmentDir/segmentPath at start, re-pull `init` now and rename the
+   * finished file to the session segment path if one surfaces (a
+   * shell carrying the T81 init fields). No path yet = the temp file
+   * stays the segment output (`getSegmentOutputPath()`) and the join
+   * step must place it; renaming is attempted via direct `fs_rename`
+   * invoke (the bridge has no rename method), falling back to
+   * `fs_copy_file` for cross-device temps.
+   */
+  private async promoteTempSegmentIfPathKnown(): Promise<void> {
+    const temp = this.tempSegmentPath;
+    if (!temp || this.resolvedIndex === null) return;
+    const prores =
+      this.startSettings?.codec === "prores" || this.segmentOutputPath?.endsWith(".mov") === true;
+    let target =
+      segmentPathFromPayload(this.segment, this.resolvedIndex, prores) ??
+      (this.segmentDir ? tauriSegmentOutputPath(this.segmentDir, this.resolvedIndex, prores) : undefined);
+    if (!target) {
+      try {
+        const sessions = window.openreel?.exportSegments;
+        if (sessions) {
+          const init = await sessions.init(this.segment.sessionId);
+          target = segmentPathFromPayload(init, this.resolvedIndex, prores);
+        }
+      } catch {
+        target = undefined;
+      }
+    }
+    if (!target || target === temp) {
+      console.warn(
+        `[export] tauri-segment index=${this.resolvedIndex} has no session segment path ` +
+          `(export_segments_init/next expose no segmentDir/segmentPath); ` +
+          `finished segment left at temp path ${temp}`,
+      );
+      return;
+    }
+    try {
+      await tauriInvoke("fs_rename", { fromPath: temp, toPath: target });
+    } catch {
+      await tauriInvoke("fs_copy_file", { fromPath: temp, toPath: target });
+      try {
+        await window.openreel?.fs.releaseTemp?.(temp);
+      } catch {
+        // Temp copy orphaned in the temp dir; the segment itself is safe.
+      }
+    }
+    this.segmentOutputPath = target;
+    this.tempSegmentPath = null;
   }
 
   async abort(): Promise<void> {
@@ -1134,15 +1200,18 @@ export class TauriSegmentBackend implements EncoderBackend {
 /**
  * Factory for the integrator: a `TauriSegmentBackend` in a Tauri shell,
  * `null` everywhere else (Electron keeps `NativeFFmpegBackend` segment
- * mode, web never reaches a segment worker). Pass the descriptor the
- * worker pulled from `exportSegments.next` -- `{ sessionId, index }` at
- * the switch site documented in the file header -- plus optional
+ * mode, web never reaches a segment worker). Same shape as the Electron
+ * segment site it replaces: `resolveOutputPath` first (the worker
+ * passes the `() => "segment"` dummy; the session segment file replaces
+ * it in `start()`), then the descriptor the worker pulled from
+ * `exportSegments.next` -- `{ sessionId, index }` -- plus optional
  * progress/builder overrides.
  */
 export function createTauriSegmentBackendIfTauri(
-  segment: TauriSegmentDescriptor,
+  resolveOutputPath: () => string,
+  segment: { sessionId: string; index: number } & TauriSegmentDescriptor,
   options?: TauriSegmentBackendOptions,
-): TauriSegmentBackend | null {
+): EncoderBackend | null {
   if (!isTauriShell()) return null;
-  return new TauriSegmentBackend(segment, options ?? {});
+  return new TauriSegmentBackend(resolveOutputPath, segment, options ?? {});
 }

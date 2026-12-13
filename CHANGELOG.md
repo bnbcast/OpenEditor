@@ -2,6 +2,28 @@
 
 All notable changes to this fork are documented here.
 
+## [2.0.2] - 2026-12-14
+
+### Tauri (experimental)
+
+- **Tauri Rust shell (experimental):** parallel Tauri 2 shell in
+  `apps/desktop-tauri` with its own `tauri-v*` draft-release workflow.
+  Electron (`apps/desktop`) remains the canonical desktop app until Tauri
+  reaches parity; see `docs/TAURI_RELEASE.md`.
+
+### Android / mobile
+
+- **Android intake / export fixes:** share-intent intake, MediaStore export
+  save, and settings deep-link fixes, plus phone-shell fixes for larger
+  screens.
+- **Mobile sheet fixes:** fixes to the mobile sheets (queue/export delivery
+  and related phone UI).
+
+### Desktop (Electron)
+
+- **Lifecycle / mic / MCP fixes:** desktop lifecycle fail-open handling,
+  microphone permission fixes, and MCP shutdown fixes.
+
 ## [2.0.1] - 2026-12-13
 
 Fork release based on OpenReel v2.0.1 (upstream snapshot `Augani/openreel-video @ d6bbac4`, MIT), security-audited and hardened for self-hosted use.

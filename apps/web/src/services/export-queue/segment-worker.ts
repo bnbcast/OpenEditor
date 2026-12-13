@@ -68,16 +68,24 @@ export async function runSegmentWorker(sessionId: string, role: SegmentWorkerRol
     } else {
       for (let segment = await bridge.next(sessionId); segment; segment = await bridge.next(sessionId)) {
         const { index, startFrame, endFrame } = segment as { index: number; startFrame: number; endFrame: number };
-        // Tauri path wired (T81): createTauriSegmentBackendIfTauri accepts
-        // this site's segment descriptor ({ sessionId, index }), returns a
+        // Tauri path wired (T81): createTauriSegmentBackendIfTauri(resolve, segment)
+        // takes this site's resolve dummy (() => "segment") and segment
+        // descriptor ({ sessionId, index }), returns a
         // TauriSegmentBackend in the Tauri shell and null elsewhere, so
         // Electron keeps NativeFFmpegBackend segment mode. Join/assemble
-        // is still pending in Rust (export_segments has no assemble step
-        // yet); the finished segment file is exposed via
-        // TauriSegmentBackend.getSegmentOutputPath() for that future join.
+        // exists in Rust (`export_segments_join`, T76, registered in
+        // lib.rs): it concatenates the planned segment files with
+        // audio.wav and emits "done" on success. Still missing: Rust
+        // per-segment completion/progress tracking (no "progress"
+        // events; it only checks the planned segment files exist) and
+        // a TS caller for exportSegments.join() -- no caller in
+        // apps/web/src invokes it yet; parallel-segment-export.ts waits for
+        // the "done" event. The finished segment file is exposed via
+        // TauriSegmentBackend.getSegmentOutputPath() at the session
+        // path the join recomputes.
         setEncoderBackendFactory(
           () =>
-            createTauriSegmentBackendIfTauri({ sessionId, index }) ??
+            createTauriSegmentBackendIfTauri(() => "segment", { sessionId, index }) ??
             new NativeFFmpegBackend(() => "segment", { sessionId, index }),
         );
         await renderOnce(project, { ...base, segmentWindow: { startFrame, endFrame, role: "video" } });

@@ -77,7 +77,14 @@ const PRESET_DIMENSIONS: Record<string, SocialMediaCategory> = {
 function App() {
   const activeModal = useUIStore((state) => state.activeModal);
   const closeModal = useUIStore((state) => state.closeModal);
-  const skipWelcomeScreen = useUIStore((state) => state.skipWelcomeScreen);
+  // "Skip on startup" applies from startup, not mid-session: freeze the
+  // persisted value (openreel-ui-preferences, rehydrated synchronously by
+  // zustand/persist before first render) at mount. Gating on the live value
+  // unmounted WelcomeScreen — and its switch — the instant the user toggled
+  // it on, so aria-checked read null and the choice could not be undone.
+  const [skipWelcomeOnStartup] = useState(
+    () => useUIStore.getState().skipWelcomeScreen === true,
+  );
   const openSearchModal = useUIStore((state) => state.openModal);
   const sceneDetectionClipId = useSceneDetectionDialogStore((state) => state.clipId);
   const [hasOpenedScriptView, setHasOpenedScriptView] = useState(false);
@@ -104,7 +111,7 @@ function App() {
   const showWelcome =
     route === "templates" ||
     route === "recent" ||
-    (route === "welcome" && (!skipWelcomeScreen || onboardingBandOpen));
+    (route === "welcome" && (!skipWelcomeOnStartup || onboardingBandOpen));
   const isSharePage = route === "share" && params.shareId;
 
   useEffect(() => {

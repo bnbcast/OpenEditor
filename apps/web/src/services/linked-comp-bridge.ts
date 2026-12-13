@@ -11,8 +11,10 @@ import {
  * Desktop (Electron): the main process opens the window and relays messages over IPC
  * (`window.openreel.linkedComp`), so the edit reaches the main window's stores
  * through the same bridge as every other desktop feature.
- * Tauri: the Rust shell opens the window, but it has no relay hub, so messages go
- * over a BroadcastChannel between the same-origin Tauri webviews instead.
+ * Tauri: the Rust shell opens the window and now has a relay hub
+ * (`windows_aux.rs` `linked_comp_post`), but messages primarily go over a
+ * BroadcastChannel between the same-origin Tauri webviews (T30); the Rust
+ * hub is only the fallback when BroadcastChannel is unavailable or throws.
  * Web: a second browser window of the same origin, talking over a BroadcastChannel.
  */
 export interface LinkedCompTransport {
@@ -98,10 +100,35 @@ function tauriTransport(bridge: NonNullable<NonNullable<Window["openreel"]>["lin
         return broadcast.open(compositionId);
       }
     },
-    // No Rust relay hub exists under Tauri, so post/subscribe use the BroadcastChannel
-    // shared by every same-origin webview (tauri://localhost), exactly like the web path.
-    post: (message) => broadcast.post(message),
-    subscribe: (listener) => broadcast.subscribe(listener),
+    // BroadcastChannel stays primary (T30): it is shared by every same-origin
+    // webview (tauri://localhost), exactly like the web path. The Rust hub is
+    // the Electron-parity fallback only — post/subscribe go through the
+    // bridge (`linked_comp_post` in windows_aux.rs, via tauri-bridge.ts)
+    // when BroadcastChannel is unavailable or its post/subscribe throws.
+    post: (message) => {
+      if (typeof BroadcastChannel === "undefined") {
+        bridge.post(message);
+        return;
+      }
+      try {
+        broadcast.post(message);
+      } catch {
+        bridge.post(message);
+      }
+    },
+    subscribe: (listener) => {
+      const viaBridge = (): (() => void) =>
+        bridge.onMessage((raw) => {
+          const message = parseLinkedCompMessage(raw);
+          if (message) listener(message);
+        });
+      if (typeof BroadcastChannel === "undefined") return viaBridge();
+      try {
+        return broadcast.subscribe(listener);
+      } catch {
+        return viaBridge();
+      }
+    },
   };
 }
 

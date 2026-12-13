@@ -23,11 +23,12 @@
 //! exportSegments.start(args)                      export_segments_start         flat args object (below)                    { sessionId, jobId, encoder, totalFrames, frameRate, workers, segmentDir, audioWavPath }
 //! exportSegments.init(sessionId)                  export_segments_init          { sessionId }                               { sessionId, jobId, settings, totalFrames, frameRate, segmentDir, audioWavPath, prores }
 //! exportSegments.next(sessionId)                  export_segments_next          { sessionId }                               { index, startFrame, endFrame } | null
+//! (no bridge method yet)                          export_segments_complete_segment { sessionId, index }                    { sessionId, index, completed, total } (emits a "progress" event, see below)
 //! exportSegments.writeAudioChunk(id, chunk, pos)  export_segments_audio_chunk   { sessionId, chunk, position }              void
 //! exportSegments.finishAudio(sessionId)           export_segments_audio_finish  { sessionId }                               { sessionId, jobId, path, audioWavPath }
 //! exportSegments.fail(sessionId, message)         export_segments_fail          { sessionId, message }                      void (emits an "error" event, see below)
 //! exportSegments.cancel(sessionId)                export_segments_cancel        { sessionId }                               void
-//! exportSegments.join(sessionId, outputPath)      export_segments_join          { sessionId, outputPath }                   { sessionId, jobId, outputPath, output, path, inputCount, hasAudio, code, stderrTail } (emits a "done" event on success; NOT YET in the shim — see Registration note)
+//! exportSegments.join(sessionId, outputPath)      export_segments_join          { sessionId, outputPath }                   { sessionId, jobId, outputPath, output, path, inputCount, hasAudio, code, stderrTail } (emits a "done" event on success)
 //! exportSegments.onEvent(cb)                      (event, no command)           -                                           listens on "openreel:exportSegments:event"
 //! ```
 //!
@@ -64,6 +65,7 @@
 //! commands::export_segments::export_segments_start,
 //! commands::export_segments::export_segments_init,
 //! commands::export_segments::export_segments_next,
+//! commands::export_segments::export_segments_complete_segment,
 //! commands::export_segments::export_segments_audio_chunk,
 //! commands::export_segments::export_segments_audio_finish,
 //! commands::export_segments::export_segments_fail,
@@ -71,18 +73,14 @@
 //! commands::export_segments::export_segments_join,
 //! ```
 //!
-//! INTEGRATOR NOTE (T76, for T74 — T76 edited ONLY this file and did NOT
-//! touch `lib.rs` / `commands/mod.rs` / the shim, which may race): if the
-//! `export_segments_*` lines above are not yet registered, add the whole
-//! block (`pub mod export_segments;` may also still be missing from
-//! `commands/mod.rs`); if they are, add ONLY the one
-//! `export_segments_join` line (dedupe). The tauri-bridge shim
-//! (`apps/web/src/desktop/tauri-bridge.ts`, `exportSegments` — verified
-//! T76: start/cancel/init/next/writeAudioChunk/finishAudio/fail/onEvent,
-//! NO join method, and none in `global.d.ts` either) also needs, when its
-//! owner lands:
-//! `join: (sessionId: string, outputPath: string) =>
-//! inv("export_segments_join", { sessionId, outputPath }),`
+//! INTEGRATOR NOTE (verified T155; `complete_segment` added T251): this block has landed — `lib.rs`
+//! manages `ExportSegmentsState` and registers all nine commands
+//! including `export_segments_join` and (T251) `export_segments_complete_segment`, and the tauri-bridge shim exposes
+//! `exportSegments.join(sessionIdOrArgs, outputPath?)` ->
+//! `invokeOrUnavailable("export_segments_join", { sessionId, outputPath })`.
+//! (The shim comment above its `join` still says no command exists yet;
+//! stale comment only — the invoke itself is live.) No further
+//! registration is needed; dedupe if a later merge re-adds the line.
 //!
 //! ## Semantics ported from Electron
 //!
@@ -127,8 +125,18 @@
 //!   sample rate from `settings.audioSettings` / `start.audio*`, defaults
 //!   2ch/48kHz) by streaming the raw file behind the new header. It never
 //!   prepends a second header in front of a worker-written one.
+//! - Completion (`export_segments_complete_segment`, T251): a finished
+//!   worker reports its segment `index`; the index is recorded in
+//!   `Session.completed` (validated against the plan when one exists)
+//!   and a `{ sessionId, type: "progress", completed, total }` event is
+//!   emitted on `openreel:exportSegments:event` (`total` = planned
+//!   segment count, 0 for a plan-less session).
 //! - Join (`export_segments_join`, T76): snapshots the session under the
-//!   lock (rejecting a concurrent join via `Session.joining`), resolves
+//!   lock (rejecting a concurrent join via `Session.joining`; for a
+//!   session with a segment plan, also rejecting unless `completed`
+//!   holds every planned index — `not all segments complete: X/Y`,
+//!   checked before `joining` is set so the caller can finish the rest
+//!   and retry; plan-less dir-scan sessions skip this gate), resolves
 //!   the output from the `outputPath` arg falling back to
 //!   `start.outputPath`, requires every planned segment file
 //!   (`Session::segment_path`, sorted by index; a dir scan of
@@ -183,12 +191,13 @@
 //!   Electron's `SOFTWARE_FALLBACK`) — unverified against the installed
 //!   ffmpeg, and the hardware-encoder worker cap is not applied. It is
 //!   only used by callers as a display fallback for the done event.
-//! - No segment completion / progress: nothing here tracks per-segment
-//!   frame counts (`SegmentSession.complete` exactness) or emits
-//!   `progress` (Electron `maybeAssemble`'s intermediate phases). The
-//!   join (`export_segments_join`, T76) therefore cannot verify
-//!   `allComplete` and trusts the caller to join only finished segments.
-//!   It also carries none of Electron `buildAssembleArgs`'s extras
+//! - Segment completion is caller-reported (T251), not verified here:
+//!   `export_segments_complete_segment` records finished indices and
+//!   emits `progress`, and the join gates on it, but Rust still does not
+//!   check per-segment frame counts (`SegmentSession.complete`
+//!   exactness — the Tauri segment backend verifies the count locally
+//!   before reporting) and emits no Electron-style intermediate
+//!   `progress` phases (`framesDone`/`phase`). It also carries none of Electron `buildAssembleArgs`'s extras
 //!   (chapters, `hvc1` tag, `-video_track_timescale`, clamped audio
 //!   bitrate, smart-audio copy) and stream-copies audio (`-c:a copy`)
 //!   instead of Electron's AAC/`pcm_s24le` encode — PCM WAV copied into
@@ -213,7 +222,7 @@
 
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
@@ -289,6 +298,10 @@ pub struct Session {
     pub prores: bool,
     /// Cursor into `segments` for `next` (`SegmentSession.nextIndex`).
     pub next_index: usize,
+    /// Segment indices reported finished via
+    /// `export_segments_complete_segment` (T251). The join requires
+    /// this to hold every planned index when a plan exists.
+    pub completed: BTreeSet<usize>,
     /// Scratch directory holding the audio WAV and (future) segments.
     pub segment_dir: PathBuf,
     /// `<segment_dir>/audio.wav`, written by the audio worker.
@@ -434,6 +447,31 @@ pub struct ExportSegmentsJoinResult {
     pub stderr_tail: String,
 }
 
+/// Result of `export_segments_complete_segment` (T251): the segment
+/// just marked, plus the running completion counts the `progress`
+/// event carries (`completed` of `total` planned segments).
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportSegmentsCompleteSegmentResult {
+    pub session_id: String,
+    pub index: usize,
+    pub completed: usize,
+    pub total: usize,
+}
+
+/// Payload of the `progress` variant of
+/// `openreel:exportSegments:event` (T251): per-segment completion
+/// counts, emitted by `export_segments_complete_segment`.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportSegmentsProgressEvent {
+    session_id: String,
+    #[serde(rename = "type")]
+    event_type: String,
+    completed: usize,
+    total: usize,
+}
+
 /// Payload of the `done` variant of `openreel:exportSegments:event`
 /// (Electron `SegmentEvent::done`, emitted by `maybeAssemble`), plus
 /// the joined `outputPath` for Tauri callers.
@@ -499,6 +537,34 @@ fn resolve_session_id(
         }
     }
     Err(format!("{command}: sessionId is required"))
+}
+
+/// Planned segment indices as the `usize` set `Session.completed`
+/// holds (plan indices are positional, so the cast cannot wrap).
+fn planned_segment_indices(segments: &[ExportSegment]) -> BTreeSet<usize> {
+    segments
+        .iter()
+        .map(|segment| segment.index as usize)
+        .collect()
+}
+
+/// Join gate (T251): `Some(error)` unless every planned index is in
+/// `completed`. A plan-less session (dir-scan fallback) always passes.
+fn incomplete_segments_error(
+    completed: &BTreeSet<usize>,
+    segments: &[ExportSegment],
+) -> Option<String> {
+    if segments.is_empty() {
+        return None;
+    }
+    let planned = planned_segment_indices(segments);
+    if completed == &planned {
+        None
+    } else {
+        let done = completed.intersection(&planned).count();
+        let total = planned.len();
+        Some(format!("not all segments complete: {done}/{total}"))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1112,6 +1178,7 @@ pub async fn export_segments_start(
             output_path,
             prores,
             next_index: 0,
+            completed: BTreeSet::new(),
             segment_dir,
             audio_wav_path,
             audio_writer: None,
@@ -1233,6 +1300,69 @@ pub async fn export_segments_next(
         session.next_index += 1;
     }
     Ok(segment)
+}
+
+/// `exportSegments.completeSegment(sessionId, index)` (no bridge
+/// method yet — TauriSegmentBackend invokes this command directly,
+/// T251) — a worker whose segment ffmpeg exited 0 with the exact
+/// expected frame count reports the segment finished. Records the
+/// index in `Session.completed` and emits a `progress` event
+/// (`{ sessionId, type: "progress", completed, total }`). Idempotent:
+/// re-reporting an index re-emits the current counts. With a plan,
+/// an unplanned index is rejected; a plan-less session accepts any
+/// index (its join gate is skipped anyway).
+#[tauri::command]
+pub async fn export_segments_complete_segment(
+    app: AppHandle,
+    state: State<'_, ExportSegmentsState>,
+    session_id: Option<String>,
+    job_id: Option<String>,
+    index: Option<usize>,
+) -> Result<ExportSegmentsCompleteSegmentResult, String> {
+    let session_id =
+        resolve_session_id("export_segments_complete_segment", session_id, job_id)?;
+    let index = index
+        .ok_or_else(|| "export_segments_complete_segment: index is required".to_string())?;
+    let (completed, total) = {
+        let mut sessions = lock(&state.sessions);
+        let session = sessions
+            .get_mut(&session_id)
+            .filter(|session| !session.settled && !session.cancelled)
+            .ok_or_else(|| NOT_RUNNING_MESSAGE.to_string())?;
+        if !session.segments.is_empty()
+            && !planned_segment_indices(&session.segments).contains(&index)
+        {
+            return Err(format!(
+                "export_segments_complete_segment: segment {index} is not in the plan for session {session_id}"
+            ));
+        }
+        session.completed.insert(index);
+        let total = session.segments.len();
+        let completed = if total > 0 {
+            session
+                .completed
+                .intersection(&planned_segment_indices(&session.segments))
+                .count()
+        } else {
+            session.completed.len()
+        };
+        (completed, total)
+    };
+    let _ = app.emit(
+        EXPORT_SEGMENTS_EVENT,
+        ExportSegmentsProgressEvent {
+            session_id: session_id.clone(),
+            event_type: "progress".to_string(),
+            completed,
+            total,
+        },
+    );
+    Ok(ExportSegmentsCompleteSegmentResult {
+        session_id,
+        index,
+        completed,
+        total,
+    })
 }
 
 /// `exportSegments.writeAudioChunk(sessionId, chunk, position)` —
@@ -1827,6 +1957,13 @@ pub async fn export_segments_join(
             return Err(format!(
                 "export_segments_join: a join for session {session_id} is already running"
             ));
+        }
+        // T251: with a plan, every planned segment must have been
+        // reported complete (plan-less dir-scan sessions skip this).
+        // Checked before `joining` is set so the caller can finish the
+        // remaining segments and retry the join.
+        if let Some(error) = incomplete_segments_error(&session.completed, &session.segments) {
+            return Err(error);
         }
         let resolved_output = output_path
             .filter(|value| !value.trim().is_empty())

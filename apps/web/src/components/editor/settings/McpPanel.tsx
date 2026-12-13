@@ -7,7 +7,7 @@ import { Button } from "@openreel/ui";
 import { useSettingsStore } from "../../../stores/settings-store";
 import { toast } from "../../../stores/notification-store";
 import { ConnectSnippets, copyText } from "../../onboarding/agent/ConnectSnippets";
-import { connectionLabel, useMcpConnection } from "../../onboarding/agent/mcp-connect";
+import { connectionLabel, normalizeTestConnectionResult, useMcpConnection } from "../../onboarding/agent/mcp-connect";
 import type { OpenReelMcpPolicy } from "../../../types/global";
 import { useT } from "@openreel/i18n/react";
 import { translateNow } from "@openreel/i18n/translate";
@@ -187,7 +187,7 @@ export const McpPanel: React.FC = () => {
     if (!bridge) return;
     setTesting(true);
     try {
-      const result = await bridge.testConnection();
+      const result = normalizeTestConnectionResult(await bridge.testConnection());
       if (result.ok) {
         setToolCount(result.toolCount ?? 0);
         toast.success(

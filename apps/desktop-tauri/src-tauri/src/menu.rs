@@ -318,7 +318,8 @@ pub fn build_menu_with_labels(
 #[tauri::command]
 pub fn menu_set_labels(app: AppHandle, labels: MenuLabels) -> Result<(), String> {
     let menu = build_menu_with_labels(&app, Some(&labels)).map_err(|e| e.to_string())?;
-    app.set_menu(menu).map_err(|e| e.to_string())
+    // `set_menu` returns the previous menu (`Result<Option<Menu<R>>>`); discard it.
+    app.set_menu(menu).map(|_| ()).map_err(|e| e.to_string())
 }
 
 /// Handle a clicked menu item id (from `Builder::on_menu_event`).

@@ -1,8 +1,13 @@
 import { cleanupTempOnQuit, sweepStaleTemp } from "./temp-dir";
 import { warmEncoderProbe } from "./sidecar/encoder-probe";
 import { nativeDecodeService } from "./decode/native-decode";
-import { app, BrowserWindow, ipcMain, screen, shell, type IpcMainInvokeEvent } from "electron";
-import { initialWindowBounds } from "./window-bounds";
+import { app, BrowserWindow, dialog, ipcMain, screen, shell, type IpcMainInvokeEvent } from "electron";
+import {
+  attachWindowStatePersistence,
+  loadWindowState,
+  resolveWindowBounds,
+  windowStateFilePath,
+} from "./window-bounds";
 import path from "node:path";
 import { tmpdir } from "node:os";
 import { z } from "zod";
@@ -60,7 +65,7 @@ import { noteOpenProjectFile } from "./mcp/policy";
 import { getEditorWindow, registerEditorWindow, setEditorWindowFactory } from "./mcp/editor-window";
 import { getMcpClientStatus } from "./mcp/client-tracker";
 import { installApplicationMenu, sendMenuAction } from "./app-menu";
-import { readLanguageState, setCurrentLocale, writeLanguagePreference } from "./language-state";
+import { nativeT, readLanguageState, setCurrentLocale, writeLanguagePreference } from "./language-state";
 import { loadDictionary } from "@openreel/i18n/translate";
 import { OpenFileRouter } from "./open-files";
 import { attachUnsavedGuard, markQuitting } from "./lifecycle";
@@ -251,8 +256,16 @@ async function logGpuStatus(): Promise<void> {
 function createWindow(options: { hidden?: boolean } = {}): BrowserWindow {
   const hidden = options.hidden === true;
   const isMac = process.platform === "darwin";
-  // Open filling the work area of the display under the pointer (not macOS full screen).
-  const bounds = initialWindowBounds(screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea);
+  // Restore the previous session's bounds/maximized state when it still intersects a connected
+  // display; otherwise open filling the work area of the display under the pointer (not macOS full screen).
+  const workArea = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
+  const windowStateFile = windowStateFilePath(app.getPath("userData"));
+  const savedBounds = resolveWindowBounds(
+    loadWindowState(windowStateFile),
+    screen.getAllDisplays().map((display) => display.bounds),
+    workArea,
+  );
+  const { maximized: savedMaximized, ...bounds } = savedBounds;
   const win = new BrowserWindow({
     ...bounds,
     show: false,
@@ -282,6 +295,11 @@ function createWindow(options: { hidden?: boolean } = {}): BrowserWindow {
     },
   });
   mark("createWindow");
+  // Saved bounds went in as constructor options above; apply the maximized flag now, before the
+  // window is first shown, and persist later geometry changes (debounced; never-shown hidden
+  // MCP windows are skipped inside attachWindowStatePersistence).
+  if (savedMaximized && !win.isDestroyed()) win.maximize();
+  attachWindowStatePersistence(win, windowStateFile);
   // Show once the first paint is ready; fall back after 3 s so a missed event
   // can never leave the app invisible.
   let shown = false;
@@ -314,6 +332,70 @@ function createWindow(options: { hidden?: boolean } = {}): BrowserWindow {
     if (quitRequested && editorWindows.size === 0) destroyAuxiliaryWindows();
   });
   win.webContents.once("did-finish-load", () => mark("did-finish-load"));
+  // A failed main-frame load or a dead renderer must not leave a blank window:
+  // offer Reload (and Quit for a load failure) instead. -3 (ERR_ABORTED) is a
+  // navigation this process superseded (redirect/reload), not a failure. The
+  // 3 s ready-to-show fallback above is unchanged, so the window is visible
+  // for this dialog even when ready-to-show never fires. Renderer-gone is
+  // already logged app-wide by crash-reporter.ts; this adds the recovery UI.
+  let failureDialogOpen = false;
+  win.webContents.on(
+    "did-fail-load",
+    (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+      if (!isMainFrame || errorCode === -3 || failureDialogOpen || win.isDestroyed()) return;
+      failureDialogOpen = true;
+      reportError({
+        type: "did-fail-load",
+        source: "main",
+        message: `${errorDescription} (${errorCode})`,
+        context: { validatedURL, isMainFrame },
+      });
+      void (async () => {
+        try {
+          const { response } = await dialog.showMessageBox(win, {
+            type: "error",
+            buttons: [nativeT("Reload"), nativeT("Quit")],
+            defaultId: 0,
+            cancelId: 0,
+            noLink: true,
+            title: nativeT("Failed to load"),
+            message: nativeT("OpenReel could not load the editor."),
+            detail: `${errorDescription} (${errorCode}): ${validatedURL}`,
+          });
+          if (win.isDestroyed()) return;
+          if (response === 1) app.quit();
+          else win.reload();
+        } catch (error) {
+          console.error("[main] load-failure dialog failed:", error);
+        } finally {
+          failureDialogOpen = false;
+        }
+      })();
+    },
+  );
+  win.webContents.on("render-process-gone", (_event, details) => {
+    if (failureDialogOpen || win.isDestroyed()) return;
+    failureDialogOpen = true;
+    void (async () => {
+      try {
+        const { response } = await dialog.showMessageBox(win, {
+          type: "error",
+          buttons: [nativeT("Reload")],
+          defaultId: 0,
+          cancelId: 0,
+          noLink: true,
+          title: nativeT("Editor stopped"),
+          message: nativeT("The editor stopped unexpectedly."),
+          detail: `${details.reason} (exitCode ${details.exitCode})`,
+        });
+        if (response === 0 && !win.isDestroyed()) win.reload();
+      } catch (error) {
+        console.error("[main] render-process-gone dialog failed:", error);
+      } finally {
+        failureDialogOpen = false;
+      }
+    })();
+  });
   registerEditorWindow(win);
   win.webContents.on("did-start-loading", () => openFiles.rendererLoading());
   attachUnsavedGuard(win);

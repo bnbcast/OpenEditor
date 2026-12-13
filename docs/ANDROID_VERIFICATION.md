@@ -171,9 +171,9 @@ a feature with no manual row filled is **not verified**, whatever CI says.
 
 | Date | Build (artifact name + SHA256SUMS entry) | Device / Android / WebView version | Tester | Gate (Playwright) | Import | Timeline touch | Captions | Export/share | Save/reopen | Back button | Offline launch | Notes / findings |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 2026-12-13 | `openreel-android-2.0.1-release.apk` (SHA256 `017cccc9…05 4ac` matches `SHA256SUMS.txt` in release `android-v2.0.1`); debug dispatch artifact `android-debug-2.0.1` | Pixel 7 emulation (Playwright, screenshot audit S02/S04); Android emulator API 36, Pixel 7 profile (CI run 49123995145) | Automated (local + CI) | PASS — local prod-bundle run: Capacitor-stub bypass shows `MobileProjectHome`, plain Android UA still blocked (2/2); S02 PASS screenshots (mobile home/templates/learn/detail/search, `ci-logs/screenshot-audit/02-mobile-home/`, 8 PNGs — emulation only, not a device pass) | MANUAL-ONLY (system picker unproven; S02 menu screenshot is not an import) | FAIL (defect, screenshot) + MANUAL-ONLY on device — S04 landscape dock overflow in `04-mobile-landscape/01-landscape.png` (pre-fix evidence); S03 mobile editor BLOCKED (dist-e2e rerun pending; partial `run1/` PNGs only, see evidence table below) | BLOCKED + MANUAL-ONLY — S14 has 0 PNGs present (attempts failed before useful capture); dist-e2e rerun pending, on-device captions unproven | BLOCKED + MANUAL-ONLY — S16 partial PNGs present but tests failed (see evidence table); dist-e2e rerun pending, signed APK builds but encode/share on device unproven | MANUAL-ONLY | MANUAL-ONLY (unit tests pass; device gesture unproven) | MANUAL-ONLY | APK verified structurally: 1,863 entries, `assets/public` 894 files, `APK Sig Block 42` present, appId `video.openeditor.android` + version `2.0.1` in manifest. CI dispatch + signed tag builds SUCCESS. Emulator install/launch VERIFIED: run 49123995145 SUCCESS (API 36, Pixel 7 profile), artifact `android-emulator-evidence-android-v2.0.1` — screenshot shows MobileProjectHome rendered (Projects/New project/Record/AI edit/Templates/Drafts, bottom nav), logcat has no FATAL/AndroidRuntime. Screenshot audit 2026-12-13 (emulation, `ci-logs/screenshot-audit/`): S02 PASS screenshots; S04 FAIL defect (landscape dock overflow, F6 CSS fix in tree — pending device/emulator re-verify); S03/S14/S16 BLOCKED (dist-e2e rerun pending; partial PNGs inventoried below — not PASS). F3 redundant-format-card fix also in tree, pending re-verify. No feature below marked PASS on device evidence alone. |
+| 2026-12-13 | `openreel-android-2.0.1-release.apk` (SHA256 `017cccc9…05 4ac` matches `SHA256SUMS.txt` in release `android-v2.0.1`); debug dispatch artifact `android-debug-2.0.1` | Pixel 7 emulation (Playwright, screenshot audit S02/S04); Android emulator API 36, Pixel 7 profile (CI run 49123995145) | Automated (local + CI) | PASS — local prod-bundle run: Capacitor-stub bypass shows `MobileProjectHome`, plain Android UA still blocked (2/2); S02 PASS screenshots (mobile home/templates/learn/detail/search, `ci-logs/screenshot-audit/02-mobile-home/`, 8 PNGs — emulation only, not a device pass) | MANUAL-ONLY (system picker unproven; S02 menu screenshot is not an import) | PASS in emulation (S03 run2, 28/0) + MANUAL-ONLY on device — S03 mobile editor PASS 28/0 (`03-mobile-editor/run2.log`, 4 tests passed; per-tool report 28 PASS / 0 FAIL) with first-run tour defect (T61) and All tools sheet defect (T62) fixed — verified in that emulation run, pending device re-verify (dev runs T122); S04 landscape dock FAIL on pre-fix screenshot `04-mobile-landscape/01-landscape.png` (F6 fixed in source, rerun T121 pending; T109 menu/ruler fixes also in source, pending re-verify) — see evidence table below | FAIL + MANUAL-ONLY — S14 FAIL: AI sheet translate leak (`14-mobile-ai-captions/01-ai-sheet.png`, sheet shifted/clipped with underlying editor leaking through) — T62 fix in source, dev rerun T132 pending re-verify; on-device captions unproven | FAIL + MANUAL-ONLY — S16 FAIL: 720p button outside viewport (`16-export-mobile-queue/`; tap timed out "element is outside of the viewport", queue panel not found in earlier rerun) — T64 footer+scroll fix in source, rerun T123 pending re-verify; T198 queue entry added; signed APK builds but encode/share on device unproven | MANUAL-ONLY | MANUAL-ONLY (unit tests pass; device gesture unproven) | MANUAL-ONLY | APK verified structurally: 1,863 entries, `assets/public` 894 files, `APK Sig Block 42` present, appId `video.openeditor.android` + version `2.0.1` in manifest. CI dispatch + signed tag builds SUCCESS. Emulator install/launch VERIFIED: run 49123995145 SUCCESS (API 36, Pixel 7 profile), artifact `android-emulator-evidence-android-v2.0.1` — screenshot shows MobileProjectHome rendered (Projects/New project/Record/AI edit/Templates/Drafts, bottom nav), logcat has no FATAL/AndroidRuntime. Screenshot audit 2026-12-13 (emulation, `ci-logs/screenshot-audit/`; updated T259): S02 PASS screenshots; S03 PASS 28/0 in run2 (tour T61 + AllTools T62 fixed and verified in that emulation run — pending device re-verify, dev runs T122); S04 FAIL landscape dock overflow on pre-fix capture (F6 fixed in source, rerun T121 pending; T109 menu/ruler fixes in source, pending re-verify); S14 FAIL AI sheet translate leak (T62 fix in source, dev rerun T132 pending); S16 FAIL 720p outside viewport (T64 footer+scroll fix in source, rerun T123 pending; T198 queue entry added); S01 FAIL Esc/skip on welcome (T191/T192 fixes in source, rerun T196 pending). F3 redundant-format-card fix also in tree, pending re-verify. "Fixed in source" = present in source, **not** verified until its named rerun passes; only S03's T61/T62 are verified (in emulation run2) so far. No feature below marked PASS on device evidence alone. |
 
-### Screenshot-audit evidence (2026-12-13, `ci-logs/screenshot-audit/`)
+### Screenshot-audit evidence (2026-12-13, `ci-logs/screenshot-audit/`; updated T259)
 
 Emulation screenshots only — tier 1. They are **not** a manual device pass
 (tier 3), and a working-tree fix being "in tree" is not verification until a
@@ -181,36 +181,44 @@ rebuilt artifact is re-captured. Actual PNGs present when this was written:
 
 | Shot | Status | PNGs actually present now | Notes |
 | --- | --- | --- | --- |
+| S01 welcome / format picker (`01-welcome/`) | **FAIL — Esc/skip (fix in source, rerun T196 pending)** | `01-initial.png`, `21-before-skip-switch.png`, `24-before-esc.png`, `25-esc-after.png` (among the full welcome set) | After Esc, `25-esc-after.png` still shows the format picker (footer still reads "Press Esc to skip") — Esc/skip FAIL on captured evidence. T191/T192 fixes are in source; rerun T196 pending. Status: **fixed-in-source, pending re-verify — not verified.** |
 | S02 mobile home (`02-mobile-home/`) | **PASS (screenshots)** | `03-templates-tab.png`, `04-learn-tab.png`, `05-projects-tab-back.png`, `06-new-project-menu.png`, `07-new-project-editor.png`, `08-templates-via-quick-card.png`, `09-template-detail.png`, `10-search-no-match.png` | Home/templates/learn/detail/search render in Pixel 7 emulation. Two defects in the same set: new-project menu overlap and editor-after-start-empty timeline label clip (Findings below). No `01-`/`02-` PNGs in this directory. |
-| S04 mobile landscape (`04-mobile-landscape/`) | **FAIL (defect)** | `00-home-landscape.png`, `00b-new-project-menu-landscape.png`, `01-landscape.png` | `01-landscape.png` shows the tool dock overflowing the 390px-high landscape viewport: Effects clipped at the bottom edge, Find tool off-screen. `run-rerun.log` measured Effects bottom ≈394.98px and Find tool bottom ≈462.78px against a 390px viewport. F6 fix in tree (below) — pending re-verify. |
-| S03 mobile editor (`03-mobile-editor/`) | **BLOCKED** — dist-e2e rerun pending | No PNGs in `03-mobile-editor/` root; `run1/` only: `00-home.png`, `00b-new-project-menu.png`, `01-editor.png`, `01-preview-area.png`, `01-timeline-empty.png`, `02-editor-before-dock.png`, `20-timeline-after-tap.png`, `21-preview-after-play-tap.png`, `22-preview-canvas-tap.png` (+ `report.json`/`report.md`) | Partial run1 evidence only. `run1/report.md` records the All tools sheet (Edit) as FAIL ("sheet did not open") — that is a recorded failure in that partial run, not a PASS. Later attempts were lock-blocked (`run-s03.log`: `BLOCKED_LOCK_TIMEOUT`). Status stays BLOCKED, not PASS, until the dist-e2e rerun completes. |
-| S14 mobile AI + captions (`14-mobile-ai-captions/`) | **BLOCKED** — dist-e2e rerun pending | **0 PNGs** — directory contains only logs (`playwright-attempt1.log`, `playwright-attempt2.log`, `run-attempt3.log`, `run-locked.log`, preview logs) | Attempts failed before useful capture (`page.goto: net::ERR_HTTP_RESPONSE_CODE_FAILURE`; later attempts waited on the shot lock). No screenshot evidence for the AI/captions sheets. |
-| S16 export mobile queue (`16-export-mobile-queue/`) | **BLOCKED** — dist-e2e rerun pending | `00-mobile-editor-empty.png`, `01-mobile-export-sheet.png`, `02a-mobile-editor-queue-entry-check.png` (+ `00-topbar.json`, `01-sheet-initial.json`) | Partial captures exist (empty editor, export sheet — itself partially off-viewport in the PNG) but the rerun failed both tests: 720p tap timed out ("element is outside of the viewport") and the export-queue panel was not found (`rerun.log`, 2 failed). Not a PASS; device export/share stays MANUAL-ONLY. |
+| S04 mobile landscape (`04-mobile-landscape/`) | **FAIL (defect)** | `00-home-landscape.png`, `00b-new-project-menu-landscape.png`, `01-landscape.png` | `01-landscape.png` shows the tool dock overflowing the 390px-high landscape viewport: Effects clipped at the bottom edge, Find tool off-screen. `run-rerun.log` measured Effects bottom ≈394.98px and Find tool bottom ≈462.78px against a 390px viewport. F6 fixed in source (below), rerun T121 pending — **fixed-in-source, pending re-verify, not verified**. T109 menu/ruler fixes also in source, pending the same T121 rerun. |
+| S03 mobile editor (`03-mobile-editor/`) | **PASS 28/0 (run2) — emulation only; pending device re-verify (dev runs T122)** | Root PNGs incl. `00-home.png`, `00b-new-project-menu.png`, `00c-first-run-tour.png`, `01-editor.png`, `01-preview-area.png`, `01-timeline-empty.png`, `02-edit-all-tools.png`, `10-all-tools-sheet.png`, `10b-all-tools-scroll-mid.png`, `10c-all-tools-scroll-bottom.png`, `11-alltools-*.png` (15 opened tiles), `20-timeline-after-tap.png`, `21-preview-after-play-tap.png`, `22-preview-canvas-tap.png` (+ `report.json`/`report.md`, `run2.log`) | `run2.log`: 4 tests passed; per-tool report counts 28 PASS / 0 FAIL (clip-dependent tiles render disabled on the empty project and are recorded BLOCKED in the report — not FAIL, but still need media to exercise). First-run tour defect (T61) and All tools sheet defect (T62) are fixed and **verified in this run2** (tour capture `00c-…`; All tools sheet + tiles open in `10-`/`11-alltools-*.png`) — superseding run1's "sheet did not open" FAIL. Tier 1 emulation only: **pending device re-verify (dev runs T122)** — do not read run2 as a device pass. |
+| S14 mobile AI + captions (`14-mobile-ai-captions/`) | **FAIL — AI sheet translate leak (fix in source, dev rerun T132 pending)** | `00-home.png`, `00b-new-project-menu.png`, `00c-editor-empty.png`, `01-ai-sheet.png` (+ attempt/preview logs) | `01-ai-sheet.png` shows the AI sheet shifted/clipped (translate leak): sheet content is cut off at the left edge and the underlying "Start your project" card / timeline leaks around it. T62 fix is in source; dev rerun T132 pending. Status: **fixed-in-source, pending re-verify — not verified.** Earlier attempts also failed pre-capture (`ERR_HTTP_RESPONSE_CODE_FAILURE`, shot lock), but the captured sheet above is the current FAIL evidence. |
+| S16 export mobile queue (`16-export-mobile-queue/`) | **FAIL — 720p outside viewport (fix in source, rerun T123 pending)** | `00-mobile-editor-empty.png`, `01-mobile-export-sheet.png`, `02a-mobile-editor-queue-entry-check.png` (+ `00-topbar.json`, `01-sheet-initial.json`, `rerun.log`) | 720p tap timed out ("element is outside of the viewport") and the export sheet itself is partially off-viewport in `01-mobile-export-sheet.png`; the earlier rerun also did not find the export-queue panel (`rerun.log`, 2 failed). T64 footer+scroll fix is in source, rerun T123 pending; T198 queue entry added in source. Status: **fixed-in-source, pending re-verify — not verified.** Device export/share stays MANUAL-ONLY. |
 
 Emulator (tier 2+, real Android WebView): CI run **49123995145 SUCCESS**
 (API 36, Pixel 7 profile) is already recorded in the sign-off row above —
 install/launch of the `android-v2.0.1` artifact, `android-emulator-evidence`
 artifact with a `MobileProjectHome` screenshot and clean logcat. That run
-predates the F3/F6 working-tree fixes; it does not verify them.
+predates the F3/F6 fixes and the T61/T62, T64, T109, and T191/T192 fixes; it
+does not verify any of them.
 
 ## Findings
 
-Captured on the pre-fix build/screenshots above. "Fixed in tree" means the
-change is present in the working tree (`git diff`) but **unverified** — no
-rebuilt APK/emulator/dist-e2e re-capture exists yet. Do not promote any of
-these to PASS until re-verified (ideally tier 3, at minimum a fresh
+Captured on the pre-fix build/screenshots above. Statuses are kept distinct:
+"**fixed-in-source, pending re-verify**" means the change is present in source
+but **not verified** — no rebuilt APK/emulator/dist-e2e re-capture of that fix
+exists yet (named rerun task given per finding). "**Verified in emulation**"
+is used only where a captured run already exercised the fix (S03 T61/T62 in
+run2, tier 1) — still not a device pass. Do not promote any finding to PASS
+until its named rerun passes (ideally tier 3, at minimum a fresh
 emulator/dist-e2e screenshot set).
 
-1. **Landscape dock overflow (S04) — FAIL on captured evidence; F6 CSS fix
-   in tree, pending device re-verify.** In `04-mobile-landscape/01-landscape.png`
+1. **Landscape dock overflow (S04) — FAIL on captured evidence; F6 fixed in
+   source, rerun T121 pending (fixed-in-source, not verified); T109
+   menu/ruler fixes also in source.** In `04-mobile-landscape/01-landscape.png`
    (844×390) the right-hand tool dock needs ≈68px per tool × 6 tools but has
    only 338px (`390 − 52` topbar): Effects is clipped and Find tool is below
    the fold (log: Find tool bottom ≈462.78px). F6 (`apps/web/src/components/editor/mobile/mobile-landscape.css`)
    changes the landscape dock buttons to shrink-to-fit (`flex: 1 1 0`, 2px
    padding/gap, 24px icon, 11px label, higher-specificity selector) with an
    `overflow-y:auto` scroll fallback only below ≈324px viewport height.
-   **Pending:** re-capture S04 on the rebuilt build (emulator at minimum,
-   device preferred) and confirm all six dock tools are reachable.
+   **Pending (rerun T121):** re-capture S04 on the rebuilt build (emulator
+   at minimum, device preferred), confirm all six dock tools are reachable,
+   and re-check the T109 menu/ruler fixes in the same run. Until T121 passes
+   this stays FAIL-on-capture / fixed-in-source, not verified.
 2. **Redundant format card after "Start empty" (S02) — F3 fix in tree,
    pending re-verify.** In `02-mobile-home/07-new-project-editor.png` the
    editor still shows the "Start your project — Pick a format…" card
@@ -235,7 +243,9 @@ emulator/dist-e2e screenshot set).
    menu overlays the Templates quick-action card and the text beneath it
    (the Drafts/"See all" area is partially obscured behind the menu). The
    menu items remain tappable in the screenshot, but the covered content is
-   not visible while the menu is open. No fix claimed; re-check on re-capture.
+   not visible while the menu is open. A T109 menu fix is in source (see
+   finding 1) but is unverified — status stays OPEN / fixed-in-source pending
+   re-verify until the T121 rerun re-captures this menu; re-check then.
 5. **Drafts heading in landscape compaction (S04; F6 note) — OPEN /
    re-verify with F6.** In `04-mobile-landscape/00-home-landscape.png`
    (844×390) the "Drafts" heading and "See all" link sit at the very bottom
@@ -244,11 +254,50 @@ emulator/dist-e2e screenshot set).
    so the heading row is fully clear of the nav. The F6 diff in tree
    addresses the *editor* dock (finding 1); do not assume it fixes this
    home-screen heading. Confirm on the S04 re-capture, and fix the home
-   landscape spacing if it persists.
+   landscape spacing if it persists. Re-check with the T109 ruler/landscape
+   fixes on rerun T121 (in source, pending re-verify).
 
-Until findings 1–5 are re-verified on a rebuilt artifact, the honest
-statuses remain: gate/home **PASS in emulation only** (S02 + run
-49123995145 launch), landscape timeline **FAIL (pre-fix screenshot)**,
-S03/S14/S16 **BLOCKED (dist-e2e rerun pending)**, and import, timeline
-touch, captions, export/share, save/reopen, back button, and offline
-launch **MANUAL-ONLY** on a real device.
+6. **Mobile editor tour + All tools sheet (S03; T61/T62) — PASS 28/0 in
+   run2 emulation; device re-verify pending (dev runs T122).** Run1 recorded
+   the All tools sheet (Edit) as FAIL ("sheet did not open"); in run2
+   (`03-mobile-editor/run2.log`, 4 tests passed, per-tool report 28 PASS /
+   0 FAIL) the All tools sheet and its tiles open (`10-all-tools-sheet.png`,
+   `11-alltools-*.png`) and the first-run tour is captured
+   (`00c-first-run-tour.png`). The T61 tour and T62 AllTools defects are
+   therefore **fixed and verified in tier-1 emulation run2** — the only
+   verified fixes in this list so far — but **pending device re-verify**
+   (dev runs T122); clip-dependent tiles were disabled on the empty project
+   (BLOCKED in the report, not FAIL) and still need media to exercise.
+7. **AI sheet translate leak (S14; T62) — FAIL on captured evidence; T62 fix
+   in source, dev rerun T132 pending (fixed-in-source, not verified).** In
+   `14-mobile-ai-captions/01-ai-sheet.png` the AI sheet is shifted/clipped
+   and the underlying editor leaks around it. **Pending:** dev rerun T132 —
+   re-capture the AI sheet and confirm it is fully on-screen with no
+   underlay leak before promoting this.
+8. **Export 720p outside viewport + queue entry (S16; T64/T198) — FAIL on
+   captured evidence; T64 footer+scroll fix in source, rerun T123 pending,
+   T198 queue entry added (fixed-in-source, not verified).** The 720p tap
+   timed out ("element is outside of the viewport") and the sheet is partly
+   off-viewport in `01-mobile-export-sheet.png`; the earlier rerun also did
+   not find the export-queue panel. **Pending:** rerun T123 — confirm 720p
+   is reachable in-viewport (footer/scroll) and the T198 queue entry opens
+   the queue panel.
+9. **Welcome Esc/skip (S01; T191/T192) — FAIL on captured evidence; T191/T192
+   fixes in source, rerun T196 pending (fixed-in-source, not verified).** In
+   `01-welcome/25-esc-after.png` the format picker still shows after Esc
+   (footer still reads "Press Esc to skip"). **Pending:** rerun T196 —
+   confirm Esc and the skip control both dismiss the welcome picker.
+
+Until each named rerun passes on a rebuilt artifact, the honest statuses
+remain: gate/home **PASS in emulation only** (S02 screenshots + run
+49123995145 launch), S01 welcome Esc/skip **FAIL (captured; T191/T192 in
+source, rerun T196 pending)**, S03 mobile editor **PASS 28/0 in emulation
+run2 (T61/T62 fixed and verified there; device re-verify dev runs T122
+pending)**, landscape dock/timeline **FAIL (pre-fix S04 capture; F6 + T109
+in source, rerun T121 pending)**, S14 captions/AI sheet **FAIL (translate
+leak captured; T62 in source, dev rerun T132 pending)**, S16 export
+**FAIL (720p outside viewport captured; T64 + T198 in source, rerun T123
+pending)**, findings 2–3 **pending re-verify / OPEN** as above, and import,
+timeline touch (on device), captions (on device), export/share,
+save/reopen, back button, and offline launch **MANUAL-ONLY** on a real
+device.

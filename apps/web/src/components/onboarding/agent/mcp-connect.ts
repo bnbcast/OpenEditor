@@ -39,6 +39,48 @@ export function doctorCommand(shimPath: string): string {
   return `node ${shellQuote(shimPath || SHIM_PLACEHOLDER)} --doctor`;
 }
 
+export interface McpTestConnectionResult {
+  ok: boolean;
+  message?: string;
+  toolCount?: number;
+  /** Rust-only extra field (Electron omits it); retained for callers, unused by the panels. */
+  port?: number;
+}
+
+/**
+ * Normalise a `testConnection()` result across bridges. Electron's
+ * `testMcpConnection` (`main/mcp/server.ts`) and Rust's
+ * `mcp_test_connection` (T89, `McpTestConnectionResult` in
+ * `commands/mcp_files.rs`) both resolve `{ok, message?, toolCount?}` —
+ * Rust additionally serialises `port`, and omits `message`/`toolCount`
+ * when absent (camelCase via `rename_all`). Accept the legacy
+ * `{ok:false, error}` / snake_case variants too, so a stale shell build
+ * degrades to a readable failure instead of a bare "No response".
+ */
+export function normalizeTestConnectionResult(raw: unknown): McpTestConnectionResult {
+  if (!raw || typeof raw !== "object") return { ok: false, message: "No response" };
+  const result = raw as Record<string, unknown>;
+  const message =
+    typeof result.message === "string"
+      ? result.message
+      : typeof result.error === "string"
+        ? result.error
+        : undefined;
+  const toolCount =
+    typeof result.toolCount === "number"
+      ? result.toolCount
+      : typeof result.tool_count === "number"
+        ? result.tool_count
+        : undefined;
+  const port = typeof result.port === "number" ? result.port : undefined;
+  return {
+    ok: result.ok === true,
+    ...(message !== undefined ? { message } : {}),
+    ...(toolCount !== undefined ? { toolCount } : {}),
+    ...(port !== undefined ? { port } : {}),
+  };
+}
+
 export interface McpConnection {
   status: OpenReelMcpStatus | null;
   /** Live count from a real tools/list; null until known or when the server is not running. */
@@ -78,7 +120,7 @@ export function useMcpConnection(): McpConnection {
       if (!alive.current) return;
       setStatus(nextStatus);
       if (nextStatus.running) {
-        const connection = await bridge.testConnection();
+        const connection = normalizeTestConnectionResult(await bridge.testConnection());
         if (alive.current) setToolCount(connection.ok ? (connection.toolCount ?? 0) : null);
       } else {
         setToolCount(null);

@@ -22,6 +22,30 @@ const STATE_LABEL: Record<OpenReelWatchFolderStatus["state"], string> = {
   error: "Error",
 };
 
+/**
+ * Display text for a bridge failure. Electron wraps ipc failures as
+ * "Error invoking remote method '<channel>': Error: <msg>". Tauri's invoke
+ * instead rejects with the Rust command's Err(String) verbatim (media.rs
+ * watch errors such as "Unknown export preset." and "That watch folder no
+ * longer exists.") — a plain string, not an Error — and a missing command
+ * as the bare "Command '<cmd>' not found" (the bridge's invokeOrUnavailable
+ * shape is "unavailable: <cmd>"). Strip those framework wrappers, keep the
+ * Rust sentence, and use the fallback when there is no usable message.
+ */
+function cleanError(err: unknown, fallback: string): string {
+  const raw =
+    err instanceof Error
+      ? err.message
+      : typeof err === "string"
+        ? err
+        : err && typeof err === "object" && "message" in err && typeof err.message === "string"
+          ? err.message
+          : "";
+  const message = raw.replace(/^Error invoking remote method\s+['"][^'"]+['"]:\s*(?:Error:\s*)?/, "").trim();
+  if (!message || /^Command\s+['"]?[\w-]+['"]?\s+not found\.?$/i.test(message) || /^unavailable:\s*\S+$/i.test(message)) return fallback;
+  return message;
+}
+
 function summary(status: OpenReelWatchFolderStatus): string {
   const parts: string[] = [];
   if (status.detecting) parts.push(`${status.detecting} copying`);
@@ -70,7 +94,7 @@ function FolderCard({ config, status, items, bridge }: { config: OpenReelWatchFo
       setError(null);
       await action();
     } catch (err) {
-      setError(err instanceof Error ? err.message.replace(/^Error invoking remote method '[^']+': (Error: )?/, "") : "That did not work.");
+      setError(cleanError(err, "That did not work."));
     }
   }, []);
   const patch = (next: WatchPatch) => void run(() => bridge.update(config.id, next));
@@ -169,7 +193,7 @@ export const WatchFoldersPanel: React.FC = () => {
         await bridge.add(kind);
         setSnapshot(await bridge.list());
       } catch (err) {
-        setError(err instanceof Error ? err.message.replace(/^Error invoking remote method '[^']+': (Error: )?/, "") : "Could not add that folder.");
+        setError(cleanError(err, "Could not add that folder."));
       }
     },
     [bridge],

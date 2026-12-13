@@ -10,10 +10,15 @@
 //! declare `pub mod windows_aux;` in `commands/mod.rs`):
 //! - `linkedcomp_open`     `{ compId, title? }`      -> label; emits `linkedcomp://opened` `{ compId }`
 //! - `linkedcomp_close`    `{ compId }`              -> bool (was open); emits `linkedcomp://closed` `{ compId }`
+//! - `linked_comp_post`    `{ targetLabel, message }` -> `()`; targeted hub relay
+//!   (see `linked_comp_post` below; register it in `lib.rs`'s
+//!   `generate_handler!` alongside the other `windows_aux` commands)
 //! - `segment_worker_open` `{ sessionId, role?, workerIndex? }` -> label; `role` is `"video"` (default) or `"audio"`; `workerIndex` (video only, default 0) selects the per-worker label
 //! - `aux_destroy_all`     `{}`                      -> count destroyed (quit teardown)
 //!
 //! Plain helpers for other Rust modules (not commands):
+//! - `relay_comp_message(app, comp_id, message) -> Result<(), String>`
+//!   (comp-window -> `main` leg of the hub relay, for Rust-side callers)
 //! - `aux_window_exists(app, label) -> bool`
 //! - `aux_destroy(app, label) -> Result<bool, String>`
 //! - `aux_destroy_all_windows(app) -> Result<u32, String>`
@@ -57,9 +62,17 @@
 //!   job: call `aux_destroy_all_windows` (or the `aux_destroy_all` command)
 //!   from `RunEvent::ExitRequested` / main-window teardown in `lib.rs`.
 //! - The Electron `LinkedCompHub` relay (editor <-> composition windows via
-//!   the main process) is not ported here; the web protocol
-//!   (`openreel-linked-composition`, BroadcastChannel) is shared-origin and
-//!   usable between Tauri windows — wiring that is the frontend bridge's.
+//!   the main process, `linked-comp-hub.ts`) is ported below as targeted
+//!   Tauri events (`linkedcomp://message`, `linked_comp_post` /
+//!   `relay_comp_message`): the sender window label is authenticated and
+//!   only the counterpart window receives the message. It is the
+//!   Electron-parity fallback, not the primary transport: the frontend
+//!   (`linked-comp-bridge.ts`, T30) still prefers the shared-origin
+//!   BroadcastChannel (`openreel-linked-composition`) between Tauri
+//!   webviews and only falls back to this hub when that is unavailable
+//!   or throws. Unlike Electron's multi-opener hub registry, the Tauri
+//!   host is the single `main` window (there is no opener tracking in
+//!   `linkedcomp_open`).
 //! - Navigation guard: Electron installs one (`nav-guard.ts`). Here the URL
 //!   is never caller-supplied — commands take ids only and the builder loads
 //!   a fixed `WebviewUrl::App("index.html#...")` — so there is no external
@@ -69,7 +82,7 @@
 //!   there), so hidden workers rely on WebView2's default behaviour.
 
 use tauri::window::Color;
-use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
 /// Broadcast on the app handle after a linked-composition window is opened
 /// or re-focused. Payload: `{ "compId": <id> }`.
@@ -77,6 +90,23 @@ pub const LINKEDCOMP_OPENED_EVENT: &str = "linkedcomp://opened";
 /// Broadcast when `linkedcomp_close` actually destroys a window.
 /// Payload: `{ "compId": <id> }`.
 pub const LINKEDCOMP_CLOSED_EVENT: &str = "linkedcomp://closed";
+/// Targeted hub-relay event, emitted to ONE window (the composition
+/// window for host messages, `main` for composition messages).
+/// Payload: `{ "message": <LinkedCompMessage>, "from": "host" | "comp" }`.
+pub const LINKEDCOMP_MESSAGE_EVENT: &str = "linkedcomp://message";
+/// Electron channel name (`CHANNELS.linkedCompMessage`) emitted to the
+/// same single window with the bare message as payload, so existing
+/// `window.openreel.linkedComp.onMessage` subscribers (which expect the
+/// Electron payload shape) keep working unchanged. Prefer
+/// `LINKEDCOMP_MESSAGE_EVENT` in new Rust-side listeners.
+pub const LINKED_COMP_MESSAGE_EVENT: &str = "openreel:linkedComp:message";
+/// Largest relayed message, mirroring Electron's
+/// `LINKED_COMP_MAX_MESSAGE_BYTES` (a template embeds its images as
+/// data: URLs). Measured on the serialized JSON value.
+pub const LINKED_COMP_MAX_MESSAGE_BYTES: usize = 16_000_000;
+
+/// Label of the single editor (host) window hub messages are relayed to.
+const MAIN_WINDOW_LABEL: &str = "main";
 
 const LINKEDCOMP_PREFIX: &str = "linkedcomp-";
 const SEGMENT_PREFIX: &str = "segment-";
@@ -344,6 +374,275 @@ pub async fn aux_destroy_all(app: AppHandle) -> Result<u32, String> {
 }
 
 // ---------------------------------------------------------------------------
+// Linked-composition hub relay (Electron `LinkedCompHub` port)
+// ---------------------------------------------------------------------------
+//
+// Electron routes every composition message through the main process
+// (`linked-comp-hub.ts`): the editor window may only send `state`/`gone`
+// to the composition window editing for it, the composition window may
+// only send `hello`/`edit`/`closed` back, and the sender is authenticated
+// by its webContents id — nothing is ever forwarded to a third window.
+// The Tauri equivalent below authenticates the injected calling-window
+// label the same way (cf. `window.rs::lifecycle_reply`): `main` posts to
+// `linkedcomp-<comp_id>`, and that composition's own window posts to
+// `main`; every other sender/target/type combination is rejected.
+//
+// Registration: add `commands::windows_aux::linked_comp_post` to the
+// single `generate_handler!` in `src/lib.rs` (not done here). Until then
+// the frontend bridge's fire-and-forget invoke is swallowed and the
+// BroadcastChannel transport (T30, primary) is unaffected.
+
+/// Message types only the host (`main`) may send to a composition window.
+fn is_host_message(msg_type: &str) -> bool {
+    matches!(msg_type, "state" | "gone")
+}
+
+/// Message types only a composition window may send to the host.
+fn is_comp_message(msg_type: &str) -> bool {
+    matches!(msg_type, "hello" | "edit" | "closed")
+}
+
+fn required_str<'a>(
+    obj: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    max_len: usize,
+) -> Result<&'a str, String> {
+    let value = obj
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| format!("linked composition message: {key:?} is required and must be a string"))?;
+    if value.chars().count() > max_len {
+        return Err(format!(
+            "linked composition message: {key:?} exceeds {max_len} characters"
+        ));
+    }
+    Ok(value)
+}
+
+fn required_finite_number(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<(), String> {
+    let value = obj
+        .get(key)
+        .and_then(serde_json::Value::as_f64)
+        .ok_or_else(|| {
+            format!("linked composition message: {key:?} is required and must be a finite number")
+        })?;
+    if !value.is_finite() {
+        return Err(format!(
+            "linked composition message: {key:?} must be a finite number"
+        ));
+    }
+    Ok(())
+}
+
+/// Validate a hub message envelope, mirroring Electron's
+/// `linkedCompMessageSchema` (`ipc-contract.ts`): the discriminated
+/// `type`, a 1-200 char `compositionId` (further restricted to the
+/// label-safe charset `linkedcomp_open` accepts, since the id becomes a
+/// window label), per-type required fields, and the 16 MB size cap.
+/// The embedded `template` is only checked to be an object — as in
+/// Electron, the receiving renderer owns template validation. Returns
+/// `(composition_id, type)`.
+fn validate_linked_comp_message(
+    message: &serde_json::Value,
+) -> Result<(String, String), String> {
+    if message.to_string().len() > LINKED_COMP_MAX_MESSAGE_BYTES {
+        return Err("linked composition message exceeds the 16 MB limit".to_string());
+    }
+    let obj = message
+        .as_object()
+        .ok_or_else(|| "linked composition message must be an object".to_string())?;
+    let msg_type = obj
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "linked composition message: \"type\" is required".to_string())?;
+    let composition_id = obj
+        .get("compositionId")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| {
+            "linked composition message: \"compositionId\" is required".to_string()
+        })?;
+    if composition_id.is_empty() || composition_id.chars().count() > 200 {
+        return Err(
+            "linked composition message: \"compositionId\" must be 1-200 characters".to_string(),
+        );
+    }
+    // Routing derives a window label from the id, so it must satisfy the
+    // same charset `linkedcomp_open` enforces.
+    validate_id("compositionId", composition_id)?;
+
+    match msg_type {
+        "hello" | "closed" | "gone" => {}
+        "edit" => {
+            required_finite_number(obj, "baseRevision")?;
+            required_str(obj, "label", 200)?;
+            if !obj.get("template").is_some_and(serde_json::Value::is_object) {
+                return Err(
+                    "linked composition message: \"template\" is required and must be an object"
+                        .to_string(),
+                );
+            }
+        }
+        "state" => {
+            required_str(obj, "name", 500)?;
+            required_finite_number(obj, "revision")?;
+            if !obj.get("template").is_some_and(serde_json::Value::is_object) {
+                return Err(
+                    "linked composition message: \"template\" is required and must be an object"
+                        .to_string(),
+                );
+            }
+            if obj.contains_key("rejected") {
+                required_str(obj, "rejected", 1000)?;
+            }
+        }
+        other => {
+            return Err(format!(
+                "linked composition message: unknown type {other:?}"
+            ));
+        }
+    }
+    Ok((composition_id.to_string(), msg_type.to_string()))
+}
+
+/// Pure sender/target/type routing check for `linked_comp_post` (the
+/// Electron hub's per-direction rules). Returns the `from` tag for the
+/// emitted payload. `sender_label` must be the authenticated label of
+/// the calling window, never a JS-supplied value.
+fn linked_comp_post_route(
+    sender_label: &str,
+    target_label: &str,
+    msg_type: &str,
+    comp_label: &str,
+) -> Result<&'static str, String> {
+    let (expected_sender, from) = if target_label == comp_label {
+        if !is_host_message(msg_type) {
+            return Err(format!(
+                "message type {msg_type:?} may only be sent by a composition window to {MAIN_WINDOW_LABEL:?}"
+            ));
+        }
+        (MAIN_WINDOW_LABEL, "host")
+    } else if target_label == MAIN_WINDOW_LABEL {
+        if !is_comp_message(msg_type) {
+            return Err(format!(
+                "message type {msg_type:?} may only be sent by {MAIN_WINDOW_LABEL:?} to a composition window"
+            ));
+        }
+        (comp_label, "comp")
+    } else {
+        return Err(format!(
+            "invalid target_label {target_label:?}: expected {comp_label:?} or {MAIN_WINDOW_LABEL:?}"
+        ));
+    };
+    if sender_label != expected_sender {
+        return Err(format!(
+            "window {sender_label:?} may not post a {msg_type:?} message here: only {expected_sender:?} may"
+        ));
+    }
+    Ok(from)
+}
+
+/// Emit `message` to the single window `target_label` (never broadcast):
+/// the canonical `linkedcomp://message` `{ message, from }` payload plus
+/// the Electron-parity `openreel:linkedComp:message` bare-message alias.
+/// Fails when the target window is not open.
+fn emit_linked_comp_message(
+    app: &AppHandle,
+    target_label: &str,
+    from: &str,
+    message: &serde_json::Value,
+) -> Result<(), String> {
+    let window = app
+        .get_webview_window(target_label)
+        .ok_or_else(|| format!("window {target_label:?} is not open"))?;
+    window
+        .emit(
+            LINKEDCOMP_MESSAGE_EVENT,
+            serde_json::json!({ "message": message, "from": from }),
+        )
+        .map_err(|e| e.to_string())?;
+    window
+        .emit(LINKED_COMP_MESSAGE_EVENT, message.clone())
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Hub relay: post `message` from the calling window to its counterpart
+/// — `main` -> `linkedcomp-<comp_id>` for host messages (`state`/
+/// `gone`), or that composition's window -> `main` for composition
+/// messages (`hello`/`edit`/`closed`). `target_label` must be exactly
+/// the counterpart window for the message's `compositionId`; the
+/// calling window is authenticated via Tauri's injected `WebviewWindow`
+/// label, and (for the comp -> host leg) the composition window must
+/// still be open. The message is emitted to that window only, as
+/// `linkedcomp://message` `{ message, from: "host" | "comp" }` (plus the
+/// bare-message `openreel:linkedComp:message` alias; see
+/// `emit_linked_comp_message`).
+///
+/// Frontend counterpart: `window.openreel.linkedComp.post(message)` in
+/// `apps/web/src/desktop/tauri-bridge.ts`, which derives `target_label`
+/// from the message type/`compositionId`. `linked-comp-bridge.ts` keeps
+/// BroadcastChannel primary and only reaches this command through that
+/// bridge post when BroadcastChannel is unavailable or throws.
+#[tauri::command]
+pub async fn linked_comp_post(
+    window: WebviewWindow,
+    app: AppHandle,
+    target_label: String,
+    message: serde_json::Value,
+) -> Result<(), String> {
+    let (comp_id, msg_type) = validate_linked_comp_message(&message)?;
+    let comp_label = linkedcomp_label(&comp_id)?;
+    let from = linked_comp_post_route(window.label(), &target_label, &msg_type, &comp_label)?;
+    // Comp -> host is only routable while that composition's window is
+    // the registered counterpart; the host -> comp leg checks its target
+    // inside `emit_linked_comp_message`.
+    if from == "comp" && !aux_window_exists(&app, &comp_label) {
+        return Err(format!(
+            "linked composition window {comp_label:?} is not open"
+        ));
+    }
+    emit_linked_comp_message(&app, &target_label, from, &message)
+}
+
+/// Relay a composition-window message to the `main` (host) window: the
+/// Rust-internal counterpart of the comp -> host leg of
+/// `linked_comp_post`, for callers that already know the source is that
+/// composition's window (there is no calling window to authenticate
+/// here, so IPC callers must use `linked_comp_post` instead, which
+/// checks the injected sender label). Validates the envelope, that
+/// `message.compositionId` equals `comp_id`, that the type is a
+/// composition-to-host type (`hello`/`edit`/`closed`), and that the
+/// composition window is still open; then emits to `main` only (see
+/// `emit_linked_comp_message`).
+pub fn relay_comp_message(
+    app: &AppHandle,
+    comp_id: &str,
+    message: serde_json::Value,
+) -> Result<(), String> {
+    let comp_label = linkedcomp_label(comp_id)?;
+    let (msg_comp_id, msg_type) = validate_linked_comp_message(&message)?;
+    if msg_comp_id != comp_id {
+        return Err(format!(
+            "linked composition message is for {msg_comp_id:?}, not {comp_id:?}"
+        ));
+    }
+    if !is_comp_message(&msg_type) {
+        return Err(format!(
+            "message type {msg_type:?} may only be sent by {MAIN_WINDOW_LABEL:?} to a composition window"
+        ));
+    }
+    if !aux_window_exists(app, &comp_label) {
+        return Err(format!(
+            "linked composition window {comp_label:?} is not open"
+        ));
+    }
+    emit_linked_comp_message(app, MAIN_WINDOW_LABEL, "comp", &message)
+}
+
+// ---------------------------------------------------------------------------
 // Tests (pure label helpers)
 // ---------------------------------------------------------------------------
 
@@ -385,6 +684,101 @@ mod tests {
         assert!(segment_worker_label("sess-1", "thumb", None).is_err());
         assert!(segment_worker_label("bad/id", "video", None).is_err());
         assert!(segment_worker_label("", "video", None).is_err());
+    }
+
+    #[test]
+    fn linked_comp_message_envelopes_validate() {
+        let template = serde_json::json!({ "schemaVersion": 1, "id": "t" });
+        for (message, expected_type) in [
+            (serde_json::json!({ "type": "hello", "compositionId": "c1" }), "hello"),
+            (serde_json::json!({ "type": "closed", "compositionId": "c1" }), "closed"),
+            (serde_json::json!({ "type": "gone", "compositionId": "c1" }), "gone"),
+            (
+                serde_json::json!({
+                    "type": "edit", "compositionId": "c1", "baseRevision": 2,
+                    "label": "Edit", "template": template,
+                }),
+                "edit",
+            ),
+            (
+                serde_json::json!({
+                    "type": "state", "compositionId": "c1", "name": "n",
+                    "revision": 3, "template": template, "rejected": "no",
+                }),
+                "state",
+            ),
+        ] {
+            let (comp_id, msg_type) = validate_linked_comp_message(&message).unwrap();
+            assert_eq!(comp_id, "c1");
+            assert_eq!(msg_type, expected_type);
+        }
+    }
+
+    #[test]
+    fn linked_comp_message_envelopes_reject_malformed() {
+        let template = serde_json::json!({ "schemaVersion": 1 });
+        for message in [
+            serde_json::json!("nonsense"),
+            serde_json::json!({ "type": "run", "compositionId": "c1" }),
+            serde_json::json!({ "type": "hello", "compositionId": "" }),
+            serde_json::json!({ "type": "hello", "compositionId": "has space" }),
+            // edit: missing template, non-number baseRevision, over-long label
+            serde_json::json!({ "type": "edit", "compositionId": "c1", "baseRevision": 1, "label": "x" }),
+            serde_json::json!({ "type": "edit", "compositionId": "c1", "baseRevision": "1", "label": "x", "template": template }),
+            serde_json::json!({ "type": "edit", "compositionId": "c1", "baseRevision": 1, "label": "x".repeat(201), "template": template }),
+            // state: missing name, non-object template
+            serde_json::json!({ "type": "state", "compositionId": "c1", "revision": 1, "template": template }),
+            serde_json::json!({ "type": "state", "compositionId": "c1", "name": "n", "revision": 1, "template": [1, 2] }),
+        ] {
+            assert!(
+                validate_linked_comp_message(&message).is_err(),
+                "{message}"
+            );
+        }
+        // Oversized (mirrors Electron's LINKED_COMP_MAX_MESSAGE_BYTES):
+        // the template embeds images as data: URLs, so this is the blob test.
+        let huge = serde_json::json!({
+            "type": "edit", "compositionId": "c1", "baseRevision": 1, "label": "x",
+            "template": { "blob": "x".repeat(LINKED_COMP_MAX_MESSAGE_BYTES + 1) },
+        });
+        assert!(validate_linked_comp_message(&huge).is_err());
+    }
+
+    #[test]
+    fn linked_comp_post_route_enforces_hub_directions() {
+        let comp_label = "linkedcomp-c1";
+        // Host -> composition window, and composition window -> host.
+        assert_eq!(
+            linked_comp_post_route("main", comp_label, "state", comp_label).unwrap(),
+            "host"
+        );
+        assert_eq!(
+            linked_comp_post_route("main", comp_label, "gone", comp_label).unwrap(),
+            "host"
+        );
+        assert_eq!(
+            linked_comp_post_route(comp_label, "main", "hello", comp_label).unwrap(),
+            "comp"
+        );
+        assert_eq!(
+            linked_comp_post_route(comp_label, "main", "edit", comp_label).unwrap(),
+            "comp"
+        );
+        assert_eq!(
+            linked_comp_post_route(comp_label, "main", "closed", comp_label).unwrap(),
+            "comp"
+        );
+        // Neither side may send the other side's message types.
+        assert!(linked_comp_post_route("main", comp_label, "edit", comp_label).is_err());
+        assert!(linked_comp_post_route(comp_label, "main", "state", comp_label).is_err());
+        assert!(linked_comp_post_route(comp_label, "main", "gone", comp_label).is_err());
+        // Strangers and cross-posting composition windows are rejected,
+        // as are targets that are neither counterpart window.
+        assert!(linked_comp_post_route("segment-x-0", comp_label, "state", comp_label).is_err());
+        assert!(linked_comp_post_route("linkedcomp-other", "main", "hello", comp_label).is_err());
+        assert!(linked_comp_post_route("main", "main", "hello", comp_label).is_err());
+        assert!(linked_comp_post_route("main", "segment-x-0", "state", comp_label).is_err());
+        assert!(linked_comp_post_route("main", "linkedcomp-other", "state", comp_label).is_err());
     }
 
     #[test]

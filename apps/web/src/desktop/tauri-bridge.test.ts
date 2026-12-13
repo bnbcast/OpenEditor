@@ -123,4 +123,36 @@ describe("installTauriBridge", () => {
       expect(invoke).toHaveBeenCalledWith("ingest_proxy_enqueue", { projectId: "project-1" });
     });
   });
+
+  describe("mcp.placeOutput (T257 move/move_ dual-send)", () => {
+    it("sends both `move` and the `move_` alias for the Rust move_ parameter", async () => {
+      const placed = { ok: true, path: "/out/clip.mp4", sizeBytes: 5, sha256: "abc" };
+      const invoke = vi.fn().mockResolvedValue(placed);
+      const { installTauriBridge } = await loadBridgeWithInvoke(invoke);
+      expect(installTauriBridge()).toBe(true);
+
+      await expect(
+        win.openreel.mcp.placeOutput({ from: "/tmp/openreel-export-x.mp4", to: "/out/clip.mp4", overwrite: true, move: true }),
+      ).resolves.toBe(placed);
+      expect(invoke).toHaveBeenCalledWith("mcp_files_place_output", {
+        from: "/tmp/openreel-export-x.mp4",
+        to: "/out/clip.mp4",
+        overwrite: true,
+        move: true,
+        move_: true,
+      });
+    });
+
+    it("leaves both keys undefined when move is omitted (Rust Option None)", async () => {
+      const invoke = vi.fn().mockResolvedValue({ ok: true, path: "/tmp/openreel-export-x.mp4", sizeBytes: 5, sha256: "abc" });
+      const { installTauriBridge } = await loadBridgeWithInvoke(invoke);
+      expect(installTauriBridge()).toBe(true);
+
+      await win.openreel.mcp.placeOutput({ from: "/tmp/openreel-export-x.mp4" });
+      const sent = invoke.mock.calls[0][1];
+      expect(sent.from).toBe("/tmp/openreel-export-x.mp4");
+      expect(sent.move).toBeUndefined();
+      expect(sent.move_).toBeUndefined();
+    });
+  });
 });

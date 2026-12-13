@@ -21,6 +21,12 @@ on:
       - "apps/web/src/desktop/**"
       - "apps/web/src/services/tauri-export-backend.ts"
       - ".github/workflows/tauri-*.yml"
+      - "apps/web/src/**"
+      - "apps/web/package.json"
+      - "apps/web/vite.config.ts"
+      - "apps/web/tsconfig*.json"
+      - "packages/core/src/**"
+      - "pnpm-lock.yaml"
   workflow_dispatch:
 
 concurrency:
@@ -147,6 +153,23 @@ jobs:
             find apps/desktop-tauri -name "icon.ico" -o -name "icon.png" | grep -v node_modules || true
             exit 1
           fi
+
+      # tauri-build copies bundle.resources on every cargo invocation
+      # (build.rs -> tauri_build::build()), so the directories listed in
+      # tauri.conf.json must exist even though this gate never bundles:
+      # a missing dir fails `cargo test` with resource-not-found before
+      # any test runs. Empty dirs are tolerated (tauri-build walks them
+      # and copies nothing; same skip-warn path as tauri-desktop.yml's
+      # "Stage vst3host and rigging resources"). Unlike that workflow
+      # this check gate does not build/stage the real vst3host helper or
+      # Blender rigging payload: compile-only, and the runtime paths in
+      # plughost.rs/rigging.rs already handle the unavailable case.
+      - name: Create bundle resources directories
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p apps/desktop-tauri/src-tauri/resources/vst3host/win32-x64 apps/desktop-tauri/src-tauri/resources/rigging
+          ls -ld apps/desktop-tauri/src-tauri/resources/vst3host/win32-x64 apps/desktop-tauri/src-tauri/resources/rigging
 
       # Plain `cargo test` (no --offline/--locked): CI may reach the crates
       # registry, and there is no committed Cargo.lock to lock against yet.

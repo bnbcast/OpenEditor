@@ -2,6 +2,8 @@
 export function isAllowedOrigin(origin: string): boolean {
   return (
     origin === 'https://localhost' || // Capacitor Android APK origin
+    origin === 'app://openreel' || // Electron desktop app origin
+    origin === 'tauri://localhost' || // Tauri desktop app origin
     /^http:\/\/localhost:\d+$/.test(origin) ||
     /\.openreel-studio\.pages\.dev$/.test(origin) ||
     origin === 'https://openreel-studio.pages.dev' ||

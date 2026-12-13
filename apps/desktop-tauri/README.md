@@ -47,8 +47,9 @@ Notes for contributors:
   listed there is not invocable from the frontend.
 - Commands are no longer scaffold-only: `invoke('ping')` → `"pong"` is just
   the smoke test, and **129+ commands are wired** in the single
-  `generate_handler!` in `src/lib.rs` (T25; 160 registered at the
-  2026-12-14 parity snapshot in `docs/TAURI_RELEASE.md`), plus
+  `generate_handler!` in `src/lib.rs` (T25; see the dated parity snapshot
+  in `docs/TAURI_RELEASE.md` for the current count, which was still moving
+  during the 2026-12-14 integration wave), plus
   dialog/shell/single-instance plugins. Per-namespace parity — including
   where a registered command is still a stub/degraded rather than a full
   port — is tracked in that parity table and in `docs/TAURI_MIGRATION.md`

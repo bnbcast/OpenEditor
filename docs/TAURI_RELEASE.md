@@ -3,13 +3,38 @@
 How the experimental **Tauri** desktop build (`apps/desktop-tauri`) is built
 and released, how it differs from the Electron build, and how to roll it back.
 
-> **Status: parallel / experimental, not a replacement (yet).** The Electron
-> shell in `apps/desktop` remains the canonical desktop app until Tauri reaches
+> **Status: parallel / experimental, not a replacement (yet) — scaffold
+> complete on paper, not runtime-verified.** The Electron shell in
+> `apps/desktop` remains the canonical desktop app until Tauri reaches
 > feature parity. Do not delete `apps/desktop` — see
 > [Rollback](#rollback-electron-stays-until-parity) below. The authoritative
 > migration / gap map is `docs/TAURI_MIGRATION.md` (T1); this file covers
 > release mechanics only. For the canonical Electron build, see
 > `docs/BUILDING.md` and `apps/desktop/DISTRIBUTION.md`.
+>
+> Scaffold and bridge (static counts, T100/T125): **195 registered commands**
+> (T100 recount of the single `generate_handler!` in `src/lib.rs` against
+> `#[tauri::command]` definitions). The frontend bridge covers **163/163**
+> `window.openreel` names by shape; the T125 invoke-name audit breaks the
+> bridge names down as **134 matched** to a registered command and
+> **14 unavailable-shaped** (`invokeOrUnavailable(...)` → structured
+> `unavailable: <name>`, no registered backend), with **61 registered
+> commands backend-only** (not invoked from `tauri-bridge.ts`; some are
+> reached via sibling shims — see Parity status). Shape presence is not a
+> working backend.
+>
+> CI and memory: the first `tauri-check` run (run 1) **failed at the
+> renderer `tsc --noEmit` step** (`pnpm --filter @openreel/web build`)
+> before reaching Cargo; those renderer TypeScript errors were fixed by
+> **T231, T232, T233, and T234**, and a **redispatch is pending** — so the
+> first Cargo compile/test is still unproven until that rerun. The Tauri
+> exe has **not yet been built or memory-measured**; the Electron baseline
+> for comparison is **385 MiB private** (T84, 60-second idle,
+> `ci-logs/memory-electron-baseline.json`), and the
+> [measurement protocol](#memory-rationale-and-measurement-protocol) below
+> must be run before quoting any saving. Until CI is green (and the
+> install / launch / export smoke passes), every “Implemented” entry below
+> means file/registration presence only — **not runtime-verified**.
 
 Related docs:
 
@@ -46,12 +71,12 @@ before publishing.
 | Push of a `tauri-v*` tag | Build, create/reuse the draft release for that tag, upload assets to it. |
 
 `tauri-v*` is its **own tag namespace**, independent of the Electron `v*`
-tags: pushing `v2.0.1` triggers the Electron release workflow, pushing
-`tauri-v2.0.1` triggers this one. Example for the current scaffold version:
+tags: pushing `v2.0.2` triggers the Electron release workflow, pushing
+`tauri-v2.0.2` triggers this one. Example for the current scaffold version:
 
 ```bash
-git tag tauri-v2.0.1
-git push origin tauri-v2.0.1
+git tag tauri-v2.0.2
+git push origin tauri-v2.0.2
 ```
 
 On a `tauri-v*` tag push, `tauri-desktop.yml` fails fast with its
@@ -73,7 +98,7 @@ Before tagging a Tauri release, set every version below to the same
   and the repo-root `package.json` `version` (the repo keeps the version in
   sync across its `package.json` files — see `docs/BUILDING.md`)
 - [ ] Tag `tauri-vX.Y.Z`, e.g.
-  `git tag tauri-v2.0.1 && git push origin tauri-v2.0.1`
+  `git tag tauri-v2.0.2 && git push origin tauri-v2.0.2`
 
 The “Verify Tauri version matches tag” step parses the `tauri-vX.Y.Z` tag
 on tag pushes and fails with a per-file mismatch message if any version
@@ -257,6 +282,14 @@ before quoting these numbers. The old “only `ping` is registered”
 scaffold note is obsolete, plus the `dialog`, `shell`, and
 `single-instance` plugins.
 
+> **Post-T100 wiring update (later 2026-12-14 audit, T60):** since the T100
+> recount below, `export_probe.rs` has been declared in `commands/mod.rs`
+> and its 9 commands registered in `lib.rs`; `mcp_files.rs` grew to 8
+> commands with `mcp_get_policy`/`mcp_set_policy`/`mcp_test_connection`/
+> `mcp_get_client_status` registered; and `plughost_probe` is registered.
+> The registered count therefore exceeds T100's 180 — re-grep before
+> quoting any count in the two T100 paragraphs / inventory above.
+
 Bridge recount (T100, same snapshot, `apps/web/src/desktop/tauri-bridge.ts`
 only): 156 `inv`/`invokeOrUnavailable` call sites, 148 unique command
 names. Plain `inv(...)` — 97 sites / 89 unique, **all** matched to
@@ -279,7 +312,7 @@ are backend-only). This invoke-name metric is separate from the T29
 | `fs` (§1.1, 17) | Done | **Implemented** (degraded in part) | `commands/fs.rs` (28 cmds registered incl. `fs_lock_project`/`fs_unlock_project`, aliases/extras beyond preload). Remaining gap: `pathForFile` has no Tauri equivalent (bridge returns `""`; dialog/drag-drop paths are the workaround). |
 | `export` (§1.2, 12) | Done | **Stub/degraded** | `commands/ffmpeg.rs` (`export_start`/`export_cancel`), `export_pipe.rs` (4 frame-pipe cmds), `export_args.rs` (1 argv builder), `export_probe.rs` (9 registered: source/GOP/audio probes, Dolby encode, staged-WAV write/chunk/finish). Still deferred in `export_probe.rs` header: `prepareAudioCopy` validates then declines (`{declined: "unavailable: …"}`) and `copyRun` always errors `unavailable:` (smart-render session not ported); staged-WAV registry integration caveats in that header; no MessagePort transfer — bridge `export.start` resolves `{jobId}` only, so the Electron frame backend stalls until its Tauri transport is used end-to-end. |
 | `probeHardware` (§1.3, 1) | Done | **Stub/degraded** | `commands/ffmpeg.rs::probe_hardware` registered, but returns encoders only (`gpuName: ""`, no cpu/memory/GPU list per its header). |
-| `mcp` (§1.4, 10) | Done | **Stub/degraded** | `src/mcp.rs` (3 registered: `mcp_get_status`/`mcp_rotate_token`/`mcp_respond`; loopback server started in `lib.rs` setup) + `commands/mcp_files.rs` (8 defined, 4 registered: `mcp_app_info`, `mcp_files_resolve`(+alias), `mcp_files_place_output`). Defined-but-not-registered at snapshot: `mcp_test_connection`, `mcp_get_client_status`, `mcp_get_policy`/`mcp_set_policy`; `mcp_ready` has no Rust command (bridge fire-and-forget caught); project/watch roots not added to policy. |
+| `mcp` (§1.4, 10) | Done | **Stub/degraded** | `src/mcp.rs` (3 registered: `mcp_get_status`/`mcp_rotate_token`/`mcp_respond`; loopback server started in `lib.rs` setup) + `commands/mcp_files.rs` (8 registered incl. `mcp_app_info`, `mcp_files_resolve`(+alias), `mcp_files_place_output`, `mcp_get_policy`/`mcp_set_policy`, `mcp_test_connection`, `mcp_get_client_status` — all listed in `lib.rs`). Remaining gap: `mcp_ready` has no Rust command (bridge fire-and-forget caught); policy roots do not yet include open-project/watch roots (see `mcp_files.rs` header). |
 | `watchFolders` (§1.5, 8) | Done | **Stub/degraded** | `commands/media.rs`: `watch_list`/`add`/`remove`/`set_enabled` + `watch_folders_update`/`pick_output`/`retry`/`clear_finished` (+aliases, 24 cmds total in file) registered at snapshot, poller started in `lib.rs` — but semantics remain degraded per header: ingest batches parked (emit-only, no open-project context), export/render emit-only (no render/move/retry pipeline, Phase C), ledger keyed by path+size+mtime not Electron fingerprint. |
 | `mediaBrowser` (§1.6, 9) | Done | **Implemented** | `commands/media.rs` (24 cmds total for this + ingest-stat + watch): `media_places`/`media_list`/`probe_media`/`media_thumbnail` + `media_browser_probe_clip`/`filmstrip`/`preview`/`prepare_import`/`read_xmp`/`write_sidecar` registered at snapshot. |
 | `ingest` (§1.7, 15) | Done | **Implemented** (degraded in part) | `commands/ingest.rs` (11 registered: resolve/proxy-enqueue·list·cancel·retry·ack·concurrency/copy/pick/scan) + `media.rs::ingest_stat`/`ingest_read_bytes` for `stat`/`readProxy`. Deliberate deltas in header: no ffmpeg priority lowering; stale-`.part` sweep by mtime only. |
@@ -287,7 +320,7 @@ are backend-only). This invoke-name metric is separate from the T29
 | `win` (§1.9, 4) | Done | **Implemented** | `commands/window.rs` (10 registered; minimize/toggle-maximize/close/is-maximized, +drag/title/focus extras). |
 | `media` (§1.10, 9) | Done | **Pending** | No Rust commands for `media_generate_proxy`, `media_transcode`, `media_extract_audio_wav`, `media_develop_raw_still`, `media_fetch_url`, `media_native_probe`/`native_frame`/`native_stats` (bridge `invokeOrUnavailable` for all). Exception: `probeAudioStreams` rides `probe_media` (bridge comment) — not `media.*` parity. |
 | `plugins` (§1.11, 4) | Done | **Implemented** | `commands/plugins.rs` (7 registered: `plugins_list`/`put`/`remove`/`reveal_folder` + `list_info`/`set_enabled`/`open_folder` extras). |
-| `plughost` (§1.12, 14+1) | Done | **Stub/degraded** | `commands/plughost.rs` (7 defined, 6 registered: helper-path/scan/describe/render/ui-spawn/ui-kill; `plughost_probe` defined-not-registered) + `plughost_live.rs` (4). Gaps in headers: no scan-probing/blocklist, no render progress/cancel, UI stdout events not forwarded, Windows helper UI is a stub (inert); live path is one-plugin-per-session with no `plughost_live_set`/lane automation; `plughost_unblock`/`plughost_cancel`/`plughost_live_set` have no Rust command. Missing helper ⇒ structured bypass (by design), but that is not parity. |
+| `plughost` (§1.12, 14+1) | Done | **Stub/degraded** | `commands/plughost.rs` (7 registered incl. `plughost_probe`: helper-path/scan/describe/render/ui-spawn/ui-kill) + `plughost_live.rs` (4). Gaps in headers: no scan-probing/blocklist, no render progress/cancel, UI stdout events not forwarded, Windows helper UI is a stub (inert); live path is one-plugin-per-session with no `plughost_live_set`/lane automation; `plughost_unblock`/`plughost_cancel`/`plughost_live_set` have no Rust command. Missing helper ⇒ structured bypass (by design), but that is not parity. |
 | `aurora` (§1.13, 7) | Done | **Stub/degraded** | `commands/aurora.rs` (6 registered) is a parity stub by its own header: `aurora_probe` → `{available:false}`, all render/session commands reject `AuroraUnavailable`, no session event streams, no native renderer bundled (`resources: []`). Safe only because callers fall back to the JS renderer. |
 | `cloud` (§1.14, 1) | Done | **Implemented** | `commands/cloud.rs::cloud_fetch` (1, registered; functional BYOK proxy replacing the dead `system.rs` stub). Caveat inherited from `services.rs`: keys are read from the plaintext JSON store (see `keychain`). |
 | `crash` (§1.15, 1) | Done | **Implemented** | `commands/system.rs::crash_report` registered (local-only log; `install_crash_hook` called in `lib.rs` setup). Matches the fork’s local-only Electron behaviour; no network collector. |

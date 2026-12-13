@@ -161,11 +161,15 @@ export async function tryParallelSegmentExport(args: {
     sessionId = started.sessionId;
     activeCancel = () => void segments.cancel(started.sessionId).catch(() => undefined);
     // Tauri only (the shim's `__tauri` flag, which the Electron preload never sets): `export_segments_start`
-    // opened no windows, so fan them out now that the session exists. Electron already opened its workers
-    // inside `segments.start` above and is left unchanged.
-    if ((bridge as unknown as { __tauri?: unknown }).__tauri === true) {
+    // opened no windows, so fan them out now that the session exists, and the final join is asked for
+    // from here (see the progress branch below) — Electron has no `join` command, its main process
+    // assembles on its own. Electron already opened its workers inside `segments.start` above and is
+    // left unchanged.
+    const isTauri = (bridge as unknown as { __tauri?: unknown }).__tauri === true;
+    if (isTauri) {
       await openTauriSegmentWorkers(started.sessionId, plan.workers, plan.segments.length);
     }
+    let joinRequested = false;
     for (;;) {
       if (hooks.isCancelled()) {
         activeCancel();
@@ -178,10 +182,36 @@ export async function tryParallelSegmentExport(args: {
           hooks.onProgress(1, "Complete");
           return { path: outputPath, workers: plan.workers, segments: plan.segments.length, encoder: event.encoder ?? started.encoder };
         }
-        if (event.type === "progress" && event.totalFrames) {
-          // Rendering is nearly all of the work; joining and the audio finish are a short tail.
-          const share = Math.min(1, (event.framesDone ?? 0) / event.totalFrames) * 0.97;
-          hooks.onProgress(share, `${event.phase ?? "Rendering segments"} (${plan.workers} workers)`);
+        if (event.type === "progress") {
+          if (event.totalFrames) {
+            // Rendering is nearly all of the work; joining and the audio finish are a short tail.
+            const share = Math.min(1, (event.framesDone ?? 0) / event.totalFrames) * 0.97;
+            hooks.onProgress(share, `${event.phase ?? "Rendering segments"} (${plan.workers} workers)`);
+          }
+          // Tauri only: Electron's main assembles the segments itself once every segment is complete
+          // and the audio has finished (segment-export.ts `maybeAssemble`), but the Tauri session
+          // store emits no `done` until `export_segments_join` runs — and that join emits the `done`
+          // event above and trusts the caller that the segments are finished. So once a progress
+          // event reports every frame rendered, ask for the join exactly once and keep waiting for
+          // `done` (already queued by the time the join promise settles). "Rendering audio" is the
+          // one total-frames progress that must not trigger it: `maybeAssemble` emits it after the
+          // segments complete but before the finished-audio promise resolves, then reports
+          // "Joining segments" — a completion progress after that point means the audio is done too.
+          const total = event.totalFrames ?? plan.totalFrames;
+          const allRendered = total > 0 && (event.framesDone ?? 0) >= total && event.phase !== "Rendering audio";
+          if (isTauri && !joinRequested && allRendered) {
+            joinRequested = true;
+            if (typeof segments.join !== "function") {
+              throw new Error("This shell cannot join the exported segments (exportSegments.join is unavailable).");
+            }
+            try {
+              await segments.join(started.sessionId, outputPath);
+            } catch (error) {
+              // Surface as an export failure through the catch below (which cancels the session)
+              // instead of waiting forever for a `done` event that will never arrive.
+              throw error instanceof Error ? error : new Error(`Joining the exported segments failed: ${String(error)}`);
+            }
+          }
         }
       }
       await new Promise<void>((resolve) => {

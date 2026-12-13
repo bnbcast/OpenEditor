@@ -57,6 +57,8 @@ pub mod mcp_files;
 /// Media Browser + ingest + watch folders. The watch poller is started
 /// from `lib.rs` setup via `media::start_watch_poller`.
 pub mod media;
+/// TEMP-VERIFY-T273 media ops (remove after check)
+pub mod media_ops;
 /// Onboarding mirror + automation bridge commands (no `.manage()` state).
 pub mod onboarding;
 /// Native VST3 plugin hosting; requires

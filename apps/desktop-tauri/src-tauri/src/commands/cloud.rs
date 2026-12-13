@@ -30,19 +30,35 @@
 //! rejecting them would break user-configured compatible endpoints. Any
 //! other service string is rejected.
 //!
-//! Keychain: read directly from `<app_data_dir>/openreel-keys.json`, the
-//! same file/format as `commands::services` (`read_keychain` replicated
-//! here): a flat JSON object `id -> value`, where the id is the service
+//! Keychain (T201 — same precedence as `commands::services`, T98): the OS
+//! keyring is primary (`keyring` Entry, service `"OpenEditor"`, account =
+//! key id), gated by `keychain-index.json` exactly as `services.rs`
+//! resolves entries (only indexed ids are probed in the keyring); the
+//! legacy plaintext `<app_data_dir>/openreel-keys.json` is the fallback for
+//! unindexed ids and for keyring misses. The primary id is the service
 //! string verbatim (Electron did `getKeyStore().get(args.service)`, so
 //! `"elevenlabs"`, `"openai"`, `"anthropic"`, `"openai-compatible"`,
-//! `"anthropic-compatible"`). Missing/corrupt file => no key. A missing key
-//! for a DIRECT service reproduces Electron exactly: an Ok result of
+//! `"anthropic-compatible"` — the ids the Settings UI's `ApiKeysPanel`
+//! writes via secure-storage, which has no `openai`/`anthropic` entries).
+//! Fallback alias: when the service id misses and the service is an LLM
+//! service (`openai`, `anthropic`, either `-compatible`), the remembered
+//! AI-chat connection key (`"ai-connection-key"`, written by
+//! `ai-connection-store.ts` when the user opts into "Remember on this
+//! device") is tried next — it is the only store a remembered chat key
+//! ever lands in. The alias is NEVER used for `elevenlabs`. Missing every
+//! store => no key. A missing key for a DIRECT service reproduces Electron
+//! exactly: an Ok result of
 //! `{ status: 401, statusText: "No API key stored for <service>", headers: {},
 //! body: [] }`, no request sent. Compatible services may be keyless.
-//! SECURITY CAVEAT inherited from `services.rs`: this Tauri keychain stores
-//! PLAINTEXT values (Electron's `safeStorage` entries were base64
-//! ciphertext and are NOT decoded here — re-save keys through the Tauri
-//! app). Nothing here encrypts anything.
+//! SECURITY CAVEATS: (a) the plaintext fallback inherits `services.rs`'
+//! caveat (values at rest unencrypted when the keyring is unavailable;
+//! Electron's `safeStorage` ciphertext is NOT decoded here — re-save keys
+//! through the Tauri app). (b) Rust cannot verify the frontend's
+//! `keyFor` binding of `ai-connection-key` to a provider+baseUrl (that
+//! metadata lives in webview localStorage), so the alias fallback trusts
+//! the single-slot remembered key for any LLM service; a key remembered
+//! for one LLM endpoint would be offered to another LLM endpoint the
+//! renderer asks for (and rejected there if it does not belong).
 //!
 //! Request/response over Tauri IPC:
 //! - Args: `invoke('cloud_fetch', { service, path, options })` where
@@ -82,7 +98,7 @@
 //! - in `src/lib.rs` `generate_handler![…]`: replace
 //!   `commands::system::cloud_fetch` with `commands::cloud::cloud_fetch`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -140,6 +156,20 @@ impl CloudService {
         matches!(self, Self::OpenAiCompatible | Self::AnthropicCompatible)
     }
 
+    /// LLM services that may fall back to the remembered AI-connection key
+    /// (`AI_CONNECTION_KEY_ID`) when their own service-id entry misses.
+    /// Deliberately excludes `elevenlabs`: the chat key must never be sent
+    /// to the TTS endpoint.
+    fn allows_ai_connection_key_fallback(self) -> bool {
+        matches!(
+            self,
+            Self::Openai
+                | Self::Anthropic
+                | Self::OpenAiCompatible
+                | Self::AnthropicCompatible
+        )
+    }
+
     /// Fixed direct base URLs (Electron `DIRECT_CONFIG`).
     fn direct_base_url(self) -> Option<&'static str> {
         match self {
@@ -163,11 +193,22 @@ impl CloudService {
 }
 
 // ---------------------------------------------------------------------------
-// Keychain — `<app_data_dir>/openreel-keys.json`, replicated from
-// `commands::services` (`keychain_path` / `read_keychain`): flat JSON
-// object `id -> value`, missing/corrupt file reads as an empty map.
-// Plaintext values (see module SECURITY CAVEAT); ids are service strings.
+// Keychain — minimal read-only duplicate of `commands::services` (T98)
+// precedence: OS keyring (service "OpenEditor", account = key id) for
+// indexed ids, legacy plaintext `<app_data_dir>/openreel-keys.json` as
+// fallback. No migration-on-read here (that stays with `services.rs`'
+// `keychain_get`, which holds `KEYCHAIN_LOCK` and writes); a legacy-only
+// value still resolves via the plaintext fallback below.
 // ---------------------------------------------------------------------------
+
+/// `keyring` service name; the account name is the key id. Same constant
+/// as `commands::services::KEYRING_SERVICE` (duplicated, not shared, to
+/// keep this module self-contained).
+const KEYRING_SERVICE: &str = "OpenEditor";
+
+/// Keychain account holding the remembered AI-chat connection key
+/// (`AI_KEYCHAIN_ID` in `apps/web/src/stores/ai-connection-store.ts`).
+const AI_CONNECTION_KEY_ID: &str = "ai-connection-key";
 
 fn keychain_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     let dir = app
@@ -177,6 +218,14 @@ fn keychain_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     Ok(dir.join("openreel-keys.json"))
 }
 
+fn keychain_index_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("app data dir unavailable: {e}"))?;
+    Ok(dir.join("keychain-index.json"))
+}
+
 fn read_keychain(path: &Path) -> BTreeMap<String, String> {
     std::fs::read_to_string(path)
         .ok()
@@ -184,11 +233,58 @@ fn read_keychain(path: &Path) -> BTreeMap<String, String> {
         .unwrap_or_default()
 }
 
-fn lookup_key(app: &tauri::AppHandle, service_id: &str) -> Result<String, String> {
+fn read_keychain_index(path: &Path) -> BTreeSet<String> {
+    // Ids only, never values; missing/corrupt file => empty (mirrors
+    // `commands::services::read_keychain_index`).
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn keyring_get(id: &str) -> Option<String> {
+    // Any error (no such entry vs store unavailable) collapses to None;
+    // the caller falls back to the legacy plaintext file (mirrors
+    // `commands::services::keyring_get`).
+    keyring::Entry::new(KEYRING_SERVICE, id)
+        .ok()?
+        .get_password()
+        .ok()
+}
+
+/// Resolve one key id with `services.rs` precedence (read-only): an
+/// indexed id is keyring-authoritative (plaintext shadow only if the
+/// keyring misses/errors); unindexed ids are never probed in the keyring
+/// and read the legacy plaintext file. Empty values count as misses so
+/// the caller's alias fallback can still apply.
+fn resolve_stored_key(app: &tauri::AppHandle, id: &str) -> Result<Option<String>, String> {
+    if read_keychain_index(&keychain_index_path(app)?).contains(id) {
+        if let Some(value) = keyring_get(id) {
+            if !value.is_empty() {
+                return Ok(Some(value));
+            }
+        }
+        // Keyring miss/unavailable/empty: fall through to any legacy copy.
+    }
     Ok(read_keychain(&keychain_path(app)?)
-        .get(service_id)
+        .get(id)
         .cloned()
-        .unwrap_or_default())
+        .filter(|value| !value.is_empty()))
+}
+
+/// Effective key for a service: its own service-id entry first, then —
+/// for LLM services only — the remembered `ai-connection-key` alias
+/// (see module docs). Empty string means "no key stored anywhere".
+fn lookup_key(app: &tauri::AppHandle, service: CloudService) -> Result<String, String> {
+    if let Some(key) = resolve_stored_key(app, service.id())? {
+        return Ok(key);
+    }
+    if service.allows_ai_connection_key_fallback() {
+        if let Some(key) = resolve_stored_key(app, AI_CONNECTION_KEY_ID)? {
+            return Ok(key);
+        }
+    }
+    Ok(String::new())
 }
 
 // ---------------------------------------------------------------------------
@@ -523,7 +619,7 @@ pub async fn cloud_fetch(
     // the key first, which only differs for invalid-path + missing-key.
     validate_path(&path)?;
 
-    let key = lookup_key(&app, service.id())?;
+    let key = lookup_key(&app, service)?;
     if key.is_empty() && !service.is_compatible() {
         return Ok(missing_key_result(service));
     }

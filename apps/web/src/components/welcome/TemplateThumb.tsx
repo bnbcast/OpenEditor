@@ -54,8 +54,8 @@ const CATEGORY_HUES: Record<string, number> = {
 /** Monogram from the first two words of the name ("YouTube Intro" -> "YI"), falling back to the id. */
 const initialsFor = (name: string, id: string): string => {
   const words = name.match(/[A-Za-z0-9]+/g) ?? [];
-  if (words.length >= 2) return `${words[0][0]}${words[1][0]}`.toUpperCase();
-  if (words.length === 1) return words[0][0].toUpperCase();
+  if (words.length >= 2) return `${words[0]?.[0] ?? ""}${words[1]?.[0] ?? ""}`.toUpperCase();
+  if (words.length === 1) return (words[0]?.[0] ?? "").toUpperCase();
   const clean = id.replace(/[^A-Za-z0-9]/g, "");
   return (clean[0] ?? "?").toUpperCase();
 };

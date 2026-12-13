@@ -61,7 +61,8 @@
 //!   (`mode`: `"read"` default | `"write"`) ->
 //!   `{resolved:[{path,realPath,kind,sizeBytes,exists}], rejected:[{path,code,message}]}` —
 //!   exactly `McpFilesResolveResult` (`shared/onboarding.ts`).
-//! - `invoke("mcp_files_place_output", {from, to?, overwrite?, move?})` ->
+//! - `invoke("mcp_files_place_output", {from, to?, overwrite?, move?})`
+//!   (the bridge also sends the `move_` alias; see T257 note below) ->
 //!   `{ok:true,path,sizeBytes,sha256}` | `{ok:false,code,message}` —
 //!   exactly `McpFilesPlaceOutputResult`. There is NO separate
 //!   "project outputs dir" parameter in Electron or the shim: `to` is the
@@ -99,11 +100,17 @@
 //!   is copy-to-staging + rename (atomic; a remove-then-rename fallback
 //!   covers Windows rename-onto-existing when `overwrite` is set).
 //!
-//! FIRST-INVOKE RISK: the `move` argument is the Rust raw identifier
-//! `r#move`. Tauri's command macro is expected to map it to the JS key
-//! `move`. Verify once with `{move:true}`; if it does not bind, rename the
-//! parameter to `move_` (Tauri's camelCase conversion strips the trailing
-//! `_`) or map the shim key — do not widen any guard to compensate.
+//! `move` ARG BINDING (T257): the Rust parameter is `move_` (not the raw
+//! identifier `r#move`). Verified against tauri-macros 2.8.1 source: its
+//! `arg_key` takes `ident.unraw()` then heck `to_lower_camel_case`, so
+//! `r#move` maps to JS `move` and `move_` also maps to `move` (heck drops
+//! trailing word-boundary `_`). Tauri has no per-argument rename (only
+//! whole-command `rename_all`/`rename`), so a `move_file` parameter would
+//! bind `moveFile`, not `move`. Belt-and-braces: the bridge dual-sends
+//! `{move, move_}`; each arg is looked up independently
+//! (`payload.get(key)`; a missing `Option` is `None`) and unknown keys
+//! are ignored, so whichever spelling a macro/heck version derives for
+//! `move_` (`move` today, `move_` hypothetically) binds.
 
 use std::env;
 use std::fs;
@@ -1034,20 +1041,22 @@ fn place_output_inner(
 }
 
 /// Shim-exact place command: `invoke("mcp_files_place_output", {from, to?, overwrite?, move?})`
-/// (bridge `mcp.placeOutput`). Domain failures come back as
-/// `{ok:false, code, message}` values like Electron; only unexpected
-/// post-placement IO errors (stat/hash of a file just written) reject.
+/// (bridge `mcp.placeOutput`, which also dual-sends the `move_` alias —
+/// T257; the `move_` parameter's Tauri key is `move`, see module docs).
+/// Domain failures come back as `{ok:false, code, message}` values like
+/// Electron; only unexpected post-placement IO errors (stat/hash of a
+/// file just written) reject.
 #[tauri::command]
 pub async fn mcp_files_place_output(
     app: AppHandle,
     from: String,
     to: Option<String>,
     overwrite: Option<bool>,
-    r#move: Option<bool>,
+    move_: Option<bool>,
 ) -> Result<McpPlaceOutputResult, String> {
     let roots = policy_roots(&app);
     let overwrite = overwrite == Some(true);
-    let move_source = r#move == Some(true);
+    let move_source = move_ == Some(true);
     blocking(move || place_output_inner(&roots, from, to, overwrite, move_source)).await
 }
 

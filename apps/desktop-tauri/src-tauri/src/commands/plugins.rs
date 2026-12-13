@@ -44,7 +44,8 @@
 //!   `plugins_reveal_folder` -> `()` (mkdir the root, then open it)
 //! - `plugins.list_info()` equivalents (NO preload/bridge caller today):
 //!   `plugins_list_info` -> `Vec<PluginInfo { id, name, version, category,
-//!   description, enabled, path }>` — the task's "scan the manifest
+//!   description, author?, timeoutMs?, timeDriven, parameterCount, enabled,
+//!   path }>` — the task's "scan the manifest
 //!   (id,name,version,enabled)" shape, provided additively so a future
 //!   manage-dialog toggle can show disabled plugins too (see Gaps).
 //!   Suggested shim addition:
@@ -380,6 +381,16 @@ struct ManifestInfo {
     version: String,
     category: String,
     description: String,
+    /// TS-normalized optional `author` (present only when a string in
+    /// `plugin.json`); surfaced by `plugins_list_info`.
+    author: Option<String>,
+    /// TS-normalized `cpu.timeoutMs` as integer ms clamped to
+    /// 50..=10_000; `None` when absent (or no `cpu` block at all).
+    timeout_ms: Option<u64>,
+    /// TS-normalized `timeDriven` (`raw.timeDriven === true`).
+    time_driven: bool,
+    /// `parameters.len()` of the validated manifest.
+    parameter_count: usize,
     shader_file: Option<String>,
     cpu_file: Option<String>,
 }
@@ -632,6 +643,7 @@ fn validate_manifest(raw: &Value) -> Result<ManifestInfo, Vec<String>> {
     }
 
     let mut cpu_file: Option<String> = None;
+    let mut cpu_timeout_ms: Option<u64> = None;
     if let Some(cpu) = obj.get("cpu") {
         let file = cpu
             .as_object()
@@ -640,12 +652,16 @@ fn validate_manifest(raw: &Value) -> Result<ManifestInfo, Vec<String>> {
             .filter(|f| is_plain_file_name(f) && !f.contains(".."));
         match file {
             Some(f) => {
-                let timeout_ok = match cpu.as_object().and_then(|o| o.get("timeoutMs")) {
-                    None => true,
-                    Some(t) => matches!(finite_number(Some(t)), Some(ms) if (50.0..=10_000.0).contains(&ms)),
-                };
+                let timeout_raw = cpu.as_object().and_then(|o| o.get("timeoutMs"));
+                let timeout_value = finite_number(timeout_raw);
+                let timeout_ok = timeout_raw.is_none()
+                    || matches!(timeout_value, Some(ms) if (50.0..=10_000.0).contains(&ms));
                 if timeout_ok {
                     cpu_file = Some(f.to_string());
+                    // Validation above already rejects out-of-range values
+                    // (as in TS `validatePluginManifest`); clamping here is
+                    // defensive normalization before the integer cast.
+                    cpu_timeout_ms = timeout_value.map(|ms| ms.clamp(50.0, 10_000.0) as u64);
                 } else {
                     errors.push("cpu.timeoutMs must be between 50 and 10000".to_string());
                 }
@@ -682,6 +698,17 @@ fn validate_manifest(raw: &Value) -> Result<ManifestInfo, Vec<String>> {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string(),
+        // TS normalization: `author` kept only when a string, otherwise
+        // omitted (`None` here); validation above has already errored on
+        // a present non-string author.
+        author: obj.get("author").and_then(Value::as_str).map(str::to_string),
+        timeout_ms: cpu_timeout_ms,
+        // TS: `timeDriven: raw.timeDriven === true` (absent => false).
+        time_driven: obj.get("timeDriven").and_then(Value::as_bool).unwrap_or(false),
+        parameter_count: obj
+            .get("parameters")
+            .and_then(Value::as_array)
+            .map_or(0, |parameters| parameters.len()),
         shader_file,
         cpu_file,
     })
@@ -1298,16 +1325,36 @@ pub fn plugins_list(app: tauri::AppHandle) -> Result<Vec<BTreeMap<String, String
 }
 
 /// Task-shaped listing: validated folders as `{id,name,version,category,
-/// description,enabled,path}`. No preload equivalent; `enabled` reflects
-/// `plugins-state.json` (default `true`) and disabled plugins are included
-/// so a manage UI can re-enable them.
+/// description,author?,timeoutMs?,timeDriven,parameterCount,enabled,path}`.
+/// The `author` / `timeoutMs` / `timeDriven` / `parameterCount` fields are
+/// additive (T135 M-D2): they mirror the TS-normalized manifest
+/// (`PluginManifest.author?`, `PluginManifest.cpu.timeoutMs?`,
+/// `PluginManifest.timeDriven`, `parameters.length`) so a future manage UI
+/// need not re-parse `plugin.json`. `author` and `timeoutMs` are omitted
+/// from the JSON when absent (`None`), matching the TS optional fields;
+/// `timeDriven` defaults to `false`. No preload equivalent; `enabled`
+/// reflects `plugins-state.json` (default `true`) and disabled plugins are
+/// included so a manage UI can re-enable them.
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PluginInfo {
     pub id: String,
     pub name: String,
     pub version: String,
     pub category: String,
     pub description: String,
+    /// Normalized manifest `author`; omitted when the manifest has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    /// Normalized `cpu.timeoutMs` (integer ms, clamped 50..=10_000);
+    /// omitted when the plugin has no CPU timeout. The TS host default
+    /// (2s) is deliberately not substituted here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    /// Normalized manifest `timeDriven`; `false` when absent.
+    pub time_driven: bool,
+    /// Number of validated manifest `parameters`.
+    pub parameter_count: usize,
     pub enabled: bool,
     /// Absolute path of the plugin folder (`<plugins>/<id>`).
     pub path: String,
@@ -1329,6 +1376,10 @@ pub fn plugins_list_info(app: tauri::AppHandle) -> Result<Vec<PluginInfo>, Strin
                 version: plugin.manifest.version,
                 category: plugin.manifest.category,
                 description: plugin.manifest.description,
+                author: plugin.manifest.author,
+                timeout_ms: plugin.manifest.timeout_ms,
+                time_driven: plugin.manifest.time_driven,
+                parameter_count: plugin.manifest.parameter_count,
                 enabled,
                 path,
             }

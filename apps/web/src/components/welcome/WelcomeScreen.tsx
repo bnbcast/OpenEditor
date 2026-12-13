@@ -186,17 +186,30 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({ initialTab }) => {
     (state) => state.setSkipWelcomeScreen,
   );
   const skipWelcomeScreen = useUIStore((state) => state.skipWelcomeScreen);
-  // "Skip on startup" is read once, at mount (the value persisted by
-  // openreel-ui-preferences). Flipping the switch during this session must
-  // stay on this screen — it applies from the next startup — otherwise the
-  // switch unmounts the instant it is turned on (aria-checked reads null,
-  // and the user cannot turn it back off). See App.tsx, which gates the
-  // same way from its own startup snapshot.
-  const skipOnStartupRef = useRef(skipWelcomeScreen === true);
   const { navigate } = useRouter();
   const { track } = useAnalytics();
   const gate = useOnboardingGate();
   const bandOpen = useOnboardingStore((state) => state.bandOpen === true);
+  // "Skip on startup" is read once, at mount (the value persisted by
+  // openreel-ui-preferences, unless the band was deliberately re-opened).
+  // Flipping the switch during this session must stay on this screen — it
+  // applies from the next startup — otherwise the switch unmounts the
+  // instant it is turned on (aria-checked reads null, and the user cannot
+  // turn it back off). App.tsx gates the same way from a startup snapshot.
+  const skipOnStartupRef = useRef(skipWelcomeScreen === true && !bandOpen);
+  // Hardened handler: never throw out of the Radix click path, even if the
+  // store action is somehow unavailable or persistence misbehaves.
+  const handleSkipOnStartupChange = useCallback(
+    (checked: boolean) => {
+      if (typeof setSkipWelcomeScreen !== "function") return;
+      try {
+        setSkipWelcomeScreen(checked === true);
+      } catch {
+        // Best-effort preference: a failed write must not break the switch.
+      }
+    },
+    [setSkipWelcomeScreen],
+  );
   // Any other deliberate choice on the welcome screen retires the first-run band.
   const dismissBand = useCallback(() => {
     if (isDesktopRuntime()) useOnboardingStore.getState().skip("user");
@@ -276,10 +289,12 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({ initialTab }) => {
   }, [navigate]);
 
   useEffect(() => {
-    if (!phone && skipWelcomeScreen && !initialTab && !bandOpen) {
+    // Startup only: skipOnStartupRef froze the persisted value at mount, so
+    // toggling the switch on this screen does not navigate away mid-session.
+    if (!phone && skipOnStartupRef.current && !initialTab) {
       navigate("editor");
     }
-  }, [skipWelcomeScreen, initialTab, navigate, bandOpen, phone]);
+  }, [initialTab, navigate, phone]);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -297,12 +312,19 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({ initialTab }) => {
           e.preventDefault();
           setViewMode("home");
           if (initialTab) navigate("welcome");
+        } else if (!creating) {
+          // Home view: Esc skips the welcome screen, as the footer hint promises.
+          // The phone guard above keeps this off the phone shell, and the desktop
+          // path band / onboarding sheets consume their own Esc in the capture
+          // phase (stopPropagation), so those presses never reach this handler.
+          e.preventDefault();
+          handleSkipWelcome();
         }
       }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [navigate, viewMode, phone, initialTab]);
+  }, [navigate, viewMode, phone, initialTab, creating, handleSkipWelcome]);
 
   if (phone)
     return (
@@ -546,10 +568,7 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({ initialTab }) => {
                 <span className="truncate">{t("Recent projects")}</span>
               </Button>
               <Button
-                onClick={() => {
-                  dismissBand();
-                  navigate("editor");
-                }}
+                onClick={handleSkipWelcome}
                 type="button"
                 aria-label={t("Open editor")}
                 disabled={creating}
@@ -568,8 +587,8 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({ initialTab }) => {
               <Switch
                 id={skipId}
                 disabled={creating}
-                checked={skipWelcomeScreen}
-                onCheckedChange={setSkipWelcomeScreen}
+                checked={skipWelcomeScreen === true}
+                onCheckedChange={handleSkipOnStartupChange}
               />
               <Label htmlFor={skipId} className="text-xs text-fg-3">
                 {t("Skip on startup")}

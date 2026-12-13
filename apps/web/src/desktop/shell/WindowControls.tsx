@@ -86,15 +86,14 @@ export function WindowControls({ platform }: { platform: string }): JSX.Element 
     };
   }, [tauriWindow]);
 
-  // Electron on macOS keeps native traffic lights (`hiddenInset` +
-  // `trafficLightPosition` in apps/desktop main), so custom controls stay
-  // hidden there. The Tauri shell sets `decorations: false` on every
-  // platform (tauri.conf.json), which also removes those native lights on
-  // darwin — returning null for every darwin window would leave a macOS
-  // Tauri window with no close/minimize/maximize at all. `tauriWindow` is
-  // only set when the Tauri bridge/global is present, so render the
-  // right-side controls on darwin exactly when running under Tauri.
-  if (platform === "darwin" && !tauriWindow) return null;
+  // macOS keeps native traffic lights in both shells — Electron via
+  // `hiddenInset` + `trafficLightPosition` (apps/desktop main), Tauri via
+  // `titleBarStyle: "Overlay"` + `trafficLightPosition` (tauri.conf.json) —
+  // so custom controls stay hidden on darwin either way, avoiding duplicate
+  // close/minimize/maximize. Electron darwin keeps its existing null via
+  // `!tauriWindow`; Tauri darwin is covered by `isTauriShell()` (the
+  // `__tauri` flag / `__TAURI__` global) even if no handle resolved.
+  if (platform === "darwin" && (!tauriWindow || isTauriShell())) return null;
   if (!tauriWindow && !api) return null;
 
   const handleMinimize = () => {

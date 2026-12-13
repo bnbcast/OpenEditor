@@ -12,7 +12,13 @@ import { isNativeAndroid, isNativeMobile } from "./capacitor-bridge";
  * fetched through Capacitor.convertFileSrc(path) (Capacitor's local file
  * server) to a Blob, wrapped in a File and fed into the same import flow
  * MobileProjectHome uses (preserve current project -> new project ->
- * editor/media -> importMedia per file).
+ * editor/media -> importMedia per file). Project files (.oreel / .openreel /
+ * .json) are the exception: they open AS the project through the same entry
+ * services/open-files.ts uses for OS-opened projects (parseProjectContent ->
+ * activateOpenedProject), sourced from the fetched File instead of the
+ * desktop fs bridge (the cache copy is not kept as a save target); any media
+ * shared alongside then imports into the opened project, and still lands in
+ * a new project if the project file could not be opened.
  *
  * Web-safe by construction: the plugin is resolved off the Capacitor
  * global and the app stores are only loaded through dynamic imports after
@@ -136,13 +142,73 @@ async function fetchIntakeFile(intake: IntakeFile): Promise<File> {
   return new File([blob], intake.name, { type });
 }
 
+/** Extensions that open as a project instead of importing as media (the project pickers' set). */
+const PROJECT_INTAKE_EXTENSIONS = new Set([".oreel", ".openreel", ".json"]);
+
+function intakeExtension(value: string): string {
+  const base = value.split(/[\\/]/).filter(Boolean).pop() ?? "";
+  const dot = base.lastIndexOf(".");
+  return dot > 0 ? base.slice(dot).toLowerCase() : "";
+}
+
+function isProjectIntakeFile(file: IntakeFile): boolean {
+  return PROJECT_INTAKE_EXTENSIONS.has(intakeExtension(file.name)) || PROJECT_INTAKE_EXTENSIONS.has(intakeExtension(file.path));
+}
+
+type IntakeToast = (title: string, message?: string) => void;
+type IntakeTranslate = (source: string, vars?: Record<string, string | number>) => string;
+
+/**
+ * Open a shared project file as the current project — the mobile counterpart
+ * of defaultOpenFilesDeps().openProject in services/open-files.ts: parse the
+ * file content, then activateOpenedProject (which preserves the current
+ * project first). The content comes from the fetched File, not the desktop
+ * window.openreel.fs bridge, and fileHandle stays null: the intake cache
+ * copy is ephemeral and not a writable save target on native. Never throws;
+ * failures are toasted and reported as false.
+ */
+async function openProjectIntakeFile(intake: IntakeFile, toastError: IntakeToast, translateNow: IntakeTranslate): Promise<boolean> {
+  let file: File;
+  try {
+    file = await fetchIntakeFile(intake);
+  } catch (error) {
+    toastError(
+      translateNow("Could not open {name}", { name: intake.name }),
+      error instanceof Error ? error.message : undefined,
+    );
+    return false;
+  }
+  try {
+    const [{ projectManager }, replacement, intent, onboarding] = await Promise.all([
+      import("../services/project-manager"),
+      import("../services/project-replacement"),
+      import("../components/onboarding/shell/project-intent"),
+      import("../stores/onboarding-store"),
+    ]);
+    const project = await projectManager.parseProjectContent(await file.text());
+    await intent.withUserProjectCreation(() => replacement.activateOpenedProject({ project, fileHandle: null }));
+    onboarding.useOnboardingStore.getState().skip("user");
+    window.location.hash = "#/editor";
+    return true;
+  } catch (error) {
+    toastError(
+      translateNow("Could not open {name}", { name: intake.name }),
+      error instanceof Error ? error.message : undefined,
+    );
+    return false;
+  }
+}
+
 /**
  * Mirror of MobileProjectHome's importFiles loop: preserve the current
  * project, start a new one, land on the editor media section, then import
- * each shared file in order. Never throws.
+ * each shared file in order. A project file in the batch instead opens as
+ * the project first (see openProjectIntakeFile); media shared alongside it
+ * imports into that opened project. Never throws.
  */
 async function importIntakeFiles(files: IntakeFile[]): Promise<void> {
-  let toastError: ((title: string, message?: string) => void) | null = null;
+  let toastError: IntakeToast | null = null;
+  let toastInfo: IntakeToast | null = null;
   try {
     const [{ useProjectStore }, replacement, workspace, notifications, i18n] = await Promise.all([
       import("../stores/project-store"),
@@ -153,16 +219,45 @@ async function importIntakeFiles(files: IntakeFile[]): Promise<void> {
     ]);
     const { translateNow } = i18n;
     toastError = notifications.toast.error;
+    toastInfo = notifications.toast.info;
     const store = useProjectStore.getState();
 
-    await replacement.saveCurrentProjectForReplacement(store.project.id);
-    useProjectStore.getState().createNewProject("New Project");
-    const projectId = useProjectStore.getState().project.id;
+    const projectIntakes = files.filter(isProjectIntakeFile);
+    const mediaIntakes = files.filter((file) => !isProjectIntakeFile(file));
+
+    // One project at a time (mirrors routeOpenedFiles): the first project
+    // file opens; any others are named and left alone.
+    let projectId: string | null = null;
+    if (projectIntakes.length) {
+      const [first, ...rest] = projectIntakes;
+      if (await openProjectIntakeFile(first, toastError, translateNow)) {
+        projectId = useProjectStore.getState().project.id;
+        if (rest.length) {
+          toastInfo(
+            translateNow("Opened one project"),
+            translateNow("Only one project can be open at a time. {names} not opened.", {
+              names: rest.map((file) => file.name).join(", "),
+            }),
+          );
+        }
+      }
+    }
+
+    if (!projectId) {
+      // No (working) project file: media keeps the original flow — preserve
+      // the current project and start a new one for them. A project-only
+      // batch whose project failed has nothing left to do (already toasted).
+      if (!mediaIntakes.length) return;
+      await replacement.saveCurrentProjectForReplacement(store.project.id);
+      useProjectStore.getState().createNewProject("New Project");
+      projectId = useProjectStore.getState().project.id;
+    }
+
     workspace.useEditorWorkspaceStore.getState().setSection("media");
     // useRouter.navigate("editor") is exactly this hash assignment.
     window.location.hash = "#/editor";
 
-    for (const intake of files) {
+    for (const intake of mediaIntakes) {
       if (useProjectStore.getState().project.id !== projectId) break;
       let file: File;
       try {

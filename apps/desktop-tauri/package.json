@@ -1,7 +1,7 @@
 {
   "name": "@openeditor/desktop-tauri",
   "private": true,
-  "version": "2.0.1",
+  "version": "2.0.2",
   "description": "OpenEditor desktop shell (Tauri 2 spike) - packages apps/web in a native window",
   "scripts": {
     "tauri": "tauri",

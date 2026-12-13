@@ -171,12 +171,12 @@ describe("segment file naming (T42 Session::segment_path mirror)", () => {
 
 describe("createTauriSegmentBackendIfTauri", () => {
   it("returns null off-Tauri", () => {
-    expect(createTauriSegmentBackendIfTauri({ sessionId: "sess-1", index: 0 })).toBeNull();
+    expect(createTauriSegmentBackendIfTauri(() => "segment", { sessionId: "sess-1", index: 0 })).toBeNull();
   });
 
   it("returns a backend in a Tauri shell", () => {
     installHarness();
-    const backend = createTauriSegmentBackendIfTauri({ sessionId: "sess-1", index: 2 });
+    const backend = createTauriSegmentBackendIfTauri(() => "segment", { sessionId: "sess-1", index: 2 });
     expect(backend).toBeInstanceOf(TauriSegmentBackend);
     expect(backend!.getSegmentOutputPath()).toBeNull();
   });
@@ -185,7 +185,7 @@ describe("createTauriSegmentBackendIfTauri", () => {
 describe("TauriSegmentBackend worker mode", () => {
   it("inits (no second next), builds segment args, spawns the pipe job and encodes the segment file", async () => {
     const h = installHarness();
-    const backend = new TauriSegmentBackend({ sessionId: "sess-1", index: 2 });
+    const backend = new TauriSegmentBackend(() => "segment", { sessionId: "sess-1", index: 2 });
 
     await backend.start(settings(), project());
 
@@ -223,7 +223,7 @@ describe("TauriSegmentBackend worker mode", () => {
 
   it("rejects audio buffers (the session WAV belongs to SegmentAudioBackend)", async () => {
     installHarness();
-    const backend = new TauriSegmentBackend({ sessionId: "sess-1", index: 2 });
+    const backend = new TauriSegmentBackend(() => "segment", { sessionId: "sess-1", index: 2 });
     await backend.start(settings(), project());
     await expect(backend.addAudioBuffer({} as AudioBuffer)).rejects.toThrow(/video role/);
   });
@@ -233,7 +233,7 @@ describe("TauriSegmentBackend worker mode", () => {
     h.endInput.mockImplementation(async () => {
       h.emitStderr("tauri-segment-sess-1-2", "frame=2\nprogress=end\n");
     });
-    const backend = new TauriSegmentBackend({ sessionId: "sess-1", index: 2 });
+    const backend = new TauriSegmentBackend(() => "segment", { sessionId: "sess-1", index: 2 });
     await backend.start(settings(), project());
     await backend.addVideoFrame(frame(), 0);
     const done = backend.finalize();
@@ -247,7 +247,7 @@ describe("TauriSegmentBackend pull mode", () => {
     const h = installHarness({
       nextResult: { index: 1, startFrame: 30, endFrame: 32 },
     });
-    const backend = new TauriSegmentBackend({ sessionId: "sess-1" });
+    const backend = new TauriSegmentBackend(() => "segment", { sessionId: "sess-1" });
     const noWindow = settings({ segmentWindow: undefined });
 
     await backend.start(noWindow, project());
@@ -261,7 +261,7 @@ describe("TauriSegmentBackend pull mode", () => {
 
   it("throws when the session has no segment left to pull", async () => {
     installHarness({ nextResult: null });
-    const backend = new TauriSegmentBackend({ sessionId: "sess-1" });
+    const backend = new TauriSegmentBackend(() => "segment", { sessionId: "sess-1" });
     await expect(
       backend.start(settings({ segmentWindow: undefined }), project()),
     ).rejects.toThrow(/No segment left/);
@@ -271,7 +271,7 @@ describe("TauriSegmentBackend pull mode", () => {
 describe("TauriSegmentBackend guards", () => {
   it("rejects the audio role and a descriptor/window range mismatch", async () => {
     installHarness();
-    const audioBackend = new TauriSegmentBackend({ sessionId: "sess-1", index: 0 });
+    const audioBackend = new TauriSegmentBackend(() => "segment", { sessionId: "sess-1", index: 0 });
     await expect(
       audioBackend.start(
         settings({ segmentWindow: { startFrame: 0, endFrame: 0, role: "audio" } }),
@@ -279,7 +279,7 @@ describe("TauriSegmentBackend guards", () => {
       ),
     ).rejects.toThrow(/audio role/);
 
-    const mismatched = new TauriSegmentBackend({
+    const mismatched = new TauriSegmentBackend(() => "segment", {
       sessionId: "sess-1",
       index: 2,
       startFrame: 0,
@@ -291,7 +291,7 @@ describe("TauriSegmentBackend guards", () => {
   it("names the missing segmentDir when the shell predates the T81 init fields", async () => {
     const h = installHarness();
     h.init.mockResolvedValue({ sessionId: "sess-1", jobId: "queue-job-1", settings: {} });
-    const backend = new TauriSegmentBackend({ sessionId: "sess-1", index: 2 });
+    const backend = new TauriSegmentBackend(() => "segment", { sessionId: "sess-1", index: 2 });
     await expect(backend.start(settings(), project())).rejects.toThrow(/segmentDir/);
   });
 });

@@ -416,6 +416,9 @@ pub fn run() {
                     // `stop_mcp_server` drops pending tool-call senders,
                     // wakes the accept thread, and joins only that thread
                     // (per-connection threads are detached, never joined).
+                    // `flush_pending` saves any geometry still inside the
+                    // debounce window before teardown (no-op without `main`).
+                    window_state::flush_pending(app_handle);
                     let _ = commands::windows_aux::aux_destroy_all_windows(app_handle);
                     mcp::stop_mcp_server();
                 }

@@ -105,17 +105,44 @@ jobs:
           # if the helper build (CMake + pinned Steinberg SDK fetch) fails.
           OPENREEL_REQUIRE_VST3HOST: "1"
 
-      - name: Verify the AI assistant, Inspector and early MCP requests in Windows Electron
-        shell: bash
-        env:
-          OPENREEL_ELECTRON_TEST: "1"
-        run: |
-          node apps/desktop/scripts/smoke-editor.mjs
-          pnpm --filter @openreel/desktop exec vitest run test/mcp-early-request.electron.test.ts
-
       - name: Ensure optional native-helper resource dirs exist
         shell: bash
         run: mkdir -p apps/desktop/resources/plughost apps/desktop/resources/vst3host
+
+      # Build the unpacked app first so the smoke/MCP checks below launch the
+      # PACKAGED exe (win-unpacked/OpenReel.exe), not the dev Electron binary
+      # (smoke-editor.mjs falls back to `electron` when
+      # OPENREEL_SMOKE_EXECUTABLE is unset). The NSIS installer step below
+      # re-runs electron-builder and rebuilds win-unpacked; a smoke failure
+      # here stops the release before any installer is produced or uploaded.
+      - name: Package unpacked Windows app for smoke test
+        working-directory: apps/desktop
+        shell: bash
+        env:
+          CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CSC_LINK:-}" ]; then
+            # Same unsigned handling as the installer step below: an
+            # exported-but-empty CSC_LINK makes electron-builder try to
+            # resolve "" as a cert file ("not a file"); drop it.
+            unset CSC_LINK CSC_KEY_PASSWORD
+          fi
+          unset GH_TOKEN GITHUB_TOKEN
+          pnpm exec electron-builder --win --x64 --dir --publish never
+          test -f release/win-unpacked/OpenReel.exe
+
+      - name: Verify the AI assistant, Inspector and early MCP requests in packaged Windows Electron
+        shell: bash
+        env:
+          OPENREEL_ELECTRON_TEST: "1"
+          OPENREEL_SMOKE_EXECUTABLE: ${{ github.workspace }}/apps/desktop/release/win-unpacked/OpenReel.exe
+        run: |
+          set -euo pipefail
+          test -f "$OPENREEL_SMOKE_EXECUTABLE"
+          node apps/desktop/scripts/smoke-editor.mjs
+          pnpm --filter @openreel/desktop exec vitest run test/mcp-early-request.electron.test.ts
 
       - name: Package Windows installer (unsigned unless WIN_CSC_* set)
         working-directory: apps/desktop

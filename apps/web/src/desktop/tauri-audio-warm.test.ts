@@ -1,11 +1,11 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { installTauriAudioWarm, silentWavDataUri } from "./tauri-audio-warm";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
 const win = window as unknown as Record<string, any>;
 
-let playMock: ReturnType<typeof vi.fn>;
+let playMock: Mock<[], Promise<void>>;
 let uninstall: (() => void) | undefined;
 
 function gesture(type: "pointerdown" | "keydown") {
@@ -18,7 +18,7 @@ async function flushMicrotasks() {
 }
 
 beforeEach(() => {
-  playMock = vi.fn().mockResolvedValue(undefined);
+  playMock = vi.fn<[], Promise<void>>().mockResolvedValue(undefined);
   vi.spyOn(window.HTMLMediaElement.prototype, "play").mockImplementation(playMock);
   uninstall = undefined;
 });

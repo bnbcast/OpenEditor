@@ -633,9 +633,10 @@ export const useUIStore = create<UIState>()(
         },
 
         setSkipWelcomeScreen: (skip: boolean) => {
+          const next = skip === true;
           set({
-            skipWelcomeScreen: skip,
-            showWelcomeScreen: skip ? false : get().showWelcomeScreen,
+            skipWelcomeScreen: next,
+            showWelcomeScreen: next ? false : get().showWelcomeScreen,
           });
         },
       }),
@@ -657,6 +658,10 @@ export const useUIStore = create<UIState>()(
           if (version < 3 && state.desktopPage === "motion") {
             state.desktopPage = "edit";
           }
+          // Only a literal true counts (same rule onboarding-store's legacy
+          // check uses); a corrupt persisted value must not leak into the
+          // Radix Switch's checked prop.
+          state.skipWelcomeScreen = state.skipWelcomeScreen === true;
           return state;
         },
         partialize: (state) => ({

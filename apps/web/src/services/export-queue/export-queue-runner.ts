@@ -62,6 +62,9 @@ const NOOP_WRITABLE = {
   async truncate() {},
 } as unknown as FileSystemWritableFileStream;
 
+/** Max payload per bridge write; larger writes are split so no single Electron IPC / Tauri invoke carries a huge buffer. */
+const DISK_WRITE_CHUNK_BYTES = 1024 * 1024;
+
 export function createDiskWritable(path: string): Promise<FileSystemWritableFileStream> {
   const fs = window.openreel!.fs;
   return fs.openWrite(path).then((handleId) => {
@@ -73,8 +76,17 @@ export function createDiskWritable(path: string): Promise<FileSystemWritableFile
         if (data instanceof ArrayBuffer || data instanceof Uint8Array) bytes = data;
         else if (ArrayBuffer.isView(data)) bytes = new Uint8Array(data.buffer as ArrayBuffer, data.byteOffset, data.byteLength);
         else return;
-        await fs.writeChunk(handleId, bytes, cursor);
-        cursor += bytes.byteLength;
+        if (bytes.byteLength <= DISK_WRITE_CHUNK_BYTES) {
+          await fs.writeChunk(handleId, bytes, cursor);
+          cursor += bytes.byteLength;
+          return;
+        }
+        const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+        for (let offset = 0; offset < view.byteLength; offset += DISK_WRITE_CHUNK_BYTES) {
+          const chunk = view.subarray(offset, Math.min(offset + DISK_WRITE_CHUNK_BYTES, view.byteLength));
+          await fs.writeChunk(handleId, chunk, cursor);
+          cursor += chunk.byteLength;
+        }
       },
       async close() { await fs.closeWrite(handleId); },
       async abort() { await fs.abortWrite(handleId); },

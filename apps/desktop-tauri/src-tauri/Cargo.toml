@@ -1,6 +1,6 @@
 [package]
 name = "openeditor-desktop"
-version = "2.0.1"
+version = "2.0.2"
 description = "OpenEditor desktop shell (Tauri 2 spike)"
 authors = ["OpenEditor contributors"]
 edition = "2021"

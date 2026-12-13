@@ -224,6 +224,23 @@ describe("new-project links", () => {
     expect(recovery.clearAll).not.toHaveBeenCalled();
   });
 
+  it("applies Skip on startup from the next mount, not mid-session (S01)", async () => {
+    window.location.hash = "#/welcome";
+    const view = render(<App />);
+    expect(await view.findByText("Welcome")).toBeInTheDocument();
+    // Toggling the preference on during this session must not unmount
+    // Welcome (the switch read aria-checked=null in the S01 audit).
+    act(() => useUIStore.getState().setSkipWelcomeScreen(true));
+    expect(useUIStore.getState().skipWelcomeScreen).toBe(true);
+    expect(view.getByText("Welcome")).toBeInTheDocument();
+    expect(view.queryByText("Editor")).toBeNull();
+    view.unmount();
+    // A fresh mount (reload) reads the persisted value at startup and skips.
+    const reloaded = render(<App />);
+    expect(reloaded.queryByText("Welcome")).toBeNull();
+    expect(await reloaded.findByText("Editor")).toBeInTheDocument();
+  });
+
   it("preserves an already open project at a bare editor URL", async () => {
     window.location.hash = "#/editor";
     const opened = createEmptyProject("Already open");

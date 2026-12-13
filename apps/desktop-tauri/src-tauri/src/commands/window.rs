@@ -335,17 +335,27 @@ async fn show_could_not_save_dialog(app: AppHandle) {
 }
 
 /// The confirmed-close path (Electron `finalizeClose`): let the window
-/// through, notify would-be quit hooks, then force-destroy it. `destroy()`
-/// emits no `CloseRequested`, so the guard cannot re-enter; the force flag
-/// is cleared first (per the spec order) because the still-held
-/// `HandlingGuard` keeps ignoring duplicate close events until the guard
-/// function returns, and clearing it here means a destroyed-then-recreated
-/// window with the same label is guarded afresh.
+/// through, notify would-be quit hooks, flush pending window geometry,
+/// then force-destroy it. `destroy()` emits no `CloseRequested`, so the
+/// guard cannot re-enter; the force flag is cleared first (per the spec
+/// order) because the still-held `HandlingGuard` keeps ignoring duplicate
+/// close events until the guard function returns, and clearing it here
+/// means a destroyed-then-recreated window with the same label is guarded
+/// afresh.
 fn finalize_close(window: &WebviewWindow) {
     let label = window.label().to_string();
     lock(&FORCE_CLOSE_LABELS).insert(label.clone());
     let _ = window.emit(EVENT_ABOUT_TO_QUIT, ());
     lock(&FORCE_CLOSE_LABELS).remove(&label);
+    // Flush debounced window-state BEFORE destroy (T284 gap 1): the
+    // final-exit flush in `lib.rs` runs only after this destroy (on the
+    // re-fired `ExitRequested`), when `main` no longer exists and
+    // `flush_pending` is a no-op — geometry changed within the 500 ms
+    // debounce window of a quit would otherwise be lost. Flushing here,
+    // while `main` still exists, captures the final geometry. There is
+    // no separate `app.exit` path in this function: `destroy()` of the
+    // last window is what re-fires `ExitRequested`.
+    crate::window_state::flush_pending(window.app_handle());
     let _ = window.destroy();
 }
 

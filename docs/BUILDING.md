@@ -9,7 +9,7 @@ with three build targets that share one web renderer:
 - **Android** — `apps/mobile` (`@openeditor/mobile`), a Capacitor shell around
   the same renderer, built with `OPENREEL_MOBILE=1`.
 
-Current version everywhere (root, web, desktop, mobile `package.json`): **2.0.1**.
+Current version everywhere (root, web, desktop, mobile `package.json`): **2.0.2**.
 
 ## Prerequisites
 
@@ -109,7 +109,7 @@ lockfile is regenerated with `apps/desktop-tauri` included.
   `apps/desktop-tauri/package.json`, and the repo-root `package.json`. The
   tag-push version guard checks all four and fails fast on a mismatch; it is
   skipped on `workflow_dispatch`, so check manually before dispatching from a
-  tag with `release=true`. Example: `git tag tauri-v2.0.1`.
+  tag with `release=true`. Example: `git tag tauri-v2.0.2`.
 - **Sidecar/ffmpeg staging (automatic in CI):** `pnpm build:wasm`, then the
   renderer with `OPENREEL_DESKTOP=1 pnpm --filter @openreel/web build` ->
   `apps/web/dist` (the `frontendDist` target), then ffmpeg is fetched if
@@ -201,8 +201,8 @@ step afterwards, nothing goes public automatically.
 otherwise), e.g. for the current version:
 
 ```bash
-git tag v2.0.1
-git push origin v2.0.1
+git tag v2.0.2
+git push origin v2.0.2
 ```
 
 `release.yml` creates the draft, builds on `windows-latest`, and uploads
@@ -213,13 +213,13 @@ git push origin v2.0.1
 the version name; the version code is the workflow run number:
 
 ```bash
-git tag android-v2.0.1
-git push origin android-v2.0.1
+git tag android-v2.0.2
+git push origin android-v2.0.2
 ```
 
 `android.yml` builds the release variant (signed only if all four
 `ANDROID_KEYSTORE_*`/`ANDROID_KEY_*` secrets are set, debug fallback otherwise),
-stages `openreel-android-2.0.1-release.apk` / `.aab` + `SHA256SUMS.txt`, and a
+stages `openreel-android-2.0.2-release.apk` / `.aab` + `SHA256SUMS.txt`, and a
 separate publish job uploads them to a draft release for the tag.
 
 ## Troubleshooting

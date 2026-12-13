@@ -3,7 +3,6 @@ import ReactDOM from "react-dom/client";
 import App from "./App";
 import { MobileBlocker, isMobileBrowser, supportsBrowserEditing } from "./components/MobileBlocker";
 import { initNativePlatform, isNativeMobile } from "./native/capacitor-bridge";
-import { installTauriBridge } from "./desktop/tauri-bridge";
 import "./index.css";
 import { AppProviders } from "./components/AppProviders";
 import { registerServiceWorker } from "./services/service-worker";
@@ -20,82 +19,109 @@ performance.mark("openreel:entry");
 initWebI18n();
 followLanguageDictionary();
 
-// Tauri shell: install window.openreel from the Tauri globals BEFORE the
-// isDesktop check below (Electron installs it via preload instead). No-op in
-// web/mobile/Electron builds and must never block or break startup.
-try {
-  installTauriBridge();
-} catch {
-  // Bridge install is best-effort only.
-}
-
-const isDesktop =
-  typeof window !== "undefined" && window.openreel?.platform === "desktop";
-
+// Capacitor detection reads only the Capacitor global, never the Tauri
+// bridge, so it is safe to compute synchronously: a native-mobile shell is
+// never blocked by (or made to wait for) the desktop bridge chunk below.
 const nativeMobile = isNativeMobile();
-const mobile = !isDesktop && !nativeMobile && isMobileBrowser(navigator);
-const blocked = mobile || (!isDesktop && !nativeMobile && !supportsBrowserEditing());
 
-if (!blocked) {
-  installRawWorker();
-  startRawThumbnailSync();
-  initNativePlatform();
-  // Service workers are a web-shell concern; inside the APK the bundle is
-  // the cache and a stale SW could pin outdated chunks across app updates.
-  if (!isNativeMobile()) void registerServiceWorker();
-  // Native (Capacitor/Android) shell: back-button handling + splash hide. Lazy and
-  // self-guarded (no-ops off native Android); never blocks or breaks web startup.
-  void import("./native/useAndroidBackButton")
-    .then((native) => native.useAndroidBackButton())
-    .catch(() => undefined);
-  // Android share/open-with intake (native plugin copies shared Uris to
-  // cache; JS imports them). Lazy and self-guarded (Android only).
-  if (nativeMobile) {
-    void import("./native/share-intent")
-      .then((native) => native.initShareIntents())
-      .catch(() => undefined);
+// Tauri shell: install window.openreel from the Tauri globals BEFORE the
+// isDesktop check (Electron installs it via preload instead). Guarded
+// dynamic import (T178): tauri-bridge (~33 KB plus its plughost-live
+// transport) is dead code in web/mobile/Electron builds, so it must not sit
+// in the entry chunk -- it is fetched only when a Tauri global is actually
+// present. Best-effort: a failed import/install never blocks or breaks
+// startup, it just leaves isDesktop reading whatever bridge already exists
+// (Electron preload, or none).
+const tauriBridgeReady: Promise<void> = (async () => {
+  try {
+    if (typeof window === "undefined") return;
+    const tauriGlobals = window as unknown as { __TAURI__?: unknown; __TAURI_INTERNALS__?: unknown };
+    if (!tauriGlobals.__TAURI__ && !tauriGlobals.__TAURI_INTERNALS__) return;
+    const { installTauriBridge } = await import("./desktop/tauri-bridge");
+    installTauriBridge();
+  } catch {
+    // Bridge install is best-effort only.
   }
-  void initCustomFonts();
-}
+})();
 
-if (!blocked && import.meta.env.VITE_OPENREEL_E2E === "1") {
-  void import("./e2e-hook").then(async (module) => {
-    await module.prepareE2EHook();
-    module.installE2EHook();
-  });
-}
+// Platform flags are read only after tauriBridgeReady settles (see
+// platformReady below): computing isDesktop/blocked synchronously here
+// would race the dynamic import and misclassify a Tauri webview as a
+// (possibly blocked) web client. renderApplication awaits platformReady
+// before its first render, so no MobileBlocker/App can flash with the
+// placeholder values. desktopNativeReady likewise starts out resolved and
+// is replaced by the real desktop promise inside platformReady, before
+// renderApplication reads it.
+let isDesktop = false;
+let mobile = false;
+let blocked = false;
+let desktopNativeReady: Promise<void> = Promise.resolve();
+const platformReady: Promise<void> = tauriBridgeReady.then(() => {
+  isDesktop = typeof window !== "undefined" && window.openreel?.platform === "desktop";
+  mobile = !isDesktop && !nativeMobile && isMobileBrowser(navigator);
+  blocked = mobile || (!isDesktop && !nativeMobile && !supportsBrowserEditing());
 
-// Desktop native decode, path hydration and the ffmpeg export backend are desktop-only, so they load as a
-// separate chunk instead of sitting in the web entry. The first render waits for them (in parallel with the
-// DesktopApp chunk, see renderApplication), so no import, decode or export can start before they are installed.
-const desktopNativeReady: Promise<void> = !isDesktop
-  ? Promise.resolve()
-  : Promise.all([
-    import("./services/native-decode"),
-    import("./services/native-path-hydration"),
-    import("./services/native-ffmpeg-backend"),
-    import("./services/tauri-export-backend"),
-  ]).then(([decode, hydration, backend, tauriBackend]) => {
-    decode.installDesktopNativeDecode();
-    hydration.startNativePathHydration();
-    // Global default factory, Tauri-aware (T52, T44 pattern): a Tauri shell
-    // gets TauriFFmpegBackend (invoke pipe transport; its buildArgs defaults
-    // to the T43 Rust argv builder), Electron gets null -> NativeFFmpegBackend
-    // exactly as before. Segment workers overwrite this factory per segment.
-    const resolveExportOutputPath = () =>
-      (window as { __openreelExportPath?: string }).__openreelExportPath ?? "";
-    setEncoderBackendFactory(
-      () =>
-        tauriBackend.createTauriBackendIfTauri(resolveExportOutputPath) ??
-        new backend.NativeFFmpegBackend(resolveExportOutputPath),
-    );
-  })
-  .catch((error: unknown) => {
-    console.error("[openreel] desktop native decode / export backend failed to load", error);
-  });
+  if (!blocked) {
+    installRawWorker();
+    startRawThumbnailSync();
+    initNativePlatform();
+    // Service workers are a web-shell concern; inside the APK the bundle is
+    // the cache and a stale SW could pin outdated chunks across app updates.
+    if (!isNativeMobile()) void registerServiceWorker();
+    // Native (Capacitor/Android) shell: back-button handling + splash hide. Lazy and
+    // self-guarded (no-ops off native Android); never blocks or breaks web startup.
+    void import("./native/useAndroidBackButton")
+      .then((native) => native.useAndroidBackButton())
+      .catch(() => undefined);
+    // Android share/open-with intake (native plugin copies shared Uris to
+    // cache; JS imports them). Lazy and self-guarded (Android only).
+    if (nativeMobile) {
+      void import("./native/share-intent")
+        .then((native) => native.initShareIntents())
+        .catch(() => undefined);
+    }
+    void initCustomFonts();
+  }
 
-// Hosted audio plugins (desktop): report plugins a project uses that this computer lacks, whenever a project opens.
-if (isDesktop) void import("./services/native-plugin-report").then((report) => report.startNativePluginReport());
+  if (!blocked && import.meta.env.VITE_OPENREEL_E2E === "1") {
+    void import("./e2e-hook").then(async (module) => {
+      await module.prepareE2EHook();
+      module.installE2EHook();
+    });
+  }
+
+  // Desktop native decode, path hydration and the ffmpeg export backend are desktop-only, so they load as a
+  // separate chunk instead of sitting in the web entry. The first render waits for them (in parallel with the
+  // DesktopApp chunk, see renderApplication), so no import, decode or export can start before they are installed.
+  desktopNativeReady = !isDesktop
+    ? Promise.resolve()
+    : Promise.all([
+      import("./services/native-decode"),
+      import("./services/native-path-hydration"),
+      import("./services/native-ffmpeg-backend"),
+      import("./services/tauri-export-backend"),
+    ]).then(([decode, hydration, backend, tauriBackend]) => {
+      decode.installDesktopNativeDecode();
+      hydration.startNativePathHydration();
+      // Global default factory, Tauri-aware (T52, T44 pattern): a Tauri shell
+      // gets TauriFFmpegBackend (invoke pipe transport; its buildArgs defaults
+      // to the T43 Rust argv builder), Electron gets null -> NativeFFmpegBackend
+      // exactly as before. Segment workers overwrite this factory per segment.
+      const resolveExportOutputPath = () =>
+        (window as { __openreelExportPath?: string }).__openreelExportPath ?? "";
+      setEncoderBackendFactory(
+        () =>
+          tauriBackend.createTauriBackendIfTauri(resolveExportOutputPath) ??
+          new backend.NativeFFmpegBackend(resolveExportOutputPath),
+      );
+    })
+    .catch((error: unknown) => {
+      console.error("[openreel] desktop native decode / export backend failed to load", error);
+    });
+
+  // Hosted audio plugins (desktop): report plugins a project uses that this computer lacks, whenever a project opens.
+  if (isDesktop) void import("./services/native-plugin-report").then((report) => report.startNativePluginReport());
+});
 
 // The editor chunk (1.6 MB) and engine init are warmed by DesktopApp's idle callback
 // once the welcome screen is mounted. Queueing them here instead made the editor
@@ -116,6 +142,12 @@ async function renderCompositionWindow(compositionId: string): Promise<void> {
 }
 
 async function renderApplication(): Promise<void> {
+  // Platform flags (isDesktop/blocked) and desktopNativeReady are only
+  // settled once the guarded Tauri bridge import has run; awaiting
+  // platformReady first is what keeps a Tauri webview from flashing the
+  // MobileBlocker (or the web App) before window.openreel exists. Off
+  // Tauri the bridge promise is already resolved, so this is a microtask.
+  await platformReady;
   // A hidden worker window of a parallel export renders segments or audio and shows nothing.
   // The hash is only ever produced by a desktop shell (Electron segment-export, Tauri
   // segment_worker_open), so it is checked before the mobile blocker and not gated on

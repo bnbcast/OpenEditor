@@ -424,9 +424,8 @@ fn lock_child_slot(
 /// Stores `child` in the job's slot, killing any stale predecessor first
 /// (the sequential per-file loop clears the slot after every run, so a
 /// live predecessor here would be a leaked encode — never orphan it).
-fn register_child(job_id: &str, child: Child) {
-    let slot = child_slot(job_id);
-    let mut guard = lock_child_slot(&slot);
+fn store_child(slot: &Arc<Mutex<Option<Child>>>, child: Child) {
+    let mut guard = lock_child_slot(slot);
     if let Some(mut stale) = guard.take() {
         let _ = stale.kill();
         let _ = stale.wait();
@@ -455,7 +454,7 @@ fn kill_current_child(job_id: &str) {
 
 /// `invoke('project_cancel', { jobId })` -> whether a running job was
 /// signalled. The copy loop checks the flag between files and between
-/// 1 MiB chunks; the ffmpeg loop polls it-and the running child (in the
+/// 1 MiB chunks; the ffmpeg loop polls it, and the running child (in the
 /// job's `Mutex<Option<Child>>` slot) is killed here immediately — then
 /// aborts with the `cancelled` progress phase.
 #[tauri::command]
@@ -1391,14 +1390,7 @@ fn run_ffmpeg_cancellable<F: Fn(f64)>(
         .map_err(|err| format!("failed to spawn ffmpeg ({}): {err}", ffmpeg.display()))?;
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    {
-        let mut guard = lock_child_slot(slot);
-        if let Some(mut stale) = guard.take() {
-            let _ = stale.kill();
-            let _ = stale.wait();
-        }
-        *guard = Some(child);
-    }
+    store_child(slot, child);
 
     // Stderr drain: 4096-char tail for the failure message.
     let tail: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));

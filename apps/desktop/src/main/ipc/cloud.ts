@@ -134,7 +134,15 @@ export async function cloudFetch(args: {
   body?: string;
   baseUrl?: string;
 }): Promise<CloudFetchResult> {
-  const key = (await getKeyStore().get(args.service)) ?? "";
+  // Service-id entry first (Settings-stored keys); for LLM services, fall
+  // back to the remembered AI-chat connection key ("ai-connection-key",
+  // ai-connection-store.ts) — the only store a remembered chat key lands
+  // in, and the sole writer for direct openai/anthropic. Never for
+  // elevenlabs. Mirrors the Tauri cloud.rs alias fallback (T201).
+  const key =
+    (await getKeyStore().get(args.service)) ??
+    (args.service === "elevenlabs" ? null : await getKeyStore().get("ai-connection-key")) ??
+    "";
   if (!key && !args.service.endsWith("-compatible")) {
     return {
       status: 401,
