@@ -43,8 +43,6 @@ coverage/
 .temp/
 .docs/
 docs/*
-!docs/superpowers/
-!docs/android-port/
 !docs/ui-rewrite/
 !docs/ANDROID_VERIFICATION.md
 !docs/BUILDING.md
@@ -92,8 +90,6 @@ mobile-mockup/
 # Xcode user data
 xcuserdata/
 *.xcuserstate
-
-!docs/superpowers/
 
 # Brainstorming session artifacts
 .superpowers/

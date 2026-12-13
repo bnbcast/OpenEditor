@@ -147,4 +147,3 @@ openreel-agent \
 
 - [Capability reference](./AGENT-CAPABILITIES.md) — every tool, auto-generated
   from the registry.
-- Design: `docs/superpowers/specs/2026-06-18-ai-agent-editing-design.md`.
