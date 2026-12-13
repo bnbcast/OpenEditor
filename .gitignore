@@ -47,6 +47,13 @@ docs/*
 !docs/ANDROID_VERIFICATION.md
 !docs/BUILDING.md
 !docs/RELEASE_NOTES_2.0.1.md
+!docs/TAURI_MIGRATION.md
+!docs/TAURI_RELEASE.md
+apps/web/dist-e2e/
+apps/desktop-tauri/src-tauri/target/
+apps/desktop-tauri/src-tauri/binaries/ffmpeg*
+!apps/desktop-tauri/src-tauri/binaries/.gitkeep
+.shims/
 .worktrees/
 # Project-specific
 /public/projects/

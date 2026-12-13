@@ -1,0 +1,4 @@
+# CI must place the ffmpeg sidecar here at build time (Tauri externalBin):
+#   ffmpeg-<target-triple>.exe      e.g. ffmpeg-x86_64-pc-windows-msvc.exe
+# `tauri build` fails if the file matching the host target triple is absent.
+# Do not commit the binary itself.

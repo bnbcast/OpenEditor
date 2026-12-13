@@ -1,0 +1,42 @@
+[package]
+name = "openeditor-desktop"
+version = "2.0.1"
+description = "OpenEditor desktop shell (Tauri 2 spike)"
+authors = ["OpenEditor contributors"]
+edition = "2021"
+license = "MIT"
+homepage = "https://open-reel.niiyeboah1996.workers.dev/"
+
+# Mobile-ready library crate-type pattern (see `tauri` v2 create-tauri-app
+# template): `staticlib`/`cdylib` are needed to build for Android/iOS,
+# `rlib` is used by the desktop binary in `src/main.rs`.
+[lib]
+name = "openeditor_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["protocol-asset"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-shell = "2"
+tauri-plugin-single-instance = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Tauri already re-exports/re-uses an async runtime; only the minimal Tokio
+# features later command agents are expected to need are enabled here to
+# keep CI compile time/lightness down. Add features (not `full`) as needed.
+tokio = { version = "1", features = ["rt-multi-thread", "time", "fs", "sync"] }
+uuid = { version = "1", features = ["v4"] }
+# HTTP client for the BYOK cloud proxy (`commands/cloud.rs`), replacing the
+# T13 `system::cloud_fetch` stub. `rustls-tls` avoids a native-tls/OpenSSL
+# dependency; this is compile-weighty (hyper + rustls + webpki-roots).
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+brotli = "8"
+# OS credential store for the keychain commands (`commands/services.rs`):
+# `windows-native` = Windows Credential Manager (DPAPI), the analogue of
+# Electron `safeStorage`. Other platforms need their own feature
+# (`apple-native` / `sync-secret-service`) or services.rs falls back to the
+# legacy plaintext file.
+keyring = { version = "3", features = ["windows-native"] }

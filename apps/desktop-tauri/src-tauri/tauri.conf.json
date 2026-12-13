@@ -1,0 +1,46 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "OpenEditor",
+  "version": "2.0.1",
+  "identifier": "video.openeditor.desktop",
+  "build": {
+    "frontendDist": "../../web/dist",
+    "devUrl": "http://localhost:5173"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "security": {
+      "assetProtocol": {
+        "enable": true,
+        "scope": ["$APPDATA/**", "$HOME/**", "$TEMP/**"]
+      }
+    },
+    "windows": [
+      {
+        "label": "main",
+        "title": "OpenEditor",
+        "width": 1600,
+        "height": 900,
+        "decorations": false
+      }
+    ]
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis", "msi"],
+    "externalBin": ["binaries/ffmpeg"],
+    "icon": ["icons/icon.png", "icons/icon.ico"],
+    "resources": {
+      "resources/vst3host/": "vst3host",
+      "resources/rigging/": "rigging"
+    },
+    "category": "Video",
+    "shortDescription": "OpenEditor - open-source professional video editor (Tauri desktop shell)",
+    "longDescription": "OpenEditor desktop application: the OpenReel web editor packaged in a Tauri 2 native shell with a bundled ffmpeg sidecar."
+  },
+  "plugins": {
+    "shell": {
+      "open": true
+    }
+  }
+}

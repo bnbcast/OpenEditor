@@ -1,0 +1,463 @@
+name: Tauri Desktop (Rust)
+
+# Fork workflow: builds the Tauri desktop app (apps/desktop-tauri) for Windows.
+# - workflow_dispatch: build + upload workflow artifact (no publish), unless
+#   inputs.release=true AND the dispatch ref is a tauri-v* tag (see below)
+# - tauri-v* tag: build + upload to a DRAFT GitHub release (review, then
+#   publish manually). No publish happens automatically.
+# Builds UNSIGNED: no Tauri code-signing secrets are wired up here.
+# Assumes the Tauri app scaffold at apps/desktop-tauri (src-tauri/tauri.conf.json
+# with frontendDist "../../web/dist" and a binaries/ffmpeg externalBin sidecar).
+# Renderer path logic: frontendDist is relative to apps/desktop-tauri/src-tauri/,
+# so ../../web/dist = apps/web/dist — exactly where the Vite build below writes
+# (apps/web has no custom build.outDir, so Vite defaults to <root>/dist).
+# Manual `tauri build` (not tauri-apps/tauri-action) + manual `gh release`
+# steps, mirroring release.yml/android.yml, for artifact/checksum control.
+
+on:
+  push:
+    tags: ["tauri-v*"]
+  workflow_dispatch:
+    inputs:
+      release:
+        description: >
+          Create/update a DRAFT GitHub release for this tag. Only takes
+          effect when dispatching from a tauri-v* tag ref; no-op (with a
+          warning) from a branch.
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: tauri-desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: Build Tauri (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 90
+    # contents: write is only needed by the draft-release steps on tag
+    # pushes; checkout uses persist-credentials: false. (release.yml grants
+    # its build job the same.)
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # Tag/version guard (tag pushes only; skipped on workflow_dispatch):
+      # parse the tauri-vX.Y.Z tag and fail fast if it does not match the
+      # version in Cargo.toml ([package] version), tauri.conf.json, or
+      # package.json (apps/desktop-tauri/package.json and the repo-root
+      # package.json). See the version-bump checklist in
+      # docs/TAURI_RELEASE.md.
+      - name: Verify Tauri version matches tag
+        if: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -notmatch '^tauri-v(\d+\.\d+\.\d+)$') {
+            Write-Host "::error::Tag '$tag' does not match expected format tauri-vX.Y.Z (e.g. tauri-v2.0.1) - cannot verify the Tauri version against it."
+            exit 1
+          }
+          $tagVersion = $Matches[1]
+          Write-Host "Tag '$tag' version: $tagVersion"
+
+          $cargoVersion = $null
+          $inPackageSection = $false
+          foreach ($line in Get-Content 'apps/desktop-tauri/src-tauri/Cargo.toml') {
+            if ($line -match '^\s*\[package\]\s*(#.*)?$') {
+              $inPackageSection = $true
+              continue
+            }
+            if ($inPackageSection -and $line -match '^\s*\[') {
+              $inPackageSection = $false
+            }
+            if ($inPackageSection -and $line -match '^\s*version\s*=\s*"([^"]+)"') {
+              $cargoVersion = $Matches[1]
+              break
+            }
+          }
+
+          $tauriConfVersion = (Get-Content -Raw 'apps/desktop-tauri/src-tauri/tauri.conf.json' | ConvertFrom-Json).version
+          $desktopTauriPackageVersion = (Get-Content -Raw 'apps/desktop-tauri/package.json' | ConvertFrom-Json).version
+          $rootPackageVersion = (Get-Content -Raw 'package.json' | ConvertFrom-Json).version
+
+          $versions = [ordered]@{
+            'apps/desktop-tauri/src-tauri/Cargo.toml ([package] version)' = $cargoVersion
+            'apps/desktop-tauri/src-tauri/tauri.conf.json (version)' = $tauriConfVersion
+            'apps/desktop-tauri/package.json (version)' = $desktopTauriPackageVersion
+            'package.json (repo-root version)' = $rootPackageVersion
+          }
+
+          $mismatches = @()
+          foreach ($entry in $versions.GetEnumerator()) {
+            $source = $entry.Key
+            $version = $entry.Value
+            Write-Host "$source = $version"
+            if ([string]::IsNullOrWhiteSpace([string]$version)) {
+              $mismatches += "$source version could not be determined"
+            } elseif ($version -ne $tagVersion) {
+              $mismatches += "$source version '$version' != tag version '$tagVersion'"
+            }
+          }
+          if ($mismatches.Count -gt 0) {
+            foreach ($mismatch in $mismatches) {
+              Write-Host "::error::Version mismatch for tag '$tag': $mismatch. Bump Cargo.toml, tauri.conf.json, and package.json to '$tagVersion' (see the version-bump checklist in docs/TAURI_RELEASE.md) and re-tag."
+            }
+            exit 1
+          }
+          Write-Host "All Tauri versions match tag '$tag' ($tagVersion)."
+
+      # No version pin here — mirroring release.yml/android.yml:
+      # pnpm/action-setup@v4 reads packageManager (pnpm@11.7.0) from the
+      # root package.json.
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+
+      # NOT --frozen-lockfile (unlike release.yml): apps/desktop-tauri was
+      # added without regenerating the root lockfile yet, so a frozen
+      # install would fail with "lockfile is not up to date". Switch back
+      # to --frozen-lockfile once the lockfile regen is committed.
+      - name: Install dependencies
+        run: pnpm install --no-frozen-lockfile
+
+      # WASM build outputs (packages/core/src/wasm/*/build/) are gitignored,
+      # so a fresh checkout needs this before the web build — same step as
+      # release.yml/android.yml.
+      - name: Build WASM modules
+        run: pnpm build:wasm
+
+      # Mirrors release.yml's renderer step exactly: vite.config.ts keys
+      # desktop mode off OPENREEL_DESKTOP=1 (base "./", desktop plugins/
+      # chunking). No VITE_OPENREEL_DESKTOP variable is read anywhere in
+      # apps/web, so it is deliberately not set. Output: apps/web/dist.
+      - name: Build renderer
+        run: pnpm --filter @openreel/web build
+        env:
+          OPENREEL_DESKTOP: "1"
+          NODE_OPTIONS: --max-old-space-size=6144
+
+      - name: Verify renderer output (frontendDist target)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # tauri.conf frontendDist "../../web/dist" resolves here:
+          # apps/desktop-tauri/src-tauri/../../web/dist = apps/web/dist.
+          test -f apps/web/dist/index.html || { echo "::error::apps/web/dist/index.html missing — frontendDist would point at an empty dir"; exit 1; }
+          ls apps/web/dist | head -20
+
+      # The ffmpeg binary is gitignored (see .gitignore /
+      # apps/desktop/resources/bin/MANIFEST.json), so fetch it first
+      # (host slot on windows-latest = win32-x64) exactly like
+      # release.yml's fetch:ffmpeg step. The Tauri bundler's externalBin
+      # requires the target-triple-suffixed sidecar name, hence the rename.
+      - name: Stage ffmpeg sidecar
+        shell: bash
+        run: |
+          set -euo pipefail
+          src="apps/desktop/resources/bin/win32-x64/ffmpeg.exe"
+          dst="apps/desktop-tauri/src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe"
+          if [ ! -f "$src" ]; then
+            echo "Sidecar source missing (gitignored binary) — fetching via fetch:ffmpeg"
+            pnpm --filter @openreel/desktop fetch:ffmpeg
+          fi
+          test -f "$src" || { echo "::error::ffmpeg sidecar source $src still missing after fetch — cannot stage externalBin"; exit 1; }
+          mkdir -p "$(dirname "$dst")"
+          cp -v "$src" "$dst"
+          test -s "$dst"
+
+      # VST3 helper (gitignored build output, like ffmpeg above): build it
+      # fail-loud exactly like release.yml's "Build main + preload" step
+      # (OPENREEL_REQUIRE_VST3HOST=1 turns a skipped CMake/SDK/build into a
+      # failure instead of silently shipping without VST3 hosting). The
+      # script writes apps/desktop/resources/vst3host/win32-x64/
+      # openreel-vst3host.exe on windows-latest, plus MIT licence texts.
+      # No toolchain setup step: windows-latest provides cmake + MSVC,
+      # which is what release.yml relies on for the same script.
+      - name: Build vst3host helper
+        run: pnpm --filter @openreel/desktop build:vst3host
+        env:
+          OPENREEL_REQUIRE_VST3HOST: "1"
+
+      # Stage the helper + rigging resources where tauri.conf.json's
+      # bundle.resources map expects them, relative to src-tauri/. The map
+      # form ("resources/vst3host/": "vst3host") lands the exe at
+      # <resource_dir>/vst3host/win32-x64/openreel-vst3host.exe, which is
+      # the packaged path plughost.rs resolves (likewise rigging.rs ->
+      # <resource_dir>/rigging/...). The list form
+      # ("resources/vst3host/**") would preserve the "resources/" prefix
+      # and land at <resource_dir>/resources/vst3host/... instead.
+      # Rigging mirrors Electron's extraResources (resources/rigging ->
+      # rigging): in a clean checkout only tracked files are present
+      # (blender/<platform>-<arch>/ is gitignored and absent unless
+      # fetched out-of-band), so this tree copy is tracked-only in CI.
+      # The dest dir is created even on the skip-warn path because
+      # tauri-build errors on a missing bundle.resources dir during
+      # cargo build (an existing empty dir is fine).
+      - name: Stage vst3host and rigging resources
+        shell: bash
+        run: |
+          set -euo pipefail
+          src="apps/desktop/resources/vst3host/win32-x64/openreel-vst3host.exe"
+          dst="apps/desktop-tauri/src-tauri/resources/vst3host/win32-x64/openreel-vst3host.exe"
+          test -s "$src" || { echo "::error::vst3host helper $src missing after build:vst3host - cannot stage Tauri resource"; exit 1; }
+          mkdir -p "$(dirname "$dst")"
+          cp -v "$src" "$dst"
+          test -s "$dst"
+          # MIT licence texts shipped next to the helper slot
+          # (build-vst3host.mjs writes them under resources/vst3host/).
+          for f in apps/desktop/resources/vst3host/LICENSE-vst3sdk.txt apps/desktop/resources/vst3host/NOTICE.txt; do
+            if [ -f "$f" ]; then
+              cp -v "$f" apps/desktop-tauri/src-tauri/resources/vst3host/
+            else
+              echo "::warning::$f missing - staging the helper without its licence text"
+            fi
+          done
+          rig_src="apps/desktop/resources/rigging"
+          rig_dst="apps/desktop-tauri/src-tauri/resources/rigging"
+          if [ -d "$rig_src" ]; then
+            mkdir -p "$rig_dst"
+            cp -rv "$rig_src/." "$rig_dst/"
+          else
+            echo "::warning::Rigging resource source $rig_src not found - skipping rigging resources (bundled Blender unavailable; configured/system Blender fallback still applies)"
+            mkdir -p "$rig_dst"
+          fi
+          find apps/desktop-tauri/src-tauri/resources -type f | sort
+          test -s "$dst"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      # Key on Cargo.toml + Cargo.lock (whichever lock location exists:
+      # app root vs crate root). Cargo.lock alone is not enough: no lock is
+      # committed yet (hashFiles of missing files is empty, so the key would
+      # never change when dependencies in Cargo.toml change).
+      - name: Cache Cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            apps/desktop-tauri/src-tauri/target
+          key: ${{ runner.os }}-cargo-x86_64-pc-windows-msvc-${{ hashFiles('apps/desktop-tauri/Cargo.lock', 'apps/desktop-tauri/src-tauri/Cargo.lock', 'apps/desktop-tauri/Cargo.toml', 'apps/desktop-tauri/src-tauri/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-x86_64-pc-windows-msvc-
+
+      # Generates src-tauri/icons/* (incl. icon.ico, required by the
+      # bundler) from the Electron app's 1024x1024 icon. Runs from
+      # apps/desktop-tauri so `pnpm exec` resolves the `tauri` bin from
+      # that package's @tauri-apps/cli devDep (the exact workspace package
+      # name then doesn't matter). Required step: tauri build fails
+      # without generated icons. If the CLI bin name ever differs, this
+      # fails here with the pnpm "command not found" error.
+      - name: Generate Tauri icons
+        working-directory: apps/desktop-tauri
+        run: pnpm exec tauri icon ../desktop/build/icon.png
+
+      - name: Verify generated icons
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f apps/desktop-tauri/src-tauri/icons/icon.ico ]; then
+            ls -lh apps/desktop-tauri/src-tauri/icons/
+          else
+            echo "::error::src-tauri/icons/icon.ico not generated (tauri icon output missing where bundle.icon expects it)"
+            find apps/desktop-tauri -name "icon.ico" -o -name "icon.png" | grep -v node_modules || true
+            exit 1
+          fi
+
+      # Manual bundle build (not tauri-apps/tauri-action@v0) for artifact
+      # control. OPENREEL_DESKTOP is repeated here so that if tauri.conf
+      # defines a beforeBuildCommand that rebuilds the frontend, it
+      # inherits desktop mode instead of overwriting dist with a web build.
+      - name: Build Tauri bundle (NSIS + MSI)
+        working-directory: apps/desktop-tauri
+        env:
+          CI: "true"
+          OPENREEL_DESKTOP: "1"
+        run: pnpm exec tauri build --bundles nsis,msi
+
+      # Upload the Cargo.lock generated by the successful build above so
+      # it can be committed to main for reproducible builds. Subsequent
+      # runs should commit this lock + switch to `--locked` (future):
+      # once committed, add `--locked` to this build and to cargo
+      # test/clippy in tauri-check.yml.
+      - name: Upload generated Cargo.lock
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tauri-cargo-lock
+          if-no-files-found: warn
+          retention-days: 7
+          path: apps/desktop-tauri/src-tauri/Cargo.lock
+
+      # Smoke launch of the raw built exe (not the NSIS/MSI installers).
+      # windows-latest ships the WebView2 runtime, so no bootstrapper
+      # install is needed here. Process/window-title polling only —
+      # deliberately no screenshot harness.
+      - name: Smoke launch built exe (process/title only, no screenshot)
+        shell: powershell
+        timeout-minutes: 2
+        run: |
+          $ErrorActionPreference = "Stop"
+          $releaseDir = "apps/desktop-tauri/src-tauri/target/release"
+          # Cargo package name is "openeditor-desktop" (src-tauri/Cargo.toml,
+          # no [[bin]] rename), so the raw binary is openeditor-desktop.exe
+          # directly under target/release/. Discover it via Get-ChildItem,
+          # excluding bundle/ installers and the ffmpeg sidecar exe that
+          # Tauri stages next to the raw binary.
+          $candidates = Get-ChildItem -Path $releaseDir -Filter "*.exe" -File |
+            Where-Object { $_.FullName -notmatch "\\bundle\\" -and $_.Name -notlike "ffmpeg*" }
+          $exeItem = $candidates | Where-Object { $_.Name -eq "openeditor-desktop.exe" } | Select-Object -First 1
+          if (-not $exeItem -and @($candidates).Count -eq 1) {
+            $exeItem = $candidates | Select-Object -First 1
+          }
+          if (-not $exeItem) {
+            Write-Host "::error::raw exe openeditor-desktop.exe not found under $releaseDir (candidates: $($candidates.Name -join ', '))"
+            exit 1
+          }
+          $exe = $exeItem.FullName
+          Write-Host "Smoke launching $exe"
+          $proc = Start-Process -FilePath $exe -PassThru
+          Write-Host "Started process Id=$($proc.Id)"
+          $failure = $null
+          $sawWindow = $false
+          $title = ""
+          $workingSet64 = $null
+          $deadline = (Get-Date).AddSeconds(30)
+          try {
+            while ((Get-Date) -lt $deadline) {
+              $current = Get-Process -Id $proc.Id -ErrorAction SilentlyContinue
+              if (-not $current) { break }
+              if (-not [string]::IsNullOrWhiteSpace($current.MainWindowTitle)) {
+                $sawWindow = $true
+                $title = $current.MainWindowTitle
+                break
+              }
+              Start-Sleep -Milliseconds 500
+            }
+          } catch {
+            $failure = "polling failed: $($_.Exception.Message)"
+          }
+          if (-not $failure) {
+            $proc.Refresh()
+            if ($proc.HasExited) {
+              $failure = "built exe exited early with exit code $($proc.ExitCode) before showing a window"
+            } elseif (-not $sawWindow) {
+              $failure = "built exe process $($proc.Id) still alive after 30s but no window (MainWindowTitle empty)"
+            }
+          }
+          if (-not $failure -and $sawWindow) {
+            $current = Get-Process -Id $proc.Id -ErrorAction Stop
+            $workingSet64 = $current.WorkingSet64
+            Write-Host "Smoke launch OK: MainWindowTitle='$title' WorkingSet64=$workingSet64 bytes ($([math]::Round($workingSet64 / 1MB, 2)) MiB)"
+          }
+          $workingSetText = if ($null -ne $workingSet64) { "$workingSet64 bytes ($([math]::Round($workingSet64 / 1MB, 2)) MiB)" } else { "n/a (no window)" }
+          $summaryLines = @(
+            "## Tauri exe smoke launch",
+            "",
+            "- exe: $exe",
+            "- process Id: $($proc.Id)",
+            "- MainWindowTitle: $title",
+            "- WorkingSet64: $workingSetText",
+            "- Result: $(if ($failure) { 'FAIL' } else { 'PASS' })"
+          )
+          if ($failure) { $summaryLines += "- Failure: $failure" }
+          $summaryLines | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
+          $proc.Refresh()
+          if (-not $proc.HasExited) {
+            Write-Host "Stopping smoke-launched process Id=$($proc.Id)"
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            try { Wait-Process -Id $proc.Id -Timeout 10 -ErrorAction SilentlyContinue } catch {}
+          }
+          if ($failure) {
+            Write-Host "::error::$failure"
+            exit 1
+          }
+          Write-Host "Smoke launch passed: window title '$title', WorkingSet64=$workingSet64 bytes"
+
+      # Stage flat copies + checksums (mirrors android.yml) so the release
+      # assets and SHA256SUMS.txt agree on bare filenames.
+      - name: Stage artifacts with SHA256 checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle="apps/desktop-tauri/src-tauri/target/release"
+          mkdir -p tauri-artifacts
+          shopt -s nullglob
+          nsis=("$bundle"/bundle/nsis/*.exe)
+          msi=("$bundle"/bundle/msi/*.msi)
+          raw=("$bundle"/*.exe)
+          test "${#nsis[@]}" -gt 0 || { echo "::error::no NSIS installer under $bundle/bundle/nsis"; exit 1; }
+          test "${#msi[@]}" -gt 0 || { echo "::error::no MSI under $bundle/bundle/msi"; exit 1; }
+          test "${#raw[@]}" -gt 0 || { echo "::error::no raw app exe under $bundle"; exit 1; }
+          cp -v "${nsis[@]}" "${msi[@]}" "${raw[@]}" tauri-artifacts/
+          (
+            cd tauri-artifacts
+            shopt -s nullglob
+            staged=(*.exe *.msi)
+            test "${#staged[@]}" -gt 0
+            sha256sum "${staged[@]}" > SHA256SUMS.txt
+          )
+          ls -lh tauri-artifacts
+          cat tauri-artifacts/SHA256SUMS.txt
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tauri-windows-x64
+          if-no-files-found: error
+          retention-days: 7
+          path: |
+            apps/desktop-tauri/src-tauri/target/release/bundle/nsis/*.exe
+            apps/desktop-tauri/src-tauri/target/release/bundle/msi/*.msi
+            apps/desktop-tauri/src-tauri/target/release/*.exe
+            tauri-artifacts/SHA256SUMS.txt
+
+      - name: Note on manual release request
+        if: ${{ inputs.release == true && github.ref_type != 'tag' }}
+        shell: bash
+        run: echo "::warning::inputs.release=true but ref $GITHUB_REF_NAME is not a tag — draft release creation skipped. Dispatch from a tauri-v* tag to cut a release."
+
+      # Draft-only, manual `gh` flow mirroring release.yml/android.yml
+      # (no softprops/action-gh-release). Tag pushes always draft; manual
+      # dispatch drafts only with inputs.release on a tag ref.
+      - name: Create draft release for this tag
+        if: ${{ (github.event_name == 'push' || inputs.release == true) && github.ref_type == 'tag' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          if ! gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes
+          fi
+          test "$(gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
+
+      - name: Upload artifacts to draft release
+        if: ${{ (github.event_name == 'push' || inputs.release == true) && github.ref_type == 'tag' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(tauri-artifacts/*)
+          test "${#files[@]}" -gt 0
+          gh release upload "$GITHUB_REF_NAME" "${files[@]}" -R "$GITHUB_REPOSITORY" --clobber

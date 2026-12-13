@@ -1,0 +1,19 @@
+{
+  "name": "@openeditor/desktop-tauri",
+  "private": true,
+  "version": "2.0.1",
+  "description": "OpenEditor desktop shell (Tauri 2 spike) - packages apps/web in a native window",
+  "scripts": {
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "build": "tauri build"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2",
+    "@tauri-apps/plugin-dialog": "^2",
+    "@tauri-apps/plugin-shell": "^2"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2"
+  }
+}

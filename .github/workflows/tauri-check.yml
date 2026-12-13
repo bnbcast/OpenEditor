@@ -1,0 +1,204 @@
+name: Tauri Check (Rust)
+
+# Fast compile+test gate for the Tauri desktop shell (apps/desktop-tauri):
+# frontend typecheck (must-pass) + `cargo test` + report-only `cargo clippy`
+# on windows-latest, without the full NSIS/MSI bundling of
+# tauri-desktop.yml. Runs on push to main when
+# Tauri files change, plus manual workflow_dispatch.
+# Setup below deliberately mirrors tauri-desktop.yml (same pnpm/node, WASM,
+# renderer, ffmpeg sidecar, Rust toolchain, icon generation, and Cargo cache
+# key) so a green check here means the crate compiles/tests the same way the
+# bundling build starts. `tauri build` itself is omitted, but icon generation
+# is NOT: build.rs (tauri_build::build(), run by cargo test/clippy) requires
+# the .ico listed in tauri.conf bundle.icon on Windows, and only icon.png is
+# committed.
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "apps/desktop-tauri/**"
+      - "apps/web/src/desktop/**"
+      - "apps/web/src/services/tauri-export-backend.ts"
+      - ".github/workflows/tauri-*.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: tauri-check-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check-windows:
+    name: Cargo test + clippy (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # No version pin — mirroring tauri-desktop.yml:
+      # pnpm/action-setup@v4 reads packageManager from the root package.json.
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+
+      # NOT --frozen-lockfile (same deviation as tauri-desktop.yml):
+      # apps/desktop-tauri was added without regenerating the root lockfile
+      # yet, so a frozen install would fail.
+      - name: Install dependencies
+        run: pnpm install --no-frozen-lockfile
+
+      # WASM outputs are gitignored — needed before the web build, as in
+      # tauri-desktop.yml / release.yml.
+      - name: Build WASM modules
+        run: pnpm build:wasm
+
+      # Real renderer build (not a placeholder): tauri_build::build() /
+      # generate_context! run while cargo test compiles the crate and
+      # resolve frontendDist "../../web/dist" from tauri.conf.json, i.e.
+      # apps/web/dist. Building it exactly like tauri-desktop.yml
+      # (OPENREEL_DESKTOP=1) makes that resolve to a real dist.
+      - name: Build renderer
+        run: pnpm --filter @openreel/web build
+        env:
+          OPENREEL_DESKTOP: "1"
+          NODE_OPTIONS: --max-old-space-size=6144
+
+      # Must-pass (no continue-on-error): a frontend type error fails the
+      # gate before any Rust step runs. Same env as the web build above.
+      - name: Frontend typecheck
+        run: pnpm --filter @openreel/web typecheck
+        env:
+          OPENREEL_DESKTOP: "1"
+          NODE_OPTIONS: --max-old-space-size=6144
+
+      - name: Verify renderer output (frontendDist target)
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f apps/web/dist/index.html || { echo "::error::apps/web/dist/index.html missing — frontendDist would point at an empty dir"; exit 1; }
+          ls apps/web/dist | head -20
+
+      # Staged even though cargo test/clippy never bundle it: cheap, mirrors
+      # tauri-desktop.yml, and keeps externalBin resolution identical.
+      - name: Stage ffmpeg sidecar
+        shell: bash
+        run: |
+          set -euo pipefail
+          src="apps/desktop/resources/bin/win32-x64/ffmpeg.exe"
+          dst="apps/desktop-tauri/src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe"
+          if [ ! -f "$src" ]; then
+            echo "Sidecar source missing (gitignored binary) — fetching via fetch:ffmpeg"
+            pnpm --filter @openreel/desktop fetch:ffmpeg
+          fi
+          test -f "$src" || { echo "::error::ffmpeg sidecar source $src still missing after fetch — cannot stage externalBin"; exit 1; }
+          mkdir -p "$(dirname "$dst")"
+          cp -v "$src" "$dst"
+          test -s "$dst"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: clippy
+
+      # Same key as tauri-desktop.yml so both workflows share the cache.
+      # Includes Cargo.toml: no Cargo.lock is committed yet, so lock-only
+      # hashing would yield an empty hash that never changes.
+      - name: Cache Cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            apps/desktop-tauri/src-tauri/target
+          key: ${{ runner.os }}-cargo-x86_64-pc-windows-msvc-${{ hashFiles('apps/desktop-tauri/Cargo.lock', 'apps/desktop-tauri/src-tauri/Cargo.lock', 'apps/desktop-tauri/Cargo.toml', 'apps/desktop-tauri/src-tauri/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-x86_64-pc-windows-msvc-
+
+      # Generate icons BEFORE cargo test/clippy compile the crate:
+      # build.rs (tauri_build::build()) runs on every cargo invocation and,
+      # on Windows, fails with "`icons/icon.ico` not found; required for
+      # generating a Windows Resource file during tauri-build" if the .ico
+      # entry from bundle.icon in tauri.conf.json is missing. Only
+      # icons/icon.png is committed, so this mirrors tauri-desktop.yml.
+      - name: Generate Tauri icons
+        working-directory: apps/desktop-tauri
+        run: pnpm exec tauri icon ../desktop/build/icon.png
+
+      - name: Verify generated icons
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f apps/desktop-tauri/src-tauri/icons/icon.ico ]; then
+            ls -lh apps/desktop-tauri/src-tauri/icons/
+          else
+            echo "::error::src-tauri/icons/icon.ico not generated (tauri-build requires the bundle.icon .ico on Windows)"
+            find apps/desktop-tauri -name "icon.ico" -o -name "icon.png" | grep -v node_modules || true
+            exit 1
+          fi
+
+      # Plain `cargo test` (no --offline/--locked): CI may reach the crates
+      # registry, and there is no committed Cargo.lock to lock against yet.
+      # Output is tee'd so the failure artifact below carries the full log.
+      # `set +e` first: the runner's default `bash -e` would otherwise exit
+      # on the failing pipeline before PIPESTATUS can be captured/propagated.
+      - name: Cargo test
+        working-directory: apps/desktop-tauri/src-tauri
+        shell: bash
+        run: |
+          set +e
+          set -o pipefail
+          cargo test 2>&1 | tee tauri-cargo-test.log
+          status=${PIPESTATUS[0]}
+          echo "cargo test exit code: $status"
+          exit "$status"
+
+      # Upload the Cargo.lock generated by the successful `cargo test`
+      # above so it can be committed to main for reproducible builds.
+      # Subsequent runs should commit this lock + switch to `--locked`
+      # (future): once committed, add `--locked` to cargo test/clippy here
+      # and to the build in tauri-desktop.yml.
+      - name: Upload generated Cargo.lock
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tauri-cargo-lock
+          if-no-files-found: warn
+          retention-days: 7
+          path: apps/desktop-tauri/src-tauri/Cargo.lock
+
+      # Report-only: no `-D warnings`. Clippy warnings surface in the log /
+      # annotations but do not fail the gate (agent-written Rust may carry
+      # warnings); `cargo test` above is the must-pass compile+test gate.
+      - name: Cargo clippy (report only)
+        working-directory: apps/desktop-tauri/src-tauri
+        shell: bash
+        run: |
+          set +e
+          set -o pipefail
+          cargo clippy --all-targets 2>&1 | tee tauri-clippy.log
+          status=${PIPESTATUS[0]}
+          echo "cargo clippy exit code: $status"
+          exit "$status"
+
+      - name: Upload cargo logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tauri-cargo-logs
+          if-no-files-found: warn
+          retention-days: 7
+          path: |
+            apps/desktop-tauri/src-tauri/tauri-cargo-test.log
+            apps/desktop-tauri/src-tauri/tauri-clippy.log
