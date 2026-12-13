@@ -80,6 +80,53 @@ pnpm --filter @openreel/desktop dist           # fetch:ffmpeg + build + electron
   `OPENREEL_DESKTOP=1` set at the step level, `build:main`, then
   `pnpm exec electron-builder --win nsis --x64 --publish never` from `apps/desktop`.
 
+## Desktop (Tauri, experimental)
+
+`apps/desktop-tauri` is a parallel Tauri shell around the same renderer.
+**Electron (`apps/desktop`) remains the canonical desktop app until Tauri
+reaches parity** — see `docs/TAURI_RELEASE.md` for the full release guide,
+parity status, and rollback. No local Rust toolchain is needed (Cargo is
+absent locally by design): GitHub builds it on `windows-latest`, provisioning
+Node 22/pnpm and Rust stable (`x86_64-pc-windows-msvc`) itself. Both Tauri
+workflows currently use `pnpm install --no-frozen-lockfile` until the root
+lockfile is regenerated with `apps/desktop-tauri` included.
+
+| Trigger (`.github/workflows/tauri-desktop.yml`, "Tauri Desktop (Rust)") | Result |
+| --- | --- |
+| `workflow_dispatch` from a branch, `release=false` (default) | Build only; uploads workflow artifact `tauri-windows-x64` (7-day retention), no draft release. |
+| Same dispatch with `release=true` | Warning only — draft creation is a no-op from a non-tag ref; dispatch from a `tauri-v*` tag instead. |
+| Push of a `tauri-v*` tag, or dispatch with `release=true` from that tag ref | Build, create/reuse a **draft** GitHub release for the tag, and upload assets to it. Publishing is always manual. |
+
+- **Gate:** `.github/workflows/tauri-check.yml` ("Tauri Check (Rust)", push to
+  `main` when Tauri paths change, plus manual dispatch) mirrors the build setup
+  without bundling, then runs `cargo test` (must pass) and report-only
+  `cargo clippy --all-targets` (no `-D warnings`). On failure it uploads the
+  `tauri-cargo-logs` artifact.
+- **Version bump:** before tagging `tauri-vX.Y.Z` (its own namespace,
+  independent of Electron `v*`), set the same `X.Y.Z` in
+  `apps/desktop-tauri/src-tauri/Cargo.toml` (`[package] version`),
+  `apps/desktop-tauri/src-tauri/tauri.conf.json` (`version`),
+  `apps/desktop-tauri/package.json`, and the repo-root `package.json`. The
+  tag-push version guard checks all four and fails fast on a mismatch; it is
+  skipped on `workflow_dispatch`, so check manually before dispatching from a
+  tag with `release=true`. Example: `git tag tauri-v2.0.1`.
+- **Sidecar/ffmpeg staging (automatic in CI):** `pnpm build:wasm`, then the
+  renderer with `OPENREEL_DESKTOP=1 pnpm --filter @openreel/web build` ->
+  `apps/web/dist` (the `frontendDist` target), then ffmpeg is fetched if
+  missing (`pnpm --filter @openreel/desktop fetch:ffmpeg`) and copied from
+  `apps/desktop/resources/bin/win32-x64/ffmpeg.exe` to the triple-suffixed
+  `apps/desktop-tauri/src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe`
+  the bundler's `externalBin` requires. Icons are then generated
+  (`pnpm exec tauri icon ../desktop/build/icon.png`, producing the required
+  `icon.ico`) and the bundle built with
+  `pnpm exec tauri build --bundles nsis,msi`. Draft assets: NSIS installer,
+  MSI, raw exe, and `SHA256SUMS.txt`.
+- **Unsigned:** like the default Electron Windows build, no signing secrets
+  are wired up, so SmartScreen will likely warn ("Windows protected your
+  PC" -> **More info -> Run anyway**, from a release page you trust). There is
+  no updater feed; updates are manual downloads from newer `tauri-v*`
+  releases.
+
 ## Android (Capacitor, local)
 
 Config lives in `apps/mobile/capacitor.config.ts`: `appId video.openeditor.android`,

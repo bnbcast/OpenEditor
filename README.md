@@ -27,6 +27,14 @@ See [GitHub Releases](https://github.com/bnbcast/OpenEditor/releases):
   for this one-time install), plus the `.aab` bundle for Play Store upload
   and `SHA256SUMS.txt` checksums.
 
+### Tauri (Rust) — experimental Windows build
+
+An experimental Tauri (Rust) Windows build of the same editor — a
+smaller/lighter shell than Electron — is available via GitHub Actions
+artifacts (`tauri-windows-x64`) / draft releases when tagged `tauri-v*`.
+It is unsigned, and the Electron build remains the primary Windows build
+until parity is reached. See [docs/TAURI_RELEASE.md](docs/TAURI_RELEASE.md).
+
 ## Privacy
 
 This fork sends nothing by default:

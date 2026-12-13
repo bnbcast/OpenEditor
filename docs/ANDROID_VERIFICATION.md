@@ -171,4 +171,84 @@ a feature with no manual row filled is **not verified**, whatever CI says.
 
 | Date | Build (artifact name + SHA256SUMS entry) | Device / Android / WebView version | Tester | Gate (Playwright) | Import | Timeline touch | Captions | Export/share | Save/reopen | Back button | Offline launch | Notes / findings |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| | | | | | | | | | | | | |
+| 2026-12-13 | `openreel-android-2.0.1-release.apk` (SHA256 `017cccc9…05 4ac` matches `SHA256SUMS.txt` in release `android-v2.0.1`); debug dispatch artifact `android-debug-2.0.1` | Pixel 7 emulation (Playwright, screenshot audit S02/S04); Android emulator API 36, Pixel 7 profile (CI run 49123995145) | Automated (local + CI) | PASS — local prod-bundle run: Capacitor-stub bypass shows `MobileProjectHome`, plain Android UA still blocked (2/2); S02 PASS screenshots (mobile home/templates/learn/detail/search, `ci-logs/screenshot-audit/02-mobile-home/`, 8 PNGs — emulation only, not a device pass) | MANUAL-ONLY (system picker unproven; S02 menu screenshot is not an import) | FAIL (defect, screenshot) + MANUAL-ONLY on device — S04 landscape dock overflow in `04-mobile-landscape/01-landscape.png` (pre-fix evidence); S03 mobile editor BLOCKED (dist-e2e rerun pending; partial `run1/` PNGs only, see evidence table below) | BLOCKED + MANUAL-ONLY — S14 has 0 PNGs present (attempts failed before useful capture); dist-e2e rerun pending, on-device captions unproven | BLOCKED + MANUAL-ONLY — S16 partial PNGs present but tests failed (see evidence table); dist-e2e rerun pending, signed APK builds but encode/share on device unproven | MANUAL-ONLY | MANUAL-ONLY (unit tests pass; device gesture unproven) | MANUAL-ONLY | APK verified structurally: 1,863 entries, `assets/public` 894 files, `APK Sig Block 42` present, appId `video.openeditor.android` + version `2.0.1` in manifest. CI dispatch + signed tag builds SUCCESS. Emulator install/launch VERIFIED: run 49123995145 SUCCESS (API 36, Pixel 7 profile), artifact `android-emulator-evidence-android-v2.0.1` — screenshot shows MobileProjectHome rendered (Projects/New project/Record/AI edit/Templates/Drafts, bottom nav), logcat has no FATAL/AndroidRuntime. Screenshot audit 2026-12-13 (emulation, `ci-logs/screenshot-audit/`): S02 PASS screenshots; S04 FAIL defect (landscape dock overflow, F6 CSS fix in tree — pending device/emulator re-verify); S03/S14/S16 BLOCKED (dist-e2e rerun pending; partial PNGs inventoried below — not PASS). F3 redundant-format-card fix also in tree, pending re-verify. No feature below marked PASS on device evidence alone. |
+
+### Screenshot-audit evidence (2026-12-13, `ci-logs/screenshot-audit/`)
+
+Emulation screenshots only — tier 1. They are **not** a manual device pass
+(tier 3), and a working-tree fix being "in tree" is not verification until a
+rebuilt artifact is re-captured. Actual PNGs present when this was written:
+
+| Shot | Status | PNGs actually present now | Notes |
+| --- | --- | --- | --- |
+| S02 mobile home (`02-mobile-home/`) | **PASS (screenshots)** | `03-templates-tab.png`, `04-learn-tab.png`, `05-projects-tab-back.png`, `06-new-project-menu.png`, `07-new-project-editor.png`, `08-templates-via-quick-card.png`, `09-template-detail.png`, `10-search-no-match.png` | Home/templates/learn/detail/search render in Pixel 7 emulation. Two defects in the same set: new-project menu overlap and editor-after-start-empty timeline label clip (Findings below). No `01-`/`02-` PNGs in this directory. |
+| S04 mobile landscape (`04-mobile-landscape/`) | **FAIL (defect)** | `00-home-landscape.png`, `00b-new-project-menu-landscape.png`, `01-landscape.png` | `01-landscape.png` shows the tool dock overflowing the 390px-high landscape viewport: Effects clipped at the bottom edge, Find tool off-screen. `run-rerun.log` measured Effects bottom ≈394.98px and Find tool bottom ≈462.78px against a 390px viewport. F6 fix in tree (below) — pending re-verify. |
+| S03 mobile editor (`03-mobile-editor/`) | **BLOCKED** — dist-e2e rerun pending | No PNGs in `03-mobile-editor/` root; `run1/` only: `00-home.png`, `00b-new-project-menu.png`, `01-editor.png`, `01-preview-area.png`, `01-timeline-empty.png`, `02-editor-before-dock.png`, `20-timeline-after-tap.png`, `21-preview-after-play-tap.png`, `22-preview-canvas-tap.png` (+ `report.json`/`report.md`) | Partial run1 evidence only. `run1/report.md` records the All tools sheet (Edit) as FAIL ("sheet did not open") — that is a recorded failure in that partial run, not a PASS. Later attempts were lock-blocked (`run-s03.log`: `BLOCKED_LOCK_TIMEOUT`). Status stays BLOCKED, not PASS, until the dist-e2e rerun completes. |
+| S14 mobile AI + captions (`14-mobile-ai-captions/`) | **BLOCKED** — dist-e2e rerun pending | **0 PNGs** — directory contains only logs (`playwright-attempt1.log`, `playwright-attempt2.log`, `run-attempt3.log`, `run-locked.log`, preview logs) | Attempts failed before useful capture (`page.goto: net::ERR_HTTP_RESPONSE_CODE_FAILURE`; later attempts waited on the shot lock). No screenshot evidence for the AI/captions sheets. |
+| S16 export mobile queue (`16-export-mobile-queue/`) | **BLOCKED** — dist-e2e rerun pending | `00-mobile-editor-empty.png`, `01-mobile-export-sheet.png`, `02a-mobile-editor-queue-entry-check.png` (+ `00-topbar.json`, `01-sheet-initial.json`) | Partial captures exist (empty editor, export sheet — itself partially off-viewport in the PNG) but the rerun failed both tests: 720p tap timed out ("element is outside of the viewport") and the export-queue panel was not found (`rerun.log`, 2 failed). Not a PASS; device export/share stays MANUAL-ONLY. |
+
+Emulator (tier 2+, real Android WebView): CI run **49123995145 SUCCESS**
+(API 36, Pixel 7 profile) is already recorded in the sign-off row above —
+install/launch of the `android-v2.0.1` artifact, `android-emulator-evidence`
+artifact with a `MobileProjectHome` screenshot and clean logcat. That run
+predates the F3/F6 working-tree fixes; it does not verify them.
+
+## Findings
+
+Captured on the pre-fix build/screenshots above. "Fixed in tree" means the
+change is present in the working tree (`git diff`) but **unverified** — no
+rebuilt APK/emulator/dist-e2e re-capture exists yet. Do not promote any of
+these to PASS until re-verified (ideally tier 3, at minimum a fresh
+emulator/dist-e2e screenshot set).
+
+1. **Landscape dock overflow (S04) — FAIL on captured evidence; F6 CSS fix
+   in tree, pending device re-verify.** In `04-mobile-landscape/01-landscape.png`
+   (844×390) the right-hand tool dock needs ≈68px per tool × 6 tools but has
+   only 338px (`390 − 52` topbar): Effects is clipped and Find tool is below
+   the fold (log: Find tool bottom ≈462.78px). F6 (`apps/web/src/components/editor/mobile/mobile-landscape.css`)
+   changes the landscape dock buttons to shrink-to-fit (`flex: 1 1 0`, 2px
+   padding/gap, 24px icon, 11px label, higher-specificity selector) with an
+   `overflow-y:auto` scroll fallback only below ≈324px viewport height.
+   **Pending:** re-capture S04 on the rebuilt build (emulator at minimum,
+   device preferred) and confirm all six dock tools are reachable.
+2. **Redundant format card after "Start empty" (S02) — F3 fix in tree,
+   pending re-verify.** In `02-mobile-home/07-new-project-editor.png` the
+   editor still shows the "Start your project — Pick a format…" card
+   (`EmptyProjectStart`) immediately after the user already picked
+   "Start empty · Vertical · 9:16" from the new-project menu. F3
+   (`apps/web/src/components/welcome/MobileProjectHome.tsx`) now calls
+   `useOnboardingStore.markFormatChosen(createdProjectId)` after
+   `createNewProject`, so the card hides only for that project; the unit
+   test in `MobileProjectHome.test.tsx` was updated to assert the call
+   order. **Pending:** re-capture the editor-after-start-empty flow and
+   confirm the card no longer appears (unit test alone is not screenshot
+   evidence).
+3. **Editor-after-start-empty timeline label clip (S02) — OPEN.**
+   In `02-mobile-home/07-new-project-editor.png` the empty-timeline label
+   "Drag clips here to start your sequence" is struck through/clipped by
+   the vertical playhead line at 0:00 (the playhead renders over the
+   centred label text). Same empty-editor state recurs in the S16 captures
+   (`00-mobile-editor-empty.png`). No fix for this is claimed in tree;
+   re-check when (2) is re-captured.
+4. **New-project menu overlap (S02) — OPEN.** In
+   `02-mobile-home/06-new-project-menu.png` the open "New project" dropdown
+   menu overlays the Templates quick-action card and the text beneath it
+   (the Drafts/"See all" area is partially obscured behind the menu). The
+   menu items remain tappable in the screenshot, but the covered content is
+   not visible while the menu is open. No fix claimed; re-check on re-capture.
+5. **Drafts heading in landscape compaction (S04; F6 note) — OPEN /
+   re-verify with F6.** In `04-mobile-landscape/00-home-landscape.png`
+   (844×390) the "Drafts" heading and "See all" link sit at the very bottom
+   edge of the home content and are partially clipped by the bottom
+   navigation bar — the landscape home needs compaction (or scroll padding)
+   so the heading row is fully clear of the nav. The F6 diff in tree
+   addresses the *editor* dock (finding 1); do not assume it fixes this
+   home-screen heading. Confirm on the S04 re-capture, and fix the home
+   landscape spacing if it persists.
+
+Until findings 1–5 are re-verified on a rebuilt artifact, the honest
+statuses remain: gate/home **PASS in emulation only** (S02 + run
+49123995145 launch), landscape timeline **FAIL (pre-fix screenshot)**,
+S03/S14/S16 **BLOCKED (dist-e2e rerun pending)**, and import, timeline
+touch, captions, export/share, save/reopen, back button, and offline
+launch **MANUAL-ONLY** on a real device.
