@@ -7226,5 +7226,21 @@
   "◂ Backward": "◂ Retour",
   "● Saved": "● Sauvé",
   "● live": "● en direct",
-  "简体中文": "简体中文"
+  "简体中文": "简体中文",
+  "Close {title}": "Fermer {title}",
+  "Could not rename this draft. Try again.": "Impossible de renommer ce brouillon. Réessayez.",
+  "Close project actions": "Fermer les actions du projet",
+  "Could not open this draft. Try again.": "Impossible d'ouvrir ce brouillon. Réessayez.",
+  "Could not duplicate this draft. Try again.": "Impossible de dupliquer ce brouillon. Réessayez.",
+  "Could not share or export this draft. Try again.": "Impossible de partager ou d'exporter ce brouillon. Réessayez.",
+  "Share / export package": "Partager / exporter le package",
+  "Saving…": "Enregistrement…",
+  "Delete {name}?": "Supprimer {name} ?",
+  "The saved draft will be permanently deleted. This can't be undone.": "Le brouillon enregistré sera définitivement supprimé. Cette action est irréversible.",
+  "Could not delete this draft. Try again.": "Impossible de supprimer ce brouillon. Réessayez.",
+  "Deleting…": "Suppression…",
+  "Could not share the export": "Impossible de partager l'export",
+  "The file is saved in the app cache.": "Le fichier est enregistré dans le cache de l'application.",
+  "Could not save the export": "Impossible d'enregistrer l'export",
+  "The exported file is still in the export queue. Try again.": "Le fichier exporté est toujours dans la file d'export. Réessayez."
 }

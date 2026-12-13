@@ -7226,5 +7226,21 @@
   "◂ Backward": "◂ Quay lại",
   "● Saved": "● Được cứu",
   "● live": "● Sống",
-  "简体中文": "简体中文"
+  "简体中文": "简体中文",
+  "Close {title}": "Đóng {title}",
+  "Could not rename this draft. Try again.": "Không thể đổi tên bản nháp này. Hãy thử lại.",
+  "Close project actions": "Đóng các thao tác dự án",
+  "Could not open this draft. Try again.": "Không thể mở bản nháp này. Hãy thử lại.",
+  "Could not duplicate this draft. Try again.": "Không thể sao chép bản nháp này. Hãy thử lại.",
+  "Could not share or export this draft. Try again.": "Không thể chia sẻ hoặc xuất bản nháp này. Hãy thử lại.",
+  "Share / export package": "Chia sẻ / xuất gói",
+  "Saving…": "Đang lưu…",
+  "Delete {name}?": "Xóa {name}?",
+  "The saved draft will be permanently deleted. This can't be undone.": "Bản nháp đã lưu sẽ bị xóa vĩnh viễn. Hành động này không thể hoàn tác.",
+  "Could not delete this draft. Try again.": "Không thể xóa bản nháp này. Hãy thử lại.",
+  "Deleting…": "Đang xóa…",
+  "Could not share the export": "Không thể chia sẻ bản xuất",
+  "The file is saved in the app cache.": "Tệp đã được lưu trong bộ nhớ đệm ứng dụng.",
+  "Could not save the export": "Không thể lưu bản xuất",
+  "The exported file is still in the export queue. Try again.": "Tệp đã xuất vẫn còn trong hàng đợi xuất. Hãy thử lại."
 }
