@@ -1,0 +1,137 @@
+name: Release Desktop (Windows)
+
+# Fork workflow: builds the Windows desktop installer only.
+# - workflow_dispatch: build + upload workflow artifact (no publish)
+# - v* tag: build + upload to a DRAFT GitHub release (review, then publish manually)
+# No secrets required: builds UNSIGNED unless WIN_CSC_LINK/WIN_CSC_KEY_PASSWORD
+# are set (optional pair). No R2, no macOS signing/notarization, no publish feed
+# (auto-updater disabled in code — see apps/desktop/src/main/updater.ts).
+# See apps/desktop/DISTRIBUTION.md for the upstream signing background.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  draft:
+    name: Prepare GitHub release
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Create draft for this tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          if ! gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes
+          fi
+          test "$(gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
+
+  build:
+    name: Build (windows-latest)
+    needs: draft
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build WASM modules
+        run: pnpm build:wasm
+
+      - name: Fetch ffmpeg binaries
+        run: pnpm --filter @openreel/desktop fetch:ffmpeg
+
+      # The inline-env build:renderer script does not run under Windows cmd.exe,
+      # so set OPENREEL_DESKTOP at the step level here.
+      - name: Build renderer
+        run: pnpm --filter @openreel/web build
+        env:
+          OPENREEL_DESKTOP: "1"
+          NODE_OPTIONS: --max-old-space-size=6144
+
+      - name: Build main + preload
+        run: pnpm --filter @openreel/desktop build:main
+
+      - name: Verify the AI assistant, Inspector and early MCP requests in Windows Electron
+        shell: bash
+        env:
+          OPENREEL_ELECTRON_TEST: "1"
+        run: |
+          node apps/desktop/scripts/smoke-editor.mjs
+          pnpm --filter @openreel/desktop exec vitest run test/mcp-early-request.electron.test.ts
+
+      - name: Tag/version guard
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          pkg="$(node -p "require('./apps/desktop/package.json').version")"
+          [ "v$pkg" = "$GITHUB_REF_NAME" ] || { echo "::error::tag $GITHUB_REF_NAME != package version $pkg"; exit 1; }
+
+      - name: Ensure optional native-helper resource dirs exist
+        shell: bash
+        run: mkdir -p apps/desktop/resources/plughost apps/desktop/resources/vst3host
+
+      - name: Package Windows installer (unsigned unless WIN_CSC_* set)
+        working-directory: apps/desktop
+        shell: bash
+        env:
+          CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CSC_LINK:-}" ]; then
+            echo "::warning::No Windows signing cert (WIN_CSC_LINK) — building UNSIGNED."
+            # An exported-but-empty CSC_LINK makes electron-builder try to resolve
+            # "" as a cert file ("not a file"); drop it so the unsigned path runs.
+            unset CSC_LINK CSC_KEY_PASSWORD
+          fi
+          pnpm exec electron-builder --win nsis --x64 --publish never
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          if-no-files-found: error
+          retention-days: 7
+          path: |
+            apps/desktop/release/OpenReel-*.exe
+            apps/desktop/release/*.blockmap
+            apps/desktop/release/latest.yml
+
+      - name: Stage installers and updater metadata on GitHub draft release
+        if: github.ref_type == 'tag'
+        working-directory: apps/desktop
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(release/OpenReel-*.exe release/latest.yml release/*.blockmap)
+          gh release upload "$GITHUB_REF_NAME" "${files[@]}" -R "$GITHUB_REPOSITORY" --clobber
