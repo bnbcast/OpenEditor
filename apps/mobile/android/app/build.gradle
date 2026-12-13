@@ -4,7 +4,7 @@ apply plugin: 'com.android.application'
 def openReelVersionCodeRaw = project.findProperty('OPENREEL_VERSION_CODE')?.toString()?.trim()
 def openReelVersionCode = openReelVersionCodeRaw ? (openReelVersionCodeRaw as int) : 1
 def openReelVersionNameRaw = project.findProperty('OPENREEL_VERSION_NAME')?.toString()?.trim()
-def openReelVersionName = openReelVersionNameRaw ? openReelVersionNameRaw : '2.0.1'
+def openReelVersionName = openReelVersionNameRaw ? openReelVersionNameRaw : '2.0.2'
 
 // --- OpenEditor: optional release signing from android/keystore.properties (guarded; debug builds work keyless) ---
 def keystorePropertiesFile = rootProject.file('keystore.properties')
