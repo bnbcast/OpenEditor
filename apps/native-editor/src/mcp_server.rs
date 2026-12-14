@@ -2963,6 +2963,7 @@ fn call_tool(
         return error;
     }
     match name {
+        "get_app_state" => make_tool_ok(app_state_snapshot(state)),
         "get_timeline_state" => make_tool_ok(timeline_state_snapshot(state)),
         "get_timeline_summary" => make_tool_ok(timeline_summary_snapshot(state)),
         "get_selected_clip" => make_tool_ok(selected_clip_snapshot(state)),
