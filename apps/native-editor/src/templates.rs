@@ -1325,12 +1325,14 @@ mod tests {
         ];
         // Keeping everything leaves the square untouched.
         assert_eq!(clip_diagonal(square.clone(), origin, 100.0, true).len(), 4);
-        // x + y <= 10 keeps the top-left triangle's three corners.
-        let kept = clip_diagonal(square.clone(), origin, 10.0, true);
+        // x + y <= 5 keeps the top-left triangle. (Limit 10 would pass
+        // exactly through the (10, 0) / (0, 10) corners, yielding
+        // duplicate boundary vertices instead of a clean triangle.)
+        let kept = clip_diagonal(square.clone(), origin, 5.0, true);
         assert_eq!(kept.len(), 3);
         assert!(kept.contains(&Pos2::new(0.0, 0.0)));
         // The opposite half-plane is the complementary pentagon.
-        let rest = clip_diagonal(square, origin, 10.0, false);
+        let rest = clip_diagonal(square, origin, 5.0, false);
         assert_eq!(rest.len(), 5);
         assert!(clip_diagonal(Vec::new(), origin, 10.0, true).is_empty());
     }
@@ -1561,6 +1563,9 @@ mod tests {
         custom.description = "A thing";
         assert_eq!(custom.project_format(), ProjectFormat::Vertical);
 
+        // Reset the id as well: the earlier "custom-vertical" would
+        // still match the vertical marker in `inferred_project_format`.
+        custom.id = "custom-plain";
         custom.source_category = "custom";
         custom.description = "A plain thing";
         assert_eq!(custom.project_format(), ProjectFormat::Horizontal);

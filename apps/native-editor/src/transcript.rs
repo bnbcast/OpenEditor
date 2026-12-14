@@ -1,6 +1,6 @@
 //! Transcript panel (T561): a read-only, word-level view over the caption
 //! cues (`model::Subtitle`), with search filtering/highlighting,
-//! click-a-word-to-seek, and pure SRT/WebVTT string builders.
+//! click-a-word-or-cue-header-to-seek, and pure SRT/WebVTT string builders.
 //!
 //! Honest scope: this module is **state-only**. No speech recognition
 //! (Whisper or otherwise) runs here and no audio is decoded — word timings
@@ -30,8 +30,10 @@
 //! Wire-up (integrator owns transport/file IO): hold a
 //! [`TranscriptPanelState`] seeded via [`TranscriptPanelState::from_model`]
 //! and call [`render_transcript_panel`] each frame; it returns
-//! `Some(word_start_sec)` when a word was clicked, for the caller to apply
-//! to the playhead. Export builders are pure string functions — saving the
+//! `Some(start_sec)` when a word or a cue header was clicked (a word
+//! click seeks to the word's start, a header click to the cue's start),
+//! for the caller to apply to the playhead. Export builders are pure
+//! string functions — saving the
 //! returned string to a `.srt`/`.vtt` file is the caller's job:
 //!
 //! ```ignore
@@ -128,6 +130,20 @@ fn escape_vtt_text(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+}
+
+/// Sanitize a speaker name for export (T1): trim surrounding whitespace
+/// and replace every `\r`/`\n` with a space, mirroring the WebVTT-path
+/// sanitization in `captions.rs` (plus the trim the SRT prefix needs, so
+/// padding is not emitted raw). Returns `None` when nothing but
+/// whitespace remains, so callers fall back to plain cue text. Pure.
+fn sanitized_speaker_name(speaker: &str) -> Option<String> {
+    let cleaned = speaker.trim().replace('\r', " ").replace('\n', " ");
+    if cleaned.trim().is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -314,8 +330,10 @@ impl TranscriptCueView {
         self.end_sec - self.start_sec
     }
 
-    /// Playhead position a click on this cue's header would seek to: its
-    /// (sanitized) start time. Pure.
+    /// Playhead position a click on this cue's header seeks to: its
+    /// (sanitized) start time. Pure. The panel renders the header as a
+    /// clickable label wired to this target (see
+    /// [`TranscriptPanelState::click_cue`]).
     pub fn seek_target(&self) -> f64 {
         sanitize_sec(self.start_sec)
     }
@@ -491,17 +509,21 @@ pub fn build_srt(cues: &[TranscriptCueView]) -> String {
 
 /// [`build_srt`] with optional `Speaker: ` prefixes on cue bodies (SRT has
 /// no standard speaker field; mirrors the TS `includeSpeakers` option).
-/// Pure.
+/// The speaker name is sanitized first (trimmed; `\r`/`\n` replaced with
+/// spaces — see `sanitized_speaker_name`), so a newline in a speaker name
+/// stays on the prefix's single line and cannot terminate the SRT block;
+/// a speaker that is blank after sanitizing gets no prefix. Pure.
 pub fn build_srt_with_speakers(cues: &[TranscriptCueView], include_speakers: bool) -> String {
     let blocks: Vec<String> = selectable_cues(cues)
         .iter()
         .enumerate()
         .map(|(index, cue)| {
             let body = collapse_blank_lines(&cue.text);
-            let body = match (include_speakers, &cue.speaker) {
-                (true, Some(speaker)) if !speaker.trim().is_empty() => {
-                    format!("{speaker}: {body}")
-                }
+            let body = match (
+                include_speakers,
+                cue.speaker.as_deref().and_then(sanitized_speaker_name),
+            ) {
+                (true, Some(speaker)) => format!("{speaker}: {body}"),
                 _ => body,
             };
             format!(
@@ -539,9 +561,9 @@ pub fn build_vtt(cues: &[TranscriptCueView]) -> String {
         .map(|(index, cue)| {
             let body = collapse_blank_lines(&cue.text).replace("-->", "->");
             let body = escape_vtt_text(&body);
-            let payload = match &cue.speaker {
-                Some(speaker) if !speaker.trim().is_empty() => {
-                    let name = escape_vtt_text(&speaker.replace('\r', " ").replace('\n', " "));
+            let payload = match cue.speaker.as_deref().and_then(sanitized_speaker_name) {
+                Some(name) => {
+                    let name = escape_vtt_text(&name);
                     format!("<v {name}>{body}</v>")
                 }
                 _ => body,
@@ -677,6 +699,24 @@ impl TranscriptPanelState {
         }
     }
 
+    /// Seek target for the cue at `cue_index` without changing any
+    /// selection; `None` when out of bounds. This is the position a
+    /// click on the cue's header seeks to (see
+    /// [`TranscriptCueView::seek_target`]).
+    pub fn seek_target_for_cue(&self, cue_index: usize) -> Option<f64> {
+        self.cues.get(cue_index).map(TranscriptCueView::seek_target)
+    }
+
+    /// Click the header of the cue at `cue_index`: returns its seek
+    /// target (the cue's sanitized start; the caller applies it to the
+    /// playhead). Unlike [`Self::click_word`] this does not change
+    /// `selected_word` — that field tracks the most recently clicked
+    /// *word* only — and an out-of-bounds click returns `None` leaving
+    /// the selection unchanged. Pure state update.
+    pub fn click_cue(&mut self, cue_index: usize) -> Option<f64> {
+        self.seek_target_for_cue(cue_index)
+    }
+
     /// SRT document for the state's cues (all of them; the search filter
     /// does not affect export). See [`build_srt`].
     pub fn build_srt(&self) -> String {
@@ -704,13 +744,17 @@ impl TranscriptPanelState {
 /// below as clickable labels). While the search is non-empty only matching
 /// cues are shown, matching words and cue headers are highlighted, and the
 /// count reads "M of N cues match". Clicking a word selects it and returns
-/// its start time in seconds for the caller to seek to; returns `None`
-/// when no word was clicked this frame.
+/// its start time in seconds for the caller to seek to; clicking a cue
+/// header returns the cue's (sanitized) start time (see
+/// [`TranscriptCueView::seek_target`] / [`TranscriptPanelState::click_cue`])
+/// without changing the word selection. Returns `None` when neither a
+/// word nor a cue header was clicked this frame.
 pub fn render_transcript_panel(
     ui: &mut Ui,
     state: &mut TranscriptPanelState,
 ) -> Option<f64> {
     let mut pending_click: Option<(usize, usize)> = None;
+    let mut pending_header_click: Option<usize> = None;
 
     ui.heading("Transcript");
 
@@ -758,10 +802,16 @@ pub fn render_transcript_panel(
                     Some(speaker) => format!("{}  {speaker}", cue.timecode_range()),
                     None => cue.timecode_range(),
                 };
-                if cue_is_highlighted(cue, &query) {
-                    ui.label(egui::RichText::new(header).strong());
+                let header_response = if cue_is_highlighted(cue, &query) {
+                    ui.selectable_label(false, egui::RichText::new(header).strong())
                 } else {
-                    ui.label(header);
+                    ui.selectable_label(false, header)
+                };
+                if header_response.clicked()
+                    && pending_click.is_none()
+                    && pending_header_click.is_none()
+                {
+                    pending_header_click = Some(*cue_index);
                 }
                 if cue.words.is_empty() {
                     ui.label("<empty>");
@@ -783,7 +833,13 @@ pub fn render_transcript_panel(
             }
         });
 
-    pending_click.and_then(|(cue_index, word_index)| state.click_word(cue_index, word_index))
+    if let Some((cue_index, word_index)) = pending_click {
+        state.click_word(cue_index, word_index)
+    } else if let Some(cue_index) = pending_header_click {
+        state.click_cue(cue_index)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -968,6 +1024,40 @@ mod tests {
     }
 
     #[test]
+    fn click_cue_header_seeks_to_cue_start_without_touching_word_selection() {
+        // T2: the cue header is clickable and seeks to the cue start (the
+        // target `TranscriptCueView::seek_target` documents); the render
+        // path queues the header click into `click_cue`.
+        let mut state = TranscriptPanelState::new(search_fixture());
+        assert_eq!(state.click_word(0, 1), Some(1.0));
+
+        // Non-mutating lookup agrees and does not move the word selection.
+        assert_eq!(state.seek_target_for_cue(1), Some(2.0));
+        assert_eq!(state.cues[1].seek_target(), 2.0);
+        assert_eq!(state.selected_word, Some((0, 1)));
+
+        // Header click seeks to the cue start; word selection untouched.
+        assert_eq!(state.click_cue(2), Some(4.0));
+        assert_eq!(state.selected_word, Some((0, 1)));
+
+        // Out of bounds: no seek, selection unchanged.
+        assert_eq!(state.click_cue(99), None);
+        assert_eq!(state.seek_target_for_cue(99), None);
+        assert_eq!(state.selected_word, Some((0, 1)));
+
+        // Bad cue starts sanitize to zero, like word seek targets.
+        let mut bad = TranscriptPanelState::new(vec![TranscriptCueView::new(
+            "bad",
+            -3.0,
+            1.0,
+            "x",
+            None,
+            vec![],
+        )]);
+        assert_eq!(bad.click_cue(0), Some(0.0));
+    }
+
+    #[test]
     fn word_seek_target_sanitizes_bad_starts() {
         assert_eq!(view_word("x", 2.5, 3.0).seek_target(), 2.5);
         assert_eq!(word_seek_target(&view_word("x", -3.0, 1.0)), 0.0);
@@ -1132,6 +1222,44 @@ mod tests {
         assert_eq!(
             build_srt_with_speakers(&cues, false),
             "1\n00:00:00,000 --> 00:00:01,000\nhello\n"
+        );
+    }
+
+    #[test]
+    fn build_srt_speaker_prefix_is_trimmed_and_single_line() {
+        // T1: a newline (even a blank line) or padding in the speaker name
+        // must not break the SRT block — `\r`/`\n` become spaces and the
+        // name is trimmed, mirroring the WebVTT-path sanitization.
+        let with_speaker = |speaker: &str| {
+            vec![TranscriptCueView::new(
+                "a",
+                0.0,
+                1.0,
+                "hello",
+                Some(speaker.to_string()),
+                vec![],
+            )]
+        };
+        let srt = build_srt_with_speakers(&with_speaker(" Ada\n\nBob "), true);
+        assert_eq!(srt, "1\n00:00:00,000 --> 00:00:01,000\nAda  Bob: hello\n");
+        assert!(!srt.contains("\n\n"), "blank line would end the SRT block: {srt:?}");
+        assert_eq!(
+            build_srt_with_speakers(&with_speaker("  Ada  "), true),
+            "1\n00:00:00,000 --> 00:00:01,000\nAda: hello\n"
+        );
+        assert_eq!(
+            build_srt_with_speakers(&with_speaker("Ada\rBob"), true),
+            "1\n00:00:00,000 --> 00:00:01,000\nAda Bob: hello\n"
+        );
+        // Blank after sanitizing: no prefix at all.
+        assert_eq!(
+            build_srt_with_speakers(&with_speaker("\n\r\n "), true),
+            "1\n00:00:00,000 --> 00:00:01,000\nhello\n"
+        );
+        // The shared sanitizer also trims/newline-flattens the VTT voice tag.
+        assert_eq!(
+            build_vtt(&with_speaker(" Ada\nBob ")),
+            "WEBVTT\n\n1\n00:00:00.000 --> 00:00:01.000\n<v Ada Bob>hello</v>\n"
         );
     }
 

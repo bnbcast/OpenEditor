@@ -38,11 +38,20 @@
 //! [`dropped_paths`]); the pool panel itself needs no changes.
 //!
 //! Durations come from a background thread per item running
-//! `ffprobe`/`ffmpeg -i <path>`; stderr is parsed by the pure
-//! [`parse_duration_secs`]. No timeout is enforced on the probe child
-//! (it runs off the UI thread, and `-i` header reads are short-lived).
+//! `ffprobe`/`ffmpeg -i <path>`; stderr is parsed by `editor-core`
+//! (`editor_core::probe::parse_ffmpeg_probe`, via
+//! [`probe_duration_from_stderr`]). Honest gap: editor-core (T651/M2)
+//! exposes only pure text parsers -- it has no process-spawn or
+//! path-based probe entry point -- so spawning the probe program
+//! stays here in [`probe_duration_with_program`] and editor-core owns
+//! the parsing; the pre-wiring local parser ([`parse_duration_secs`])
+//! remains as the fallback when editor-core yields no duration. No
+//! timeout is enforced on the probe child (it runs off the UI thread,
+//! and `-i` header reads are short-lived); a failed/absent duration
+//! leaves `duration_sec: None` (never panics, never blocks the UI).
 
 use crate::timeline;
+use editor_core::probe::MediaProbe;
 use eframe::egui;
 use std::collections::HashSet;
 use std::fmt;
@@ -327,6 +336,10 @@ pub fn effective_source_path<'a>(item: &'a MediaItem, use_proxy: bool) -> &'a Pa
 /// `None` when there is no such line or the value is not a well-formed
 /// non-negative time (`Duration: N/A`, garbage, negative, ...).
 /// Ported from `parse_duration_secs` in the Tauri `media.rs`.
+/// Retained as the local fallback parser: the probe path delegates to
+/// `editor_core::probe::parse_ffmpeg_probe` first (see
+/// [`probe_duration_from_stderr`]) and uses this only when that yields
+/// no usable duration.
 pub fn parse_duration_secs(stderr: &str) -> Option<f64> {
     let pos = stderr.find("Duration:")?;
     let rest = stderr[pos + "Duration:".len()..].trim_start();
@@ -342,6 +355,40 @@ pub fn parse_duration_secs(stderr: &str) -> Option<f64> {
         return None;
     }
     Some(hours as f64 * 3600.0 + minutes as f64 * 60.0 + seconds)
+}
+
+/// Map an `editor-core` [`MediaProbe`] onto the duration a pooled item
+/// carries: its `duration` when finite and non-negative, else `None`.
+/// Pure: the only [`MediaItem`] field a probe result feeds today is
+/// `duration_sec` (see [`apply_media_probe`]); the probe's width /
+/// codec / stream fields have no pooled field yet.
+pub fn duration_from_probe(probe: &MediaProbe) -> Option<f64> {
+    probe
+        .duration
+        .filter(|duration| duration.is_finite() && *duration >= 0.0)
+}
+
+/// Apply an `editor-core` [`MediaProbe`] to `item`: a usable probed
+/// duration (see [`duration_from_probe`]) replaces
+/// `item.duration_sec`; an absent/unusable one leaves the item
+/// untouched (the previous stub behavior: `duration_sec` stays `None`,
+/// or keeps its earlier value). Pure and never panics.
+pub fn apply_media_probe(item: &mut MediaItem, probe: &MediaProbe) {
+    if let Some(duration_sec) = duration_from_probe(probe) {
+        item.duration_sec = Some(duration_sec);
+    }
+}
+
+/// Parse a probe duration out of `ffprobe`/`ffmpeg -i` stderr via
+/// `editor-core` (`editor_core::probe::parse_ffmpeg_probe`, pure text
+/// in/out -- editor-core has no process-spawn or path-based entry
+/// point, so running the program stays in
+/// [`probe_duration_with_program`]). Falls back to the pre-wiring
+/// local [`parse_duration_secs`] when editor-core yields no usable
+/// duration, so behavior on unparseable stderr is unchanged (`None`).
+pub fn probe_duration_from_stderr(stderr: &str) -> Option<f64> {
+    let probe = editor_core::probe::parse_ffmpeg_probe(stderr);
+    duration_from_probe(&probe).or_else(|| parse_duration_secs(stderr))
 }
 
 /// Probe program candidates, in order: `OPENREEL_FFPROBE`,
@@ -372,10 +419,13 @@ pub fn duration_probe_programs() -> Vec<String> {
     programs
 }
 
-/// Run one probe program against `path` and parse its stderr. Blocking;
-/// call only from a worker thread. The exit status is ignored (`ffmpeg
-/// -i` with no output means an error exit by design); a missing program
-/// or an unparseable/absent Duration line yields `None`.
+/// Run one probe program against `path` (when `path` is a local file)
+/// and parse its stderr via `editor-core` (see
+/// [`probe_duration_from_stderr`]; spawning stays here because
+/// editor-core is pure-text only). Blocking; call only from a worker
+/// thread. The exit status is ignored (`ffmpeg -i` with no output
+/// means an error exit by design); a missing program or an
+/// unparseable/absent Duration line yields `None`.
 pub fn probe_duration_with_program(program: &str, path: &Path) -> Option<f64> {
     let output = Command::new(program)
         .arg("-hide_banner")
@@ -386,7 +436,7 @@ pub fn probe_duration_with_program(program: &str, path: &Path) -> Option<f64> {
         .stderr(Stdio::piped())
         .output()
         .ok()?;
-    parse_duration_secs(&String::from_utf8_lossy(&output.stderr))
+    probe_duration_from_stderr(&String::from_utf8_lossy(&output.stderr))
 }
 
 /// Blocking duration probe trying [`duration_probe_programs`] in order.
@@ -889,6 +939,71 @@ mod tests {
         assert_eq!(parse_duration_secs("Duration: abc, start: 0.0\n"), None);
         assert_eq!(parse_duration_secs("Duration: 00:99x:10.00\n"), None);
         assert_eq!(parse_duration_secs("Duration: -01:00:00.00\n"), None);
+    }
+
+    #[test]
+    fn editor_core_probe_maps_duration_onto_media_item() {
+        // Synthetic editor-core return value: MediaProbe is Default +
+        // pub fields, so no filesystem/probe thread is involved.
+        let mut probe = MediaProbe::default();
+        probe.duration = Some(12.5);
+        // Width has no pooled field today: mapping ignores it.
+        probe.width = Some(1920);
+        assert_eq!(duration_from_probe(&probe), Some(12.5));
+
+        let mut item = MediaItem::new("/media/clip.mp4");
+        apply_media_probe(&mut item, &probe);
+        assert_eq!(item.duration_sec, Some(12.5));
+        // Every other pooled field is untouched by probe mapping.
+        assert_eq!(item.kind, MediaKind::Video);
+        assert_eq!(item.name, "clip.mp4");
+        assert_eq!(item.path, PathBuf::from("/media/clip.mp4"));
+    }
+
+    #[test]
+    fn editor_core_probe_without_usable_duration_leaves_item_unchanged() {
+        for duration in [None, Some(-1.0), Some(f64::NAN), Some(f64::INFINITY)] {
+            let mut probe = MediaProbe::default();
+            probe.duration = duration;
+            assert_eq!(duration_from_probe(&probe), None);
+            let mut item = MediaItem::new("/media/clip.mp4");
+            apply_media_probe(&mut item, &probe);
+            assert_eq!(
+                item.duration_sec, None,
+                "duration {duration:?} must not map onto the item"
+            );
+        }
+        // An existing duration is likewise preserved on a failed probe
+        // (fallback stub behavior: probe failure never clears it).
+        let mut item = MediaItem::new("/media/clip.mp4");
+        item.duration_sec = Some(3.0);
+        apply_media_probe(&mut item, &MediaProbe::default());
+        assert_eq!(item.duration_sec, Some(3.0));
+    }
+
+    #[test]
+    fn probe_duration_from_stderr_uses_editor_core_parser() {
+        let stderr = "Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'clip.mp4':\n\
+              Duration: 00:01:23.45, start: 0.000000, bitrate: 1234 kb/s\n\
+              Stream #0:0(und): Video: h264 (High), yuv420p(progressive), \
+            1920x1080 [SAR 1:1 DAR 16:9], 25 fps\n";
+        let duration =
+            probe_duration_from_stderr(stderr).expect("editor-core duration parses");
+        assert!((duration - 83.45).abs() < 1e-9, "got {duration}");
+
+        // Fallback path (mirrors pool_probe_with_bogus_program_reports_failure,
+        // but synchronous and thread-free): empty/garbage stderr and a
+        // bogus program against a nonexistent path all yield None --
+        // the pre-wiring stub result -- never a panic.
+        assert_eq!(probe_duration_from_stderr(""), None);
+        assert_eq!(probe_duration_from_stderr("no duration here\n"), None);
+        assert_eq!(
+            probe_duration_with_program(
+                "definitely-missing-probe-xyz",
+                Path::new("/nonexistent/clip.mp4"),
+            ),
+            None
+        );
     }
 
     #[test]

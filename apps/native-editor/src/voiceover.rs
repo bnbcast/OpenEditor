@@ -11,17 +11,32 @@
 //! the app owns; [`render_voiceover_panel`] draws it.
 //!
 //! ```text
-//! Idle      --Record---------------------> Recording
-//! Recording --Stop{path, duration_sec}--> Recorded
+//! Idle      --Record---------------------> Recording            (legacy direct path)
+//! Idle      --StartMonitor---------------> Monitoring           (NEW: "Check level")
+//! Monitoring--StopMonitor----------------> Idle                 (NEW)
+//! Monitoring--BeginCountdown{..}---------> Countdown            (NEW; Recording if 0 s left)
+//! Idle|Recorded|Error --BeginCountdown--> Countdown             (NEW; re-record with count-in)
+//! Countdown --Tick{dt_sec}---------------> Countdown | Recording (at <= 0 s, NEW)
+//! Countdown --Cancel | Stop | Esc--------> Idle                 (NEW; web: Stop in countdown = cancel)
+//! Recording --Stop{path, duration_sec}--> Recorded              (legacy direct path, kept)
+//! Recording --BeginSaving{path, dur}-----> Saving               (NEW two-step save, see below)
+//! Saving    --Saved----------------------> Recorded             (NEW)
 //! Recording --Cancel---------------------> Idle
-//! Recording --Tick{dt_sec}---------------> Recording (elapsed += dt)
-//! Recording --Fail{message}--------------> Error
+//! Monitoring|Countdown|Recording|Saving --Fail{..}--> Error     (NEW for Monitoring/Countdown/Saving)
 //! Recorded  --Record---------------------> Recording (re-record)
 //! Recorded  --Reset----------------------> Idle
 //! Error     --Record---------------------> Recording (retry)
 //! Error     --Cancel | Reset-------------> Idle
 //! *         --Reset----------------------> Idle
 //! ```
+//!
+//! Legacy vs. new save path: `Stop` still goes straight `Recording ->
+//! Recorded` so existing headless callers/tests keep working unchanged.
+//! The web-faithful two-step path is `BeginSaving` (-> `Saving`, the
+//! import/place-in-flight phase) then `Saved` (-> `Recorded`); an
+//! integrator driving a real backend should prefer it. `Record` is
+//! likewise the zero-count-in shortcut; the panel's Record button goes
+//! through `BeginCountdown` whenever the countdown pref is > 0 s.
 //!
 //! Any event not listed for a state is **ignored**: the state comes back
 //! unchanged (after sanitizing, see below) instead of erroring, so a
@@ -32,27 +47,35 @@
 //! empty error messages fall back to [`DEFAULT_ERROR_MESSAGE`], and a
 //! meter level is a linear amplitude in `0.0..=1.0`.
 //!
-//! # Audio capture: not wired (honest TODO)
+//! # Audio capture: trait defined, backend still not wired (honest TODO)
 //!
-//! This module deliberately has **no capture backend and no new
-//! dependency**: `Cargo.toml` is unchanged and nothing here opens a
-//! microphone. Until a backend lands:
-//!
-//! - TODO(cpal): add the `cpal` crate, enumerate input devices into
-//!   [`VoiceoverPanelState::device_name`], start an input stream on
-//!   `Record`, compute a per-frame RMS/peak level for the meter sampler,
-//!   write a WAV file, and on `Stop` dispatch
-//!   `Stop { path, duration_sec }` with the real file (or `Fail` on a
-//!   stream error). The app can notice `Idle -> Recording` by diffing
-//!   the state around [`render_voiceover_panel`] (which applies the
-//!   button events itself), or drive [`VoiceoverPanelState`] directly.
-//! - TODO(wasapi): on Windows evaluate the WASAPI paths `cpal` builds
-//!   on (and, if device picking/consent needs it, the `windows` crate
-//!   WinRT microphone APIs already planned in `MIGRATION.md` §3.1/§4.9)
-//!   for device enumeration and permission handling.
-//! - The panel's own Stop button therefore cannot produce a file: with
-//!   no [`VoiceoverPanelState::output_path`] set by an integrator it
-//!   dispatches [`VoiceoverEvent::Fail`] with
+//! This module deliberately has **no capture backend implementation and
+//! no new dependency**: `Cargo.toml` is unchanged and nothing here opens
+//! a microphone. What landed (T657, P0 pure/native parts of
+//! `ci-logs/VOICEOVER-CAPTURE-AUDIT.md` §4) is the backend-agnostic seam
+//! a real backend plugs into:
+//
+//! - [`CaptureBackend`] trait (`start_monitor` / `start_recording` /
+//!   `stop` -> [`RecordedTake`] / `cancel`) plus the default
+//!   [`NotWiredBackend`], whose every start/stop returns
+//!   [`VoiceoverError::CaptureNotWired`]. Typed failures travel as
+//!   [`VoiceoverError`] (Display + `code()` / `web_error_kind()` codes
+//!   mirroring the web recorder's error kinds).
+//! - The panel state holds only `backend_wired: bool`, **not** a
+//!   `Box<dyn CaptureBackend>`: the state derives `Clone`/`PartialEq`
+//!   and is owned by the panel, so the trait object belongs in the app
+//!   (which diffs/drives the state and swaps a real backend in later).
+//!   TODO(integrator): add the `cpal` crate (or the ffmpeg `-f dshow`
+//!   shortcut -- choice per `ci-logs/VOICEOVER-CAPTURE-OPTIONS.md`),
+//!   enumerate input devices, compute a per-frame RMS/peak level for
+//!   the meter sampler, write a WAV file, and dispatch
+//!   `BeginSaving`/`Saved` (or legacy `Stop`) with the real file -- or
+//!   `FailWith` on a stream error. TODO(wasapi): on Windows evaluate
+//!   the WASAPI paths cpal builds on (and WinRT mic APIs in
+//!   `MIGRATION.md` §3.1/§4.9) for enumeration/permission handling.
+//! - The panel's own Stop button therefore still cannot produce a file
+//!   on its own: with no [`VoiceoverPanelState::output_path`] set by an
+//!   integrator it dispatches [`VoiceoverEvent::Fail`] with
 //!   [`CAPTURE_NOT_WIRED_ERROR`] instead of faking a successful take.
 //! - [`fake_mic_level`] is a **FAKE, UI-development-only** test signal
 //!   (sine x decaying envelope), clearly marked as such; never wire it
@@ -78,9 +101,10 @@
 //! frame; [`VoiceoverPanelState::tick`] is the same step for callers
 //! driving the state without rendering.
 
+use std::fmt;
 use std::path::{Path, PathBuf};
 
-use egui::{Button, Color32, ProgressBar, TextEdit, Ui};
+use egui::{Button, Checkbox, Color32, ProgressBar, Slider, TextEdit, Ui};
 
 /// Device name shown when none was chosen yet / the stored name is blank.
 pub const DEFAULT_DEVICE_NAME: &str = "Default microphone";
@@ -99,6 +123,23 @@ pub const CAPTURE_NOT_WIRED_ERROR: &str =
 /// Exponential decay rate of the FAKE development meter signal, per
 /// second (see [`fake_mic_level`]).
 pub const FAKE_MIC_DECAY_PER_SEC: f64 = 0.25;
+/// Maximum pre-roll/countdown, seconds (web `MAX_PRE_ROLL_SECONDS`).
+pub const MAX_PRE_ROLL_SECONDS: f32 = 5.0;
+/// Web default pre-roll (`DEFAULT_VOICE_OVER_PREFS.preRoll = 3`); also
+/// the fallback of the web-faithful [`clamp_pre_roll`] for non-finite
+/// input. Note [`VoiceoverPrefs::sanitized`] differs deliberately:
+/// the task spec for the native prefs struct sanitizes NaN -> 0.
+pub const DEFAULT_PRE_ROLL_SECONDS: f32 = 3.0;
+/// Shortest In/Out range that counts as a punch range, seconds
+/// (web `MIN_PUNCH_SECONDS`).
+pub const MIN_PUNCH_SECONDS: f64 = 0.05;
+/// Largest input latency compensated when placing a take, seconds
+/// (web `MAX_LATENCY_COMPENSATION_SECONDS`).
+pub const MAX_LATENCY_COMPENSATION_SECONDS: f64 = 0.25;
+/// Name prefix for auto-created voice-over tracks
+/// (web `VOICE_OVER_TRACK_NAME`); track creation itself is the
+/// integrator's placement wave.
+pub const VOICE_OVER_TRACK_NAME: &str = "Voice Over";
 
 fn sanitize_seconds(sec: f64) -> f64 {
     if sec.is_finite() && sec > 0.0 {
@@ -135,6 +176,544 @@ pub fn format_duration(duration_sec: f64) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// Prefs + pure logic transliterated from web `voiceover-logic.ts`
+// (clampPreRoll / punchRange / resolveRecordPlan / planTimings /
+// countdownSeconds / takeTimelineStart / peakLevel), adapted to the
+// native prefs shape: deviceId "" <-> `device_name: None`,
+// preRoll <-> `countdown_sec`, targetTrackId "" <-> `target_track: None`,
+// muteDuringRecord <-> `muted_while_recording`. Web `punch` bool has no
+// prefs field here: punch is driven by the panel's In/Out marks being
+// present (see [`punch_plan`]).
+// ---------------------------------------------------------------------------
+
+/// Clamp a countdown/pre-roll value to `0.0..=5.0`; non-finite -> `0.0`
+/// (native sanitize convention; see [`DEFAULT_PRE_ROLL_SECONDS`] for
+/// the web-faithful variant used by [`clamp_pre_roll`]).
+pub fn clamp_countdown_sec(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, MAX_PRE_ROLL_SECONDS)
+    } else {
+        0.0
+    }
+}
+
+/// Web `clampPreRoll`: non-finite -> default (3), round to whole
+/// seconds, clamp `0..=5`. Transliterated for [`resolve_record_plan`];
+/// the panel prefs struct uses the unrounded [`clamp_countdown_sec`].
+pub fn clamp_pre_roll(value: f64) -> f64 {
+    if !value.is_finite() {
+        return DEFAULT_PRE_ROLL_SECONDS as f64;
+    }
+    value.round().clamp(0.0, MAX_PRE_ROLL_SECONDS as f64)
+}
+
+/// Remembered voiceover preferences (native shape). Defaults mirror
+/// web `DEFAULT_VOICE_OVER_PREFS`: system-default device, 3 s
+/// countdown, new Voice Over track, mute playback while recording.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VoiceoverPrefs {
+    /// Chosen input device name; `None` = system default microphone.
+    pub device_name: Option<String>,
+    /// Countdown (pre-roll) seconds before recording starts,
+    /// clamped `0.0..=5.0` by [`Self::sanitized`].
+    pub countdown_sec: f32,
+    /// Destination audio-track index; `None` = new Voice Over track.
+    pub target_track: Option<usize>,
+    /// Mute timeline playback while recording (speaker bleed guard).
+    pub muted_while_recording: bool,
+}
+
+impl Default for VoiceoverPrefs {
+    fn default() -> Self {
+        Self {
+            device_name: None,
+            countdown_sec: DEFAULT_PRE_ROLL_SECONDS,
+            target_track: None,
+            muted_while_recording: true,
+        }
+    }
+}
+
+impl VoiceoverPrefs {
+    /// Clean copy: device trimmed (blank -> `None`), countdown clamped
+    /// `0.0..=5.0` with non-finite -> `0.0`.
+    pub fn sanitized(&self) -> Self {
+        Self {
+            device_name: self.device_name.as_ref().and_then(|name| {
+                let trimmed = name.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }),
+            countdown_sec: clamp_countdown_sec(self.countdown_sec),
+            target_track: self.target_track,
+            muted_while_recording: self.muted_while_recording,
+        }
+    }
+
+    /// Sanitize in place (see [`Self::sanitized`]).
+    pub fn sanitize(&mut self) {
+        *self = self.sanitized();
+    }
+
+    /// The countdown value after sanitizing (what the panel acts on).
+    pub fn effective_countdown_sec(&self) -> f32 {
+        clamp_countdown_sec(self.countdown_sec)
+    }
+}
+
+/// Input-latency compensation amount, seconds: the reported latency
+/// clamped to `0.0..=0.25` (`None`/non-finite/negative -> `0.0`).
+/// Web folds this into `takeTimelineStart`; split out here per spec.
+pub fn compensate_latency_sec(latency_sec: Option<f64>) -> f64 {
+    match latency_sec {
+        Some(latency) if latency.is_finite() && latency > 0.0 => {
+            latency.min(MAX_LATENCY_COMPENSATION_SECONDS)
+        }
+        _ => 0.0,
+    }
+}
+
+/// Web `takeTimelineStart`: where a take lands on the timeline -- the
+/// planned start moved earlier by the (capped) input latency, never
+/// before 0.
+pub fn take_timeline_start(record_start_sec: f64, latency_sec: Option<f64>) -> f64 {
+    let start = sanitize_seconds(record_start_sec) - compensate_latency_sec(latency_sec);
+    if start > 0.0 {
+        start
+    } else {
+        0.0
+    }
+}
+
+/// Whole seconds shown on the countdown ("3 2 1"); 0 once recording
+/// may begin. Web `countdownSeconds(remainingMs)`, transliterated.
+pub fn countdown_seconds(remaining_ms: f64) -> u32 {
+    if !remaining_ms.is_finite() || remaining_ms <= 0.0 {
+        0
+    } else {
+        (remaining_ms / 1000.0).ceil() as u32
+    }
+}
+
+/// Whole seconds remaining of a countdown given in seconds (the
+/// display counterpart of [`countdown_seconds`]): `ceil`, 0 when
+/// `<= 0` or non-finite.
+pub fn countdown_remaining_sec(remaining_sec: f64) -> u32 {
+    if !remaining_sec.is_finite() || remaining_sec <= 0.0 {
+        0
+    } else {
+        remaining_sec.ceil() as u32
+    }
+}
+
+/// Web `punchRange`: the In/Out marks are a punch range only when
+/// Out - In >= [`MIN_PUNCH_SECONDS`]; start clamped at 0. Returns
+/// `None` for non-finite marks or a too-short/inverted range (the
+/// end-before-clamped-start guard is a native sanity tightening).
+pub fn punch_range(mark_in_sec: f64, mark_out_sec: f64) -> Option<(f64, f64)> {
+    if !mark_in_sec.is_finite() || !mark_out_sec.is_finite() {
+        return None;
+    }
+    if mark_out_sec - mark_in_sec < MIN_PUNCH_SECONDS {
+        return None;
+    }
+    let start = mark_in_sec.max(0.0);
+    if mark_out_sec <= start {
+        return None;
+    }
+    Some((start, mark_out_sec))
+}
+
+/// Peak level `0.0..=1.0` of 8-bit time-domain samples (128 = silence).
+/// Web `peakLevel`, transliterated for backend meter producers.
+pub fn peak_level(samples: &[u8]) -> f32 {
+    let mut peak = 0.0f32;
+    for &sample in samples {
+        let v = (sample as i32 - 128).unsigned_abs() as f32 / 128.0;
+        if v > peak {
+            peak = v;
+        }
+    }
+    peak.min(1.0)
+}
+
+/// Sanitized punch plan for one take: record from `record_from_sec`
+/// until `stop_at_sec` (`None` = record until manually stopped).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PunchPlan {
+    /// Timeline time recording starts (punch In, else the playhead).
+    pub record_from_sec: f64,
+    /// Timeline time recording stops by itself (punch Out), if punched.
+    pub stop_at_sec: Option<f64>,
+}
+
+impl Default for PunchPlan {
+    fn default() -> Self {
+        Self {
+            record_from_sec: 0.0,
+            stop_at_sec: None,
+        }
+    }
+}
+
+impl PunchPlan {
+    /// Clean copy: times sanitized to `>= 0`; a stop at/before 0 (or
+    /// non-finite, which sanitizes to 0) becomes `None`.
+    pub fn sanitized(&self) -> Self {
+        Self {
+            record_from_sec: sanitize_seconds(self.record_from_sec),
+            stop_at_sec: self.stop_at_sec.and_then(|stop| {
+                let stop = sanitize_seconds(stop);
+                if stop > 0.0 {
+                    Some(stop)
+                } else {
+                    None
+                }
+            }),
+        }
+    }
+
+    /// Whether recording is bounded by a punch-Out time.
+    pub fn is_punched(&self) -> bool {
+        self.stop_at_sec.is_some()
+    }
+
+    /// Punched length in seconds, `None` when unpunched.
+    pub fn duration_sec(&self) -> Option<f64> {
+        self.stop_at_sec
+            .map(|stop| (stop - sanitize_seconds(self.record_from_sec)).max(0.0))
+    }
+}
+
+/// Resolve the punch plan for a take (native counterpart of web
+/// `resolveRecordPlan`'s recordStart/recordEnd, plus an explicit
+/// timeline `duration_sec` clamp): a valid punch range (both marks
+/// present, Out - In >= [`MIN_PUNCH_SECONDS`]) records from In to Out
+/// regardless of the playhead; anything else (missing/inverted/
+/// too-short marks, non-finite) falls back to the playhead, recorded
+/// until stopped. All times clamp into `0..=duration_sec` when
+/// `duration_sec` is finite and > 0; a non-positive/non-finite
+/// duration means "unknown/unbounded" (no upper clamp).
+pub fn punch_plan(
+    playhead_sec: f64,
+    punch_in_sec: Option<f64>,
+    punch_out_sec: Option<f64>,
+    duration_sec: f64,
+) -> PunchPlan {
+    let bound = if duration_sec.is_finite() && duration_sec > 0.0 {
+        Some(duration_sec)
+    } else {
+        None
+    };
+    let clamp = |t: f64| -> f64 {
+        let t = sanitize_seconds(t);
+        match bound {
+            Some(max) => t.min(max),
+            None => t,
+        }
+    };
+    let playhead = clamp(playhead_sec);
+
+    let punched = match (punch_in_sec, punch_out_sec) {
+        (Some(mark_in), Some(mark_out)) => punch_range(mark_in, mark_out).and_then(|(start, end)| {
+            let (start, end) = (clamp(start), clamp(end));
+            if end - start >= MIN_PUNCH_SECONDS {
+                Some((start, end))
+            } else {
+                None
+            }
+        }),
+        _ => None,
+    };
+
+    match punched {
+        Some((start, end)) => PunchPlan {
+            record_from_sec: start,
+            stop_at_sec: Some(end),
+        },
+        None => PunchPlan {
+            record_from_sec: playhead,
+            stop_at_sec: None,
+        },
+    }
+}
+
+/// Web `RecordPlanInput` (loop marks = punch marks).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordPlanInput {
+    /// Current playhead, seconds.
+    pub playhead_sec: f64,
+    /// Configured pre-roll, seconds (clamped/rounded via
+    /// [`clamp_pre_roll`]).
+    pub pre_roll_sec: f64,
+    /// Record only between the In/Out marks.
+    pub punch: bool,
+    /// Timeline loop-In mark, seconds.
+    pub mark_in_sec: f64,
+    /// Timeline loop-Out mark, seconds.
+    pub mark_out_sec: f64,
+}
+
+/// Web `RecordPlan`: the full transport-facing plan. The integrator's
+/// transport coupling (pause/seek/play-delay, auto-stop) consumes
+/// this; the panel/countdown state uses the simpler [`PunchPlan`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordPlan {
+    /// Whether recording is bounded by the In/Out marks.
+    pub punched: bool,
+    /// Timeline time recording starts; where the take is placed.
+    pub record_start_sec: f64,
+    /// Timeline time recording stops by itself; `None` = until stopped.
+    pub record_end_sec: Option<f64>,
+    /// Countdown length in seconds (always the configured pre-roll).
+    pub pre_roll_sec: f64,
+    /// Timeline time playback starts from during the pre-roll.
+    pub play_from_sec: f64,
+    /// Seconds the transport waits before playing; > 0 only when the
+    /// start is closer to 0 than the pre-roll.
+    pub play_delay_sec: f64,
+}
+
+/// Web `resolveRecordPlan`, transliterated: playback starts
+/// `pre_roll` seconds before the start; when that would be before 0
+/// the playhead waits at 0, so playback reaches the start exactly
+/// when recording begins.
+pub fn resolve_record_plan(input: &RecordPlanInput) -> RecordPlan {
+    let pre_roll = clamp_pre_roll(input.pre_roll_sec);
+    let range = if input.punch {
+        punch_range(input.mark_in_sec, input.mark_out_sec)
+    } else {
+        None
+    };
+    let record_start = match range {
+        Some((start, _)) => start,
+        None => sanitize_seconds(input.playhead_sec),
+    };
+    let play_from = (record_start - pre_roll).max(0.0);
+    RecordPlan {
+        punched: range.is_some(),
+        record_start_sec: record_start,
+        record_end_sec: range.map(|(_, end)| end),
+        pre_roll_sec: pre_roll,
+        play_from_sec: play_from,
+        play_delay_sec: (pre_roll - (record_start - play_from)).max(0.0),
+    }
+}
+
+/// Web `planTimings` result: milliseconds from "record" until the
+/// recorder starts, then how long a punched take runs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanTimings {
+    /// Delay before recording starts (the countdown length).
+    pub start_after_ms: u64,
+    /// Punched take length, or `None` when recording until stopped.
+    pub auto_stop_after_ms: Option<u64>,
+}
+
+/// Web `planTimings`, transliterated.
+pub fn plan_timings(plan: &RecordPlan) -> PlanTimings {
+    let start_after_ms = (sanitize_seconds(plan.pre_roll_sec) * 1000.0).round() as u64;
+    let auto_stop_after_ms = plan.record_end_sec.map(|end| {
+        (sanitize_seconds(end - plan.record_start_sec) * 1000.0).round() as u64
+    });
+    PlanTimings {
+        start_after_ms,
+        auto_stop_after_ms,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Typed capture errors + backend trait (real backend is a later wave)
+// ---------------------------------------------------------------------------
+
+/// Typed voiceover capture failure. `code()` is the stable native
+/// machine code; `web_error_kind()` maps onto the web recorder's
+/// `VoiceOverErrorKind` (`unsupported | blocked | denied | no-device |
+/// failed`, `voiceover-recorder.ts:26`) where one exists. Display
+/// strings mirror the web copy where applicable.
+#[derive(Debug, Clone, PartialEq)]
+pub enum VoiceoverError {
+    /// No capture backend is wired yet (see [`NotWiredBackend`]).
+    CaptureNotWired,
+    /// Microphone permission denied (web kind `denied`).
+    PermissionDenied,
+    /// The named/chosen device is unavailable or busy; message says why
+    /// (web kind `no-device`, e.g. "in use by another application").
+    DeviceUnavailable(String),
+    /// No input device exists at all (web kind `no-device`).
+    NoDevice,
+    /// Generic I/O or backend failure (web kind `failed`).
+    Io(String),
+    /// The requested capture/transition is not valid in the current
+    /// phase (double-start, stop with no take, ...).
+    InvalidTransition(String),
+}
+
+impl VoiceoverError {
+    /// Stable native machine code for logging/UI branching.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::CaptureNotWired => "capture-not-wired",
+            Self::PermissionDenied => "denied",
+            Self::DeviceUnavailable(_) | Self::NoDevice => "no-device",
+            Self::Io(_) => "failed",
+            Self::InvalidTransition(_) => "invalid-transition",
+        }
+    }
+
+    /// The web recorder error kind this maps to (`unsupported` for the
+    /// not-wired placeholder, `failed` for invalid transitions, which
+    /// have no web counterpart).
+    pub fn web_error_kind(&self) -> &'static str {
+        match self {
+            Self::CaptureNotWired => "unsupported",
+            Self::PermissionDenied => "denied",
+            Self::DeviceUnavailable(_) | Self::NoDevice => "no-device",
+            Self::Io(_) | Self::InvalidTransition(_) => "failed",
+        }
+    }
+
+    /// Map a web/platform error name (`DOMException.name` from
+    /// `getUserMedia`, `voiceover-recorder.ts:244-258`) onto a native
+    /// error. Integrator helper for whichever backend lands.
+    pub fn from_web_error_name(name: &str, message: &str) -> Self {
+        match name {
+            "NotAllowedError" | "SecurityError" => Self::PermissionDenied,
+            "NotFoundError" => Self::NoDevice,
+            "NotReadableError" | "OverconstrainedError" | "AbortError" => {
+                Self::DeviceUnavailable(message.to_string())
+            }
+            _ => Self::Io(message.to_string()),
+        }
+    }
+}
+
+impl fmt::Display for VoiceoverError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CaptureNotWired => write!(f, "{}", CAPTURE_NOT_WIRED_ERROR),
+            Self::PermissionDenied => write!(
+                f,
+                "Microphone access was denied. Allow it for this site \
+                 (or in your system privacy settings) and try again."
+            ),
+            Self::DeviceUnavailable(message) => {
+                if message.trim().is_empty() {
+                    write!(f, "The microphone is in use by another application.")
+                } else {
+                    write!(f, "{message}")
+                }
+            }
+            Self::NoDevice => write!(f, "No microphone was found."),
+            Self::Io(message) => {
+                if message.trim().is_empty() {
+                    write!(f, "Could not start microphone recording.")
+                } else {
+                    write!(f, "{message}")
+                }
+            }
+            Self::InvalidTransition(message) => {
+                if message.trim().is_empty() {
+                    write!(f, "Invalid voiceover transition.")
+                } else {
+                    write!(f, "Invalid voiceover transition: {message}")
+                }
+            }
+        }
+    }
+}
+
+impl std::error::Error for VoiceoverError {}
+
+impl From<std::io::Error> for VoiceoverError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error.to_string())
+    }
+}
+
+/// One finished take as produced by a capture backend (and as listed
+/// by the panel). `path` is the written file as a string so the
+/// backend trait stays storage-agnostic; `device` is the input that
+/// captured it (`None` = system default).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordedTake {
+    /// Written take file.
+    pub path: String,
+    /// Take length in seconds.
+    pub duration_sec: f64,
+    /// Input device that captured it; `None` = system default.
+    pub device: Option<String>,
+}
+
+impl RecordedTake {
+    /// Sanitizing constructor (duration cleaned via the module
+    /// convention; blank device becomes `None`).
+    pub fn new(
+        path: impl Into<String>,
+        duration_sec: f64,
+        device: Option<String>,
+    ) -> Self {
+        Self {
+            path: path.into(),
+            duration_sec: sanitize_seconds(duration_sec),
+            device: device.and_then(|name| {
+                let trimmed = name.trim().to_string();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed)
+                }
+            }),
+        }
+    }
+}
+
+/// Backend-agnostic capture seam (shapes per the capture audit §4 so
+/// either a cpal backend or an ffmpeg `-f dshow` backend can implement
+/// it). The app owns the (boxed) backend and drives it against the
+/// panel state machine; the panel itself only stores
+/// `backend_wired: bool`. Every method is object-safe, so
+/// `Box<dyn CaptureBackend>` works.
+pub trait CaptureBackend {
+    /// Open the input for level monitoring ("Check level") without
+    /// recording. `device: None` = system default.
+    fn start_monitor(&mut self, device: Option<&str>) -> Result<(), VoiceoverError>;
+    /// Start capturing a take. `device: None` = system default.
+    fn start_recording(&mut self, device: Option<&str>) -> Result<(), VoiceoverError>;
+    /// Stop capturing and return the finished take (file already
+    /// written). Err on device/IO failure or if nothing was started.
+    fn stop(&mut self) -> Result<RecordedTake, VoiceoverError>;
+    /// Discard any in-progress capture and release the device.
+    /// Must not panic and is a no-op when idle.
+    fn cancel(&mut self);
+}
+
+/// Placeholder backend used until a real one lands: every start/stop
+/// fails honestly with [`VoiceoverError::CaptureNotWired`]; `cancel`
+/// is a no-op. Never pretends a take happened.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NotWiredBackend;
+
+impl CaptureBackend for NotWiredBackend {
+    fn start_monitor(&mut self, _device: Option<&str>) -> Result<(), VoiceoverError> {
+        Err(VoiceoverError::CaptureNotWired)
+    }
+
+    fn start_recording(&mut self, _device: Option<&str>) -> Result<(), VoiceoverError> {
+        Err(VoiceoverError::CaptureNotWired)
+    }
+
+    fn stop(&mut self) -> Result<RecordedTake, VoiceoverError> {
+        Err(VoiceoverError::CaptureNotWired)
+    }
+
+    fn cancel(&mut self) {}
+}
+
+// ---------------------------------------------------------------------------
 // State + events + pure transitions
 // ---------------------------------------------------------------------------
 
@@ -145,10 +724,30 @@ pub fn format_duration(duration_sec: f64) -> String {
 pub enum VoiceoverState {
     /// No take in progress, none recorded.
     Idle,
+    /// Microphone open for level checking ("Check level"); the meter
+    /// is live but nothing is recorded. Web phase `monitoring`.
+    Monitoring,
+    /// Pre-roll countdown running; `Tick` decrements `remaining_sec`
+    /// and recording begins at 0. Web phase `countdown`.
+    Countdown {
+        /// Seconds of countdown left (`>= 0` after sanitizing).
+        remaining_sec: f64,
+        /// Where/when the upcoming take records (see [`punch_plan`]).
+        plan: PunchPlan,
+    },
     /// Capturing now; `elapsed_sec` is seconds since Record (starts 0).
     Recording {
         /// Seconds recorded so far (`>= 0` after sanitizing).
         elapsed_sec: f64,
+    },
+    /// Capture finished; importing/placing the take is in flight.
+    /// Web phase `saving`. Entered via `BeginSaving`, left via
+    /// `Saved` (-> `Recorded`) or `Fail` (-> `Error`).
+    Saving {
+        /// File the capture backend wrote.
+        path: PathBuf,
+        /// Take length in seconds.
+        duration_sec: f64,
     },
     /// A finished take waiting to be placed/discarded.
     Recorded {
@@ -177,8 +776,23 @@ impl VoiceoverState {
     pub fn sanitized(&self) -> Self {
         match self {
             Self::Idle => Self::Idle,
+            Self::Monitoring => Self::Monitoring,
+            Self::Countdown {
+                remaining_sec,
+                plan,
+            } => Self::Countdown {
+                remaining_sec: sanitize_seconds(*remaining_sec),
+                plan: plan.sanitized(),
+            },
             Self::Recording { elapsed_sec } => Self::Recording {
                 elapsed_sec: sanitize_seconds(*elapsed_sec),
+            },
+            Self::Saving {
+                path,
+                duration_sec,
+            } => Self::Saving {
+                path: path.clone(),
+                duration_sec: sanitize_seconds(*duration_sec),
             },
             Self::Recorded {
                 path,
@@ -197,8 +811,38 @@ impl VoiceoverState {
         matches!(self, Self::Idle)
     }
 
+    pub fn is_monitoring(&self) -> bool {
+        matches!(self, Self::Monitoring)
+    }
+
+    pub fn is_countdown(&self) -> bool {
+        matches!(self, Self::Countdown { .. })
+    }
+
     pub fn is_recording(&self) -> bool {
         matches!(self, Self::Recording { .. })
+    }
+
+    pub fn is_saving(&self) -> bool {
+        matches!(self, Self::Saving { .. })
+    }
+
+    /// Whether the live meter should sample: `Monitoring`,
+    /// `Countdown`, or `Recording` (web: meter active in exactly
+    /// those phases; off in idle/saving).
+    pub fn is_meter_live(&self) -> bool {
+        matches!(
+            self,
+            Self::Monitoring | Self::Countdown { .. } | Self::Recording { .. }
+        )
+    }
+
+    /// Countdown seconds left, when counting down.
+    pub fn remaining_countdown_sec(&self) -> Option<f64> {
+        match self {
+            Self::Countdown { remaining_sec, .. } => Some(sanitize_seconds(*remaining_sec)),
+            _ => None,
+        }
     }
 
     pub fn is_recorded(&self) -> bool {
@@ -248,16 +892,35 @@ impl VoiceoverState {
 }
 
 /// Events driving [`VoiceoverState`]. `Record` / `Stop` / `Cancel` /
-/// `Reset` are the panel buttons; `Tick` advances the recording clock
-/// and `Fail` reports a capture-backend failure (both needed for the
-/// `Recording { elapsed_sec }` and `Error` states to be reachable).
+/// `Reset` / `StartMonitor` are the panel buttons; `Tick` advances
+/// the countdown/recording clocks and `Fail` / `FailWith` report a
+/// capture-backend failure.
 #[derive(Debug, Clone, PartialEq)]
 pub enum VoiceoverEvent {
-    /// Start (from `Idle`/`Recorded`/`Error`) or ignore (while already
-    /// `Recording` -- it does not restart the take).
+    /// Start (from `Idle`/`Monitoring`/`Recorded`/`Error`) or ignore
+    /// (while already `Recording`/`Countdown`/`Saving` -- it never
+    /// restarts or interrupts the take in flight).
     Record,
+    /// Open the input for level checking: `Idle -> Monitoring`.
+    /// Ignored in every other state.
+    StartMonitor,
+    /// Close the level check: `Monitoring -> Idle`. Ignored elsewhere
+    /// (closing the panel stops a monitor, never a recording).
+    StopMonitor,
+    /// Begin the pre-roll countdown from `Idle`/`Monitoring`/
+    /// `Recorded`/`Error`: `-> Countdown` when `remaining_sec > 0`,
+    /// straight to `Recording` when it sanitizes to 0 (zero pre-roll).
+    /// Ignored from `Recording`/`Countdown`/`Saving`.
+    BeginCountdown {
+        /// Countdown length in seconds (sanitized; `0` = no count-in).
+        remaining_sec: f64,
+        /// Where/when the upcoming take records (see [`punch_plan`]).
+        plan: PunchPlan,
+    },
     /// Finish the take: the capture backend supplies the file it wrote
-    /// and its length. Only valid from `Recording`.
+    /// and its length. Only valid from `Recording`; from `Countdown`
+    /// it behaves as `Cancel` (web: stop during countdown = cancel).
+    /// Legacy direct path to `Recorded` -- see `BeginSaving`.
     Stop {
         /// Written take file; empty becomes [`NO_OUTPUT_PATH_ERROR`].
         path: PathBuf,
@@ -266,26 +929,47 @@ pub enum VoiceoverEvent {
         /// reported [`EMPTY_TAKE_ERROR`].
         duration_sec: f64,
     },
-    /// Discard the in-progress take (`Recording -> Idle`) or dismiss
-    /// the error (`Error -> Idle`). Ignored in `Idle`/`Recorded` (a
-    /// finished take has no in-progress recording to cancel; use
-    /// `Reset` to discard it).
+    /// Finish capture and enter the save/place phase:
+    /// `Recording -> Saving`, with the same path/duration validation
+    /// as `Stop`. Ignored elsewhere.
+    BeginSaving {
+        /// Written take file; empty becomes [`NO_OUTPUT_PATH_ERROR`].
+        path: PathBuf,
+        /// Take length in seconds (same fallback as `Stop`).
+        duration_sec: f64,
+    },
+    /// The save/place finished: `Saving -> Recorded` carrying the
+    /// `BeginSaving` payload. Ignored elsewhere.
+    Saved,
+    /// Discard the in-progress capture (`Recording`/`Countdown`/
+    /// `Monitoring -> Idle`) or dismiss the error (`Error -> Idle`).
+    /// Ignored in `Idle`/`Recorded`/`Saving` (a finished take has no
+    /// in-progress recording to cancel -- use `Reset`; a save in
+    /// flight finishes or fails, it is not cancellable here).
     Cancel,
     /// Back to `Idle` from any state, discarding take/error.
     Reset,
-    /// Advance the recording clock by `dt_sec` (invalid values count
-    /// as `0`). Only valid from `Recording`.
+    /// Advance the clock by `dt_sec` (invalid values count as `0`).
+    /// In `Recording` it advances elapsed; in `Countdown` it counts
+    /// down and transitions to `Recording` at `<= 0`. Else ignored.
     Tick {
         /// Frame delta in seconds.
         dt_sec: f64,
     },
     /// Capture failed with `message` (blank becomes
-    /// [`DEFAULT_ERROR_MESSAGE`]). Valid from `Idle`/`Recording`/
+    /// [`DEFAULT_ERROR_MESSAGE`]). Valid from any capture phase and
     /// `Error` (replaces the message); ignored from `Recorded` so a
     /// late device error cannot destroy a finished take.
     Fail {
         /// Human-readable failure description from the backend.
         message: String,
+    },
+    /// Capture failed with a typed [`VoiceoverError`]; the error
+    /// state's message is its `Display` text. Same reachability as
+    /// `Fail` (ignored from `Recorded`).
+    FailWith {
+        /// Typed failure from the capture backend.
+        error: VoiceoverError,
     },
 }
 
@@ -296,19 +980,77 @@ pub enum VoiceoverEvent {
 /// [`VoiceoverState::sanitized`]). Invalid transitions are ignored:
 /// the (sanitized) state is returned unchanged. The full table is in
 /// the module docs.
+/// Validate a finished take (`Stop`/`BeginSaving` payload): empty
+/// path -> [`NO_OUTPUT_PATH_ERROR`]; non-positive reported duration
+/// falls back to the elapsed recording clock, and if that is also 0
+/// -> [`EMPTY_TAKE_ERROR`]. Shared by both events so the legacy and
+/// two-step save paths validate identically.
+fn validate_finished_take(
+    path: PathBuf,
+    duration_sec: f64,
+    elapsed_sec: f64,
+) -> Result<(PathBuf, f64), &'static str> {
+    if path.as_os_str().is_empty() {
+        return Err(NO_OUTPUT_PATH_ERROR);
+    }
+    let duration_sec = sanitize_seconds(duration_sec);
+    let duration_sec = if duration_sec > 0.0 {
+        duration_sec
+    } else {
+        elapsed_sec
+    };
+    if duration_sec > 0.0 {
+        Ok((path, duration_sec))
+    } else {
+        Err(EMPTY_TAKE_ERROR)
+    }
+}
+
 pub fn transition(state: VoiceoverState, event: VoiceoverEvent) -> VoiceoverState {
     let state = state.sanitized();
     match event {
         VoiceoverEvent::Reset => VoiceoverState::Idle,
         VoiceoverEvent::Record => match state {
-            // Already recording: ignore, never restart the take.
-            VoiceoverState::Recording { .. } => state,
+            // Busy phases: ignore, never restart/interrupt the take.
+            VoiceoverState::Recording { .. }
+            | VoiceoverState::Countdown { .. }
+            | VoiceoverState::Saving { .. } => state,
             _ => VoiceoverState::Recording { elapsed_sec: 0.0 },
         },
-        VoiceoverEvent::Cancel => match &state {
-            VoiceoverState::Recording { .. } | VoiceoverState::Error { .. } => {
-                VoiceoverState::Idle
+        VoiceoverEvent::StartMonitor => match state {
+            VoiceoverState::Idle => VoiceoverState::Monitoring,
+            other => other,
+        },
+        VoiceoverEvent::StopMonitor => match state {
+            VoiceoverState::Monitoring => VoiceoverState::Idle,
+            other => other,
+        },
+        VoiceoverEvent::BeginCountdown {
+            remaining_sec,
+            plan,
+        } => match state {
+            VoiceoverState::Recording { .. }
+            | VoiceoverState::Countdown { .. }
+            | VoiceoverState::Saving { .. } => state,
+            _ => {
+                let remaining_sec = sanitize_seconds(remaining_sec);
+                if remaining_sec > 0.0 {
+                    VoiceoverState::Countdown {
+                        remaining_sec,
+                        plan: plan.sanitized(),
+                    }
+                } else {
+                    // Zero pre-roll starts immediately (web:
+                    // `startAfterMs <= 0` -> beginRecording at once).
+                    VoiceoverState::Recording { elapsed_sec: 0.0 }
+                }
             }
+        },
+        VoiceoverEvent::Cancel => match &state {
+            VoiceoverState::Monitoring
+            | VoiceoverState::Countdown { .. }
+            | VoiceoverState::Recording { .. }
+            | VoiceoverState::Error { .. } => VoiceoverState::Idle,
             _ => state,
         },
         VoiceoverEvent::Stop {
@@ -316,35 +1058,65 @@ pub fn transition(state: VoiceoverState, event: VoiceoverEvent) -> VoiceoverStat
             duration_sec,
         } => match state {
             VoiceoverState::Recording { elapsed_sec } => {
-                if path.as_os_str().is_empty() {
-                    VoiceoverState::Error {
-                        message: NO_OUTPUT_PATH_ERROR.to_string(),
-                    }
-                } else {
-                    let duration_sec = sanitize_seconds(duration_sec);
-                    let duration_sec = if duration_sec > 0.0 {
-                        duration_sec
-                    } else {
-                        elapsed_sec
-                    };
-                    if duration_sec > 0.0 {
-                        VoiceoverState::Recorded {
-                            path,
-                            duration_sec,
-                        }
-                    } else {
-                        VoiceoverState::Error {
-                            message: EMPTY_TAKE_ERROR.to_string(),
-                        }
-                    }
+                match validate_finished_take(path, duration_sec, elapsed_sec) {
+                    Ok((path, duration_sec)) => VoiceoverState::Recorded {
+                        path,
+                        duration_sec,
+                    },
+                    Err(message) => VoiceoverState::Error {
+                        message: message.to_string(),
+                    },
                 }
             }
+            // Web: stop during the countdown is a cancel.
+            VoiceoverState::Countdown { .. } => VoiceoverState::Idle,
+            other => other,
+        },
+        VoiceoverEvent::BeginSaving {
+            path,
+            duration_sec,
+        } => match state {
+            VoiceoverState::Recording { elapsed_sec } => {
+                match validate_finished_take(path, duration_sec, elapsed_sec) {
+                    Ok((path, duration_sec)) => VoiceoverState::Saving {
+                        path,
+                        duration_sec,
+                    },
+                    Err(message) => VoiceoverState::Error {
+                        message: message.to_string(),
+                    },
+                }
+            }
+            other => other,
+        },
+        VoiceoverEvent::Saved => match state {
+            VoiceoverState::Saving {
+                path,
+                duration_sec,
+            } => VoiceoverState::Recorded {
+                path,
+                duration_sec,
+            },
             other => other,
         },
         VoiceoverEvent::Tick { dt_sec } => match state {
             VoiceoverState::Recording { elapsed_sec } => VoiceoverState::Recording {
                 elapsed_sec: elapsed_sec + sanitize_seconds(dt_sec),
             },
+            VoiceoverState::Countdown {
+                remaining_sec,
+                plan,
+            } => {
+                let remaining_sec = remaining_sec - sanitize_seconds(dt_sec);
+                if remaining_sec > 0.0 {
+                    VoiceoverState::Countdown {
+                        remaining_sec,
+                        plan,
+                    }
+                } else {
+                    VoiceoverState::Recording { elapsed_sec: 0.0 }
+                }
+            }
             other => other,
         },
         VoiceoverEvent::Fail { message } => match state {
@@ -352,6 +1124,12 @@ pub fn transition(state: VoiceoverState, event: VoiceoverEvent) -> VoiceoverStat
             VoiceoverState::Recorded { .. } => state,
             _ => VoiceoverState::Error {
                 message: sanitize_message(&message),
+            },
+        },
+        VoiceoverEvent::FailWith { error } => match state {
+            VoiceoverState::Recorded { .. } => state,
+            _ => VoiceoverState::Error {
+                message: sanitize_message(&error.to_string()),
             },
         },
     }
@@ -363,15 +1141,20 @@ pub fn transition(state: VoiceoverState, event: VoiceoverEvent) -> VoiceoverStat
 
 /// Current meter level for `state`, sampled from `sampler`.
 ///
-/// The sampler receives the recording elapsed seconds and returns a
-/// linear level. It is only called while `Recording` (a real backend's
-/// RMS/peak of the live stream); in every other state the level is
-/// `0.0` and the sampler is not called at all. The returned value is
-/// clamped via [`sanitize_mic_level`].
+/// The sampler receives the recording elapsed seconds (`0.0` in
+/// `Monitoring`/`Countdown`, which have no elapsed clock) and returns
+/// a linear level. It is only called while the meter is live --
+/// `Monitoring`, `Countdown`, or `Recording` (a real backend's
+/// RMS/peak of the live stream); in every other state (including
+/// `Saving`) the level is `0.0` and the sampler is not called at all.
+/// The returned value is clamped via [`sanitize_mic_level`].
 pub fn mic_level_for_state(state: &VoiceoverState, sampler: &dyn Fn(f64) -> f32) -> f32 {
     match state {
         VoiceoverState::Recording { elapsed_sec } => {
             sanitize_mic_level(sampler(sanitize_seconds(*elapsed_sec)))
+        }
+        VoiceoverState::Monitoring | VoiceoverState::Countdown { .. } => {
+            sanitize_mic_level(sampler(0.0))
         }
         _ => 0.0,
     }
@@ -404,17 +1187,20 @@ pub fn fake_mic_level(elapsed_sec: f64) -> f32 {
 
 /// Everything the voiceover panel shows/edits: the take lifecycle
 /// [`VoiceoverState`], the input-device name, the last sampled meter
-/// level, and where the next/current take file belongs.
+/// level, where the next/current take file belongs, the remembered
+/// preferences, and the takes recorded this session.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VoiceoverPanelState {
     /// Take lifecycle state (see [`transition`]).
     pub state: VoiceoverState,
     /// Input device name. Blank/whitespace means "system default"
     /// (see [`Self::effective_device_name`]). A future capture backend
-    /// populates this from device enumeration (TODO: cpal/WASAPI).
+    /// populates this from device enumeration (TODO: cpal/WASAPI);
+    /// kept in sync into `prefs.device_name` by [`Self::sanitize`].
     pub device_name: String,
     /// Last meter sample in `0.0..=1.0`; refreshed by [`Self::tick`]
-    /// and by the panel renderer, `0.0` whenever not recording.
+    /// and by the panel renderer, `0.0` whenever the meter is not
+    /// live (`Monitoring`/`Countdown`/`Recording`).
     pub mic_level: f32,
     /// Destination file for the current/next take, set by the
     /// integrator (e.g. a generated name in the project media folder).
@@ -423,6 +1209,28 @@ pub struct VoiceoverPanelState {
     /// driving a real backend can ignore this field and dispatch
     /// [`VoiceoverEvent::Stop`] with the actual written path instead.
     pub output_path: Option<PathBuf>,
+    /// Remembered preferences (countdown, mute, target track, ...).
+    pub prefs: VoiceoverPrefs,
+    /// Takes finished this session, oldest first. A take is appended
+    /// automatically whenever the state machine enters `Recorded`
+    /// (via `Stop` or `BeginSaving`+`Saved`); [`Self::add_take`]
+    /// records externally produced takes. Survives `Reset`.
+    pub takes: Vec<RecordedTake>,
+    /// Whether the app has wired a real [`CaptureBackend`] (held by
+    /// the app, not here -- see the module docs). `false` (default)
+    /// keeps the panel honest: Stop without `output_path` still
+    /// reports [`CAPTURE_NOT_WIRED_ERROR`].
+    pub backend_wired: bool,
+    /// Timeline playhead the next take starts from, set by the
+    /// integrator/transport each frame; `0.0` until wired.
+    pub playhead_sec: f64,
+    /// Timeline punch-In mark; `None` = no punch mark set.
+    pub punch_in_sec: Option<f64>,
+    /// Timeline punch-Out mark; `None` = no punch mark set.
+    pub punch_out_sec: Option<f64>,
+    /// Timeline duration bounding the punch plan; `0.0` (or invalid)
+    /// means unknown/unbounded (see [`punch_plan`]).
+    pub timeline_duration_sec: f64,
 }
 
 impl Default for VoiceoverPanelState {
@@ -432,6 +1240,13 @@ impl Default for VoiceoverPanelState {
             device_name: DEFAULT_DEVICE_NAME.to_string(),
             mic_level: 0.0,
             output_path: None,
+            prefs: VoiceoverPrefs::default(),
+            takes: Vec::new(),
+            backend_wired: false,
+            playhead_sec: 0.0,
+            punch_in_sec: None,
+            punch_out_sec: None,
+            timeline_duration_sec: 0.0,
         }
     }
 }
@@ -450,8 +1265,20 @@ impl VoiceoverPanelState {
         self.output_path = output_path;
     }
 
+    /// Set the countdown/pre-roll pref (clamped `0.0..=5.0`).
+    pub fn set_countdown_sec(&mut self, countdown_sec: f32) {
+        self.prefs.countdown_sec = clamp_countdown_sec(countdown_sec);
+    }
+
+    /// Mark whether the app has wired a real [`CaptureBackend`]
+    /// (see the field docs; the panel itself never drives one).
+    pub fn set_backend_wired(&mut self, wired: bool) {
+        self.backend_wired = wired;
+    }
+
     /// Set the input-device name (trimmed; blank becomes
-    /// [`DEFAULT_DEVICE_NAME`]).
+    /// [`DEFAULT_DEVICE_NAME`]), mirrored into `prefs.device_name`
+    /// (`None` for the system default).
     pub fn set_device_name(&mut self, device_name: impl Into<String>) {
         let name = device_name.into();
         self.device_name = if name.trim().is_empty() {
@@ -459,6 +1286,30 @@ impl VoiceoverPanelState {
         } else {
             name.trim().to_string()
         };
+        self.sync_prefs_device();
+    }
+
+    /// Mirror the (possibly directly edited) `device_name` field into
+    /// `prefs.device_name`: blank or exactly [`DEFAULT_DEVICE_NAME`]
+    /// means the system default (`None`).
+    fn sync_prefs_device(&mut self) {
+        let trimmed = self.device_name.trim();
+        self.prefs.device_name = if trimmed.is_empty() || trimmed == DEFAULT_DEVICE_NAME {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+    }
+
+    /// Device to attribute a finished take to: `None` for the system
+    /// default microphone, else the effective device name.
+    fn take_device(&self) -> Option<String> {
+        let effective = self.effective_device_name();
+        if effective == DEFAULT_DEVICE_NAME {
+            None
+        } else {
+            Some(effective.to_string())
+        }
     }
 
     /// The stored device name trimmed, or [`DEFAULT_DEVICE_NAME`] when
@@ -472,20 +1323,45 @@ impl VoiceoverPanelState {
     }
 
     /// Re-sanitize in place: state cleaned (see
-    /// [`VoiceoverState::sanitized`]) and meter level clamped. The
-    /// device name is left alone so typing is never fought mid-edit;
+    /// [`VoiceoverState::sanitized`]), meter level clamped, prefs
+    /// cleaned, timeline position/duration sanitized, and the device
+    /// name mirrored into `prefs.device_name`. The `device_name`
+    /// text itself is left alone so typing is never fought mid-edit;
     /// use [`Self::effective_device_name`] for display/backend use.
     pub fn sanitize(&mut self) {
         self.state = self.state.sanitized();
         self.mic_level = sanitize_mic_level(self.mic_level);
+        self.prefs.sanitize();
+        self.playhead_sec = sanitize_seconds(self.playhead_sec);
+        self.timeline_duration_sec = sanitize_seconds(self.timeline_duration_sec);
+        self.sync_prefs_device();
     }
 
     /// Apply one event via the pure [`transition`] reducer. The meter
-    /// level is cleared whenever the result is not `Recording`.
+    /// level is cleared whenever the result is not meter-live
+    /// (`Monitoring`/`Countdown`/`Recording`). Entering `Recorded`
+    /// from any other state appends the finished take to
+    /// [`Self::takes`] (see [`Self::add_take`]).
     pub fn apply(&mut self, event: VoiceoverEvent) {
+        let was_recorded = self.state.is_recorded();
         self.state = transition(std::mem::take(&mut self.state), event);
-        if !self.state.is_recording() {
+        if !self.state.is_meter_live() {
             self.mic_level = 0.0;
+        }
+        if !was_recorded && self.state.is_recorded() {
+            if let (Some(path), Some(duration_sec)) = (
+                self.state.recorded_path().map(|p| p.display().to_string()),
+                self.state.recorded_duration_sec(),
+            ) {
+                // `was_recorded` is false here, so this cannot be a
+                // re-entry for a take already listed via Stop/Saved.
+                let take = RecordedTake {
+                    path,
+                    duration_sec,
+                    device: self.take_device(),
+                };
+                self.takes.push(take);
+            }
         }
     }
 
@@ -520,18 +1396,120 @@ impl VoiceoverPanelState {
         });
     }
 
-    /// Advance the recording clock by `dt_sec` and refresh the meter
-    /// level from `sampler` (see [`mic_level_for_state`]). Outside
-    /// `Recording` this only forces the level to `0.0`. The panel
-    /// renderer calls this internally each frame; headless drivers
-    /// call it directly.
+    /// `FailWith` event: typed backend failure (see
+    /// [`VoiceoverEvent::FailWith`]); the state keeps its Display text.
+    pub fn fail_with(&mut self, error: VoiceoverError) {
+        self.apply(VoiceoverEvent::FailWith { error });
+    }
+
+    /// `StartMonitor` event ("Check level", see
+    /// [`VoiceoverEvent::StartMonitor`]).
+    pub fn start_monitor(&mut self) {
+        self.apply(VoiceoverEvent::StartMonitor);
+    }
+
+    /// `StopMonitor` event (see [`VoiceoverEvent::StopMonitor`]).
+    pub fn stop_monitor(&mut self) {
+        self.apply(VoiceoverEvent::StopMonitor);
+    }
+
+    /// `BeginCountdown` event with an explicit plan (see
+    /// [`VoiceoverEvent::BeginCountdown`]).
+    pub fn begin_countdown(&mut self, remaining_sec: f64, plan: PunchPlan) {
+        self.apply(VoiceoverEvent::BeginCountdown {
+            remaining_sec,
+            plan,
+        });
+    }
+
+    /// Start a take the panel way (what the Record button does):
+    /// with the configured countdown when `prefs.countdown_sec > 0`
+    /// -- the [`punch_plan`] resolved from the integrator-set
+    /// playhead/punch marks/timeline duration -- else the direct
+    /// [`Self::record`] shortcut. Ignored by the reducer from the
+    /// busy phases (`Recording`/`Countdown`/`Saving`).
+    pub fn start_take(&mut self) {
+        let countdown_sec = self.prefs.effective_countdown_sec();
+        if countdown_sec > 0.0 {
+            let plan = punch_plan(
+                self.playhead_sec,
+                self.punch_in_sec,
+                self.punch_out_sec,
+                self.timeline_duration_sec,
+            );
+            self.begin_countdown(countdown_sec as f64, plan);
+        } else {
+            self.record();
+        }
+    }
+
+    /// `BeginSaving` event: capture finished, save/place in flight
+    /// (see [`VoiceoverEvent::BeginSaving`]).
+    pub fn begin_saving(&mut self, path: impl Into<PathBuf>, duration_sec: f64) {
+        self.apply(VoiceoverEvent::BeginSaving {
+            path: path.into(),
+            duration_sec,
+        });
+    }
+
+    /// `Saved` event: save/place finished -> `Recorded`, appending
+    /// the take to [`Self::takes`] (see [`VoiceoverEvent::Saved`]).
+    pub fn finish_saving(&mut self) {
+        self.apply(VoiceoverEvent::Saved);
+    }
+
+    /// Record an externally produced take in the takes list
+    /// (duration sanitized). Takes that finish through this state
+    /// machine are appended automatically by [`Self::apply`]; use
+    /// this for takes placed by the integrator outside the panel.
+    pub fn add_take(&mut self, take: RecordedTake) {
+        self.takes.push(RecordedTake {
+            device: take.device.and_then(|name| {
+                let trimmed = name.trim().to_string();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed)
+                }
+            }),
+            duration_sec: sanitize_seconds(take.duration_sec),
+            ..take
+        });
+    }
+
+    /// The most recently recorded take, if any.
+    pub fn latest_take(&self) -> Option<&RecordedTake> {
+        self.takes.last()
+    }
+
+    /// Advance the countdown/recording clock by `dt_sec` and refresh
+    /// the meter level from `sampler` (see [`mic_level_for_state`]).
+    /// Outside the meter-live phases this only forces the level to
+    /// `0.0`. The panel renderer calls this internally each frame;
+    /// headless drivers call it directly.
     pub fn tick(&mut self, dt_sec: f64, sampler: &dyn Fn(f64) -> f32) {
         self.apply(VoiceoverEvent::Tick { dt_sec });
         self.mic_level = mic_level_for_state(&self.state, sampler);
     }
 
+    pub fn is_idle(&self) -> bool {
+        self.state.is_idle()
+    }
+
+    pub fn is_monitoring(&self) -> bool {
+        self.state.is_monitoring()
+    }
+
+    pub fn is_countdown(&self) -> bool {
+        self.state.is_countdown()
+    }
+
     pub fn is_recording(&self) -> bool {
         self.state.is_recording()
+    }
+
+    pub fn is_saving(&self) -> bool {
+        self.state.is_saving()
     }
 
     pub fn is_recorded(&self) -> bool {
@@ -549,20 +1527,22 @@ impl VoiceoverPanelState {
 
 /// Render the voiceover panel into an existing `ui`.
 ///
-/// Per frame this advances the recording clock (egui predicted dt),
-/// re-samples the meter through `mic_level_sampler` (called with the
-/// recording elapsed seconds, only while recording), shows the device
-/// name in an editable field, and offers Record / Stop / Cancel /
-/// Reset buttons enabled per state. Button clicks are applied through
-/// the pure [`transition`] reducer immediately.
+/// Per frame this advances the countdown/recording clocks (egui
+/// predicted dt), re-samples the meter through `mic_level_sampler`
+/// (called while meter-live: monitoring/countdown/recording), shows
+/// the device name in an editable field (free text until the picker
+/// wave), the countdown slider, and Record / Stop / Cancel / Reset
+/// buttons plus a Check level toggle, enabled per phase. Esc cancels
+/// a countdown/recording (web parity). Button clicks are applied
+/// through the pure [`transition`] reducer immediately.
 ///
 /// Stop uses [`VoiceoverPanelState::output_path`] as the take file; if
 /// it is unset the click dispatches `Fail` with
 /// [`CAPTURE_NOT_WIRED_ERROR`] -- no capture backend exists yet (TODO:
 /// cpal/WASAPI, see the module docs), and this panel does not fake a
 /// saved recording. A real backend integration should stop the stream
-/// itself and dispatch `Stop { path, duration_sec }` via
-/// [`VoiceoverPanelState::stop`] / [`VoiceoverPanelState::apply`].
+/// itself and dispatch `BeginSaving`/`Saved` (or legacy `Stop`) via
+/// [`VoiceoverPanelState::begin_saving`] / [`VoiceoverPanelState::apply`].
 pub fn render_voiceover_panel(
     ui: &mut Ui,
     state: &mut VoiceoverPanelState,
@@ -570,30 +1550,42 @@ pub fn render_voiceover_panel(
 ) {
     state.sanitize();
 
-    // Advance the clock + meter for this frame (no-ops unless recording,
-    // apart from forcing the level to 0).
+    // Advance the clocks + meter for this frame (no-ops unless the
+    // state is countdown/recording or meter-live, apart from forcing
+    // the level to 0).
     let dt_sec = ui.ctx().input(|input| input.predicted_dt) as f64;
     state.tick(dt_sec, mic_level_sampler);
 
+    let monitoring = state.is_monitoring();
+    let countdown = state.is_countdown();
     let recording = state.is_recording();
+    let saving = state.is_saving();
     let recorded = state.is_recorded();
     let errored = state.is_error();
+    // Busy phases lock the device/countdown/preference controls
+    // (web `busy = countdown | recording | saving`).
+    let busy = countdown || recording || saving;
+    // Esc cancels a countdown/recording (web key handler); checked
+    // before widgets so it works regardless of focus in the panel.
+    let esc_cancel = (countdown || recording)
+        && ui.ctx().input(|input| input.key_pressed(egui::Key::Escape));
 
     ui.heading("Voiceover");
     ui.separator();
 
-    // Device name (not editable mid-take: the backend would be using it).
+    // Device name (not editable while busy: the backend would be using it).
     ui.horizontal(|ui| {
         ui.label("Microphone:")
             .on_hover_text("Input device name (TODO: populated by cpal/WASAPI enumeration)");
         ui.add_enabled(
-            !recording,
+            !busy,
             TextEdit::singleline(&mut state.device_name).desired_width(180.0),
         );
     });
 
-    // Meter (sampler already applied by tick above).
+    // Meter (sampler already applied by tick above) + Check level toggle.
     let level = sanitize_mic_level(state.mic_level);
+    let mut monitor_clicked = false;
     ui.horizontal(|ui| {
         ui.label("Mic level");
         // egui 0.29.1 `ProgressBar::new` defaults to `text: None` (no
@@ -602,15 +1594,68 @@ pub fn render_voiceover_panel(
         // The adjacent label below already shows the level percent.
         ui.add(ProgressBar::new(level).desired_width(180.0));
         ui.label(format!("{:.0}%", level * 100.0));
+        monitor_clicked = ui
+            .add_enabled(
+                state.is_idle() || monitoring,
+                Button::new(if monitoring {
+                    "Stop check"
+                } else {
+                    "Check level"
+                }),
+            )
+            .clicked();
     });
+
+    // Countdown/pre-roll slider (0..=5 s). The value label shows the
+    // length only when > 0 ("None" at 0, web select wording); the
+    // slider itself always stays visible so 0 can be raised again.
+    ui.horizontal(|ui| {
+        ui.label("Countdown:");
+        ui.add_enabled(
+            !busy,
+            Slider::new(&mut state.prefs.countdown_sec, 0.0..=MAX_PRE_ROLL_SECONDS),
+        );
+        let countdown_sec = state.prefs.effective_countdown_sec();
+        if countdown_sec >= 1.0 {
+            ui.label(format!("{countdown_sec:.0} s countdown"));
+        } else if countdown_sec > 0.0 {
+            ui.label(format!("{countdown_sec:.1} s countdown"));
+        } else {
+            ui.label("None");
+        }
+    });
+
+    ui.add_enabled(
+        !busy,
+        Checkbox::new(
+            &mut state.prefs.muted_while_recording,
+            "Mute playback while recording",
+        ),
+    );
 
     // Status line per state.
     match &state.state {
         VoiceoverState::Idle => {
             ui.label("No recording yet");
         }
+        VoiceoverState::Monitoring => {
+            ui.label("Checking microphone level");
+        }
+        VoiceoverState::Countdown {
+            remaining_sec, ..
+        } => {
+            let remaining = countdown_remaining_sec(*remaining_sec);
+            if remaining > 0 {
+                ui.label(format!("Get ready: {remaining}"));
+            } else {
+                ui.label("Get ready");
+            }
+        }
         VoiceoverState::Recording { elapsed_sec } => {
             ui.label(format!("Recording {}", format_duration(*elapsed_sec)));
+        }
+        VoiceoverState::Saving { .. } => {
+            ui.label("Saving recording...");
         }
         VoiceoverState::Recorded {
             path,
@@ -635,11 +1680,14 @@ pub fn render_voiceover_panel(
     let mut reset_clicked = false;
     ui.horizontal(|ui| {
         record_clicked = ui
-            .add_enabled(!recording, Button::new("Record"))
+            .add_enabled(!busy, Button::new("Record"))
             .clicked();
         stop_clicked = ui.add_enabled(recording, Button::new("Stop")).clicked();
+        if saving {
+            ui.add_enabled(false, Button::new("Saving..."));
+        }
         cancel_clicked = ui
-            .add_enabled(recording || errored, Button::new("Cancel"))
+            .add_enabled(recording || countdown || monitoring || errored, Button::new("Cancel"))
             .clicked();
         reset_clicked = ui
             .add_enabled(recorded || errored, Button::new("Reset"))
@@ -656,12 +1704,33 @@ pub fn render_voiceover_panel(
             }
             _ => state.fail(CAPTURE_NOT_WIRED_ERROR),
         }
-    } else if cancel_clicked {
+    } else if cancel_clicked || esc_cancel {
         state.cancel();
+    } else if monitor_clicked {
+        if monitoring {
+            state.stop_monitor();
+        } else {
+            state.start_monitor();
+        }
     } else if record_clicked {
-        state.record();
+        // Panel Record honors the countdown pref (count-in when > 0).
+        state.start_take();
     } else if reset_clicked {
         state.reset();
+    }
+
+    // Takes finished this session (labels only; click-to-seek/select
+    // arrives with the placement wave).
+    if !state.takes.is_empty() {
+        ui.separator();
+        ui.label(format!("Takes: {}", state.takes.len()));
+        for take in &state.takes {
+            ui.label(format!(
+                "{} ({})",
+                take.path,
+                format_duration(take.duration_sec)
+            ));
+        }
     }
 
     state.sanitize();
@@ -1095,5 +2164,804 @@ mod tests {
             "fake sampler drove the meter: {}",
             panel.mic_level
         );
+    }
+
+    // --- T657: extended phases (Monitoring/Countdown/Saving) ---------------
+
+    fn countdown(remaining_sec: f64) -> VoiceoverState {
+        VoiceoverState::Countdown {
+            remaining_sec,
+            plan: PunchPlan::default(),
+        }
+    }
+
+    fn saving(path: &str, duration_sec: f64) -> VoiceoverState {
+        VoiceoverState::Saving {
+            path: PathBuf::from(path),
+            duration_sec,
+        }
+    }
+
+    #[test]
+    fn new_flow_monitor_countdown_recording_saving_recorded() {
+        // Idle -> Monitoring -> Countdown -> Recording -> Saving -> Recorded.
+        let state = transition(
+            VoiceoverState::Idle,
+            VoiceoverEvent::StartMonitor,
+        );
+        assert_eq!(state, VoiceoverState::Monitoring);
+        assert!(state.is_monitoring() && state.is_meter_live());
+
+        let plan = PunchPlan {
+            record_from_sec: 4.0,
+            stop_at_sec: Some(9.0),
+        };
+        let state = transition(
+            state,
+            VoiceoverEvent::BeginCountdown {
+                remaining_sec: 2.0,
+                plan: plan.clone(),
+            },
+        );
+        assert_eq!(
+            state,
+            VoiceoverState::Countdown {
+                remaining_sec: 2.0,
+                plan
+            }
+        );
+        // Tick counts down, then flips to Recording at <= 0.
+        let state = transition(state, VoiceoverEvent::Tick { dt_sec: 1.25 });
+        assert_eq!(
+            state,
+            VoiceoverState::Countdown {
+                remaining_sec: 0.75,
+                plan: plan.clone(),
+            }
+        );
+        assert_eq!(state.remaining_countdown_sec(), Some(0.75));
+        let state = transition(state, VoiceoverEvent::Tick { dt_sec: 1.0 });
+        assert_eq!(state, recording(0.0));
+
+        let state = transition(state, VoiceoverEvent::Tick { dt_sec: 2.5 });
+        assert_eq!(state, recording(2.5));
+        // Two-step save: invalid duration falls back to elapsed (Stop parity).
+        let state = transition(
+            state,
+            VoiceoverEvent::BeginSaving {
+                path: PathBuf::from("take.wav"),
+                duration_sec: 0.0,
+            },
+        );
+        assert_eq!(state, saving("take.wav", 2.5));
+        assert!(state.is_saving() && !state.is_meter_live());
+        let state = transition(state, VoiceoverEvent::Saved);
+        assert_eq!(state, recorded("take.wav", 2.5));
+        assert!(state.is_recorded());
+    }
+
+    #[test]
+    fn countdown_zero_or_invalid_goes_straight_to_recording() {
+        for remaining_sec in [0.0, -3.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                transition(
+                    VoiceoverState::Idle,
+                    VoiceoverEvent::BeginCountdown {
+                        remaining_sec,
+                        plan: PunchPlan::default(),
+                    }
+                ),
+                recording(0.0),
+                "remaining {remaining_sec} starts immediately"
+            );
+        }
+        // Re-record with count-in from Recorded/Error also works.
+        for from in [recorded("old.wav", 1.0), error("boom")] {
+            assert_eq!(
+                transition(
+                    from,
+                    VoiceoverEvent::BeginCountdown {
+                        remaining_sec: 3.0,
+                        plan: PunchPlan::default(),
+                    }
+                ),
+                countdown(3.0)
+            );
+        }
+    }
+
+    #[test]
+    fn illegal_transitions_in_new_phases_are_ignored() {
+        // Saved only from Saving; BeginSaving only from Recording.
+        for from in [
+            VoiceoverState::Idle,
+            VoiceoverState::Monitoring,
+            countdown(1.0),
+            recording(1.0),
+            recorded("t.wav", 1.0),
+            error("boom"),
+        ] {
+            assert_eq!(
+                transition(from.clone(), VoiceoverEvent::Saved),
+                from,
+                "Saved from {from:?}"
+            );
+            assert_eq!(
+                transition(
+                    from.clone(),
+                    VoiceoverEvent::BeginSaving {
+                        path: PathBuf::from("t.wav"),
+                        duration_sec: 1.0,
+                    }
+                ),
+                from,
+                "BeginSaving from {from:?}"
+            );
+        }
+        // Monitor toggles only Idle <-> Monitoring (closing a monitor
+        // must never kill a recording).
+        for from in [recording(1.0), countdown(1.0), saving("t.wav", 1.0)] {
+            assert_eq!(
+                transition(from.clone(), VoiceoverEvent::StartMonitor),
+                from
+            );
+            assert_eq!(
+                transition(from.clone(), VoiceoverEvent::StopMonitor),
+                from
+            );
+        }
+        assert_eq!(
+            transition(
+                VoiceoverState::Monitoring,
+                VoiceoverEvent::StartMonitor
+            ),
+            VoiceoverState::Monitoring,
+            "double StartMonitor is a no-op"
+        );
+        // Record/BeginCountdown never interrupt a busy phase.
+        for from in [recording(2.0), countdown(2.0), saving("t.wav", 2.0)] {
+            assert_eq!(
+                transition(from.clone(), VoiceoverEvent::Record),
+                from,
+                "Record from {from:?}"
+            );
+            assert_eq!(
+                transition(
+                    from.clone(),
+                    VoiceoverEvent::BeginCountdown {
+                        remaining_sec: 1.0,
+                        plan: PunchPlan::default(),
+                    }
+                ),
+                from,
+                "BeginCountdown from {from:?}"
+            );
+        }
+        // Reset still reaches Idle from every new phase.
+        for from in [
+            VoiceoverState::Monitoring,
+            countdown(1.0),
+            saving("t.wav", 1.0),
+        ] {
+            assert_eq!(transition(from, VoiceoverEvent::Reset), VoiceoverState::Idle);
+        }
+    }
+
+    #[test]
+    fn cancel_stop_and_fail_from_new_phases() {
+        // Cancel/Esc path: Monitoring/Countdown -> Idle.
+        assert_eq!(
+            transition(VoiceoverState::Monitoring, VoiceoverEvent::Cancel),
+            VoiceoverState::Idle
+        );
+        assert_eq!(
+            transition(countdown(2.0), VoiceoverEvent::Cancel),
+            VoiceoverState::Idle
+        );
+        // Web parity: Stop during countdown is a cancel.
+        assert_eq!(
+            transition(
+                countdown(2.0),
+                VoiceoverEvent::Stop {
+                    path: PathBuf::from("t.wav"),
+                    duration_sec: 1.0,
+                }
+            ),
+            VoiceoverState::Idle
+        );
+        // A save in flight is not cancellable (it finishes or fails).
+        assert_eq!(
+            transition(saving("t.wav", 1.0), VoiceoverEvent::Cancel),
+            saving("t.wav", 1.0)
+        );
+        // Fail reaches Error from every capture phase...
+        for from in [
+            VoiceoverState::Monitoring,
+            countdown(1.0),
+            saving("t.wav", 1.0),
+        ] {
+            assert_eq!(
+                transition(
+                    from,
+                    VoiceoverEvent::Fail {
+                        message: "device unplugged".to_string()
+                    }
+                ),
+                error("device unplugged"),
+                "Fail from {from:?}"
+            );
+        }
+        // ...but a finished take still survives (existing rule kept).
+        assert_eq!(
+            transition(
+                recorded("t.wav", 1.0),
+                VoiceoverEvent::FailWith {
+                    error: VoiceoverError::NoDevice,
+                }
+            ),
+            recorded("t.wav", 1.0)
+        );
+        assert_eq!(
+            transition(
+                countdown(1.0),
+                VoiceoverEvent::FailWith {
+                    error: VoiceoverError::PermissionDenied,
+                }
+            ),
+            error(&VoiceoverError::PermissionDenied.to_string())
+        );
+    }
+
+    #[test]
+    fn countdown_state_sanitizes_dirty_values() {
+        let dirty = VoiceoverState::Countdown {
+            remaining_sec: f64::NAN,
+            plan: PunchPlan {
+                record_from_sec: -5.0,
+                stop_at_sec: Some(f64::NAN),
+            },
+        };
+        assert_eq!(
+            dirty.sanitized(),
+            VoiceoverState::Countdown {
+                remaining_sec: 0.0,
+                plan: PunchPlan {
+                    record_from_sec: 0.0,
+                    stop_at_sec: None,
+                },
+            }
+        );
+        // Sanitized-out countdown flips to Recording on the next tick.
+        assert_eq!(
+            transition(dirty, VoiceoverEvent::Tick { dt_sec: 0.1 }),
+            recording(0.0)
+        );
+    }
+
+    #[test]
+    fn mic_level_samples_in_monitoring_and_countdown_not_saving() {
+        let calls = Cell::new(0u32);
+        let sampler = |elapsed: f64| {
+            calls.set(calls.get() + 1);
+            assert_eq!(elapsed, 0.0, "monitor/countdown sample at 0 elapsed");
+            0.5
+        };
+        assert_eq!(
+            mic_level_for_state(&VoiceoverState::Monitoring, &sampler),
+            0.5
+        );
+        assert_eq!(mic_level_for_state(&countdown(2.0), &sampler), 0.5);
+        assert_eq!(calls.get(), 2);
+        assert_eq!(mic_level_for_state(&saving("t.wav", 1.0), &sampler), 0.0);
+        assert_eq!(calls.get(), 2, "sampler not called while Saving");
+    }
+
+    // --- T657: prefs sanitize / latency / punch / countdown helpers ------
+
+    #[test]
+    fn prefs_defaults_and_sanitize_clamps() {
+        let prefs = VoiceoverPrefs::default();
+        assert_eq!(prefs.device_name, None);
+        assert_eq!(prefs.countdown_sec, 3.0, "web default pre-roll");
+        assert_eq!(prefs.target_track, None);
+        assert!(prefs.muted_while_recording);
+
+        // NaN/inf -> 0 (native spec), negatives -> 0, > 5 -> 5.
+        for (raw, expected) in [
+            (f32::NAN, 0.0),
+            (f32::INFINITY, 0.0),
+            (f32::NEG_INFINITY, 0.0),
+            (-1.5, 0.0),
+            (0.0, 0.0),
+            (2.5, 2.5),
+            (5.0, 5.0),
+            (99.0, 5.0),
+        ] {
+            let dirty = VoiceoverPrefs {
+                countdown_sec: raw,
+                ..VoiceoverPrefs::default()
+            };
+            assert_eq!(dirty.sanitized().countdown_sec, expected, "raw {raw}");
+            assert_eq!(dirty.effective_countdown_sec(), expected, "raw {raw}");
+        }
+        // Device trimmed; blank -> None (system default).
+        let dirty = VoiceoverPrefs {
+            device_name: Some("  USB Mic  ".to_string()),
+            ..VoiceoverPrefs::default()
+        };
+        assert_eq!(dirty.sanitized().device_name.as_deref(), Some("USB Mic"));
+        for blank in ["", "   "] {
+            let dirty = VoiceoverPrefs {
+                device_name: Some(blank.to_string()),
+                ..VoiceoverPrefs::default()
+            };
+            assert_eq!(dirty.sanitized().device_name, None, "blank {blank:?}");
+        }
+        // In-place sanitize() matches sanitized().
+        let mut dirty = VoiceoverPrefs {
+            countdown_sec: f32::NAN,
+            device_name: Some("  ".to_string()),
+            target_track: Some(2),
+            muted_while_recording: false,
+        };
+        dirty.sanitize();
+        assert_eq!(dirty.countdown_sec, 0.0);
+        assert_eq!(dirty.device_name, None);
+        assert_eq!(dirty.target_track, Some(2), "valid fields untouched");
+        assert!(!dirty.muted_while_recording);
+    }
+
+    #[test]
+    fn latency_compensation_capped_at_quarter_second() {
+        // Web takeTimelineStart goldens (voiceover-logic.test.ts:76-83).
+        assert_eq!(compensate_latency_sec(None), 0.0);
+        assert_eq!(compensate_latency_sec(Some(f64::NAN)), 0.0);
+        assert_eq!(compensate_latency_sec(Some(-1.0)), 0.0);
+        assert_eq!(compensate_latency_sec(Some(0.04)), 0.04);
+        assert_eq!(compensate_latency_sec(Some(5.0)), 0.25, "cap");
+        assert!(
+            (take_timeline_start(10.0, Some(0.04)) - 9.96).abs() < 1e-9,
+            "web golden is toBeCloseTo(9.96)"
+        );
+        assert_eq!(take_timeline_start(10.0, Some(5.0)), 9.75);
+        assert_eq!(take_timeline_start(0.01, Some(0.1)), 0.0);
+        assert_eq!(take_timeline_start(10.0, None), 10.0);
+        assert_eq!(take_timeline_start(10.0, Some(f64::NAN)), 10.0);
+        assert_eq!(take_timeline_start(10.0, Some(-1.0)), 10.0);
+        assert_eq!(take_timeline_start(f64::NAN, Some(0.1)), 0.0);
+    }
+
+    #[test]
+    fn punch_plan_clamps_and_falls_back() {
+        // Valid punch wins over the playhead.
+        assert_eq!(
+            punch_plan(10.0, Some(2.0), Some(5.0), 60.0),
+            PunchPlan {
+                record_from_sec: 2.0,
+                stop_at_sec: Some(5.0),
+            }
+        );
+        // No marks / one mark only -> playhead until stopped.
+        for (pin, pout) in [(None, None), (Some(2.0), None), (None, Some(5.0))] {
+            assert_eq!(
+                punch_plan(10.0, pin, pout, 60.0),
+                PunchPlan {
+                    record_from_sec: 10.0,
+                    stop_at_sec: None,
+                },
+                "marks {pin:?}/{pout:?}"
+            );
+        }
+        // In > Out and too-short ranges fall back to the playhead.
+        assert_eq!(
+            punch_plan(10.0, Some(5.0), Some(2.0), 60.0).stop_at_sec,
+            None
+        );
+        assert_eq!(
+            punch_plan(10.0, Some(2.0), Some(2.01), 60.0).stop_at_sec,
+            None,
+            "range < MIN_PUNCH_SECONDS"
+        );
+        assert_eq!(
+            punch_plan(10.0, Some(2.0), Some(2.05), 60.0).stop_at_sec,
+            Some(2.05),
+            "exactly MIN_PUNCH_SECONDS counts"
+        );
+        // Negatives clamp to 0 (playhead and punch start).
+        assert_eq!(punch_plan(-3.0, None, None, 60.0).record_from_sec, 0.0);
+        assert_eq!(
+            punch_plan(10.0, Some(-1.0), Some(2.0), 60.0),
+            PunchPlan {
+                record_from_sec: 0.0,
+                stop_at_sec: Some(2.0),
+            }
+        );
+        // Beyond the timeline duration clamps to the end.
+        assert_eq!(
+            punch_plan(999.0, None, None, 60.0).record_from_sec,
+            60.0
+        );
+        assert_eq!(
+            punch_plan(10.0, Some(58.0), Some(999.0), 60.0),
+            PunchPlan {
+                record_from_sec: 58.0,
+                stop_at_sec: Some(60.0),
+            }
+        );
+        // Punch entirely beyond the end collapses -> playhead fallback.
+        assert_eq!(
+            punch_plan(10.0, Some(70.0), Some(80.0), 60.0),
+            PunchPlan {
+                record_from_sec: 10.0,
+                stop_at_sec: None,
+            }
+        );
+        // Non-finite marks fall back; unknown duration (0) is unbounded.
+        assert_eq!(
+            punch_plan(10.0, Some(f64::NAN), Some(5.0), 60.0).stop_at_sec,
+            None
+        );
+        assert_eq!(
+            punch_plan(10.0, Some(58.0), Some(999.0), 0.0).stop_at_sec,
+            Some(999.0)
+        );
+        assert_eq!(
+            punch_plan(f64::NAN, None, None, f64::NAN).record_from_sec,
+            0.0
+        );
+        // Web punchRange goldens.
+        assert_eq!(punch_range(2.0, 5.0), Some((2.0, 5.0)));
+        assert_eq!(punch_range(5.0, 4.0), None);
+        assert_eq!(punch_range(2.0, 2.01), None);
+        assert_eq!(punch_range(f64::NAN, 5.0), None);
+    }
+
+    #[test]
+    fn resolve_record_plan_and_timings_match_web_goldens() {
+        // voiceover-logic.test.ts resolveRecordPlan/planTimings cases.
+        let plan = resolve_record_plan(&RecordPlanInput {
+            playhead_sec: 10.0,
+            pre_roll_sec: 3.0,
+            punch: false,
+            mark_in_sec: 0.0,
+            mark_out_sec: 0.0,
+        });
+        assert_eq!(
+            plan,
+            RecordPlan {
+                punched: false,
+                record_start_sec: 10.0,
+                record_end_sec: None,
+                pre_roll_sec: 3.0,
+                play_from_sec: 7.0,
+                play_delay_sec: 0.0,
+            }
+        );
+        // Wait-at-0: playhead waits for the pre-roll difference.
+        let plan = resolve_record_plan(&RecordPlanInput {
+            playhead_sec: 1.0,
+            pre_roll_sec: 3.0,
+            punch: false,
+            mark_in_sec: 0.0,
+            mark_out_sec: 0.0,
+        });
+        assert_eq!((plan.play_from_sec, plan.play_delay_sec), (0.0, 2.0));
+        // Punch ignores the playhead; timings auto-stop at Out.
+        let plan = resolve_record_plan(&RecordPlanInput {
+            playhead_sec: 99.0,
+            pre_roll_sec: 2.0,
+            punch: true,
+            mark_in_sec: 8.0,
+            mark_out_sec: 14.5,
+        });
+        assert_eq!(
+            plan,
+            RecordPlan {
+                punched: true,
+                record_start_sec: 8.0,
+                record_end_sec: Some(14.5),
+                pre_roll_sec: 2.0,
+                play_from_sec: 6.0,
+                play_delay_sec: 0.0,
+            }
+        );
+        assert_eq!(
+            plan_timings(&plan),
+            PlanTimings {
+                start_after_ms: 2000,
+                auto_stop_after_ms: Some(6500),
+            }
+        );
+        // Zero pre-roll starts immediately, no auto-stop unpunched.
+        let plan = resolve_record_plan(&RecordPlanInput {
+            playhead_sec: 4.5,
+            pre_roll_sec: 0.0,
+            punch: false,
+            mark_in_sec: 0.0,
+            mark_out_sec: 0.0,
+        });
+        assert_eq!(
+            plan_timings(&plan),
+            PlanTimings {
+                start_after_ms: 0,
+                auto_stop_after_ms: None,
+            }
+        );
+        // clampPreRoll goldens: round, clamp, non-finite -> default 3.
+        assert_eq!(clamp_pre_roll(9.0), 5.0);
+        assert_eq!(clamp_pre_roll(-2.0), 0.0);
+        assert_eq!(clamp_pre_roll(2.6), 3.0);
+        assert_eq!(clamp_pre_roll(f64::NAN), 3.0);
+        assert_eq!(clamp_pre_roll(f64::INFINITY), 3.0);
+        // countdownSeconds golden sequence.
+        let shown: Vec<u32> = [3000.0, 2999.0, 1001.0, 1000.0, 1.0, 0.0, -5.0]
+            .iter()
+            .map(|&ms| countdown_seconds(ms))
+            .collect();
+        assert_eq!(shown, vec![3, 3, 2, 1, 1, 0, 0]);
+        assert_eq!(countdown_seconds(f64::NAN), 0);
+        // Seconds-based helper: ceil, 0 at/below zero.
+        assert_eq!(countdown_remaining_sec(0.1), 1);
+        assert_eq!(countdown_remaining_sec(2.0), 2);
+        assert_eq!(countdown_remaining_sec(2.1), 3);
+        assert_eq!(countdown_remaining_sec(0.0), 0);
+        assert_eq!(countdown_remaining_sec(-1.0), 0);
+        assert_eq!(countdown_remaining_sec(f64::NAN), 0);
+    }
+
+    #[test]
+    fn peak_level_matches_web_goldens() {
+        assert_eq!(peak_level(&[128, 128, 128]), 0.0);
+        assert_eq!(peak_level(&[128, 0, 128]), 1.0);
+        assert_eq!(peak_level(&[128, 192]), 0.5);
+        assert_eq!(peak_level(&[]), 0.0);
+        assert_eq!(peak_level(&[255]), 127.0 / 128.0);
+    }
+
+    // --- T657: typed errors + NotWiredBackend ------------------------------
+
+    #[test]
+    fn voiceover_error_display_codes_and_web_mapping() {
+        let not_wired = VoiceoverError::CaptureNotWired;
+        assert_eq!(not_wired.code(), "capture-not-wired");
+        assert_eq!(not_wired.web_error_kind(), "unsupported");
+        assert_eq!(not_wired.to_string(), CAPTURE_NOT_WIRED_ERROR);
+
+        assert_eq!(VoiceoverError::PermissionDenied.code(), "denied");
+        assert_eq!(VoiceoverError::PermissionDenied.web_error_kind(), "denied");
+        assert!(
+            VoiceoverError::PermissionDenied
+                .to_string()
+                .contains("denied")
+        );
+
+        assert_eq!(VoiceoverError::NoDevice.code(), "no-device");
+        assert_eq!(
+            VoiceoverError::NoDevice.to_string(),
+            "No microphone was found."
+        );
+        let busy = VoiceoverError::DeviceUnavailable("in use".to_string());
+        assert_eq!(busy.code(), "no-device");
+        assert_eq!(busy.to_string(), "in use");
+        assert!(
+            VoiceoverError::DeviceUnavailable(String::new())
+                .to_string()
+                .contains("in use by another application")
+        );
+
+        assert_eq!(VoiceoverError::Io("disk full".into()).code(), "failed");
+        assert_eq!(VoiceoverError::Io("disk full".into()).to_string(), "disk full");
+        assert_eq!(
+            VoiceoverError::Io(String::new()).to_string(),
+            "Could not start microphone recording."
+        );
+
+        let invalid = VoiceoverError::InvalidTransition("StopMonitor on Recording".into());
+        assert_eq!(invalid.code(), "invalid-transition");
+        assert!(invalid.to_string().contains("StopMonitor on Recording"));
+
+        // Web DOMException.name mapping (voiceover-recorder.ts:244-258).
+        assert_eq!(
+            VoiceoverError::from_web_error_name("NotAllowedError", "no"),
+            VoiceoverError::PermissionDenied
+        );
+        assert_eq!(
+            VoiceoverError::from_web_error_name("SecurityError", "no"),
+            VoiceoverError::PermissionDenied
+        );
+        assert_eq!(
+            VoiceoverError::from_web_error_name("NotFoundError", "no"),
+            VoiceoverError::NoDevice
+        );
+        assert_eq!(
+            VoiceoverError::from_web_error_name("NotReadableError", "busy"),
+            VoiceoverError::DeviceUnavailable("busy".to_string())
+        );
+        assert_eq!(
+            VoiceoverError::from_web_error_name("SomethingElse", "raw"),
+            VoiceoverError::Io("raw".to_string())
+        );
+        // std::io::Error converts to Io.
+        let io: VoiceoverError = std::io::Error::new(std::io::ErrorKind::Other, "boom").into();
+        assert_eq!(io, VoiceoverError::Io("boom".to_string()));
+    }
+
+    #[test]
+    fn not_wired_backend_everything_reports_capture_not_wired() {
+        let mut backend = NotWiredBackend;
+        assert_eq!(
+            backend.start_monitor(None),
+            Err(VoiceoverError::CaptureNotWired)
+        );
+        assert_eq!(
+            backend.start_monitor(Some("USB Mic")),
+            Err(VoiceoverError::CaptureNotWired)
+        );
+        assert_eq!(
+            backend.start_recording(None),
+            Err(VoiceoverError::CaptureNotWired)
+        );
+        assert_eq!(
+            backend.start_recording(Some("USB Mic")),
+            Err(VoiceoverError::CaptureNotWired)
+        );
+        assert_eq!(backend.stop(), Err(VoiceoverError::CaptureNotWired));
+        backend.cancel(); // no-op, must never panic
+
+        // Object-safe: the app can hold it as Box<dyn CaptureBackend>.
+        let mut boxed: Box<dyn CaptureBackend> = Box::new(NotWiredBackend);
+        assert_eq!(
+            boxed.start_recording(None),
+            Err(VoiceoverError::CaptureNotWired)
+        );
+        boxed.cancel();
+    }
+
+    // --- T657: takes list + panel flows ------------------------------------
+
+    #[test]
+    fn takes_accumulate_and_latest_take_tracks_last() {
+        let mut panel = VoiceoverPanelState::default();
+        assert!(panel.takes.is_empty());
+        assert_eq!(panel.latest_take(), None);
+
+        panel.record();
+        panel.tick(1.5, &|_| 0.5);
+        panel.stop("take1.wav", 1.5);
+        assert_eq!(panel.takes.len(), 1, "Stop appending take");
+        let latest = panel.latest_take().expect("latest take");
+        assert_eq!(latest.path, "take1.wav");
+        assert_eq!(latest.duration_sec, 1.5);
+        assert_eq!(latest.device, None, "default microphone -> None");
+
+        // Re-record via the two-step save appends a second take.
+        panel.record();
+        panel.tick(2.0, &|_| 0.5);
+        panel.begin_saving("take2.wav", 2.0);
+        panel.finish_saving();
+        assert_eq!(panel.takes.len(), 2);
+        assert_eq!(panel.latest_take().expect("latest").path, "take2.wav");
+
+        // External takes can be added; device blanks sanitize to None.
+        panel.add_take(RecordedTake {
+            path: "external.wav".to_string(),
+            duration_sec: f64::NAN,
+            device: Some("  ".to_string()),
+        });
+        let latest = panel.latest_take().expect("latest");
+        assert_eq!(latest.path, "external.wav");
+        assert_eq!(latest.duration_sec, 0.0);
+        assert_eq!(latest.device, None);
+
+        // Reset discards the live state, not the takes history.
+        panel.reset();
+        assert!(panel.is_idle());
+        assert_eq!(panel.takes.len(), 3);
+
+        // Named device is attributed to takes recorded afterwards.
+        let mut named = VoiceoverPanelState::new("USB Mic");
+        named.record();
+        named.tick(1.0, &|_| 0.5);
+        named.stop("named.wav", 1.0);
+        assert_eq!(
+            named.latest_take().expect("latest").device.as_deref(),
+            Some("USB Mic")
+        );
+        assert_eq!(named.prefs.device_name.as_deref(), Some("USB Mic"));
+    }
+
+    #[test]
+    fn panel_monitor_countdown_and_start_take_flows() {
+        let mut panel = VoiceoverPanelState::default();
+        assert!(panel.is_idle());
+        assert!(!panel.backend_wired, "not wired by default");
+
+        // Check-level toggle through the panel helpers.
+        panel.start_monitor();
+        assert!(panel.is_monitoring());
+        panel.tick(1.0, &|_| 0.7);
+        assert_eq!(panel.mic_level, 0.7, "meter live while monitoring");
+        panel.stop_monitor();
+        assert!(panel.is_idle());
+        assert_eq!(panel.mic_level, 0.0);
+
+        // start_take honors countdown > 0 with a punched plan.
+        panel.playhead_sec = 10.0;
+        panel.punch_in_sec = Some(2.0);
+        panel.punch_out_sec = Some(5.0);
+        panel.timeline_duration_sec = 60.0;
+        panel.set_countdown_sec(2.0);
+        panel.start_take();
+        assert_eq!(
+            panel.state,
+            VoiceoverState::Countdown {
+                remaining_sec: 2.0,
+                plan: PunchPlan {
+                    record_from_sec: 2.0,
+                    stop_at_sec: Some(5.0),
+                },
+            }
+        );
+        assert!(panel.is_countdown());
+        panel.tick(2.0, &|_| 0.5);
+        assert!(panel.is_recording(), "countdown elapsed into recording");
+        panel.cancel();
+
+        // Countdown pref 0 -> direct legacy Record path.
+        panel.set_countdown_sec(0.0);
+        panel.start_take();
+        assert_eq!(panel.state, recording(0.0));
+
+        // backend_wired flag round-trip; Stop without output_path
+        // still fails honestly even after toggling it (the panel
+        // itself holds no real backend to drive).
+        panel.set_backend_wired(true);
+        assert!(panel.backend_wired);
+        panel.fail(CAPTURE_NOT_WIRED_ERROR);
+        assert!(panel.is_error());
+    }
+
+    #[test]
+    fn render_panel_smoke_monitoring_and_countdown() {
+        use egui::{Context, RawInput};
+
+        let ctx = Context::default();
+        let mut panel = VoiceoverPanelState::default();
+        panel.start_monitor();
+        ctx.run(RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_voiceover_panel(ui, &mut panel, &|elapsed| fake_mic_level(elapsed));
+            });
+        });
+        assert_eq!(panel.state, VoiceoverState::Monitoring);
+        assert!(panel.mic_level > 0.0, "fake sampler drove the monitor meter");
+
+        panel.begin_countdown(3.0, PunchPlan::default());
+        ctx.run(RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_voiceover_panel(ui, &mut panel, &|elapsed| fake_mic_level(elapsed));
+            });
+        });
+        assert!(
+            panel.state.is_countdown(),
+            "countdown survives a render frame: {:?}",
+            panel.state
+        );
+
+        // Saving renders its status without sampling the meter.
+        let mut saving_panel = VoiceoverPanelState::default();
+        saving_panel.record();
+        saving_panel.tick(1.0, &|_| 0.5);
+        saving_panel.begin_saving("t.wav", 1.0);
+        ctx.run(RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_voiceover_panel(ui, &mut saving_panel, &|elapsed| {
+                    fake_mic_level(elapsed)
+                });
+            });
+        });
+        assert!(saving_panel.is_saving());
+        assert_eq!(saving_panel.mic_level, 0.0);
+        assert_eq!(saving_panel.latest_take(), None, "not recorded until Saved");
     }
 }

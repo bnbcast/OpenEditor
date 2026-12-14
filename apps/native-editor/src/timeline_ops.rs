@@ -1,0 +1,1273 @@
+//! Pure timeline clip operations (T649): the MIGRATION M2
+//! `nudge` and rate-`stretch` core ops, as standalone helpers over
+//! a `&mut [TimelineClip]` slice.
+//!
+//! `timeline.rs` already carries drag/trim/split and the
+//! roll/slide/slip edit-point ops; the two whole-clip ops the web
+//! planner exposes (`timeline-tool-nudge.ts` nudges and
+//! `prepareMultiRateStretch`-style rate stretching, MIGRATION
+//! §3.4.8/§3.4.9) were missing, so they live here as small pure
+//! functions a keyboard handler, speed panel or drag tool can call
+//! without a `Context`:
+//!
+//! - [`nudge_clip`] / [`nudge_selected`] — shift one clip's
+//!   `start_sec` by a delta, clamped to `>= 0.0`.
+//! - [`rate_stretch_clip`] / [`rate_stretch_selected`] — change one
+//!   clip's playback rate while preserving its source length, so
+//!   the timeline duration scales `old_duration * old_rate /
+//!   new_rate` (see [`stretched_duration`]).
+//!
+//! Semantics shared by all four ops:
+//!
+//! - **Single clip, no ripple/collision.** Only the addressed
+//!   clip changes; neighbours are never pushed and overlaps are
+//!   allowed (the caller owns ripple, snapping and collision
+//!   policy, as with `timeline::slide_clip`). Rate stretch
+//!   anchors `start_sec` and may extend past the timeline end.
+//!   Multi-selection / linked-audio stretching is the caller's
+//!   loop over [`rate_stretch_clip`], not built in here.
+//! - **Sanitizing.** Non-finite or negative stored times count as
+//!   `0.0` (mirroring `timeline.rs`'s private
+//!   `sanitize_non_negative`), rates go through
+//!   `crate::speed::clamp_rate` (`0.1..=4.0`, non-finite -> `1.0`)
+//!   via the clip's own sanitized rate and
+//!   [`crate::timeline::sanitize_speed_rate`], and results that
+//!   would overflow `f32` are capped at `f32::MAX` instead of
+//!   becoming infinite. Only `nudge_clip` rejects a non-finite
+//!   *argument* (its delta); a non-finite rate argument to a
+//!   stretch is clamped to `1.0×` by `clamp_rate`, not rejected.
+//! - **Return value.** `true` when the op was applied to a clip
+//!   (for a nudge, a zero delta counts — see [`nudge_clip`]);
+//!   `false` when there was nothing to act on (bad index, or
+//!   `selected: None` for the `*_selected` variants), leaving the
+//!   slice untouched.
+
+use crate::timeline::TimelineClip;
+
+/// New timeline duration after changing a clip's playback rate
+/// from `old_rate` to `new_rate`, preserving the source length:
+///
+/// `duration_sec * clamped(old_rate) / clamped(new_rate)`
+///
+/// (the source length is `duration_sec * old_rate`; dividing it
+/// by the new rate gives the new timeline occupancy — the same
+/// source/rate math as `crate::speed::effective_duration`).
+/// E.g. `stretched_duration(10.0, 1.0, 2.0) == 5.0` (doubling the
+/// rate halves the duration) and a clip occupying 5s at `2.0×`
+/// (10s of source) stretched to `0.5×` occupies 20s — four times
+/// its previous duration.
+///
+/// Pure: both rates are clamped on the fly via
+/// `crate::speed::clamp_rate` (`0.1..=4.0`, non-finite -> `1.0×`),
+/// so an unsanitised `old_rate` of `100.0` behaves as `4.0×`. A
+/// non-finite or negative `duration_sec` yields `0.0`; a result
+/// too large for `f32` is capped at `f32::MAX` (never infinite).
+pub fn stretched_duration(duration_sec: f32, old_rate: f64, new_rate: f64) -> f32 {
+    let duration = sanitize_non_negative(duration_sec) as f64;
+    if duration == 0.0 {
+        return 0.0;
+    }
+    let stretched =
+        duration * crate::speed::clamp_rate(old_rate) / crate::speed::clamp_rate(new_rate);
+    clamp_non_negative_to_f32(stretched)
+}
+
+/// Nudge the clip at `clip_index` along the timeline by
+/// `delta_sec` seconds (negative nudges left): its `start_sec`
+/// becomes `start_sec + delta_sec`, clamped to `>= 0.0`.
+///
+/// Returns `true` when the op was applied, `false` — leaving the
+/// slice untouched — when `clip_index` is out of range or
+/// `delta_sec` is non-finite (`NaN`/±∞). A zero delta on a valid
+/// index is defined as a **true no-op**: it returns `true` and
+/// leaves the clip completely untouched (even a stored
+/// unsanitised `start_sec` is preserved verbatim).
+///
+/// For a non-zero delta the stored start is sanitized first
+/// (non-finite/negative counts as `0.0`, as in `timeline.rs`), the
+/// sum is computed in `f64`, clamped to `>= 0.0`, and capped at
+/// `f32::MAX` rather than overflowing to infinity. Only
+/// `start_sec` changes: duration, track, rate and every other
+/// field are untouched, and there is no snapping, collision
+/// handling or upper bound (no timeline duration is consulted).
+pub fn nudge_clip(clips: &mut [TimelineClip], clip_index: usize, delta_sec: f32) -> bool {
+    if !delta_sec.is_finite() {
+        return false;
+    }
+    let Some(clip) = clips.get_mut(clip_index) else {
+        return false;
+    };
+    if delta_sec == 0.0 {
+        return true;
+    }
+    let nudged = sanitize_non_negative(clip.start_sec) as f64 + delta_sec as f64;
+    clip.start_sec = clamp_non_negative_to_f32(nudged);
+    true
+}
+
+/// [`nudge_clip`] on the selected clip: `selected` is the
+/// positional selection used by `timeline.rs` (an index into
+/// `clips`), taken as a plain `Option<usize>` so callers can pass
+/// `state.selected` without this module depending on
+/// `TimelineState`.
+///
+/// `None` (no selection) is a no-op returning `false` — unlike a
+/// zero delta on a valid index, which [`nudge_clip`] reports as
+/// `true`. `Some(index)` delegates to [`nudge_clip`] unchanged,
+/// so a bad index or non-finite delta also returns `false`.
+pub fn nudge_selected(
+    clips: &mut [TimelineClip],
+    selected: Option<usize>,
+    delta_sec: f32,
+) -> bool {
+    let Some(clip_index) = selected else {
+        return false;
+    };
+    nudge_clip(clips, clip_index, delta_sec)
+}
+
+/// Change the playback rate of the clip at `clip_index` to
+/// `new_rate`, preserving its source length: the clip's
+/// `duration_sec` becomes
+/// `old_duration * old_sanitized_rate / clamped_new_rate`
+/// (see [`stretched_duration`]), and `speed_rate` is stored via
+/// [`crate::timeline::sanitize_speed_rate`] (itself
+/// `crate::speed::clamp_rate` through an `f32` round trip).
+///
+/// `new_rate` is clamped via `crate::speed::clamp_rate` into
+/// `0.1..=4.0`; a non-finite `new_rate` is **not** rejected — it
+/// falls back to `1.0×`, so stretching to `NaN` re-times the clip
+/// to normal speed (and to its full source length). The old rate
+/// is likewise read sanitized ([`TimelineClip::sanitized_speed_rate`]),
+/// so a rate written straight into the pub field (`100.0`, `NaN`)
+/// behaves as its clamped value. A non-finite/negative stored
+/// duration counts as `0.0` and stays `0.0`.
+///
+/// Returns `true` when the clip exists (the rate is always
+/// applicable after clamping), `false` — leaving the slice
+/// untouched — only on a bad `clip_index`. `start_sec` is the
+/// anchor and does not move; only `duration_sec` and
+/// `speed_rate` change. No ripple or collision handling: the
+/// resized clip may overlap its neighbours or run past the
+/// timeline end (see the module docs).
+pub fn rate_stretch_clip(clips: &mut [TimelineClip], clip_index: usize, new_rate: f64) -> bool {
+    let Some(clip) = clips.get_mut(clip_index) else {
+        return false;
+    };
+    let clamped_new_rate = crate::speed::clamp_rate(new_rate);
+    let old_rate = clip.sanitized_speed_rate() as f64;
+    let old_duration_sec = sanitize_non_negative(clip.duration_sec);
+    clip.duration_sec = stretched_duration(old_duration_sec, old_rate, clamped_new_rate);
+    clip.speed_rate = crate::timeline::sanitize_speed_rate(clamped_new_rate as f32);
+    true
+}
+
+/// [`rate_stretch_clip`] on the selected clip: `selected` is the
+/// positional selection used by `timeline.rs`, taken as a plain
+/// `Option<usize>` (see [`nudge_selected`]).
+///
+/// `None` (no selection) is a no-op returning `false`, whatever
+/// `new_rate` is. `Some(index)` delegates to
+/// [`rate_stretch_clip`] unchanged, so a bad index returns
+/// `false` and a non-finite rate stretches to `1.0×`.
+pub fn rate_stretch_selected(
+    clips: &mut [TimelineClip],
+    selected: Option<usize>,
+    new_rate: f64,
+) -> bool {
+    let Some(clip_index) = selected else {
+        return false;
+    };
+    rate_stretch_clip(clips, clip_index, new_rate)
+}
+
+/// `value` if finite and `> 0`, else `0.0`. Mirrors the private
+/// helper of the same name in `timeline.rs` (that one is not
+/// `pub`, so it is restated here rather than imported).
+fn sanitize_non_negative(value: f32) -> f32 {
+    if value.is_finite() && value > 0.0 {
+        value
+    } else {
+        0.0
+    }
+}
+
+/// Clamp an `f64` time into `f32` seconds: non-finite or
+/// non-positive becomes `0.0`, anything above `f32::MAX` is
+/// capped there (never infinite), the rest casts down.
+fn clamp_non_negative_to_f32(value: f64) -> f32 {
+    if !value.is_finite() || value <= 0.0 {
+        0.0
+    } else if value > f32::MAX as f64 {
+        f32::MAX
+    } else {
+        value as f32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// T670: roll / slip / slide edit-point ops (pure, on `&mut [TimelineClip]`)
+// ---------------------------------------------------------------------------
+//
+// Web planner semantics these mirror (all verified against source):
+//
+// - **Roll** — `prepareTrimToolEdit` in
+//   `packages/core/src/editing/timeline-trim-tools.ts`: the cut between
+//   two adjacent same-track clips moves by `delta` (`:252-258` requires
+//   a neighbour on the relevant side, `:283-287` applies `moveEdge` to
+//   both sides, so the left clip's right edge and the right clip's left
+//   edge move together and everything outside the pair stays put).
+// - **Slide** — same file, `:259-264` (needs a neighbour on *both*
+//   sides) and `:288-291` (previous clip's right edge `+= delta`,
+//   following clip's left edge `+= delta`, subject `startTime += delta`
+//   with its duration/source window unchanged; outer ends fixed).
+// - **Slip** — `prepareBaseToolEdit` in
+//   `packages/core/src/editing/timeline-tool-edit.ts`: `:405-415` bounds
+//   the delta by `[-(inPoint - trimFloor) / rate,
+//   (limit - outPoint) / rate]` and rejects image/motion clips,
+//   `:454-456`/`:497-505` shift `inPoint` and `outPoint` by
+//   `delta * speed` while `startTime`/`duration` do not move.
+//
+// Native delegation: the geometry already exists as pub helpers in
+// `timeline.rs` and is *called*, not reimplemented —
+// [`roll_clip`] -> `crate::timeline::roll_edit`,
+// [`slide_clip`] -> `crate::timeline::slide_clip`, and [`slip_clip`]
+// -> `crate::timeline::slip_clip` (which returns a
+// `crate::timeline::SlipState` offset; note the offset is stored in the
+// caller's `SlipState`, see below). This module adds the bool-returning
+// / `*_selected` surface matching the T649 ops above.
+//
+// Deliberate departures from those helpers, for consistency with
+// `nudge_clip`: a non-finite `delta_sec` argument returns `false` and
+// leaves everything untouched (whereas `timeline::roll_edit` /
+// `timeline::slide_clip` would apply `0.0` on a valid pair and
+// `timeline::slip_clip` would return the current offset unclamped).
+// All other clamping (trim-duration floors, adjacency within the
+// timeline helpers' tolerance, slip headrooms) is the delegate's.
+//
+// Unrepresentable on `TimelineClip` (field list in `timeline.rs`): it
+// has no source in/out points and no source-offset field, no fps, no
+// media kind / source limit / trim floor, and no reversed/generated
+// flag, so *frame-snapping, source-handle and rate-aware clamping,
+// image/motion rejection, and either-side roll addressing* (the web
+// roll accepts `edge: "right"` on the left clip *or* `edge: "left"`
+// on the right clip; here, as in `timeline::roll_edit`, roll is
+// addressed by the left clip only) cannot be mirrored — they stay the
+// caller's concern, exactly as the `timeline.rs` helper docs state.
+// Linked clips, captions, transitions and sync-locked/locked tracks
+// are likewise not modelled on the view clip and are not moved here.
+
+use crate::timeline::SlipState;
+
+/// Roll the shared edit point after the clip at `left_index` by
+/// `delta_sec` (positive moves the cut later): delegates to
+/// `crate::timeline::roll_edit`, so the left clip's `duration_sec`
+/// grows by the applied delta while the following same-track clip's
+/// `start_sec` moves by it and its duration shrinks by it — the pair's
+/// outer ends (left start, right end) and total span are preserved
+/// (mirrors the web roll in `timeline-trim-tools.ts`, see the T670
+/// section docs above).
+///
+/// Returns `true` when a rollable pair was found and the delegate
+/// applied (possibly clamped) delta was stored — including a zero
+/// delta and a delta clamped all the way to `0.0`. Returns `false`,
+/// leaving the slice untouched, when `delta_sec` is non-finite, when
+/// `left_index` is out of range, or when there is no following
+/// same-track clip touching the left clip's end within the delegate's
+/// adjacency tolerance (lone clip, gap/overlap at the cut, or only a
+/// cross-track neighbour). The applied delta is clamped by the
+/// delegate so neither clip shrinks below its trim floor
+/// (`MIN_CLIP_DURATION_SEC`, or its own duration when already
+/// shorter). Only the two clips of the pair change; every other clip
+/// (preceding, following-past-the-pair, other tracks) is untouched,
+/// and slice order does not matter (the right clip is found
+/// temporally by the delegate). `selected` addressing by the *right*
+/// clip is not offered (see the section docs).
+pub fn roll_clip(clips: &mut [TimelineClip], left_index: usize, delta_sec: f32) -> bool {
+    if !delta_sec.is_finite() {
+        return false;
+    }
+    crate::timeline::roll_edit(clips, left_index, delta_sec).is_some()
+}
+
+/// [`roll_clip`] on the selected clip: `selected` is the index of the
+/// *left* clip of the pair (see [`roll_clip`]), as a plain
+/// `Option<usize>` like [`nudge_selected`]. `None` is a no-op
+/// returning `false`; `Some(index)` delegates to [`roll_clip`]
+/// unchanged, so a bad index, missing pair or non-finite delta also
+/// returns `false`.
+pub fn roll_selected(
+    clips: &mut [TimelineClip],
+    selected: Option<usize>,
+    delta_sec: f32,
+) -> bool {
+    let Some(left_index) = selected else {
+        return false;
+    };
+    roll_clip(clips, left_index, delta_sec)
+}
+
+/// Slip the clip at `clip_index` by `delta_sec`: the source window
+/// moves by that many seconds while the clip's timeline position and
+/// duration do not — mirrored from the web slip in
+/// `timeline-tool-edit.ts` (see the T670 section docs).
+///
+/// A [`TimelineClip`] has **no source in/out points and no
+/// source-offset field**, so there is no field on the clip to write:
+/// this op therefore never mutates any clip in `clips` (its
+/// `&mut [TimelineClip]` signature matches the other T670 ops and
+/// exists to validate `clip_index`). Instead it delegates the offset
+/// computation to `crate::timeline::slip_clip` and stores the new
+/// offset into the caller-owned `slip` (`*slip` is replaced by the
+/// delegated [`SlipState`]); the caller applies that offset to its
+/// project clip's base source points (`inPoint + offset`,
+/// `outPoint + offset`) at its own boundary, as documented on
+/// `crate::timeline::SlipState`. `headroom_before_sec` /
+/// `headroom_after_sec` are the room the base source window has to
+/// move in each direction (pass `f32::INFINITY` for an unbounded
+/// side); the delegate assumes speed `1`, so rate-divide headrooms
+/// (and the delta) by the clip's playback rate first when mirroring
+/// the web planner. Frame-snapping and image/motion rejection are
+/// not representable (see the section docs).
+///
+/// Returns `true` when the clip exists and the new offset was stored;
+/// `false` — leaving both the slice *and* `*slip` untouched — when
+/// `clip_index` is out of range or `delta_sec` is non-finite. A zero
+/// delta still returns `true` and still re-clamps the stored offset
+/// into the headrooms (delegate behaviour, unlike [`nudge_clip`]'s
+/// verbatim no-op): a `slip` lying outside
+/// `[-headroom_before_sec, headroom_after_sec]` is pulled inside.
+pub fn slip_clip(
+    clips: &mut [TimelineClip],
+    clip_index: usize,
+    slip: &mut SlipState,
+    delta_sec: f32,
+    headroom_before_sec: f32,
+    headroom_after_sec: f32,
+) -> bool {
+    if !delta_sec.is_finite() || clips.get(clip_index).is_none() {
+        return false;
+    }
+    *slip = crate::timeline::slip_clip(*slip, delta_sec, headroom_before_sec, headroom_after_sec);
+    true
+}
+
+/// [`slip_clip`] on the selected clip: `selected` is a plain
+/// `Option<usize>` like [`nudge_selected`]. `None` is a no-op
+/// returning `false` (`*slip` untouched); `Some(index)` delegates to
+/// [`slip_clip`] unchanged, so a bad index or non-finite delta also
+/// returns `false`.
+pub fn slip_selected(
+    clips: &mut [TimelineClip],
+    selected: Option<usize>,
+    slip: &mut SlipState,
+    delta_sec: f32,
+    headroom_before_sec: f32,
+    headroom_after_sec: f32,
+) -> bool {
+    let Some(clip_index) = selected else {
+        return false;
+    };
+    slip_clip(
+        clips,
+        clip_index,
+        slip,
+        delta_sec,
+        headroom_before_sec,
+        headroom_after_sec,
+    )
+}
+
+/// Slide the clip at `clip_index` by `delta_sec` (positive moves it
+/// later), web-style: delegates to `crate::timeline::slide_clip`, so
+/// the subject's `start_sec` moves by the applied delta with its
+/// duration unchanged, the previous same-track clip grows/shrinks at
+/// its right edge by the same delta, and the following same-track
+/// clip starts later/earlier by it while its duration shrinks/grows
+/// by it — the outer ends of the three clips do not move (mirrors
+/// `prepareTrimToolEdit` mode `"slide"` in
+/// `timeline-trim-tools.ts`; see the T670 section docs).
+///
+/// Returns `true` when both neighbours were found adjacent and the
+/// delegate applied (possibly clamped) delta was stored — including
+/// a zero delta and a delta clamped to `0.0`. Returns `false`,
+/// leaving the slice untouched, when `delta_sec` is non-finite, when
+/// `clip_index` is out of range, or when there is no adjacent
+/// same-track clip on *either* side within the delegate's tolerance
+/// (first/last clip on the track, a gap on either side, or a
+/// cross-track neighbour). Clamping is by the neighbours' trim
+/// floors only (delegate); the subject's own duration never
+/// constrains the slide. Clips beyond the two neighbours and all
+/// other-track clips are untouched, and slice order does not matter.
+///
+/// Naming note: this is the web/`timeline.rs` slide. The T670 brief
+/// also described a "move the clip and shift following clips,
+/// durations preserved" operation under the name slide; that is a
+/// different edit (a ripple-style group move, not the planners'
+/// slide) and lives here as [`slide_with_followers`] under a distinct
+/// name so the two semantics are never confused.
+pub fn slide_clip(clips: &mut [TimelineClip], clip_index: usize, delta_sec: f32) -> bool {
+    if !delta_sec.is_finite() {
+        return false;
+    }
+    crate::timeline::slide_clip(clips, clip_index, delta_sec).is_some()
+}
+
+/// [`slide_clip`] on the selected clip: `selected` is the index of
+/// the sliding subject clip, as a plain `Option<usize>` like
+/// [`nudge_selected`]. `None` is a no-op returning `false`;
+/// `Some(index)` delegates to [`slide_clip`] unchanged, so a bad
+/// index, a missing neighbour or a non-finite delta also returns
+/// `false`.
+pub fn slide_selected(
+    clips: &mut [TimelineClip],
+    selected: Option<usize>,
+    delta_sec: f32,
+) -> bool {
+    let Some(clip_index) = selected else {
+        return false;
+    };
+    slide_clip(clips, clip_index, delta_sec)
+}
+
+/// Move the clip at `clip_index` by `delta_sec` *and* shift every
+/// following same-track clip by the same applied delta, preserving
+/// every duration and every relative gap: the behaviour the T670
+/// brief described under the name "slide". This is **not** the web
+/// planners' slide — that resizes both neighbours and keeps the
+/// outer ends fixed, and is [`slide_clip`] above — so it is named
+/// [`slide_with_followers`] here to keep the two edits distinct.
+/// In editor terms this op is a ripple-style group move anchored on
+/// the addressed clip.
+///
+/// "Following" is temporal, not slice order: a same-track clip whose
+/// sanitized start is at or after the subject's sanitized end
+/// (gaps included). Preceding same-track clips (including any
+/// overlapping the subject) and all other-track clips are untouched.
+/// Only `start_sec` fields change; durations are never rewritten
+/// (preserved verbatim, even if unsanitised).
+///
+/// The applied delta is `delta_sec` clamped so the subject's new
+/// start is `>= 0.0`; followers shift by the *applied* delta, not
+/// the requested one, so gaps are preserved under clamping too and
+/// no start goes negative (a follower starts at or after the
+/// subject's end, which is at or after `|applied|` when sliding
+/// left). Returns `true` when the op was applied — including when
+/// the applied delta clamped to `0.0` (subject already at `0.0`,
+/// sliding left) or the delta is zero, both defined as verbatim
+/// no-ops like [`nudge_clip`] (no stored field is rewritten, even an
+/// unsanitised one). Returns `false`, leaving the slice untouched,
+/// when `delta_sec` is non-finite or `clip_index` is out of range.
+/// Stored starts are sanitized (non-finite/negative counts as
+/// `0.0`) for the computation, sums are done in `f64` and capped at
+/// `f32::MAX` via the module helper. No snapping, adjacency
+/// requirement, or collision handling: the subject may land on a
+/// preceding clip (the caller owns that policy, as with
+/// [`nudge_clip`]).
+pub fn slide_with_followers(
+    clips: &mut [TimelineClip],
+    clip_index: usize,
+    delta_sec: f32,
+) -> bool {
+    if !delta_sec.is_finite() {
+        return false;
+    }
+    let Some(subject) = clips.get(clip_index) else {
+        return false;
+    };
+    let track = subject.track;
+    let subject_start_sec = sanitize_non_negative(subject.start_sec) as f64;
+    let subject_end_sec =
+        subject_start_sec + sanitize_non_negative(subject.duration_sec) as f64;
+    let applied_delta_sec = (delta_sec as f64).max(-subject_start_sec);
+    if applied_delta_sec == 0.0 {
+        return true;
+    }
+    for (index, clip) in clips.iter_mut().enumerate() {
+        if clip.track != track {
+            continue;
+        }
+        let start_sec = sanitize_non_negative(clip.start_sec) as f64;
+        let is_subject = index == clip_index;
+        let is_following = !is_subject && start_sec >= subject_end_sec;
+        if is_subject || is_following {
+            clip.start_sec = clamp_non_negative_to_f32(start_sec + applied_delta_sec);
+        }
+    }
+    true
+}
+
+/// [`slide_with_followers`] on the selected clip: `selected` is the
+/// index of the anchored clip, as a plain `Option<usize>` like
+/// [`nudge_selected`]. `None` is a no-op returning `false`;
+/// `Some(index)` delegates to [`slide_with_followers`] unchanged, so
+/// a bad index or non-finite delta also returns `false`.
+pub fn slide_with_followers_selected(
+    clips: &mut [TimelineClip],
+    selected: Option<usize>,
+    delta_sec: f32,
+) -> bool {
+    let Some(clip_index) = selected else {
+        return false;
+    };
+    slide_with_followers(clips, clip_index, delta_sec)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::Color32;
+
+    fn clip(start_sec: f32, duration_sec: f32, speed_rate: f32) -> TimelineClip {
+        TimelineClip::new(
+            0,
+            start_sec,
+            duration_sec,
+            "clip",
+            Color32::from_rgb(80, 140, 220),
+        )
+        .with_speed_rate(speed_rate)
+    }
+
+    fn approx(actual: f32, expected: f32) {
+        assert!(
+            (actual - expected).abs() < 1e-4,
+            "expected {expected}, got {actual}"
+        );
+    }
+
+    // --- stretched_duration -----------------------------------------------
+
+    #[test]
+    fn stretched_duration_doubling_rate_halves_duration() {
+        approx(stretched_duration(10.0, 1.0, 2.0), 5.0);
+        approx(stretched_duration(10.0, 1.0, 4.0), 2.5);
+        approx(stretched_duration(10.0, 1.0, 0.5), 20.0);
+        approx(stretched_duration(10.0, 1.0, 1.5), 6.666_667);
+    }
+
+    #[test]
+    fn stretched_duration_slowdown_quadruples_relative_duration() {
+        // A clip occupying 5s at 2x holds 10s of source; at 0.5x
+        // it occupies 20s — four times its *previous* duration.
+        approx(stretched_duration(5.0, 2.0, 0.5), 20.0);
+        approx(stretched_duration(10.0, 2.0, 0.5), 40.0);
+        // Same rate on both sides is the identity.
+        approx(stretched_duration(10.0, 1.0, 1.0), 10.0);
+        approx(stretched_duration(10.0, 2.0, 2.0), 10.0);
+        approx(stretched_duration(7.5, 0.5, 0.5), 7.5);
+        // Source length (duration * rate) is preserved.
+        let stretched = stretched_duration(6.0, 1.5, 0.75);
+        approx(stretched, 12.0);
+        approx(stretched * 0.75, 6.0 * 1.5);
+    }
+
+    #[test]
+    fn stretched_duration_clamps_both_rates() {
+        // New rate 100 clamps to 4x: 10s at 1x becomes 2.5s.
+        approx(stretched_duration(10.0, 1.0, 100.0), 2.5);
+        // Old rate 100 clamps to 4x: 10s of timeline at "100x"
+        // is 40s of source, so at 1x it stretches to 40s.
+        approx(stretched_duration(10.0, 100.0, 1.0), 40.0);
+        // Rates below the floor clamp to 0.1x on either side.
+        approx(stretched_duration(10.0, 1.0, 0.0), 100.0);
+        approx(stretched_duration(10.0, 0.0, 1.0), 1.0);
+        approx(stretched_duration(10.0, -3.0, 1.0), 1.0);
+    }
+
+    #[test]
+    fn stretched_duration_non_finite_rates_fall_back_to_normal_speed() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            // Non-finite new rate -> 1.0x (duration unchanged
+            // when the old rate is also 1x).
+            approx(stretched_duration(10.0, 1.0, bad), 10.0);
+            // Non-finite old rate -> 1.0x.
+            approx(stretched_duration(10.0, bad, 2.0), 5.0);
+            approx(stretched_duration(10.0, bad, bad), 10.0);
+        }
+    }
+
+    #[test]
+    fn stretched_duration_bad_duration_is_zero_and_overflow_is_capped() {
+        assert_eq!(stretched_duration(0.0, 1.0, 2.0), 0.0);
+        assert_eq!(stretched_duration(-5.0, 1.0, 2.0), 0.0);
+        assert_eq!(stretched_duration(f32::NAN, 1.0, 2.0), 0.0);
+        assert_eq!(stretched_duration(f32::INFINITY, 1.0, 2.0), 0.0);
+        // A finite result too large for f32 caps at f32::MAX
+        // instead of becoming infinite.
+        let capped = stretched_duration(f32::MAX, 4.0, 0.1);
+        assert_eq!(capped, f32::MAX);
+        assert!(capped.is_finite());
+    }
+
+    // --- nudge_clip ---------------------------------------------------------
+
+    #[test]
+    fn nudge_moves_start_positive_and_negative() {
+        let mut clips = vec![clip(2.0, 4.0, 1.0)];
+        assert!(nudge_clip(&mut clips, 0, 1.5));
+        approx(clips[0].start_sec, 3.5);
+        assert!(nudge_clip(&mut clips, 0, -0.5));
+        approx(clips[0].start_sec, 3.0);
+        // Only start_sec changed.
+        approx(clips[0].duration_sec, 4.0);
+        assert_eq!(clips[0].track, 0);
+        assert_eq!(clips[0].speed_rate, 1.0);
+    }
+
+    #[test]
+    fn nudge_clamps_at_zero() {
+        let mut clips = vec![clip(1.0, 4.0, 1.0)];
+        assert!(nudge_clip(&mut clips, 0, -5.0));
+        assert_eq!(clips[0].start_sec, 0.0);
+        // Landing exactly on zero is not clamped away.
+        let mut clips = vec![clip(1.0, 4.0, 1.0)];
+        assert!(nudge_clip(&mut clips, 0, -1.0));
+        assert_eq!(clips[0].start_sec, 0.0);
+        // Already at zero, nudging left stays at zero (still true).
+        assert!(nudge_clip(&mut clips, 0, -1.0));
+        assert_eq!(clips[0].start_sec, 0.0);
+    }
+
+    #[test]
+    fn nudge_zero_delta_is_true_no_op() {
+        let mut clips = vec![clip(2.0, 4.0, 2.0)];
+        let before = clips.clone();
+        assert!(nudge_clip(&mut clips, 0, 0.0));
+        assert_eq!(clips, before);
+        assert!(nudge_clip(&mut clips, 0, -0.0));
+        assert_eq!(clips, before);
+        // "No-op" is verbatim: even an unsanitised stored start
+        // is left exactly as-is by a zero delta.
+        clips[0].start_sec = f32::NAN;
+        assert!(nudge_clip(&mut clips, 0, 0.0));
+        assert!(clips[0].start_sec.is_nan());
+    }
+
+    #[test]
+    fn nudge_bad_index_is_false_and_untouched() {
+        let mut clips = vec![clip(2.0, 4.0, 1.0)];
+        let before = clips.clone();
+        assert!(!nudge_clip(&mut clips, 1, 1.0));
+        assert!(!nudge_clip(&mut clips, usize::MAX, -1.0));
+        assert_eq!(clips, before);
+        let mut empty: Vec<TimelineClip> = Vec::new();
+        assert!(!nudge_clip(&mut empty, 0, 1.0));
+    }
+
+    #[test]
+    fn nudge_non_finite_delta_is_false_and_untouched() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut clips = vec![clip(2.0, 4.0, 1.0)];
+            let before = clips.clone();
+            assert!(!nudge_clip(&mut clips, 0, bad), "delta {bad}");
+            assert_eq!(clips, before, "delta {bad}");
+        }
+    }
+
+    #[test]
+    fn nudge_sanitizes_stored_start_for_non_zero_delta() {
+        // Direct field writes bypass TimelineClip::new's
+        // sanitizing; a real nudge treats them as 0.0.
+        let mut clips = vec![clip(2.0, 4.0, 1.0)];
+        clips[0].start_sec = f32::NAN;
+        assert!(nudge_clip(&mut clips, 0, 1.0));
+        approx(clips[0].start_sec, 1.0);
+
+        let mut clips = vec![clip(2.0, 4.0, 1.0)];
+        clips[0].start_sec = -3.0;
+        assert!(nudge_clip(&mut clips, 0, 1.0));
+        approx(clips[0].start_sec, 1.0);
+
+        let mut clips = vec![clip(2.0, 4.0, 1.0)];
+        clips[0].start_sec = f32::INFINITY;
+        assert!(nudge_clip(&mut clips, 0, -1.0));
+        assert_eq!(clips[0].start_sec, 0.0);
+    }
+
+    #[test]
+    fn nudge_only_moves_addressed_clip() {
+        let mut clips = vec![clip(0.0, 2.0, 1.0), clip(3.0, 2.0, 1.0)];
+        let other = clips[0].clone();
+        assert!(nudge_clip(&mut clips, 1, 0.25));
+        approx(clips[1].start_sec, 3.25);
+        assert_eq!(clips[0], other);
+    }
+
+    // --- nudge_selected -----------------------------------------------------
+
+    #[test]
+    fn nudge_selected_none_is_false_no_op() {
+        let mut clips = vec![clip(2.0, 4.0, 1.0)];
+        let before = clips.clone();
+        assert!(!nudge_selected(&mut clips, None, 1.0));
+        assert!(!nudge_selected(&mut clips, None, 0.0));
+        assert!(!nudge_selected(&mut clips, None, f32::NAN));
+        assert_eq!(clips, before);
+    }
+
+    #[test]
+    fn nudge_selected_delegates_to_clip() {
+        let mut clips = vec![clip(0.0, 2.0, 1.0), clip(3.0, 2.0, 1.0)];
+        assert!(nudge_selected(&mut clips, Some(1), -1.0));
+        approx(clips[1].start_sec, 2.0);
+        approx(clips[0].start_sec, 0.0);
+        // Zero delta on a valid selection is the true no-op.
+        assert!(nudge_selected(&mut clips, Some(1), 0.0));
+        approx(clips[1].start_sec, 2.0);
+        // Bad index / bad delta stay false through the delegate.
+        assert!(!nudge_selected(&mut clips, Some(9), 1.0));
+        assert!(!nudge_selected(&mut clips, Some(0), f32::INFINITY));
+        approx(clips[0].start_sec, 0.0);
+    }
+
+    // --- rate_stretch_clip ---------------------------------------------------
+
+    #[test]
+    fn rate_stretch_to_double_speed_halves_duration() {
+        let mut clips = vec![clip(2.0, 10.0, 1.0)];
+        assert!(rate_stretch_clip(&mut clips, 0, 2.0));
+        approx(clips[0].duration_sec, 5.0);
+        assert_eq!(clips[0].speed_rate, 2.0);
+        // Start is the anchor; source length preserved (10s).
+        approx(clips[0].start_sec, 2.0);
+        approx(clips[0].duration_sec * clips[0].speed_rate, 10.0);
+    }
+
+    #[test]
+    fn rate_stretch_from_double_to_half_speed_quadruples_duration() {
+        // 5s at 2x = 10s of source; at 0.5x it occupies 20s.
+        let mut clips = vec![clip(0.0, 5.0, 2.0)];
+        assert!(rate_stretch_clip(&mut clips, 0, 0.5));
+        approx(clips[0].duration_sec, 20.0);
+        assert_eq!(clips[0].speed_rate, 0.5);
+        approx(clips[0].duration_sec * clips[0].speed_rate, 10.0);
+    }
+
+    #[test]
+    fn rate_stretch_same_rate_is_identity() {
+        let mut clips = vec![clip(1.0, 10.0, 2.0)];
+        assert!(rate_stretch_clip(&mut clips, 0, 2.0));
+        approx(clips[0].duration_sec, 10.0);
+        assert_eq!(clips[0].speed_rate, 2.0);
+        approx(clips[0].start_sec, 1.0);
+    }
+
+    #[test]
+    fn rate_stretch_clamps_rate_into_range() {
+        // 100 clamps to the 4x maximum.
+        let mut clips = vec![clip(0.0, 10.0, 1.0)];
+        assert!(rate_stretch_clip(&mut clips, 0, 100.0));
+        assert_eq!(clips[0].speed_rate, 4.0);
+        approx(clips[0].duration_sec, 2.5);
+
+        // 0 clamps to the 0.1x minimum.
+        let mut clips = vec![clip(0.0, 10.0, 1.0)];
+        assert!(rate_stretch_clip(&mut clips, 0, 0.0));
+        assert_eq!(clips[0].speed_rate, 0.1);
+        approx(clips[0].duration_sec, 100.0);
+    }
+
+    #[test]
+    fn rate_stretch_non_finite_new_rate_becomes_normal_speed() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            // 5s at 2x stretched to a non-finite rate -> 1.0x:
+            // the full 10s of source at normal speed.
+            let mut clips = vec![clip(0.0, 5.0, 2.0)];
+            assert!(rate_stretch_clip(&mut clips, 0, bad), "rate {bad}");
+            assert_eq!(clips[0].speed_rate, 1.0, "rate {bad}");
+            approx(clips[0].duration_sec, 10.0);
+        }
+    }
+
+    #[test]
+    fn rate_stretch_uses_sanitized_old_rate() {
+        // Direct field writes bypass with_speed_rate's clamping;
+        // the old rate is still read clamped/sanitized.
+        let mut clips = vec![clip(0.0, 10.0, 1.0)];
+        clips[0].speed_rate = 100.0; // behaves as 4x
+        assert!(rate_stretch_clip(&mut clips, 0, 1.0));
+        approx(clips[0].duration_sec, 40.0);
+        assert_eq!(clips[0].speed_rate, 1.0);
+
+        let mut clips = vec![clip(0.0, 10.0, 1.0)];
+        clips[0].speed_rate = f32::NAN; // behaves as 1x
+        assert!(rate_stretch_clip(&mut clips, 0, 2.0));
+        approx(clips[0].duration_sec, 5.0);
+        assert_eq!(clips[0].speed_rate, 2.0);
+
+        // A broken stored duration counts as 0 and stays 0,
+        // while the rate is still applied.
+        let mut clips = vec![clip(0.0, 10.0, 1.0)];
+        clips[0].duration_sec = f32::NAN;
+        assert!(rate_stretch_clip(&mut clips, 0, 2.0));
+        assert_eq!(clips[0].duration_sec, 0.0);
+        assert_eq!(clips[0].speed_rate, 2.0);
+    }
+
+    #[test]
+    fn rate_stretch_bad_index_is_false_and_untouched() {
+        let mut clips = vec![clip(0.0, 10.0, 1.0), clip(12.0, 3.0, 2.0)];
+        let before = clips.clone();
+        assert!(!rate_stretch_clip(&mut clips, 2, 2.0));
+        assert!(!rate_stretch_clip(&mut clips, usize::MAX, 0.5));
+        assert_eq!(clips, before);
+        let mut empty: Vec<TimelineClip> = Vec::new();
+        assert!(!rate_stretch_clip(&mut empty, 0, 2.0));
+    }
+
+    #[test]
+    fn rate_stretch_only_changes_addressed_clip() {
+        let mut clips = vec![clip(0.0, 10.0, 1.0), clip(12.0, 3.0, 2.0)];
+        let other = clips[0].clone();
+        assert!(rate_stretch_clip(&mut clips, 1, 1.0));
+        // 3s at 2x -> 6s at 1x; the neighbour is untouched
+        // (no ripple in this kernel).
+        approx(clips[1].duration_sec, 6.0);
+        assert_eq!(clips[1].speed_rate, 1.0);
+        approx(clips[1].start_sec, 12.0);
+        assert_eq!(clips[0], other);
+    }
+
+    // --- rate_stretch_selected ----------------------------------------------
+
+    #[test]
+    fn rate_stretch_selected_none_is_false_no_op() {
+        let mut clips = vec![clip(0.0, 10.0, 1.0)];
+        let before = clips.clone();
+        assert!(!rate_stretch_selected(&mut clips, None, 2.0));
+        assert!(!rate_stretch_selected(&mut clips, None, f64::NAN));
+        assert_eq!(clips, before);
+    }
+
+    #[test]
+    fn rate_stretch_selected_delegates_to_clip() {
+        let mut clips = vec![clip(0.0, 10.0, 1.0), clip(12.0, 5.0, 2.0)];
+        assert!(rate_stretch_selected(&mut clips, Some(1), 0.5));
+        approx(clips[1].duration_sec, 20.0);
+        assert_eq!(clips[1].speed_rate, 0.5);
+        approx(clips[0].duration_sec, 10.0);
+        assert_eq!(clips[0].speed_rate, 1.0);
+
+        // Non-finite rate through the delegate -> 1.0x.
+        assert!(rate_stretch_selected(&mut clips, Some(0), f64::INFINITY));
+        assert_eq!(clips[0].speed_rate, 1.0);
+        approx(clips[0].duration_sec, 10.0);
+
+        // Bad index stays false and untouched.
+        let before = clips.clone();
+        assert!(!rate_stretch_selected(&mut clips, Some(7), 2.0));
+        assert_eq!(clips, before);
+    }
+
+    // --- T670: roll / slip / slide -----------------------------------------
+
+    fn clip_on(track: usize, start_sec: f32, duration_sec: f32) -> TimelineClip {
+        let mut value = clip(start_sec, duration_sec, 1.0);
+        value.track = track;
+        value
+    }
+
+    // --- roll_clip / roll_selected ------------------------------------------
+
+    #[test]
+    fn roll_clip_moves_shared_edge_both_ways_and_preserves_outer_span() {
+        // P 0..2, L 2..6, R 6..9, S 9..12 on track 0.
+        let mut clips = vec![
+            clip_on(0, 0.0, 2.0),
+            clip_on(0, 2.0, 4.0),
+            clip_on(0, 6.0, 3.0),
+            clip_on(0, 9.0, 3.0),
+        ];
+        let preceding = clips[0].clone();
+        let trailing = clips[3].clone();
+        assert!(roll_clip(&mut clips, 1, 1.5));
+        approx(clips[1].duration_sec, 5.5);
+        approx(clips[2].start_sec, 7.5);
+        approx(clips[2].duration_sec, 1.5);
+        approx(clips[2].end_sec(), 9.0);
+        // Clips outside the rolled pair are untouched.
+        assert_eq!(clips[0], preceding);
+        assert_eq!(clips[3], trailing);
+
+        let mut clips = vec![clip_on(0, 0.0, 4.0), clip_on(0, 4.0, 3.0)];
+        assert!(roll_clip(&mut clips, 0, -1.0));
+        approx(clips[0].duration_sec, 3.0);
+        approx(clips[1].start_sec, 3.0);
+        approx(clips[1].duration_sec, 4.0);
+        approx(clips[1].end_sec(), 7.0);
+    }
+
+    #[test]
+    fn roll_clip_clamps_to_trim_floors_and_zero_delta_is_true() {
+        // Right floor bounds a rightward roll: applied = 3 - 0.1 = 2.9.
+        let mut clips = vec![clip_on(0, 0.0, 4.0), clip_on(0, 4.0, 3.0)];
+        assert!(roll_clip(&mut clips, 0, 100.0));
+        approx(clips[0].duration_sec, 6.9);
+        approx(clips[1].start_sec, 6.9);
+        approx(clips[1].duration_sec, 0.1);
+
+        // Left floor bounds a leftward roll: applied = -(4 - 0.1) = -3.9.
+        let mut clips = vec![clip_on(0, 0.0, 4.0), clip_on(0, 4.0, 3.0)];
+        assert!(roll_clip(&mut clips, 0, -100.0));
+        approx(clips[0].duration_sec, 0.1);
+        approx(clips[1].start_sec, 0.1);
+        approx(clips[1].duration_sec, 6.9);
+
+        // Zero delta on a valid pair applies and returns true.
+        let mut clips = vec![clip_on(0, 0.0, 4.0), clip_on(0, 4.0, 3.0)];
+        let before = clips.clone();
+        assert!(roll_clip(&mut clips, 0, 0.0));
+        assert_eq!(clips, before);
+    }
+
+    #[test]
+    fn roll_clip_false_on_bad_index_no_pair_gap_or_cross_track() {
+        let mut clips = vec![clip_on(0, 0.0, 4.0), clip_on(0, 4.0, 3.0)];
+        let before = clips.clone();
+        assert!(!roll_clip(&mut clips, 2, 1.0));
+        assert!(!roll_clip(&mut clips, usize::MAX, 1.0));
+        assert_eq!(clips, before);
+
+        let mut lone = vec![clip_on(0, 0.0, 2.0)];
+        assert!(!roll_clip(&mut lone, 0, 1.0));
+
+        // A gap at the cut is not a shared edge.
+        let mut gapped = vec![clip_on(0, 0.0, 2.0), clip_on(0, 3.0, 2.0)];
+        let before = gapped.clone();
+        assert!(!roll_clip(&mut gapped, 0, 1.0));
+        assert_eq!(gapped, before);
+
+        // A touching clip on another track does not count.
+        let mut cross_track = vec![clip_on(0, 0.0, 2.0), clip_on(1, 2.0, 2.0)];
+        assert!(!roll_clip(&mut cross_track, 0, 1.0));
+
+        let mut empty: Vec<TimelineClip> = Vec::new();
+        assert!(!roll_clip(&mut empty, 0, 1.0));
+    }
+
+    #[test]
+    fn roll_clip_non_finite_delta_is_false_and_untouched() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut clips = vec![clip_on(0, 0.0, 4.0), clip_on(0, 4.0, 3.0)];
+            let before = clips.clone();
+            assert!(!roll_clip(&mut clips, 0, bad), "delta {bad}");
+            assert_eq!(clips, before, "delta {bad}");
+        }
+    }
+
+    #[test]
+    fn roll_selected_none_is_false_and_delegates_to_left_clip() {
+        let mut clips = vec![clip_on(0, 0.0, 4.0), clip_on(0, 4.0, 3.0)];
+        let before = clips.clone();
+        assert!(!roll_selected(&mut clips, None, 1.0));
+        assert_eq!(clips, before);
+
+        assert!(roll_selected(&mut clips, Some(0), 1.0));
+        approx(clips[0].duration_sec, 5.0);
+        approx(clips[1].start_sec, 5.0);
+
+        // Selection is the left clip: selecting the right clip (no
+        // following pair) is false, as is a bad index.
+        let before = clips.clone();
+        assert!(!roll_selected(&mut clips, Some(1), 1.0));
+        assert!(!roll_selected(&mut clips, Some(9), 1.0));
+        assert_eq!(clips, before);
+    }
+
+    // --- slip_clip / slip_selected --------------------------------------------
+
+    #[test]
+    fn slip_clip_moves_offset_only_and_leaves_every_clip_untouched() {
+        let mut clips = vec![clip_on(0, 2.0, 3.0), clip_on(1, 2.0, 3.0)];
+        let before = clips.clone();
+        let mut slip = SlipState::default();
+        assert!(slip_clip(&mut clips, 0, &mut slip, 2.0, 5.0, 5.0));
+        approx(slip.offset_sec, 2.0);
+        // Start/duration neutral by construction: no clip changed,
+        // on this track or any other.
+        assert_eq!(clips, before);
+        // The offset applies equally to both base source points.
+        approx(slip.source_in_sec(10.0), 12.0);
+        approx(slip.source_out_sec(13.0), 15.0);
+
+        // Slipping back earlier than the base window.
+        assert!(slip_clip(&mut clips, 0, &mut slip, -3.0, 5.0, 5.0));
+        approx(slip.offset_sec, -1.0);
+        assert_eq!(clips, before);
+    }
+
+    #[test]
+    fn slip_clip_clamps_to_headrooms() {
+        let mut clips = vec![clip_on(0, 0.0, 3.0)];
+        let mut slip = SlipState::new(2.0);
+        assert!(slip_clip(&mut clips, 0, &mut slip, 100.0, 5.0, 3.0));
+        approx(slip.offset_sec, 3.0);
+        assert!(slip_clip(&mut clips, 0, &mut slip, -100.0, 5.0, 3.0));
+        approx(slip.offset_sec, -5.0);
+
+        // Infinite headroom is unbounded; invalid headrooms are zero room.
+        let mut slip = SlipState::new(2.0);
+        assert!(slip_clip(&mut clips, 0, &mut slip, 1000.0, f32::INFINITY, f32::INFINITY));
+        approx(slip.offset_sec, 1002.0);
+        let mut slip = SlipState::default();
+        assert!(slip_clip(&mut clips, 0, &mut slip, 1.0, f32::NAN, -1.0));
+        approx(slip.offset_sec, 0.0);
+
+        // Zero delta still re-clamps an out-of-range stored offset.
+        let mut slip = SlipState::new(10.0);
+        assert!(slip_clip(&mut clips, 0, &mut slip, 0.0, 5.0, 3.0));
+        approx(slip.offset_sec, 3.0);
+    }
+
+    #[test]
+    fn slip_clip_false_on_bad_index_or_non_finite_and_untouched() {
+        let mut clips = vec![clip_on(0, 0.0, 3.0)];
+        let before = clips.clone();
+        let mut slip = SlipState::new(1.5);
+        assert!(!slip_clip(&mut clips, 9, &mut slip, 1.0, 5.0, 5.0));
+        assert!(!slip_clip(&mut clips, usize::MAX, &mut slip, 1.0, 5.0, 5.0));
+        approx(slip.offset_sec, 1.5);
+        assert_eq!(clips, before);
+
+        let mut empty: Vec<TimelineClip> = Vec::new();
+        assert!(!slip_clip(&mut empty, 0, &mut slip, 1.0, 5.0, 5.0));
+        approx(slip.offset_sec, 1.5);
+
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(!slip_clip(&mut clips, 0, &mut slip, bad, 5.0, 5.0), "delta {bad}");
+            approx(slip.offset_sec, 1.5);
+            assert_eq!(clips, before, "delta {bad}");
+        }
+    }
+
+    #[test]
+    fn slip_selected_none_is_false_and_delegates() {
+        let mut clips = vec![clip_on(0, 0.0, 3.0), clip_on(0, 3.0, 2.0)];
+        let before = clips.clone();
+        let mut slip = SlipState::new(1.0);
+        assert!(!slip_selected(&mut clips, None, &mut slip, 1.0, 5.0, 5.0));
+        approx(slip.offset_sec, 1.0);
+        assert_eq!(clips, before);
+
+        assert!(slip_selected(&mut clips, Some(1), &mut slip, 1.0, 5.0, 5.0));
+        approx(slip.offset_sec, 2.0);
+        assert_eq!(clips, before);
+
+        assert!(!slip_selected(&mut clips, Some(9), &mut slip, 1.0, 5.0, 5.0));
+        approx(slip.offset_sec, 2.0);
+    }
+
+    // --- slide_clip (web slide) / slide_selected ------------------------------
+
+    #[test]
+    fn slide_clip_moves_subject_and_resizes_both_neighbours() {
+        // P 0..2, S 2..5, N 5..9, F 9..11 on track 0; X on track 1.
+        let mut clips = vec![
+            clip_on(0, 0.0, 2.0),
+            clip_on(0, 2.0, 3.0),
+            clip_on(0, 5.0, 4.0),
+            clip_on(0, 9.0, 2.0),
+            clip_on(1, 2.0, 3.0),
+        ];
+        let trailing = clips[3].clone();
+        let other_track = clips[4].clone();
+        assert!(slide_clip(&mut clips, 1, 1.0));
+        approx(clips[0].duration_sec, 3.0);
+        approx(clips[1].start_sec, 3.0);
+        approx(clips[1].duration_sec, 3.0);
+        approx(clips[2].start_sec, 6.0);
+        approx(clips[2].duration_sec, 3.0);
+        approx(clips[2].end_sec(), 9.0);
+        // Beyond the neighbours, and on other tracks: untouched.
+        assert_eq!(clips[3], trailing);
+        assert_eq!(clips[4], other_track);
+
+        let mut clips = vec![clip_on(0, 0.0, 2.0), clip_on(0, 2.0, 3.0), clip_on(0, 5.0, 4.0)];
+        assert!(slide_clip(&mut clips, 1, -0.5));
+        approx(clips[0].duration_sec, 1.5);
+        approx(clips[1].start_sec, 1.5);
+        approx(clips[1].duration_sec, 3.0);
+        approx(clips[2].start_sec, 4.5);
+        approx(clips[2].duration_sec, 4.5);
+    }
+
+    #[test]
+    fn slide_clip_clamps_to_neighbour_floors_and_zero_delta_is_true() {
+        // P 0..2, S 2..5, N 5..9. Right: applied = 4 - 0.1 = 3.9.
+        let mut clips = vec![clip_on(0, 0.0, 2.0), clip_on(0, 2.0, 3.0), clip_on(0, 5.0, 4.0)];
+        assert!(slide_clip(&mut clips, 1, 100.0));
+        approx(clips[0].duration_sec, 5.9);
+        approx(clips[1].start_sec, 5.9);
+        approx(clips[2].start_sec, 8.9);
+        approx(clips[2].duration_sec, 0.1);
+
+        // Left: applied = -(2 - 0.1) = -1.9.
+        let mut clips = vec![clip_on(0, 0.0, 2.0), clip_on(0, 2.0, 3.0), clip_on(0, 5.0, 4.0)];
+        assert!(slide_clip(&mut clips, 1, -100.0));
+        approx(clips[0].duration_sec, 0.1);
+        approx(clips[1].start_sec, 0.1);
+        approx(clips[2].start_sec, 3.1);
+        approx(clips[2].duration_sec, 5.9);
+
+        let mut clips = vec![clip_on(0, 0.0, 2.0), clip_on(0, 2.0, 3.0), clip_on(0, 5.0, 4.0)];
+        let before = clips.clone();
+        assert!(slide_clip(&mut clips, 1, 0.0));
+        assert_eq!(clips, before);
+    }
+
+    #[test]
+    fn slide_clip_requires_adjacent_neighbours_on_both_sides() {
+        let base = vec![clip_on(0, 0.0, 2.0), clip_on(0, 2.0, 3.0), clip_on(0, 5.0, 4.0)];
+        let mut clips = base.clone();
+        assert!(!slide_clip(&mut clips, 0, 1.0));
+        assert!(!slide_clip(&mut clips, 2, 1.0));
+        assert!(!slide_clip(&mut clips, 9, 1.0));
+        assert_eq!(clips, base);
+
+        // A gap on either side breaks the slide.
+        let mut gap_after = vec![clip_on(0, 0.0, 2.0), clip_on(0, 2.0, 3.0), clip_on(0, 6.0, 4.0)];
+        let before = gap_after.clone();
+        assert!(!slide_clip(&mut gap_after, 1, 1.0));
+        assert_eq!(gap_after, before);
+        let mut gap_before = vec![clip_on(0, 0.0, 1.0), clip_on(0, 2.0, 3.0), clip_on(0, 5.0, 4.0)];
+        assert!(!slide_clip(&mut gap_before, 1, 1.0));
+
+        // A previous clip only on another track does not count.
+        let mut cross_track = vec![
+            clip_on(1, 0.0, 2.0),
+            clip_on(0, 2.0, 3.0),
+            clip_on(0, 5.0, 4.0),
+        ];
+        assert!(!slide_clip(&mut cross_track, 1, 1.0));
+
+        let mut empty: Vec<TimelineClip> = Vec::new();
+        assert!(!slide_clip(&mut empty, 0, 1.0));
+    }
+
+    #[test]
+    fn slide_clip_non_finite_delta_is_false_and_untouched() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut clips = vec![clip_on(0, 0.0, 2.0), clip_on(0, 2.0, 3.0), clip_on(0, 5.0, 4.0)];
+            let before = clips.clone();
+            assert!(!slide_clip(&mut clips, 1, bad), "delta {bad}");
+            assert_eq!(clips, before, "delta {bad}");
+        }
+    }
+
+    #[test]
+    fn slide_selected_none_is_false_and_delegates() {
+        let mut clips = vec![clip_on(0, 0.0, 2.0), clip_on(0, 2.0, 3.0), clip_on(0, 5.0, 4.0)];
+        let before = clips.clone();
+        assert!(!slide_selected(&mut clips, None, 1.0));
+        assert_eq!(clips, before);
+
+        assert!(slide_selected(&mut clips, Some(1), 1.0));
+        approx(clips[1].start_sec, 3.0);
+
+        let before = clips.clone();
+        assert!(!slide_selected(&mut clips, Some(9), 1.0));
+        assert!(!slide_selected(&mut clips, Some(0), 1.0));
+        assert_eq!(clips, before);
+    }
+
+    // --- slide_with_followers (brief's follower-shift) ------------------------
+
+    #[test]
+    fn slide_with_followers_shifts_subject_and_following_same_track() {
+        // Slice order is scrambled on purpose: following is temporal.
+        // P 0..2, S 2..5, gap, F 6..8, gap, F2 10..11 (track 0); X track 1.
+        let mut clips = vec![
+            clip_on(0, 10.0, 1.0),
+            clip_on(0, 0.0, 2.0),
+            clip_on(1, 2.0, 3.0),
+            clip_on(0, 2.0, 3.0),
+            clip_on(0, 6.0, 2.0),
+        ];
+        let preceding = clips[1].clone();
+        let other_track = clips[2].clone();
+        assert!(slide_with_followers(&mut clips, 3, 1.5));
+        approx(clips[3].start_sec, 3.5);
+        approx(clips[4].start_sec, 7.5);
+        approx(clips[0].start_sec, 11.5);
+        // Durations and gaps preserved; preceding/other-track untouched.
+        approx(clips[3].duration_sec, 3.0);
+        approx(clips[4].duration_sec, 2.0);
+        approx(clips[0].duration_sec, 1.0);
+        assert_eq!(clips[1], preceding);
+        assert_eq!(clips[2], other_track);
+
+        let mut clips = vec![clip_on(0, 0.0, 2.0), clip_on(0, 2.0, 3.0), clip_on(0, 6.0, 2.0)];
+        assert!(slide_with_followers(&mut clips, 1, -1.0));
+        approx(clips[1].start_sec, 1.0);
+        approx(clips[2].start_sec, 5.0);
+        approx(clips[0].start_sec, 0.0);
+    }
+
+    #[test]
+    fn slide_with_followers_clamps_at_zero_by_applied_delta() {
+        // Subject at 1..4, follower 4..6: delta -5 applies only -1,
+        // so the follower shifts by -1 (to 3), not by -5.
+        let mut clips = vec![clip_on(0, 0.0, 1.0), clip_on(0, 1.0, 3.0), clip_on(0, 4.0, 2.0)];
+        let preceding = clips[0].clone();
+        assert!(slide_with_followers(&mut clips, 1, -5.0));
+        approx(clips[1].start_sec, 0.0);
+        approx(clips[2].start_sec, 3.0);
+        approx(clips[1].duration_sec, 3.0);
+        approx(clips[2].duration_sec, 2.0);
+        assert_eq!(clips[0], preceding);
+
+        // Already at zero, sliding left clamps to a zero applied
+        // delta: true, and nothing moves.
+        let mut clips = vec![clip_on(0, 0.0, 2.0), clip_on(0, 2.0, 2.0)];
+        let before = clips.clone();
+        assert!(slide_with_followers(&mut clips, 0, -1.0));
+        assert_eq!(clips, before);
+    }
+
+    #[test]
+    fn slide_with_followers_zero_delta_is_verbatim_no_op() {
+        let mut clips = vec![clip_on(0, 2.0, 3.0), clip_on(0, 5.0, 2.0)];
+        let before = clips.clone();
+        assert!(slide_with_followers(&mut clips, 0, 0.0));
+        assert_eq!(clips, before);
+        // Verbatim even for an unsanitised stored start.
+        clips[0].start_sec = f32::NAN;
+        assert!(slide_with_followers(&mut clips, 0, 0.0));
+        assert!(clips[0].start_sec.is_nan());
+    }
+
+    #[test]
+    fn slide_with_followers_false_on_bad_index_or_non_finite() {
+        let mut clips = vec![clip_on(0, 2.0, 3.0), clip_on(0, 5.0, 2.0)];
+        let before = clips.clone();
+        assert!(!slide_with_followers(&mut clips, 2, 1.0));
+        assert!(!slide_with_followers(&mut clips, usize::MAX, 1.0));
+        assert_eq!(clips, before);
+
+        let mut empty: Vec<TimelineClip> = Vec::new();
+        assert!(!slide_with_followers(&mut empty, 0, 1.0));
+
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut clips = vec![clip_on(0, 2.0, 3.0), clip_on(0, 5.0, 2.0)];
+            let before = clips.clone();
+            assert!(!slide_with_followers(&mut clips, 0, bad), "delta {bad}");
+            assert_eq!(clips, before, "delta {bad}");
+        }
+    }
+
+    #[test]
+    fn slide_with_followers_selected_none_is_false_and_delegates() {
+        let mut clips = vec![clip_on(0, 2.0, 3.0), clip_on(0, 5.0, 2.0)];
+        let before = clips.clone();
+        assert!(!slide_with_followers_selected(&mut clips, None, 1.0));
+        assert_eq!(clips, before);
+
+        assert!(slide_with_followers_selected(&mut clips, Some(0), 1.0));
+        approx(clips[0].start_sec, 3.0);
+        approx(clips[1].start_sec, 6.0);
+
+        assert!(!slide_with_followers_selected(&mut clips, Some(9), 1.0));
+        assert!(!slide_with_followers_selected(&mut clips, Some(0), f32::NAN));
+    }
+}

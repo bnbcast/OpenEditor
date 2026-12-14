@@ -32,9 +32,12 @@
 //! ```
 //!
 //! Times are `f64` seconds throughout, matching `model::Subtitle` and
-//! `preview::TransportState`. New cues span [`DEFAULT_CUE_DURATION_SEC`]
-//! (3s) from the playhead, with the end clamped to the next cue's start so
-//! the new cue never overlaps it (see [`clamped_end_sec`]).
+//! `preview::TransportState`. New caption cues span
+//! [`DEFAULT_CUE_DURATION_SEC`] (**3.0s** — this module's caption-cue
+//! default) from the playhead, with the end clamped to the next cue's
+//! start so the new cue never overlaps it (see [`clamped_end_sec`]). This
+//! 3.0s caption default is distinct from the text-clip/title default of
+//! 5.0s (`crate::text_clip::DEFAULT_DURATION_SEC` in `text_clip.rs`).
 //!
 //! Pure export builders ([`build_srt`] / [`build_vtt`]) render a cue slice
 //! as SRT (`HH:MM:SS,mmm`) / WebVTT (`HH:MM:SS.mmm`) documents; saving
@@ -48,11 +51,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::model;
 
-/// Duration (seconds) of a cue created at the playhead.
+/// Default duration (seconds) of a newly created caption cue: **3.0s**.
+///
+/// This is the caption-cue default only — [`clamped_end_sec`] uses it for
+/// add-at-playhead cues (subject to next-cue clamping). It is distinct
+/// from the text-clip/title default of 5.0s
+/// (`crate::text_clip::DEFAULT_DURATION_SEC` in `text_clip.rs`); do not
+/// assume parity from similarly named constants across modules. There is
+/// intentionally no `DEFAULT_DURATION_SEC` alias in this module: that name
+/// in `text_clip.rs` means 5.0s, so re-exporting it here for 3.0s would
+/// invite the wrong import.
 pub const DEFAULT_CUE_DURATION_SEC: f64 = 3.0;
-
-/// Alias matching the naming in `text_clip.rs`.
-pub const DEFAULT_DURATION_SEC: f64 = DEFAULT_CUE_DURATION_SEC;
 
 /// Text used for a cue added from the panel when the draft field is blank.
 pub const DEFAULT_NEW_CUE_TEXT: &str = "New caption";
@@ -286,6 +295,27 @@ pub fn sort_cues(cues: &mut [CaptionCueView]) {
     });
 }
 
+/// Stable-sort permutation of `cues` by `start_sec`, using the same
+/// comparator as [`sort_cues`]: `order[new_index]` is the old index now at
+/// `new_index`. Lets callers track a specific cue (by old index, not by
+/// value equality, so identical duplicates stay distinct) across a sort.
+fn sorted_order(cues: &[CaptionCueView]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..cues.len()).collect();
+    order.sort_by(|&a, &b| {
+        cues[a]
+            .start_sec
+            .partial_cmp(&cues[b].start_sec)
+            .unwrap_or(Ordering::Equal)
+    });
+    order
+}
+
+/// Reorder `cues` according to a [`sorted_order`] permutation.
+fn apply_order(cues: &mut Vec<CaptionCueView>, order: &[usize]) {
+    let old = std::mem::take(cues);
+    *cues = order.iter().map(|&idx| old[idx].clone()).collect();
+}
+
 /// Add-at-playhead workflow entry point: create a cue at the playhead via
 /// [`make_caption_at_playhead`] (end clamped to the next cue), insert it
 /// into `cues` keeping the list sorted by start, and return it.
@@ -401,6 +431,13 @@ pub fn build_srt(cues: &[CaptionCueView]) -> String {
             let body = collapse_blank_lines(&cue.text);
             let body = match &cue.speaker {
                 Some(speaker) if !speaker.trim().is_empty() => {
+                    // Sanitize like the VTT path: trim padding and replace
+                    // CR/LF with spaces so a newline (e.g. "\n\n") in the
+                    // speaker name cannot break the SRT block.
+                    let speaker = speaker
+                        .trim()
+                        .replace('\r', " ")
+                        .replace('\n', " ");
                     format!("{speaker}: {body}")
                 }
                 _ => body,
@@ -501,8 +538,11 @@ impl CaptionStylePreset {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct CaptionsPanelState {
     pub cues: Vec<CaptionCueView>,
-    /// Index into `cues` of the selected cue, if any (always in bounds
-    /// after every mutating method on this type).
+    /// Index into `cues` of the selected cue, if any. Mutating methods on
+    /// this type keep it in bounds (it follows the cue across sorts and is
+    /// clamped/cleared on delete), but because the fields are `pub` direct
+    /// external mutation of `cues`/`selected` can leave it stale — accessors
+    /// guard with `.get()`/bounds checks.
     pub selected: Option<usize>,
     pub style_preset: CaptionStylePreset,
     /// Draft text for the next added cue; blank falls back to
@@ -567,25 +607,39 @@ impl CaptionsPanelState {
 
     /// Add a cue at the playhead using `draft_text` (or
     /// [`DEFAULT_NEW_CUE_TEXT`] when blank), end clamped to the next cue
-    /// via [`add_caption_at_playhead`]; the new cue becomes the selection
-    /// and the draft is cleared. Returns the new cue.
+    /// via [`make_caption_at_playhead`]; the new cue becomes the selection
+    /// and the draft is cleared. Returns the new cue. The selection tracks
+    /// the inserted cue by its pre-sort index (not by value equality), so a
+    /// duplicate of an existing cue selects the new copy, not the first
+    /// equal one.
     pub fn add_caption_at_playhead(&mut self, playhead_sec: f64) -> CaptionCueView {
         let text = if self.draft_text.trim().is_empty() {
             DEFAULT_NEW_CUE_TEXT.to_string()
         } else {
             self.draft_text.clone()
         };
-        let cue = add_caption_at_playhead(&mut self.cues, playhead_sec, text);
+        let cue = make_caption_at_playhead(playhead_sec, text, &self.cues);
+        self.cues.push(cue.clone());
+        let inserted_idx = self.cues.len() - 1;
+        let order = sorted_order(&self.cues);
+        self.selected = order.iter().position(|&idx| idx == inserted_idx);
+        apply_order(&mut self.cues, &order);
         self.draft_text.clear();
-        self.selected = self.cues.iter().position(|existing| existing == &cue);
         cue
     }
 
     /// Delete the selected cue and return it (`None` when nothing valid is
-    /// selected). Selection moves to the cue that took the deleted cue's
-    /// index, or to the new last cue, or `None` when the list is empty.
+    /// selected; a stale out-of-bounds selection is cleared in that case).
+    /// Selection moves to the cue that took the deleted cue's index, or to
+    /// the new last cue, or `None` when the list is empty.
     pub fn delete_selected(&mut self) -> Option<CaptionCueView> {
-        let idx = self.selected.filter(|idx| *idx < self.cues.len())?;
+        let idx = match self.selected.filter(|idx| *idx < self.cues.len()) {
+            Some(idx) => idx,
+            None => {
+                self.selected = None;
+                return None;
+            }
+        };
         let removed = delete_cue(&mut self.cues, idx)?;
         self.selected = if self.cues.is_empty() {
             None
@@ -597,15 +651,15 @@ impl CaptionsPanelState {
         Some(removed)
     }
 
-    /// Sort the cue list by start (see [`sort_cues`]) and drop a stale
-    /// selection if it fell out of bounds.
+    /// Sort the cue list by start (see [`sort_cues`]). The selection follows
+    /// the selected cue to its new index (tracked by pre-sort index, so
+    /// identical duplicates stay distinct); a stale out-of-bounds selection
+    /// is cleared.
     pub fn sort_cues(&mut self) {
-        sort_cues(&mut self.cues);
-        if let Some(idx) = self.selected {
-            if idx >= self.cues.len() {
-                self.selected = None;
-            }
-        }
+        let selected = self.selected.filter(|idx| *idx < self.cues.len());
+        let order = sorted_order(&self.cues);
+        self.selected = selected.and_then(|idx| order.iter().position(|&i| i == idx));
+        apply_order(&mut self.cues, &order);
     }
 
     /// Render the panel into `ui`; see [`render_captions_panel`].
@@ -885,6 +939,29 @@ mod tests {
     }
 
     #[test]
+    fn state_add_at_playhead_duplicate_selects_new_cue_not_first_equal() {
+        // Existing cue identical to the one about to be added (same start,
+        // clamped end, text, speaker None). Searching by value equality
+        // (`position`) would select the old copy at 0; tracking the inserted
+        // cue's index through the sort must select the new copy at 1.
+        let mut state = CaptionsPanelState {
+            cues: vec![cue(0.0, 3.0, "dup")],
+            draft_text: "dup".to_string(),
+            ..CaptionsPanelState::default()
+        };
+        let added = state.add_caption_at_playhead(0.0);
+        assert_eq!(added, cue(0.0, 3.0, "dup"));
+        assert_eq!(state.cues.len(), 2);
+        assert_eq!(state.cues[0], added);
+        assert_eq!(state.cues[1], added);
+        assert_eq!(
+            state.selected,
+            Some(1),
+            "new duplicate cue is selected, not the first equal cue"
+        );
+    }
+
+    #[test]
     fn state_edit_and_delete_selected_adjust_selection() {
         let mut state = CaptionsPanelState {
             cues: vec![
@@ -915,6 +992,62 @@ mod tests {
         assert_eq!(state.selected, None);
         assert!(state.delete_selected().is_none());
         assert!(!state.update_selected_text("nope"));
+    }
+
+    #[test]
+    fn state_sort_cues_selection_follows_cue_to_new_index() {
+        // Selected cue "c" starts at index 0 in the unsorted list and must
+        // still be the selection after sorting moves it to index 2 (keeping
+        // the numeric index would silently point at "a").
+        let mut state = CaptionsPanelState {
+            cues: vec![
+                cue(10.0, 12.0, "c"),
+                cue(0.0, 2.0, "a"),
+                cue(5.0, 7.0, "b"),
+            ],
+            selected: Some(0),
+            ..CaptionsPanelState::default()
+        };
+        state.sort_cues();
+        assert_eq!(
+            state.cues.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
+            vec!["a", "b", "c"]
+        );
+        assert_eq!(state.selected, Some(2));
+        assert_eq!(state.selected_cue().map(|c| c.text.as_str()), Some("c"));
+
+        // A stale out-of-bounds selection (only reachable by pub-field
+        // mutation between calls) is cleared by sort, not kept.
+        state.selected = Some(99);
+        state.sort_cues();
+        assert_eq!(state.selected, None);
+        assert_eq!(state.cues.len(), 3);
+    }
+
+    #[test]
+    fn state_delete_selected_clears_stale_selection_and_clamps_last_cue() {
+        // Stale OOB selection: delete returns None and clears the selection
+        // instead of leaving it pointing past the end of the list.
+        let mut state = CaptionsPanelState {
+            cues: vec![cue(0.0, 2.0, "a"), cue(5.0, 7.0, "b")],
+            selected: Some(99),
+            ..CaptionsPanelState::default()
+        };
+        assert!(state.delete_selected().is_none());
+        assert_eq!(state.selected, None);
+        assert_eq!(state.cues.len(), 2, "nothing deleted");
+
+        // Deleting the last cue: selection clamps to the new last cue.
+        state.selected = Some(1);
+        let removed = state.delete_selected().expect("selected cue removed");
+        assert_eq!(removed.text, "b");
+        assert_eq!(state.selected, Some(0));
+        assert_eq!(state.selected_cue().map(|c| c.text.as_str()), Some("a"));
+
+        // Deleting the final remaining cue: selection clears to None.
+        assert!(state.delete_selected().is_some());
+        assert_eq!(state.selected, None);
+        assert!(state.cues.is_empty());
     }
 
     #[test]
@@ -1019,6 +1152,35 @@ mod tests {
              2\n00:00:01.500 --> 00:00:02.500\nhi\n\n\
              3\n00:00:03.000 --> 00:00:04.000\nanon\n"
         );
+    }
+
+    #[test]
+    fn build_srt_sanitizes_speaker_prefix_newlines_and_padding() {
+        let cues = vec![
+            CaptionCueView::new(
+                0.0,
+                1.0,
+                "hello",
+                Some("  Ada\nLovelace  ".to_string()),
+            ),
+            CaptionCueView::new(1.5, 2.5, "hi", Some("Bob\n\nSmith".to_string())),
+        ];
+        let srt = build_srt(&cues);
+        // Padding trimmed and newline replaced with a space.
+        assert!(
+            srt.contains("Ada Lovelace: hello"),
+            "speaker prefix sanitized: {srt:?}"
+        );
+        assert_eq!(srt.lines().nth(2), Some("Ada Lovelace: hello"));
+        // A blank line inside the speaker must not terminate the SRT block:
+        // the only "\n\n" in the document is the block separator.
+        assert!(
+            srt.contains("Smith: hi"),
+            "second block intact: {srt:?}"
+        );
+        assert!(!srt.contains("Ada\nLovelace"), "{srt:?}");
+        assert!(!srt.contains("Bob\n"), "{srt:?}");
+        assert_eq!(srt.matches("\n\n").count(), 1, "{srt:?}");
     }
 
     #[test]

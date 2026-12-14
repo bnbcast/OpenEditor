@@ -28,6 +28,9 @@
 //! - Settings/i18n: [`settings::Settings`] loaded at startup, edited via
 //!   `settings::render_settings_window` with an [`i18n::I18n`] translator;
 //!   changes persist via `Settings::save` and switch `I18n` locale.
+//! - Voiceover (T669): `voiceover::render_voiceover_panel` hosted in a
+//!   toggled `egui::Window` (View menu, `voiceover_open` bool, mirroring
+//!   the settings/about windows); capture backend not wired yet.
 //! - Undo: [`undo::CommandStack`] over a shared-handle mirror of the
 //!   timeline clips (`undo::MoveClipCommand` with an index-based apply
 //!   fn); timeline drags are recorded on release.
@@ -550,6 +553,11 @@ pub struct NativeEditorApp {
     settings_open: bool,
     about_open: bool,
     shortcuts_open: bool,
+    /// Native voiceover panel state (T669); capture backend not wired
+    /// yet (see `voiceover_window`).
+    voiceover: crate::voiceover::VoiceoverPanelState,
+    /// Whether the toggled voiceover window is showing (View menu).
+    voiceover_open: bool,
     status_line: String,
     /// Native text clips (overlay + inspector text sync). Not yet
     /// persisted to the typed model on save (see `save_project`).
@@ -599,6 +607,8 @@ impl NativeEditorApp {
             settings_open: false,
             about_open: false,
             shortcuts_open: false,
+            voiceover: crate::voiceover::VoiceoverPanelState::default(),
+            voiceover_open: false,
             status_line: "Welcome".to_string(),
             text_clips: Vec::new(),
             undo_stack: undo::CommandStack::new(),
@@ -769,6 +779,10 @@ impl NativeEditorApp {
                     if ui.button(self.i18n.t("Reset Zoom", &[])).clicked() {
                         self.timeline_view.reset_zoom();
                     }
+                    ui.separator();
+                    if ui.button(self.i18n.t("Voiceover", &[])).clicked() {
+                        self.voiceover_open = true;
+                    }
                 });
                 ui.menu_button(self.i18n.t("Help", &[]), |ui| {
                     if ui.button(self.i18n.t("Keyboard Shortcuts", &[])).clicked() {
@@ -829,6 +843,58 @@ impl NativeEditorApp {
             &mut self.shortcuts_open,
             &|key: &str| translator.t(key, &[]),
         );
+    }
+
+    /// Voiceover panel (T669): toggled `egui::Window` hosting
+    /// `crate::voiceover::render_voiceover_panel` (View menu sets
+    /// `voiceover_open`; mirrors the settings/about `*_open` windows).
+    /// `render_voiceover_panel` returns `()` — no take/seek channel —
+    /// so a finished take is detected by `takes` growing across the
+    /// render and reported on `status_line`; take click-to-seek does
+    /// not exist upstream yet (placement wave), so no seek is wired.
+    /// The meter sampler is silence: honest while no capture backend
+    /// exists (`backend_wired` stays false; `fake_mic_level` is
+    /// dev-only and must not pose as a microphone).
+    fn voiceover_window(&mut self, ctx: &egui::Context) {
+        // Per-frame sync before rendering: canonical transport
+        // playhead, timeline content duration (transport duration —
+        // set from the project in `rebuild_from_project` — widened by
+        // the furthest clip end, as in `sync_typed_from_mirror`), and
+        // honest not-wired backend state.
+        self.voiceover.playhead_sec = self.transport.playhead_sec;
+        let content_end = self
+            .timeline_clips
+            .iter()
+            .map(|c| c.end_sec() as f64)
+            .fold(0.0, f64::max);
+        let duration = self.transport.duration_sec.max(content_end);
+        self.voiceover.timeline_duration_sec = if duration.is_finite() && duration > 0.0 {
+            duration
+        } else {
+            0.0
+        };
+        self.voiceover.backend_wired = false;
+        if !self.voiceover_open {
+            return;
+        }
+        let takes_before = self.voiceover.takes.len();
+        let mut open = self.voiceover_open;
+        egui::Window::new(self.i18n.t("Voiceover", &[]))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                crate::voiceover::render_voiceover_panel(
+                    ui,
+                    &mut self.voiceover,
+                    &|elapsed_sec: f64| crate::voiceover::silence_mic_level(elapsed_sec),
+                );
+            });
+        self.voiceover_open = open;
+        if self.voiceover.takes.len() > takes_before {
+            let path = self.voiceover.takes.last().map(|take| take.path.clone());
+            if let Some(path) = path {
+                self.status_line = format!("Voiceover take recorded: {path}");
+            }
+        }
     }
 
     // -- unsaved-changes guard (T619) ------------------------------------
@@ -982,7 +1048,12 @@ impl NativeEditorApp {
             return;
         };
         let spec = state.spec;
-        let file = minimal_project_file(&state);
+        let mut file = minimal_project_file(&state);
+        if let Some(template_id) = state.template_id.as_deref() {
+            if let Some(template) = crate::templates::template_by_id(template_id) {
+                file = crate::templates::apply_template(template, file);
+            }
+        }
         let value = serde_json::to_value(&file).unwrap_or(Value::Null);
         self.project_file = Some(file);
         self.project = Some(project_io::ProjectModel::from_value(
@@ -1669,6 +1740,10 @@ impl NativeEditorApp {
         // Right: inspector (owns its SidePanel "inspector_panel").
         inspector::render_inspector_panel(ctx, &mut self.inspector_props);
 
+        // Voiceover (T669): toggled window (View menu); synced and
+        // rendered by `voiceover_window` before it can draw.
+        self.voiceover_window(ctx);
+
         // Bottom: timeline.
         self.timeline.selected = self.selected_clip;
         self.timeline.duration_sec = self.transport.duration_sec as f32;
@@ -1711,7 +1786,8 @@ impl NativeEditorApp {
         // to the caller: drop the clip from both index-aligned vecs and
         // reset history (recorded move commands are index-based and
         // would target the wrong clips after a removal). Duplicate /
-        // split requests are not wired yet (flags ignored).
+        // split / freeze requests are applied further below (after the
+        // trim block), via the `timeline` pub fns.
         if outcome.delete_requested {
             if let Some(idx) = self.selected_clip {
                 if idx < self.timeline_clips.len() {
@@ -1759,6 +1835,173 @@ impl NativeEditorApp {
             self.mark_dirty();
         }
 
+        // T642: freeze / properties / track-header / duplicate / split
+        // outcomes. The widget used above is the slice variant
+        // `timeline_ui`, which only *reports* length-changing edits;
+        // `timeline_ui_vec` is the variant that applies them and sets
+        // `frozen_clip`/`duplicated_clip`/`split_clip`. Handle both
+        // shapes (`*_clip` set = already applied by the widget, so do
+        // not re-apply; only `*_requested` set = apply here via the
+        // `timeline` pub fns) so neither variant double-applies.
+        // `clip_media` is index-aligned with `timeline_clips` (see
+        // `ClipMediaRef`), so every inserted clip also inserts a
+        // cloned media entry at the same index, mirroring the delete
+        // path above. Index-based undo commands are invalid after an
+        // insert/remove, so structural edits clear the stack and
+        // re-sync the undo mirror (as delete does).
+        let mut frozen_idx = outcome.frozen_clip;
+        let mut freeze_inserted = match outcome.frozen_clip {
+            Some(_) => self
+                .timeline_clips
+                .len()
+                .saturating_sub(starts_before.len())
+                .max(1),
+            None => 0,
+        };
+        if frozen_idx.is_none() && outcome.freeze_requested {
+            if let Some(clip_index) = self.selected_clip {
+                if let Some(clip) = self.timeline_clips.get(clip_index).cloned() {
+                    let at_sec = timeline::clip_context_freeze_at_sec(
+                        &clip,
+                        self.timeline.playhead_sec,
+                    );
+                    let start_sec = if clip.start_sec.is_finite() && clip.start_sec > 0.0 {
+                        clip.start_sec
+                    } else {
+                        0.0
+                    };
+                    let frozen_index = if at_sec == start_sec {
+                        clip_index
+                    } else {
+                        clip_index + 1
+                    };
+                    let len_before = self.timeline_clips.len();
+                    if timeline::freeze_frame_at(
+                        &mut self.timeline_clips,
+                        clip_index,
+                        at_sec,
+                        timeline::CLIP_CONTEXT_FREEZE_HOLD_SEC,
+                    ) {
+                        frozen_idx = Some(frozen_index);
+                        freeze_inserted =
+                            self.timeline_clips.len().saturating_sub(len_before);
+                    }
+                }
+            }
+        }
+        if let Some(idx) = frozen_idx {
+            // The frozen copy (plus the shifted remainder in the
+            // mid-clip case, hence up to two inserts) shares the
+            // original clip's media entry.
+            let source = self.selected_clip.unwrap_or_else(|| idx.saturating_sub(1));
+            if let Some(entry) = self.clip_media.get(source).cloned() {
+                if idx <= self.clip_media.len() {
+                    self.clip_media.insert(idx, entry.clone());
+                    if freeze_inserted > 1 && idx + 1 <= self.clip_media.len() {
+                        self.clip_media.insert(idx + 1, entry);
+                    }
+                }
+            }
+            self.undo_stack.clear();
+            self.sync_undo_clips_from_timeline();
+            self.mark_dirty();
+            self.status_line = format!("Froze frame on clip {idx}");
+        }
+        if outcome.properties_requested {
+            if let Some(idx) = outcome.properties_clip.or(self.selected_clip) {
+                if idx < self.timeline_clips.len() {
+                    self.selected_clip = Some(idx);
+                    self.timeline.selected = Some(idx);
+                    self.load_preview_for_selection(idx);
+                    self.status_line = format!("Properties: clip {idx}");
+                }
+            }
+        }
+        if let Some(press) = outcome.header_toggled {
+            // View state only (mute/solo/lock/eye live on the timeline
+            // state): describe it, but do not dirty the project.
+            self.status_line = format!(
+                "{} {} toggled",
+                timeline::default_track_name(press.track),
+                press.button.label()
+            );
+        }
+        let mut duplicated_idx = outcome.duplicated_clip;
+        if duplicated_idx.is_none() && outcome.duplicate_requested {
+            // `duplicate_selected` reads `state.selected`; keep the
+            // timeline mirror in step with the app selection first.
+            self.timeline.selected = self.selected_clip;
+            duplicated_idx =
+                timeline::duplicate_selected(&mut self.timeline, &mut self.timeline_clips);
+        }
+        if let Some(idx) = duplicated_idx {
+            // The copy sits right after the original and shares its
+            // media entry.
+            if idx > 0 {
+                if let Some(entry) = self.clip_media.get(idx - 1).cloned() {
+                    if idx <= self.clip_media.len() {
+                        self.clip_media.insert(idx, entry);
+                    }
+                }
+            }
+            self.selected_clip = Some(idx);
+            self.timeline.selected = Some(idx);
+            self.inspector_synced_to = None;
+            self.load_preview_for_selection(idx);
+            self.undo_stack.clear();
+            self.sync_undo_clips_from_timeline();
+            self.mark_dirty();
+            self.status_line = if idx > 0 {
+                format!("Duplicated clip {} to clip {}", idx - 1, idx)
+            } else {
+                format!("Duplicated clip {idx}")
+            };
+        }
+        let mut split_idx = outcome.split_clip;
+        if split_idx.is_none() && outcome.split_requested {
+            // `split_at_playhead` returns only success; locate the
+            // piece about to split first (mirroring its strict
+            // containment rule) so the outcome can name it and the
+            // media entry can be aligned.
+            let playhead = self.timeline.playhead_sec;
+            let containing = if playhead.is_finite() {
+                let ph = if playhead > 0.0 { playhead } else { 0.0 };
+                self.timeline_clips.iter().position(|clip| {
+                    let start = if clip.start_sec.is_finite() && clip.start_sec > 0.0 {
+                        clip.start_sec
+                    } else {
+                        0.0
+                    };
+                    let end_raw = clip.end_sec();
+                    let end = if end_raw.is_finite() && end_raw > 0.0 {
+                        end_raw
+                    } else {
+                        0.0
+                    };
+                    ph > start && ph < end
+                })
+            } else {
+                None
+            };
+            if timeline::split_at_playhead(&mut self.timeline_clips, playhead) {
+                split_idx = containing;
+            }
+        }
+        if let Some(idx) = split_idx {
+            // The right-hand piece sits right after the first piece
+            // and shares its media entry. Selection still points at
+            // the first piece, matching `split_at_playhead`.
+            if let Some(entry) = self.clip_media.get(idx).cloned() {
+                if idx + 1 <= self.clip_media.len() {
+                    self.clip_media.insert(idx + 1, entry);
+                }
+            }
+            self.undo_stack.clear();
+            self.sync_undo_clips_from_timeline();
+            self.mark_dirty();
+            self.status_line = format!("Split clip {idx} at playhead");
+        }
+
         // Central (last): preview + waveform + text overlay.
         self.central_preview_ui(ctx);
     }
@@ -1789,7 +2032,14 @@ impl NativeEditorApp {
                 64.0
             };
             let preview_h = (avail.y - reserve).max(60.0);
+            // Rect the pane's `vertical` inherits (its first widget is the
+            // picture), captured before `preview.ui` runs: PreviewPane has
+            // no picture-rect accessor (`ui` returns `()`), so the overlay
+            // below reconstructs the fitted rect from this + its pub
+            // `texture()`/`texture_size()`/`fit_size` (see call site).
+            let mut preview_pane_rect = area;
             let _ = ui.allocate_ui(egui::vec2(avail.x, preview_h), |ui| {
+                preview_pane_rect = ui.available_rect_before_wrap();
                 self.preview.ui(ui);
             });
 
@@ -1818,20 +2068,42 @@ impl NativeEditorApp {
                 },
             ));
 
-            // Text overlay over the (approximate) fitted picture rect:
-            // the allocated preview area minus its own transport bar
-            // (~42px). PreviewPane does not expose its picture rect, so
-            // this is an estimate — close, but it can drift when the
-            // pane shows its error label row.
-            let overlay_h = (preview_h - 42.0).max(0.0);
-            if overlay_h > 0.0 && !self.text_clips.is_empty() {
-                let rect = egui::Rect::from_min_size(
-                    area.min,
-                    egui::vec2(area.width(), overlay_h),
-                );
-                text_clip::render_preview_overlay(
+            // Text overlay over the fitted picture rect (T3/T6): mirror
+            // `PreviewPane::ui` (preview.rs) — its picture area is the
+            // pane rect minus the 42px transport allowance (min 48px),
+            // and the texture is centred in it at
+            // `fit_size(texture_size, area.size())`. PreviewPane exposes
+            // no `last_picture_rect()`/`ui` return, so reconstruct that
+            // fitted rect app-side from the captured pane rect plus its
+            // pub `texture()`/`texture_size()` and `preview::fit_size`.
+            // No fitted texture (none loaded, or degenerate fit) falls
+            // back to the picture-area rect via `preview_overlay_for`.
+            let picture_area = egui::Rect::from_min_size(
+                preview_pane_rect.min,
+                egui::vec2(
+                    preview_pane_rect.width(),
+                    (preview_pane_rect.height() - 42.0).max(48.0),
+                ),
+            );
+            let picture_rect = if self.preview.texture().is_some() {
+                let fitted =
+                    crate::preview::fit_size(self.preview.texture_size(), picture_area.size());
+                if fitted.x > 0.0 && fitted.y > 0.0 {
+                    Some(egui::Rect::from_center_size(picture_area.center(), fitted))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if picture_area.width() > 0.0
+                && picture_area.height() > 0.0
+                && !self.text_clips.is_empty()
+            {
+                text_clip::preview_overlay_for(
                     ui.painter(),
-                    rect,
+                    picture_area,
+                    picture_rect,
                     &self.text_clips,
                     self.transport.playhead_sec,
                 );
@@ -1933,6 +2205,68 @@ mod tests {
         let reparsed: model::ProjectFile =
             serde_json::from_value(value).expect("re-parse minimal project");
         assert_eq!(reparsed, file);
+    }
+
+    #[test]
+    fn new_project_from_welcome_applies_template() {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state =
+            welcome::DefaultProjectState::for_template_id("builtin-slideshow").expect("template");
+        assert_eq!(state.template_id.as_deref(), Some("builtin-slideshow"));
+        app.welcome_default = Some(state);
+        app.new_project_from_welcome();
+
+        let file = app.project_file.expect("project file");
+        // Slideshow template: 1920x1080, 30s, 6 placeholder clips.
+        assert_eq!(
+            (file.project.settings.width, file.project.settings.height),
+            (1920, 1080)
+        );
+        assert_eq!(file.project.timeline.duration, 30.0);
+        let video = &file.project.timeline.tracks[0];
+        assert_eq!(video.track_type, model::TrackType::Video);
+        assert_eq!(video.clips.len(), 6);
+        assert!(
+            video
+                .clips
+                .iter()
+                .enumerate()
+                .all(|(index, clip)| clip.start_time == 5.0 * index as f64
+                    && clip.duration == 5.0)
+        );
+        assert!(file.project.timeline.tracks[1].clips.is_empty());
+        assert_eq!(file.project.media_library.items.len(), 6);
+        assert!(
+            file.project
+                .media_library
+                .items
+                .iter()
+                .all(|item| item.is_placeholder == Some(true))
+        );
+        // rebuild_from_project mirrors the placeholder clips.
+        assert_eq!(app.timeline_clips.len(), 6);
+    }
+
+    #[test]
+    fn new_project_from_welcome_unknown_template_falls_back_to_minimal() {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let mut state =
+            welcome::DefaultProjectState::for_template_id("builtin-slideshow").expect("template");
+        state.template_id = Some("builtin-nope-stale".to_string());
+        app.welcome_default = Some(state);
+        app.new_project_from_welcome();
+
+        let file = app.project_file.expect("project file");
+        assert_eq!(file.project.timeline.duration, 0.0);
+        assert!(
+            file.project
+                .timeline
+                .tracks
+                .iter()
+                .all(|track| track.clips.is_empty())
+        );
+        assert!(file.project.media_library.items.is_empty());
+        assert!(app.timeline_clips.is_empty());
     }
 
     #[test]

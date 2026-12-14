@@ -1,0 +1,79 @@
+{
+  "version": "1.2.0",
+  "project": {
+    "id": "minimal-fixture-project",
+    "name": "Minimal Fixture",
+    "createdAt": 1700000000000,
+    "modifiedAt": 1700000000000,
+    "settings": {
+      "width": 1920,
+      "height": 1080,
+      "frameRate": 30.0,
+      "sampleRate": 48000,
+      "channels": 2
+    },
+    "mediaLibrary": {
+      "items": [
+        {
+          "id": "minimal-fixture-media",
+          "name": "minimal.mp4",
+          "type": "video",
+          "fileHandle": null,
+          "blob": null,
+          "metadata": {
+            "duration": 4.0,
+            "width": 1920,
+            "height": 1080,
+            "frameRate": 30.0,
+            "codec": "h264",
+            "sampleRate": 48000,
+            "channels": 2,
+            "fileSize": 123456
+          },
+          "thumbnailUrl": null,
+          "waveformData": null
+        }
+      ]
+    },
+    "timeline": {
+      "tracks": [
+        {
+          "id": "minimal-fixture-track",
+          "type": "video",
+          "mode": "standard",
+          "name": "Video 1",
+          "clips": [
+            {
+              "id": "minimal-fixture-clip",
+              "mediaId": "minimal-fixture-media",
+              "trackId": "minimal-fixture-track",
+              "startTime": 0.0,
+              "duration": 4.0,
+              "inPoint": 0.0,
+              "outPoint": 4.0,
+              "effects": [],
+              "audioEffects": [],
+              "transform": {
+                "position": { "x": 0.0, "y": 0.0 },
+                "scale": { "x": 1.0, "y": 1.0 },
+                "rotation": 0.0,
+                "anchor": { "x": 0.5, "y": 0.5 },
+                "opacity": 1.0
+              },
+              "volume": 1.0,
+              "keyframes": []
+            }
+          ],
+          "transitions": [],
+          "locked": false,
+          "hidden": false,
+          "muted": false,
+          "solo": false
+        }
+      ],
+      "subtitles": [],
+      "duration": 4.0,
+      "markers": []
+    }
+  }
+}

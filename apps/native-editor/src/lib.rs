@@ -42,6 +42,7 @@ pub mod speed;
 pub mod templates;
 pub mod text_clip;
 pub mod timeline;
+pub mod timeline_ops;
 pub mod transcript;
 pub mod transitions;
 pub mod transport;

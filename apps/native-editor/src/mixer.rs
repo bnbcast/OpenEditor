@@ -612,7 +612,10 @@ mod tests {
             let linear = t.effective_linear_gain(false);
             assert!(linear.is_finite(), "linear for {raw} must be finite");
             approx(linear, gain_db_to_linear(expected));
-            assert_eq!(t.gain_db, raw, "input untouched");
+            // NaN-safe untouched check: `NaN != NaN` under `==`, so
+            // compare bit patterns (also catches any on-the-fly
+            // sanitizing/clamping having written back to `t`).
+            assert_eq!(t.gain_db.to_bits(), raw.to_bits(), "input untouched");
         }
         // linear_gain follows the same on-the-fly clamp
         approx(track(999.0, false, false).linear_gain(), 3.981_071_7);

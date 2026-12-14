@@ -1241,8 +1241,10 @@ mod tests {
         assert_eq!(clip.transform.rotation, 45.0);
         // Back-solved: view 0.2 / factor (50 / 100 = 0.5) = 0.4, with the
         // blend opacity itself preserved untouched on its 0..100 scale.
+        // Tolerance is 1e-6, not tighter: the view stores opacity as f32,
+        // so the widened f64 result differs from decimal 0.4 by ~6e-9.
         assert!(
-            (clip.transform.opacity - 0.4).abs() < 1e-9,
+            (clip.transform.opacity - 0.4).abs() < 1e-6,
             "transform.opacity = {}",
             clip.transform.opacity
         );
@@ -1291,8 +1293,10 @@ mod tests {
         view.apply_to_model_clip(&mut clip);
 
         assert_eq!(clip.blend_opacity, None);
+        // 1e-6 (not 1e-9): view.opacity is f32, so `0.3` reaches the model
+        // widened as 0.3000000119..., ~1.2e-8 from f64 0.3.
         assert!(
-            (clip.transform.opacity - 0.3).abs() < 1e-9,
+            (clip.transform.opacity - 0.3).abs() < 1e-6,
             "transform.opacity = {}",
             clip.transform.opacity
         );

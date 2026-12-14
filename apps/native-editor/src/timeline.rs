@@ -13,7 +13,7 @@
 //! [`trim_edge_at_x`], [`trim_left_start_sec`], [`trim_right_end_sec`],
 //! [`split_at_playhead`], [`freeze_frame_at`], [`delete_selected`],
 //! [`duplicate_selected`], [`linked_indices`],
-//! [`ripple_delete_at`], [`ripple_delete_selected`],
+//! [`ripple_delete_at`], [`ripple_delete_selected`], [`ripple_trim_clip`],
 //! [`roll_edit`], [`slide_clip`], [`slip_clip`]/[`SlipState`],
 //! [`find_clips`]/[`FindState`],
 //! [`format_timecode`], [`choose_tick_step_sec`], [`marker_x`],
@@ -98,6 +98,17 @@
 //!   Drags/trims and the delete/duplicate keys still act on the single
 //!   primary selected clip; callers wanting multi-clip edits apply
 //!   [`TimelineState::linked_indices`] themselves.
+//! - Track headers (T616) paint in a left gutter ([`TRACK_HEADER_WIDTH`]
+//!   wide; time zero starts to its right): per track row the header
+//!   name (custom [`TimelineState::track_names`] entry or the
+//!   `Track N` fallback) plus M/S/Lock/Eye mini buttons whose active
+//!   state follows [`TimelineState::track_header_button_active`].
+//!   Clicking a button applies its `toggle_track_*` toggle and reports
+//!   it as [`TimelineOutcome::header_toggled`]; clips on a hidden (Eye
+//!   off) track paint dimmed. A secondary click on a clip selects it
+//!   (linked-aware) and opens its context menu (T617,
+//!   [`ClipContextAction::ALL`]); a chosen item sets the matching
+//!   outcome request flag via [`apply_clip_context_action`].
 //! - A clip with `peaks: Some(..)` (see `TimelineClip::peaks`) also
 //!   paints a waveform strip: dark mini-bars of the precomputed peaks
 //!   stretched across the clip rect, on top of the clip fill and under
@@ -113,7 +124,8 @@
 //! - A clip with a non-empty `keyframe_secs` (see
 //!   `TimelineClip::with_keyframes`) also paints a small diamond per
 //!   keyframe along the bottom edge of the clip rect (T602, see
-//!   [`keyframe_diamond_points`]), on top of the fill/waveform/outline.
+//!   [`keyframe_diamond_points`]), on top of the fill/waveform and
+//!   under the selection outline.
 //!   Times are clip-local seconds (`0.0` = clip start); non-finite or
 //!   out-of-range times paint nothing, and during a trim preview the
 //!   diamonds stretch with the painted rect like the peaks above.
@@ -531,12 +543,16 @@ impl TrackHeaderButton {
 /// A track-header mini button pressed during one widget frame,
 /// reported via [`TimelineOutcome::header_toggled`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TrackHeaderToggle {
+pub struct TrackHeaderPress {
     /// Track row whose header was pressed.
     pub track: usize,
     /// Which mini button was pressed.
     pub button: TrackHeaderButton,
 }
+
+/// Former name of [`TrackHeaderPress`], kept as an alias for callers
+/// written against the earlier T616 helper layer.
+pub type TrackHeaderToggle = TrackHeaderPress;
 
 /// Paint rect for one track row's header in the left gutter: the
 /// [`TRACK_HEADER_WIDTH`]-wide strip at the left of the row starting
@@ -675,6 +691,19 @@ pub fn toggle_track_visible(hidden: &mut BTreeMap<usize, bool>, track: usize) ->
 /// [`TRACK_HEADER_NAME_MAX_CHARS`] characters are cut with an ellipsis
 /// so a long custom name cannot paint over the buttons below it.
 const TRACK_HEADER_NAME_MAX_CHARS: usize = 24;
+
+/// Fill colour of an active (on) track-header mini button: red for
+/// Mute, green for Solo, amber for Lock, blue for Eye; inactive
+/// buttons paint dark grey (see the header painting in
+/// [`timeline_ui_readonly`]). Pure.
+pub fn track_header_button_active_color(button: TrackHeaderButton) -> Color32 {
+    match button {
+        TrackHeaderButton::Mute => Color32::from_rgb(196, 74, 56),
+        TrackHeaderButton::Solo => Color32::from_rgb(62, 160, 84),
+        TrackHeaderButton::Lock => Color32::from_rgb(198, 150, 52),
+        TrackHeaderButton::Eye => Color32::from_rgb(72, 124, 210),
+    }
+}
 
 fn header_name_text(name: &str) -> String {
     if name.chars().count() <= TRACK_HEADER_NAME_MAX_CHARS {
@@ -851,6 +880,20 @@ impl TimelineState {
         linked_indices(clips, self.selected)
     }
 
+    /// Select the clip at `index` (the widget's click/drag/context-menu
+    /// entry point): sets the primary [`Self::selected`] clip, from
+    /// which [`Self::linked_indices`] derives the linked group when
+    /// [`Self::linked_selection`] is on. Returns `true` when the index
+    /// is in range; an out-of-range index leaves the selection
+    /// unchanged and returns `false`.
+    pub fn select_clip(&mut self, clips: &[TimelineClip], index: usize) -> bool {
+        if index >= clips.len() {
+            return false;
+        }
+        self.selected = Some(index);
+        true
+    }
+
     fn sanitized_px_per_sec(&mut self) -> f32 {
         self.px_per_sec = sanitize_px_per_sec(self.px_per_sec);
         self.px_per_sec
@@ -965,6 +1008,33 @@ impl TimelineState {
     pub fn toggle_track_eye(&mut self, track: usize) -> bool {
         !self.toggle_track_hidden(track)
     }
+
+    /// Whether header `button` of `track` is in its on/active state
+    /// (the highlighted paint state): Mute = [`Self::track_muted`],
+    /// Solo = [`Self::track_soloed`], Lock = [`Self::track_locked`],
+    /// Eye = [`Self::track_visible`] (on = visible). Pure.
+    pub fn track_header_button_active(&self, track: usize, button: TrackHeaderButton) -> bool {
+        match button {
+            TrackHeaderButton::Mute => self.track_muted(track),
+            TrackHeaderButton::Solo => self.track_soloed(track),
+            TrackHeaderButton::Lock => self.track_locked(track),
+            TrackHeaderButton::Eye => self.track_visible(track),
+        }
+    }
+
+    /// Toggle header `button` of `track` via the matching
+    /// `toggle_track_*` method and return the button's new active
+    /// state (see [`Self::track_header_button_active`]; for Eye that
+    /// is the new *visible* value). No other track (or flag) is
+    /// affected.
+    pub fn toggle_track_header_button(&mut self, track: usize, button: TrackHeaderButton) -> bool {
+        match button {
+            TrackHeaderButton::Mute => self.toggle_track_mute(track),
+            TrackHeaderButton::Solo => self.toggle_track_solo(track),
+            TrackHeaderButton::Lock => self.toggle_track_locked(track),
+            TrackHeaderButton::Eye => self.toggle_track_eye(track),
+        }
+    }
 }
 
 /// A clip move reported by the widget: clip `clip_index` should start
@@ -1050,6 +1120,13 @@ pub struct TimelineOutcome {
     /// editing actions it is carried explicitly because no edit is
     /// applied here for the caller to key off.
     pub properties_clip: Option<usize>,
+    /// A track-header mini button (M/S/Lock/Eye) was clicked this frame
+    /// (T616). The widget has already applied the matching
+    /// `TimelineState::toggle_track_*` toggle to its own state; this
+    /// reports which header was pressed so the caller can mirror it
+    /// into the project/mixer model (or just describe it). `None` when
+    /// no header button was pressed this frame.
+    pub header_toggled: Option<TrackHeaderPress>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1541,6 +1618,66 @@ pub fn split_at_playhead(clips: &mut Vec<TimelineClip>, playhead_sec: f32) -> bo
     right_piece.group_id = original.group_id.clone();
     clips[index].duration_sec = playhead - start_sec;
     clips.insert(index + 1, right_piece);
+    true
+}
+
+/// Ripple-trim `clips[clip_index]` to `new_duration_sec`: set its
+/// duration and shift every following clip on the same track by the
+/// delta (`new - old`, so shortening pulls followers left and
+/// lengthening pushes them right), closing/opening the gap at the
+/// trimmed clip's end. Returns `true` if the trim applied.
+///
+/// "Following" is temporal, not slice position (as in
+/// [`ripple_delete_at`]): same-track clips starting at or after the
+/// trimmed clip's old end shift — an adjacent follower starting
+/// exactly at the old end moves with it — while preceding clips,
+/// overlapping clips that start before the old end, and clips on
+/// other tracks are untouched, so slice order does not matter.
+/// Shifted starts are clamped to `>= 0.0`. Clips shift in place, so
+/// their label, colour and `peaks` carry along verbatim.
+///
+/// No-ops (return `false`, slice unchanged) on an out-of-range
+/// `clip_index`, or a `new_duration_sec` that is non-finite or
+/// `<= 0.0` (via [`sanitize_non_negative`] it must sanitize to a
+/// positive duration). A same-duration trim applies (`true`) and
+/// shifts nothing.
+pub fn ripple_trim_clip(
+    clips: &mut Vec<TimelineClip>,
+    clip_index: usize,
+    new_duration_sec: f32,
+) -> bool {
+    let new_duration_sec = sanitize_non_negative(new_duration_sec);
+    if new_duration_sec <= 0.0 {
+        return false;
+    }
+    let (track, old_end_sec, delta_sec) = {
+        let Some(clip) = clips.get(clip_index) else {
+            return false;
+        };
+        let old_duration_sec = sanitize_non_negative(clip.duration_sec);
+        (
+            clip.track,
+            sanitize_non_negative(clip.end_sec()),
+            new_duration_sec - old_duration_sec,
+        )
+    };
+    clips[clip_index].duration_sec = new_duration_sec;
+    if delta_sec == 0.0 {
+        return true;
+    }
+    for (index, clip) in clips.iter_mut().enumerate() {
+        if index == clip_index {
+            continue;
+        }
+        if clip.track != track {
+            continue;
+        }
+        let start_sec = sanitize_non_negative(clip.start_sec);
+        if start_sec >= old_end_sec {
+            // In-place shift: label, colour and peaks carry along.
+            clip.start_sec = sanitize_non_negative(start_sec + delta_sec);
+        }
+    }
     true
 }
 
@@ -2585,6 +2722,57 @@ pub fn marker_diamond_points(center_x: f32, center_y: f32, half_size_px: f32) ->
     ]
 }
 
+/// Half-width/height of the diamond painted for a clip keyframe along
+/// the clip's bottom edge, in points (slightly smaller than the ruler
+/// marker diamond, [`MARKER_DIAMOND_HALF_SIZE_PX`]).
+pub const KEYFRAME_DIAMOND_HALF_SIZE_PX: f32 = 4.0;
+
+/// Diamond corners (top, right, bottom, left, ready for
+/// `Shape::convex_polygon`) for every keyframe in `keyframe_secs`
+/// painted along the bottom edge of `clip_rect` (T602): one diamond
+/// per time, centred at `clip_rect.max.y - half_size_px` (inside the
+/// rect, hugging its bottom edge) with x scaled across the rect width
+/// by `time / duration_sec`. `keyframe_secs` are clip-local seconds
+/// (`0.0` = clip start, `duration_sec` = clip end, inclusive on both
+/// ends). Pure.
+///
+/// Non-finite times and times outside `0.0..=duration_sec` are
+/// skipped. A non-positive/non-finite `duration_sec`, a non-positive
+/// or non-finite `half_size_px`, or a degenerate/non-finite
+/// `clip_rect` (zero/negative width or height, inverted, or any
+/// non-finite coordinate) yields an empty vec. Input order is
+/// preserved (times are stored unsorted, duplicates kept).
+pub fn keyframe_diamond_points(
+    clip_rect: Rect,
+    duration_sec: f32,
+    keyframe_secs: &[f32],
+    half_size_px: f32,
+) -> Vec<[Pos2; 4]> {
+    if !duration_sec.is_finite()
+        || duration_sec <= 0.0
+        || !half_size_px.is_finite()
+        || half_size_px <= 0.0
+        || !clip_rect.min.x.is_finite()
+        || !clip_rect.min.y.is_finite()
+        || !clip_rect.max.x.is_finite()
+        || !clip_rect.max.y.is_finite()
+        || clip_rect.width() <= 0.0
+        || clip_rect.height() <= 0.0
+    {
+        return Vec::new();
+    }
+    let center_y = clip_rect.max.y - half_size_px;
+    keyframe_secs
+        .iter()
+        .copied()
+        .filter(|sec| sec.is_finite() && *sec >= 0.0 && *sec <= duration_sec)
+        .map(|sec| {
+            let center_x = clip_rect.min.x + (sec / duration_sec) * clip_rect.width();
+            marker_diamond_points(center_x, center_y, half_size_px)
+        })
+        .collect()
+}
+
 /// Hover hit rect for a marker at screen `x` on the ruler: spans the
 /// full ruler height and [`MARKER_HIT_HALF_WIDTH_PX`] to either side
 /// of `x`, so hovering anywhere on the ruler column shows the
@@ -2957,40 +3145,50 @@ pub fn timeline_ui_readonly(
     // content is never narrower than the panel). Clamping only to the
     // declared duration here would snap the playhead back after a
     // ruler seek into that wider-than-declared area.
-    let viewport_duration = declared_duration.max(ui.available_width() / px_per_sec);
+    let viewport_duration = declared_duration.max(
+        (ui.available_width() - TRACK_HEADER_WIDTH).max(0.0) / px_per_sec,
+    );
     state.playhead_sec =
         sanitize_non_negative(state.playhead_sec).min(viewport_duration.max(1.0));
 
     egui::ScrollArea::horizontal().show(ui, |ui| {
         let available_width = ui.available_width();
+        // The left gutter holds the track headers ([`TRACK_HEADER_WIDTH`]);
+        // time zero starts to its right, so the visible timeline width
+        // (and the scroll content width) excludes the gutter.
         let visible_sec = if px_per_sec > 0.0 {
-            available_width / px_per_sec
+            (available_width - TRACK_HEADER_WIDTH).max(0.0) / px_per_sec
         } else {
             0.0
         };
         let content_duration = declared_duration.max(visible_sec).max(1.0);
-        let content_width = (content_duration * px_per_sec).max(available_width);
+        let content_width =
+            (TRACK_HEADER_WIDTH + content_duration * px_per_sec).max(available_width);
         let rows = track_count(clips);
         let content_height = RULER_HEIGHT + rows as f32 * (TRACK_HEIGHT + TRACK_GAP) + TRACK_GAP;
 
         ui.set_min_width(content_width);
         let (canvas, canvas_response) =
             ui.allocate_exact_size(Vec2::new(content_width, content_height), Sense::hover());
-        let origin_x = canvas.min.x;
+        // Time zero (the x origin for ruler ticks, track rows, clips
+        // and the playhead alike) starts right of the track-header
+        // gutter; the strip above the gutter is the header corner.
+        let origin_x = canvas.min.x + TRACK_HEADER_WIDTH;
+        let timeline_width = (content_width - TRACK_HEADER_WIDTH).max(0.0);
         let ruler_rect = Rect::from_min_size(
-            canvas.min,
-            Vec2::new(content_width, RULER_HEIGHT),
+            Pos2::new(origin_x, canvas.min.y),
+            Vec2::new(timeline_width, RULER_HEIGHT),
         );
         let track_rect = |track: usize| {
             Rect::from_min_size(
                 Pos2::new(
-                    canvas.min.x,
+                    origin_x,
                     canvas.min.y
                         + RULER_HEIGHT
                         + TRACK_GAP
                         + track as f32 * (TRACK_HEIGHT + TRACK_GAP),
                 ),
-                Vec2::new(content_width, TRACK_HEIGHT),
+                Vec2::new(timeline_width, TRACK_HEIGHT),
             )
         };
         let clip_pixel_rect = |start_sec: f32, duration_sec: f32, clip: &TimelineClip| {
@@ -3008,6 +3206,31 @@ pub fn timeline_ui_readonly(
         };
         // Zero when snapping is disabled, so `snap_start_sec` only clamps.
         let snap_threshold_sec = state.snap_threshold_sec(px_per_sec);
+
+        // ---- interaction: track headers (M/S/Lock/Eye) ----
+        // One header per track row in the left gutter; clicking a mini
+        // button applies the matching `toggle_track_*` toggle to
+        // `state` and reports the press in the outcome (the caller
+        // mirrors it into the project/mixer model). Buttons are painted
+        // in the painting pass below, from the same state.
+        state.ensure_track_headers(rows);
+        for track in 0..rows {
+            let header_rect = track_header_rect(canvas.min, track);
+            for button in TrackHeaderButton::ALL {
+                let button_rect = track_header_button_rect(header_rect, button);
+                let header_response = ui.interact(
+                    button_rect,
+                    Id::new(("timeline.track_header", track, button.index())),
+                    Sense::click(),
+                );
+                let pressed = header_response.clicked();
+                header_response.on_hover_text(button.tooltip());
+                if pressed {
+                    state.toggle_track_header_button(track, button);
+                    outcome.header_toggled = Some(TrackHeaderPress { track, button });
+                }
+            }
+        }
 
         // ---- interaction: clips (select + drag move / edge trim) ----
         // Painted ranges for this frame, after interaction. A drag
@@ -3046,11 +3269,14 @@ pub fn timeline_ui_readonly(
                 Sense::click_and_drag(),
             );
 
+            // Selection goes through the linked-aware entry point
+            // (`select_clip` sets the primary clip; `linked_indices`
+            // expands it to the linked group for painting/callers).
             if response.clicked() {
-                state.selected = Some(index);
+                state.select_clip(clips, index);
             }
             if response.drag_started() {
-                state.selected = Some(index);
+                state.select_clip(clips, index);
                 if state.drag.is_none() {
                     // Anchor with the pointer position on the *original*
                     // clip rect so the drag delta is stable all drag.
@@ -3070,6 +3296,28 @@ pub fn timeline_ui_readonly(
                     });
                 }
             }
+            // Right-click: select the clip (linked-aware, as above)
+            // and offer the context menu (`Response::context_menu`
+            // opens it on the secondary click itself, and must be
+            // called every frame while it is open); a chosen item maps
+            // onto the outcome request flags via
+            // `apply_clip_context_action`. Left-click drag/trim above
+            // is unaffected (a secondary click is not a primary one).
+            if response.secondary_clicked() {
+                state.select_clip(clips, index);
+            }
+            response.context_menu(|menu_ui| {
+                let mut chosen_action = None;
+                for action in ClipContextAction::ALL {
+                    if menu_ui.button(action.label()).clicked() {
+                        chosen_action = Some(action);
+                        menu_ui.close_menu();
+                    }
+                }
+                if let Some(action) = chosen_action {
+                    apply_clip_context_action(action, index, &mut outcome);
+                }
+            });
             let dragging_this = state
                 .drag
                 .is_some() && state.drag.map(|drag| drag.clip_index) == Some(index);
@@ -3256,6 +3504,75 @@ pub fn timeline_ui_readonly(
             );
         }
 
+        // Track headers in the left gutter (name + M/S/Lock/Eye mini
+        // buttons; clicks are handled in the interaction pass above),
+        // the header corner above them, and the gutter separator at
+        // time zero.
+        painter.rect_filled(
+            Rect::from_min_size(
+                canvas.min,
+                Vec2::new(TRACK_HEADER_WIDTH, RULER_HEIGHT),
+            ),
+            Rounding::ZERO,
+            Color32::from_rgb(38, 38, 44),
+        );
+        for track in 0..rows {
+            let header_rect = track_header_rect(canvas.min, track);
+            painter.rect_filled(
+                header_rect,
+                Rounding::ZERO,
+                Color32::from_rgb(32, 32, 37),
+            );
+            painter.rect_stroke(
+                header_rect,
+                Rounding::ZERO,
+                Stroke::new(1.0, Color32::from_black_alpha(90)),
+            );
+            painter.text(
+                Pos2::new(
+                    header_rect.min.x + TRACK_HEADER_PADDING_PX,
+                    header_rect.min.y + 2.0,
+                ),
+                Align2::LEFT_TOP,
+                header_name_text(&state.track_name(track)),
+                FontId::proportional(11.0),
+                Color32::from_rgb(200, 200, 210),
+            );
+            for button in TrackHeaderButton::ALL {
+                let button_rect = track_header_button_rect(header_rect, button);
+                let active = state.track_header_button_active(track, button);
+                let fill = if active {
+                    track_header_button_active_color(button)
+                } else {
+                    Color32::from_rgb(52, 52, 60)
+                };
+                painter.rect_filled(button_rect, Rounding::same(2.0), fill);
+                painter.rect_stroke(
+                    button_rect,
+                    Rounding::same(2.0),
+                    Stroke::new(1.0, Color32::from_black_alpha(120)),
+                );
+                painter.text(
+                    button_rect.center(),
+                    Align2::CENTER_CENTER,
+                    button.label(),
+                    FontId::proportional(10.0),
+                    if active {
+                        Color32::WHITE
+                    } else {
+                        Color32::from_rgb(170, 170, 182)
+                    },
+                );
+            }
+        }
+        painter.line_segment(
+            [
+                Pos2::new(origin_x, canvas.min.y),
+                Pos2::new(origin_x, canvas.max.y),
+            ],
+            Stroke::new(1.0, Color32::from_rgb(70, 70, 80)),
+        );
+
         // Ruler ticks + timecode labels.
         let major_step = choose_tick_step_sec(px_per_sec);
         let minor_step = if major_step > 1.0 && px_per_sec >= 10.0 {
@@ -3340,17 +3657,31 @@ pub fn timeline_ui_readonly(
             response.on_hover_text(marker_hover_text(marker));
         }
 
-        // Clips.
+        // Clips. Linked selection (T615): every clip in the linked
+        // group around the primary selection paints highlighted
+        // alongside it; the trim grab-zone hints below stay on the
+        // primary clip only.
+        let mut linked_highlight = vec![false; clips.len()];
+        for linked_index in state.linked_indices(clips) {
+            if linked_index < linked_highlight.len() {
+                linked_highlight[linked_index] = true;
+            }
+        }
         for (index, clip) in clips.iter().enumerate() {
             let (start_sec, duration_sec) =
                 paint_ranges[index].unwrap_or((clip.start_sec, clip.duration_sec));
             let rect = clip_pixel_rect(start_sec, duration_sec, clip);
-            let is_selected = state.selected == Some(index);
-            let fill = if is_selected {
+            let is_primary = state.selected == Some(index);
+            let is_selected = linked_highlight[index];
+            let mut fill = if is_selected {
                 lighten(clip.color, 0.18)
             } else {
                 clip.color
             };
+            if state.track_hidden(clip.track) {
+                // Eye off in the track header: paint the clip dimmed.
+                fill = darken(fill, 0.45);
+            }
             painter.rect_filled(rect, Rounding::same(3.0), fill);
             // Filmstrip thumbnails (T612): the clip's one texture
             // repeated per segment cell across the rect, under the
@@ -3384,6 +3715,23 @@ pub fn timeline_ui_readonly(
                     painter.rect_filled(bar_rect, Rounding::ZERO, bar_color);
                 }
             }
+            // Keyframe diamonds (T602): one small high-contrast diamond
+            // per keyframe along the clip's bottom edge, on top of the
+            // waveform bars and under the outline below. Fractions are
+            // against the clip's own duration, so during a trim preview
+            // the diamonds stretch with the painted rect like the peaks.
+            for diamond in keyframe_diamond_points(
+                rect,
+                clip.duration_sec,
+                &clip.keyframe_secs,
+                KEYFRAME_DIAMOND_HALF_SIZE_PX,
+            ) {
+                painter.add(Shape::convex_polygon(
+                    diamond.to_vec(),
+                    Color32::WHITE,
+                    Stroke::new(1.0, Color32::from_black_alpha(160)),
+                ));
+            }
             if is_selected {
                 painter.rect_stroke(
                     rect,
@@ -3397,7 +3745,7 @@ pub fn timeline_ui_readonly(
                     Stroke::new(1.0, Color32::from_black_alpha(90)),
                 );
             }
-            if is_selected {
+            if is_primary {
                 // Trim grab-zone hints just inside both edges.
                 let handle_stroke = Stroke::new(2.0, Color32::from_white_alpha(160));
                 painter.line_segment(
@@ -5201,5 +5549,280 @@ mod tests {
         assert_eq!(marker_hover_text(&marker(65.0, "  ", "")), "01:05");
         assert_eq!(marker_hover_text(&marker(-1.0, "Intro", "")), "Intro (00:00)");
         assert_eq!(marker_hover_text(&marker(f64::NAN, "Intro", "")), "Intro (00:00)");
+    }
+
+    // -- keyframe diamonds (T602) -------------------------------------------
+
+    #[test]
+    fn keyframe_diamond_points_map_times_across_the_bottom_edge() {
+        let rect = Rect::from_min_max(Pos2::new(100.0, 10.0), Pos2::new(300.0, 40.0));
+        let diamonds =
+            keyframe_diamond_points(rect, 4.0, &[0.0, 1.0, 2.0, 4.0], KEYFRAME_DIAMOND_HALF_SIZE_PX);
+        assert_eq!(diamonds.len(), 4);
+        // Centres hug the bottom edge (y = 40 - 4 = 36) and scale across
+        // the width by time / duration: 0s -> x=100, 1s -> 150, 2s -> 200,
+        // 4s (the inclusive end) -> 300.
+        for (diamond, expected_x) in diamonds.iter().zip([100.0, 150.0, 200.0, 300.0]) {
+            approx(diamond[0].x, expected_x);
+            approx(diamond[0].y, 32.0);
+            approx(diamond[1].x, expected_x + KEYFRAME_DIAMOND_HALF_SIZE_PX);
+            approx(diamond[1].y, 36.0);
+            approx(diamond[2].x, expected_x);
+            approx(diamond[2].y, 40.0);
+            approx(diamond[3].x, expected_x - KEYFRAME_DIAMOND_HALF_SIZE_PX);
+            approx(diamond[3].y, 36.0);
+        }
+        // Input order (and duplicates) are preserved.
+        let unsorted = keyframe_diamond_points(rect, 4.0, &[2.0, 0.0, 2.0], 4.0);
+        assert_eq!(unsorted.len(), 3);
+        approx(unsorted[0][0].x, 200.0);
+        approx(unsorted[1][0].x, 100.0);
+        approx(unsorted[2][0].x, 200.0);
+    }
+
+    #[test]
+    fn keyframe_diamond_points_skip_invalid_times_and_bad_inputs() {
+        let rect = Rect::from_min_max(Pos2::new(100.0, 10.0), Pos2::new(300.0, 40.0));
+        // Only the in-range finite time paints.
+        let diamonds = keyframe_diamond_points(
+            rect,
+            4.0,
+            &[-1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 4.1, 1.0],
+            4.0,
+        );
+        assert_eq!(diamonds.len(), 1);
+        approx(diamonds[0][0].x, 150.0);
+        // No keyframes: nothing to paint.
+        assert!(keyframe_diamond_points(rect, 4.0, &[], 4.0).is_empty());
+        // Bad durations and half-sizes paint nothing.
+        for bad_duration in [0.0, -2.0, f32::NAN, f32::INFINITY] {
+            assert!(
+                keyframe_diamond_points(rect, bad_duration, &[1.0], 4.0).is_empty(),
+                "duration {bad_duration}"
+            );
+        }
+        for bad_half in [0.0, -4.0, f32::NAN, f32::INFINITY] {
+            assert!(
+                keyframe_diamond_points(rect, 4.0, &[1.0], bad_half).is_empty(),
+                "half {bad_half}"
+            );
+        }
+        // Degenerate / inverted / non-finite rects paint nothing.
+        let flat = Rect::from_min_size(Pos2::new(100.0, 10.0), Vec2::new(200.0, 0.0));
+        let skinny = Rect::from_min_size(Pos2::new(100.0, 10.0), Vec2::new(0.0, 30.0));
+        let inverted = Rect::from_min_max(Pos2::new(300.0, 40.0), Pos2::new(100.0, 10.0));
+        let nan_rect = Rect::from_min_max(Pos2::new(f32::NAN, 10.0), Pos2::new(300.0, 40.0));
+        for bad_rect in [flat, skinny, inverted, nan_rect] {
+            assert!(keyframe_diamond_points(bad_rect, 4.0, &[1.0], 4.0).is_empty());
+        }
+    }
+
+    // -- linked selection (T615) ---------------------------------------------
+
+    #[test]
+    fn select_clip_is_linked_aware_and_rejects_out_of_range() {
+        let mut clips = vec![
+            clip(0, 0.0, 2.0).with_group_id("av-1"),
+            clip(1, 0.0, 2.0).with_group_id("av-1"),
+            clip(0, 3.0, 2.0),
+            clip(1, 3.0, 2.0).with_group_id("other"),
+        ];
+        let mut state = TimelineState::default();
+        assert!(state.linked_selection, "linked selection defaults on");
+        // Selecting one grouped clip selects its whole group.
+        assert!(state.select_clip(&clips, 0));
+        assert_eq!(state.selected, Some(0));
+        assert_eq!(state.linked_indices(&clips), vec![0, 1]);
+        assert_eq!(linked_indices(&clips, Some(1)), vec![0, 1]);
+        // An ungrouped clip links only to itself.
+        assert!(state.select_clip(&clips, 2));
+        assert_eq!(state.linked_indices(&clips), vec![2]);
+        // With linked selection off, the group does not expand.
+        state.linked_selection = false;
+        assert!(state.select_clip(&clips, 1));
+        assert_eq!(state.linked_indices(&clips), vec![1]);
+        state.linked_selection = true;
+        // Out-of-range selection is rejected and leaves the selection be.
+        assert!(!state.select_clip(&clips, 99));
+        assert_eq!(state.selected, Some(1));
+        // Empty group ids (direct assignment only) never link together.
+        clips[2].group_id = Some(String::new());
+        clips[3].group_id = Some(String::new());
+        assert_eq!(linked_indices(&clips, Some(2)), vec![2]);
+        assert_eq!(linked_indices(&clips, Some(3)), vec![3]);
+        assert_eq!(linked_indices(&clips, None), Vec::<usize>::new());
+        assert_eq!(linked_indices(&clips, Some(99)), Vec::<usize>::new());
+    }
+
+    // -- speed badge (T603 display label) ------------------------------------
+
+    #[test]
+    fn speed_badge_and_display_label_cover_half_double_and_normal_rates() {
+        let rated = |label: &str, rate: f32| {
+            TimelineClip::new(0, 0.0, 2.0, label, Color32::BLACK).with_speed_rate(rate)
+        };
+        assert_eq!(rated("c", 0.5).speed_badge().as_deref(), Some("×0.5"));
+        assert_eq!(rated("c", 2.0).speed_badge().as_deref(), Some("×2.0"));
+        assert_eq!(rated("c", 1.0).speed_badge(), None);
+        assert_eq!(clip(0, 0.0, 2.0).speed_badge(), None);
+        // Badge-only text when the label is empty.
+        assert_eq!(rated("", 2.0).display_label(), "×2.0");
+        assert_eq!(rated("", 0.5).display_label(), "×0.5");
+        // Label plus badge; plain label (or empty) at normal speed.
+        assert_eq!(rated("Intro", 2.0).display_label(), "Intro ×2.0");
+        assert_eq!(rated("Intro", 1.0).display_label(), "Intro");
+        assert_eq!(rated("", 1.0).display_label(), "");
+        // A rate written straight into the pub field is sanitized on read.
+        let mut direct = clip(0, 0.0, 2.0);
+        direct.speed_rate = 2.0;
+        assert_eq!(direct.speed_badge().as_deref(), Some("×2.0"));
+        assert_eq!(direct.display_label(), "clip ×2.0");
+    }
+
+    // -- track headers (T616) -------------------------------------------------
+
+    #[test]
+    fn track_header_button_active_and_toggle_mapping() {
+        let mut state = TimelineState::default();
+        // Defaults: nothing on except Eye (visible).
+        assert!(!state.track_header_button_active(0, TrackHeaderButton::Mute));
+        assert!(!state.track_header_button_active(0, TrackHeaderButton::Solo));
+        assert!(!state.track_header_button_active(0, TrackHeaderButton::Lock));
+        assert!(state.track_header_button_active(0, TrackHeaderButton::Eye));
+
+        // Mute/Solo/Lock/Eye toggles return the new active state and
+        // touch only their own track.
+        assert!(state.toggle_track_header_button(0, TrackHeaderButton::Mute));
+        assert!(state.track_muted(0));
+        assert!(!state.track_muted(1));
+        assert!(!state.track_header_button_active(0, TrackHeaderButton::Solo));
+
+        assert!(state.toggle_track_header_button(1, TrackHeaderButton::Solo));
+        assert!(state.track_soloed(1));
+        assert!(!state.track_soloed(0));
+
+        assert!(state.toggle_track_header_button(0, TrackHeaderButton::Lock));
+        assert!(state.track_locked(0));
+        assert!(!state.track_locked(1));
+
+        // Eye off returns the new *visible* value (false = hidden).
+        assert!(!state.toggle_track_header_button(0, TrackHeaderButton::Eye));
+        assert!(state.track_hidden(0));
+        assert!(!state.track_visible(0));
+        assert!(state.track_visible(1));
+        assert!(state.toggle_track_header_button(0, TrackHeaderButton::Eye));
+        assert!(state.track_visible(0));
+
+        // Toggling mute back off reports inactive again.
+        assert!(!state.toggle_track_header_button(0, TrackHeaderButton::Mute));
+        assert!(!state.track_muted(0));
+
+        // Active colours differ per button; the press type carries
+        // track + button and defaults to no press in the outcome.
+        assert_ne!(
+            track_header_button_active_color(TrackHeaderButton::Mute),
+            track_header_button_active_color(TrackHeaderButton::Solo)
+        );
+        let press = TrackHeaderPress {
+            track: 2,
+            button: TrackHeaderButton::Eye,
+        };
+        let alias: TrackHeaderToggle = press;
+        assert_eq!(alias, press);
+        assert_eq!(press.track, 2);
+        assert_eq!(press.button, TrackHeaderButton::Eye);
+        assert_eq!(TimelineOutcome::default().header_toggled, None);
+    }
+
+    // -- clip context menu (T617 pure mapping) --------------------------------
+
+    #[test]
+    fn apply_clip_context_action_maps_every_menu_item() {
+        assert_eq!(ClipContextAction::ALL.len(), 5);
+        assert!(ClipContextAction::ALL.iter().all(|action| !action.label().is_empty()));
+
+        let mut outcome = TimelineOutcome::default();
+        apply_clip_context_action(ClipContextAction::Delete, 3, &mut outcome);
+        assert!(outcome.delete_requested);
+        assert!(!outcome.duplicate_requested);
+        assert!(!outcome.split_requested);
+        assert!(!outcome.freeze_requested);
+        assert!(!outcome.properties_requested);
+
+        apply_clip_context_action(ClipContextAction::Duplicate, 3, &mut outcome);
+        assert!(outcome.duplicate_requested);
+        apply_clip_context_action(ClipContextAction::SplitAtPlayhead, 3, &mut outcome);
+        assert!(outcome.split_requested);
+        apply_clip_context_action(ClipContextAction::Freeze, 3, &mut outcome);
+        assert!(outcome.freeze_requested);
+        apply_clip_context_action(ClipContextAction::Properties, 7, &mut outcome);
+        assert!(outcome.properties_requested);
+        assert_eq!(outcome.properties_clip, Some(7));
+    }
+
+    // -- ripple trim ------------------------------------------------------------
+
+    #[test]
+    fn ripple_trim_clip_shorten_and_lengthen_shift_same_track_followers() {
+        let base = || {
+            vec![
+                clip(0, 0.0, 4.0),
+                clip(0, 4.0, 2.0),
+                clip(0, 6.0, 2.0),
+                clip(1, 4.0, 2.0),
+            ]
+        };
+        // Shorten 4s -> 2s: same-track followers (including the adjacent
+        // one starting exactly at the old end) shift left by 2s; the
+        // other track is untouched.
+        let mut clips = base();
+        assert!(ripple_trim_clip(&mut clips, 0, 2.0));
+        approx(clips[0].duration_sec, 2.0);
+        approx(clips[1].start_sec, 2.0);
+        approx(clips[2].start_sec, 4.0);
+        approx(clips[3].start_sec, 4.0);
+        approx(clips[3].duration_sec, 2.0);
+        // Contiguity is preserved on the trimmed track.
+        approx(clips[1].end_sec(), clips[2].start_sec);
+
+        // Lengthen 4s -> 6s: followers shift right by 2s.
+        let mut clips = base();
+        assert!(ripple_trim_clip(&mut clips, 0, 6.0));
+        approx(clips[0].duration_sec, 6.0);
+        approx(clips[1].start_sec, 6.0);
+        approx(clips[2].start_sec, 8.0);
+        approx(clips[3].start_sec, 4.0);
+
+        // Same duration applies and shifts nothing.
+        let mut clips = base();
+        let before = clips.clone();
+        assert!(ripple_trim_clip(&mut clips, 0, 4.0));
+        assert_eq!(clips, before);
+
+        // A same-track clip overlapping the trimmed span (starting
+        // before its old end) does not shift.
+        let mut overlapping = vec![clip(0, 0.0, 4.0), clip(0, 2.0, 2.0), clip(0, 4.0, 2.0)];
+        assert!(ripple_trim_clip(&mut overlapping, 0, 2.0));
+        approx(overlapping[1].start_sec, 2.0);
+        approx(overlapping[2].start_sec, 2.0);
+    }
+
+    #[test]
+    fn ripple_trim_clip_rejects_bad_index_and_invalid_duration() {
+        let base = vec![clip(0, 0.0, 4.0), clip(0, 4.0, 2.0)];
+        let mut clips = base.clone();
+        assert!(!ripple_trim_clip(&mut clips, 99, 2.0));
+        assert_eq!(clips, base);
+        for bad_duration in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            let mut clips = base.clone();
+            assert!(
+                !ripple_trim_clip(&mut clips, 0, bad_duration),
+                "duration {bad_duration}"
+            );
+            assert_eq!(clips, base, "duration {bad_duration}");
+        }
+        let mut empty: Vec<TimelineClip> = Vec::new();
+        assert!(!ripple_trim_clip(&mut empty, 0, 2.0));
+        assert!(empty.is_empty());
     }
 }

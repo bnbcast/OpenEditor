@@ -19,9 +19,12 @@
 //! full `width * height * 4` bytes on stdout (extra bytes truncated), and
 //! surface a collapsed ffmpeg-stderr tail on failure. Deliberate minimal
 //! divergences: seek directly by time (`-ss` before `-i`) instead of by
-//! frame index, a plain `scale=<probe w>:<probe h>` filter, optionally
-//! preceded by a `crop=...` filter built from [`crate::crop::CropRect`]
-//! (see [`crop_filter_string`]; no rotation or
+//! frame index, a plain `scale=<probe w>:<probe h>` filter; the free
+//! grab functions can optionally precede it with a `crop=...` filter
+//! built from [`crate::crop::CropRect`] (see [`crop_filter_string`]),
+//! while [`PreviewPane`] itself grabs the full frame and paints the
+//! pane's crop ([`PreviewPane::crop`] / [`PreviewPane::set_crop`]) as a
+//! UV sub-rect of the texture (see [`crop_uv_rect`]) (no rotation or
 //! colour-matrix handling), 8-bit `rgba` only (no
 //! `rgba64le`), no frame cache and no past-end bisection. Playback is a
 //! slideshow paced by ffmpeg spawns, not a decode stream.
@@ -51,10 +54,14 @@ use egui::{
     Align2, Button, Color32, ColorImage, Context, FontId, Label, Pos2, Rect, Sense, Slider,
     TextureHandle, TextureOptions, Ui, Vec2,
 };
+use std::ffi::OsString;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::crop::CropRect;
 
@@ -83,10 +90,12 @@ fn sanitize_sec(sec: f64) -> f64 {
     }
 }
 
-/// Effective frame rate: the stored value when finite and positive,
-/// otherwise the 30 fps default used across this module.
+/// Effective frame rate: the stored value when finite and within a sane
+/// band (`0.1..=1000.0` fps), otherwise the 30 fps default used across
+/// this module. Probe garbage such as `1e-300` or `1e308` fps falls back
+/// rather than producing huge seeks / saturated frame indices.
 fn effective_fps(fps: f64) -> f64 {
-    if fps.is_finite() && fps > 0.0 {
+    if fps.is_finite() && (0.1..=1000.0).contains(&fps) {
         fps
     } else {
         30.0
@@ -103,7 +112,18 @@ impl TransportState {
         }
     }
 
+    /// Restart-from-zero for Play pressed at (or past) the end of a known
+    /// duration, like most editors: without it Play at end-of-media is
+    /// dead, because the next tick would immediately clamp + pause.
+    fn restart_playhead_if_at_end(&mut self) {
+        let duration = sanitize_sec(self.duration_sec);
+        if duration > 0.0 && sanitize_sec(self.playhead_sec) >= duration {
+            self.playhead_sec = 0.0;
+        }
+    }
+
     pub fn play(&mut self) {
+        self.restart_playhead_if_at_end();
         self.playing = true;
     }
 
@@ -112,6 +132,9 @@ impl TransportState {
     }
 
     pub fn toggle_playing(&mut self) {
+        if !self.playing {
+            self.restart_playhead_if_at_end();
+        }
         self.playing = !self.playing;
     }
 
@@ -137,22 +160,29 @@ impl TransportState {
     }
 
     /// Advance the playhead by `dt_sec` when playing. Stops (and pauses) at
-    /// the end of a known duration.
+    /// the end of a known duration. If the playhead is *already* at/past the
+    /// end when a tick arrives (e.g. `playing` was set directly, or a seek
+    /// landed on the end while playing), playback restarts from `0.0` and
+    /// then advances by `dt_sec` — the same restart [`Self::play`] applies.
     pub fn tick(&mut self, dt_sec: f64) {
         if !self.playing || !dt_sec.is_finite() || dt_sec <= 0.0 {
             return;
         }
+        self.playhead_sec = sanitize_sec(self.playhead_sec);
+        self.restart_playhead_if_at_end();
         self.playhead_sec += dt_sec;
-        if self.duration_sec > 0.0 && self.playhead_sec >= self.duration_sec {
-            self.playhead_sec = self.duration_sec;
+        let duration = sanitize_sec(self.duration_sec);
+        if duration > 0.0 && self.playhead_sec >= duration {
+            self.playhead_sec = duration;
             self.playing = false;
         }
     }
 
     pub fn clamp_playhead(&mut self) {
         self.playhead_sec = sanitize_sec(self.playhead_sec);
-        if self.duration_sec > 0.0 && self.playhead_sec > self.duration_sec {
-            self.playhead_sec = self.duration_sec;
+        let duration = sanitize_sec(self.duration_sec);
+        if duration > 0.0 && self.playhead_sec > duration {
+            self.playhead_sec = duration;
         }
     }
 }
@@ -288,52 +318,111 @@ pub fn build_frame_args(
     height: u32,
     crop: Option<&CropRect>,
 ) -> Vec<String> {
+    // Backwards-compatible lossy spelling; the grab path uses
+    // `build_frame_args_os` so non-UTF-8 paths reach ffmpeg intact.
+    build_frame_args_os(path, time_sec, width, height, crop)
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect()
+}
+
+/// Like [`build_frame_args`] but preserving `path` as an [`OsString`]
+/// (passed to ffmpeg via `Command::args`), so a non-UTF-8 file path is
+/// not silently mangled into replacement characters.
+pub fn build_frame_args_os(
+    path: &Path,
+    time_sec: f64,
+    width: u32,
+    height: u32,
+    crop: Option<&CropRect>,
+) -> Vec<OsString> {
     let vf = match crop_filter_string(crop) {
         Some(filter) => format!("{filter},scale={width}:{height}"),
         None => format!("scale={width}:{height}"),
     };
+    let s = |v: &str| OsString::from(v);
     vec![
-        "-hide_banner".to_string(),
-        "-loglevel".to_string(),
-        "error".to_string(),
-        "-nostdin".to_string(),
-        "-ss".to_string(),
-        format!("{:.6}", sanitize_sec(time_sec)),
-        "-i".to_string(),
-        path.to_string_lossy().into_owned(),
-        "-map".to_string(),
-        "0:v:0".to_string(),
-        "-an".to_string(),
-        "-sn".to_string(),
-        "-dn".to_string(),
-        "-vf".to_string(),
-        vf,
-        "-pix_fmt".to_string(),
-        "rgba".to_string(),
-        "-frames:v".to_string(),
-        "1".to_string(),
-        "-f".to_string(),
-        "rawvideo".to_string(),
-        "-".to_string(),
+        s("-hide_banner"),
+        s("-loglevel"),
+        s("error"),
+        s("-nostdin"),
+        s("-ss"),
+        OsString::from(format!("{:.6}", sanitize_sec(time_sec))),
+        s("-i"),
+        path.as_os_str().to_os_string(),
+        s("-map"),
+        s("0:v:0"),
+        s("-an"),
+        s("-sn"),
+        s("-dn"),
+        s("-vf"),
+        OsString::from(vf),
+        s("-pix_fmt"),
+        s("rgba"),
+        s("-frames:v"),
+        s("1"),
+        s("-f"),
+        s("rawvideo"),
+        s("-"),
     ]
 }
 
+/// UV sub-rect of a full-frame texture that a display crop shows:
+/// `left .. 1-right` by `top .. 1-bottom` of [`CropRect::sanitized`].
+/// `None`, `None`-equivalent, and identity/invalid crops yield the full
+/// `0..=1` UV rect. Pure. [`PreviewPane::ui`] paints the frame texture
+/// through this rect (and fits the picture to the cropped aspect), so a
+/// crop set on the pane is visible without re-grabbing the frame.
+pub fn crop_uv_rect(crop: Option<&CropRect>) -> Rect {
+    let full = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+    let Some(crop) = crop else {
+        return full;
+    };
+    let clean = crop.sanitized();
+    if clean == CropRect::default() {
+        return full;
+    }
+    Rect::from_min_max(
+        Pos2::new(clean.left, clean.top),
+        Pos2::new(1.0 - clean.right, 1.0 - clean.bottom),
+    )
+}
+
 /// Largest size with `src`'s aspect ratio that fits inside `avail`
-/// (letterboxed; upscaling allowed). Zero for invalid inputs.
+/// (letterboxed; upscaling allowed). Zero for invalid inputs: any
+/// component non-finite (NaN/Inf — note `NaN <= 0.0` is false, so a
+/// finiteness check is required) or non-positive. The result never
+/// exceeds `avail`; extreme-but-finite aspect ratios are computed in
+/// `f64` and clamped instead of overflowing to Inf/NaN in `f32`.
 pub fn fit_size(src: Vec2, avail: Vec2) -> Vec2 {
-    if src.x <= 0.0 || src.y <= 0.0 || avail.x <= 0.0 || avail.y <= 0.0 {
+    let valid = |v: f32| v.is_finite() && v > 0.0;
+    if !valid(src.x) || !valid(src.y) || !valid(avail.x) || !valid(avail.y) {
         return Vec2::ZERO;
     }
-    let scale = (avail.x / src.x).min(avail.y / src.y);
-    Vec2::new(src.x * scale, src.y * scale)
+    let scale = (avail.x as f64 / src.x as f64).min(avail.y as f64 / src.y as f64);
+    let x = src.x as f64 * scale;
+    let y = src.y as f64 * scale;
+    if !x.is_finite() || !y.is_finite() {
+        return Vec2::ZERO;
+    }
+    Vec2::new((x as f32).min(avail.x), (y as f32).min(avail.y))
 }
 
 /// `mm:ss.s` label for a time in seconds (minutes may exceed 59).
+/// Total tenths are rounded as an integer first (saturating for huge
+/// inputs), so the seconds field can never render as `60.0` at a
+/// rounding boundary (e.g. 59.95s) nor go negative for very large times.
 pub fn format_timecode(sec: f64) -> String {
     let sec = sanitize_sec(sec);
-    let minutes = (sec / 60.0) as u64;
-    let rem = sec - minutes as f64 * 60.0;
-    format!("{minutes:02}:{rem:04.1}")
+    let tenths_f = (sec * 10.0).round();
+    let total_tenths: u64 = if tenths_f >= u64::MAX as f64 {
+        u64::MAX
+    } else {
+        tenths_f as u64
+    };
+    let minutes = total_tenths / 600;
+    let rem_tenths = total_tenths % 600;
+    format!("{minutes:02}:{:02}.{}", rem_tenths / 10, rem_tenths % 10)
 }
 
 /// Index of the frame containing `playhead_sec` at `fps`:
@@ -380,10 +469,23 @@ fn input_time_dt(prev: Option<f64>, now_sec: f64) -> f64 {
 fn stderr_tail(stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
     let text = text.trim();
-    let start = text.len().saturating_sub(1600);
-    let tail = text.get(start..).unwrap_or(text);
+    let mut start = text.len().saturating_sub(1600);
+    // `start` is a byte index: advance past any multi-byte char it lands
+    // inside. (The previous `get(start..).unwrap_or(text)` fallback
+    // silently returned the *entire* stderr in that case.)
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    let tail = &text[start..];
     tail.split_whitespace().collect::<Vec<_>>().join(" ")
 }
+
+/// Upper bound for one blocking ffmpeg frame grab. A hung ffmpeg must
+/// not wedge the pane's one-grab-in-flight slot forever.
+const FFMPEG_GRAB_TIMEOUT: Duration = Duration::from_secs(10);
+/// Poll interval when waiting on the ffmpeg child (see
+/// `grab_frame_rgba_with_crop_timed`).
+const FFMPEG_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Run ffmpeg at `ffmpeg` and read one raw RGBA frame for `path` at
 /// `time_sec`, at `width`x`height`. Blocking: call on a worker thread.
@@ -409,45 +511,130 @@ pub fn grab_frame_rgba_with_crop(
     height: u32,
     crop: Option<&CropRect>,
 ) -> Result<Vec<u8>, String> {
+    grab_frame_rgba_with_crop_timed(
+        ffmpeg,
+        path,
+        time_sec,
+        width,
+        height,
+        crop,
+        FFMPEG_GRAB_TIMEOUT,
+        None,
+    )
+}
+
+/// [`grab_frame_rgba_with_crop`] with an explicit timeout and optional
+/// cancellation flag. The child is waited on with `try_wait` polling
+/// (stdout/stderr drained concurrently by reader threads, so a frame
+/// larger than the pipe buffer cannot deadlock); on timeout or when
+/// `cancel` is set the child is killed and reaped and an `Err` is
+/// returned promptly. Std-only: no new dependencies. Blocking: call on
+/// a worker thread.
+fn grab_frame_rgba_with_crop_timed(
+    ffmpeg: &Path,
+    path: &Path,
+    time_sec: f64,
+    width: u32,
+    height: u32,
+    crop: Option<&CropRect>,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<u8>, String> {
+    if let Some(flag) = cancel {
+        if flag.load(Ordering::SeqCst) {
+            return Err("frame grab cancelled".to_string());
+        }
+    }
     let expected = expected_rgba_bytes(width, height)
         .ok_or_else(|| format!("invalid frame dimensions {width}x{height}"))?;
     if !time_sec.is_finite() {
         return Err(format!("frame time must be finite, got {time_sec}"));
     }
-    let args = build_frame_args(path, time_sec, width, height, crop);
-    let output = Command::new(ffmpeg)
+    let args = build_frame_args_os(path, time_sec, width, height, crop);
+    let mut child = Command::new(ffmpeg)
         .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
+        .spawn()
         .map_err(|e| {
             format!(
                 "could not run ffmpeg at {}: {e} (set OPENREEL_FFMPEG)",
                 ffmpeg.display()
             )
         })?;
-    if !output.status.success() {
-        let code = output
-            .status
+    // Drain both pipes concurrently; otherwise a stdout frame bigger
+    // than the pipe buffer would block ffmpeg while we wait for exit.
+    let stdout_thread = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_thread = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(flag) = cancel {
+            if flag.load(Ordering::SeqCst) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("frame grab cancelled".to_string());
+            }
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "ffmpeg timed out after {}s while grabbing a frame \
+                         (killed the ffmpeg process)",
+                        timeout.as_secs()
+                    ));
+                }
+                std::thread::sleep(FFMPEG_POLL_INTERVAL);
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("waiting for ffmpeg failed: {e}"));
+            }
+        }
+    };
+    let stdout = stdout_thread
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_thread
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    if !status.success() {
+        let code = status
             .code()
             .map(|c| c.to_string())
             .unwrap_or_else(|| "killed by signal".to_string());
-        let tail = stderr_tail(&output.stderr);
+        let tail = stderr_tail(&stderr);
         return Err(if tail.is_empty() {
             format!("ffmpeg exited with code {code}")
         } else {
             format!("ffmpeg exited with code {code}: {tail}")
         });
     }
-    if output.stdout.len() < expected {
+    if stdout.len() < expected {
         return Err(format!(
             "ffmpeg produced {} bytes of raw video, expected at least {expected} \
              for a {width}x{height} RGBA frame",
-            output.stdout.len()
+            stdout.len()
         ));
     }
-    Ok(output.stdout[..expected].to_vec())
+    Ok(stdout[..expected].to_vec())
 }
 
 /// Blocking one-frame grab + decode to [`egui::ColorImage`], using
@@ -484,12 +671,32 @@ struct FrameMessage {
     result: Result<ColorImage, String>,
 }
 
-/// Dedupe key for "the frame at the current playhead was already requested".
+/// Dedupe key for "the frame at the current playhead was already requested":
+/// `(path, frame_index, width, height)`. Keying on the frame index (not
+/// rounded milliseconds) keeps dedupe correct above 1000 fps, where two
+/// distinct frames can share a millisecond.
 type RequestKey = (PathBuf, i64, u32, u32);
 
-fn request_key(source: &PreviewSource, playhead_sec: f64) -> RequestKey {
-    let millis = (sanitize_sec(playhead_sec) * 1000.0).round() as i64;
-    (source.path.clone(), millis, source.width, source.height)
+fn request_key(source: &PreviewSource, playhead_sec: f64, fps: f64) -> RequestKey {
+    (
+        source.path.clone(),
+        frame_index(playhead_sec, fps),
+        source.width,
+        source.height,
+    )
+}
+
+/// Rejection reason for a decoded frame that egui would refuse (its
+/// `load_texture`/`debug_assert`s on `max_texture_side`), or `None` when
+/// the frame fits. Pure; `max_side == 0` rejects everything.
+fn oversized_frame_error(width: usize, height: usize, max_side: usize) -> Option<String> {
+    if max_side == 0 || width > max_side || height > max_side {
+        Some(format!(
+            "frame {width}x{height} exceeds the maximum texture size ({max_side}px per side)"
+        ))
+    } else {
+        None
+    }
 }
 
 /// Stateful preview pane: current frame texture, transport, and the
@@ -498,6 +705,18 @@ fn request_key(source: &PreviewSource, playhead_sec: f64) -> RequestKey {
 /// playhead crosses a frame boundary (or the source changes).
 pub struct PreviewPane {
     pub transport: TransportState,
+    /// Display crop painted as a UV sub-rect of the frame texture in
+    /// [`Self::ui`] (see [`crop_uv_rect`]); `None` (the default) shows
+    /// the full frame. Set it directly or via [`Self::set_crop`]. This
+    /// does not change the ffmpeg grab (full frame, uncropped) and so
+    /// does not force a re-grab when it changes; the ffmpeg-side crop
+    /// filters remain available as free functions
+    /// ([`grab_frame_with_crop`]).
+    pub crop: Option<CropRect>,
+    /// Cancellation flag for the in-flight grab worker: set by
+    /// `load_source`/`clear_source` so an orphaned worker kills its
+    /// ffmpeg child promptly instead of running to completion.
+    grab_cancel: Option<Arc<AtomicBool>>,
     source: Option<PreviewSource>,
     texture: Option<TextureHandle>,
     texture_size: [u32; 2],
@@ -522,6 +741,8 @@ impl Default for PreviewPane {
     fn default() -> Self {
         Self {
             transport: TransportState::default(),
+            crop: None,
+            grab_cancel: None,
             source: None,
             texture: None,
             texture_size: [0, 0],
@@ -540,6 +761,27 @@ impl Default for PreviewPane {
 impl PreviewPane {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Set the display crop painted as a UV sub-rect (see the [`crop`]
+    /// field). The rect is sanitised; an identity crop normalises to
+    /// `None` (full frame). Does not force a re-grab: the grabbed frame
+    /// is always the full frame, only its painting changes.
+    ///
+    /// [`crop`]: PreviewPane::crop
+    pub fn set_crop(&mut self, crop: Option<CropRect>) {
+        self.crop = crop
+            .map(|c| c.sanitized())
+            .filter(|c| *c != CropRect::default());
+    }
+
+    /// Signal any in-flight grab worker to kill its ffmpeg child and
+    /// exit (used when the source changes so orphan ffmpeg processes do
+    /// not accumulate).
+    fn cancel_pending_grab(&mut self) {
+        if let Some(flag) = self.grab_cancel.take() {
+            flag.store(true, Ordering::SeqCst);
+        }
     }
 
     /// Load a media file with caller-probed dimensions (duration/frame-rate
@@ -566,8 +808,10 @@ impl PreviewPane {
         self.source = Some(source);
         self.texture = None;
         self.texture_size = [0, 0];
-        // Dropping the receiver makes any in-flight worker's send fail
+        // Cancelling kills the in-flight worker's ffmpeg promptly, and
+        // dropping the receiver makes its (already-cancelled) send fail
         // quietly; its result must not land on the new source.
+        self.cancel_pending_grab();
         self.rx = None;
         self.in_flight = false;
         self.pending_seq = None;
@@ -580,6 +824,10 @@ impl PreviewPane {
         self.source = None;
         self.texture = None;
         self.texture_size = [0, 0];
+        // Reset transport too: a playing/clock-advancing transport with
+        // no source (stale playhead/duration) must not persist.
+        self.transport = TransportState::default();
+        self.cancel_pending_grab();
         self.rx = None;
         self.in_flight = false;
         self.pending_seq = None;
@@ -615,45 +863,84 @@ impl PreviewPane {
     }
 
     /// Drain the frame channel (called internally by [`Self::ui`]; safe to
-    /// call separately first). While a grab is outstanding this schedules a
-    /// repaint in 16 ms so the result lands promptly without busy-spinning.
+    /// call separately first): consume every queued message, applying the
+    /// sequence check per message. While a grab is outstanding and nothing
+    /// has arrived yet this schedules a repaint in 16 ms so the result
+    /// lands promptly without busy-spinning.
     pub fn poll(&mut self, ctx: &Context) {
         let Some(rx) = self.rx.take() else {
             return;
         };
         let mut keep_rx = true;
+        let mut received_any = false;
         loop {
             match rx.try_recv() {
                 Ok(msg) => {
+                    received_any = true;
                     keep_rx = false;
                     self.in_flight = false;
+                    self.grab_cancel = None;
                     let expected = self.pending_seq.take();
                     if expected == Some(msg.seq) {
                         match msg.result {
                             Ok(image) => {
-                                self.texture_size = [image.size[0] as u32, image.size[1] as u32];
-                                self.texture = Some(ctx.load_texture(
-                                    "openreel-preview-frame",
-                                    image,
-                                    TextureOptions::LINEAR,
-                                ));
-                                self.last_error = None;
+                                // Real guard (not egui's debug-only assert):
+                                // never upload a texture above the backend's
+                                // per-side limit; surface it as a grab error
+                                // and drop any stale frame instead.
+                                let max_side = ctx.input(|i| i.max_texture_side);
+                                if let Some(err) =
+                                    oversized_frame_error(image.size[0], image.size[1], max_side)
+                                {
+                                    self.texture = None;
+                                    self.texture_size = [0, 0];
+                                    self.last_error = Some(err);
+                                } else {
+                                    self.texture_size =
+                                        [image.size[0] as u32, image.size[1] as u32];
+                                    // Reuse the managed handle when one exists
+                                    // (`set`) instead of allocating a new
+                                    // texture id every frame; load only first.
+                                    if let Some(handle) = self.texture.as_mut() {
+                                        handle.set(image, TextureOptions::LINEAR);
+                                    } else {
+                                        self.texture = Some(ctx.load_texture(
+                                            "openreel-preview-frame",
+                                            image,
+                                            TextureOptions::LINEAR,
+                                        ));
+                                    }
+                                    self.last_error = None;
+                                }
                             }
                             Err(e) => {
+                                // Clear the previous texture so a stale frame
+                                // is not shown as if it were the frame at the
+                                // current (failed) playhead; the placeholder
+                                // ("Frame unavailable") takes its place.
+                                self.texture = None;
+                                self.texture_size = [0, 0];
                                 self.last_error = Some(e);
                             }
                         }
                     }
-                    break;
+                    // Drain any further queued messages (normally none:
+                    // one send per spawn); a later message's seq will not
+                    // match `pending_seq` (already taken) and is ignored.
                 }
                 Err(TryRecvError::Empty) => {
-                    ctx.request_repaint_after(Duration::from_millis(16));
+                    if !received_any {
+                        ctx.request_repaint_after(Duration::from_millis(16));
+                    }
                     break;
                 }
                 Err(TryRecvError::Disconnected) => {
                     keep_rx = false;
                     self.in_flight = false;
+                    self.grab_cancel = None;
                     if self.pending_seq.take().is_some() {
+                        self.texture = None;
+                        self.texture_size = [0, 0];
                         self.last_error = Some(
                             "preview frame grab thread ended without a result".to_string(),
                         );
@@ -722,20 +1009,16 @@ impl PreviewPane {
     /// Spawn a grab for the current playhead if the source is valid, no grab
     /// is in flight, the playhead is in a different frame than the last
     /// spawned grab ([`should_grab`] — this also covers paused scrub/step
-    /// moves), and this exact millisecond position was not already
-    /// attempted. (Both checks are on the *attempted* frame, so a failing
-    /// ffmpeg is not retried every frame — cross a frame boundary or call
+    /// moves), and this exact frame was not already attempted. (Both checks
+    /// are on the *attempted* frame, so a failing ffmpeg is not retried
+    /// every frame — cross a frame boundary or call
     /// [`Self::request_frame_now`] to retry.)
     pub fn request_frame_if_needed(&mut self, ctx: &Context) {
         if self.in_flight {
             return;
         }
-        let Some(source) = self.source.clone() else {
-            return;
-        };
-        if source.width == 0 || source.height == 0 {
-            return;
-        }
+        // Cheap checks first, on borrowed state: only clone the fields the
+        // spawn actually needs once a grab is warranted.
         if !should_grab(
             self.transport.playhead_sec,
             self.last_grabbed_frame,
@@ -743,11 +1026,18 @@ impl PreviewPane {
         ) {
             return;
         }
-        let key = request_key(&source, self.transport.playhead_sec);
+        let Some(source) = self.source.as_ref() else {
+            return;
+        };
+        if source.width == 0 || source.height == 0 {
+            return;
+        }
+        let key = request_key(source, self.transport.playhead_sec, self.transport.frame_rate);
         if self.last_attempted_key.as_ref() == Some(&key) {
             return;
         }
-        self.spawn_grab(ctx, &source, key);
+        let (path, width, height) = (source.path.clone(), source.width, source.height);
+        self.spawn_grab(ctx, path, width, height, key);
     }
 
     /// Force a fresh grab at the current playhead (e.g. a Retry button):
@@ -761,11 +1051,20 @@ impl PreviewPane {
         self.request_frame_if_needed(ctx);
     }
 
-    fn spawn_grab(&mut self, ctx: &Context, source: &PreviewSource, key: RequestKey) {
-        self.next_seq += 1;
+    fn spawn_grab(
+        &mut self,
+        ctx: &Context,
+        path: PathBuf,
+        width: u32,
+        height: u32,
+        key: RequestKey,
+    ) {
+        self.next_seq = self.next_seq.wrapping_add(1);
         let seq = self.next_seq;
         let (tx, rx): (Sender<FrameMessage>, Receiver<FrameMessage>) = channel();
         self.rx = Some(rx);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.grab_cancel = Some(cancel.clone());
         self.in_flight = true;
         self.pending_seq = Some(seq);
         self.last_attempted_key = Some(key);
@@ -775,15 +1074,39 @@ impl PreviewPane {
             self.transport.frame_rate,
         ));
 
-        let path = source.path.clone();
         let time_sec = self.transport.playhead_sec;
-        let (width, height) = (source.width, source.height);
-        std::thread::spawn(move || {
-            let result = grab_frame_rgba_with(&ffmpeg_path(), &path, time_sec, width, height)
+        // `Builder::spawn` (not `thread::spawn`) so an OS refusal to start
+        // the thread is a recoverable error below instead of a panic that
+        // would leave the pane stuck `in_flight` with no consumer.
+        let spawn_result = std::thread::Builder::new()
+            .name("openreel-preview-grab".to_string())
+            .spawn(move || {
+                let result = grab_frame_rgba_with_crop_timed(
+                    &ffmpeg_path(),
+                    &path,
+                    time_sec,
+                    width,
+                    height,
+                    None,
+                    FFMPEG_GRAB_TIMEOUT,
+                    Some(&cancel),
+                )
                 .and_then(|rgba| rgba_to_color_image(&rgba, width, height));
-            let _ = tx.send(FrameMessage { seq, result });
-        });
-        ctx.request_repaint();
+                let _ = tx.send(FrameMessage { seq, result });
+            });
+        match spawn_result {
+            Ok(_) => ctx.request_repaint(),
+            Err(e) => {
+                self.in_flight = false;
+                self.pending_seq = None;
+                self.rx = None;
+                self.grab_cancel = None;
+                self.texture = None;
+                self.texture_size = [0, 0];
+                self.last_error =
+                    Some(format!("could not spawn preview frame grab thread: {e}"));
+            }
+        }
     }
 
     fn placeholder_text(&self) -> String {
@@ -799,7 +1122,7 @@ impl PreviewPane {
     }
 
     /// Draw the pane (letterboxed frame or placeholder) plus the transport
-    /// bar (step-back, play/pause, step-forward, seek slider, timecode).
+    /// bar (play/pause, step-back, step-forward, seek slider, timecode).
     /// Advances playback, polls the frame channel, and requests a new frame
     /// if the playhead moved. Call once per egui frame.
     pub fn ui(&mut self, ui: &mut Ui) {
@@ -815,12 +1138,25 @@ impl PreviewPane {
         self.tick(dt, ui.ctx());
 
         let has_source = self.source.is_some();
-        let duration = self.transport.duration_sec;
+        // Duration comes from a pub field that callers write directly every
+        // frame, so sanitise here rather than trusting it (Inf/NaN would
+        // otherwise build a broken slider range).
+        let duration = sanitize_sec(self.transport.duration_sec);
 
         ui.vertical(|ui| {
             // --- picture area -------------------------------------------------
             let avail = ui.available_size();
-            let pane_height = (avail.y - 42.0).max(48.0);
+            let avail_y = if avail.y.is_finite() && avail.y > 0.0 {
+                avail.y
+            } else {
+                0.0
+            };
+            // Reserve room for the (wrapped) error label below the picture
+            // when one is shown, so picture + label + transport bar are
+            // less likely to exceed the allocated height and clip. The
+            // picture is also clamped to the available height.
+            let error_reserve = if self.last_error.is_some() { 36.0 } else { 0.0 };
+            let pane_height = (avail_y - 42.0 - error_reserve).max(48.0).min(avail_y);
             let (rect, _response) =
                 ui.allocate_exact_size(Vec2::new(avail.x, pane_height), Sense::hover());
             let painter = ui.painter();
@@ -828,13 +1164,18 @@ impl PreviewPane {
 
             let mut drew_texture = false;
             if let Some(texture) = &self.texture {
-                let fitted = fit_size(self.texture_size(), rect.size());
+                // Fit the *cropped* aspect (visible fractions of the texture)
+                // and paint through the crop's UV sub-rect, so a crop set on
+                // the pane (`self.crop`) is actually shown.
+                let uv = crop_uv_rect(self.crop.as_ref());
+                let tex_size = self.texture_size();
+                let effective = Vec2::new(tex_size.x * uv.width(), tex_size.y * uv.height());
+                let fitted = fit_size(effective, rect.size());
                 if fitted.x > 0.0 && fitted.y > 0.0 {
                     painter.image(
                         texture.id(),
                         Rect::from_center_size(rect.center(), fitted),
-                        // Full-texture UV rect (0..=1); Pos2 has no ONE const in 0.29.
-                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        uv,
                         Color32::WHITE,
                     );
                     drew_texture = true;
@@ -879,9 +1220,10 @@ impl PreviewPane {
                 {
                     self.transport.step_frame(1);
                 }
-                if duration > 0.0 {
-                    let mut playhead = self.transport.playhead_sec;
-                    let response = ui.add(
+                if has_source && duration > 0.0 {
+                    let mut playhead = sanitize_sec(self.transport.playhead_sec);
+                    let response = ui.add_enabled(
+                        has_source && duration > 0.0,
                         Slider::new(&mut playhead, 0.0..=duration).show_value(false),
                     );
                     if response.changed() {
@@ -1287,11 +1629,254 @@ mod tests {
     }
 
     #[test]
+    fn fit_size_rejects_nonfinite_and_clamps_extremes() {
+        let good = Vec2::new(100.0, 100.0);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0, 0.0] {
+            assert_eq!(
+                fit_size(Vec2::new(bad, 10.0), good),
+                Vec2::ZERO,
+                "src.x={bad}"
+            );
+            assert_eq!(
+                fit_size(Vec2::new(10.0, bad), good),
+                Vec2::ZERO,
+                "src.y={bad}"
+            );
+            assert_eq!(
+                fit_size(good, Vec2::new(bad, 10.0)),
+                Vec2::ZERO,
+                "avail.x={bad}"
+            );
+            assert_eq!(
+                fit_size(good, Vec2::new(10.0, bad)),
+                Vec2::ZERO,
+                "avail.y={bad}"
+            );
+        }
+        // Extreme-but-finite ratios fit inside `avail` instead of Inf/NaN.
+        let fitted = fit_size(Vec2::new(1e30, 1e30), Vec2::new(100.0, 50.0));
+        assert!(fitted.x.is_finite() && fitted.y.is_finite(), "{fitted}");
+        assert!(fitted.x <= 100.0 && fitted.y <= 50.0, "{fitted}");
+        let up = fit_size(Vec2::new(1e-30, 1e-30), Vec2::new(80.0, 40.0));
+        assert!(up.x.is_finite() && up.y.is_finite(), "{up}");
+        assert!(up.x <= 80.0 && up.y <= 40.0, "{up}");
+    }
+
+    #[test]
     fn timecode_format() {
         assert_eq!(format_timecode(0.0), "00:00.0");
         assert_eq!(format_timecode(65.5), "01:05.5");
         assert_eq!(format_timecode(600.0), "10:00.0");
         assert_eq!(format_timecode(-2.0), "00:00.0");
+        assert_eq!(format_timecode(f64::NAN), "00:00.0");
+        assert_eq!(format_timecode(f64::INFINITY), "00:00.0");
+    }
+
+    #[test]
+    fn timecode_rounding_never_renders_60_seconds_or_negative() {
+        // Rounding boundaries carry into the minutes instead of ":60.0".
+        assert_eq!(format_timecode(59.99), "01:00.0");
+        assert_eq!(format_timecode(59.94), "00:59.9");
+        assert!(!format_timecode(59.95).contains(":60."), "{}", format_timecode(59.95));
+        // Huge finite times saturate instead of going negative/garbage.
+        let huge = format_timecode(1e21);
+        assert!(!huge.contains('-'), "{huge}");
+        let secs: f64 = huge
+            .split(':')
+            .nth(1)
+            .expect("mm:ss.s shape")
+            .parse()
+            .expect("seconds field parses");
+        assert!(secs >= 0.0 && secs < 60.0, "{huge}");
+    }
+
+    #[test]
+    fn stderr_tail_truncates_at_a_char_boundary() {
+        // Short input: unchanged apart from whitespace collapsing.
+        assert_eq!(stderr_tail(b"  hello \n world  "), "hello world");
+        assert_eq!(stderr_tail(b""), "");
+        // Byte length 2004 -> naive cut at 404 lands inside the 'é' at
+        // bytes 403..405; the tail must start at the next boundary
+        // (byte 405) and be ~1600 bytes, NOT the whole 2004-byte text.
+        let mut text = String::from("a");
+        for _ in 0..1000 {
+            text.push('é');
+        }
+        text.push_str("zzz");
+        assert_eq!(text.len(), 2004);
+        let tail = stderr_tail(text.as_bytes());
+        assert!(tail.len() <= 1600, "tail len {}", tail.len());
+        assert!(tail.starts_with('é'), "tail start: {:?}", &tail[..tail.len().min(8)]);
+        assert_ne!(tail.len(), text.len(), "whole text must not be returned");
+    }
+
+    #[test]
+    fn crop_uv_rect_maps_edges_and_defaults_to_full() {
+        let full = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        assert_eq!(crop_uv_rect(None), full);
+        assert_eq!(crop_uv_rect(Some(&CropRect::default())), full);
+        // Non-finite raw edges sanitise to identity -> full frame.
+        let bad = CropRect {
+            left: f32::NAN,
+            top: f32::INFINITY,
+            right: -1.0,
+            bottom: 0.0,
+        };
+        assert_eq!(crop_uv_rect(Some(&bad)), full);
+
+        let crop = CropRect::new(0.1, 0.2, 0.3, 0.05);
+        let uv = crop_uv_rect(Some(&crop));
+        assert!((uv.min.x - 0.1).abs() < 1e-6, "{uv:?}");
+        assert!((uv.min.y - 0.2).abs() < 1e-6, "{uv:?}");
+        assert!((uv.max.x - 0.7).abs() < 1e-6, "{uv:?}");
+        assert!((uv.max.y - 0.95).abs() < 1e-6, "{uv:?}");
+        // Visible fractions drive the fitted (cropped) aspect in `ui`.
+        assert!((uv.width() - 0.6).abs() < 1e-6, "{uv:?}");
+        assert!((uv.height() - 0.75).abs() < 1e-6, "{uv:?}");
+    }
+
+    #[test]
+    fn pane_set_crop_sanitizes_and_normalizes_identity_to_none() {
+        let mut pane = PreviewPane::default();
+        assert_eq!(pane.crop, None);
+        let crop = CropRect::new(0.1, 0.2, 0.3, 0.05);
+        pane.set_crop(Some(crop));
+        assert_eq!(pane.crop, Some(crop));
+        pane.set_crop(Some(CropRect::default()));
+        assert_eq!(pane.crop, None, "identity crop is no crop");
+        pane.set_crop(Some(CropRect {
+            left: 2.0,
+            top: 0.0,
+            right: 0.0,
+            bottom: 0.0,
+        }));
+        assert_eq!(pane.crop.map(|c| c.left), Some(0.9), "edges sanitised");
+        pane.set_crop(None);
+        assert_eq!(pane.crop, None);
+    }
+
+    #[test]
+    fn play_at_end_restarts_from_zero() {
+        let mut t = TransportState::new(2.0);
+        t.seek(2.0);
+        assert_eq!(t.playhead_sec, 2.0);
+        t.play();
+        assert!(t.playing);
+        assert_eq!(t.playhead_sec, 0.0, "Play at end restarts");
+
+        // Toggle-to-play at the end restarts too; toggle-to-pause does not.
+        let mut t = TransportState::new(2.0);
+        t.seek(2.0);
+        t.toggle_playing();
+        assert!(t.playing);
+        assert_eq!(t.playhead_sec, 0.0);
+        t.seek(2.0);
+        t.toggle_playing();
+        assert!(!t.playing);
+        assert_eq!(t.playhead_sec, 2.0, "pausing leaves the playhead");
+
+        // Not at the end: Play does not move the playhead.
+        let mut t = TransportState::new(2.0);
+        t.seek(0.5);
+        t.play();
+        assert_eq!(t.playhead_sec, 0.5);
+
+        // Unknown duration: never restart.
+        let mut t = TransportState::default();
+        t.seek(10.0);
+        t.play();
+        assert_eq!(t.playhead_sec, 10.0);
+    }
+
+    #[test]
+    fn tick_while_playing_at_end_restarts_then_advances() {
+        // `playing` set directly (pub field) at the end: the tick that
+        // would previously clamp+pause instead restarts from 0.
+        let mut t = TransportState::new(2.0);
+        t.seek(2.0);
+        t.playing = true;
+        t.tick(0.25);
+        assert!((t.playhead_sec - 0.25).abs() < 1e-9, "{}", t.playhead_sec);
+        assert!(t.playing, "still playing after restart");
+
+        // Crossing the end *during* a tick still pauses at the end.
+        let mut t = TransportState::new(2.0);
+        t.seek(1.75);
+        t.play();
+        t.tick(1.0);
+        assert_eq!(t.playhead_sec, 2.0);
+        assert!(!t.playing);
+    }
+
+    #[test]
+    fn effective_fps_rejects_absurd_rates() {
+        // Absurd-but-finite rates fall back to 30 fps (frame 1 at >= 1/30s).
+        for fps in [0.0001, 1e-300, 1e308, 2000.0] {
+            assert_eq!(frame_index(0.04, fps), 1, "fps={fps}");
+            assert_eq!(frame_index(0.0, fps), 0, "fps={fps}");
+        }
+        // In-band rates are honoured, including the 1000 fps boundary.
+        assert_eq!(frame_index(0.0015, 1000.0), 1);
+        assert_eq!(frame_index(0.2, 0.1), 0);
+    }
+
+    #[test]
+    fn request_key_uses_frame_index_not_milliseconds() {
+        let source = PreviewSource {
+            path: PathBuf::from("clip.mov"),
+            width: 640,
+            height: 360,
+            duration_sec: 10.0,
+            frame_rate: 30.0,
+        };
+        // 1000 fps: t=0.0009 (frame 0) and t=0.0011 (frame 1) round to the
+        // same millisecond (1) but are different frames -> different keys.
+        let k0 = request_key(&source, 0.0009, 1000.0);
+        let k1 = request_key(&source, 0.0011, 1000.0);
+        assert_ne!(k0, k1, "{k0:?} vs {k1:?}");
+        assert_eq!(k0.1, 0);
+        assert_eq!(k1.1, 1);
+    }
+
+    #[test]
+    fn frame_args_os_carries_the_path_unchanged() {
+        let args = build_frame_args_os(Path::new("in.mov"), 1.5, 1280, 720, None);
+        let i = args
+            .iter()
+            .position(|a| a.to_str() == Some("-i"))
+            .expect("-i present");
+        assert_eq!(args[i + 1], OsString::from("in.mov"));
+        // The lossy legacy spelling agrees for ordinary UTF-8 paths.
+        let lossy = build_frame_args(Path::new("in.mov"), 1.5, 1280, 720, None);
+        let j = lossy.iter().position(|a| a == "-i").expect("-i present");
+        assert_eq!(lossy[j + 1], "in.mov");
+    }
+
+    #[test]
+    fn cancelled_grab_returns_cancelled_without_spawning() {
+        let flag = AtomicBool::new(true);
+        let err = grab_frame_rgba_with_crop_timed(
+            Path::new("openreel-no-such-ffmpeg-binary-xyz"),
+            Path::new("in.mov"),
+            0.0,
+            4,
+            4,
+            None,
+            Duration::from_secs(1),
+            Some(&flag),
+        )
+        .expect_err("pre-cancelled grab");
+        assert!(err.contains("cancelled"), "{err}");
+    }
+
+    #[test]
+    fn oversized_frame_error_helper() {
+        assert!(oversized_frame_error(1920, 1080, 2048).is_none());
+        assert!(oversized_frame_error(2048, 2048, 2048).is_none());
+        let err = oversized_frame_error(4096, 16, 2048).expect("too wide");
+        assert!(err.contains("exceeds the maximum texture size"), "{err}");
+        assert!(oversized_frame_error(16, 4096, 2048).is_some());
+        assert!(oversized_frame_error(16, 16, 0).is_some(), "zero limit rejects all");
     }
 
     #[test]
@@ -1316,5 +1901,104 @@ mod tests {
         assert!(!pane.is_decoding());
         assert_eq!(pane.last_grabbed_frame(), None, "frame tracker resets per source");
         assert_eq!(pane.placeholder_text(), "No frame decoded yet");
+    }
+
+    // --- poll: stale-frame clearing, oversize guard, texture reuse -----------
+
+    /// Queue one frame message as the worker would (fresh channel, matching
+    /// pending seq, in-flight set), ready for [`PreviewPane::poll`].
+    fn queue_frame_message(
+        pane: &mut PreviewPane,
+        seq: u64,
+        result: Result<ColorImage, String>,
+    ) {
+        let (tx, rx) = channel();
+        tx.send(FrameMessage { seq, result })
+            .expect("test channel send");
+        pane.rx = Some(rx);
+        pane.pending_seq = Some(seq);
+        pane.in_flight = true;
+    }
+
+    fn small_frame(w: usize, h: usize) -> ColorImage {
+        ColorImage::new([w, h], Color32::WHITE)
+    }
+
+    #[test]
+    fn poll_error_clears_stale_texture() {
+        let ctx = Context::default();
+        let mut pane = PreviewPane::default();
+        pane.load_source(PreviewSource {
+            path: PathBuf::from("clip.mov"),
+            width: 640,
+            height: 360,
+            duration_sec: 12.0,
+            frame_rate: 24.0,
+        });
+        pane.texture = Some(ctx.load_texture(
+            "openreel-preview-frame",
+            small_frame(2, 2),
+            TextureOptions::LINEAR,
+        ));
+        pane.texture_size = [2, 2];
+
+        queue_frame_message(&mut pane, 7, Err("boom".to_string()));
+        pane.poll(&ctx);
+
+        assert!(pane.texture().is_none(), "stale frame must not stay on screen");
+        assert_eq!(pane.texture_size(), Vec2::ZERO);
+        assert_eq!(pane.last_error(), Some("boom"));
+        assert!(!pane.is_decoding());
+        assert_eq!(pane.placeholder_text(), "Frame unavailable");
+    }
+
+    #[test]
+    fn poll_rejects_oversized_frame_instead_of_uploading() {
+        let ctx = Context::default();
+        let max_side = ctx.input(|i| i.max_texture_side);
+        let mut pane = PreviewPane::default();
+        queue_frame_message(&mut pane, 3, Ok(small_frame(max_side + 1, 2)));
+        pane.poll(&ctx);
+        assert!(pane.texture().is_none(), "oversized frame must not upload");
+        assert_eq!(pane.texture_size(), Vec2::ZERO);
+        let err = pane.last_error().expect("oversize surfaces as an error");
+        assert!(err.contains("exceeds the maximum texture size"), "{err}");
+    }
+
+    #[test]
+    fn poll_reuses_existing_texture_handle() {
+        let ctx = Context::default();
+        let mut pane = PreviewPane::default();
+
+        queue_frame_message(&mut pane, 1, Ok(small_frame(2, 2)));
+        pane.poll(&ctx);
+        let first_id = pane.texture().expect("first frame uploads").id();
+        assert_eq!(pane.texture_size(), Vec2::new(2.0, 2.0));
+        assert!(pane.last_error().is_none());
+
+        queue_frame_message(&mut pane, 2, Ok(small_frame(4, 1)));
+        pane.poll(&ctx);
+        let second_id = pane.texture().expect("texture retained").id();
+        assert_eq!(first_id, second_id, "handle.set reuses the managed texture");
+        assert_eq!(pane.texture_size(), Vec2::new(4.0, 1.0));
+    }
+
+    #[test]
+    fn clear_source_resets_transport() {
+        let mut pane = PreviewPane::default();
+        pane.load_source(PreviewSource {
+            path: PathBuf::from("clip.mov"),
+            width: 640,
+            height: 360,
+            duration_sec: 12.0,
+            frame_rate: 24.0,
+        });
+        pane.transport.play();
+        pane.transport.seek(5.0);
+        pane.clear_source();
+        assert_eq!(pane.transport, TransportState::default());
+        assert!(pane.source().is_none());
+        assert!(pane.texture().is_none());
+        assert!(!pane.is_decoding());
     }
 }

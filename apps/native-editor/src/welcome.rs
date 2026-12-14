@@ -33,10 +33,10 @@
 //! template id, and `apply_welcome_action` fills the `project` slot
 //! with a [`DefaultProjectState`] for the [`NewProjectSpec`] derived
 //! from that template (see [`new_project_spec_for_template`]), keeping
-//! the id in [`DefaultProjectState::template_id`]. Until T607 lands
-//! (materializing the template's own tracks/clips), the project is
-//! the minimal default — one empty video track + one empty audio
-//! track, exactly like a format card.
+//! the id in [`DefaultProjectState::template_id`]. The app shell
+//! applies the stored `template_id` via `templates::apply_template`
+//! in `new_project_from_welcome` (placeholder clips/media only —
+//! real web template content is not instantiated).
 //!
 //! Recent projects are found by scanning a directory: the directory
 //! named by the `OPENREEL_PROJECTS_DIR` environment variable when set,

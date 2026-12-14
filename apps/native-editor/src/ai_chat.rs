@@ -18,9 +18,13 @@
 //! Suggestion chips mirror the web chat panel's starter chips:
 //! `CHAT_STARTER_PROMPTS` in
 //! `apps/web/src/components/onboarding/ai/starter-prompts.ts` (used by
-//! `apps/web/src/components/editor/chat/ChatPanel.tsx`). Clicking a chip
-//! *fills the draft* (it does not send), matching the web mobile/composer
-//! chip behaviour; the user then presses Send.
+//! `apps/web/src/components/editor/chat/ChatPanel.tsx`). On the web,
+//! desktop (non-compact) chips send immediately (`ChatPanel.tsx:99`,
+//! `send(s)`), while only the phone dropdown fills the draft
+//! (`ChatPanel.tsx:203`, `setDraft(text)`). Natively, clicking a chip
+//! *fills the draft* (it does not send) — matching the web phone
+//! behaviour, and intentionally diverging from web desktop parity
+//! (known gap); the user then presses Send.
 //!
 //! Wire-up (integrator owns the AI connection settings that feed
 //! `provider`/`model`/`api_key_set`):
