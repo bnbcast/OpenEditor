@@ -89,6 +89,12 @@ winit = { version = "0.30", default-features = false, features = ["android-nativ
 # serializes ProjectFile), so it is repeated here; Cargo merges this
 # with the [dependencies] entry (same version requirement).
 serde_json = "1"
+# Likewise, tests/ffmpeg_stages.rs names editor_core and hound
+# directly, so both are repeated here with the same version/path
+# requirements as their [dependencies] entries above; Cargo merges
+# each with its normal-dep entry.
+editor-core = { path = "../editor-core" }
+hound = "3"
 
 # Release ship profile (native-desktop.yml builds `cargo build --release`):
 # strip drops symbols -- the biggest size win and slightly faster

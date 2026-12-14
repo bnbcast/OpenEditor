@@ -28,7 +28,11 @@
 //! [`mixdown_clips_from_project_with_skipped`] snapshot a
 //! [`model::Project`] into [`MixdownClip`]s with the web export's
 //! audibility and gain rules (see their docs), ready for
-//! [`build_timeline_mixdown_args`].
+//! [`build_timeline_mixdown_args`]. The preview counterpart
+//! [`mixdown_clips_from_project_with_master_override`] substitutes a
+//! caller-supplied master gain (preview: unity, applied live instead),
+//! and [`mixdown_plan_hash`] fingerprints an extracted plan for
+//! preview render dedupe.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -800,6 +804,10 @@ fn extractor_clip_is_audio_capable(
 ///   `0.0..=4.0` with non-finite → `1.0`
 ///   ([`extractor_clamped_gain`]). Web keeps these as separate nodes;
 ///   the flat clip folds them into one product.
+///   [`mixdown_clips_from_project_with_master_override`] replaces
+///   only the master factor (sanitized the same way); this function
+///   and [`mixdown_clips_from_project`] delegate with `None`, i.e.
+///   the baked master behaviour above, byte-identical.
 /// - `pan`: track rack `pan` when present and finite, else the clip's
 ///   `"pan"` effect value, else `0.0` ([`extractor_track_pan`]).
 /// - `fade_in_sec` / `fade_out_sec`: `Clip.fade.fade_in` /
@@ -856,8 +864,47 @@ pub fn mixdown_clips_from_project_with_skipped(
     project: &model::Project,
     media_paths: &dyn Fn(&str) -> Option<PathBuf>,
 ) -> (Vec<MixdownClip>, usize) {
+    mixdown_clips_from_project_with_skipped_impl(project, media_paths, None)
+}
+
+/// Extract [`MixdownClip`]s like
+/// [`mixdown_clips_from_project_with_skipped`], but with the master
+/// gain factor taken from `master_override` instead of the project's
+/// baked `Timeline.master_audio_rack.volume` (PREVIEW-AUDIO-P1-SPEC
+/// D2). `None` is exactly the baked behaviour above. `Some(value)`
+/// goes through the same [`extractor_clamped_gain`] sanitizer as the
+/// baked factor (the `f32` is widened to `f64`, which is exact):
+/// finite values clamp to `0.0..=4.0`, non-finite values fall back
+/// to unity (`1.0`). Preview passes `Some(1.0)` so the baked gains
+/// exclude master and the live master gain can be applied once by
+/// the playback callback instead of being folded in twice; master
+/// fader moves then change neither these gains nor
+/// [`mixdown_plan_hash`], so they never force a preview re-render.
+pub fn mixdown_clips_from_project_with_master_override(
+    project: &model::Project,
+    media_paths: &dyn Fn(&str) -> Option<PathBuf>,
+    master_override: Option<f32>,
+) -> (Vec<MixdownClip>, usize) {
+    mixdown_clips_from_project_with_skipped_impl(
+        project,
+        media_paths,
+        master_override.map(f64::from),
+    )
+}
+
+/// Shared extractor body. `master_override: None` = baked master
+/// rack gain (the existing wrappers' behaviour, byte-identical);
+/// `Some(value)` = sanitized caller-supplied master factor.
+fn mixdown_clips_from_project_with_skipped_impl(
+    project: &model::Project,
+    media_paths: &dyn Fn(&str) -> Option<PathBuf>,
+    master_override: Option<f64>,
+) -> (Vec<MixdownClip>, usize) {
     let timeline = &project.timeline;
-    let master_gain = extractor_rack_gain(timeline.master_audio_rack.as_ref());
+    let master_gain = match master_override {
+        Some(value) => extractor_clamped_gain(value),
+        None => extractor_rack_gain(timeline.master_audio_rack.as_ref()),
+    };
     let any_solo = timeline.tracks.iter().any(|track| {
         !track.hidden
             && track.solo
@@ -939,6 +986,91 @@ pub fn mixdown_clips_from_project(
     media_paths: &dyn Fn(&str) -> Option<PathBuf>,
 ) -> Vec<MixdownClip> {
     mixdown_clips_from_project_with_skipped(project, media_paths).0
+}
+
+/// FNV-1a 64 offset basis (fixed forever, so hashes are stable).
+const FNV1A64_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
+/// FNV-1a 64 prime (fixed forever, so hashes are stable).
+const FNV1A64_PRIME: u64 = 0x100000001b3;
+
+/// Feed `bytes` into a running FNV-1a 64 hash starting at `hash`:
+/// per byte, xor then multiply by [`FNV1A64_PRIME`] (wrapping).
+/// Local duplicate of the `effects.rs` helper (PREVIEW-AUDIO-P1-SPEC
+/// D3): modules keep pure local helpers, zero coupling.
+fn fnv1a64_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV1A64_PRIME);
+    }
+    hash
+}
+
+/// Deterministic FNV-1a 64 fingerprint of an extracted mixdown
+/// plan: everything that would change the rendered WAV bytes, in
+/// slice order (PREVIEW-AUDIO-P1-SPEC D3). Pure and total over
+/// every [`MixdownClip`] — builder-invalid values (e.g. a NaN gain)
+/// still hash deterministically via `to_bits`; validation remains
+/// [`build_timeline_mixdown_args`]' job. This is an in-process
+/// dedupe key, not a security hash; `std`'s `DefaultHasher` is
+/// deliberately not used (no cross-release stability guarantee).
+///
+/// Byte layout (pinned by golden-vector tests; fields in this
+/// exact order, joined by a single `0xFF` separator byte between
+/// consecutive fields — no leading or trailing separator — the
+/// `effects::preview_request_key` pattern):
+///
+/// 1. `clips.len() as u64`, little-endian;
+/// 2. [`OUTPUT_SAMPLE_RATE_HZ`] `as u64`, little-endian;
+/// 3. per clip, in slice order, each as its own field:
+///    `source.as_os_str().as_encoded_bytes()` length-prefixed
+///    (`u64` little-endian length + the bytes themselves, one
+///    field), then `source_in_sec.to_bits()`,
+///    `source_out_sec.to_bits()`, `timeline_start_sec.to_bits()`
+///    and `speed.to_bits()` (each `u64` little-endian),
+///    `gain.to_bits()` and `pan.to_bits()` (each `u32`
+///    little-endian), and `fade_in_sec.to_bits()` /
+///    `fade_out_sec.to_bits()` (each `u64` little-endian).
+///
+/// The empty plan hashes the two prefix fields only, so
+/// `mixdown_plan_hash(&[])` is the defined constant the FNV-1a of
+/// `0u64` LE + `0xFF` + `48_000u64` LE from the offset basis (not
+/// the bare offset basis); callers must still check emptiness
+/// before treating a hash as "already rendered" (the builder
+/// rejects an empty plan). Deliberately excluded: the skipped
+/// count (a clip flipping to skipped shrinks the slice, flipping
+/// the hash anyway), media/project ids, transport state, the live
+/// master gain (excluded from the bake by
+/// [`mixdown_clips_from_project_with_master_override`]), the
+/// ffmpeg path, and source file contents/mtime.
+pub fn mixdown_plan_hash(clips: &[MixdownClip]) -> u64 {
+    const SEPARATOR: u8 = 0xFF;
+    let mut hash = FNV1A64_OFFSET_BASIS;
+    hash = fnv1a64_update(hash, &(clips.len() as u64).to_le_bytes());
+    hash = fnv1a64_update(hash, &[SEPARATOR]);
+    hash = fnv1a64_update(hash, &u64::from(OUTPUT_SAMPLE_RATE_HZ).to_le_bytes());
+    for clip in clips {
+        let source_bytes = clip.source.as_os_str().as_encoded_bytes();
+        hash = fnv1a64_update(hash, &[SEPARATOR]);
+        hash = fnv1a64_update(hash, &(source_bytes.len() as u64).to_le_bytes());
+        hash = fnv1a64_update(hash, source_bytes);
+        hash = fnv1a64_update(hash, &[SEPARATOR]);
+        hash = fnv1a64_update(hash, &clip.source_in_sec.to_bits().to_le_bytes());
+        hash = fnv1a64_update(hash, &[SEPARATOR]);
+        hash = fnv1a64_update(hash, &clip.source_out_sec.to_bits().to_le_bytes());
+        hash = fnv1a64_update(hash, &[SEPARATOR]);
+        hash = fnv1a64_update(hash, &clip.timeline_start_sec.to_bits().to_le_bytes());
+        hash = fnv1a64_update(hash, &[SEPARATOR]);
+        hash = fnv1a64_update(hash, &clip.speed.to_bits().to_le_bytes());
+        hash = fnv1a64_update(hash, &[SEPARATOR]);
+        hash = fnv1a64_update(hash, &clip.gain.to_bits().to_le_bytes());
+        hash = fnv1a64_update(hash, &[SEPARATOR]);
+        hash = fnv1a64_update(hash, &clip.pan.to_bits().to_le_bytes());
+        hash = fnv1a64_update(hash, &[SEPARATOR]);
+        hash = fnv1a64_update(hash, &clip.fade_in_sec.to_bits().to_le_bytes());
+        hash = fnv1a64_update(hash, &[SEPARATOR]);
+        hash = fnv1a64_update(hash, &clip.fade_out_sec.to_bits().to_le_bytes());
+    }
+    hash
 }
 
 #[cfg(test)]
@@ -1888,6 +2020,227 @@ mod tests {
         );
         let starts: Vec<f64> = clips.iter().map(|clip| clip.timeline_start_sec).collect();
         assert_eq!(starts, [0.0, 9.0, 1.0]);
+    }
+
+    // --- extractor master override (PREVIEW-AUDIO-P1-SPEC D2) ----------------
+
+    #[test]
+    fn extractor_master_override_none_matches_baked_wrappers() {
+        // Clip 0.8 * track rack 0.5 * baked master 0.25 = 0.1.
+        let mut clip = fx_clip("c1", "m1", "t1");
+        clip["volume"] = serde_json::json!(0.8);
+        let mut track = fx_track("t1", vec![clip]);
+        track["audioRack"] =
+            serde_json::json!({"effects": [], "volume": 0.5, "pan": 0.0});
+        let project = fx_project(vec![track], vec![], Some(0.25));
+        let resolver = |media_id: &str| Some(PathBuf::from(format!("media/{media_id}.wav")));
+
+        let baked = mixdown_clips_from_project_with_skipped(&project, &resolver);
+        assert_eq!(baked.1, 0);
+        assert_eq!(baked.0.len(), 1);
+        assert!((baked.0[0].gain - 0.1).abs() < 1e-6, "gain {}", baked.0[0].gain);
+
+        // None delegates to the baked behaviour: clone-equal to both
+        // existing wrappers on the same fixture.
+        let none = mixdown_clips_from_project_with_master_override(&project, &resolver, None);
+        assert_eq!(none, baked);
+        assert_eq!(none.0, mixdown_clips_from_project(&project, &resolver));
+    }
+
+    #[test]
+    fn extractor_master_override_replaces_baked_master_factor() {
+        let build = |master_volume: Option<f64>| {
+            let mut clip = fx_clip("c1", "m1", "t1");
+            clip["volume"] = serde_json::json!(0.8);
+            let mut track = fx_track("t1", vec![clip]);
+            track["audioRack"] =
+                serde_json::json!({"effects": [], "volume": 0.5, "pan": 0.0});
+            fx_project(vec![track], vec![], master_volume)
+        };
+        let resolver = |media_id: &str| Some(PathBuf::from(format!("media/{media_id}.wav")));
+        let project = build(Some(0.25));
+        let (baked, _) = mixdown_clips_from_project_with_skipped(&project, &resolver);
+
+        // Some(1.0): 0.8 * 0.5 * 1.0 = 0.4 (baked master 0.25 dropped);
+        // every other field is identical to the baked clip.
+        let (unity, skipped) =
+            mixdown_clips_from_project_with_master_override(&project, &resolver, Some(1.0));
+        assert_eq!(skipped, 0);
+        assert_eq!(unity.len(), 1);
+        assert!((unity[0].gain - 0.4).abs() < 1e-6, "gain {}", unity[0].gain);
+        assert!((unity[0].gain - baked[0].gain * 4.0).abs() < 1e-6);
+        let mut expected = baked.clone();
+        expected[0].gain = unity[0].gain;
+        assert_eq!(unity, expected);
+
+        // Some(1.0) on a mastered project == baked extraction of the
+        // identical project with the master rack absent.
+        let (absent, _) =
+            mixdown_clips_from_project_with_skipped(&build(None), &resolver);
+        assert_eq!(unity, absent);
+    }
+
+    #[test]
+    fn extractor_master_override_sanitizes_like_other_gains() {
+        // Same fixture as above: clip 0.8 * track rack 0.5, master
+        // factor supplied by the override.
+        let mut clip = fx_clip("c1", "m1", "t1");
+        clip["volume"] = serde_json::json!(0.8);
+        let mut track = fx_track("t1", vec![clip]);
+        track["audioRack"] =
+            serde_json::json!({"effects": [], "volume": 0.5, "pan": 0.0});
+        let project = fx_project(vec![track], vec![], Some(0.25));
+        let resolver = |media_id: &str| Some(PathBuf::from(format!("media/{media_id}.wav")));
+
+        // (override, hand-computed gain): non-finite -> unity (0.4),
+        // finite above 4 clamps to 4 (0.8 * 0.5 * 4 = 1.6), negative
+        // clamps to 0, and 0.25 reproduces the baked product (0.1).
+        let cases: [(f32, f32); 5] = [
+            (f32::NAN, 0.4),
+            (f32::INFINITY, 0.4),
+            (99.0, 1.6),
+            (-1.0, 0.0),
+            (0.25, 0.1),
+        ];
+        for (master_override, expected_gain) in cases {
+            let (clips, skipped) = mixdown_clips_from_project_with_master_override(
+                &project,
+                &resolver,
+                Some(master_override),
+            );
+            assert_eq!(skipped, 0, "override {master_override}");
+            assert_eq!(clips.len(), 1, "override {master_override}");
+            assert!(
+                (clips[0].gain - expected_gain).abs() < 1e-6,
+                "override {master_override}: gain {}, expected {expected_gain}",
+                clips[0].gain
+            );
+        }
+    }
+
+    // --- mixdown_plan_hash (PREVIEW-AUDIO-P1-SPEC D3) -------------------------
+
+    /// A fully populated clip: every hashed field carries a
+    /// distinctive non-default value.
+    fn populated_clip() -> MixdownClip {
+        MixdownClip {
+            source: PathBuf::from("b.wav"),
+            source_in_sec: 1.0,
+            source_out_sec: 5.0,
+            timeline_start_sec: 2.0,
+            gain: 0.25,
+            pan: -0.5,
+            fade_in_sec: 0.5,
+            fade_out_sec: 0.25,
+            speed: 2.0,
+        }
+    }
+
+    #[test]
+    fn mixdown_plan_hash_empty_plan_is_pinned() {
+        // FNV-1a over the prefix fields only (0u64 LE, 0xFF,
+        // 48000u64 LE) -- a defined constant, not the bare offset
+        // basis (D3 seed/step-0 rows).
+        let empty = mixdown_plan_hash(&[]);
+        assert_eq!(empty, 3_183_336_388_138_015_915_u64);
+        assert_eq!(mixdown_plan_hash(&[]), empty, "stable across calls");
+        assert_ne!(empty, mixdown_plan_hash(&[base_clip()]));
+    }
+
+    #[test]
+    fn mixdown_plan_hash_stable_and_clone_equal() {
+        let clip = populated_clip();
+        let first = mixdown_plan_hash(&[clip.clone()]);
+        assert_eq!(mixdown_plan_hash(&[clip]), first);
+        assert_eq!(mixdown_plan_hash(&[populated_clip()]), first);
+    }
+
+    #[test]
+    fn mixdown_plan_hash_flips_on_each_field() {
+        // Each mutator changes exactly one hashed field of an
+        // otherwise populated clip; the hash must flip (9 cases).
+        let base_hash = mixdown_plan_hash(&[populated_clip()]);
+        let cases: Vec<(&str, Box<dyn Fn(&mut MixdownClip)>)> = vec![
+            ("source", Box::new(|c: &mut MixdownClip| c.source = PathBuf::from("other.wav"))),
+            ("source_in_sec", Box::new(|c: &mut MixdownClip| c.source_in_sec = 1.5)),
+            ("source_out_sec", Box::new(|c: &mut MixdownClip| c.source_out_sec = 6.0)),
+            ("timeline_start_sec", Box::new(|c: &mut MixdownClip| c.timeline_start_sec = 3.0)),
+            ("gain", Box::new(|c: &mut MixdownClip| c.gain = 0.5)),
+            ("pan", Box::new(|c: &mut MixdownClip| c.pan = 0.5)),
+            ("fade_in_sec", Box::new(|c: &mut MixdownClip| c.fade_in_sec = 0.75)),
+            ("fade_out_sec", Box::new(|c: &mut MixdownClip| c.fade_out_sec = 0.75)),
+            ("speed", Box::new(|c: &mut MixdownClip| c.speed = 1.5)),
+        ];
+        for (name, mutate) in cases {
+            let mut clip = populated_clip();
+            mutate(&mut clip);
+            assert_ne!(
+                mixdown_plan_hash(&[clip]),
+                base_hash,
+                "case {name} must flip the hash"
+            );
+        }
+    }
+
+    #[test]
+    fn mixdown_plan_hash_order_and_field_boundary_matter() {
+        // Slice order is significant: the builder's amix inputs
+        // follow it, so a reordered plan renders differently.
+        let a = base_clip();
+        let b = populated_clip();
+        assert_ne!(
+            mixdown_plan_hash(&[a.clone(), b.clone()]),
+            mixdown_plan_hash(&[b, a])
+        );
+
+        // Separator/boundary pair: concatenated path bytes coincide
+        // ("ab" + "c" == "a" + "bc") but the field boundaries
+        // differ, so the hashes must differ.
+        let clip_with_source = |source: &str| {
+            let mut clip = base_clip();
+            clip.source = PathBuf::from(source);
+            clip
+        };
+        assert_ne!(
+            mixdown_plan_hash(&[clip_with_source("ab"), clip_with_source("c")]),
+            mixdown_plan_hash(&[clip_with_source("a"), clip_with_source("bc")])
+        );
+    }
+
+    #[test]
+    fn mixdown_plan_hash_is_total_over_nan() {
+        // Builder validity is not the hash's concern: NaN bits hash
+        // deterministically and differ from the finite twin.
+        let mut nan_clip = populated_clip();
+        nan_clip.gain = f32::NAN;
+        let hash = mixdown_plan_hash(&[nan_clip.clone()]);
+        assert_eq!(mixdown_plan_hash(&[nan_clip]), hash);
+        assert_ne!(hash, mixdown_plan_hash(&[populated_clip()]));
+    }
+
+    #[test]
+    fn mixdown_plan_hash_golden_two_clips() {
+        // Golden vector pinning the D3 byte layout (see the
+        // mixdown_plan_hash docs): prefix fields, then for a.wav
+        // (base_clip) and b.wav (source 1..5 at timeline 2, gain
+        // 0.25, pan 1, 0.5s fades, 2x) the length-prefixed source,
+        // f64 bits, f32 bits and fade bits, 0xFF between fields.
+        // A deliberate layout change must update this consciously.
+        let second = MixdownClip {
+            source: PathBuf::from("b.wav"),
+            source_in_sec: 1.0,
+            source_out_sec: 5.0,
+            timeline_start_sec: 2.0,
+            gain: 0.25,
+            pan: 1.0,
+            fade_in_sec: 0.5,
+            fade_out_sec: 0.5,
+            speed: 2.0,
+        };
+        assert_eq!(
+            mixdown_plan_hash(&[base_clip(), second]),
+            5_925_636_384_577_853_980_u64
+        );
     }
 
     // --- stage runner: run_mixdown_stage -------------------------------------

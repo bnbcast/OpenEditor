@@ -1,0 +1,157 @@
+name: FFmpeg Integration (native/editor-core runners)
+
+# Real-ffmpeg end-to-end tests for the stage runners (CI-FFMPEG-INTEGRATION-SPEC,
+# ci-logs/CI-FFMPEG-INTEGRATION-SPEC.md §4.2 sketch). Separate from
+# native-check.yml so the fast gate stays tool-free; this job fetches the
+# pinned static ffmpeg via the tauri fetcher (SHA-256 verified, GPL,
+# nonfree-rejecting), stages it as ffmpeg.exe in RUNNER_TEMP, and runs
+# tests/ffmpeg_stages.rs against it.
+# CI-ONLY: the binary is never uploaded, released, or shipped (see LICENSES).
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "apps/native-editor/**"
+      - "apps/editor-core/**"
+      - "apps/desktop-tauri/scripts/fetch-ffmpeg.mjs"
+      - "apps/desktop-tauri/src-tauri/binaries/MANIFEST.json"
+      - ".github/workflows/ffmpeg-integration.yml"
+  workflow_dispatch:
+
+# cancel-in-progress: false (deliberate deviation from the spec sketch's
+# `true`): these are evidence runs — a run already measuring the pinned
+# binary must not be cancelled by the next push on the same ref. Queued
+# runs wait and then execute in full.
+concurrency:
+  group: ffmpeg-integration-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  ffmpeg-integration:
+    name: Stage runners vs pinned ffmpeg (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      # Parity with native-check.yml check-windows: same prefix-key string
+      # so this job shares that cache instead of cold-compiling egui/wgpu.
+      # Keep in sync with native-check.yml lines 48-56 if that key changes.
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: "true"
+          prefix-key: "${{ runner.os }}-cargo-x86_64-pc-windows-msvc-native-editor"
+          workspaces: |
+            apps/native-editor -> target
+            apps/editor-core -> target
+          cache-targets: "true"
+
+      # Node is needed only to execute the stdlib-only fetcher script
+      # (no pnpm install: fetch-ffmpeg.mjs imports node:* builtins only
+      # and is CLI-runnable — top-level main() driven by argv slots).
+      - name: Setup Node (fetcher only)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      # Same pattern/key shape as desktop-readiness.yml's sidecar cache;
+      # keyed on the fetcher + manifest so a pin bump invalidates automatically.
+      - name: Cache pinned ffmpeg sidecar
+        uses: actions/cache@v4
+        with:
+          path: apps/desktop-tauri/src-tauri/binaries
+          key: ffmpeg-sidecar-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/desktop-tauri/scripts/fetch-ffmpeg.mjs', 'apps/desktop-tauri/src-tauri/binaries/MANIFEST.json') }}
+
+      # Canonical pin: downloads win32-x64 (ffmpeg 6.1.1, eugeneware
+      # b6.1.1), verifies SHA-256
+      # 04e1307997530f9cf2fe35cba2ca7e8875ca91da02f89d6c7243df819c94ad00,
+      # rejects --enable-nonfree builds. Failure here MUST fail the job
+      # (unlike native-desktop.yml's continue-on-error Mesa step).
+      # Staged under the plain name ffmpeg.exe in RUNNER_TEMP/ffmpeg-stage
+      # (load-bearing: sidecar-triple naming would break sibling ffprobe
+      # resolution, spec §2.2).
+      # D1 (spec §2.3): P0 deliberately fetches NO ffprobe. The eugeneware
+      # b6.1.1 ffprobe asset URL+digest are not pinned in-tree and must
+      # never be invented; P0 tests therefore assert on WAV specs via
+      # hound only and require no ffprobe (see tests/ffmpeg_stages.rs).
+      - name: Fetch pinned ffmpeg (tauri fetcher, canonical pin)
+        shell: bash
+        run: |
+          set -euo pipefail
+          node apps/desktop-tauri/scripts/fetch-ffmpeg.mjs win32-x64
+          src="apps/desktop-tauri/src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe"
+          test -s "$src" || { echo "::error::fetched ffmpeg missing at $src"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/ffmpeg-stage"
+          cp "$src" "$RUNNER_TEMP/ffmpeg-stage/ffmpeg.exe"
+          # Tripwire re-hash of the staged copy (fetcher already verified;
+          # expected value mirrors SLOTS["win32-x64"] + MANIFEST.json).
+          expected="04e1307997530f9cf2fe35cba2ca7e8875ca91da02f89d6c7243df819c94ad00"
+          actual="$(sha256sum "$RUNNER_TEMP/ffmpeg-stage/ffmpeg.exe" | cut -d' ' -f1)"
+          if [ "$actual" != "$expected" ]; then
+            echo "::error::staged ffmpeg sha256 mismatch: expected $expected got $actual"
+            exit 1
+          fi
+          ls -lh "$RUNNER_TEMP/ffmpeg-stage/"
+
+      # Preflight: fail HERE (not as silent test skips) if the binary, the
+      # required encoders, or the lavfi source filters are wrong or absent
+      # in the pinned build. Also first-touches the unsigned static binary
+      # (Defender scan) before timing-sensitive tests.
+      - name: Preflight pinned ffmpeg
+        shell: bash
+        run: |
+          set -euo pipefail
+          ff="$RUNNER_TEMP/ffmpeg-stage/ffmpeg.exe"
+          test -s "$ff" || { echo "::error::ffmpeg missing at $ff"; exit 1; }
+          "$ff" -hide_banner -version | head -n 1
+          "$ff" -hide_banner -encoders 2>/dev/null | grep -q " libx264 " \
+            || { echo "::error::libx264 encoder not present in pinned ffmpeg"; exit 1; }
+          "$ff" -hide_banner -encoders 2>/dev/null | grep -q " aac " \
+            || { echo "::error::aac encoder not present in pinned ffmpeg"; exit 1; }
+          "$ff" -hide_banner -filters 2>/dev/null | grep -q " sine " \
+            || { echo "::error::sine lavfi source not present in pinned ffmpeg"; exit 1; }
+          "$ff" -hide_banner -filters 2>/dev/null | grep -q " smptebars " \
+            || { echo "::error::smptebars lavfi source not present in pinned ffmpeg"; exit 1; }
+          "$ff" -hide_banner -filters 2>/dev/null | grep -q " loudnorm " \
+            || { echo "::error::loudnorm filter not present in pinned ffmpeg"; exit 1; }
+
+      # Only the integration binary: unit suites (incl. all goldens/error
+      # tests) already run in native-check. REQUIRED=1 turns any env wiring
+      # mistake into a loud failure instead of a skip (harness §3.1).
+      # No OPENREEL_TEST_FFPROBE: P0 requires no ffprobe (D1, see above).
+      - name: Cargo test (ffmpeg_stages, real ffmpeg)
+        shell: bash
+        env:
+          OPENREEL_TEST_FFMPEG: ${{ runner.temp }}/ffmpeg-stage/ffmpeg.exe
+          OPENREEL_TEST_FFMPEG_REQUIRED: "1"
+        run: |
+          set +e
+          set -o pipefail
+          cargo test --manifest-path apps/native-editor/Cargo.toml --test ffmpeg_stages -- --nocapture 2>&1 | tee ffmpeg-stages-cargo-test.log
+          status=${PIPESTATUS[0]}
+          echo "cargo test exit code: $status"
+          exit "$status"
+
+      - name: Upload cargo log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg-stages-logs
+          if-no-files-found: warn
+          retention-days: 7
+          path: ffmpeg-stages-cargo-test.log
+          # Deliberately NOT uploading the ffmpeg binary:
+          # CI-only test tool, discarded with the runner (spec §2.4).

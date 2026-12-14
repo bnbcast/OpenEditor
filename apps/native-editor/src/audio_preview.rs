@@ -494,6 +494,27 @@ pub fn preview_temp_wav_path() -> PathBuf {
     ))
 }
 
+/// Hash-keyed programme-preview cache path:
+/// `std::env::temp_dir()/openreel-preview-audio/<hash>.wav` — the hash-named
+/// location from `PREVIEW-AUDIO-P1-SPEC.md` D5 — with `hash` rendered as
+/// zero-padded 16-digit lowercase hex. Pure and stable: the same `hash`
+/// always yields the same path, distinct hashes yield distinct paths, and
+/// no directory/file is created by this function (creating the
+/// `openreel-preview-audio` directory and evicting stale entries is the
+/// app-side render worker's job, follow-up).
+pub fn programme_cache_path(hash: u64) -> PathBuf {
+    std::env::temp_dir()
+        .join("openreel-preview-audio")
+        .join(format!("{hash:016x}.wav"))
+}
+
+/// Whether a programme WAV for `hash` is present as a regular file at
+/// [`programme_cache_path`]. Filesystem check only; no validation of the
+/// file's contents.
+pub fn programme_wav_is_cached(hash: u64) -> bool {
+    programme_cache_path(hash).is_file()
+}
+
 /// ffmpeg argv decoding `input` to the stereo 48 kHz 16-bit PCM WAV at
 /// `output`, delegating to
 /// `editor_core::decode_args::build_audio_wav_args` with `(2, 48000)`:
@@ -2931,6 +2952,45 @@ mod tests {
         let name = a.file_name().expect("temp path has a name").to_string_lossy();
         assert!(name.starts_with("openreel-preview-audio-"), "{name}");
         assert!(name.ends_with(".wav"), "{name}");
+    }
+
+    #[test]
+    fn programme_cache_path_contains_hash_hex_and_is_stable() {
+        let hash = 0x0123_4567_89ab_cdef_u64;
+        let path = programme_cache_path(hash);
+        let text = path.to_string_lossy();
+        let padded_hex = format!("{hash:016x}");
+        let plain_hex = format!("{hash:x}");
+        assert!(text.contains(padded_hex.as_str()), "{text}");
+        assert!(text.contains(plain_hex.as_str()), "{text}");
+        assert!(text.ends_with(".wav"), "{text}");
+        assert_eq!(
+            path.parent(),
+            Some(std::env::temp_dir().join("openreel-preview-audio").as_path())
+        );
+        assert_eq!(path.extension(), Some(std::ffi::OsStr::new("wav")));
+        assert_eq!(
+            path.file_name().expect("cache path has a name").to_string_lossy(),
+            "0123456789abcdef.wav"
+        );
+        // Stable for the same hash.
+        assert_eq!(programme_cache_path(hash), path);
+    }
+
+    #[test]
+    fn programme_cache_path_distinct_hashes_distinct_paths() {
+        assert_ne!(
+            programme_cache_path(0x0123_4567_89ab_cdef),
+            programme_cache_path(0x0123_4567_89ab_cdee)
+        );
+        assert_ne!(programme_cache_path(0), programme_cache_path(u64::MAX));
+    }
+
+    #[test]
+    fn programme_wav_is_cached_false_for_unseen_hash() {
+        // u64::MAX - 1: a leftover cache file for this exact hash in the
+        // shared temp dir is negligibly unlikely.
+        assert!(!programme_wav_is_cached(u64::MAX - 1));
     }
 
     #[test]
