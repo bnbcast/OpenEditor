@@ -5230,7 +5230,7 @@ fn embed_sei_into_mp4_file_inner(
             if frame < 0 {
                 continue;
             }
-            let Some(pair) = schedule.get(frame as u64) else {
+            let Some(pair) = schedule.get(&(frame as u64)) else {
                 continue;
             };
             let offset = video.sample_offsets[index];
@@ -9378,15 +9378,15 @@ mod tests {
         let ffmpeg = native_stages_missing_ffmpeg_path();
         let _ = std::fs::remove_file(&ffmpeg);
         let project = export_spec_fx_parse(export_spec_fx_base());
-        let mut settings = settings();
-        settings.sei_embed = true;
-        settings.fps = 25.0;
+        let mut settings25 = settings();
+        settings25.sei_embed = true;
+        settings25.fps = 25.0;
         let output = temp_out_path("sei-fps25");
         let err = run_native_export_with_options(
             &ffmpeg,
             &project,
             &export_spec_fx_paths,
-            &settings,
+            &settings25,
             &output,
             None,
             false,

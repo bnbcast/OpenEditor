@@ -782,7 +782,7 @@ pub fn move_clip_clamped(clips: &[TimelineClip], index: usize, target_start: f32
     let lower = ordered[..position]
         .iter()
         .map(|entry| entry.1)
-        .fold(0.0, |acc, end_sec| acc.max(end_sec));
+        .fold(0.0_f64, |acc, end_sec| acc.max(end_sec));
     let upper = match ordered.get(position + 1) {
         Some(next) => next.0 - duration_sec,
         None => f64::INFINITY,

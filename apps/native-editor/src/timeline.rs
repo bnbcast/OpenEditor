@@ -51,7 +51,8 @@
 //! [`blade_toggle_requested`]/[`tool_after_blade_key`]/
 //! [`tool_after_escape_key`] (blade tool, MIGRATION 3.4.3),
 //! [`find_clips`]/[`FindState`],
-//! [`format_timecode`], [`choose_tick_step_sec`], [`visible_time_range`],
+//! [`format_timecode`], [`choose_tick_step_sec`],
+//! [`ruler_label_step_sec`], [`visible_time_range`],
 //! [`intersects_viewport`], [`clip_interaction_needed`],
 //! [`first_tick_at_or_after`], [`marker_x`],
 //! [`marker_x_positions`], [`marker_hover_text`],
@@ -115,8 +116,10 @@
 //!
 //! - Ruler: minor ticks every second while zoomed in enough
 //!   (`px_per_sec >= 10`), major ticks + `MM:SS`/`HH:MM:SS` labels at an
-//!   adaptive step ([`choose_tick_step_sec`]) so labels stay readable
-//!   when zoomed out. Clicking or dragging on the ruler seeks.
+//!   adaptive label step ([`ruler_label_step_sec`], via the `f32`
+//!   wrapper [`choose_tick_step_sec`]; T2395) so labels stay at least
+//!   48px apart and readable when zoomed out. Clicking or dragging on
+//!   the ruler seeks.
 //!   Markers (T601) in [`TimelineState::markers`] paint as diamonds
 //!   on the ruler at their times ([`marker_x`]); hovering a
 //!   diamond's ruler column shows its label ([`marker_hover_text`])
@@ -5302,20 +5305,40 @@ pub fn format_timecode(sec: f32) -> String {
     }
 }
 
-/// Labelled-tick step in seconds for a zoom: the smallest step from
-/// \[1, 2, 5, 10, 15, 30, 60, 300, 600\] whose on-screen spacing is at
-/// least about 48px, so labels never crowd. Invalid zoom yields `1.0`.
-pub fn choose_tick_step_sec(px_per_sec: f32) -> f32 {
-    if !px_per_sec_is_valid(px_per_sec) {
+/// Major ruler-*label* step in seconds for a zoom (T2395): the
+/// smallest step from \[1, 2, 5, 10, 15, 30, 60, 120, 300, 600\]
+/// whose on-screen spacing `step * px_per_sec` is at least 48px
+/// (`MIN_LABEL_SPACING_PX`), so labels never crowd into mush when
+/// zoomed far out (e.g. at `1px/s` the step is `60s`, not every
+/// second; at the `80px/s` default it stays `1s`). When no step
+/// reaches 48px the largest step (`600.0`) is returned. An invalid
+/// zoom (non-finite or `<= 0.0`) yields `1.0` — the historical
+/// default step pinned by [`choose_tick_step_sec`] before T2395.
+/// Pure; this `f64` form is canonical — the major-tick paint loop
+/// in `timeline_ui_readonly` casts through it, while the minor
+/// ticks there keep their independent subdivision logic.
+pub fn ruler_label_step_sec(px_per_sec: f64) -> f64 {
+    if !px_per_sec.is_finite() || px_per_sec <= 0.0 {
         return 1.0;
     }
-    const STEPS: [f32; 9] = [1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 300.0, 600.0];
+    const STEPS: [f64; 10] = [
+        1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0,
+    ];
     for step in STEPS {
-        if step * px_per_sec >= MIN_LABEL_SPACING_PX {
+        if step * px_per_sec >= MIN_LABEL_SPACING_PX as f64 {
             return step;
         }
     }
     STEPS[STEPS.len() - 1]
+}
+
+/// Labelled-tick step in seconds for a zoom: the `f32` wrapper over
+/// [`ruler_label_step_sec`] (T2395), kept for existing callers. The
+/// smallest step from \[1, 2, 5, 10, 15, 30, 60, 120, 300, 600\]
+/// whose on-screen spacing is at least 48px, so labels never crowd.
+/// Invalid zoom yields `1.0`.
+pub fn choose_tick_step_sec(px_per_sec: f32) -> f32 {
+    ruler_label_step_sec(f64::from(px_per_sec)) as f32
 }
 
 /// Half-width of the playhead triangle handle painted on the ruler,
@@ -5532,8 +5555,9 @@ pub(crate) fn clip_interaction_needed(
 /// `+INFINITY` stays `+INFINITY`, which no finite content bound
 /// admits. A non-positive/non-finite step cannot define a grid and
 /// yields the sanitized view start itself -- callers pass the steps
-/// from [`choose_tick_step_sec`] (always finite and `>= 1.0`) or
-/// `1.0`, so this is only a defensive fallback. Pure.
+/// from [`choose_tick_step_sec`]/[`ruler_label_step_sec`] (always
+/// finite and `>= 1.0`) or `1.0`, so this is only a defensive
+/// fallback. Pure.
 pub fn first_tick_at_or_after(view_start_sec: f32, step_sec: f32) -> f32 {
     let start = if view_start_sec.is_nan() || view_start_sec <= 0.0 {
         0.0
@@ -7371,7 +7395,10 @@ pub fn timeline_ui_readonly(
             // `MAX_TICKS` hard cap remain as safety bounds (the cap
             // still binds when the view is the unbounded full range of
             // an invalid zoom).
-            let major_step = choose_tick_step_sec(px_per_sec);
+            // T2395: labelled (major) ticks use the canonical f64
+            // label step (>= 48px spacing); minor ticks below keep
+            // their independent subdivision of that step.
+            let major_step = ruler_label_step_sec(f64::from(px_per_sec)) as f32;
             let minor_step = if major_step > 1.0 && px_per_sec >= 10.0 {
                 1.0
             } else {
@@ -8613,10 +8640,46 @@ mod tests {
         approx(choose_tick_step_sec(47.0), 2.0);
         approx(choose_tick_step_sec(10.0), 5.0);
         approx(choose_tick_step_sec(1.0), 60.0);
+        // T2395: the inserted 120s step (120 * 0.5 = 60 >= 48; the
+        // pre-T2395 table jumped 60 -> 300 here).
+        approx(choose_tick_step_sec(0.5), 120.0);
         approx(choose_tick_step_sec(0.1), 600.0);
         // Invalid zoom falls back to second ticks.
         approx(choose_tick_step_sec(0.0), 1.0);
         approx(choose_tick_step_sec(f32::NAN), 1.0);
+    }
+
+    #[test]
+    fn ruler_label_step_sec_adapts_to_zoom() {
+        // T2395 table: smallest step in
+        // [1, 2, 5, 10, 15, 30, 60, 120, 300, 600] with
+        // step * px_per_sec >= 48 (the label minimum width).
+        let table: [(f64, f64); 10] = [
+            (80.0, 1.0),   // 1 * 80 = 80 >= 48 (default zoom, clean 1s labels)
+            (48.0, 1.0),   // boundary: 1 * 48 = 48
+            (47.0, 2.0),   // 1 * 47 < 48, 2 * 47 = 94
+            (24.0, 2.0),   // boundary: 2 * 24 = 48
+            (10.0, 5.0),   // 2 * 10 = 20 < 48, 5 * 10 = 50
+            (1.0, 60.0),   // 30 * 1 = 30 < 48, 60 * 1 = 60 (not every second)
+            (0.8, 60.0),   // boundary: 60 * 0.8 = 48
+            (0.5, 120.0),  // 60 * 0.5 = 30 < 48, 120 * 0.5 = 60
+            (0.1, 600.0),  // 300 * 0.1 = 30 < 48, 600 * 0.1 = 60
+            (0.01, 600.0), // no step reaches 48px: largest step pinned
+        ];
+        for (px_per_sec, expected) in table {
+            assert_eq!(
+                ruler_label_step_sec(px_per_sec),
+                expected,
+                "px_per_sec={px_per_sec}"
+            );
+        }
+        // Invalid/zero zoom -> the current default step (`1.0`),
+        // pinned by `choose_tick_step_sec` above.
+        assert_eq!(ruler_label_step_sec(0.0), 1.0);
+        assert_eq!(ruler_label_step_sec(-5.0), 1.0);
+        assert_eq!(ruler_label_step_sec(f64::NAN), 1.0);
+        assert_eq!(ruler_label_step_sec(f64::INFINITY), 1.0);
+        assert_eq!(ruler_label_step_sec(f64::NEG_INFINITY), 1.0);
     }
 
     #[test]

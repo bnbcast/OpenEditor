@@ -1789,6 +1789,16 @@ impl ScopeCache {
 
     /// Store `pair` under (`fingerprint`, `width`, `height`),
     /// replacing any previous entry.
+    /// Whether the stored entry's key equals
+    /// (`fingerprint`, `width`, `height`) — bool probe so callers
+    /// can test hit/miss without holding a borrow across `store`.
+    fn matches(&self, fingerprint: u64, width: u32, height: u32) -> bool {
+        self.populated
+            && self.fingerprint == fingerprint
+            && self.width == width
+            && self.height == height
+    }
+
     fn store(
         &mut self,
         fingerprint: u64,
@@ -1820,8 +1830,8 @@ fn scopes_for_frame<'a>(
     height: u32,
     compute: impl FnOnce() -> Option<(RgbaHistogram, VectorscopeData)>,
 ) -> Option<(&'a RgbaHistogram, &'a VectorscopeData)> {
-    if let Some(hit) = cache.get(fingerprint, width, height) {
-        return Some(hit);
+    if cache.matches(fingerprint, width, height) {
+        return cache.get(fingerprint, width, height);
     }
     let (histogram, vectorscope) = compute()?;
     cache.store(fingerprint, width, height, histogram, vectorscope);

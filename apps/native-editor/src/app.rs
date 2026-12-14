@@ -2336,6 +2336,39 @@ pub(crate) fn preview_tab_after(
     }
 }
 
+/// What a preview-tab crossing means for the preview-audio sink
+/// (T2397): `Program -> Source` loads the selected clip's file under
+/// the pane's own transport (`sync_source_preview_audio`, applied at
+/// the pane playhead by its `Loaded` late-start — there is no
+/// `(path, offset)` load entry, see the sink's
+/// `load_source_with_device(ffmpeg, source, device)` signature);
+/// `Source -> Program` restores the canonical programme path (the
+/// existing D4 play-edge render check in `sync_preview_audio`
+/// re-renders or falls back — restoring is deliberately NOT an
+/// immediate reload here, because a programme load displaced by the
+/// Source file cannot be re-issued synchronously: its owned temp
+/// was deleted by the engine on replace). Same-tab frames owe the
+/// sink nothing. Pure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AudioSourceAction {
+    LoadSourceAtPanePlayhead,
+    RestoreProgramme,
+    Keep,
+}
+
+/// Map a `(tab_before, tab_after)` crossing to its
+/// [`AudioSourceAction`] (T2397). Pure.
+pub(crate) fn audio_source_action(
+    tab_before: PreviewTab,
+    tab_after: PreviewTab,
+) -> AudioSourceAction {
+    match (tab_before, tab_after) {
+        (PreviewTab::Program, PreviewTab::Source) => AudioSourceAction::LoadSourceAtPanePlayhead,
+        (PreviewTab::Source, PreviewTab::Program) => AudioSourceAction::RestoreProgramme,
+        _ => AudioSourceAction::Keep,
+    }
+}
+
 /// Source-monitor duration for the selected clip's media (T2291): the
 /// pool item's probed duration when finite and positive, else the
 /// mirror clip's span when finite and positive, else `0.0` (unknown,
@@ -2752,6 +2785,14 @@ pub struct NativeEditorApp {
     /// engine's `Loaded` event draining in `sync_preview_audio`
     /// (distinguishes programme `Loaded` late-starts from P0 ones).
     audio_programme_awaiting_load: bool,
+    /// Source-tab twin of `audio_programme_awaiting_load` (T2397):
+    /// true between issuing a Source file load in
+    /// `sync_source_preview_audio` and its `Loaded` event draining
+    /// there, so the late-start seeks/plays at the pane's *current*
+    /// playhead (a `seek` issued while decoding pins 0 in the
+    /// handle). Cleared on the load's error event, on tab exit via
+    /// the next wanted-change, and on project rebuild.
+    audio_source_awaiting_load: bool,
     mcp_state: Option<Arc<Mutex<mcp_server::NativeMcpState>>>,
     /// Cached OS dark-mode preference (T2223, was dead T1707
     /// `theme_auto`): one `crate::system_dark_mode()` result fed to
@@ -3142,6 +3183,7 @@ impl NativeEditorApp {
             audio_programme_generation: 0,
             audio_programme_pending: None,
             audio_programme_awaiting_load: false,
+            audio_source_awaiting_load: false,
             mcp_state: None,
             // T2223: seeded `false` here — `blank()` must stay
             // disk-free/fast (no `system_dark_mode()` probe, which
@@ -10483,6 +10525,7 @@ impl NativeEditorApp {
         self.audio_programme_failed_hash = None;
         self.audio_programme_pending = None;
         self.audio_programme_awaiting_load = false;
+        self.audio_source_awaiting_load = false;
         self.audio_programme_stale = true;
         // T757: project-tied panel mirrors reset here; the seeded
         // ones are rebuilt from the typed project below.
@@ -11428,6 +11471,15 @@ impl NativeEditorApp {
     /// WAV origin is timeline 0, so playhead mapping is direct, D6);
     /// (g) record the snapshot; (h) drain events, with the programme
     /// `Loaded` late-start and engine-error failed-latch arms.
+    ///
+    /// Source tab (T2397): while `preview_tab == Source` this fn
+    /// delegates to `sync_source_preview_audio` right after the
+    /// shared master-gain push and returns — the sink then slaves
+    /// to the pane's own transport over the selected clip's file,
+    /// and the programme poll/render-check below is deferred until
+    /// the tab returns to Program (a completed render simply waits
+    /// in its channel; a displaced programme WAV is re-rendered by
+    /// the D4 play-edge check, never synchronously reloaded).
     /// Takes `&egui::Context` (sole caller `editor_ui`) to request
     /// repaints while a render/load is pending (D12).
     fn sync_preview_audio(&mut self, ctx: &egui::Context) {
@@ -11439,6 +11491,15 @@ impl NativeEditorApp {
         if self.audio_volume_bits != Some(volume.to_bits()) {
             self.audio_volume_bits = Some(volume.to_bits());
             self.audio_preview.set_volume(volume);
+        }
+
+        // T2397: in the Source tab the sink slaves to the pane's own
+        // transport (selected clip's file at the pane playhead), not
+        // the canonical programme transport; the programme poll
+        // below is deliberately deferred until Program resumes.
+        if self.preview_tab == PreviewTab::Source {
+            self.sync_source_preview_audio(ctx);
+            return;
         }
 
         // (b) Poll the programme render worker (D12): a settled Ok
@@ -11721,6 +11782,181 @@ impl NativeEditorApp {
                             }
                         } else {
                             self.audio_preview.seek(self.transport.playhead_sec);
+                        }
+                    }
+                }
+                PreviewAudioEvent::Finished => {}
+            }
+        }
+    }
+
+    /// Source-tab preview audio (T2397): slave the sink to the pane's
+    /// own transport instead of the canonical programme transport.
+    /// `sync_preview_audio` delegates here while
+    /// `preview_tab == Source` (after the shared master-gain push),
+    /// so the programme state machine is frozen for the duration:
+    /// no render poll (a completed render waits in its channel until
+    /// Program resumes and `poll_programme_render` runs again), no
+    /// play-edge render check, and no canonical diff. The wanted
+    /// source is computed exactly like the P0 block (selected
+    /// audio-capable clip, else the pane's loaded source — in Source
+    /// the pane source is the selected clip by construction), and
+    /// recomputed every frame, so a selection change inside Source
+    /// follows the video pane's stale reload. Loading a file
+    /// DISPLACES any programme WAV in the single-source engine (the
+    /// engine deletes the replaced owned temp and clears its gate),
+    /// so a fresh load invalidates the programme loaded hash + arms
+    /// stale: back in Program, the existing D4 play-edge render
+    /// check re-renders (or falls back to P0) instead of wrongly
+    /// "reusing" the Source file at the canonical playhead. There
+    /// is no `(path, offset)` load entry —
+    /// `load_source_with_device(ffmpeg, source, device)` /
+    /// `load_wav_with_device(path, device)` carry no start offset —
+    /// so the pane playhead is applied by the `Loaded` late-start
+    /// below (`audio_source_awaiting_load`, the programme arm's
+    /// mirror): a `seek` issued while decoding pins 0 in the
+    /// handle and would lose a pane seek made during the decode.
+    /// The pane transport has no shuttle rate (its `tick` is 1x),
+    /// so snapshots carry rate 1.0 and `PlayAt` re-latches 1.0 (the
+    /// engine may still hold a canonical shuttle rate). Ordering:
+    /// this runs before `central_preview_ui` in `editor_ui`, i.e. it
+    /// sees the pane transport as the transport bar left it last
+    /// frame; the tick advance since the previous snapshot is
+    /// sub-tolerance for the diff, exactly like the canonical path.
+    fn sync_source_preview_audio(&mut self, ctx: &egui::Context) {
+        use crate::audio_preview::{AudioCommand, PreviewAudioEvent, TransportSnapshot};
+
+        if self.audio_source_awaiting_load {
+            // The `Loaded` lands on the engine thread; keep frames
+            // coming so the drain below can late-start even while
+            // the pane is paused (programme D12 pattern).
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+
+        let cur = TransportSnapshot {
+            playing: self.preview.transport.playing,
+            rate: 1.0,
+            playhead_sec: self.preview.transport.playhead_sec,
+            loop_enabled: false,
+        };
+
+        // Wanted source: identical computation to the P0 block in
+        // `sync_preview_audio` (selected audio-capable clip's file,
+        // else the pane's loaded source).
+        let wanted = self
+            .selected_clip
+            .and_then(|idx| self.clip_media.get(idx))
+            .filter(|meta| meta.kind.has_audio())
+            .and_then(|meta| meta.path.clone())
+            .filter(|p| !p.as_os_str().is_empty())
+            .or_else(|| {
+                self.preview
+                    .source()
+                    .map(|s| s.path.clone())
+                    .filter(|p| !p.as_os_str().is_empty())
+            });
+        if wanted != self.audio_source_key {
+            self.audio_source_key = wanted.clone();
+            // Fresh diff baseline for the new source, mirroring P0:
+            // the diff below then yields PlayAt if the pane is
+            // playing, Seek if it jumped, Pause if it stopped.
+            self.audio_snapshot = None;
+            self.audio_source_awaiting_load = false;
+            match &wanted {
+                Some(path) if path.is_file() => {
+                    // This load replaces whatever the engine holds
+                    // (possibly a programme WAV): the loaded-hash
+                    // reuse would be a lie at the next Program play
+                    // edge, and a programme `Loaded` still in flight
+                    // is superseded by this queued decode.
+                    self.audio_programme_loaded_hash = None;
+                    self.audio_programme_awaiting_load = false;
+                    self.audio_programme_stale = true;
+                    self.audio_source_awaiting_load = true;
+                    let ffmpeg = PathBuf::from(crate::export::ffmpeg_program());
+                    // T2191: preview stream goes to the Settings
+                    // audio output device (None = system default),
+                    // same routing as the P0/programme load sites.
+                    let device = Self::audio_device_for_settings(&self.settings);
+                    if ffmpeg.is_file() {
+                        self.audio_preview
+                            .load_source_with_device(&ffmpeg, path, device);
+                    } else if path
+                        .extension()
+                        .map(|e| e.to_string_lossy().eq_ignore_ascii_case("wav"))
+                        .unwrap_or(false)
+                    {
+                        // No real ffmpeg path but the source is
+                        // already WAV: stream it directly (P0 twin).
+                        self.audio_preview.load_wav_with_device(path, device);
+                    } else {
+                        // Bare program name only: the decode runner
+                        // fails its exists-check and reports an
+                        // honest EngineError via the drain below.
+                        self.audio_preview
+                            .load_source_with_device(&ffmpeg, path, device);
+                    }
+                }
+                // Missing/non-file source or none selected: unload
+                // once (deduped by `audio_source_key` above).
+                _ => self.audio_preview.unload(),
+            }
+        }
+
+        let prev = self.audio_snapshot.unwrap_or(TransportSnapshot {
+            playing: false,
+            rate: cur.rate,
+            playhead_sec: cur.playhead_sec,
+            loop_enabled: cur.loop_enabled,
+        });
+        if self.audio_source_key.is_some() {
+            match crate::audio_preview::transport_command_for(
+                &prev,
+                &cur,
+                self.preview.transport.duration_sec,
+            ) {
+                AudioCommand::PlayAt(sec) => {
+                    // Pane transport is 1x only: re-latch it over
+                    // any canonical shuttle rate the engine holds.
+                    self.audio_preview.set_rate(1.0);
+                    if let Err(error) = self.audio_preview.play_at(sec) {
+                        self.status_line = format!("Audio unavailable: {error}");
+                    }
+                }
+                AudioCommand::Pause => self.audio_preview.pause(),
+                AudioCommand::Seek(sec) => self.audio_preview.seek(sec),
+                AudioCommand::SetRate(rate) => self.audio_preview.set_rate(rate),
+                AudioCommand::None => {}
+            }
+        }
+        self.audio_snapshot = Some(cur);
+
+        // Surface sink failures honestly (programme/P0 twins); the
+        // Source `Loaded` late-starts at the pane's CURRENT
+        // playhead (D4 pattern — never the load-issue position, and
+        // only once the engine has set loaded=true before emitting
+        // Loaded, so seek/play_at delegate correctly). A `Loaded`
+        // with no Source load awaiting (e.g. a P0 load issued
+        // before entering Source) is left to the diff above.
+        for event in self.audio_preview.drain_events() {
+            match event {
+                PreviewAudioEvent::EngineError(message)
+                | PreviewAudioEvent::StreamError(message) => {
+                    self.status_line = format!("Audio unavailable: {message}");
+                    self.audio_source_awaiting_load = false;
+                }
+                PreviewAudioEvent::Loaded { .. } => {
+                    if self.audio_source_awaiting_load {
+                        self.audio_source_awaiting_load = false;
+                        self.audio_preview.set_rate(1.0);
+                        if self.preview.transport.playing {
+                            if let Err(error) =
+                                self.audio_preview.play_at(self.preview.transport.playhead_sec)
+                            {
+                                self.status_line = format!("Audio unavailable: {error}");
+                            }
+                        } else {
+                            self.audio_preview.seek(self.preview.transport.playhead_sec);
                         }
                     }
                 }

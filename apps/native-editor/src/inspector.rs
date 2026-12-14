@@ -165,11 +165,14 @@
 //! [`inspector_section_tab`] / [`inspector_section_count`] map a
 //! title to its index / count those titles. [`inspector_sections_for_tab`]
 //! / [`inspector_tab_count`] (T2157) are the inverse pure mapping: each
-//! tab names exactly one section (tab index == section index), so a
-//! future tab UI navigates/scrolls to that section rather than filtering
-//! to a grouped subset — no tab grouping is invented here. No tab UI is
-//! rendered yet — the inspector is still the single scroll column in
-//! [`render_inspector`]; drawing tabs from this data is a follow-up.
+//! tab names exactly one section (tab index == section index), so the
+//! tab UI navigates/scrolls to that section rather than filtering to a
+//! grouped subset — no tab grouping is invented here. Tab UI (T2396):
+//! [`render_inspector`] renders the tab bar above its single scroll
+//! column from this data — one selectable label per title, storing the
+//! click in [`ClipPropsView::inspector_tab`] and scrolling the named
+//! section into view; tabs for sections the current clip does not
+//! render are disabled.
 //!
 //! Wire-up in the app crate: declare `mod inspector;` and, in the update
 //! closure, call [`render_inspector_panel`]:
@@ -1651,6 +1654,21 @@ pub struct ClipPropsView {
     /// `crate::audio_rack::AudioRackPanelState::from_model` and persist
     /// with `apply_to_model` (app follow-up).
     pub audio_fx: crate::audio_rack::AudioRackPanelState,
+    /// Selected section-tab index (T2396): an index into
+    /// [`INSPECTOR_SECTION_TITLES`] (tab index == section index,
+    /// T2106/T2157), default `0` (`"Timing"`), clamped into
+    /// `0..inspector_tab_count()` by [`sanitize`](Self::sanitize)
+    /// via [`clamp_inspector_tab`]. The tab bar in
+    /// [`render_inspector`] renders one selectable label per title
+    /// and stores clicks here; a click also scrolls the named
+    /// section into view for that frame (see
+    /// `pending_inspector_tab_scroll`).
+    ///
+    /// View-only navigation state: `model::Clip` has no tab field,
+    /// so it is neither read from nor written to the model clip, is
+    /// never reported by either `changed_fields` list, and resets
+    /// to `0` when the view is rebuilt by `from_model_clip*`.
+    pub inspector_tab: usize,
 }
 
 /// Alias matching the shorthand name used for the inspector's bound struct.
@@ -1697,6 +1715,7 @@ impl ClipPropsView {
             nested_sequence_id: None,
             nested_sequence_name: None,
             audio_fx: crate::audio_rack::AudioRackPanelState::default(),
+            inspector_tab: 0,
         }
     }
 
@@ -1746,6 +1765,9 @@ impl ClipPropsView {
         sanitize_optional_id(&mut self.group_id);
         sanitize_optional_id(&mut self.nested_sequence_id);
         sanitize_optional_id(&mut self.nested_sequence_name);
+        // Section-tab selection (T2396): clamp into the tab range so
+        // a stale/forged index can never name a non-existent tab.
+        self.inspector_tab = clamp_inspector_tab(self.inspector_tab);
     }
 
     /// Set the horizontal scale percent.
@@ -2110,6 +2132,10 @@ impl ClipPropsView {
             // starts empty; callers seed it via
             // `AudioRackPanelState::from_model` (see the field docs).
             audio_fx: crate::audio_rack::AudioRackPanelState::default(),
+            // Section-tab navigation (T2396) is view-only state with
+            // no model counterpart, so a freshly built view starts
+            // on the first tab (`"Timing"`).
+            inspector_tab: 0,
         };
         view.sanitize();
         view
@@ -2383,7 +2409,8 @@ fn sanitize_position_value(value: f32) -> f32 {
 /// model-backed entry here), and
 /// `text_content` / `font_size` /
 /// `font_family` / `align` / `show_background` / `background_color`
-/// (plus the `font_entries` picker cache, which is not clip state).
+/// (plus the `font_entries` picker cache and the `inspector_tab`
+/// section-tab navigation index, which are not clip state).
 ///
 /// Both sides are sanitized with the same clamp helpers used by
 /// [`ClipPropsView::sanitize`], `from_model_clip*`, and
@@ -3389,9 +3416,10 @@ pub fn inspector_section_id(title: &str) -> egui::Id {
 /// clip renders only the subset in rows 1–10 that its kind/snapshots
 /// qualify for, in this relative order.
 ///
-/// Pure data only (T2106): nothing renders tabs from this list yet —
-/// the inspector remains the single scroll column in
-/// [`render_inspector`]; tab UI is a follow-up.
+/// Pure data (T2106), rendered as the tab bar by
+/// [`render_inspector`] since T2396: one selectable label per title
+/// above the inspector's single scroll column (see
+/// [`ClipPropsView::inspector_tab`]).
 pub const INSPECTOR_SECTION_TITLES: &[&str] = &[
     "Timing",
     "Speed",
@@ -3443,13 +3471,14 @@ pub fn inspector_section_count() -> usize {
 /// and `inspector_section_tab(inspector_sections_for_tab(tab)[0]) == tab`.
 ///
 /// Single-section tab semantics (honest naming): a tab here is a
-/// navigation target naming exactly one section — e.g. a future tab UI
-/// would select tab `tab` to scroll to
-/// `INSPECTOR_SECTION_TITLES[tab]` (via the section anchor helpers
-/// [`inspector_section_slug`] / [`inspector_section_id`]) — not a
-/// filter that groups several sections under one tab. No grouping of
-/// titles per tab is invented by this mapping; grouping (if ever
-/// wanted) is a separate design decision for that future UI.
+/// navigation target naming exactly one section — the tab UI in
+/// [`render_inspector`] (T2396) selects tab `tab` to scroll to
+/// `INSPECTOR_SECTION_TITLES[tab]` (via `ui.scroll_to_cursor` at the
+/// section head; the section anchor helpers
+/// [`inspector_section_slug`] / [`inspector_section_id`] remain
+/// unwired) — not a filter that groups several sections under one
+/// tab. No grouping of titles per tab is invented by this mapping;
+/// grouping (if ever wanted) is a separate design decision.
 ///
 /// This fn does not decide which sections are *rendered* for a given
 /// clip: that gating stays in [`render_inspector`] (Timing for every
@@ -3459,10 +3488,10 @@ pub fn inspector_section_count() -> usize {
 /// Stabilization for video, Audio and Audio effects for
 /// audio-carrying kinds, Text for text clips). A
 /// tab's title may therefore name a section the current clip does not
-/// render; a future tab UI must reconcile that itself (e.g. disable
-/// the tab or make the scroll a no-op), exactly as it must supply the
-/// tab UI and scrolling itself — this is pure data only, and no tab
-/// UI is rendered yet.
+/// render; the tab UI in [`render_inspector`] reconciles that by
+/// disabling those tabs (T2396), and a scroll request for an
+/// unrendered section is a no-op there. This fn itself stays pure
+/// data only.
 ///
 /// Out-of-bounds tabs (`tab >= inspector_tab_count()`, including
 /// `usize::MAX`) yield an empty slice rather than falling back to the
@@ -3489,6 +3518,38 @@ pub fn inspector_sections_for_tab(tab: usize) -> &'static [&'static str] {
 /// each valid index to its single section title.
 pub fn inspector_tab_count() -> usize {
     INSPECTOR_SECTION_TITLES.len()
+}
+
+/// Clamp a section-tab index into `0..inspector_tab_count()` (T2396):
+/// a valid index is kept verbatim, and any out-of-bounds index
+/// (e.g. `inspector_tab_count()` or `usize::MAX`) clamps down to the
+/// last tab, `inspector_tab_count() - 1` (currently `9`, `"Text"`).
+/// Contrast [`inspector_sections_for_tab`], whose out-of-bounds tabs
+/// yield an empty slice rather than a fallback tab. The
+/// `saturating_sub` keeps the hypothetical empty-titles case at `0`
+/// instead of underflowing (with the current non-empty const this
+/// is simply `len() - 1`). Used by
+/// [`ClipPropsView::sanitize`](ClipPropsView::sanitize) for
+/// [`ClipPropsView::inspector_tab`].
+pub fn clamp_inspector_tab(tab: usize) -> usize {
+    tab.min(inspector_tab_count().saturating_sub(1))
+}
+
+/// Whether a one-shot tab-scroll request targets `title` (T2396):
+/// `pending` is the tab clicked in the tab bar earlier in the same
+/// [`render_inspector`] frame (`Some(tab)`), and this returns `true`
+/// exactly when `tab == inspector_section_tab(title)` (T2106). The
+/// section head then scrolls itself into view with
+/// `ui.scroll_to_cursor(Some(egui::Align::TOP))` — the cursor is at
+/// the section head at that point, so this works uniformly for
+/// inline sections and for sections rendered by helpers whose
+/// `CollapsingHeader` response [`render_inspector`] never sees (the
+/// egui 0.29 `Response::scroll_to_me` equivalent for a not-yet-laid
+/// out header). The request is frame-local, so manual scrolling is
+/// never fought in later frames, and a request naming a section the
+/// current clip does not render is simply never matched (no-op).
+fn pending_inspector_tab_scroll(pending: Option<usize>, title: &str) -> bool {
+    matches!(pending, Some(tab) if tab == inspector_section_tab(title))
 }
 
 /// Panic-message extraction for [`render_inspector_section_isolated`]:
@@ -3921,6 +3982,42 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
     };
     clip.sanitize();
 
+    // Section tab bar (T2396, wiring the T2106/T2157 pure mapping):
+    // one selectable label per entry of `INSPECTOR_SECTION_TITLES`
+    // (tab index == section index), rendered above the scroll column
+    // so it stays visible while the sections scroll under it. A click
+    // stores the tab in `clip.inspector_tab` and records a one-shot
+    // `pending_tab_scroll` for this frame; the matching section below
+    // scrolls itself into view (see `pending_inspector_tab_scroll`).
+    // Tabs naming a section the current clip does not render (the
+    // gates in the scroll column below) are disabled, so the
+    // selection always names a rendered section.
+    let mut pending_tab_scroll: Option<usize> = None;
+    ui.horizontal_wrapped(|ui| {
+        for (tab, title) in INSPECTOR_SECTION_TITLES.iter().enumerate() {
+            let rendered = match tab {
+                0 => true,
+                1 | 2 => matches!(clip.kind, ClipKind::Video | ClipKind::Audio),
+                3 => clip.kind.is_visual(),
+                4 => clip.group_id.is_some(),
+                5 => clip.nested_sequence_id.is_some(),
+                6 => clip.kind.is_video(),
+                7 | 8 => clip.kind.has_audio(),
+                9 => clip.kind.is_text(),
+                _ => false,
+            };
+            let selected = clip.inspector_tab == tab;
+            if ui
+                .add_enabled(rendered, egui::SelectableLabel::new(selected, *title))
+                .clicked()
+            {
+                clip.inspector_tab = tab;
+                pending_tab_scroll = Some(tab);
+            }
+        }
+    });
+    ui.separator();
+
     ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
@@ -3951,6 +4048,9 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
             // (the default), plain trim. The Duration row is unchanged
             // behind the checkbox — `set_duration_sec` preserves the
             // start by construction.
+            if pending_inspector_tab_scroll(pending_tab_scroll, "Timing") {
+                ui.scroll_to_cursor(Some(egui::Align::TOP));
+            }
             let _ = egui::CollapsingHeader::new("Timing")
                 .default_open(true)
                 .show(ui, |ui| {
@@ -4017,6 +4117,9 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
             // speed panel's; the section's own
             // `SPEED_RAMP_SUMMARY_NOTE` says as much in-panel.
             if matches!(clip.kind, ClipKind::Video | ClipKind::Audio) {
+                if pending_inspector_tab_scroll(pending_tab_scroll, "Speed") {
+                    ui.scroll_to_cursor(Some(egui::Align::TOP));
+                }
                 let mut speed_state = crate::speed::SpeedState::with_rate(clip.speed_rate);
                 render_speed_ramp_section_with_keys(
                     ui,
@@ -4042,12 +4145,18 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
             // window's track upsert (T2303), and the section's own
             // `TRANSITION_VIEW_ONLY_NOTE` says as much in-panel.
             if matches!(clip.kind, ClipKind::Video | ClipKind::Audio) {
+                if pending_inspector_tab_scroll(pending_tab_scroll, "Transition") {
+                    ui.scroll_to_cursor(Some(egui::Align::TOP));
+                }
                 render_transition_snapshot_section(ui, clip);
                 ui.add_space(8.0);
             }
 
             // Transform (visual kinds only; audio clips have no canvas transform).
             if clip.kind.is_visual() {
+                if pending_inspector_tab_scroll(pending_tab_scroll, "Transform") {
+                    ui.scroll_to_cursor(Some(egui::Align::TOP));
+                }
                 let _ = egui::CollapsingHeader::new("Transform")
                     .default_open(true)
                     .show(ui, |ui| {
@@ -4173,10 +4282,16 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
             // `render_nested_sequence_section` for the highlighted
             // `(id, name)` list (app follow-up).
             if let Some(group_id) = clip.group_id.clone() {
+                if pending_inspector_tab_scroll(pending_tab_scroll, "Linked") {
+                    ui.scroll_to_cursor(Some(egui::Align::TOP));
+                }
                 show_linked_group(ui, &linked_group_label(&group_id));
                 ui.add_space(8.0);
             }
             if let Some(sequence_id) = clip.nested_sequence_id.clone() {
+                if pending_inspector_tab_scroll(pending_tab_scroll, "Nested sequence") {
+                    ui.scroll_to_cursor(Some(egui::Align::TOP));
+                }
                 let info = NestedSequenceInfo {
                     sequence_id,
                     sequence_name: clip.nested_sequence_name.clone(),
@@ -4194,6 +4309,9 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
             // returns `false` (already surfaced in the UI) instead of
             // unwinding the whole frame.
             if clip.kind.is_video() {
+                if pending_inspector_tab_scroll(pending_tab_scroll, "Stabilization") {
+                    ui.scroll_to_cursor(Some(egui::Align::TOP));
+                }
                 render_inspector_section_isolated(ui, "Stabilization", |ui| {
                     show_stabilization_controls(ui, &mut clip.stabilization);
                 });
@@ -4203,6 +4321,9 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
             // Audio (audio and video clips: both can carry sound on the
             // unified model clip; image/text clips have none).
             if clip.kind.has_audio() {
+                if pending_inspector_tab_scroll(pending_tab_scroll, "Audio") {
+                    ui.scroll_to_cursor(Some(egui::Align::TOP));
+                }
                 let _ = egui::CollapsingHeader::new("Audio")
                     .default_open(true)
                     .show(ui, |ui| {
@@ -4240,12 +4361,18 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
             // from the view's `audio_fx` snapshot (empty unless a
             // caller seeded it — see `ClipPropsView::audio_fx`).
             if clip.kind.has_audio() {
+                if pending_inspector_tab_scroll(pending_tab_scroll, "Audio effects") {
+                    ui.scroll_to_cursor(Some(egui::Align::TOP));
+                }
                 render_audio_effects_section(ui, &mut clip.audio_fx);
                 ui.add_space(8.0);
             }
 
             // Text (text clips only).
             if clip.kind.is_text() {
+                if pending_inspector_tab_scroll(pending_tab_scroll, "Text") {
+                    ui.scroll_to_cursor(Some(egui::Align::TOP));
+                }
                 let _ = egui::CollapsingHeader::new("Text")
                     .default_open(true)
                     .show(ui, |ui| {
@@ -7411,6 +7538,8 @@ mod tests {
         view.lock_ratio = 2.0;
         view.preserve_end = true;
         view.muted = true;
+        // Section-tab navigation (T2396) is view-only too.
+        view.inspector_tab = 3;
         view.text_content = "hello".to_string();
         view.font_size = 99.0;
         view.font_family = "Lora".to_string();
@@ -8572,6 +8701,72 @@ mod tests {
             let sections = inspector_sections_for_tab(tab);
             assert!(sections.is_empty(), "tab = {tab}");
             assert_eq!(sections.len(), 0, "tab = {tab}");
+        }
+    }
+
+    #[test]
+    fn inspector_tab_clamp_sanitize_default_and_pending_scroll() {
+        // Clamp table (T2396): valid indices kept verbatim,
+        // out-of-bounds clamps to the last tab (9, "Text").
+        assert_eq!(inspector_tab_count(), 10);
+        for tab in 0..inspector_tab_count() {
+            assert_eq!(clamp_inspector_tab(tab), tab, "tab = {tab}");
+        }
+        for tab in [10, 11, 100, usize::MAX] {
+            assert_eq!(
+                clamp_inspector_tab(tab),
+                inspector_tab_count() - 1,
+                "tab = {tab}"
+            );
+            assert_eq!(clamp_inspector_tab(tab), 9, "tab = {tab}");
+        }
+
+        // Constructors default to the first tab, and a freshly
+        // built view names "Timing" (tab 0) via the T2106 mapping.
+        let view = ClipPropsView::new(ClipKind::Video, "clip");
+        assert_eq!(view.inspector_tab, 0);
+        assert_eq!(inspector_sections_for_tab(view.inspector_tab)[0], "Timing");
+        assert_eq!(ClipPropsView::default().inspector_tab, 0);
+        assert_eq!(
+            ClipPropsView::from_model_clip(&sample_model_clip()).inspector_tab,
+            0
+        );
+
+        // sanitize() clamps a forged/stale index in place and
+        // leaves a valid selection untouched.
+        let mut view = ClipPropsView::new(ClipKind::Video, "clip");
+        view.inspector_tab = 3;
+        view.sanitize();
+        assert_eq!(view.inspector_tab, 3);
+        for forged in [10, usize::MAX] {
+            view.inspector_tab = forged;
+            view.sanitize();
+            assert_eq!(view.inspector_tab, 9, "forged = {forged}");
+        }
+
+        // A tab-only difference is navigation state, not clip
+        // state: neither view-vs-view change list reports it.
+        let mut current = ClipPropsView::new(ClipKind::Video, "clip");
+        let baseline = ClipPropsView::new(ClipKind::Video, "clip");
+        current.inspector_tab = 4;
+        assert!(!inspector_view_is_modified(&current, &baseline));
+        assert_eq!(count_changed_fields(&current, &baseline), 0);
+
+        // One-shot pending-scroll matching (tab index == section
+        // index, via `inspector_section_tab`): only the named
+        // section matches, `None` matches nothing, and an
+        // out-of-bounds pending tab matches nothing (no-op).
+        assert!(!pending_inspector_tab_scroll(None, "Timing"));
+        assert!(pending_inspector_tab_scroll(Some(0), "Timing"));
+        assert!(pending_inspector_tab_scroll(Some(9), "Text"));
+        assert!(!pending_inspector_tab_scroll(Some(9), "Timing"));
+        assert!(!pending_inspector_tab_scroll(Some(10), "Timing"));
+        assert!(!pending_inspector_tab_scroll(Some(usize::MAX), "Text"));
+        for (tab, title) in INSPECTOR_SECTION_TITLES.iter().enumerate() {
+            assert!(
+                pending_inspector_tab_scroll(Some(tab), title),
+                "tab = {tab}, title = {title:?}"
+            );
         }
     }
 
