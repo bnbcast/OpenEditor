@@ -63,11 +63,23 @@ pub const METER_HEIGHT: f32 = 12.0;
 /// [`PeakAccumulator`] lands every sample in exactly the bucket the
 /// slice-based partition assigned it — including empty buckets when
 /// `buckets > total_samples`, which the accumulator skips as it
-/// advances. Callers must pass `buckets > 0`.
+/// advances.
+///
+/// Total (defensive hardening, T1042/T958 item 4): `buckets == 0`
+/// returns `total_samples` — the boundary past the end, since no
+/// bucket exists — instead of dividing by zero, and `total_samples
+/// == 0` returns `0`. Callers still guard `buckets == 0` (those guards
+/// remain harmless); for `buckets > 0` the formula is unchanged.
 ///
 /// u128 intermediates keep `(bucket + 1) * total_samples` from
 /// overflowing on any target.
 fn bucket_boundary(bucket: usize, total_samples: u64, buckets: usize) -> u64 {
+    if buckets == 0 {
+        return total_samples;
+    }
+    if total_samples == 0 {
+        return 0;
+    }
     ((bucket as u128 + 1) * total_samples as u128 / buckets as u128) as u64
 }
 
@@ -871,6 +883,74 @@ mod tests {
         accumulator.push_samples(&[f32::NAN]);
         accumulator.push_samples(&[0.5]);
         assert_eq!(accumulator.finish(), vec![0.5]);
+    }
+
+    #[test]
+    fn bucket_boundary_zero_buckets_returns_total_samples() {
+        // T1042 (T958 item 4): `bucket_boundary` is total — with
+        // `buckets == 0` it returns `total_samples` (the boundary past
+        // the end) for every index instead of dividing by zero.
+        for total_samples in [0_u64, 1, 2, 100, 257] {
+            for i in 0..=3 {
+                assert_eq!(
+                    bucket_boundary(i, total_samples, 0),
+                    total_samples,
+                    "i={i} total_samples={total_samples} buckets=0"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bucket_boundary_zero_total_returns_zero() {
+        for buckets in [0_usize, 1, 2, 4, 17] {
+            for i in 0..=3 {
+                assert_eq!(
+                    bucket_boundary(i, 0, buckets),
+                    0,
+                    "i={i} total_samples=0 buckets={buckets}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bucket_boundary_unchanged_and_monotonic_for_positive_buckets() {
+        // Exact spot checks locking the pre-hardening floor formula
+        // `floor((i + 1) * total / buckets)` for `buckets > 0`, plus
+        // monotonicity / last-boundary-is-total over the same cases.
+        let cases: &[(u64, usize, &[u64])] = &[
+            (100, 10, &[10, 20, 30, 40, 50, 60, 70, 80, 90, 100]),
+            (10, 4, &[2, 5, 7, 10]),
+            (2, 4, &[0, 1, 1, 2]),
+            (1, 3, &[0, 0, 1]),
+            (257, 7, &[36, 73, 110, 146, 183, 220, 257]),
+        ];
+        for &(total_samples, buckets, expected) in cases {
+            assert_eq!(expected.len(), buckets);
+            let mut previous = 0_u64;
+            for (i, &want) in expected.iter().enumerate() {
+                let got = bucket_boundary(i, total_samples, buckets);
+                assert_eq!(
+                    got, want,
+                    "i={i} total_samples={total_samples} buckets={buckets}"
+                );
+                assert!(
+                    got >= previous,
+                    "non-monotonic at i={i} total_samples={total_samples} buckets={buckets}"
+                );
+                assert!(got <= total_samples);
+                previous = got;
+            }
+            assert_eq!(
+                bucket_boundary(buckets - 1, total_samples, buckets),
+                total_samples,
+                "last boundary total_samples={total_samples} buckets={buckets}"
+            );
+        }
+        // u128 intermediates: the largest total still partitions exactly.
+        assert_eq!(bucket_boundary(0, u64::MAX, 2), u64::MAX / 2);
+        assert_eq!(bucket_boundary(1, u64::MAX, 2), u64::MAX);
     }
 
     #[test]

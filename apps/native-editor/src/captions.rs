@@ -361,6 +361,57 @@ fn apply_order(cues: &mut Vec<CaptionCueView>, order: &[usize]) {
     *cues = order.iter().map(|&idx| old[idx].clone()).collect();
 }
 
+/// Whether `order` is a valid permutation of `0..len`: its length matches
+/// `len`, every index is `< len`, and no index repeats (tracked with a
+/// seen-`bool` vec, so a duplicate necessarily means some index is
+/// missing). The empty order is valid exactly when `len` is `0`. Pure.
+pub(crate) fn is_valid_permutation(order: &[usize], len: usize) -> bool {
+    if order.len() != len {
+        return false;
+    }
+    let mut seen = vec![false; len];
+    for &idx in order {
+        if idx >= len || seen[idx] {
+            return false;
+        }
+        seen[idx] = true;
+    }
+    true
+}
+
+/// Reorder `cues` according to `order`, validating the permutation first
+/// (see `is_valid_permutation`).
+///
+/// The private `apply_order` underneath trusts its caller: an
+/// out-of-bounds index panics, and a duplicate/missing index silently
+/// drops one cue and duplicates another. This wrapper removes that
+/// trust:
+///
+/// * Valid permutation: applied exactly as `apply_order` would, and
+///   `true` is returned.
+/// * Invalid permutation (wrong length, out-of-bounds index, or a
+///   duplicate/missing index): `order` is not applied at all. Instead
+///   `cues` is sorted by start via [`sort_cues`] (the documented
+///   fallback, so the list is left in a sane sorted state rather than
+///   corrupted or panicked) and `false` is returned so the caller
+///   learns the intended order was *not* applied — the fallback may
+///   differ from the intended order whenever that order was not itself
+///   the sorted order, which is exactly the caller bug the `false`
+///   surfaces instead of masking.
+///
+/// The internal callers pass a fresh `sorted_order` permutation, for
+/// which the valid path is taken and the fallback coincides with the
+/// intended sorted order even if it were ever reached.
+pub fn validated_apply_order(cues: &mut Vec<CaptionCueView>, order: &[usize]) -> bool {
+    if is_valid_permutation(order, cues.len()) {
+        apply_order(cues, order);
+        true
+    } else {
+        sort_cues(cues);
+        false
+    }
+}
+
 /// Add-at-playhead workflow entry point: create a cue at the playhead via
 /// [`make_caption_at_playhead`] (end clamped to the next cue), insert it
 /// into `cues` keeping the list sorted by start, and return it.
@@ -1442,7 +1493,7 @@ impl CaptionsPanelState {
         let inserted_idx = self.cues.len() - 1;
         let order = sorted_order(&self.cues);
         self.selected = order.iter().position(|&idx| idx == inserted_idx);
-        apply_order(&mut self.cues, &order);
+        validated_apply_order(&mut self.cues, &order);
         self.draft_text.clear();
         cue
     }
@@ -1478,7 +1529,7 @@ impl CaptionsPanelState {
         let selected = self.selected.filter(|idx| *idx < self.cues.len());
         let order = sorted_order(&self.cues);
         self.selected = selected.and_then(|idx| order.iter().position(|&i| i == idx));
-        apply_order(&mut self.cues, &order);
+        validated_apply_order(&mut self.cues, &order);
     }
 
     /// Shift every cue by `delta_sec` (see [`shift_cues`] for the
@@ -2038,6 +2089,109 @@ mod tests {
         state.sort_cues();
         assert_eq!(state.selected, None);
         assert_eq!(state.cues.len(), 3);
+    }
+
+    // -- validated_apply_order / is_valid_permutation --------------------
+
+    #[test]
+    fn is_valid_permutation_checks_length_bounds_and_duplicates() {
+        assert!(is_valid_permutation(&[0, 1, 2], 3));
+        assert!(is_valid_permutation(&[2, 0, 1], 3));
+        // Out-of-bounds index.
+        assert!(!is_valid_permutation(&[0, 1, 3], 3));
+        assert!(!is_valid_permutation(&[0, 1, 99], 3));
+        // Duplicate index (which also means an index is missing).
+        assert!(!is_valid_permutation(&[0, 0, 2], 3));
+        assert!(!is_valid_permutation(&[1, 1, 2], 3));
+        // Wrong length, both directions.
+        assert!(!is_valid_permutation(&[0, 1], 3));
+        assert!(!is_valid_permutation(&[0, 1, 2, 3], 3));
+        // Empty is valid only for len 0.
+        assert!(is_valid_permutation(&[], 0));
+        assert!(!is_valid_permutation(&[0], 0));
+        assert!(!is_valid_permutation(&[], 1));
+    }
+
+    #[test]
+    fn validated_apply_order_applies_valid_permutation() {
+        let mut cues = vec![
+            cue(10.0, 12.0, "c"),
+            cue(0.0, 2.0, "a"),
+            cue(5.0, 7.0, "b"),
+        ];
+        // Deliberately not the sorted order, so this proves the
+        // permutation itself is applied (not a sort).
+        assert!(validated_apply_order(&mut cues, &[2, 0, 1]));
+        assert_eq!(
+            cues.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
+            vec!["b", "c", "a"]
+        );
+        assert_eq!(cues.len(), 3);
+    }
+
+    #[test]
+    fn validated_apply_order_oob_falls_back_to_sorted() {
+        let mut cues = vec![
+            cue(10.0, 12.0, "c"),
+            cue(0.0, 2.0, "a"),
+            cue(5.0, 7.0, "b"),
+        ];
+        // Index 99 would panic in the private apply_order.
+        assert!(!validated_apply_order(&mut cues, &[0, 1, 99]));
+        assert_eq!(
+            cues.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
+            vec!["a", "b", "c"],
+            "invalid order falls back to sort_cues"
+        );
+        assert_eq!(cues.len(), 3, "no cue dropped or duplicated");
+    }
+
+    #[test]
+    fn validated_apply_order_duplicate_falls_back_to_sorted() {
+        let mut cues = vec![
+            cue(10.0, 12.0, "c"),
+            cue(0.0, 2.0, "a"),
+            cue(5.0, 7.0, "b"),
+        ];
+        // Duplicate 0 / missing 1 would silently duplicate "c" and drop
+        // "a" in the private apply_order.
+        assert!(!validated_apply_order(&mut cues, &[0, 0, 2]));
+        assert_eq!(
+            cues.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
+            vec!["a", "b", "c"],
+            "invalid order falls back to sort_cues"
+        );
+        assert_eq!(cues.len(), 3, "no cue dropped or duplicated");
+    }
+
+    #[test]
+    fn validated_apply_order_wrong_length_falls_back_to_sorted() {
+        for order in [vec![2, 0], vec![0, 1, 2, 0]] {
+            let mut cues = vec![
+                cue(10.0, 12.0, "c"),
+                cue(0.0, 2.0, "a"),
+                cue(5.0, 7.0, "b"),
+            ];
+            assert!(!validated_apply_order(&mut cues, &order));
+            assert_eq!(
+                cues.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
+                vec!["a", "b", "c"],
+                "invalid order falls back to sort_cues"
+            );
+            assert_eq!(cues.len(), 3, "no cue dropped or duplicated");
+        }
+    }
+
+    #[test]
+    fn validated_apply_order_empty_vec_and_order() {
+        let mut cues: Vec<CaptionCueView> = Vec::new();
+        // Empty order is the valid permutation of an empty list.
+        assert!(validated_apply_order(&mut cues, &[]));
+        assert!(cues.is_empty());
+        // A non-empty order on an empty list is invalid: documented
+        // fallback (sort of nothing) and false, never a panic.
+        assert!(!validated_apply_order(&mut cues, &[0]));
+        assert!(cues.is_empty());
     }
 
     #[test]

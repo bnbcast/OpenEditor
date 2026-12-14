@@ -57,6 +57,24 @@
 //! scheme-agnostic, so a future websocket room URL can reuse it;
 //! the parser recognises only the loopback prefix today.
 //!
+//! WebSocket wire protocol (T922 Phase P0, pure logic, no sockets):
+//! [`hello_frame`] / [`presence_frame`] / [`ping_frame`] build the exact
+//! web JSON frames (`packages/collab/src/protocol.ts`),
+//! [`parse_wire_message`] parses inbound `welcome`/`peers`/`error`/
+//! `pong` into [`CollabWireEvent`] (never panicking; malformed or
+//! unknown frames become [`CollabWireEvent::Unknown`] carrying the raw
+//! frame truncated to [`MAX_UNKNOWN_WIRE_CHARS`] chars), [`diff_peers`]
+//! synthesises T718 [`CollabEvent`]s by `clientId` (rename/recolour =
+//! `Left`+`Joined`+`PresenceUpdated`, mirroring loopback), and
+//! [`ws_url_for_room`] builds `{ws-origin}/v1/collab/rooms/{room}/ws`
+//! (`http`->`ws`, `https`->`wss`, blank base -> the web localhost
+//! default). [`CollabIdentity`] sanitises caller-supplied hello
+//! identity (blank `client_id` -> `"anon"`, blank `key` stays blank so
+//! the server's `forbidden` rejection stays honest, name/colour via
+//! the T718 sanitisers); its `Debug` redacts the key. A tungstenite
+//! transport (follow-up, no new deps here) can consume this layer
+//! unchanged.
+//!
 //! Wire-up (integrator owns a [`PresenceState`] in app state):
 //!
 //! ```ignore
@@ -85,6 +103,7 @@ use egui::{
     Align2, Color32, Context, FontId, Painter, Pos2, Response, Sense, TextEdit, Ui, Vec2, Window,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
@@ -1596,6 +1615,799 @@ impl fmt::Debug for CollabSession {
 }
 
 // ---------------------------------------------------------------------------
+// WebSocket wire protocol (T922 Phase P0): pure protocol layer
+// ---------------------------------------------------------------------------
+//
+// No sockets and no new dependencies (serde_json is already a crate
+// dependency): this is the test-locked pure-logic phase of the design
+// in `ci-logs/COLLAB-PROTOCOL-DESIGN.md` (§§3-5, P0 in §12). A future
+// blocking-tungstenite transport can sit underneath
+// [`CollabSession`] and drive exactly these functions.
+//
+// Outbound frames mirror the web `ClientMessage` union field-for-field
+// (`packages/collab/src/protocol.ts:79-86`, design §4.1):
+// `hello {type, clientId, name, color, key, lastSeq}`, `presence
+// {type, presence:{playhead, selection, sequenceId}}`, `ping {type}`.
+// Inbound mirrors `ServerMessage` (`protocol.ts:88-111`, design §4.2):
+// `welcome`, `peers`, `error`, `pong` are handled; every other type
+// (including phase-2 `op`/`reject`/`locks`/...) is preserved as
+// [`CollabWireEvent::Unknown`] instead of being dropped silently.
+//
+// Naming note: this layer uses the snake_case conversions of the wire
+// fields (`clientId` -> `client_id`, `playhead` -> `playhead_sec`,
+// `needsInit` -> `needs_init`). One deliberate deviation from a
+// `u16` error code: web error codes are strings (`"forbidden"`,
+// `"not-joined"`, ...; `protocol.ts:110`), so
+// [`CollabWireEvent::Error`]'s `code` is a `String` (a numeric wire
+// code is stringified, see [`parse_wire_message`]).
+
+/// Local copy of the web `PROTOCOL_VERSION` (`protocol.ts:113`).
+/// Explicitly never sent on the wire in phase 1 (design §8); the
+/// `/v1/` URL prefix is the version namespace.
+pub const COLLAB_WIRE_PROTOCOL_VERSION: u64 = 1;
+
+/// Fallback `client_id` when a caller-supplied one sanitizes to blank
+/// (see [`CollabIdentity`]).
+pub const ANON_CLIENT_ID: &str = "anon";
+
+/// Maximum length (in `char`s) of a sanitized collab client id.
+pub const MAX_COLLAB_ID_CHARS: usize = 128;
+
+/// Maximum length (in `char`s) of the raw frame carried by
+/// [`CollabWireEvent::Unknown`] (truncated, never padded).
+pub const MAX_UNKNOWN_WIRE_CHARS: usize = 1024;
+
+/// Sanitize a collab client id: control chars dropped, surrounding
+/// whitespace trimmed, truncated to [`MAX_COLLAB_ID_CHARS`] chars;
+/// blank becomes [`ANON_CLIENT_ID`]. (The id is caller-supplied --
+/// never generated here; entropy generation belongs to the future
+/// transport, design §10.)
+fn sanitize_collab_id(client_id: &str) -> String {
+    let cleaned: String = client_id.chars().filter(|c| !c.is_control()).collect();
+    let truncated: String = cleaned
+        .trim()
+        .chars()
+        .take(MAX_COLLAB_ID_CHARS)
+        .collect();
+    let truncated = truncated.trim_end();
+    if truncated.is_empty() {
+        ANON_CLIENT_ID.to_string()
+    } else {
+        truncated.to_string()
+    }
+}
+
+/// Sanitize a collab invite key: control chars dropped, surrounding
+/// whitespace trimmed. No length cap (keys are exact capabilities;
+/// truncating one would corrupt it) and no invented default: a blank
+/// key stays blank, so the server answers `forbidden` honestly
+/// instead of the client fabricating a credential.
+fn sanitize_collab_key(key: &str) -> String {
+    let cleaned: String = key.chars().filter(|c| !c.is_control()).collect();
+    cleaned.trim().to_string()
+}
+
+/// Sanitize a short wire token (e.g. a role): control chars dropped,
+/// trimmed, truncated to `max_chars`.
+fn sanitize_wire_token(text: &str, max_chars: usize) -> String {
+    let cleaned: String = text.chars().filter(|c| !c.is_control()).collect();
+    let truncated: String = cleaned.trim().chars().take(max_chars).collect();
+    truncated.trim_end().to_string()
+}
+
+/// Raw frame text for [`CollabWireEvent::Unknown`]: the input as
+/// given (not sanitized), truncated to [`MAX_UNKNOWN_WIRE_CHARS`].
+fn truncate_unknown_wire(raw: &str) -> String {
+    raw.chars().take(MAX_UNKNOWN_WIRE_CHARS).collect()
+}
+
+/// Who we claim to be in a web `hello` frame: the caller-supplied
+/// `client_id` (stable across reconnects of one transport instance),
+/// the invite `key` capability, and the display `name`/`color`
+/// (design §4.1, §10).
+///
+/// Sanitization (applied by [`Self::new`], [`Self::sanitized`], and
+/// again inside [`hello_frame`], so a dirty struct literal cannot put
+/// junk on the wire):
+///
+/// * `client_id`: trimmed, control chars dropped, truncated to
+///   [`MAX_COLLAB_ID_CHARS`] chars; blank becomes [`ANON_CLIENT_ID`]
+///   (`"anon"`).
+/// * `key`: trimmed, control chars dropped; blank stays blank (see
+///   `sanitize_collab_key` -- this sanitizer never returns `Err`/
+///   `Option`, it always yields a usable, if anonymous/keyless,
+///   identity).
+/// * `name`: the T718 [`sanitize_presence_name`] rules (blank ->
+///   `"Unknown"`, at most [`MAX_PRESENCE_NAME_CHARS`] chars; the
+///   server truncates further to 40 chars server-side).
+/// * `color`: the T718 [`sanitize_presence_color`] rules (valid
+///   `#rrggbb` lowercased, else the palette colour for `name`).
+///
+/// The `key` is a capability: it is never serialized by this type
+/// (no `Serialize` derive) and the custom `Debug` redacts it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CollabIdentity {
+    pub client_id: String,
+    pub key: String,
+    pub name: String,
+    pub color: String,
+}
+
+impl CollabIdentity {
+    /// Sanitizing constructor: see the type docs for the rules.
+    /// Argument order follows the field order: `client_id`, `key`,
+    /// `name`, `color`.
+    pub fn new(
+        client_id: impl Into<String>,
+        key: impl Into<String>,
+        name: impl Into<String>,
+        color: impl Into<String>,
+    ) -> Self {
+        Self {
+            client_id: client_id.into(),
+            key: key.into(),
+            name: name.into(),
+            color: color.into(),
+        }
+        .sanitized()
+    }
+
+    /// Clean copy: see the type docs for the per-field rules.
+    pub fn sanitized(&self) -> Self {
+        let name = sanitize_presence_name(&self.name);
+        let color = sanitize_presence_color(&name, &self.color);
+        Self {
+            client_id: sanitize_collab_id(&self.client_id),
+            key: sanitize_collab_key(&self.key),
+            name,
+            color,
+        }
+    }
+
+    /// Sanitize in place (see [`Self::sanitized`]).
+    pub fn sanitize(&mut self) {
+        *self = self.sanitized();
+    }
+
+    /// Whether a non-blank invite key is present (after sanitizing).
+    pub fn has_key(&self) -> bool {
+        !sanitize_collab_key(&self.key).is_empty()
+    }
+}
+
+impl Default for CollabIdentity {
+    /// Anonymous and keyless: `client_id = "anon"`, `key = ""`,
+    /// `name = "Unknown"` with its palette colour.
+    fn default() -> Self {
+        Self::new(
+            ANON_CLIENT_ID,
+            "",
+            "Unknown",
+            default_color_for_name("Unknown"),
+        )
+    }
+}
+
+impl fmt::Debug for CollabIdentity {
+    /// Redacts the `key` capability (`"<redacted>"` when non-blank,
+    /// `""` when blank) so logs/test failures never leak it
+    /// (design §10).
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let key = if self.key.is_empty() {
+            ""
+        } else {
+            "<redacted>"
+        };
+        f.debug_struct("CollabIdentity")
+            .field("client_id", &self.client_id)
+            .field("key", &key)
+            .field("name", &self.name)
+            .field("color", &self.color)
+            .finish()
+    }
+}
+
+/// Serialized shape of the web `hello` frame. Field order mirrors
+/// the design §4.1 listing so golden strings read like the web's
+/// `JSON.stringify` output.
+#[derive(Serialize)]
+struct HelloWireFrame<'a> {
+    #[serde(rename = "type")]
+    type_: &'a str,
+    #[serde(rename = "clientId")]
+    client_id: &'a str,
+    name: &'a str,
+    color: &'a str,
+    key: &'a str,
+    #[serde(rename = "lastSeq")]
+    last_seq: Option<u64>,
+}
+
+/// `hello` frame for `identity` with `last_seq` (room sequence
+/// bookkeeping; `None` serializes as `"lastSeq":null`, the
+/// first-connect shape -- design §5.4). The identity is sanitized
+/// first (see [`CollabIdentity`]). Never panics: serialization of
+/// this fixed shape cannot fail in practice, and the fallback is a
+/// static anonymous hello.
+pub fn hello_frame_with_last_seq(identity: &CollabIdentity, last_seq: Option<u64>) -> String {
+    let clean = identity.sanitized();
+    let frame = HelloWireFrame {
+        type_: "hello",
+        client_id: &clean.client_id,
+        name: &clean.name,
+        color: &clean.color,
+        key: &clean.key,
+        last_seq,
+    };
+    serde_json::to_string(&frame).unwrap_or_else(|_| {
+        "{\"type\":\"hello\",\"clientId\":\"anon\",\"name\":\"Unknown\",\
+         \"color\":\"#8a94a6\",\"key\":\"\",\"lastSeq\":null}"
+            .replace(' ', "")
+    })
+}
+
+/// The web `hello` frame for `identity`: exactly
+/// `{"type":"hello","clientId":…,"name":…,"color":…,"key":…,"lastSeq":null}`
+/// (keys per `protocol.ts:80` / design §4.1; `lastSeq` is `null` on
+/// first connect -- use [`hello_frame_with_last_seq`] on reconnect).
+/// Must be the first frame on every (re)connect.
+pub fn hello_frame(identity: &CollabIdentity) -> String {
+    hello_frame_with_last_seq(identity, None)
+}
+
+/// Serialized shape of the web presence payload
+/// (`protocol.ts:47-51`): native has no selection/sequence concept
+/// in phase 1, so those are the lossy `[]` / `null` (design §5.2).
+#[derive(Serialize)]
+struct PresenceWirePayload<'a> {
+    playhead: f64,
+    selection: &'a [String],
+    #[serde(rename = "sequenceId")]
+    sequence_id: Option<&'a str>,
+}
+
+/// Serialized shape of the web `presence` frame (`protocol.ts:83`).
+#[derive(Serialize)]
+struct PresenceWireFrame<'a> {
+    #[serde(rename = "type")]
+    type_: &'a str,
+    presence: PresenceWirePayload<'a>,
+}
+
+/// Web `presence` frame for `update`: exactly
+/// `{"type":"presence","presence":{"playhead":…,"selection":[],"sequenceId":null}}`
+/// (design §4.1/§5.2). `update` is sanitized first (its `name`/
+/// `color` are *not* sent -- identity lives only in `hello`).
+///
+/// `client_id` is accepted for call-site symmetry with
+/// [`hello_frame`] but is deliberately **not** emitted: the web
+/// presence frame has no `clientId` (`protocol.ts:83`) and the
+/// server derives the sender from the socket's `hello`. Never
+/// panics (see [`hello_frame_with_last_seq`]).
+pub fn presence_frame(update: &PresenceUpdate, client_id: &str) -> String {
+    let _ = client_id; // deliberately not on the wire (see docs)
+    let clean = update.sanitized();
+    let empty_selection: Vec<String> = Vec::new();
+    let frame = PresenceWireFrame {
+        type_: "presence",
+        presence: PresenceWirePayload {
+            playhead: clean.playhead_sec,
+            selection: &empty_selection,
+            sequence_id: None,
+        },
+    };
+    serde_json::to_string(&frame).unwrap_or_else(|_| {
+        "{\"type\":\"presence\",\"presence\":{\"playhead\":0.0,\
+         \"selection\":[],\"sequenceId\":null}}"
+            .replace(' ', "")
+    })
+}
+
+/// Serialized shape of the app-level `ping` frame (`protocol.ts:86`).
+#[derive(Serialize)]
+struct PingWireFrame<'a> {
+    #[serde(rename = "type")]
+    type_: &'a str,
+}
+
+/// Web app-level `ping` frame: exactly `{"type":"ping"}` (sent
+/// every 25s while joined; the server replies `pong`, design §6).
+pub fn ping_frame() -> String {
+    let frame = PingWireFrame { type_: "ping" };
+    serde_json::to_string(&frame).unwrap_or_else(|_| "{\"type\":\"ping\"}".to_string())
+}
+
+/// One remote peer as flattened by this layer from the web nested
+/// `PeerInfo` (`protocol.ts:53-58`, design §4.2):
+/// `user.{name,color}` and `presence.playhead` become the flat
+/// `name`/`color`/`playhead_sec` fields (`user.id`, `role`,
+/// `presence.selection` and `presence.sequenceId` are dropped in
+/// phase 1).
+///
+/// Sanitized like [`CollabIdentity`]: `client_id` via
+/// `sanitize_collab_id` (blank -> `"anon"`), `name`/`color` via the
+/// T718 presence sanitisers, and a null/missing/non-finite/negative
+/// playhead becomes `0.0` (design §5.2's null-playhead mapping).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WirePeer {
+    pub client_id: String,
+    pub name: String,
+    pub color: String,
+    pub playhead_sec: f64,
+}
+
+impl WirePeer {
+    /// Sanitizing constructor: `client_id`, `name`, `color`,
+    /// `playhead_sec` (see the type docs for the rules).
+    pub fn new(
+        client_id: impl Into<String>,
+        name: impl Into<String>,
+        color: impl Into<String>,
+        playhead_sec: f64,
+    ) -> Self {
+        Self {
+            client_id: client_id.into(),
+            name: name.into(),
+            color: color.into(),
+            playhead_sec,
+        }
+        .sanitized()
+    }
+
+    /// Clean copy (see the type docs).
+    pub fn sanitized(&self) -> Self {
+        let name = sanitize_presence_name(&self.name);
+        let color = sanitize_presence_color(&name, &self.color);
+        Self {
+            client_id: sanitize_collab_id(&self.client_id),
+            name,
+            color,
+            playhead_sec: sanitize_playhead_sec(self.playhead_sec),
+        }
+    }
+
+    /// Sanitize in place (see [`Self::sanitized`]).
+    pub fn sanitize(&mut self) {
+        *self = self.sanitized();
+    }
+
+    /// The roster participant this peer describes (sanitized copy).
+    pub fn to_participant(&self, is_self: bool) -> Participant {
+        let clean = self.sanitized();
+        Participant {
+            name: clean.name,
+            color: clean.color,
+            is_self,
+        }
+    }
+
+    /// The T718 presence update this peer describes (sanitized copy).
+    pub fn to_presence_update(&self) -> PresenceUpdate {
+        let clean = self.sanitized();
+        PresenceUpdate {
+            name: clean.name,
+            color: clean.color,
+            playhead_sec: clean.playhead_sec,
+        }
+    }
+}
+
+impl Default for WirePeer {
+    /// Anonymous peer: `"anon"`/`"Unknown"` with its palette colour
+    /// at `0.0` seconds.
+    fn default() -> Self {
+        Self::new(
+            ANON_CLIENT_ID,
+            "Unknown",
+            default_color_for_name("Unknown"),
+            0.0,
+        )
+    }
+}
+
+/// One inbound server frame, parsed by [`parse_wire_message`]
+/// (design §4.2). Unknown fields on every shape are ignored
+/// (forward compatibility).
+#[derive(Debug, Clone, PartialEq)]
+pub enum CollabWireEvent {
+    /// `welcome`: we joined. `seq` is the room head sequence
+    /// (bookkeeping for the next `hello`'s `lastSeq`); the
+    /// `snapshot` (project payload), `ops` actions and `locks`
+    /// lists the web frame also carries are discarded in phase 1
+    /// (design §2/§5.4); `needs_init` means the room is empty --
+    /// presence-only clients wait and never send `init`. `peers`
+    /// is the full peer list as sent (including ourselves if the
+    /// server lists us; filtering self is the diff caller's job,
+    /// see [`diff_peers`]).
+    Welcome {
+        client_id: String,
+        role: String,
+        seq: u64,
+        peers: Vec<WirePeer>,
+        needs_init: bool,
+    },
+    /// `peers`: the full peer list, broadcast on every
+    /// hello/presence/leave (as sent, order preserved).
+    Peers { peers: Vec<WirePeer> },
+    /// `error`: `code` is the server's string code (`"forbidden"`,
+    /// `"not-joined"`, ...; a numeric wire code is stringified),
+    /// `message` its text; both sanitized. Missing fields parse as
+    /// empty strings.
+    Error { code: String, message: String },
+    /// `pong`: reply to our app-level `ping`; carries no payload
+    /// (it only refreshes liveness, design §6).
+    Pong,
+    /// Anything else: malformed JSON, non-object JSON, a
+    /// missing/non-string `type`, or an unhandled `type` (phase-2
+    /// frames such as `op`/`locks` land here). The payload is the
+    /// raw frame text, truncated to [`MAX_UNKNOWN_WIRE_CHARS`]
+    /// chars. Parsing never panics and never fails.
+    Unknown(String),
+}
+
+impl CollabWireEvent {
+    /// The peer list of a `Welcome`/`Peers` event, or an empty
+    /// slice for every other variant.
+    pub fn peers(&self) -> &[WirePeer] {
+        match self {
+            Self::Welcome { peers, .. } => peers.as_slice(),
+            Self::Peers { peers } => peers.as_slice(),
+            _ => &[],
+        }
+    }
+
+    /// Whether this event is a `pong`.
+    pub fn is_pong(&self) -> bool {
+        matches!(self, Self::Pong)
+    }
+}
+
+/// First string field among `keys` in `obj`, if any.
+fn wire_str<'a>(obj: &'a serde_json::Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|key| obj.get(*key).and_then(Value::as_str))
+}
+
+/// First boolean field among `keys` in `obj`, defaulting to `false`.
+fn wire_bool(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> bool {
+    keys.iter()
+        .find_map(|key| obj.get(*key).and_then(Value::as_bool))
+        .unwrap_or(false)
+}
+
+/// Room sequence from a wire value: unsigned integers verbatim,
+/// finite positive floats truncated toward zero, everything else
+/// (negative, non-finite, string, null, missing) `0`.
+fn value_to_seq(value: &Value) -> u64 {
+    if let Some(seq) = value.as_u64() {
+        seq
+    } else if let Some(seq) = value.as_f64() {
+        if seq.is_finite() && seq > 0.0 {
+            seq as u64
+        } else {
+            0
+        }
+    } else {
+        0
+    }
+}
+
+/// First sequence field among `keys` in `obj`, defaulting to `0`.
+fn wire_seq(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> u64 {
+    keys.iter()
+        .find_map(|key| obj.get(*key))
+        .map(value_to_seq)
+        .unwrap_or(0)
+}
+
+/// Error `code` from a wire value: strings sanitized (trimmed,
+/// control chars dropped, truncated like an error message),
+/// numbers/booleans stringified, anything else empty.
+fn wire_error_code(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::String(code)) => sanitize_error_message(code),
+        Some(Value::Number(number)) => number.to_string(),
+        Some(Value::Bool(flag)) => flag.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Playhead from a wire value: JSON numbers, or numeric strings
+/// (tolerated for robustness); null/anything else is `None`
+/// (callers default it to `0.0` after sanitizing).
+fn playhead_value(value: &Value) -> Option<f64> {
+    match value {
+        Value::Number(number) => number.as_f64(),
+        Value::String(text) => text.trim().parse::<f64>().ok(),
+        _ => None,
+    }
+}
+
+/// Parse one `PeerInfo` object into a [`WirePeer`]. The canonical
+/// web shape is nested (`user.{name,color}`,
+/// `presence.playhead`); flat aliases (`name`, `color`,
+/// `playhead`/`playhead_sec` at the top level, `client_id` for
+/// `clientId`) are also accepted, nested winning. Entries without
+/// a string client id cannot be diffed and are skipped (`None`).
+fn parse_wire_peer(value: &Value) -> Option<WirePeer> {
+    let obj = value.as_object()?;
+    let client_id = wire_str(obj, &["clientId", "client_id"])?;
+    let user = obj.get("user").and_then(Value::as_object);
+    let name = user
+        .and_then(|user| wire_str(user, &["name"]))
+        .or_else(|| wire_str(obj, &["name"]))
+        .unwrap_or("");
+    let color = user
+        .and_then(|user| wire_str(user, &["color"]))
+        .or_else(|| wire_str(obj, &["color"]))
+        .unwrap_or("");
+    let presence = obj.get("presence").and_then(Value::as_object);
+    let playhead_sec = presence
+        .and_then(|presence| {
+            presence
+                .get("playhead")
+                .or_else(|| presence.get("playhead_sec"))
+                .and_then(playhead_value)
+        })
+        .or_else(|| obj.get("playhead").and_then(playhead_value))
+        .or_else(|| obj.get("playhead_sec").and_then(playhead_value))
+        .unwrap_or(0.0);
+    Some(WirePeer::new(client_id, name, color, playhead_sec))
+}
+
+/// Parse a wire `peers` array (order preserved); a missing or
+/// non-array value yields an empty list. Malformed entries are
+/// skipped (see [`parse_wire_peer`]).
+fn parse_wire_peers(value: Option<&Value>) -> Vec<WirePeer> {
+    value
+        .and_then(Value::as_array)
+        .map(|peers| peers.iter().filter_map(parse_wire_peer).collect())
+        .unwrap_or_default()
+}
+
+/// Parse one inbound text frame into a [`CollabWireEvent`].
+///
+/// The `"type"` discriminator drives the match (`welcome`,
+/// `peers`, `error`, `pong` per design §4.2; `clientId`/
+/// `needsInit` snake_case aliases are also accepted). Missing
+/// optional fields default (`seq` -> `0`, `peers` -> `[]`,
+/// `needs_init` -> `false`, `role` -> `""`, error `code`/
+/// `message` -> `""`) and unknown fields are ignored everywhere,
+/// including the discarded `welcome.snapshot`/`ops`/`locks`
+/// payloads. Malformed JSON, non-object JSON, a missing/non-string
+/// `type`, and unknown `type`s all yield
+/// [`CollabWireEvent::Unknown`] with [`truncate_unknown_wire`] on
+/// the raw text. This function never panics.
+pub fn parse_wire_message(text: &str) -> CollabWireEvent {
+    let Ok(value) = serde_json::from_str::<Value>(text) else {
+        return CollabWireEvent::Unknown(truncate_unknown_wire(text));
+    };
+    let Some(obj) = value.as_object() else {
+        return CollabWireEvent::Unknown(truncate_unknown_wire(text));
+    };
+    let Some(kind) = obj.get("type").and_then(Value::as_str) else {
+        return CollabWireEvent::Unknown(truncate_unknown_wire(text));
+    };
+    match kind {
+        "welcome" => CollabWireEvent::Welcome {
+            client_id: sanitize_collab_id(
+                wire_str(obj, &["clientId", "client_id"]).unwrap_or(""),
+            ),
+            role: sanitize_wire_token(
+                wire_str(obj, &["role"]).unwrap_or(""),
+                MAX_PRESENCE_NAME_CHARS,
+            ),
+            seq: wire_seq(obj, &["seq"]),
+            peers: parse_wire_peers(obj.get("peers")),
+            needs_init: wire_bool(obj, &["needsInit", "needs_init"]),
+        },
+        "peers" => CollabWireEvent::Peers {
+            peers: parse_wire_peers(obj.get("peers")),
+        },
+        "error" => CollabWireEvent::Error {
+            code: wire_error_code(obj.get("code")),
+            message: sanitize_error_message(
+                wire_str(obj, &["message"]).unwrap_or(""),
+            ),
+        },
+        "pong" => CollabWireEvent::Pong,
+        _ => CollabWireEvent::Unknown(truncate_unknown_wire(text)),
+    }
+}
+
+/// Index sanitized peers by `client_id` (last duplicate wins), so
+/// diffing compares canonical values in sorted order.
+fn wire_peers_by_client_id(peers: &[WirePeer]) -> BTreeMap<String, WirePeer> {
+    let mut by_id: BTreeMap<String, WirePeer> = BTreeMap::new();
+    for peer in peers {
+        let clean = peer.sanitized();
+        by_id.insert(clean.client_id.clone(), clean);
+    }
+    by_id
+}
+
+/// Synthesize T718 [`CollabEvent`]s by diffing two full peer lists
+/// (design §5.3, decision D3): the server broadcasts whole `peers`
+/// lists, the native session consumes incremental events.
+///
+/// Both lists are sanitized and keyed by `client_id` (last
+/// duplicate wins); no self-filtering happens here -- the caller
+/// (transport) excludes its own `client_id` from both lists first,
+/// mirroring loopback's no-self-echo. Event order is
+/// deterministic:
+///
+/// 1. Vanished peers (in `prev`, not in `next`), in `client_id`
+///    order -> `ParticipantLeft(name)`.
+/// 2. Then each `next` peer in `client_id` order: new ->
+///    `ParticipantJoined` + `PresenceUpdated`; renamed **or
+///    recoloured** (same id, sanitized name/colour changed) ->
+///    `ParticipantLeft(old_name)` + `ParticipantJoined(new)` +
+///    `PresenceUpdated` (the loopback rename triple, because
+///    session identity is name-keyed); same identity with a changed
+///    playhead -> `PresenceUpdated` only; unchanged -> no event
+///    (exact `f64` comparison).
+pub fn diff_peers(prev: &[WirePeer], next: &[WirePeer]) -> Vec<CollabEvent> {
+    let prev_by_id = wire_peers_by_client_id(prev);
+    let next_by_id = wire_peers_by_client_id(next);
+    let mut events = Vec::new();
+    for (client_id, old) in &prev_by_id {
+        if !next_by_id.contains_key(client_id) {
+            events.push(CollabEvent::ParticipantLeft(old.name.clone()));
+        }
+    }
+    for (client_id, new_peer) in &next_by_id {
+        match prev_by_id.get(client_id) {
+            None => {
+                events.push(CollabEvent::ParticipantJoined(
+                    new_peer.to_participant(false),
+                ));
+                events.push(CollabEvent::PresenceUpdated(
+                    new_peer.to_presence_update(),
+                ));
+            }
+            Some(old) => {
+                if old.name != new_peer.name || old.color != new_peer.color {
+                    events.push(CollabEvent::ParticipantLeft(old.name.clone()));
+                    events.push(CollabEvent::ParticipantJoined(
+                        new_peer.to_participant(false),
+                    ));
+                    events.push(CollabEvent::PresenceUpdated(
+                        new_peer.to_presence_update(),
+                    ));
+                } else if old.playhead_sec != new_peer.playhead_sec {
+                    events.push(CollabEvent::PresenceUpdated(
+                        new_peer.to_presence_update(),
+                    ));
+                }
+            }
+        }
+    }
+    events
+}
+
+/// Whether `port` is a valid decimal port (`0`..=`65535`, digits
+/// only, non-empty).
+fn valid_ws_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.chars().all(|c| c.is_ascii_digit())
+        && port.parse::<u32>().is_ok_and(|value| value <= 65535)
+}
+
+/// Clean a URL authority for [`ws_url_for_room`]: userinfo (before
+/// the last `@`) is dropped like a URL origin's, bracketed IPv6
+/// literals and `host[:port]` validate strictly, and anything
+/// empty/whitespace/control/backslash-bearing is rejected.
+fn clean_ws_authority(authority: &str) -> Option<String> {
+    if authority.is_empty()
+        || authority
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+    {
+        return None;
+    }
+    let hostport = authority.rsplit('@').next().unwrap_or(authority);
+    if hostport.is_empty() {
+        return None;
+    }
+    if let Some(rest) = hostport.strip_prefix('[') {
+        let close = rest.find(']')?;
+        let inside = &rest[..close];
+        if inside.is_empty()
+            || !inside
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.' || c == '%')
+        {
+            return None;
+        }
+        let after = &rest[close + 1..];
+        if after.is_empty() {
+            return Some(hostport.to_string());
+        }
+        let port = after.strip_prefix(':')?;
+        if valid_ws_port(port) {
+            Some(hostport.to_string())
+        } else {
+            None
+        }
+    } else {
+        if hostport.contains('[') || hostport.contains(']') {
+            return None;
+        }
+        let (host, port) = match hostport.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (hostport, None),
+        };
+        if host.is_empty()
+            || !host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '%'))
+        {
+            return None;
+        }
+        if let Some(port) = port {
+            if !valid_ws_port(port) {
+                return None;
+            }
+        }
+        Some(hostport.to_string())
+    }
+}
+
+/// Canonical websocket URL for `room_id` on the server at `base`:
+/// `{ws-origin}/v1/collab/rooms/{room}/ws` (web `socketUrl`,
+/// `collab-session.ts:61-63`; design §3).
+///
+/// Rules (mirroring web `normalizeServer`, `collab-session.ts:50-59`,
+/// read as a wire-URL builder):
+///
+/// * A blank `base` is the web default server
+///   (`http://localhost:8787` -> `ws://localhost:8787/...`); the
+///   honest "cloud not configured" behaviour for a blank *connect*
+///   lives in [`PresenceState`], not here (design §3 rule 4).
+/// * Otherwise `base` must carry an `http`/`https`/`ws`/`wss`
+///   scheme (any case): `http`/`ws` become `ws`, `https`/`wss`
+///   become `wss`. Any other scheme, a missing scheme, or a
+///   malformed authority (empty host, bad port, whitespace/control
+///   chars) yields `None`.
+/// * Only the origin survives: everything from the first `/`, `?`
+///   or `#` after the authority (a bare origin's trailing slash, a
+///   full canonical URL's old room path, any query) is discarded,
+///   so a full `wss://host/v1/collab/rooms/old/ws?key=...` base
+///   rebuilds cleanly for the supplied `room_id` -- which always
+///   wins over any room already in `base`, and no query ever
+///   reaches the wire URL. Userinfo is dropped like an origin's.
+/// * `room_id` is canonicalised with [`sanitize_room_id`] (the
+///   T998 rules; a blank/mark-only room becomes `"default-room"`,
+///   exactly like [`loopback_room_url`]). The server's stricter
+///   `r_[0-9a-f]{32}` shape is the server's call (it 404s
+///   otherwise), not this builder's (design §3 rule 5).
+pub fn ws_url_for_room(base: &str, room_id: &str) -> Option<String> {
+    let trimmed = base.trim();
+    let (ws_scheme, authority) = if trimmed.is_empty() {
+        ("ws", "localhost:8787".to_string())
+    } else {
+        if trimmed.chars().any(|c| c.is_control()) {
+            return None;
+        }
+        let (scheme, rest) = trimmed.split_once("://")?;
+        let ws_scheme = match scheme.to_ascii_lowercase().as_str() {
+            "http" | "ws" => "ws",
+            "https" | "wss" => "wss",
+            _ => return None,
+        };
+        let authority_end = rest
+            .find(|c| c == '/' || c == '?' || c == '#')
+            .unwrap_or(rest.len());
+        let authority = clean_ws_authority(&rest[..authority_end])?;
+        (ws_scheme, authority)
+    };
+    Some(format!(
+        "{ws_scheme}://{authority}/v1/collab/rooms/{room}/ws",
+        room = sanitize_room_id(room_id)
+    ))
+}
+
+// ---------------------------------------------------------------------------
 // Avatar painting
 // ---------------------------------------------------------------------------
 
@@ -3022,5 +3834,404 @@ mod tests {
         assert_eq!(a.smoothed_peer_playhead_sec("Grace Hopper"), None);
         assert_eq!(a.tick_peer_playheads(SMOOTH_TAU_SEC), vec![]);
         a.disconnect();
+    }
+
+    // -- websocket wire protocol (T922 Phase P0) ------------------------------
+
+    fn wire_peer(
+        client_id: &str,
+        name: &str,
+        color: &str,
+        playhead_sec: f64,
+    ) -> WirePeer {
+        WirePeer::new(client_id, name, color, playhead_sec)
+    }
+
+    #[test]
+    fn collab_identity_sanitizes_and_redacts_key_in_debug() {
+        let identity = CollabIdentity::new(
+            "  c-abc\u{0001}  ",
+            "  editor-secret-key  ",
+            "  Ada Lovelace  ",
+            "#E5484D",
+        );
+        assert_eq!(identity.client_id, "c-abc");
+        assert_eq!(identity.key, "editor-secret-key");
+        assert_eq!(identity.name, "Ada Lovelace");
+        assert_eq!(identity.color, "#e5484d");
+        assert!(identity.has_key());
+
+        // Blank identity: client falls back to "anon", the key
+        // stays blank (no invented credential), and the name/colour
+        // follow the T718 sanitisers.
+        let blank = CollabIdentity::new("   ", "", "\n\t ", "junk");
+        assert_eq!(blank.client_id, ANON_CLIENT_ID);
+        assert_eq!(blank.client_id, "anon");
+        assert_eq!(blank.key, "");
+        assert!(!blank.has_key());
+        assert_eq!(blank.name, "Unknown");
+        assert_eq!(blank.color, default_color_for_name("Unknown"));
+        assert_eq!(CollabIdentity::default(), blank);
+
+        // A dirty struct literal sanitizes the same way, in copy
+        // and in place.
+        let mut literal = CollabIdentity {
+            client_id: "  c-xyz ".to_string(),
+            key: " k ".to_string(),
+            name: "  Grace ".to_string(),
+            color: "nope".to_string(),
+        };
+        assert_eq!(literal.sanitized().color, default_color_for_name("Grace"));
+        literal.sanitize();
+        assert_eq!(literal.client_id, "c-xyz");
+        assert_eq!(literal.key, "k");
+
+        // Debug must never leak the capability key.
+        let debug = format!("{identity:?}");
+        assert!(!debug.contains("editor-secret-key"), "debug={debug}");
+        assert!(debug.contains("<redacted>"), "debug={debug}");
+        assert!(debug.contains("c-abc"), "debug={debug}");
+    }
+
+    #[test]
+    fn hello_presence_and_ping_frames_are_exact_web_golden_strings() {
+        // hello: exactly {type, clientId, name, color, key,
+        // lastSeq:null} (protocol.ts:80 / design §4.1).
+        let identity = CollabIdentity::new(
+            "c-0123456789abcdef0123456789abcdef",
+            "editor-key-123",
+            "Ada Lovelace",
+            "#E5484D",
+        );
+        assert_eq!(
+            hello_frame(&identity),
+            "{\"type\":\"hello\",\"clientId\":\"c-0123456789abcdef0123456789abcdef\",\
+             \"name\":\"Ada Lovelace\",\"color\":\"#e5484d\",\"key\":\"editor-key-123\",\
+             \"lastSeq\":null}"
+        );
+        // Reconnect bookkeeping: lastSeq is the tracked seq (§5.4).
+        assert_eq!(
+            hello_frame_with_last_seq(&identity, Some(42)),
+            "{\"type\":\"hello\",\"clientId\":\"c-0123456789abcdef0123456789abcdef\",\
+             \"name\":\"Ada Lovelace\",\"color\":\"#e5484d\",\"key\":\"editor-key-123\",\
+             \"lastSeq\":42}"
+        );
+        // A dirty literal is sanitized inside the frame builder.
+        let dirty = CollabIdentity {
+            client_id: "  ".to_string(),
+            key: "  k  ".to_string(),
+            name: "  ".to_string(),
+            color: "junk".to_string(),
+        };
+        assert_eq!(
+            hello_frame(&dirty),
+            format!(
+                "{{\"type\":\"hello\",\"clientId\":\"anon\",\"name\":\"Unknown\",\
+                 \"color\":\"{}\",\"key\":\"k\",\"lastSeq\":null}}",
+                default_color_for_name("Unknown")
+            )
+        );
+
+        // presence: exactly {type, presence:{playhead, selection,
+        // sequenceId}} (protocol.ts:83 / design §4.1); the client id
+        // argument is deliberately not emitted (see fn docs).
+        let frame = presence_frame(&presence("Ada Lovelace", "#e5484d", 12.5), "c-abc");
+        assert_eq!(
+            frame,
+            "{\"type\":\"presence\",\"presence\":{\"playhead\":12.5,\"selection\":[],\"sequenceId\":null}}"
+        );
+        assert!(!frame.contains("clientId"), "frame={frame}");
+        assert!(
+            !frame.contains("Ada"),
+            "name/colour live only in hello, frame={frame}"
+        );
+        // Dirty updates sanitize (NaN playhead -> 0.0).
+        assert_eq!(
+            presence_frame(&presence("Ada", "#e5484d", f64::NAN), "c-abc"),
+            "{\"type\":\"presence\",\"presence\":{\"playhead\":0.0,\"selection\":[],\"sequenceId\":null}}"
+        );
+
+        // ping: exactly {type}.
+        assert_eq!(ping_frame(), "{\"type\":\"ping\"}");
+        assert_eq!(COLLAB_WIRE_PROTOCOL_VERSION, 1);
+    }
+
+    #[test]
+    fn parse_wire_message_welcome_peers_error_and_pong() {
+        // welcome: snapshot/ops/locks payloads are discarded, the
+        // nested PeerInfo flattens, a null playhead maps to 0.0,
+        // and fields are sanitized.
+        let welcome = r#"{"type":"welcome","clientId":"c-me","role":"editor","seq":123,"snapshot":{"seq":0,"project":{"title":"discarded"}},"ops":[{"seq":123,"actions":[{"type":"x"}]}],"peers":[{"clientId":"c-me","user":{"id":"u-me","name":"Me Myself","color":"#12a594"},"role":"editor","presence":{"playhead":1.5,"selection":[],"sequenceId":null}},{"clientId":"c-ada","user":{"id":"u-ada","name":"  Ada Lovelace  ","color":"#E5484D"},"role":"viewer","presence":{"playhead":12.5,"selection":["clip-1"],"sequenceId":"seq-9"}},{"clientId":"c-grace","user":{"id":"u-grace","name":"Grace Hopper","color":"junk"},"role":"editor","presence":{"playhead":null,"selection":[],"sequenceId":null}}],"locks":[{"resource":"clip:1"}],"needsInit":false,"futureField":{"ignored":true}}"#;
+        match parse_wire_message(welcome) {
+            CollabWireEvent::Welcome {
+                client_id,
+                role,
+                seq,
+                peers,
+                needs_init,
+            } => {
+                assert_eq!(client_id, "c-me");
+                assert_eq!(role, "editor");
+                assert_eq!(seq, 123);
+                assert!(!needs_init);
+                assert_eq!(
+                    peers,
+                    vec![
+                        wire_peer("c-me", "Me Myself", "#12a594", 1.5),
+                        wire_peer("c-ada", "Ada Lovelace", "#e5484d", 12.5),
+                        wire_peer(
+                            "c-grace",
+                            "Grace Hopper",
+                            default_color_for_name("Grace Hopper"),
+                            0.0,
+                        ),
+                    ]
+                );
+            }
+            other => panic!("expected Welcome, got {other:?}"),
+        }
+
+        // needsInit: a present true survives; a missing one is false.
+        match parse_wire_message(
+            r#"{"type":"welcome","clientId":"c-me","role":"editor","seq":0,"ops":[],"peers":[],"locks":[],"needsInit":true}"#,
+        ) {
+            CollabWireEvent::Welcome { needs_init: true, seq: 0, peers, .. } => {
+                assert!(peers.is_empty());
+            }
+            other => panic!("expected Welcome(needsInit), got {other:?}"),
+        }
+        match parse_wire_message(r#"{"type":"welcome","clientId":"c-me","seq":7}"#) {
+            CollabWireEvent::Welcome {
+                client_id,
+                role,
+                seq,
+                peers,
+                needs_init,
+            } => {
+                assert_eq!(client_id, "c-me");
+                assert_eq!(role, "");
+                assert_eq!(seq, 7);
+                assert!(peers.is_empty());
+                assert!(!needs_init);
+            }
+            other => panic!("expected sparse Welcome, got {other:?}"),
+        }
+
+        // peers: full list, order preserved as sent; entries
+        // without a clientId are skipped, flat aliases accepted.
+        let peers_frame = r#"{"type":"peers","peers":[{"clientId":"c-bob","user":{"id":"u-bob","name":"Bob","color":"#30a46c"},"role":"editor","presence":{"playhead":3.0,"selection":[],"sequenceId":null}},{"user":{"name":"No Id","color":"#000000"},"presence":{}},{"client_id":"c-flat","name":"Flat Peer","color":"#3e63dd","playhead_sec":4.25}]}"#;
+        match parse_wire_message(peers_frame) {
+            CollabWireEvent::Peers { peers } => {
+                assert_eq!(
+                    peers,
+                    vec![
+                        wire_peer("c-bob", "Bob", "#30a46c", 3.0),
+                        wire_peer("c-flat", "Flat Peer", "#3e63dd", 4.25),
+                    ]
+                );
+            }
+            other => panic!("expected Peers, got {other:?}"),
+        }
+
+        // error: string code per protocol.ts:110, sanitized.
+        assert_eq!(
+            parse_wire_message(
+                r#"{"type":"error","code":"forbidden","message":"  bad invite key  "}"#
+            ),
+            CollabWireEvent::Error {
+                code: "forbidden".to_string(),
+                message: "bad invite key".to_string(),
+            }
+        );
+        // A numeric code is stringified rather than failing.
+        assert_eq!(
+            parse_wire_message(r#"{"type":"error","code":4403,"message":"nope"}"#),
+            CollabWireEvent::Error {
+                code: "4403".to_string(),
+                message: "nope".to_string(),
+            }
+        );
+
+        // pong, with unknown extra fields tolerated.
+        assert_eq!(
+            parse_wire_message(r#"{"type":"pong","extra":1}"#),
+            CollabWireEvent::Pong
+        );
+        assert!(parse_wire_message(r#"{"type":"pong"}"#).is_pong());
+    }
+
+    #[test]
+    fn parse_wire_message_unknown_and_malformed_never_panic() {
+        // Unknown type: raw frame preserved.
+        let op_frame = r#"{"type":"op","op":{"seq":9,"clientId":"c-x"}}"#;
+        assert_eq!(
+            parse_wire_message(op_frame),
+            CollabWireEvent::Unknown(op_frame.to_string())
+        );
+        // Missing / non-string type, non-object JSON, and malformed
+        // JSON all land in Unknown with the raw text.
+        for raw in [
+            r#"{"hello":1}"#,
+            r#"{"type":42}"#,
+            "[1,2,3]",
+            "\"just a string\"",
+            "null",
+            "",
+            "not json {",
+            "{",
+        ] {
+            assert_eq!(
+                parse_wire_message(raw),
+                CollabWireEvent::Unknown(raw.to_string()),
+                "raw={raw:?}"
+            );
+        }
+        // Over-long raw frames truncate at MAX_UNKNOWN_WIRE_CHARS.
+        let long = "x".repeat(2000);
+        match parse_wire_message(&long) {
+            CollabWireEvent::Unknown(text) => {
+                assert_eq!(text.chars().count(), MAX_UNKNOWN_WIRE_CHARS);
+                assert_eq!(text, "x".repeat(MAX_UNKNOWN_WIRE_CHARS));
+            }
+            other => panic!("expected Unknown, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn diff_peers_join_leave_update_rename_and_no_change() {
+        let ada = wire_peer("c-ada", "Ada Lovelace", "#e5484d", 1.0);
+        let bob = wire_peer("c-bob", "Bob Smith", "#30a46c", 2.0);
+
+        // No change (dirty-but-equivalent spellings sanitize to the
+        // same peer): no events -- the anti-storm rule (§5.3).
+        let dirty_ada = WirePeer {
+            client_id: "  c-ada ".to_string(),
+            name: " Ada Lovelace ".to_string(),
+            color: "#E5484D".to_string(),
+            playhead_sec: 1.0,
+        };
+        assert_eq!(diff_peers(&[ada.clone()], &[dirty_ada]), vec![]);
+        assert_eq!(diff_peers(&[], &[]), vec![]);
+
+        // Join: Joined + PresenceUpdated.
+        assert_eq!(
+            diff_peers(&[], &[ada.clone()]),
+            vec![
+                joined("Ada Lovelace", "#e5484d"),
+                CollabEvent::PresenceUpdated(presence("Ada Lovelace", "#e5484d", 1.0)),
+            ]
+        );
+
+        // Leave: Left(name) only.
+        assert_eq!(
+            diff_peers(&[ada.clone(), bob.clone()], &[ada.clone()]),
+            vec![CollabEvent::ParticipantLeft("Bob Smith".to_string())]
+        );
+
+        // Playhead-only update: PresenceUpdated only.
+        let moved = wire_peer("c-ada", "Ada Lovelace", "#e5484d", 9.5);
+        assert_eq!(
+            diff_peers(&[ada.clone()], &[moved]),
+            vec![CollabEvent::PresenceUpdated(presence(
+                "Ada Lovelace",
+                "#e5484d",
+                9.5
+            ))]
+        );
+
+        // Rename (same clientId): Left(old) + Joined(new) +
+        // PresenceUpdated -- the loopback triple.
+        let renamed = wire_peer("c-ada", "Ada Byron", "#e5484d", 1.0);
+        assert_eq!(
+            diff_peers(&[ada.clone()], &[renamed]),
+            vec![
+                CollabEvent::ParticipantLeft("Ada Lovelace".to_string()),
+                joined("Ada Byron", "#e5484d"),
+                CollabEvent::PresenceUpdated(presence("Ada Byron", "#e5484d", 1.0)),
+            ]
+        );
+
+        // Recolour alone also takes the rename path (design §5.3
+        // rule 3: renamed/recoloured).
+        let recoloured = wire_peer("c-ada", "Ada Lovelace", "#3e63dd", 1.0);
+        assert_eq!(
+            diff_peers(&[ada.clone()], &[recoloured]),
+            vec![
+                CollabEvent::ParticipantLeft("Ada Lovelace".to_string()),
+                joined("Ada Lovelace", "#3e63dd"),
+                CollabEvent::PresenceUpdated(presence("Ada Lovelace", "#3e63dd", 1.0)),
+            ]
+        );
+
+        // Combined leave+join: vanished peers leave first (in
+        // clientId order), then joins/updates in clientId order.
+        assert_eq!(
+            diff_peers(&[bob.clone()], &[ada.clone()]),
+            vec![
+                CollabEvent::ParticipantLeft("Bob Smith".to_string()),
+                joined("Ada Lovelace", "#e5484d"),
+                CollabEvent::PresenceUpdated(presence("Ada Lovelace", "#e5484d", 1.0)),
+            ]
+        );
+
+        // Duplicate ids in `next`: last wins, one join emitted.
+        let first = wire_peer("c-dup", "Dup Peer", "#e5484d", 1.0);
+        let last = wire_peer("c-dup", "Dup Peer", "#e5484d", 2.0);
+        assert_eq!(
+            diff_peers(&[], &[first, last]),
+            vec![
+                joined("Dup Peer", "#e5484d"),
+                CollabEvent::PresenceUpdated(presence("Dup Peer", "#e5484d", 2.0)),
+            ]
+        );
+    }
+
+    #[test]
+    fn ws_url_for_room_table() {
+        let cases: [(&str, &str, Option<&str>); 22] = [
+            // Bare origins: http->ws, https->wss, ws/wss pass through.
+            ("https://collab.example.test", "room-1", Some("wss://collab.example.test/v1/collab/rooms/room-1/ws")),
+            ("http://localhost:8787", "r_abc123", Some("ws://localhost:8787/v1/collab/rooms/r_abc123/ws")),
+            ("ws://localhost:8787", "room-1", Some("ws://localhost:8787/v1/collab/rooms/room-1/ws")),
+            ("wss://collab.example.test", "room-1", Some("wss://collab.example.test/v1/collab/rooms/room-1/ws")),
+            ("HTTPS://Collab.Example.Test:8443", "room-1", Some("wss://Collab.Example.Test:8443/v1/collab/rooms/room-1/ws")),
+            // Trailing slash / stray path+query on the base: origin
+            // only survives, no double slash, no query on the wire.
+            ("https://collab.example.test/", "room-1", Some("wss://collab.example.test/v1/collab/rooms/room-1/ws")),
+            ("https://collab.example.test/some/prefix?x=1#frag", "room-1", Some("wss://collab.example.test/v1/collab/rooms/room-1/ws")),
+            // Full canonical base: supplied room wins, key-like
+            // query/fragment dropped.
+            ("wss://collab.example.test/v1/collab/rooms/old-room/ws?key=secret", "new-room", Some("wss://collab.example.test/v1/collab/rooms/new-room/ws")),
+            ("wss://collab.example.test/v1/collab/rooms/old-room/ws/", "new-room", Some("wss://collab.example.test/v1/collab/rooms/new-room/ws")),
+            // Userinfo dropped like a URL origin; IPv6 + port kept.
+            ("https://user:pass@collab.example.test:8443", "room-1", Some("wss://collab.example.test:8443/v1/collab/rooms/room-1/ws")),
+            ("http://[::1]:8787", "room-1", Some("ws://[::1]:8787/v1/collab/rooms/room-1/ws")),
+            // Blank base: the web localhost default (design §3.4).
+            ("", "room-1", Some("ws://localhost:8787/v1/collab/rooms/room-1/ws")),
+            ("   ", "room-1", Some("ws://localhost:8787/v1/collab/rooms/room-1/ws")),
+            // Surrounding whitespace trimmed; room sanitized with
+            // the T998 rules (invalid-only -> default room).
+            ("  https://collab.example.test  ", "My Room!", Some("wss://collab.example.test/v1/collab/rooms/myroom/ws")),
+            ("https://collab.example.test", "!!!", Some("wss://collab.example.test/v1/collab/rooms/default-room/ws")),
+            ("https://collab.example.test", "", Some("wss://collab.example.test/v1/collab/rooms/default-room/ws")),
+            // Invalid bases -> None.
+            ("ftp://collab.example.test", "room-1", None),
+            ("loopback://rooms/abc", "room-1", None),
+            ("collab.example.test", "room-1", None),
+            ("https://", "room-1", None),
+            ("https://exa mple.test", "room-1", None),
+            ("https://collab.example.test:notaport", "room-1", None),
+        ];
+        for (base, room, expected) in cases {
+            assert_eq!(
+                ws_url_for_room(base, room).as_deref(),
+                expected,
+                "base={base:?} room={room:?}"
+            );
+        }
+        // Out-of-range port and a scheme-relative base are invalid too.
+        assert_eq!(ws_url_for_room("https://x.test:99999", "room-1"), None);
+        assert_eq!(ws_url_for_room("//x.test", "room-1"), None);
+        assert_eq!(ws_url_for_room("://x.test", "room-1"), None);
     }
 }

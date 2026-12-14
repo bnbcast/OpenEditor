@@ -53,6 +53,7 @@ pub mod undo;
 pub mod voiceover;
 pub mod waveform;
 pub mod welcome;
+pub mod whisper_sidecar;
 
 pub use app::NativeEditorApp;
 pub use project_io::{

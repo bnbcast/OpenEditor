@@ -1,0 +1,609 @@
+//! Whisper sidecar backend (T1045, Phase 1 of the T921 research in
+//! `ci-logs/WHISPER-LINKING-RESEARCH.md` §3.2 / §8 P1b): a real
+//! [`Transcriber`] implementation that runs the whisper.cpp `whisper-cli`
+//! binary as a subprocess — no linking into this crate, no downloads, and
+//! no fabricated segments when anything is missing.
+//!
+//! How a run works (see [`WhisperSidecarBackend::transcribe`]):
+//! 1. Resolve + validate the model (`TranscribeRequest::model_path` first,
+//!    then the backend's own `model_path`; a configured-but-missing model
+//!    is [`TranscribeError::ModelMissing`] and never falls through —
+//!    research §4).
+//! 2. Validate the WAV exists ([`TranscribeError::AudioMissing`]). This
+//!    backend consumes a WAV the caller already extracted (16 kHz mono per
+//!    research §1.3/§2); ffmpeg extraction is a separate pipeline step.
+//! 3. Spawn `whisper-cli` directly (no shell) with a unique temp output
+//!    prefix under `std::env::temp_dir()`, so whisper.cpp writes
+//!    `<prefix>.json` there instead of `<wav>.json` next to the input.
+//! 4. Parse that JSON ([`parse_whisper_json`]) into segments, then remove
+//!    the temp JSON best-effort on every path after the spawn attempt.
+//!
+//! Flag sourcing (research §3.2, CLI traps + JSON contract):
+//! - `-m <model> -f <wav>`: model and input file.
+//! - `-l <lang>`: `req.language` when set, else `-l auto` — required
+//!   because whisper-cli *defaults to `en`* (research §3.2 / gap G4); the
+//!   language string is passed through trimmed (ISO-639-1 expected by the
+//!   CLI; see gap G4 for the BCP-47 caveat).
+//! - `-oj`: JSON output; offsets are integer milliseconds in the
+//!   `transcription[].offsets` `{from,to}` fields (research §3.2).
+//! - `-of <prefix>`: output prefix; whisper-cli appends `.json`.
+//! Omitted on purpose (Phase 1): `-t` threads (expose later; upstream
+//! default applies, research §3.2), `-pp` progress (stderr progress
+//! parsing is Phase-1.5, research §3.2/§7), `-nt` (keep the default so
+//! timestamps/offsets are preserved), `-p` (not in the research arg list;
+//! `-t` is the threads flag there), and `-ojf` token output (segments
+//! carry no word timings — gap G3).
+//!
+//! Honest limits: there is **no timeout and no cancellation** in v1 —
+//! `transcribe()` blocks until the child exits (gap G1: the trait has no
+//! cancel token, research §7). Callers must run it off the UI thread.
+//! A spawn `NotFound` maps to `Failed("whisper-cli not found; set
+//! OPENREEL_WHISPER_CLI")` rather than `ModelMissing`: the binary, not
+//! the model, is what is missing.
+
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::transcript::{TranscribeError, TranscribeRequest, TranscriptSegment, Transcriber};
+
+/// Environment variable consulted by [`resolve_program`].
+pub const WHISPER_CLI_ENV_VAR: &str = "OPENREEL_WHISPER_CLI";
+
+/// Exact `Failed` message for a spawn `NotFound` (see the module docs).
+const WHISPER_CLI_NOT_FOUND_MESSAGE: &str = "whisper-cli not found; set OPENREEL_WHISPER_CLI";
+
+/// Per-process counter making temp output prefixes unique within a run
+/// (combined with the pid, per the `project_io` temp-naming pattern).
+static TEMP_OUTPUT_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Resolve the `whisper-cli` program to spawn: `$OPENREEL_WHISPER_CLI`
+/// when set and non-blank, else the bare name `"whisper-cli"` (found on
+/// `PATH` by the OS). Unicode values are trimmed; a non-Unicode value is
+/// passed through verbatim when non-empty (mirrors the `var_os`-based
+/// resolvers in `export.rs` / `audio_out.rs`).
+pub fn resolve_program() -> PathBuf {
+    resolve_program_from(|key| std::env::var_os(key))
+}
+
+fn resolve_program_from<F: Fn(&str) -> Option<OsString>>(get: F) -> PathBuf {
+    if let Some(value) = get(WHISPER_CLI_ENV_VAR) {
+        if let Some(text) = value.to_str() {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        } else if !value.is_empty() {
+            return PathBuf::from(value);
+        }
+    }
+    PathBuf::from("whisper-cli")
+}
+
+/// Unique temp *output prefix* for one run: `openreel-whisper-<pid>-<n>`
+/// under the OS temp dir (`<n>` is a per-process counter). whisper-cli
+/// appends `.json` to the `-of` prefix, so the run reads/removes
+/// `<prefix>.json` (see `json_path_for_prefix`).
+fn unique_output_prefix() -> PathBuf {
+    let n = TEMP_OUTPUT_COUNTER.fetch_add(1, Ordering::SeqCst);
+    std::env::temp_dir().join(format!("openreel-whisper-{}-{n}", std::process::id()))
+}
+
+/// The `.json` path whisper-cli writes for output prefix `prefix`
+/// (the prefix itself carries no extension, so this appends one).
+fn json_path_for_prefix(prefix: &Path) -> PathBuf {
+    let mut path = prefix.to_path_buf();
+    path.set_extension("json");
+    path
+}
+
+/// Whisper sidecar backend: spawns [`Self::program`] (default:
+/// [`resolve_program`]) with [`Self::model_path`] as the fallback model
+/// when a request does not name one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WhisperSidecarBackend {
+    /// `whisper-cli` program (path or bare `PATH` name).
+    pub program: PathBuf,
+    /// Fallback ggml model file; requests override it via
+    /// `TranscribeRequest::model_path`.
+    pub model_path: Option<PathBuf>,
+}
+
+impl WhisperSidecarBackend {
+    /// Backend with the resolved default program (see
+    /// [`resolve_program`]) and no fallback model.
+    pub fn new() -> Self {
+        Self {
+            program: resolve_program(),
+            model_path: None,
+        }
+    }
+
+    /// Builder: set the `whisper-cli` program (path or bare `PATH` name).
+    pub fn with_program(mut self, program: impl Into<PathBuf>) -> Self {
+        self.program = program.into();
+        self
+    }
+
+    /// Builder: set the fallback model file used when a request does not
+    /// name one.
+    pub fn with_model(mut self, model_path: impl Into<PathBuf>) -> Self {
+        self.model_path = Some(model_path.into());
+        self
+    }
+
+    /// Effective program to spawn: `self.program`, or the resolved
+    /// default when a struct literal left it empty.
+    fn effective_program(&self) -> PathBuf {
+        if self.program.as_os_str().is_empty() {
+            resolve_program()
+        } else {
+            self.program.clone()
+        }
+    }
+
+    /// Resolve the model for `req` (already sanitized by the caller):
+    /// the request's `model_path` first, else this backend's. The winner
+    /// must be an existing file; a configured-but-missing path is
+    /// `ModelMissing` naming it and never falls through (research §4).
+    fn resolve_model(
+        &self,
+        req: &TranscribeRequest,
+    ) -> Result<PathBuf, TranscribeError> {
+        let candidate = req
+            .model_path
+            .as_ref()
+            .filter(|path| !path.trim().is_empty())
+            .map(|path| PathBuf::from(path.as_str()))
+            .or_else(|| {
+                self.model_path
+                    .as_ref()
+                    .filter(|path| !path.as_os_str().is_empty())
+                    .cloned()
+            });
+        let Some(model) = candidate else {
+            return Err(TranscribeError::ModelMissing(
+                "no Whisper model configured: set model_path on the request or the \
+                 backend (expected a ggml Whisper model file)"
+                    .to_string(),
+            ));
+        };
+        if model.is_file() {
+            Ok(model)
+        } else {
+            Err(TranscribeError::ModelMissing(format!(
+                "Whisper model file not found: {}",
+                model.display()
+            )))
+        }
+    }
+}
+
+impl Default for WhisperSidecarBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Build the exact `whisper-cli` argv for `req` + `model` *without* an
+/// output prefix: `-m <model> -f <wav> -l <lang|auto> -oj` (see the
+/// module docs for each flag). Without `-of`, whisper-cli writes
+/// `<wav>.json` next to the input — a side effect spawned runs must
+/// avoid, so [`Transcriber::transcribe`] uses
+/// [`build_whisper_args_with_output`], which appends
+/// `-of <output_prefix>`; prefer that for any real spawn.
+pub fn build_whisper_args(req: &TranscribeRequest, model: &Path) -> Vec<OsString> {
+    let req = req.sanitized();
+    let language = req
+        .language
+        .as_deref()
+        .map(str::trim)
+        .filter(|language| !language.is_empty())
+        .unwrap_or("auto");
+    vec![
+        OsString::from("-m"),
+        model.as_os_str().to_os_string(),
+        OsString::from("-f"),
+        OsString::from(req.wav_path.as_str()),
+        OsString::from("-l"),
+        OsString::from(language),
+        OsString::from("-oj"),
+    ]
+}
+
+/// [`build_whisper_args`] plus `-of <output_prefix>` (whisper-cli appends
+/// `.json` to the prefix) — the full argv [`Transcriber::transcribe`]
+/// spawns, in this order: `-m <model> -f <wav> -l <lang|auto> -oj -of
+/// <prefix>` (research §3.2 arg list; `-l auto` because the CLI defaults
+/// to `en`). Pure; `req` is sanitized internally, so padded/blank
+/// struct-literal fields behave like constructor-built ones.
+pub fn build_whisper_args_with_output(
+    req: &TranscribeRequest,
+    model: &Path,
+    output_prefix: &Path,
+) -> Vec<OsString> {
+    let mut args = build_whisper_args(req, model);
+    args.push(OsString::from("-of"));
+    args.push(output_prefix.as_os_str().to_os_string());
+    args
+}
+
+/// Parse whisper-cli `-oj` JSON into segments.
+///
+/// Expected shape (research §3.2): an object with a `transcription`
+/// array whose entries carry `offsets: {from, to}` in integer
+/// milliseconds plus a `text` string; extra fields (`result`,
+/// `timestamps`, …) are ignored. Times convert as `ms / 1000.0`, text is
+/// trimmed, and `speaker` is always `None` (the sidecar path does no
+/// diarization). Blank-text entries and entries whose sanitized end is
+/// not after their start are skipped via [`TranscriptSegment::new`];
+/// every other shape violation (malformed JSON, missing/non-array
+/// `transcription`, missing/non-string `text`, missing/non-numeric
+/// `offsets.from`/`offsets.to`) is `Err(Failed(..))`. An empty
+/// `transcription` array is `Ok(vec![])`. Pure.
+pub fn parse_whisper_json(json: &str) -> Result<Vec<TranscriptSegment>, TranscribeError> {
+    fn invalid(detail: impl Into<String>) -> TranscribeError {
+        TranscribeError::Failed(format!("invalid whisper-cli JSON: {}", detail.into()))
+    }
+    let value: serde_json::Value =
+        serde_json::from_str(json).map_err(|error| invalid(error.to_string()))?;
+    let entries = value
+        .get("transcription")
+        .ok_or_else(|| invalid("missing transcription array"))?
+        .as_array()
+        .ok_or_else(|| invalid("transcription is not an array"))?;
+    let mut segments = Vec::new();
+    for entry in entries {
+        let text = entry
+            .get("text")
+            .ok_or_else(|| invalid("transcription entry is missing text"))?
+            .as_str()
+            .ok_or_else(|| invalid("transcription entry text is not a string"))?;
+        let offsets = entry
+            .get("offsets")
+            .ok_or_else(|| invalid("transcription entry is missing offsets"))?
+            .as_object()
+            .ok_or_else(|| invalid("transcription entry offsets is not an object"))?;
+        let from_ms = offsets
+            .get("from")
+            .and_then(serde_json::Value::as_f64)
+            .filter(|ms| ms.is_finite())
+            .ok_or_else(|| invalid("transcription offsets.from is missing or not a number"))?;
+        let to_ms = offsets
+            .get("to")
+            .and_then(serde_json::Value::as_f64)
+            .filter(|ms| ms.is_finite())
+            .ok_or_else(|| invalid("transcription offsets.to is missing or not a number"))?;
+        // `new` trims the text and drops blank / end<=start segments.
+        if let Some(segment) = TranscriptSegment::new(from_ms / 1000.0, to_ms / 1000.0, text, None)
+        {
+            segments.push(segment);
+        }
+    }
+    Ok(segments)
+}
+
+impl Transcriber for WhisperSidecarBackend {
+    fn name(&self) -> &str {
+        "whisper-cli (sidecar)"
+    }
+
+    /// Transcribe `req.wav_path` by spawning `whisper-cli` (see the
+    /// module docs for the full flow). Failure mapping, checked in
+    /// order: no/unusable model -> `ModelMissing` (before any spawn);
+    /// no/unusable WAV -> `AudioMissing`; spawn `NotFound` ->
+    /// `Failed("whisper-cli not found; set OPENREEL_WHISPER_CLI")`;
+    /// other spawn errors / unreadable output JSON / malformed JSON ->
+    /// `Failed` naming the cause; nonzero exit ->
+    /// `Failed("whisper-cli exited <code>: <stderr tail>")` with the tail
+    /// from `editor_core::ffmpeg::stderr_tail(.., 1600)`. The temp JSON
+    /// is removed best-effort on every path after the spawn attempt —
+    /// including parse failure. No timeout/cancellation in v1 (gap G1):
+    /// this blocks until the child exits, so callers must not run it on
+    /// the UI thread.
+    fn transcribe(
+        &self,
+        req: &TranscribeRequest,
+    ) -> Result<Vec<TranscriptSegment>, TranscribeError> {
+        let req = req.sanitized();
+        let model = self.resolve_model(&req)?;
+        if req.wav_path.is_empty() {
+            return Err(TranscribeError::AudioMissing(
+                "no WAV file configured for transcription".to_string(),
+            ));
+        }
+        if !Path::new(&req.wav_path).is_file() {
+            return Err(TranscribeError::AudioMissing(format!(
+                "audio file not found: {}",
+                req.wav_path
+            )));
+        }
+
+        let program = self.effective_program();
+        let output_prefix = unique_output_prefix();
+        let json_path = json_path_for_prefix(&output_prefix);
+        let args = build_whisper_args_with_output(&req, &model, &output_prefix);
+
+        let mut command = Command::new(&program);
+        command.args(&args).stdin(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // CREATE_NO_WINDOW, like the rest of the shell's spawns
+            // (waveform.rs): a console-less GUI process must not flash
+            // a terminal.
+            command.creation_flags(0x0800_0000);
+        }
+
+        let result = match command.output() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Err(TranscribeError::Failed(
+                    WHISPER_CLI_NOT_FOUND_MESSAGE.to_string(),
+                ))
+            }
+            Err(error) => Err(TranscribeError::Failed(format!(
+                "failed to run whisper-cli {}: {error}",
+                program.display()
+            ))),
+            Ok(output) if !output.status.success() => {
+                let code = output
+                    .status
+                    .code()
+                    .map(|code| code.to_string())
+                    .unwrap_or_else(|| "unknown".to_string());
+                let tail =
+                    editor_core::ffmpeg::stderr_tail(&String::from_utf8_lossy(&output.stderr), 1600);
+                Err(TranscribeError::Failed(if tail.is_empty() {
+                    format!("whisper-cli exited {code}")
+                } else {
+                    format!("whisper-cli exited {code}: {tail}")
+                }))
+            }
+            Ok(_) => match fs::read_to_string(&json_path) {
+                Ok(text) => parse_whisper_json(&text),
+                Err(error) => Err(TranscribeError::Failed(format!(
+                    "whisper-cli succeeded but its JSON output was not readable at {}: {error}",
+                    json_path.display()
+                ))),
+            },
+        };
+
+        // Best-effort temp cleanup on every post-spawn path (success,
+        // parse failure, nonzero exit, unreadable output alike).
+        let _ = fs::remove_file(&json_path);
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn os_args(parts: &[&str]) -> Vec<OsString> {
+        parts.iter().map(OsString::from).collect()
+    }
+
+    /// A real (tiny) file standing in for a ggml model: resolution only
+    /// checks `is_file`, so the contents never reach a parser.
+    fn temp_model_file() -> PathBuf {
+        let mut path = unique_output_prefix();
+        path.set_extension("bin");
+        fs::write(&path, b"existence-check-only model placeholder").unwrap();
+        path
+    }
+
+    /// A `.wav` path guaranteed not to exist (same unique naming).
+    fn missing_wav_path() -> PathBuf {
+        let mut path = unique_output_prefix();
+        path.set_extension("wav");
+        let _ = fs::remove_file(&path);
+        path
+    }
+
+    #[test]
+    fn builders_set_program_and_model_and_chain() {
+        let backend = WhisperSidecarBackend::new()
+            .with_program("custom-whisper-cli")
+            .with_model("ggml-base.bin");
+        assert_eq!(backend.program, PathBuf::from("custom-whisper-cli"));
+        assert_eq!(backend.model_path, Some(PathBuf::from("ggml-base.bin")));
+
+        let reversed = WhisperSidecarBackend::new()
+            .with_model("ggml-tiny.bin")
+            .with_program("/opt/whisper-cli");
+        assert_eq!(reversed.program, PathBuf::from("/opt/whisper-cli"));
+        assert_eq!(reversed.model_path, Some(PathBuf::from("ggml-tiny.bin")));
+
+        // `new()` defaults to the env-resolved program with no model;
+        // no test here mutates the environment, so this is stable.
+        let fresh = WhisperSidecarBackend::new();
+        assert_eq!(fresh.program, resolve_program());
+        assert_eq!(fresh.model_path, None);
+        assert_eq!(WhisperSidecarBackend::default(), fresh);
+    }
+
+    #[test]
+    fn resolve_program_prefers_non_blank_env_value() {
+        let custom = resolve_program_from(|_| Some(OsString::from("  /opt/whisper-cli  ")));
+        assert_eq!(custom, PathBuf::from("/opt/whisper-cli"));
+
+        let blank = resolve_program_from(|_| Some(OsString::from("   ")));
+        assert_eq!(blank, PathBuf::from("whisper-cli"));
+
+        let empty = resolve_program_from(|_| Some(OsString::from("")));
+        assert_eq!(empty, PathBuf::from("whisper-cli"));
+
+        let unset = resolve_program_from(|_| None);
+        assert_eq!(unset, PathBuf::from("whisper-cli"));
+    }
+
+    #[test]
+    fn build_args_with_output_is_exact() {
+        let req = TranscribeRequest::new("clip.wav", Some("de".to_string()), None);
+        let args = build_whisper_args_with_output(
+            &req,
+            Path::new("ggml-base.bin"),
+            Path::new("out-prefix"),
+        );
+        assert_eq!(
+            args,
+            os_args(&["-m", "ggml-base.bin", "-f", "clip.wav", "-l", "de", "-oj", "-of", "out-prefix"])
+        );
+    }
+
+    #[test]
+    fn build_args_without_language_uses_auto() {
+        // `None` must become `-l auto`: whisper-cli defaults to `en`.
+        let req = TranscribeRequest::new("clip.wav", None, None);
+        let args = build_whisper_args(&req, Path::new("ggml-tiny.bin"));
+        assert_eq!(
+            args,
+            os_args(&["-m", "ggml-tiny.bin", "-f", "clip.wav", "-l", "auto", "-oj"])
+        );
+
+        // A blank language in a struct literal sanitizes to `auto` too.
+        let blank = TranscribeRequest {
+            wav_path: "clip.wav".to_string(),
+            language: Some("   ".to_string()),
+            model_path: None,
+        };
+        let args = build_whisper_args(&blank, Path::new("ggml-tiny.bin"));
+        assert_eq!(
+            args,
+            os_args(&["-m", "ggml-tiny.bin", "-f", "clip.wav", "-l", "auto", "-oj"])
+        );
+    }
+
+    #[test]
+    fn parse_valid_json_converts_ms_offsets_and_trims_text() {
+        // Shape per research §3.2; `result`/`timestamps` are ignored.
+        let json = r#"{
+            "result": {"language": "de"},
+            "transcription": [
+                {
+                    "timestamps": {"from": "00:00:00.000", "to": "00:00:01.500"},
+                    "offsets": {"from": 0, "to": 1500},
+                    "text": " Hello world "
+                },
+                {
+                    "timestamps": {"from": "00:00:01.500", "to": "00:00:02.750"},
+                    "offsets": {"from": 1500, "to": 2750},
+                    "text": "second segment"
+                }
+            ]
+        }"#;
+        let segments = parse_whisper_json(json).unwrap();
+        assert_eq!(
+            segments,
+            vec![
+                TranscriptSegment::new(0.0, 1.5, "Hello world", None).unwrap(),
+                TranscriptSegment::new(1.5, 2.75, "second segment", None).unwrap(),
+            ]
+        );
+        assert!(segments.iter().all(|segment| segment.speaker.is_none()));
+    }
+
+    #[test]
+    fn parse_skips_blank_text_segments() {
+        let json = r#"{"transcription": [
+            {"offsets": {"from": 0, "to": 1000}, "text": "   "},
+            {"offsets": {"from": 1000, "to": 2000}, "text": "kept"}
+        ]}"#;
+        let segments = parse_whisper_json(json).unwrap();
+        assert_eq!(
+            segments,
+            vec![TranscriptSegment::new(1.0, 2.0, "kept", None).unwrap()]
+        );
+    }
+
+    #[test]
+    fn parse_empty_transcription_is_ok() {
+        assert_eq!(
+            parse_whisper_json(r#"{"transcription": []}"#).unwrap(),
+            Vec::<TranscriptSegment>::new()
+        );
+    }
+
+    #[test]
+    fn parse_malformed_json_is_failed() {
+        let error = parse_whisper_json("{not json").unwrap_err();
+        assert!(matches!(error, TranscribeError::Failed(_)));
+        assert_eq!(error.code(), "failed");
+    }
+
+    #[test]
+    fn parse_missing_transcription_is_failed() {
+        let error = parse_whisper_json(r#"{"result": {"language": "en"}}"#).unwrap_err();
+        assert!(matches!(error, TranscribeError::Failed(_)));
+    }
+
+    #[test]
+    fn parse_missing_offsets_is_failed() {
+        let json = r#"{"transcription": [
+            {"timestamps": {"from": "00:00:00.000", "to": "00:00:01.000"}, "text": "hi"}
+        ]}"#;
+        let error = parse_whisper_json(json).unwrap_err();
+        assert!(matches!(error, TranscribeError::Failed(_)));
+        assert!(error.message().contains("offsets"));
+    }
+
+    #[test]
+    fn missing_model_fails_before_spawn() {
+        // No model anywhere (and the WAV does not exist either): the
+        // model check runs first, so this is ModelMissing, proving no
+        // spawn was attempted against a missing model.
+        let backend = WhisperSidecarBackend::new();
+        let req = TranscribeRequest::new(missing_wav_path().display().to_string(), None, None);
+        let error = backend.transcribe(&req).unwrap_err();
+        assert!(matches!(error, TranscribeError::ModelMissing(_)));
+        assert_eq!(error.code(), "model-missing");
+    }
+
+    #[test]
+    fn configured_but_missing_request_model_does_not_fall_through() {
+        // A request-named model that does not exist is ModelMissing even
+        // when the backend has a usable fallback (research §4).
+        let model = temp_model_file();
+        let backend = WhisperSidecarBackend::new().with_model(model.clone());
+        let req = TranscribeRequest::new(
+            missing_wav_path().display().to_string(),
+            None,
+            Some(missing_wav_path().display().to_string()),
+        );
+        let error = backend.transcribe(&req).unwrap_err();
+        assert!(matches!(error, TranscribeError::ModelMissing(_)));
+        let _ = fs::remove_file(&model);
+    }
+
+    #[test]
+    fn missing_wav_fails_with_audio_missing() {
+        let model = temp_model_file();
+        let backend = WhisperSidecarBackend::new().with_model(model.clone());
+        let req = TranscribeRequest::new(missing_wav_path().display().to_string(), None, None);
+        let error = backend.transcribe(&req).unwrap_err();
+        assert!(matches!(error, TranscribeError::AudioMissing(_)));
+        assert_eq!(error.code(), "audio-missing");
+        let _ = fs::remove_file(&model);
+    }
+
+    #[test]
+    fn backend_is_object_safe_and_named() {
+        let backend: Box<dyn Transcriber> = Box::new(WhisperSidecarBackend::new());
+        assert_eq!(backend.name(), "whisper-cli (sidecar)");
+    }
+
+    #[test]
+    fn temp_output_prefixes_are_unique_per_call() {
+        let first = unique_output_prefix();
+        let second = unique_output_prefix();
+        assert_ne!(first, second);
+        let name = first.file_name().unwrap().to_string_lossy();
+        assert!(name.starts_with("openreel-whisper-"), "prefix: {name}");
+        assert_eq!(
+            json_path_for_prefix(&first).extension().unwrap(),
+            std::ffi::OsStr::new("json")
+        );
+    }
+}

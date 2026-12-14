@@ -47,13 +47,18 @@
 //! empty error messages fall back to [`DEFAULT_ERROR_MESSAGE`], and a
 //! meter level is a linear amplitude in `0.0..=1.0`.
 //!
-//! # Audio capture: trait defined, backend still not wired (honest TODO)
+//! # Audio capture: trait + cpal backend landed, app wiring pending
 //!
-//! This module deliberately has **no capture backend implementation and
-//! no new dependency**: `Cargo.toml` is unchanged and nothing here opens
-//! a microphone. What landed (T657, P0 pure/native parts of
-//! `ci-logs/VOICEOVER-CAPTURE-AUDIT.md` §4) is the backend-agnostic seam
-//! a real backend plugs into:
+//! T657 landed the backend-agnostic seam (the trait below, from
+//! `ci-logs/VOICEOVER-CAPTURE-AUDIT.md` §4). T1046 (Phase 0+1 of
+//! `ci-logs/VOICEOVER-BACKEND-RESEARCH.md`) adds the first real
+//! implementation behind that unchanged trait, [`CpalCaptureBackend`]
+//! (cpal 0.15 input stream on a dedicated capture thread + hound WAV
+//! writer thread; see its docs for the output-path and level seams the
+//! trait itself does not carry). [`NotWiredBackend`] remains the honest
+//! placeholder. The app-side wiring (`app.rs` holding the backend,
+//! `backend_wired = true`, the `monitor_level` sampler) is the next
+//! integrator wave -- the panel itself still drives no backend:
 //
 //! - [`CaptureBackend`] trait (`start_monitor` / `start_recording` /
 //!   `stop` -> [`RecordedTake`] / `cancel`, plus `enumerate_devices`
@@ -67,10 +72,11 @@
 //!   `Box<dyn CaptureBackend>`: the state derives `Clone`/`PartialEq`
 //!   and is owned by the panel, so the trait object belongs in the app
 //!   (which diffs/drives the state and swaps a real backend in later).
-//!   TODO(integrator): add the `cpal` crate (or the ffmpeg `-f dshow`
-//!   shortcut -- choice per `ci-logs/VOICEOVER-CAPTURE-OPTIONS.md`),
-//!   implement `enumerate_devices`, compute a per-frame RMS/peak level for
-//!   the meter sampler, write a WAV file, and dispatch
+//!   TODO(integrator): hold a [`CpalCaptureBackend`] in the app, set
+//!   `backend_wired = true`, pass `&|_| backend.monitor_level()` as the
+//!   meter sampler, call `set_output_path`/`set_output_directory`
+//!   before `start_recording`, drive the backend by diffing panel
+//!   state (see [`CpalCaptureBackend`]), and dispatch
 //!   `BeginSaving`/`Saved` (or legacy `Stop`) with the real file -- or
 //!   `FailWith` on a stream error. TODO(wasapi): on Windows evaluate
 //!   the WASAPI paths cpal builds on (and WinRT mic APIs in
@@ -1109,6 +1115,1074 @@ impl CaptureBackend for NotWiredBackend {
 }
 
 // ---------------------------------------------------------------------------
+// Real capture backend: cpal input stream + hound WAV writer (T1046,
+// Phase 0+1 of ci-logs/VOICEOVER-BACKEND-RESEARCH.md)
+// ---------------------------------------------------------------------------
+//
+// Trait contract followed exactly (the trait above is unchanged):
+//
+//   fn start_monitor(&mut self, device: Option<&str>) -> Result<(), VoiceoverError>;
+//   fn start_recording(&mut self, device: Option<&str>) -> Result<(), VoiceoverError>;
+//   fn stop(&mut self) -> Result<RecordedTake, VoiceoverError>;
+//   fn cancel(&mut self);
+//   fn enumerate_devices(&self) -> Result<Vec<CaptureDevice>, VoiceoverError>
+//
+// The trait carries neither an output path nor a level channel, so the
+// backend closes both gaps without touching the trait:
+// - Output path: conveyed before a take via the inherent
+//   [`CpalCaptureBackend::set_output_path`] /
+//   [`CpalCaptureBackend::set_output_directory`] setters; when neither
+//   is set the backend allocates
+//   `take_file_name(next_take_number(..), "wav")` under
+//   `<temp_dir>/openreel-voiceover`. [`CaptureBackend::stop`] returns
+//   that path in the [`RecordedTake`].
+// - Level: samples feed a shared RMS store; the integrator's meter
+//   sampler closure reads [`CpalCaptureBackend::monitor_level`]
+//   (smoothing lives backend-side, per the research doc).
+//
+// Threading (verified against cpal 0.15.3 docs.rs): `cpal::Stream`
+// (the platform-dispatch wrapper) is `!Send + !Sync`, so it cannot be
+// stored in this struct -- not even inside a `Mutex`, which is `Send`
+// only when its contents are. A dedicated capture thread therefore
+// owns the stream for its lifetime (the research doc's section-10
+// fallback, adopted up front): this struct only ever holds an
+// `mpsc` command sender + the thread handle, the writer-thread
+// handle, and `Arc<Mutex<..>>` shared stores, so the backend itself
+// stays `Send`. The realtime callback does three things only:
+// convert samples (level RMS + i16 PCM), forward blocks over a
+// channel when recording, and record stream errors into a slot.
+// WAV writing happens on a writer thread owning the
+// `hound::WavWriter`; `stop()` joins it before returning the take.
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard};
+
+/// Lock a mutex, recovering the inner value if a previous holder
+/// panicked (poison must never panic the capture/cancel paths).
+fn lock_mutex<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Trimmed, non-empty device name from a backend enumeration;
+/// `None` for blank names. (Actual device names: unlike a *requested*
+/// name, a real device literally called "Default microphone" is not
+/// placeholder-filtered here.)
+fn trimmed_nonempty(name: &str) -> Option<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Sanitize a *requested* device selection: trimmed; blank and the
+/// panel's [`DEFAULT_DEVICE_NAME`] placeholder both mean "system
+/// default" (`None`).
+fn sanitized_device_name(device: Option<&str>) -> Option<String> {
+    let trimmed = device?.trim();
+    if trimmed.is_empty() || trimmed == DEFAULT_DEVICE_NAME {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Pure device resolution: which device name a start should open.
+///
+/// - A non-blank requested name (after trimming; the
+///   [`DEFAULT_DEVICE_NAME`] placeholder counts as "no request")
+///   wins when it exactly matches a trimmed entry in `available`.
+/// - Otherwise the system default (trimmed) wins -- the
+///   vanished-device fallback: a remembered mic that is gone retries
+///   with the system default once instead of failing.
+/// - Otherwise the first usable (non-blank) entry in `available`.
+/// - `None` only when nothing usable exists; the caller then falls
+///   back to `default_input_device()` directly or reports
+///   [`VoiceoverError::NoDevice`].
+pub fn resolve_device_name(
+    requested: Option<&str>,
+    available: &[String],
+    default: Option<&str>,
+) -> Option<String> {
+    if let Some(wanted) = sanitized_device_name(requested) {
+        if let Some(found) = available
+            .iter()
+            .find_map(|name| match trimmed_nonempty(name) {
+                Some(trimmed) if trimmed == wanted => Some(trimmed),
+                _ => None,
+            })
+        {
+            return Some(found);
+        }
+        // Requested device vanished: fall through to the default.
+    }
+    if let Some(default_name) = sanitized_device_name(default) {
+        return Some(default_name);
+    }
+    available.iter().find_map(|name| trimmed_nonempty(name))
+}
+
+/// Clamp a float sample to `[-1.0, 1.0]`; NaN becomes silence (`0.0`),
+/// infinities saturate (the module's sanitize-to-0 convention applies
+/// to levels, but a full-scale float sample is a loud sample, not a
+/// missing one).
+pub(crate) fn normalize_f32_sample(sample: f32) -> f32 {
+    if sample.is_nan() {
+        0.0
+    } else {
+        sample.clamp(-1.0, 1.0)
+    }
+}
+
+/// Convert one normalized float sample to PCM16 (`round(x * 32767)`,
+/// so both extremes are symmetric: `1.0 -> 32767`, `-1.0 -> -32767`).
+pub(crate) fn f32_to_i16_pcm(sample: f32) -> i16 {
+    let scaled = (normalize_f32_sample(sample) * 32767.0).round();
+    scaled.clamp(-32767.0, 32767.0) as i16
+}
+
+/// Per-format sample conversions the cpal callback needs: normalized
+/// float for the meter, exact PCM16 for the WAV. Integer formats
+/// convert losslessly (identity/shift), floats go through
+/// [`f32_to_i16_pcm`].
+trait CaptureSampleConvert: Copy {
+    fn to_normalized_f32(self) -> f32;
+    fn to_i16_pcm(self) -> i16;
+}
+
+impl CaptureSampleConvert for f32 {
+    fn to_normalized_f32(self) -> f32 {
+        normalize_f32_sample(self)
+    }
+    fn to_i16_pcm(self) -> i16 {
+        f32_to_i16_pcm(self)
+    }
+}
+
+impl CaptureSampleConvert for f64 {
+    fn to_normalized_f32(self) -> f32 {
+        normalize_f32_sample(self as f32)
+    }
+    fn to_i16_pcm(self) -> i16 {
+        f32_to_i16_pcm(self as f32)
+    }
+}
+
+impl CaptureSampleConvert for i8 {
+    fn to_normalized_f32(self) -> f32 {
+        self as f32 / 128.0
+    }
+    fn to_i16_pcm(self) -> i16 {
+        ((self as i32) << 8) as i16
+    }
+}
+
+impl CaptureSampleConvert for i16 {
+    fn to_normalized_f32(self) -> f32 {
+        self as f32 / 32768.0
+    }
+    fn to_i16_pcm(self) -> i16 {
+        self
+    }
+}
+
+impl CaptureSampleConvert for i32 {
+    fn to_normalized_f32(self) -> f32 {
+        self as f32 / 2147483648.0
+    }
+    fn to_i16_pcm(self) -> i16 {
+        (self >> 16) as i16
+    }
+}
+
+impl CaptureSampleConvert for i64 {
+    fn to_normalized_f32(self) -> f32 {
+        (self as f64 / 9223372036854775808.0) as f32
+    }
+    fn to_i16_pcm(self) -> i16 {
+        (self >> 48) as i16
+    }
+}
+
+impl CaptureSampleConvert for u8 {
+    fn to_normalized_f32(self) -> f32 {
+        (self as f32 - 128.0) / 128.0
+    }
+    fn to_i16_pcm(self) -> i16 {
+        (((self as i32) - 128) << 8) as i16
+    }
+}
+
+impl CaptureSampleConvert for u16 {
+    fn to_normalized_f32(self) -> f32 {
+        (self as f32 - 32768.0) / 32768.0
+    }
+    fn to_i16_pcm(self) -> i16 {
+        (self as i32 - 32768) as i16
+    }
+}
+
+impl CaptureSampleConvert for u32 {
+    fn to_normalized_f32(self) -> f32 {
+        ((self as f64 - 2147483648.0) / 2147483648.0) as f32
+    }
+    fn to_i16_pcm(self) -> i16 {
+        (((self as i64) - 2147483648) >> 16) as i16
+    }
+}
+
+impl CaptureSampleConvert for u64 {
+    fn to_normalized_f32(self) -> f32 {
+        ((self as f64 - 9223372036854775808.0) / 9223372036854775808.0) as f32
+    }
+    fn to_i16_pcm(self) -> i16 {
+        ((self >> 48) as i64 - 32768) as i16
+    }
+}
+
+/// RMS level (`0.0..=1.0`) of normalized float samples; non-finite
+/// samples count as silence, empty input is `0.0`. Reference
+/// implementation of the accumulation the realtime callback performs
+/// inline (it mirrors this formula without building a float buffer).
+pub(crate) fn rms_level_f32(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let mut sum_sq = 0.0f64;
+    for &sample in samples {
+        let normalized = normalize_f32_sample(sample) as f64;
+        sum_sq += normalized * normalized;
+    }
+    sanitize_mic_level((sum_sq / samples.len() as f64).sqrt() as f32)
+}
+
+/// Backend-side meter smoothing (web parity): instant attack, release
+/// decays by 0.85 per callback block -- `max(instant, previous *
+/// 0.85)`, both sanitized to `0.0..=1.0`.
+pub(crate) fn smoothed_meter_level(previous: f32, instant: f32) -> f32 {
+    let previous = sanitize_mic_level(previous);
+    let instant = sanitize_mic_level(instant);
+    sanitize_mic_level(instant.max(previous * 0.85))
+}
+
+/// PCM16 WAV spec for a take at the device's native rate/channel
+/// count (no resampling/downmix in v1: the header tells the truth
+/// about what the device delivered).
+fn wav_spec_pcm16(sample_rate: u32, channels: u16) -> hound::WavSpec {
+    hound::WavSpec {
+        channels,
+        sample_rate,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    }
+}
+
+/// Spawn the WAV writer thread: it owns the `hound::WavWriter`,
+/// drains interleaved PCM16 blocks from the channel until every
+/// sender is dropped, finalizes the header, and returns the number
+/// of samples written (interleaved, i.e. frames x channels). Errors
+/// travel back as `Err(String)` for the [VoiceoverError::Io] mapping
+/// at `stop()` time.
+fn spawn_wav_writer(
+    path: PathBuf,
+    spec: hound::WavSpec,
+) -> (mpsc::Sender<Vec<i16>>, std::thread::JoinHandle<Result<u64, String>>) {
+    let (sender, receiver) = mpsc::channel::<Vec<i16>>();
+    let handle = std::thread::spawn(move || {
+        let mut writer =
+            hound::WavWriter::create(&path, spec).map_err(|error| error.to_string())?;
+        let mut written: u64 = 0;
+        while let Ok(block) = receiver.recv() {
+            for sample in block {
+                writer
+                    .write_sample(sample)
+                    .map_err(|error| error.to_string())?;
+                written = written.saturating_add(1);
+            }
+        }
+        writer.finalize().map_err(|error| error.to_string())?;
+        Ok(written)
+    });
+    (sender, handle)
+}
+
+/// Allocate the next take file under `directory` (created if needed):
+/// `take_file_name(next_take_number(existing), "wav")`, reusing the
+/// module's numbering helpers so allocations never collide with
+/// takes already on disk there.
+fn allocate_take_path(directory: &Path) -> Result<PathBuf, VoiceoverError> {
+    std::fs::create_dir_all(directory)?;
+    let mut existing: Vec<RecordedTake> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(directory) {
+        for entry in entries.flatten() {
+            existing.push(RecordedTake::new(
+                entry.path().display().to_string(),
+                0.0,
+                None,
+            ));
+        }
+    }
+    Ok(directory.join(take_file_name(
+        next_take_number(&existing),
+        DEFAULT_TAKE_EXTENSION,
+    )))
+}
+
+/// What a successfully started capture stream reports back to the
+/// backend (device attribution + WAV writer spec + duration math).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CaptureStartedInfo {
+    device_name: Option<String>,
+    sample_rate: u32,
+    channels: u16,
+}
+
+/// Commands for the capture thread (the only thread allowed to touch
+/// the `!Send` cpal stream). Replies travel back on per-call
+/// one-shot channels.
+enum CaptureCommand {
+    Start {
+        requested_device: Option<String>,
+        reply: mpsc::Sender<Result<CaptureStartedInfo, VoiceoverError>>,
+    },
+    /// Drop the stream (if any) and acknowledge once the drop -- and
+    /// therefore the callback's closure -- is gone. Sent before the
+    /// WAV writer is joined so no sender can remain alive.
+    StopStream {
+        reply: mpsc::Sender<()>,
+    },
+    /// Drop the stream, acknowledge, and exit the thread.
+    Shutdown {
+        reply: mpsc::Sender<()>,
+    },
+}
+
+/// Build one typed input stream. The data callback converts the
+/// block to normalized-float RMS (always) and to interleaved PCM16
+/// (only while the writer slot holds a sender, i.e. while recording)
+/// and forwards it with a non-blocking channel send; the error
+/// callback keeps the first stream error in the shared slot for the
+/// app to poll.
+#[allow(clippy::too_many_arguments)]
+fn build_typed_input_stream<T>(
+    device: &cpal::Device,
+    config: &cpal::StreamConfig,
+    level: Arc<Mutex<f32>>,
+    writer_slot: Arc<Mutex<Option<mpsc::Sender<Vec<i16>>>>>,
+    stream_error_slot: Arc<Mutex<Option<String>>>,
+) -> Result<cpal::Stream, VoiceoverError>
+where
+    T: CaptureSampleConvert + cpal::SizedSample,
+{
+    let stream = device
+        .build_input_stream::<T>(
+            config,
+            move |data: &[T], _info: &cpal::InputCallbackInfo| {
+                let writer_tx = lock_mutex(&writer_slot).clone();
+                let mut block: Option<Vec<i16>> =
+                    writer_tx.as_ref().map(|_| Vec::with_capacity(data.len()));
+                let mut sum_sq = 0.0f64;
+                for &sample in data {
+                    // Trait impls already sanitize/clamp, so this
+                    // accumulation mirrors `rms_level_f32` exactly.
+                    let normalized = sample.to_normalized_f32() as f64;
+                    sum_sq += normalized * normalized;
+                    if let Some(block) = block.as_mut() {
+                        block.push(sample.to_i16_pcm());
+                    }
+                }
+                let instant = if data.is_empty() {
+                    0.0
+                } else {
+                    (sum_sq / data.len() as f64).sqrt() as f32
+                };
+                {
+                    let mut stored = lock_mutex(&level);
+                    *stored = smoothed_meter_level(*stored, instant);
+                }
+                if let (Some(tx), Some(block)) = (writer_tx, block) {
+                    let _ = tx.send(block);
+                }
+            },
+            move |error: cpal::StreamError| {
+                let mut slot = lock_mutex(&stream_error_slot);
+                if slot.is_none() {
+                    *slot = Some(error.to_string());
+                }
+            },
+            None,
+        )
+        .map_err(|error| VoiceoverError::DeviceUnavailable(error.to_string()))?;
+    Ok(stream)
+}
+
+/// Dispatch on the device's sample format (0.15.3's enum is
+/// `#[non_exhaustive]`, hence the wildcard arm: unknown/future
+/// formats are an honest `Io` failure, never a panic).
+fn build_stream_for_format(
+    device: &cpal::Device,
+    config: &cpal::StreamConfig,
+    sample_format: cpal::SampleFormat,
+    level: Arc<Mutex<f32>>,
+    writer_slot: Arc<Mutex<Option<mpsc::Sender<Vec<i16>>>>>,
+    stream_error_slot: Arc<Mutex<Option<String>>>,
+) -> Result<cpal::Stream, VoiceoverError> {
+    match sample_format {
+        cpal::SampleFormat::F32 => {
+            build_typed_input_stream::<f32>(device, config, level, writer_slot, stream_error_slot)
+        }
+        cpal::SampleFormat::F64 => {
+            build_typed_input_stream::<f64>(device, config, level, writer_slot, stream_error_slot)
+        }
+        cpal::SampleFormat::I8 => {
+            build_typed_input_stream::<i8>(device, config, level, writer_slot, stream_error_slot)
+        }
+        cpal::SampleFormat::I16 => {
+            build_typed_input_stream::<i16>(device, config, level, writer_slot, stream_error_slot)
+        }
+        cpal::SampleFormat::I32 => {
+            build_typed_input_stream::<i32>(device, config, level, writer_slot, stream_error_slot)
+        }
+        cpal::SampleFormat::I64 => {
+            build_typed_input_stream::<i64>(device, config, level, writer_slot, stream_error_slot)
+        }
+        cpal::SampleFormat::U8 => {
+            build_typed_input_stream::<u8>(device, config, level, writer_slot, stream_error_slot)
+        }
+        cpal::SampleFormat::U16 => {
+            build_typed_input_stream::<u16>(device, config, level, writer_slot, stream_error_slot)
+        }
+        cpal::SampleFormat::U32 => {
+            build_typed_input_stream::<u32>(device, config, level, writer_slot, stream_error_slot)
+        }
+        cpal::SampleFormat::U64 => {
+            build_typed_input_stream::<u64>(device, config, level, writer_slot, stream_error_slot)
+        }
+        other => Err(VoiceoverError::Io(format!(
+            "unsupported audio sample format {other:?}"
+        ))),
+    }
+}
+
+/// Select the input device + its default config, build the stream
+/// and play it. Runs on the capture thread (the returned stream is
+/// `!Send` and must never leave it).
+fn build_and_play_input_stream(
+    requested_device: Option<&str>,
+    level: &Arc<Mutex<f32>>,
+    writer_slot: &Arc<Mutex<Option<mpsc::Sender<Vec<i16>>>>>,
+    stream_error_slot: &Arc<Mutex<Option<String>>>,
+) -> Result<(cpal::Stream, CaptureStartedInfo), VoiceoverError> {
+    if cpal::available_hosts().is_empty() {
+        return Err(VoiceoverError::DeviceUnavailable(
+            "no audio host is available on this platform".to_string(),
+        ));
+    }
+    let host = cpal::default_host();
+    let default_device = host.default_input_device();
+    let default_name = default_device
+        .as_ref()
+        .and_then(|device| device.name().ok())
+        .and_then(|name| trimmed_nonempty(&name));
+    let mut devices: Vec<cpal::Device> = Vec::new();
+    let mut available_names: Vec<String> = Vec::new();
+    if let Ok(iter) = host.input_devices() {
+        for device in iter {
+            if let Ok(name) = device.name() {
+                if let Some(trimmed) = trimmed_nonempty(&name) {
+                    available_names.push(trimmed);
+                    devices.push(device);
+                }
+            }
+        }
+    }
+    let resolved = resolve_device_name(
+        requested_device,
+        &available_names,
+        default_name.as_deref(),
+    );
+    let mut chosen: Option<cpal::Device> = None;
+    if let Some(wanted) = resolved.as_deref() {
+        if let Some(position) = available_names.iter().position(|name| name == wanted) {
+            chosen = Some(devices.remove(position));
+        }
+    }
+    let device = chosen.or(default_device).ok_or(VoiceoverError::NoDevice)?;
+    let supported = device
+        .default_input_config()
+        .map_err(|error| VoiceoverError::DeviceUnavailable(error.to_string()))?;
+    let config = supported.config();
+    let sample_rate = config.sample_rate.0;
+    let channels = config.channels;
+    if sample_rate == 0 || channels == 0 {
+        return Err(VoiceoverError::Io(format!(
+            "audio device reported an invalid stream config ({sample_rate} Hz, {channels} channels)"
+        )));
+    }
+    let device_name = device
+        .name()
+        .ok()
+        .and_then(|name| trimmed_nonempty(&name))
+        .or_else(|| resolved.clone());
+    let stream = build_stream_for_format(
+        &device,
+        &config,
+        supported.sample_format(),
+        level.clone(),
+        writer_slot.clone(),
+        stream_error_slot.clone(),
+    )?;
+    stream
+        .play()
+        .map_err(|error| VoiceoverError::Io(error.to_string()))?;
+    Ok((
+        stream,
+        CaptureStartedInfo {
+            device_name,
+            sample_rate,
+            channels,
+        },
+    ))
+}
+
+/// Capture-thread loop: owns the live `cpal::Stream` (if any) and
+/// services start/stop/shutdown commands in order. Dropping
+/// `stream` is the stop mechanism; the callback closure (and its
+/// writer-slot clone) goes with it.
+fn run_capture_thread(
+    commands: mpsc::Receiver<CaptureCommand>,
+    level: Arc<Mutex<f32>>,
+    writer_slot: Arc<Mutex<Option<mpsc::Sender<Vec<i16>>>>>,
+    stream_error_slot: Arc<Mutex<Option<String>>>,
+) {
+    let mut stream: Option<cpal::Stream> = None;
+    while let Ok(command) = commands.recv() {
+        match command {
+            CaptureCommand::Start {
+                requested_device,
+                reply,
+            } => {
+                stream.take();
+                match build_and_play_input_stream(
+                    requested_device.as_deref(),
+                    &level,
+                    &writer_slot,
+                    &stream_error_slot,
+                ) {
+                    Ok((built, info)) => {
+                        stream = Some(built);
+                        let _ = reply.send(Ok(info));
+                    }
+                    Err(error) => {
+                        let _ = reply.send(Err(error));
+                    }
+                }
+            }
+            CaptureCommand::StopStream { reply } => {
+                stream.take();
+                let _ = reply.send(());
+            }
+            CaptureCommand::Shutdown { reply } => {
+                stream.take();
+                let _ = reply.send(());
+                break;
+            }
+        }
+    }
+}
+
+/// Internal capture phase (the panel state machine mirrors this;
+/// the backend guards it independently and returns
+/// [`VoiceoverError::InvalidTransition`] on misuse).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureMode {
+    Idle,
+    Monitoring,
+    Recording,
+}
+
+/// Real [`CaptureBackend`] on cpal + hound (research Option A,
+/// Phase 0+1): one input stream at the device's default config,
+/// monitor = stream with samples discarded but level fed,
+/// record = same stream with blocks forwarded to the WAV writer
+/// thread, `stop` = finalize and report the written file.
+///
+/// The device argument of each trait start call wins over the
+/// stored [`Self::device_name`]; `Some(..)` blank /
+/// [`DEFAULT_DEVICE_NAME`] means system default *explicitly* (it
+/// does not fall back to the stored name), while `None` uses the
+/// stored name. Starting recording from monitoring reuses the live
+/// stream on the monitor's device unless a *different* named device
+/// is requested, in which case the stream is rebuilt on it.
+///
+/// Error mapping (research section 7): no audio host / device
+/// config / stream-build failure -> `DeviceUnavailable`, no device
+/// at all -> `NoDevice`, stream play / WAV writer / zero-frame take
+/// -> `Io`, misuse (double-start, `stop` while idle/monitoring) ->
+/// `InvalidTransition`. `cancel()` never panics, is a no-op when
+/// idle, discards any partial WAV (best-effort delete).
+pub struct CpalCaptureBackend {
+    /// Stored device selection (trimmed; `None` = system default).
+    /// A per-call trait argument overrides it (see the type docs).
+    pub device_name: Option<String>,
+    /// Explicit take *file* path for the next recording (see
+    /// [`Self::set_output_path`]); wins over `take_output_directory`.
+    take_output_path: Option<PathBuf>,
+    /// Directory the next take file is allocated in (see
+    /// [`Self::set_output_directory`]).
+    take_output_directory: Option<PathBuf>,
+    mode: CaptureMode,
+    capture_tx: Option<mpsc::Sender<CaptureCommand>>,
+    capture_handle: Option<std::thread::JoinHandle<()>>,
+    writer_tx: Option<mpsc::Sender<Vec<i16>>>,
+    writer_handle: Option<std::thread::JoinHandle<Result<u64, String>>>,
+    /// Callback-side writer sender; `Some` exactly while recording.
+    writer_slot: Arc<Mutex<Option<mpsc::Sender<Vec<i16>>>>>,
+    /// Smoothed RMS level store read by [`Self::monitor_level`].
+    level: Arc<Mutex<f32>>,
+    /// First stream error reported by the callback, if any.
+    stream_error_slot: Arc<Mutex<Option<String>>>,
+    active_device: Option<String>,
+    active_path: Option<PathBuf>,
+    active_sample_rate: u32,
+    active_channels: u16,
+}
+
+impl Default for CpalCaptureBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CpalCaptureBackend {
+    /// Backend with no stored device (system default), no output
+    /// path/directory, and no threads started yet (threads spawn
+    /// lazily on the first start call).
+    pub fn new() -> Self {
+        Self {
+            device_name: None,
+            take_output_path: None,
+            take_output_directory: None,
+            mode: CaptureMode::Idle,
+            capture_tx: None,
+            capture_handle: None,
+            writer_tx: None,
+            writer_handle: None,
+            writer_slot: Arc::new(Mutex::new(None)),
+            level: Arc::new(Mutex::new(0.0)),
+            stream_error_slot: Arc::new(Mutex::new(None)),
+            active_device: None,
+            active_path: None,
+            active_sample_rate: 0,
+            active_channels: 0,
+        }
+    }
+
+    /// Backend with a stored device selection (trimmed in the
+    /// [`VoiceoverPrefs::sanitized`] sense; blank / placeholder ->
+    /// system default).
+    pub fn with_device(device_name: impl Into<String>) -> Self {
+        let name = device_name.into();
+        let mut backend = Self::new();
+        backend.device_name = sanitized_device_name(Some(&name));
+        backend
+    }
+
+    /// Replace the stored device selection (`None` / blank /
+    /// placeholder = system default).
+    pub fn set_device_name(&mut self, device: Option<&str>) {
+        self.device_name = sanitized_device_name(device);
+    }
+
+    /// Set the exact take file for the next recording. This is how
+    /// the output path reaches the backend (the trait's
+    /// `start_recording` carries no path). Parent directories are
+    /// created at record start; an existing directory path is
+    /// treated as a directory (a numbered take file is allocated in
+    /// it). The take that `stop()` returns uses this path verbatim.
+    pub fn set_output_path(&mut self, path: impl Into<PathBuf>) {
+        self.take_output_path = Some(path.into());
+    }
+
+    /// Set the directory the next take file is allocated in
+    /// (`take_file_name(next_take_number(..), "wav")` under it).
+    /// Used only when no explicit file path is set.
+    pub fn set_output_directory(&mut self, directory: impl Into<PathBuf>) {
+        self.take_output_directory = Some(directory.into());
+    }
+
+    /// The explicitly configured take file, if any (see
+    /// [`Self::set_output_path`]).
+    pub fn output_path(&self) -> Option<&Path> {
+        self.take_output_path.as_deref()
+    }
+
+    /// Current smoothed RMS meter level (`0.0..=1.0`) fed by the
+    /// live stream; `0.0` while idle. This is the sampler the app
+    /// passes to the panel: `&|_| backend.monitor_level()`.
+    pub fn monitor_level(&self) -> f32 {
+        sanitize_mic_level(*lock_mutex(&self.level))
+    }
+
+    /// First stream error reported by the cpal callback since the
+    /// current start, if any. The app polls this once per frame and
+    /// dispatches `FailWith`/`cancel` on `Some` (the trait has no
+    /// error-push channel).
+    pub fn stream_error(&self) -> Option<String> {
+        lock_mutex(&self.stream_error_slot).clone()
+    }
+
+    pub fn is_monitoring(&self) -> bool {
+        self.mode == CaptureMode::Monitoring
+    }
+
+    pub fn is_recording(&self) -> bool {
+        self.mode == CaptureMode::Recording
+    }
+
+    /// Effective requested device for a trait start call: an
+    /// explicit `Some(..)` argument sanitizes on its own (blank /
+    /// placeholder = system default, stored name NOT consulted);
+    /// `None` uses the stored [`Self::device_name`].
+    fn effective_requested_device(&self, device: Option<&str>) -> Option<String> {
+        match device {
+            Some(value) => sanitized_device_name(Some(value)),
+            None => self.device_name.clone(),
+        }
+    }
+
+    /// Spawn the capture thread on first use (it then stays parked
+    /// across takes until the backend is dropped).
+    fn ensure_capture_thread(&mut self) -> Result<(), VoiceoverError> {
+        if self.capture_tx.is_some() {
+            return Ok(());
+        }
+        let (sender, receiver) = mpsc::channel::<CaptureCommand>();
+        let level = self.level.clone();
+        let writer_slot = self.writer_slot.clone();
+        let stream_error_slot = self.stream_error_slot.clone();
+        let handle = std::thread::spawn(move || {
+            run_capture_thread(receiver, level, writer_slot, stream_error_slot)
+        });
+        self.capture_tx = Some(sender);
+        self.capture_handle = Some(handle);
+        Ok(())
+    }
+
+    /// Ask the capture thread to build + play a stream and wait for
+    /// its verdict (device selection happens on that thread).
+    fn start_stream(
+        &mut self,
+        requested_device: Option<String>,
+    ) -> Result<CaptureStartedInfo, VoiceoverError> {
+        self.ensure_capture_thread()?;
+        let tx = self
+            .capture_tx
+            .clone()
+            .ok_or_else(|| VoiceoverError::Io("capture thread is unavailable".to_string()))?;
+        let (reply_tx, reply_rx) = mpsc::channel();
+        tx.send(CaptureCommand::Start {
+            requested_device,
+            reply: reply_tx,
+        })
+        .map_err(|_| VoiceoverError::Io("capture thread is unavailable".to_string()))?;
+        match reply_rx.recv() {
+            Ok(result) => result,
+            Err(_) => Err(VoiceoverError::Io(
+                "capture thread stopped unexpectedly".to_string(),
+            )),
+        }
+    }
+
+    /// Stop forwarding samples, drop our writer sender, and have the
+    /// capture thread drop the stream (acknowledged), so afterwards
+    /// no callback sender clone can exist. Safe in every mode.
+    fn stop_capture_stream(&mut self) {
+        *lock_mutex(&self.writer_slot) = None;
+        self.writer_tx = None;
+        if let Some(tx) = self.capture_tx.clone() {
+            let (reply_tx, reply_rx) = mpsc::channel();
+            if tx.send(CaptureCommand::StopStream { reply: reply_tx }).is_ok() {
+                let _ = reply_rx.recv();
+            }
+        }
+    }
+
+    /// Spawn the WAV writer for `path` and arm the callback slot so
+    /// subsequent blocks are forwarded to it.
+    fn open_wav_writer(&mut self, path: PathBuf, sample_rate: u32, channels: u16) {
+        let (tx, handle) = spawn_wav_writer(path, wav_spec_pcm16(sample_rate, channels));
+        *lock_mutex(&self.writer_slot) = Some(tx.clone());
+        self.writer_tx = Some(tx);
+        self.writer_handle = Some(handle);
+    }
+
+    /// Disarm the slot and join the writer thread, returning its
+    /// sample count. Callers must have stopped the stream first
+    /// (`stop_capture_stream`) so the writer's channel can drain.
+    fn finish_wav_writer(&mut self) -> Result<u64, String> {
+        *lock_mutex(&self.writer_slot) = None;
+        self.writer_tx = None;
+        match self.writer_handle.take() {
+            Some(handle) => handle
+                .join()
+                .unwrap_or_else(|_| Err("WAV writer thread panicked".to_string())),
+            None => Err("WAV writer thread is missing".to_string()),
+        }
+    }
+
+    /// Resolve where the next take goes (see the type docs):
+    /// explicit file path (existing directory = allocate inside),
+    /// else explicit directory, else
+    /// `<temp_dir>/openreel-voiceover`. Parent directories are
+    /// created here so writer-thread creation cannot fail on a
+    /// missing folder.
+    fn recording_output_path(&self) -> Result<PathBuf, VoiceoverError> {
+        if let Some(path) = &self.take_output_path {
+            if !path.as_os_str().is_empty() {
+                if path.is_dir() {
+                    return allocate_take_path(path);
+                }
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                }
+                return Ok(path.clone());
+            }
+        }
+        if let Some(directory) = &self.take_output_directory {
+            if !directory.as_os_str().is_empty() {
+                return allocate_take_path(directory);
+            }
+        }
+        allocate_take_path(&std::env::temp_dir().join("openreel-voiceover"))
+    }
+
+    /// Shared teardown for `stop`/`cancel`: stop the stream, join
+    /// the writer (its result is the caller's to use or discard),
+    /// and reset every per-take field. Returns the writer result
+    /// (`Err` when no writer was running).
+    fn teardown(&mut self) -> Result<u64, String> {
+        self.stop_capture_stream();
+        let written = self.finish_wav_writer();
+        self.mode = CaptureMode::Idle;
+        self.active_path = None;
+        self.active_device = None;
+        self.active_sample_rate = 0;
+        self.active_channels = 0;
+        *lock_mutex(&self.level) = 0.0;
+        written
+    }
+}
+
+impl Drop for CpalCaptureBackend {
+    /// Shut the capture thread down (dropping the stream) and join
+    /// both threads. Never panics; a recording in flight at drop
+    /// time is finalized by the writer join but its partial file is
+    /// left on disk (drop has no `Result` to report through --
+    /// callers that care call `cancel()` first).
+    fn drop(&mut self) {
+        *lock_mutex(&self.writer_slot) = None;
+        self.writer_tx = None;
+        if let Some(handle) = self.capture_handle.take() {
+            if let Some(tx) = self.capture_tx.take() {
+                let (reply_tx, reply_rx) = mpsc::channel();
+                if tx.send(CaptureCommand::Shutdown { reply: reply_tx }).is_ok() {
+                    let _ = reply_rx.recv();
+                }
+            }
+            let _ = handle.join();
+        }
+        // The writer's senders are all gone now (slot cleared, our
+        // tx dropped, and the stream -- hence the callback -- was
+        // dropped by the shutdown above when a capture thread
+        // existed; without one there can be no writer either).
+        if let Some(handle) = self.writer_handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl CaptureBackend for CpalCaptureBackend {
+    /// Open the device for level monitoring only: the stream runs,
+    /// samples are RMS-ed but discarded (no writer). From
+    /// `Recording`/`Monitoring` this is `InvalidTransition` (use
+    /// `stop`/`cancel` first -- a monitor request must never kill a
+    /// take in flight).
+    fn start_monitor(&mut self, device: Option<&str>) -> Result<(), VoiceoverError> {
+        if self.mode != CaptureMode::Idle {
+            return Err(VoiceoverError::InvalidTransition(format!(
+                "start_monitor called while capture is {:?}",
+                self.mode
+            )));
+        }
+        *lock_mutex(&self.level) = 0.0;
+        *lock_mutex(&self.stream_error_slot) = None;
+        *lock_mutex(&self.writer_slot) = None;
+        let requested = self.effective_requested_device(device);
+        let info = self.start_stream(requested)?;
+        self.active_device = info.device_name;
+        self.active_sample_rate = info.sample_rate;
+        self.active_channels = info.channels;
+        self.mode = CaptureMode::Monitoring;
+        Ok(())
+    }
+
+    /// Start capturing a take to WAV. From monitoring the live
+    /// stream is reused (writer armed, no gap) unless a different
+    /// named device is requested; from idle a stream is built
+    /// first and the writer armed on its reply (at most the first
+    /// callback buffer after `play` precedes the writer opening --
+    /// device build/play latency dominates that window). The file
+    /// path comes from the inherent output setters (see the type
+    /// docs); parent directories are created before any thread
+    /// starts.
+    fn start_recording(&mut self, device: Option<&str>) -> Result<(), VoiceoverError> {
+        if self.mode == CaptureMode::Recording {
+            return Err(VoiceoverError::InvalidTransition(
+                "start_recording called while already recording".to_string(),
+            ));
+        }
+        let requested = self.effective_requested_device(device);
+        if self.mode == CaptureMode::Monitoring {
+            let restart_for_device =
+                requested.is_some() && requested != self.active_device;
+            if !restart_for_device {
+                let path = self.recording_output_path()?;
+                let sample_rate = self.active_sample_rate;
+                let channels = self.active_channels;
+                self.open_wav_writer(path.clone(), sample_rate, channels);
+                self.active_path = Some(path);
+                self.mode = CaptureMode::Recording;
+                return Ok(());
+            }
+            // Different device explicitly requested: rebuild the
+            // stream on it (fall through to the idle path).
+            self.stop_capture_stream();
+            self.mode = CaptureMode::Idle;
+            self.active_device = None;
+            self.active_sample_rate = 0;
+            self.active_channels = 0;
+        }
+        let path = self.recording_output_path()?;
+        *lock_mutex(&self.stream_error_slot) = None;
+        let info = self.start_stream(requested)?;
+        self.open_wav_writer(path.clone(), info.sample_rate, info.channels);
+        self.active_path = Some(path);
+        self.active_device = info.device_name;
+        self.active_sample_rate = info.sample_rate;
+        self.active_channels = info.channels;
+        self.mode = CaptureMode::Recording;
+        Ok(())
+    }
+
+    /// Finalize the take: stop the stream, join the WAV writer
+    /// (header finalized), and return the finished take with
+    /// duration = written frames / sample rate (frames counted in
+    /// samples, never wall-clock). Zero frames is an `Io` failure
+    /// and the empty file is deleted. While merely monitoring this
+    /// releases the stream and returns `InvalidTransition`; while
+    /// idle it is `InvalidTransition` with nothing released.
+    fn stop(&mut self) -> Result<RecordedTake, VoiceoverError> {
+        match self.mode {
+            CaptureMode::Idle => Err(VoiceoverError::InvalidTransition(
+                "stop called with no active capture".to_string(),
+            )),
+            CaptureMode::Monitoring => {
+                let _ = self.teardown();
+                Err(VoiceoverError::InvalidTransition(
+                    "stop called while only monitoring; no take was recorded".to_string(),
+                ))
+            }
+            CaptureMode::Recording => {
+                let path = self.active_path.clone();
+                let device = self.active_device.clone();
+                let denominator =
+                    u64::from(self.active_sample_rate) * u64::from(self.active_channels);
+                let written = self.teardown();
+                match written {
+                    Err(message) => {
+                        if let Some(path) = &path {
+                            let _ = std::fs::remove_file(path);
+                        }
+                        Err(VoiceoverError::Io(message))
+                    }
+                    Ok(samples) => {
+                        if samples == 0 || denominator == 0 {
+                            if let Some(path) = &path {
+                                let _ = std::fs::remove_file(path);
+                            }
+                            return Err(VoiceoverError::Io(EMPTY_TAKE_ERROR.to_string()));
+                        }
+                        match path {
+                            Some(path) => Ok(RecordedTake::new(
+                                path.display().to_string(),
+                                samples as f64 / denominator as f64,
+                                device,
+                            )),
+                            None => Err(VoiceoverError::Io(NO_OUTPUT_PATH_ERROR.to_string())),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Discard any in-progress capture: stop the stream, join the
+    /// writer, and delete the partial WAV (best-effort). Monitoring
+    /// and idle are a clean no-op release; never panics.
+    fn cancel(&mut self) {
+        let partial = if self.mode == CaptureMode::Recording {
+            self.active_path.clone()
+        } else {
+            None
+        };
+        let _ = self.teardown();
+        *lock_mutex(&self.stream_error_slot) = None;
+        if let Some(path) = partial {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// Enumerate input devices via the default host, marking the
+    /// true system default. No audio host at all ->
+    /// `DeviceUnavailable`; a failed device list -> `Io`; an empty
+    /// list is `Ok(vec![])` (the trait's contract -- `NoDevice`
+    /// surfaces at start time, and devices whose names cannot be
+    /// read are skipped rather than failing the whole list).
+    fn enumerate_devices(&self) -> Result<Vec<CaptureDevice>, VoiceoverError> {
+        if cpal::available_hosts().is_empty() {
+            return Err(VoiceoverError::DeviceUnavailable(
+                "no audio host is available on this platform".to_string(),
+            ));
+        }
+        let host = cpal::default_host();
+        let default_name = host
+            .default_input_device()
+            .and_then(|device| device.name().ok())
+            .and_then(|name| trimmed_nonempty(&name));
+        match host.input_devices() {
+            Ok(iter) => {
+                let mut devices = Vec::new();
+                for device in iter {
+                    if let Ok(name) = device.name() {
+                        if let Some(trimmed) = trimmed_nonempty(&name) {
+                            let is_default =
+                                default_name.as_deref() == Some(trimmed.as_str());
+                            devices.push(CaptureDevice::new(trimmed, is_default));
+                        }
+                    }
+                }
+                Ok(devices)
+            }
+            Err(error) => Err(VoiceoverError::Io(error.to_string())),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // State + events + pure transitions
 // ---------------------------------------------------------------------------
 
@@ -1563,7 +2637,8 @@ pub fn silence_mic_level(_elapsed_sec: f64) -> f32 {
 /// clamped to `0.0..=1.0`. It bobs like speech for the first seconds
 /// and decays toward silence, which makes meter animation obvious in
 /// screenshots/dev builds. Negative or non-finite `elapsed_sec` counts
-/// as `0`. Delete/replace with the cpal RMS sampler when capture lands.
+/// as `0`. The real sampler is [`CpalCaptureBackend::monitor_level`]
+/// (app wiring is the integrator wave; this fake stays for UI dev).
 pub fn fake_mic_level(elapsed_sec: f64) -> f32 {
     let t = sanitize_seconds(elapsed_sec);
     let oscillation = 0.6 + 0.4 * (std::f64::consts::TAU * 1.3 * t).sin();
@@ -4159,5 +5234,251 @@ mod tests {
         assert_eq!(panel.observe_playhead(f64::NAN), None, "non-finite ignored");
         // Observing never drives the lifecycle state machine.
         assert!(panel.is_idle());
+    }
+
+    // --- T1046: CpalCaptureBackend pure helpers (no hardware) ------------
+
+    #[test]
+    fn resolve_device_name_exact_trim_and_fallbacks() {
+        let available = vec![
+            "  USB Mic  ".to_string(),
+            "Built-in Mic".to_string(),
+        ];
+        // Exact match wins, trimmed on both sides.
+        assert_eq!(
+            resolve_device_name(Some("USB Mic"), &available, Some("Built-in Mic")),
+            Some("USB Mic".to_string())
+        );
+        assert_eq!(
+            resolve_device_name(Some("  USB Mic  "), &available, Some("Built-in Mic")),
+            Some("USB Mic".to_string()),
+            "requested name is trimmed before matching"
+        );
+        // Requested device vanished -> system-default retry (research
+        // section 7), even when the default is absent from the list.
+        assert_eq!(
+            resolve_device_name(Some("Gone Mic"), &available, Some("Built-in Mic")),
+            Some("Built-in Mic".to_string())
+        );
+        assert_eq!(
+            resolve_device_name(Some("Gone Mic"), &[], Some("Built-in Mic")),
+            Some("Built-in Mic".to_string())
+        );
+        // No request / blank / the panel placeholder -> default.
+        for requested in [None, Some(""), Some("   "), Some(DEFAULT_DEVICE_NAME)] {
+            assert_eq!(
+                resolve_device_name(requested, &available, Some("Built-in Mic")),
+                Some("Built-in Mic".to_string()),
+                "requested {requested:?} means system default"
+            );
+        }
+        // Default is trimmed too.
+        assert_eq!(
+            resolve_device_name(None, &available, Some("  Built-in Mic ")),
+            Some("Built-in Mic".to_string())
+        );
+        // No default known -> first usable enumerated device.
+        assert_eq!(
+            resolve_device_name(Some("Gone Mic"), &available, None),
+            Some("USB Mic".to_string()),
+            "unlabelled fallback is the first available (trimmed)"
+        );
+        assert_eq!(
+            resolve_device_name(None, &["".to_string(), " USB ".to_string()], None),
+            Some("USB".to_string()),
+            "blank available entries are skipped"
+        );
+        // Nothing usable anywhere -> None (caller falls back/errors).
+        assert_eq!(resolve_device_name(None, &[], None), None);
+        assert_eq!(resolve_device_name(Some("Gone"), &[], None), None);
+        assert_eq!(
+            resolve_device_name(None, &["  ".to_string()], Some("   ")),
+            None
+        );
+    }
+
+    #[test]
+    fn sample_conversions_cover_formats_and_edges() {
+        // f32 -> PCM16: symmetric full scale, saturation, NaN->silence.
+        assert_eq!(f32_to_i16_pcm(0.0), 0);
+        assert_eq!(f32_to_i16_pcm(1.0), 32767);
+        assert_eq!(f32_to_i16_pcm(-1.0), -32767);
+        assert_eq!(f32_to_i16_pcm(0.5), 16384);
+        assert_eq!(f32_to_i16_pcm(-0.5), -16384);
+        assert_eq!(f32_to_i16_pcm(0.25), 8192);
+        assert_eq!(f32_to_i16_pcm(2.0), 32767, "over-range saturates");
+        assert_eq!(f32_to_i16_pcm(-2.0), -32767);
+        assert_eq!(f32_to_i16_pcm(f32::NAN), 0);
+        assert_eq!(f32_to_i16_pcm(f32::INFINITY), 32767);
+        assert_eq!(f32_to_i16_pcm(f32::NEG_INFINITY), -32767);
+
+        // i16 is exact in both directions.
+        assert_eq!(32767i16.to_normalized_f32(), 32767.0 / 32768.0);
+        assert_eq!((-32768i16).to_normalized_f32(), -1.0);
+        assert_eq!((-32768i16).to_i16_pcm(), -32768);
+        assert_eq!(12345i16.to_i16_pcm(), 12345);
+
+        // Unsigned formats re-centre on their origin.
+        assert_eq!(32768u16.to_normalized_f32(), 0.0);
+        assert_eq!(32768u16.to_i16_pcm(), 0);
+        assert_eq!(65535u16.to_i16_pcm(), 32767);
+        assert_eq!(0u16.to_i16_pcm(), -32768);
+        assert_eq!(128u8.to_normalized_f32(), 0.0);
+        assert_eq!(255u8.to_i16_pcm(), 127 << 8);
+        assert_eq!(0u8.to_i16_pcm(), -32768);
+        assert_eq!(0u32.to_i16_pcm(), -32768);
+        assert_eq!((1u32 << 31).to_i16_pcm(), 0);
+        assert_eq!((u32::MAX).to_i16_pcm(), 32767);
+        assert_eq!(0u64.to_i16_pcm(), -32768);
+        assert_eq!((1u64 << 63).to_i16_pcm(), 0);
+        assert_eq!((u64::MAX).to_i16_pcm(), 32767);
+
+        // Signed integers: full-scale maps to full-scale.
+        assert_eq!((-128i8).to_normalized_f32(), -1.0);
+        assert_eq!((-128i8).to_i16_pcm(), -32768);
+        assert_eq!(127i8.to_i16_pcm(), 127 << 8);
+        assert_eq!((i32::MAX).to_i16_pcm(), 32767);
+        assert_eq!((i32::MIN).to_i16_pcm(), -32768);
+        assert!(((i32::MAX).to_normalized_f32() - 1.0).abs() < 1e-6);
+        assert_eq!((i64::MAX).to_i16_pcm(), 32767);
+        assert_eq!((i64::MIN).to_i16_pcm(), -32768);
+
+        // Floats normalize/clamp (NaN -> silence, >1 saturates).
+        assert_eq!(0.5f32.to_normalized_f32(), 0.5);
+        assert_eq!(2.0f32.to_normalized_f32(), 1.0);
+        assert_eq!((f32::NAN).to_normalized_f32(), 0.0);
+        assert_eq!(0.5f64.to_i16_pcm(), 16384);
+        assert_eq!((f64::NAN).to_i16_pcm(), 0);
+    }
+
+    #[test]
+    fn rms_level_and_smoothing_goldens() {
+        assert_eq!(rms_level_f32(&[]), 0.0);
+        assert_eq!(rms_level_f32(&[0.0, 0.0]), 0.0);
+        assert_eq!(rms_level_f32(&[1.0, 1.0]), 1.0);
+        assert_eq!(rms_level_f32(&[0.5, -0.5]), 0.5);
+        assert_eq!(rms_level_f32(&[3.0]), 1.0, "samples clamp before RMS");
+        assert_eq!(rms_level_f32(&[f32::NAN]), 0.0);
+        let mixed = rms_level_f32(&[1.0, 0.0]);
+        assert!((mixed - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6, "{mixed}");
+
+        // Instant attack, 0.85/block release.
+        assert_eq!(smoothed_meter_level(0.0, 0.5), 0.5);
+        assert_eq!(smoothed_meter_level(0.8, 0.9), 0.9);
+        let released = smoothed_meter_level(0.8, 0.1);
+        assert!((released - 0.68).abs() < 1e-6, "0.8 * 0.85 = 0.68, got {released}");
+        assert_eq!(smoothed_meter_level(f32::NAN, 0.25), 0.25);
+        assert_eq!(smoothed_meter_level(0.5, f32::NAN), 0.425);
+    }
+
+    #[test]
+    fn wav_writer_thread_writes_synthetic_pcm16() {
+        // Hardware-free: feed the writer thread synthetic blocks and
+        // read the file back through hound (the same reader shape the
+        // track-placement probe uses).
+        let path = std::env::temp_dir().join(format!(
+            "openreel-cpal-writer-test-{}.wav",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let (tx, handle) = spawn_wav_writer(path.clone(), wav_spec_pcm16(8000, 2));
+        tx.send(vec![0, 1000]).expect("writer alive");
+        tx.send(vec![-1000, 32767]).expect("writer alive");
+        drop(tx);
+        let written = handle
+            .join()
+            .expect("writer thread panicked")
+            .expect("writer failed");
+        assert_eq!(written, 4, "interleaved samples written");
+
+        let mut reader = hound::WavReader::open(&path).expect("read back written wav");
+        let spec = reader.spec();
+        assert_eq!(spec.channels, 2);
+        assert_eq!(spec.sample_rate, 8000);
+        assert_eq!(spec.bits_per_sample, 16);
+        assert_eq!(spec.sample_format, hound::SampleFormat::Int);
+        assert_eq!(reader.duration(), 2, "frames = samples / channels");
+        let samples: Vec<i16> = reader
+            .samples::<i16>()
+            .map(|sample| sample.expect("sample decodes"))
+            .collect();
+        assert_eq!(samples, vec![0, 1000, -1000, 32767]);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cpal_backend_construction_and_idle_guards_without_hardware() {
+        fn assert_send<T: Send>() {}
+        assert_send::<CpalCaptureBackend>();
+
+        let mut backend = CpalCaptureBackend::new();
+        assert_eq!(backend.device_name, None);
+        assert_eq!(backend.output_path(), None);
+        assert_eq!(backend.monitor_level(), 0.0);
+        assert_eq!(backend.stream_error(), None);
+        assert!(!backend.is_monitoring() && !backend.is_recording());
+        // Idle stop is a typed misuse error; idle cancel is a no-op.
+        assert_eq!(
+            backend.stop(),
+            Err(VoiceoverError::InvalidTransition(
+                "stop called with no active capture".to_string()
+            ))
+        );
+        backend.cancel();
+        assert_eq!(backend.monitor_level(), 0.0);
+
+        // Stored device sanitizes like the panel prefs (trim; blank
+        // and the default placeholder both mean system default).
+        assert_eq!(
+            CpalCaptureBackend::with_device("  USB Mic ").device_name.as_deref(),
+            Some("USB Mic")
+        );
+        for blank in ["", "   ", DEFAULT_DEVICE_NAME] {
+            assert_eq!(
+                CpalCaptureBackend::with_device(blank).device_name,
+                None,
+                "{blank:?} means system default"
+            );
+        }
+        backend.set_device_name(Some("  Headset "));
+        assert_eq!(backend.device_name.as_deref(), Some("Headset"));
+        backend.set_device_name(None);
+        assert_eq!(backend.device_name, None);
+
+        // Output path conveyance round-trips (trait carries none).
+        backend.set_output_path("takes/take-1.wav");
+        assert_eq!(backend.output_path(), Some(Path::new("takes/take-1.wav")));
+        backend.set_output_directory("takes");
+        assert_eq!(backend.output_path(), Some(Path::new("takes/take-1.wav")));
+
+        // Object-safe through the trait object, hardware untouched.
+        let mut boxed: Box<dyn CaptureBackend> =
+            Box::new(CpalCaptureBackend::with_device("USB Mic"));
+        assert_eq!(
+            boxed.stop(),
+            Err(VoiceoverError::InvalidTransition(
+                "stop called with no active capture".to_string()
+            ))
+        );
+        boxed.cancel();
+    }
+
+    #[test]
+    #[ignore = "needs a microphone: manual verification only (MIGRATION 3.9.1 I+G); CI runners have no mic"]
+    fn cpal_backend_hardware_smoke_manual_only() {
+        // Enumeration must never panic; on runner-grade "no mic"
+        // outcomes anything but a typed miss is a bug.
+        let mut backend = CpalCaptureBackend::new();
+        match backend.enumerate_devices() {
+            Ok(_devices) => {}
+            Err(
+                VoiceoverError::NoDevice
+                | VoiceoverError::Io(_)
+                | VoiceoverError::DeviceUnavailable(_),
+            ) => {}
+            Err(other) => panic!("unexpected enumeration error: {other:?}"),
+        }
+        backend.cancel();
+        assert_eq!(backend.monitor_level(), 0.0);
     }
 }

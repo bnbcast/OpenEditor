@@ -15,7 +15,9 @@
 //! [`duplicate_selected`], [`linked_indices`],
 //! [`ripple_delete_at`], [`ripple_delete_selected`], [`ripple_trim_clip`],
 //! [`roll_edit`], [`slide_clip`], [`slip_clip`]/[`SlipState`],
-//! [`keyboard_nudge_delta_sec`], [`nudged_start_sec`],
+//! [`keyboard_nudge_delta_sec`], [`keyboard_alt_nudge_delta_sec`],
+//! [`cycled_selection`]/[`keyboard_selection_cycle_target`],
+//! [`snap_toggle_requested`], [`nudged_start_sec`],
 //! [`nudge_selected_by_keyboard`],
 //! [`find_clips`]/[`FindState`],
 //! [`format_timecode`], [`choose_tick_step_sec`], [`visible_time_range`],
@@ -104,17 +106,40 @@
 //!   neighbouring clip on the same track). `Delete` deletes the
 //!   selection, `Shift+Delete` ripple-deletes it (closing the gap),
 //!   `Ctrl`/`Cmd+D` duplicates it and `Ctrl`/`Cmd+B` splits at the
-//!   playhead, each only while the timeline canvas is hovered or
-//!   focused and no text field wants keyboard input. Modifiers are
+//!   playhead, each only while the timeline is hovered or any
+//!   timeline widget (canvas, a clip, the ruler, a track header) is
+//!   focused ([`timeline_keys_allowed`]) and no text field wants
+//!   keyboard input. Modifiers are
 //!   exact (T749): `Alt`/`Ctrl`/`Cmd`+`Delete`, and `Shift`/`Alt` on
 //!   the `Ctrl`/`Cmd+D`/`B` chords, are no-ops rather than falling
-//!   through to the plain actions. Keyboard move (T900, A11Y P1#2):
-//!   plain `Left`/`Right` nudges the selected clip by one frame
+//!   through to the plain actions. Keyboard move (T900, A11Y P1#2;
+//!   Alt rewire T1044, KEYBOARD-OPS-DESIGN Phase 1):
+//!   `Alt+Left`/`Right` nudges the selected clip by one frame
 //!   (`1/fps`, fps sanitized with a 30 fps fallback; the widget has no
-//!   fps field yet, so it passes [`crate::transport::DEFAULT_FPS`]),
-//!   `Shift+Left`/`Right` by one second (transport-seek parity), and
-//!   `Alt`/`Ctrl`/`Cmd` with either arrow is a no-op (see
-//!   [`keyboard_nudge_delta_sec`]). A nudge is discrete (no drag), so
+//!   fps field yet, so it passes [`crate::transport::DEFAULT_FPS`])
+//!   and `Alt+Shift+Left`/`Right` by one second (see
+//!   [`keyboard_alt_nudge_delta_sec`]). The Alt path is tried first
+//!   when `Alt` is held: transport never consumes Alt chords, so it
+//!   reaches the widget whether the canvas itself is focused/hovered
+//!   or a clip/ruler/header is. Without `Alt`, the original T900 rows
+//!   still apply (see [`keyboard_nudge_delta_sec`]): plain
+//!   `Left`/`Right` by one frame, `Shift+Left`/`Right` by one second
+//!   (transport-seek parity) — those reach the widget only when
+//!   transport yields them (T962: a non-canvas timeline widget holds
+//!   focus). `Ctrl`/`Cmd` with either arrow is a no-op on both paths.
+//!   Selection cycling (Phase 1): plain `[`/`]` select the
+//!   previous/next clip by slice index, clamped at the first/last
+//!   clip (no wrap; from no selection `]` selects the first clip and
+//!   `[` the last — see [`cycled_selection`] /
+//!   [`keyboard_selection_cycle_target`]); the new selection is
+//!   written to [`TimelineState::selected`] like a click-select, so
+//!   `outcome.selected`/`selection_changed` report it the same frame.
+//!   Plain `N` toggles [`TimelineState::snap_enabled`] (see
+//!   [`snap_toggle_requested`]); `Shift+N`/`Alt+N`/`Ctrl`/`Cmd+N` are
+//!   no-ops (exact modifiers — `Shift+N` is reserved for the deferred
+//!   roll tool mode). Tool modes (`R`/`Y`/`U` …) are the stateful
+//!   mode system of Phase 3 and are intentionally not bound here. A
+//!   nudge is discrete (no drag), so
 //!   it reports the same [`ClipMove`] as both `preview_move` and
 //!   `moved_clip` in one frame: the slice/`Vec` variants apply it once
 //!   via `apply_move_and_trim` (idempotent), readonly callers apply
@@ -810,10 +835,10 @@ pub struct TimelineState {
     /// [`snap_start_sec`]). Defaults to `true`; when `false`, drags
     /// use a zero snap threshold (see
     /// [`TimelineState::snap_threshold_sec`]) so clips move freely,
-    /// subject only to clamping. There is no built-in toolbar/header
-    /// in [`timeline_ui_readonly`] to flip this — a caller that wants
-    /// a toggle sets it in its own panel chrome, like the zoom slider
-    /// described above.
+    /// subject only to clamping. Plain `N` while the timeline keys
+    /// are active flips this in the widget (see
+    /// [`snap_toggle_requested`]); a caller may also set it directly
+    /// in its own panel chrome, like the zoom slider described above.
     pub snap_enabled: bool,
     /// Timeline markers painted on the ruler as diamonds at their
     /// [`crate::markers::MarkerView::time_sec`] (see [`marker_x`]),
@@ -1257,6 +1282,20 @@ pub fn apply_clip_context_action(
     }
 }
 
+/// Pure gate for the timeline editing + nudge keys (T1039,
+/// A11Y-AUDIT §1.1): keys are allowed while the canvas is hovered
+/// *or* any timeline widget holds focus (`any_focused` is the OR of
+/// the canvas, clip, ruler and track-header responses' `has_focus()`
+/// — every one of them is a `Sense::click_and_drag`/`click` widget),
+/// and never while a text field wants keyboard input (`wants_text`,
+/// so `Delete`/arrows still edit text elsewhere). Before T1039 the
+/// gate was `canvas.hovered() || canvas.has_focus()` only, so
+/// Tab-focusing a clip/ruler/header (T962) without the pointer over
+/// the canvas left the keys dead. Pure.
+pub(crate) fn timeline_keys_allowed(hovered: bool, any_focused: bool, wants_text: bool) -> bool {
+    (hovered || any_focused) && !wants_text
+}
+
 /// Pure exact-modifier dispatch for the canvas editing keys (T749,
 /// web parity T744 §P0 rows #27–29/#57): set at most one request flag
 /// on `outcome` from the raw key presses + modifier state.
@@ -1280,8 +1319,9 @@ pub fn apply_clip_context_action(
 /// `has_selection` (`state.selected.is_some()`); split does not.
 /// Priority when several keys land in one frame is unchanged:
 /// delete-or-ripple > duplicate > split. The caller keeps the
-/// hover/focus + `wants_keyboard_input` gate and `key_pressed`
-/// (repeat) semantics; this helper only sees the resulting booleans.
+/// [`timeline_keys_allowed`] hover/any-widget-focus +
+/// `wants_keyboard_input` gate and `key_pressed` (repeat)
+/// semantics; this helper only sees the resulting booleans.
 fn apply_timeline_editing_key_presses(
     delete_pressed: bool,
     d_pressed: bool,
@@ -1342,7 +1382,11 @@ fn keyboard_nudge_frame_sec(fps: f64) -> f32 {
 /// | either | `Alt` and/or `Ctrl`/`Cmd` (`cmd`), any `Shift` | — (no-op) |
 /// | both arrows, or neither | any | — (no-op) |
 ///
-/// `fps` is sanitized by `sanitized_nudge_fps` (finite `> 0` kept,
+/// In the widget this helper is now the non-`Alt` fallback: when
+/// `Alt` is held, [`keyboard_alt_nudge_delta_sec`] is tried first
+/// (T1044) and this helper's `Alt` no-op row is what keeps the two
+/// paths from ever both answering one chord. `fps` is sanitized by
+/// `sanitized_nudge_fps` (finite `> 0` kept,
 /// else 30 fps); only the plain-arrow row reads it. Key repeat is the
 /// caller's concern, exactly as for the editing keys: this helper
 /// sees the `key_pressed` booleans, so a held arrow (repeat events
@@ -1364,6 +1408,132 @@ pub fn keyboard_nudge_delta_sec(
     } else {
         Some(direction * keyboard_nudge_frame_sec(fps))
     }
+}
+
+/// Pure exact-modifier dispatch for the `Alt` keyboard-nudge keys
+/// (T1044, KEYBOARD-OPS-DESIGN Phase 1 row F5, Select-mode move — the
+/// tool-mode system that would reinterpret this delta per mode is
+/// Phase 3 and not bound here): the signed delta in seconds for one
+/// `Alt+Left`/`Alt+Right` press, or `None` for no nudge. Additive to
+/// (and independent of) [`keyboard_nudge_delta_sec`], whose T900
+/// signature/tests are unchanged; the parameter order mirrors it
+/// (`cmd` is again the caller-collapsed
+/// `ctrl || command || mac_cmd`).
+///
+/// | Key | Modifiers | Delta |
+/// |---|---|---|
+/// | `Left`/`Right` | `Alt` only | `-/+ 1/fps` (one frame) |
+/// | `Left`/`Right` | `Alt+Shift` | `-1.0`/`+1.0` s |
+/// | either | no `Alt`, or `Ctrl`/`Cmd` (`cmd`), any `Shift` | — (no-op) |
+/// | both arrows, or neither | any | — (no-op) |
+///
+/// Precedence: the widget tries this helper *first* whenever `Alt` is
+/// held and only falls back to [`keyboard_nudge_delta_sec`] without
+/// it. That ordering is safe in both directions — this helper returns
+/// `None` without `Alt` and the T900 helper returns `None` with it,
+/// so exactly one path can answer a given chord. It exists because
+/// transport's shortcuts consume plain/Shift arrows before this
+/// widget draws (yielded only per T962) but deliberately leave every
+/// `Alt` chord unconsumed, so an `Alt` nudge lands while the timeline
+/// keys are active (hovered or any timeline widget focused, T1039)
+/// regardless of which timeline widget holds focus. `fps` handling
+/// (sanitized, 30 fps fallback; only the frame row reads it) is
+/// identical to the T900 helper's. Key repeat is the caller's
+/// concern, as there.
+pub fn keyboard_alt_nudge_delta_sec(
+    key_left: bool,
+    key_right: bool,
+    shift: bool,
+    alt: bool,
+    cmd: bool,
+    fps: f64,
+) -> Option<f32> {
+    if !alt || cmd || key_left == key_right {
+        return None;
+    }
+    let direction = if key_right { 1.0 } else { -1.0 };
+    if shift {
+        Some(direction)
+    } else {
+        Some(direction * keyboard_nudge_frame_sec(fps))
+    }
+}
+
+/// Selection-cycling index math (T1044, KEYBOARD-OPS-DESIGN Phase 1
+/// row F2, as scoped for this change): the slice index selected by
+/// stepping `next` (or previous) from `selected` in a timeline of
+/// `clip_count` clips, or `None` when there are no clips.
+///
+/// Semantics — deliberately simpler than the design doc's temporal/
+/// wrap/seek sketch, and pinned by tests:
+///
+/// - **By slice index**, not temporal order: `next` is `index + 1`,
+///   previous is `index - 1` (callers keep the slice ordering stable
+///   while a selection is active, per the module docs).
+/// - **Clamp, no wrap**: stepping past the first/last clip stays on
+///   that clip (`Some(selected)` unchanged), so `selection_changed`
+///   (an end-of-frame diff of [`TimelineState::selected`]) stays
+///   `false` at the boundary.
+/// - **From no selection**: `next` selects the first clip (`Some(0)`),
+///   previous selects the last (`Some(clip_count - 1)`).
+/// - A **stale** `selected` (`>= clip_count`) reads as no selection
+///   (the widget prunes it at frame start; the pure helper defines
+///   the same reading rather than stepping from out of range).
+///
+/// Pure; modifiers are [`keyboard_selection_cycle_target`]'s concern.
+pub fn cycled_selection(selected: Option<usize>, clip_count: usize, next: bool) -> Option<usize> {
+    if clip_count == 0 {
+        return None;
+    }
+    match selected.filter(|index| *index < clip_count) {
+        None => Some(if next { 0 } else { clip_count - 1 }),
+        Some(index) => Some(if next {
+            index.saturating_add(1).min(clip_count - 1)
+        } else {
+            index.saturating_sub(1)
+        }),
+    }
+}
+
+/// Pure exact-modifier dispatch for the selection-cycling keys
+/// (T1044): the target index for one plain `[` (previous) / `]`
+/// (next) press — `Key::OpenBracket` / `Key::CloseBracket` in egui
+/// 0.29 — over [`cycled_selection`], or `None` for no cycling.
+///
+/// Exact modifiers (the T749 rule): only a *plain* bracket press
+/// (no `Shift`/`Alt`/`Ctrl`/`Cmd`-collapsed `cmd`) cycles; any
+/// modifier, both brackets at once, or neither bracket is a no-op,
+/// as is an empty clip list. At a clamp boundary the target is
+/// `Some(selected)` unchanged (see [`cycled_selection`]): the widget
+/// still assigns it via [`TimelineState::select_clip`] (mirroring
+/// click-select), and the end-of-frame diff leaves
+/// `selection_changed` `false`. `cmd` is the caller-collapsed
+/// `ctrl || command || mac_cmd`, as for the other dispatch helpers.
+/// Pure.
+pub fn keyboard_selection_cycle_target(
+    bracket_left: bool,
+    bracket_right: bool,
+    shift: bool,
+    alt: bool,
+    cmd: bool,
+    selected: Option<usize>,
+    clip_count: usize,
+) -> Option<usize> {
+    if shift || alt || cmd || bracket_left == bracket_right {
+        return None;
+    }
+    cycled_selection(selected, clip_count, bracket_right)
+}
+
+/// Pure exact-modifier predicate for the snap-toggle key (T1044,
+/// KEYBOARD-OPS-DESIGN Phase 1 row M6): `true` only for a plain
+/// `N` press (no `Shift`/`Alt`/`Ctrl`/`Cmd`-collapsed `cmd`), which
+/// the widget applies by flipping
+/// [`TimelineState::snap_enabled`]. `Shift+N` is a no-op here — it
+/// is reserved for the deferred roll tool mode (Phase 3) — as are
+/// the other modified chords. Pure.
+pub fn snap_toggle_requested(n_pressed: bool, shift: bool, alt: bool, cmd: bool) -> bool {
+    n_pressed && !shift && !alt && !cmd
 }
 
 /// New start after nudging `start_sec` by `delta_sec`, mirroring
@@ -3648,8 +3818,10 @@ pub fn timeline_ui_readonly(
         // `Sense::click_and_drag()` (not `hover()`) makes the canvas
         // focusable (`focusable: true` in egui 0.29), so keyboard users
         // can Tab to it — or click empty canvas — and then use the
-        // editing keys gated on `hovered() || has_focus()` below
-        // without keeping the pointer over the canvas. Inner widgets
+        // editing keys (gated via [`timeline_keys_allowed`] below:
+        // canvas hovered, or the canvas/a clip/the ruler/a header
+        // focused) without keeping the pointer over the canvas.
+        // Inner widgets
         // (track headers, clips, ruler) are interacted *after* this
         // allocation, so in egui's hit-test they are on top and keep
         // winning their own click/drag rects; the canvas only reports
@@ -3671,6 +3843,13 @@ pub fn timeline_ui_readonly(
         if canvas_response.clicked() {
             canvas_response.request_focus();
         }
+        // T1039: widened editing-key gate — any focusable timeline
+        // widget holding focus counts, not just the canvas. Seeded
+        // from the canvas here (after `request_focus` above) and
+        // OR-ed with each clip/header/ruler response's `has_focus()`
+        // at its creation site below, then fed to
+        // [`timeline_keys_allowed`] at the key gate.
+        let mut any_timeline_widget_focused = canvas_response.has_focus();
         // Time zero (the x origin for ruler ticks, track rows, clips
         // and the playhead alike) starts right of the track-header
         // gutter; the strip above the gutter is the header corner.
@@ -3724,6 +3903,9 @@ pub fn timeline_ui_readonly(
                     Id::new(("timeline.track_header", track, button.index())),
                     Sense::click(),
                 );
+                if header_response.has_focus() {
+                    any_timeline_widget_focused = true;
+                }
                 let pressed = header_response.clicked();
                 header_response.on_hover_text(button.tooltip());
                 if pressed {
@@ -3769,6 +3951,9 @@ pub fn timeline_ui_readonly(
                 Id::new(("timeline.clip", index)),
                 Sense::click_and_drag(),
             );
+            if response.has_focus() {
+                any_timeline_widget_focused = true;
+            }
 
             // Selection goes through the linked-aware entry point
             // (`select_clip` sets the primary clip; `linked_indices`
@@ -3824,7 +4009,14 @@ pub fn timeline_ui_readonly(
                 .is_some() && state.drag.map(|drag| drag.clip_index) == Some(index);
             if dragging_this && response.dragged() {
                 if let Some(sec) = pointer_sec(ui) {
-                    let drag = state.drag.expect("checked is_some above");
+                    // T1039 (PANIC-WATCHLIST-TRIAGE item 2): graceful
+                    // instead of `expect` — `ClipDrag` is `Copy`, so
+                    // this snapshots it and the arms below may still
+                    // write back via `state.drag.as_mut()`. If a
+                    // future refactor clears the drag between the
+                    // `dragging_this` guard and here, skipping this
+                    // clip this frame is correct (drag already gone).
+                    let Some(drag) = state.drag else { continue };
                     let original_end_sec =
                         drag.original_start_sec + drag.original_duration_sec;
                     let delta_sec = sec - drag.grab_pointer_sec;
@@ -3891,31 +4083,37 @@ pub fn timeline_ui_readonly(
                 }
             }
             if dragging_this && response.drag_stopped() {
-                let finished = state.drag.take().expect("checked is_some above");
-                match finished.mode {
-                    DragMode::Move => {
-                        let start_sec = outcome
-                            .preview_move
-                            .filter(|mv| mv.clip_index == index)
-                            .map(|mv| mv.start_sec)
-                            .unwrap_or(finished.preview_start_sec);
-                        outcome.moved_clip = Some(ClipMove {
-                            clip_index: index,
-                            start_sec,
-                        });
-                        paint_ranges[index] = Some((start_sec, finished.original_duration_sec));
-                    }
-                    DragMode::TrimLeft | DragMode::TrimRight => {
-                        let trim = outcome
-                            .preview_trim
-                            .filter(|trim| trim.clip_index == index)
-                            .unwrap_or(ClipTrim {
+                // T1039 (PANIC-WATCHLIST-TRIAGE item 2): graceful
+                // `take()` instead of `expect` — if a future refactor
+                // clears the drag between the guard and here, there
+                // is simply no finished drag to report this frame.
+                if let Some(finished) = state.drag.take() {
+                    match finished.mode {
+                        DragMode::Move => {
+                            let start_sec = outcome
+                                .preview_move
+                                .filter(|mv| mv.clip_index == index)
+                                .map(|mv| mv.start_sec)
+                                .unwrap_or(finished.preview_start_sec);
+                            outcome.moved_clip = Some(ClipMove {
                                 clip_index: index,
-                                start_sec: finished.preview_start_sec,
-                                duration_sec: finished.preview_duration_sec,
+                                start_sec,
                             });
-                        outcome.trimmed_clip = Some(trim);
-                        paint_ranges[index] = Some((trim.start_sec, trim.duration_sec));
+                            paint_ranges[index] =
+                                Some((start_sec, finished.original_duration_sec));
+                        }
+                        DragMode::TrimLeft | DragMode::TrimRight => {
+                            let trim = outcome
+                                .preview_trim
+                                .filter(|trim| trim.clip_index == index)
+                                .unwrap_or(ClipTrim {
+                                    clip_index: index,
+                                    start_sec: finished.preview_start_sec,
+                                    duration_sec: finished.preview_duration_sec,
+                                });
+                            outcome.trimmed_clip = Some(trim);
+                            paint_ranges[index] = Some((trim.start_sec, trim.duration_sec));
+                        }
                     }
                 }
             }
@@ -3933,6 +4131,9 @@ pub fn timeline_ui_readonly(
             Id::new("timeline.ruler"),
             Sense::click_and_drag(),
         );
+        if ruler_response.has_focus() {
+            any_timeline_widget_focused = true;
+        }
         if ruler_response.clicked() || ruler_response.dragged() {
             if let Some(pos) = ui.input(|input| input.pointer.interact_pos()) {
                 let sec = seek_from_x(pos.x, origin_x, px_per_sec, content_duration);
@@ -3942,35 +4143,66 @@ pub fn timeline_ui_readonly(
         }
 
         // ---- interaction: editing keys (delete / ripple-delete /
-        // duplicate / split) + keyboard nudge (T900) ----
-        // Only while the canvas is hovered or focused, and never while a
-        // text field wants keyboard input (so `Delete` still edits text
-        // elsewhere). At most one request fires per frame, in
+        // duplicate / split) + keyboard nudge (T900/T1044) +
+        // selection cycling + snap toggle (T1044) ----
+        // Only while the timeline is hovered or any timeline widget
+        // (canvas, a clip, the ruler, a track header) is focused
+        // (`any_timeline_widget_focused`, T1039 — previously only the
+        // canvas counted, so a Tab-focused clip left the keys dead),
+        // and never while a text field wants keyboard input (so
+        // `Delete` still edits text elsewhere). At most one request
+        // fires per frame, in
         // delete > duplicate > split order. This readonly variant only
         // reports them; `timeline_ui_vec` applies them to its `Vec`.
         // Exact-modifier dispatch (T749): plain `Delete` deletes,
         // `Shift+Delete` ripple-deletes, and `Shift`/`Alt` on the
         // `Ctrl`/`Cmd+D`/`B` chords (or `Ctrl`/`Cmd`/`Alt` on `Delete`)
         // are no-ops — see `apply_timeline_editing_key_presses`.
-        // Keyboard nudge (T900): plain `Left`/`Right` moves the selected
-        // clip one frame, `Shift+Left`/`Right` one second (see
-        // `keyboard_nudge_delta_sec`). This variant takes `&[TimelineClip]`,
-        // so the move is reported as `preview_move` + `moved_clip`
-        // together (`apply_keyboard_nudge_to_outcome`) and painted this
-        // frame via `paint_ranges`; the mutating variants apply it via
+        // Keyboard nudge (T900, Alt rewire T1044): `Alt+Left`/`Right`
+        // moves the selected clip one frame and `Alt+Shift+...` one
+        // second (see `keyboard_alt_nudge_delta_sec`); without `Alt`
+        // the T900 rows apply (plain arrows one frame, `Shift+...` one
+        // second — see `keyboard_nudge_delta_sec`). The Alt helper is
+        // tried first when `Alt` is held because transport never
+        // consumes Alt chords, while plain/Shift arrows reach this
+        // widget only when transport yields them (T962). This variant
+        // takes `&[TimelineClip]`, so the move is reported as
+        // `preview_move` + `moved_clip` together
+        // (`apply_keyboard_nudge_to_outcome`) and painted this frame
+        // via `paint_ranges`; the mutating variants apply it via
         // `apply_move_and_trim`. `TimelineState` carries no fps, so the
         // widget passes the 30 fps default. An editing/freeze request
-        // or an active/just-finished drag this frame wins: the nudge
-        // never overwrites a drag's preview/final report, whose start
-        // the readonly slice does not reflect yet.
-        let canvas_active = canvas_response.hovered() || canvas_response.has_focus();
-        if canvas_active && !ui.ctx().wants_keyboard_input() {
+        // or an active/just-finished drag this frame wins over every
+        // key below: the nudge never overwrites a drag's preview/final
+        // report, whose start the readonly slice does not reflect yet.
+        // Within a frame a landed nudge suppresses both of the
+        // remaining keys; cycling and the snap toggle are independent
+        // state-only flips and may both act on one frame. Plain
+        // `[`/`]` cycle the selection by slice index, clamped with no
+        // wrap (see `keyboard_selection_cycle_target`/`cycled_selection`),
+        // applied to `state.selected` via `select_clip` exactly like a
+        // click-select — the end-of-frame outcome diff below then sets
+        // `selected`/`selection_changed` (pattern: state mutate +
+        // outcome mirror, as `app.rs` already reads `outcome.selected`).
+        // Plain `N` flips `state.snap_enabled` (see
+        // `snap_toggle_requested`); both are state-only, with no
+        // undo/dirty. Tool modes (`R`/`Shift+N`/`U`/`Y`) are Phase 3
+        // and deliberately unbound here.
+        let timeline_keys_active = timeline_keys_allowed(
+            canvas_response.hovered(),
+            any_timeline_widget_focused,
+            ui.ctx().wants_keyboard_input(),
+        );
+        if timeline_keys_active {
             let (
                 delete_pressed,
                 d_pressed,
                 b_pressed,
                 left_pressed,
                 right_pressed,
+                bracket_left_pressed,
+                bracket_right_pressed,
+                n_pressed,
                 cmd,
                 alt,
                 shift,
@@ -3982,6 +4214,11 @@ pub fn timeline_ui_readonly(
                     input.key_pressed(Key::B),
                     input.key_pressed(Key::ArrowLeft),
                     input.key_pressed(Key::ArrowRight),
+                    // egui 0.29 names: `[` is `OpenBracket`, `]` is
+                    // `CloseBracket` (there are no `BracketLeft/Right`).
+                    input.key_pressed(Key::OpenBracket),
+                    input.key_pressed(Key::CloseBracket),
+                    input.key_pressed(Key::N),
                     modifiers.ctrl || modifiers.command || modifiers.mac_cmd,
                     modifiers.alt,
                     modifiers.shift,
@@ -4006,24 +4243,72 @@ pub fn timeline_ui_readonly(
                 && !outcome.split_requested
                 && !outcome.freeze_requested
             {
-                if let Some(delta_sec) = keyboard_nudge_delta_sec(
-                    left_pressed,
-                    right_pressed,
-                    shift,
-                    alt,
-                    cmd,
-                    crate::transport::DEFAULT_FPS,
-                ) {
-                    if let Some(mv) = apply_keyboard_nudge_to_outcome(
+                // Alt nudge first (T1044): transport leaves Alt chords
+                // unconsumed, so this path lands whether the canvas or
+                // any other timeline widget holds focus. Without Alt,
+                // the T900 plain/Shift rows run (they reach the widget
+                // when transport yields the arrows, T962). Each helper
+                // rejects the other's modifier, so one chord can never
+                // nudge twice.
+                let delta_sec = if alt {
+                    keyboard_alt_nudge_delta_sec(
+                        left_pressed,
+                        right_pressed,
+                        shift,
+                        alt,
+                        cmd,
+                        crate::transport::DEFAULT_FPS,
+                    )
+                } else {
+                    keyboard_nudge_delta_sec(
+                        left_pressed,
+                        right_pressed,
+                        shift,
+                        alt,
+                        cmd,
+                        crate::transport::DEFAULT_FPS,
+                    )
+                };
+                let mut nudged = None;
+                if let Some(delta) = delta_sec {
+                    nudged = apply_keyboard_nudge_to_outcome(
                         state.selected,
                         clips,
-                        delta_sec,
+                        delta,
                         &mut outcome,
+                    );
+                }
+                if let Some(mv) = nudged {
+                    if let Some(clip) = clips.get(mv.clip_index) {
+                        paint_ranges[mv.clip_index] =
+                            Some((mv.start_sec, clip.duration_sec));
+                    }
+                } else {
+                    // No nudge landed this frame (no arrow chord, a
+                    // rejected chord, or nothing selected to nudge):
+                    // selection cycling, then the snap toggle. Both
+                    // are state-only and run under the same
+                    // drag/editing-request guard as the nudge above.
+                    // Cycling writes `state.selected` via `select_clip`,
+                    // exactly like the click-select in the clip loop;
+                    // `outcome.selected`/`selection_changed` are derived
+                    // from `state.selected` at the end of this fn (and
+                    // re-derived in `timeline_ui_vec`), so `app.rs`
+                    // sees the new selection through `outcome.selected`
+                    // with no new outcome fields.
+                    if let Some(target) = keyboard_selection_cycle_target(
+                        bracket_left_pressed,
+                        bracket_right_pressed,
+                        shift,
+                        alt,
+                        cmd,
+                        state.selected,
+                        clips.len(),
                     ) {
-                        if let Some(clip) = clips.get(mv.clip_index) {
-                            paint_ranges[mv.clip_index] =
-                                Some((mv.start_sec, clip.duration_sec));
-                        }
+                        state.select_clip(clips, target);
+                    }
+                    if snap_toggle_requested(n_pressed, shift, alt, cmd) {
+                        state.snap_enabled = !state.snap_enabled;
                     }
                 }
             }
@@ -7040,6 +7325,32 @@ mod tests {
     }
 
     #[test]
+    fn timeline_keys_allowed_table_hover_any_focus_and_wants_text() {
+        // (hovered, any_focused, wants_text) -> allowed. Exhaustive:
+        // hover alone (mouse-over, old path) and any-widget focus
+        // alone (Tab to canvas/clip/ruler/header without the
+        // pointer, T1039 widening) both allow; neither denies;
+        // `wants_text` always suppresses (text fields keep
+        // Delete/arrows), hovered or focused.
+        for (hovered, any_focused, wants_text, expected) in [
+            (true, true, false, true),
+            (true, false, false, true),
+            (false, true, false, true),
+            (false, false, false, false),
+            (true, true, true, false),
+            (true, false, true, false),
+            (false, true, true, false),
+            (false, false, true, false),
+        ] {
+            assert_eq!(
+                timeline_keys_allowed(hovered, any_focused, wants_text),
+                expected,
+                "hovered={hovered} any_focused={any_focused} wants_text={wants_text}"
+            );
+        }
+    }
+
+    #[test]
     fn shift_delete_dispatch_applied_like_timeline_ui_vec_ripples_followers() {
         // No egui harness exists for `timeline_ui_vec` in this module,
         // so drive the dispatch helper, then apply its flag exactly as
@@ -7290,6 +7601,283 @@ mod tests {
             );
             assert_eq!(outcome, TimelineOutcome::default());
         }
+    }
+
+    // -- Alt nudge + selection cycling + snap toggle (T1044) --------------------
+    // Same no-egui-harness precedent as T749/T900 above: drive the pure
+    // helpers and apply the results exactly as the widget key section does.
+
+    #[test]
+    fn keyboard_alt_nudge_delta_sec_table_exact_modifiers() {
+        // (left, right, shift, alt, cmd, fps) -> delta
+        fn delta(
+            left: bool,
+            right: bool,
+            shift: bool,
+            alt: bool,
+            cmd: bool,
+            fps: f64,
+        ) -> Option<f32> {
+            keyboard_alt_nudge_delta_sec(left, right, shift, alt, cmd, fps)
+        }
+        fn assert_delta(actual: Option<f32>, expected: f32) {
+            let actual = actual.expect("expected an alt-nudge delta");
+            approx(actual, expected);
+        }
+
+        // Alt+arrows: one frame at the given fps.
+        assert_delta(delta(false, true, false, true, false, 30.0), 1.0 / 30.0);
+        assert_delta(delta(true, false, false, true, false, 30.0), -1.0 / 30.0);
+        assert_delta(delta(false, true, false, true, false, 25.0), 1.0 / 25.0);
+        assert_delta(delta(true, false, false, true, false, 24.0), -1.0 / 24.0);
+
+        // Alt+Shift+arrows: one second regardless of fps (T900 Shift parity).
+        assert_delta(delta(false, true, true, true, false, 30.0), 1.0);
+        assert_delta(delta(true, false, true, true, false, 30.0), -1.0);
+        assert_delta(delta(false, true, true, true, false, 25.0), 1.0);
+
+        // No Alt: never this path (the widget falls back to the T900 rows).
+        for shift in [false, true] {
+            assert_eq!(
+                delta(false, true, shift, false, false, 30.0),
+                None,
+                "right shift={shift}"
+            );
+            assert_eq!(
+                delta(true, false, shift, false, false, 30.0),
+                None,
+                "left shift={shift}"
+            );
+        }
+
+        // Alt+Cmd (caller-collapsed ctrl/command/mac_cmd), any Shift: no-op.
+        for shift in [false, true] {
+            assert_eq!(
+                delta(false, true, shift, true, true, 30.0),
+                None,
+                "right shift={shift}"
+            );
+            assert_eq!(
+                delta(true, false, shift, true, true, 30.0),
+                None,
+                "left shift={shift}"
+            );
+        }
+
+        // Neither arrow, or both at once: no-op.
+        assert_eq!(delta(false, false, false, true, false, 30.0), None);
+        assert_eq!(delta(false, false, true, true, false, 30.0), None);
+        assert_eq!(delta(true, true, false, true, false, 30.0), None);
+        assert_eq!(delta(true, true, true, true, false, 30.0), None);
+
+        // Invalid fps falls back to 30 fps on the frame row; the Shift
+        // row never reads fps (same rule as the T900 helper).
+        for bad_fps in [
+            0.0,
+            -24.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            1e308,
+            1e-300,
+        ] {
+            assert_delta(delta(false, true, false, true, false, bad_fps), 1.0 / 30.0);
+        }
+        assert_delta(delta(false, true, true, true, false, f64::NAN), 1.0);
+
+        // Precedence vs the T900 helper: exactly one path answers a
+        // nudge chord, so the widget's Alt-first order can never
+        // double-nudge; Alt+Cmd is answered by neither.
+        for (left, right, shift, alt, cmd) in [
+            (false, true, false, true, false),
+            (true, false, false, true, false),
+            (false, true, true, true, false),
+            (true, false, true, true, false),
+            (false, true, false, false, false),
+            (true, false, false, false, false),
+            (false, true, true, false, false),
+            (true, false, true, false, false),
+        ] {
+            let alt_delta = keyboard_alt_nudge_delta_sec(left, right, shift, alt, cmd, 30.0);
+            let plain_delta = keyboard_nudge_delta_sec(left, right, shift, alt, cmd, 30.0);
+            assert!(
+                alt_delta.is_some() != plain_delta.is_some(),
+                "left={left} right={right} shift={shift} alt={alt} cmd={cmd}"
+            );
+        }
+        assert_eq!(keyboard_alt_nudge_delta_sec(false, true, false, true, true, 30.0), None);
+        assert_eq!(keyboard_nudge_delta_sec(false, true, false, true, true, 30.0), None);
+    }
+
+    #[test]
+    fn keyboard_alt_nudge_emission_sets_preview_and_moved_together() {
+        let clips = vec![clip(0, 1.0, 2.0), clip(0, 3.0, 2.0)];
+
+        // Alt+Right at 30 fps, applied exactly as the widget key section
+        // does (delta -> apply_keyboard_nudge_to_outcome, Pattern A).
+        let delta =
+            keyboard_alt_nudge_delta_sec(false, true, false, true, false, 30.0).unwrap();
+        let mut outcome = TimelineOutcome::default();
+        let mv = apply_keyboard_nudge_to_outcome(Some(1), &clips, delta, &mut outcome)
+            .expect("selected clip nudges");
+        assert_eq!(mv.clip_index, 1);
+        approx(mv.start_sec, 3.0 + 1.0 / 30.0);
+        assert_eq!(outcome.preview_move, Some(mv));
+        assert_eq!(outcome.moved_clip, Some(mv));
+        // The readonly slice itself is untouched.
+        approx(clips[1].start_sec, 3.0);
+
+        // Alt+Shift+Left by one second, clamped at the origin.
+        let delta =
+            keyboard_alt_nudge_delta_sec(true, false, true, true, false, 30.0).unwrap();
+        let mut outcome = TimelineOutcome::default();
+        let mv = apply_keyboard_nudge_to_outcome(Some(0), &clips, delta, &mut outcome).unwrap();
+        approx(mv.start_sec, 0.0);
+        assert_eq!(outcome.preview_move, outcome.moved_clip);
+    }
+
+    #[test]
+    fn cycled_selection_clamps_no_wrap_and_none_starts() {
+        // (selected, clip_count, next) -> target
+        let cases: [(Option<usize>, usize, bool, Option<usize>); 18] = [
+            (None, 3, true, Some(0)),       // from None: ] -> first
+            (None, 3, false, Some(2)),      // from None: [ -> last
+            (Some(0), 3, true, Some(1)),
+            (Some(0), 3, false, Some(0)),   // clamp at first, no wrap
+            (Some(1), 3, true, Some(2)),
+            (Some(1), 3, false, Some(0)),
+            (Some(2), 3, true, Some(2)),    // clamp at last, no wrap
+            (Some(2), 3, false, Some(1)),
+            (None, 1, true, Some(0)),
+            (None, 1, false, Some(0)),
+            (Some(0), 1, true, Some(0)),
+            (Some(0), 1, false, Some(0)),
+            (None, 0, true, None),          // empty timeline: nothing
+            (None, 0, false, None),
+            (Some(0), 0, true, None),
+            // Stale selection reads as no selection (the widget prunes
+            // it at frame start; the pure helper defines it the same).
+            (Some(99), 3, true, Some(0)),
+            (Some(99), 3, false, Some(2)),
+            (Some(99), 0, true, None),
+        ];
+        for (selected, clip_count, next, expected) in cases {
+            assert_eq!(
+                cycled_selection(selected, clip_count, next),
+                expected,
+                "selected={selected:?} clip_count={clip_count} next={next}"
+            );
+        }
+    }
+
+    #[test]
+    fn keyboard_selection_cycle_target_exact_modifiers_and_applies() {
+        fn target(
+            bracket_left: bool,
+            bracket_right: bool,
+            shift: bool,
+            alt: bool,
+            cmd: bool,
+            selected: Option<usize>,
+            clip_count: usize,
+        ) -> Option<usize> {
+            keyboard_selection_cycle_target(
+                bracket_left, bracket_right, shift, alt, cmd, selected, clip_count,
+            )
+        }
+
+        // Plain brackets cycle by index (clamp, no wrap; None starts
+        // below in the apply half too).
+        assert_eq!(target(false, true, false, false, false, Some(0), 3), Some(1));
+        assert_eq!(target(true, false, false, false, false, Some(1), 3), Some(0));
+        assert_eq!(target(false, true, false, false, false, None, 3), Some(0));
+        assert_eq!(target(true, false, false, false, false, None, 3), Some(2));
+        // Boundary targets are Some(selected) unchanged (assigning them
+        // via `select_clip` leaves `selection_changed` false, below).
+        assert_eq!(target(false, true, false, false, false, Some(2), 3), Some(2));
+        assert_eq!(target(true, false, false, false, false, Some(0), 3), Some(0));
+
+        // No bracket, both brackets, or an empty timeline: no target.
+        assert_eq!(target(false, false, false, false, false, Some(1), 3), None);
+        assert_eq!(target(true, true, false, false, false, Some(1), 3), None);
+        assert_eq!(target(false, true, false, false, false, Some(1), 0), None);
+
+        // Any modifier (Shift/Alt/Cmd-collapsed) is a no-op: exact
+        // modifiers, T749 rule — no fall-through to the plain cycle.
+        for (shift, alt, cmd) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+            (true, true, true),
+        ] {
+            assert_eq!(
+                keyboard_selection_cycle_target(false, true, shift, alt, cmd, Some(1), 3),
+                None,
+                "] shift={shift} alt={alt} cmd={cmd}"
+            );
+            assert_eq!(
+                keyboard_selection_cycle_target(true, false, shift, alt, cmd, Some(1), 3),
+                None,
+                "[ shift={shift} alt={alt} cmd={cmd}"
+            );
+        }
+
+        // Apply exactly as the widget key section does: write the
+        // target into `state.selected` via `select_clip` (mirroring
+        // click-select), then derive the changed flag the way the
+        // readonly frame end does (`outcome.selected` vs the
+        // frame-start selection).
+        let clips = vec![clip(0, 0.0, 2.0), clip(0, 2.0, 2.0), clip(1, 2.0, 2.0)];
+        let mut state = TimelineState::default();
+        let mut apply_cycle = |st: &mut TimelineState, left: bool, right: bool| -> bool {
+            let previous = st.selected;
+            if let Some(target) = keyboard_selection_cycle_target(
+                left, right, false, false, false, st.selected, clips.len(),
+            ) {
+                st.select_clip(&clips, target);
+            }
+            st.selected != previous
+        };
+        assert!(apply_cycle(&mut state, false, true)); // None -> first (])
+        assert_eq!(state.selected, Some(0));
+        assert!(apply_cycle(&mut state, false, true)); // first -> second (])
+        assert_eq!(state.selected, Some(1));
+        assert!(apply_cycle(&mut state, true, false)); // second -> first ([)
+        assert_eq!(state.selected, Some(0));
+        assert!(!apply_cycle(&mut state, true, false)); // clamp at first: unchanged
+        assert_eq!(state.selected, Some(0));
+    }
+
+    #[test]
+    fn snap_toggle_requested_plain_n_only_and_flips_snap_enabled() {
+        // Plain N only; `Shift+N` (reserved roll mode) and every other
+        // modified chord are no-ops (exact modifiers).
+        assert!(snap_toggle_requested(true, false, false, false));
+        assert!(!snap_toggle_requested(false, false, false, false));
+        for (shift, alt, cmd) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+            (true, true, true),
+        ] {
+            assert!(
+                !snap_toggle_requested(true, shift, alt, cmd),
+                "shift={shift} alt={alt} cmd={cmd}"
+            );
+        }
+
+        // Apply exactly as the widget key section does: flip
+        // `snap_enabled` (default on), which zero/non-zeroes the drag
+        // snap threshold.
+        let mut state = TimelineState::default();
+        assert!(state.snap_enabled);
+        assert!(snap_toggle_requested(true, false, false, false));
+        state.snap_enabled = !state.snap_enabled;
+        assert!(!state.snap_enabled);
+        approx(state.snap_threshold_sec(80.0), 0.0);
+        state.snap_enabled = !state.snap_enabled;
+        assert!(state.snap_enabled);
+        assert!(state.snap_threshold_sec(80.0) > 0.0);
     }
 
     // -- ripple trim ------------------------------------------------------------

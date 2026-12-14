@@ -84,22 +84,43 @@ pub struct ProjectFile {
 /// which pads to three components). Returns `None` for anything that is
 /// not one to three dot-separated decimal components below `1000` each
 /// (the packing base, so distinct versions cannot collide).
-fn pack_dotted_version(text: &str) -> Option<u64> {
+///
+/// `const` and hand-rolled as a byte loop (no `str::split` / iterator /
+/// `parse`, which are not usable in const contexts) so the same packing
+/// can run at compile time for [`CURRENT_SCHEMA_VERSION_PACKED`]. The
+/// `>= 1_000` bail during accumulation replaces the former
+/// `part.parse().ok()?`: it rejects exactly the values the old check
+/// rejected, and because it fires as soon as a component reaches
+/// `1_000`, neither `value` (at most `999 * 10 + 9`) nor `packed`
+/// (at most three components below `1_000`) can overflow `u64`.
+const fn pack_dotted_version(text: &str) -> Option<u64> {
+    let bytes = text.as_bytes();
     let mut packed: u64 = 0;
     let mut components = 0usize;
-    for part in text.split('.') {
-        if components >= 3
-            || part.is_empty()
-            || !part.bytes().all(|byte| byte.is_ascii_digit())
-        {
-            return None;
+    let mut value: u64 = 0;
+    let mut part_len = 0usize;
+    let mut i = 0usize;
+    while i <= bytes.len() {
+        if i == bytes.len() || bytes[i] == b'.' {
+            if part_len == 0 || components >= 3 {
+                return None;
+            }
+            packed = packed * 1_000 + value;
+            components += 1;
+            value = 0;
+            part_len = 0;
+        } else {
+            let digit = match bytes[i] {
+                b'0'..=b'9' => (bytes[i] - b'0') as u64,
+                _ => return None,
+            };
+            value = value * 10 + digit;
+            if value >= 1_000 {
+                return None;
+            }
+            part_len += 1;
         }
-        let value: u64 = part.parse().ok()?;
-        if value >= 1_000 {
-            return None;
-        }
-        packed = packed * 1_000 + value;
-        components += 1;
+        i += 1;
     }
     while components < 3 {
         packed *= 1_000;
@@ -122,8 +143,20 @@ fn schema_version_value_as_u64(value: &Value) -> Option<u64> {
     }
 }
 
+/// [`SCHEMA_VERSION`] packed once at compile time (see the
+/// `pack_dotted_version` byte loop). A malformed edit to
+/// `SCHEMA_VERSION` (a component `>= 1000`, more than three
+/// components, a non-digit, ...) now fails compilation instead of
+/// panicking on the first project load — deliberately no silent
+/// zero fallback, which would mismatch every project file
+/// (T958 item 5).
+pub const CURRENT_SCHEMA_VERSION_PACKED: u64 = match pack_dotted_version(SCHEMA_VERSION) {
+    Some(packed) => packed,
+    None => panic!("SCHEMA_VERSION is a dotted numeric version"),
+};
+
 fn current_schema_version_packed() -> u64 {
-    pack_dotted_version(SCHEMA_VERSION).expect("SCHEMA_VERSION is a dotted numeric version")
+    CURRENT_SCHEMA_VERSION_PACKED
 }
 
 /// The version as written in the document (`"1.2.0"`, `9`, ...), for use
@@ -1944,6 +1977,41 @@ mod tests {
                 "document {document} must yield no schema version"
             );
         }
+    }
+
+    #[test]
+    fn pack_dotted_version_boundaries() {
+        assert_eq!(pack_dotted_version("1"), Some(1_000_000));
+        assert_eq!(pack_dotted_version("1.2"), Some(1_002_000));
+        assert_eq!(pack_dotted_version("01.002.000"), Some(1_002_000));
+        assert_eq!(pack_dotted_version("999.999.999"), Some(999_999_999));
+        for bad in [
+            "",
+            "1..2",
+            ".1",
+            "1.",
+            "1.1000.0",
+            "1.2.3.4",
+            "a",
+            "1.x.0",
+            "99999999999999999999999",
+        ] {
+            assert_eq!(pack_dotted_version(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn current_schema_version_packed_const_matches_runtime_packing() {
+        // T958 item 5: the compile-time packed constant must agree with
+        // the runtime packing of both SCHEMA_VERSION and its literal
+        // "1.2.0" spelling (1 * 1_000_000 + 2 * 1_000 + 0), and with the
+        // runtime accessor used by migrate_project_value.
+        const RUNTIME_PACKED: Option<u64> = pack_dotted_version(SCHEMA_VERSION);
+        assert_eq!(CURRENT_SCHEMA_VERSION_PACKED, 1_002_000);
+        assert_eq!(RUNTIME_PACKED, Some(CURRENT_SCHEMA_VERSION_PACKED));
+        assert_eq!(pack_dotted_version(SCHEMA_VERSION), Some(CURRENT_SCHEMA_VERSION_PACKED));
+        assert_eq!(pack_dotted_version("1.2.0"), Some(CURRENT_SCHEMA_VERSION_PACKED));
+        assert_eq!(current_schema_version_packed(), CURRENT_SCHEMA_VERSION_PACKED);
     }
 
     #[test]
