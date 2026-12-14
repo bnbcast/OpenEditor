@@ -38,8 +38,11 @@
 //! tail that writes exactly one raw frame to stdout.
 
 use std::ffi::OsString;
-use std::path::Path;
-use std::process::Command;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 /// Parameters of [`build_decode_args`], grouped so the adjacent `u64`s
 /// (`width`/`height`) and scalar tail cannot be swapped positionally.
@@ -306,6 +309,9 @@ fn build_whisper_wav_args_inner(
 /// in the message). A zero exit is only `Ok(())` when `output` now
 /// exists as a non-empty file: a missing, empty, or non-file output is
 /// an `Err` naming the path. No path through this function panics.
+/// Unbounded; prefer the timed variant
+/// [`decode_whisper_wav_with_timeout`] (RUNNER-TIMEOUT-POLICY T1612
+/// §8 P0-2).
 pub fn decode_whisper_wav(ffmpeg: &Path, input: &Path, output: &Path) -> Result<(), String> {
     if !ffmpeg.exists() {
         return Err(format!("ffmpeg not found: {}", ffmpeg.display()));
@@ -332,6 +338,8 @@ pub fn decode_whisper_wav(ffmpeg: &Path, input: &Path, output: &Path) -> Result<
 /// [`decode_whisper_wav`]'s ordering instead (exists-check, then the
 /// UTF-8 rejection naming the first offending path). Spawn, nonzero
 /// exit, and missing/empty output handling are [`decode_whisper_wav`]'s.
+/// Unbounded; prefer [`decode_whisper_wav_range_with_timeout`]
+/// (RUNNER-TIMEOUT-POLICY T1612 §8 P0-2).
 pub fn decode_whisper_wav_range(
     ffmpeg: &Path,
     input: &Path,
@@ -382,6 +390,346 @@ fn run_decode_whisper_wav(ffmpeg: &Path, output: &Path, args: Vec<String>) -> Re
             format!(
                 "ffmpeg whisper wav decode failed with {}: {tail}",
                 spawned.status
+            )
+        });
+    }
+    match std::fs::metadata(output) {
+        Ok(meta) if meta.is_file() && meta.len() > 0 => Ok(()),
+        Ok(meta) if meta.is_file() => Err(format!(
+            "ffmpeg whisper wav decode produced empty output: {}",
+            output.display()
+        )),
+        Ok(_) => Err(format!(
+            "ffmpeg whisper wav decode output is not a file: {}",
+            output.display()
+        )),
+        Err(e) => Err(format!(
+            "ffmpeg whisper wav decode did not produce output {}: {e}",
+            output.display()
+        )),
+    }
+}
+
+// --- Timed whisper-WAV decode runners (RUNNER-TIMEOUT-POLICY T1612
+// §5/§6/§8 P0-2) -------------------------------------------------------
+// Additive counterparts of the two unbounded runners above (T1514
+// precedent in `crate::probe::run_ffprobe_json_with_timeout`): same
+// argv builders, validation order, spawn/nonzero/output-check error
+// shapes. For the whole-input runner the order is exists-check, then
+// UTF-8 (input, then output), then the zero-timeout check, all before
+// any spawn; the range runner keeps its existing order (builder
+// error first when both paths are UTF-8, otherwise exists-check then
+// UTF-8) with the zero check in the shared core after its
+// exists-check. A missing binary therefore reports not-found even
+// with a zero timeout, and a zero timeout reports the §6 timeout
+// string even when the program (a directory in tests) could not be
+// spawned. The WAV is written to the argv output file, so stdout is
+// nulled; stderr goes to a helper temp file (removed on every path
+// after its creation) so a polling parent can never deadlock on an
+// undrained pipe. The deadline is the shared `checked_add` helper
+// (`crate::audio_probe::timed_deadline`). On timeout the child is
+// killed and reaped and the call returns before the output-file
+// check, so a killed decode's partial WAV never passes (§3.5.3).
+// These runners are tokenless in v1 (§7): no cancel variant.
+
+/// Whisper-decode budget base (§5): `30 s + 2 s per media-minute`.
+pub const DECODE_BASE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Whisper-decode budget rate (§5): 2 s per media-minute
+/// (30× realtime floor; see [`whisper_decode_timeout`]).
+pub const DECODE_PER_MEDIA_MINUTE: Duration = Duration::from_secs(2);
+
+/// Whisper-decode budget cap (§5): unknown duration or very long media.
+pub const DECODE_TIMEOUT_CAP: Duration = Duration::from_secs(1800);
+
+/// §5 whisper-decode budget for a known media duration: `30 s +
+/// 2 s/min` clamped to `[30 s, 1800 s]` via the §3.2 scaled formula
+/// (`crate::audio_probe::scaled_timeout`); `None` / non-finite /
+/// `<= 0` yields the 1800 s cap. Worked example (§5): a 3 h podcast
+/// budgets 390 s. For the range runner the caller passes its
+/// `duration_sec` when `> 0` (exact, intrinsic) and `None` when it is
+/// `0` ("to end of input", §3.3).
+pub fn whisper_decode_timeout(media_duration_secs: Option<f64>) -> Duration {
+    crate::audio_probe::scaled_timeout(
+        DECODE_BASE_TIMEOUT,
+        DECODE_PER_MEDIA_MINUTE,
+        media_duration_secs,
+        DECODE_TIMEOUT_CAP,
+    )
+}
+
+enum TimedDecodePoll {
+    Exited(ExitStatus),
+    Timeout,
+    WaitFailed(io::Error),
+}
+
+/// Poll `child` to exit, expiry, or `try_wait` failure (the
+/// `run_ffprobe_json_with_timeout` loop): on expiry or wait failure
+/// the child is killed and best-effort reaped before returning.
+fn wait_for_timed_decode_child(child: &mut Child, timeout: Duration) -> TimedDecodePoll {
+    let deadline = crate::audio_probe::timed_deadline(timeout);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return TimedDecodePoll::Exited(status),
+            Ok(None) => match deadline {
+                Some(deadline) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return TimedDecodePoll::Timeout;
+                    }
+                    std::thread::sleep(Duration::from_millis(10).min(deadline - now));
+                }
+                None => std::thread::sleep(Duration::from_millis(10)),
+            },
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return TimedDecodePoll::WaitFailed(e);
+            }
+        }
+    }
+}
+
+enum TimedDecodeFailure {
+    Spawn(io::Error),
+    Wait(io::Error),
+    Timeout,
+    CreateTemp(PathBuf, io::Error),
+    ReadTemp(PathBuf, io::Error),
+}
+
+struct TimedDecodeOutput {
+    status: ExitStatus,
+    stderr: String,
+}
+
+/// Spawn `ffmpeg` with `os_args`, stdin/stdout nulled and stderr
+/// redirected to a helper temp file, enforcing `timeout` via
+/// [`wait_for_timed_decode_child`]. A zero timeout is an immediate
+/// `Timeout` before the temp file is created or anything spawns
+/// (callers have already done their exists / UTF-8 / builder checks).
+/// On an exited child the temp stderr file is read lossily and
+/// removed before returning; on every error path after its creation
+/// it is removed too.
+fn run_timed_decode_stderr_temp(
+    ffmpeg: &Path,
+    os_args: &[OsString],
+    timeout: Duration,
+) -> Result<TimedDecodeOutput, TimedDecodeFailure> {
+    if timeout.is_zero() {
+        return Err(TimedDecodeFailure::Timeout);
+    }
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let temp_path = std::env::temp_dir().join(format!(
+        "whisper-decode-stderr-t1620-{}-{}.log",
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let stderr_file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&temp_path)
+        .map_err(|e| TimedDecodeFailure::CreateTemp(temp_path.clone(), e))?;
+    let mut child = match Command::new(ffmpeg)
+        .args(os_args.iter().map(|a| a.as_os_str()))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) => {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(TimedDecodeFailure::Spawn(e));
+        }
+    };
+    match wait_for_timed_decode_child(&mut child, timeout) {
+        TimedDecodePoll::Exited(status) => {
+            let bytes = match std::fs::read(&temp_path) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&temp_path);
+                    return Err(TimedDecodeFailure::ReadTemp(temp_path, e));
+                }
+            };
+            let _ = std::fs::remove_file(&temp_path);
+            Ok(TimedDecodeOutput {
+                status,
+                stderr: String::from_utf8_lossy(&bytes).into_owned(),
+            })
+        }
+        TimedDecodePoll::Timeout => {
+            let _ = std::fs::remove_file(&temp_path);
+            Err(TimedDecodeFailure::Timeout)
+        }
+        TimedDecodePoll::WaitFailed(e) => {
+            let _ = std::fs::remove_file(&temp_path);
+            Err(TimedDecodeFailure::Wait(e))
+        }
+    }
+}
+
+/// Format a [`TimedDecodeFailure`] into this runner's existing string
+/// shapes (§6): spawn and wait both map to
+/// `failed to run ffmpeg at ...` (the untimed runner's single
+/// `.output()` error string), timeout to the caller's normative §6
+/// message.
+fn decode_timed_failure_string(
+    failure: TimedDecodeFailure,
+    ffmpeg: &Path,
+    timeout_message: String,
+) -> String {
+    match failure {
+        TimedDecodeFailure::Spawn(e) | TimedDecodeFailure::Wait(e) => {
+            format!("failed to run ffmpeg at {}: {e}", ffmpeg.display())
+        }
+        TimedDecodeFailure::Timeout => timeout_message,
+        TimedDecodeFailure::CreateTemp(path, e) => format!(
+            "failed to create temporary ffmpeg stderr file {}: {e}",
+            path.display()
+        ),
+        TimedDecodeFailure::ReadTemp(path, e) => format!(
+            "failed to read temporary ffmpeg stderr file {}: {e}",
+            path.display()
+        ),
+    }
+}
+
+/// Timed counterpart of [`decode_whisper_wav`] (§8 P0-2): identical
+/// validation order (exists, then UTF-8), argv, nonzero-exit shapes
+/// and non-empty-output requirement, but the child is killed at
+/// `timeout`. A timeout (including a zero timeout, which fails
+/// before spawn) yields
+/// `Err("ffmpeg whisper wav decode timed out after {timeout:?}: {input}")`
+/// (§6 normative string).
+pub fn decode_whisper_wav_with_timeout(
+    ffmpeg: &Path,
+    input: &Path,
+    output: &Path,
+    timeout: Duration,
+) -> Result<(), String> {
+    if !ffmpeg.exists() {
+        return Err(format!("ffmpeg not found: {}", ffmpeg.display()));
+    }
+    let input_str = input
+        .to_str()
+        .ok_or_else(|| format!("input path is not valid UTF-8: {}", input.display()))?;
+    let output_str = output
+        .to_str()
+        .ok_or_else(|| format!("output path is not valid UTF-8: {}", output.display()))?;
+    let args = build_whisper_wav_args(input_str, output_str);
+    run_decode_whisper_wav_with_timeout(ffmpeg, input, output, args, timeout)
+}
+
+/// Alias of [`decode_whisper_wav_with_timeout`] under the `_timed` name.
+pub fn decode_whisper_wav_timed(
+    ffmpeg: &Path,
+    input: &Path,
+    output: &Path,
+    timeout: Duration,
+) -> Result<(), String> {
+    decode_whisper_wav_with_timeout(ffmpeg, input, output, timeout)
+}
+
+/// Timed counterpart of [`decode_whisper_wav_range`] (§8 P0-2):
+/// identical ordering to the untimed runner (builder errors first
+/// when both paths are UTF-8, otherwise exists-check then UTF-8
+/// rejection) and identical spawn/nonzero/output handling apart from
+/// the deadline. The §6 timeout string is the same as the
+/// whole-input runner's:
+/// `Err("ffmpeg whisper wav decode timed out after {timeout:?}: {input}")`.
+pub fn decode_whisper_wav_range_with_timeout(
+    ffmpeg: &Path,
+    input: &Path,
+    output: &Path,
+    start_sec: f64,
+    duration_sec: f64,
+    timeout: Duration,
+) -> Result<(), String> {
+    if let (Some(input_str), Some(output_str)) = (input.to_str(), output.to_str()) {
+        let args =
+            build_whisper_wav_args_for_range(input_str, output_str, start_sec, duration_sec)?;
+        return run_decode_whisper_wav_with_timeout(ffmpeg, input, output, args, timeout);
+    }
+    if !ffmpeg.exists() {
+        return Err(format!("ffmpeg not found: {}", ffmpeg.display()));
+    }
+    if input.to_str().is_none() {
+        return Err(format!(
+            "input path is not valid UTF-8: {}",
+            input.display()
+        ));
+    }
+    Err(format!(
+        "output path is not valid UTF-8: {}",
+        output.display()
+    ))
+}
+
+/// Alias of [`decode_whisper_wav_range_with_timeout`] under `_timed`.
+pub fn decode_whisper_wav_range_timed(
+    ffmpeg: &Path,
+    input: &Path,
+    output: &Path,
+    start_sec: f64,
+    duration_sec: f64,
+    timeout: Duration,
+) -> Result<(), String> {
+    decode_whisper_wav_range_with_timeout(
+        ffmpeg,
+        input,
+        output,
+        start_sec,
+        duration_sec,
+        timeout,
+    )
+}
+
+/// Shared timed spawn/output-check core of
+/// [`decode_whisper_wav_with_timeout`] and
+/// [`decode_whisper_wav_range_with_timeout`], given the builder argv:
+/// exists-check, zero-timeout check, temp-stderr spawn with deadline,
+/// then the untimed runner's nonzero-exit and non-empty-output
+/// handling. `input` is named only in the §6 timeout string.
+fn run_decode_whisper_wav_with_timeout(
+    ffmpeg: &Path,
+    input: &Path,
+    output: &Path,
+    args: Vec<String>,
+    timeout: Duration,
+) -> Result<(), String> {
+    if !ffmpeg.exists() {
+        return Err(format!("ffmpeg not found: {}", ffmpeg.display()));
+    }
+    if timeout.is_zero() {
+        return Err(format!(
+            "ffmpeg whisper wav decode timed out after {timeout:?}: {}",
+            input.display()
+        ));
+    }
+    let os_args: Vec<OsString> = args.into_iter().map(OsString::from).collect();
+    let waited = run_timed_decode_stderr_temp(ffmpeg, &os_args, timeout).map_err(|failure| {
+        decode_timed_failure_string(
+            failure,
+            ffmpeg,
+            format!(
+                "ffmpeg whisper wav decode timed out after {timeout:?}: {}",
+                input.display()
+            ),
+        )
+    })?;
+    if !waited.status.success() {
+        let tail = crate::ffmpeg::stderr_tail(&waited.stderr, 500);
+        return Err(if tail.is_empty() {
+            format!("ffmpeg whisper wav decode failed with {}", waited.status)
+        } else {
+            format!(
+                "ffmpeg whisper wav decode failed with {}: {tail}",
+                waited.status
             )
         });
     }
@@ -809,5 +1157,199 @@ mod tests {
             range_output_err.contains("output path is not valid UTF-8"),
             "error was: {range_output_err}"
         );
+    }
+
+    // --- Timed whisper-WAV decode runners (T1612 §8 P0-2) ---------------
+    // Deterministic offline paths only, mirroring the T1514 ffprobe
+    // timed tests: "." exists but cannot be spawned, so a timeout
+    // error (not a spawn error) proves the zero check fired before
+    // any spawn, and a missing binary proves exists-check precedence.
+
+    #[test]
+    fn whisper_decode_timeout_scaled_formula_matrix() {
+        // §5 worked example: 3 h podcast -> 30 + 360 = 390 s;
+        // 1 h -> 30 + 120 = 150 s; 6 s clip floors at the base.
+        assert_eq!(whisper_decode_timeout(Some(10800.0)), Duration::from_secs(390));
+        assert_eq!(whisper_decode_timeout(Some(3600.0)), Duration::from_secs(150));
+        assert_eq!(
+            whisper_decode_timeout(Some(6.0)),
+            Duration::from_secs(30) + Duration::from_millis(200)
+        );
+        // Unknown / non-finite / non-positive durations yield the cap
+        // (§3.2) -- including the range runner's duration_sec == 0
+        // ("to end of input") case, whose caller passes `None`.
+        for unknown in [
+            None,
+            Some(0.0),
+            Some(-1.0),
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            Some(1.0e18),
+        ] {
+            assert_eq!(
+                whisper_decode_timeout(unknown),
+                DECODE_TIMEOUT_CAP,
+                "media={unknown:?}"
+            );
+        }
+        assert_eq!(DECODE_BASE_TIMEOUT, Duration::from_secs(30));
+        assert_eq!(DECODE_PER_MEDIA_MINUTE, Duration::from_secs(2));
+        assert_eq!(DECODE_TIMEOUT_CAP, Duration::from_secs(1800));
+    }
+
+    #[test]
+    fn decode_whisper_wav_timed_missing_precedes_zero_timeout() {
+        let missing = std::path::Path::new("definitely-missing-ffmpeg-t1620");
+        let input = std::path::Path::new("in.mov");
+        let output = std::path::Path::new("whisper.wav");
+        let err = decode_whisper_wav_with_timeout(missing, input, output, Duration::ZERO)
+            .expect_err("missing ffmpeg must fail before zero-timeout check");
+        assert_eq!(err, format!("ffmpeg not found: {}", missing.display()));
+        // The ranged runner with a valid range reports the same.
+        let err = decode_whisper_wav_range_with_timeout(
+            missing,
+            input,
+            output,
+            1.5,
+            2.5,
+            Duration::ZERO,
+        )
+        .expect_err("missing ffmpeg must fail before zero-timeout check");
+        assert_eq!(err, format!("ffmpeg not found: {}", missing.display()));
+    }
+
+    #[test]
+    fn decode_whisper_wav_timed_zero_timeout_discrimination() {
+        let not_a_binary = std::path::Path::new(".");
+        let input = std::path::Path::new("in.mov");
+        let output = std::path::Path::new("whisper.wav");
+        let expected = format!(
+            "ffmpeg whisper wav decode timed out after {:?}: {}",
+            Duration::ZERO,
+            input.display()
+        );
+        // Whole-input: timeout error before spawn ("." cannot spawn).
+        let err = decode_whisper_wav_with_timeout(not_a_binary, input, output, Duration::ZERO)
+            .expect_err("zero timeout must fail");
+        assert_eq!(err, expected);
+        // The `_timed` alias produces the identical string.
+        assert_eq!(
+            decode_whisper_wav_timed(not_a_binary, input, output, Duration::ZERO),
+            Err(expected.clone())
+        );
+        // Range runner: same §6 string, same pre-spawn discrimination.
+        let err = decode_whisper_wav_range_with_timeout(
+            not_a_binary,
+            input,
+            output,
+            1.5,
+            2.5,
+            Duration::ZERO,
+        )
+        .expect_err("zero timeout must fail");
+        assert_eq!(err, expected);
+        assert_eq!(
+            decode_whisper_wav_range_timed(
+                not_a_binary,
+                input,
+                output,
+                1.5,
+                2.5,
+                Duration::ZERO
+            ),
+            Err(expected)
+        );
+    }
+
+    #[test]
+    fn decode_whisper_wav_range_timed_builder_error_precedes_missing_and_zero() {
+        // Builder errors propagate first (existing runner ordering):
+        // an invalid range beats both a missing ffmpeg and a zero
+        // timeout.
+        let missing = std::path::Path::new("definitely-missing-ffmpeg-t1620");
+        let err = decode_whisper_wav_range_with_timeout(
+            missing,
+            std::path::Path::new("in.mov"),
+            std::path::Path::new("whisper.wav"),
+            -1.0,
+            1.0,
+            Duration::ZERO,
+        )
+        .expect_err("invalid range must fail");
+        assert_eq!(err, "start_sec must be finite and >= 0, got -1".to_string());
+    }
+
+    #[test]
+    fn whisper_wav_timed_runners_directory_as_ffmpeg_is_spawn_error() {
+        // Non-zero timeouts reach spawn: a directory program maps to
+        // the untimed runners' spawn-error shape, never a timeout --
+        // including with a 1 ms timeout, which cannot pre-empt the
+        // deterministic spawn failure.
+        let not_a_binary = std::path::Path::new(".");
+        for timeout in [Duration::from_secs(5), Duration::from_millis(1)] {
+            let err = decode_whisper_wav_with_timeout(
+                not_a_binary,
+                std::path::Path::new("in.mov"),
+                std::path::Path::new("whisper.wav"),
+                timeout,
+            )
+            .expect_err("directory ffmpeg must fail to spawn");
+            assert!(
+                err.contains("failed to run ffmpeg"),
+                "error was: {err}"
+            );
+            assert!(!err.contains("timed out"), "error was: {err}");
+            let err = decode_whisper_wav_range_with_timeout(
+                not_a_binary,
+                std::path::Path::new("in.mov"),
+                std::path::Path::new("whisper.wav"),
+                1.5,
+                2.5,
+                timeout,
+            )
+            .expect_err("directory ffmpeg must fail to spawn");
+            assert!(
+                err.contains("failed to run ffmpeg"),
+                "error was: {err}"
+            );
+            assert!(!err.contains("timed out"), "error was: {err}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn whisper_wav_timed_runners_non_utf8_precedes_zero_timeout() {
+        use std::os::unix::ffi::OsStringExt;
+        let bad = std::path::PathBuf::from(std::ffi::OsString::from_vec(vec![0xff, b'x']));
+        // "." exists, so the runners get past the ffmpeg pre-check
+        // and must reject the non-UTF-8 path before the zero-timeout
+        // check (and before spawning).
+        let ffmpeg = std::path::Path::new(".");
+        let plain_err = decode_whisper_wav_with_timeout(
+            ffmpeg,
+            &bad,
+            std::path::Path::new("whisper.wav"),
+            Duration::ZERO,
+        )
+        .expect_err("non-UTF-8 input must fail");
+        assert!(
+            plain_err.contains("input path is not valid UTF-8"),
+            "error was: {plain_err}"
+        );
+        assert!(!plain_err.contains("timed out"), "error was: {plain_err}");
+        let range_err = decode_whisper_wav_range_with_timeout(
+            ffmpeg,
+            std::path::Path::new("in.mov"),
+            &bad,
+            1.5,
+            2.5,
+            Duration::ZERO,
+        )
+        .expect_err("non-UTF-8 output must fail");
+        assert!(
+            range_err.contains("output path is not valid UTF-8"),
+            "error was: {range_err}"
+        );
+        assert!(!range_err.contains("timed out"), "error was: {range_err}");
     }
 }

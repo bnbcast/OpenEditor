@@ -3332,10 +3332,11 @@ fn extractor_audio_clip_capable(
 /// Media resolution (§4.1, adapted): `media_paths` is the resolver
 /// (the same shape the mixdown extractor takes), authoritative for
 /// every clip; the media library is consulted only to reject image
-/// media on the video track and to type audio capability (§4.3
-/// below). A video clip whose media resolves to
-/// `None`/empty is a loud `Err` naming clip and media -- never a
-/// silent skip.
+/// media on the video track, to type audio capability (§4.3
+/// below), and for the K7-CLAMP §8 past-end source bound on video
+/// clips (see the video mapping below). A video clip whose media
+/// resolves to `None`/empty is a loud `Err` naming clip and media --
+/// never a silent skip.
 ///
 /// Video mapping (§4.2): P0 accepts exactly one visible visual track
 /// (visible tracks with clips whose type is not audio); a second one
@@ -3361,8 +3362,19 @@ fn extractor_audio_clip_capable(
 /// object removal, image media, track transitions, visible
 /// text/shape/svg/sticker clip collections, an `out_point` diverging
 /// from `in_point + duration` by > 1e-3 (when `out_point > in_point`),
-/// and non-finite/negative `start_time`/`in_point` or a
-/// non-positive/non-finite `duration`.
+/// a source range (`in_point + effective_duration()`) exceeding the
+/// media item's known `metadata.duration` by > 1e-3 (K7-CLAMP §8:
+/// tolerance `1e-3`, mirroring `TOL_SEC` -- a clip trimmed exactly to
+/// the container duration passes, only genuinely past-end spans are
+/// rejected, naming the clip and the media duration), and
+/// non-finite/negative `start_time`/`in_point` or a
+/// non-positive/non-finite `duration`. An unknown bound -- the media
+/// item is absent from the library, or its `metadata.duration` is
+/// the `0.0` unknown sentinel / non-finite / non-positive -- never
+/// rejects: the clip proceeds unguarded, exactly as before §8.
+/// Audio clips are deliberately not past-end-guarded here (§8's
+/// sketch covers the video [`ExportClipSpec`]s only; the delegated
+/// mixdown extractor handles audio spans separately).
 ///
 /// Audio mapping (§4.3, delegated): the returned mixdown clips come
 /// from [`crate::audio_mixdown::mixdown_clips_from_project`] run on a
@@ -3642,13 +3654,19 @@ pub fn export_specs_from_project(
         // frame through the builder's `[i:v]` inputs: reject by name
         // (only when the library actually types the media; an absent
         // item falls back to the track kind, mirroring the mixdown
-        // extractor's resolver-gatekeeper adaptation).
-        if let Some(item) = project
+        // extractor's resolver-gatekeeper adaptation). This same
+        // lookup yields the K7-CLAMP §8 source bound, held for the
+        // past-end guard below once `out_sec` is derived:
+        // `metadata.duration` in seconds, where `0.0` is the unknown
+        // sentinel (T1254 analysis) -- an absent item or a
+        // non-finite/non-positive duration means the bound is
+        // unknown and the clip proceeds unguarded.
+        let media_item = project
             .media_library
             .items
             .iter()
-            .find(|item| item.id == clip.media_id)
-        {
+            .find(|item| item.id == clip.media_id);
+        if let Some(item) = media_item {
             if item.media_type == model::MediaType::Image {
                 return Err(format!(
                     "stage 'extract': clip {clip_id}: image media {} is not supported \
@@ -3657,6 +3675,9 @@ pub fn export_specs_from_project(
                 ));
             }
         }
+        let source_bound_sec = media_item
+            .map(|item| item.metadata.duration)
+            .filter(|duration| duration.is_finite() && *duration > 0.0);
         let Some(source) = media_paths(&clip.media_id) else {
             return Err(format!(
                 "stage 'extract': clip {clip_id}: media {} has no resolvable path",
@@ -3686,6 +3707,26 @@ pub fn export_specs_from_project(
                  in_point + duration ({out_sec})",
                 clip.out_point
             ));
+        }
+        // K7-CLAMP §8 extract-time guard (native path): without it a
+        // span past the source end extracts cleanly and ffmpeg's
+        // `trim=end=<out>` silently ends at EOF, shortening the
+        // output (no `tpad`/freeze in the concat builder). Reject --
+        // never clamp `out_sec`, which would break contiguity and
+        // silently re-edit the timeline. Tolerance is §8's `1e-3`
+        // (`TOL_SEC` here): a clip trimmed exactly to the known
+        // media duration is not rejected. Unknown bound (see
+        // `source_bound_sec` above) proceeds unguarded; audio clips
+        // are not guarded here (§8 covers the video specs only).
+        if let Some(bound_sec) = source_bound_sec {
+            if out_sec > bound_sec + TOL_SEC {
+                return Err(format!(
+                    "stage 'extract': clip {clip_id}: source range exceeds media \
+                     duration (in_point + duration = {out_sec}s exceeds media \
+                     duration {bound_sec}s); trim the clip to the media, then \
+                     export again"
+                ));
+            }
         }
         mapped.push((
             clip,
@@ -7811,6 +7852,120 @@ mod tests {
         let err = export_specs_from_project(&project, &export_spec_fx_paths, 1281, 720)
             .expect_err("odd output width must fail");
         assert!(err.contains("width"), "{err}");
+    }
+
+    #[test]
+    fn export_specs_source_range_past_media_duration_rejected() {
+        // K7-CLAMP §8: clip-a spans in_point 0.5 + duration 2.5 = 3.0s;
+        // a known `metadata.duration` bound of 2.0s is exceeded by
+        // more than the §8 tolerance (1e-3), so extraction rejects
+        // naming the clip instead of letting `trim` silently end at
+        // EOF downstream.
+        let mut value = export_spec_fx_base();
+        value["mediaLibrary"]["items"] = serde_json::json!([
+            {"id": "m-a", "name": "m-a", "type": "video",
+             "metadata": {"duration": 2.0}}
+        ]);
+        let project = export_spec_fx_parse(value);
+        let err = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+            .expect_err("video span past the known media duration must fail");
+        assert!(err.starts_with("stage 'extract':"), "{err}");
+        assert_eq!(err.matches("stage 'extract':").count(), 1, "{err}");
+        assert!(
+            err.contains("clip clip-a: source range exceeds media duration"),
+            "{err}"
+        );
+        assert!(err.contains("3s") && err.contains("2s"), "{err}");
+
+        // Just past the tolerance (`1e-3`): bound 2.998s leaves a
+        // 0.002s overrun, still a reject pinned to the same clip.
+        let mut value = export_spec_fx_base();
+        value["mediaLibrary"]["items"] = serde_json::json!([
+            {"id": "m-a", "name": "m-a", "type": "video",
+             "metadata": {"duration": 2.998}}
+        ]);
+        let project = export_spec_fx_parse(value);
+        let err = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+            .expect_err("video span past bound + 1e-3 must fail");
+        assert!(
+            err.contains("clip clip-a: source range exceeds media duration"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn export_specs_media_duration_guard_exact_unknown_and_audio_unaffected() {
+        // Bound exactly at the span end (3.0s, §8 tolerance): a clip
+        // trimmed exactly to the container duration extracts.
+        let mut value = export_spec_fx_base();
+        value["mediaLibrary"]["items"] = serde_json::json!([
+            {"id": "m-a", "name": "m-a", "type": "video",
+             "metadata": {"duration": 3.0}}
+        ]);
+        let project = export_spec_fx_parse(value);
+        let (video, _, _) =
+            export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("clip trimmed exactly to the media duration must extract");
+        assert_eq!(video.len(), 2);
+        assert_eq!(video[0].out_sec, 3.0);
+
+        // Within tolerance over the bound (2.9995s: 0.0005s overrun
+        // <= 1e-3) also extracts -- only genuinely past-end spans
+        // reject.
+        let mut value = export_spec_fx_base();
+        value["mediaLibrary"]["items"] = serde_json::json!([
+            {"id": "m-a", "name": "m-a", "type": "video",
+             "metadata": {"duration": 2.9995}}
+        ]);
+        let project = export_spec_fx_parse(value);
+        export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+            .expect("span within 1e-3 of the media duration must extract");
+
+        // Unknown bound: the explicit `0.0` sentinel never rejects,
+        // however far the span runs past where the media would end.
+        let mut value = export_spec_fx_base();
+        value["mediaLibrary"]["items"] = serde_json::json!([
+            {"id": "m-a", "name": "m-a", "type": "video",
+             "metadata": {"duration": 0.0}}
+        ]);
+        let project = export_spec_fx_parse(value);
+        let (video, _, _) =
+            export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("unknown (0.0 sentinel) media duration must not reject");
+        assert_eq!(video.len(), 2);
+
+        // Non-finite/non-positive bounds (only reachable by direct
+        // struct mutation -- JSON cannot carry them) are likewise
+        // unknown and never reject.
+        let mut value = export_spec_fx_base();
+        value["mediaLibrary"]["items"] = serde_json::json!([
+            {"id": "m-a", "name": "m-a", "type": "video",
+             "metadata": {"duration": 2.0}}
+        ]);
+        let mut project = export_spec_fx_parse(value);
+        for bound in [f64::NAN, f64::INFINITY, -1.0] {
+            project.media_library.items[0].metadata.duration = bound;
+            export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("non-finite/non-positive media duration is an unknown bound");
+        }
+
+        // Audio clips are not guarded here (§8 covers the video
+        // specs only; the mixdown extractor handles audio spans
+        // separately): an audio item whose bound (1.0s) is shorter
+        // than its clip's span (0.0..4.0s) does not trip the guard,
+        // and the mixdown extraction is unaffected.
+        let mut value = export_spec_fx_base();
+        value["mediaLibrary"]["items"] = serde_json::json!([
+            {"id": "m-au", "name": "m-au", "type": "audio",
+             "metadata": {"duration": 1.0}}
+        ]);
+        let project = export_spec_fx_parse(value);
+        let (video, audio, _) =
+            export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("audio span past its metadata bound must not trip the video guard");
+        assert_eq!(video.len(), 2);
+        assert_eq!(audio.len(), 1, "{audio:?}");
+        assert_eq!(audio[0].source_out_sec, 4.0);
     }
 
     // --- temp lifecycle: TempExportDir (spec §5) -----------------------

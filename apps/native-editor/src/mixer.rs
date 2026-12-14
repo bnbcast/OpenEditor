@@ -2869,11 +2869,12 @@ mod tests {
     #[test]
     fn master_limiter_enabled_is_state_only_across_sync_and_apply() {
         for enabled in [true, false] {
-            let mut mixer = MixerState::default();
-            mixer.master_limiter_enabled = enabled;
-
             // Sync from an absent rack: gain reads unity, the
             // state-only flag is left exactly as-is.
+            let mut mixer = MixerState {
+                master_limiter_enabled: enabled,
+                ..Default::default()
+            };
             mixer.sync_master_from_timeline(&model_timeline(None));
             assert_eq!(mixer.master_gain_db, 0.0);
             assert_eq!(mixer.master_limiter_enabled, enabled);

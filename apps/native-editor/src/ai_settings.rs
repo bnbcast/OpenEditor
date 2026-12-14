@@ -1168,8 +1168,10 @@ mod tests {
         for preset in [false, true] {
             let fake = FakeKeychainStore::new();
             fake.state.borrow_mut().fail_set = true;
-            let mut settings = AiSettings::default();
-            settings.api_key_set = preset;
+            let mut settings = AiSettings {
+                api_key_set: preset,
+                ..Default::default()
+            };
             let mut state = AiSettingsPanelState::new();
             state.api_key_buffer = SECRET.to_string();
 
@@ -1194,8 +1196,10 @@ mod tests {
     fn clear_api_key_forgets_flag_buffer_test_result_and_error() {
         let fake = FakeKeychainStore::new();
         crate::ai_keychain::store_ai_key(&fake, SECRET).expect("preload the fake");
-        let mut settings = AiSettings::default();
-        settings.api_key_set = true;
+        let mut settings = AiSettings {
+            api_key_set: true,
+            ..Default::default()
+        };
         let mut state = AiSettingsPanelState::new();
         state.api_key_buffer = SECRET.to_string();
         state.keychain_error = Some(FAKE_FAILURE.to_string());
@@ -1216,8 +1220,10 @@ mod tests {
         let fake = FakeKeychainStore::new();
         crate::ai_keychain::store_ai_key(&fake, SECRET).expect("preload the fake");
         fake.state.borrow_mut().fail_delete = true;
-        let mut settings = AiSettings::default();
-        settings.api_key_set = true;
+        let mut settings = AiSettings {
+            api_key_set: true,
+            ..Default::default()
+        };
         let mut state = AiSettingsPanelState::new();
         state.api_key_buffer = SECRET.to_string();
         state.test_result = Some(NOT_WIRED_MESSAGE.to_string());
@@ -1273,8 +1279,10 @@ mod tests {
     fn apply_set_key_result_err_clears_buffer_keeps_flag_returns_error() {
         let fake = FakeKeychainStore::new();
         for preset in [false, true] {
-            let mut settings = AiSettings::default();
-            settings.api_key_set = preset;
+            let mut settings = AiSettings {
+                api_key_set: preset,
+                ..Default::default()
+            };
             let mut buffer = SECRET.to_string();
 
             let error = apply_set_key_result(
@@ -1298,9 +1306,10 @@ mod tests {
     fn apply_clear_key_result_ok_refreshes_flag_returns_no_error() {
         let fake = FakeKeychainStore::new();
         crate::ai_keychain::store_ai_key(&fake, SECRET).expect("preload the fake");
-        let mut settings = AiSettings::default();
-        settings.api_key_set = true;
-
+        let mut settings = AiSettings {
+            api_key_set: true,
+            ..Default::default()
+        };
         let res = crate::ai_keychain::clear_ai_key(&fake);
         let error = apply_clear_key_result(&mut settings, res, &fake);
 
@@ -1313,9 +1322,10 @@ mod tests {
         let fake = FakeKeychainStore::new();
         crate::ai_keychain::store_ai_key(&fake, SECRET).expect("preload the fake");
         fake.state.borrow_mut().fail_delete = true;
-        let mut settings = AiSettings::default();
-        settings.api_key_set = true;
-
+        let mut settings = AiSettings {
+            api_key_set: true,
+            ..Default::default()
+        };
         let res = crate::ai_keychain::clear_ai_key(&fake);
         assert!(res.is_err());
         let error = apply_clear_key_result(&mut settings, res, &fake);
@@ -1345,9 +1355,10 @@ mod tests {
 
     #[test]
     fn connection_test_with_key_still_reports_not_wired() {
-        let mut settings = AiSettings::default();
-        settings.api_key_set = true;
-
+        let settings = AiSettings {
+            api_key_set: true,
+            ..Default::default()
+        };
         let message = settings.test_connection();
         assert_eq!(message, NOT_WIRED_MESSAGE);
         assert!(message.contains("not wired"), "message: {message}");
@@ -1403,10 +1414,12 @@ mod tests {
         // (blank model): the panel now renders the validation labels
         // for these, and rendering them must still be display-only.
         let ctx = Context::default();
-        let mut settings = AiSettings::default();
-        settings.provider = "  ".to_string();
-        settings.base_url = "example.com/v1".to_string();
-        settings.model = "".to_string();
+        let mut settings = AiSettings {
+            provider: "  ".to_string(),
+            base_url: "example.com/v1".to_string(),
+            model: "".to_string(),
+            ..Default::default()
+        };
         let mut state = AiSettingsPanelState::new();
         let settings_before = settings.clone();
         let state_before = state.clone();
@@ -1432,8 +1445,10 @@ mod tests {
         // click) must touch neither settings nor state, and in
         // particular must not store, forget, or clear anything.
         let ctx = Context::default();
-        let mut settings = AiSettings::default();
-        settings.api_key_set = true;
+        let mut settings = AiSettings {
+            api_key_set: true,
+            ..Default::default()
+        };
         let mut state = AiSettingsPanelState::new();
         state.api_key_buffer = SECRET.to_string();
         state.keychain_error = Some(FAKE_FAILURE.to_string());
@@ -1564,9 +1579,11 @@ mod tests {
     #[test]
     fn apply_preset_overwrites_connection_but_preserves_api_key_sentinel() {
         // Key set (and remembered): both survive a preset switch.
-        let mut settings = AiSettings::default();
-        settings.api_key_set = true;
-        settings.remember = true;
+        let mut settings = AiSettings {
+            api_key_set: true,
+            remember: true,
+            ..Default::default()
+        };
         let anthropic = preset_by_id("anthropic").expect("anthropic preset");
         assert!(apply_preset(&mut settings, anthropic));
         assert_eq!(settings.provider, "anthropic");
@@ -1608,8 +1625,10 @@ mod tests {
             ("custom", "compatible"),
         ];
         for (id, kind) in table {
-            let mut settings = AiSettings::default();
-            settings.api_key_set = true;
+            let mut settings = AiSettings {
+                api_key_set: true,
+                ..Default::default()
+            };
             let preset = preset_by_id(id).expect("known preset");
             apply_preset(&mut settings, preset);
             assert_eq!(settings.provider, kind, "preset {id}");
@@ -1621,8 +1640,10 @@ mod tests {
 
     #[test]
     fn apply_preset_by_id_and_invalid_preset_are_safe() {
-        let mut settings = AiSettings::default();
-        settings.api_key_set = true;
+        let mut settings = AiSettings {
+            api_key_set: true,
+            ..Default::default()
+        };
         let before = settings.clone();
         assert!(!apply_preset_by_id(&mut settings, "nope"));
         assert_eq!(settings, before);
@@ -1728,9 +1749,11 @@ mod tests {
 
     #[test]
     fn sanitize_base_url_normalizes_in_place_and_preserves_on_error() {
-        let mut settings = AiSettings::default();
-        settings.api_key_set = true;
-        settings.base_url = "  https://example.com/v1/ ".to_string();
+        let mut settings = AiSettings {
+            api_key_set: true,
+            base_url: "  https://example.com/v1/ ".to_string(),
+            ..Default::default()
+        };
         assert_eq!(
             settings.sanitize_base_url(),
             Ok("https://example.com/v1".to_string())
@@ -1779,9 +1802,11 @@ mod tests {
     #[test]
     fn validate_settings_blank_provider_is_the_only_error() {
         for blank in ["", "   ", "\t"] {
-            let mut settings = AiSettings::default();
-            settings.provider = blank.to_string();
-            settings.api_key_set = true; // isolate the provider check
+            let settings = AiSettings {
+                provider: blank.to_string(),
+                api_key_set: true, // isolate the provider check
+                ..Default::default()
+            };
             assert_eq!(
                 validate_settings(&settings),
                 vec![PROVIDER_REQUIRED_ERROR.to_string()],
@@ -1804,9 +1829,11 @@ mod tests {
             ("ftp://example.com/v1", BASE_URL_INVALID_SCHEME_ERROR),
         ];
         for (url, expected) in cases {
-            let mut settings = AiSettings::default();
-            settings.base_url = url.to_string();
-            settings.api_key_set = true; // isolate the URL check
+            let settings = AiSettings {
+                base_url: url.to_string(),
+                api_key_set: true, // isolate the URL check
+                ..Default::default()
+            };
             assert_eq!(
                 validate_settings(&settings),
                 vec![expected.to_string()],
@@ -1818,10 +1845,12 @@ mod tests {
 
     #[test]
     fn validate_settings_combines_provider_and_base_url_errors_in_stable_order() {
-        let mut settings = AiSettings::default();
-        settings.provider = "  ".to_string();
-        settings.base_url = "example.com/v1".to_string(); // no scheme
-        settings.model = "".to_string();
+        let settings = AiSettings {
+            provider: "  ".to_string(),
+            base_url: "example.com/v1".to_string(), // no scheme
+            model: "".to_string(),
+            ..Default::default()
+        };
         assert_eq!(
             validate_settings(&settings),
             vec![
@@ -1844,9 +1873,11 @@ mod tests {
         // OpenAI (unambiguous preset), bad scheme, blank model, no
         // key: the error blocks readiness, but both warnings are
         // still reported alongside it.
-        let mut settings = AiSettings::default();
-        settings.base_url = "ftp://example.com/v1".to_string();
-        settings.model = "  ".to_string();
+        let settings = AiSettings {
+            base_url: "ftp://example.com/v1".to_string(),
+            model: "  ".to_string(),
+            ..Default::default()
+        };
         assert_eq!(
             validate_settings(&settings),
             vec![BASE_URL_INVALID_SCHEME_ERROR.to_string()]
@@ -1881,11 +1912,13 @@ mod tests {
         // Every provider: blank model warns, never errors (key set
         // to isolate the model check from the API-key warning).
         for preset in AI_PROVIDER_PRESETS {
-            let mut settings = AiSettings::default();
-            settings.provider = preset.id.to_string();
-            settings.base_url = preset.default_base_url.to_string();
-            settings.model = " ".to_string();
-            settings.api_key_set = true;
+            let settings = AiSettings {
+                provider: preset.id.to_string(),
+                base_url: preset.default_base_url.to_string(),
+                model: " ".to_string(),
+                api_key_set: true,
+                ..Default::default()
+            };
             assert!(validate_settings(&settings).is_empty(), "preset {}", preset.id);
             assert_eq!(
                 settings_warnings(&settings),
@@ -1901,11 +1934,13 @@ mod tests {
     fn api_key_warning_follows_the_preset_requires_api_key_matrix() {
         for preset in AI_PROVIDER_PRESETS {
             // Direct form: provider is the preset choice id itself.
-            let mut settings = AiSettings::default();
-            settings.provider = preset.id.to_string();
-            settings.base_url = preset.default_base_url.to_string();
-            settings.model = "some-model".to_string();
-            settings.api_key_set = false;
+            let mut settings = AiSettings {
+                provider: preset.id.to_string(),
+                base_url: preset.default_base_url.to_string(),
+                model: "some-model".to_string(),
+                api_key_set: false,
+                ..Default::default()
+            };
             if preset.requires_api_key {
                 assert_eq!(
                     settings_warnings(&settings),
@@ -1956,10 +1991,12 @@ mod tests {
         }
 
         // The headline case from the spec: Ollama needs no key.
-        let mut ollama = AiSettings::default();
-        ollama.provider = "ollama".to_string();
-        ollama.base_url = "http://localhost:11434/v1".to_string();
-        ollama.model = "llama3".to_string();
+        let ollama = AiSettings {
+            provider: "ollama".to_string(),
+            base_url: "http://localhost:11434/v1".to_string(),
+            model: "llama3".to_string(),
+            ..Default::default()
+        };
         assert!(!ollama.api_key_set);
         assert!(settings_warnings(&ollama).is_empty());
     }
@@ -1969,31 +2006,39 @@ mod tests {
         // Unknown provider: nothing in the preset table says a key
         // is required, and an unknown-but-non-blank provider is not
         // an error either.
-        let mut settings = AiSettings::default();
-        settings.provider = "my-local-endpoint".to_string();
-        settings.model = "m".to_string();
-        settings.api_key_set = false;
+        let settings = AiSettings {
+            provider: "my-local-endpoint".to_string(),
+            model: "m".to_string(),
+            api_key_set: false,
+            ..Default::default()
+        };
         assert!(validate_settings(&settings).is_empty());
         assert!(settings_warnings(&settings).is_empty());
         assert!(is_ready_to_connect(&settings));
 
         // Literal "compatible" at the custom preset's URL resolves
         // to the keyless custom preset.
-        let mut settings = AiSettings::default();
-        settings.provider = "compatible".to_string();
-        settings.base_url = "http://localhost:1234/v1".to_string();
-        settings.model = "local-model".to_string();
-        settings.api_key_set = false;
+        let settings = AiSettings {
+            provider: "compatible".to_string(),
+            base_url: "http://localhost:1234/v1".to_string(),
+            model: "local-model".to_string(),
+            api_key_set: false,
+            ..Default::default()
+        };
         assert!(settings_warnings(&settings).is_empty());
     }
 
     #[test]
     fn remember_flag_is_a_no_op_for_validation() {
-        let mut bad_url = AiSettings::default();
-        bad_url.base_url = "".to_string();
-        bad_url.model = "".to_string();
-        let mut blank_provider = AiSettings::default();
-        blank_provider.provider = "".to_string();
+        let bad_url = AiSettings {
+            base_url: "".to_string(),
+            model: "".to_string(),
+            ..Default::default()
+        };
+        let blank_provider = AiSettings {
+            provider: "".to_string(),
+            ..Default::default()
+        };
         let cases = [AiSettings::default(), bad_url, blank_provider];
         for case in cases {
             let mut remembered = case.clone();
@@ -2022,8 +2067,10 @@ mod tests {
     fn validate_settings_errors_are_stable_and_never_echo_input() {
         // The mapped base-URL error is the fixed validate_base_url
         // string, never derived from the (here hostile) input.
-        let mut settings = AiSettings::default();
-        settings.base_url = "https://exa mple.com/v1".to_string();
+        let settings = AiSettings {
+            base_url: "https://exa mple.com/v1".to_string(),
+            ..Default::default()
+        };
         let errors = validate_settings(&settings);
         assert_eq!(errors, vec![BASE_URL_INVALID_CHARS_ERROR.to_string()]);
         assert!(!errors[0].contains("exa mple"), "error must be a fixed string");
@@ -2035,8 +2082,10 @@ mod tests {
     #[test]
     fn validation_summary_is_empty_when_there_are_no_errors_or_warnings() {
         // Default connection with a key set: no errors, no warnings.
-        let mut settings = AiSettings::default();
-        settings.api_key_set = true;
+        let settings = AiSettings {
+            api_key_set: true,
+            ..Default::default()
+        };
         assert_eq!(validation_summary(&settings), "");
         assert_eq!(settings.validation_summary(), "");
 
@@ -2058,10 +2107,12 @@ mod tests {
         // base URL — the `validate_settings` order), then the warning
         // (blank model). A blank provider resolves no preset, so there
         // is no API-key warning on top.
-        let mut settings = AiSettings::default();
-        settings.provider = "  ".to_string();
-        settings.base_url = "example.com/v1".to_string(); // no scheme
-        settings.model = "".to_string();
+        let settings = AiSettings {
+            provider: "  ".to_string(),
+            base_url: "example.com/v1".to_string(), // no scheme
+            model: "".to_string(),
+            ..Default::default()
+        };
         let expected = format!(
             "{}\n{}\n{}",
             PROVIDER_REQUIRED_ERROR, BASE_URL_INVALID_SCHEME_ERROR, MODEL_REQUIRED_WARNING
@@ -2087,8 +2138,10 @@ mod tests {
     fn validation_summary_never_echoes_input() {
         // OpenAI + hostile base URL + no key: the fixed error string
         // plus the API-key warning, and no trace of the typed URL.
-        let mut settings = AiSettings::default();
-        settings.base_url = "https://exa mple.com/v1".to_string();
+        let settings = AiSettings {
+            base_url: "https://exa mple.com/v1".to_string(),
+            ..Default::default()
+        };
         let summary = validation_summary(&settings);
         assert_eq!(
             summary,

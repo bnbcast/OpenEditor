@@ -1380,12 +1380,16 @@ mod tests {
             5.0
         );
         for (kbps, mbps) in [(15_000u32, 15.0f64), (8_000, 8.0), (50_000, 50.0)] {
-            let mut settings = ExportSettings::default();
-            settings.video_bitrate_kbps = kbps;
+            let settings = ExportSettings {
+                video_bitrate_kbps: kbps,
+                ..Default::default()
+            };
             assert_eq!(estimate_video_bitrate_mbps(&settings), mbps, "{kbps} kbps");
         }
-        let mut settings = ExportSettings::default();
-        settings.video_bitrate_kbps = 1234;
+        let mut settings = ExportSettings {
+            video_bitrate_kbps: 1234,
+            ..Default::default()
+        };
         assert!(
             (estimate_video_bitrate_mbps(&settings) - 1.234).abs() < 1e-12,
             "1234 kbps -> {} Mbps",
@@ -1414,9 +1418,11 @@ mod tests {
 
         // Audio field 0 (ffmpeg AAC default) estimates at 192 kbps:
         // (8_000_000 + 192_000) bps * 2 s / 8 = 2_048_000 B.
-        let mut settings = ExportSettings::default();
-        settings.video_bitrate_kbps = 8_000;
-        settings.audio_bitrate_kbps = 0;
+        let settings = ExportSettings {
+            video_bitrate_kbps: 8_000,
+            audio_bitrate_kbps: 0,
+            ..Default::default()
+        };
         assert_eq!(estimate_output_bytes(&settings, 2.0), 2_048_000);
         assert_eq!(
             ESTIMATED_DEFAULT_AUDIO_BITRATE_KBPS,
@@ -1425,16 +1431,20 @@ mod tests {
 
         // An explicit audio field is used verbatim:
         // (1_000_000 + 128_000) bps * 8 s / 8 = 1_128_000 B.
-        let mut settings = ExportSettings::default();
-        settings.video_bitrate_kbps = 1000;
-        settings.audio_bitrate_kbps = 128;
+        let settings = ExportSettings {
+            video_bitrate_kbps: 1000,
+            audio_bitrate_kbps: 128,
+            ..Default::default()
+        };
         assert_eq!(estimate_output_bytes(&settings, 8.0), 1_128_000);
 
         // The result is rounded to the nearest byte:
         // (1_000 + 1_000) bps * 0.003 s / 8 = 0.75 B -> 1 B.
-        let mut settings = ExportSettings::default();
-        settings.video_bitrate_kbps = 1;
-        settings.audio_bitrate_kbps = 1;
+        let settings = ExportSettings {
+            video_bitrate_kbps: 1,
+            audio_bitrate_kbps: 1,
+            ..Default::default()
+        };
         assert_eq!(estimate_output_bytes(&settings, 0.003), 1);
     }
 
@@ -1560,18 +1570,24 @@ mod tests {
     fn settings_error_delegates_to_argv_validation() {
         assert_eq!(settings_error(&ExportSettings::default()), None);
 
-        let mut s = ExportSettings::default();
-        s.height = 1081;
+        let s = ExportSettings {
+            height: 1081,
+            ..Default::default()
+        };
         let err = settings_error(&s).expect("odd height must be reported");
         assert!(err.contains("even"), "{err}");
 
-        let mut s = ExportSettings::default();
-        s.video_bitrate_kbps = 0;
+        let s = ExportSettings {
+            video_bitrate_kbps: 0,
+            ..Default::default()
+        };
         let err = settings_error(&s).expect("zero bitrate must be reported");
         assert!(err.contains("video_bitrate_kbps"), "{err}");
 
-        let mut s = ExportSettings::default();
-        s.output_path = PathBuf::new();
+        let s = ExportSettings {
+            output_path: PathBuf::new(),
+            ..Default::default()
+        };
         let err = settings_error(&s).expect("empty output must be reported");
         assert!(err.contains("output_path"), "{err}");
     }
@@ -1825,9 +1841,11 @@ mod tests {
         assert_eq!(settings_error(&settings), None);
 
         // The emit side sanitizes identically.
-        let mut odd = ExportSettings::default();
-        odd.width = 1919;
-        odd.height = 1081;
+        let odd = ExportSettings {
+            width: 1919,
+            height: 1081,
+            ..Default::default()
+        };
         let value = settings_to_json_value(&odd);
         assert_eq!(value["width"], serde_json::json!(1918));
         assert_eq!(value["height"], serde_json::json!(1080));
@@ -1851,8 +1869,10 @@ mod tests {
         // A non-finite fps (only reachable via a hand-built settings
         // value, never via strict JSON text) emits the default fps,
         // mirroring the dialog's DragValue handling.
-        let mut nan_fps = ExportSettings::default();
-        nan_fps.fps = f64::NAN;
+        let nan_fps = ExportSettings {
+            fps: f64::NAN,
+            ..Default::default()
+        };
         let value = settings_to_json_value(&nan_fps);
         assert_eq!(value["fps"], serde_json::json!(30.0));
         assert_eq!(
@@ -1863,12 +1883,16 @@ mod tests {
 
     #[test]
     fn dialog_state_snapshot_and_restore_settings_json_only_settings() {
-        let mut state = ExportDialogState::default();
-        state.settings = ExportSettings::new("renders/final.mp4");
-        state.settings.width = 1280;
-        state.started = true;
-        state.burn_in_captions = true;
-        state.loudnorm = true;
+        let mut state = ExportDialogState {
+            settings: ExportSettings {
+                width: 1280,
+                ..ExportSettings::new("renders/final.mp4")
+            },
+            started: true,
+            burn_in_captions: true,
+            loudnorm: true,
+            ..Default::default()
+        };
         state.finish(Ok("renders/final.mp4".to_string()));
 
         let snapshot = state.snapshot_settings_json();
@@ -1883,11 +1907,13 @@ mod tests {
 
         // Restoring replaces only the settings; run state and the
         // burn-in/loudnorm toggles are untouched.
-        let mut restored = ExportDialogState::default();
-        restored.started = true;
-        restored.burn_in_captions = true;
-        restored.loudnorm = true;
-        restored.result = Some(Err("keep me".to_string()));
+        let mut restored = ExportDialogState {
+            started: true,
+            burn_in_captions: true,
+            loudnorm: true,
+            result: Some(Err("keep me".to_string())),
+            ..Default::default()
+        };
         restored
             .restore_settings_json(&snapshot)
             .expect("snapshot must restore");
@@ -2010,11 +2036,13 @@ mod tests {
     fn png_frames_runner_rejects_invalid_settings_before_provider() {
         let calls = Arc::new(AtomicU64::new(0));
         let provider_calls = Arc::clone(&calls);
-        let mut settings = ExportSettings::default();
-        settings.width = 0;
         // Width/height arguments match the (invalid) settings, so the
         // rejection must come from the engine's own validation, still
         // before ffmpeg is spawned or the provider is called.
+        let settings = ExportSettings {
+            width: 0,
+            ..Default::default()
+        };
         let err = run_export_png_frames(
             &settings,
             move |_index: u64| -> Result<Vec<u8>, String> {
@@ -2039,8 +2067,10 @@ mod tests {
         // engine validation, and the provider must not be called.
         let calls = Arc::new(AtomicU64::new(0));
         let provider_calls = Arc::clone(&calls);
-        let mut settings = ExportSettings::default();
-        settings.width = 0;
+        let settings = ExportSettings {
+            width: 0,
+            ..Default::default()
+        };
         let effects = [crate::effects::EffectState {
             brightness: 25.0,
             contrast: 20.0,
@@ -2128,8 +2158,13 @@ mod tests {
 
     #[test]
     fn enqueue_to_queue_clones_settings_with_filename_label() {
-        let mut state = ExportDialogState::default();
-        state.settings.output_path = PathBuf::from("renders/final cut.mp4");
+        let state = ExportDialogState {
+            settings: ExportSettings {
+                output_path: PathBuf::from("renders/final cut.mp4"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
         let queue = Arc::new(Mutex::new(ExportQueue::new()));
 
         let id = state.enqueue_to_queue(&queue);
@@ -2143,8 +2178,10 @@ mod tests {
 
     #[test]
     fn sync_from_queue_mirrors_running_done_failed_and_cancelled() {
-        let mut state = ExportDialogState::default();
-        state.started = true;
+        let mut state = ExportDialogState {
+            started: true,
+            ..Default::default()
+        };
         let mut queue = ExportQueue::new();
         let running = queue.enqueue(ExportSettings::new("a.mp4"), "a");
         let done = queue.enqueue(ExportSettings::new("b.mp4"), "b");
@@ -2199,8 +2236,13 @@ mod tests {
     fn confirm_and_start_export_rejects_invalid_settings_without_enqueue_or_spawn() {
         // Odd width fails dialog validation up front: nothing enqueues,
         // the provider is never called, and no ffmpeg can be spawned.
-        let mut state = ExportDialogState::default();
-        state.settings.width = 1081;
+        let mut state = ExportDialogState {
+            settings: ExportSettings {
+                width: 1081,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
         let queue = Arc::new(Mutex::new(ExportQueue::new()));
         let calls = Arc::new(AtomicU64::new(0));
         let provider_calls = Arc::clone(&calls);
@@ -2233,8 +2275,10 @@ mod tests {
         // values can be captured synchronously via `runner.loudnorm()`
         // and the worker joined without running an encode.
         for loudnorm in [true, false] {
-            let mut state = ExportDialogState::default();
-            state.loudnorm = loudnorm;
+            let mut state = ExportDialogState {
+                loudnorm: loudnorm,
+                ..Default::default()
+            };
             let queue = Arc::new(Mutex::new(ExportQueue::new()));
             let calls = Arc::new(AtomicU64::new(0));
             let provider_calls = Arc::clone(&calls);
@@ -2373,9 +2417,14 @@ mod tests {
         // `ui()`: rendering with a no-click headless pass must not
         // rewrite a selected MKV format back to MP4.
         let ctx = Context::default();
-        let mut state = ExportDialogState::default();
-        state.settings.format = ExportFormat::Mkv;
-        state.settings.output_path = PathBuf::from("render.mkv");
+        let mut state = ExportDialogState {
+            settings: ExportSettings {
+                format: ExportFormat::Mkv,
+                output_path: PathBuf::from("render.mkv"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
         let before = state.clone();
         let mut clicked = false;
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
@@ -2394,8 +2443,10 @@ mod tests {
         // format selector): a no-click headless pass neither clicks
         // Export nor toggles the checkbox.
         let ctx = Context::default();
-        let mut state = ExportDialogState::default();
-        state.burn_in_captions = true;
+        let mut state = ExportDialogState {
+            burn_in_captions: true,
+            ..Default::default()
+        };
         let before = state.clone();
         let mut clicked = false;
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
@@ -2414,8 +2465,10 @@ mod tests {
         // burn-in checkbox): a no-click headless pass neither clicks
         // Export nor toggles the checkbox.
         let ctx = Context::default();
-        let mut state = ExportDialogState::default();
-        state.loudnorm = true;
+        let mut state = ExportDialogState {
+            loudnorm: true,
+            ..Default::default()
+        };
         let before = state.clone();
         let mut clicked = false;
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
@@ -2434,8 +2487,10 @@ mod tests {
 
         // Frame-count progress (percent label is derived from
         // frame/total alongside the "Frame X / Y" text).
-        let mut state = ExportDialogState::default();
-        state.started = true;
+        let mut state = ExportDialogState {
+            started: true,
+            ..Default::default()
+        };
         state.note_progress(ExportProgress {
             frame: Some(42),
             fps: Some(30.0),

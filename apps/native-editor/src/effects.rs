@@ -1569,8 +1569,10 @@ mod tests {
 
         let mut disabled_full = state(50.0, 20.0, -30.0, 4.0);
         disabled_full.enabled = false;
-        let mut disabled_default = EffectState::default();
-        disabled_default.enabled = false;
+        let disabled_default = EffectState {
+            enabled: false,
+            ..Default::default()
+        };
         let inert: Vec<Vec<EffectState>> = vec![
             vec![EffectState::default()],
             vec![state(0.0, 0.0, 0.0, 0.0)],
@@ -2051,8 +2053,10 @@ mod tests {
             r#"[{"brightness": 25}, {"enabled": false}, {}, {"blur_px": 4, "unknown": [1, 2]}]"#,
         )
         .expect("partial entries parse");
-        let mut disabled_default = EffectState::default();
-        disabled_default.enabled = false;
+        let disabled_default = EffectState {
+            enabled: false,
+            ..Default::default()
+        };
         assert_eq!(
             parsed,
             vec![
@@ -2523,8 +2527,10 @@ mod tests {
             model_effects_from_state(&[EffectState::default()]),
             Vec::new()
         );
-        let mut disabled_neutral = EffectState::default();
-        disabled_neutral.enabled = false;
+        let disabled_neutral = EffectState {
+            enabled: false,
+            ..Default::default()
+        };
         assert_eq!(model_effects_from_state(&[disabled_neutral]), Vec::new());
     }
 

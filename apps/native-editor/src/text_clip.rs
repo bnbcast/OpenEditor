@@ -2250,12 +2250,14 @@ mod tests {
 
     #[test]
     fn clip_and_style_serde_round_trip() {
-        let mut style = TextClipStyle::default();
-        style.bg = Some([0.0, 0.0, 0.0, 0.5]);
-        style.outline_width_px = 3.5;
-        style.outline_color = [1.0, 0.0, 0.0, 0.75];
-        style.animation = TextAnimation::FadeInOut;
-        style.animation_edge_sec = 2.5;
+        let style = TextClipStyle {
+            bg: Some([0.0, 0.0, 0.0, 0.5]),
+            outline_width_px: 3.5,
+            outline_color: [1.0, 0.0, 0.0, 0.75],
+            animation: TextAnimation::FadeInOut,
+            animation_edge_sec: 2.5,
+            ..Default::default()
+        };
         let c = TextClip::new("t1", 1.5, 4.0, style);
         let json = serde_json::to_string(&c).expect("serialize");
         assert!(json.contains("\"animation\":\"fade_in_out\""), "{json}");

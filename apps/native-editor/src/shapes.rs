@@ -2527,8 +2527,10 @@ mod tests {
     // --- overlay-clip state ops ----------------------------------------------
 
     fn clip_with_id(id: &str) -> ShapeOverlayClip {
-        let mut clip = ShapeOverlayClip::default();
-        clip.id = id.to_string();
+        let clip = ShapeOverlayClip {
+            id: id.to_string(),
+            ..Default::default()
+        };
         clip
     }
 

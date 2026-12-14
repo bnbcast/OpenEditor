@@ -455,8 +455,10 @@ mod tests {
 
         // ...but refresh never claims "set" on error, and the
         // backend flattening yields a keyless None.
-        let mut settings = AiSettings::default();
-        settings.api_key_set = true;
+        let mut settings = AiSettings {
+            api_key_set: true,
+            ..Default::default()
+        };
         assert!(!refresh_api_key_set(&mut settings, &fake));
         assert!(!settings.api_key_set);
         assert_eq!(ai_key_for_backend(&fake), None);

@@ -1074,10 +1074,12 @@ mod tests {
 
     #[test]
     fn from_settings_maps_fields_and_keeps_key_out_of_debug() {
-        let mut settings = AiSettings::default();
-        settings.provider = "compatible".to_string();
-        settings.base_url = "http://localhost:11434/v1".to_string();
-        settings.model = "llama3".to_string();
+        let settings = AiSettings {
+            provider: "compatible".to_string(),
+            base_url: "http://localhost:11434/v1".to_string(),
+            model: "llama3".to_string(),
+            ..Default::default()
+        };
         let backend = HttpAiBackend::from_settings(&settings, Some("sk-secret".to_string()));
         assert_eq!(backend.base_url, "http://localhost:11434/v1");
         assert_eq!(backend.model, "llama3");

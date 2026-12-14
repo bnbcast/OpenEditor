@@ -132,6 +132,16 @@ struct ExportSource {
     clip_start_sec: f64,
     /// Source in-point of the clip (`model::Clip.in_point`), seconds.
     in_point_sec: f64,
+    /// `crate::speed::clamp_rate(model_clip.speed.unwrap_or(1.0))`;
+    /// 1.0 without a model clip. Constant rate only (ramps ignored, K7 §12).
+    speed: f64,
+    /// Last grabbable source time: `min(trim out_point, probed duration)`
+    /// (either may be absent); both absent -> derived clip-span fallback
+    /// `in_point + duration * speed`. `None` = unknown / image / reversed.
+    source_bound_sec: Option<f64>,
+    /// True when `source_bound_sec` is the derived fallback (not a
+    /// physical/trim bound) — only affects gate message wording.
+    source_bound_is_derived: bool,
 }
 
 /// Selected-clip snapshot for one transcription job (T1293 §7.2,
@@ -319,6 +329,9 @@ fn run_transcribe_job(
 /// past the source's end are *not* clamped: the per-frame grab then
 /// fails honestly and the export job reports the grab error instead of
 /// encoding invented hold frames.
+/// Retained for its unit tests after the K7 provider switched to
+/// [`clamped_provider_time_sec`] (spec §4: old fn untouched).
+#[allow(dead_code)]
 fn export_source_time_sec(
     frame_index: u64,
     fps: f64,
@@ -337,6 +350,122 @@ fn export_source_time_sec(
         0.0
     };
     (in_point + frame_index as f64 / fps - clip_start).max(in_point)
+}
+
+/// Max step-back retries for a tail grab that came up short (K7 §7).
+const EXPORT_TAIL_GRAB_RETRIES: usize = 2;
+/// `preview.rs` short-frame error prefix (single needle, K7 §7).
+const EXPORT_TAIL_SHORT_FRAME_NEEDLE: &str = "ffmpeg produced";
+
+/// Export frame rate, sanitized as in `export_source_time_sec`:
+/// finite & > 0, else 30.
+pub(crate) fn sanitized_export_fps(fps: f64) -> f64 {
+    if fps.is_finite() && fps > 0.0 { fps } else { 30.0 }
+}
+
+/// One frame quantum (seconds) at `fps`: `1 / sanitized_fps`.
+pub(crate) fn export_frame_quantum_sec(fps: f64) -> f64 {
+    1.0 / sanitized_export_fps(fps)
+}
+
+/// Unclamped source time for timeline time `timeline_t` (K7):
+/// `in_point + max(timeline_t - clip_start, 0) * clamp_rate(speed)`,
+/// floored at `in_point`. `speed` is sanitized here via
+/// `crate::speed::clamp_rate` (0.1..=4.0, non-finite -> 1.0), so callers
+/// may pass the raw model value.
+pub(crate) fn unclamped_provider_time_sec(
+    timeline_t: f64,
+    clip_start_sec: f64,
+    in_point_sec: f64,
+    speed: f64,
+) -> f64 {
+    let clip_start = if clip_start_sec.is_finite() && clip_start_sec > 0.0 {
+        clip_start_sec
+    } else {
+        0.0
+    };
+    let in_point = if in_point_sec.is_finite() && in_point_sec > 0.0 {
+        in_point_sec
+    } else {
+        0.0
+    };
+    let timeline_t = if timeline_t.is_finite() && timeline_t > 0.0 {
+        timeline_t
+    } else {
+        0.0
+    };
+    let rate = crate::speed::clamp_rate(speed);
+    (in_point + (timeline_t - clip_start).max(0.0) * rate).max(in_point)
+}
+
+/// Source time to grab for timeline time `timeline_t`, clamped to
+/// `bound - 1 quantum` (floored at `in_point`) when a bound is known
+/// (K7 option A). A degenerate bound (`<= in_point`, non-finite) is
+/// treated as unknown. Pure; no I/O.
+pub(crate) fn clamped_provider_time_sec(
+    timeline_t: f64,
+    clip_start_sec: f64,
+    in_point_sec: f64,
+    bound_sec: Option<f64>,
+    fps: f64,
+    speed: f64,
+) -> f64 {
+    let in_point = if in_point_sec.is_finite() && in_point_sec > 0.0 {
+        in_point_sec
+    } else {
+        0.0
+    };
+    let unclamped =
+        unclamped_provider_time_sec(timeline_t, clip_start_sec, in_point_sec, speed);
+    let Some(bound) = bound_sec.filter(|b| b.is_finite() && *b > in_point) else {
+        return unclamped;
+    };
+    let ceiling = (bound - export_frame_quantum_sec(fps)).max(in_point);
+    unclamped.min(ceiling).max(in_point)
+}
+
+/// `need - bound` for the last of `total_frames` frames, where `need` is
+/// the unclamped source time at `timeline_t = (total_frames - 1) / fps`
+/// (K7 gate input). `None` when `total_frames == 0` or no bound is known.
+/// The raw stored bound is used even if `<= in_point` (a clip whose
+/// in-point is already past the known source end must gate, not slip
+/// through the clamp fn's defensive filter).
+pub(crate) fn provider_tail_overrun_sec(
+    total_frames: u64,
+    fps: f64,
+    clip_start_sec: f64,
+    in_point_sec: f64,
+    bound_sec: Option<f64>,
+    speed: f64,
+) -> Option<f64> {
+    if total_frames == 0 {
+        return None;
+    }
+    let bound = bound_sec.filter(|b| b.is_finite())?;
+    let last_timeline_t = (total_frames - 1) as f64 / sanitized_export_fps(fps);
+    let need = unclamped_provider_time_sec(
+        last_timeline_t,
+        clip_start_sec,
+        in_point_sec,
+        speed,
+    );
+    Some(need - bound)
+}
+
+/// One step-back target for a short tail grab: `t - quantum`, floored at
+/// the (sanitized) in-point; `None` when already at the floor.
+pub(crate) fn export_tail_retry_step(
+    t: f64,
+    in_point_sec: f64,
+    quantum_sec: f64,
+) -> Option<f64> {
+    let in_point = if in_point_sec.is_finite() && in_point_sec > 0.0 {
+        in_point_sec
+    } else {
+        0.0
+    };
+    let stepped = (t - quantum_sec).max(in_point);
+    (stepped < t).then_some(stepped)
 }
 
 // ---------------------------------------------------------------------------
@@ -3254,42 +3383,108 @@ impl NativeEditorApp {
         if let Some(idx) = idx {
             let meta = &self.clip_media[idx];
             let path = meta.path.clone()?;
-            let clip_start_sec = self
-                .timeline_clips
-                .get(idx)
+            let mirror = self.timeline_clips.get(idx);
+            let clip_start_sec = mirror
                 .map(|c| c.start_sec as f64)
                 .filter(|v| v.is_finite() && *v > 0.0)
                 .unwrap_or(0.0);
-            let in_point_sec = meta
-                .model_clip_id
-                .as_deref()
-                .and_then(|clip_id| {
-                    self.project_file.as_ref().and_then(|f| {
-                        f.project
-                            .timeline
-                            .tracks
-                            .iter()
-                            .flat_map(|t| t.clips.iter())
-                            .find(|c| c.id == clip_id)
-                            .map(|c| c.in_point)
-                    })
-                })
+            let clip_duration_sec = mirror
+                .map(|c| c.duration_sec as f64)
                 .filter(|v| v.is_finite() && *v > 0.0)
                 .unwrap_or(0.0);
+            let model_clip = meta.model_clip_id.as_deref().and_then(|clip_id| {
+                self.project_file.as_ref().and_then(|f| {
+                    f.project
+                        .timeline
+                        .tracks
+                        .iter()
+                        .flat_map(|t| t.clips.iter())
+                        .find(|c| c.id == clip_id)
+                })
+            });
+            let in_point_sec = model_clip
+                .map(|c| c.in_point)
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(0.0);
+            let speed =
+                crate::speed::clamp_rate(model_clip.and_then(|c| c.speed).unwrap_or(1.0));
+            let reversed = model_clip.is_some_and(|c| c.reversed == Some(true));
+            // Bound resolution (K7): trim out_point and probed duration are
+            // independent claims that can each overstate; take the min. Both
+            // absent -> derived clip-span fallback (transcribe/audio-extractor
+            // precedent), flagged via `source_bound_is_derived`.
+            let (source_bound_sec, source_bound_is_derived) =
+                if meta.kind != inspector::ClipKind::Video || reversed {
+                    (None, false) // images grab at any t; reversed is unmodelled
+                } else {
+                    let trim_bound = model_clip.and_then(|c| {
+                        (c.out_point.is_finite() && c.out_point > in_point_sec)
+                            .then_some(c.out_point)
+                    });
+                    let pooled_bound = self
+                        .media_pool
+                        .items()
+                        .iter()
+                        .find(|i| i.path == path)
+                        .and_then(|i| i.duration_sec)
+                        .filter(|d| d.is_finite() && *d > 0.0);
+                    let metadata_bound = model_clip.and_then(|c| {
+                        let f = self.project_file.as_ref()?;
+                        let item = f
+                            .project
+                            .media_library
+                            .items
+                            .iter()
+                            .find(|m| m.id == c.media_id)?;
+                        // Reuse the T1528 `media_path()` resolver: only trust the
+                        // metadata when it describes this very file.
+                        if media_path(item).as_ref() != Some(&path) {
+                            return None;
+                        }
+                        let d = item.metadata.duration;
+                        (d.is_finite() && d > 0.0).then_some(d)
+                    });
+                    let probed_bound = pooled_bound.or(metadata_bound);
+                    match (trim_bound, probed_bound) {
+                        (Some(t), Some(p)) => (Some(t.min(p)), false),
+                        (Some(t), None) => (Some(t), false),
+                        (None, Some(p)) => (Some(p), false),
+                        (None, None) => {
+                            let span = model_clip
+                                .map(|c| c.duration)
+                                .filter(|d| d.is_finite() && *d > 0.0)
+                                .unwrap_or(clip_duration_sec);
+                            if span > 0.0 {
+                                (Some(in_point_sec + span * speed), true)
+                            } else {
+                                (None, false)
+                            }
+                        }
+                    }
+                };
             return Some(ExportSource {
                 path,
                 clip_start_sec,
                 in_point_sec,
+                speed,
+                source_bound_sec,
+                source_bound_is_derived,
             });
         }
         let source = self.preview.source()?;
         if source.path.as_os_str().is_empty() {
             return None;
         }
+        let source_bound_sec =
+            (source.duration_sec.is_finite() && source.duration_sec > 0.0)
+                .then_some(source.duration_sec);
         Some(ExportSource {
             path: source.path.clone(),
             clip_start_sec: 0.0,
             in_point_sec: 0.0,
+            speed: 1.0,
+            source_bound_sec,
+            source_bound_is_derived: false,
         })
     }
 
@@ -3579,6 +3774,7 @@ impl NativeEditorApp {
                 None => {}
             }
         }
+        self.media_pool.poll_probe_results();
         let source = self.export_source();
         let width = self.export_dialog.settings.width;
         let height = self.export_dialog.settings.height;
@@ -3594,6 +3790,71 @@ impl NativeEditorApp {
         let total_frames =
             crate::export_dialog::frame_count_for_duration(duration_sec, fps);
         self.export_total_frames = total_frames;
+        // K7 queue-time gate: fail before enqueue when the last frame would
+        // need source time > 1 quantum past the known bound.
+        if let Some(src) = source.as_ref() {
+            if let Some(overrun) = provider_tail_overrun_sec(
+                total_frames,
+                fps,
+                src.clip_start_sec,
+                src.in_point_sec,
+                src.source_bound_sec,
+                src.speed,
+            ) {
+                let quantum = export_frame_quantum_sec(fps);
+                if overrun > quantum + 1e-9 {
+                    let bound = src.source_bound_sec.expect("overrun implies a bound");
+                    let need = bound + overrun;
+                    let name = src
+                        .path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| src.path.to_string_lossy().into_owned());
+                    let message = if src.source_bound_is_derived {
+                        format!(
+                            "Export would run past the end of clip \"{name}\": timeline \
+                             needs source up to {need:.2}s (in {:.2}s + {:.2}s at {:.2}×), \
+                             but the clip spans only to {bound:.2}s (source length \
+                             unprobed). Trim the clip or shorten the timeline, then \
+                             export again.",
+                            src.in_point_sec,
+                            need - src.in_point_sec,
+                            src.speed,
+                        )
+                    } else {
+                        format!(
+                            "Export would run past the end of \"{name}\": timeline needs \
+                             source up to {need:.2}s (in {:.2}s + {:.2}s at {:.2}×), \
+                             but the source ends at {bound:.2}s. Trim the clip or \
+                             shorten the timeline, then export again.",
+                            src.in_point_sec,
+                            need - src.in_point_sec,
+                            src.speed,
+                        )
+                    };
+                    self.export_dialog.result = Some(Err(message.clone()));
+                    self.status_line = format!("Export failed: {message}");
+                    return;
+                }
+            }
+        }
+        // Held-tail note for the start status below: clamp engages on the last
+        // frame iff overrun is in (-quantum, +quantum] (gate already excluded
+        // anything larger when a bound is known).
+        let tail_held = source.as_ref().is_some_and(|src| {
+            provider_tail_overrun_sec(
+                total_frames,
+                fps,
+                src.clip_start_sec,
+                src.in_point_sec,
+                src.source_bound_sec,
+                src.speed,
+            )
+            .is_some_and(|overrun| {
+                overrun > -export_frame_quantum_sec(fps)
+                    && overrun <= export_frame_quantum_sec(fps) + 1e-9
+            })
+        });
         let output = self
             .export_dialog
             .settings
@@ -3618,19 +3879,42 @@ impl NativeEditorApp {
             let Some(source) = source.as_ref() else {
                 return Err("no source media for export".to_string());
             };
-            let time_sec = export_source_time_sec(
-                frame_index,
-                fps,
+            let timeline_t = frame_index as f64 / sanitized_export_fps(fps);
+            let quantum = export_frame_quantum_sec(fps);
+            let mut t = clamped_provider_time_sec(
+                timeline_t,
                 source.clip_start_sec,
                 source.in_point_sec,
+                source.source_bound_sec,
+                fps,
+                source.speed,
             );
-            crate::preview::grab_frame_rgba_with(
-                &ffmpeg,
-                &source.path,
-                time_sec,
-                width,
-                height,
-            )
+            let mut retries = 0usize;
+            loop {
+                match crate::preview::grab_frame_rgba_with(
+                    &ffmpeg, &source.path, t, width, height,
+                ) {
+                    Ok(frame) => return Ok(frame),
+                    Err(error) => {
+                        let at_tail = source.source_bound_sec.is_some_and(|bound| {
+                            t >= bound - (EXPORT_TAIL_GRAB_RETRIES as f64 + 1.0) * quantum
+                        });
+                        if !at_tail
+                            || retries >= EXPORT_TAIL_GRAB_RETRIES
+                            || !error.contains(EXPORT_TAIL_SHORT_FRAME_NEEDLE)
+                        {
+                            return Err(error);
+                        }
+                        let Some(stepped) =
+                            export_tail_retry_step(t, source.in_point_sec, quantum)
+                        else {
+                            return Err(error);
+                        };
+                        retries += 1;
+                        t = stepped;
+                    }
+                }
+            }
         };
         // Audio: no WAV (see the limitation notes above).
         let started = self.export_dialog.confirm_and_start_export(
@@ -3669,7 +3953,8 @@ impl NativeEditorApp {
                 };
                 self.status_line = format!(
                     "Exporting {output} ({total_frames} frames @ {fps:.2} fps, \
-                     single-clip source, no audio)"
+                     single-clip source, no audio){}",
+                    if tail_held { " (last frame held to end)" } else { "" }
                 );
                 // §S3.2 write-back: remember this export's directory
                 // for the next dialog open (the `settings_window`
@@ -7420,6 +7705,278 @@ mod tests {
         // Invalid fps falls back to 30.
         assert!((export_source_time_sec(30, f64::NAN, 0.0, 0.0) - 1.0).abs() < 1e-12);
         assert_eq!(export_source_time_sec(0, 30.0, f64::NAN, -5.0), 0.0);
+    }
+
+    #[test]
+    fn k7_provider_mapping_speed_vectors() {
+        // Spec §9.1 mapping/speed table (bound `None` => clamped ==
+        // unclamped); `timeline_t` is already seconds.
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        let cases: [(f64, f64, f64, f64, f64, f64); 9] = [
+            (3.5, 2.0, 10.0, 30.0, 1.0, 11.5), // legacy vector f(105)
+            (0.0, 2.0, 10.0, 30.0, 1.0, 10.0), // pre-clip hold
+            (3.5, 2.0, 10.0, 30.0, 2.0, 13.0), // speed multiplies elapsed
+            (3.5, 2.0, 10.0, 30.0, 0.5, 10.75),
+            (0.0, 2.0, 10.0, 30.0, 2.0, 10.0), // hold at any speed
+            (1.5, 0.0, 0.0, 30.0, f64::NAN, 1.5), // rate sanitizes to 1.0
+            (1.0, 0.0, 0.0, 30.0, 99.0, 4.0),  // rate clamps to 4.0
+            (119.0 / 30.0, 0.0, 0.0, 30.0, 2.0, 238.0 / 30.0),
+            (1.0, f64::NAN, -5.0, f64::NAN, 1.0, 1.0),
+        ];
+        for (timeline_t, clip_start, in_point, fps, speed, expected) in cases {
+            let unclamped =
+                unclamped_provider_time_sec(timeline_t, clip_start, in_point, speed);
+            assert!(
+                near(unclamped, expected),
+                "unclamped({timeline_t}, {clip_start}, {in_point}, {speed}) \
+                 = {unclamped}, expected {expected}"
+            );
+            let clamped = clamped_provider_time_sec(
+                timeline_t,
+                clip_start,
+                in_point,
+                None,
+                fps,
+                speed,
+            );
+            assert!(
+                near(clamped, expected),
+                "clamped(no bound)({timeline_t}, {clip_start}, {in_point}, \
+                 {speed}) = {clamped}, expected {expected}"
+            );
+        }
+        // Legacy equivalence at speed 1.0 / no bound (§10.1).
+        for frame in [0_u64, 45, 105] {
+            let legacy = export_source_time_sec(frame, 30.0, 2.0, 10.0);
+            let modern = unclamped_provider_time_sec(frame as f64 / 30.0, 2.0, 10.0, 1.0);
+            assert!(near(legacy, modern), "frame {frame}: {legacy} vs {modern}");
+        }
+    }
+
+    #[test]
+    fn k7_tail_overrun_gate_thresholds() {
+        // Spec §9.1 clamp + gate table: in 0, start 0, bound 4.0.
+        let q = 1.0 / 30.0;
+        let last_t = |total: u64| (total - 1) as f64 / 30.0;
+        // (total_frames, speed, expected overrun, expected clamped(last), gate fails)
+        let cases: [(u64, f64, f64, f64, bool); 10] = [
+            (120, 1.0, -q, 119.0 / 30.0, false), // T856 frame 119 geometry
+            (121, 1.0, 0.0, 119.0 / 30.0, false), // held
+            (122, 1.0, 121.0 / 30.0 - 4.0, 119.0 / 30.0, false), // +q inclusive
+            (123, 1.0, 122.0 / 30.0 - 4.0, 119.0 / 30.0, true), // +2q
+            (150, 1.0, 149.0 / 30.0 - 4.0, 119.0 / 30.0, true), // T856: 29q
+            (150, 0.5, 149.0 / 60.0 - 4.0, 149.0 / 60.0, false),
+            (150, 2.0, 298.0 / 30.0 - 4.0, 119.0 / 30.0, true),
+            (120, 2.0, 238.0 / 30.0 - 4.0, 119.0 / 30.0, true),
+            (61, 2.0, 0.0, 119.0 / 30.0, false), // held at f60
+            (62, 2.0, 122.0 / 30.0 - 4.0, 119.0 / 30.0, true),
+        ];
+        for (total, speed, want_overrun, want_clamped, want_fail) in cases {
+            let overrun = provider_tail_overrun_sec(
+                total,
+                30.0,
+                0.0,
+                0.0,
+                Some(4.0),
+                speed,
+            )
+            .expect("bound known");
+            assert!(
+                (overrun - want_overrun).abs() < 1e-9,
+                "total {total} speed {speed}: overrun {overrun}, expected {want_overrun}"
+            );
+            assert_eq!(
+                overrun > q + 1e-9,
+                want_fail,
+                "total {total} speed {speed}: gate decision for overrun {overrun}"
+            );
+            let clamped = clamped_provider_time_sec(
+                last_t(total),
+                0.0,
+                0.0,
+                Some(4.0),
+                30.0,
+                speed,
+            );
+            assert!(
+                (clamped - want_clamped).abs() < 1e-9,
+                "total {total} speed {speed}: clamped {clamped}, expected {want_clamped}"
+            );
+        }
+        // Unknown bound / zero frames: no gate input.
+        assert_eq!(
+            provider_tail_overrun_sec(150, 30.0, 0.0, 0.0, None, 1.0),
+            None
+        );
+        assert_eq!(
+            provider_tail_overrun_sec(0, 30.0, 0.0, 0.0, Some(4.0), 1.0),
+            None
+        );
+        // Degenerate bounds: 0.01 floors the ceiling to the in-point;
+        // 0.0 is "unknown" to the clamp filter but the raw stored bound
+        // still feeds the gate.
+        assert_eq!(
+            clamped_provider_time_sec(1.0, 0.0, 0.0, Some(0.01), 30.0, 1.0),
+            0.0
+        );
+        assert!(
+            (clamped_provider_time_sec(1.0, 0.0, 0.0, Some(0.0), 30.0, 1.0) - 1.0).abs() < 1e-9
+        );
+        let raw_overrun =
+            provider_tail_overrun_sec(61, 30.0, 0.0, 0.0, Some(0.0), 1.0).expect("raw bound");
+        assert!((raw_overrun - 2.0).abs() < 1e-9);
+        assert!(raw_overrun > q + 1e-9, "raw 0.0 bound must gate");
+    }
+
+    #[test]
+    fn k7_tail_retry_step_vectors() {
+        let q = 1.0 / 30.0;
+        let first = export_tail_retry_step(119.0 / 30.0, 0.0, q).expect("step 1");
+        assert!((first - 118.0 / 30.0).abs() < 1e-12);
+        let second = export_tail_retry_step(first, 0.0, q).expect("step 2");
+        assert!((second - 117.0 / 30.0).abs() < 1e-12);
+        assert_eq!(export_tail_retry_step(0.01, 0.0, q), Some(0.0));
+        assert_eq!(export_tail_retry_step(0.0, 0.0, q), None);
+        assert_eq!(export_tail_retry_step(10.0, 10.0, q), None);
+        // Sanitizers behind the quantum.
+        assert_eq!(sanitized_export_fps(f64::NAN), 30.0);
+        assert_eq!(sanitized_export_fps(0.0), 30.0);
+        assert!((export_frame_quantum_sec(f64::NAN) - q).abs() < 1e-15);
+    }
+
+    #[test]
+    fn k7_export_source_bound_and_speed_capture() {
+        // Spec §9.2: direct `export_source()` capture via the T1561
+        // typed-project construction pattern + `rebuild_from_project`.
+        let build = |metadata_duration: f64,
+                     clip_duration: f64,
+                     out_point: f64,
+                     speed: Option<f64>,
+                     image: bool| {
+            let mut app = NativeEditorApp::blank(settings::Settings::default());
+            let state =
+                welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+            let mut file = minimal_project_file(&state);
+            let pool_item =
+                media_pool::MediaItem::new("openreel-k7-no-such-source.mp4");
+            let mut media_item =
+                model_media_item(&pool_item, "media-1".to_string(), (1280, 720));
+            media_item.metadata.duration = metadata_duration;
+            if image {
+                media_item.media_type = model::MediaType::Image;
+            }
+            file.project.media_library.items.push(media_item);
+            let mut clip = model_clip_for_pool(
+                "clip-1".to_string(),
+                "media-1".to_string(),
+                "track-1".to_string(),
+                "clip one".to_string(),
+                0.0,
+                clip_duration,
+            );
+            clip.out_point = out_point;
+            clip.speed = speed;
+            file.project.timeline.tracks[0].clips.push(clip);
+            app.project_file = Some(file);
+            app.rebuild_from_project();
+            app
+        };
+
+        // Poisoned trim claim 5.0 vs metadata 4.0: min wins, not derived.
+        let app = build(4.0, 5.0, 5.0, Some(2.0), false);
+        let source = app.export_source().expect("typed visual clip");
+        assert_eq!(source.speed, 2.0);
+        assert_eq!(source.source_bound_sec, Some(4.0));
+        assert!(!source.source_bound_is_derived);
+
+        // No valid trim (out_point 0.0) and no metadata: derived span
+        // in + duration * speed = 0 + 3.0 * 2.0, flagged.
+        let app = build(0.0, 3.0, 0.0, Some(2.0), false);
+        let source = app.export_source().expect("derived-bound clip");
+        assert_eq!(source.speed, 2.0);
+        assert_eq!(source.source_bound_sec, Some(6.0));
+        assert!(source.source_bound_is_derived);
+
+        // Image-kind mirror clip: bound stays unknown even with metadata.
+        let app = build(4.0, 5.0, 5.0, Some(2.0), true);
+        let source = app.export_source().expect("image clip");
+        assert_eq!(source.source_bound_sec, None);
+        assert!(!source.source_bound_is_derived);
+    }
+
+    #[test]
+    fn k7_start_export_gate_fails_before_enqueue() {
+        // Spec §9.3 mirror-only legacy shape: no typed project, one
+        // visual mirror clip, unprobed pool => derived bound 4.0s.
+        let build = |transport_duration: f64| {
+            let mut app = NativeEditorApp::blank(settings::Settings::default());
+            app.timeline_clips.push(timeline::TimelineClip::new(
+                0,
+                0.0,
+                4.0,
+                "clip",
+                egui::Color32::RED,
+            ));
+            app.clip_media.push(ClipMediaRef {
+                model_clip_id: None,
+                model_media_id: None,
+                path: Some(PathBuf::from("test-clip.mp4")),
+                kind: inspector::ClipKind::Video,
+                text_id: None,
+            });
+            app.transport.set_duration(transport_duration);
+            app
+        };
+
+        // 5.0s timeline vs derived 4.0s bound (~29 quanta past end):
+        // named failure before enqueue/spawn/output overwrite.
+        let mut app = build(5.0);
+        let source = app.export_source().expect("mirror visual clip");
+        assert_eq!(source.source_bound_sec, Some(4.0));
+        assert!(source.source_bound_is_derived);
+        app.start_export();
+        match &app.export_dialog.result {
+            Some(Err(message)) => {
+                assert!(message.contains("past the end"), "{message}");
+                assert!(message.contains("4.00"), "{message}");
+                assert!(message.contains("unprobed"), "{message}");
+            }
+            other => panic!("expected past-end gate failure, got {other:?}"),
+        }
+        assert_eq!(app.export_job_id, None);
+        assert!(app.export_runner.is_none());
+        assert!(app.export_handle.is_none());
+        {
+            let queue = app
+                .export_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert!(queue.jobs.is_empty(), "gate enqueues nothing");
+        }
+
+        // Companion: 4.0s timeline passes the gate. Width 0 makes
+        // `confirm_and_start_export` reject on settings before any
+        // enqueue/spawn, proving the gate passed (result is the
+        // settings error, not the past-end error) without depending
+        // on a real ffmpeg/worker (spec §9.3 harness sketch).
+        let mut app = build(4.0);
+        app.export_dialog.settings.width = 0;
+        app.start_export();
+        match &app.export_dialog.result {
+            Some(Err(message)) => assert!(
+                !message.contains("past the end"),
+                "gate must pass at the bound, got {message}"
+            ),
+            other => panic!("expected settings rejection after gate pass, got {other:?}"),
+        }
+        assert_eq!(app.export_job_id, None);
+        {
+            let queue = app
+                .export_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert!(queue.jobs.is_empty());
+        }
     }
 
     #[test]

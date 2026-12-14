@@ -3792,10 +3792,12 @@ mod tests {
 
     #[test]
     fn set_from_clip_clamps_selection_and_selection_getters_are_safe() {
-        let mut state = KeyframesPanelState::default();
         // Seed rows (sorted locals 0.5, 1.0, 2.0) with a stale
         // selection past the end: clamped to the last row, not cleared.
-        state.selected_row_index = Some(5);
+        let mut state = KeyframesPanelState {
+            selected_row_index: Some(5),
+            ..Default::default()
+        };
         state.set_from_clip(10.0, 4.0, &[2.0, 0.5, 1.0]);
         assert_eq!(state.clip_start_sec, 10.0);
         assert_eq!(state.clip_duration_sec, 4.0);

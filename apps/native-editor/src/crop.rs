@@ -1318,8 +1318,10 @@ mod tests {
         assert_close(rect.right, 0.5, "right untouched in range");
 
         // Typed percent above the per-edge cap clamps to 90% first.
-        let mut rect = CropRect::default();
-        rect.left = edge_from_percent(150.0);
+        let mut rect = CropRect {
+            left: edge_from_percent(150.0),
+            ..Default::default()
+        };
         rect.sanitize();
         assert_close(rect.left, 0.9, "left clamped to 90%");
         assert_sanitized(rect, "left 150%");

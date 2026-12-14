@@ -197,20 +197,25 @@ jobs:
       # incl. check) so it sets CC/CXX/AR + target from
       # ANDROID_NDK_HOME: plain `cargo check --target ...` leaves
       # cc-rs env unset and fails to find aarch64-linux-android-clang++
-      # for oboe-sys (cpal's Android dep). --manifest-path retained
-      # (no root Cargo.toml; build step below does the same).
+      # for oboe-sys (cpal's Android dep). working-directory puts the
+      # shell (and cargo-ndk's MetadataCommand, which runs in CWD
+      # before manifest resolution) in the crate dir - repo root has
+      # no Cargo.toml, so --manifest-path from root failed pre-compile.
+      # Log tees use $GITHUB_WORKSPACE so upload paths (root-relative)
+      # stay unchanged. Build step below does the same.
       # set +e + pipefail: BOTH ABIs are attempted and both logs
       # written (no masking of the second by the first); the step
       # then exits with the first nonzero status, if any.
       - name: Cargo check (Android targets)
+        working-directory: apps/native-editor
         continue-on-error: false
         shell: bash
         run: |
           set -uo pipefail
           set +e
-          cargo ndk -t arm64-v8a check --locked --lib --manifest-path apps/native-editor/Cargo.toml -p openreel-native-editor 2>&1 | tee cargo-check-arm64.log
+          cargo ndk -t arm64-v8a check --locked --lib -p openreel-native-editor 2>&1 | tee "$GITHUB_WORKSPACE/cargo-check-arm64.log"
           s1=$?
-          cargo ndk -t x86_64 check --locked --lib --manifest-path apps/native-editor/Cargo.toml -p openreel-native-editor 2>&1 | tee cargo-check-x86_64.log
+          cargo ndk -t x86_64 check --locked --lib -p openreel-native-editor 2>&1 | tee "$GITHUB_WORKSPACE/cargo-check-x86_64.log"
           s2=$?
           if [ "$s1" -ne 0 ]; then exit "$s1"; fi
           if [ "$s2" -ne 0 ]; then exit "$s2"; fi
@@ -225,17 +230,18 @@ jobs:
       # location (app/build.gradle abiFilters). Flags per skeleton
       # sketch, plus --lib (no desktop bin) and -p for the package.
       - name: Build Rust cdylib per ABI (cargo-ndk)
+        working-directory: apps/native-editor
         continue-on-error: false
         shell: bash
         run: |
           set -euo pipefail
           cargo ndk -t arm64-v8a -t x86_64 \
-            -o apps/native-editor/android/app/src/main/jniLibs \
+            -o android/app/src/main/jniLibs \
             build --release --locked --lib \
-            --manifest-path apps/native-editor/Cargo.toml -p openreel-native-editor \
-            2>&1 | tee cargo-ndk-build.log
-          test -s apps/native-editor/android/app/src/main/jniLibs/arm64-v8a/libmain.so
-          test -s apps/native-editor/android/app/src/main/jniLibs/x86_64/libmain.so
+            -p openreel-native-editor \
+            2>&1 | tee "$GITHUB_WORKSPACE/cargo-ndk-build.log"
+          test -s android/app/src/main/jniLibs/arm64-v8a/libmain.so
+          test -s android/app/src/main/jniLibs/x86_64/libmain.so
 
       # PR-B gate: the wrapper is not committed yet, so warn first,
       # then the assemble step below skips cleanly when gradlew is

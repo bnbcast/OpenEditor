@@ -94,7 +94,7 @@
 
 use egui::{Button, Context, TextEdit, Ui, Window};
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -830,6 +830,19 @@ pub const SHARE_INVALID_EXPIRY_MESSAGE: &str = "Invalid expiry (invalid_expiry)"
 pub const SHARE_HTTPS_REQUIRES_TLS_MESSAGE: &str =
     "https share upload requires TLS backend";
 
+/// Bounded dial timeout for the cloud upload worker
+/// (`RUNNER-TIMEOUT-POLICY.md` §5/§8 P2-1, class E): the TCP connect
+/// is armed at 30 s via `connect_timeout` instead of the previously
+/// unbounded `TcpStream::connect` (which burned the OS SYN-retry
+/// budget against a firewalled/slow host before any timeout armed).
+pub const SHARE_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Per-operation socket timeout for the cloud upload worker (§5/§8
+/// P2-1): each read/write syscall is bounded at 30 s (idle-timeout
+/// semantics -- a large upload re-arms per chunk, which is accepted
+/// for a bulk upload; see `SHARE_CONNECT_TIMEOUT`).
+pub const SHARE_IO_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// One cloud share upload (T1130): which cloud base to POST to, which
 /// local file to upload as the multipart `file` part, and how long
 /// the share should live.
@@ -1379,6 +1392,16 @@ fn read_share_upload_response(stream: &mut TcpStream) -> Result<(u16, String), S
     Ok((status, body))
 }
 
+/// First resolved address for (`host`, `port`) -- the `ai_http`
+/// resolve pattern the timeout policy copies verbatim (§8 P2-1):
+/// `None` when resolution fails or yields no address. DNS itself is
+/// unbounded in std (the accepted residual shared with `ai_http`,
+/// spec §2.6 #25); the dial that follows is bounded by
+/// [`SHARE_CONNECT_TIMEOUT`].
+fn share_connect_addr(host: &str, port: u16) -> Option<SocketAddr> {
+    (host, port).to_socket_addrs().ok()?.next()
+}
+
 /// The blocking half of [`spawn_share_upload`] (worker thread only):
 /// read the file, build the multipart body (with the converted
 /// `expiresAt` when requested), POST it over plain HTTP/1.1 with
@@ -1416,10 +1439,20 @@ fn perform_share_upload(req: &ShareUploadRequest) -> Result<String, String> {
         &boundary,
         expires_at_ms,
     );
-    let mut stream = TcpStream::connect((parsed.host.as_str(), parsed.port))
+    // Bounded dial + checked per-op timeouts (§8 P2-1): every
+    // transport failure here -- resolve, connect refusal/timeout, or
+    // a failed `set_*_timeout` -- collapses to the same sanitized
+    // unavailable taxonomy message as before (design §6).
+    let addr = share_connect_addr(&parsed.host, parsed.port)
+        .ok_or_else(|| SHARE_UNAVAILABLE_MESSAGE.to_string())?;
+    let mut stream = TcpStream::connect_timeout(&addr, SHARE_CONNECT_TIMEOUT)
         .map_err(|_| SHARE_UNAVAILABLE_MESSAGE.to_string())?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    stream
+        .set_read_timeout(Some(SHARE_IO_TIMEOUT))
+        .map_err(|_| SHARE_UNAVAILABLE_MESSAGE.to_string())?;
+    stream
+        .set_write_timeout(Some(SHARE_IO_TIMEOUT))
+        .map_err(|_| SHARE_UNAVAILABLE_MESSAGE.to_string())?;
     let head = format!(
         "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         parsed.path,
@@ -3503,8 +3536,10 @@ mod tests {
         );
 
         // Hand-assigned link with a fragment: exp lands before `#`.
-        let mut manual = ShareState::default();
-        manual.link = Some("https://example.test/p/abc#frag".to_string());
+        let mut manual = ShareState {
+            link: Some("https://example.test/p/abc#frag".to_string()),
+            ..Default::default()
+        };
         manual.set_expires_at_unix(Some(7));
         assert_eq!(
             manual.current_link_with_expiry(),

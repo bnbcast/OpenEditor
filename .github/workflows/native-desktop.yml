@@ -273,6 +273,14 @@ jobs:
           $modelUrl = "https://huggingface.co/ggerganov/whisper.cpp/resolve/$hfRev/ggml-tiny.bin"
           $modelSha256 = 'BE07E048E1E599AD46341C8D2A135645097A538221678B7ACDD1B1919C6E1B21'
           $modelSize = 77691713
+          # License notices (WHISPER-LAYOUT-VERIFY section 5 sketch): fetched
+          # from the same pinned refs at staging, never hand-transcribed.
+          # $licenseUrl == https://raw.githubusercontent.com/ggml-org/whisper.cpp/b5907/LICENSE
+          # The report pins no SHA256 for either text, so below we test -s
+          # (+ first-line "MIT License" for the code LICENSE) and hash/size-log
+          # both like the other downloads, via Invoke-DownloadWithRetry.
+          $licenseUrl = "https://raw.githubusercontent.com/ggml-org/whisper.cpp/$whisperBuild/LICENSE"
+          $modelLicenseUrl = "https://huggingface.co/ggerganov/whisper.cpp/resolve/$hfRev/README.md"
           $stageDir = 'native-artifacts'
           $modelDir = Join-Path $stageDir 'models'
           $zipPath = Join-Path $env:RUNNER_TEMP 'whisper-bin-x64.zip'
@@ -280,6 +288,7 @@ jobs:
           $stagedCli = Join-Path $stageDir 'whisper-cli.exe'
           $stagedModel = Join-Path $modelDir 'ggml-tiny.bin'
           $stagedLicense = Join-Path $stageDir 'whisper-cli-LICENSE.txt'
+          $stagedModelLicense = Join-Path $stageDir 'whisper-models-LICENSE.txt'
           $markerPath = Join-Path $env:RUNNER_TEMP ".whisper-staged-$($whisperZipSha256.Substring(0,8).ToLowerInvariant())"
           function Invoke-DownloadWithRetry {
             param(
@@ -326,25 +335,60 @@ jobs:
             }
             # MIT notice: copy the zip's LICENSE beside the exe when the
             # zip carries one (design section 1.1 notices duty when bundling).
+            # WHISPER-LAYOUT-VERIFY section 5: the b5907 zip carries none
+            # beside the exe, so when no license was staged, fetch the pinned
+            # LICENSE text instead of warning and shipping nothing. No pinned
+            # SHA256 exists in the report for this file, so gate on test -s +
+            # first-line "MIT License" sanity and hash/size-log it like the
+            # other downloads; a failure throws into the outer catch below
+            # (phase-1 ::warning::, partials removed, bare exe ships - the
+            # sketch: keep the warning only for fetch failure, and never
+            # ship whisper binaries without their notice).
             $license = Get-ChildItem -Path $cli.DirectoryName -File | Where-Object { $_.Name -like 'LICENSE*' } | Select-Object -First 1
+            $licenseSha256 = ''
             if ($license) {
               Copy-Item -Path $license.FullName -Destination $stagedLicense -Force
               Write-Host "Staged LICENSE as whisper-cli-LICENSE.txt ($($license.Name), $($license.Length) bytes)"
             } else {
-              Write-Host "::warning::No LICENSE* file beside whisper-cli.exe in the zip; staging without whisper-cli-LICENSE.txt (phase 1)"
+              Invoke-DownloadWithRetry -Url $licenseUrl -OutFile $stagedLicense -Label 'whisper-cli-LICENSE.txt (pinned LICENSE)'
+              if (-not (Test-Path $stagedLicense)) { throw "fetched whisper-cli-LICENSE.txt missing: ${stagedLicense} (${licenseUrl})" }
+              if ((Get-Item $stagedLicense).Length -le 0) { throw "fetched whisper-cli-LICENSE.txt is empty: ${stagedLicense} (${licenseUrl})" }
+              $licenseFirstLine = (Get-Content -Path $stagedLicense -TotalCount 1 | Select-Object -First 1)
+              if ($licenseFirstLine -notlike '*MIT License*') { throw "fetched whisper-cli-LICENSE.txt first line is not 'MIT License' (got '${licenseFirstLine}'): ${stagedLicense} (${licenseUrl})" }
+              Write-Host "Fetched pinned whisper.cpp MIT LICENSE as whisper-cli-LICENSE.txt (first line '${licenseFirstLine}')"
             }
+            if (-not (Test-Path $stagedLicense)) { throw "staged whisper-cli-LICENSE.txt missing: ${stagedLicense}" }
+            if ((Get-Item $stagedLicense).Length -le 0) { throw "staged whisper-cli-LICENSE.txt is empty: ${stagedLicense}" }
+            $licenseSha256 = (Get-FileHash -Path $stagedLicense -Algorithm SHA256).Hash
+            Write-Host "whisper-cli-LICENSE.txt ready (sha256 ${licenseSha256} logged, no pinned hash in report; $((Get-Item $stagedLicense).Length) bytes)"
             Invoke-DownloadWithRetry -Url $modelUrl -OutFile $stagedModel -Label 'ggml-tiny.bin'
             $modelItem = Get-Item $stagedModel
             if ($modelItem.Length -ne $modelSize) { throw "ggml-tiny.bin size mismatch: expected ${modelSize}, got $($modelItem.Length) (${modelUrl})" }
             $actualModelSha256 = (Get-FileHash -Path $stagedModel -Algorithm SHA256).Hash
             if ($actualModelSha256 -ne $modelSha256) { throw "ggml-tiny.bin sha256 mismatch: expected ${modelSha256}, got ${actualModelSha256} (${modelUrl})" }
             Write-Host "ggml-tiny.bin sha256 verified (${actualModelSha256}, $($modelItem.Length) bytes)"
+            # Model notice (same section-5 sketch, "likewise"): fetch the HF
+            # model README/card at the pinned rev -> whisper-models-LICENSE.txt.
+            # No pinned hash/size for the card in the report either, so log
+            # sha256/size and require non-empty (test -s) only; the README
+            # first line is card frontmatter, not MIT text, so the code
+            # LICENSE first-line check does not apply here. A failure throws
+            # into the outer catch (phase-1 warning, bare exe ships).
+            Invoke-DownloadWithRetry -Url $modelLicenseUrl -OutFile $stagedModelLicense -Label 'whisper-models-LICENSE.txt (HF model README)'
+            $modelLicenseItem = Get-Item $stagedModelLicense
+            if ($modelLicenseItem.Length -le 0) { throw "fetched whisper-models-LICENSE.txt is empty: ${stagedModelLicense} (${modelLicenseUrl})" }
+            $modelLicenseSha256 = (Get-FileHash -Path $stagedModelLicense -Algorithm SHA256).Hash
+            Write-Host "Fetched HF model README as whisper-models-LICENSE.txt (sha256 ${modelLicenseSha256} logged, no pinned hash in report; $($modelLicenseItem.Length) bytes; ${modelLicenseUrl})"
             # Internal tripwire asserts (pwsh test -s equivalents) - the
             # marker below is written only after every check passes.
             if (-not (Test-Path $stagedCli)) { throw "staged whisper-cli.exe missing: ${stagedCli}" }
             if ((Get-Item $stagedCli).Length -le 0) { throw "staged whisper-cli.exe is empty: ${stagedCli}" }
             if (-not (Test-Path $stagedModel)) { throw "staged model missing: ${stagedModel}" }
             if ((Get-Item $stagedModel).Length -le 1MB) { throw "staged model too small (sanity >1MB): ${stagedModel} ($($modelItem.Length) bytes)" }
+            if (-not (Test-Path $stagedLicense)) { throw "staged whisper-cli-LICENSE.txt missing: ${stagedLicense}" }
+            if ((Get-Item $stagedLicense).Length -le 0) { throw "staged whisper-cli-LICENSE.txt is empty: ${stagedLicense}" }
+            if (-not (Test-Path $stagedModelLicense)) { throw "staged whisper-models-LICENSE.txt missing: ${stagedModelLicense}" }
+            if ((Get-Item $stagedModelLicense).Length -le 0) { throw "staged whisper-models-LICENSE.txt is empty: ${stagedModelLicense}" }
             $markerLines = @(
               "whisper_zip_url=${whisperZipUrl}",
               "whisper_zip_sha256=${whisperZipSha256}",
@@ -356,6 +400,14 @@ jobs:
               "staged_cli_size_bytes=$((Get-Item $stagedCli).Length)",
               "staged_model=${stagedModel}",
               "staged_model_size_bytes=$($modelItem.Length)",
+              "license_url=${licenseUrl}",
+              "staged_license=${stagedLicense}",
+              "staged_license_sha256=${licenseSha256}",
+              "staged_license_size_bytes=$((Get-Item $stagedLicense).Length)",
+              "model_license_url=${modelLicenseUrl}",
+              "staged_model_license=${stagedModelLicense}",
+              "staged_model_license_sha256=${modelLicenseSha256}",
+              "staged_model_license_size_bytes=$($modelLicenseItem.Length)",
               "staged_dll_count=$($dlls.Count)"
             )
             $markerLines | Out-File -FilePath $markerPath -Encoding utf8 -Force
@@ -363,7 +415,7 @@ jobs:
             Write-Host "Staged whisper-cli.exe + models/ggml-tiny.bin beside exe in ${stageDir} (flat layout, sha256 verified); marker ${markerPath}"
           } catch {
             Write-Host "::warning::Whisper staging failed (phase 1 non-gating; shipping without bundled whisper-cli/model - honest degraded): $($_.Exception.Message)"
-            foreach ($partial in @($stagedCli, $stagedModel, $stagedLicense)) {
+            foreach ($partial in @($stagedCli, $stagedModel, $stagedLicense, $stagedModelLicense)) {
               if (Test-Path $partial) { Remove-Item -Path $partial -Force -ErrorAction SilentlyContinue }
             }
             if ($dlls) {
@@ -733,6 +785,11 @@ jobs:
             cd native-artifacts
             shopt -s nullglob
             staged=(*.exe)
+            # License notices (WHISPER-LAYOUT-VERIFY section 5 sketch): add
+            # both when whisper staging shipped them; absent on a phase-1
+            # staging failure, which must not break sums for the bare exe.
+            if [ -s whisper-cli-LICENSE.txt ]; then staged+=(whisper-cli-LICENSE.txt); fi
+            if [ -s whisper-models-LICENSE.txt ]; then staged+=(whisper-models-LICENSE.txt); fi
             test "${#staged[@]}" -gt 0
             sha256sum "${staged[@]}" > SHA256SUMS.txt
           )
@@ -755,6 +812,7 @@ jobs:
             native-artifacts/whisper-cli.exe
             native-artifacts/models/ggml-tiny.bin
             native-artifacts/whisper-cli-LICENSE.txt
+            native-artifacts/whisper-models-LICENSE.txt
             native-artifacts/ggml*.dll
             native-artifacts/whisper*.dll
 
