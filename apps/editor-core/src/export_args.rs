@@ -22,7 +22,7 @@
 //! `ctx` is T21's `TauriFfmpegArgsContext` as sent by the frontend:
 //! `{ settings, project, outputPath, jobId, width, height, frameRate,
 //!    totalFrames, audioWavPath?, captionSidecarPath?, captionLanguage?,
-//!    captionBurnIn?, videoFilter?, loudnorm? }`.
+//!    captionBurnIn?, videoFilter?, loudnorm?, loudnormMeasured? }`.
 //! `project`/`jobId`/`totalFrames` are
 //! accepted and unused (the pipe keys jobs by id, ffmpeg counts frames, and
 //! `TauriFFmpegBackend::start` rejects colour-managed/HDR before spawn;
@@ -85,20 +85,19 @@
 //! `ctx.captionSidecarPath` (an apostrophe cannot be represented safely
 //! in the filter argument).
 //!
-//! LOUDNORM (T1374): opt-in strict-bool `ctx.loudnorm` (absent/null/
-//! `false` = off, byte-identical baseline argv; any other type is an
-//! `Err` naming the key, like `captionBurnIn`). When `true` in a
-//! whole-file export with a mixdown WAV, the builder emits its only
-//! `-af` argument -- `-af loudnorm=I=-16:TP=-1.5:LRA=11:linear=true` --
-//! in the whole-file audio block immediately before `-c:a aac` (after
-//! the video encode args, before the container tail and `outputPath`),
-//! so the decoded WAV audio is filtered before the AAC encode. There
-//! was no pre-existing audio filter chain to compose with (the WAV was
-//! re-encoded with `-c:a aac` (+ `-b:a`) and no `-af`), so the emitted
-//! chain is exactly that one filter. This is a dynamic SINGLE-PASS
-//! approximation: the measured two-pass normalization (measure, then
-//! apply the measured values) remains runner-level work (T1230), not
-//! this argv builder -- `ctx.loudnorm` never claims measured results.
+//! LOUDNORM (T1374; measured Phase 2): opt-in strict-bool `ctx.loudnorm`
+//! (absent/null/`false` = off, byte-identical baseline argv; any other
+//! type is an `Err` naming the key, like `captionBurnIn`). When `true`
+//! in a whole-file export with a mixdown WAV, the builder emits its
+//! only `-af` argument -- `-af loudnorm=I=-16:TP=-1.5:LRA=11:linear=true`
+//! -- in the whole-file audio block immediately before `-c:a aac`
+//! (after the video encode args, before the container tail and
+//! `outputPath`), so the decoded WAV audio is filtered before the AAC
+//! encode. There was no pre-existing audio filter chain to compose
+//! with (the WAV was re-encoded with `-c:a aac` (+ `-b:a`) and no
+//! `-af`), so the emitted chain is exactly that one filter. This is a
+//! dynamic SINGLE-PASS approximation: `ctx.loudnorm` never claims
+//! measured results (measuring remains runner-level work, T1230).
 //! Whole-file only: in segment mode it is rejected (`unsupported
 //! loudnorm in segment mode yet`), mirroring caption burn-in --
 //! segments are video-only (`-an`, no audio input even when
@@ -110,6 +109,40 @@
 //! Unlike burn-in/sidecar captions, mkv is allowed: `-af` is a
 //! container-agnostic output option and the audio is still AAC, so
 //! the matroska tail (`-f matroska`) is unaffected.
+//!
+//! MEASURED LOUDNORM (Phase 2, `ctx.loudnormMeasured`): an opt-in
+//! nested object `{ inputI, inputTp, inputLra, inputThresh,
+//! targetOffset }` -- the five finite numbers a runner measured on
+//! the mixdown WAV (field-for-field `audio_probe::LoudnormStats`),
+//! applied inside this single encode instead of a separate WAV-apply
+//! pass. Absent/null = measured mode off (with `loudnorm` also
+//! absent/null/`false`, the byte-identical baseline argv). Present it
+//! must be an object with all five fields as finite numbers: a
+//! missing, non-numeric (string numbers rejected) or non-finite
+//! field, or `inputLra < 0` (a loudness range cannot be negative;
+//! other range policy stays ffmpeg's), is an `Err` naming
+//! `ctx.loudnormMeasured.<field>`; a non-object is an `Err` naming
+//! `ctx.loudnormMeasured`. Unknown extra keys inside the object are
+//! IGNORED -- the policy of this file's other strict extractors
+//! (`validate_segment_ctx` reads only `index`/`startFrame`/
+//! `endFrame`, ignoring `sessionId` et al.; `validate_export_ctx`
+//! reads only its named keys), so unread keys never change argv.
+//! `loudnormMeasured` and `loudnorm=true` are MUTUALLY EXCLUSIVE
+//! (both supplied is an `Err` naming both keys): the bool selects
+//! the single-pass chain above, the object selects the measured
+//! chain below, and measured alone (`loudnorm` absent/null/`false`)
+//! is the measured request -- neither mode is combined or guessed.
+//! Measured mode is whole-file only exactly like the bool (segment
+//! mode is an `Err`, `unsupported loudnormMeasured in segment mode
+//! yet`, even though the segment fixture WAV is present), requires a
+//! present/non-blank `audioWavPath` (an `Err` naming both keys), and
+//! allows mkv. When valid, the builder's only `-af` (same site as
+//! above) is
+//! `-af loudnorm=I=-16:TP=-1.5:LRA=11:measured_I=<inputI>:measured_TP=<inputTp>:measured_LRA=<inputLra>:measured_thresh=<inputThresh>:offset=<targetOffset>:linear=true`
+//! immediately before `-c:a aac`, each number rendered by
+//! `audio_probe::fmt_f64` -- the same template and rendering as
+//! `audio_probe::build_loudnorm_apply_args`, so the filter string is
+//! byte-identical to that builder's for the same measured stats.
 //!
 //! VIDEO FILTER (T763): opt-in `ctx.videoFilter` (camelCase, like
 //! `audioWavPath`/`captionSidecarPath` here and the
@@ -215,7 +248,8 @@
 //! | `captionInputs` (SRT -> mov_text, Electron `captionMuxArgs`) | `-protocol_whitelist file,pipe -i ctx.captionSidecarPath` when present/non-empty (whole-file MP4 only), then `-map 0:v:0` (+ `-map <wav>:a:0` with audio) `-map <sidecar>:0 -c:s:0 mov_text -metadata:s:s:0 language=<ctx.captionLanguage if 3 lowercase letters, else und>` |
 //! | `captionBurnIn` (opt-in strict bool; no Electron equivalent) | when `true` (whole-file MP4 only): sidecar NOT muxed (no `-i`/`-map`/`mov_text`/language metadata); the single `-vf` gains `,subtitles='<escaped sidecar path>'` LAST (after any `videoFilter`; no `force_style`) |
 //! | `audioCodecFor` mp4/mkv -> aac; `audioBitrateKbps` clamped 32..512 | `-c:a aac` (+ `-b:a Nk` when `audioSettings.bitrate` set), with an audio input only |
-//! | `loudnorm` (opt-in strict bool; no Electron equivalent) | when `true` (whole-file mp4 or mkv, WAV required; segment mode rejected): `-af loudnorm=I=-16:TP=-1.5:LRA=11:linear=true` immediately before `-c:a aac` -- single-pass dynamic approximation; measured two-pass remains runner-level (T1230) |
+//! | `loudnorm` (opt-in strict bool; no Electron equivalent) | when `true` and no `loudnormMeasured` (whole-file mp4 or mkv, WAV required; segment mode rejected): `-af loudnorm=I=-16:TP=-1.5:LRA=11:linear=true` immediately before `-c:a aac` -- single-pass dynamic approximation; measuring remains runner-level (T1230) |
+//! | `loudnormMeasured` (opt-in measured object `{inputI,inputTp,inputLra,inputThresh,targetOffset}`; mutually exclusive with `loudnorm=true`) | when present with all five finite numbers (whole-file mp4 or mkv, WAV required; segment mode rejected): `-af loudnorm=I=-16:TP=-1.5:LRA=11:measured_I=<inputI>:measured_TP=<inputTp>:measured_LRA=<inputLra>:measured_thresh=<inputThresh>:offset=<targetOffset>:linear=true` immediately before `-c:a aac`, numbers via `audio_probe::fmt_f64` |
 //! | mp4 -> `-movflags +faststart`, no `-f` (`explicitMuxerArgs`); mkv -> `-f matroska`, no `-movflags` | mp4 verbatim (muxer inferred from the .mp4 output path); mkv explicit muxer before `outputPath` (mirrors native `export.rs`), output extension not consulted |
 //! | `-progress pipe:2` (`ExportJob` parses stderr) | `-progress pipe:2 -nostats` (`-nostats` is the Tauri addition: keeps stats chatter out of the progress stream) |
 //! | `outputPath` last | verbatim, last |
@@ -599,11 +633,88 @@ fn validated_video_filter(ctx: &Value) -> Option<String> {
 }
 
 /// Single-pass dynamic loudnorm chain for opt-in `ctx.loudnorm`
-/// (T1374; see the module header's LOUDNORM section): the only `-af`
-/// value this builder emits, applied to the decoded mixdown WAV
-/// before the AAC encode. Measured two-pass normalization stays
-/// runner-level (T1230); this is the one-invocation approximation.
+/// (T1374; see the module header's LOUDNORM section): the `-af` value
+/// for the bool mode, applied to the decoded mixdown WAV before the
+/// AAC encode. Measuring stays runner-level (T1230); this is the
+/// one-invocation approximation. The measured mode's chain is built
+/// by `crate::audio_probe::loudnorm_apply_filter` from the parsed stats.
 const LOUDNORM_FILTER: &str = "loudnorm=I=-16:TP=-1.5:LRA=11:linear=true";
+
+/// Validated measured loudnorm stats from `ctx.loudnormMeasured`
+/// (Phase 2; see [`parse_loudnorm_measured`]): field-for-field the
+/// `audio_probe::LoudnormStats` a runner measured on the mixdown WAV.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct LoudnormMeasured {
+    /// `ctx.loudnormMeasured.inputI` (integrated loudness, LUFS).
+    input_i: f64,
+    /// `ctx.loudnormMeasured.inputTp` (true peak, dBTP).
+    input_tp: f64,
+    /// `ctx.loudnormMeasured.inputLra` (loudness range, LU; >= 0).
+    input_lra: f64,
+    /// `ctx.loudnormMeasured.inputThresh` (absolute gate threshold).
+    input_thresh: f64,
+    /// `ctx.loudnormMeasured.targetOffset` (gain offset to replay).
+    target_offset: f64,
+}
+
+/// One required finite-number field of `ctx.loudnormMeasured`, or an
+/// error naming `ctx.loudnormMeasured.<key>`. Absent/null counts as
+/// missing (the builder's `field()` rule); strings (including string
+/// numbers), booleans, arrays/objects and non-finite numbers are
+/// rejected. Only `inputLra` carries an extra bound (checked by the
+/// caller: `>= 0`); all other range policy stays ffmpeg's.
+fn loudnorm_measured_number(measured: &Value, key: &str) -> Result<f64, String> {
+    match field(measured, key) {
+        Some(value) => value
+            .as_f64()
+            .filter(|n| n.is_finite())
+            .ok_or_else(|| {
+                format!(
+                    "ctx.loudnormMeasured.{key} must be a finite number when present, got {value}"
+                )
+            }),
+        None => Err(format!(
+            "ctx.loudnormMeasured.{key} is required (finite number)"
+        )),
+    }
+}
+
+/// Strictly validate and extract opt-in `ctx.loudnormMeasured`
+/// (Phase 2; see the module header's MEASURED LOUDNORM section).
+/// Absent/null yields `None` (measured mode off, baseline argv);
+/// present it must be an object carrying all five finite-number
+/// fields, each error naming `ctx.loudnormMeasured.<field>`.
+/// Unknown extra keys are IGNORED, following this file's other
+/// strict extractors (`validate_segment_ctx` reads only
+/// `index`/`startFrame`/`endFrame` and ignores `sessionId` et al.;
+/// `validate_export_ctx` reads only its named keys) -- unread keys
+/// never change argv. The caller checks the interaction with
+/// `ctx.loudnorm` (mutually exclusive), segment mode, and the WAV.
+fn parse_loudnorm_measured(ctx: &Value) -> Result<Option<LoudnormMeasured>, String> {
+    let Some(measured) = field(ctx, "loudnormMeasured") else {
+        return Ok(None);
+    };
+    if !measured.is_object() {
+        return Err("ctx.loudnormMeasured must be an object when present".to_string());
+    }
+    let input_i = loudnorm_measured_number(measured, "inputI")?;
+    let input_tp = loudnorm_measured_number(measured, "inputTp")?;
+    let input_lra = loudnorm_measured_number(measured, "inputLra")?;
+    if input_lra < 0.0 {
+        return Err(format!(
+            "ctx.loudnormMeasured.inputLra must be >= 0, got {input_lra}"
+        ));
+    }
+    let input_thresh = loudnorm_measured_number(measured, "inputThresh")?;
+    let target_offset = loudnorm_measured_number(measured, "targetOffset")?;
+    Ok(Some(LoudnormMeasured {
+        input_i,
+        input_tp,
+        input_lra,
+        input_thresh,
+        target_offset,
+    }))
+}
 
 /// `subtitles='<escaped-path>'` filter fragment for caption burn-in
 /// (design §5.2): the sidecar path with `\` -> `/`, then `:` -> `\:`,
@@ -922,11 +1033,27 @@ pub fn build_args(ctx: &Value) -> Result<Vec<String>, String> {
     // video-only export has no stream for `-af` to act on, so require
     // the mixdown WAV instead of emitting a dangling filter. mkv is
     // allowed (`-af` is container-agnostic; audio stays AAC).
+    // Optional measured loudnorm (`ctx.loudnormMeasured`, Phase 2):
+    // strictly parsed by `parse_loudnorm_measured`, and MUTUALLY
+    // EXCLUSIVE with `loudnorm=true` (the bool selects the single-pass
+    // chain, the object the measured chain -- supplying both is
+    // contradictory input, named rather than guessed). Measured alone
+    // inherits the bool's whole-file/WAV requirements under its own
+    // key names; mkv is likewise allowed.
     let loudnorm: bool = match ctx.get("loudnorm") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err("ctx.loudnorm must be a boolean when present".to_string()),
     };
+    let loudnorm_measured = parse_loudnorm_measured(ctx)?;
+    if loudnorm && loudnorm_measured.is_some() {
+        return Err(
+            "ctx.loudnorm and ctx.loudnormMeasured are mutually exclusive: \
+             loudnorm=true selects the single-pass chain, loudnormMeasured \
+             selects the measured chain; set only one"
+                .to_string(),
+        );
+    }
     if loudnorm {
         if segment.is_some() {
             return Err(
@@ -945,6 +1072,42 @@ pub fn build_args(ctx: &Value) -> Result<Vec<String>, String> {
             );
         }
     }
+    if loudnorm_measured.is_some() {
+        if segment.is_some() {
+            return Err(
+                "unsupported loudnormMeasured in segment mode yet: \
+                 export_build_args builds video-only MPEG-TS segments (the \
+                 mixdown WAV is muxed at join, and per-chunk loudness \
+                 normalization would measure each piece separately); \
+                 loudnormMeasured is whole-file only"
+                    .to_string(),
+            );
+        }
+        if audio_wav_path.is_none() {
+            return Err(
+                "ctx.loudnormMeasured requires ctx.audioWavPath (a non-blank \
+                 mixdown WAV): set loudnormMeasured=null or pass the WAV to \
+                 normalize"
+                    .to_string(),
+            );
+        }
+    }
+    // The builder's only `-af` value, selected by exactly one of the
+    // two mutually exclusive opt-ins above (`None` = baseline, no `-af`).
+    let loudnorm_af: Option<String> = if let Some(measured) = &loudnorm_measured {
+        let stats = crate::audio_probe::LoudnormStats {
+            input_i: measured.input_i,
+            input_tp: measured.input_tp,
+            input_lra: measured.input_lra,
+            input_thresh: measured.input_thresh,
+            target_offset: measured.target_offset,
+        };
+        Some(crate::audio_probe::loudnorm_apply_filter(&stats))
+    } else if loudnorm {
+        Some(LOUDNORM_FILTER.to_string())
+    } else {
+        None
+    };
     if segment.is_some() && caption_sidecar_path.is_some() {
         return Err(
             "unsupported captionSidecarPath in segment mode yet: export_build_args builds \
@@ -1164,14 +1327,17 @@ pub fn build_args(ctx: &Value) -> Result<Vec<String>, String> {
         // be a no-op for ffmpeg, but emitting it only here keeps video-only
         // argv honest).
         if audio_wav_path.is_some() {
-            // T1374: the builder's only `-af` site. No pre-existing
-            // audio filter chain exists to comma-append to (the WAV
-            // was re-encoded bare), so the chain is exactly
-            // `LOUDNORM_FILTER`; loudnorm-without-WAV and segment mode
-            // were rejected above, so no other case reaches here.
-            if loudnorm {
+            // T1374/Phase 2: the builder's only `-af` site. No
+            // pre-existing audio filter chain exists to comma-append
+            // to (the WAV was re-encoded bare), so the chain is exactly
+            // `loudnorm_af` -- the single-pass `LOUDNORM_FILTER` for
+            // `loudnorm=true`, or the measured chain for
+            // `loudnormMeasured` (mutually exclusive, selected above);
+            // loudnorm-without-WAV and segment mode were rejected
+            // above, so no other case reaches here.
+            if let Some(filter) = &loudnorm_af {
                 args.push("-af".to_string());
-                args.push(LOUDNORM_FILTER.to_string());
+                args.push(filter.clone());
             }
             args.push("-c:a".to_string());
             args.push("aac".to_string());
@@ -2342,6 +2508,253 @@ mod tests {
             assert!(err.contains("ctx.loudnorm"), "wav={wav}: {err}");
             assert!(err.contains("ctx.audioWavPath"), "wav={wav}: {err}");
         }
+    }
+
+    fn loudnorm_measured_ctx() -> Value {
+        let mut ctx = base_ctx();
+        ctx["loudnormMeasured"] = json!({
+            "inputI": -21.25,
+            "inputTp": -4.5,
+            "inputLra": 8.75,
+            "inputThresh": -31.5,
+            "targetOffset": 5.25
+        });
+        ctx
+    }
+
+    // Distinct rendering per measured field, so any field swap in the
+    // filter template changes the expected string (swap-detection):
+    // inputI=-21.25, inputTp=-4.5, inputLra=8.75, inputThresh=-31.5,
+    // targetOffset=5.25.
+    const LOUDNORM_MEASURED_FILTER: &str = "loudnorm=I=-16:TP=-1.5:LRA=11:\
+        measured_I=-21.25:measured_TP=-4.5:measured_LRA=8.75:\
+        measured_thresh=-31.5:offset=5.25:linear=true";
+
+    #[test]
+    fn loudnorm_measured_absent_and_null_are_byte_identical_to_baseline() {
+        // Absent is the baseline itself (`base_ctx` carries no
+        // `loudnormMeasured` key, pinned by the whole-file golden);
+        // `null` (with `loudnorm` off/absent) must reproduce it
+        // exactly -- no `-af` element.
+        let baseline = build_args(&base_ctx()).expect("default ctx builds");
+        assert!(!baseline.iter().any(|a| a == "-af"), "{}", baseline.join(" "));
+        for loudnorm_value in [None, Some(json!(false)), Some(Value::Null)] {
+            let mut ctx = base_ctx();
+            ctx["loudnormMeasured"] = Value::Null;
+            if let Some(value) = loudnorm_value.clone() {
+                ctx["loudnorm"] = value;
+            }
+            assert_eq!(
+                build_args(&ctx).expect("measured off builds"),
+                baseline,
+                "loudnormMeasured null (loudnorm={loudnorm_value:?}) must keep the baseline argv"
+            );
+        }
+    }
+
+    #[test]
+    fn loudnorm_measured_alone_exact_argv_with_af_before_audio_codec() {
+        // Exact golden: measured alone (no `loudnorm` key) selects the
+        // measured chain at the builder's only `-af` site, immediately
+        // before `-c:a` -- the whole-file baseline argv plus that pair.
+        let args = build_args(&loudnorm_measured_ctx()).expect("measured ctx builds");
+        let expected: Vec<String> = [
+            "-y",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "-s",
+            "1920x1080",
+            "-r",
+            "30",
+            "-thread_queue_size",
+            "64",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-i",
+            "pipe:0",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-i",
+            "/tmp/audio.wav",
+            "-vf",
+            "scale=out_color_matrix=bt709:out_range=tv",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-color_range",
+            "tv",
+            "-c:v",
+            "libx264",
+            "-threads",
+            "0",
+            "-crf",
+            "22",
+            "-preset",
+            "fast",
+            "-g",
+            "60",
+            "-pix_fmt",
+            "yuv420p",
+            "-af",
+            LOUDNORM_MEASURED_FILTER,
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-movflags",
+            "+faststart",
+            "-progress",
+            "pipe:2",
+            "-nostats",
+            "/tmp/out.mp4",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(args, expected);
+        assert_eq!(args.iter().filter(|a| *a == "-af").count(), 1);
+    }
+
+    #[test]
+    fn loudnorm_measured_mkv_whole_file_is_allowed_with_loudnorm_false() {
+        // mkv takes the measured chain exactly like the single-pass
+        // bool (`-af` is container-agnostic); `loudnorm=false` +
+        // measured is measured-alone, not the mutually exclusive pair.
+        let mut ctx = loudnorm_measured_ctx();
+        ctx["settings"]["format"] = json!("mkv");
+        ctx["outputPath"] = json!("/tmp/out.mkv");
+        ctx["loudnorm"] = json!(false);
+        let args = build_args(&ctx).expect("mkv + measured builds");
+        assert!(
+            pair(&args, "-af", LOUDNORM_MEASURED_FILTER),
+            "{}",
+            args.join(" ")
+        );
+        assert!(pair(&args, "-f", "matroska"), "{}", args.join(" "));
+        assert!(pair(&args, "-c:a", "aac"), "{}", args.join(" "));
+        assert!(!args.iter().any(|a| a == "-movflags"), "{}", args.join(" "));
+        let af_at = args.iter().position(|a| a == "-af").expect("-af present");
+        assert_eq!(args[af_at + 2], "-c:a", "{}", args.join(" "));
+        assert_eq!(args.last().map(String::as_str), Some("/tmp/out.mkv"));
+    }
+
+    #[test]
+    fn loudnorm_measured_unknown_extra_keys_are_ignored() {
+        // Pinned policy (see the module header): unknown keys inside
+        // the measured object are ignored, like `sessionId` in
+        // `validate_segment_ctx` -- the argv is unchanged.
+        let mut ctx = loudnorm_measured_ctx();
+        ctx["loudnormMeasured"]["unknownExtra"] = json!(123);
+        ctx["loudnormMeasured"]["inputI2"] = json!("typo");
+        assert_eq!(
+            build_args(&ctx).expect("measured + unknown keys builds"),
+            build_args(&loudnorm_measured_ctx()).expect("measured builds")
+        );
+    }
+
+    #[test]
+    fn loudnorm_measured_malformed_fields_are_rejected_naming_field() {
+        // Missing (removed or null), string-number and bool values are
+        // rejected for every field, each error naming the field.
+        for key in ["inputI", "inputTp", "inputLra", "inputThresh", "targetOffset"] {
+            let mut ctx = loudnorm_measured_ctx();
+            ctx["loudnormMeasured"]
+                .as_object_mut()
+                .expect("measured object")
+                .remove(key);
+            let err = build_args(&ctx).expect_err("missing measured field rejected");
+            assert!(
+                err.contains(&format!("ctx.loudnormMeasured.{key}")),
+                "{key} missing: {err}"
+            );
+
+            for value in [Value::Null, json!("-21.25"), json!(true), json!([1])] {
+                let mut ctx = loudnorm_measured_ctx();
+                ctx["loudnormMeasured"][key] = value.clone();
+                let err = build_args(&ctx).expect_err("malformed measured field rejected");
+                assert!(
+                    err.contains(&format!("ctx.loudnormMeasured.{key}")),
+                    "{key}={value}: {err}"
+                );
+            }
+        }
+
+        // A negative loudness range is rejected naming its field.
+        let mut ctx = loudnorm_measured_ctx();
+        ctx["loudnormMeasured"]["inputLra"] = json!(-1.5);
+        let err = build_args(&ctx).expect_err("negative inputLra rejected");
+        assert!(err.contains("ctx.loudnormMeasured.inputLra"), "{err}");
+
+        // A non-object measured value is rejected naming the key.
+        for bad in [json!("measured"), json!([1, 2]), json!(42), json!(true)] {
+            let mut ctx = base_ctx();
+            ctx["loudnormMeasured"] = bad.clone();
+            let err = build_args(&ctx).expect_err("non-object measured rejected");
+            assert!(
+                err.contains("ctx.loudnormMeasured must be an object"),
+                "loudnormMeasured={bad}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn loudnorm_true_and_measured_are_mutually_exclusive() {
+        // Both opt-ins together are contradictory input: the bool
+        // selects single-pass, the object measured -- named Err on
+        // both keys, never a guessed combination.
+        let mut ctx = loudnorm_measured_ctx();
+        ctx["loudnorm"] = json!(true);
+        let err = build_args(&ctx).expect_err("loudnorm + measured must be rejected");
+        assert!(err.contains("mutually exclusive"), "{err}");
+        assert!(err.contains("ctx.loudnorm"), "{err}");
+        assert!(err.contains("ctx.loudnormMeasured"), "{err}");
+    }
+
+    #[test]
+    fn loudnorm_measured_in_segment_mode_is_rejected_not_dropped() {
+        // Segments are video-only MPEG-TS pieces (the WAV is muxed at
+        // join), so measured mode is rejected there like the bool --
+        // checked for measured alone, even though the segment fixture
+        // WAV is present (and ignored in segment mode).
+        let mut ctx = segment_ctx();
+        ctx["loudnormMeasured"] = json!({
+            "inputI": -21.25,
+            "inputTp": -4.5,
+            "inputLra": 8.75,
+            "inputThresh": -31.5,
+            "targetOffset": 5.25
+        });
+        let err = build_args(&ctx).expect_err("segment + measured must be rejected");
+        assert!(
+            err.contains("unsupported loudnormMeasured in segment mode yet"),
+            "{err}"
+        );
+        assert!(err.contains("whole-file only"), "{err}");
+    }
+
+    #[test]
+    fn loudnorm_measured_without_audio_wav_is_rejected() {
+        // No audio stream to filter: name both keys, like the
+        // `loudnorm=true` precedent. Null/blank/absent WAV all count.
+        for wav in [Value::Null, json!(""), json!("   ")] {
+            let mut ctx = loudnorm_measured_ctx();
+            ctx["audioWavPath"] = wav.clone();
+            let err = build_args(&ctx).expect_err("measured without WAV must be rejected");
+            assert!(err.contains("ctx.loudnormMeasured"), "wav={wav}: {err}");
+            assert!(err.contains("ctx.audioWavPath"), "wav={wav}: {err}");
+        }
+        let mut ctx = loudnorm_measured_ctx();
+        ctx.as_object_mut()
+            .expect("ctx object")
+            .remove("audioWavPath");
+        let err = build_args(&ctx).expect_err("measured without WAV key must be rejected");
+        assert!(err.contains("ctx.loudnormMeasured"), "{err}");
+        assert!(err.contains("ctx.audioWavPath"), "{err}");
     }
 
     #[test]

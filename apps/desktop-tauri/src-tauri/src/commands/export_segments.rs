@@ -2021,8 +2021,10 @@ struct JoinSnapshot {
     frame_rate: f64,
     /// Whether the video codec is HEVC (`-tag:v hvc1`, T448).
     hevc: bool,
-    /// Clamped AAC bitrate for the join audio encode, when set (T448).
-    audio_bitrate_kbps: Option<u64>,
+    /// Raw (unclamped) resolved AAC bitrate in kbps for the join audio
+    /// encode, when set (T448); the join_args builder clamps it to
+    /// 32..512 exactly as the old inline assembly did (T1425).
+    audio_bitrate_kbps: Option<f64>,
     /// Validated ffmetadata chapters to mux at the join, when supplied
     /// via `start.chaptersMetadata` (T448).
     chapters_metadata: Option<String>,
@@ -2132,89 +2134,56 @@ async fn run_export_segments_join(
     }
 
     let ffmpeg = join_resolve_ffmpeg_path();
-    let mut args: Vec<String> = vec![
-        "-y".to_string(),
-        "-f".to_string(),
-        "concat".to_string(),
-        "-safe".to_string(),
-        "0".to_string(),
-        "-i".to_string(),
-        list_path.to_string_lossy().into_owned(),
-    ];
-    if has_audio {
-        args.extend([
-            "-i".to_string(),
-            snapshot.audio_wav_path.to_string_lossy().into_owned(),
-        ]);
-    }
     // T448: chapters are muxed once, at this final join (Electron
     // `buildAssembleArgs` + `chapterMuxArgs`); the segment files carry
-    // none. Input 0 is the concat list, 1 the WAV when present, so the
-    // ffmetadata input is 2 with audio and 1 without.
-    let mut chapters_input_index: Option<usize> = None;
+    // none. The ffmetadata file is written shell-side here; its input
+    // index (2 with audio, 1 without) is computed by the argv builder.
+    // `chapters_path` is kept for the ffmeta cleanup below (T1373
+    // post-wait; T1456 also on the write/spawn early returns).
     let mut chapters_path: Option<PathBuf> = None;
     if let Some(chapters) = &snapshot.chapters_metadata {
         let path = snapshot.segment_dir.join("chapters.ffmeta");
-        std::fs::write(&path, chapters).map_err(|e| {
+        match std::fs::write(&path, chapters).map_err(|e| {
             format!(
                 "export_segments_join: failed to write chapters file {}: {e}",
                 path.display()
             )
-        })?;
-        chapters_input_index = Some(if has_audio { 2 } else { 1 });
-        args.extend([
-            "-f".to_string(),
-            "ffmetadata".to_string(),
-            "-i".to_string(),
-            path.to_string_lossy().into_owned(),
-        ]);
-        chapters_path = Some(path);
-    }
-    // Maps come after every `-i` (ffmpeg treats options after an input as
-    // that input's; Electron's `buildAssembleArgs` orders them likewise).
-    if has_audio {
-        args.extend([
-            "-map".to_string(),
-            "0:v:0".to_string(),
-            "-map".to_string(),
-            "1:a:0".to_string(),
-        ]);
-    } else {
-        args.extend(["-map".to_string(), "0:v:0".to_string()]);
-    }
-    args.extend(["-c:v".to_string(), "copy".to_string()]);
-    if snapshot.hevc {
-        // Apple players require the hvc1 tag for HEVC in MP4/MOV.
-        args.extend(["-tag:v".to_string(), "hvc1".to_string()]);
-    }
-    if has_audio {
-        if snapshot.prores {
-            // Electron: ProRes outputs carry `pcm_s24le` audio.
-            args.extend(["-c:a".to_string(), "pcm_s24le".to_string()]);
-        } else {
-            // Electron encodes the session WAV to AAC for mp4/mov; copying
-            // `pcm_s16le` into an MP4 leaves an `ipcm` stream many players
-            // reject (T448 — the muxer accepts it, players do not).
-            args.extend(["-c:a".to_string(), "aac".to_string()]);
-            if let Some(kbps) = snapshot.audio_bitrate_kbps {
-                args.extend(["-b:a".to_string(), format!("{kbps}k")]);
+        }) {
+            Ok(()) => {}
+            Err(e) => {
+                let _ = std::fs::remove_file(&path);
+                return Err(e);
             }
         }
+        chapters_path = Some(path);
     }
-    if let Some(index) = chapters_input_index {
-        args.extend(["-map_chapters".to_string(), index.to_string()]);
-    }
-    args.extend([
-        "-video_track_timescale".to_string(),
-        video_track_timescale(snapshot.frame_rate).to_string(),
-        "-movflags".to_string(),
-        "+faststart".to_string(),
-        "-progress".to_string(),
-        "pipe:2".to_string(),
-        snapshot.output.to_string_lossy().into_owned(),
-    ]);
+    // T1425: argv assembly delegates to the shared
+    // `editor_core::join_args` builder (B profile: timescale always
+    // `Some`, faststart on), byte-identical to the inline assembly it
+    // replaces. List/chapters file writing, the WAV decision and the
+    // spawn/poll/cleanup below stay shell-side.
+    let spec = editor_core::join_args::ConcatJoinSpec {
+        concat_list_path: list_path.to_string_lossy().into_owned(),
+        wav_path: if has_audio {
+            Some(snapshot.audio_wav_path.to_string_lossy().into_owned())
+        } else {
+            None
+        },
+        chapters_path: chapters_path
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned()),
+        output_path: snapshot.output.to_string_lossy().into_owned(),
+        tag_hvc1: snapshot.hevc,
+        prores: snapshot.prores,
+        audio_bitrate_kbps: snapshot.audio_bitrate_kbps,
+        video_track_timescale: Some(editor_core::join_args::video_track_timescale(
+            snapshot.frame_rate,
+        )),
+        faststart: true,
+    };
+    let args = editor_core::join_args::build_concat_join_args(&spec);
 
-    let mut child = Command::new(&ffmpeg)
+    let mut child = match Command::new(&ffmpeg)
         .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -2225,7 +2194,15 @@ async fn run_export_segments_join(
                 "export_segments_join: failed to spawn ffmpeg ({}): {e}",
                 ffmpeg.display()
             )
-        })?;
+        }) {
+        Ok(child) => child,
+        Err(e) => {
+            if let Some(path) = &chapters_path {
+                let _ = std::fs::remove_file(path);
+            }
+            return Err(e);
+        }
+    };
 
     let tail: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
     let reader = child.stderr.take().map(|mut stderr| {
@@ -2401,9 +2378,14 @@ pub async fn export_segments_join(
                     .and_then(|ext| ext.to_str())
                     .map(|ext| ext.to_ascii_lowercase())
             });
-        let join_hevc = join_is_hevc(join_codec.as_deref(), &session.encoder);
+        // T1425: editor_core `join_is_hevc` matches the local helper
+        // exactly (case-sensitive codec, lowercased encoder) and the
+        // shell lowercases `join_codec` above, per its T1349 contract.
+        let join_hevc =
+            editor_core::join_args::join_is_hevc(join_codec.as_deref(), &session.encoder);
+        // Raw resolved bitrate; the join_args builder clamps it.
         let join_audio_bitrate_kbps =
-            join_audio_bitrate_kbps(&session.start_args, &session.settings);
+            join_audio_bitrate_kbps_raw(&session.start_args, &session.settings);
         let join_chapters =
             join_chapters_metadata(&session.start_args, join_format.as_deref());
         JoinSnapshot {

@@ -35,13 +35,13 @@ android {
     namespace = "video.openeditor.android"
     compileSdk = rootProject.ext.compileSdkVersion
 
-    // TODO(P0, T924): pin ndkVersion DELIBERATELY before the first build.
-    // There is deliberately NO active pin here yet: no NDK version is proven
-    // for wgpu 22 / android-activity 0.6.1 + 16 KB page-size alignment at
-    // targetSdk 36 (T736 sections 1.4/4.2, T924 sections 2/5). The chosen pin
-    // must agree in three places: the local/CI sdkmanager package list
-    // ("ndk;<PINNED_NDK_VERSION>"), ANDROID_NDK_HOME, and this line:
-    // ndkVersion = "<PINNED_NDK_VERSION>"
+    // NDK pinned deliberately (NDK-PIN-RESEARCH, T1459): r28 16KB default
+    // — 16 KB page-size alignment by default in r28, required for wgpu 22 /
+    // android-activity 0.6.1 at targetSdk 36 (T736 sections 1.4/4.2, T924
+    // sections 2/5). Three-place agreement required: sdkmanager ndk;28.2.13676358
+    // + ANDROID_NDK_HOME (that same install) + this ndkVersion — the spike
+    // workflow asserts all three agree; bump them together, never one alone.
+    ndkVersion "28.2.13676358"
 
     defaultConfig {
         // T1312 (ANDROID-GAP-AUDIT.md / T1236 section 3.1): alpha applicationId.

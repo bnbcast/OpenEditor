@@ -4,9 +4,12 @@
 //! helpers `read_word` / `skip_ws` / `find_depth0_comma` /
 //! `parse_stream_bitrate_kbps` and `ParsedAudioStream`).
 //!
-//! Pure text functions, plus the two loudnorm spawn runners
-//! ([`measure_loudnorm`] / [`apply_loudnorm`]) at the end of the
-//! builder section: the runners are the only process-spawn code here.
+//! Pure text functions, plus the loudnorm spawn runners
+//! ([`measure_loudnorm`] / [`apply_loudnorm`] /
+//! [`apply_loudnorm_to_wav`]) at the end of the builder section: the
+//! runners are the only process-spawn code here. Callers resolve the
+//! ffmpeg program for them with [`resolve_ffmpeg_program`] (which
+//! searches `PATH` itself) instead of passing a bare `"ffmpeg"`.
 //! No `AppHandle` anywhere.
 //! The desktop-tauri copy in `export_probe.rs` is intentionally untouched
 //! this wave (wiring deferred); this duplication is tracked and should be
@@ -18,7 +21,7 @@
 //! the named parsers directly; all helper bodies are identical.
 
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 fn read_word(bytes: &[u8], mut i: usize) -> (String, usize) {
@@ -349,6 +352,36 @@ pub fn build_loudnorm_measure_args(input: &str) -> Vec<String> {
     args
 }
 
+/// Shared `loudnorm` filter string for a measured second pass, used by
+/// both [`build_loudnorm_apply_args`] and [`build_loudnorm_apply_wav_args`]
+/// so the field mapping lives in exactly one place:
+///
+/// `loudnorm=I=-16:TP=-1.5:LRA=11:measured_I=<input_i>
+/// :measured_TP=<input_tp>:measured_LRA=<input_lra>
+/// :measured_thresh=<input_thresh>:offset=<target_offset>:linear=true`
+///
+/// The targets are ffmpeg's own loudnorm defaults written out explicitly
+/// (`I=-16` LUFS integrated loudness, `TP=-1.5` dBTP true peak, `LRA=11`
+/// LU loudness range) so the pass does not silently depend on a future
+/// ffmpeg changing its defaults. The `measured_*` fields and `offset`
+/// replay the first pass's summary -- mapped field-for-field from
+/// [`LoudnormStats`] (`input_i` -> `measured_I`, `input_tp` ->
+/// `measured_TP`, `input_lra` -> `measured_LRA`, `input_thresh` ->
+/// `measured_thresh`, `target_offset` -> `offset`) -- and `linear=true`
+/// requests linear normalization (offset-only gain) where the measured
+/// values make it possible instead of dynamic compression. Every number
+/// is rendered by [`fmt_f64`] (`{:.4}` with trailing zeros trimmed).
+pub(crate) fn loudnorm_apply_filter(measured: &LoudnormStats) -> String {
+    format!(
+        "loudnorm=I=-16:TP=-1.5:LRA=11:measured_I={}:measured_TP={}:measured_LRA={}:measured_thresh={}:offset={}:linear=true",
+        fmt_f64(measured.input_i),
+        fmt_f64(measured.input_tp),
+        fmt_f64(measured.input_lra),
+        fmt_f64(measured.input_thresh),
+        fmt_f64(measured.target_offset),
+    )
+}
+
 /// Second pass of the two-pass loudnorm flow: apply the normalization
 /// measured by a first pass ([`build_loudnorm_measure_args`] +
 /// [`parse_loudnorm_json`]) to `input`, writing `output`;
@@ -359,19 +392,8 @@ pub fn build_loudnorm_measure_args(input: &str) -> Vec<String> {
 /// :measured_thresh=<input_thresh>:offset=<target_offset>:linear=true
 /// <output>`
 ///
-/// Filter-string construction, per the ffmpeg `loudnorm` docs for a
-/// measured second pass: the targets are ffmpeg's own loudnorm defaults
-/// written out explicitly (`I=-16` LUFS integrated loudness,
-/// `TP=-1.5` dBTP true peak, `LRA=11` LU loudness range) so the pass does
-/// not silently depend on a future ffmpeg changing its defaults. The
-/// `measured_*` fields and `offset` replay the first pass's summary --
-/// mapped field-for-field from [`LoudnormStats`] (`input_i` ->
-/// `measured_I`, `input_tp` -> `measured_TP`, `input_lra` ->
-/// `measured_LRA`, `input_thresh` -> `measured_thresh`, `target_offset`
-/// -> `offset`) -- and `linear=true` requests linear normalization
-/// (offset-only gain) where the measured values make it possible instead
-/// of dynamic compression. Every number is rendered by [`fmt_f64`]
-/// (`{:.4}` with trailing zeros trimmed). As in
+/// The `-af` value is [`loudnorm_apply_filter`] verbatim (shared with
+/// [`build_loudnorm_apply_wav_args`]). As in
 /// [`build_loudnorm_measure_args`], `-protocol_whitelist file`
 /// immediately precedes the single `-i` (T858 pattern for a local-file
 /// input); `output` is a plain trailing path with no output mux/format
@@ -381,14 +403,7 @@ pub fn build_loudnorm_apply_args(
     output: &str,
     measured: &LoudnormStats,
 ) -> Vec<String> {
-    let filter = format!(
-        "loudnorm=I=-16:TP=-1.5:LRA=11:measured_I={}:measured_TP={}:measured_LRA={}:measured_thresh={}:offset={}:linear=true",
-        fmt_f64(measured.input_i),
-        fmt_f64(measured.input_tp),
-        fmt_f64(measured.input_lra),
-        fmt_f64(measured.input_thresh),
-        fmt_f64(measured.target_offset),
-    );
+    let filter = loudnorm_apply_filter(measured);
     vec![
         "-hide_banner".to_string(),
         "-protocol_whitelist".to_string(),
@@ -399,6 +414,245 @@ pub fn build_loudnorm_apply_args(
         filter,
         output.to_string(),
     ]
+}
+
+/// WAV-output variant of the second loudnorm pass: apply the
+/// normalization measured by a first pass
+/// ([`build_loudnorm_measure_args`] + [`parse_loudnorm_json`]) to
+/// `input`, writing a pinned-format WAV to `output`;
+///
+/// `ffmpeg -hide_banner -y -protocol_whitelist file -i <input>
+/// -af loudnorm=I=-16:TP=-1.5:LRA=11:measured_I=<input_i>
+/// :measured_TP=<input_tp>:measured_LRA=<input_lra>
+/// :measured_thresh=<input_thresh>:offset=<target_offset>:linear=true
+/// ,aresample=48000 -c:a pcm_s16le -f wav <output>`
+///
+/// Differences from [`build_loudnorm_apply_args`] (which is left
+/// untouched): `-y` sits immediately after `-hide_banner`, before the
+/// `-protocol_whitelist file` / `-i` pair, so a pre-existing `output`
+/// (the runner's scratch `loudnorm.wav`) is overwritten without a
+/// prompt instead of failing on EOF with stdin nulled; the `-af` value
+/// is [`loudnorm_apply_filter`] with `,aresample=48000` appended --
+/// `loudnorm` analyses and outputs at 192 kHz unless resampled, and
+/// pinning 48 kHz keeps the WAV at mixdown size/rate for the downstream
+/// encode; and `-c:a pcm_s16le -f wav` pin the codec and container
+/// regardless of the output path's extension.
+pub fn build_loudnorm_apply_wav_args(
+    input: &str,
+    output: &str,
+    measured: &LoudnormStats,
+) -> Vec<String> {
+    let filter = format!("{},aresample=48000", loudnorm_apply_filter(measured));
+    vec![
+        "-hide_banner".to_string(),
+        "-y".to_string(),
+        "-protocol_whitelist".to_string(),
+        "file".to_string(),
+        "-i".to_string(),
+        input.to_string(),
+        "-af".to_string(),
+        filter,
+        "-c:a".to_string(),
+        "pcm_s16le".to_string(),
+        "-f".to_string(),
+        "wav".to_string(),
+        output.to_string(),
+    ]
+}
+
+/// First existing file called `name` in any of `dirs`, or `None`.
+///
+/// Search order is directory-major (the `PATH` order): for each
+/// directory in `dirs`, the exact `name` is tried first, then `name`
+/// with each of `extensions` appended in the given order. An
+/// extension may be given with or without its leading dot (`".exe"`
+/// and `"exe"` both mean `name.exe`); empty extensions are skipped
+/// because the exact name was already tried. Only regular files
+/// count (`is_file`), so a directory called `name` is passed over
+/// for the next candidate. The first match wins.
+pub fn resolve_ffmpeg_in_dirs(
+    name: &str,
+    dirs: &[PathBuf],
+    extensions: &[&str],
+) -> Option<PathBuf> {
+    for dir in dirs {
+        let exact = dir.join(name);
+        if exact.is_file() {
+            return Some(exact);
+        }
+        for extension in extensions {
+            if extension.is_empty() {
+                continue;
+            }
+            let suffix = if let Some(stripped) = extension.strip_prefix('.') {
+                format!(".{stripped}")
+            } else {
+                format!(".{extension}")
+            };
+            let candidate = dir.join(format!("{name}{suffix}"));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Effective ffmpeg path for an env value: trimmed `PathBuf` for a
+/// UTF-8 value (empty / whitespace-only is `None`, mirroring
+/// `crate::ffmpeg::find_program`), otherwise the value verbatim
+/// unless it is blank.
+fn env_ffmpeg_path(value: &OsString) -> Option<PathBuf> {
+    if let Some(text) = value.to_str() {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(trimmed))
+        }
+    } else if value.to_string_lossy().trim().is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(value.clone()))
+    }
+}
+
+/// Pure core of [`resolve_ffmpeg_program`], with the environment
+/// value and the `PATH` search inputs injected so tests never read
+/// or mutate process environment state:
+///
+/// 1. `explicit`: returned verbatim (cloned) when it is an existing
+///    file; any other `Some` value -- missing, or existing but not a
+///    file (e.g. a directory) -- is an `Err` naming it, with no
+///    fall-through to the later tiers.
+/// 2. `env_val` (the already-selected `OPENREEL_FFMPEG`-family
+///    value): when set and non-blank it likewise must be an existing
+///    file, else `Err` naming the value -- a configured-but-missing
+///    program never falls through to `PATH`. Blank counts as unset
+///    (see `env_ffmpeg_path`) and falls through.
+/// 3. `dirs` (the `PATH` entries) via [`resolve_ffmpeg_in_dirs`]
+///    with name `"ffmpeg"` and `extensions`; first match wins.
+/// 4. Otherwise `Err("ffmpeg not found: set OPENREEL_FFMPEG or add
+///    ffmpeg to PATH")`.
+pub(crate) fn resolve_ffmpeg_with(
+    explicit: Option<&Path>,
+    env_val: Option<&OsString>,
+    dirs: &[PathBuf],
+    extensions: &[&str],
+) -> Result<PathBuf, String> {
+    if let Some(path) = explicit {
+        if path.is_file() {
+            return Ok(path.to_path_buf());
+        }
+        return Err(format!("ffmpeg not found: {}", path.display()));
+    }
+    if let Some(value) = env_val {
+        if let Some(candidate) = env_ffmpeg_path(value) {
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+            return Err(format!(
+                "ffmpeg not found: {} (from OPENREEL_FFMPEG)",
+                candidate.display()
+            ));
+        }
+    }
+    if let Some(found) = resolve_ffmpeg_in_dirs("ffmpeg", dirs, extensions) {
+        return Ok(found);
+    }
+    Err("ffmpeg not found: set OPENREEL_FFMPEG or add ffmpeg to PATH".to_string())
+}
+
+/// Windows `PATHEXT` table for `ffmpeg`, reduced to the one
+/// extension that can name the binary: the exact name is tried
+/// first (by [`resolve_ffmpeg_in_dirs`]), then `".exe"`. `pathext`
+/// is split on `';'` (`None` means the usual default
+/// `".EXE;.BAT;.CMD"`); entries are trimmed and case-normalised,
+/// and only `.exe` is kept -- `.BAT` / `.CMD` shims are not ffmpeg
+/// binaries and cannot be spawned directly by the loudnorm
+/// runners, so they are deliberately not tried. An empty result
+/// (no `pathext` at all, or none containing `.EXE`) still yields
+/// `[".exe"]`, because the returned candidate is an explicit
+/// `.exe` path spawned directly, which needs no `PATHEXT` lookup.
+#[cfg(windows)]
+fn windows_ffmpeg_extensions(pathext: Option<&str>) -> Vec<String> {
+    let raw = pathext.unwrap_or(".EXE;.BAT;.CMD");
+    let mut extensions: Vec<String> = Vec::new();
+    for part in raw.split(';') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let normalized = if let Some(stripped) = part.strip_prefix('.') {
+            format!(".{}", stripped.to_ascii_lowercase())
+        } else {
+            format!(".{}", part.to_ascii_lowercase())
+        };
+        if normalized == ".exe" && !extensions.contains(&normalized) {
+            extensions.push(normalized);
+        }
+    }
+    if extensions.is_empty() {
+        extensions.push(".exe".to_string());
+    }
+    extensions
+}
+
+/// Resolve the ffmpeg program to pass to the loudnorm runners
+/// ([`measure_loudnorm`] / [`apply_loudnorm`] /
+/// [`apply_loudnorm_to_wav`]), whose `exists()` pre-check rejects a
+/// bare `"ffmpeg"` that only the OS `PATH` lookup could find.
+///
+/// Precedence:
+///
+/// 1. `explicit`, when `Some`: returned verbatim (cloned) if it is
+///    an existing file; a missing path, or one that exists but is
+///    not a file, is `Err("ffmpeg not found: {path}")` with no
+///    fall-through.
+/// 2. The first set, non-blank environment value among
+///    `OPENREEL_FFMPEG`, `OPENREEL_FFMPEG_PATH` and
+///    `OPENEDITOR_FFMPEG_PATH` -- the same chain (same order, same
+///    trimming) as `crate::ffmpeg::find_program` for
+///    `FfmpegKind::Ffmpeg`. It must name an existing file, else
+///    `Err` naming the value: configured-but-missing never falls
+///    through to `PATH`. Blank values count as unset.
+/// 3. `PATH` search: each entry of `std::env::var_os("PATH")`
+///    (split with `std::env::split_paths`) is tried for an exact
+///    `ffmpeg` file and then, on Windows, `ffmpeg.exe` (see
+///    `windows_ffmpeg_extensions`); first file wins.
+/// 4. `Err("ffmpeg not found: set OPENREEL_FFMPEG or add ffmpeg to PATH")`.
+///
+/// There is deliberately no sibling-of-current-exe tier. The
+/// process-environment reading lives only in this wrapper; the
+/// injected-input core is `resolve_ffmpeg_with`.
+pub fn resolve_ffmpeg_program(explicit: Option<&Path>) -> Result<PathBuf, String> {
+    // Env chain mirrors `crate::ffmpeg::env_keys(FfmpegKind::Ffmpeg)`
+    // (in order): first set, non-blank value wins and is then
+    // held to the is_file rule by the pure core.
+    let mut env_val: Option<OsString> = None;
+    for key in [
+        "OPENREEL_FFMPEG",
+        "OPENREEL_FFMPEG_PATH",
+        "OPENEDITOR_FFMPEG_PATH",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            if !value.to_string_lossy().trim().is_empty() {
+                env_val = Some(value);
+                break;
+            }
+        }
+    }
+    let dirs: Vec<PathBuf> = match std::env::var_os("PATH") {
+        Some(path_var) => std::env::split_paths(&path_var).collect(),
+        None => Vec::new(),
+    };
+    #[cfg(windows)]
+    let owned_extensions =
+        windows_ffmpeg_extensions(std::env::var("PATHEXT").ok().as_deref());
+    #[cfg(not(windows))]
+    let owned_extensions: Vec<String> = Vec::new();
+    let extensions: Vec<&str> = owned_extensions.iter().map(|s| s.as_str()).collect();
+    resolve_ffmpeg_with(explicit, env_val.as_ref(), &dirs, &extensions)
 }
 
 /// First loudnorm pass, run as a subprocess: measure `input` with
@@ -412,7 +666,9 @@ pub fn build_loudnorm_apply_args(
 /// missing binary deterministically yields
 /// `Err("ffmpeg not found: {path}")` instead of a platform spawn-error
 /// string; callers must therefore pass a path that exists (a bare
-/// `"ffmpeg"` resolved only via `PATH` fails this check). A spawn or
+/// `"ffmpeg"` resolved only via `PATH` fails this check) -- resolve
+/// first with [`resolve_ffmpeg_program`] and pass its `PathBuf`.
+/// A spawn or
 /// wait failure maps to `Err("failed to run ffmpeg at ...")`, a nonzero
 /// exit maps to an error carrying the last 500 bytes of stderr via
 /// [`crate::ffmpeg::stderr_tail`] (empty stderr keeps the exit status
@@ -467,7 +723,10 @@ pub fn measure_loudnorm(ffmpeg: &Path, input: &Path) -> Result<LoudnormStats, St
 /// `Vec<String>` to `OsString` / `OsStr` arguments as in
 /// [`measure_loudnorm`], including the same deterministic
 /// `ffmpeg.exists()` pre-check (`Err("ffmpeg not found: {path}")`)
-/// and non-UTF-8 `input` / `output` rejection before spawning. The
+/// and non-UTF-8 `input` / `output` rejection before spawning. As
+/// with [`measure_loudnorm`], callers should resolve the program
+/// first with [`resolve_ffmpeg_program`] rather than passing a
+/// bare `"ffmpeg"` found only via `PATH`. The
 /// child is spawned with stdin and stdout nulled (so an overwrite
 /// prompt from ffmpeg gets EOF instead of hanging on a terminal) and
 /// stderr piped, then waited on via `wait_with_output`; a spawn
@@ -495,7 +754,7 @@ pub fn apply_loudnorm(
         .ok_or_else(|| format!("output path is not valid UTF-8: {}", output.display()))?;
     let args = build_loudnorm_apply_args(input_str, output_str, measured);
     let os_args: Vec<OsString> = args.into_iter().map(OsString::from).collect();
-    let mut child = Command::new(ffmpeg)
+    let child = Command::new(ffmpeg)
         .args(os_args.iter().map(|a| a.as_os_str()))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -529,6 +788,85 @@ pub fn apply_loudnorm(
         )),
         Err(e) => Err(format!(
             "ffmpeg loudnorm apply did not produce output {}: {e}",
+            output.display()
+        )),
+    }
+}
+
+/// WAV variant of [`apply_loudnorm`]: apply the normalization
+/// `measured` by a first pass ([`measure_loudnorm`]) to `input`,
+/// writing the pinned `pcm_s16le` / 48 kHz WAV `output` (see
+/// [`build_loudnorm_apply_wav_args`]).
+///
+/// Mirrors [`apply_loudnorm`] exactly apart from the argv (which comes
+/// verbatim from [`build_loudnorm_apply_wav_args`], including its `-y`
+/// so a pre-existing scratch output is overwritten): the same
+/// deterministic `ffmpeg.exists()` pre-check
+/// (`Err("ffmpeg not found: {path}")`) and non-UTF-8 `input` / `output`
+/// rejection before spawning -- as with [`measure_loudnorm`],
+/// resolve the program first with [`resolve_ffmpeg_program`]
+/// rather than passing a bare `"ffmpeg"` found only via `PATH` --
+/// the same owned-`Vec<String>` to
+/// `OsString` / `OsStr` conversion, and the same child setup -- stdin
+/// and stdout nulled, stderr piped, waited on via `wait_with_output` --
+/// with spawn failures mapping to `Err("failed to run ffmpeg at ...")`,
+/// wait failures to `Err("failed to wait for ffmpeg at ...")`, and a
+/// nonzero exit to an error carrying the last 500 bytes of stderr via
+/// [`crate::ffmpeg::stderr_tail`]. A zero exit is only `Ok(())` when
+/// `output` now exists as a non-empty file: a missing, empty, or
+/// non-file output is an `Err` naming the path. No path through this
+/// function panics.
+pub fn apply_loudnorm_to_wav(
+    ffmpeg: &Path,
+    input: &Path,
+    output: &Path,
+    measured: &LoudnormStats,
+) -> Result<(), String> {
+    if !ffmpeg.exists() {
+        return Err(format!("ffmpeg not found: {}", ffmpeg.display()));
+    }
+    let input_str = input
+        .to_str()
+        .ok_or_else(|| format!("input path is not valid UTF-8: {}", input.display()))?;
+    let output_str = output
+        .to_str()
+        .ok_or_else(|| format!("output path is not valid UTF-8: {}", output.display()))?;
+    let args = build_loudnorm_apply_wav_args(input_str, output_str, measured);
+    let os_args: Vec<OsString> = args.into_iter().map(OsString::from).collect();
+    let child = Command::new(ffmpeg)
+        .args(os_args.iter().map(|a| a.as_os_str()))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to run ffmpeg at {}: {e}", ffmpeg.display()))?;
+    let waited = child
+        .wait_with_output()
+        .map_err(|e| format!("failed to wait for ffmpeg at {}: {e}", ffmpeg.display()))?;
+    let stderr = String::from_utf8_lossy(&waited.stderr).into_owned();
+    if !waited.status.success() {
+        let tail = crate::ffmpeg::stderr_tail(&stderr, 500);
+        return Err(if tail.is_empty() {
+            format!("ffmpeg loudnorm apply to WAV failed with {}", waited.status)
+        } else {
+            format!(
+                "ffmpeg loudnorm apply to WAV failed with {}: {tail}",
+                waited.status
+            )
+        });
+    }
+    match std::fs::metadata(output) {
+        Ok(meta) if meta.is_file() && meta.len() > 0 => Ok(()),
+        Ok(meta) if meta.is_file() => Err(format!(
+            "ffmpeg loudnorm apply to WAV produced empty output: {}",
+            output.display()
+        )),
+        Ok(_) => Err(format!(
+            "ffmpeg loudnorm apply to WAV output is not a file: {}",
+            output.display()
+        )),
+        Err(e) => Err(format!(
+            "ffmpeg loudnorm apply to WAV did not produce output {}: {e}",
             output.display()
         )),
     }
@@ -892,6 +1230,92 @@ trailing progress line without braces\n";
         );
     }
 
+    #[test]
+    fn build_loudnorm_apply_wav_args_exact_argv_for_sample_stats() {
+        let args =
+            build_loudnorm_apply_wav_args("mixdown.wav", "loudnorm.wav", &sample_stats());
+        assert_eq!(
+            args,
+            vec![
+                "-hide_banner".to_string(),
+                "-y".to_string(),
+                "-protocol_whitelist".to_string(),
+                "file".to_string(),
+                "-i".to_string(),
+                "mixdown.wav".to_string(),
+                "-af".to_string(),
+                "loudnorm=I=-16:TP=-1.5:LRA=11:measured_I=-23.5:measured_TP=-3.25:\
+                 measured_LRA=7.5:measured_thresh=-33.75:offset=0.25:linear=true,\
+                 aresample=48000"
+                    .to_string(),
+                "-c:a".to_string(),
+                "pcm_s16le".to_string(),
+                "-f".to_string(),
+                "wav".to_string(),
+                "loudnorm.wav".to_string(),
+            ]
+        );
+        // `-y` is the second element, immediately after `-hide_banner`
+        // and before the `-i` pair, so a pre-existing output is
+        // overwritten without an interactive prompt.
+        assert_eq!(args[1], "-y");
+        let i_pos = args.iter().position(|a| a == "-i").expect("-i");
+        assert!(i_pos > 2, "-y must precede -i: {args:?}");
+        assert_eq!(args[i_pos - 2], "-protocol_whitelist");
+        assert_eq!(args[i_pos - 1], "file");
+        // The 48 kHz resample follows the loudnorm filter (which would
+        // otherwise emit 192 kHz), and the tail pins PCM WAV output.
+        let af_pos = args.iter().position(|a| a == "-af").expect("-af");
+        assert!(
+            args[af_pos + 1].ends_with("linear=true,aresample=48000"),
+            "filter was: {}",
+            args[af_pos + 1]
+        );
+        assert_eq!(args[af_pos + 2], "-c:a");
+        assert_eq!(args[af_pos + 3], "pcm_s16le");
+        assert_eq!(args[af_pos + 4], "-f");
+        assert_eq!(args[af_pos + 5], "wav");
+    }
+
+    #[test]
+    fn build_loudnorm_apply_wav_args_distinct_values_map_to_filter_slots() {
+        // Distinct values per field, so a swapped mapping cannot pass:
+        // every `LoudnormStats` field lands in its own filter slot,
+        // exactly as in the shared filter behind
+        // `build_loudnorm_apply_args`, with the resample appended.
+        let distinct = LoudnormStats {
+            input_i: -20.25,
+            input_tp: -2.75,
+            input_lra: 9.5,
+            input_thresh: -31.25,
+            target_offset: -1.5,
+        };
+        let args = build_loudnorm_apply_wav_args("a.wav", "b.wav", &distinct);
+        let af_pos = args.iter().position(|a| a == "-af").expect("-af");
+        assert_eq!(
+            args[af_pos + 1],
+            "loudnorm=I=-16:TP=-1.5:LRA=11:measured_I=-20.25:measured_TP=-2.75:\
+             measured_LRA=9.5:measured_thresh=-31.25:offset=-1.5:linear=true,\
+             aresample=48000"
+        );
+        let apply_args = build_loudnorm_apply_args("a.wav", "b.wav", &distinct);
+        let apply_af_pos = apply_args.iter().position(|a| a == "-af").expect("-af");
+        assert_eq!(
+            args[af_pos + 1],
+            format!("{},aresample=48000", apply_args[apply_af_pos + 1])
+        );
+        assert_eq!(
+            args[af_pos + 2..].to_vec(),
+            vec![
+                "-c:a".to_string(),
+                "pcm_s16le".to_string(),
+                "-f".to_string(),
+                "wav".to_string(),
+                "b.wav".to_string(),
+            ]
+        );
+    }
+
     // Runner tests cover only deterministic offline error paths: the
     // argv each runner spawns with is pinned by the builder tests
     // above (`build_loudnorm_measure_args_exact_argv` /
@@ -928,6 +1352,23 @@ trailing progress line without braces\n";
     }
 
     #[test]
+    fn apply_loudnorm_to_wav_missing_ffmpeg_is_not_found_error() {
+        let missing = std::path::Path::new("definitely-missing-ffmpeg-t1230");
+        let err = apply_loudnorm_to_wav(
+            missing,
+            std::path::Path::new("mixdown.wav"),
+            std::path::Path::new("loudnorm.wav"),
+            &sample_stats(),
+        )
+        .expect_err("missing ffmpeg must fail");
+        assert!(err.contains("not found"), "error was: {err}");
+        assert!(
+            err.contains("definitely-missing-ffmpeg-t1230"),
+            "error was: {err}"
+        );
+    }
+
+    #[test]
     fn loudnorm_runners_directory_as_ffmpeg_is_spawn_error() {
         // "." exists, so it passes the `exists()` pre-check, but a
         // directory cannot be spawned as a program on any platform:
@@ -950,6 +1391,261 @@ trailing progress line without braces\n";
             apply_err.contains("failed to run ffmpeg"),
             "error was: {apply_err}"
         );
+        let wav_err = apply_loudnorm_to_wav(
+            not_a_binary,
+            std::path::Path::new("mixdown.wav"),
+            std::path::Path::new("loudnorm.wav"),
+            &sample_stats(),
+        )
+        .expect_err("directory ffmpeg must fail to spawn");
+        assert!(
+            wav_err.contains("failed to run ffmpeg"),
+            "error was: {wav_err}"
+        );
+    }
+
+    // Resolver tests use the injected pure core
+    // (`resolve_ffmpeg_with` / `resolve_ffmpeg_in_dirs`) with fake
+    // files in temp dirs, so no test mutates the process
+    // environment or needs a real ffmpeg on `PATH`. The public
+    // wrapper is exercised only through its deterministic explicit
+    // tier, which short-circuits before any env/`PATH` reading.
+
+    fn fake_ffmpeg_dir(label: &str) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "openreel-audio-probe-t1471-{}-{label}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create fake ffmpeg dir");
+        dir
+    }
+
+    fn write_fake_file(path: &Path) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create fake ffmpeg parent dir");
+        }
+        std::fs::write(path, b"fake ffmpeg").expect("write fake ffmpeg file");
+    }
+
+    fn remove_fake_dir(dir: &Path) {
+        std::fs::remove_dir_all(dir).expect("remove fake ffmpeg dir");
+    }
+
+    #[test]
+    fn resolve_ffmpeg_with_explicit_file_verbatim_missing_and_directory_err() {
+        let dir = fake_ffmpeg_dir("explicit");
+        let file = dir.join("ffmpeg");
+        write_fake_file(&file);
+
+        // Existing file: verbatim clone, through both the pure
+        // core and the public wrapper.
+        assert_eq!(
+            resolve_ffmpeg_with(Some(&file), None, &[], &[]),
+            Ok(file.clone())
+        );
+        assert_eq!(resolve_ffmpeg_program(Some(&file)), Ok(file.clone()));
+
+        // Missing: Err naming the path, with no fall-through even
+        // though `dirs` contains a usable ffmpeg.
+        let missing = dir.join("no-such-ffmpeg");
+        let expected = format!("ffmpeg not found: {}", missing.display());
+        assert_eq!(
+            resolve_ffmpeg_with(Some(&missing), None, &[dir.clone()], &[]),
+            Err(expected.clone())
+        );
+        assert_eq!(resolve_ffmpeg_program(Some(&missing)), Err(expected));
+
+        // Exists but is a directory, not a file: same Err naming.
+        let expected_dir = format!("ffmpeg not found: {}", dir.display());
+        assert_eq!(
+            resolve_ffmpeg_with(Some(&dir), None, &[dir.clone()], &[]),
+            Err(expected_dir.clone())
+        );
+        assert_eq!(resolve_ffmpeg_program(Some(&dir)), Err(expected_dir));
+
+        remove_fake_dir(&dir);
+    }
+
+    #[test]
+    fn resolve_ffmpeg_with_explicit_wins_over_env_and_path() {
+        let explicit_dir = fake_ffmpeg_dir("explicit-wins");
+        let explicit_file = explicit_dir.join("ffmpeg");
+        write_fake_file(&explicit_file);
+        let env_dir = fake_ffmpeg_dir("env-loses-to-explicit");
+        let env_file = env_dir.join("ffmpeg");
+        write_fake_file(&env_file);
+        let env_val = env_file.as_os_str().to_os_string();
+
+        assert_eq!(
+            resolve_ffmpeg_with(
+                Some(&explicit_file),
+                Some(&env_val),
+                &[env_dir.clone()],
+                &[]
+            ),
+            Ok(explicit_file.clone())
+        );
+
+        remove_fake_dir(&explicit_dir);
+        remove_fake_dir(&env_dir);
+    }
+
+    #[test]
+    fn resolve_ffmpeg_with_env_wins_over_path_and_missing_never_falls_through() {
+        let env_dir = fake_ffmpeg_dir("env");
+        let env_file = env_dir.join("ffmpeg");
+        write_fake_file(&env_file);
+        let path_dir = fake_ffmpeg_dir("path");
+        let path_file = path_dir.join("ffmpeg");
+        write_fake_file(&path_file);
+
+        // Env beats PATH even though both name existing files.
+        let env_val = env_file.as_os_str().to_os_string();
+        assert_eq!(
+            resolve_ffmpeg_with(None, Some(&env_val), &[path_dir.clone()], &[]),
+            Ok(env_file.clone())
+        );
+        // Env values are trimmed, mirroring
+        // `crate::ffmpeg::find_program`.
+        let padded = OsString::from(format!("  {}  ", env_file.display()));
+        assert_eq!(
+            resolve_ffmpeg_with(None, Some(&padded), &[path_dir.clone()], &[]),
+            Ok(env_file.clone())
+        );
+
+        // Configured-but-missing env: Err naming the env value,
+        // never a fall-through to the working PATH candidate.
+        let missing_env = env_dir.join("missing-ffmpeg");
+        let missing_val = missing_env.as_os_str().to_os_string();
+        let err = resolve_ffmpeg_with(None, Some(&missing_val), &[path_dir.clone()], &[])
+            .expect_err("missing env ffmpeg must fail");
+        assert!(err.contains("OPENREEL_FFMPEG"), "error was: {err}");
+        assert!(
+            err.contains(&missing_env.display().to_string()),
+            "error was: {err}"
+        );
+
+        // Blank env counts as unset and falls through to PATH.
+        for blank in [
+            OsString::new(),
+            OsString::from("   ".to_string()),
+            OsString::from("\t\n".to_string()),
+        ] {
+            assert_eq!(
+                resolve_ffmpeg_with(None, Some(&blank), &[path_dir.clone()], &[]),
+                Ok(path_file.clone())
+            );
+        }
+
+        remove_fake_dir(&env_dir);
+        remove_fake_dir(&path_dir);
+    }
+
+    #[test]
+    fn resolve_ffmpeg_in_dirs_first_match_wins_exact_before_extension() {
+        let first = fake_ffmpeg_dir("in-dirs-first");
+        let second = fake_ffmpeg_dir("in-dirs-second");
+        write_fake_file(&first.join("ffmpeg.exe"));
+        write_fake_file(&second.join("ffmpeg"));
+        write_fake_file(&second.join("ffmpeg.exe"));
+
+        // Directory-major (PATH order): the `.exe` in the first
+        // directory beats the bare name in the second.
+        assert_eq!(
+            resolve_ffmpeg_in_dirs("ffmpeg", &[first.clone(), second.clone()], &[".exe"]),
+            Some(first.join("ffmpeg.exe"))
+        );
+        assert_eq!(
+            resolve_ffmpeg_with(None, None, &[first.clone(), second.clone()], &[".exe"]),
+            Ok(first.join("ffmpeg.exe"))
+        );
+
+        // Within one directory the exact name beats extensions.
+        write_fake_file(&first.join("ffmpeg"));
+        assert_eq!(
+            resolve_ffmpeg_in_dirs("ffmpeg", &[first.clone(), second.clone()], &[".exe"]),
+            Some(first.join("ffmpeg"))
+        );
+
+        // Extensions work with or without the leading dot; an
+        // empty extension adds nothing beyond the exact name.
+        let third = fake_ffmpeg_dir("in-dirs-third");
+        write_fake_file(&third.join("ffmpeg.exe"));
+        assert_eq!(
+            resolve_ffmpeg_in_dirs("ffmpeg", &[third.clone()], &["exe"]),
+            Some(third.join("ffmpeg.exe"))
+        );
+        assert_eq!(resolve_ffmpeg_in_dirs("ffmpeg", &[third.clone()], &[]), None);
+        assert_eq!(
+            resolve_ffmpeg_in_dirs("ffmpeg", &[third.clone()], &[""]),
+            None
+        );
+
+        // A directory called `ffmpeg` is passed over, not matched.
+        let fourth = fake_ffmpeg_dir("in-dirs-fourth");
+        std::fs::create_dir_all(fourth.join("ffmpeg")).expect("create ffmpeg directory");
+        assert_eq!(
+            resolve_ffmpeg_in_dirs("ffmpeg", &[fourth.clone(), second.clone()], &[]),
+            Some(second.join("ffmpeg"))
+        );
+
+        remove_fake_dir(&first);
+        remove_fake_dir(&second);
+        remove_fake_dir(&third);
+        remove_fake_dir(&fourth);
+    }
+
+    #[test]
+    fn resolve_ffmpeg_with_no_candidate_is_exact_not_found_error() {
+        let expected =
+            Err("ffmpeg not found: set OPENREEL_FFMPEG or add ffmpeg to PATH".to_string());
+        assert_eq!(resolve_ffmpeg_with(None, None, &[], &[]), expected);
+        // Blank env plus empty PATH dirs lands on the same error.
+        let blank = OsString::from("   ".to_string());
+        assert_eq!(resolve_ffmpeg_with(None, Some(&blank), &[], &[]), expected);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_ffmpeg_extensions_table_keeps_only_exe() {
+        // Default PATHEXT and explicit spellings all reduce to
+        // exactly [".exe"]: exact name first, then .exe; .bat/.cmd
+        // shims are never tried.
+        for pathext in [
+            None,
+            Some(".EXE;.BAT;.CMD"),
+            Some(".bat;.exe;.cmd"),
+            Some("exe"),
+            Some(""),
+            Some(".COM;.EXE"),
+        ] {
+            assert_eq!(
+                windows_ffmpeg_extensions(pathext),
+                vec![".exe".to_string()],
+                "pathext={pathext:?}"
+            );
+        }
+
+        // Behaviour with the derived table: a lone ffmpeg.bat is
+        // not a candidate, a lone ffmpeg.exe is.
+        let dir = fake_ffmpeg_dir("windows-ext");
+        let owned = windows_ffmpeg_extensions(Some(".EXE;.BAT;.CMD"));
+        let extensions: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
+        write_fake_file(&dir.join("ffmpeg.bat"));
+        assert_eq!(
+            resolve_ffmpeg_in_dirs("ffmpeg", &[dir.clone()], &extensions),
+            None
+        );
+        write_fake_file(&dir.join("ffmpeg.exe"));
+        assert_eq!(
+            resolve_ffmpeg_in_dirs("ffmpeg", &[dir.clone()], &extensions),
+            Some(dir.join("ffmpeg.exe"))
+        );
+
+        remove_fake_dir(&dir);
     }
 
     #[cfg(unix)]
@@ -977,6 +1673,28 @@ trailing progress line without braces\n";
         assert!(
             apply_err.contains("output path is not valid UTF-8"),
             "error was: {apply_err}"
+        );
+        let wav_input_err = apply_loudnorm_to_wav(
+            ffmpeg,
+            &bad,
+            std::path::Path::new("loudnorm.wav"),
+            &sample_stats(),
+        )
+        .expect_err("non-UTF-8 input must fail");
+        assert!(
+            wav_input_err.contains("input path is not valid UTF-8"),
+            "error was: {wav_input_err}"
+        );
+        let wav_output_err = apply_loudnorm_to_wav(
+            ffmpeg,
+            std::path::Path::new("mixdown.wav"),
+            &bad,
+            &sample_stats(),
+        )
+        .expect_err("non-UTF-8 output must fail");
+        assert!(
+            wav_output_err.contains("output path is not valid UTF-8"),
+            "error was: {wav_output_err}"
         );
     }
 }

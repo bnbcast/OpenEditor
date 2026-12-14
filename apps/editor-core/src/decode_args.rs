@@ -121,6 +121,64 @@ pub fn build_decode_args(spec: &DecodeSpec<'_>) -> Vec<String> {
     args
 }
 
+/// ffmpeg argv extracting audio from `input` as 16-bit PCM WAV at
+/// `output`, downmixed/upmixed to `channels` and resampled to
+/// `sample_rate`:
+///
+/// `-hide_banner -protocol_whitelist file -i <input> -vn -ac <channels>
+/// -ar <sample_rate> -c:a pcm_s16le -f wav <output>`
+///
+/// Exact order, mirroring [`build_whisper_wav_args`] (which is this
+/// builder fixed at `channels == 1`, `sample_rate == 16000`, with
+/// byte-identical argv): only `-hide_banner` heads the argv (the
+/// decode head's `-loglevel error -nostdin -noautorotate` are not
+/// repeated here), and `-protocol_whitelist file` immediately
+/// precedes `-i`, narrowed to local files. `-vn` drops video,
+/// `-ac <channels>` sets the channel count, `-ar <sample_rate>`
+/// resamples to `sample_rate`, and `-c:a pcm_s16le -f wav` emits
+/// 16-bit PCM WAV. `output` is the final argv element. Pure argv
+/// construction: no spawn and no `-y` (the caller owns any
+/// existing-file handling).
+///
+/// # Errors
+/// `Err` naming the offending parameter when `channels` is outside
+/// `1..=8` or `sample_rate` is outside `8000..=192000`; `channels`
+/// is checked first. No argv is produced in that case.
+pub fn build_audio_wav_args(
+    input: &str,
+    output: &str,
+    channels: u32,
+    sample_rate: u32,
+) -> Result<Vec<String>, String> {
+    if !(1..=8).contains(&channels) {
+        return Err(format!("channels must be in 1..=8, got {channels}"));
+    }
+    if !(8000..=192000).contains(&sample_rate) {
+        return Err(format!(
+            "sample_rate must be in 8000..=192000, got {sample_rate}"
+        ));
+    }
+    let mut args: Vec<String> = ["-hide_banner", "-protocol_whitelist", "file"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    args.extend([
+        "-i".to_string(),
+        input.to_string(),
+        "-vn".to_string(),
+        "-ac".to_string(),
+        channels.to_string(),
+        "-ar".to_string(),
+        sample_rate.to_string(),
+        "-c:a".to_string(),
+        "pcm_s16le".to_string(),
+        "-f".to_string(),
+        "wav".to_string(),
+        output.to_string(),
+    ]);
+    Ok(args)
+}
+
 /// ffmpeg argv extracting the 16 kHz mono WAV Whisper consumes from
 /// `input`, writing `output` last:
 ///
@@ -136,8 +194,14 @@ pub fn build_decode_args(spec: &DecodeSpec<'_>) -> Vec<String> {
 /// Whisper's 16 kHz, and `-c:a pcm_s16le -f wav` emits 16-bit PCM WAV.
 /// `output` is the final argv element. Pure argv construction: no
 /// spawn and no `-y` (the caller owns any existing-file handling).
+///
+/// Delegates to [`build_audio_wav_args`] with `(channels,
+/// sample_rate) == (1, 16000)`, which always passes that builder's
+/// validation, so the argv is byte-identical to this builder's
+/// previous direct construction.
 pub fn build_whisper_wav_args(input: &str, output: &str) -> Vec<String> {
-    build_whisper_wav_args_inner(input, output, None)
+    build_audio_wav_args(input, output, 1, 16000)
+        .expect("1 channel / 16000 Hz always valid for build_audio_wav_args")
 }
 
 /// [`build_whisper_wav_args`] restricted to
@@ -180,9 +244,13 @@ pub fn build_whisper_wav_args_for_range(
     ))
 }
 
-/// Shared body of [`build_whisper_wav_args`] /
-/// [`build_whisper_wav_args_for_range`]; `range` is pre-validated by the
-/// ranged builder (`None` = whole input).
+/// Body of [`build_whisper_wav_args_for_range`]; `range` is
+/// pre-validated by the ranged builder (`None` = whole input). The
+/// ranged builder stays on this separate path (it adds `-ss`/`-t`
+/// input options the generic builder does not emit) rather than
+/// delegating to [`build_audio_wav_args`]; [`build_whisper_wav_args`]
+/// instead delegates to that generic builder at `(1, 16000)`, which
+/// produces the same argv as this body with `None`.
 fn build_whisper_wav_args_inner(
     input: &str,
     output: &str,
@@ -429,6 +497,95 @@ mod tests {
         assert_eq!(args[i - 2].as_str(), "-protocol_whitelist");
         assert_eq!(args[i - 1].as_str(), "file");
         assert_eq!(args.last().unwrap().as_str(), "whisper.wav");
+    }
+
+    #[test]
+    fn audio_wav_args_exact_argv_stereo_48k() {
+        let args = build_audio_wav_args("in.mov", "audio.wav", 2, 48000).unwrap();
+        let expected: Vec<String> = [
+            "-hide_banner",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+            "in.mov",
+            "-vn",
+            "-ac",
+            "2",
+            "-ar",
+            "48000",
+            "-c:a",
+            "pcm_s16le",
+            "-f",
+            "wav",
+            "audio.wav",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(args, expected);
+        // Whitelist immediately precedes `-i`; output is last.
+        let i = args.iter().position(|a| a == "-i").unwrap();
+        assert_eq!(args[i - 2].as_str(), "-protocol_whitelist");
+        assert_eq!(args[i - 1].as_str(), "file");
+        assert_eq!(args.last().unwrap().as_str(), "audio.wav");
+    }
+
+    #[test]
+    fn audio_wav_args_mono_16k_matches_whisper_builder() {
+        // Delegate equivalence: (1, 16000) reproduces the whisper
+        // builder's argv byte-for-byte, for any paths.
+        assert_eq!(
+            build_audio_wav_args("in.mov", "whisper.wav", 1, 16000).unwrap(),
+            build_whisper_wav_args("in.mov", "whisper.wav")
+        );
+        assert_eq!(
+            build_audio_wav_args("a b.mov", "c d.wav", 1, 16000).unwrap(),
+            build_whisper_wav_args("a b.mov", "c d.wav")
+        );
+    }
+
+    #[test]
+    fn audio_wav_args_rejects_out_of_range_channels_and_sample_rate() {
+        for (channels, sample_rate, expected_err) in [
+            (0, 48000, "channels must be in 1..=8, got 0"),
+            (9, 48000, "channels must be in 1..=8, got 9"),
+            (
+                u32::MAX,
+                48000,
+                "channels must be in 1..=8, got 4294967295",
+            ),
+            (2, 0, "sample_rate must be in 8000..=192000, got 0"),
+            (2, 7999, "sample_rate must be in 8000..=192000, got 7999"),
+            (
+                2,
+                192001,
+                "sample_rate must be in 8000..=192000, got 192001",
+            ),
+            (
+                2,
+                u32::MAX,
+                "sample_rate must be in 8000..=192000, got 4294967295",
+            ),
+            // Both invalid: `channels` is reported first.
+            (0, 0, "channels must be in 1..=8, got 0"),
+        ] {
+            assert_eq!(
+                build_audio_wav_args("in.mov", "audio.wav", channels, sample_rate),
+                Err(expected_err.to_string()),
+                "channels={channels} sample_rate={sample_rate}"
+            );
+        }
+        // Inclusive boundaries are accepted.
+        for (channels, sample_rate) in [(1, 8000), (1, 192000), (8, 8000), (8, 192000)] {
+            let args =
+                build_audio_wav_args("in.mov", "audio.wav", channels, sample_rate).unwrap();
+            let j = joined(&args);
+            assert!(
+                j.contains(&format!("-ac {channels} -ar {sample_rate}")),
+                "channels={channels} sample_rate={sample_rate}: {j}"
+            );
+            assert_eq!(args.last().unwrap().as_str(), "audio.wav");
+        }
     }
 
     #[test]

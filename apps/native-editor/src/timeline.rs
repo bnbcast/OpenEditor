@@ -8179,7 +8179,7 @@ mod tests {
         // `cycled_selection_temporal_*` below.
         let clips = vec![clip(0, 0.0, 2.0), clip(0, 2.0, 2.0), clip(1, 2.0, 2.0)];
         let mut state = TimelineState::default();
-        let mut apply_cycle = |st: &mut TimelineState, left: bool, right: bool| -> bool {
+        let apply_cycle = |st: &mut TimelineState, left: bool, right: bool| -> bool {
             let previous = st.selected;
             if let Some(target) = keyboard_selection_cycle_target_temporal(
                 left, right, false, false, false, st.selected, &clips,
@@ -8367,7 +8367,7 @@ mod tests {
         // None -> 1 -> 2 -> 0 on `]`, clamp at the temporally last
         // clip, then step back to 2 on `[`.
         let mut state = TimelineState::default();
-        let mut apply_cycle = |st: &mut TimelineState, left: bool, right: bool| -> bool {
+        let apply_cycle = |st: &mut TimelineState, left: bool, right: bool| -> bool {
             let previous = st.selected;
             if let Some(target) = keyboard_selection_cycle_target_temporal(
                 left, right, false, false, false, st.selected, &clips,

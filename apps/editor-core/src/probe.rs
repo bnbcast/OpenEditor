@@ -3,7 +3,9 @@
 //! (`MediaProbe`/`AudioStreamProbe`, `parse_ffmpeg_probe` and its pure
 //! helpers) -- see `ci-logs/NATIVE-CORE-SHARING.md` sections 5.4/6.
 //!
-//! ONLY pure text functions here: no process spawn, no `AppHandle`, no I/O.
+//! Pure text functions here, plus one spawn runner (`run_ffprobe_json`,
+//! T1448) at the end of the file: no `AppHandle`, and no I/O beyond that
+//! runner's single subprocess.
 //! The desktop-tauri copy in `media.rs` is intentionally untouched this wave
 //! (wiring deferred); this duplication is tracked in NATIVE-CORE-SHARING.md
 //! and should be collapsed when desktop-tauri delegates to this crate.
@@ -15,6 +17,13 @@
 //! (private `fn` in media.rs, or new in T1285/T1414) so shells and tests
 //! can call the named helpers directly; all other helpers keep
 //! their original private visibility and bodies are identical.
+//! Spawn exception (T1448): `run_ffprobe_json` / `sibling_ffprobe_path`
+//! below are the subprocess runner over `parse_ffprobe_json`; the parsers
+//! themselves stay pure.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use serde::Serialize;
 use serde_json::Value;
@@ -1062,6 +1071,105 @@ pub fn parse_ffprobe_json(json: &str) -> Result<MediaProbe, String> {
     Ok(probe)
 }
 
+// --- ffprobe JSON runner (T1448) ------------------------------------------
+// The spawn counterpart of the pure `parse_ffprobe_json` above: argv,
+// exists-check and error-tail conventions mirror the runners in
+// `crate::ffmpeg` (`probe_filter_names`, T1334) and `crate::audio_probe`
+// (`measure_loudnorm`, T1230).
+
+/// Run `ffprobe` on `input` and parse its JSON output into a
+/// [`MediaProbe`] (T1448): the subprocess runner over
+/// [`parse_ffprobe_json`].
+///
+/// The argv, in order (input options before `-i`, per the ffprobe CLI):
+/// `-hide_banner -protocol_whitelist file -i <input> -print_format json
+/// -show_streams -show_format`. The whitelist is narrowed to `file`
+/// because `input` is a local path (the T858 pattern for local-file
+/// inputs in this crate).
+///
+/// `ffprobe` is checked with `ffprobe.exists()` before spawning, so a
+/// missing binary deterministically yields
+/// `Err("ffprobe not found: {path}")` instead of a platform spawn-error
+/// string; callers must therefore pass a path that exists (a bare
+/// `"ffprobe"` resolved only via `PATH` fails this check). The argv
+/// convention here is owned strings, so a non-UTF-8 `input` path is an
+/// `Err` before any spawn rather than a lossy conversion. The process
+/// is captured with `Command::output`; a spawn failure maps to
+/// `Err("failed to run ffprobe at {path}: {e}")`, and a nonzero exit to
+/// an error carrying the last 500 bytes of stderr via
+/// [`crate::ffmpeg::stderr_tail`] (verified `pub` in `ffmpeg.rs`; empty
+/// stderr keeps the exit status in the message). On success stdout is
+/// lossy-decoded and parsed with [`parse_ffprobe_json`], whose errors
+/// propagate unchanged. No path through this function panics.
+pub fn run_ffprobe_json(ffprobe: &Path, input: &Path) -> Result<MediaProbe, String> {
+    if !ffprobe.exists() {
+        return Err(format!("ffprobe not found: {}", ffprobe.display()));
+    }
+    let input_str = input
+        .to_str()
+        .ok_or_else(|| format!("input path is not valid UTF-8: {}", input.display()))?;
+    let output = Command::new(ffprobe)
+        .args([
+            "-hide_banner",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+            input_str,
+            "-print_format",
+            "json",
+            "-show_streams",
+            "-show_format",
+        ])
+        .output()
+        .map_err(|e| format!("failed to run ffprobe at {}: {e}", ffprobe.display()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let tail = crate::ffmpeg::stderr_tail(&stderr, 500);
+        return Err(if tail.is_empty() {
+            format!("ffprobe failed with {}", output.status)
+        } else {
+            format!("ffprobe failed with {}: {tail}", output.status)
+        });
+    }
+    parse_ffprobe_json(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Path of the `ffprobe` shipped next to `ffmpeg` (T1448): pure path
+/// arithmetic, no existence check.
+///
+/// `ffmpeg`'s file name is replaced via `with_file_name` by `ffprobe`
+/// plus:
+///
+/// - the input's own final extension when it has one, preserved
+///   verbatim (including case), on every platform: `foo/ffmpeg.exe`
+///   yields `foo/ffprobe.exe` even on Unix, `foo/ffmpeg.EXE` yields
+///   `foo/ffprobe.EXE`, and only the last extension is kept
+///   (`foo/ffmpeg.tar.gz` yields `foo/ffprobe.gz`). The original stem
+///   plays no part -- it is wholly replaced, whatever it was.
+/// - otherwise the platform executable suffix: `.exe` on Windows
+///   (`cfg!(windows)`), nothing elsewhere, so `foo/ffmpeg` yields
+///   `foo/ffprobe.exe` on Windows and `foo/ffprobe` elsewhere.
+///
+/// For the ordinary inputs (a bare `ffmpeg` or a Windows `ffmpeg.exe`)
+/// this mirrors the shells' sibling convention --
+/// `dirname(ffmpeg)` joined with `"ffprobe.exe"` on win32, `"ffprobe"`
+/// elsewhere -- while an explicitly suffixed input name dictates its
+/// sibling's suffix instead of the platform's. The directory component
+/// is untouched; paths without a file name follow `with_file_name`
+/// semantics unchanged.
+pub fn sibling_ffprobe_path(ffmpeg: &Path) -> PathBuf {
+    let mut file_name = OsString::from("ffprobe");
+    match ffmpeg.extension() {
+        Some(extension) => {
+            file_name.push(".");
+            file_name.push(extension);
+        }
+        None if cfg!(windows) => file_name.push(".exe"),
+        None => {}
+    }
+    ffmpeg.with_file_name(&file_name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2057,5 +2165,118 @@ mod tests {
         assert_eq!(probe.audio_streams[0].index, 1);
         assert_eq!(probe.audio_streams[0].sample_rate, 48000);
         assert_eq!(probe.audio_streams[0].channels, 2);
+    }
+
+    // --- run_ffprobe_json / sibling_ffprobe_path (T1448) --------------------
+    // Deterministic shapes only, mirroring the `probe_filter_names`
+    // runner tests in `ffmpeg.rs`: the missing-binary error fires on
+    // the `exists()` pre-check before any spawn, and a directory passes
+    // that check but cannot be spawned on any platform. The success
+    // path is `parse_ffprobe_json` itself, pinned exhaustively above --
+    // no host ffprobe is assumed here.
+
+    #[test]
+    fn run_ffprobe_json_missing_ffprobe_is_not_found_error() {
+        let missing = std::path::Path::new("definitely-missing-ffprobe-t1448");
+        let err = run_ffprobe_json(missing, std::path::Path::new("clip.mp4"))
+            .expect_err("missing ffprobe must fail");
+        assert_eq!(err, format!("ffprobe not found: {}", missing.display()));
+    }
+
+    #[test]
+    fn run_ffprobe_json_directory_as_ffprobe_is_spawn_error() {
+        // "." exists, so it passes the `exists()` pre-check, but a
+        // directory cannot be spawned as a program on any platform:
+        // the runner must map that to a spawn error, not panic.
+        let not_a_binary = std::path::Path::new(".");
+        let err = run_ffprobe_json(not_a_binary, std::path::Path::new("clip.mp4"))
+            .expect_err("directory ffprobe must fail to spawn");
+        assert!(err.contains("failed to run ffprobe"), "error was: {err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_ffprobe_json_non_utf8_input_is_error_not_panic() {
+        use std::os::unix::ffi::OsStringExt;
+        let bad = std::path::PathBuf::from(std::ffi::OsString::from_vec(vec![0xff, b'x']));
+        // "." exists, so the runner gets past the ffprobe pre-check
+        // and must reject the non-UTF-8 input before spawning (the
+        // argv convention takes `&str`).
+        let err = run_ffprobe_json(std::path::Path::new("."), &bad)
+            .expect_err("non-UTF-8 input must fail");
+        assert!(
+            err.contains("input path is not valid UTF-8"),
+            "error was: {err}"
+        );
+    }
+
+    #[test]
+    fn sibling_ffprobe_path_table() {
+        // Pure `with_file_name` arithmetic (no filesystem access): the
+        // directory is untouched and the file stem is wholly replaced
+        // by `ffprobe`, preserving the input's final extension verbatim
+        // (case included) on every platform -- so `foo/ffmpeg.exe`
+        // constructed on Unix still yields `foo/ffprobe.exe`.
+        for (input, expected) in [
+            ("foo/ffmpeg.exe", "foo/ffprobe.exe"),
+            ("foo/ffmpeg.EXE", "foo/ffprobe.EXE"),
+            // Only the final extension is preserved.
+            ("foo/ffmpeg.tar.gz", "foo/ffprobe.gz"),
+            ("a/b/ffmpeg.exe", "a/b/ffprobe.exe"),
+            // A bare name stays bare: no directory is invented.
+            ("ffmpeg.exe", "ffprobe.exe"),
+        ] {
+            assert_eq!(
+                sibling_ffprobe_path(std::path::Path::new(input)),
+                std::path::Path::new(expected),
+                "{input}"
+            );
+        }
+
+        // No extension to preserve: the platform suffix applies via
+        // `cfg!(windows)` -- `ffprobe.exe` on Windows, bare `ffprobe`
+        // elsewhere -- mirroring the shells' sibling convention.
+        let plain_expected = if cfg!(windows) {
+            "foo/ffprobe.exe"
+        } else {
+            "foo/ffprobe"
+        };
+        assert_eq!(
+            sibling_ffprobe_path(std::path::Path::new("foo/ffmpeg")),
+            std::path::Path::new(plain_expected)
+        );
+        let bare_expected = if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" };
+        assert_eq!(
+            sibling_ffprobe_path(std::path::Path::new("ffmpeg")),
+            std::path::Path::new(bare_expected)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sibling_ffprobe_path_windows_extensionless_name_is_exe() {
+        assert_eq!(
+            sibling_ffprobe_path(std::path::Path::new("foo/ffmpeg")),
+            std::path::Path::new("foo/ffprobe.exe")
+        );
+        assert_eq!(
+            sibling_ffprobe_path(std::path::Path::new("foo/ffmpeg.exe")),
+            std::path::Path::new("foo/ffprobe.exe")
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn sibling_ffprobe_path_unix_extensionless_name_is_bare() {
+        assert_eq!(
+            sibling_ffprobe_path(std::path::Path::new("foo/ffmpeg")),
+            std::path::Path::new("foo/ffprobe")
+        );
+        // ...while an explicitly `.exe`-suffixed input still dictates
+        // its sibling's suffix (extension preservation, table test).
+        assert_eq!(
+            sibling_ffprobe_path(std::path::Path::new("foo/ffmpeg.exe")),
+            std::path::Path::new("foo/ffprobe.exe")
+        );
     }
 }

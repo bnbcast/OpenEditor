@@ -21,11 +21,10 @@
 //! additionally requires the candidate to exist and be a file
 //! (a missing/non-file candidate warns on stderr and falls back
 //! to the welcome screen -- never a panic or nonzero exit). The
-//! validated path is logged but NOT yet passed to the app (see
-//! the TODO at the fallback launch in `main`): `app.rs` is owned
-//! by another agent and integrator wiring there is still pending,
-//! because `NativeEditorApp::open_project_path` is private and no
-//! public constructor accepts a project path.
+//! validated path is logged and passed to the app launch
+//! (`run_native_with_fallback` in `app.rs`); in `main` it is
+//! hoisted above the launch `match` so the `Preview` arm's early
+//! return leaves the move to the editor launch intact.
 //!
 //! The classifier (T896: `is_preview_invocation` /
 //! `classify_launch_mode` / `effective_project_path`) then
@@ -476,10 +475,9 @@ fn validated_existing_project_file(path: PathBuf) -> Option<PathBuf> {
 /// stderr and yields `None` (welcome-screen fallback); no
 /// candidate at all yields `None` silently. Never panics.
 ///
-/// `main` currently only logs the result: threading it into the
-/// app launch is pending in `app.rs` (see the TODO in `main`),
-/// because `open_project_path` is private there and no public
-/// constructor accepts a project path.
+/// `main` logs the result and passes it to
+/// `run_native_with_fallback` in `app.rs` (which opens it for
+/// the editor launch).
 pub fn validated_project_arg(args: &[OsString]) -> Option<PathBuf> {
     take_project_arg(args).and_then(validated_existing_project_file)
 }
@@ -525,6 +523,14 @@ fn main() -> eframe::Result<()> {
     // positional predicate (see `classify_launch_mode`).
     let raw_args: Vec<OsString> = env::args_os().collect();
     let mode = classify_launch_mode(&cli, &raw_args);
+    // Hoisted above the launch `match` (T1405): computed once here
+    // so the `Editor` arm below can borrow it for its log line and
+    // the final call can move it. The `Preview` arm returns early,
+    // so it never moves `validated`; preview invocations already
+    // yield `None` inside `validated_project_arg` (preview
+    // suppression in `take_project_arg`), so hoisting adds no
+    // filesystem check or warning on that path.
+    let validated = validated_project_arg(&raw_args);
     match mode {
         CliLaunchMode::Preview {
             path,
@@ -564,67 +570,31 @@ fn main() -> eframe::Result<()> {
             // `Editor` project: a preview launch returned above, and
             // its first positional is a media path, not a project.
             //
-            // T1234: `take_project_arg` extracts a `.oreel`
-            // positional / `--project <path>` candidate and
-            // `validated_project_arg` requires exists+is_file; a
-            // missing/non-file candidate has already warned on
-            // stderr inside the validator and simply falls through
-            // to the welcome screen below (no panic, no nonzero
-            // exit). The classifier's `project_path` log below is
+            // T1234/T1405: `take_project_arg` extracts a `.oreel`
+            // positional / `--project <path>` candidate and the
+            // hoisted `validated_project_arg` requires
+            // exists+is_file; a missing/non-file candidate has
+            // already warned on stderr inside the validator and
+            // simply falls through to the welcome screen below (no
+            // panic, no nonzero exit). `validated` is borrowed
+            // here (moved only by the final launch call) and is
+            // passed to the app, never raw `cli.project_path` (the
+            // preview-spike form's first positional is a media
+            // path). The classifier's `project_path` log below is
             // kept only for the legacy any-first-positional case
             // with no T1234 candidate (e.g. an invalid preview
             // tail), preserving the pre-existing log line.
             let candidate = take_project_arg(&raw_args);
-            let validated = validated_project_arg(&raw_args);
             if let Some(path) = &validated {
-                eprintln!(
-                    "openeditor-native: opening {} (app wiring follows)",
-                    path.display()
-                );
-                // TODO(T797/T1234 integrator): `validated` is
-                // deliberately not passed to the app yet (`app.rs`
-                // is owned by another agent, T1234 confined to
-                // `main.rs`). Verified in `app.rs`: `open_project_path`
-                // (line 2296) is private `fn(&mut self, PathBuf) -> bool`,
-                // NO public constructor accepts a project path
-                // (`blank` is private, `new` takes only
-                // `&CreationContext`, `with_preview_source` is
-                // preview-only), and the only public launch entries
-                // are `run_native_with_fallback()` (no args),
-                // `run_native()` (delegates to it), and
-                // `run_native_with_app(app)` (needs a pre-built app,
-                // which `main` cannot build without a
-                // `CreationContext`). Exact wiring (the launch call
-                // below is intentionally left unchanged by T1234):
-                // thread `Option<PathBuf>` through
-                // `run_native_with_fallback(project_path)` and
-                // `launch_native(attempt, project_path)` in
-                // `app.rs`, cloning per attempt (`run_native()`
-                // passes `None`), and inside the AppCreator
-                // closure, right after
-                // `let mut app = NativeEditorApp::new(cc);`, add:
-                //   if let Some(path) = project_path.clone() { app.open_project_path(path); }
-                // (the initial open; `false` leaves the welcome
-                // screen up with an "Open failed" status). The
-                // closure is `FnOnce` and rebuilt per attempt, so
-                // clone the path into every attempt. In `main`,
-                // hoist `validated` above the `match` (or store it
-                // in a pre-match binding) and change the final call
-                // to `run_native_with_fallback(validated)`; pass
-                // this validated value, never raw
-                // `cli.project_path` (the preview-spike form's
-                // first positional is a media path).
+                eprintln!("openeditor-native: opening {}", path.display());
             } else if candidate.is_none() {
                 if let Some(path) = &project_path {
-                    eprintln!(
-                        "openeditor-native: opening {} (app wiring follows)",
-                        path.display()
-                    );
+                    eprintln!("openeditor-native: opening {}", path.display());
                 }
             }
         }
     }
-    run_native_with_fallback()
+    run_native_with_fallback(validated)
 }
 
 #[cfg(test)]

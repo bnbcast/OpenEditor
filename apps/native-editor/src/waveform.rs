@@ -27,27 +27,42 @@
 //! paints that level as a horizontal bar with green/yellow/red zones
 //! (zone rects computed purely by [`meter_rects`]).
 //! [`paint_waveform_overview`] paints [`overview_columns`] as a mirrored
-//! minimap with a stroked viewport overlay (see its docs for geometry).
+//! minimap with a stroked viewport overlay (see its docs for geometry),
+//! and [`paint_waveform_overview_in_rect`] paints the same into a
+//! caller-supplied rect. [`overview_peaks_from_spans`] merges per-span
+//! peaks into overview buckets over a total duration (see its docs).
 //!
 //! Computed peaks can be cached in a JSON sidecar next to the media
 //! file ([`peaks_cache_path`], [`PeaksCache`]) so a later session can
 //! skip the decode entirely: [`save_peaks_cache`] writes the sidecar
-//! through `crate::project_io::save_project`'s atomic
-//! temp-sibling-plus-rename save, and [`load_peaks_cache`] /
-//! [`cached_peaks_for_media`] read it back only when it validates
-//! (current version, `peaks.len() == buckets`, finite values).
-//! [`decode_peaks_for_media`] wires the sidecar into the decode path
-//! on its worker thread (see that function for the flow and the v1
-//! no-mtime-check limitation).
+//! with an atomic temp-sibling-plus-rename save, and
+//! [`load_peaks_cache`] / [`cached_peaks_for_media`] read it back only
+//! when it validates (current version, `peaks.len() == buckets`,
+//! finite values, and — for v2 sidecars — a still-current media
+//! fingerprint). [`decode_peaks_for_media`] wires the sidecar into
+//! the decode path on its worker thread (see that function for the
+//! flow).
+//!
+//! Sidecar format v2 ([`PEAKS_CACHE_VERSION`]): a one-line header
+//! carrying the version magic and the [`PeaksCacheKey`] fields the
+//! peaks were computed from (path, modification time, length,
+//! duration bits), followed by the JSON [`PeaksCache`] payload.
+//! Legacy v1 sidecars (headerless JSON, `version == 1`) are still
+//! readable and accepted as-is — they carry no fingerprint, so no
+//! staleness check is possible for them (see [`load_peaks_cache`]).
 //!
 //! A [`PeaksCacheKey`] (from [`cache_key_for`] /
 //! [`cache_key_for_with_duration`]) fingerprints a media file by path,
 //! modification time, length, and optional caller-provided duration
 //! bits, so `media_pool`/app-level caches can decide with
 //! [`peaks_cache_stale`] / [`cache_key_matches`] whether peaks
-//! computed earlier are still current without decoding. The on-disk
-//! sidecar itself does not store a key (see the v1 limitation on
-//! [`decode_peaks_for_media`]).
+//! computed earlier are still current without decoding. Since v2 the
+//! sidecar header stores that key and the sidecar readers recompute
+//! it. No current public writer carries a caller duration (the
+//! decode path has none), so written headers stamp duration bits
+//! `0`; the internal key-stamping save accepts a full key, so a
+//! caller holding a duration can stamp
+//! [`cache_key_for_with_duration`] bits instead.
 
 use std::ffi::OsString;
 use std::io::Read;
@@ -419,6 +434,104 @@ pub fn overview_columns_for_width(peaks: &[f32], width_px: f32) -> Vec<OverviewC
     overview_columns(peaks, columns)
 }
 
+/// Sanitizes a span's start time for [`overview_peaks_from_spans`]:
+/// `NaN`, `-inf`, and any negative start (including `-0.0`) collapse
+/// to `0.0`. A finite positive start is kept verbatim, and `+inf` is
+/// preserved (a span starting at `+inf` never covers a finite bucket
+/// center, so it contributes nothing). This is a clamp of the start
+/// to `>= 0.0`, not a clip of the span window: the sanitized span
+/// occupies `[0.0, duration)` rather than the portion of the original
+/// window that lay at or after `0.0`, so its peak slices are
+/// re-anchored at the origin.
+fn sanitize_span_start(start_sec: f32) -> f32 {
+    if start_sec.is_nan() || start_sec <= 0.0 {
+        0.0
+    } else {
+        start_sec
+    }
+}
+
+/// Pure overview peaks merged from per-span peaks over a total
+/// duration: `spans` holds one `(start_sec, duration_sec, peaks)`
+/// entry per span, where `peaks[i]` covers span slice
+/// `[i / peaks.len(), (i + 1) / peaks.len())` of the span's duration
+/// (so `peaks.len()` is the span's peak resolution, independent of
+/// `buckets`). The result has exactly `buckets` entries, one per
+/// bucket across `[0.0, total_duration_sec]`, for feeding straight
+/// into [`overview_columns`] / [`paint_waveform_overview`] (e.g. one
+/// span per timeline clip, merged into a single minimap).
+///
+/// Bucket sampling is by bucket *center*, not by bucket range (this
+/// is the one deliberate divergence from [`peaks_from_samples`],
+/// whose buckets take the maximum over their whole range): bucket
+/// `b` samples time `t = (b + 0.5) / buckets * total_duration_sec`.
+/// For each span covering `t` — the half-open window
+/// `[start, start + duration)` after start sanitizing (see
+/// `sanitize_span_start`), so a center exactly at a span's end
+/// belongs to the next span or is uncovered — the local fraction
+/// `(t - start) / duration` is clamped to `0.0..=1.0` via `clamp01`,
+/// the index is `floor(fraction * peaks.len())` clamped to the last
+/// peak, and that peak is sanitized as in `overview_value`
+/// (`clamp01(finite_sample_abs(..))`: non-finite counts as `0.0`,
+/// signs fold to magnitudes, finite values above `1.0` clamp to
+/// `1.0`). The bucket is the maximum across covering spans, or
+/// `0.0` when no usable span covers its center — gaps between spans
+/// read as silence, and overlapping spans show whichever is louder
+/// at that center.
+///
+/// Sanitizing: `buckets == 0` yields an empty vec; a non-finite or
+/// non-positive `total_duration_sec` yields `vec![0.0; buckets]`.
+/// A span is skipped entirely when its duration is non-finite or
+/// `<= 0.0`, or when its peaks slice is empty. A span extending past
+/// `total_duration_sec` still maps by its *original* duration (the
+/// fraction is not re-based on the clipped window), so only the
+/// slices that fall inside the total are ever sampled and the index
+/// clamp covers any rounding at the last slice. Starts sanitize via
+/// `sanitize_span_start` (negative/`NaN`/`-inf` -> `0.0`, `+inf`
+/// preserved and therefore never covering).
+pub fn overview_peaks_from_spans(
+    spans: &[(f32, f32, &[f32])],
+    total_duration_sec: f32,
+    buckets: usize,
+) -> Vec<f32> {
+    if buckets == 0 {
+        return Vec::new();
+    }
+    if !total_duration_sec.is_finite() || total_duration_sec <= 0.0 {
+        return vec![0.0; buckets];
+    }
+    // Usable spans only: positive finite duration and at least one
+    // peak to sample, with the start sanitized to `>= 0.0`.
+    let usable: Vec<(f32, f32, &[f32])> = spans
+        .iter()
+        .filter_map(|&(start_sec, duration_sec, peaks)| {
+            if !duration_sec.is_finite() || duration_sec <= 0.0 || peaks.is_empty() {
+                None
+            } else {
+                Some((sanitize_span_start(start_sec), duration_sec, peaks))
+            }
+        })
+        .collect();
+
+    let mut result = Vec::with_capacity(buckets);
+    for bucket in 0..buckets {
+        let t = (bucket as f32 + 0.5) / buckets as f32 * total_duration_sec;
+        let mut peak = 0.0_f32;
+        for &(start_sec, duration_sec, span_peaks) in &usable {
+            if t >= start_sec && t < start_sec + duration_sec {
+                let fraction = clamp01((t - start_sec) / duration_sec);
+                // `fraction` is in `0.0..=1.0`; `fraction == 1.0`
+                // (the clamped end) floors to `len`, hence the clamp.
+                let index =
+                    ((fraction * span_peaks.len() as f32) as usize).min(span_peaks.len() - 1);
+                peak = peak.max(clamp01(finite_sample_abs(span_peaks[index])));
+            }
+        }
+        result.push(peak);
+    }
+    result
+}
+
 /// Minimap column color for the full mirrored `max` span of a column
 /// (see [`paint_waveform_overview`]): reuses [`UNPLAYED_COLOR`], the
 /// not-yet-played bar color, so the overview matches the main waveform
@@ -476,73 +589,31 @@ pub(crate) fn overview_viewport_rect(
     (width * lo, width * hi)
 }
 
-/// Paints a waveform minimap/overview of `peaks` into exactly `size`
-/// points of `ui`, with the visible-range overlay
-/// `[view_start01, view_end01]` stroked on top.
-///
-/// Layout follows [`render_waveform`]: the exact (sanitized) `size` is
-/// allocated up front with
-/// `ui.allocate_exact_size(size, egui::Sense::hover())`. A
-/// non-finite or non-positive component of `size` sanitizes to `0`:
-/// the zero size is still allocated and nothing is painted, so the
-/// surrounding layout does not collapse or panic.
-///
-/// Columns: one column per pixel across the width — the column count
-/// is `ceil(width)` capped at [`MAX_OVERVIEW_COLUMNS`], computed with
-/// [`overview_columns`] over `peaks`, so empty `peaks` still yields a
-/// full row of zero columns.
-///
-/// Geometry (mirrored magnitudes): peaks are unsigned magnitudes in
-/// `0.0..=1.0` (sanitized by `overview_columns`), with no sign to
-/// preserve, so each column is drawn symmetrically about the
-/// horizontal center line (`center_y = rect.center().y`, spanning the
-/// full width, painted first in [`OVERVIEW_MIN_COLOR`] so silent
-/// columns still sit on the axis). For column `i` at
-/// `x = rect.left() + (i + 0.5) * rect.width() / columns`, with
-/// `half = rect.height() / 2`:
-///
-/// - the `max` span is a vertical `line_segment` from
-///   `(x, center_y - max * half)` to `(x, center_y + max * half)` in
-///   [`OVERVIEW_MAX_COLOR`] — the mirrored peak reach;
-/// - the `min` span is then drawn on top as a vertical
-///   `line_segment` from `(x, center_y - min * half)` to
-///   `(x, center_y + min * half)` in the darker
-///   [`OVERVIEW_MIN_COLOR`]. Since `min <= max`, this inner segment
-///   is a subset of the `max` span: a darker core of guaranteed
-///   magnitude inside the lighter reach (when `min == max` it
-///   coincides with the `max` span; when `min == 0` it is a point on
-///   the center line and is skipped).
-///
-/// Viewport overlay: `overview_viewport_rect` maps the clamped,
-/// order-swapped view range to `(x0, x1)` offsets, and the rect from
-/// `(rect.left() + x0, rect.top())` to `(rect.left() + x1,
-/// rect.bottom())` is stroked last with [`OVERVIEW_VIEWPORT_COLOR`]
-/// via `rect_stroke` (skipped when the clamped range is empty).
-pub fn paint_waveform_overview(
-    ui: &mut egui::Ui,
+/// Shared column-mirroring painter behind [`paint_waveform_overview`]
+/// and [`paint_waveform_overview_in_rect`]: draws the center axis, one
+/// mirrored min/max column per pixel (column count `ceil(width)`
+/// capped at [`MAX_OVERVIEW_COLUMNS`], via [`overview_columns`]), and
+/// the stroked viewport overlay into `rect` through `painter` (callers
+/// pass `ui.painter().with_clip_rect(rect)`, so all drawing is clipped
+/// to `rect`). The viewport offsets come from
+/// `overview_viewport_rect(rect.size(), ..)`, i.e. adapted to the
+/// rect's own width. A degenerate rect (non-finite or non-positive
+/// width/height) paints nothing.
+fn paint_waveform_overview_painter(
+    painter: &egui::Painter,
+    rect: egui::Rect,
     peaks: &[f32],
-    size: egui::Vec2,
     view_start01: f32,
     view_end01: f32,
-) -> egui::Response {
-    let width = if size.x.is_finite() && size.x > 0.0 {
-        size.x
-    } else {
-        0.0
-    };
-    let height = if size.y.is_finite() && size.y > 0.0 {
-        size.y
-    } else {
-        0.0
-    };
-    let sanitized_size = egui::vec2(width, height);
-    let (rect, response) =
-        ui.allocate_exact_size(sanitized_size, egui::Sense::hover());
-    if rect.width() <= 0.0 || rect.height() <= 0.0 {
-        return response;
+) {
+    if !rect.width().is_finite()
+        || !rect.height().is_finite()
+        || rect.width() <= 0.0
+        || rect.height() <= 0.0
+    {
+        return;
     }
 
-    let painter = ui.painter().with_clip_rect(rect);
     let center_y = rect.center().y;
     let half_height = rect.height() * 0.5;
 
@@ -557,7 +628,7 @@ pub fn paint_waveform_overview(
 
     // One overview column per pixel across the width, capped exactly
     // as in `overview_columns_for_width`.
-    let column_count = (width.ceil() as usize).min(MAX_OVERVIEW_COLUMNS);
+    let column_count = (rect.width().ceil() as usize).min(MAX_OVERVIEW_COLUMNS);
     if column_count > 0 {
         let columns = overview_columns(peaks, column_count);
         let slot_width = rect.width() / column_count as f32;
@@ -588,7 +659,7 @@ pub fn paint_waveform_overview(
     }
 
     // Visible-range overlay, painted last so it stays on top.
-    let (view_x0, view_x1) = overview_viewport_rect(sanitized_size, view_start01, view_end01);
+    let (view_x0, view_x1) = overview_viewport_rect(rect.size(), view_start01, view_end01);
     if view_x1 > view_x0 {
         let viewport_rect = egui::Rect::from_min_max(
             egui::pos2(rect.left() + view_x0, rect.top()),
@@ -600,13 +671,140 @@ pub fn paint_waveform_overview(
             egui::Stroke::new(OVERVIEW_VIEWPORT_STROKE_WIDTH, OVERVIEW_VIEWPORT_COLOR),
         );
     }
+}
+
+/// Paints a waveform minimap/overview of `peaks` into exactly `size`
+/// points of `ui`, with the visible-range overlay
+/// `[view_start01, view_end01]` stroked on top.
+///
+/// Layout follows [`render_waveform`]: the exact (sanitized) `size` is
+/// allocated up front with
+/// `ui.allocate_exact_size(size, egui::Sense::hover())`. A
+/// non-finite or non-positive component of `size` sanitizes to `0`:
+/// the zero size is still allocated and nothing is painted, so the
+/// surrounding layout does not collapse or panic.
+///
+/// Columns: one column per pixel across the width — the column count
+/// is `ceil(rect.width())` capped at [`MAX_OVERVIEW_COLUMNS`],
+/// computed with [`overview_columns`] over `peaks`, so empty `peaks`
+/// still yields a full row of zero columns. Internally this allocates
+/// and then delegates to the shared painter behind
+/// [`paint_waveform_overview_in_rect`] with the allocated rect, so
+/// both entry points paint identically.
+///
+/// Geometry (mirrored magnitudes): peaks are unsigned magnitudes in
+/// `0.0..=1.0` (sanitized by `overview_columns`), with no sign to
+/// preserve, so each column is drawn symmetrically about the
+/// horizontal center line (`center_y = rect.center().y`, spanning the
+/// full width, painted first in [`OVERVIEW_MIN_COLOR`] so silent
+/// columns still sit on the axis). For column `i` at
+/// `x = rect.left() + (i + 0.5) * rect.width() / columns`, with
+/// `half = rect.height() / 2`:
+///
+/// - the `max` span is a vertical `line_segment` from
+///   `(x, center_y - max * half)` to `(x, center_y + max * half)` in
+///   [`OVERVIEW_MAX_COLOR`] — the mirrored peak reach;
+/// - the `min` span is then drawn on top as a vertical
+///   `line_segment` from `(x, center_y - min * half)` to
+///   `(x, center_y + min * half)` in the darker
+///   [`OVERVIEW_MIN_COLOR`]. Since `min <= max`, this inner segment
+///   is a subset of the `max` span: a darker core of guaranteed
+///   magnitude inside the lighter reach (when `min == max` it
+///   coincides with the `max` span; when `min == 0` it is a point on
+///   the center line and is skipped).
+///
+/// Viewport overlay: `overview_viewport_rect` (adapted to the
+/// allocated rect's size) maps the clamped, order-swapped view range
+/// to `(x0, x1)` offsets, and the rect from `(rect.left() + x0,
+/// rect.top())` to `(rect.left() + x1, rect.bottom())` is stroked
+/// last with [`OVERVIEW_VIEWPORT_COLOR`] via `rect_stroke` (skipped
+/// when the clamped range is empty).
+pub fn paint_waveform_overview(
+    ui: &mut egui::Ui,
+    peaks: &[f32],
+    size: egui::Vec2,
+    view_start01: f32,
+    view_end01: f32,
+) -> egui::Response {
+    let width = if size.x.is_finite() && size.x > 0.0 {
+        size.x
+    } else {
+        0.0
+    };
+    let height = if size.y.is_finite() && size.y > 0.0 {
+        size.y
+    } else {
+        0.0
+    };
+    let sanitized_size = egui::vec2(width, height);
+    let (rect, response) =
+        ui.allocate_exact_size(sanitized_size, egui::Sense::hover());
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return response;
+    }
+
+    // Delegate to the shared painter (also behind
+    // `paint_waveform_overview_in_rect`) with the allocated rect.
+    let painter = ui.painter().with_clip_rect(rect);
+    paint_waveform_overview_painter(&painter, rect, peaks, view_start01, view_end01);
     response
 }
 
-/// Current on-disk version of a [`PeaksCache`] sidecar. Bump when the
-/// JSON shape changes incompatibly; [`load_peaks_cache`] accepts only
-/// this version.
-pub const PEAKS_CACHE_VERSION: u32 = 1;
+/// Painter-based variant of [`paint_waveform_overview`]: paints the
+/// same mirrored minimap of `peaks` with the visible-range overlay
+/// `[view_start01, view_end01]` stroked on top, but into the
+/// caller-supplied `rect` instead of allocating layout space. For
+/// callers (e.g. a timeline minimap) that already own the rect — no
+/// `allocate_exact_size` happens here, so reserve the space yourself
+/// if the surrounding layout needs it.
+///
+/// Geometry, colors, and clipping mirror `paint_waveform_overview`
+/// exactly (shared `paint_waveform_overview_painter`): drawing goes
+/// through `ui.painter().with_clip_rect(rect)` — the center axis,
+/// one mirrored min/max `line_segment` column per pixel across the
+/// width (column count `ceil(rect.width())` capped at
+/// [`MAX_OVERVIEW_COLUMNS`], via [`overview_columns`]), then the
+/// viewport `rect_stroke` last, its offsets from
+/// `overview_viewport_rect` adapted to `rect`'s own width
+/// (`rect.size()`).
+///
+/// A degenerate `rect` — non-finite or non-positive width or height
+/// — paints nothing.
+pub fn paint_waveform_overview_in_rect(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    peaks: &[f32],
+    view_start01: f32,
+    view_end01: f32,
+) {
+    let painter = ui.painter().with_clip_rect(rect);
+    paint_waveform_overview_painter(&painter, rect, peaks, view_start01, view_end01);
+}
+
+/// Current on-disk version of a [`PeaksCache`] sidecar: format v2,
+/// a magic header line storing the media fingerprint (see
+/// [`PeaksCacheKey`]) followed by the JSON payload whose `version`
+/// field is this value. Bump when the shape changes incompatibly.
+/// [`load_peaks_cache`] accepts this version (with a valid,
+/// still-current header) and the legacy headerless v1 payload
+/// ([`PEAKS_CACHE_V1_VERSION`]); a headerless payload claiming this
+/// version, like any other unknown version, is a miss.
+pub const PEAKS_CACHE_VERSION: u32 = 2;
+
+/// Legacy (v1) sidecar payload version: headerless
+/// `{"version":1,"buckets":…,"peaks":[…]}` JSON, as written before
+/// the v2 fingerprint header existed. Still readable (accepted
+/// without any staleness check, since v1 stored no fingerprint);
+/// new saves write it only as a fallback when no current key can be
+/// computed (see [`save_peaks_cache`]).
+const PEAKS_CACHE_V1_VERSION: u32 = 1;
+
+/// Magic prefix of the v2 sidecar header line: the first line of a
+/// v2 file is `<magic> <header-json>` and every line after it is the
+/// JSON [`PeaksCache`] payload. A file starting with this prefix is
+/// parsed as v2 — a malformed header after the magic is a corrupt
+/// header and a miss, never a fall-back to the legacy parse.
+const PEAKS_CACHE_V2_MAGIC: &str = "openreel-peaks-cache-v2";
 
 /// Maximum peaks sidecar size [`load_peaks_cache`] will read
 /// (8 MiB, R1/R8 of `JSON-LIMITS-AUDIT.md`). A sidecar larger than
@@ -620,13 +818,17 @@ pub const MAX_PEAKS_CACHE_BYTES: u64 = 8 * 1024 * 1024;
 /// project can render its waveform without decoding the media again.
 ///
 /// Invariants of a *loadable* cache (enforced by [`load_peaks_cache`],
-/// not by construction): `version == PEAKS_CACHE_VERSION`,
+/// not by construction): `version == PEAKS_CACHE_VERSION` (v2, with a
+/// valid header whose fingerprint still matches the media file) or
+/// `version == PEAKS_CACHE_V1_VERSION` (legacy headerless v1),
 /// `buckets > 0`, `peaks.len() == buckets`, and every peak finite.
-/// [`save_peaks_cache`] writes the value as given; a cache violating
-/// the invariants simply will not load back.
+/// [`save_peaks_cache`] stamps the current format version (keeping
+/// `buckets`/`peaks` as given); a cache violating the invariants
+/// simply will not load back.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PeaksCache {
-    /// Sidecar format version; currently [`PEAKS_CACHE_VERSION`].
+    /// Sidecar payload version: [`PEAKS_CACHE_VERSION`] for v2
+    /// (headered) sidecars, `1` for legacy headerless ones.
     pub version: u32,
     /// Number of buckets the peaks were computed at.
     pub buckets: usize,
@@ -652,35 +854,312 @@ pub fn peaks_cache_path(media_path: &Path) -> PathBuf {
     PathBuf::from(os_path)
 }
 
-/// Saves `cache` as pretty-printed JSON to `path` (see
-/// [`peaks_cache_path`] for the conventional sidecar location).
+/// v2 header payload (the JSON after [`PEAKS_CACHE_V2_MAGIC`] on the
+/// first line): the [`PeaksCacheKey`] fields the peaks were computed
+/// from. `modified_unix_nanos` is a decimal *string* because it is a
+/// `u128`, which `serde_json::Value` numbers cannot hold; the other
+/// fields fit `u64`/`u32`. `path` is the key's path as supplied,
+/// lossily decoded (`to_string_lossy`) — the same conversion the
+/// read-side recompute applies before comparing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct PeaksCacheV2Header {
+    magic: String,
+    version: u32,
+    path: String,
+    modified_unix_nanos: String,
+    len_bytes: u64,
+    duration_sec_bits: u64,
+}
+
+/// Header line (without the trailing newline) stamping `key`:
+/// `<magic> <header-json>`.
+fn peaks_cache_v2_header_line(key: &PeaksCacheKey) -> Result<String, String> {
+    let header = PeaksCacheV2Header {
+        magic: PEAKS_CACHE_V2_MAGIC.to_string(),
+        version: PEAKS_CACHE_VERSION,
+        path: key.path.to_string_lossy().into_owned(),
+        modified_unix_nanos: key.modified_unix_nanos.to_string(),
+        len_bytes: key.len_bytes,
+        duration_sec_bits: key.duration_sec_bits,
+    };
+    let json = serde_json::to_string(&header).map_err(|err| err.to_string())?;
+    Ok(format!("{PEAKS_CACHE_V2_MAGIC} {json}"))
+}
+
+/// The [`PeaksCacheKey`] stored in a parsed v2 `header`, or `None`
+/// when the magic/version is wrong or a field does not parse (a
+/// corrupt header is a cache miss, never an error).
+fn peaks_cache_key_from_header(header: &PeaksCacheV2Header) -> Option<PeaksCacheKey> {
+    if header.magic != PEAKS_CACHE_V2_MAGIC || header.version != PEAKS_CACHE_VERSION {
+        return None;
+    }
+    Some(PeaksCacheKey {
+        path: PathBuf::from(&header.path),
+        modified_unix_nanos: header.modified_unix_nanos.parse().ok()?,
+        len_bytes: header.len_bytes,
+        duration_sec_bits: header.duration_sec_bits,
+    })
+}
+
+/// Media path a sidecar at `path` belongs to, by stripping the
+/// [`.peaks.json` suffix](peaks_cache_path) [`save_peaks_cache`]
+/// documents: `clip.wav.peaks.json` -> `clip.wav`. `None` when `path`
+/// is not UTF-8 or does not carry the suffix, so no key can be
+/// derived for it.
+fn media_path_from_peaks_cache_path(path: &Path) -> Option<PathBuf> {
+    let text = path.to_str()?;
+    let media = text.strip_suffix(".peaks.json")?;
+    if media.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(media))
+}
+
+/// Saves `cache` to `path` (see [`peaks_cache_path`] for the
+/// conventional sidecar location), stamping the current media
+/// fingerprint when one can be computed.
 ///
-/// Delegates to `crate::project_io::save_project` — converting the
-/// cache with `serde_json::to_value` first — so the write inherits
-/// that save's atomicity exactly: serialize before touching the
-/// filesystem, write + flush + sync a uniquely named temp sibling in
-/// the destination directory, then rename over `path` (including the
-/// Windows rename-replace fallback and creation of missing parent
-/// directories). As with project saves, overwriting an existing
-/// non-empty sidecar first leaves a rolling `<path>.bak` of its
-/// previous content.
+/// Format: when the media file this sidecar belongs to can be derived
+/// from `path` (the [`.peaks.json` suffix](peaks_cache_path) is
+/// stripped) and [`cache_key_for`] succeeds for it, the file is
+/// written as v2 — a [`PEAKS_CACHE_V2_MAGIC`] header line storing
+/// that key, followed by the JSON payload at
+/// [`PEAKS_CACHE_VERSION`] — through a local atomic
+/// temp-sibling-plus-rename write (a local writer is needed because
+/// the header line precedes the JSON; overwriting a non-empty
+/// sidecar first moves it to a rolling `<path>.bak`, as project
+/// saves do). When no key can be computed (media missing, or `path`
+/// is not a conventional sidecar name) the file falls back to the
+/// legacy v1 layout — headerless JSON at version 1 through
+/// `crate::project_io::save_project`'s atomic save — which readers
+/// still accept (without a staleness check; see
+/// [`load_peaks_cache`]). This fallback also keeps a save for a
+/// not-yet-existing media path loadable, as v1 saves were.
 ///
-/// The cache is written as given (no validation here); see
-/// [`PeaksCache`] for the invariants [`load_peaks_cache`] requires.
-/// Peaks produced by [`compute_peaks`] are always finite magnitudes,
-/// which is the input this is meant for — a non-finite peak would be
-/// serialized by `serde_json` as `null` and the result would not
-/// load back.
+/// `buckets`/`peaks` are written as given (no validation here; the
+/// payload `version` is stamped by the format written, not copied
+/// from `cache`); see [`PeaksCache`] for the invariants
+/// [`load_peaks_cache`] requires. Peaks produced by
+/// [`compute_peaks`] are always finite magnitudes, which is the
+/// input this is meant for — a non-finite peak would be serialized
+/// by `serde_json` as `null` and the result would not load back.
 ///
 /// # Errors
 ///
 /// Returns `Err(String)` (the mapped `Display` of the underlying
-/// serialization / `crate::project_io::ProjectIoError`) on any
-/// serialization or filesystem failure; a failed save leaves any
-/// previous file at `path` intact.
+/// serialization / filesystem failure) on any serialization or
+/// filesystem failure; a failed save leaves any previous file at
+/// `path` intact.
 pub fn save_peaks_cache(path: &Path, cache: &PeaksCache) -> Result<(), String> {
-    let value = serde_json::to_value(cache).map_err(|err| err.to_string())?;
-    crate::project_io::save_project(path, &value).map_err(|err| err.to_string())
+    let key = media_path_from_peaks_cache_path(path)
+        .and_then(|media_path| cache_key_for(&media_path));
+    save_peaks_cache_with_key(path, cache, key.as_ref())
+}
+
+/// [`save_peaks_cache`] with an explicit fingerprint `key`: `Some`
+/// stamps a v2 header from `key` (a caller holding a duration passes
+/// [`cache_key_for_with_duration`] here; [`decode_peaks_for_media`]
+/// passes [`cache_key_for`], its API carrying no duration), `None`
+/// writes the legacy v1 layout. Internal: the public entry point
+/// derives its key from the sidecar path.
+fn save_peaks_cache_with_key(
+    path: &Path,
+    cache: &PeaksCache,
+    key: Option<&PeaksCacheKey>,
+) -> Result<(), String> {
+    match key {
+        Some(key) => {
+            let header_line = peaks_cache_v2_header_line(key)?;
+            let payload = PeaksCache {
+                version: PEAKS_CACHE_VERSION,
+                buckets: cache.buckets,
+                peaks: cache.peaks.clone(),
+            };
+            let payload_text =
+                serde_json::to_string(&payload).map_err(|err| err.to_string())?;
+            let text = format!("{header_line}\n{payload_text}\n");
+            write_peaks_cache_text_atomically(path, &text)
+        }
+        None => {
+            let legacy = PeaksCache {
+                version: PEAKS_CACHE_V1_VERSION,
+                buckets: cache.buckets,
+                peaks: cache.peaks.clone(),
+            };
+            let value = serde_json::to_value(&legacy).map_err(|err| err.to_string())?;
+            crate::project_io::save_project(path, &value).map_err(|err| err.to_string())
+        }
+    }
+}
+
+/// Per-process counter making [`write_peaks_cache_text_atomically`]'s
+/// temp siblings unique within a run (combined with the pid, as in
+/// [`peaks_temp_wav_path`]).
+static PEAKS_CACHE_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// `<path>.bak` for `path` (the rolling-backup style of
+/// `crate::project_io::backup_path_for`).
+fn peaks_cache_backup_path(path: &Path) -> PathBuf {
+    let mut os_path = path.as_os_str().to_owned();
+    os_path.push(".bak");
+    PathBuf::from(os_path)
+}
+
+/// Renames `from` to `to`, retrying briefly on failure (the
+/// transient access-denied class `crate::project_io`'s rename retry
+/// covers on Windows).
+fn rename_peaks_cache_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut last_err = None;
+    for attempt in 0..5 {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt < 4 {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+        }
+    }
+    Err(last_err.expect("retry loop runs at least once"))
+}
+
+/// Atomically writes `text` to `path`: serialize-free (the caller
+/// already built the string), write + sync a uniquely named temp
+/// sibling in the destination directory (creating missing parents),
+/// then rename over `path`. Overwriting an existing non-empty file
+/// first moves it to `<path>.bak` (which also clears the target for
+/// Windows, whose rename will not replace it); a failed final rename
+/// restores the backup, so a failed save leaves any previous file
+/// intact — the same contract [`save_peaks_cache`]'s legacy path
+/// gets from `crate::project_io::save_project`.
+fn write_peaks_cache_text_atomically(path: &Path, text: &str) -> Result<(), String> {
+    use std::io::Write;
+
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    std::fs::create_dir_all(&parent).map_err(|err| err.to_string())?;
+
+    let counter = PEAKS_CACHE_WRITE_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let mut temp_os = path.as_os_str().to_owned();
+    temp_os.push(format!(".tmp-{}-{counter}", std::process::id()));
+    let temp_path = PathBuf::from(temp_os);
+
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()
+    })();
+    if let Err(err) = write_result {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(err.to_string());
+    }
+
+    let target_has_content = match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => metadata.len() > 0,
+        Ok(_) => {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(format!(
+                "peaks cache save target is not a regular file: {}",
+                path.display()
+            ));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(err.to_string());
+        }
+    };
+
+    if target_has_content {
+        let backup_path = peaks_cache_backup_path(path);
+        if let Err(err) = rename_peaks_cache_with_retry(path, &backup_path) {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(err.to_string());
+        }
+        match rename_peaks_cache_with_retry(&temp_path, path) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                // Restore the previous sidecar from the backup so the
+                // failed save leaves it intact, as documented.
+                if rename_peaks_cache_with_retry(&backup_path, path).is_err() {
+                    let _ = std::fs::copy(&backup_path, path);
+                }
+                let _ = std::fs::remove_file(&temp_path);
+                Err(err.to_string())
+            }
+        }
+    } else {
+        // No target, or an existing empty one (a Windows rename will
+        // not replace even an empty destination): clear an empty
+        // target first, then rename the temp sibling into place.
+        if path.exists() {
+            let _ = std::fs::remove_file(path);
+        }
+        match rename_peaks_cache_with_retry(&temp_path, path) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                let _ = std::fs::remove_file(&temp_path);
+                Err(err.to_string())
+            }
+        }
+    }
+}
+
+/// Whether `cache` satisfies the shared payload invariants at
+/// `expected_version`: `buckets > 0`, `peaks.len() == buckets`, and
+/// every peak finite.
+fn peaks_cache_payload_valid(cache: &PeaksCache, expected_version: u32) -> bool {
+    cache.version == expected_version
+        && cache.buckets > 0
+        && cache.peaks.len() == cache.buckets
+        && cache.peaks.iter().all(|peak| peak.is_finite())
+}
+
+/// Parses sidecar `text` into its payload and, for v2, its stamped
+/// fingerprint. `None` — a miss, never an error — when the text is
+/// neither format or fails validation:
+///
+/// - v2 (starts with [`PEAKS_CACHE_V2_MAGIC`]): the first line must
+///   be `<magic> <header-json>` ([`peaks_cache_key_from_header`]) and
+///   the remainder a [`PeaksCache`] payload at
+///   [`PEAKS_CACHE_VERSION`]. A corrupt header (unparseable, wrong
+///   magic/version, missing or ill-typed fields, no payload line) is
+///   a miss, exactly like a payload failure. The returned key is
+///   *not* yet checked against the media file — that is the
+///   caller's recompute step (see [`load_peaks_cache`] /
+///   [`cached_peaks_for_media`]).
+/// - v1 legacy (anything else): the whole text must be a headerless
+///   [`PeaksCache`] payload at version 1, returned with no key —
+///   accepted as-is, since v1 stored no fingerprint to check (the
+///   documented legacy behaviour). A headerless payload claiming
+///   version 2 (or any other version) is a miss.
+fn parse_peaks_cache_text(text: &str) -> Option<(PeaksCache, Option<PeaksCacheKey>)> {
+    if text.starts_with(PEAKS_CACHE_V2_MAGIC) {
+        let (header_line, payload_text) = text.split_once('\n')?;
+        let header_json = header_line
+            .strip_prefix(PEAKS_CACHE_V2_MAGIC)
+            .unwrap_or_default()
+            .trim();
+        let header: PeaksCacheV2Header = serde_json::from_str(header_json).ok()?;
+        let key = peaks_cache_key_from_header(&header)?;
+        let cache: PeaksCache = serde_json::from_str(payload_text).ok()?;
+        if !peaks_cache_payload_valid(&cache, PEAKS_CACHE_VERSION) {
+            return None;
+        }
+        Some((cache, Some(key)))
+    } else {
+        let cache: PeaksCache = serde_json::from_str(text).ok()?;
+        if !peaks_cache_payload_valid(&cache, PEAKS_CACHE_V1_VERSION) {
+            return None;
+        }
+        Some((cache, None))
+    }
 }
 
 /// Loads and validates the peaks cache at `path`.
@@ -689,11 +1168,24 @@ pub fn save_peaks_cache(path: &Path, cache: &PeaksCache) -> Result<(), String> {
 /// file is missing/unreadable, is larger than
 /// [`MAX_PEAKS_CACHE_BYTES`] (checked via `metadata` before any
 /// read, so an oversize planted sidecar is never materialized),
-/// is not a [`PeaksCache`] JSON document, or fails validation
-/// (`version != PEAKS_CACHE_VERSION`, `buckets == 0`,
-/// `peaks.len() != buckets`, or any non-finite peak). A corrupt,
-/// oversize, or stale sidecar is indistinguishable from no sidecar,
-/// so callers can simply fall back to decoding.
+/// is not a [`PeaksCache`] document of a known format, or fails
+/// validation (`buckets == 0`, `peaks.len() != buckets`, or any
+/// non-finite peak). A corrupt, oversize, or stale sidecar is
+/// indistinguishable from no sidecar, so callers can simply fall
+/// back to decoding.
+///
+/// Format handling: a v2 sidecar's payload is trusted only when the
+/// fingerprint in its header still matches the media file it names
+/// — the key is recomputed with [`cache_key_for`] from the header's
+/// path and compared with [`cache_key_matches`]; a mismatch (media
+/// edited, replaced, or gone) or an unreadable recompute is a miss,
+/// not an error, as is a corrupt header. The recompute is
+/// duration-less (duration bits `0`), so a header stamped with a
+/// non-zero duration by a duration-carrying writer would miss here;
+/// no current writer stamps one. A legacy v1 sidecar (headerless,
+/// `version == 1`) is accepted with no fingerprint check: its
+/// values are taken at face value, the documented legacy behaviour
+/// until it is overwritten by a v2 save.
 pub fn load_peaks_cache(path: &Path) -> Option<PeaksCache> {
     load_peaks_cache_with_cap(path, MAX_PEAKS_CACHE_BYTES)
 }
@@ -702,19 +1194,29 @@ pub fn load_peaks_cache(path: &Path) -> Option<PeaksCache> {
 /// tests can exercise the oversize rejection with a small cap
 /// instead of writing >8 MiB.
 fn load_peaks_cache_with_cap(path: &Path, cap: u64) -> Option<PeaksCache> {
+    let (cache, key) = load_peaks_cache_parsed_with_cap(path, cap)?;
+    if let Some(header_key) = key {
+        let current = cache_key_for(&header_key.path)?;
+        if !cache_key_matches(&header_key, &current) {
+            return None;
+        }
+    }
+    Some(cache)
+}
+
+/// [`load_peaks_cache_with_cap`] without the v2 fingerprint check:
+/// the parsed payload plus its stamped key (`None` for legacy v1),
+/// shared with [`cached_peaks_for_media`], which recomputes the key
+/// from its own media-path argument instead of the header's.
+fn load_peaks_cache_parsed_with_cap(
+    path: &Path,
+    cap: u64,
+) -> Option<(PeaksCache, Option<PeaksCacheKey>)> {
     if std::fs::metadata(path).ok()?.len() > cap {
         return None;
     }
     let text = std::fs::read_to_string(path).ok()?;
-    let cache: PeaksCache = serde_json::from_str(&text).ok()?;
-    if cache.version != PEAKS_CACHE_VERSION
-        || cache.buckets == 0
-        || cache.peaks.len() != cache.buckets
-        || !cache.peaks.iter().all(|peak| peak.is_finite())
-    {
-        return None;
-    }
-    Some(cache)
+    parse_peaks_cache_text(&text)
 }
 
 /// The cached peaks for `media_path` at exactly `buckets` buckets, if a
@@ -723,12 +1225,30 @@ fn load_peaks_cache_with_cap(path: &Path, cap: u64) -> Option<PeaksCache> {
 /// different resolution cannot be resampled without redoing the
 /// bucketization, so a mismatch is a miss, not a conversion).
 ///
+/// For a v2 sidecar the header fingerprint is also recomputed from
+/// `media_path` itself ([`cache_key_for`]) and must match exactly —
+/// path, modification time, length, and (duration-less) duration
+/// bits — so peaks computed from an earlier state of the file, a
+/// copied sidecar, or a missing/unreadable recompute are all a miss,
+/// indistinguishable from no sidecar. A legacy v1 sidecar carries no
+/// fingerprint and is accepted on bucket count alone, as before
+/// (see [`load_peaks_cache`]).
+///
 /// `buckets == 0` is always a miss.
 pub fn cached_peaks_for_media(media_path: &Path, buckets: usize) -> Option<Vec<f32>> {
     if buckets == 0 {
         return None;
     }
-    let cache = load_peaks_cache(&peaks_cache_path(media_path))?;
+    let (cache, key) = load_peaks_cache_parsed_with_cap(
+        &peaks_cache_path(media_path),
+        MAX_PEAKS_CACHE_BYTES,
+    )?;
+    if let Some(header_key) = key {
+        let current = cache_key_for(media_path)?;
+        if !cache_key_matches(&header_key, &current) {
+            return None;
+        }
+    }
     if cache.buckets != buckets {
         return None;
     }
@@ -736,12 +1256,13 @@ pub fn cached_peaks_for_media(media_path: &Path, buckets: usize) -> Option<Vec<f
 }
 
 /// Fingerprint of a media file for peaks-caching callers
-/// (`media_pool`/app-level caches), distinct from the on-disk
-/// [`PeaksCache`] sidecar, which stores only peaks/buckets: a key
-/// says *which file state* a set of peaks was computed from, so a
-/// caller holding peaks in memory (or elsewhere) can tell whether
-/// they are still current via [`cache_key_matches`] /
-/// [`peaks_cache_stale`] without decoding anything.
+/// (`media_pool`/app-level caches): a key says *which file state* a
+/// set of peaks was computed from, so a caller holding peaks in
+/// memory (or elsewhere) can tell whether they are still current
+/// via [`cache_key_matches`] / [`peaks_cache_stale`] without
+/// decoding anything. Since v2 the on-disk sidecar header also
+/// stores this key (see [`load_peaks_cache`]); legacy v1 sidecars
+/// store only peaks/buckets and carry no key.
 ///
 /// Equality is the derived `PartialEq`: every field must match for
 /// two keys to be the same cache entry. `path` is stored exactly as
@@ -988,12 +1509,16 @@ pub fn rms_level(peaks: &[f32]) -> f32 {
 /// caller thread; the only cost on a hit is the thread spawn itself,
 /// and the return type/flow is unchanged.
 ///
-/// Limitation (v1): the sidecar carries no mtime/size/hash of the
-/// media, so no staleness check is possible — if the media file is
-/// replaced or edited in place after its cache was written, the stale
-/// cached peaks are returned until the sidecar is removed or a
-/// different bucket count is requested. A future version should store
-/// and validate a media fingerprint (mtime + size at minimum).
+/// Staleness (v2): a successful decode stamps the sidecar header
+/// with [`cache_key_for`] of the media (this API carries no caller
+/// duration, so the duration bits are `0`), and
+/// [`cached_peaks_for_media`] recomputes that fingerprint on the
+/// worker before a hit — if the media file was replaced or edited
+/// in place since the cache was written, the stale sidecar misses
+/// and the file is re-decoded (and the sidecar re-stamped). A legacy
+/// v1 sidecar carries no fingerprint and is still accepted as-is
+/// until a successful decode overwrites it with a v2 one (see
+/// [`load_peaks_cache`]).
 pub fn decode_peaks_for_media(
     path: impl AsRef<Path> + Send + 'static,
     buckets: usize,
@@ -1014,13 +1539,21 @@ pub fn decode_peaks_for_media(
                 None => {
                     let peaks = decode_peaks_blocking(&path, buckets);
                     if !peaks.is_empty() && peaks.len() == buckets {
-                        let _ = save_peaks_cache(
+                        // Stamp the v2 header from this media path
+                        // directly (no duration is known here, so the
+                        // key's duration bits are 0); if the key
+                        // cannot be computed the legacy v1 layout is
+                        // written instead. Best-effort, as before:
+                        // save errors never change the result.
+                        let key = cache_key_for(&path);
+                        let _ = save_peaks_cache_with_key(
                             &peaks_cache_path(&path),
                             &PeaksCache {
                                 version: PEAKS_CACHE_VERSION,
                                 buckets,
                                 peaks: peaks.clone(),
                             },
+                            key.as_ref(),
                         );
                     }
                     peaks
@@ -2031,6 +2564,174 @@ mod tests {
     }
 
     #[test]
+    fn overview_peaks_from_spans_single_span_mapping() {
+        // Span == total with buckets == peaks.len(): bucket centers
+        // 1.25/3.75/6.25/8.75 land in slices 0/1/2/3 (fractions
+        // 0.125/0.375/0.625/0.875), so the peaks pass through exactly.
+        let peaks = [0.125, 0.25, 0.5, 1.0];
+        let spans = [(0.0, 10.0, &peaks[..])];
+        assert_eq!(
+            overview_peaks_from_spans(&spans, 10.0, 4),
+            vec![0.125, 0.25, 0.5, 1.0]
+        );
+
+        // Offset span [2, 6) over total 8, buckets at centers
+        // 1/3/5/7: only 3 and 5 are covered (fractions 0.25 -> slice
+        // 0, 0.75 -> slice 1); the ends outside the span are 0.0.
+        let peaks = [0.75, 0.25];
+        let spans = [(2.0, 4.0, &peaks[..])];
+        assert_eq!(
+            overview_peaks_from_spans(&spans, 8.0, 4),
+            vec![0.0, 0.75, 0.25, 0.0]
+        );
+
+        // Fewer buckets than peaks samples the bucket *center* only:
+        // centers 2 and 6 of 8 peaks land in slices 2 and 6. A range
+        // maximum over each half would give 1.0 for the first bucket.
+        let peaks = [0.125, 0.25, 0.5, 1.0, 0.75, 0.625, 0.375, 0.875];
+        let spans = [(0.0, 8.0, &peaks[..])];
+        assert_eq!(overview_peaks_from_spans(&spans, 8.0, 2), vec![0.5, 0.375]);
+    }
+
+    #[test]
+    fn overview_peaks_from_spans_overlapping_spans_take_max_and_gaps_are_zero() {
+        // A covers [0, 6), B covers [2, 8); centers 1/3/5/7:
+        // A gives 0.25/0.5/0.75/-, B gives -/1.0/0.125/0.375, and
+        // each bucket is the max across the covering spans.
+        let a = [0.25, 0.5, 0.75];
+        let b = [1.0, 0.125, 0.375];
+        let spans = [(0.0, 6.0, &a[..]), (2.0, 6.0, &b[..])];
+        assert_eq!(
+            overview_peaks_from_spans(&spans, 8.0, 4),
+            vec![0.25, 1.0, 0.75, 0.375]
+        );
+
+        // A gap between spans reads as silence at uncovered centers.
+        let first = [0.5];
+        let second = [0.75];
+        let spans = [(0.0, 2.0, &first[..]), (6.0, 2.0, &second[..])];
+        assert_eq!(
+            overview_peaks_from_spans(&spans, 8.0, 4),
+            vec![0.5, 0.0, 0.0, 0.75]
+        );
+
+        // Half-open windows: a center exactly at a span's end belongs
+        // to the next span (fraction 0), or is uncovered without one.
+        let spans = [(0.0, 2.0, &first[..]), (2.0, 2.0, &second[..])];
+        assert_eq!(overview_peaks_from_spans(&spans, 4.0, 1), vec![0.75]);
+        let spans = [(0.0, 2.0, &first[..])];
+        assert_eq!(overview_peaks_from_spans(&spans, 4.0, 1), vec![0.0]);
+    }
+
+    #[test]
+    fn overview_peaks_from_spans_past_end_and_more_buckets_than_peaks() {
+        // Span [6, 16) runs past the total 8: its fractions still use
+        // the original duration 10, so the only covered center (7)
+        // lands in slice 0 (fraction 0.1), never re-based to the
+        // clipped tail window.
+        let peaks = [0.25, 0.5, 0.75, 1.0];
+        let spans = [(6.0, 10.0, &peaks[..])];
+        assert_eq!(
+            overview_peaks_from_spans(&spans, 8.0, 4),
+            vec![0.0, 0.0, 0.0, 0.25]
+        );
+
+        // Span [0, 20) over total 10: both centers (2.5/7.5) fall in
+        // slice 0 of 2; the second slice lies past the total and is
+        // never sampled.
+        let peaks = [0.125, 0.875];
+        let spans = [(0.0, 20.0, &peaks[..])];
+        assert_eq!(overview_peaks_from_spans(&spans, 10.0, 2), vec![0.125, 0.125]);
+
+        // More buckets than peaks: centers step through the two
+        // slices in halves (fractions 1/16 .. 15/16), so each peak
+        // repeats across the four buckets of its half.
+        let peaks = [0.5, 1.0];
+        let spans = [(0.0, 4.0, &peaks[..])];
+        assert_eq!(
+            overview_peaks_from_spans(&spans, 4.0, 8),
+            vec![0.5, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0]
+        );
+
+        // The final slice is reached by the last bucket's center
+        // (fraction 0.875 -> index 1): no out-of-range index.
+        let peaks = [0.25, 0.75];
+        let spans = [(0.0, 4.0, &peaks[..])];
+        assert_eq!(
+            overview_peaks_from_spans(&spans, 4.0, 4),
+            vec![0.25, 0.25, 0.75, 0.75]
+        );
+    }
+
+    #[test]
+    fn overview_peaks_from_spans_sanitizes_inputs_and_empty_spans() {
+        let peaks = [1.0];
+        let spans = [(0.0, 4.0, &peaks[..])];
+
+        // Empty spans: silence at every resolution, and zero buckets
+        // is always an empty vec (even for an invalid total).
+        assert_eq!(overview_peaks_from_spans(&[], 8.0, 4), vec![0.0; 4]);
+        assert!(overview_peaks_from_spans(&[], 8.0, 0).is_empty());
+        assert!(overview_peaks_from_spans(&spans, 0.0, 0).is_empty());
+
+        // Invalid totals are silence, never a panic.
+        for total in [0.0, -3.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(
+                overview_peaks_from_spans(&spans, total, 3),
+                vec![0.0; 3],
+                "total={total} must be all-zero"
+            );
+        }
+
+        // Spans with a non-finite or non-positive duration, or with
+        // no peaks, are skipped entirely.
+        for duration in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let spans = [(0.0, duration, &peaks[..])];
+            assert_eq!(
+                overview_peaks_from_spans(&spans, 4.0, 2),
+                vec![0.0; 2],
+                "duration={duration} must contribute nothing"
+            );
+        }
+        let empty: [f32; 0] = [];
+        let spans = [(0.0, 8.0, &empty[..])];
+        assert_eq!(overview_peaks_from_spans(&spans, 8.0, 4), vec![0.0; 4]);
+        // ...while a usable sibling span still contributes.
+        let spans = [(0.0, 4.0, &empty[..]), (0.0, 4.0, &peaks[..])];
+        assert_eq!(overview_peaks_from_spans(&spans, 4.0, 1), vec![1.0]);
+
+        // Peak sanitizing matches `overview_value`: non-finite counts
+        // as 0.0 (including +inf, not saturated to 1.0), signs fold
+        // to magnitudes, finite over-scale clamps to 1.0.
+        let peaks = [f32::NAN, f32::INFINITY, -0.5, 2.0];
+        let spans = [(0.0, 4.0, &peaks[..])];
+        assert_eq!(
+            overview_peaks_from_spans(&spans, 4.0, 4),
+            vec![0.0, 0.0, 0.5, 1.0]
+        );
+
+        // Negative/NaN/-inf starts sanitize to 0.0 (the window
+        // re-anchors to [0, duration)): centers 0.5/1.5/2.5/3.5 land
+        // in slices 0/0/1/1 of the re-anchored span.
+        let peaks = [0.75, 0.25];
+        for start in [-2.0, f32::NAN, f32::NEG_INFINITY] {
+            let spans = [(start, 4.0, &peaks[..])];
+            assert_eq!(
+                overview_peaks_from_spans(&spans, 4.0, 4),
+                vec![0.75, 0.75, 0.25, 0.25],
+                "start={start} must sanitize to 0.0"
+            );
+        }
+        // `+inf` start is preserved and never covers a finite center;
+        // a start past the total is likewise uncovered.
+        let loud = [1.0];
+        let spans = [(f32::INFINITY, 4.0, &loud[..])];
+        assert_eq!(overview_peaks_from_spans(&spans, 4.0, 2), vec![0.0; 2]);
+        let spans = [(100.0, 4.0, &loud[..])];
+        assert_eq!(overview_peaks_from_spans(&spans, 4.0, 2), vec![0.0; 2]);
+    }
+
+    #[test]
     fn paint_waveform_overview_smoke_headless() {
         // Headless egui harness (same pattern as the speed-curve smoke
         // test): painting must not panic for any degenerate input, a
@@ -2089,6 +2790,104 @@ mod tests {
                 );
                 assert_close(response.rect.width(), 160.0);
                 assert_close(response.rect.height(), 40.0);
+            });
+        });
+    }
+
+    #[test]
+    fn paint_waveform_overview_in_rect_smoke_headless() {
+        // Headless egui harness (same pattern as
+        // `paint_waveform_overview_smoke_headless`): the in-rect
+        // variant must not panic for any peaks/view/rect input,
+        // degenerate rects paint nothing, and the allocating
+        // delegate still allocates exactly the requested size.
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let rect = egui::Rect::from_min_size(
+                    egui::pos2(10.0, 20.0),
+                    egui::vec2(200.0, 48.0),
+                );
+                paint_waveform_overview_in_rect(
+                    ui,
+                    rect,
+                    &[0.0, 0.5, 1.0, 0.25],
+                    0.25,
+                    0.75,
+                );
+                // Empty peaks: zero columns, center line + viewport only.
+                paint_waveform_overview_in_rect(ui, rect, &[], 0.0, 1.0);
+                // Sanitized peaks and a non-finite view range.
+                paint_waveform_overview_in_rect(
+                    ui,
+                    rect,
+                    &[f32::NAN, f32::INFINITY, 2.0, -0.5],
+                    f32::NAN,
+                    f32::INFINITY,
+                );
+                // Reversed and empty view ranges.
+                paint_waveform_overview_in_rect(ui, rect, &[0.5], 0.75, 0.25);
+                paint_waveform_overview_in_rect(ui, rect, &[0.5], 0.5, 0.5);
+                // The intended composition: per-span peaks merged by
+                // `overview_peaks_from_spans`, painted into the rect.
+                let first = [0.9, 0.25];
+                let second = [0.5, 0.75];
+                let merged = overview_peaks_from_spans(
+                    &[(0.0, 2.0, &first[..]), (3.0, 2.0, &second[..])],
+                    5.0,
+                    5,
+                );
+                paint_waveform_overview_in_rect(ui, rect, &merged, 0.0, 1.0);
+
+                // Degenerate rects paint nothing and never panic:
+                // zero width/height, reversed (negative width), and
+                // non-finite width/height.
+                let zero_width = egui::Rect::from_min_size(
+                    egui::pos2(10.0, 20.0),
+                    egui::vec2(0.0, 48.0),
+                );
+                paint_waveform_overview_in_rect(ui, zero_width, &[0.5], 0.0, 1.0);
+                let zero_height = egui::Rect::from_min_size(
+                    egui::pos2(10.0, 20.0),
+                    egui::vec2(200.0, 0.0),
+                );
+                paint_waveform_overview_in_rect(ui, zero_height, &[0.5], 0.0, 1.0);
+                let negative_width = egui::Rect {
+                    min: egui::pos2(100.0, 20.0),
+                    max: egui::pos2(50.0, 68.0),
+                };
+                paint_waveform_overview_in_rect(ui, negative_width, &[0.5], 0.0, 1.0);
+                let infinite_width = egui::Rect {
+                    min: egui::pos2(10.0, 20.0),
+                    max: egui::pos2(f32::INFINITY, 68.0),
+                };
+                paint_waveform_overview_in_rect(ui, infinite_width, &[0.5], 0.0, 1.0);
+                let nan_height = egui::Rect {
+                    min: egui::pos2(10.0, 20.0),
+                    max: egui::pos2(210.0, f32::NAN),
+                };
+                paint_waveform_overview_in_rect(ui, nan_height, &[0.5], 0.0, 1.0);
+
+                // Delegate equivalence: the allocating variant still
+                // allocates exactly the requested size (its existing
+                // smoke test asserts the same), and its allocated
+                // rect can be repainted through the in-rect variant.
+                let response = paint_waveform_overview(
+                    ui,
+                    &[0.25, 0.75],
+                    egui::vec2(160.0, 40.0),
+                    0.0,
+                    1.0,
+                );
+                assert_close(response.rect.width(), 160.0);
+                assert_close(response.rect.height(), 40.0);
+                paint_waveform_overview_in_rect(
+                    ui,
+                    response.rect,
+                    &[0.25, 0.75],
+                    0.0,
+                    1.0,
+                );
             });
         });
     }
@@ -2502,9 +3301,15 @@ mod tests {
             .recv_timeout(Duration::from_secs(10))
             .expect("decode thread must send a result");
         assert!(peaks.is_empty());
+        // The media file does not exist, so the seeding save could
+        // stamp no fingerprint and wrote the legacy v1 layout
+        // (payload version 1); the sidecar content besides that
+        // version stamp is the seeded cache, untouched.
+        let mut expected = cache;
+        expected.version = PEAKS_CACHE_V1_VERSION;
         assert_eq!(
             load_peaks_cache(&peaks_cache_path(&media_path)),
-            Some(cache),
+            Some(expected),
             "failed decode must not overwrite the existing sidecar"
         );
 
@@ -2816,8 +3621,11 @@ mod tests {
 
     #[test]
     fn peaks_cache_save_load_round_trip_exact_floats() {
+        // v2 round-trip hit: the media file exists, so the save stamps
+        // a fingerprint header and both readers validate against it.
         let dir = peaks_cache_temp_dir("roundtrip");
         let media_path = dir.join("clip.wav");
+        std::fs::write(&media_path, b"fake wav bytes for the v2 key").unwrap();
         let cache_path = peaks_cache_path(&media_path);
         assert_eq!(cache_path, dir.join("clip.wav.peaks.json"));
 
@@ -2830,15 +3638,41 @@ mod tests {
             buckets: peaks.len(),
             peaks: peaks.clone(),
         };
-        assert_eq!(cache.version, 1);
+        assert_eq!(cache.version, 2);
+        assert_eq!(PEAKS_CACHE_VERSION, 2);
 
         save_peaks_cache(&cache_path, &cache).unwrap();
         assert!(cache_path.exists());
-        // The delegated atomic save leaves no temp litter (and no
-        // `.bak` for a brand-new file).
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        // The atomic save leaves no temp litter (and no `.bak` for a
+        // brand-new file): just the media file and the sidecar.
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
 
-        let loaded = load_peaks_cache(&cache_path).expect("saved cache must load");
+        // The file is v2: a magic header line carrying exactly the
+        // current key (no caller duration, so duration bits 0),
+        // then the JSON payload.
+        let text = std::fs::read_to_string(&cache_path).unwrap();
+        let (header_line, payload_text) = text.split_once('\n').expect("v2 header line");
+        let key = cache_key_for(&media_path).expect("existing media has a key");
+        assert_eq!(
+            header_line,
+            peaks_cache_v2_header_line(&key).unwrap(),
+            "header must stamp the current key"
+        );
+        let header_json = header_line
+            .strip_prefix(PEAKS_CACHE_V2_MAGIC)
+            .expect("v2 magic prefix")
+            .trim();
+        let header: PeaksCacheV2Header = serde_json::from_str(header_json).unwrap();
+        assert_eq!(header.magic, PEAKS_CACHE_V2_MAGIC);
+        assert_eq!(header.version, PEAKS_CACHE_VERSION);
+        assert_eq!(header.path, key.path.to_string_lossy().into_owned());
+        assert_eq!(header.modified_unix_nanos, key.modified_unix_nanos.to_string());
+        assert_eq!(header.len_bytes, key.len_bytes);
+        assert_eq!(header.duration_sec_bits, 0);
+        let payload: PeaksCache = serde_json::from_str(payload_text).unwrap();
+        assert_eq!(payload, cache);
+
+        let loaded = load_peaks_cache(&cache_path).expect("saved v2 cache must load");
         assert_eq!(loaded, cache);
         assert_eq!(loaded.peaks, peaks);
         for (actual, expected) in loaded.peaks.iter().zip(&peaks) {
@@ -2852,8 +3686,9 @@ mod tests {
         // The media-level lookup finds it at the saved resolution.
         assert_eq!(cached_peaks_for_media(&media_path, 6), Some(peaks));
 
-        // Overwriting through the same delegated save replaces the
-        // content (the Windows rename-replace fallback included).
+        // Overwriting through the same save replaces the content
+        // (the previous file moves to `.bak`; the Windows
+        // rename-replace path included).
         let updated = PeaksCache {
             version: PEAKS_CACHE_VERSION,
             buckets: 6,
@@ -2862,6 +3697,153 @@ mod tests {
         save_peaks_cache(&cache_path, &updated).unwrap();
         assert_eq!(load_peaks_cache(&cache_path), Some(updated.clone()));
         assert_eq!(cached_peaks_for_media(&media_path, 6), Some(updated.peaks));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn peaks_cache_v2_stale_after_media_len_or_header_mtime_tamper_is_miss() {
+        use std::io::Write as _;
+
+        let dir = peaks_cache_temp_dir("v2-stale");
+        let media_path = dir.join("clip.wav");
+        std::fs::write(&media_path, b"original media bytes").unwrap();
+        let cache_path = peaks_cache_path(&media_path);
+        let peaks = vec![0.5_f32, 0.25];
+        let cache = PeaksCache {
+            version: PEAKS_CACHE_VERSION,
+            buckets: peaks.len(),
+            peaks: peaks.clone(),
+        };
+        save_peaks_cache(&cache_path, &cache).unwrap();
+
+        // Control: the freshly stamped v2 cache hits.
+        assert_eq!(cached_peaks_for_media(&media_path, 2), Some(peaks.clone()));
+        assert_eq!(load_peaks_cache(&cache_path), Some(cache.clone()));
+
+        // Tamper with the media length: the recomputed fingerprint
+        // no longer matches the header, so both readers miss (a
+        // stale sidecar is indistinguishable from no sidecar).
+        let extra = b"-appended";
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&media_path)
+            .unwrap()
+            .write_all(extra)
+            .unwrap();
+        assert!(
+            cached_peaks_for_media(&media_path, 2).is_none(),
+            "len-changed media must miss the v2 cache"
+        );
+        assert!(
+            load_peaks_cache(&cache_path).is_none(),
+            "len-changed media must miss the v2 cache on load too"
+        );
+
+        // Re-stamp against the tampered file, confirm the hit, then
+        // tamper with the header's mtime field alone (+1ns): again a
+        // miss on both readers, not a corrupt-file error path.
+        save_peaks_cache(&cache_path, &cache).unwrap();
+        assert_eq!(cached_peaks_for_media(&media_path, 2), Some(peaks));
+        let key = cache_key_for(&media_path).unwrap();
+        let text = std::fs::read_to_string(&cache_path).unwrap();
+        let stamped = format!("\"modified_unix_nanos\":\"{}\"", key.modified_unix_nanos);
+        let tampered = format!(
+            "\"modified_unix_nanos\":\"{}\"",
+            key.modified_unix_nanos + 1
+        );
+        assert!(text.contains(&stamped), "header must carry the stamped mtime");
+        std::fs::write(&cache_path, text.replace(stamped.as_str(), tampered.as_str())).unwrap();
+        assert!(
+            cached_peaks_for_media(&media_path, 2).is_none(),
+            "mtime-tampered header must miss"
+        );
+        assert!(
+            load_peaks_cache(&cache_path).is_none(),
+            "mtime-tampered header must miss on load too"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn peaks_cache_v1_legacy_sidecar_still_loads_without_header() {
+        // Hand-written in the exact pre-v2 layout: headerless,
+        // pretty-printed `PeaksCache` JSON at version 1 (the shape
+        // the old `save_project`-delegating save produced). Legacy
+        // values are accepted as-is — v1 stored no fingerprint, so
+        // there is nothing to recompute and no staleness check.
+        let dir = peaks_cache_temp_dir("v1-legacy");
+        let media_path = dir.join("clip.wav");
+        assert!(!media_path.exists(), "legacy reads need no media file");
+        let cache_path = peaks_cache_path(&media_path);
+        let legacy = "{\n  \"version\": 1,\n  \"buckets\": 2,\n  \"peaks\": [\n    0.5,\n    0.25\n  ]\n}\n";
+        std::fs::write(&cache_path, legacy).unwrap();
+
+        assert_eq!(
+            load_peaks_cache(&cache_path),
+            Some(PeaksCache {
+                version: 1,
+                buckets: 2,
+                peaks: vec![0.5, 0.25],
+            })
+        );
+        assert_eq!(
+            cached_peaks_for_media(&media_path, 2),
+            Some(vec![0.5, 0.25])
+        );
+        // Bucket-count matching still applies to legacy sidecars.
+        assert!(cached_peaks_for_media(&media_path, 3).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn peaks_cache_v2_corrupt_header_is_miss() {
+        // The media file and payload are fine; only the header line
+        // is damaged. Every case must miss on both readers.
+        let dir = peaks_cache_temp_dir("v2-corrupt-header");
+        let media_path = dir.join("clip.wav");
+        std::fs::write(&media_path, b"media bytes").unwrap();
+        let cache_path = peaks_cache_path(&media_path);
+        let key = cache_key_for(&media_path).unwrap();
+        let valid_header = peaks_cache_v2_header_line(&key).unwrap();
+        let payload = r#"{"version":2,"buckets":2,"peaks":[0.5,0.25]}"#;
+
+        let bad_mtime_header = valid_header.replace(
+            format!("\"modified_unix_nanos\":\"{}\"", key.modified_unix_nanos).as_str(),
+            "\"modified_unix_nanos\":\"soon\"",
+        );
+        assert_ne!(bad_mtime_header, valid_header);
+        let wrong_version_header = valid_header.replace(
+            format!("\"version\":{}", PEAKS_CACHE_VERSION).as_str(),
+            "\"version\":99",
+        );
+        assert_ne!(wrong_version_header, valid_header);
+
+        let cases: Vec<(&str, String)> = vec![
+            ("not_json", format!("{PEAKS_CACHE_V2_MAGIC} {{not json}}\n{payload}\n")),
+            ("magic_only", format!("{PEAKS_CACHE_V2_MAGIC}\n{payload}\n")),
+            (
+                "missing_fields",
+                format!("{PEAKS_CACHE_V2_MAGIC} {{\"magic\":\"{PEAKS_CACHE_V2_MAGIC}\",\"version\":2}}\n{payload}\n"),
+            ),
+            ("bad_mtime", format!("{bad_mtime_header}\n{payload}\n")),
+            ("wrong_version", format!("{wrong_version_header}\n{payload}\n")),
+            ("no_payload", format!("{valid_header}\n")),
+            ("garbage_payload", format!("{valid_header}\nnot json\n")),
+        ];
+        for (name, contents) in &cases {
+            std::fs::write(&cache_path, contents).unwrap();
+            assert!(
+                load_peaks_cache(&cache_path).is_none(),
+                "case {name} must miss on load: {contents:?}"
+            );
+            assert!(
+                cached_peaks_for_media(&media_path, 2).is_none(),
+                "case {name} must miss for media: {contents:?}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

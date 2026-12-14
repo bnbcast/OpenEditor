@@ -78,8 +78,9 @@
 //!
 //! Queue persistence (MIGRATION 3.10.5: [`queue_to_json`] /
 //! [`queue_from_json`] / [`save_queue_to_path`] / [`load_queue_from_path`])
-//! stores queue STATE only -- each job's id, label, settings, state and
-//! retry count (`attempts`, T1294), plus the `next_id` counter -- never
+//! stores queue STATE only -- each job's id, label, settings, state,
+//! retry count (`attempts`, T1294) and warning (`warning`, T1451),
+//! plus the `next_id` counter -- never
 //! runners, threads, or cancel flags.
 //! A job saved mid-encode ([`JobState::Running`]) is restored as
 //! [`JobState::Queued`] (see [`queue_from_json`]): an interrupted encode
@@ -99,7 +100,7 @@ use std::fmt;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -176,7 +177,11 @@ pub const MAX_JOB_ATTEMPTS: u32 = 3;
 /// `attempts` was added in T1294: a grep for struct-literal
 /// constructions of this type found none outside this module (the
 /// export dialog enqueues via [`ExportQueue::enqueue`]), so the new
-/// field breaks no in-workspace literal construction.
+/// field breaks no in-workspace literal construction. `warning`
+/// (T1451) follows the same precedent: like `attempts`, it is set
+/// only through this module's own construction sites
+/// ([`ExportJob::new`], the snapshot conversions, `retry_job`), so
+/// it breaks no in-workspace literal construction either.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExportJob {
     /// Queue-allocated identity (see [`ExportJobId`]).
@@ -196,6 +201,14 @@ pub struct ExportJob {
     /// Persisted in [`ExportJobSnapshot`]; snapshots written before
     /// this field existed restore as `0`.
     pub attempts: u32,
+    /// Optional non-fatal notice recorded against this job (T1451),
+    /// e.g. a fallback the runner applied while still succeeding --
+    /// warnings surface on [`JobState::Done`] jobs. `None` (the
+    /// [`ExportJob::new`] default) means no notice. Set/cleared via
+    /// [`set_warning`] (or read via [`job_warning`]); cleared by a
+    /// successful [`retry_job`]. Persisted in [`ExportJobSnapshot`];
+    /// snapshots written before this field existed restore as `None`.
+    pub warning: Option<String>,
 }
 
 impl ExportJob {
@@ -212,6 +225,7 @@ impl ExportJob {
             label: label.into(),
             state: JobState::Queued,
             attempts: 0,
+            warning: None,
         }
     }
 }
@@ -324,6 +338,19 @@ impl ExportQueue {
     /// function (see there).
     pub fn retry_all_failed(&mut self) -> usize {
         crate::export_queue::retry_all_failed(self)
+    }
+
+    /// Record (or clear, with `None`) a job's non-fatal warning;
+    /// method form of the free [`set_warning`] function (see there
+    /// for the any-existing-job rule).
+    pub fn set_warning(&mut self, id: ExportJobId, warning: Option<String>) -> bool {
+        crate::export_queue::set_warning(self, id, warning)
+    }
+
+    /// A job's recorded warning, if any; method form of the free
+    /// [`job_warning`] function (see there).
+    pub fn job_warning(&self, id: ExportJobId) -> Option<&str> {
+        crate::export_queue::job_warning(self, id)
     }
 
     /// Remove every terminal job (`Done` / `Failed` / `Cancelled`),
@@ -548,13 +575,18 @@ impl ExportQueue {
 /// discards the recorded error (and any progress is gone with the
 /// prior `Running` state; the next claim restarts at
 /// `Running { progress01: 0.0 }`). There are no started/finished
-/// timestamps on the job to reset.
+/// timestamps on the job to reset. The separate
+/// [`ExportJob::warning`] field (T1451) is explicitly cleared to
+/// `None` on a successful retry, so a stale fallback notice from
+/// the failed run cannot surface on the re-queued job; a refused
+/// retry (wrong state, unknown id, or at the cap) leaves it
+/// untouched along with everything else.
 ///
 /// Attempts cap: a successful retry increments `job.attempts` by
 /// one; once `attempts` reaches [`MAX_JOB_ATTEMPTS`] further retries
-/// return `false` and leave the job `Failed` (error and attempts
-/// unchanged). `attempts` counts successful retries, not runs (the
-/// claim path does not increment it).
+/// return `false` and leave the job `Failed` (error, attempts and
+/// warning unchanged). `attempts` counts successful retries, not
+/// runs (the claim path does not increment it).
 ///
 /// Collision-guard interaction: a terminal job does not block its
 /// `settings.output_path`, but a retried job is `Queued` again, so
@@ -577,6 +609,7 @@ pub fn retry_job(queue: &mut ExportQueue, id: ExportJobId) -> bool {
         return false;
     }
     job.attempts += 1;
+    job.warning = None;
     job.state = JobState::Queued;
     true
 }
@@ -603,6 +636,46 @@ pub fn retry_all_failed(queue: &mut ExportQueue) -> usize {
         }
     }
     retried
+}
+
+/// Record (or clear) the non-fatal warning on one job (T1451):
+/// replace `job.warning` with `warning` (`None` clears it) and
+/// return `true`.
+///
+/// Deliberately permissive about state: warnings are expected to
+/// surface on [`JobState::Done`] jobs (fallback notices from a run
+/// that still succeeded, e.g. loudnorm falling back), but this
+/// helper accepts *any* existing job -- `Queued`, `Running { .. }`,
+/// `Done { .. }`, `Failed { .. }` or `Cancelled` -- so a caller or
+/// runner can record the notice whenever it learns of it, before or
+/// after the terminal write-back. The only refusal is an unknown
+/// id, which returns `false` and changes nothing. Setting a warning
+/// never changes the job's state, settings, label or `attempts`.
+/// A successful [`retry_job`] clears the warning again.
+///
+/// Method form: [`ExportQueue::set_warning`].
+pub fn set_warning(
+    queue: &mut ExportQueue,
+    id: ExportJobId,
+    warning: Option<String>,
+) -> bool {
+    let Some(job) = queue.jobs.iter_mut().find(|job| job.id == id) else {
+        return false;
+    };
+    job.warning = warning;
+    true
+}
+
+/// The warning recorded on one job (T1451), if any: `Some(text)`
+/// when the job exists and a warning was set via [`set_warning`]
+/// (or restored from a snapshot), `None` when the job carries no
+/// warning -- and also for an unknown id, which this query cannot
+/// distinguish from "no warning" (use [`ExportQueue::get`] when
+/// that distinction matters).
+///
+/// Method form: [`ExportQueue::job_warning`].
+pub fn job_warning(queue: &ExportQueue, id: ExportJobId) -> Option<&str> {
+    queue.get(id).and_then(|job| job.warning.as_deref())
 }
 
 /// Whether any job in `queue` is [`JobState::Running`].
@@ -732,8 +805,8 @@ fn lock_queue(queue: &Mutex<ExportQueue>) -> MutexGuard<'_, ExportQueue> {
 }
 
 // Queue persistence (MIGRATION 3.10.5): queue STATE only -- jobs (id,
-// label, settings, state, retry attempts) plus the `next_id` allocator
-// counter. Runners,
+// label, settings, state, retry attempts, warning) plus the `next_id`
+// allocator counter. Runners,
 // threads, cancel flags, and the `Arc<Mutex<...>>` wrapper the app holds
 // are transient runtime objects and are never serialized; a restored
 // queue is a plain `ExportQueue` the caller wraps again.
@@ -755,7 +828,10 @@ fn lock_queue(queue: &Mutex<ExportQueue>) -> MutexGuard<'_, ExportQueue> {
 /// The T1294 `attempts` field on [`ExportJobSnapshot`] is a
 /// compatible extension (older snapshots load it as `0` via
 /// `#[serde(default)]`, and older loaders ignore the extra key), so
-/// it does not bump this version.
+/// it does not bump this version. The T1451 `warning` field is the
+/// same kind of compatible extension (older snapshots load it as
+/// `None` via `#[serde(default)]`), so it does not bump this
+/// version either.
 pub const EXPORT_QUEUE_SNAPSHOT_VERSION: u32 = 1;
 
 /// Persisted shadow of [`ExportSettings`]: every field copied verbatim,
@@ -893,7 +969,7 @@ impl JobStateSnapshot {
 }
 
 /// Persisted shadow of one [`ExportJob`]: id, label, settings snapshot,
-/// state snapshot, and retry count. Mapped both ways by
+/// state snapshot, retry count, and warning. Mapped both ways by
 /// [`ExportJobSnapshot::from_job`] / [`ExportJobSnapshot::to_job`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExportJobSnapshot {
@@ -910,6 +986,12 @@ pub struct ExportJobSnapshot {
     /// keeps those loading.
     #[serde(default)]
     pub attempts: u32,
+    /// Optional non-fatal notice ([`ExportJob::warning`], T1451).
+    /// `None` in snapshots written before T1451 (which carry
+    /// `attempts` but no `warning` key); `#[serde(default)]` keeps
+    /// those loading.
+    #[serde(default)]
+    pub warning: Option<String>,
 }
 
 impl ExportJobSnapshot {
@@ -921,6 +1003,7 @@ impl ExportJobSnapshot {
             settings: ExportSettingsSnapshot::from_settings(&job.settings),
             state: JobStateSnapshot::from_state(&job.state),
             attempts: job.attempts,
+            warning: job.warning.clone(),
         }
     }
 
@@ -934,6 +1017,7 @@ impl ExportJobSnapshot {
             label: self.label.clone(),
             state: self.state.to_state(),
             attempts: self.attempts,
+            warning: self.warning.clone(),
         })
     }
 }
@@ -1410,9 +1494,161 @@ pub fn build_editor_core_ffmpeg_args_with_effects(
     effects: &[crate::effects::EffectState],
 ) -> Result<Vec<OsString>, String> {
     let ctx = editor_core_ctx_for_settings_with_effects(settings, wav_path, total_frames, effects);
-    editor_core::export_args::build_args(&ctx)
+    build_editor_core_ffmpeg_args_for_ctx(&ctx)
+}
+
+/// Build the ffmpeg argv from an already-composed editor-core ctx (the
+/// thin conversion the runner's prefs-aware path uses): editor-core's
+/// `build_args` rejection is wrapped with the same
+/// `editor-core export_args rejected export settings: ` prefix every
+/// other builder here uses, so a ctx-level rejection (e.g. loudnorm
+/// without a WAV -- `ctx.loudnorm requires ctx.audioWavPath ...`)
+/// surfaces through the identical error path as a settings rejection.
+pub fn build_editor_core_ffmpeg_args_for_ctx(
+    ctx: &serde_json::Value,
+) -> Result<Vec<OsString>, String> {
+    editor_core::export_args::build_args(ctx)
         .map(|args| args.into_iter().map(OsString::from).collect())
         .map_err(|error| format!("editor-core export_args rejected export settings: {error}"))
+}
+
+/// How one export's loudnorm toggle resolves for this run (T1470,
+/// LOUDNORM-RUNNER-SPEC Phase 1 §6/§8.1): the pure decision
+/// [`loudnorm_plan`] makes from (source WAV, toggle, ffmpeg presence)
+/// before any subprocess runs.
+///
+/// - `Off`: toggle off -- encode exactly as before, no loudnorm key,
+///   no warning.
+/// - `TwoPass { source_wav }`: toggle on, a source WAV exists, and
+///   ffmpeg exists as configured -- measure + apply run on
+///   `source_wav` into a scratch `loudnorm.wav`, which then feeds the
+///   encode with the ctx loudnorm key **off** (the normalization is
+///   already baked into the PCM). A measure/apply failure inside
+///   `execute` downgrades this plan to the single-pass fallback.
+/// - `SinglePassFallback { reason }`: toggle on but measured
+///   two-pass is impossible before the encode even starts. When a
+///   WAV exists (`reason` names the missing ffmpeg) the encode keeps
+///   single-pass loudnorm (`"loudnorm": true` over the original WAV);
+///   when no WAV exists (`reason` names the missing WAV) there is
+///   nothing to single-pass either -- editor-core would reject the
+///   loudnorm key without `audioWavPath` -- so the encode proceeds
+///   video-only per the §8.1 no-audio row and `execute` records the
+///   spec's ignored-normalize warning instead of the fallback one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoudnormPlan {
+    /// Loudnorm toggle off (see [`loudnorm_plan`]).
+    Off,
+    /// Measured two-pass over this source WAV (see [`loudnorm_plan`]).
+    TwoPass {
+        /// The mixdown WAV to measure and re-render normalized.
+        source_wav: PathBuf,
+    },
+    /// Degraded single-pass (or, without a WAV, video-only) encode;
+    /// `reason` names why measured two-pass is impossible.
+    SinglePassFallback {
+        /// Short cause phrase: missing WAV, or ffmpeg not found.
+        reason: String,
+    },
+}
+
+/// Resolve the loudnorm plan for one run (T1470): pure, no I/O -- the
+/// caller supplies `ffmpeg_exists` (for the runner, whether
+/// `Path::new(&config.ffmpeg_program).exists()`; a bare program name
+/// resolved only via `PATH` therefore reads as missing here, which
+/// degrades to single-pass -- the encode spawn still resolves it --
+/// rather than failing the measure pass blind, per the spec §6.3
+/// bare-name caveat).
+///
+/// Matrix (spec §8.1): `loudnorm == false` -> [`LoudnormPlan::Off`]
+/// regardless of WAV/ffmpeg; loudnorm on with no WAV ->
+/// `SinglePassFallback` naming the missing WAV (checked before the
+/// ffmpeg test, so a WAV-less run reports the WAV, not ffmpeg);
+/// loudnorm on with a WAV but no ffmpeg -> `SinglePassFallback`
+/// naming ffmpeg; otherwise -> [`LoudnormPlan::TwoPass`].
+pub fn loudnorm_plan(
+    wav: Option<&Path>,
+    loudnorm: bool,
+    ffmpeg_exists: bool,
+) -> LoudnormPlan {
+    if !loudnorm {
+        return LoudnormPlan::Off;
+    }
+    let Some(wav) = wav else {
+        return LoudnormPlan::SinglePassFallback {
+            reason: "missing audio WAV: no mixdown WAV path configured".to_string(),
+        };
+    };
+    if !ffmpeg_exists {
+        return LoudnormPlan::SinglePassFallback {
+            reason: "ffmpeg not found".to_string(),
+        };
+    }
+    LoudnormPlan::TwoPass {
+        source_wav: wav.to_path_buf(),
+    }
+}
+
+/// Spec §8.1 no-audio warning, verbatim: loudnorm on, no WAV -- the
+/// export proceeds video-only (no `-af`, no ctx loudnorm key; the
+/// builder would reject the key without a WAV).
+const LOUDNORM_NO_AUDIO_WARNING: &str =
+    "loudness normalize ignored: no audio track in this export";
+
+/// Spec §8.2 fallback warning template, stage-named, for every
+/// WAV-present degradation (missing ffmpeg, measure `Err`, apply
+/// `Err`): the encode still applies single-pass loudnorm over the
+/// original WAV.
+fn loudnorm_fallback_warning(reason: &str) -> String {
+    format!(
+        "stage 'loudness': measured loudnorm failed ({reason}); falling back to single-pass loudnorm"
+    )
+}
+
+/// Scratch normalized-WAV path for one loudnorm pre-pass (T1470,
+/// spec §6.2): under the OS temp dir, named
+/// `openreel-loudnorm-{pid}-{counter}.wav`. The spec's
+/// `{job_id}-{pid}` shape is adapted to `{pid}-{counter}` because
+/// `execute`/`run` carry no [`ExportJobId`] (their signatures are
+/// the dialog-facing surface; widening them is outside this change)
+/// -- the process-wide counter keeps concurrent direct `run` calls
+/// distinct exactly as a job id would, and queued runs are
+/// single-flight anyway. No runner temp-dir handling existed to
+/// reuse. The caller-supplied mixdown WAV is never written to.
+fn loudnorm_temp_wav_path() -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let count = COUNTER.fetch_add(1, Ordering::SeqCst);
+    std::env::temp_dir().join(format!(
+        "openreel-loudnorm-{}-{}.wav",
+        std::process::id(),
+        count
+    ))
+}
+
+/// RAII guard for the scratch `loudnorm.wav` (T1470, spec §6.2):
+/// dropping it removes the file (best-effort), so the partial or
+/// finished normalized WAV dies on **every** exit path out of
+/// `execute` after creation -- success, encode failure, cancel
+/// between passes, and unwind alike. Held in `execute` from
+/// creation until the function returns, which is what makes manual
+/// cleanup at each return point unnecessary.
+struct LoudnormTempWav {
+    path: PathBuf,
+}
+
+impl LoudnormTempWav {
+    fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for LoudnormTempWav {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 /// Configuration for one [`ExportRunner`] execution.
@@ -1460,9 +1696,11 @@ impl ExportRunnerConfig {
 /// [`ExportSettings`] job, feed it frames, stream progress, and support
 /// cancellation by killing the child.
 ///
-/// The argv comes from [`build_editor_core_ffmpeg_args_with_effects`]
-/// (always the rawvideo `pipe:0` shape; the no-effects argv is exactly
-/// [`build_editor_core_ffmpeg_args`]), so a run *requires* a frame provider;
+/// The argv comes from editor-core's `build_args` over this runner's
+/// ctx ([`ExportRunner::runner_ctx_for`]; always the rawvideo `pipe:0`
+/// shape -- with effects off and loudnorm off it is exactly the
+/// [`build_editor_core_ffmpeg_args`] argv), so a run *requires* a
+/// frame provider;
 /// without one [`ExportRunner::run`]'s internal path fails pre-spawn
 /// with [`FRAME_PROVIDER_NOT_WIRED_ERROR`]. Cloneable wrapper around the
 /// config plus the shared cancel flag: keep an `Arc<ExportRunner>` from
@@ -1476,21 +1714,51 @@ impl ExportRunnerConfig {
 /// so adding a field there would break them. The runner's fields are
 /// private and it is built via [`ExportRunner::new`], so an interior
 /// effects field (default empty) breaks no literal anywhere.
+///
+/// Loudnorm follows the same precedent (T1455, LOUDNORM-RUNNER-SPEC
+/// §1/§5): a private `loudnorm` field (default `false`), set via
+/// [`ExportRunner::set_loudnorm`] / [`ExportRunner::with_loudnorm`]
+/// beside the effects accessors, and threaded into the editor-core ctx
+/// in [`ExportRunner::execute`] (see [`ExportRunner::runner_ctx_for`]).
+/// It is deliberately not a `pub` field and not on
+/// [`ExportRunnerConfig`]: no struct-literal construction of
+/// `ExportRunner` exists outside this module's `new` (the dialog builds
+/// via `ExportRunner::new(ExportRunnerConfig { ... })`), so a private
+/// field breaks no literal anywhere, and mirroring `effects` keeps one
+/// runner-prefs convention. The dialog toggle itself is wired in by
+/// the dialog/app follow-up (out of this file); until then a default
+/// runner's ctx/argv are unchanged.
+///
+/// Phase 1 wiring (T1470, LOUDNORM-RUNNER-SPEC §6/§8): `execute`
+/// resolves [`loudnorm_plan`] before building its ctx -- measured
+/// two-pass (measure + apply into a scratch `loudnorm.wav`, ctx
+/// loudnorm off) when a WAV and ffmpeg exist, single-pass fallback
+/// (ctx loudnorm on, original WAV) on measure/apply failure, and
+/// video-only with the no-audio warning when no WAV exists.
+/// Degradations are recorded in the runner's warning slot (beside
+/// `cancel`, spec §8.2); `run_next_in_background_with_runner` copies
+/// it onto the job via [`ExportQueue::set_warning`] before the
+/// terminal write-back, and direct `run` callers read it via
+/// [`ExportRunner::take_warning`].
 #[derive(Debug, Clone)]
 pub struct ExportRunner {
     config: ExportRunnerConfig,
     cancel: Arc<AtomicBool>,
     effects: Vec<crate::effects::EffectState>,
+    loudnorm: bool,
+    warning: Arc<Mutex<Option<String>>>,
 }
 
 impl ExportRunner {
-    /// A runner with `config`, a cleared cancel flag, and no effects
-    /// (the spawned argv is then exactly the pre-T846 one).
+    /// A runner with `config`, a cleared cancel flag, no effects and
+    /// loudnorm off (the spawned argv is then exactly the pre-T846 one).
     pub fn new(config: ExportRunnerConfig) -> Self {
         Self {
             config,
             cancel: Arc::new(AtomicBool::new(false)),
             effects: Vec::new(),
+            loudnorm: false,
+            warning: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -1523,6 +1791,147 @@ impl ExportRunner {
     /// [`ExportRunner::with_effects`] (empty by default).
     pub fn effects(&self) -> &[crate::effects::EffectState] {
         &self.effects
+    }
+
+    /// Set whether every export this runner runs applies single-pass
+    /// loudnorm (T1455): the flag is threaded into the editor-core ctx
+    /// as `"loudnorm": true` (see [`ExportRunner::runner_ctx_for`])
+    /// when the encode argv is built in the runner's execute path, so
+    /// editor-core emits its `-af loudnorm=...` pair. Call before
+    /// wrapping the runner in an `Arc` / handing it to
+    /// [`run_next_in_background_with_runner`] (or use the
+    /// [`ExportRunner::with_loudnorm`] builder), beside
+    /// [`ExportRunner::set_effects`]. `false` (the default) inserts no
+    /// key and leaves the argv unchanged. In `execute` the toggle is
+    /// planned by [`loudnorm_plan`] (T1470): with a WAV it runs the
+    /// measured two-pass when possible and single-pass fallback
+    /// otherwise (recorded as a job warning); without a WAV the
+    /// export proceeds video-only with the no-audio warning (spec
+    /// §8.1) instead of the raw ctx rejection
+    /// [`ExportRunner::runner_ctx_for`] alone would surface at
+    /// `build_args`.
+    pub fn set_loudnorm(&mut self, loudnorm: bool) {
+        self.loudnorm = loudnorm;
+    }
+
+    /// Builder form of [`ExportRunner::set_loudnorm`], so the toggle
+    /// can be supplied inline while constructing the (soon to be
+    /// shared) runner, beside [`ExportRunner::with_effects`]:
+    /// `Arc::new(ExportRunner::new(config).with_loudnorm(true))`.
+    pub fn with_loudnorm(mut self, loudnorm: bool) -> Self {
+        self.set_loudnorm(loudnorm);
+        self
+    }
+
+    /// Whether loudnorm was configured via [`ExportRunner::set_loudnorm`]
+    /// / [`ExportRunner::with_loudnorm`] (`false` by default).
+    pub fn loudnorm(&self) -> bool {
+        self.loudnorm
+    }
+
+    /// Take the non-fatal warning recorded by the most recent run on
+    /// this runner (T1470, spec §8.2 slot): the loudnorm fallback
+    /// notice when the last `execute` degraded, or `None` when it
+    /// ran clean (the default, and after a take). Taking clears the
+    /// slot, so a warning is reported exactly once;
+    /// `run_next_in_background_with_runner` takes it into
+    /// [`ExportQueue::set_warning`] after `run` returns, and each
+    /// `execute` clears it on entry so a reused runner never leaks a
+    /// stale notice into the next job. Direct `run` callers read it
+    /// here instead.
+    pub fn take_warning(&self) -> Option<String> {
+        self.warning_slot_lock().take()
+    }
+
+    /// Lock the warning slot, recovering the inner value if a
+    /// previous thread panicked while holding it (the `lock_queue`
+    /// idiom).
+    fn warning_slot_lock(&self) -> MutexGuard<'_, Option<String>> {
+        self.warning
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Record (replace) the warning slot; `None` clears it.
+    fn set_runner_warning(&self, warning: Option<String>) {
+        *self.warning_slot_lock() = warning;
+    }
+
+    /// The editor-core ctx this runner builds for one export (T1455):
+    /// the prefs layer from [`editor_core_ctx_for_job`] -- called as
+    /// `editor_core_ctx_for_job(settings, None, self.loudnorm)`, so
+    /// `loudnorm = false` inserts no key and `true` inserts exactly
+    /// `"loudnorm": true` -- overlaid with this runner's own
+    /// execution inputs, which that prefs-only signature cannot carry
+    /// (its doc anticipates the integrator setting them on the
+    /// returned ctx): `audioWavPath` from `config.wav_path`,
+    /// `totalFrames` from `config.total_frames`, and `videoFilter`
+    /// when [`ExportRunner::effects`] yield a chain. With loudnorm off
+    /// the result is therefore exactly the pre-T1455
+    /// [`editor_core_ctx_for_settings_with_effects`] ctx for the same
+    /// inputs; with it on, only the `loudnorm` key differs.
+    ///
+    /// Caption burn-in is `None` here by design: a burn-in sidecar is
+    /// a dialog/runner-job-level input (the dialog toggle plus its
+    /// `subtitles`-filter probe, T1314), not a runner field, and
+    /// threading it through the runner/job is the spec's follow-up --
+    /// no caption key is ever inserted by this fn.
+    ///
+    /// No WAV validation lives here: `editor_core_ctx_for_job` itself
+    /// never rejects loudnorm, and neither does this overlay -- a
+    /// loudnorm runner without `config.wav_path` builds a ctx with
+    /// `"loudnorm": true` and `audioWavPath: null`, and the rejection
+    /// (`ctx.loudnorm requires ctx.audioWavPath ...`) surfaces when
+    /// editor-core's `build_args` consumes the ctx
+    /// ([`build_editor_core_ffmpeg_args_for_ctx`]), propagating out of
+    /// `execute` through its existing `?` path into the job's `Failed`
+    /// state exactly like any other argv-build rejection. `execute`
+    /// itself never takes that rejection for loudnorm: it resolves
+    /// [`loudnorm_plan`] first and builds via `runner_ctx_with` with
+    /// a plan-resolved wav/loudnorm pair (see there).
+    pub fn runner_ctx_for(
+        &self,
+        settings: &ExportSettings,
+    ) -> Result<serde_json::Value, String> {
+        self.runner_ctx_with(settings, self.config.wav_path.as_deref(), self.loudnorm)
+    }
+
+    /// [`ExportRunner::runner_ctx_for`] over an explicit wav/loudnorm
+    /// pair (T1470): `execute`'s loudnorm pre-pass resolves the pair
+    /// from [`loudnorm_plan`] -- scratch `loudnorm.wav` + loudnorm
+    /// **off** after a successful two-pass, original WAV + loudnorm
+    /// **on** for the single-pass fallback, no WAV + loudnorm off for
+    /// the no-audio fallback -- and builds the encode ctx here, so
+    /// the pairs handed to editor-core are always ones its builder
+    /// accepts.
+    fn runner_ctx_with(
+        &self,
+        settings: &ExportSettings,
+        wav_path: Option<&Path>,
+        loudnorm: bool,
+    ) -> Result<serde_json::Value, String> {
+        let mut ctx = editor_core_ctx_for_job(settings, None, loudnorm)?;
+        if let Some(object) = ctx.as_object_mut() {
+            object.insert(
+                "audioWavPath".to_string(),
+                wav_path
+                    .map(|path| serde_json::Value::String(path.to_string_lossy().into_owned()))
+                    .unwrap_or(serde_json::Value::Null),
+            );
+            object.insert(
+                "totalFrames".to_string(),
+                serde_json::json!(self.config.total_frames),
+            );
+        }
+        if let Some(chain) = crate::effects::ffmpeg_filter_chain(&self.effects) {
+            if let Some(object) = ctx.as_object_mut() {
+                object.insert(
+                    "videoFilter".to_string(),
+                    serde_json::Value::String(chain),
+                );
+            }
+        }
+        Ok(ctx)
     }
 
     /// Ask the encode loop to stop: the child is killed and reaped at
@@ -1583,19 +1992,18 @@ impl ExportRunner {
         // Settings validation first, with the native builder's named
         // errors (the same ones the dialog shows), discarded argv and
         // all: editor-core's builder does not check even dimensions.
-        // Validation only -- unchanged by effects; the spawned argv
-        // below is editor-core's, built from the effects-aware ctx.
+        // Validation only -- unchanged by effects/loudnorm; the spawned
+        // argv below is editor-core's, built from the runner-ctx
+        // ([`ExportRunner::runner_ctx_for`]: effects chain plus the
+        // loudnorm pref, caption burn-in `None` -- a dialog/runner-job
+        // sidecar follow-up, see there).
         build_ffmpeg_args(
             settings,
             &VideoInputSpec::Pipe,
             self.config.wav_path.as_deref(),
         )?;
-        let args = build_editor_core_ffmpeg_args_with_effects(
-            settings,
-            self.config.wav_path.as_deref(),
-            self.config.total_frames,
-            &self.effects,
-        )?;
+        let ctx = self.runner_ctx_for(settings)?;
+        let args = build_editor_core_ffmpeg_args_for_ctx(&ctx)?;
         if self.is_cancelled() {
             return Err(EXPORT_CANCELLED_ERROR.to_string());
         }
@@ -2087,11 +2495,13 @@ mod tests {
         // Simulate the run that failed: progress existed while Running,
         // then the terminal write-back replaced it with the error. The
         // job carries no separate progress/error/timestamp fields, so
-        // returning to Queued (a payload-free variant) discards both.
+        // returning to Queued (a payload-free variant) discards both;
+        // the separate warning field is cleared explicitly by retry.
         queue.jobs[1].state = JobState::Running { progress01: 0.5 };
         queue.jobs[1].state = JobState::Failed {
             error: "encode exploded".to_string(),
         };
+        queue.jobs[1].warning = Some("loudnorm fell back to no normalization".to_string());
 
         // Free-function form.
         assert!(retry_job(&mut queue, failed));
@@ -2102,6 +2512,11 @@ mod tests {
             "the Failed error payload is discarded with the state"
         );
         assert_eq!(job.attempts, 1);
+        assert_eq!(
+            job.warning, None,
+            "a successful retry clears the stale warning (T1451)"
+        );
+        assert_eq!(job_warning(&queue, failed), None);
         assert_eq!(job.label, "Final");
         assert_eq!(
             job.settings.output_path,
@@ -2160,6 +2575,7 @@ mod tests {
         queue.jobs[0].state = JobState::Failed {
             error: "boom".to_string(),
         };
+        queue.jobs[0].warning = Some("still capped".to_string());
         assert!(!queue.retry_job(id), "retry beyond MAX_JOB_ATTEMPTS refused");
         let job = queue.get(id).unwrap();
         assert_eq!(
@@ -2173,6 +2589,12 @@ mod tests {
             },
             "a refused retry leaves the failed job (and its error) untouched"
         );
+        assert_eq!(
+            job.warning,
+            Some("still capped".to_string()),
+            "only a successful retry clears the warning (T1451)"
+        );
+        assert_eq!(job_warning(&queue, id), Some("still capped"));
     }
 
     #[test]
@@ -2268,6 +2690,208 @@ mod tests {
              \"format\":\"mp4\"},\"state\":{\"Failed\":{\"error\":\"boom\"}}}]}";
         let restored = queue_from_json(old).expect("old snapshot loads");
         assert_eq!(restored.get(ExportJobId(1)).unwrap().attempts, 0);
+        assert_eq!(
+            restored.get(ExportJobId(1)).unwrap().warning, None,
+            "pre-warning snapshots also load warning as None (T1451)"
+        );
+    }
+
+    #[test]
+    fn set_warning_and_job_warning_cover_any_existing_job_and_unknown_ids() {
+        // T1451: a fresh job carries no warning.
+        let fresh = ExportJob::new(ExportJobId(7), settings("fresh.mp4"), "Fresh");
+        assert_eq!(fresh.warning, None, "ExportJob::new defaults warning to None");
+
+        let mut queue = ExportQueue::new();
+        let queued = queue.enqueue(settings("a.mp4"), "a");
+        let running = queue.enqueue(settings("b.mp4"), "b");
+        let done = queue.enqueue(settings("c.mp4"), "c");
+        let failed = queue.enqueue(settings("d.mp4"), "d");
+        let cancelled = queue.enqueue(settings("e.mp4"), "e");
+        queue.jobs[1].state = JobState::Running { progress01: 0.5 };
+        queue.jobs[2].state = JobState::Done {
+            path: PathBuf::from("c.mp4"),
+        };
+        queue.jobs[3].state = JobState::Failed {
+            error: "boom".to_string(),
+        };
+        queue.jobs[4].state = JobState::Cancelled;
+
+        assert_eq!(job_warning(&queue, queued), None);
+        assert_eq!(queue.job_warning(queued), None);
+
+        // Free-function form on a queued job; state is unchanged.
+        assert!(set_warning(
+            &mut queue,
+            queued,
+            Some("loudnorm fell back to no normalization".to_string())
+        ));
+        assert_eq!(
+            job_warning(&queue, queued),
+            Some("loudnorm fell back to no normalization")
+        );
+        assert_eq!(
+            queue.job_warning(queued),
+            Some("loudnorm fell back to no normalization")
+        );
+        assert_eq!(
+            queue.get(queued).unwrap().warning,
+            Some("loudnorm fell back to no normalization".to_string())
+        );
+        assert_eq!(queue.get(queued).unwrap().state, JobState::Queued);
+
+        // Method form replaces, then clears with None.
+        assert!(queue.set_warning(queued, Some("replaced notice".to_string())));
+        assert_eq!(job_warning(&queue, queued), Some("replaced notice"));
+        assert!(queue.set_warning(queued, None));
+        assert_eq!(job_warning(&queue, queued), None);
+        assert_eq!(queue.get(queued).unwrap().warning, None);
+
+        // Warnings surface on Done jobs, but any existing job accepts
+        // one (the only refusal is an unknown id).
+        for id in [running, done, failed, cancelled] {
+            let notice = format!("notice for job {id}");
+            assert!(set_warning(&mut queue, id, Some(notice.clone())), "job {id}");
+            assert_eq!(job_warning(&queue, id), Some(notice.as_str()), "job {id}");
+            assert_eq!(queue.get(id).unwrap().warning, Some(notice), "job {id}");
+        }
+        assert_eq!(
+            queue.get(done).unwrap().state,
+            JobState::Done {
+                path: PathBuf::from("c.mp4")
+            },
+            "setting a warning never changes state"
+        );
+
+        // Unknown ids refuse both set and clear, and read as None.
+        assert!(!set_warning(&mut queue, ExportJobId(999), Some("x".to_string())));
+        assert!(!set_warning(&mut queue, ExportJobId(999), None));
+        assert_eq!(job_warning(&queue, ExportJobId(999)), None);
+        assert_eq!(queue.job_warning(ExportJobId(999)), None);
+        assert!(queue.get(ExportJobId(999)).is_none());
+    }
+
+    #[test]
+    fn warning_survives_snapshot_roundtrip_and_old_snapshots_without_warning_load_none() {
+        // T1451 roundtrip: the warning rides the snapshot DTO both
+        // ways (directly and through queue JSON), alongside Done.
+        let mut queue = ExportQueue::new();
+        let done = queue.enqueue(settings("a.mp4"), "a");
+        let queued = queue.enqueue(settings("b.mp4"), "b");
+        queue.jobs[0].state = JobState::Done {
+            path: PathBuf::from("a.mp4"),
+        };
+        assert!(set_warning(
+            &mut queue,
+            done,
+            Some("loudnorm unavailable without a mixdown; exported unnormalized".to_string())
+        ));
+
+        let snapshot = ExportJobSnapshot::from_job(queue.get(done).unwrap());
+        assert_eq!(
+            snapshot.warning,
+            Some("loudnorm unavailable without a mixdown; exported unnormalized".to_string())
+        );
+        assert_eq!(
+            snapshot.to_job().expect("snapshot converts back").warning,
+            Some("loudnorm unavailable without a mixdown; exported unnormalized".to_string())
+        );
+
+        let json = queue_to_json(&queue);
+        assert!(json.contains("loudnorm unavailable"), "{json}");
+        let restored = queue_from_json(&json).expect("snapshot loads");
+        assert_eq!(
+            job_warning(&restored, done),
+            Some("loudnorm unavailable without a mixdown; exported unnormalized")
+        );
+        assert_eq!(
+            restored.get(done).unwrap().warning,
+            Some("loudnorm unavailable without a mixdown; exported unnormalized".to_string())
+        );
+        assert_eq!(
+            restored.get(done).unwrap().state,
+            JobState::Done {
+                path: PathBuf::from("a.mp4")
+            }
+        );
+        assert_eq!(job_warning(&restored, queued), None);
+
+        // Pre-T1451 snapshot shape (post-T1294: `attempts` present,
+        // no `warning` key) still loads, with warning defaulting to
+        // None -- pinned directly on the DTO via serde_json and
+        // through the full queue envelope (snapshot stays v1).
+        let old_job = "{\"id\":1,\"label\":\"a\",\"attempts\":2,\
+             \"settings\":{\"output_path\":\"a.mp4\",\"width\":1920,\"height\":1080,\
+             \"fps\":30.0,\"video_bitrate_kbps\":5000,\"audio_bitrate_kbps\":192,\
+             \"format\":\"mp4\"},\"state\":{\"Done\":{\"path\":\"a.mp4\"}}}";
+        let snapshot: ExportJobSnapshot =
+            serde_json::from_str(old_job).expect("pre-warning snapshot job loads");
+        assert_eq!(snapshot.attempts, 2);
+        assert_eq!(snapshot.warning, None);
+        assert_eq!(
+            snapshot.to_job().expect("old snapshot job converts").warning,
+            None
+        );
+
+        let old = format!("{{\"version\":1,\"next_id\":2,\"jobs\":[{old_job}]}}");
+        let restored = queue_from_json(&old).expect("old snapshot loads");
+        let job = restored.get(ExportJobId(1)).unwrap();
+        assert_eq!(job.attempts, 2);
+        assert_eq!(job.warning, None, "missing warning key loads as None");
+        assert_eq!(job_warning(&restored, ExportJobId(1)), None);
+        assert_eq!(
+            job.state,
+            JobState::Done {
+                path: PathBuf::from("a.mp4")
+            }
+        );
+    }
+
+    #[test]
+    fn warning_survives_snapshot_roundtrip_and_old_snapshots_default_none() {
+        let mut queue = ExportQueue::new();
+        let id = enqueue_checked(
+            &mut queue,
+            ExportJob::new(ExportJobId(1), settings("a.mp4"), "a"),
+        )
+        .expect("job enqueues");
+        assert!(queue.set_warning(
+            id,
+            Some("stage 'video': fallback notice".to_string())
+        ));
+
+        let json = queue_to_json(&queue);
+        let restored = queue_from_json(&json).expect("snapshot loads");
+        assert_eq!(
+            restored.get(id).unwrap().warning,
+            Some("stage 'video': fallback notice".to_string())
+        );
+        assert_eq!(
+            job_warning(&restored, id),
+            Some("stage 'video': fallback notice")
+        );
+
+        // Pre-warning snapshot shape (no `warning` key) still loads,
+        // with the warning defaulting to None (snapshot stays v1).
+        let mut old_value: serde_json::Value =
+            serde_json::from_str(&json).expect("queue_to_json emits valid JSON");
+        let jobs = old_value["jobs"].as_array_mut().expect("jobs array");
+        let old_job = jobs
+            .first_mut()
+            .expect("one job")
+            .as_object_mut()
+            .expect("job object");
+        assert!(
+            old_job.remove("warning").is_some(),
+            "serialized snapshot carries warning"
+        );
+        let restored =
+            queue_from_json(&old_value.to_string()).expect("old snapshot loads");
+        let job = restored.get(id).unwrap();
+        assert_eq!(job.warning, None, "missing warning key loads as None");
+        assert_eq!(job_warning(&restored, id), None);
+        assert_eq!(job.label, "a");
+        assert_eq!(job.state, JobState::Queued);
     }
 
     #[test]
@@ -3361,6 +3985,122 @@ mod tests {
         let mut runner = ExportRunner::new(config).with_effects(effects);
         runner.set_effects(Vec::new());
         assert!(runner.effects().is_empty());
+    }
+
+    #[test]
+    fn runner_loudnorm_default_false_setter_and_builder_store() {
+        // T1455, effects precedent: loudnorm lives on ExportRunner as
+        // a private field, not on ExportRunnerConfig (whose literals
+        // in export_dialog.rs keep compiling unchanged).
+        let config = ExportRunnerConfig::new(2, 1.0);
+        let mut runner = ExportRunner::new(config.clone());
+        assert!(!runner.loudnorm(), "default runner has loudnorm off");
+        assert_eq!(runner.config(), &config);
+
+        runner.set_loudnorm(true);
+        assert!(runner.loudnorm());
+        runner.set_loudnorm(false);
+        assert!(!runner.loudnorm(), "re-setting replaces");
+
+        let built = ExportRunner::new(config.clone()).with_loudnorm(true);
+        assert!(built.loudnorm());
+        assert_eq!(built.config(), &config);
+        assert!(built.effects().is_empty(), "loudnorm builder leaves effects alone");
+
+        // The two builders compose (both are plain field setters).
+        let both = ExportRunner::new(config)
+            .with_effects(vec![effect_state(25.0, 0.0, 0.0, 0.0)])
+            .with_loudnorm(true);
+        assert!(both.loudnorm());
+        assert_eq!(both.effects().len(), 1);
+    }
+
+    #[test]
+    fn runner_ctx_for_loudnorm_off_matches_pre_loudnorm_ctx() {
+        // T1455: a default runner's ctx is identical to the ctx
+        // execute() built before loudnorm existed -- the effects-aware
+        // ctx over the runner's wav/total_frames -- with no loudnorm
+        // (and no caption burn-in) key.
+        let s = settings("render/final.mp4");
+        let config = ExportRunnerConfig {
+            ffmpeg_program: OsString::from("ffmpeg"),
+            wav_path: Some(PathBuf::from("mix.wav")),
+            duration_sec: 1.0,
+            total_frames: 48,
+        };
+        let effects = vec![effect_state(25.0, 20.0, -30.0, 4.0)];
+        let runner = ExportRunner::new(config.clone()).with_effects(effects.clone());
+        let ctx = runner.runner_ctx_for(&s).expect("default runner ctx builds");
+        let expected = editor_core_ctx_for_settings_with_effects(
+            &s,
+            config.wav_path.as_deref(),
+            config.total_frames,
+            &effects,
+        );
+        assert_eq!(ctx, expected);
+        assert!(ctx.get("loudnorm").is_none(), "loudnorm off inserts no key: {ctx}");
+        assert!(ctx.get("captionBurnIn").is_none(), "{ctx}");
+        assert!(ctx.get("captionSidecarPath").is_none(), "{ctx}");
+    }
+
+    #[test]
+    fn runner_ctx_for_with_loudnorm_adds_only_the_loudnorm_key() {
+        // T1455: with_loudnorm(true) adds exactly `"loudnorm": true`
+        // to the pre-existing runner ctx -- wav/totalFrames/videoFilter
+        // preserved -- and editor-core's builder then emits the
+        // single-pass `-af loudnorm=...` pair ahead of `-c:a`.
+        let s = settings("render/final.mp4");
+        let config = ExportRunnerConfig {
+            ffmpeg_program: OsString::from("ffmpeg"),
+            wav_path: Some(PathBuf::from("mix.wav")),
+            duration_sec: 1.0,
+            total_frames: 48,
+        };
+        let effects = vec![effect_state(25.0, 20.0, -30.0, 4.0)];
+        let base = ExportRunner::new(config.clone()).with_effects(effects.clone());
+        let loud = base.clone().with_loudnorm(true);
+        let ctx = loud.runner_ctx_for(&s).expect("loudnorm runner ctx builds");
+        let mut expected = base.runner_ctx_for(&s).expect("base runner ctx builds");
+        expected["loudnorm"] = serde_json::json!(true);
+        assert_eq!(ctx, expected);
+        assert_eq!(ctx["loudnorm"], serde_json::json!(true));
+        assert_eq!(ctx["audioWavPath"], serde_json::json!("mix.wav"));
+        assert_eq!(ctx["totalFrames"], serde_json::json!(48));
+        assert!(ctx["videoFilter"].is_string(), "effects chain preserved: {ctx}");
+
+        // Downstream proof: the ctx builds an argv carrying the
+        // single-pass loudnorm filter (wav present, as required).
+        let args = build_editor_core_ffmpeg_args_for_ctx(&ctx)
+            .expect("editor-core accepts loudnorm runner ctx");
+        let a: Vec<String> = args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        assert!(
+            a.windows(2).any(|w| w[0] == "-af" && w[1] == "loudnorm=I=-16:TP=-1.5:LRA=11:linear=true"),
+            "{}",
+            a.join(" ")
+        );
+    }
+
+    #[test]
+    fn runner_ctx_for_loudnorm_without_wav_rejects_at_build_args() {
+        // T1455: the ctx composition itself never rejects loudnorm --
+        // the WAV requirement is editor-core build_args' verdict, and
+        // it surfaces (wrapped, via the existing `?` propagation)
+        // when the runner builds its argv.
+        let s = settings("render/final.mp4");
+        let runner = ExportRunner::new(ExportRunnerConfig::new(48, 1.0)).with_loudnorm(true);
+        let ctx = runner
+            .runner_ctx_for(&s)
+            .expect("loudnorm ctx builds even without a WAV");
+        assert_eq!(ctx["loudnorm"], serde_json::json!(true));
+        assert_eq!(ctx["audioWavPath"], serde_json::Value::Null);
+        let err = build_editor_core_ffmpeg_args_for_ctx(&ctx)
+            .expect_err("loudnorm without a WAV must be rejected at build_args");
+        assert!(err.contains("ctx.loudnorm"), "{err}");
+        assert!(err.contains("ctx.audioWavPath"), "{err}");
+        assert!(
+            err.starts_with("editor-core export_args rejected export settings: "),
+            "{err}"
+        );
     }
 
     #[test]

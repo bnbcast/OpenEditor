@@ -3085,7 +3085,10 @@ impl TranscriptPanelState {
 /// header returns the cue's (sanitized) start time (see
 /// [`TranscriptCueView::seek_target`] / [`TranscriptPanelState::click_cue`])
 /// without changing the word selection. Returns `None` when neither a
-/// word/cue click nor a match step happened this frame. The Transcribe button
+/// word/cue click nor a match step happened this frame. Two singleline
+/// fields above the Transcribe button edit the state's
+/// `whisper_model_path` / `whisper_language` (blank language = backend
+/// auto-detect; see the transcribe section below). The Transcribe button
 /// attempts a transcription through a freshly constructed
 /// [`crate::whisper_sidecar::WhisperSidecarBackend`] (seeded with the
 /// state's configured model, when any) and shows the resulting
@@ -3179,6 +3182,41 @@ pub fn render_transcript_panel(
     // `attempt_transcription` — never faked segments. (`with_model`
     // takes an `Into<PathBuf>`, not an `Option`, hence the `Some` arm;
     // `transcribe_request` also carries the same path on the request.)
+    //
+    // T1431: Whisper settings fields above the button.
+    // `whisper_model_path` / `whisper_language` are `Option<String>`s,
+    // which `TextEdit` cannot bind directly, so each gets a local
+    // `String` copy seeded from the field (`None` -> empty, shown as
+    // the hint) and pushed back through its setter only when the copy
+    // changed this frame — mirroring the search field's
+    // snapshot-then-compare binding above (`search_before`). The
+    // setters trim and map blank to `None` (model: backend picks its
+    // default; language: backend auto-detect), so a no-input frame
+    // leaves both fields untouched.
+    let whisper_model_path_before = state.whisper_model_path.clone().unwrap_or_default();
+    let mut whisper_model_path = whisper_model_path_before.clone();
+    ui.horizontal(|ui| {
+        ui.label("Whisper model:");
+        ui.add(
+            egui::TextEdit::singleline(&mut whisper_model_path)
+                .hint_text("Whisper model (ggml .bin)"),
+        );
+    });
+    if whisper_model_path != whisper_model_path_before {
+        state.set_whisper_model_path(Some(whisper_model_path));
+    }
+    let whisper_language_before = state.whisper_language.clone().unwrap_or_default();
+    let mut whisper_language = whisper_language_before.clone();
+    ui.horizontal(|ui| {
+        ui.label("Language:");
+        ui.add(
+            egui::TextEdit::singleline(&mut whisper_language)
+                .hint_text("Language (blank = auto)"),
+        );
+    });
+    if whisper_language != whisper_language_before {
+        state.set_whisper_language(Some(whisper_language));
+    }
     let mut transcribe_clicked = false;
     ui.horizontal(|ui| {
         if ui.button("Transcribe").clicked() {
@@ -5084,6 +5122,84 @@ mod tests {
             req,
             TranscribeRequest::new("a.wav", Some("en".to_string()), Some("m.bin".to_string()))
         );
+    }
+
+    #[test]
+    fn whisper_settings_default_none_and_request_maps_empty_to_none() {
+        // T1431: the panel fields pre-exist as `Option<String>` (`None`
+        // is the empty/default state, rendered as a blank TextEdit).
+        // Every constructor defaults both to `None`, and
+        // `transcribe_request` maps `None` (and any blank value) to
+        // `None` on the request, while non-empty trimmed values map
+        // to `Some` (`TranscribeRequest.language` / `.model_path`).
+        for state in [
+            TranscriptPanelState::default(),
+            TranscriptPanelState::new(vec![]),
+            TranscriptPanelState::from_model(&[]),
+        ] {
+            assert_eq!(state.whisper_model_path, None);
+            assert_eq!(state.whisper_language, None);
+            let req = state.transcribe_request("a.wav");
+            assert_eq!(req.model_path, None);
+            assert_eq!(req.language, None);
+        }
+
+        let mut state = TranscriptPanelState::new(vec![]);
+        // Setters trim; empty/blank input clears back to `None`.
+        state.set_whisper_model_path(Some("  models/ggml.bin ".to_string()));
+        state.set_whisper_model_path(Some(String::new()));
+        assert_eq!(state.whisper_model_path, None);
+        state.set_whisper_language(Some("".to_string()));
+        assert_eq!(state.whisper_language, None);
+        let req = state.transcribe_request("a.wav");
+        assert_eq!(req.model_path, None);
+        assert_eq!(req.language, None);
+
+        // Non-empty trimmed values become `Some` on the request.
+        state.set_whisper_model_path(Some(" models/ggml.bin ".to_string()));
+        state.set_whisper_language(Some(" de ".to_string()));
+        let req = state.transcribe_request("a.wav");
+        assert_eq!(req.model_path.as_deref(), Some("models/ggml.bin"));
+        assert_eq!(req.language.as_deref(), Some("de"));
+
+        // Direct field assignment is sanitized at request build too
+        // (`TranscribeRequest::new`), so a blank `Some(..)` maps to
+        // `None` and a padded value maps to its trimmed `Some`.
+        state.whisper_model_path = Some("   ".to_string());
+        state.whisper_language = Some(" en ".to_string());
+        let req = state.transcribe_request("a.wav");
+        assert_eq!(req.model_path, None);
+        assert_eq!(req.language.as_deref(), Some("en"));
+    }
+
+    #[test]
+    fn render_transcript_panel_whisper_fields_headless_smoke() {
+        // T1431 render smoke (logical): a no-input headless frame
+        // renders the two Whisper TextEdits above Transcribe without
+        // panicking, returns no seek, and leaves both settings
+        // untouched — the local copies are seeded from the fields and
+        // only pushed back through the setters on change, so mere
+        // rendering never re-trims or clears a stored value.
+        let ctx = egui::Context::default();
+        let mut state = TranscriptPanelState::new(search_fixture());
+        state.set_whisper_model_path(Some("models/ggml.bin".to_string()));
+        state.set_whisper_language(Some("de".to_string()));
+        let mut seek = Some(0.0);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                seek = render_transcript_panel(ui, &mut state);
+            });
+        });
+        assert_eq!(seek, None, "no click in a headless pass");
+        assert_eq!(
+            state.whisper_model_path.as_deref(),
+            Some("models/ggml.bin")
+        );
+        assert_eq!(state.whisper_language.as_deref(), Some("de"));
+        // The preserved settings still drive the request.
+        let req = state.transcribe_request("a.wav");
+        assert_eq!(req.model_path.as_deref(), Some("models/ggml.bin"));
+        assert_eq!(req.language.as_deref(), Some("de"));
     }
 
     #[test]

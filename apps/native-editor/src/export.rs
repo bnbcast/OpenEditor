@@ -74,9 +74,18 @@
 //! the P0 cuts-only video-only concat shape on top of those.
 //! [`export_specs_from_project`] (Phase 0) snapshots a typed
 //! [`model::Project`] into those specs plus the audio mixdown's
-//! [`crate::audio_mixdown::MixdownClip`]s. Nothing spawns them yet; a
-//! future integrator wires them into the compositing/export path (see
-//! their docs).
+//! [`crate::audio_mixdown::MixdownClip`]s. [`run_concat_stage`]
+//! (EXPORT-RUNNER-INTEGRATION-SPEC Phase 1, stage `'video'`) is the
+//! spawning runner for [`build_concat_export_args`],
+//! [`run_final_mux_stage`] (stage `'mux'`) is the spawning runner for
+//! [`build_final_mux_args`] (which stream-copies the stage-`'video'`
+//! intermediate and encodes the mixdown WAV to AAC into the output),
+//! and [`run_loudnorm_two_pass_stage`] (stage `'loudness'`,
+//! LOUDNORM-RUNNER-SPEC Phase 1) is the measure+apply runner that
+//! writes the normalized WAV the mux consumes; the other
+//! builders/extractor spawn nothing themselves, and a future
+//! integrator wires them into the compositing/export path (see their
+//! docs).
 //!
 //! Scope / limitations (no full pipeline is claimed here): [`run_export`]
 //! spawns ffmpeg, closes its stdin immediately, drains stderr to the
@@ -1567,9 +1576,8 @@ fn format_concat_sec(sec: f64) -> String {
 /// Errors (named, with the clip index where one applies): empty `clips`
 /// or empty `output`; an empty `source`; a non-finite or negative
 /// `in_sec`/`out_sec`/`timeline_start`; `out_sec <= in_sec`; or a zero
-/// `width`/`height`. Pure: no filesystem, process, or environment access,
-/// and nothing in this change spawns it (future wiring: spawn via
-/// [`ffmpeg_program`] + [`assembled_command`], verify with
+/// `width`/`height`. Pure: no filesystem, process, or environment access
+/// (spawn it via [`run_concat_stage`], which verifies the output with
 /// [`check_output_file`]).
 pub fn build_concat_export_args(
     clips: &[ExportClipSpec],
@@ -1668,6 +1676,336 @@ pub fn build_concat_export_args(
     }
     push(&mut args, output.as_os_str().to_os_string());
     Ok(args)
+}
+
+/// Run stage `'video'` of the native export pipeline
+/// (EXPORT-RUNNER-INTEGRATION-SPEC Phase 1, §3/§8): spawn `ffmpeg`
+/// with the exact [`build_concat_export_args`] argv for `clips` into
+/// `output`, and verify the result.
+///
+/// Error order and naming -- every `Err` from this function is
+/// prefixed `stage 'video': ` exactly once (spec §8), wrapping the
+/// underlying named error verbatim:
+///
+/// 1. `ffmpeg` is checked with `ffmpeg.exists()` **first** (mirroring
+///    the editor-core loudnorm runners), so a missing binary
+///    deterministically yields `stage 'video': ffmpeg not found:
+///    {path}` instead of a platform spawn-error string. Callers must
+///    therefore pass a path that exists (a bare `"ffmpeg"` resolved
+///    only via `PATH` fails this check).
+/// 2. The argv is built by [`build_concat_export_args`]; its `Err`
+///    (empty/invalid clips or output) propagates wrapped, before any
+///    spawn is attempted.
+/// 3. ffmpeg is spawned via `Command::output` with stdin nulled (so
+///    an overwrite prompt gets EOF instead of hanging on a terminal);
+///    a spawn failure maps to `stage 'video': failed to spawn ffmpeg
+///    program '{path}': {e}`.
+/// 4. A nonzero exit maps to `stage 'video': ffmpeg exited with
+///    {status}...` carrying the last 500 bytes of stderr via
+///    `editor_core::ffmpeg::stderr_tail` (empty stderr keeps the exit
+///    status alone, with `(no stderr output)`).
+/// 5. A zero exit is only `Ok(())` when [`check_output_file`] passes:
+///    `output` exists as a non-empty regular file, else that named
+///    error (which names the path) propagates wrapped.
+///
+/// Paths travel as `OsString` argv elements from the builder, so
+/// there is no UTF-8 constraint on them. This is a blocking spawn
+/// waited to completion via `Command::output`; it carries no
+/// cancellation token (the Phase-1 queue integration owns cancel
+/// polling, spec §7). No path through this function panics.
+pub fn run_concat_stage(
+    ffmpeg: &Path,
+    clips: &[ExportClipSpec],
+    output: &Path,
+) -> Result<(), String> {
+    if !ffmpeg.exists() {
+        return Err(format!(
+            "stage 'video': ffmpeg not found: {}",
+            ffmpeg.display()
+        ));
+    }
+    let args =
+        build_concat_export_args(clips, output).map_err(|e| format!("stage 'video': {e}"))?;
+    let spawned = assembled_command(ffmpeg.as_os_str(), &args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| {
+            format!(
+                "stage 'video': failed to spawn ffmpeg program '{}': {e}",
+                ffmpeg.display()
+            )
+        })?;
+    if !spawned.status.success() {
+        let stderr = String::from_utf8_lossy(&spawned.stderr).into_owned();
+        let tail = editor_core::ffmpeg::stderr_tail(&stderr, 500);
+        return Err(if tail.is_empty() {
+            format!(
+                "stage 'video': ffmpeg exited with {} (no stderr output)",
+                spawned.status
+            )
+        } else {
+            format!(
+                "stage 'video': ffmpeg exited with {}: {tail}",
+                spawned.status
+            )
+        });
+    }
+    check_output_file(output).map_err(|e| format!("stage 'video': {e}"))
+}
+
+/// Build the ffmpeg argv (without the program name) for the final mux
+/// stage of the native export pipeline
+/// (EXPORT-RUNNER-INTEGRATION-SPEC Phase 1, §3/§13.8): stream-copy the
+/// video from the stage `'video'` intermediate, optionally encode the
+/// mixdown WAV to AAC, and write `output`.
+///
+/// Exact shape with a WAV and an `.mp4` output:
+///
+/// ```text
+/// -y -protocol_whitelist file -i <video>
+///    -protocol_whitelist file -i <wav>
+///    -map 0:v:0 -map 1:a:0 -c:v copy -c:a aac -b:a 192k
+///    -movflags +faststart <output>
+/// ```
+///
+/// Without a WAV the second input and audio map disappear and `-an`
+/// drops audio instead:
+///
+/// ```text
+/// -y -protocol_whitelist file -i <video>
+///    -map 0:v:0 -c:v copy -an -movflags +faststart <output>
+/// ```
+///
+/// Notes:
+///
+/// - `-protocol_whitelist file` (T850 pattern, as in
+///   [`build_concat_export_args`]) precedes *every* `-i`: input options
+///   are per-input in ffmpeg, so one whitelist before the first `-i`
+///   would not cover the WAV input. The value is `file` only: both
+///   inputs are regular temp files and no stdin pipe carries media here.
+/// - The maps pin the first video stream (`0:v:0`) and, with a WAV, the
+///   first WAV audio stream (`1:a:0`); `-c:v copy` stream-copies the
+///   already-encoded video, so this stage never re-encodes picture.
+/// - Audio with a WAV is AAC (`-c:a aac`) at
+///   `settings.audio_bitrate_kbps`, clamped to `32..=512` kbps by
+///   `clamp_audio_bitrate_kbps` -- with one mux-specific default: a
+///   `0` bitrate emits `192k` (the `ExportSettings` default) instead of
+///   omitting `-b:a` as [`build_ffmpeg_args`] does at `0`. Without a
+///   WAV there is no audio map/codec/bitrate at all, just `-an`.
+/// - Container mirrors [`build_concat_export_args`]'s tail, keyed on
+///   the `output` extension (ASCII case-insensitive):
+///   a `.mkv` output emits an explicit `-f matroska` before the output
+///   and no `-movflags`; any other output is treated as MP4 -- muxer
+///   inferred from the path, `-movflags +faststart` emitted, no `-f`
+///   pair. `settings.format` is deliberately not consulted (a
+///   deviation from the spec's §12 "by `settings.format`" wording; the
+///   extension is what the concat tail keys on, and a caller targeting
+///   MKV must therefore name the output accordingly -- a `final.partial`
+///   scratch name always takes the MP4 tail).
+/// - No `-progress`/`-nostats` pair is emitted, matching the sibling
+///   stage builders ([`build_concat_export_args`] / the mixdown
+///   builders): [`run_final_mux_stage`] waits via `Command::output`
+///   and reports no per-stage progress (a deviation from the spec's
+///   §12 "`-progress` included from birth" wording).
+/// - Paths are copied verbatim as single `OsString` argv elements (no
+///   shell, no quoting), `output` is the last element, and only
+///   `settings.audio_bitrate_kbps` is read from `settings`.
+///
+/// Returns an **empty** `Vec` when `video` or `output` is empty, or
+/// `wav` is `Some` but empty: this infallible signature has no error
+/// channel, so the empty argv is the documented "nothing to run"
+/// sentinel (mirroring [`build_mixdown_args`]) -- a caller must check
+/// `is_empty()` and must not spawn it ([`run_final_mux_stage`] turns
+/// it into a named `Err`). Pure: no filesystem, process, or
+/// environment access.
+pub fn build_final_mux_args(
+    video: &Path,
+    wav: Option<&Path>,
+    output: &Path,
+    settings: &ExportSettings,
+) -> Vec<OsString> {
+    if video.as_os_str().is_empty()
+        || output.as_os_str().is_empty()
+        || wav.is_some_and(|wav| wav.as_os_str().is_empty())
+    {
+        return Vec::new();
+    }
+    let mut args: Vec<OsString> = Vec::new();
+    // Overwrite prompt safety, mirroring `build_concat_export_args`.
+    push(&mut args, "-y");
+    // T850/F1: repeated before each `-i` (per-input options), file
+    // inputs only.
+    push_pair(&mut args, "-protocol_whitelist", "file");
+    push_pair(&mut args, "-i", video.as_os_str().to_os_string());
+    if let Some(wav) = wav {
+        push_pair(&mut args, "-protocol_whitelist", "file");
+        push_pair(&mut args, "-i", wav.as_os_str().to_os_string());
+    }
+    push_pair(&mut args, "-map", "0:v:0");
+    if wav.is_some() {
+        push_pair(&mut args, "-map", "1:a:0");
+    }
+    push_pair(&mut args, "-c:v", "copy");
+    if wav.is_some() {
+        push_pair(&mut args, "-c:a", "aac");
+        // Mux-specific default: `0` reads as the 192 kbps
+        // `ExportSettings` default here (unlike `build_ffmpeg_args`,
+        // which omits `-b:a` at `0`); every other value takes the
+        // shared 32..=512 clamp.
+        let audio_bitrate_kbps = if settings.audio_bitrate_kbps == 0 {
+            192
+        } else {
+            clamp_audio_bitrate_kbps(settings.audio_bitrate_kbps)
+        };
+        push_pair(&mut args, "-b:a", format!("{audio_bitrate_kbps}k"));
+    } else {
+        push(&mut args, "-an");
+    }
+    // Container (mirror of `build_concat_export_args`'s tail, keyed on
+    // the output extension): MKV forces the `matroska` muxer and takes
+    // no MP4-only faststart; any other output is the MP4 case
+    // (inferred muxer + faststart).
+    let is_mkv = output
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mkv"));
+    if is_mkv {
+        push_pair(&mut args, "-f", "matroska");
+    } else {
+        push_pair(&mut args, "-movflags", "+faststart");
+    }
+    push(&mut args, output.as_os_str().to_os_string());
+    args
+}
+
+/// Run stage `'mux'` of the native export pipeline
+/// (EXPORT-RUNNER-INTEGRATION-SPEC Phase 1, §3/§8): spawn `ffmpeg`
+/// with the exact [`build_final_mux_args`] argv (video intermediate
+/// stream-copied, optional mixdown WAV encoded to AAC) into `output`,
+/// and verify the result.
+///
+/// Error order and naming -- every `Err` from this function is
+/// prefixed `stage 'mux': ` exactly once (spec §8), wrapping the
+/// underlying named error verbatim:
+///
+/// 1. `ffmpeg` is checked with `ffmpeg.exists()` **first** (mirroring
+///    [`run_concat_stage`]), so a missing binary deterministically
+///    yields `stage 'mux': ffmpeg not found: {path}` instead of a
+///    platform spawn-error string. Callers must therefore pass a path
+///    that exists (a bare `"ffmpeg"` resolved only via `PATH` fails
+///    this check).
+/// 2. The argv is built by [`build_final_mux_args`]; its empty
+///    "nothing to run" sentinel (empty `video`/`output`, or a present
+///    but empty `wav`) becomes a named `Err` here, before any spawn
+///    is attempted.
+/// 3. ffmpeg is spawned via `Command::output` with stdin nulled (so
+///    an overwrite prompt gets EOF instead of hanging on a terminal);
+///    a spawn failure maps to `stage 'mux': failed to spawn ffmpeg
+///    program '{path}': {e}`.
+/// 4. A nonzero exit maps to `stage 'mux': ffmpeg exited with
+///    {status}...` carrying the last 500 bytes of stderr via
+///    `editor_core::ffmpeg::stderr_tail` (empty stderr keeps the exit
+///    status alone, with `(no stderr output)`).
+/// 5. A zero exit is only `Ok(())` when [`check_output_file`] passes:
+///    `output` exists as a non-empty regular file, else that named
+///    error (which names the path) propagates wrapped.
+///
+/// Paths travel as `OsString` argv elements from the builder, so
+/// there is no UTF-8 constraint on them. This is a blocking spawn
+/// waited to completion via `Command::output`; it carries no
+/// cancellation token (the Phase-1 queue integration owns cancel
+/// polling, spec §7). No path through this function panics.
+pub fn run_final_mux_stage(
+    ffmpeg: &Path,
+    video: &Path,
+    wav: Option<&Path>,
+    output: &Path,
+    settings: &ExportSettings,
+) -> Result<(), String> {
+    if !ffmpeg.exists() {
+        return Err(format!(
+            "stage 'mux': ffmpeg not found: {}",
+            ffmpeg.display()
+        ));
+    }
+    let args = build_final_mux_args(video, wav, output, settings);
+    if args.is_empty() {
+        return Err(
+            "stage 'mux': video, wav (when present), and output must not be empty".to_string(),
+        );
+    }
+    let spawned = assembled_command(ffmpeg.as_os_str(), &args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| {
+            format!(
+                "stage 'mux': failed to spawn ffmpeg program '{}': {e}",
+                ffmpeg.display()
+            )
+        })?;
+    if !spawned.status.success() {
+        let stderr = String::from_utf8_lossy(&spawned.stderr).into_owned();
+        let tail = editor_core::ffmpeg::stderr_tail(&stderr, 500);
+        return Err(if tail.is_empty() {
+            format!(
+                "stage 'mux': ffmpeg exited with {} (no stderr output)",
+                spawned.status
+            )
+        } else {
+            format!(
+                "stage 'mux': ffmpeg exited with {}: {tail}",
+                spawned.status
+            )
+        });
+    }
+    check_output_file(output).map_err(|e| format!("stage 'mux': {e}"))
+}
+
+/// Run stage `'loudness'` of the native export pipeline
+/// (LOUDNORM-RUNNER-SPEC Phase 1, §2.3/§6.4/§8): the direct
+/// two-pass loudnorm stage between the mixdown and video/mux stages.
+///
+/// Pass 1 measures `wav_in` via
+/// `editor_core::audio_probe::measure_loudnorm`; pass 2 applies the
+/// measured values via
+/// `editor_core::audio_probe::apply_loudnorm_to_wav`, writing the
+/// pinned 48 kHz `pcm_s16le` WAV `wav_out` that the mux stage then
+/// consumes in place of the raw mixdown. On success `wav_out` exists
+/// as a non-empty file (the editor-core apply runner verifies that).
+///
+/// Error naming -- every `Err` is prefixed `stage 'loudness': `
+/// exactly once (spec §6.4/§8), wrapping the editor-core runner's
+/// already-named error verbatim:
+///
+/// - measure failure: `stage 'loudness': measure failed: {e}`
+/// - apply failure: `stage 'loudness': apply failed: {e}`
+///
+/// There is deliberately **no** duplicate `ffmpeg.exists()` pre-check
+/// here (unlike [`run_final_mux_stage`]): both editor-core runners
+/// already perform that check with their named
+/// `ffmpeg not found: {path}` error, which the wrapper above carries.
+/// The caller must therefore pass a **resolved, existing** ffmpeg
+/// path: a bare `"ffmpeg"` fails the runners' `exists()` check even
+/// when it is on `PATH` (spec §6.3 gate) -- resolving the program to
+/// a path is the calling app's job before invoking this stage.
+/// Non-UTF-8 `wav_in`/`wav_out` are likewise rejected pre-spawn by
+/// the editor-core runners and surface wrapped as above.
+///
+/// Both passes are blocking editor-core spawns with no cancellation
+/// token or progress callback in this signature (spec §6.4: between-
+/// pass cancel checks belong to the queue integration that owns a
+/// cancel flag); a cancel landing mid-pass can only take effect
+/// after that audio-only pass returns. No path through this function
+/// panics.
+pub fn run_loudnorm_two_pass_stage(
+    ffmpeg: &Path,
+    wav_in: &Path,
+    wav_out: &Path,
+) -> Result<(), String> {
+    let measured = editor_core::audio_probe::measure_loudnorm(ffmpeg, wav_in)
+        .map_err(|e| format!("stage 'loudness': measure failed: {e}"))?;
+    editor_core::audio_probe::apply_loudnorm_to_wav(ffmpeg, wav_in, wav_out, &measured)
+        .map_err(|e| format!("stage 'loudness': apply failed: {e}"))
 }
 
 /// Whether a [`model::Transform`] is the identity (no-op) transform the
@@ -4835,6 +5173,447 @@ mod tests {
         assert!(err.contains("clips[0]") && err.contains("height"), "{err}");
     }
 
+    // --- stage runner: run_concat_stage (Phase 1, stage 'video') -------
+    //
+    // No real ffmpeg is spawned in these tests: the missing-binary
+    // path fails the exists-check, the directory path passes it but
+    // fails to spawn, and the invalid-clips path fails in the builder
+    // before either.
+
+    /// A path under the temp dir that does not exist, unique per
+    /// process so parallel test runs cannot collide with a real file.
+    fn concat_stage_missing_ffmpeg_path() -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "openreel-t1441-missing-ffmpeg-{}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn run_concat_stage_missing_ffmpeg_is_stage_named_not_found() {
+        let ffmpeg = concat_stage_missing_ffmpeg_path();
+        let _ = std::fs::remove_file(&ffmpeg);
+        let clips = [concat_clip("a.mp4", 0.0, 2.0, 0.0, 1920, 1080)];
+        let err = run_concat_stage(&ffmpeg, &clips, Path::new("joined.mp4"))
+            .expect_err("missing ffmpeg must be rejected");
+        assert_eq!(
+            err,
+            format!("stage 'video': ffmpeg not found: {}", ffmpeg.display())
+        );
+        // The exists-check runs FIRST: even an empty clip list (which
+        // the builder would reject) still reports the missing binary.
+        let err = run_concat_stage(&ffmpeg, &[], Path::new("joined.mp4"))
+            .expect_err("missing ffmpeg must be rejected before the builder runs");
+        assert_eq!(
+            err,
+            format!("stage 'video': ffmpeg not found: {}", ffmpeg.display())
+        );
+    }
+
+    #[test]
+    fn run_concat_stage_directory_as_ffmpeg_is_spawn_err() {
+        // The temp dir exists, so the exists-check passes and the
+        // failure must come from the spawn itself.
+        let dir = std::env::temp_dir();
+        let clips = [concat_clip("a.mp4", 0.0, 2.0, 0.0, 1920, 1080)];
+        let err = run_concat_stage(&dir, &clips, Path::new("joined.mp4"))
+            .expect_err("a directory cannot be spawned as ffmpeg");
+        assert!(err.contains("stage 'video'"), "{err}");
+        assert!(
+            err.contains("failed to spawn ffmpeg program"),
+            "{err}"
+        );
+        assert!(err.contains(&dir.display().to_string()), "{err}");
+    }
+
+    #[test]
+    fn run_concat_stage_invalid_clips_fail_before_spawn() {
+        // Empty clips: the builder's Err propagates wrapped in the
+        // stage prefix -- even though "." used as ffmpeg here exists
+        // (passes the exists-check) but would fail to spawn if
+        // reached, so the builder-named error proves validation
+        // happened before any spawn was attempted.
+        let err =
+            run_concat_stage(Path::new("."), &[], Path::new("joined.mp4"))
+                .expect_err("empty clips must be rejected by the builder");
+        assert!(err.contains("stage 'video'"), "{err}");
+        assert!(err.contains("clips must not be empty"), "{err}");
+        assert!(!err.contains("ffmpeg not found"), "{err}");
+        assert!(!err.contains("failed to spawn"), "{err}");
+    }
+
+    // --- final mux: build_final_mux_args / run_final_mux_stage -------
+    // (Phase 1, stage 'mux', spec §3/§8/§13.8) -------------------------
+    //
+    // No real ffmpeg is spawned in these tests: the missing-binary
+    // path fails the exists-check, the directory path passes it but
+    // fails to spawn, and the empty-paths path fails in the builder
+    // sentinel before either.
+
+    #[test]
+    fn build_final_mux_args_exact_golden_wav_mp4() {
+        let args = build_final_mux_args(
+            Path::new("video.mp4"),
+            Some(Path::new("mixdown.wav")),
+            Path::new("final.mp4"),
+            &settings(),
+        );
+        let a = str_args(&args);
+        // Golden argv (spec §13.8): stream-copied video, WAV encoded
+        // to AAC at the settings bitrate (192k here), MP4 faststart,
+        // one whitelist pair per `-i`, output last.
+        let expected: Vec<String> = [
+            "-y",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+            "video.mp4",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+            "mixdown.wav",
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-movflags",
+            "+faststart",
+            "final.mp4",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(a, expected);
+    }
+
+    #[test]
+    fn build_final_mux_args_exact_golden_no_wav_mp4() {
+        let args = build_final_mux_args(
+            Path::new("video.mp4"),
+            None,
+            Path::new("final.mp4"),
+            &settings(),
+        );
+        let a = str_args(&args);
+        // Golden argv without a WAV: no second input, no audio map,
+        // and `-an` where the AAC pair would be (spec §13.8: the
+        // no-WAV variant omits the audio map).
+        let expected: Vec<String> = [
+            "-y",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+            "video.mp4",
+            "-map",
+            "0:v:0",
+            "-c:v",
+            "copy",
+            "-an",
+            "-movflags",
+            "+faststart",
+            "final.mp4",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(a, expected);
+        assert!(!pair(&a, "-map", "1:a:0"), "{}", a.join(" "));
+        assert!(!a.iter().any(|x| x == "-c:a"), "{}", a.join(" "));
+        assert!(!a.iter().any(|x| x == "-b:a"), "{}", a.join(" "));
+        assert!(!a.iter().any(|x| x == "aac"), "{}", a.join(" "));
+    }
+
+    #[test]
+    fn build_final_mux_args_mkv_emits_matroska_without_faststart() {
+        // `.mkv` and `.MKV` alike: explicit matroska muxer before the
+        // output, no MP4-only faststart anywhere, and the audio tail
+        // (AAC at the settings bitrate) unchanged.
+        for output in ["final.mkv", "final.MKV"] {
+            let args = build_final_mux_args(
+                Path::new("video.mp4"),
+                Some(Path::new("mixdown.wav")),
+                Path::new(output),
+                &settings(),
+            );
+            let a = str_args(&args);
+            assert!(pair(&a, "-f", "matroska"), "{output}: {}", a.join(" "));
+            assert_eq!(a.iter().filter(|arg| arg.as_str() == "-f").count(), 1);
+            let f_pos = a.iter().position(|arg| arg == "-f").expect("-f present");
+            assert!(
+                f_pos + 1 < a.len() - 1,
+                "{output}: matroska pair must precede output: {}",
+                a.join(" ")
+            );
+            assert_eq!(a.last().map(String::as_str), Some(output));
+            assert!(!a.iter().any(|x| x == "-movflags"), "{output}: {}", a.join(" "));
+            assert!(!a.iter().any(|x| x == "+faststart"), "{output}: {}", a.join(" "));
+            assert!(pair(&a, "-c:v", "copy"), "{output}: {}", a.join(" "));
+            assert!(pair(&a, "-map", "1:a:0"), "{output}: {}", a.join(" "));
+            assert!(pair(&a, "-c:a", "aac"), "{output}: {}", a.join(" "));
+            assert!(pair(&a, "-b:a", "192k"), "{output}: {}", a.join(" "));
+        }
+
+        // `.MP4` (any case) is the inferred-MP4 case: faststart, no `-f`.
+        let args = build_final_mux_args(
+            Path::new("video.mp4"),
+            None,
+            Path::new("final.MP4"),
+            &settings(),
+        );
+        let a = str_args(&args);
+        assert!(pair(&a, "-movflags", "+faststart"), "{}", a.join(" "));
+        assert!(!a.iter().any(|x| x == "-f"), "{}", a.join(" "));
+        assert_eq!(a.last().map(String::as_str), Some("final.MP4"));
+    }
+
+    #[test]
+    fn build_final_mux_args_container_keyed_on_extension_not_settings_format() {
+        // The container tail mirrors `build_concat_export_args`: the
+        // OUTPUT extension decides, so `settings.format` never
+        // overrides it in either direction (the documented deviation
+        // from the spec's §12 "by `settings.format`" wording).
+        let mut s = settings();
+        s.format = ExportFormat::Mkv;
+        let args = build_final_mux_args(
+            Path::new("video.mp4"),
+            Some(Path::new("mixdown.wav")),
+            Path::new("final.mp4"),
+            &s,
+        );
+        let a = str_args(&args);
+        assert!(pair(&a, "-movflags", "+faststart"), "{}", a.join(" "));
+        assert!(!pair(&a, "-f", "matroska"), "{}", a.join(" "));
+
+        s.format = ExportFormat::Mp4;
+        let args = build_final_mux_args(
+            Path::new("video.mp4"),
+            Some(Path::new("mixdown.wav")),
+            Path::new("final.mkv"),
+            &s,
+        );
+        let a = str_args(&args);
+        assert!(pair(&a, "-f", "matroska"), "{}", a.join(" "));
+        assert!(!a.iter().any(|x| x == "-movflags"), "{}", a.join(" "));
+    }
+
+    #[test]
+    fn final_mux_audio_bitrate_zero_defaults_to_192_and_clamps_32_to_512() {
+        // `0` is the mux-specific default (192k, the `ExportSettings`
+        // default) -- unlike `build_ffmpeg_args`, which omits `-b:a`
+        // at `0`; every other value takes the shared 32..=512 clamp.
+        let mut s = settings();
+        for (kbps, expected) in [
+            (0u32, "192k"),
+            (1, "32k"),
+            (31, "32k"),
+            (32, "32k"),
+            (128, "128k"),
+            (192, "192k"),
+            (512, "512k"),
+            (1000, "512k"),
+            (u32::MAX, "512k"),
+        ] {
+            s.audio_bitrate_kbps = kbps;
+            let args = build_final_mux_args(
+                Path::new("video.mp4"),
+                Some(Path::new("mixdown.wav")),
+                Path::new("final.mp4"),
+                &s,
+            );
+            let a = str_args(&args);
+            assert!(
+                pair(&a, "-b:a", expected),
+                "kbps={kbps}: expected -b:a {expected}: {}",
+                a.join(" ")
+            );
+        }
+    }
+
+    #[test]
+    fn build_final_mux_args_empty_paths_return_empty_sentinel() {
+        // The documented "nothing to run" sentinel: a caller must not
+        // spawn the empty argv (`run_final_mux_stage` Errs instead).
+        assert!(
+            build_final_mux_args(Path::new(""), None, Path::new("final.mp4"), &settings())
+                .is_empty()
+        );
+        assert!(
+            build_final_mux_args(Path::new("video.mp4"), None, Path::new(""), &settings())
+                .is_empty()
+        );
+        assert!(
+            build_final_mux_args(
+                Path::new("video.mp4"),
+                Some(Path::new("")),
+                Path::new("final.mp4"),
+                &settings(),
+            )
+            .is_empty()
+        );
+        assert!(
+            !build_final_mux_args(
+                Path::new("video.mp4"),
+                None,
+                Path::new("final.mp4"),
+                &settings(),
+            )
+            .is_empty()
+        );
+    }
+
+    /// A path under the temp dir that does not exist, unique per
+    /// process so parallel test runs cannot collide with a real file.
+    fn final_mux_stage_missing_ffmpeg_path() -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "openreel-t1442-missing-ffmpeg-{}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn run_final_mux_stage_missing_ffmpeg_is_stage_named_not_found() {
+        let ffmpeg = final_mux_stage_missing_ffmpeg_path();
+        let _ = std::fs::remove_file(&ffmpeg);
+        let err = run_final_mux_stage(
+            &ffmpeg,
+            Path::new("video.mp4"),
+            Some(Path::new("mixdown.wav")),
+            Path::new("final.mp4"),
+            &settings(),
+        )
+        .expect_err("missing ffmpeg must be rejected");
+        assert_eq!(
+            err,
+            format!("stage 'mux': ffmpeg not found: {}", ffmpeg.display())
+        );
+        // The exists-check runs FIRST (mirroring `run_concat_stage`):
+        // even an empty video path (which the builder would reject)
+        // still reports the missing binary.
+        let err = run_final_mux_stage(
+            &ffmpeg,
+            Path::new(""),
+            None,
+            Path::new("final.mp4"),
+            &settings(),
+        )
+        .expect_err("missing ffmpeg must be rejected before the builder runs");
+        assert_eq!(
+            err,
+            format!("stage 'mux': ffmpeg not found: {}", ffmpeg.display())
+        );
+    }
+
+    #[test]
+    fn run_final_mux_stage_directory_as_ffmpeg_is_spawn_err() {
+        // The temp dir exists, so the exists-check passes and the
+        // failure must come from the spawn itself.
+        let dir = std::env::temp_dir();
+        let err = run_final_mux_stage(
+            &dir,
+            Path::new("video.mp4"),
+            Some(Path::new("mixdown.wav")),
+            Path::new("final.mp4"),
+            &settings(),
+        )
+        .expect_err("a directory cannot be spawned as ffmpeg");
+        assert!(err.contains("stage 'mux'"), "{err}");
+        assert!(
+            err.contains("failed to spawn ffmpeg program"),
+            "{err}"
+        );
+        assert!(err.contains(&dir.display().to_string()), "{err}");
+    }
+
+    #[test]
+    fn run_final_mux_stage_empty_paths_fail_before_spawn() {
+        // Empty video path: the builder's empty sentinel becomes a
+        // stage-named Err -- even though "." used as ffmpeg here
+        // exists (passes the exists-check) but would fail to spawn if
+        // reached, so the named error proves validation happened
+        // before any spawn was attempted.
+        let err = run_final_mux_stage(
+            Path::new("."),
+            Path::new(""),
+            None,
+            Path::new("final.mp4"),
+            &settings(),
+        )
+        .expect_err("empty video path must be rejected by the builder");
+        assert!(err.contains("stage 'mux'"), "{err}");
+        assert!(err.contains("must not be empty"), "{err}");
+        assert!(!err.contains("ffmpeg not found"), "{err}");
+        assert!(!err.contains("failed to spawn"), "{err}");
+    }
+
+    // --- loudness: run_loudnorm_two_pass_stage ------------------------
+    // (LOUDNORM-RUNNER-SPEC Phase 1, stage 'loudness', §2.3/§6.4/§8) --
+    //
+    // Error-path only, like the sibling stage tests above: no real
+    // ffmpeg is guaranteed in CI native tests, so both cases fail in
+    // the measure pass (missing binary fails the editor-core runner's
+    // `exists()` check; a directory passes it but fails to spawn)
+    // before the apply pass could be reached. The apply-failed
+    // wrapping uses the identical `map_err` pattern and its underlying
+    // editor-core errors are covered by that crate's runner tests.
+
+    /// A path under the temp dir that does not exist, unique per
+    /// process so parallel test runs cannot collide with a real file.
+    fn loudness_stage_missing_ffmpeg_path() -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "openreel-t1476-missing-ffmpeg-{}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn run_loudnorm_two_pass_stage_missing_ffmpeg_is_measure_err_stage_named() {
+        let ffmpeg = loudness_stage_missing_ffmpeg_path();
+        let _ = std::fs::remove_file(&ffmpeg);
+        let err = run_loudnorm_two_pass_stage(
+            &ffmpeg,
+            Path::new("mixdown.wav"),
+            Path::new("loudnorm.wav"),
+        )
+        .expect_err("missing ffmpeg must be rejected by the measure pass");
+        // The editor-core runner's named not-found error, wrapped
+        // exactly once with the stage prefix -- no duplicate
+        // exists-check lives in the stage fn itself.
+        assert_eq!(
+            err,
+            format!(
+                "stage 'loudness': measure failed: ffmpeg not found: {}",
+                ffmpeg.display()
+            )
+        );
+        assert!(!err.contains("apply failed"), "{err}");
+    }
+
+    #[test]
+    fn run_loudnorm_two_pass_stage_directory_as_ffmpeg_is_measure_spawn_err_stage_named() {
+        // The temp dir exists, so the runner's exists-check passes and
+        // the failure must come from the measure spawn itself.
+        let dir = std::env::temp_dir();
+        let err = run_loudnorm_two_pass_stage(
+            &dir,
+            Path::new("mixdown.wav"),
+            Path::new("loudnorm.wav"),
+        )
+        .expect_err("a directory cannot be spawned as ffmpeg");
+        assert!(
+            err.contains("stage 'loudness': measure failed:"),
+            "{err}"
+        );
+        assert!(err.contains("failed to run ffmpeg"), "{err}");
+        assert!(err.contains(&dir.display().to_string()), "{err}");
+        assert!(!err.contains("apply failed"), "{err}");
+    }
+
     // --- extractor: export_specs_from_project (Phase 0, spec §4/§13) --
     //
     // Fixtures follow the minimal-Project serde pattern in
@@ -4927,31 +5706,7 @@ mod tests {
 
     #[test]
     fn export_specs_two_contiguous_cuts_exact_mapping_sort_and_audio() {
-        let mut clip_b = export_spec_fx_clip("clip-b", "m-b", "v1", 2.5, 1.5, 1.0);
-        clip_b["transform"]["position"] = serde_json::json!({"x": 0, "y": 0});
-        clip_b["transform"]["anchor"] = serde_json::json!({"x": 0, "y": 0});
-        let clip_a = export_spec_fx_clip("clip-a", "m-a", "v1", 0.0, 2.5, 0.5);
-        let video_track = export_spec_fx_track("v1", "video", vec![clip_b, clip_a]);
-        let mut clip_au = export_spec_fx_clip("clip-au", "m-au", "a1", 0.0, 4.0, 0.0);
-        clip_au["volume"] = serde_json::json!(0.8);
-        let mut audio_track = export_spec_fx_track("a1", "audio", vec![clip_au]);
-        audio_track["audioRack"] =
-            serde_json::json!({"effects": [], "volume": 0.5, "pan": 0.0});
-        let value = serde_json::json!({
-            "id": "p-extract",
-            "name": "Extract Project",
-            "createdAt": 0,
-            "modifiedAt": 0,
-            "settings": {"width": 1920, "height": 1080, "frameRate": 30.0,
-                         "sampleRate": 48000, "channels": 2},
-            "mediaLibrary": {"items": []},
-            "timeline": {
-                "tracks": [video_track, audio_track],
-                "duration": 6.0,
-                "masterAudioRack": {"effects": [], "volume": 0.5, "pan": 0.0}
-            }
-        });
-        let mut project = export_spec_fx_parse(value);
+        let mut project = export_spec_fx_parse(export_spec_fx_base());
 
         let (video, audio, duration) =
             export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)

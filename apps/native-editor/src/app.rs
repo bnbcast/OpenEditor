@@ -1230,8 +1230,9 @@ impl NativeEditorApp {
             },
             crate::autosave::DEFAULT_INTERVAL_SEC * 1000,
         );
-        handle.set_enabled(self.settings.autosave);
-        self.autosave_enabled_applied = Some(self.settings.autosave);
+        let enabled = self.settings.autosave;
+        handle.set_enabled(enabled);
+        self.autosave_enabled_applied = Some(enabled);
         self.autosave_worker = Some(handle);
         self.autosave_snapshot = Some(slot);
         self.autosave_path = Some(path);
@@ -1790,9 +1791,9 @@ impl NativeEditorApp {
     /// Markers panel (T757): toggled window hosting
     /// `render_markers_panel`, seeded from the project's markers.
     /// A clicked marker seeks the transport (clamped by the panel
-    /// to the timeline duration). Edits are in-memory panel state
-    /// (not written back on save — same `to_model` id caveat as
-    /// captions, TODO).
+    /// to the timeline duration). Edits write back via
+    /// `apply_markers_to_project` (snapshot-compare, T1248 §2 — markers
+    /// has no `take_changed`), BEFORE `mark_dirty()` (§0.2).
     fn markers_window(&mut self, ctx: &egui::Context) {
         if !self.markers_open {
             return;
@@ -1815,6 +1816,29 @@ impl NativeEditorApp {
         self.markers_open = open;
         if let Some(sec) = seek_target {
             self.transport.seek_clamped(sec);
+        }
+        // T1248 §2.3 snapshot method: compare the panel vec against the
+        // last written-back snapshot (`markers_last_snapshot`, seeded in
+        // `rebuild_from_project`). Apply BEFORE `mark_dirty()` (§0.2);
+        // consume the snapshot either way so the §0.4 status does not
+        // repeat every frame with no typed project.
+        let current = self.markers_panel.markers.clone();
+        if current != self.markers_last_snapshot {
+            self.markers_last_snapshot = current.clone();
+            let applied = {
+                if let Some(f) = self.project_file.as_mut() {
+                    crate::markers::apply_markers_to_project(&mut f.project, &current);
+                    true
+                } else {
+                    false
+                }
+            };
+            if applied {
+                self.mark_dirty();
+            } else {
+                self.status_line =
+                    "Marker edits cannot be saved: no typed project open".to_string();
+            }
         }
     }
 
@@ -1910,27 +1934,222 @@ impl NativeEditorApp {
     }
 
     /// Collaboration presence panel (T757): toggled window hosting
-    /// `show_presence_panel`. Presence is the module's stub state
-    /// (connect toggle with no server configured unless the user
-    /// types one; no transport/`CollabSession` wired yet — TODO).
+    /// `show_presence_panel` over `collab_session.state` (T1263 §A5).
+    /// The panel's button still drives the stub `toggle_connect()` on
+    /// that state; this fn snapshots connected/URL/error before the
+    /// render and reconciles the stub transitions into real transport
+    /// connect/disconnect afterwards (`collab_after_panel`). Closing
+    /// the window does NOT disconnect (session lives in app state).
     fn collab_window(&mut self, ctx: &egui::Context) {
         if !self.collab_open {
             return;
         }
+        let was_connected = self.collab_session.state.connected;
+        let was_url = self.collab_session.state.server_url.clone();
+        let was_error = self.collab_session.state.error.clone();
         let mut open = self.collab_open;
         egui::Window::new(self.i18n.t("Collaboration", &[]))
             .id(egui::Id::new("openeditor.collaboration"))
             .open(&mut open)
             .show(ctx, |ui| {
-                crate::collab::show_presence_panel(ui, &mut self.collab_state);
+                crate::collab::show_presence_panel(ui, &mut self.collab_session.state);
             });
         self.collab_open = open;
+        self.collab_after_panel(was_connected, was_url, was_error);
+    }
+
+    /// Reconcile one frame of stub-panel transitions into the real
+    /// session (T1263 §A5; ctx-free so blank-harness tests can drive
+    /// it). The stub toggle is deterministic (`false→true` only with a
+    /// URL, `true→false` on click or URL-clear), so transitions are
+    /// unambiguous. Deviation from the spec snippet: a fresh stub
+    /// error (e.g. Connect with no URL records
+    /// `CLOUD_NOT_CONFIGURED` while staying disconnected) is surfaced
+    /// on `status_line` here — `poll_collab`'s before-pump snapshot
+    /// next frame would miss it (the error already exists by then).
+    fn collab_after_panel(
+        &mut self,
+        was_connected: bool,
+        was_url: Option<String>,
+        was_error: Option<String>,
+    ) {
+        let now_connected = self.collab_session.state.connected;
+        let now_url = self.collab_session.state.server_url.clone();
+        if was_connected && !now_connected {
+            // Panel Disconnect click, or URL field cleared
+            // (`set_server_url(None)` drops `connected`).
+            self.collab_disconnect(true);
+        } else if !was_connected && now_connected {
+            // Stub toggle just flipped fake-connected ⇒ Connect pressed.
+            self.collab_connect();
+        } else if was_connected && now_connected && now_url != was_url && now_url.is_some() {
+            // URL edited mid-session: leave old room, join the new one.
+            self.collab_disconnect(false);
+            self.collab_connect();
+        } else if !self.collab_active
+            && was_error != self.collab_session.state.error
+        {
+            // Fresh stub error with no transition above (no-URL Connect).
+            if let Some(error) = self.collab_session.state.error.clone() {
+                self.status_line = format!("Collaboration: {error}");
+            }
+        }
+        // !was && !now with no new error: no click, nothing to do.
+    }
+
+    /// Hello identity from the session's self participant (T1263 §A4).
+    /// Key stays blank in P0 wiring (no invite-key source exists in the
+    /// app): a keyed room answers forbidden/4403 and the error surfaces
+    /// honestly instead of a fake join.
+    fn collab_identity(&self) -> crate::collab::CollabIdentity {
+        let me = self
+            .collab_session
+            .state
+            .self_participant()
+            .cloned()
+            .unwrap_or_else(|| {
+                crate::collab::Participant::with_default_color("Unknown", true)
+            });
+        crate::collab::CollabIdentity::new(
+            &self.collab_client_id,
+            "",
+            &me.name,
+            &me.color,
+        )
+    }
+
+    /// Start a real WebSocket session to the panel's server URL
+    /// (T1263 §A5). Fresh transport per connect with identity preset
+    /// pre-connect (dropping the old boxed transport disconnects its
+    /// worker). A bare origin (no path after the authority) gets an
+    /// honest full-room-URL message instead of the transport's
+    /// misleading `NotConfigured` ("cloud not configured"). Never
+    /// feeds `welcome.seq` back as `lastSeq` — the transport owns seq
+    /// handling (`hello_frame` always sends `lastSeq:null`, §A9.4).
+    fn collab_connect(&mut self) {
+        let Some(url) = self.collab_session.state.server_url.clone() else {
+            self.collab_session.state.connected = false;
+            self.status_line =
+                format!("Collaboration: {}", crate::collab::CLOUD_NOT_CONFIGURED);
+            return;
+        };
+        let after_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or("");
+        if !after_scheme.contains('/') {
+            self.collab_session.state.connected = false;
+            self.status_line = "Collaboration needs a full room URL \
+                ending /v1/collab/rooms/<room>/ws"
+                .to_string();
+            return;
+        }
+        if self.collab_session.state.self_participant().is_none() {
+            self.collab_session.state.add_participant(
+                crate::collab::Participant::with_default_color("Unknown", true),
+            );
+        }
+        let identity = self.collab_identity();
+        self.collab_session.transport = Box::new(
+            crate::collab::WebSocketTransport::new().with_identity(identity),
+        );
+        match self.collab_session.connect(&url) {
+            Ok(()) => {
+                self.collab_active = true;
+                self.collab_last_presence_at = None;
+                // Not "connected" yet: worker flips live only on welcome.
+                self.status_line = "Collaboration connecting…".to_string();
+            }
+            Err(error) => {
+                self.collab_active = false;
+                self.status_line = format!("Collaboration: {error}");
+            }
+        }
+    }
+
+    /// Disconnect the collab session (T1263 §A5/A8): transport down,
+    /// remote participants dropped by the session, `collab_active`
+    /// cleared. Self participant + URL are kept (session semantics).
+    fn collab_disconnect(&mut self, announce: bool) {
+        self.collab_session.disconnect();
+        self.collab_active = false;
+        self.collab_last_presence_at = None;
+        if announce {
+            self.status_line = "Collaboration disconnected".to_string();
+        }
+    }
+
+    /// Per-frame collab drain (T1263 §A6) — in `update()` beside
+    /// `poll_waveform`, NOT inside `collab_window` (a closed window
+    /// must not freeze peer/error updates). `pump()` applies events
+    /// into `session.state` and re-syncs `connected`.
+    fn poll_collab(&mut self, ctx: &egui::Context) {
+        let had_error = self.collab_session.state.error.is_some();
+        let was_connected = self.collab_session.state.connected;
+        let _events = self.collab_session.pump();
+
+        // Sticky-error integrator duty (§A9.6): a later success
+        // (welcome arrived) clears the recorded error once.
+        if !was_connected && self.collab_session.state.connected {
+            self.collab_session.state.error = None;
+            if self.collab_active {
+                self.status_line = "Collaboration connected".to_string();
+            }
+        }
+        // Surface each *new* async error exactly once on the status line
+        // (the panel also shows it in red when open). Pre-existing
+        // errors were already surfaced by `collab_after_panel`/connect.
+        if !had_error {
+            if let Some(error) = self.collab_session.state.error.clone() {
+                self.status_line = format!("Collaboration: {error}");
+            }
+        }
+        // Terminal failure: worker exited (handshake refused, 4403/4409,
+        // socket loss — P1 is single-attempt, no auto-reconnect).
+        if self.collab_active
+            && !self.collab_session.is_connected()
+            && self.collab_session.state.error.is_some()
+        {
+            self.collab_active = false;
+        }
+
+        self.collab_presence_tick();
+        if self.collab_active {
+            // While connecting/live, keep frames coming even when idle
+            // (paused playhead, closed panel) so welcome/errors land.
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+    }
+
+    /// Presence push at the canonical playhead (T1263 §A7): 100 ms
+    /// trailing throttle + dedupe-by-gate, seek (≥1 s jump) bypasses.
+    /// Selection is deliberately not sent: `PresenceUpdate` has no
+    /// selection field and `selected_clip` is a timeline index, not a
+    /// stable clip id (§A7/A9.1). Reads last frame's playhead — fine at
+    /// 100 ms cadence.
+    fn collab_presence_tick(&mut self) {
+        if !self.collab_active || !self.collab_session.is_connected() {
+            return;
+        }
+        let playhead = self.transport.playhead_sec;
+        let seek = (playhead - self.collab_last_sent_playhead).abs() >= 1.0;
+        let due = self
+            .collab_last_presence_at
+            .map_or(true, |t| t.elapsed() >= COLLAB_PRESENCE_MIN_INTERVAL);
+        if seek || due {
+            self.collab_session
+                .sync_from_state_with_playhead(playhead);
+            self.collab_last_sent_playhead = playhead;
+            self.collab_last_presence_at = Some(Instant::now());
+        }
     }
 
     /// Share panel (T757): toggled window hosting `show_share_panel`
     /// for the typed project's id (empty when no project is loaded,
-    /// which disables Generate in the panel). Links use the module's
-    /// default placeholder builder; a real upload closure is TODO.
+    /// which disables Generate in the panel). The panel's Generate
+    /// remains the local placeholder builder, untouched (T1263 §B5);
+    /// the real cloud path is the app-side "Upload exported file…"
+    /// button above it (rfd picker mirroring the media-pool closure in
+    /// `editor_ui`, extensions mirroring the worker/server MIME map).
+    /// Results drain in `poll_share_upload` (`update()`), so they land
+    /// even with this window closed.
     fn share_window(&mut self, ctx: &egui::Context) {
         if !self.share_open {
             return;
@@ -1945,9 +2164,75 @@ impl NativeEditorApp {
             .id(egui::Id::new("openeditor.share"))
             .open(&mut open)
             .show(ctx, |ui| {
+                if ui.button("Upload exported file…").clicked() {
+                    let picked = rfd::FileDialog::new()
+                        .set_title("Share exported file")
+                        .add_filter(
+                            "Exported media",
+                            &[
+                                "mp4", "mkv", "webm", "mov", "mp3", "m4a", "wav", "ogg",
+                                "jpg", "jpeg", "png", "webp",
+                            ],
+                        )
+                        .pick_file();
+                    if let Some(path) = picked {
+                        self.start_share_upload(path);
+                    }
+                }
+                if let Some(path) = &self.share_upload_path {
+                    ui.label(format!("Exported file: {}", path.display()));
+                }
+                if self.share_state.is_upload_pending() {
+                    ui.label("Uploading…");
+                } else if let Some(error) = self.share_state.last_error.clone() {
+                    ui.colored_label(egui::Color32::LIGHT_RED, error);
+                }
                 crate::share::show_share_panel(ui, &mut self.share_state, &project_id);
             });
         self.share_open = open;
+    }
+
+    /// Start a cloud upload for `file_path` (T1263 §B5; split from the
+    /// picker so it is testable headless). Base URL is read at click
+    /// time via [`share_base_url`] (`OPENREEL_SHARE_URL` env, default
+    /// `http://localhost:8787`). Returns false without spawning when
+    /// one is already pending (`generate_async` guard).
+    fn start_share_upload(&mut self, file_path: PathBuf) -> bool {
+        let req = crate::share::ShareUploadRequest {
+            base_url: share_base_url(),
+            file_path: file_path.clone(),
+            expires_hours: share_expires_hours(&self.share_state),
+        };
+        self.share_upload_path = Some(file_path);
+        if self.share_state.generate_async(req) {
+            self.status_line = "Uploading share…".to_string();
+            true
+        } else {
+            self.status_line =
+                "Share upload already in progress — wait for it to finish.".to_string();
+            false
+        }
+    }
+
+    /// Drain a finished cloud upload (T1263 §B6) — in `update()` beside
+    /// `poll_waveform`/`poll_collab`. `poll_upload` stores the link
+    /// itself on success; errors are already-sanitized taxonomy strings
+    /// from `share.rs` and are printed verbatim, never augmented with
+    /// raw transport/body text.
+    fn poll_share_upload(&mut self, ctx: &egui::Context) {
+        if self.share_state.is_upload_pending() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        let prev_error = self.share_state.last_error.clone();
+        if let Some(url) = self.share_state.poll_upload() {
+            self.status_line = format!("Share link ready: {url}");
+            return;
+        }
+        if let Some(error) = self.share_state.last_error.clone() {
+            if prev_error.as_deref() != Some(error.as_str()) {
+                self.status_line = format!("Share failed: {error}");
+            }
+        }
     }
 
     /// Render-cache panel (T757): toggled window hosting
@@ -2423,7 +2708,13 @@ impl NativeEditorApp {
     /// immediately when clean.
     fn request_close(&mut self, ctx: &egui::Context) {
         match close_guard(self.dirty) {
-            CloseGuard::Allow => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            CloseGuard::Allow => {
+                // T1263 §A8.2 + T1250 §9: deterministic collab
+                // disconnect + autosave shutdown before Close.
+                self.collab_disconnect(false);
+                self.shutdown_autosave_worker();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close)
+            }
             CloseGuard::Prompt => self.close_prompt_open = true,
         }
     }
@@ -2442,7 +2733,14 @@ impl NativeEditorApp {
             return;
         }
         match close_guard(self.dirty) {
-            CloseGuard::Allow => self.close_prompt_open = false,
+            CloseGuard::Allow => {
+                // T1263 §A8.2 + T1250 §9: OS close proceeds after this
+                // frame — disconnect + join the autosave worker now
+                // (idempotent; an echoed close rehits with `None`).
+                self.collab_disconnect(false);
+                self.shutdown_autosave_worker();
+                self.close_prompt_open = false;
+            }
             CloseGuard::Prompt => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.close_prompt_open = true;
@@ -2463,6 +2761,11 @@ impl NativeEditorApp {
             CloseResolution::Close => {
                 self.dirty = false;
                 self.close_prompt_open = false;
+                // T1263 §A8.2 + T1250 §9: after the save resolution,
+                // before Close — on Discard this prevents a
+                // post-discard write resurrecting discarded edits.
+                self.collab_disconnect(false);
+                self.shutdown_autosave_worker();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             CloseResolution::StayOpen => {
@@ -2597,6 +2900,8 @@ impl NativeEditorApp {
                 if !self.open_project_path(path) {
                     self.screen = welcome::AppScreen::Welcome;
                     self.welcome.refresh();
+                    // T1250 §8.1: returning to Welcome re-checks recovery.
+                    self.welcome_recovery_checked_for = None;
                 }
             }
             None => {
@@ -2610,6 +2915,7 @@ impl NativeEditorApp {
     fn new_project_from_welcome(&mut self) {
         let Some(state) = self.welcome_default.clone() else {
             self.screen = welcome::AppScreen::Welcome;
+            self.welcome_recovery_checked_for = None;
             return;
         };
         let spec = state.spec;
@@ -2626,9 +2932,11 @@ impl NativeEditorApp {
             value,
         ));
         self.rebuild_from_project();
-        // T619: a brand-new project exists only in memory (no path on
-        // disk yet), so it counts as unsaved until the first save.
-        self.dirty = true;
+        // T619/T1250 §5: a brand-new project exists only in memory (no
+        // path on disk yet), so it counts as unsaved until the first
+        // save. Routed through `mark_dirty` (the single funnel; no
+        // worker exists for a pathless project, so refresh is a no-op).
+        self.mark_dirty();
         self.status_line = format!(
             "New project ({}x{} @{} fps) — unsaved",
             spec.width, spec.height, spec.fps
@@ -2684,6 +2992,13 @@ impl NativeEditorApp {
         self.captions_panel = crate::captions::CaptionsPanelState::default();
         self.transcript_panel = crate::transcript::TranscriptPanelState::default();
         self.markers_panel = crate::markers::MarkersPanelState::default();
+        self.markers_last_snapshot = Vec::new();
+        // T1263 §A8.1: a collab session belongs to one project room,
+        // and cloud share provenance is `None` there — drop both on
+        // every project switch (rebuild is the single funnel).
+        self.collab_disconnect(false);
+        self.share_state.reset();
+        self.share_upload_path = None;
         self.mixer_state = crate::mixer::MixerState::default();
         self.mixer_bindings.clear();
         self.transitions_state = crate::transitions::TransitionsState::default();
@@ -2820,6 +3135,9 @@ impl NativeEditorApp {
             );
             self.markers_panel =
                 crate::markers::MarkersPanelState::from_model(&f.project.timeline.markers);
+            // T1248 §2: snapshot the seeded vec so merely opening the
+            // panel (or a selection click) never counts as a change.
+            self.markers_last_snapshot = self.markers_panel.markers.clone();
             let (mut mixer_state, mixer_bindings) =
                 crate::mixer::mixer_state_and_bindings_from_tracks(&f.project.timeline.tracks);
             mixer_state.sync_master_from_timeline(&f.project.timeline);
@@ -2859,6 +3177,12 @@ impl NativeEditorApp {
         if let Some(idx) = first_visual {
             self.load_preview_for_selection(idx);
         }
+        // T1250 §6.1: (re)spawn the autosave worker for the just-loaded
+        // project — last statement, after the new assignment, so the
+        // restart's gates (non-empty path + typed model) see the new
+        // project. A pathless new project shuts the old worker down
+        // and spawns none until its first manual save.
+        self.restart_autosave_worker();
     }
 
     /// Push mirror start/duration edits back into the typed project by
@@ -3043,8 +3367,19 @@ impl NativeEditorApp {
         };
         match written {
             Ok(written) => {
+                // T1250 §6.2: same-path save → `mark_saved()` (drops
+                // pending demand, restarts interval); Save-As/first
+                // save → restart so the worker repoints at the new
+                // path instead of autosaving beside the old one.
+                let path_changed =
+                    self.autosave_path.as_deref() != Some(written.as_path());
                 self.project = Some(project_io::ProjectModel::from_value(written.clone(), value));
                 self.dirty = false;
+                if path_changed {
+                    self.restart_autosave_worker();
+                } else if let Some(h) = &self.autosave_worker {
+                    h.mark_saved();
+                }
                 self.status_line = format!("Saved {}", written.display());
                 true
             }
@@ -3480,6 +3815,27 @@ impl NativeEditorApp {
         }
     }
 
+    /// `?` opens the shortcuts help (T793/T1240): plain
+    /// `Key::Questionmark` per [`shortcuts_help::help_open_key_pressed`],
+    /// gated on `!ctx.wants_keyboard_input()` (via
+    /// [`shortcuts_help::should_block_help_key`]) so typing `?` into a
+    /// text field stays ordinary text. OS key-repeat is ignored.
+    /// Polled from `update()`; read-only (the press is not consumed).
+    fn poll_help_open_key(&mut self, ctx: &egui::Context) {
+        if shortcuts_help::should_block_help_key(ctx) {
+            return;
+        }
+        let pressed = ctx.input(|input| {
+            input.events.iter().any(|event| {
+                matches!(event, egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. }
+                    if shortcuts_help::help_open_key_pressed(*key, *modifiers))
+            })
+        });
+        if pressed {
+            self.shortcuts_open = true;
+        }
+    }
+
     // -- editor layout ---------------------------------------------------
 
     fn editor_ui(&mut self, ctx: &egui::Context) {
@@ -3803,22 +4159,56 @@ impl NativeEditorApp {
         self.central_preview_ui(ctx);
     }
 
+    /// Canonical-playing mirror for the preview pump (T1268 §1.3,
+    /// decision 1 — gate folded app-side): `transport.playing` gated to
+    /// the sanitized shuttle rate being exactly 1.0. Anything else
+    /// (shuttle ≠1×, reverse) degrades to the grab path, which seeks to
+    /// the absolute copied playhead per frame and is rate-agnostic;
+    /// pumping at rate ≠1 would false-seek and respawn every frame.
+    /// (Full §2.3 eligibility — clip speed/window, `PumpSourceMap` —
+    /// is not in tree yet and is not folded here.)
+    fn pump_mirror_playing(&self) -> bool {
+        if !self.transport.playing {
+            return false;
+        }
+        let rate = if self.transport.rate.is_finite() && self.transport.rate != 0.0 {
+            self.transport.rate.clamp(-4.0, 4.0)
+        } else {
+            1.0
+        };
+        rate == 1.0
+    }
+
     /// Central panel with the preview bridge (see module docs):
     /// canonical transport is copied into `preview.transport` before
     /// `preview.ui()`, with `playing` forced false so the pane's
     /// internal 1x tick cannot double-advance or fight shuttle/loop
-    /// semantics (the canonical `tick` already ran this frame). After
-    /// the pane draws, its own controls are reconciled back: Play
-    /// button -> `transport.play()`; seek slider / step buttons ->
-    /// seek + pause. Note the pane's Play/Pause label therefore reads
-    /// "Play" while canonically playing; the status line below carries
-    /// the true canonical state.
+    /// semantics (the canonical `tick` already ran this frame). Pump
+    /// playback is instead signalled through the T860 mirror
+    /// (`set_external_playing(pump_mirror_playing())`, T1268 §1.2 — the
+    /// force stays; it is the pane-owned half of the two-flag design).
+    /// The selected clip's preview effects are mirrored via
+    /// `set_effects` (T1223 note): neither source yields an
+    /// `EffectState` slice directly — mirror `timeline::TimelineClip`
+    /// has no effects field, and typed `model::Clip.effects` is
+    /// `Vec<model::Effect>` with deliberately no `EffectState`
+    /// conversion in `effects.rs` — so the available `EffectState` is
+    /// the shared Effects/Color panel state (`effect_state`, neutral
+    /// by default ⇒ no chain ⇒ unchanged grabs). After the pane draws,
+    /// its own controls are reconciled back: Play button ->
+    /// `transport.play()`; seek slider / step buttons -> seek + pause.
+    /// Note the pane's Play/Pause label therefore reads "Play" while
+    /// canonically playing; the status line below carries the true
+    /// canonical state.
     fn central_preview_ui(&mut self, ctx: &egui::Context) {
         let mirrored_playhead = self.transport.playhead_sec;
         self.preview.transport.playhead_sec = self.transport.playhead_sec;
         self.preview.transport.duration_sec = self.transport.duration_sec;
         self.preview.transport.frame_rate = self.transport.frame_rate();
         self.preview.transport.playing = false;
+        self.preview
+            .set_external_playing(self.pump_mirror_playing());
+        self.preview.set_effects(vec![self.effect_state.clone()]);
 
         egui::CentralPanel::default().show(ctx, |ui| {
             let avail = ui.available_size();
@@ -3938,6 +4328,23 @@ impl eframe::App for NativeEditorApp {
             self.last_theme_applied = Some(self.settings.theme_dark);
         }
         self.poll_waveform(ctx);
+        // T1263: collab/share polls live here (not inside their window
+        // fns) so updates land while those windows are closed.
+        self.poll_collab(ctx);
+        self.poll_share_upload(ctx);
+        // T1250 §5/§7: coalesced autosave snapshot flush + settings
+        // live-toggle (one `Option<bool>` compare per frame;
+        // `set_enabled` runs only on delta).
+        if self.autosave_snapshot_pending && self.autosave_snapshot_due() {
+            self.refresh_autosave_snapshot();
+        }
+        let autosave_enabled = self.settings.autosave;
+        if self.autosave_enabled_applied != Some(autosave_enabled) {
+            if let Some(h) = &self.autosave_worker {
+                h.set_enabled(autosave_enabled);
+            }
+            self.autosave_enabled_applied = Some(autosave_enabled);
+        }
         self.handle_dropped_files(ctx);
         self.update_mcp();
         // T619: intercept an OS close request before anything else draws,
@@ -3947,6 +4354,8 @@ impl eframe::App for NativeEditorApp {
         // they work wherever the (shared) menu bar does; the focus
         // guard inside keeps text-field keyboard input untouched.
         self.handle_app_shortcuts(ctx);
+        // T793/T1240: plain `?` opens shortcuts help (focus-gated).
+        self.poll_help_open_key(ctx);
 
         match self.screen {
             welcome::AppScreen::Welcome => {
@@ -3959,11 +4368,30 @@ impl eframe::App for NativeEditorApp {
                 // `CentralPanel` instead of `show_welcome_panel`.
                 // `with_preview_source` forces the Editor screen, so
                 // a frozen `true` stays inert there.
+                // T1250 §8.1: gated recovery check before the branch
+                // (scan-settled + selected-path identity only).
+                self.poll_welcome_recovery();
                 if self.show_onboarding && !self.settings.onboarding_state.is_complete() {
                     self.show_onboarding_panel(ctx);
                 } else {
                     let action = welcome::show_welcome_panel(ctx, &mut self.welcome);
-                    self.handle_welcome_action(action);
+                    // T1250 §8.2: a Recover click returns
+                    // `WelcomeAction::None`, so drain-first is exclusive.
+                    if let Some(autosave_path) = self.welcome.take_recovery_accept() {
+                        if !self.open_project_path(autosave_path.clone()) {
+                            self.screen = welcome::AppScreen::Welcome;
+                            self.welcome.refresh();
+                            self.welcome_recovery_checked_for = None;
+                        } else {
+                            self.normalize_recovered_project(&autosave_path);
+                            self.status_line = format!(
+                                "Recovered autosave {}",
+                                autosave_path.display()
+                            );
+                        }
+                    } else {
+                        self.handle_welcome_action(action);
+                    }
                 }
             }
             welcome::AppScreen::Editor => {
@@ -4037,14 +4465,22 @@ impl LaunchAttempt {
 /// a boxed `FnOnce` consumed by `run_native`, so a retry cannot reuse
 /// it. [`NativeEditorApp::new`] takes only `&CreationContext` (used
 /// to register the system CJK font fallback on `cc.egui_ctx`), so the
-/// closure captures nothing consumed and can be reconstructed for
-/// every attempt.
-fn launch_native(attempt: LaunchAttempt) -> eframe::Result<()> {
+/// closure is reconstructed for every attempt, cloning
+/// `project_path` into it (T1234 integrator note: a validated CLI
+/// project is opened right after construction; `false` leaves the
+/// welcome screen up with an "Open failed" status).
+fn launch_native(
+    attempt: LaunchAttempt,
+    project_path: Option<PathBuf>,
+) -> eframe::Result<()> {
     eframe::run_native(
         "OpenEditor Native",
         attempt.options(),
-        Box::new(|cc| {
-            let app = NativeEditorApp::new(cc);
+        Box::new(move |cc| {
+            let mut app = NativeEditorApp::new(cc);
+            if let Some(path) = project_path.clone() {
+                app.open_project_path(path);
+            }
             eprintln!("openeditor-native: app created, entering event loop");
             Ok(Box::new(app))
         }),
@@ -4075,18 +4511,20 @@ fn launch_native(attempt: LaunchAttempt) -> eframe::Result<()> {
 /// DX12-by-feature (Cargo.toml) rather than a GL retry. If both
 /// attempts still fail, the log line names the remaining route
 /// (software Mesa/llvmpipe in CI).
-pub fn run_native_with_fallback() -> eframe::Result<()> {
+pub fn run_native_with_fallback(
+    project_path: Option<PathBuf>,
+) -> eframe::Result<()> {
     eprintln!(
         "openeditor-native: starting eframe (wgpu renderer; PRIMARY|GL incl. dx12/WARP software adapter as last resort)"
     );
-    match launch_native(LaunchAttempt::Wgpu) {
+    match launch_native(LaunchAttempt::Wgpu, project_path.clone()) {
         Ok(()) => Ok(()),
         Err(e) => {
             eprintln!(
                 "openeditor-native: wgpu renderer failed ({e:?}); retrying with glow renderer"
             );
             eprintln!("openeditor-native: starting eframe (glow renderer)");
-            let result = launch_native(LaunchAttempt::Glow);
+            let result = launch_native(LaunchAttempt::Glow, project_path);
             if let Err(glow_err) = &result {
                 eprintln!(
                     "openeditor-native: glow renderer failed ({glow_err:?}); no usable graphics backend on this machine (dx12/WARP was attempted above) — a GPU-less runner needs a software stack such as Mesa/llvmpipe provided by CI"
@@ -4103,7 +4541,7 @@ pub fn run_native_with_fallback() -> eframe::Result<()> {
 /// Retained entry point; delegates to [`run_native_with_fallback`] so
 /// existing callers get the same wgpu-then-glow launch.
 pub fn run_native() -> eframe::Result<()> {
-    run_native_with_fallback()
+    run_native_with_fallback(None)
 }
 
 /// Run an already-constructed app (preview-spike CLI path in `main.rs`).
@@ -4392,10 +4830,17 @@ mod tests {
         assert!(!app.ai_chat_open);
         assert!(app.ai_chat_state.messages.is_empty());
         assert!(!app.collab_open);
-        assert!(app.collab_state.participants.is_empty());
-        assert!(!app.collab_state.connected);
+        assert!(app.collab_session.state.participants.is_empty());
+        assert!(!app.collab_session.state.connected);
+        assert!(!app.collab_active);
+        assert!(app.autosave_worker.is_none());
+        assert!(app.autosave_snapshot.is_none());
+        assert!(app.autosave_path.is_none());
+        assert!(!app.autosave_snapshot_pending);
+        assert!(app.markers_last_snapshot.is_empty());
         assert!(!app.share_open);
         assert_eq!(app.share_state.link, None);
+        assert!(app.share_upload_path.is_none());
         assert!(!app.render_cache_open);
         assert_eq!(
             app.render_cache_state.limit_bytes,
@@ -5082,5 +5527,285 @@ mod tests {
         assert!(!app.export_open);
         press(&ctx, &mut app, key_event(egui::Key::E, ctrl));
         assert!(app.export_open);
+    }
+
+    // -- T1404 wiring (T1247b/T1248/T1250/T1263/T1268) -------------------
+
+    #[test]
+    fn captions_window_applies_take_changed_then_marks_dirty() {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state =
+            welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        app.project_file = Some(minimal_project_file(&state));
+        app.captions_open = true;
+        let _added = app.captions_panel.add_caption_at_playhead(1.0);
+        assert!(app.captions_panel.has_changed());
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.captions_window(ctx),
+        );
+        assert!(app.dirty, "caption edit must dirty after write-back");
+        assert!(!app.captions_panel.has_changed(), "signal consumed");
+        let file = app.project_file.as_ref().expect("typed project");
+        assert_eq!(file.project.timeline.subtitles.len(), 1);
+    }
+
+    #[test]
+    fn rebuild_seeds_markers_last_snapshot() {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state =
+            welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        let mut file = minimal_project_file(&state);
+        file.project.timeline.markers = vec![
+            crate::markers::MarkerView::new_with_id("m1", 1.5, "Intro", "#ff0000")
+                .to_model(),
+        ];
+        app.project_file = Some(file);
+        app.rebuild_from_project();
+        assert_eq!(app.markers_panel.markers.len(), 1);
+        assert_eq!(app.markers_last_snapshot, app.markers_panel.markers);
+        assert!(!app.dirty, "seeding alone must not dirty");
+    }
+
+    #[test]
+    fn autosave_restart_gates_and_mark_dirty_coalesces() {
+        // Disabled seed: the spawned worker must never write a real
+        // autosave file during this gate/coalesce test.
+        let mut test_settings = settings::Settings::default();
+        test_settings.autosave = false;
+        let mut app = NativeEditorApp::blank(test_settings);
+        app.mark_dirty();
+        assert!(app.dirty);
+        assert!(app.autosave_worker.is_none());
+        app.shutdown_autosave_worker();
+        app.shutdown_autosave_worker(); // idempotent no-op
+
+        let state =
+            welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        app.project_file = Some(minimal_project_file(&state));
+        // Empty path: never spawn CWD-relative.
+        app.project = Some(project_io::ProjectModel::from_value(
+            PathBuf::new(),
+            Value::Null,
+        ));
+        app.restart_autosave_worker();
+        assert!(app.autosave_worker.is_none());
+        // No typed model: raw value would be stale vs mirrors.
+        app.project = Some(project_io::ProjectModel::from_value(
+            PathBuf::from("proj.oreel"),
+            Value::Null,
+        ));
+        app.project_file = None;
+        app.restart_autosave_worker();
+        assert!(app.autosave_worker.is_none());
+        // Both gates pass: worker spawns and captures the path.
+        app.project_file = Some(minimal_project_file(&state));
+        app.restart_autosave_worker();
+        assert!(app.autosave_worker.is_some());
+        assert_eq!(
+            app.autosave_path.as_deref(),
+            Some(PathBuf::from("proj.oreel").as_path())
+        );
+        // First edit: synchronous snapshot (sentinel), always generated.
+        app.mark_dirty();
+        let slot = app.autosave_snapshot.as_ref().expect("snapshot slot");
+        assert!(slot.lock().expect("slot lock").is_some());
+        assert!(!app.autosave_snapshot_pending);
+        // Immediate second edit: coalesced pending, no second serialize.
+        app.mark_dirty();
+        assert!(app.autosave_snapshot_pending);
+        // Backdated: the update()-flush predicate refreshes + clears.
+        app.autosave_last_snapshot =
+            Some(Instant::now() - Duration::from_millis(300));
+        assert!(app.autosave_snapshot_due());
+        app.refresh_autosave_snapshot();
+        assert!(!app.autosave_snapshot_pending);
+        app.shutdown_autosave_worker();
+        assert!(app.autosave_worker.is_none());
+    }
+
+    #[test]
+    fn collab_after_panel_no_url_surfaces_cloud_not_configured() {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        // Simulate the stub toggle outcome for Connect with no URL.
+        app.collab_session.state.error =
+            Some(crate::collab::CLOUD_NOT_CONFIGURED.to_string());
+        app.collab_after_panel(false, None, None);
+        assert!(!app.collab_active);
+        assert!(!app.collab_session.is_connected());
+        assert!(
+            app.status_line.contains(crate::collab::CLOUD_NOT_CONFIGURED),
+            "{}",
+            app.status_line
+        );
+    }
+
+    #[test]
+    fn collab_disconnect_transition_drops_remotes_keeps_self_and_url() {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.collab_session =
+            crate::collab::CollabSession::loopback_session("t1404-room");
+        app.collab_session.state.add_participant(
+            crate::collab::Participant::with_default_color("Unknown", true),
+        );
+        app.collab_session.state.add_participant(
+            crate::collab::Participant::with_default_color("Remote Peer", false),
+        );
+        app.collab_active = true;
+        let url = app.collab_session.state.server_url.clone();
+        assert!(url.is_some());
+        // Panel Disconnect click: stub flips connected true -> false.
+        app.collab_session.state.connected = false;
+        app.collab_after_panel(true, url.clone(), None);
+        assert!(!app.collab_session.is_connected());
+        assert!(!app.collab_active);
+        assert_eq!(app.collab_session.state.participants.len(), 1);
+        assert!(app.collab_session.state.participants[0].is_self);
+        assert_eq!(app.collab_session.state.server_url, url);
+        assert_eq!(app.status_line, "Collaboration disconnected");
+    }
+
+    #[test]
+    fn collab_presence_tick_throttles_and_seek_bypasses() {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.collab_session =
+            crate::collab::CollabSession::loopback_session("t1404-presence");
+        app.collab_session.state.add_participant(
+            crate::collab::Participant::with_default_color("Unknown", true),
+        );
+        app.collab_active = true;
+        app.transport.playhead_sec = 12.5;
+        app.collab_presence_tick();
+        assert_eq!(app.collab_session.local_playhead_sec(), 12.5);
+        // Within 100 ms and <1 s movement: throttled.
+        app.transport.playhead_sec = 13.0;
+        app.collab_presence_tick();
+        assert_eq!(app.collab_session.local_playhead_sec(), 12.5);
+        // Seek-sized jump bypasses the throttle.
+        app.transport.playhead_sec = 42.0;
+        app.collab_presence_tick();
+        assert_eq!(app.collab_session.local_playhead_sec(), 42.0);
+        app.collab_disconnect(false);
+    }
+
+    #[test]
+    fn rebuild_disconnects_collab_and_resets_share() {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.collab_session =
+            crate::collab::CollabSession::loopback_session("t1404-rebuild");
+        app.collab_session.state.add_participant(
+            crate::collab::Participant::with_default_color("Unknown", true),
+        );
+        app.collab_session.state.add_participant(
+            crate::collab::Participant::with_default_color("Remote Peer", false),
+        );
+        app.collab_active = true;
+        app.share_state.link = Some("http://localhost:8787/#/share/old".to_string());
+        app.rebuild_from_project();
+        assert!(!app.collab_session.is_connected());
+        assert!(!app.collab_active);
+        assert_eq!(app.share_state.link, None);
+        assert!(!app.share_state.is_upload_pending());
+    }
+
+    #[test]
+    fn share_poll_applies_link_and_surfaces_errors() {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.share_state.upload_rx = Some(rx);
+        tx.send(Ok("http://localhost:8787/#/share/uuid-1".to_string()))
+            .expect("send ok");
+        app.poll_share_upload(&egui::Context::default());
+        assert_eq!(
+            app.share_state.link.as_deref(),
+            Some("http://localhost:8787/#/share/uuid-1")
+        );
+        assert_eq!(app.share_state.last_error, None);
+        assert!(app.status_line.contains("Share link ready:"));
+
+        // Non-expired error: link preserved, status surfaces it once.
+        app.share_state.link = Some("http://localhost:8787/#/share/old".to_string());
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.share_state.upload_rx = Some(rx);
+        tx.send(Err(crate::share::SHARE_UNAVAILABLE_MESSAGE.to_string()))
+            .expect("send err");
+        app.poll_share_upload(&egui::Context::default());
+        assert_eq!(
+            app.share_state.link.as_deref(),
+            Some("http://localhost:8787/#/share/old")
+        );
+        assert_eq!(
+            app.share_state.last_error.as_deref(),
+            Some(crate::share::SHARE_UNAVAILABLE_MESSAGE)
+        );
+        assert!(app.status_line.starts_with("Share failed: "));
+    }
+
+    #[test]
+    fn share_start_upload_guards_pending() {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let (_tx, rx) = std::sync::mpsc::channel::<Result<String, String>>();
+        app.share_state.upload_rx = Some(rx);
+        assert!(!app.start_share_upload(PathBuf::from("x.mp4")));
+        assert!(app.status_line.contains("already in progress"));
+        assert_eq!(
+            app.share_upload_path.as_deref(),
+            Some(PathBuf::from("x.mp4").as_path())
+        );
+    }
+
+    #[test]
+    fn share_expires_hours_maps_and_clamps() {
+        let mut state = crate::share::ShareState::default();
+        assert_eq!(share_expires_hours(&state), None);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        state.expires_at_unix = Some(now + 7300);
+        assert_eq!(share_expires_hours(&state), Some(2));
+        state.expires_at_unix = Some(now - 10);
+        assert_eq!(share_expires_hours(&state), Some(0));
+    }
+
+    #[test]
+    fn recovered_project_path_strips_autosave_suffix() {
+        assert_eq!(
+            recovered_project_path(PathBuf::from("dir/movie.autosave.oreel").as_path()),
+            PathBuf::from("dir/movie.oreel")
+        );
+        assert_eq!(
+            recovered_project_path(
+                PathBuf::from("dir/w5.openreel.autosave.oreel").as_path()
+            ),
+            PathBuf::from("dir/w5.openreel.oreel")
+        );
+    }
+
+    #[test]
+    fn pump_mirror_playing_gates_on_sanitized_rate_one() {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        assert!(!app.pump_mirror_playing());
+        app.transport.playing = true;
+        app.transport.rate = 1.0;
+        assert!(app.pump_mirror_playing());
+        app.transport.rate = 2.0;
+        assert!(!app.pump_mirror_playing(), "shuttle degrades to grabs");
+        app.transport.rate = -1.0;
+        assert!(!app.pump_mirror_playing(), "reverse degrades to grabs");
+        app.transport.rate = 0.0;
+        assert!(app.pump_mirror_playing(), "zero rate sanitizes to 1.0");
+        app.transport.rate = f64::NAN;
+        assert!(app.pump_mirror_playing(), "non-finite rate sanitizes to 1.0");
+        app.transport.playing = false;
+        app.transport.rate = 1.0;
+        assert!(!app.pump_mirror_playing());
     }
 }

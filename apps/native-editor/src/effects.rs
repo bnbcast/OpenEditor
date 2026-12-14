@@ -1039,9 +1039,12 @@ fn fresh_model_effect(
 ///
 /// Round trip: model -> state -> model preserves kind and params for
 /// every known kind at full strength (with the saturation `-100` <->
-/// grayscale `amount: 1` normalisation above), and state -> model ->
-/// states preserves every in-range state except for that same
-/// saturation/grayscale naming choice and the drop of neutral states.
+/// grayscale `amount: 1` normalisation above). In the other
+/// direction a combined state comes back from
+/// [`effect_states_from_model`] as one single-field state per emitted
+/// effect (field-for-field equal in aggregate, not as the original
+/// combined record), with the same saturation/grayscale naming choice
+/// and the drop of neutral states.
 pub fn model_effects_from_state(states: &[EffectState]) -> Vec<crate::model::Effect> {
     let mut effects = Vec::new();
     for state in states {
@@ -2200,7 +2203,7 @@ mod tests {
 
         // Inverse + full round trip (kind/params/enabled preserved;
         // the id comes back empty — the documented sentinel).
-        let back = model_effects_from_state(&[state.clone()]);
+        let back = model_effects_from_state(&[bright_state.clone()]);
         assert_eq!(back.len(), 1);
         assert_eq!(back[0].effect_type, "brightness");
         assert_eq!(model_param(&back[0], "value"), 20.0);
@@ -2208,7 +2211,7 @@ mod tests {
         assert_eq!(back[0].id, "", "empty-id sentinel, reminted on apply");
         assert_eq!(back[0].metadata, None);
         assert!(back[0].extra.is_empty());
-        assert_eq!(effect_state_from_model(&back[0]), Some(state));
+        assert_eq!(effect_state_from_model(&back[0]), Some(bright_state));
     }
 
     #[test]
@@ -2259,14 +2262,14 @@ mod tests {
             ],
             true,
         );
-        let state = effect_state_from_model(&fx).expect("known kind");
-        assert_eq!(state, state(0.0, 0.0, 0.0, 2.5));
+        let blur_state = effect_state_from_model(&fx).expect("known kind");
+        assert_eq!(blur_state, state(0.0, 0.0, 0.0, 2.5));
         assert_eq!(
-            build_eq_filter(&state).as_deref(),
+            build_eq_filter(&blur_state).as_deref(),
             Some("gblur=sigma=2.5")
         );
 
-        let back = model_effects_from_state(&[state]);
+        let back = model_effects_from_state(&[blur_state]);
         assert_eq!(back.len(), 1);
         assert_eq!(back[0].effect_type, "blur");
         assert_eq!(model_param(&back[0], "radius"), 2.5);
@@ -2278,13 +2281,13 @@ mod tests {
         // Full grayscale (`amount: 1`, also the missing-param engine
         // default) is the existing saturation=-100 approximation.
         let full = model_fx("grayscale", vec![("amount", serde_json::json!(1))], true);
-        let state = effect_state_from_model(&full).expect("known kind");
-        assert_eq!(state, state(0.0, 0.0, -100.0, 0.0));
+        let gray_state = effect_state_from_model(&full).expect("known kind");
+        assert_eq!(gray_state, state(0.0, 0.0, -100.0, 0.0));
         assert_eq!(
-            build_eq_filter(&state).as_deref(),
+            build_eq_filter(&gray_state).as_deref(),
             Some("eq=saturation=0")
         );
-        let back = model_effects_from_state(&[state]);
+        let back = model_effects_from_state(&[gray_state]);
         assert_eq!(back.len(), 1);
         assert_eq!(back[0].effect_type, "grayscale");
         assert_eq!(model_param(&back[0], "amount"), 1.0);
@@ -2493,14 +2496,14 @@ mod tests {
     #[test]
     fn model_disabled_is_preserved_both_ways_but_neutral_emits_nothing() {
         let fx = model_fx("contrast", vec![("value", serde_json::json!(1.2))], false);
-        let state = effect_state_from_model(&fx).expect("known kind");
-        assert!(!state.enabled);
-        assert_approx(state.contrast, 20.0, "disabled contrast value kept");
+        let disabled_state = effect_state_from_model(&fx).expect("known kind");
+        assert!(!disabled_state.enabled);
+        assert_approx(disabled_state.contrast, 20.0, "disabled contrast value kept");
         // ...and inert for the filter builders, as everywhere else.
-        assert_eq!(build_eq_filter(&state), None);
-        assert_eq!(ffmpeg_filter_chain(&[state.clone()]), None);
+        assert_eq!(build_eq_filter(&disabled_state), None);
+        assert_eq!(ffmpeg_filter_chain(&[disabled_state.clone()]), None);
 
-        let back = model_effects_from_state(&[state]);
+        let back = model_effects_from_state(&[disabled_state]);
         assert_eq!(back.len(), 1);
         assert!(!back[0].enabled);
         assert_eq!(back[0].effect_type, "contrast");
@@ -2592,8 +2595,8 @@ mod tests {
             model_fx("grayscale", vec![("amount", serde_json::json!(1))], true),
         ];
         for original in &originals {
-            let state = effect_state_from_model(original).expect("known kind");
-            let back = model_effects_from_state(std::slice::from_ref(&state));
+            let roundtrip_state = effect_state_from_model(original).expect("known kind");
+            let back = model_effects_from_state(std::slice::from_ref(&roundtrip_state));
             assert_eq!(back.len(), 1, "{}", original.effect_type);
             assert_eq!(back[0].effect_type, original.effect_type);
             assert_eq!(back[0].enabled, original.enabled);
@@ -2604,7 +2607,7 @@ mod tests {
                 value.as_f64().expect("numeric") as f32,
                 key,
             );
-            assert_eq!(effect_state_from_model(&back[0]), Some(state));
+            assert_eq!(effect_state_from_model(&back[0]), Some(roundtrip_state));
         }
     }
 }

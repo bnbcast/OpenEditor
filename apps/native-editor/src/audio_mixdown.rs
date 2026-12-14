@@ -11,8 +11,11 @@
 //! resampled to 48000 Hz into the `[aout]` label, which is mapped to a
 //! `pcm_s16le` WAV (`-f wav`).
 //!
-//! Integrator note: this module is pure (no filesystem, process, or
-//! environment access) and spawns nothing. Spawn the argv via
+//! Integrator note: the builder and extractor in this module are pure
+//! (no filesystem, process, or environment access);
+//! [`run_mixdown_stage`] is the spawning counterpart for callers that
+//! already hold an explicit ffmpeg path. Wiring that goes through the
+//! export queue can instead spawn the argv via
 //! [`crate::export::ffmpeg_program`] + [`crate::export::assembled_command`],
 //! verify the result with [`crate::export::check_output_file`], then feed
 //! the mixdown WAV to the export as its `wav_path`
@@ -26,6 +29,7 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use crate::model;
 
@@ -450,6 +454,106 @@ pub fn build_timeline_mixdown_args(
     args.push(OsString::from("wav"));
     args.push(output_wav.as_os_str().to_os_string());
     Ok(args)
+}
+
+/// Last ~500 bytes of an ffmpeg stderr capture, lossy-decoded and
+/// single-lined for inclusion in an error string: trim, advance past
+/// any multi-byte char the cut lands inside (never panics on a
+/// mid-char cut), then collapse whitespace runs to single spaces.
+/// Mirrors editor-core's `ffmpeg::stderr_tail` at a 500-byte budget.
+fn mixdown_stderr_tail(stderr: &[u8]) -> String {
+    const MAX_TAIL_BYTES: usize = 500;
+    let text = String::from_utf8_lossy(stderr);
+    let text = text.trim();
+    let mut start = text.len().saturating_sub(MAX_TAIL_BYTES);
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    text[start..]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Run the timeline mixdown as a subprocess: render `clips` with the
+/// explicit `ffmpeg` binary into the WAV at `output_wav` (see
+/// [`build_timeline_mixdown_args`] for the argv shape).
+///
+/// The argv comes verbatim from [`build_timeline_mixdown_args`] and
+/// its `Err` propagates first, so invalid clips (or an empty
+/// `output_wav`) fail before any filesystem existence check or spawn.
+/// `ffmpeg` is then checked with `ffmpeg.exists()` before spawning,
+/// mirroring the editor-core loudnorm runner convention, so a missing
+/// binary deterministically yields `Err("ffmpeg not found: {path}")`
+/// instead of a platform spawn-error string; callers must therefore
+/// pass a path that exists (a bare `"ffmpeg"` resolved only via
+/// `PATH` fails this check). The child is spawned with stdin and
+/// stdout nulled (so an overwrite prompt from ffmpeg gets EOF instead
+/// of hanging on a terminal) and stderr piped, then waited on via
+/// `wait_with_output` (with `CREATE_NO_WINDOW` on Windows, like the
+/// rest of the desktop shell's spawns); a spawn failure maps to
+/// `Err("failed to run ffmpeg at {path}: {e}")`, a wait failure to
+/// `Err("failed to wait for ffmpeg at {path}: {e}")`, and a nonzero
+/// exit to an error carrying the last 500 bytes of stderr via
+/// [`mixdown_stderr_tail`] (empty stderr keeps the exit status in the
+/// message). A zero exit is only `Ok(())` when `output_wav` now exists
+/// as a non-empty regular file: a missing, empty, or non-file output
+/// is an `Err` naming the path. Paths travel as `OsString` argv
+/// elements from the builder, so there is no UTF-8 constraint on them
+/// (unlike the loudnorm runners, whose builders take `&str`). No path
+/// through this function panics.
+pub fn run_mixdown_stage(
+    ffmpeg: &Path,
+    clips: &[MixdownClip],
+    output_wav: &Path,
+) -> Result<(), String> {
+    let args = build_timeline_mixdown_args(clips, output_wav)?;
+    if !ffmpeg.exists() {
+        return Err(format!("ffmpeg not found: {}", ffmpeg.display()));
+    }
+    let mut command = Command::new(ffmpeg);
+    command
+        .args(args.iter().map(|arg| arg.as_os_str()))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW, like the rest of the desktop shell's
+        // spawns: a console-less GUI process must not flash a
+        // terminal.
+        command.creation_flags(0x0800_0000);
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("failed to run ffmpeg at {}: {e}", ffmpeg.display()))?;
+    let waited = child
+        .wait_with_output()
+        .map_err(|e| format!("failed to wait for ffmpeg at {}: {e}", ffmpeg.display()))?;
+    if !waited.status.success() {
+        let tail = mixdown_stderr_tail(&waited.stderr);
+        return Err(if tail.is_empty() {
+            format!("ffmpeg mixdown failed with {}", waited.status)
+        } else {
+            format!("ffmpeg mixdown failed with {}: {tail}", waited.status)
+        });
+    }
+    match std::fs::metadata(output_wav) {
+        Ok(meta) if meta.is_file() && meta.len() > 0 => Ok(()),
+        Ok(meta) if meta.is_file() => Err(format!(
+            "ffmpeg mixdown produced empty output: {}",
+            output_wav.display()
+        )),
+        Ok(_) => Err(format!(
+            "ffmpeg mixdown output is not a file: {}",
+            output_wav.display()
+        )),
+        Err(e) => Err(format!(
+            "ffmpeg mixdown did not produce output {}: {e}",
+            output_wav.display()
+        )),
+    }
 }
 
 // --- Typed-model extraction (Phase 1b extractor) -----------------------------
@@ -1704,5 +1808,70 @@ mod tests {
         );
         let starts: Vec<f64> = clips.iter().map(|clip| clip.timeline_start_sec).collect();
         assert_eq!(starts, [0.0, 9.0, 1.0]);
+    }
+
+    // --- stage runner: run_mixdown_stage -------------------------------------
+    //
+    // No real ffmpeg is spawned in these tests: the missing-binary and
+    // directory-as-binary paths fail before/at spawn, and the
+    // invalid-clips path fails in the builder before either.
+
+    /// A path under the temp dir that does not exist, unique per
+    /// process so parallel test runs cannot collide with a real file.
+    fn missing_ffmpeg_path() -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "openreel-t1432-missing-ffmpeg-{}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn run_mixdown_stage_missing_ffmpeg_is_named_err() {
+        let ffmpeg = missing_ffmpeg_path();
+        let err = run_mixdown_stage(&ffmpeg, &[base_clip()], Path::new("out.wav"))
+            .expect_err("missing ffmpeg must be rejected");
+        assert_eq!(err, format!("ffmpeg not found: {}", ffmpeg.display()));
+    }
+
+    #[test]
+    fn run_mixdown_stage_directory_as_ffmpeg_is_spawn_err() {
+        // The temp dir exists, so the exists-check passes and the
+        // failure must come from the spawn itself.
+        let dir = std::env::temp_dir();
+        let err = run_mixdown_stage(&dir, &[base_clip()], Path::new("out.wav"))
+            .expect_err("a directory cannot be spawned as ffmpeg");
+        assert!(
+            err.contains(&format!("failed to run ffmpeg at {}", dir.display())),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn run_mixdown_stage_invalid_clips_fail_before_spawn() {
+        // Empty clips: the builder's Err propagates first — even
+        // though this ffmpeg path does not exist (and would fail the
+        // exists-check) and would fail to spawn if reached.
+        let ffmpeg = missing_ffmpeg_path();
+        let err = run_mixdown_stage(&ffmpeg, &[], Path::new("out.wav"))
+            .expect_err("empty clips must be rejected by the builder");
+        assert!(err.contains("at least one clip"), "{err}");
+        assert!(!err.contains("ffmpeg not found"), "{err}");
+    }
+
+    #[test]
+    fn mixdown_stderr_tail_truncates_to_500_bytes_without_splitting_chars() {
+        let long = "x".repeat(600);
+        let tail = mixdown_stderr_tail(long.as_bytes());
+        assert_eq!(tail.len(), 500);
+        assert!(tail.ends_with('x'));
+
+        // Multi-byte chars: the cut must land on a char boundary.
+        let wide = "\u{00e9}".repeat(400);
+        let tail = mixdown_stderr_tail(wide.as_bytes());
+        assert!(tail.len() <= 500, "tail was {} bytes", tail.len());
+        assert!(tail.ends_with('\u{00e9}'));
+
+        assert_eq!(mixdown_stderr_tail(b""), "");
+        assert_eq!(mixdown_stderr_tail(b"  short\nerror  "), "short error");
     }
 }

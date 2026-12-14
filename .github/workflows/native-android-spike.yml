@@ -1,8 +1,8 @@
 name: Native Android Spike (P0)
 
-# SPIKE scaffolding - pins pending parent decisions (NDK version,
-# cargo-ndk version), PR-A/PR-B prerequisites not yet landed, dispatch
-# manually only.
+# SPIKE scaffolding - NDK/cargo-ndk pinned (see env block; research in
+# ci-logs/NDK-PIN-RESEARCH.md), PR-A/PR-B prerequisites not yet landed,
+# dispatch manually only.
 #
 # Dispatch-only hello-egui spike: Rust cdylib -> debug APK -> emulator
 # install/launch/screenshot. Never publishes, never signs a release,
@@ -42,18 +42,17 @@ permissions:
   contents: read
 
 env:
-  # PIN-DECISION-PENDING: parent must choose one explicit NDK version
-  # (current LTS line; criteria in ANDROID-P0-PLAN-V2.md section 1 step 0.1:
-  # builds android-activity 0.6.1 cc glue, 16 KB page alignment at
-  # targetSdk 36) before the first dispatch can pass SDK setup. The pin
-  # must then agree in three places: this env, Gradle ndkVersion, and
+  # Pinned: NDK r28 28.2.13676358 (NDK-PIN-RESEARCH.md section 0/2.5) - first
+  # line 16 KB-aligned ELF by default (r28+, no extra rustflags needed at
+  # targetSdk 36), current AGP-tested default, full sdkmanager id serves.
+  # Must agree in three places: this env, Gradle ndkVersion (PR-B), and
   # ANDROID_NDK_HOME (asserted fail-closed in the build job).
-  PINNED_NDK_VERSION: "<PINNED_NDK_VERSION>"
-  # PIN-DECISION-PENDING: parent must choose one explicit cargo-ndk
-  # version at implementation time from crates.io (verify the current
-  # >=0.8.x line then; --locked alone still floats to latest, plan
-  # section 1 step 0.2). Do not leave floating-latest beyond P0.
-  CARGO_NDK_VERSION: "<PINNED_CARGO_NDK_VERSION>"
+  PINNED_NDK_VERSION: "28.2.13676358"
+  # Pinned: cargo-ndk 4.1.2 (NDK-PIN-RESEARCH.md section 0/3) - latest stable,
+  # MSRV rustc 1.86 (dtolnay@stable satisfies); its README example matches
+  # the `cargo ndk -t/-o build` invocation below. Explicit --version so
+  # --locked cannot float to latest.
+  CARGO_NDK_VERSION: "4.1.2"
   # Current skeleton applicationId (apps/native-editor/android/app/
   # build.gradle:64), NOT the sketch's old shipped-id default; the
   # Kotlin namespace stays video.openeditor.android, so the launch
@@ -90,16 +89,17 @@ jobs:
         with:
           packages: "platform-tools platforms;android-36 build-tools;36.0.0"
 
-      # PIN-DECISION-PENDING (see env block): installs
-      # ndk;<PINNED_NDK_VERSION> from the sketch via sdkmanager.
+      # Pinned (see env block): installs ndk;28.2.13676358 via
+      # sdkmanager; bare env form is prefixed with `ndk;` here only.
       - name: Install pinned NDK (sdkmanager)
         shell: bash
         run: |
           set -euo pipefail
-          echo "::warning::PIN-DECISION-PENDING: PINNED_NDK_VERSION=$PINNED_NDK_VERSION must be replaced with the parent-chosen NDK pin before this step can succeed - see ANDROID-P0-PLAN-V2.md section 1 step 0.1"
           SDMANAGER="$(command -v sdkmanager || echo "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager")"
           "$SDMANAGER" --install "ndk;${PINNED_NDK_VERSION}"
           test -d "$ANDROID_HOME/ndk/$PINNED_NDK_VERSION"
+          "$SDMANAGER" --list_installed | grep -F "ndk;${PINNED_NDK_VERSION}" \
+            || { echo "::error::sdkmanager --list_installed does not contain ndk;${PINNED_NDK_VERSION}"; exit 1; }
 
       # ANDROID_NDK_HOME points at the pinned NDK; fail closed if the
       # three places (plan section 1 step 0.1) disagree. GITHUB_ENV
@@ -130,18 +130,29 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-android-aarch64-x86_64-
 
-      # PIN-DECISION-PENDING (see env block): --version with the
-      # parent-chosen pin, never floating-latest.
+      # Pinned (see env block): --version 4.1.2, never floating-latest;
+      # a cached binary is version-asserted in the next step.
       - name: Install cargo-ndk (pinned, locked)
         shell: bash
         run: |
           set -euo pipefail
-          echo "::warning::PIN-DECISION-PENDING: CARGO_NDK_VERSION=$CARGO_NDK_VERSION must be replaced with the parent-chosen cargo-ndk pin before this step can succeed - see ANDROID-P0-PLAN-V2.md section 1 step 0.2"
           if [ ! -x "$HOME/.cargo/bin/cargo-ndk" ]; then
             cargo install cargo-ndk --locked --version "$CARGO_NDK_VERSION"
           fi
           cargo ndk --version | tee cargo-ndk-version.txt
           rustc --version --verbose | tee rustc-version.txt
+
+      # Cache caveat (NDK-PIN-RESEARCH.md section 3): actions/cache
+      # restore-keys may restore a stale cargo-ndk binary, which the
+      # install step above then skips over. Fail closed if --version
+      # does not contain the pin (format unparsed - substring only).
+      - name: Assert cargo-ndk version pin
+        shell: bash
+        run: |
+          set -euo pipefail
+          got="$(cargo ndk --version 2>&1)"
+          echo "$got"
+          grep -Fq "$CARGO_NDK_VERSION" <<< "$got" || { echo "::error::cargo-ndk version mismatch (stale cache?): got $got (expected $CARGO_NDK_VERSION)"; exit 1; }
 
       # Scheme A' (android.yml Resolve-step pattern, plan section 0.1):
       # version source for the NATIVE app is its Cargo.toml [package]

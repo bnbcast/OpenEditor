@@ -546,7 +546,7 @@ impl Default for StabilizationState {
 /// [`smoothness_from_legacy_strength`] (absent or non-number defaults
 /// to [`DEFAULT_SMOOTHNESS`]). Absent (`None`) and non-object values
 /// (string, array, number, bool, `null`) yield
-/// [`StabilizationState::default`]. Unknown keys (including web
+/// `StabilizationState::default`. Unknown keys (including web
 /// `warp`/`warpAnalysis`/`profile`) are ignored here — they are only
 /// preserved on write-back by [`stabilization_to_model_value`]. The
 /// result is sanitized via [`StabilizationState::new`].
