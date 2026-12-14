@@ -18,7 +18,9 @@
 //! not yet wired into the widget drag — see the behaviour bullet),
 //! [`trim_edge_at_x`], [`trim_left_start_sec`], [`trim_right_end_sec`],
 //! [`split_at_playhead`], [`freeze_frame_at`], [`delete_selected`],
-//! [`duplicate_selected`], [`linked_indices`],
+//! [`duplicate_selected`], [`linked_indices`]/
+//! [`clip_is_selection_outlined`] (T2056 selection-outline
+//! predicate),
 //! [`selection_range_indices`]/[`selection_range_inclusive_count`]/
 //! [`clips_between_indices`] (T1900 range-selection indices) and
 //! [`SelectionSet`] (T1979 multi-select state; stored on
@@ -231,11 +233,12 @@
 //!   readonly frame start and, in [`timeline_ui_vec`], after the
 //!   reported edits have been applied to the `Vec` (it drops
 //!   out-of-range indices only; it does not renumber middle
-//!   insert/delete shifts). Painting still outlines the primary
-//!   `selected` (plus its linked group) only, and drags/trims and
+//!   insert/delete shifts). Painting outlines the primary
+//!   `selected`, its linked group, and every `selection_set`
+//!   member (outline only — see [`clip_is_selection_outlined`],
+//!   T2056; no dimming of the rest), and drags/trims and
 //!   delete/duplicate still act on the single primary clip —
-//!   painting outlines for every set member and multi-clip edits
-//!   remain follow-ups (see [`SelectionSet`]).
+//!   multi-clip edits remain a follow-up (see [`SelectionSet`]).
 //! - Track headers (T616) paint in a left gutter ([`TRACK_HEADER_WIDTH`]
 //!   wide; time zero starts to its right): per track row the header
 //!   name (custom [`TimelineState::track_names`] entry or the
@@ -1150,9 +1153,10 @@ pub struct TimelineState {
     /// at the widget frame start / after [`timeline_ui_vec`]
     /// applies its edits; that prune drops indices
     /// `>= clips.len()` and never renumbers middle
-    /// insert/delete shifts). Painting still outlines only the
-    /// primary `selected` plus its linked group this wave; read
-    /// the full multi-selection via
+    /// insert/delete shifts). Painting outlines the primary
+    /// `selected`, its linked group, and every set member
+    /// (outline only, T2056 — see [`clip_is_selection_outlined`]);
+    /// read the full multi-selection via
     /// [`SelectionSet::selected_sorted`].
     pub selection_set: SelectionSet,
     /// Active tool (MIGRATION 3.4.3): [`TimelineTool::Select`] (the
@@ -2894,6 +2898,58 @@ pub fn move_clip_to_track(
     true
 }
 
+/// Apply a combined move/retime to the clip at `index` (T2061):
+/// set its start to `new_start_sec`, moving it to `new_track` when
+/// that differs from its current track. Dispatches on the track:
+///
+/// - `new_track == clip.track` (same-track retime): writes only
+///   `start_sec = sanitize_non_negative(new_start_sec)`, mirroring
+///   exactly how [`move_clip_to_track`] sanitizes `at_time_sec`
+///   (a finite negative start clamps to `0.0`). This branch must NOT
+///   delegate to [`move_clip_to_track`], which no-ops same-track
+///   moves per T1740. Like the existing drag/`moved_clip` path
+///   (`apply_move_and_trim`, which likewise only writes `start_sec`
+///   here), it intentionally permits same-track overlap and leaves
+///   the duration and every other field verbatim.
+/// - `new_track != clip.track` (cross-track move): delegates
+///   verbatim to [`move_clip_to_track`] — note the argument-order
+///   swap, this fn's `(new_start_sec, new_track)` against the
+///   delegate's `(target_track, at_time_sec)` — inheriting its
+///   sanitized-duration write, negative-time clamp, and
+///   overlap-reject on the target track (touching edges allowed).
+///
+/// Guards mirror T1740 and run before either branch: an
+/// out-of-range `index` (including an empty vec) or a non-finite
+/// `new_start_sec` returns `false` with `clips` completely
+/// untouched (the finite check precedes sanitizing, since
+/// `sanitize_non_negative` alone would clamp `NaN` to `0.0`
+/// instead of rejecting it). Cross-track moves additionally
+/// inherit the delegate's zero-sanitized-duration reject. The
+/// move is in place, so slice order and every other index stay
+/// valid. Returns `true` when the clip was retimed/moved.
+pub fn apply_clip_move(
+    clips: &mut Vec<TimelineClip>,
+    index: usize,
+    new_start_sec: f32,
+    new_track: usize,
+) -> bool {
+    let Some(current_track) = clips.get(index).map(|clip| clip.track) else {
+        return false;
+    };
+    if !new_start_sec.is_finite() {
+        return false;
+    }
+    if new_track == current_track {
+        let Some(clip) = clips.get_mut(index) else {
+            return false;
+        };
+        clip.start_sec = sanitize_non_negative(new_start_sec);
+        true
+    } else {
+        move_clip_to_track(clips, index, new_track, new_start_sec)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Editing operations (pure helpers, unit-tested below)
 // ---------------------------------------------------------------------------
@@ -3876,7 +3932,11 @@ pub fn linked_indices(clips: &[TimelineClip], selected: Option<usize>) -> Vec<us
 /// this says nothing about the lightened selected fill, the
 /// primary-only trim hints, dimming of non-members (none is
 /// added), or which clip edits act on.
-pub fn clip_is_selection_outlined(state: &TimelineState, index: usize, linked: &[usize]) -> bool {
+pub fn clip_is_selection_outlined(
+    state: &TimelineState,
+    index: usize,
+    linked: &[usize],
+) -> bool {
     state.selected == Some(index)
         || linked.contains(&index)
         || state.selection_set.contains(index)
@@ -3986,11 +4046,13 @@ pub fn clips_between_indices(clips: &[TimelineClip], anchor: usize, target: usiz
 /// `timeline_ui_vec`, after the reported edits have been
 /// applied to the `Vec`.
 ///
-/// Still follow-ups (not this wave): painting a selection
-/// outline for every index in
+/// Painting (T2056): the widget outlines every index in
 /// [`SelectionSet::selected_sorted`] alongside the primary
-/// `selected` outline (painting reads the primary/linked
-/// selection only), rebuilding/remapping the set when an
+/// `selected` and its linked group (same white stroke; outline
+/// only — no dimming of non-members, and the lightened fill/trim
+/// hints stay primary/linked-only; see
+/// [`clip_is_selection_outlined`]). Still follow-ups (not this
+/// wave): rebuilding/remapping the set when an
 /// insert/delete/split shifts slice indices (`retain_within`
 /// only drops indices `>= len`; it does not renumber), routing
 /// `app.rs`'s direct `selected` assignments through the helpers,
@@ -9596,6 +9658,75 @@ mod tests {
         assert_eq!(linked_indices(&clips, Some(99)), Vec::<usize>::new());
     }
 
+    // -- selection outline predicate (T2056) ---------------------------------
+
+    #[test]
+    fn clip_is_selection_outlined_table_primary_linked_and_set() {
+        // (primary `selected`, selection_set, linked slice, index, outlined?)
+        let cases: &[(Option<usize>, &[usize], &[usize], usize, bool)] = &[
+            // Nothing selected anywhere.
+            (None, &[], &[], 0, false),
+            (None, &[], &[], 1, false),
+            // Primary only (even with an empty linked slice / set).
+            (Some(1), &[], &[], 1, true),
+            (Some(1), &[], &[], 0, false),
+            (Some(1), &[], &[], 2, false),
+            // Linked only (caller-supplied slice; not primary, not in set).
+            (Some(1), &[], &[1, 2], 2, true),
+            (Some(1), &[], &[1, 2], 1, true),
+            (Some(1), &[], &[1, 2], 0, false),
+            (None, &[], &[2], 2, true),
+            // Multi-selection set only (not primary, not linked).
+            (None, &[0, 2], &[], 0, true),
+            (None, &[0, 2], &[], 2, true),
+            (None, &[0, 2], &[], 1, false),
+            (None, &[0, 2], &[3], 3, true),
+            (None, &[0, 2], &[3], 1, false),
+            // Combined (the widget case): primary + linked + set-only member.
+            (Some(0), &[0, 3], &[0, 1], 0, true),
+            (Some(0), &[0, 3], &[0, 1], 1, true),
+            (Some(0), &[0, 3], &[0, 1], 2, false),
+            (Some(0), &[0, 3], &[0, 1], 3, true),
+            (Some(0), &[0, 3], &[0, 1], 4, false),
+            // No bounds/slice consulted: a stale index still reports
+            // outlined (the paint loop only queries enumerated clips).
+            (Some(99), &[99], &[], 99, true),
+            (Some(99), &[99], &[], 0, false),
+        ];
+        for &(selected, set, linked, index, expected) in cases {
+            let mut state = TimelineState::default();
+            state.selected = selected;
+            state.selection_set.indices = set.iter().copied().collect();
+            assert_eq!(
+                clip_is_selection_outlined(&state, index, linked),
+                expected,
+                "selected {selected:?} set {set:?} linked {linked:?} index {index}"
+            );
+        }
+        // Widget-shaped case: `linked` is the flag-gated
+        // `TimelineState::linked_indices` slice, so a grouped partner
+        // outlines via `linked`, a set-only member via the set, and an
+        // unrelated clip via neither.
+        let clips = vec![
+            clip(0, 0.0, 2.0).with_group_id("av-1"),
+            clip(1, 0.0, 2.0).with_group_id("av-1"),
+            clip(0, 3.0, 2.0),
+            clip(1, 3.0, 2.0),
+        ];
+        let mut state = TimelineState::default();
+        state.selected = Some(0);
+        state.selection_set.indices = [0, 3].into_iter().collect();
+        let linked = state.linked_indices(&clips);
+        assert_eq!(linked, vec![0, 1]);
+        for (index, expected) in [(0, true), (1, true), (2, false), (3, true)] {
+            assert_eq!(
+                clip_is_selection_outlined(&state, index, &linked),
+                expected,
+                "widget-shaped index {index}"
+            );
+        }
+    }
+
     // -- range selection indices (T1900) -------------------------------------
 
     #[test]
@@ -11658,5 +11789,110 @@ mod tests {
         assert!(move_clip_to_track(&mut clips, 0, 9, 1.0));
         assert_eq!(clips[0].track, 9);
         assert_eq!(track_count(&clips), 10);
+    }
+
+    #[test]
+    fn apply_clip_move_same_track_retimes_start_only() {
+        let subject = clip(1, 2.0, 4.0)
+            .with_peaks(vec![0.25, 0.75])
+            .with_group_id("av-1")
+            .with_speed_rate(1.5);
+        let mut clips = vec![subject, clip(1, 8.0, 2.0)];
+        let before = clips.clone();
+        // Same track: retime in place (never the T1740 same-track
+        // no-op), preserving every other field and clip.
+        assert!(apply_clip_move(&mut clips, 0, 5.0, 1));
+        assert_eq!(clips[0].track, 1);
+        approx(clips[0].start_sec, 5.0);
+        approx(clips[0].duration_sec, 4.0);
+        assert_eq!(clips[0].peaks, before[0].peaks);
+        assert_eq!(clips[0].group_id, before[0].group_id);
+        approx(clips[0].speed_rate, 1.5);
+        assert_eq!(clips[0].label, before[0].label);
+        assert_eq!(clips[1], before[1]);
+        // A finite negative start clamps via sanitize_non_negative,
+        // mirroring move_clip_to_track's sanitizing.
+        assert!(apply_clip_move(&mut clips, 0, -3.0, 1));
+        approx(clips[0].start_sec, 0.0);
+        // Same-track retime follows the drag path, which
+        // intentionally permits overlap: [7, 11) overlaps the
+        // neighbour's [8, 10) and still applies.
+        assert!(apply_clip_move(&mut clips, 0, 7.0, 1));
+        approx(clips[0].start_sec, 7.0);
+        assert_eq!(clips[0].track, 1);
+    }
+
+    #[test]
+    fn apply_clip_move_cross_track_moves_and_retimes() {
+        let subject = clip(0, 0.0, 4.0)
+            .with_peaks(vec![0.25, 0.75])
+            .with_group_id("av-1")
+            .with_speed_rate(2.0);
+        let mut clips = vec![subject, clip(1, 10.0, 2.0), clip(2, 2.0, 4.0)];
+        let before = clips.clone();
+        assert!(apply_clip_move(&mut clips, 0, 2.0, 1));
+        assert_eq!(clips.len(), before.len());
+        assert_eq!(clips[0].track, 1);
+        approx(clips[0].start_sec, 2.0);
+        approx(clips[0].duration_sec, 4.0);
+        assert_eq!(clips[0].peaks, before[0].peaks);
+        assert_eq!(clips[0].group_id, before[0].group_id);
+        approx(clips[0].speed_rate, 2.0);
+        assert_eq!(clips[0].label, before[0].label);
+        assert_eq!(&clips[1..], &before[1..]);
+        // Via the delegate: a finite negative time clamps to 0.0
+        // and a fresh target track just extends the rows.
+        assert!(apply_clip_move(&mut clips, 0, -3.0, 3));
+        assert_eq!(clips[0].track, 3);
+        approx(clips[0].start_sec, 0.0);
+    }
+
+    #[test]
+    fn apply_clip_move_cross_track_overlap_rejects_untouched() {
+        // Delegate (T1740) semantics: target track holds [2, 6);
+        // a 4s subject overlaps it from every placement below.
+        for at_sec in [0.0, 1.0, 4.0, 5.0] {
+            let mut clips = vec![clip(0, 0.0, 4.0), clip(1, 2.0, 4.0)];
+            let before = clips.clone();
+            assert!(!apply_clip_move(&mut clips, 0, at_sec, 1), "at {at_sec}");
+            assert_eq!(clips, before, "at {at_sec}");
+        }
+    }
+
+    #[test]
+    fn apply_clip_move_rejects_bad_index_and_nonfinite_time() {
+        let mut clips = vec![clip(0, 0.0, 4.0), clip(1, 6.0, 2.0)];
+        let before = clips.clone();
+        // Out-of-range index (including usize::MAX) rejects on both
+        // the same-track and cross-track paths, untouched.
+        for index in [2, 99, usize::MAX] {
+            for new_track in [0, 1, 9] {
+                assert!(
+                    !apply_clip_move(&mut clips, index, 0.0, new_track),
+                    "index {index} track {new_track}"
+                );
+                assert_eq!(clips, before, "index {index} track {new_track}");
+            }
+        }
+        let mut empty: Vec<TimelineClip> = Vec::new();
+        assert!(!apply_clip_move(&mut empty, 0, 0.0, 0));
+        assert!(empty.is_empty());
+        // Non-finite start rejects before sanitizing (a NaN would
+        // otherwise clamp to 0.0), on both paths, untouched.
+        for bad_at in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for new_track in [0, 1] {
+                let mut clips = before.clone();
+                assert!(
+                    !apply_clip_move(&mut clips, 0, bad_at, new_track),
+                    "at {bad_at} track {new_track}"
+                );
+                assert_eq!(clips, before, "at {bad_at} track {new_track}");
+            }
+        }
+        // Zero sanitized duration rejects via the T1740 delegate.
+        let mut clips = vec![clip(0, 0.0, 0.0)];
+        let before = clips.clone();
+        assert!(!apply_clip_move(&mut clips, 0, 0.0, 1));
+        assert_eq!(clips, before);
     }
 }

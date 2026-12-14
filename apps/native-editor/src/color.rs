@@ -738,6 +738,26 @@ pub fn look_preset_by_id(id: &str) -> Option<&'static LookPreset> {
     preset_by_id(id)
 }
 
+/// The built-in preset whose display `name` matches `name`, if any:
+/// surrounding whitespace is trimmed and the comparison is exact but
+/// case-insensitive against [`LookPreset::name`] (not `id`); a blank
+/// (empty or all-whitespace) query returns `None`.
+pub fn look_preset_by_name(name: &str) -> Option<&'static LookPreset> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    LOOK_PRESETS
+        .iter()
+        .find(|preset| preset.name.eq_ignore_ascii_case(trimmed))
+}
+
+/// Display names of the built-in presets, in [`LOOK_PRESETS`] catalog
+/// order (each entry is the corresponding [`LookPreset::name`]).
+pub fn look_preset_names() -> Vec<&'static str> {
+    LOOK_PRESETS.iter().map(|preset| preset.name).collect()
+}
+
 /// Presets in `category`, in [`LOOK_PRESETS`] (web) order.
 pub fn presets_by_category(category: LookCategory) -> Vec<&'static LookPreset> {
     LOOK_PRESETS
@@ -3940,6 +3960,64 @@ mod tests {
     }
 
     #[test]
+    fn look_preset_by_name_matches_name_case_insensitively_after_trim() {
+        let teal_and_orange = preset_by_id("cinematic-teal-orange").expect("catalog preset");
+        assert_eq!(look_preset_by_name("Teal & Orange"), Some(teal_and_orange));
+        assert_eq!(look_preset_by_name("teal & orange"), Some(teal_and_orange));
+        assert_eq!(look_preset_by_name("TEAL & ORANGE"), Some(teal_and_orange));
+        assert_eq!(look_preset_by_name("  Teal & Orange  "), Some(teal_and_orange));
+        assert_eq!(look_preset_by_name("\tteal & orange\n"), Some(teal_and_orange));
+        assert_eq!(
+            look_preset_by_name("film noir").map(|preset| preset.id),
+            Some("cinematic-noir")
+        );
+        // Every catalog name resolves to its own preset in any case.
+        for item in LOOK_PRESETS {
+            assert_eq!(look_preset_by_name(item.name), Some(item), "{}", item.name);
+            assert_eq!(
+                look_preset_by_name(&item.name.to_uppercase()),
+                Some(item),
+                "{}",
+                item.name
+            );
+            assert_eq!(
+                look_preset_by_name(&format!("  {} ", item.name.to_lowercase())),
+                Some(item),
+                "{}",
+                item.name
+            );
+        }
+    }
+
+    #[test]
+    fn look_preset_by_name_rejects_blank_unknown_and_id_queries() {
+        assert_eq!(look_preset_by_name(""), None);
+        assert_eq!(look_preset_by_name("   "), None);
+        assert_eq!(look_preset_by_name("\t\n"), None);
+        assert_eq!(look_preset_by_name("No Such Preset"), None);
+        assert_eq!(look_preset_by_name("Teal"), None);
+        // Exact on the `name` field only: a preset id is not a name.
+        assert_eq!(look_preset_by_name("cinematic-teal-orange"), None);
+    }
+
+    #[test]
+    fn look_preset_names_cover_catalog_in_order() {
+        let names = look_preset_names();
+        assert!(names.len() > 0);
+        assert_eq!(names.len(), LOOK_PRESETS.len());
+        assert_eq!(names.len(), PRESET_COUNT);
+        let catalog_names: Vec<&'static str> =
+            LOOK_PRESETS.iter().map(|preset| preset.name).collect();
+        assert_eq!(names, catalog_names);
+        assert_eq!(names.first(), Some(&"Teal & Orange"));
+        assert_eq!(names.last(), Some(&"Matrix"));
+        for (name, preset) in names.iter().zip(LOOK_PRESETS.iter()) {
+            assert_eq!(*name, preset.name);
+            assert_eq!(look_preset_by_name(name), Some(preset));
+        }
+    }
+
+    #[test]
     fn preset_values_are_in_effects_ranges() {
         for item in LOOK_PRESETS {
             for value in [item.brightness, item.contrast, item.saturation] {
@@ -6486,4 +6564,229 @@ LUT_3D_SIZE 2
         assert_eq!(path.parent(), Some(config_dir.as_path()));
     }
 
-    // --- lut3d filter
+    // --- lut3d filter segment (T2023) ------------------------------------
+
+    #[test]
+    fn lut3d_filter_chain_full_intensity_exact_strings() {
+        assert_eq!(
+            lut3d_filter_chain("look.cube", 1.0),
+            Ok(Some("lut3d='look.cube'".to_string()))
+        );
+        // Sanitized threshold: 0.999 and anything clamped to 1.0 is
+        // full strength; non-finite falls back to the 1.0 default
+        // via sanitize_lut_intensity.
+        for intensity in [0.999_f32, 1.5, f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            assert_eq!(
+                lut3d_filter_chain("look.cube", intensity),
+                Ok(Some("lut3d='look.cube'".to_string())),
+                "intensity {intensity}"
+            );
+        }
+        // Windows path with spaces and filtergraph delimiters: the
+        // reused escaper forward-slashes backslashes, escapes the
+        // drive colon and single-quotes; `,`, `;`, `[`, `]` and the
+        // space pass through unchanged inside the quotes.
+        assert_eq!(
+            lut3d_filter_chain(r"C:\Users\A B\cap,test\[x];y\look.cube", 1.0),
+            Ok(Some(r"lut3d='C\:/Users/A B/cap,test/[x];y/look.cube'".to_string()))
+        );
+    }
+
+    #[test]
+    fn lut3d_filter_chain_zero_intensity_is_identity_none() {
+        for intensity in [0.0_f32, -0.0, -1.0] {
+            assert_eq!(
+                lut3d_filter_chain("look.cube", intensity),
+                Ok(None),
+                "intensity {intensity}"
+            );
+        }
+    }
+
+    #[test]
+    fn lut3d_filter_chain_partial_intensity_is_honest_err() {
+        // Any non-zero intensity below the 0.999 full threshold,
+        // however small, is a partial blend a single lut3d segment
+        // cannot express (see the fn docs) -- exact Err, never a
+        // faked segment or a silent identity.
+        for intensity in [0.001_f32, 0.5, 0.998] {
+            assert_eq!(
+                lut3d_filter_chain("look.cube", intensity),
+                Err("partial LUT intensity requires blend path".to_string()),
+                "intensity {intensity}"
+            );
+        }
+    }
+
+    #[test]
+    fn lut3d_filter_chain_blank_path_is_err() {
+        for path in ["", "   ", "\t"] {
+            assert_eq!(
+                lut3d_filter_chain(path, 1.0),
+                Err("LUT cube path must not be empty".to_string()),
+                "path {path:?}"
+            );
+        }
+        // Blank is checked before the intensity cases (documented
+        // precedence), so it is an Err even at identity intensity.
+        assert_eq!(
+            lut3d_filter_chain("", 0.0),
+            Err("LUT cube path must not be empty".to_string())
+        );
+    }
+
+    #[test]
+    fn lut3d_filter_chain_propagates_escaper_rejects() {
+        // Apostrophe: no working escape inside the quotes -- reject.
+        let err = lut3d_filter_chain(r"C:\Users\O'Brien\look.cube", 1.0)
+            .expect_err("apostrophe path must be rejected");
+        assert!(err.contains("single quote"), "{err}");
+
+        // Control character -- reject.
+        let err = lut3d_filter_chain("/tmp/cap\ntest/look.cube", 1.0)
+            .expect_err("control-char path must be rejected");
+        assert!(err.contains("control"), "{err}");
+
+        // Remote-protocol shape -- reject before the filter opens it.
+        let err = lut3d_filter_chain("https://example.com/look.cube", 1.0)
+            .expect_err("URL path must be rejected");
+        assert!(err.contains("://"), "{err}");
+    }
+
+    // --- LUT picker export chain (T2060) -----------------------------------
+
+    #[test]
+    fn lut_export_filter_chain_inactive_is_none() {
+        // Default: no LUT loaded.
+        assert_eq!(lut_export_filter_chain(&LutPickerState::default()), Ok(None));
+
+        // Failed-load shape: a path is kept but no LUT is loaded.
+        let no_lut = LutPickerState {
+            selected_path: Some(PathBuf::from("look.cube")),
+            lut: None,
+            intensity: 1.0,
+            error: Some("boom".to_string()),
+        };
+        assert!(!no_lut.is_active());
+        assert_eq!(lut_export_filter_chain(&no_lut), Ok(None));
+
+        // LUT loaded but sanitized intensity 0 (incl. clamped from
+        // below): inactive, so no segment -- not the partial Err.
+        for intensity in [0.0_f32, -1.0] {
+            let state = LutPickerState {
+                selected_path: Some(PathBuf::from("look.cube")),
+                lut: Some(lut3d_pink()),
+                intensity,
+                error: None,
+            };
+            assert!(!state.is_active(), "intensity {intensity}");
+            assert_eq!(
+                lut_export_filter_chain(&state),
+                Ok(None),
+                "intensity {intensity}"
+            );
+        }
+    }
+
+    #[test]
+    fn lut_export_filter_chain_active_full_intensity_golden() {
+        // Active picker state built on the pink-LUT fixture, mirroring
+        // the lut3d_filter_chain (T2023) golden strings.
+        let mut state = LutPickerState {
+            selected_path: Some(PathBuf::from("look.cube")),
+            lut: Some(lut3d_pink()),
+            intensity: 1.0,
+            error: None,
+        };
+        assert!(state.is_active());
+        assert_eq!(
+            lut_export_filter_chain(&state),
+            Ok(Some("lut3d='look.cube'".to_string()))
+        );
+
+        // Sanitized full strength: clamped-from-above and non-finite
+        // intensities sanitize to 1.0 via sanitized_intensity().
+        for intensity in [2.0_f32, f32::INFINITY, f32::NAN] {
+            state.intensity = intensity;
+            assert_eq!(
+                lut_export_filter_chain(&state),
+                Ok(Some("lut3d='look.cube'".to_string())),
+                "intensity {intensity}"
+            );
+        }
+        state.intensity = 1.0;
+
+        // Windows path with a space: the reused escaper forward-
+        // slashes backslashes, escapes the drive colon and quotes.
+        state.selected_path = Some(PathBuf::from(r"C:\Users\A B\look.cube"));
+        assert_eq!(
+            lut_export_filter_chain(&state),
+            Ok(Some(r"lut3d='C\:/Users/A B/look.cube'".to_string()))
+        );
+    }
+
+    #[test]
+    fn lut_export_filter_chain_partial_intensity_propagates_err() {
+        // Active (sanitized intensity > 0) but below the 0.999 full
+        // threshold: T2023's honest Err propagates verbatim -- never
+        // a faked segment or a silent identity.
+        for intensity in [0.001_f32, 0.5, 0.998] {
+            let state = LutPickerState {
+                selected_path: Some(PathBuf::from("look.cube")),
+                lut: Some(lut3d_pink()),
+                intensity,
+                error: None,
+            };
+            assert!(state.is_active(), "intensity {intensity}");
+            assert_eq!(
+                lut_export_filter_chain(&state),
+                Err("partial LUT intensity requires blend path".to_string()),
+                "intensity {intensity}"
+            );
+        }
+    }
+
+    #[test]
+    fn lut_export_filter_chain_active_without_path_is_err() {
+        // Unreachable through the loader flow (see the fn docs), but
+        // reachable with pub fields: hand-built active, no path.
+        let state = LutPickerState {
+            selected_path: None,
+            lut: Some(lut3d_pink()),
+            intensity: 1.0,
+            error: None,
+        };
+        assert!(state.is_active());
+        assert_eq!(
+            lut_export_filter_chain(&state),
+            Err("LUT active without selected path".to_string())
+        );
+    }
+
+    #[test]
+    fn lut_export_filter_chain_for_path_wrapper() {
+        // Full strength golden, incl. the Windows-path spelling.
+        assert_eq!(
+            lut_export_filter_chain_for_path(Path::new("look.cube"), 1.0),
+            Ok(Some("lut3d='look.cube'".to_string()))
+        );
+        assert_eq!(
+            lut_export_filter_chain_for_path(Path::new(r"C:\Users\A B\look.cube"), 1.0),
+            Ok(Some(r"lut3d='C\:/Users/A B/look.cube'".to_string()))
+        );
+        // Zero intensity is identity; partial propagates the Err;
+        // blank path is the lut3d_filter_chain Err (checked first).
+        assert_eq!(
+            lut_export_filter_chain_for_path(Path::new("look.cube"), 0.0),
+            Ok(None)
+        );
+        assert_eq!(
+            lut_export_filter_chain_for_path(Path::new("look.cube"), 0.5),
+            Err("partial LUT intensity requires blend path".to_string())
+        );
+        assert_eq!(
+            lut_export_filter_chain_for_path(Path::new(""), 1.0),
+            Err("LUT cube path must not be empty".to_string())
+        );
+    }
+}

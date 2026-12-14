@@ -1955,7 +1955,7 @@ pub fn settings_current_tab(ctx: &egui::Context) -> usize {
 }
 
 /// Select a settings tab: clamp `index` to `< SETTINGS_TABS.len()`
-/// (see [`clamp_settings_tab_index`]) and store it under
+/// (see `clamp_settings_tab_index`) and store it under
 /// [`SETTINGS_TAB_TEMP_ID_STR`] in egui temp data for
 /// [`settings_current_tab`] (and the deferred T1991 render wiring)
 /// to read. Writes via
@@ -3992,6 +3992,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "needs audio device: manual only (cpal output enumeration crashes device-less CI runners; see TEST-CRASH-HUNT); CI device-less runner cpal crash 2026-12-14 (exit 139 @25003ee); manual run: cargo test -p openreel-native-editor -- --ignored settings_window_smoke_renders_new_groups_without_input"]
     fn settings_window_smoke_renders_new_groups_without_input() {
         // T1202 logical smoke (existing egui harness pattern, cf.
         // about.rs/crop.rs): one headless frame with no input must
@@ -4607,6 +4608,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "needs audio device: manual only (cpal output enumeration crashes device-less CI runners; see TEST-CRASH-HUNT); CI device-less runner cpal crash 2026-12-14 (exit 139 @25003ee); manual run: cargo test -p openreel-native-editor -- --ignored settings_window_smoke_theme_auto_and_system_language_without_input"]
     fn settings_window_smoke_theme_auto_and_system_language_without_input() {
         // T1707 logical smoke (same headless pattern as
         // `settings_window_smoke_renders_new_groups_without_input`):

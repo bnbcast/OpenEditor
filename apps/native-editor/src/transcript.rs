@@ -2269,6 +2269,55 @@ pub fn run_index_for_cue(runs: &[SpeakerRun], cue_index: usize) -> Option<usize>
     }
 }
 
+/// Per-speaker cue counts (T2064): one `(speaker, cue_count)` pair per
+/// distinct speaker over **all** cues in `cues`. Unlike the export
+/// builders there is no text/timing selection (`selectable_cues`) and
+/// no sorting of the input: every cue in the slice is counted exactly
+/// once, in whatever order given.
+///
+/// The grouping key is the cue's speaker through
+/// `sanitized_speaker_name` (trimmed; `\r`/`\n` flattened to spaces;
+/// casing preserved, so grouping is case-sensitive: `" Ada "` groups
+/// with `"Ada"`, but `"ada"` does not), with `None`, empty, and
+/// whitespace-only speakers grouped together under
+/// [`FALLBACK_SPEAKER_LABEL`] — the same label [`cue_speaker_label`]
+/// returns. A speaker literally sanitizing to that label therefore
+/// shares the fallback group. (Unlike [`speaker_runs`], where the
+/// anonymous group is labeled `None`, the fallback group is labeled
+/// here.)
+///
+/// Ordering (documented tie-break): **count descending, then speaker
+/// name ascending** (`String` lexicographic order). Speaker names are
+/// unique in the result, so this is a total order and the output is
+/// deterministic regardless of slice order. Empty input yields an
+/// empty vec. Pure; does not mutate or reorder `cues`.
+pub fn cue_speaker_counts(cues: &[TranscriptCueView]) -> Vec<(String, usize)> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for cue in cues {
+        let speaker = cue
+            .speaker
+            .as_deref()
+            .and_then(sanitized_speaker_name)
+            .unwrap_or_else(|| FALLBACK_SPEAKER_LABEL.to_string());
+        *counts.entry(speaker).or_insert(0) += 1;
+    }
+    let mut sorted: Vec<(String, usize)> = counts.into_iter().collect();
+    sorted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    sorted
+}
+
+/// Dominant (most frequent) speaker over `cues` (T2064): the speaker
+/// of the first pair of [`cue_speaker_counts`], i.e. the highest cue
+/// count, with ties broken by speaker name ascending (see
+/// [`cue_speaker_counts`] for the grouping/sanitizing rules). Returns
+/// `None` for an empty slice. Pure.
+pub fn dominant_speaker(cues: &[TranscriptCueView]) -> Option<String> {
+    cue_speaker_counts(cues)
+        .into_iter()
+        .next()
+        .map(|(speaker, _count)| speaker)
+}
+
 // ---------------------------------------------------------------------------
 // Export: pure SRT / WebVTT / plain-text string builders
 // ---------------------------------------------------------------------------
@@ -4207,6 +4256,12 @@ pub fn render_transcript_panel_with_playhead(
         .is_some_and(|index| state.last_sync_cue != Some(index) && visible.contains(&index));
     state.last_sync_cue = sync_cue_index;
 
+    // Speaker runs (T2059/T774): computed once before the cue loop
+    // (`state.runs()` = `speaker_runs(&state.cues)` over *all* cues;
+    // the search filter does not re-group). The loop below renders a
+    // run label only at a run's absolute `cue_range.start`.
+    let runs = state.runs();
+
     egui::ScrollArea::vertical()
         .max_height(220.0)
         .show(ui, |ui| {
@@ -4220,6 +4275,21 @@ pub fn render_transcript_panel_with_playhead(
             }
             for cue_index in &visible {
                 let cue = &state.cues[*cue_index];
+                // Speaker-run header (T2059): at a named run's first
+                // cue only, a small weak label above the cue. Run
+                // speakers from `speaker_runs` are already sanitized;
+                // re-sanitizing keeps the `Some(non-blank)` guard (and
+                // CR/LF flattening) if a run ever carries raw text.
+                // `None` runs render nothing — no fallback label. A
+                // plain `ui.label`: non-interactive, so it cannot
+                // select, seek, or steal the header/word clicks below.
+                if let Some(run) = runs.iter().find(|run| run.cue_range.start == *cue_index) {
+                    if let Some(speaker) =
+                        run.speaker.as_deref().and_then(sanitized_speaker_name)
+                    {
+                        ui.label(egui::RichText::new(speaker).small().weak());
+                    }
+                }
                 let header = match cue
                     .speaker
                     .as_deref()
@@ -7488,6 +7558,92 @@ mod tests {
     }
 
     #[test]
+    fn render_transcript_panel_speaker_run_headers_headless_smoke() {
+        // T2059 render smoke (logical): the headless harness cannot
+        // extract rendered text or pixels, so it pins (a) the run
+        // grouping the new weak run-start label keys off
+        // (`state.runs()`: start indices + sanitized `Some` speakers,
+        // or `None` for anonymous runs) and (b) the state-unchanged
+        // invariant of a no-click render — cues, selection, and the
+        // T1982 selected-word draft all survive (the label is a plain
+        // non-interactive `ui.label`; only a real header/word click
+        // could change them). The all-`None` case therefore asserts
+        // "no header" only indirectly, via that `None` run plus the
+        // unchanged state; label text itself is not extractable here.
+        let ctx = egui::Context::default();
+        let mut seek = Some(0.0);
+
+        // Two speakers: Ada x2 (second raw-padded, sanitizes/merges),
+        // then Bob x2. Run starts are cues 0 and 2 — the only cues
+        // that get a run label.
+        let mut state = TranscriptPanelState::new(vec![
+            run_cue("a1", 0.0, 2.0, Some("Ada"), &["hello", "world"]),
+            run_cue("a2", 2.0, 4.0, Some(" Ada "), &["again"]),
+            run_cue("b1", 4.0, 6.0, Some("Bob"), &["hey", "you"]),
+            run_cue("b2", 6.0, 8.0, Some("Bob"), &["there"]),
+        ]);
+        let runs = state.runs();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].cue_range, 0..2);
+        assert_eq!(runs[0].speaker.as_deref(), Some("Ada"));
+        assert_eq!(runs[1].cue_range, 2..4);
+        assert_eq!(runs[1].speaker.as_deref(), Some("Bob"));
+        // A selection inside the second run (T1982 row) must survive
+        // the render untouched.
+        assert_eq!(state.click_word(2, 0), Some(4.0));
+        assert_eq!(state.word_edit_draft, "hey");
+        let cues_before = state.cues.clone();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                seek = render_transcript_panel(ui, &mut state);
+            });
+        });
+        assert_eq!(seek, None, "no click in a headless pass");
+        assert_eq!(state.cues, cues_before, "run-header render is read-only");
+        assert_eq!(state.selected_word, Some((2, 0)));
+        assert_eq!(state.word_edit_draft, "hey");
+
+        // Single speaker: one run starting at cue 0.
+        let mut state = TranscriptPanelState::new(vec![
+            run_cue("a1", 0.0, 2.0, Some("Ada"), &["hello"]),
+            run_cue("a2", 2.0, 4.0, Some("Ada"), &["again"]),
+        ]);
+        let runs = state.runs();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].cue_range, 0..2);
+        assert_eq!(runs[0].speaker.as_deref(), Some("Ada"));
+        let cues_before = state.cues.clone();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                seek = render_transcript_panel(ui, &mut state);
+            });
+        });
+        assert_eq!(seek, None, "no click in a headless pass");
+        assert_eq!(state.cues, cues_before);
+        assert_eq!(state.selected_word, None);
+
+        // All anonymous (`None`/blank/empty): a single `None` run, so
+        // the `Some(non-blank)` guard renders no run label at all.
+        let mut state = TranscriptPanelState::new(vec![
+            run_cue("n1", 0.0, 2.0, None, &["hello"]),
+            run_cue("n2", 2.0, 4.0, Some("   "), &["again"]),
+            run_cue("n3", 4.0, 6.0, Some(""), &["more"]),
+        ]);
+        let runs = state.runs();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].cue_range, 0..3);
+        assert_eq!(runs[0].speaker, None);
+        let cues_before = state.cues.clone();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                seek = render_transcript_panel(ui, &mut state);
+            });
+        });
+        assert_eq!(seek, None, "no click in a headless pass");
+        assert_eq!(state.cues, cues_before);
+    }
+
+    #[test]
     fn attempt_transcription_not_wired_shows_error_and_preserves_cues() {
         let mut state = TranscriptPanelState::new(search_fixture());
         assert_eq!(state.click_word(0, 0), Some(0.0));
@@ -8172,6 +8328,101 @@ mod tests {
         state.set_search_text("nomatch");
         assert_eq!(state.matching_cue_count(), 0);
         assert_eq!(state.runs(), runs);
+    }
+
+    // -- T2064: cue speaker counts / dominant speaker ------------------------
+
+    #[test]
+    fn cue_speaker_counts_empty_and_single_cue() {
+        assert_eq!(cue_speaker_counts(&[]), Vec::<(String, usize)>::new());
+        assert_eq!(dominant_speaker(&[]), None);
+
+        let cues = vec![run_cue("a1", 0.0, 1.0, Some("Ada"), &["x"])];
+        assert_eq!(
+            cue_speaker_counts(&cues),
+            vec![("Ada".to_string(), 1)]
+        );
+        assert_eq!(dominant_speaker(&cues), Some("Ada".to_string()));
+    }
+
+    #[test]
+    fn cue_speaker_counts_group_sanitize_fallback_order_and_tie_break() {
+        // The fallback group has 3 cues (n1 + n2 + n3), so
+        // count-descending puts it ahead of 1-count Carol even though
+        // "Carol" < "Speaker". Ada and Bob tie at 2: name ascending
+        // puts Ada first, although Bob appears first in the slice.
+        let cues = vec![
+            run_cue("b1", 0.0, 1.0, Some("Bob"), &["x"]),
+            run_cue("a1", 1.0, 2.0, Some("Ada"), &["x"]),
+            run_cue("n1", 2.0, 3.0, None, &["x"]),
+            run_cue("b2", 3.0, 4.0, Some(" Bob "), &["x"]),
+            // " Ada " sanitizes to "Ada" and merges with a1.
+            run_cue("a2", 4.0, 5.0, Some(" Ada "), &["x"]),
+            // Blank speakers join the None group under the fallback.
+            run_cue("n2", 5.0, 6.0, Some("   "), &["x"]),
+            run_cue("n3", 6.0, 7.0, Some("\n\r"), &["x"]),
+            // Blank text still counts: every cue in the slice counts.
+            run_cue("c1", 7.0, 8.0, Some("Carol"), &[]),
+        ];
+        let counts = cue_speaker_counts(&cues);
+        assert_eq!(
+            counts,
+            vec![
+                (FALLBACK_SPEAKER_LABEL.to_string(), 3),
+                ("Ada".to_string(), 2),
+                ("Bob".to_string(), 2),
+                ("Carol".to_string(), 1),
+            ]
+        );
+        assert_eq!(
+            counts.iter().map(|(_, count)| *count).sum::<usize>(),
+            cues.len()
+        );
+        assert_eq!(
+            dominant_speaker(&cues),
+            Some(FALLBACK_SPEAKER_LABEL.to_string())
+        );
+        // Reordered input (no anonymous group) gives the same order:
+        // counts are order-independent, tie-break is by name.
+        let reordered = vec![
+            run_cue("b2", 3.0, 4.0, Some("Bob"), &["x"]),
+            run_cue("b1", 0.0, 1.0, Some("Bob"), &["x"]),
+            run_cue("a2", 4.0, 5.0, Some("Ada"), &["x"]),
+            run_cue("a1", 1.0, 2.0, Some("Ada"), &["x"]),
+        ];
+        assert_eq!(
+            cue_speaker_counts(&reordered),
+            vec![("Ada".to_string(), 2), ("Bob".to_string(), 2)]
+        );
+        assert_eq!(dominant_speaker(&reordered), Some("Ada".to_string()));
+    }
+
+    #[test]
+    fn cue_speaker_counts_case_sensitive_and_newline_flattening() {
+        // Casing is preserved by the sanitizer, so "Ada" != "ada";
+        // on a 1-1 tie, name ascending puts "Ada" first (byte order).
+        let cues = vec![
+            run_cue("lower", 0.0, 1.0, Some("ada"), &["x"]),
+            run_cue("upper", 1.0, 2.0, Some("Ada"), &["x"]),
+        ];
+        assert_eq!(
+            cue_speaker_counts(&cues),
+            vec![("Ada".to_string(), 1), ("ada".to_string(), 1)]
+        );
+        assert_eq!(dominant_speaker(&cues), Some("Ada".to_string()));
+
+        // `\r`/`\n` flatten to spaces: both spellings sanitize to the
+        // same speaker and group together.
+        let cues = vec![
+            run_cue("nl", 0.0, 1.0, Some("Ada\nLovelace"), &["x"]),
+            run_cue("sp", 1.0, 2.0, Some(" Ada Lovelace "), &["x"]),
+            run_cue("cr", 2.0, 3.0, Some("Ada\rLovelace"), &["x"]),
+        ];
+        assert_eq!(
+            cue_speaker_counts(&cues),
+            vec![("Ada Lovelace".to_string(), 3)]
+        );
+        assert_eq!(dominant_speaker(&cues), Some("Ada Lovelace".to_string()));
     }
 
     // -- T1134: multi-clip search (T1119 design, Option A) ------------------

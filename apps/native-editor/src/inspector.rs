@@ -18,25 +18,26 @@
 //! value, preserving all unknown keys (including web `warp`/`warpAnalysis`)
 //! untouched.
 //!
-//! Read seeding (T2048): `from_model_clip*` seeds `view.stabilization`
-//! via [`stabilization_from_model`] (T2020), so the legacy
-//! `{enabled, strength}` subset of the model value is reflected in the
-//! inspector (absent/non-object -> `StabilizationState::default`).
-//! Write-back is deliberately out: `apply_to_model_clip` still leaves
-//! `clip.stabilization` untouched and neither `changed_fields` list
-//! reports `stabilization`, so a stabilization-only edit does not dirty
-//! the view — a documented limitation (see [`changed_fields`]). An
-//! integrator who wants persistence must still call the bridge
-//! explicitly (see [`StabilizationState`]).
+//! Read seeding (T2048) / write-back (T2057): `from_model_clip*` seeds
+//! `view.stabilization` via [`stabilization_from_model`] (T2020), so the
+//! legacy `{enabled, strength}` subset of the model value is reflected
+//! in the inspector (absent/non-object -> `StabilizationState::default`),
+//! and `apply_to_model_clip` writes the subset back via
+//! [`stabilization_to_model`], merging over the clip's existing opaque
+//! value so unknown keys (`cropMode`, `warp`/`warpAnalysis`, ...) are
+//! preserved. Neither `changed_fields` list reports a single
+//! `stabilization` entry; both report `stabilization_enabled` /
+//! `stabilization_smoothness` when the corresponding field differs
+//! (see [`changed_fields`]), so a stabilization-only edit dirties the
+//! view ([`has_unsynced_changes`]) until it is applied.
 //! [`stabilization_to_model`] / [`stabilization_from_model`] /
 //! [`stabilize_value_from_view`] / [`stabilization_view_from_value`]
 //! (T2020) are the [`ClipPropsView`]-level form of that bridge: they take
 //! or return `view.stabilization` directly and delegate to the T1421
-//! functions above. `stabilization_from_model` is the read fn wired
-//! into `from_model_clip*` seeding; persistence is still explicit with
-//! `stabilization_to_model(clip, &view)` — neither
-//! `apply_to_model_clip` nor the `changed_fields` lists are wired to
-//! the write side. [`ClipPropsView::new`] has no clip to read, so it
+//! functions above. Both bridge directions are wired into the adapters:
+//! `stabilization_from_model` into `from_model_clip*` seeding and
+//! `stabilization_to_model(clip, &view)` into `apply_to_model_clip`.
+//! [`ClipPropsView::new`] has no clip to read, so it
 //! stays at the neutral default.
 //!
 //! Speed-ramp summary + canvas alignment (T1665, migration 3.5.10 /
@@ -408,9 +409,10 @@ pub fn clamp_smoothness(value: f32) -> f32 {
 /// wording: [`STABILIZATION_STUB_NOTICE`]).
 ///
 /// Shown as a small muted label under the stabilization controls: the
-/// native controls mutate view state only in Phase 0 — stabilization is
-/// not applied (no analysis or rendering runs) and not saved (see
-/// [`StabilizationState`]).
+/// native controls mutate view state only in Phase 0 — this section
+/// itself runs no analysis or rendering and writes no model value;
+/// persisting an edit is the caller's `apply_to_model_clip` write-back
+/// (see [`StabilizationState`]).
 pub fn stabilization_stub_notice() -> &'static str {
     STABILIZATION_STUB_NOTICE
 }
@@ -429,8 +431,9 @@ pub fn stabilization_stub_notice() -> &'static str {
 /// `model::Clip::stabilization` value. The T1421 bridge
 /// ([`stabilization_from_model_value`]) calls it explicitly, and the
 /// read side is wired into `from_model_clip*` seeding via
-/// [`stabilization_from_model`] (T2048) while `apply_to_model_clip`
-/// remains unwired on the write side (see [`StabilizationState`]).
+/// [`stabilization_from_model`] (T2048); the write side is wired into
+/// `apply_to_model_clip` via [`stabilization_to_model`] (T2057) —
+/// see [`StabilizationState`].
 pub fn smoothness_from_legacy_strength(strength: f64) -> f64 {
     if strength.is_finite() {
         strength.clamp(MIN_LEGACY_STRENGTH, MAX_LEGACY_STRENGTH) / 100.0
@@ -451,8 +454,9 @@ pub fn smoothness_from_legacy_strength(strength: f64) -> f64 {
 /// reads or writes no `model::Clip::stabilization` value. The T1421
 /// bridge ([`stabilization_to_model_value`]) calls it explicitly; the
 /// read side is wired into `from_model_clip*` seeding via
-/// [`stabilization_from_model`] (T2048) while `apply_to_model_clip`
-/// remains unwired on the write side (see [`StabilizationState`]).
+/// [`stabilization_from_model`] (T2048) and the write side into
+/// `apply_to_model_clip` via [`stabilization_to_model`] (T2057) —
+/// see [`StabilizationState`].
 pub fn strength_from_smoothness(smoothness: f64) -> f64 {
     if smoothness.is_finite() {
         smoothness.clamp(f64::from(MIN_SMOOTHNESS), f64::from(MAX_SMOOTHNESS)) * 100.0
@@ -781,25 +785,24 @@ impl From<model::TrackType> for ClipKind {
 /// no analysis or rendering processing. `model::Clip::stabilization` is
 /// still an untyped `Option<Value>` ("not yet ported" in `model.rs`).
 ///
-/// Phase-0 note (updated by T1421, read-wired by T2048): the
-/// [`ClipPropsView`] adapters are read-wired only — see
-/// [`ClipPropsView::from_model_clip_with_context`], which seeds this
-/// state from the model via [`stabilization_from_model`], and
-/// [`ClipPropsView::apply_to_model_clip`], which deliberately does not
-/// write it back and leaves the opaque value untouched. Persisting is
-/// instead available opt-in via the bridge free functions
-/// ([`stabilization_from_model_value`] /
+/// Phase-0 note (updated by T1421, read-wired by T2048, write-wired
+/// by T2057): the [`ClipPropsView`] adapters are wired both ways —
+/// see [`ClipPropsView::from_model_clip_with_context`], which seeds
+/// this state from the model via [`stabilization_from_model`], and
+/// [`ClipPropsView::apply_to_model_clip`], which writes it back via
+/// [`stabilization_to_model`]. Both directions go through the bridge
+/// free functions ([`stabilization_from_model_value`] /
 /// [`stabilization_to_model_value`] /
 /// [`stabilization_state_from_model_clip`] /
 /// [`apply_stabilization_to_model_clip`]), which read and write only
 /// the legacy `{enabled, strength}` subset (via
 /// [`smoothness_from_legacy_strength`] /
 /// [`strength_from_smoothness`]) while preserving every unknown key
-/// (including `warp`/`warpAnalysis`/`profile`) opaquely. Integrator
-/// note: call the bridge explicitly where persistence is wanted;
-/// `apply_to_model_clip` and the `changed_fields` lists deliberately
-/// remain unwired on the write side, so stabilization edits alone do
-/// not dirty the view (see [`changed_fields`]).
+/// (including `warp`/`warpAnalysis`/`profile`) opaquely. Both
+/// `changed_fields` lists report `stabilization_enabled` /
+/// `stabilization_smoothness` when the corresponding field differs,
+/// so stabilization edits alone dirty the view until applied (see
+/// [`changed_fields`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StabilizationState {
     /// Whether stabilization is enabled (preference only; no analysis runs).
@@ -915,13 +918,14 @@ pub fn stabilization_state_from_model_clip(clip: &model::Clip) -> StabilizationS
 /// Persist `state` into `clip.stabilization` via
 /// [`stabilization_to_model_value`], preserving unknown keys.
 ///
-/// Opt-in bridge (T1421): sets
+/// Bridge (T1421): sets
 /// `clip.stabilization = Some(stabilization_to_model_value(state, clip.stabilization.as_ref()))`
 /// even when `state.enabled` is `false` (see that fn for the
-/// disabled-roundtrip and garbage-value semantics). Integrator note:
-/// this is deliberately *not* called by
-/// [`ClipPropsView::apply_to_model_clip`]; wire it explicitly where
-/// the inspector's stabilization edits should reach the model clip.
+/// disabled-roundtrip and garbage-value semantics). The inspector
+/// adapter reaches this via its view-level form
+/// [`stabilization_to_model`] from
+/// [`ClipPropsView::apply_to_model_clip`] (T2057); direct callers may
+/// still use this state-level fn explicitly.
 pub fn apply_stabilization_to_model_clip(clip: &mut model::Clip, state: &StabilizationState) {
     clip.stabilization = Some(stabilization_to_model_value(
         state,
@@ -948,11 +952,12 @@ pub fn apply_stabilization_to_model_clip(clip: &mut model::Clip, state: &Stabili
 /// is never read as the view's `smoothness`.
 ///
 /// Called by `ClipPropsView::from_model_clip*` seeding (T2048): every
-/// model-built view starts with this state. The write side stays
-/// deliberately unwired: `apply_to_model_clip` does not call
-/// [`stabilization_to_model`], and `stabilization` is in neither
-/// `changed_fields` list, so stabilization edits alone do not dirty
-/// the view (see [`changed_fields`]). Absent,
+/// model-built view starts with this state. The write side is wired
+/// likewise (T2057): `apply_to_model_clip` calls
+/// [`stabilization_to_model`], and both `changed_fields` lists report
+/// `stabilization_enabled` / `stabilization_smoothness` against this
+/// derived state, so stabilization edits dirty the view until applied
+/// (see [`changed_fields`]). Absent,
 /// non-object, and wrong-typed values read per-field as documented on
 /// [`stabilization_from_model_value`].
 pub fn stabilization_from_model(clip: &model::Clip) -> StabilizationState {
@@ -977,14 +982,15 @@ pub fn stabilization_from_model(clip: &model::Clip) -> StabilizationState {
 /// where serialization starts from an empty object). No stabilization
 /// analysis or rendering runs.
 ///
-/// Deliberately *not* called by
-/// [`ClipPropsView::apply_to_model_clip`], and `stabilization` is in
-/// neither `changed_fields` list: the view fields do not map 1:1 onto
-/// the whole opaque web object (it also carries `cropMode` and the
-/// other keys above, which have no view counterparts), so the write
-/// side stays unwired (the read side is seeded by `from_model_clip*`
-/// via [`stabilization_from_model`], T2048) and persistence is this
-/// explicit call. Callers who only
+/// Called by [`ClipPropsView::apply_to_model_clip`] (T2057) — the
+/// adapter write side; the read side is seeded by `from_model_clip*`
+/// via [`stabilization_from_model`] (T2048). The view fields map only
+/// onto the legacy subset above, not 1:1 onto the whole opaque web
+/// object (it also carries `cropMode` and the other keys, which have
+/// no view counterparts and survive the merge untouched), and both
+/// `changed_fields` lists report the two derived view fields
+/// (`stabilization_enabled` / `stabilization_smoothness`) — see
+/// [`changed_fields`]. Callers who only
 /// need the serialized subset use [`stabilize_value_from_view`].
 pub fn stabilization_to_model(clip: &mut model::Clip, view: &ClipPropsView) {
     apply_stabilization_to_model_clip(clip, &view.stabilization);
@@ -1152,10 +1158,14 @@ pub struct ClipPropsView {
     /// Stabilization settings; only meaningful for video clips. Seeded
     /// from the model by `from_model_clip*` via [`stabilization_from_model`]
     /// (T2048; legacy subset, absent/non-object -> default) and left at
-    /// the default by [`ClipPropsView::new`] (no clip to read). Not
-    /// written back by [`apply_to_model_clip`](Self::apply_to_model_clip)
-    /// and in neither `changed_fields` list, so edits alone do not
-    /// dirty the view (see [`StabilizationState`]); no analysis runs.
+    /// the default by [`ClipPropsView::new`] (no clip to read). Written
+    /// back by [`apply_to_model_clip`](Self::apply_to_model_clip) via
+    /// [`stabilization_to_model`] (T2057), merging over the model's
+    /// opaque value so unknown keys survive, and reported by both
+    /// `changed_fields` lists as `stabilization_enabled` /
+    /// `stabilization_smoothness` when those fields differ, so edits
+    /// alone dirty the view until applied (see [`StabilizationState`]);
+    /// no analysis runs.
     pub stabilization: StabilizationState,
     /// Text font size in px, clamped to `8..=500`; only meaningful for
     /// text clips. Maps to `model::TextStyle::font_size` /
@@ -1520,9 +1530,10 @@ impl ClipPropsView {
     /// [`muted`](Self::muted)). `stabilization` is seeded from
     /// `model::Clip::stabilization` via [`stabilization_from_model`]
     /// (T2048; legacy `{enabled, strength}` subset, absent/non-object
-    /// -> `StabilizationState::default`) — read-only seeding:
-    /// [`apply_to_model_clip`](Self::apply_to_model_clip) does not
-    /// write it back (see [`StabilizationState`]). The T1728 display snapshots
+    /// -> `StabilizationState::default`) and written back by
+    /// [`apply_to_model_clip`](Self::apply_to_model_clip) via
+    /// [`stabilization_to_model`] (T2057; see [`StabilizationState`]).
+    /// The T1728 display snapshots
     /// are read here, though: [`group_id`](Self::group_id) from
     /// `clip.group_id` (see [`linked_group_id`]) and
     /// [`nested_sequence_id`](Self::nested_sequence_id) /
@@ -1601,9 +1612,9 @@ impl ClipPropsView {
             text_content: String::new(),
             // Read bridge (T2048): seed from the model's legacy
             // `{enabled, strength}` subset via `stabilization_from_model`
-            // (absent/non-object -> neutral default). Write-back stays
-            // deliberately unwired in `apply_to_model_clip` — see
-            // `StabilizationState` / `changed_fields`.
+            // (absent/non-object -> neutral default). Write-back is
+            // wired in `apply_to_model_clip` via `stabilization_to_model`
+            // (T2057) — see `StabilizationState` / `changed_fields`.
             stabilization: stabilization_from_model(clip),
             // `model::Clip` carries no text style either (that lives on
             // the separate `model::TextClip`), so the text fields start
@@ -1682,20 +1693,22 @@ impl ClipPropsView {
     /// [`model::Clip`] field to write to (name/kind come from the
     /// media/track context, text style lives on [`model::TextClip`] /
     /// its `TextStyle`), so they are view-only here.
-    /// `stabilization` is likewise not written by this adapter (T2048):
-    /// seeding reads it (`from_model_clip*` via
-    /// [`stabilization_from_model`]), but write-back is deliberately
-    /// out, so `model::Clip::stabilization` — an untyped `Option<Value>`
-    /// that is not yet ported — is preserved untouched verbatim rather
-    /// than guessed at (and no analysis runs — see
-    /// [`STABILIZATION_UNAVAILABLE_NOTE`]). Integrator note (T1421):
-    /// the opt-in bridge ([`apply_stabilization_to_model_clip`] /
-    /// [`stabilization_to_model`]) can persist the legacy
-    /// `{enabled, strength}` subset opaquely, but this fn deliberately
-    /// does not call the write side — persistence stays explicit.
-    /// `stabilization` is also in neither `changed_fields` list, so a
-    /// stabilization-only edit does not dirty the view (documented
-    /// limitation). The T1728 linked/nested display
+    /// `stabilization` is written by this adapter (T2057): seeding
+    /// reads it (`from_model_clip*` via [`stabilization_from_model`],
+    /// T2048) and this fn calls [`stabilization_to_model`], which
+    /// delegates to the bridge ([`apply_stabilization_to_model_clip`])
+    /// to persist only the legacy `{enabled, strength}` subset,
+    /// merged over the clip's existing opaque `Option<Value>` so
+    /// unknown keys (`cropMode`, `warp`/`warpAnalysis`, ...) survive
+    /// untouched — including across a disable, which still writes
+    /// `{"enabled": false, "strength": …}` rather than clearing the
+    /// field. No analysis runs (see
+    /// [`STABILIZATION_UNAVAILABLE_NOTE`]). Both `changed_fields`
+    /// lists report `stabilization_enabled` /
+    /// `stabilization_smoothness` when those view fields differ from
+    /// the model-derived (or baseline) state, so a
+    /// stabilization-only edit dirties the view until applied. The
+    /// T1728 linked/nested display
     /// snapshots ([`group_id`](Self::group_id),
     /// [`nested_sequence_id`](Self::nested_sequence_id)) are likewise
     /// not written: `clip.group_id`, `clip.media_id`, and
@@ -1761,6 +1774,14 @@ impl ClipPropsView {
         // written: `model::Clip` has no such routing flag — only the
         // start/duration pair it produced, written above.
         clip.transform.rotation = clamp_rotation_degrees(self.rotation_degrees) as f64;
+        // Stabilization write-back (T2057): delegate to the T2020
+        // view-level bridge, which merges the legacy
+        // `{enabled, strength}` subset over the clip's existing opaque
+        // value so unknown keys (`cropMode`, `warp`/`warpAnalysis`, ...)
+        // are preserved untouched. `self` is only borrowed, so a dirty
+        // smoothness is clamped/fallen back on write without mutating
+        // the view (see `stabilization_to_model`).
+        stabilization_to_model(clip, self);
     }
 }
 
@@ -1806,15 +1827,16 @@ fn sanitize_position_value(value: f32) -> f32 {
 /// Scope is exactly the fields [`ClipPropsView::apply_to_model_clip`]
 /// writes, in this deterministic order: `start_sec`, `duration_sec`,
 /// `position_x`, `position_y`, `scale_x_percent`, `scale_y_percent`,
-/// `rotation_degrees`, `opacity`, `volume`. View-only fields have no
+/// `rotation_degrees`, `opacity`, `volume`, `stabilization_enabled`,
+/// `stabilization_smoothness`. View-only fields have no
 /// model value to compare against and are never reported: `name` /
 /// `kind` (media/track context), the legacy `scale_percent` mirror
 /// (ignored on write-back, derived from `scale_x_percent` by
 /// [`ClipPropsView::sanitize`]), `lock_aspect` / `lock_ratio`,
 /// `preserve_end` (the Timing Start-row routing flag; only the
 /// start/duration pair it produces is model-backed), `pan` /
-/// `muted`, `text_content` / `font_size` / `align` / `show_background`
-/// / `background_color`, and `stabilization`.
+/// `muted`, and `text_content` / `font_size` / `align` / `show_background`
+/// / `background_color`.
 ///
 /// Both sides are sanitized with the same clamp helpers used by
 /// [`ClipPropsView::sanitize`], `from_model_clip*`, and
@@ -1832,13 +1854,18 @@ fn sanitize_position_value(value: f32) -> f32 {
 /// with `clip.blend_opacity` itself left out of the comparison just
 /// as `apply_to_model_clip` preserves it untouched.
 ///
-/// Limitation (T2048): `stabilization` is seeded read-only from the
-/// model by `from_model_clip*` (via [`stabilization_from_model`]), but
-/// it deliberately stays out of this list — unchanged by design along
-/// with `apply_to_model_clip`'s write side — so a stabilization-only
-/// edit does not dirty the view ([`has_unsynced_changes`] stays
-/// `false`) and is not persisted by `apply_to_model_clip`; callers
-/// persist it explicitly with [`stabilization_to_model`].
+/// Stabilization (T2057): `stabilization_enabled` compares
+/// `view.stabilization.enabled` verbatim against the model-derived
+/// state from [`stabilization_from_model`] (the same derivation
+/// `from_model_clip*` seeds from, T2048);
+/// `stabilization_smoothness` compares `clamp_smoothness`-sanitized
+/// smoothness on both sides. A stabilization-only edit therefore
+/// dirties the view ([`has_unsynced_changes`] is `true`) until
+/// `apply_to_model_clip` persists it via [`stabilization_to_model`],
+/// and a freshly seeded view reports neither entry. Unknown keys of
+/// the opaque model value (`cropMode`, `warp`, ...) have no view
+/// counterparts and are never compared — they are preserved by the
+/// write-back merge, not reported here.
 pub fn changed_fields(view: &ClipPropsView, clip: &model::Clip) -> Vec<&'static str> {
     let mut changed = Vec::new();
     if clamp_start_sec(view.start_sec) != clamp_start_sec(clip.start_time) {
@@ -1882,10 +1909,21 @@ pub fn changed_fields(view: &ClipPropsView, clip: &model::Clip) -> Vec<&'static 
     if clamp_volume(view.volume) != clamp_volume(clip.volume as f32) {
         changed.push("volume");
     }
-    // `stabilization` deliberately absent (T2048): seeded read-only by
-    // `from_model_clip*` but never written back by `apply_to_model_clip`,
-    // so stabilization-only edits alone do not dirty the view — the
-    // documented limitation pinned in the tests (see doc comment above).
+    // Stabilization (T2057): compare the view's sanitized state against
+    // the model-derived state (`stabilization_from_model`, the same
+    // derivation `from_model_clip*` seeds from), so a freshly seeded
+    // view reports no stabilization change. `enabled` compares verbatim;
+    // `smoothness` compares after `clamp_smoothness` on the view side
+    // (the model-derived side is already sanitized by that fn).
+    let model_stabilization = stabilization_from_model(clip);
+    if view.stabilization.enabled != model_stabilization.enabled {
+        changed.push("stabilization_enabled");
+    }
+    if clamp_smoothness(view.stabilization.smoothness)
+        != clamp_smoothness(model_stabilization.smoothness)
+    {
+        changed.push("stabilization_smoothness");
+    }
     changed
 }
 
@@ -1903,11 +1941,13 @@ pub fn has_unsynced_changes(view: &ClipPropsView, clip: &model::Clip) -> bool {
 /// (T1923): it reuses exactly the field list, clamp helpers, and
 /// exact-`==` comparison of [`changed_fields`] — `start_sec`,
 /// `duration_sec`, `position_x`, `position_y`, `scale_x_percent`,
-/// `scale_y_percent`, `rotation_degrees`, `opacity`, `volume` —
-/// with `baseline` in place of the model clip. View-only fields
+/// `scale_y_percent`, `rotation_degrees`, `opacity`, `volume`,
+/// `stabilization_enabled`, `stabilization_smoothness` (T2057) —
+/// with `baseline` in place of the model clip (its stabilization
+/// fields in place of the model-derived state). View-only fields
 /// (see [`changed_fields`], including `name`) are never reported;
-/// `stabilization` likewise stays out (T2048 limitation), so a
-/// stabilization-only difference between views counts as no change.
+/// a stabilization-only difference between views counts as a change
+/// (one entry per differing stabilization field).
 fn changed_fields_between_views(
     current: &ClipPropsView,
     baseline: &ClipPropsView,
@@ -1949,6 +1989,17 @@ fn changed_fields_between_views(
     }
     if clamp_volume(current.volume) != clamp_volume(baseline.volume) {
         changed.push("volume");
+    }
+    // Stabilization (T2057): same two entries as `changed_fields`, with
+    // the baseline view's stabilization in place of the model-derived
+    // state. Smoothness compares after `clamp_smoothness` on both sides.
+    if current.stabilization.enabled != baseline.stabilization.enabled {
+        changed.push("stabilization_enabled");
+    }
+    if clamp_smoothness(current.stabilization.smoothness)
+        != clamp_smoothness(baseline.stabilization.smoothness)
+    {
+        changed.push("stabilization_smoothness");
     }
     changed
 }
@@ -1997,8 +2048,11 @@ pub fn count_changed_fields(current: &ClipPropsView, baseline: &ClipPropsView) -
 /// the caller, beyond this helper. Context and view-only
 /// state (`name`, `kind`, `lock_aspect` / `lock_ratio`,
 /// `preserve_end`, `pan` /
-/// `muted`, text fields, `stabilization`) is preserved — a wholesale
-/// rebuild would silently lose it. This fn is model-to-view only:
+/// `muted`, text fields) is preserved — a wholesale
+/// rebuild would silently lose it. Stabilization is model-backed
+/// since T2057, so it is canonicalized with the other model-backed
+/// fields above (a differing stabilization edit makes the view dirty
+/// and blocks the refresh). This fn is model-to-view only:
 /// `clip` is never written; writing view edits back still goes
 /// through [`ClipPropsView::apply_to_model_clip`].
 pub fn refreshed_from_model(view: &mut ClipPropsView, clip: &model::Clip) -> bool {
@@ -2017,6 +2071,10 @@ pub fn refreshed_from_model(view: &mut ClipPropsView, clip: &model::Clip) -> boo
     view.rotation_degrees = fresh.rotation_degrees;
     view.opacity = fresh.opacity;
     view.volume = fresh.volume;
+    // Stabilization is model-backed since T2057 (in the
+    // `changed_fields` set), so a clean refresh canonicalizes it like
+    // the other fields above instead of preserving the raw value.
+    view.stabilization = fresh.stabilization;
     true
 }
 
@@ -2719,8 +2777,9 @@ pub fn render_inspector_section_isolated(
 /// affordance here. Nothing here (the render section itself) is read
 /// from or written to `model::Clip::stabilization`; this section does
 /// not call the bridge — seeding happens in `from_model_clip*` via
-/// [`stabilization_from_model`] (T2048) and persistence remains
-/// explicit via [`stabilization_to_model`] (see [`StabilizationState`]).
+/// [`stabilization_from_model`] (T2048) and persistence goes through
+/// `apply_to_model_clip`'s [`stabilization_to_model`] write-back
+/// (T2057; see [`StabilizationState`]).
 ///
 /// The controls themselves live in `show_stabilization_controls` so
 /// [`render_inspector`] can run them through
@@ -3781,14 +3840,16 @@ mod tests {
     }
 
     #[test]
-    fn model_adapter_seeds_stabilization_from_model_but_apply_leaves_it_untouched() {
+    fn model_adapter_seeds_stabilization_from_model_and_apply_writes_it_back() {
         let mut clip = sample_model_clip();
         // Existing model value: legacy subset {enabled:true, strength:50}
-        // plus an unknown key seeding must ignore but apply must
+        // plus unknown keys seeding must ignore but apply must
         // preserve verbatim.
         let model_value = serde_json::json!({
             "enabled": true,
             "strength": 50,
+            "cropMode": "auto",
+            "warp": {"smoothness": 73.0},
             "warpAnalysis": {"sentinel": "T2048"}
         });
         clip.stabilization = Some(model_value.clone());

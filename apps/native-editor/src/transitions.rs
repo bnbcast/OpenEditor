@@ -132,6 +132,15 @@
 //! UNCLAMPED coordinates (negative `x_left`, or extending past the
 //! viewport's right edge); clipping is the caller's job.
 //!
+//! Nearest-cut lookup (T2066): [`nearest_cut_index_at_time`] /
+//! [`cut_index_at_or_before`] scan a parallel `cut_times` slice (as
+//! in [`transitions_at_time`]) for the cut closest to / at-or-before
+//! a time, without consulting stored transitions — the returned
+//! index is a slice position the caller can use as a key into the
+//! `BTreeMap<usize, CutTransition>` storage (or
+//! [`TransitionsState`]). Nearest ties keep the earlier index,
+//! at-or-before ties keep the last index (see each function).
+//!
 //! Source of truth (web / core):
 //! - `packages/core/src/types/effects.ts` — `TRANSITION_TYPES` (the exact
 //!   wire strings mirrored by [`TransitionKind::as_str`]) and
@@ -2230,6 +2239,96 @@ pub fn transitions_at_time(
         }
     }
     active
+}
+
+// ---------------------------------------------------------------------------
+// Nearest cut lookup (T2066)
+// ---------------------------------------------------------------------------
+
+/// Index into `cut_times` of the cut nearest to `time_sec` (T2066):
+/// the valid entry minimising `|time_sec - cut_times[i]|`. Ties
+/// (entries equidistant from `time_sec`, including duplicate cut
+/// times) keep the EARLIER index — the scan only replaces the
+/// incumbent on a strictly smaller distance. Pure read. The slice
+/// need not be sorted; every entry is scanned.
+///
+/// `cut_times` is a parallel slice indexed by cut index, as in
+/// [`transitions_at_time`]: the returned index is a slice position
+/// the caller can use as a key into the stored
+/// `BTreeMap<usize, CutTransition>` (or [`TransitionsState`]). This
+/// is a pure slice query — stored-transition presence/durations
+/// are not consulted, so a cut with no stored transition can still
+/// be the nearest; intersect with the storage when only stored
+/// cuts count.
+///
+/// Sanitising (finite `>= 0.0`, mirroring the `offset_sec` guard
+/// in [`build_xfade_args`] and the finite checks in
+/// [`transitions_at_time`]): a non-finite or negative `time_sec`
+/// yields `None` (`-0.0` is a valid zero). Per entry, a
+/// non-finite or negative `cut_times[i]` is skipped (other entries
+/// are unaffected), so a bogus negative entry is never reported
+/// nearest merely for sitting close to an early playhead. An
+/// empty slice, or one with no valid entries, yields `None`.
+pub fn nearest_cut_index_at_time(cut_times: &[f64], time_sec: f64) -> Option<usize> {
+    if !time_sec.is_finite() || time_sec < 0.0 {
+        return None;
+    }
+    let mut best: Option<(usize, f64)> = None;
+    for (index, &cut_time_sec) in cut_times.iter().enumerate() {
+        if !cut_time_sec.is_finite() || cut_time_sec < 0.0 {
+            continue;
+        }
+        let distance_sec = (time_sec - cut_time_sec).abs();
+        match best {
+            // Strict `<`: equidistant entries keep the earlier index.
+            Some((_, best_distance_sec)) if distance_sec >= best_distance_sec => {}
+            _ => best = Some((index, distance_sec)),
+        }
+    }
+    best.map(|(index, _)| index)
+}
+
+/// Index into `cut_times` of the last cut at or before `time_sec`
+/// (T2066): among the valid entries with `cut_times[i] <= time_sec`
+/// (inclusive — a cut exactly at `time_sec` counts), the one with
+/// the greatest cut time; `None` when no valid entry qualifies.
+/// Ties (duplicate greatest cut times, which compare equal —
+// `0.0`/`-0.0` included) keep the LAST index: unlike
+/// [`nearest_cut_index_at_time`] (ties keep the earlier index),
+/// the scan replaces the incumbent on `>=`, so the final duplicate
+/// wins. Pure read.
+///
+/// Robust to unsorted input: this is a scan-all maximum over
+/// qualifying entries, NOT a binary search or a "last position in
+/// slice order" walk — slice order only breaks ties, never
+/// rank. E.g. `[20.0, 5.0, 10.0]` at `15.0` yields index `2`
+/// (10.0 is the greatest cut `<= 15.0`), and `[10.0, 20.0, 5.0]`
+/// at `9.0` yields index `2`.
+///
+/// `cut_times` is a parallel slice indexed by cut index, as in
+/// [`transitions_at_time`] / [`nearest_cut_index_at_time`]; see
+/// there for how the returned index keys into the stored
+/// `BTreeMap<usize, CutTransition>` and for the shared
+/// sanitising: a non-finite or negative `time_sec` yields `None`
+/// (`-0.0` is a valid zero), and per entry a non-finite or
+/// negative `cut_times[i]` is skipped. An empty slice, or one
+/// with no valid qualifying entries, yields `None`.
+pub fn cut_index_at_or_before(cut_times: &[f64], time_sec: f64) -> Option<usize> {
+    if !time_sec.is_finite() || time_sec < 0.0 {
+        return None;
+    }
+    let mut best: Option<(usize, f64)> = None;
+    for (index, &cut_time_sec) in cut_times.iter().enumerate() {
+        if !cut_time_sec.is_finite() || cut_time_sec < 0.0 || cut_time_sec > time_sec {
+            continue;
+        }
+        match best {
+            // `>=`: duplicate greatest cut times keep the LAST index.
+            Some((_, best_cut_time_sec)) if cut_time_sec < best_cut_time_sec => {}
+            _ => best = Some((index, cut_time_sec)),
+        }
+    }
+    best.map(|(index, _)| index)
 }
 
 // ---------------------------------------------------------------------------
@@ -6312,5 +6411,161 @@ mod tests {
             Vec::<usize>::new()
         );
         assert_eq!(transitions_at_time(&hand, &hand_times, 20.0), vec![3]);
+    }
+
+    #[test]
+    fn transition_pixel_rects_table() {
+        let cut = |duration_sec: f64| CutTransition {
+            kind: TransitionKind::Crossfade,
+            duration_sec,
+        };
+        // Base map/times: cut 0 -> 2.0s at 5s, cut 1 -> 1.0s at 10s,
+        // cut 2 -> 0.5s at 20s. Every px/scroll/cut-time product
+        // below is binary-exact, so f32 equality is exact.
+        let cuts: BTreeMap<usize, CutTransition> =
+            [(0, cut(2.0)), (1, cut(1.0)), (2, cut(0.5))]
+                .into_iter()
+                .collect();
+        let cut_times = [5.0, 10.0, 20.0];
+        // (px_per_sec, scroll_x_px, viewport_width_px, expected).
+        // Included rects are (cut_index, x_left, width), UNCLAMPED.
+        let cases: [(f64, f64, f64, Vec<(usize, f32, f32)>); 8] = [
+            // px=100, scroll=0: cut0 centre 500 w200 left400; cut1
+            // centre 1000 w100 left950 (right 1050 past the 1000px
+            // viewport: kept unclamped); cut2 off-screen right.
+            (100.0, 0.0, 1000.0, vec![(0, 400.0, 200.0), (1, 950.0, 100.0)]),
+            // Scrolled 400px: cut0 left exactly 0, cut1 left 550.
+            (100.0, 400.0, 1000.0, vec![(0, 0.0, 200.0), (1, 550.0, 100.0)]),
+            // Scrolled 550px: cut0 centre -50, left -150 (partially
+            // off the left edge: kept unclamped), right 50.
+            (
+                100.0,
+                550.0,
+                1000.0,
+                vec![(0, -150.0, 200.0), (1, 400.0, 100.0)],
+            ),
+            // Viewport 400px: cut0 left == 400 == viewport (edge
+            // touch, `left < viewport` false) and the rest are past
+            // the right edge, so nothing is included.
+            (100.0, 0.0, 400.0, vec![]),
+            // Scrolled 600px: cut0 right == 0 (edge touch,
+            // `right > 0` false) excluded; cut1 left 350 included.
+            (100.0, 600.0, 1000.0, vec![(1, 350.0, 100.0)]),
+            // Zoomed out (px=10): all three fit, unclamped.
+            (
+                10.0,
+                0.0,
+                1000.0,
+                vec![(0, 40.0, 20.0), (1, 95.0, 10.0), (2, 197.5, 5.0)],
+            ),
+            // Negative (finite) scroll applies verbatim: cut0 centre
+            // 600 left 500; cut1 left 1050 is past the viewport.
+            (100.0, -100.0, 1000.0, vec![(0, 500.0, 200.0)]),
+            // Fractional px=2.5: centres 12.5/25/50, widths 5/2.5/1.25.
+            (
+                2.5,
+                0.0,
+                1000.0,
+                vec![(0, 10.0, 5.0), (1, 23.75, 2.5), (2, 49.375, 1.25)],
+            ),
+        ];
+        for (px_per_sec, scroll_x_px, viewport_width_px, expected) in cases {
+            assert_eq!(
+                transition_pixel_rects(
+                    &cut_times,
+                    &cuts,
+                    px_per_sec,
+                    scroll_x_px,
+                    viewport_width_px,
+                ),
+                expected,
+                "px={px_per_sec} scroll={scroll_x_px} viewport={viewport_width_px}"
+            );
+        }
+
+        // Invalid global geometry: non-positive / non-finite px,
+        // non-finite scroll, non-positive / non-finite viewport.
+        let invalid_globals: [(f64, f64, f64); 10] = [
+            (0.0, 0.0, 1000.0),
+            (-100.0, 0.0, 1000.0),
+            (f64::NAN, 0.0, 1000.0),
+            (f64::INFINITY, 0.0, 1000.0),
+            (100.0, f64::NAN, 1000.0),
+            (100.0, f64::INFINITY, 1000.0),
+            (100.0, 0.0, 0.0),
+            (100.0, 0.0, -10.0),
+            (100.0, 0.0, f64::NAN),
+            (100.0, 0.0, f64::INFINITY),
+        ];
+        for (px_per_sec, scroll_x_px, viewport_width_px) in invalid_globals {
+            assert_eq!(
+                transition_pixel_rects(
+                    &cut_times,
+                    &cuts,
+                    px_per_sec,
+                    scroll_x_px,
+                    viewport_width_px,
+                ),
+                Vec::<(usize, f32, f32)>::new(),
+                "px={px_per_sec} scroll={scroll_x_px} viewport={viewport_width_px}"
+            );
+        }
+
+        // Sparse map + length mismatch (intersection): only cut 1
+        // is stored within the slice (centre 1000, left 950);
+        // unstored cuts 0/2 are skipped (no duration defaulted) and
+        // stored cut 5 lies past `cut_times.len()`.
+        let sparse: BTreeMap<usize, CutTransition> =
+            [(1, cut(1.0)), (5, cut(2.0))].into_iter().collect();
+        assert_eq!(
+            transition_pixel_rects(&cut_times, &sparse, 100.0, 0.0, 1000.0),
+            vec![(1, 950.0, 100.0)]
+        );
+
+        // Empty inputs on either side.
+        assert_eq!(
+            transition_pixel_rects(&cut_times, &BTreeMap::new(), 100.0, 0.0, 1000.0),
+            Vec::<(usize, f32, f32)>::new()
+        );
+        assert_eq!(
+            transition_pixel_rects(&[], &cuts, 100.0, 0.0, 1000.0),
+            Vec::<(usize, f32, f32)>::new()
+        );
+
+        // A non-finite cut time skips only that cut.
+        assert_eq!(
+            transition_pixel_rects(&[f64::NAN, 10.0, 20.0], &cuts, 100.0, 0.0, 1000.0),
+            vec![(1, 950.0, 100.0)]
+        );
+
+        // Hand-built invalid durations (raw map insert, bypassing
+        // sanitising) are skipped; the one valid cut still rects:
+        // cut 3 at 20s, centre 2000, w100, left 1950.
+        let hand: BTreeMap<usize, CutTransition> = [
+            (0, cut(0.0)),
+            (1, cut(f64::NAN)),
+            (2, cut(-1.0)),
+            (3, cut(1.0)),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            transition_pixel_rects(&[5.0, 10.0, 15.0, 20.0], &hand, 100.0, 0.0, 3000.0),
+            vec![(3, 1950.0, 100.0)]
+        );
+
+        // Overflow: f64 centre overflows to infinity (1e308 * 100)
+        // and skips the cut; likewise a finite f64 centre beyond
+        // f32 range (1e37 * 100 = 1e39, inside a 1e40 viewport in
+        // f64) is skipped once the `f32` cast would overflow.
+        let one: BTreeMap<usize, CutTransition> = [(0, cut(1.0))].into_iter().collect();
+        assert_eq!(
+            transition_pixel_rects(&[1e308], &one, 100.0, 0.0, 1000.0),
+            Vec::<(usize, f32, f32)>::new()
+        );
+        assert_eq!(
+            transition_pixel_rects(&[1e37], &one, 100.0, 0.0, 1e40),
+            Vec::<(usize, f32, f32)>::new()
+        );
     }
 }

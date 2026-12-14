@@ -2407,6 +2407,102 @@ pub fn render_presets_section(ui: &mut Ui, state: &mut ExportDialogState) {
     }
 }
 
+/// Export-queue section (T2045): a heading, the one-line queue stats
+/// summary and one row per job, each with a `Cancel` button only
+/// where cancellation applies. Free function in the
+/// `render_*_section(ui, ...)` convention (cf.
+/// [`render_presets_section`]); this module deliberately does not
+/// change [`ExportDialogState::ui`]'s signature to carry the queue --
+/// the caller owns the queue (in `app.rs`, an
+/// `Arc<Mutex<ExportQueue>>`) and embeds this section itself (see
+/// the snippet below).
+///
+/// Rendering: `ui.heading("Export queue")` (the crate's panel-heading
+/// style), then the [`crate::export_queue::queue_stats_label`] line
+/// for `queue`. Rows follow in queue order from
+/// [`crate::export_queue::jobs_snapshot`], composed exactly as
+/// `{label} · {state_label}`, with ` · {attempts} attempts` appended
+/// only when `attempts > 0`. An empty queue renders the stats line
+/// followed by a weak `"Queue empty"` label instead of rows.
+///
+/// Cancel buttons: summaries carry no state enum (only the
+/// [`crate::export_queue::job_state_label`] string), so each row
+/// looks the live job up via [`crate::export_queue::job_by_id`]
+/// (`job_by_id(queue, id)`) and shows `Cancel` only when its state
+/// matches [`JobState::Queued`] or [`JobState::Running`] -- the
+/// `state_label` string is never parsed. Terminal jobs (`Done` /
+/// `Failed` / `Cancelled`) get no button. Clicking calls
+/// `on_cancel(id)` with that summary's id (captured in a local
+/// during the row and invoked right after it, like the preset
+/// section's locals); a no-click/headless render never calls it and
+/// mutates nothing (`queue` is only read). Applying the cancel is
+/// the caller's job: [`ExportQueue::cancel`] for the state flip,
+/// plus [`crate::export_queue::cancel_export`] for a running job so
+/// its runner flag kills the ffmpeg child.
+///
+/// App follow-up (not wired in this module): the dialog host that
+/// owns the shared queue embeds this at its dialog `ui()` call
+/// site, locking the queue only for the render and applying any
+/// requested cancel after releasing the lock (a closure that
+/// re-locked the same `Mutex` while the lock guard is held would
+/// deadlock), e.g.
+///
+/// ```text
+/// // app.rs, dialog host (follow-up integrator), around the
+/// // export dialog `ui()` call:
+/// let mut cancel_requested: Option<crate::export_queue::ExportJobId> = None;
+/// {
+///     let queue = export_queue
+///         .lock()
+///         .unwrap_or_else(|poisoned| poisoned.into_inner());
+///     crate::export_dialog::render_queue_section(ui, &queue, &mut |id| {
+///         cancel_requested = Some(id);
+///     });
+/// } // queue lock released before mutating the queue
+/// if let Some(id) = cancel_requested {
+///     export_queue
+///         .lock()
+///         .unwrap_or_else(|poisoned| poisoned.into_inner())
+///         .cancel(id);
+///     // Running jobs additionally: cancel_export(&export_queue, id, &runner)
+/// }
+/// ```
+pub fn render_queue_section(
+    ui: &mut Ui,
+    queue: &crate::export_queue::ExportQueue,
+    on_cancel: &mut dyn FnMut(crate::export_queue::ExportJobId),
+) {
+    ui.heading("Export queue");
+    ui.label(crate::export_queue::queue_stats_label(queue));
+    let summaries = crate::export_queue::jobs_snapshot(queue);
+    if summaries.is_empty() {
+        ui.label(egui::RichText::new("Queue empty").weak());
+        return;
+    }
+    for summary in &summaries {
+        let mut text = format!("{} · {}", summary.label, summary.state_label);
+        if summary.attempts > 0 {
+            text.push_str(&format!(" · {} attempts", summary.attempts));
+        }
+        // Summaries carry no state enum, so look the live job up and
+        // match its variant directly (never parse `state_label`).
+        let cancellable = crate::export_queue::job_by_id(queue, summary.id)
+            .map(|job| matches!(job.state, JobState::Queued | JobState::Running { .. }))
+            .unwrap_or(false);
+        let id = summary.id;
+        let mut cancel_clicked = false;
+        ui.horizontal(|ui| {
+            ui.label(text);
+            if cancellable && ui.button("Cancel").clicked() {
+                cancel_clicked = true;
+            }
+        });
+        if cancel_clicked {
+            on_cancel(id);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -4869,5 +4965,84 @@ mod tests {
         );
         assert_eq!(empty.settings, empty_settings);
         assert!(empty.preset_names.is_empty());
+    }
+
+    #[test]
+    fn queue_section_headless_render_without_click_never_calls_on_cancel() {
+        // T2045: built via the public `enqueue` API like the
+        // `export_queue` tests (`ExportSettings::new`, states and
+        // attempts then set on the jobs directly). A no-click
+        // headless pass renders heading/stats/rows (including Cancel
+        // buttons for the Queued/Running rows) but clicks nothing, so
+        // `on_cancel` is never called and the queue is untouched.
+        let mut queue = ExportQueue::new();
+        let queued = queue.enqueue(ExportSettings::new("a.mp4"), "a");
+        let running = queue.enqueue(ExportSettings::new("b.mp4"), "b");
+        let done = queue.enqueue(ExportSettings::new("c.mp4"), "c");
+        let failed = queue.enqueue(ExportSettings::new("d.mp4"), "d");
+        let cancelled = queue.enqueue(ExportSettings::new("e.mp4"), "e");
+        queue.jobs[1].state = JobState::Running { progress01: 0.5 };
+        queue.jobs[1].attempts = 1;
+        queue.jobs[2].state = JobState::Done {
+            path: PathBuf::from("c.mp4"),
+        };
+        queue.jobs[3].state = JobState::Failed {
+            error: "boom".to_string(),
+        };
+        queue.jobs[3].attempts = 2;
+        queue.jobs[4].state = JobState::Cancelled;
+
+        // Inputs to the rendered stats line / row composition.
+        assert_eq!(
+            crate::export_queue::queue_stats_label(&queue),
+            "1 queued · 1 running · 1 done · 1 failed · 1 cancelled"
+        );
+        let snapshot = crate::export_queue::jobs_snapshot(&queue);
+        assert_eq!(
+            snapshot.iter().map(|summary| summary.id).collect::<Vec<_>>(),
+            vec![queued, running, done, failed, cancelled]
+        );
+        assert_eq!(snapshot[1].state_label, "Running 50%");
+        assert_eq!(snapshot[1].attempts, 1);
+        assert_eq!(snapshot[3].attempts, 2);
+
+        let before = queue.clone();
+        let ctx = Context::default();
+        let mut cancelled_ids: Vec<ExportJobId> = Vec::new();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_queue_section(ui, &queue, &mut |id: ExportJobId| {
+                    cancelled_ids.push(id)
+                });
+            });
+        });
+        assert!(
+            cancelled_ids.is_empty(),
+            "no click in a headless pass: {cancelled_ids:?}"
+        );
+        assert_eq!(queue, before, "section render must not mutate the queue");
+    }
+
+    #[test]
+    fn queue_section_headless_render_empty_queue_never_calls_on_cancel() {
+        // Empty queue: heading + stats line + weak "Queue empty" (no
+        // rows/buttons); a no-click pass still never calls on_cancel.
+        let queue = ExportQueue::new();
+        let before = queue.clone();
+        let ctx = Context::default();
+        let mut cancelled_ids: Vec<ExportJobId> = Vec::new();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_queue_section(ui, &queue, &mut |id: ExportJobId| {
+                    cancelled_ids.push(id)
+                });
+            });
+        });
+        assert!(
+            cancelled_ids.is_empty(),
+            "no click in a headless pass: {cancelled_ids:?}"
+        );
+        assert_eq!(queue, before, "section render must not mutate the queue");
+        assert!(queue.is_empty());
     }
 }

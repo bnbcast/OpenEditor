@@ -1924,6 +1924,111 @@ pub fn any_clip_overlapping(
     !clips_overlapping_range(clips, track, start_sec, end_sec).is_empty()
 }
 
+// ---------------------------------------------------------------------------
+// T2071: duplicate clips at an offset (on `Vec<TimelineClip>`)
+// ---------------------------------------------------------------------------
+//
+// `crate::timeline::duplicate_selected` is the stateful form: it needs
+// `&mut TimelineState`, acts on the single selected clip, inserts the
+// copy right after the original at the original's own end, and selects
+// the copy. There was no stateless equivalent in this module, so the
+// op below is the pure `Vec` form: any number of addressed clips, a
+// caller-chosen offset applied to every copy, copies **appended** at
+// the end of the vec (existing clips keep their slice positions), and
+// the new indices returned for the caller to select/record. As with
+// the other ops here there is no ripple, snapping or collision
+// handling — a copy may land on any neighbour (the caller owns that
+// policy, as with `duplicate_selected`).
+
+/// Duplicate the clips at `indices` onto the end of `clips`, each copy
+/// shifted later by `offset_sec` seconds (negative shifts earlier),
+/// and return the new slice indices of the copies.
+///
+/// Semantics (see also the T2071 section docs above):
+///
+/// - **Selection.** `indices` are read in input order: each in-range
+///   index produces one copy, in that order (so an index listed twice
+///   copies twice, and the returned indices follow the input order,
+///   not sorted order). Out-of-range indices are skipped — they
+///   produce no copy, no returned index, and consume no `id_mint`
+///   call. Originals are never modified (not even to sanitize an
+///   unsanitised stored start).
+/// - **Copy content.** Each copy is a verbatim clone of its original
+///   apart from `start_sec` and `group_id` (below): track, duration,
+///   label, colour, peaks, thumb, keyframes and speed rate carry over
+///   unchanged (clip-local keyframe times need no rebasing, as the
+///   copy has the same duration — cf. `duplicate_selected`).
+/// - **Start.** The copy's `start_sec` is its original's sanitized
+///   start (`sanitize_non_negative`: non-finite/negative counts as
+///   `0.0`) plus `offset_sec`, computed in `f64`, clamped to
+///   `>= 0.0` and capped at `f32::MAX` via
+///   `clamp_non_negative_to_f32` — the same helpers [`nudge_clip`]
+///   uses. The formula applies uniformly, including a zero offset
+///   (the copy then starts at the sanitized original start).
+/// - **Id.** A [`TimelineClip`] has **no `id` field** (its fields are
+///   track/start/duration/label/colour/peaks/thumb/keyframes/group/
+///   speed rate), so the minted id is stored in `group_id`, its only
+///   `String` identifier field: each copy's `group_id` becomes
+///   `Some(id_mint(position))`, or `None` when the minted string is
+///   empty (mirroring [`TimelineClip::with_group_id`]). `position` is
+///   the 0-based position of the copy **in copied order** (the first
+///   copy actually made is `0`, the next `1`, …), so the mint
+///   arguments are `0, 1, 2, …` with no gaps from skipped
+///   out-of-range indices, in input order. Uniqueness of the minted
+///   ids is the caller's responsibility; a minted id is stored
+///   verbatim even if it duplicates an existing `group_id`. Note the
+///   consequence: because the minted id replaces `group_id`, copies
+///   are **not** linked to their source's group (unlike
+///   `duplicate_selected`, which preserves `group_id` verbatim) —
+///   each copy carries its own minted (typically singleton) group id.
+/// - **Append order / return.** Copies are pushed onto the end of
+///   `clips` in copied order, after all pre-existing clips, which
+///   keep their relative slice order and positions. The returned vec
+///   holds the copies' new indices in that same order
+///   (`old_len, old_len + 1, …`).
+///
+/// Returns an empty vec, leaving `clips` completely untouched and
+/// never calling `id_mint`, when `offset_sec` is non-finite
+/// (`NaN`/±∞) — the offset is never coerced to `0.0` — and likewise
+/// (with no copies to make) when `indices` is empty or every index is
+/// out of range.
+pub fn duplicate_clips_at_offset(
+    clips: &mut Vec<TimelineClip>,
+    indices: &[usize],
+    offset_sec: f32,
+    mut id_mint: impl FnMut(usize) -> String,
+) -> Vec<usize> {
+    if !offset_sec.is_finite() {
+        return Vec::new();
+    }
+    // Build the copies first, from an immutable borrow, in input
+    // order; out-of-range indices are skipped.
+    let mut copies: Vec<TimelineClip> = Vec::new();
+    for &index in indices {
+        if let Some(original) = clips.get(index) {
+            let mut copy = original.clone();
+            copy.start_sec = clamp_non_negative_to_f32(
+                sanitize_non_negative(original.start_sec) as f64 + offset_sec as f64,
+            );
+            copies.push(copy);
+        }
+    }
+    // Mint ids by 0-based position in copied order (no gaps from
+    // skipped indices: copies only contains the clips actually made).
+    for (position, copy) in copies.iter_mut().enumerate() {
+        let minted = id_mint(position);
+        copy.group_id = if minted.is_empty() {
+            None
+        } else {
+            Some(minted)
+        };
+    }
+    let base_index = clips.len();
+    let new_indices: Vec<usize> = (base_index..base_index + copies.len()).collect();
+    clips.extend(copies);
+    new_indices
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4517,5 +4622,184 @@ mod tests {
         approx(clips[1].duration_sec, -1.0);
         assert!(clips[2].duration_sec.is_infinite());
         approx(clips[3].start_sec, -5.0);
+    }
+
+    // --- T2071: duplicate clips at an offset ----------------------------------
+
+    #[test]
+    fn duplicate_clips_at_offset_appends_in_input_order_and_returns_indices() {
+        let mut clips = vec![
+            labelled_clip(0, 0.0, 2.0, "a"),
+            labelled_clip(1, 2.0, 4.0, "b"),
+            labelled_clip(0, 6.0, 2.0, "c"),
+        ];
+        let before = clips.clone();
+        let mut mint_calls: Vec<usize> = Vec::new();
+        // Input order is deliberately not sorted: c copies before a.
+        let new_indices = duplicate_clips_at_offset(&mut clips, &[2, 0], 10.0, |n| {
+            mint_calls.push(n);
+            format!("minted-{n}")
+        });
+        // Copies are appended after the three originals, in input
+        // order, and the returned indices name them in that order.
+        assert_eq!(new_indices, vec![3, 4]);
+        assert_eq!(clips.len(), 5);
+        assert_eq!(&clips[..3], &before[..], "originals untouched");
+        assert_eq!(mint_calls, vec![0, 1], "minted in copied order");
+        // First copy is of c (index 2), shifted by the offset.
+        assert_eq!(clips[3].label, "c");
+        approx(clips[3].start_sec, 16.0);
+        approx(clips[3].duration_sec, 2.0);
+        assert_eq!(clips[3].track, 0);
+        assert_eq!(clips[3].group_id.as_deref(), Some("minted-0"));
+        // Second copy is of a (index 0).
+        assert_eq!(clips[4].label, "a");
+        approx(clips[4].start_sec, 10.0);
+        approx(clips[4].duration_sec, 2.0);
+        assert_eq!(clips[4].group_id.as_deref(), Some("minted-1"));
+    }
+
+    #[test]
+    fn duplicate_clips_at_offset_clamps_and_sanitizes_copy_starts() {
+        // Negative offset clamps the copy's start at 0.0.
+        let mut clips = vec![labelled_clip(0, 1.0, 2.0, "a")];
+        let new_indices =
+            duplicate_clips_at_offset(&mut clips, &[0], -5.0, |n| format!("m{n}"));
+        assert_eq!(new_indices, vec![1]);
+        assert_eq!(clips[1].start_sec, 0.0);
+        approx(clips[0].start_sec, 1.0);
+
+        // An unsanitised stored start sanitizes for the copy's
+        // computation; the original's stored start is carried verbatim.
+        let mut clips = vec![labelled_clip(0, 2.0, 2.0, "a")];
+        clips[0].start_sec = f32::NAN;
+        let new_indices =
+            duplicate_clips_at_offset(&mut clips, &[0], 1.5, |n| format!("m{n}"));
+        assert_eq!(new_indices, vec![1]);
+        // NaN start sanitizes to 0.0, plus the 1.5 offset.
+        approx(clips[1].start_sec, 1.5);
+        assert!(clips[0].start_sec.is_nan(), "original untouched");
+
+        // A zero offset still applies the sanitizing formula to the copy.
+        let mut clips = vec![labelled_clip(0, 2.0, 2.0, "a")];
+        clips[0].start_sec = -3.0;
+        let new_indices =
+            duplicate_clips_at_offset(&mut clips, &[0], 0.0, |n| format!("m{n}"));
+        assert_eq!(new_indices, vec![1]);
+        assert_eq!(clips[1].start_sec, 0.0, "negative start sanitizes to 0.0");
+        approx(clips[0].start_sec, -3.0);
+
+        // A sum past f32::MAX caps there instead of becoming infinite.
+        let mut clips = vec![labelled_clip(0, f32::MAX, 2.0, "a")];
+        let new_indices =
+            duplicate_clips_at_offset(&mut clips, &[0], 1.0, |n| format!("m{n}"));
+        assert_eq!(new_indices, vec![1]);
+        assert_eq!(clips[1].start_sec, f32::MAX);
+        assert!(clips[1].start_sec.is_finite());
+    }
+
+    #[test]
+    fn duplicate_clips_at_offset_non_finite_offset_is_empty_and_untouched() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut clips = vec![
+                labelled_clip(0, 0.0, 2.0, "a"),
+                labelled_clip(0, 2.0, 4.0, "b"),
+            ];
+            let before = clips.clone();
+            let mut mint_calls: Vec<usize> = Vec::new();
+            let new_indices =
+                duplicate_clips_at_offset(&mut clips, &[0, 1], bad, |n| {
+                    mint_calls.push(n);
+                    format!("m{n}")
+                });
+            assert_eq!(new_indices, Vec::<usize>::new(), "offset {bad}");
+            assert_eq!(clips, before, "offset {bad}");
+            assert!(mint_calls.is_empty(), "offset {bad}: mint never called");
+        }
+    }
+
+    #[test]
+    fn duplicate_clips_at_offset_skips_oob_without_minting() {
+        let mut clips = vec![
+            labelled_clip(0, 0.0, 2.0, "a"),
+            labelled_clip(0, 2.0, 4.0, "b"),
+        ];
+        let before = clips.clone();
+        let mut mint_calls: Vec<usize> = Vec::new();
+        // Out-of-range entries interleaved with valid ones: they are
+        // skipped and consume no mint position, so mint arguments
+        // stay contiguous over the copies made (b first, then a).
+        let new_indices = duplicate_clips_at_offset(&mut clips, &[99, 1, 98, 0], 1.0, |n| {
+            mint_calls.push(n);
+            format!("minted-{n}")
+        });
+        assert_eq!(new_indices, vec![2, 3]);
+        assert_eq!(mint_calls, vec![0, 1]);
+        assert_eq!(&clips[..2], &before[..], "originals untouched");
+        assert_eq!(clips[2].label, "b");
+        approx(clips[2].start_sec, 3.0);
+        assert_eq!(clips[2].group_id.as_deref(), Some("minted-0"));
+        assert_eq!(clips[3].label, "a");
+        approx(clips[3].start_sec, 1.0);
+        assert_eq!(clips[3].group_id.as_deref(), Some("minted-1"));
+
+        // Empty indices and all-out-of-range indices copy nothing,
+        // leave the vec untouched and never mint.
+        let empty_indices: &[usize] = &[];
+        let oob_indices: &[usize] = &[2, 7];
+        for indices in [empty_indices, oob_indices] {
+            let mut clips = before.clone();
+            let mut mint_calls: Vec<usize> = Vec::new();
+            let new_indices =
+                duplicate_clips_at_offset(&mut clips, indices, 1.0, |n| {
+                    mint_calls.push(n);
+                    format!("m{n}")
+                });
+            assert_eq!(new_indices, Vec::<usize>::new(), "indices {indices:?}");
+            assert_eq!(clips, before, "indices {indices:?}");
+            assert!(mint_calls.is_empty(), "indices {indices:?}");
+        }
+
+        // An index listed twice copies twice (input order taken
+        // literally), each copy minting its own position.
+        let mut clips = vec![labelled_clip(0, 0.0, 2.0, "a")];
+        let new_indices =
+            duplicate_clips_at_offset(&mut clips, &[0, 0], 5.0, |n| format!("m{n}"));
+        assert_eq!(new_indices, vec![1, 2]);
+        assert_eq!(clips[1].label, "a");
+        assert_eq!(clips[2].label, "a");
+        approx(clips[1].start_sec, 5.0);
+        approx(clips[2].start_sec, 5.0);
+        assert_eq!(clips[1].group_id.as_deref(), Some("m0"));
+        assert_eq!(clips[2].group_id.as_deref(), Some("m1"));
+    }
+
+    #[test]
+    fn duplicate_clips_at_offset_copies_verbatim_apart_from_start_and_group_id() {
+        let original = labelled_clip(1, 2.0, 3.0, "src")
+            .with_peaks(vec![0.1, 0.2, 0.3])
+            .with_keyframes(vec![0.0, 1.5])
+            .with_group_id("av-1")
+            .with_speed_rate(2.0);
+        let mut clips = vec![original.clone()];
+        let new_indices =
+            duplicate_clips_at_offset(&mut clips, &[0], 4.0, |_| "fresh-group".to_owned());
+        assert_eq!(new_indices, vec![1]);
+        // Identical to the original apart from the shifted start and
+        // the minted id in group_id (the copy does not stay linked
+        // to the source group "av-1").
+        let mut expected = original.clone();
+        expected.start_sec = 6.0;
+        expected.group_id = Some("fresh-group".to_owned());
+        assert_eq!(clips[1], expected);
+        assert_eq!(clips[0], original, "original untouched");
+
+        // An empty minted id stores None, mirroring with_group_id.
+        let new_indices =
+            duplicate_clips_at_offset(&mut clips, &[0], 4.0, |_| String::new());
+        assert_eq!(new_indices, vec![2]);
+        assert_eq!(clips[2].group_id, None);
+        approx(clips[2].start_sec, 6.0);
+        assert_eq!(clips[2].label, "src");
     }
 }

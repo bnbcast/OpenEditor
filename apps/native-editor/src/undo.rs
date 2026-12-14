@@ -234,7 +234,7 @@ pub struct HistoryEntry {
 /// app-side snippet in [`CommandStack::restore_version`]'s docs).
 /// Generic over the clip type `C` like [`SnapshotCommand`], with no
 /// trait bound on the struct itself beyond what cloning/comparing needs.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HistoryVersion<C> {
     /// Caller-supplied name. [`CommandStack::take_version`] stores it
     /// trimmed of surrounding whitespace and rejects empty-after-trim
@@ -405,6 +405,130 @@ impl<C: Clone + 'static> NamedVersions<C> {
         match self.get(index) {
             Some(version) => stack.restore_version(version, clips),
             None => false,
+        }
+    }
+}
+
+/// On-disk JSON shape for [`NamedVersions`] persistence (T2075):
+/// `{"versions":[{"name":…,"created_unix_secs":…,"clips":[…]}]}`.
+/// Private DTO so the container itself needs no serde derives; the
+/// derive adds the `C: Serialize` / `C: Deserialize` bounds at this
+/// site (via [`HistoryVersion`]'s derives).
+#[derive(Serialize, Deserialize)]
+struct NamedVersionsFile<C> {
+    versions: Vec<HistoryVersion<C>>,
+}
+
+impl<C: Clone + Serialize + DeserializeOwned> NamedVersions<C> {
+    /// Serialize all stored versions as pretty JSON of the shape
+    /// `{"versions":[{"name":…,"created_unix_secs":…,"clips":[…]}]}`
+    /// (see `NamedVersionsFile`). An empty container serializes as
+    /// `{"versions":[]}`. Inverse of [`from_json`](Self::from_json).
+    ///
+    /// Available only when `C: Clone + Serialize + DeserializeOwned`;
+    /// note this propagation is by clip type, so e.g.
+    /// `NamedVersions<TimelineClip>` gains persistence only once
+    /// `TimelineClip` itself derives `Serialize`/`Deserialize`
+    /// (it does not yet — see `timeline.rs`).
+    pub fn to_json(&self) -> Result<String, String> {
+        let file = NamedVersionsFile {
+            versions: self.versions.clone(),
+        };
+        serde_json::to_string_pretty(&file)
+            .map_err(|e| format!("failed to serialize named versions: {e}"))
+    }
+
+    /// Parse a container from JSON in [`to_json`](Self::to_json)'s
+    /// shape. Malformed JSON (or a wrong shape, e.g. a missing
+    /// `versions` field) is an `Err` describing the parse failure;
+    /// unknown keys are ignored by serde's default derive behaviour.
+    pub fn from_json(text: &str) -> Result<Self, String> {
+        let file: NamedVersionsFile<C> = serde_json::from_str(text)
+            .map_err(|e| format!("invalid named versions JSON: {e}"))?;
+        Ok(Self {
+            versions: file.versions,
+        })
+    }
+
+    /// Save all stored versions to `path` as pretty JSON (see
+    /// [`to_json`](Self::to_json)), atomically: the JSON goes to a
+    /// sibling `.json.tmp` file (`path.with_extension("json.tmp")`)
+    /// that is then renamed over the destination, with the Windows
+    /// retry from `effects.rs::save_user_presets` (mirroring
+    /// `settings.rs::Settings::save_to_path`) — on a failed rename the
+    /// destination is removed best-effort and the rename retried once,
+    /// and if that also fails the temp file is removed and the first
+    /// error returned — so an interrupted save cannot leave a
+    /// half-written file at `path`. Parent directories are created
+    /// when missing (as in `save_user_presets`). IO and serialization
+    /// failures are `Err`s describing `path`.
+    pub fn save_to_path(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    format!(
+                        "failed to create directory for named versions at {}: {e}",
+                        path.display()
+                    )
+                })?;
+            }
+        }
+        let json = self.to_json().map_err(|e| {
+            format!(
+                "failed to serialize named versions for {}: {e}",
+                path.display()
+            )
+        })?;
+        // Atomic sibling-temp rename, mirroring
+        // `effects.rs::save_user_presets` / `settings.rs::save_to_path`:
+        // write a `.json.tmp` sibling, rename it over the destination,
+        // and on a failed rename (Windows refuses to replace an
+        // existing file) remove the destination best-effort and retry
+        // once.
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, json).map_err(|e| {
+            format!(
+                "failed to write named versions to {}: {e}",
+                tmp.display()
+            )
+        })?;
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => Ok(()),
+            Err(first_error) => {
+                let _ = std::fs::remove_file(path);
+                match std::fs::rename(&tmp, path) {
+                    Ok(()) => Ok(()),
+                    Err(_) => {
+                        let _ = std::fs::remove_file(&tmp);
+                        Err(format!(
+                            "failed to save named versions to {}: {first_error}",
+                            path.display()
+                        ))
+                    }
+                }
+            }
+        }
+    }
+
+    /// Load a container from `path` (see [`to_json`](Self::to_json)
+    /// for the shape). A missing file is not an error: it yields an
+    /// empty container (`Ok(Self::new())`), so first-run callers need
+    /// no existence check. A malformed file, or any other IO failure,
+    /// is an `Err` naming `path`. Inverse of
+    /// [`save_to_path`](Self::save_to_path).
+    pub fn load_from_path(path: &Path) -> Result<Self, String> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Self::from_json(&text).map_err(|e| {
+                format!(
+                    "failed to load named versions from {}: {e}",
+                    path.display()
+                )
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::new()),
+            Err(e) => Err(format!(
+                "failed to read named versions from {}: {e}",
+                path.display()
+            )),
         }
     }
 }
@@ -3281,5 +3405,181 @@ mod tests {
         assert!(!versions.restore(&mut stack, 0, &clips));
         assert_eq!(*clips.borrow(), mirror_before);
         assert_eq!(stack.undo_len(), undo_len_before);
+    }
+
+    // --- NamedVersions persistence (T2075) ---------------------------------
+    //
+    // `demo_clips()` / `Clip` are test-local and not serializable, so
+    // the generic persistence is exercised with `String` / `i32`
+    // clips instead. `TimelineClip` persistence itself is blocked on
+    // the timeline derive wave (`TimelineClip` in `timeline.rs`
+    // derives neither `Serialize` nor `Deserialize` yet); the
+    // compile-only test below pins the storage-side usage.
+
+    fn named_versions_temp_path(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!(
+            "openreel_named_versions_{}_{}_{}.json",
+            tag,
+            std::process::id(),
+            nanos
+        ))
+    }
+
+    #[test]
+    fn named_versions_json_roundtrip_preserves_versions() {
+        let stack = CommandStack::new();
+        let mut versions: NamedVersions<String> = NamedVersions::new();
+        versions
+            .take(
+                &stack,
+                "Rough cut",
+                &vec!["a".to_string(), "b".to_string()],
+                1_700_000_000,
+            )
+            .unwrap();
+        versions
+            .take(&stack, "Empty", &Vec::<String>::new(), 42)
+            .unwrap();
+
+        let json = versions.to_json().unwrap();
+        assert!(json.contains("\"versions\""), "shape: {json}");
+        assert!(json.contains("\"Rough cut\""), "shape: {json}");
+        assert!(
+            json.contains("\"created_unix_secs\": 1700000000"),
+            "shape: {json}"
+        );
+
+        let loaded = NamedVersions::<String>::from_json(&json).unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded.list_names(), ["Rough cut", "Empty"]);
+        let first = loaded.get(0).unwrap();
+        assert_eq!(first.created_unix_secs, 1_700_000_000);
+        assert_eq!(first.clips, vec!["a".to_string(), "b".to_string()]);
+        let second = loaded.get(1).unwrap();
+        assert_eq!(second.created_unix_secs, 42);
+        assert!(second.clips.is_empty());
+
+        // The generic core is clip-type agnostic: `i32` clips too.
+        let mut ints: NamedVersions<i32> = NamedVersions::new();
+        ints.take(&stack, "Ints", &vec![1, 2, 3], 7).unwrap();
+        let ints_loaded =
+            NamedVersions::<i32>::from_json(&ints.to_json().unwrap()).unwrap();
+        assert_eq!(ints_loaded.get(0).unwrap().clips, vec![1, 2, 3]);
+
+        // Empty container round-trips as an empty versions list.
+        let empty: NamedVersions<String> = NamedVersions::new();
+        let empty_loaded =
+            NamedVersions::<String>::from_json(&empty.to_json().unwrap()).unwrap();
+        assert!(empty_loaded.is_empty());
+
+        // Malformed JSON and wrong-shape JSON are errors, not panics.
+        assert!(NamedVersions::<String>::from_json("{not json").is_err());
+        assert!(NamedVersions::<String>::from_json("{}").is_err());
+        assert!(NamedVersions::<String>::from_json("[]").is_err());
+    }
+
+    #[test]
+    fn named_versions_save_load_temp_file_roundtrip_and_overwrite() {
+        let path = named_versions_temp_path("roundtrip");
+        let _ = std::fs::remove_file(&path);
+        let stack = CommandStack::new();
+        let mut versions: NamedVersions<String> = NamedVersions::new();
+        versions
+            .take(&stack, "A", &vec!["x".to_string()], 1)
+            .unwrap();
+        versions
+            .take(&stack, "B", &vec!["y".to_string(), "z".to_string()], 2)
+            .unwrap();
+
+        versions.save_to_path(&path).unwrap();
+        assert!(path.exists(), "saved file exists at {}", path.display());
+        assert!(
+            !path.with_extension("json.tmp").exists(),
+            "atomic temp file was renamed away"
+        );
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(on_disk.contains("\"versions\""), "shape: {on_disk}");
+
+        let loaded = NamedVersions::<String>::load_from_path(&path).unwrap();
+        assert_eq!(loaded.list_names(), ["A", "B"]);
+        assert_eq!(loaded.get(1).unwrap().created_unix_secs, 2);
+        assert_eq!(
+            loaded.get(1).unwrap().clips,
+            vec!["y".to_string(), "z".to_string()]
+        );
+
+        // Saving again renames over the existing destination (the
+        // Windows retry path) and the new contents win.
+        assert!(versions.remove(0));
+        versions.save_to_path(&path).unwrap();
+        let reloaded = NamedVersions::<String>::load_from_path(&path).unwrap();
+        assert_eq!(reloaded.list_names(), ["B"]);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn named_versions_load_missing_is_empty_and_malformed_names_path() {
+        // Missing file: documented Ok(empty), no existence check needed.
+        let missing = named_versions_temp_path("missing");
+        let _ = std::fs::remove_file(&missing);
+        let loaded = NamedVersions::<String>::load_from_path(&missing).unwrap();
+        assert!(loaded.is_empty());
+        assert_eq!(loaded.len(), 0);
+
+        // Malformed file: Err naming the path.
+        let bad = named_versions_temp_path("malformed");
+        std::fs::write(&bad, "{not json").unwrap();
+        let err = NamedVersions::<String>::load_from_path(&bad).unwrap_err();
+        assert!(
+            err.contains(&bad.display().to_string()),
+            "error names path: {err}"
+        );
+        let _ = std::fs::remove_file(&bad);
+
+        // Well-formed JSON of the wrong shape is likewise an Err
+        // naming the path (not a silent empty container).
+        let wrong_shape = named_versions_temp_path("wrong_shape");
+        std::fs::write(&wrong_shape, "{}").unwrap();
+        let err = NamedVersions::<String>::load_from_path(&wrong_shape).unwrap_err();
+        assert!(
+            err.contains(&wrong_shape.display().to_string()),
+            "error names path: {err}"
+        );
+        let _ = std::fs::remove_file(&wrong_shape);
+    }
+
+    #[test]
+    fn named_versions_timeline_clip_compile_only_usage() {
+        // Compile-only pin for the intended app clip type:
+        // `NamedVersions<TimelineClip>` storage (take/get) works, but
+        // persistence (`to_json`/`save_to_path`) is blocked until
+        // `TimelineClip` derives `Serialize`/`Deserialize` in
+        // `timeline.rs` (derive wave; not this module's file), so no
+        // serde call is made here.
+        let clip = crate::timeline::TimelineClip::new(
+            0,
+            0.0,
+            4.0,
+            "Intro",
+            egui::Color32::from_rgb(80, 140, 220),
+        );
+        let stack = CommandStack::new();
+        let mut versions: NamedVersions<crate::timeline::TimelineClip> =
+            NamedVersions::new();
+        let index = versions
+            .take(&stack, "Rough cut", &[clip], 1_700_000_000)
+            .unwrap();
+        assert_eq!(index, 0);
+        assert_eq!(versions.len(), 1);
+        let stored = versions.get(0).unwrap();
+        assert_eq!(stored.name, "Rough cut");
+        assert_eq!(stored.created_unix_secs, 1_700_000_000);
+        assert_eq!(stored.clips.len(), 1);
+        assert_eq!(stored.clips[0].label.as_str(), "Intro");
     }
 }

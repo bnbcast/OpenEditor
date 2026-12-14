@@ -1839,6 +1839,101 @@ pub fn sorted_takes(takes: &[RecordedTake]) -> Vec<RecordedTake> {
     deduped
 }
 
+/// Sanitized duration of one take for the aggregate helpers below:
+/// the stored `duration_sec` through [`sanitize_seconds`] (finite
+/// and `> 0.0` kept verbatim; zero/negative/non-finite become
+/// `0.0`). A sanitized `0.0` marks an invalid/empty take -- no audio
+/// was captured -- and yields `None` here so the aggregates skip it.
+/// This also covers takes that arrive already collapsed to `0.0` by
+/// [`RecordedTake::new`] / `add_take` sanitizing.
+fn sanitized_take_duration_sec(take: &RecordedTake) -> Option<f64> {
+    let duration_sec = sanitize_seconds(take.duration_sec);
+    if duration_sec > 0.0 {
+        Some(duration_sec)
+    } else {
+        None
+    }
+}
+
+/// Total length of `takes` in seconds (T2062): the sum of the
+/// sanitized take durations (see [`sanitized_take_duration_sec`]),
+/// added in input order. Invalid durations -- non-finite, negative,
+/// or zero, i.e. everything that sanitizes to `0.0` -- are skipped
+/// (they contribute nothing) instead of failing the sum or poisoning
+/// it with NaN/infinity. An empty slice, or one where every take is
+/// invalid, sums to `0.0`.
+pub fn takes_total_duration_sec(takes: &[RecordedTake]) -> f64 {
+    takes
+        .iter()
+        .filter_map(sanitized_take_duration_sec)
+        .sum()
+}
+
+/// Index of the longest take in `takes` (T2062): the take with the
+/// maximum sanitized duration (see [`sanitized_take_duration_sec`]).
+/// Ties go to the **first** such take (smallest index; a later take
+/// must be strictly longer to replace it). Returns `None` when
+/// `takes` is empty or every take is invalid/empty (its duration
+/// sanitizes to `0.0`) -- there is no usable take to pick.
+pub fn longest_take_index(takes: &[RecordedTake]) -> Option<usize> {
+    let mut longest: Option<(usize, f64)> = None;
+    for (index, take) in takes.iter().enumerate() {
+        if let Some(duration_sec) = sanitized_take_duration_sec(take) {
+            let is_longer = match longest {
+                Some((_, best_sec)) => duration_sec > best_sec,
+                None => true,
+            };
+            if is_longer {
+                longest = Some((index, duration_sec));
+            }
+        }
+    }
+    longest.map(|(index, _)| index)
+}
+
+/// On-disk size of the take file at `path` (T2067), in bytes: the
+/// `len()` of [`std::fs::metadata`] for `path`. Any metadata error --
+/// a missing file, a permission failure, a dangling path, ... --
+/// yields `None` instead of propagating: a size is display-only
+/// metadata, never a reason to fail take listing/placement, so the
+/// caller-facing [`take_file_size_label`] degrades to `"unknown size"`.
+pub fn take_file_size_bytes(path: &Path) -> Option<u64> {
+    std::fs::metadata(path).ok().map(|metadata| metadata.len())
+}
+
+/// Human-readable label for the take file at `path` (T2067): the
+/// result of [`take_file_size_bytes`] formatted by
+/// [`format_take_size_bytes`], or exactly `"unknown size"` when the
+/// size is unavailable (`take_file_size_bytes` returned `None`, e.g.
+/// the take file was deleted or never written).
+pub fn take_file_size_label(path: &Path) -> String {
+    match take_file_size_bytes(path) {
+        Some(bytes) => format_take_size_bytes(bytes),
+        None => "unknown size".to_string(),
+    }
+}
+
+/// Human-readable byte size (T2067) -- the pure core of
+/// [`take_file_size_label`'s formatting: exact bytes below 1 KiB
+/// (`"512 B"`), otherwise one decimal in the largest 1024-based
+/// binary unit that keeps the value >= 1 (`"1.5 KiB"`, `"20.0 GiB"`),
+/// capping at PiB for absurd totals. Defined locally in this module
+/// only (no `format_bytes` helper existed in this file to reuse);
+/// its rules are documented here.
+pub fn format_take_size_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64;
+    let mut unit = 0usize;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.1} {}", UNITS[unit])
+}
+
 /// One enumerated audio input device, as reported by
 /// [`CaptureBackend::enumerate_devices`]. `name` is the device name
 /// the backend expects in `start_monitor` / `start_recording`
@@ -6858,6 +6953,111 @@ mod tests {
             .map(|take| take.path.as_str())
             .collect();
         assert_eq!(paths, vec!["Music.mp3", "a.wav", "z.wav"]);
+    }
+
+    // --- T2062: aggregate durations over takes ---------------------------
+
+    #[test]
+    fn takes_total_duration_sums_sanitized_and_skips_invalid() {
+        assert_eq!(takes_total_duration_sec(&[]), 0.0);
+        // Struct literals (not `recorded_take`/`RecordedTake::new`) so
+        // genuinely invalid stored durations reach the helper as-is;
+        // the `::new` route collapses the same values to the `0.0`
+        // invalid sentinel and is skipped identically (below).
+        let raw = |duration_sec: f64| RecordedTake {
+            path: "take.wav".to_string(),
+            duration_sec,
+            device: None,
+        };
+        let takes = vec![
+            raw(1.5),
+            raw(f64::NAN),
+            raw(2.25),
+            raw(f64::INFINITY),
+            raw(-3.0),
+            raw(f64::NEG_INFINITY),
+            raw(0.0),
+            raw(0.5),
+        ];
+        assert_eq!(
+            takes_total_duration_sec(&takes),
+            4.25,
+            "only the finite positive durations are summed"
+        );
+        let all_invalid = vec![
+            raw(f64::NAN),
+            raw(f64::INFINITY),
+            raw(-1.0),
+            raw(0.0),
+        ];
+        assert_eq!(takes_total_duration_sec(&all_invalid), 0.0);
+        assert_eq!(
+            takes_total_duration_sec(&[
+                recorded_take("a.wav", 1.0),
+                recorded_take("b.wav", f64::NAN),
+                recorded_take("c.wav", 2.0),
+            ]),
+            3.0,
+            "invalid durations collapsed to 0.0 by ::new are skipped too"
+        );
+    }
+
+    #[test]
+    fn longest_take_index_max_ties_first_and_none_when_all_invalid() {
+        let raw = |duration_sec: f64| RecordedTake {
+            path: "take.wav".to_string(),
+            duration_sec,
+            device: None,
+        };
+        assert_eq!(longest_take_index(&[]), None);
+        assert_eq!(
+            longest_take_index(&[
+                raw(f64::NAN),
+                raw(f64::INFINITY),
+                raw(f64::NEG_INFINITY),
+                raw(-1.0),
+                raw(0.0),
+            ]),
+            None,
+            "every take invalid/empty -> None"
+        );
+        assert_eq!(
+            longest_take_index(&[
+                recorded_take("a.wav", f64::NAN),
+                recorded_take("b.wav", -2.0),
+                recorded_take("c.wav", 0.0),
+            ]),
+            None,
+            "invalid collapsed to 0.0 by ::new is still all-invalid"
+        );
+        assert_eq!(longest_take_index(&[raw(1.0)]), Some(0));
+        // Invalid entries (incl. +inf) never win; index is into the
+        // original slice, invalid takes included.
+        assert_eq!(
+            longest_take_index(&[
+                raw(1.0),
+                raw(f64::NAN),
+                raw(4.0),
+                raw(f64::INFINITY),
+                raw(2.0),
+            ]),
+            Some(2)
+        );
+        assert_eq!(
+            longest_take_index(&[raw(f64::NAN), raw(0.5), raw(0.25)]),
+            Some(1)
+        );
+        // Ties go to the first take with the maximum duration.
+        assert_eq!(
+            longest_take_index(&[raw(1.0), raw(3.0), raw(3.0), raw(2.0)]),
+            Some(1),
+            "first of the tied longest takes wins"
+        );
+        assert_eq!(
+            longest_take_index(&[raw(2.0), raw(2.0)]),
+            Some(0),
+            "equal pair -> first index"
+        );
     }
 
     // --- T882: punch-crossing tracker -----------------------------------

@@ -801,6 +801,64 @@ pub fn build_whisper_args_with_output_and_word_timings_and_threads(
     args
 }
 
+/// Build the `whisper-cli` argv for `backend` + `input` + `language`
+/// (T2068): `-m <model> -f <input> -l <lang|auto> [-t <n>] -oj|-ojf`,
+/// with no `-of` output prefix (see
+/// [`build_whisper_args_with_output_and_word_timings_and_threads`] for
+/// the form a real spawn appends `-of <prefix>` to). Pure: no spawn
+/// and no filesystem/existence check on `input` or the model.
+///
+/// Model resolution is deliberately only the backend field: a `Some`
+/// `backend.model_path` is used verbatim as `-m <model>`, while `None`
+/// yields exactly `Err("whisper model not configured")`. This helper
+/// does **not** resolve defaults — the `$OPENREEL_WHISPER_MODEL` /
+/// bundled discovery rungs behind `resolve_model` (used by
+/// `transcribe_with_words`) and `resolve_model_with` are a separate
+/// step; a caller wanting them resolves there first and stores the
+/// winner in `backend.model_path`.
+///
+/// The backend's `word_timings` selects the canonical builder: `true`
+/// delegates to [`build_whisper_args_with_word_timings_and_threads`]
+/// (`-ojf`), `false` to [`build_whisper_args_with_threads`] (`-oj`),
+/// in the same argv position. `backend.threads` is passed through and
+/// normalized by the builder (T1685: `None`/`Some(0)` omit `-t`,
+/// values above 1024 clamp).
+///
+/// `language` is trimmed by [`TranscribeRequest::new`] sanitization,
+/// with a blank value becoming `-l auto` in the builder. `input` is
+/// converted with `to_string_lossy` because the builders consume the
+/// WAV path as the `String` inside [`TranscribeRequest`] (the model,
+/// by contrast, is passed to the builders as `&Path`); the builders'
+/// `OsString` tokens are likewise returned lossily as `String`s.
+pub fn transcribe_args_for_backend(
+    backend: &WhisperSidecarBackend,
+    input: &Path,
+    language: &str,
+) -> Result<Vec<String>, String> {
+    let Some(model) = backend.model_path.as_deref() else {
+        return Err("whisper model not configured".to_string());
+    };
+    let req = TranscribeRequest::new(
+        input.to_string_lossy().into_owned(),
+        Some(language.to_string()),
+        None,
+    );
+    let args = if backend.word_timings {
+        build_whisper_args_with_word_timings_and_threads(
+            &req,
+            model,
+            backend.word_timings,
+            backend.threads,
+        )
+    } else {
+        build_whisper_args_with_threads(&req, model, backend.threads)
+    };
+    Ok(args
+        .into_iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect::<Vec<String>>())
+}
+
 /// One parsed whisper-cli segment together with its measured word
 /// timings (word-timings mode, T1229): the segment itself plus one
 /// `(text, start_sec, end_sec)` tuple per surviving word, in output
@@ -1293,6 +1351,10 @@ mod tests {
 
     fn os_args(parts: &[&str]) -> Vec<OsString> {
         parts.iter().map(OsString::from).collect()
+    }
+
+    fn string_args(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|part| part.to_string()).collect()
     }
 
     /// A real (tiny) file standing in for a ggml model: resolution only
@@ -1828,6 +1890,84 @@ mod tests {
             args,
             os_args(&["-m", "ggml-tiny.bin", "-f", "clip.wav", "-l", "auto", "-oj"])
         );
+    }
+
+    #[test]
+    fn transcribe_args_for_backend_uses_model_input_language_and_threads() {
+        // Backend model + input + language land in `-m`/`-f`/`-l`, and
+        // the backend's threads emit `-t` (after `-l`, before `-oj`).
+        let backend = WhisperSidecarBackend::new()
+            .with_model("ggml-base.bin")
+            .with_threads(4);
+        assert_eq!(
+            transcribe_args_for_backend(&backend, Path::new("clip.wav"), "de").unwrap(),
+            string_args(&[
+                "-m", "ggml-base.bin", "-f", "clip.wav", "-l", "de", "-t", "4", "-oj"
+            ])
+        );
+        // No backend threads: `-t` is absent; a blank language is
+        // sanitized by the delegated builder to `-l auto`.
+        let backend = WhisperSidecarBackend::new().with_model("ggml-base.bin");
+        assert_eq!(
+            transcribe_args_for_backend(&backend, Path::new("clip.wav"), "  ").unwrap(),
+            string_args(&[
+                "-m", "ggml-base.bin", "-f", "clip.wav", "-l", "auto", "-oj"
+            ])
+        );
+        // Threads are normalized by the builder (T1685), so even a
+        // struct-literal over-max count clamps instead of leaking.
+        let mut backend = WhisperSidecarBackend::new().with_model("ggml-base.bin");
+        backend.threads = Some(9999);
+        let args = transcribe_args_for_backend(&backend, Path::new("clip.wav"), "de").unwrap();
+        assert!(args.contains(&"-t".to_string()), "{args:?}");
+        assert!(args.contains(&"1024".to_string()), "{args:?}");
+    }
+
+    #[test]
+    fn transcribe_args_for_backend_no_model_is_exact_err() {
+        // `None` model_path: the exact documented error, with no
+        // env/bundled default resolution attempted here.
+        let backend = WhisperSidecarBackend::new();
+        assert_eq!(
+            transcribe_args_for_backend(&backend, Path::new("clip.wav"), "en").unwrap_err(),
+            "whisper model not configured".to_string()
+        );
+        // Word timings / threads do not rescue a missing model.
+        let backend = WhisperSidecarBackend::new()
+            .with_word_timings(true)
+            .with_threads(4);
+        assert_eq!(
+            transcribe_args_for_backend(&backend, Path::new("clip.wav"), "en").unwrap_err(),
+            "whisper model not configured".to_string()
+        );
+    }
+
+    #[test]
+    fn transcribe_args_for_backend_word_timings_flips_ojf_token() {
+        // Plain backend: `-oj`, and no `-ojf` token anywhere.
+        let plain = WhisperSidecarBackend::new()
+            .with_model("ggml-base.bin")
+            .with_threads(2);
+        let plain_args =
+            transcribe_args_for_backend(&plain, Path::new("clip.wav"), "de").unwrap();
+        assert!(plain_args.contains(&"-oj".to_string()), "{plain_args:?}");
+        assert!(!plain_args.contains(&"-ojf".to_string()), "{plain_args:?}");
+        // Word-timings backend: `-ojf` replaces `-oj` (same position,
+        // after `-t <n>`), verified token-for-token against the
+        // delegated canonical builder's output shape.
+        let words = WhisperSidecarBackend::new()
+            .with_model("ggml-base.bin")
+            .with_threads(2)
+            .with_word_timings(true);
+        let word_args =
+            transcribe_args_for_backend(&words, Path::new("clip.wav"), "de").unwrap();
+        assert_eq!(
+            word_args,
+            string_args(&[
+                "-m", "ggml-base.bin", "-f", "clip.wav", "-l", "de", "-t", "2", "-ojf"
+            ])
+        );
+        assert!(!word_args.contains(&"-oj".to_string()), "{word_args:?}");
     }
 
     #[test]

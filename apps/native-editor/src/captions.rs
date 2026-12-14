@@ -5442,6 +5442,17 @@ mod tests {
             cues
         );
 
+        let ass_path = dir.join("third").join("nested").join("captions.ass");
+        assert!(!ass_path.parent().unwrap().exists());
+        write_ass_file(&ass_path, &cues).expect("write ASS into new parent dirs");
+        assert!(ass_path.is_file());
+        // Readable back through the matching reader (speaker prefix
+        // recovered, as in the round-trip test above).
+        assert_eq!(
+            cues_from_ass_file(&ass_path).expect("read ASS from new parent dirs"),
+            cues
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
