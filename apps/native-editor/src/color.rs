@@ -194,11 +194,25 @@
 //! intensity is applied per pixel by [`apply_lut_with_intensity`] or
 //! baked into a same-size lattice by
 //! [`LutPickerState::blended_lut`] for use as its `lut` argument.
+//!
+//! Named colour-grade presets (T1782): [`ColorGradePreset`] pairs a
+//! display name with a [`ColorGradeState`], and
+//! [`save_color_grade_presets`] / [`load_color_grade_presets`] persist
+//! the list as pretty JSON at [`color_grade_presets_path`]
+//! (`crate::settings::config_dir()/color-grade-presets.json`), mirroring
+//! the transition presets (T1743): atomic temp+rename saves, a missing
+//! or blank file loads as empty, and malformed JSON is an `Err` naming
+//! the path. Loading sanitizes every preset (trimmed name, clamped
+//! grade; a blank loaded name falls back to
+//! [`UNTITLED_COLOR_GRADE_PRESET_NAME`]), while saving rejects a list
+//! containing a blank-named preset with an `Err` (see
+//! [`save_color_grade_presets`]).
 
 use std::path::{Path, PathBuf};
 
 use egui::epaint::PathShape;
 use egui::{Color32, Grid, Pos2, Rect, Rounding, Shape, Stroke, Ui, Vec2};
+use serde::{Deserialize, Serialize};
 
 use crate::effects::EffectState;
 
@@ -2738,7 +2752,7 @@ fn sanitize_grade_f64(value: f64, min: f64, max: f64, neutral: f64) -> f64 {
 /// `1`, gain `1` per channel); see [`wheels_filter_chain`] for how
 /// the fields map onto ffmpeg `colorbalance` and where that mapping
 /// is only an approximation.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ColorWheels {
     /// Shadow lift per channel, `-1.0..=1.0` (default `0.0`).
     pub lift: [f32; 3],
@@ -2879,7 +2893,7 @@ pub fn wheels_filter_chain(wheels: &ColorWheels) -> Option<String> {
 /// lightness offsets. [`Self::default`] (all zeroes) is identity;
 /// see [`hsl_filter_chain`] for the exact ffmpeg mapping and its
 /// approximation limits.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct HslAdjustment {
     /// Hue rotation in degrees, `-180.0..=180.0` (default `0.0`).
     pub hue_shift_deg: f64,
@@ -3053,7 +3067,7 @@ pub fn curves_filter_chain(points: &[(f64, f64)]) -> Option<String> {
 /// alongside (not instead of) [`EffectState`], [`ColorPanelState`]
 /// and [`Lut3d`]. [`Self::default`] is identity on every part
 /// (identity wheels/HSL and the diagonal [`CURVE_IDENTITY_POINTS`]).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ColorGradeState {
     /// Lift/gamma/gain wheels (see [`ColorWheels`]).
     pub wheels: ColorWheels,
@@ -3211,6 +3225,265 @@ pub fn render_color_grade_section(ui: &mut Ui, grade: &mut ColorGradeState) {
         grade.reset();
     }
     grade.sanitize();
+}
+
+// --- named colour-grade presets (T1782) ------------------------------------
+
+/// File name of the global colour-grade-presets JSON inside the
+/// per-user config directory (see [`color_grade_presets_path`]).
+pub const COLOR_GRADE_PRESETS_FILE_NAME: &str = "color-grade-presets.json";
+
+/// Fallback display name [`ColorGradePreset::sanitize`] gives a preset
+/// whose name is blank after trimming (mirrors the transition
+/// presets' blank-name fallback, T1743). Note
+/// [`save_color_grade_presets`] rejects blank names at list level
+/// instead of applying this fallback (see there); the fallback covers
+/// presets built by hand and names loaded from a hand-written file.
+pub const UNTITLED_COLOR_GRADE_PRESET_NAME: &str = "Untitled grade";
+
+/// One named colour-grade preset (T1782): a display `name` and the
+/// [`ColorGradeState`] it applies, persistable via
+/// [`save_color_grade_presets`] / [`load_color_grade_presets`] (the
+/// transition-presets pattern, T1743). Sanitise with
+/// [`ColorGradePreset::sanitize`] / [`sanitize_color_grade_preset`]
+/// before use: the name is trimmed (blank ->
+/// [`UNTITLED_COLOR_GRADE_PRESET_NAME`]) and the grade is clamped via
+/// [`ColorGradeState::sanitize`].
+///
+/// JSON spelling: `{"name": "...", "grade": {"wheels": {"lift":
+/// [0.0, 0.0, 0.0], "gamma": [1.0, 1.0, 1.0], "gain": [1.0, 1.0, 1.0]},
+/// "hsl": {"hue_shift_deg": 0.0, "saturation": 0.0, "lightness": 0.0},
+/// "curves_points": [[0.0, 0.0], [1.0, 1.0]]}}` (`curves_points`
+/// serializes as `[x, y]` arrays). Missing `name` / `grade` fields
+/// default (`""` / the identity grade) then sanitise.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ColorGradePreset {
+    /// Display name; trimmed on sanitise, blank ->
+    /// [`UNTITLED_COLOR_GRADE_PRESET_NAME`]. Saving a list containing
+    /// a blank-named preset is an `Err` instead (see
+    /// [`save_color_grade_presets`]).
+    #[serde(default)]
+    pub name: String,
+    /// The grade this preset applies (see [`ColorGradeState`]);
+    /// sanitised (clamped) on sanitise.
+    #[serde(default)]
+    pub grade: ColorGradeState,
+}
+
+impl Default for ColorGradePreset {
+    /// An unnamed identity preset (blank name; sanitising gives it
+    /// [`UNTITLED_COLOR_GRADE_PRESET_NAME`]).
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            grade: ColorGradeState::default(),
+        }
+    }
+}
+
+impl ColorGradePreset {
+    /// A sanitised preset capturing `grade` under `name` (trimmed;
+    /// blank -> [`UNTITLED_COLOR_GRADE_PRESET_NAME`]; grade clamped).
+    pub fn new(name: impl Into<String>, grade: ColorGradeState) -> Self {
+        let mut preset = Self {
+            name: name.into(),
+            grade,
+        };
+        preset.sanitize();
+        preset
+    }
+
+    /// Sanitise in place: trim `name` (blank ->
+    /// [`UNTITLED_COLOR_GRADE_PRESET_NAME`]) and sanitize the grade
+    /// via [`ColorGradeState::sanitize`] (wheels/HSL clamped,
+    /// non-finite to neutral, curves sorted with forced endpoints).
+    /// After sanitising, the preset always applies cleanly.
+    pub fn sanitize(&mut self) {
+        let trimmed = self.name.trim();
+        self.name = if trimmed.is_empty() {
+            UNTITLED_COLOR_GRADE_PRESET_NAME.to_string()
+        } else {
+            trimmed.to_string()
+        };
+        self.grade.sanitize();
+    }
+
+    /// A sanitised copy (see [`Self::sanitize`]).
+    pub fn sanitized(mut self) -> Self {
+        self.sanitize();
+        self
+    }
+}
+
+/// Sanitise one preset in place (see [`ColorGradePreset::sanitize`]).
+pub fn sanitize_color_grade_preset(preset: &mut ColorGradePreset) {
+    preset.sanitize();
+}
+
+/// Sanitise every preset in `presets` in place, preserving order
+/// (see [`ColorGradePreset::sanitize`]).
+pub fn sanitize_color_grade_presets(presets: &mut [ColorGradePreset]) {
+    for preset in presets {
+        preset.sanitize();
+    }
+}
+
+/// Default location of the global colour-grade-presets file:
+/// `crate::settings::config_dir()/color-grade-presets.json` — the
+/// per-user config dir (`$OPENREEL_CONFIG_DIR`, else
+/// `%APPDATA%/OpenEditor`, else `$XDG_CONFIG_HOME/OpenEditor`, else
+/// `$HOME/.config/OpenEditor`), so presets are global to the user,
+/// not stored per project.
+pub fn color_grade_presets_path() -> PathBuf {
+    crate::settings::config_dir().join(COLOR_GRADE_PRESETS_FILE_NAME)
+}
+
+/// Atomically write `text` to `path`: create the parent dir if
+/// needed, write + sync a uniquely named temp sibling in the same
+/// directory, then rename it over `path` (on Windows, where
+/// `rename` will not replace an existing file, remove the target
+/// and rename once more). A failed save removes the temp file and
+/// leaves any previous file at `path` in place (the settings
+/// `save_to_path` / transition-presets shape, with a per-process
+/// counter making temp names unique within a run).
+fn write_color_grade_presets_json_atomically(path: &Path, text: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    std::fs::create_dir_all(&parent).map_err(|err| {
+        format!(
+            "failed to create color grade preset dir {}: {err}",
+            parent.display()
+        )
+    })?;
+
+    let counter = WRITE_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let mut temp_os = path.as_os_str().to_owned();
+    temp_os.push(format!(".tmp-{}-{counter}", std::process::id()));
+    let temp_path = PathBuf::from(temp_os);
+
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()
+    })();
+    if let Err(err) = write_result {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(format!(
+            "failed to write color grade presets to {}: {err}",
+            path.display()
+        ));
+    }
+
+    match std::fs::rename(&temp_path, path) {
+        Ok(()) => Ok(()),
+        Err(first_error) => {
+            // Windows `rename` refuses to replace an existing file.
+            let _ = std::fs::remove_file(path);
+            match std::fs::rename(&temp_path, path) {
+                Ok(()) => Ok(()),
+                Err(_) => {
+                    let _ = std::fs::remove_file(&temp_path);
+                    Err(format!(
+                        "failed to save color grade presets to {}: {first_error}",
+                        path.display()
+                    ))
+                }
+            }
+        }
+    }
+}
+
+/// Save `presets` to `path` as a pretty JSON array, atomically
+/// (temp sibling + rename, see the private writer above; parent
+/// dirs are created). Sanitised copies are written — names trimmed,
+/// grades clamped via [`ColorGradeState::sanitize`] — so the file
+/// always loads back cleanly, and a preset with non-finite grade
+/// values is written with neutral/clamped values rather than JSON
+/// `null`.
+///
+/// Blank-name contract (list level): if any preset's name is blank
+/// after trimming, this returns `Err(String)` naming the offending
+/// index and `path`, and writes nothing (any previous file at
+/// `path` is left intact). This is stricter than
+/// [`ColorGradePreset::sanitize`], which falls back to
+/// [`UNTITLED_COLOR_GRADE_PRESET_NAME`] for a single preset / on
+/// load: a saved user list should carry the names the user actually
+/// gave their presets, not silent generic ones. Call
+/// [`sanitize_color_grade_presets`] first (or build presets with
+/// [`ColorGradePreset::new`]) to apply that fallback explicitly.
+/// `Err(String)` also on serialisation/IO failure.
+pub fn save_color_grade_presets(
+    path: impl AsRef<Path>,
+    presets: &[ColorGradePreset],
+) -> Result<(), String> {
+    let path = path.as_ref();
+    for (index, preset) in presets.iter().enumerate() {
+        if preset.name.trim().is_empty() {
+            return Err(format!(
+                "cannot save color grade presets to {}: \
+                 preset at index {index} has a blank name",
+                path.display()
+            ));
+        }
+    }
+    let mut clean: Vec<ColorGradePreset> = presets.to_vec();
+    sanitize_color_grade_presets(&mut clean);
+    let mut json = serde_json::to_string_pretty(&clean).map_err(|err| {
+        format!(
+            "failed to serialize color grade presets for {}: {err}",
+            path.display()
+        )
+    })?;
+    json.push('\n');
+    write_color_grade_presets_json_atomically(path, &json)
+}
+
+/// Load the global colour-grade presets from `path` (exactly what
+/// [`save_color_grade_presets`] writes: a JSON array of
+/// [`ColorGradePreset`] objects, missing fields defaulted). A
+/// MISSING file is `Ok(vec![])` — no presets yet is a normal
+/// first-run state — and so is an empty/whitespace-only file.
+/// Loaded presets are sanitised (trimmed names with the
+/// [`UNTITLED_COLOR_GRADE_PRESET_NAME`] fallback, clamped grades;
+/// see [`ColorGradePreset::sanitize`]) in file order. Invalid JSON
+/// (or a non-array top level) and other IO errors are `Err(String)`s
+/// naming `path`; the corrupt file is left in place for the caller
+/// to inspect or overwrite.
+pub fn load_color_grade_presets(
+    path: impl AsRef<Path>,
+) -> Result<Vec<ColorGradePreset>, String> {
+    let path = path.as_ref();
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => {
+            return Err(format!(
+                "failed to read color grade presets from {}: {err}",
+                path.display()
+            ))
+        }
+    };
+    if text.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut presets: Vec<ColorGradePreset> = serde_json::from_str(&text).map_err(|err| {
+        format!(
+            "invalid color grade presets in {}: {err}",
+            path.display()
+        )
+    })?;
+    sanitize_color_grade_presets(&mut presets);
+    Ok(presets)
 }
 
 #[cfg(test)]
@@ -5515,5 +5788,166 @@ LUT_3D_SIZE 2
         assert_eq!(custom.hsl.hue_shift_deg, 10.0);
         assert_eq!(custom.curves_points, vec![(0.0, 0.0), (0.5, 0.25), (1.0, 1.0)]);
         assert_eq!(CURVE_POINT_EDITING_LABEL, "Curve point editing coming soon");
+    }
+
+    // --- named colour-grade presets (T1782) ------------------------------
+
+    /// Unique-ish preset file path in a not-yet-created temp subdir
+    /// (settings / transition-presets test pattern): save must create
+    /// the parent.
+    fn color_grade_preset_temp_path(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir()
+            .join(format!(
+                "openreel-color-grade-presets-test-{tag}-{}-{nanos}",
+                std::process::id()
+            ))
+            .join(COLOR_GRADE_PRESETS_FILE_NAME)
+    }
+
+    fn custom_color_grade_state() -> ColorGradeState {
+        ColorGradeState {
+            wheels: ColorWheels {
+                lift: [0.1, -0.2, 0.0],
+                gamma: [1.25, 1.0, 0.75],
+                gain: [1.5, 1.0, 0.5],
+            },
+            hsl: HslAdjustment {
+                hue_shift_deg: -30.0,
+                saturation: 0.25,
+                lightness: -0.1,
+            },
+            curves_points: vec![(0.0, 0.0), (0.5, 0.25), (1.0, 1.0)],
+        }
+    }
+
+    #[test]
+    fn color_grade_presets_roundtrip_identity_and_custom_and_missing() {
+        // Missing file (and missing parent): Ok(empty), no error.
+        let missing = color_grade_preset_temp_path("missing");
+        assert_eq!(load_color_grade_presets(&missing), Ok(Vec::new()));
+
+        let path = color_grade_preset_temp_path("roundtrip");
+        let presets = vec![
+            ColorGradePreset::new("Identity", ColorGradeState::default()),
+            // Unsanitised name on purpose: save sanitises its copies.
+            ColorGradePreset {
+                name: "  Custom look  ".to_string(),
+                grade: custom_color_grade_state(),
+            },
+        ];
+        save_color_grade_presets(&path, &presets).expect("presets save");
+        // Saving again over the existing file exercises the Windows
+        // rename-replace fallback in the atomic writer.
+        save_color_grade_presets(&path, &presets).expect("presets re-save");
+
+        let raw = std::fs::read_to_string(&path).expect("file written");
+        assert!(
+            raw.contains("\"Custom look\""),
+            "preset name in JSON: {raw}"
+        );
+        assert!(raw.contains("\"curves_points\""), "grade in JSON: {raw}");
+
+        let loaded = load_color_grade_presets(&path).expect("presets load");
+        assert_eq!(
+            loaded,
+            vec![
+                ColorGradePreset::new("Identity", ColorGradeState::default()),
+                ColorGradePreset::new("Custom look", custom_color_grade_state()),
+            ]
+        );
+        assert!(loaded[0].grade.is_identity());
+
+        // Empty/whitespace file also loads as empty.
+        std::fs::write(&path, "  \n").expect("blank file");
+        assert_eq!(load_color_grade_presets(&path), Ok(Vec::new()));
+
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn color_grade_presets_malformed_err_names_path() {
+        let path = color_grade_preset_temp_path("malformed");
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).expect("temp dir");
+        }
+        std::fs::write(&path, "{not json").expect("corrupt file");
+        let err = load_color_grade_presets(&path).expect_err("malformed JSON must Err");
+        assert!(
+            err.contains(&path.display().to_string()),
+            "err names path: {err}"
+        );
+
+        // Non-array top level is malformed for this format too.
+        std::fs::write(&path, "{}").expect("corrupt file");
+        let err = load_color_grade_presets(&path).expect_err("non-array must Err");
+        assert!(
+            err.contains(&path.display().to_string()),
+            "err names path: {err}"
+        );
+
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn color_grade_preset_sanitize_fallback_and_save_blank_name_err() {
+        // Single-preset sanitize: blank -> Untitled, grade clamped.
+        let mut preset = ColorGradePreset {
+            name: "  ".to_string(),
+            grade: ColorGradeState {
+                wheels: ColorWheels {
+                    lift: [5.0, 0.0, 0.0],
+                    ..ColorWheels::default()
+                },
+                hsl: HslAdjustment {
+                    hue_shift_deg: 400.0,
+                    ..HslAdjustment::default()
+                },
+                curves_points: vec![(0.75, 1.5), (0.25, -0.5)],
+            },
+        };
+        sanitize_color_grade_preset(&mut preset);
+        assert_eq!(preset.name, UNTITLED_COLOR_GRADE_PRESET_NAME);
+        assert_eq!(UNTITLED_COLOR_GRADE_PRESET_NAME, "Untitled grade");
+        assert_eq!(preset.grade.wheels.lift, [1.0, 0.0, 0.0]);
+        assert_eq!(preset.grade.hsl.hue_shift_deg, 180.0);
+        assert_eq!(
+            preset.grade.curves_points,
+            vec![(0.0, 0.0), (0.25, 0.0), (0.75, 1.0), (1.0, 1.0)]
+        );
+
+        // List-level save: blank name is an Err and writes nothing.
+        let path = color_grade_preset_temp_path("blank-name");
+        let presets = vec![
+            ColorGradePreset::new("Fine", ColorGradeState::default()),
+            ColorGradePreset {
+                name: "   ".to_string(),
+                grade: ColorGradeState::default(),
+            },
+        ];
+        let err = save_color_grade_presets(&path, &presets)
+            .expect_err("blank name must Err on save");
+        assert!(err.contains("blank"), "err mentions blank name: {err}");
+        assert!(
+            err.contains(&path.display().to_string()),
+            "err names path: {err}"
+        );
+        assert!(!path.exists(), "failed save wrote no file");
+    }
+
+    #[test]
+    fn color_grade_presets_path_uses_config_dir_and_file_name() {
+        assert_eq!(COLOR_GRADE_PRESETS_FILE_NAME, "color-grade-presets.json");
+        let config_dir = crate::settings::config_dir();
+        let path = color_grade_presets_path();
+        assert!(path.ends_with(COLOR_GRADE_PRESETS_FILE_NAME));
+        assert_eq!(path.parent(), Some(config_dir.as_path()));
     }
 }

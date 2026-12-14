@@ -126,7 +126,11 @@
 //!   snippet on [`move_clip_to_track`]. While dragging within
 //!   [`TRIM_EDGE_PX`] of the left/right edge
 //!   trims that edge (minimum [`MIN_CLIP_DURATION_SEC`], clamped to the
-//!   neighbouring clip on the same track). `Delete` deletes the
+//!   neighbouring clip on the same track). Clips on a track locked
+//!   via its header Lock button (T1767, [`can_edit_track`]) start no
+//!   drag/trim and no blade split, and `Delete`/`Shift+Delete` (key
+//!   or [`delete_selected`]/[`ripple_delete_selected`]) leave them
+//!   untouched; click-selection still works. `Delete` deletes the
 //!   selection, `Shift+Delete` ripple-deletes it (closing the gap),
 //!   `Ctrl`/`Cmd+D` duplicates it and `Ctrl`/`Cmd+B` splits at the
 //!   playhead, each only while the timeline is hovered or any
@@ -806,6 +810,33 @@ pub fn toggle_track_locked(locked: &mut BTreeMap<usize, bool>, track: usize) -> 
     new_value
 }
 
+/// Whether `track` is locked in `state` (T1767, AUDIT-TIMELINE-34
+/// G2): reads the `track_locked` map behind the track headers' Lock
+/// buttons. Pure.
+///
+/// Out-of-range choice (documented): a track with no entry in the
+/// map — including one beyond `track_mixer` or any clip list —
+/// reads as *unlocked* (`false`). That mirrors the existing
+/// `track_is_locked`/`track_is_muted` missing-entry-is-off
+/// precedent and keeps default-state callers that never call
+/// `ensure_track_headers` editable; a fail-closed-by-mixer-length
+/// rule would block every edit on a fresh state. An explicit
+/// `true` entry blocks even when `track` is beyond the mixer vec.
+pub fn track_locked(state: &TimelineState, track: usize) -> bool {
+    track_is_locked(&state.track_locked, track)
+}
+
+/// Whether clips on `track` may be edited in `state` (T1767): the
+/// negation of [`track_locked`]. This is the single predicate the
+/// widget's drag/trim start, blade split, keyboard delete/nudge
+/// emission and the [`delete_selected`] /
+/// [`ripple_delete_selected`] backstops all gate on, so the Lock
+/// toggle is no longer display-only. Pure; same out-of-range rule
+/// as [`track_locked`] (no lock entry = editable).
+pub fn can_edit_track(state: &TimelineState, track: usize) -> bool {
+    !track_locked(state, track)
+}
+
 /// Whether `track` is hidden in a hidden map (missing entry = visible). Pure.
 pub fn track_is_hidden(hidden: &BTreeMap<usize, bool>, track: usize) -> bool {
     hidden.get(&track).copied().unwrap_or(false)
@@ -1009,8 +1040,10 @@ pub struct TimelineState {
     pub track_mixer: Vec<TrackMixerState>,
     /// Per-track lock flags for the headers' Lock buttons, keyed by
     /// track index (model `Track.locked`). A missing entry (or
-    /// `false`) means unlocked. State only: locking does not yet gate
-    /// clip drags/edits on the track (see the module docs).
+    /// `false`) means unlocked. Since T1767 a locked track's clips
+    /// cannot be drag-moved/trimmed, blade-split or deleted from
+    /// this widget (see [`can_edit_track`]); locking still only
+    /// toggles this flag — selection and playback are unaffected.
     pub track_locked: BTreeMap<usize, bool>,
     /// Per-track hidden flags for the headers' Eye buttons, keyed by
     /// track index (model `Track.hidden`): `true` means the track is
@@ -1164,6 +1197,13 @@ impl TimelineState {
     /// map entries read as unlocked.
     pub fn track_locked(&self, track: usize) -> bool {
         track_is_locked(&self.track_locked, track)
+    }
+
+    /// Whether clips on `track` may be edited (T1767): the negation
+    /// of [`Self::track_locked`]. See the free [`can_edit_track`]
+    /// helper for the out-of-range rule (no lock entry = editable).
+    pub fn can_edit_track(&self, track: usize) -> bool {
+        !self.track_locked(track)
     }
 
     /// Whether `track` is hidden (its header Eye button off).
@@ -3103,12 +3143,20 @@ fn adjust_drag_after_insert(state: &mut TimelineState, inserted_index: usize) {
 /// past the end of the slice is cleared and also returns `false`. An
 /// in-progress drag is dropped if it was dragging the removed clip, or
 /// shifted to keep pointing at the same clip otherwise.
+///
+/// Track lock (T1767): if the selected clip sits on a locked track
+/// ([`can_edit_track`]) this is a no-op returning `false` — the
+/// clips, the selection and any drag are all left unchanged (the
+/// selection is preserved so unlocking and deleting again works).
 pub fn delete_selected(state: &mut TimelineState, clips: &mut Vec<TimelineClip>) -> bool {
     let Some(index) = state.selected else {
         return false;
     };
     if index >= clips.len() {
         state.selected = None;
+        return false;
+    }
+    if !can_edit_track(state, clips[index].track) {
         return false;
     }
     clips.remove(index);
@@ -3169,6 +3217,13 @@ pub fn ripple_delete_at(clips: &mut Vec<TimelineClip>, track: usize, idx: usize)
 /// dragging the removed clip, shifted to keep pointing at the same
 /// clip otherwise, and — when that clip itself ripples left — its
 /// drag anchors shift by the same amount.
+///
+/// Track lock (T1767): if the selected clip sits on a locked track
+/// ([`can_edit_track`]) this is a no-op returning `false` — nothing
+/// is removed or shifted and the selection is preserved. (The
+/// stateless [`ripple_delete_at`] takes no `TimelineState`, so it
+/// cannot read the lock map; this stateful wrapper is the gated
+/// entry point the widget uses.)
 pub fn ripple_delete_selected(
     state: &mut TimelineState,
     clips: &mut Vec<TimelineClip>,
@@ -3180,6 +3235,9 @@ pub fn ripple_delete_selected(
         state.selected = None;
         return false;
     };
+    if !can_edit_track(state, removed.track) {
+        return false;
+    }
     let duration_sec = sanitize_non_negative(removed.duration_sec);
     let removed_end_sec = sanitize_non_negative(removed.end_sec());
     // Capture before removal reindexes the slice: is an active drag
@@ -4460,7 +4518,16 @@ pub fn timeline_ui_vec(
         // playhead). `split_clip_at_time` re-validates strictly
         // inside, so a stale/shifted index is a no-op; the first
         // piece keeps the clicked index, as for a playhead split.
-        if split_clip_at_time(clips, request.clip_index, request.at_sec) {
+        // Track lock (T1767): a split request for a clip on a locked
+        // track is dropped here too (backstop — the widget already
+        // declines to emit one for a locked clip; see the blade
+        // branch in `timeline_ui_readonly`).
+        let blade_track_editable = clips
+            .get(request.clip_index)
+            .is_some_and(|clip| can_edit_track(state, clip.track));
+        if blade_track_editable
+            && split_clip_at_time(clips, request.clip_index, request.at_sec)
+        {
             outcome.split_clip = Some(request.clip_index);
         }
     }
@@ -4731,7 +4798,13 @@ pub fn timeline_ui_readonly(
                 state.drag,
                 Some(drag) if drag.clip_index == index && drag.mode != DragMode::Move
             );
-            let hovered_edge = if state.drag.is_none() {
+            // Track lock (T1767, AUDIT-TIMELINE-34 G2): a clip on a
+            // locked track starts no move/trim drag (the
+            // `drag_started` gate below) and claims no trim-edge
+            // hover/cursor here; click-selection and the context
+            // menu still work on it.
+            let clip_editable = can_edit_track(state, clip.track);
+            let hovered_edge = if state.drag.is_none() && clip_editable {
                 ui.input(|input| input.pointer.interact_pos())
                     .and_then(|pos| trim_edge_at_x(pos.x, clip_rect.min.x, clip_rect.max.x))
             } else {
@@ -4757,7 +4830,10 @@ pub fn timeline_ui_readonly(
             // expands it to the linked group for painting/callers).
             if response.clicked() {
                 state.select_clip(clips, index);
-                if blade_mode {
+                // Track lock (T1767): a blade click on a locked
+                // track's clip still selects it (above) but emits no
+                // split request.
+                if blade_mode && clip_editable {
                     // Split the clicked clip at the click time. The
                     // edge epsilon is the snap distance in pixels at
                     // this zoom ([`blade_edge_epsilon_sec`]), so a
@@ -4781,8 +4857,12 @@ pub fn timeline_ui_readonly(
                 }
             }
             // In blade mode a press never starts a move/trim drag: the
-            // click on release above is the cut.
-            if response.drag_started() && !blade_mode {
+            // click on release above is the cut. Track lock (T1767):
+            // a press on a locked track's clip likewise starts no
+            // drag at all — neither `DragMode::Move` nor either trim
+            // edge (the mode is chosen from `hovered_edge` inside) —
+            // so no preview/final move or trim is ever reported.
+            if response.drag_started() && !blade_mode && clip_editable {
                 state.select_clip(clips, index);
                 if state.drag.is_none() {
                     // Anchor with the pointer position on the *original*
@@ -5079,6 +5159,22 @@ pub fn timeline_ui_readonly(
                 state.selected.is_some(),
                 &mut outcome,
             );
+            // Track lock (T1767): `Delete`/`Shift+Delete` on a
+            // locked track's selected clip emit nothing (a stale
+            // selection likewise clears the flags). Duplicate/split
+            // dispatch above is untouched, and `delete_selected` /
+            // `ripple_delete_selected` re-check the lock when the
+            // vec variant applies a request.
+            if outcome.delete_requested || outcome.ripple_delete_requested {
+                let selected_editable = state
+                    .selected
+                    .and_then(|selected| clips.get(selected))
+                    .is_some_and(|clip| can_edit_track(state, clip.track));
+                if !selected_editable {
+                    outcome.delete_requested = false;
+                    outcome.ripple_delete_requested = false;
+                }
+            }
             if state.drag.is_none()
                 && outcome.preview_move.is_none()
                 && outcome.moved_clip.is_none()
@@ -5115,7 +5211,14 @@ pub fn timeline_ui_readonly(
                     )
                 };
                 let mut nudged = None;
-                if let Some(delta) = delta_sec {
+                // Track lock (T1767): the same trivial keyboard gate
+                // as Delete above — a nudge never moves a clip on a
+                // locked track (selection cycling below still runs).
+                let selected_editable = state
+                    .selected
+                    .and_then(|selected| clips.get(selected))
+                    .is_some_and(|clip| can_edit_track(state, clip.track));
+                if let Some(delta) = delta_sec.filter(|_| selected_editable) {
                     nudged = apply_keyboard_nudge_to_outcome(
                         state.selected,
                         clips,
@@ -7049,6 +7152,147 @@ mod tests {
         let drag = state.drag.expect("drag on the follower survives");
         approx(drag.original_start_sec, 2.0);
         approx(drag.preview_start_sec, 2.0);
+    }
+
+    // -- track lock gating (T1767, AUDIT-TIMELINE-34 G2) ----------------------
+    // No egui harness exists for `timeline_ui_readonly` in this module
+    // (T749/T900 precedent), so the widget drag/trim/blade/keyboard
+    // emission gates — which all read `can_edit_track` at their sites —
+    // are covered by driving that predicate on the exact clip tracks,
+    // plus the stateful ops the vec variant applies through.
+
+    #[test]
+    fn track_locked_and_can_edit_track_table_including_oob() {
+        let mut state = TimelineState::default();
+        // Default/unlocked table: missing entries (incl. OOB tracks
+        // beyond the empty mixer vec) read unlocked/editable — see
+        // the documented out-of-range choice on `track_locked`.
+        for track in [0, 1, 2, 999] {
+            assert!(!track_locked(&state, track), "track {track}");
+            assert!(!state.track_locked(track), "track {track}");
+            assert!(can_edit_track(&state, track), "track {track}");
+            assert!(state.can_edit_track(track), "track {track}");
+        }
+        // An explicit `false` entry is unlocked.
+        state.track_locked.insert(2, false);
+        assert!(can_edit_track(&state, 2));
+
+        // Locking one track blocks only it; the free helper, the
+        // method and `can_edit_track` all agree.
+        assert!(state.toggle_track_locked(1));
+        assert!(track_locked(&state, 1));
+        assert!(state.track_locked(1));
+        assert!(!can_edit_track(&state, 1));
+        assert!(!state.can_edit_track(1));
+        assert!(can_edit_track(&state, 0));
+        assert!(can_edit_track(&state, 2));
+
+        // An explicit locked entry blocks even beyond the (still
+        // empty) mixer vec.
+        assert!(state.toggle_track_locked(999));
+        assert!(!can_edit_track(&state, 999));
+
+        // Unlocking restores editability; other tracks untouched.
+        assert!(!state.toggle_track_locked(1));
+        assert!(can_edit_track(&state, 1));
+        assert!(!can_edit_track(&state, 999));
+
+        // The exact predicate the widget's drag-start, trim-edge and
+        // blade sites read for a clip: locked clip -> no drag/split.
+        let locked_clip = clip(999, 0.0, 2.0);
+        assert!(!can_edit_track(&state, locked_clip.track));
+        let free_clip = clip(1, 0.0, 2.0);
+        assert!(can_edit_track(&state, free_clip.track));
+    }
+
+    #[test]
+    fn delete_selected_on_locked_track_is_noop() {
+        let mut clips = vec![clip(0, 0.0, 2.0), clip(1, 4.0, 2.0), clip(0, 9.0, 2.0)];
+        let mut state = TimelineState {
+            selected: Some(0),
+            ..Default::default()
+        };
+        assert!(state.toggle_track_locked(0));
+        let before = clips.clone();
+        assert!(!delete_selected(&mut state, &mut clips));
+        assert_eq!(clips, before);
+        // Selection preserved (unlock + delete again works below).
+        assert_eq!(state.selected, Some(0));
+
+        // A lock on another track does not block this delete.
+        state.selected = Some(1);
+        assert!(delete_selected(&mut state, &mut clips));
+        assert_eq!(clips.len(), 2);
+
+        // After unlocking, the previously locked clip deletes.
+        state.selected = Some(0);
+        assert!(!state.toggle_track_locked(0));
+        assert!(delete_selected(&mut state, &mut clips));
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].track, 0);
+        approx(clips[0].start_sec, 9.0);
+    }
+
+    #[test]
+    fn ripple_delete_selected_on_locked_track_is_noop() {
+        let mut clips = vec![
+            clip(0, 0.0, 2.0),
+            clip(0, 2.0, 2.0),
+            clip(0, 10.0, 2.0),
+            clip(1, 10.0, 2.0),
+        ];
+        let mut state = TimelineState {
+            selected: Some(1),
+            ..Default::default()
+        };
+        assert!(state.toggle_track_locked(0));
+        let before = clips.clone();
+        assert!(!ripple_delete_selected(&mut state, &mut clips));
+        // Nothing removed and no follower shifted.
+        assert_eq!(clips, before);
+        assert_eq!(state.selected, Some(1));
+
+        // Unlock: the ripple applies exactly as before.
+        assert!(!state.toggle_track_locked(0));
+        assert!(ripple_delete_selected(&mut state, &mut clips));
+        assert_eq!(clips.len(), 3);
+        approx(clips[1].start_sec, 8.0);
+        assert_eq!(state.selected, None);
+    }
+
+    #[test]
+    fn shift_delete_dispatch_on_locked_track_applied_like_timeline_ui_vec_is_noop() {
+        // Same no-harness composition as
+        // `shift_delete_dispatch_applied_like_timeline_ui_vec_ripples_followers`:
+        // dispatch sets the flag, the vec variant applies via
+        // `ripple_delete_selected`, whose lock gate makes it a no-op
+        // (the widget additionally clears the flag at emission).
+        let mut clips = vec![clip(0, 0.0, 2.0), clip(0, 2.0, 2.0), clip(0, 4.0, 2.0)];
+        let mut state = TimelineState {
+            selected: Some(1),
+            ..Default::default()
+        };
+        assert!(state.toggle_track_locked(0));
+        let mut outcome = TimelineOutcome::default();
+        apply_timeline_editing_key_presses(
+            true,
+            false,
+            false,
+            false,
+            false,
+            true,
+            state.selected.is_some(),
+            &mut outcome,
+        );
+        assert!(outcome.ripple_delete_requested);
+        let before = clips.clone();
+        let removed_index = state.selected;
+        if outcome.ripple_delete_requested && ripple_delete_selected(&mut state, &mut clips) {
+            outcome.deleted_clip = removed_index;
+        }
+        assert_eq!(outcome.deleted_clip, None);
+        assert_eq!(clips, before);
+        assert_eq!(state.selected, Some(1));
     }
 
     // -- editing: duplicate ---------------------------------------------------

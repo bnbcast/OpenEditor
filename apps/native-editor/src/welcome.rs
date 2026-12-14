@@ -882,6 +882,51 @@ impl RecentProject {
     }
 }
 
+/// Fallback display name for a recent project whose path yields no
+/// usable file name (see [`recent_display_name`]).
+pub const UNTITLED_PROJECT_DISPLAY_NAME: &str = "Untitled project";
+
+/// Display name derived from a recent project's path (T1798): the
+/// lossy, trimmed [`Path::file_stem`]. Using the stem means only the
+/// trailing extension is removed — for a project file that is
+/// `.oreel`, and earlier dots survive (`my.film.oreel` ->
+/// `my.film`) — whatever the extension is; a name with no extension
+/// displays whole. When the stem is empty after trimming, the
+/// trimmed, lossy full file name is used instead (a dotfile such as
+/// `.oreel` displays as `.oreel`). When the path has no file name at
+/// all (a root or empty path), the result is
+/// [`UNTITLED_PROJECT_DISPLAY_NAME`]. Pure: no filesystem access, and
+/// non-UTF-8 components are replaced lossily rather than panicking.
+pub fn recent_display_name(path: &Path) -> String {
+    if let Some(stem) = path.file_stem() {
+        let stem = stem.to_string_lossy();
+        let stem = stem.trim();
+        if !stem.is_empty() {
+            return stem.to_string();
+        }
+    }
+    if let Some(file_name) = path.file_name() {
+        let file_name = file_name.to_string_lossy();
+        let file_name = file_name.trim();
+        if !file_name.is_empty() {
+            return file_name.to_string();
+        }
+    }
+    UNTITLED_PROJECT_DISPLAY_NAME.to_string()
+}
+
+/// Display name for a recent-project entry (T1798): the trimmed
+/// [`RecentProject::name`] when it is non-empty — verbatim apart from
+/// trimming, so a scanned name keeps its `.oreel` suffix — otherwise
+/// [`recent_display_name`] applied to [`RecentProject::path`].
+pub fn recent_display_name_for(entry: &RecentProject) -> String {
+    let name = entry.name.trim();
+    if !name.is_empty() {
+        return name.to_string();
+    }
+    recent_display_name(&entry.path)
+}
+
 /// Sort newest-first by modification time (descending). Projects
 /// with a reported time always precede projects whose `modified` is
 /// `None` (missing/unreadable on disk): `None` sorts last explicitly
@@ -2886,6 +2931,108 @@ mod tests {
         assert!(scan_recent_projects_in_dir(&dir).is_empty());
         assert!(scan_recent_projects_in_dir(&dir.join("does-not-exist")).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -- recent display names (T1798) --------------------------------
+
+    #[test]
+    fn recent_display_name_derives_from_the_path_file_stem() {
+        // `.oreel` (and any other trailing extension) is stripped via
+        // the stem; earlier dots survive.
+        assert_eq!(
+            recent_display_name(Path::new("projects/my-film.oreel")),
+            "my-film"
+        );
+        assert_eq!(
+            recent_display_name(Path::new("projects/my.film.oreel")),
+            "my.film"
+        );
+        assert_eq!(
+            recent_display_name(Path::new("projects/notes.txt")),
+            "notes"
+        );
+        assert_eq!(
+            recent_display_name(Path::new("projects/archive.tar.gz")),
+            "archive.tar"
+        );
+        // No extension displays whole; surrounding whitespace trims.
+        assert_eq!(
+            recent_display_name(Path::new("projects/no-extension")),
+            "no-extension"
+        );
+        assert_eq!(
+            recent_display_name(Path::new("projects/  padded name.oreel")),
+            "padded name"
+        );
+        // Unicode survives losslessly.
+        assert_eq!(
+            recent_display_name(Path::new("projects/café-日本語.oreel")),
+            "café-日本語"
+        );
+        assert_eq!(
+            recent_display_name(Path::new("projects/🎬 film.oreel")),
+            "🎬 film"
+        );
+    }
+
+    #[test]
+    fn recent_display_name_falls_back_for_dotfiles_and_root_paths() {
+        // Dotfiles: the stem is the whole name (or, failing that, the
+        // full file name is used), never empty.
+        assert_eq!(recent_display_name(Path::new(".hidden")), ".hidden");
+        assert_eq!(
+            recent_display_name(Path::new(".hidden.oreel")),
+            ".hidden"
+        );
+        assert_eq!(recent_display_name(Path::new(".oreel")), ".oreel");
+        // No file name at all (root / empty path): documented const.
+        assert_eq!(UNTITLED_PROJECT_DISPLAY_NAME, "Untitled project");
+        assert_eq!(
+            recent_display_name(Path::new("/")),
+            UNTITLED_PROJECT_DISPLAY_NAME
+        );
+        assert_eq!(
+            recent_display_name(Path::new("")),
+            UNTITLED_PROJECT_DISPLAY_NAME
+        );
+    }
+
+    #[test]
+    fn recent_display_name_for_prefers_a_nonblank_entry_name() {
+        // A non-blank `name` wins verbatim (trimmed only, extension
+        // kept), even when it disagrees with the path.
+        let entry = RecentProject {
+            name: "  My Film.oreel  ".to_string(),
+            path: PathBuf::from("projects/other.oreel"),
+            modified: None,
+        };
+        assert_eq!(recent_display_name_for(&entry), "My Film.oreel");
+
+        let entry = RecentProject {
+            name: " 🎬 東京 ".to_string(),
+            path: PathBuf::from("projects/other.oreel"),
+            modified: None,
+        };
+        assert_eq!(recent_display_name_for(&entry), "🎬 東京");
+
+        // A blank name falls back to the path-derived display name.
+        let entry = RecentProject {
+            name: "   ".to_string(),
+            path: PathBuf::from("projects/café.oreel"),
+            modified: None,
+        };
+        assert_eq!(recent_display_name_for(&entry), "café");
+
+        // Blank name plus a nameless path: the fallback const.
+        let entry = RecentProject {
+            name: String::new(),
+            path: PathBuf::from("/"),
+            modified: None,
+        };
+        assert_eq!(
+            recent_display_name_for(&entry),
+            UNTITLED_PROJECT_DISPLAY_NAME
+        );
     }
 
     #[test]

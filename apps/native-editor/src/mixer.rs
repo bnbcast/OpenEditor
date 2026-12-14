@@ -80,6 +80,13 @@
 //! [`track_level_at`] is the single-track selector over a
 //! per-track peaks slice.
 //!
+//! Master limiter meter math (T1780): the pure helpers
+//! [`limiter_reduction_db`] / [`limiter_gain_reduction_linear`] /
+//! [`master_peak_after_gain`] quantify how far a master peak sits
+//! over a ceiling, for metering/display. They do not read
+//! [`MixerState::master_limiter_enabled`] — the caller gates on
+//! that flag (see above) — and no audio path applies them yet.
+//!
 //! Track gain-automation lanes (MIGRATION 3.4.12 PARTIAL): mixer-side
 //! [`AutomationPoint`]s (`time_sec`, `value_db` — a dB *offset* from
 //! the track fader) grouped per mixer row in [`TrackAutomation`] /
@@ -304,6 +311,129 @@ pub fn linear_to_gain_db(linear: f32) -> f32 {
         SILENCE_DB
     } else {
         20.0 * linear.log10()
+    }
+}
+
+/// Deepest limiter gain reduction reported by
+/// [`limiter_reduction_db`], in dB (`-24` dB): a peak arbitrarily
+/// far over the ceiling still only ever reports this much
+/// reduction, so the meter/apply path stays bounded.
+pub const LIMITER_MIN_REDUCTION_DB: f32 = -24.0;
+/// Shallowest limiter gain reduction reported by
+/// [`limiter_reduction_db`], in dB (`0` dB = no reduction, a
+/// peak at or below the ceiling).
+pub const LIMITER_MAX_REDUCTION_DB: f32 = 0.0;
+
+/// Limiter gain reduction for a peak, in dB:
+/// `min(0, ceiling_dbfs - peak_dbfs)`, clamped into
+/// `-24..=0` ([`LIMITER_MIN_REDUCTION_DB`]..=
+/// [`LIMITER_MAX_REDUCTION_DB`]).
+///
+/// Exactly `0.0` dB when the peak sits at or below the ceiling,
+/// negative in proportion to how far the peak is above the
+/// ceiling, and saturated at `-24` dB however far over the
+/// peak goes. The result is `<= 0` — suitable to add to a gain,
+/// or to convert into an apply-multiplier with
+/// [`gain_db_to_linear`] — and is always finite; `-0.0` is
+/// normalised to `0.0`.
+///
+/// Sanitizing: a non-finite `peak_dbfs` (`NaN`, `+inf`, `-inf`)
+/// reports no reduction (`0.0` dB) — an invalid reading is never
+/// treated as an over-ceiling peak, not even `+inf`. A `NaN`
+/// ceiling likewise reports `0.0` dB (no trustworthy ceiling to
+/// enforce) and a `+inf` ceiling reports `0.0` dB (the formula's
+/// own answer), while a `-inf` ceiling saturates at
+/// [`LIMITER_MIN_REDUCTION_DB`]. Pure meter math: whether the
+/// limiter is engaged at all is the caller's decision (gate on
+/// [`MixerState::master_limiter_enabled`]); nothing here reads
+/// state.
+pub fn limiter_reduction_db(peak_dbfs: f32, ceiling_dbfs: f32) -> f32 {
+    if !peak_dbfs.is_finite() || ceiling_dbfs.is_nan() {
+        return LIMITER_MAX_REDUCTION_DB;
+    }
+    let reduction = (ceiling_dbfs - peak_dbfs).min(LIMITER_MAX_REDUCTION_DB);
+    let reduction = reduction.clamp(LIMITER_MIN_REDUCTION_DB, LIMITER_MAX_REDUCTION_DB);
+    if reduction == 0.0 {
+        0.0
+    } else {
+        reduction
+    }
+}
+
+/// Linear counterpart of [`limiter_reduction_db`]: how many
+/// times over the ceiling the peak sits, as the ratio
+/// `peak_linear / ceiling_linear`, floored at `1.0` — the
+/// minimum ratio is `1` (`1.0` = no reduction, peak at or below
+/// the ceiling or silence; `2.0` = peak was twice the ceiling,
+/// ~`6.02` dB over; and so on).
+///
+/// This is the *amount* by which the peak exceeds the ceiling,
+/// not a multiplier to apply directly: bringing the peak down
+/// to the ceiling divides it by this ratio (equivalently,
+/// multiplies by its reciprocal `1 / ratio`, cf. the `<= 1`
+/// apply-multiplier `gain_db_to_linear(limiter_reduction_db(..))`,
+/// whose `-24` dB floor the dB helper clamps to but this ratio
+/// does not — there is no upper clamp here).
+///
+/// Sanitizing: a non-finite `peak_linear` (`NaN`, `±inf`), a
+/// non-positive peak, a `NaN` ceiling, or a negative ceiling
+/// (including `-inf`) all read as `1.0` (no reduction); a `+inf`
+/// ceiling also reads `1.0` for any finite peak. A ceiling of
+/// exactly `0.0` with a finite positive peak yields `+inf` (no
+/// finite ratio brings a positive peak down to a zero ceiling),
+/// as can an overflowing finite ratio. Otherwise the result is
+/// finite and `>= 1.0`.
+pub fn limiter_gain_reduction_linear(peak_linear: f32, ceiling_linear: f32) -> f32 {
+    if !peak_linear.is_finite()
+        || peak_linear <= 0.0
+        || ceiling_linear.is_nan()
+        || ceiling_linear < 0.0
+    {
+        return 1.0;
+    }
+    if peak_linear <= ceiling_linear {
+        1.0
+    } else {
+        (peak_linear / ceiling_linear).max(1.0)
+    }
+}
+
+/// Master peak after the master gain, in dB: a saturating add
+/// of `gain_db` onto `peak_dbfs`.
+///
+/// The gain is sanitized/clamped first via [`clamp_gain_db`]
+/// (`-60..=12` dB, non-finite -> `0.0`), then added to a finite
+/// peak, and the sum is clamped again via [`clamp_gain_db`] —
+/// so e.g. `master_peak_after_gain(0.0, 999.0)` is `12.0` (the
+/// gain saturates) and `master_peak_after_gain(10.0, 5.0)` is
+/// also `12.0` (the sum saturates), while a quiet finite peak
+/// saturates at the `-60` dB floor. A finite sum that overflowed
+/// to `±inf` saturates at the nearer fader bound
+/// ([`MAX_GAIN_DB`] / [`MIN_GAIN_DB`]) instead of being read by
+/// [`clamp_gain_db`] as a non-finite `0.0`.
+///
+/// Non-finite peaks keep their meter meaning rather than the
+/// fader clamp's non-finite-to-`0.0` fallback (which would read
+/// silence as full scale): `NaN` reads as silence
+/// ([`SILENCE_DB`], mirroring the meter rule that a non-finite
+/// sample never attacks), `-inf` stays silence, and `+inf` stays
+/// `+inf` (hot stays hot), whatever the gain. Pure math: the
+/// caller decides whether a limiter stage follows, based on
+/// [`MixerState::master_limiter_enabled`].
+pub fn master_peak_after_gain(peak_dbfs: f32, gain_db: f32) -> f32 {
+    if peak_dbfs.is_nan() {
+        return SILENCE_DB;
+    }
+    if !peak_dbfs.is_finite() {
+        return peak_dbfs;
+    }
+    let sum = peak_dbfs + clamp_gain_db(gain_db);
+    if sum == f32::INFINITY {
+        MAX_GAIN_DB
+    } else if sum == f32::NEG_INFINITY {
+        MIN_GAIN_DB
+    } else {
+        clamp_gain_db(sum)
     }
 }
 
@@ -2524,6 +2654,137 @@ mod tests {
         for linear in [0.01, 0.1, 0.5, 1.0, 2.0, 3.981_071_7] {
             approx(gain_db_to_linear(linear_to_gain_db(linear)), linear);
         }
+    }
+
+    // --- master limiter meter math (T1780) -----------------------------
+
+    #[test]
+    fn limiter_reduction_db_at_below_and_above_ceiling() {
+        assert_eq!(LIMITER_MIN_REDUCTION_DB, -24.0);
+        assert_eq!(LIMITER_MAX_REDUCTION_DB, 0.0);
+        // Exactly at the ceiling: no reduction (and no `-0.0`).
+        assert_eq!(limiter_reduction_db(-1.0, -1.0), 0.0);
+        assert!(limiter_reduction_db(-1.0, -1.0).is_sign_positive());
+        assert_eq!(limiter_reduction_db(-0.0, -0.0), 0.0);
+        assert!(limiter_reduction_db(-0.0, -0.0).is_sign_positive());
+        // Below the ceiling: still no reduction.
+        assert_eq!(limiter_reduction_db(-6.0, -1.0), 0.0);
+        assert_eq!(limiter_reduction_db(-60.0, 0.0), 0.0);
+        // Above the ceiling: negative, in proportion to the excess.
+        assert_eq!(limiter_reduction_db(0.0, -1.0), -1.0);
+        assert_eq!(limiter_reduction_db(-0.5, -1.0), -0.5);
+        assert_eq!(limiter_reduction_db(3.0, -3.0), -6.0);
+        // Far above: saturates at the -24 dB floor, never below.
+        assert_eq!(limiter_reduction_db(0.0, -24.0), LIMITER_MIN_REDUCTION_DB);
+        assert_eq!(limiter_reduction_db(0.0, -25.0), LIMITER_MIN_REDUCTION_DB);
+        assert_eq!(limiter_reduction_db(100.0, -1.0), LIMITER_MIN_REDUCTION_DB);
+    }
+
+    #[test]
+    fn limiter_reduction_db_sanitizes_non_finite_inputs() {
+        // Non-finite peak: no reduction, even for `+inf`.
+        for bad_peak in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(
+                limiter_reduction_db(bad_peak, -1.0),
+                0.0,
+                "peak {bad_peak}"
+            );
+        }
+        // `NaN` / `+inf` ceiling: no reduction; `-inf` ceiling:
+        // saturated at the floor.
+        assert_eq!(limiter_reduction_db(-6.0, f32::NAN), 0.0);
+        assert_eq!(limiter_reduction_db(-6.0, f32::INFINITY), 0.0);
+        assert_eq!(
+            limiter_reduction_db(-6.0, f32::NEG_INFINITY),
+            LIMITER_MIN_REDUCTION_DB
+        );
+    }
+
+    #[test]
+    fn limiter_gain_reduction_linear_ratio_has_minimum_one() {
+        // At or below the ceiling (and for silence): ratio 1.
+        assert_eq!(limiter_gain_reduction_linear(1.0, 1.0), 1.0);
+        assert_eq!(limiter_gain_reduction_linear(0.5, 1.0), 1.0);
+        assert_eq!(limiter_gain_reduction_linear(0.0, 1.0), 1.0);
+        // Above the ceiling: the over-ceiling ratio itself.
+        assert_eq!(limiter_gain_reduction_linear(2.0, 1.0), 2.0);
+        assert_eq!(limiter_gain_reduction_linear(4.0, 0.5), 8.0);
+        approx(limiter_gain_reduction_linear(0.75, 0.5), 1.5);
+        // Reciprocal of the dB helper's apply-multiplier: a peak
+        // twice the ceiling is ~6.02 dB over, so the ratio
+        // undoes `gain_db_to_linear(limiter_reduction_db(..))`.
+        let ratio = limiter_gain_reduction_linear(2.0, 1.0);
+        let multiplier = gain_db_to_linear(limiter_reduction_db(
+            linear_to_gain_db(2.0),
+            linear_to_gain_db(1.0),
+        ));
+        approx(ratio * multiplier, 1.0);
+    }
+
+    #[test]
+    fn limiter_gain_reduction_linear_sanitizes_inputs() {
+        // Non-finite or non-positive peak: ratio 1 (no reduction).
+        for bad_peak in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0] {
+            assert_eq!(
+                limiter_gain_reduction_linear(bad_peak, 0.5),
+                1.0,
+                "peak {bad_peak}"
+            );
+        }
+        // `NaN` / negative / `-inf` ceiling: ratio 1; a `+inf`
+        // ceiling is never exceeded by a finite peak.
+        for bad_ceiling in [f32::NAN, -1.0, f32::NEG_INFINITY] {
+            assert_eq!(
+                limiter_gain_reduction_linear(2.0, bad_ceiling),
+                1.0,
+                "ceiling {bad_ceiling}"
+            );
+        }
+        assert_eq!(limiter_gain_reduction_linear(2.0, f32::INFINITY), 1.0);
+        // A zero ceiling cannot be reached by finite scaling.
+        assert_eq!(
+            limiter_gain_reduction_linear(2.0, 0.0),
+            f32::INFINITY
+        );
+    }
+
+    #[test]
+    fn master_peak_after_gain_is_a_saturating_add() {
+        // Plain add for in-range values.
+        assert_eq!(master_peak_after_gain(-6.0, 3.0), -3.0);
+        assert_eq!(master_peak_after_gain(-6.0, 0.0), -6.0);
+        assert_eq!(master_peak_after_gain(0.0, 12.0), MAX_GAIN_DB);
+        // The gain itself saturates via `clamp_gain_db` first.
+        assert_eq!(master_peak_after_gain(0.0, 999.0), MAX_GAIN_DB);
+        assert_eq!(master_peak_after_gain(-6.0, 999.0), 6.0);
+        // And so does the sum.
+        assert_eq!(master_peak_after_gain(10.0, 5.0), MAX_GAIN_DB);
+        assert_eq!(master_peak_after_gain(-100.0, 0.0), MIN_GAIN_DB);
+        assert_eq!(master_peak_after_gain(-60.0, -60.0), MIN_GAIN_DB);
+        // Extreme finite peaks saturate at the fader bounds.
+        assert_eq!(master_peak_after_gain(f32::MAX, 12.0), MAX_GAIN_DB);
+        assert_eq!(master_peak_after_gain(-f32::MAX, -12.0), MIN_GAIN_DB);
+        // A non-finite gain falls back to unity via `clamp_gain_db`.
+        for bad_gain in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(
+                master_peak_after_gain(-6.0, bad_gain),
+                -6.0,
+                "gain {bad_gain}"
+            );
+        }
+    }
+
+    #[test]
+    fn master_peak_after_gain_non_finite_peak_reads_as_meter_state() {
+        // Silence stays silence and hot stays hot; a `NaN` reading
+        // is silence, never full scale, whatever the gain.
+        assert_eq!(master_peak_after_gain(f32::NEG_INFINITY, 6.0), SILENCE_DB);
+        assert_eq!(
+            master_peak_after_gain(f32::INFINITY, 6.0),
+            f32::INFINITY
+        );
+        assert_eq!(master_peak_after_gain(f32::NAN, 6.0), SILENCE_DB);
+        assert_eq!(master_peak_after_gain(f32::NAN, f32::NAN), SILENCE_DB);
     }
 
     // --- solo / mute logic ---------------------------------------------

@@ -2167,6 +2167,3 @@ mod tests {
         handle.shutdown();
     }
 }
-   handle.shutdown();
-    }
-}

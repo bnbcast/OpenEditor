@@ -310,6 +310,108 @@ pub fn build_anthropic_request(
 }
 
 // ---------------------------------------------------------------------------
+// Log-safe header / error redaction
+// ---------------------------------------------------------------------------
+
+/// Exact placeholder substituted for sensitive material in log-safe
+/// output by [`redacted_headers_for_log`] and
+/// [`sanitize_error_for_log`].
+const LOG_REDACTED_PLACEHOLDER: &str = "[redacted]";
+
+/// Character cap applied by [`sanitize_error_for_log`] *after*
+/// secret replacement.
+const SANITIZED_ERROR_MAX_CHARS: usize = 500;
+
+/// Whether `name` is a sensitive header name: `authorization`,
+/// `x-api-key`, or `api-key`, matched ASCII-case-insensitively
+/// after trimming surrounding whitespace. Near misses such as
+/// `Authorization-Extra` are not sensitive (the whole trimmed
+/// name must match).
+fn is_sensitive_header_name(name: &str) -> bool {
+    let name = name.trim();
+    name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("x-api-key")
+        || name.eq_ignore_ascii_case("api-key")
+}
+
+/// Return a log-safe copy of `headers` for logging: header names
+/// and order are preserved verbatim, non-sensitive values are
+/// copied verbatim, and sensitive values (see
+/// `is_sensitive_header_name`: `authorization` / `x-api-key` /
+/// `api-key`, ASCII-case-insensitive) are replaced.
+///
+/// Replacement rule (documented choice): a sensitive header with
+/// a *non-empty* value becomes exactly `"[redacted]"`, while a
+/// sensitive header with an *empty* value (`""`) stays `""` —
+/// there is no material to hide, and this keeps "header present
+/// but empty" distinguishable from "header present with a
+/// secret". A whitespace-only value is non-empty and is
+/// therefore redacted.
+pub fn redacted_headers_for_log(headers: &[(String, String)]) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            let value = if is_sensitive_header_name(name) && !value.is_empty() {
+                LOG_REDACTED_PLACEHOLDER.to_string()
+            } else {
+                value.clone()
+            };
+            (name.clone(), value)
+        })
+        .collect()
+}
+
+/// Whether `headers` carries any secret material: any sensitive
+/// header (`authorization` / `x-api-key` / `api-key`,
+/// ASCII-case-insensitive, whole trimmed name) with a non-empty
+/// value (`""` does not count; a whitespace-only value does,
+/// being non-empty). Empty header lists, empty sensitive values,
+/// and non-sensitive headers alone yield `false`.
+pub fn contains_secret_material(headers: &[(String, String)]) -> bool {
+    headers
+        .iter()
+        .any(|(name, value)| is_sensitive_header_name(name) && !value.is_empty())
+}
+
+/// Return a log-safe copy of an error `text` for logging: every
+/// occurrence of each non-empty secret in `secrets` is replaced
+/// with exactly `"[redacted]"`, then the result is truncated to
+/// the first 500 characters.
+///
+/// Matching details:
+///
+/// - Secrets are matched as exact, case-sensitive substrings.
+/// - Empty secrets (`""`) are ignored entirely: they never take
+///   part in a replacement (an empty-pattern replace would
+///   otherwise splice the placeholder between every character).
+/// - Secrets are applied longest-first (sorted by `str::len`
+///   descending; the sort is stable, so equal-length secrets keep
+///   their caller order). Longest-first avoids partial-overlap
+///   leaks: with secrets `["secret", "secret123"]`, replacing the
+///   shorter one first would leave `"[redacted]123"`, leaking a
+///   suffix of the real secret, whereas longest-first yields a
+///   clean `"[redacted]"`. Duplicate secrets are harmless.
+/// - Truncation to 500 *characters* (Unicode scalar values, via
+///   `chars().take(500)`, so no UTF-8 char is split and no
+///   ellipsis is added) happens *after* all replacements, so the
+///   returned string is at most 500 chars.
+pub fn sanitize_error_for_log(text: &str, secrets: &[&str]) -> String {
+    let mut sorted_secrets: Vec<&str> = secrets
+        .iter()
+        .copied()
+        .filter(|secret| !secret.is_empty())
+        .collect();
+    // Longest-first (see the docs): `str::len` descending, stable
+    // for equal lengths.
+    sorted_secrets.sort_by(|a, b| b.len().cmp(&a.len()));
+    let mut sanitized = text.to_string();
+    for secret in sorted_secrets {
+        sanitized = sanitized.replace(secret, LOG_REDACTED_PLACEHOLDER);
+    }
+    sanitized.chars().take(SANITIZED_ERROR_MAX_CHARS).collect()
+}
+
+// ---------------------------------------------------------------------------
 // Pure response parsers
 // ---------------------------------------------------------------------------
 
@@ -1559,6 +1661,234 @@ mod tests {
             "{:?}",
             anthropic.headers
         );
+    }
+
+    // -- log-safe header / error redaction -------------------------------------
+
+    #[test]
+    fn redacted_headers_and_contains_secret_table() {
+        fn hdrs(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect()
+        }
+        // (input, expected redacted output, contains_secret_material)
+        let cases: Vec<(Vec<(String, String)>, Vec<(String, String)>, bool)> = vec![
+            (hdrs(&[]), hdrs(&[]), false),
+            (
+                hdrs(&[
+                    ("Content-Type", "application/json"),
+                    ("Authorization", "Bearer sk-123"),
+                    ("AUTHORIZATION", "Bearer sk-456"),
+                    ("x-api-key", "sk-ant-1"),
+                    ("X-API-KEY", "sk-ant-2"),
+                    ("Api-Key", "sk-789"),
+                    ("API-KEY", ""),
+                    ("authorization", ""),
+                    ("x-api-key", ""),
+                    ("anthropic-version", "2023-06-01"),
+                    ("Authorization-Extra", "Bearer not-a-sensitive-name"),
+                    ("X-Custom", "Authorization: Bearer verbatim"),
+                    ("X-Empty", ""),
+                ]),
+                hdrs(&[
+                    ("Content-Type", "application/json"),
+                    ("Authorization", "[redacted]"),
+                    ("AUTHORIZATION", "[redacted]"),
+                    ("x-api-key", "[redacted]"),
+                    ("X-API-KEY", "[redacted]"),
+                    ("Api-Key", "[redacted]"),
+                    // Empty sensitive values stay empty (documented).
+                    ("API-KEY", ""),
+                    ("authorization", ""),
+                    ("x-api-key", ""),
+                    ("anthropic-version", "2023-06-01"),
+                    ("Authorization-Extra", "Bearer not-a-sensitive-name"),
+                    ("X-Custom", "Authorization: Bearer verbatim"),
+                    ("X-Empty", ""),
+                ]),
+                true,
+            ),
+            // Only empty sensitive values: nothing redacted, and
+            // no secret material present.
+            (
+                hdrs(&[
+                    ("Authorization", ""),
+                    ("x-api-key", ""),
+                    ("api-key", ""),
+                    ("Content-Type", "text/plain"),
+                ]),
+                hdrs(&[
+                    ("Authorization", ""),
+                    ("x-api-key", ""),
+                    ("api-key", ""),
+                    ("Content-Type", "text/plain"),
+                ]),
+                false,
+            ),
+            // Order preserved, sensitive header in the middle.
+            (
+                hdrs(&[("B", "2"), ("x-api-key", "secret"), ("A", "1")]),
+                hdrs(&[("B", "2"), ("x-api-key", "[redacted]"), ("A", "1")]),
+                true,
+            ),
+            // Surrounding whitespace in the name is ignored for
+            // matching (documented); a whitespace-only value is
+            // non-empty, so it is redacted and counts as material.
+            // The name itself is preserved verbatim.
+            (
+                hdrs(&[(" authorization ", " ")]),
+                hdrs(&[(" authorization ", "[redacted]")]),
+                true,
+            ),
+            // Near-miss names are not sensitive: no prefix or
+            // substring matching.
+            (
+                hdrs(&[
+                    ("Authorizations", "Bearer x"),
+                    ("x-api-keys", "y"),
+                    ("api-key-extra", "z"),
+                ]),
+                hdrs(&[
+                    ("Authorizations", "Bearer x"),
+                    ("x-api-keys", "y"),
+                    ("api-key-extra", "z"),
+                ]),
+                false,
+            ),
+        ];
+        for (input, expected, contains) in &cases {
+            assert_eq!(
+                redacted_headers_for_log(input),
+                *expected,
+                "redacted output for {input:?}"
+            );
+            assert_eq!(
+                contains_secret_material(input),
+                *contains,
+                "contains_secret_material for {input:?}"
+            );
+        }
+        // The builders' own headers round-trip through the redactor.
+        let openai = build_openai_request(
+            "http://localhost:11434/v1",
+            "m",
+            &sample_history(),
+            Some("sk-test"),
+        );
+        assert_eq!(
+            redacted_headers_for_log(&openai.headers),
+            vec![
+                ("Content-Type".to_string(), "application/json".to_string()),
+                ("Authorization".to_string(), "[redacted]".to_string()),
+            ]
+        );
+        assert!(contains_secret_material(&openai.headers));
+        let anthropic = build_anthropic_request(
+            "http://localhost:11434/v1",
+            "m",
+            &sample_history(),
+            None,
+        );
+        assert!(!contains_secret_material(&anthropic.headers));
+        assert_eq!(
+            redacted_headers_for_log(&anthropic.headers),
+            anthropic.headers,
+            "keyless request needs no redaction"
+        );
+    }
+
+    #[test]
+    fn sanitize_error_for_log_table_longest_first_empty_and_exact() {
+        let cases: &[(&str, &[&str], &str)] = &[
+            (
+                "failed with key sk-12345 end",
+                &["sk-12345"],
+                "failed with key [redacted] end",
+            ),
+            (
+                "sk-1 and sk-1 again",
+                &["sk-1"],
+                "[redacted] and [redacted] again",
+            ),
+            ("nothing to hide", &["sk-12345"], "nothing to hide"),
+            ("nothing to hide", &[], "nothing to hide"),
+            // Empty secrets are ignored: no empty-pattern splice.
+            ("abc", &[""], "abc"),
+            ("abc", &["", "b"], "a[redacted]c"),
+            ("abc", &["", ""], "abc"),
+            ("", &["secret"], ""),
+            // Overlapping secrets, longest-first in *both* caller
+            // orders (shorter-first would leak "123" / a suffix).
+            (
+                "leaked secret123!",
+                &["secret", "secret123"],
+                "leaked [redacted]!",
+            ),
+            (
+                "leaked secret123!",
+                &["secret123", "secret"],
+                "leaked [redacted]!",
+            ),
+            (
+                "value sk-live-98765 end",
+                &["sk-live", "sk-live-98765"],
+                "value [redacted] end",
+            ),
+            (
+                "token=sk-12345;",
+                &["12345", "sk-12345"],
+                "token=[redacted];",
+            ),
+            // Secret matching is exact and case-sensitive.
+            (
+                "Key SK-ABC and sk-abc",
+                &["sk-abc"],
+                "Key SK-ABC and [redacted]",
+            ),
+            // Duplicate secrets are harmless.
+            ("abcabc", &["abc", "abc"], "[redacted][redacted]"),
+            // Absent secret: text unchanged.
+            ("short", &["a-very-long-secret-that-is-absent"], "short"),
+        ];
+        for &(text, secrets, expected) in cases {
+            assert_eq!(
+                sanitize_error_for_log(text, secrets),
+                *expected,
+                "text {text:?} secrets {secrets:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sanitize_error_for_log_truncates_to_500_chars_after_replacement() {
+        // Plain truncation with no secrets.
+        let long = "x".repeat(600);
+        let out = sanitize_error_for_log(&long, &[]);
+        assert_eq!(out.chars().count(), 500);
+        assert!(out.chars().all(|c| c == 'x'));
+        // Unicode-safe: 500 *chars*, never splitting a UTF-8 char
+        // ("é" is 2 bytes, so 500 chars = 1000 bytes).
+        let unicode = "é".repeat(600);
+        let out = sanitize_error_for_log(&unicode, &["absent"]);
+        assert_eq!(out.chars().count(), 500);
+        assert_eq!(out.len(), 1000);
+        assert!(out.chars().all(|c| c == 'é'));
+        // Replacement happens *before* truncation: the secret
+        // straddles the original char-500 boundary, but the
+        // substituted marker is what gets truncated to "["
+        // (truncating first would leave a lone "S").
+        let text = format!("{}SECRET{}", "a".repeat(499), "b".repeat(100));
+        let out = sanitize_error_for_log(&text, &["SECRET"]);
+        assert_eq!(out, format!("{}[", "a".repeat(499)));
+        assert_eq!(out.chars().count(), 500);
+        // A leading secret expands to the 10-char marker, then
+        // truncation fills the remainder with following chars.
+        let text = format!("SECRET{}", "x".repeat(600));
+        let out = sanitize_error_for_log(&text, &["SECRET"]);
+        assert_eq!(out, format!("[redacted]{}", "x".repeat(490)));
+        assert_eq!(out.chars().count(), 500);
     }
 
     // -- response parsers ------------------------------------------------------

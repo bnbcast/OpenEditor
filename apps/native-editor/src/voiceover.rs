@@ -1215,6 +1215,101 @@ pub fn placement_for_take_with_settings(
 }
 
 // ---------------------------------------------------------------------------
+// Silence trim (T1771): pure bounds/duration/ratio helpers over f32
+// samples. These only locate/score the non-silent span of a take --
+// slicing a buffer/file or shifting a placed clip by the trimmed head
+// (first / sample_rate) stays an app/integrator follow-up, like the
+// clip creation in [`placement_for_take`].
+// ---------------------------------------------------------------------------
+
+/// Clean a silence threshold: a finite positive value is kept verbatim;
+/// `0.0`/`-0.0`, negatives, NaN, and +/-infinity all become `0.0`.
+fn sanitize_silence_threshold(threshold: f32) -> f32 {
+    if threshold.is_finite() && threshold > 0.0 {
+        threshold
+    } else {
+        0.0
+    }
+}
+
+/// First/last inclusive indices of the non-silent span in `samples`:
+/// the first and last sample with `|s| >= threshold` after sanitizing
+/// the threshold (see `sanitize_silence_threshold`: non-finite or
+/// negative -> `0.0`). The trimmed audio is therefore
+/// `&samples[first..=last]`.
+///
+/// Rules:
+/// - Magnitude is absolute, so negative samples count exactly like
+///   positive ones, and a sample exactly at the threshold counts
+///   (`|s| == threshold` is non-silent).
+/// - A NaN sample is **silent by definition**: every comparison with
+///   NaN is false, so `NaN.abs() >= threshold` never holds (not even
+///   for a sanitized `0.0` threshold) and NaN never sets a bound.
+///   (Infinite samples are the opposite: their magnitude passes any
+///   sanitized threshold.)
+/// - With a sanitized threshold of `0.0` every finite sample passes
+///   `|s| >= 0.0` -- including `0.0`/`-0.0` silence -- so a non-empty
+///   all-finite buffer returns `(0, len - 1)`; this is the direct
+///   consequence of the documented sanitize rule, not a special case.
+/// - Empty input, or no non-silent sample (all below threshold / NaN),
+///   yields `None`. A single non-silent sample yields `(i, i)`.
+pub fn trim_silence_bounds(samples: &[f32], threshold: f32) -> Option<(usize, usize)> {
+    let threshold = sanitize_silence_threshold(threshold);
+    let first = samples.iter().position(|&sample| sample.abs() >= threshold)?;
+    let last = samples.iter().rposition(|&sample| sample.abs() >= threshold)?;
+    Some((first, last))
+}
+
+/// Duration in seconds of the inclusive trimmed span `bounds` (as
+/// produced by [`trim_silence_bounds`]) at `sample_rate`: the span
+/// holds `last - first + 1` samples, so a single-sample span lasts
+/// `1 / sample_rate` seconds.
+///
+/// Defensive bounds handling: `last` is clamped to
+/// `samples_len - 1`, so bounds read from a longer/staler buffer
+/// cannot inflate the duration. `None` bounds, a `0` sample rate, an
+/// empty buffer (`samples_len == 0`, or `first >= samples_len`), and
+/// an inverted span (`last < first`) all yield `0.0`.
+pub fn trimmed_duration_sec(
+    samples_len: usize,
+    sample_rate: u32,
+    bounds: Option<(usize, usize)>,
+) -> f64 {
+    if sample_rate == 0 || samples_len == 0 {
+        return 0.0;
+    }
+    let Some((first, last)) = bounds else {
+        return 0.0;
+    };
+    if first >= samples_len || last < first {
+        return 0.0;
+    }
+    let last = last.min(samples_len - 1);
+    ((last - first + 1) as f64) / (sample_rate as f64)
+}
+
+/// Fraction of `samples` that are silent under `threshold` (sanitized
+/// like [`trim_silence_bounds`]): a sample is silent when it is not
+/// audible, i.e. `!(|s| >= threshold)`. By that definition a NaN
+/// sample counts as silent (all NaN comparisons are false) and a
+/// sample exactly at the threshold counts as non-silent.
+///
+/// Empty input yields `0.0` (defined, not `1.0`): there is no span to
+/// be silent. With a sanitized threshold of `0.0` only NaN samples
+/// count as silent, so an all-finite buffer yields `0.0`.
+pub fn silence_ratio(samples: &[f32], threshold: f32) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let threshold = sanitize_silence_threshold(threshold);
+    let silent = samples
+        .iter()
+        .filter(|&&sample| !(sample.abs() >= threshold))
+        .count();
+    (silent as f32) / (samples.len() as f32)
+}
+
+// ---------------------------------------------------------------------------
 // Take naming / track choice / listing (T796)
 //
 // Deferred T657 transliterations of `takeName` / `nextTakeNumber` /
@@ -5219,6 +5314,248 @@ mod tests {
             ),
             placed(2.0, 3.0)
         );
+    }
+
+    // --- T1771: silence trim (bounds / duration / ratio) ---------------
+
+    #[test]
+    fn trim_silence_bounds_table_threshold_sanitize_and_nan() {
+        // Direct sanitize pins: finite positive kept, everything else 0.
+        assert_eq!(sanitize_silence_threshold(0.1), 0.1);
+        for bad in [0.0, -0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(sanitize_silence_threshold(bad), 0.0, "threshold {bad}");
+        }
+
+        // (samples, threshold, expected inclusive bounds)
+        let cases = [
+            (vec![], 0.1, None, "empty input"),
+            (vec![0.0, 0.0, 0.0], 0.1, None, "all zero"),
+            (
+                vec![0.01, -0.099, 0.05],
+                0.1,
+                None,
+                "all below threshold (negative by magnitude)",
+            ),
+            (
+                vec![0.0, 0.0, 0.9, 0.0, 0.0],
+                0.1,
+                Some((2, 2)),
+                "single spike",
+            ),
+            (
+                vec![0.0, 0.01, -0.5, 0.2, 0.01, 0.0],
+                0.1,
+                Some((2, 3)),
+                "leading/trailing trim, negative sample counts",
+            ),
+            (
+                vec![0.5, 0.0, -0.5],
+                0.1,
+                Some((0, 2)),
+                "already loud at both edges",
+            ),
+            (
+                vec![0.09, 0.1, -0.1, 0.09],
+                0.1,
+                Some((1, 2)),
+                "exact threshold counts, both signs",
+            ),
+            (
+                vec![0.099, 0.1],
+                0.1,
+                Some((1, 1)),
+                "just below, then exactly at threshold",
+            ),
+            (
+                vec![f32::NAN, 0.0, -0.5, f32::NAN],
+                0.1,
+                Some((2, 2)),
+                "NaN samples are silent and set no bound",
+            ),
+            (
+                vec![f32::NAN, f32::NAN],
+                0.1,
+                None,
+                "all-NaN is all-silent",
+            ),
+            (
+                vec![f32::NAN, 0.0],
+                0.0,
+                Some((1, 1)),
+                "zero threshold: NaN comparison still false -> silent",
+            ),
+            (
+                vec![0.0, -0.01, 0.0],
+                -1.0,
+                Some((0, 2)),
+                "negative threshold sanitizes to 0.0",
+            ),
+            (
+                vec![0.0, 0.0],
+                f32::NAN,
+                Some((0, 1)),
+                "NaN threshold sanitizes to 0.0",
+            ),
+            (
+                vec![0.0, -0.0],
+                f32::INFINITY,
+                Some((0, 1)),
+                "infinite threshold sanitizes to 0.0",
+            ),
+            (
+                vec![0.0, 0.0],
+                0.0,
+                Some((0, 1)),
+                "zero threshold: 0.0 >= 0.0 is non-silent (documented)",
+            ),
+            (
+                vec![0.0, f32::INFINITY, 0.0],
+                0.1,
+                Some((1, 1)),
+                "infinite sample magnitude passes",
+            ),
+            (
+                vec![0.0, f32::NEG_INFINITY, 0.0],
+                0.1,
+                Some((1, 1)),
+                "negative-infinite sample magnitude passes",
+            ),
+        ];
+        for (samples, threshold, expected, label) in cases {
+            assert_eq!(
+                trim_silence_bounds(&samples, threshold),
+                expected,
+                "{label}: threshold {threshold}, samples {samples:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn trimmed_duration_sec_table_and_bounds_integration() {
+        // (samples_len, sample_rate, bounds, expected seconds)
+        let cases = [
+            (48_000, 48_000, Some((0, 47_999)), 1.0, "one full second"),
+            (
+                48_000,
+                48_000,
+                Some((12_000, 35_999)),
+                0.5,
+                "24000 of 48000 samples",
+            ),
+            (10, 10, Some((3, 3)), 1.0 / 10.0, "single sample span"),
+            (
+                48_000,
+                48_000,
+                Some((0, 0)),
+                1.0 / 48_000.0,
+                "first sample only",
+            ),
+            (44_100, 44_100, Some((0, 44_099)), 1.0, "44.1k full second"),
+            (10, 48_000, None, 0.0, "None bounds"),
+            (10, 0, Some((0, 9)), 0.0, "zero sample rate"),
+            (0, 48_000, Some((0, 0)), 0.0, "empty buffer"),
+            (10, 10, Some((5, 2)), 0.0, "inverted span"),
+            (
+                5,
+                10,
+                Some((0, 9)),
+                0.5,
+                "last clamped to samples_len - 1",
+            ),
+            (5, 10, Some((7, 9)), 0.0, "first at/past samples_len"),
+        ];
+        for (samples_len, sample_rate, bounds, expected, label) in cases {
+            assert_eq!(
+                trimmed_duration_sec(samples_len, sample_rate, bounds),
+                expected,
+                "{label}: len {samples_len}, rate {sample_rate}, bounds {bounds:?}"
+            );
+        }
+
+        // End-to-end: bounds from trim_silence_bounds feed the duration.
+        let samples = [0.0, 0.5, 0.0, -0.25, 0.0];
+        let bounds = trim_silence_bounds(&samples, 0.1);
+        assert_eq!(bounds, Some((1, 3)));
+        assert_eq!(trimmed_duration_sec(samples.len(), 3, bounds), 1.0);
+
+        let spike = [0.0, 0.9, 0.0];
+        let spike_bounds = trim_silence_bounds(&spike, 0.1);
+        assert_eq!(spike_bounds, Some((1, 1)));
+        assert_eq!(trimmed_duration_sec(spike.len(), 2, spike_bounds), 0.5);
+    }
+
+    #[test]
+    fn silence_ratio_table_threshold_sanitize_and_nan() {
+        // (samples, threshold, expected silent fraction)
+        let cases = [
+            (vec![], 0.1, 0.0, "empty input is 0.0 by definition"),
+            (
+                vec![0.0, 0.01, -0.05],
+                0.1,
+                1.0,
+                "all silent (negative by magnitude)",
+            ),
+            (
+                vec![0.5, -0.5, 0.1],
+                0.1,
+                0.0,
+                "none silent; exact threshold is non-silent",
+            ),
+            (
+                vec![0.0, 0.5, -0.5, 0.01],
+                0.1,
+                0.5,
+                "mixed: negative loud sample is non-silent",
+            ),
+            (
+                vec![f32::NAN, 0.5, f32::NAN, 0.0],
+                0.1,
+                0.75,
+                "NaN samples count as silent (pinned definition)",
+            ),
+            (vec![f32::NAN, f32::NAN], 0.1, 1.0, "all-NaN is all-silent"),
+            (
+                vec![0.0, 0.9, 0.0, 0.0, 0.0],
+                0.1,
+                4.0 / 5.0,
+                "single spike: 4 of 5 silent",
+            ),
+            (
+                vec![0.0, -0.01, 0.0],
+                -1.0,
+                0.0,
+                "negative threshold sanitizes to 0.0",
+            ),
+            (
+                vec![0.0, 0.5],
+                f32::NAN,
+                0.0,
+                "NaN threshold sanitizes to 0.0",
+            ),
+            (
+                vec![0.0, -0.0, 0.5],
+                0.0,
+                0.0,
+                "zero threshold: finite samples are non-silent",
+            ),
+            (
+                vec![f32::INFINITY, 0.0],
+                0.1,
+                0.5,
+                "infinite sample is non-silent",
+            ),
+        ];
+        for (samples, threshold, expected, label) in cases {
+            assert_eq!(
+                silence_ratio(&samples, threshold),
+                expected,
+                "{label}: threshold {threshold}, samples {samples:?}"
+            );
+        }
+
+        // Non-power-of-two denominator: 1 of 3 silent.
+        let third = silence_ratio(&[0.0, 0.5, -0.5], 0.1);
+        assert!((third - 1.0 / 3.0).abs() < 1e-6, "1/3 ratio, got {third}");
     }
 
     #[test]

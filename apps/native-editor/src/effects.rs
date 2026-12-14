@@ -119,6 +119,25 @@
 //! preset-editing UI — this section is pure file IO plus Vec ops,
 //! with no panel wiring.
 //!
+//! Preset search/filter (T1781, AUDIT-EFFECTS-36 §3.6.1):
+//! [`filter_effect_presets`] is a pure case-insensitive substring
+//! filter over the built-in [`EFFECT_PRESETS`] names +
+//! descriptions (a blank/whitespace query returns every preset),
+//! and [`search_effect_presets`] is the same name-substring search
+//! over user presets ([`UserEffectPreset`]), returning matching
+//! indices (blank returns every index). [`EffectPreset`] has no
+//! `category` field (only `name`/`description`/`state`) and
+//! [`UserEffectPreset`] has no description/category either (only
+//! `name`/`state`), so no `effect_preset_categories` helper is
+//! provided — a taxonomy would have to be invented, not read from
+//! the data. Panel search-box wiring is an app follow-up:
+//! [`render_effects_panel`] takes only `&mut EffectState` and this
+//! file has no panel-state struct to hold query text (adding a
+//! field to [`EffectState`] would break its many exhaustive
+//! literals in this file, which do not all use `..Default`), so
+//! the integrator owns a query `String` in its own UI state and
+//! calls these helpers per frame.
+//!
 //! Clip entry/exit animation builders (T1667, migration 3.6.2
 //! partial): pure [`ClipAnimation`] / [`animation_progress`] /
 //! [`sample_animation`] / [`animation_filter_chain`] helpers for the
@@ -486,6 +505,45 @@ pub fn preset_by_name(name: &str) -> Option<&'static EffectPreset> {
 /// display) order.
 pub fn preset_names() -> Vec<&'static str> {
     EFFECT_PRESETS.iter().map(|preset| preset.name).collect()
+}
+
+/// Built-in presets whose name or description contains `query`,
+/// in [`EFFECT_PRESETS`] (panel display) order (T1781,
+/// AUDIT-EFFECTS-36 §3.6.1).
+///
+/// The query is trimmed and matched as a case-insensitive
+/// substring (Unicode-lowercased on both sides) against each
+/// preset's `name` and its `description` — e.g. `"VIVID"` and
+/// `"  vivid "` find `Vivid`, and `"gaussian"` finds `Soft Blur`
+/// via its description alone. A blank/whitespace-only query
+/// matches everything (all of [`EFFECT_PRESETS`]); a query with no
+/// match returns an empty `Vec`. The returned references point
+/// into the static [`EFFECT_PRESETS`] table (the same canonical
+/// entries [`preset_by_name`] returns). Pure: no rendering, and no
+/// state is read or mutated.
+///
+/// There is deliberately no `effect_preset_categories` companion:
+/// [`EffectPreset`] has no `category` field (only
+/// `name`/`description`/`state`), so any category list would be
+/// an invented taxonomy rather than data read from the presets.
+///
+/// Panel search-box wiring is an app follow-up: the caller owns
+/// the query text (e.g. a `String` bound to an egui text edit in
+/// its own UI state) and calls this per frame;
+/// [`render_effects_panel`] takes only `&mut EffectState` and has
+/// no query storage of its own (see the module docs).
+pub fn filter_effect_presets(query: &str) -> Vec<&'static EffectPreset> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return EFFECT_PRESETS.iter().collect();
+    }
+    EFFECT_PRESETS
+        .iter()
+        .filter(|preset| {
+            preset.name.to_lowercase().contains(&needle)
+                || preset.description.to_lowercase().contains(&needle)
+        })
+        .collect()
 }
 
 /// Apply `preset` to `state` in place.
@@ -1511,6 +1569,36 @@ pub fn remove_user_preset(presets: &mut Vec<UserEffectPreset>, name: &str) -> bo
     } else {
         false
     }
+}
+
+/// Indices (in slice order) of the user presets whose `name`
+/// contains `query`, matched like [`filter_effect_presets`]:
+/// trimmed, case-insensitive substring (T1781, AUDIT-EFFECTS-36
+/// §3.6.1).
+///
+/// A blank/whitespace-only query returns every index
+/// (`0..presets.len()`); a query with no match — and any query on
+/// an empty slice — returns an empty `Vec`. Indices (rather than
+/// references) are returned so a caller holding a
+/// `Vec<UserEffectPreset>` can index/mutate/remove the hits
+/// without borrow friction. [`UserEffectPreset`] carries only a
+/// `name` and a numeric [`EffectState`] — there is no
+/// `description` or `category` field to search — so matching is
+/// over the name only; states are not stringified or searched.
+/// Pure: the slice is never mutated. Panel wiring note as on
+/// [`filter_effect_presets`]: the caller owns the query text, and
+/// [`render_effects_panel`] has no query storage of its own.
+pub fn search_effect_presets(presets: &[UserEffectPreset], query: &str) -> Vec<usize> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return (0..presets.len()).collect();
+    }
+    presets
+        .iter()
+        .enumerate()
+        .filter(|(_, preset)| preset.name.to_lowercase().contains(&needle))
+        .map(|(index, _)| index)
+        .collect()
 }
 
 // --- Clip entry animation builders (T1667, migration 3.6.2 partial) -----
@@ -3832,6 +3920,129 @@ mod tests {
                 assert_eq!(animation_filter_chain(&a, 1920, 1080), None, "{kind:?}");
                 assert_eq!(animation_filter_chain(&a, 0, 0), None, "{kind:?} zero frame");
             }
+        }
+    }
+
+    // --- preset search/filter (T1781, AUDIT-EFFECTS-36 §3.6.1) ----------
+
+    #[test]
+    fn filter_presets_blank_query_returns_all_in_order_as_static_refs() {
+        for query in ["", "   ", "\t \n"] {
+            let filtered = filter_effect_presets(query);
+            assert_eq!(filtered.len(), EFFECT_PRESETS.len(), "{query:?}");
+            assert_eq!(
+                filtered.iter().map(|preset| preset.name).collect::<Vec<_>>(),
+                preset_names(),
+                "{query:?} keeps EFFECT_PRESETS order"
+            );
+        }
+        // The hits are references into the canonical static table
+        // itself, not clones.
+        let all = filter_effect_presets("");
+        for (hit, preset) in all.iter().zip(EFFECT_PRESETS.iter()) {
+            assert!(std::ptr::eq(*hit, preset), "{}", preset.name);
+        }
+    }
+
+    #[test]
+    fn filter_presets_is_case_insensitive_trimmed_substring_over_name() {
+        let names = |query: &str| {
+            filter_effect_presets(query)
+                .iter()
+                .map(|preset| preset.name)
+                .collect::<Vec<_>>()
+        };
+        for query in ["Vivid", "VIVID", "vivid", "  vIvId\t", "vi"] {
+            assert_eq!(names(query), vec!["Vivid"], "{query:?}");
+        }
+        assert_eq!(names("BLUR"), vec!["Soft Blur"]);
+        assert_eq!(names("  mood"), vec!["Dark Moody"]);
+        assert_eq!(names("NEUTRAL"), vec!["Neutral"]);
+    }
+
+    #[test]
+    fn filter_presets_matches_description_case_insensitively() {
+        let names = |query: &str| {
+            filter_effect_presets(query)
+                .iter()
+                .map(|preset| preset.name)
+                .collect::<Vec<_>>()
+        };
+        // Description-only hits: no built-in name contains these
+        // needles ("Bright" does not contain "brighter").
+        assert_eq!(names("gaussian"), vec!["Soft Blur"]);
+        assert_eq!(names("GAUSSIAN"), vec!["Soft Blur"]);
+        assert_eq!(names("brighter"), vec!["Bright"]);
+        assert_eq!(names("washed-out"), vec!["Faded"]);
+        // A description word shared by several presets, in order.
+        assert_eq!(names("saturation"), vec!["Vivid", "Muted", "Mono"]);
+        assert_eq!(names("SATURATION"), vec!["Vivid", "Muted", "Mono"]);
+    }
+
+    #[test]
+    fn filter_presets_no_match_is_empty() {
+        for query in ["zzzz-nope", "warm", "vivid!"] {
+            assert!(
+                filter_effect_presets(query).is_empty(),
+                "{query:?} must not match"
+            );
+        }
+    }
+
+    #[test]
+    fn search_user_presets_blank_query_returns_all_indices() {
+        let presets = vec![
+            user_preset("Morning Look", EffectState::default()),
+            user_preset("vivid clone", state(25.0, 0.0, 0.0, 0.0)),
+            user_preset("Soft Focus", EffectState::default()),
+            user_preset("LOOKOUT", EffectState::default()),
+        ];
+        for query in ["", "   ", "\t \n"] {
+            assert_eq!(
+                search_effect_presets(&presets, query),
+                vec![0, 1, 2, 3],
+                "{query:?}"
+            );
+        }
+        // Any query on an empty slice is empty, blank included.
+        assert_eq!(search_effect_presets(&[], ""), Vec::<usize>::new());
+        assert_eq!(search_effect_presets(&[], "look"), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn search_user_presets_is_case_insensitive_trimmed_substring_over_name() {
+        let presets = vec![
+            user_preset("Morning Look", EffectState::default()),
+            user_preset("vivid clone", state(25.0, 0.0, 0.0, 0.0)),
+            user_preset("Soft Focus", EffectState::default()),
+            user_preset("LOOKOUT", EffectState::default()),
+        ];
+        // Case-insensitive (both sides), trimmed, order preserved.
+        assert_eq!(search_effect_presets(&presets, "LOOK"), vec![0, 3]);
+        assert_eq!(search_effect_presets(&presets, "  look  "), vec![0, 3]);
+        assert_eq!(search_effect_presets(&presets, "VIVID"), vec![1]);
+        assert_eq!(search_effect_presets(&presets, "soft"), vec![2]);
+        assert_eq!(search_effect_presets(&presets, "  FOCUS\t"), vec![2]);
+        // Name-only: a user preset has no description/category
+        // text, and its numeric state is not stringified into the
+        // search — "25" is `vivid clone`'s brightness, not a name.
+        assert_eq!(
+            search_effect_presets(&presets, "25"),
+            Vec::<usize>::new()
+        );
+    }
+
+    #[test]
+    fn search_user_presets_no_match_is_empty() {
+        let presets = vec![
+            user_preset("Alpha", EffectState::default()),
+            user_preset("Beta", EffectState::default()),
+        ];
+        for query in ["zzzz-nope", "warm", "Alpha!"] {
+            assert!(
+                search_effect_presets(&presets, query).is_empty(),
+                "{query:?} must not match"
+            );
         }
     }
 }

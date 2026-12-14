@@ -685,6 +685,69 @@ impl PumpStats {
     }
 }
 
+/// Sanitised frame rate for the label helpers below: finite values
+/// pass through unchanged, while `NaN` and infinities become `0.0`
+/// so a label never renders `NaN fps`/`inf fps`. Deliberately *not*
+/// [`sanitize_fps`] (the config band, which falls back to
+/// [`DEFAULT_FPS`]): stats are observational, so a pump that has
+/// not emitted (or has emitted nothing measurable) must read
+/// `0 fps`, not `30 fps`.
+fn sanitize_label_fps(fps: f64) -> f64 {
+    if fps.is_finite() {
+        fps
+    } else {
+        0.0
+    }
+}
+
+/// One-line `PumpStats` label, exact shape
+/// `"{fps:.0} fps · {frames_emitted} frames · {frames_dropped_stale} dropped"`
+/// — e.g. `"80 fps · 120 frames · 3 dropped"`.
+///
+/// Field mapping (the actual [`PumpStats`] fields): the counts are
+/// [`PumpStats::frames_emitted`] and [`PumpStats::frames_dropped_stale`]
+/// verbatim. `PumpStats` stores no fps field, so the fps segment is
+/// the average emitted rate [`PumpStats::frames_per_second`] as of
+/// the call (wall-clock `now`), rounded to zero decimal places;
+/// [`PumpStats::bytes_emitted`] is not shown and
+/// [`PumpStats::started_at_unix_ms`] only drives that average. At
+/// zero uptime (or `now` at/before the start) the rate is `0`, and a
+/// non-finite rate is sanitised to `0` (see `sanitize_label_fps`).
+pub fn pump_stats_label(stats: &PumpStats) -> String {
+    pump_stats_label_at(stats, now_unix_ms())
+}
+
+/// [`pump_stats_label`] evaluated as of an explicit `now_ms`
+/// (deterministic form for integrators/tests with their own clock).
+fn pump_stats_label_at(stats: &PumpStats, now_ms: u64) -> String {
+    let fps = sanitize_label_fps(stats.frames_per_second(now_ms));
+    format!(
+        "{fps:.0} fps · {} frames · {} dropped",
+        stats.frames_emitted, stats.frames_dropped_stale
+    )
+}
+
+/// [`pump_stats_label`] with stall surfacing, exact composition: when
+/// `stalled` is `false` this is [`pump_stats_label`] unchanged; when
+/// `stalled` is `true` it is the stats label plus the suffix
+/// `" · Stalled"` — e.g. `"80 fps · 120 frames · 3 dropped · Stalled"`.
+/// `stalled` is caller-supplied (typically
+/// [`FramePump::is_stalled`] with [`PUMP_STALL_THRESHOLD`]); this
+/// helper only formats and never queries or stops a pump.
+pub fn pump_health_label(stats: &PumpStats, stalled: bool) -> String {
+    pump_health_label_at(stats, stalled, now_unix_ms())
+}
+
+/// [`pump_health_label`] evaluated as of an explicit `now_ms`.
+fn pump_health_label_at(stats: &PumpStats, stalled: bool, now_ms: u64) -> String {
+    let label = pump_stats_label_at(stats, now_ms);
+    if stalled {
+        format!("{label} · Stalled")
+    } else {
+        label
+    }
+}
+
 /// Thread-safe counters shared between a [`FramePump`] and its reader
 /// thread: the pump retains one clone of each `Arc<AtomicU64>`, and
 /// the supervisor/reader get clones of the same three. Counters are
@@ -2508,6 +2571,175 @@ mod tests {
             Some(Duration::from_secs(9))
         );
         drop(tx);
+    }
+
+    // --- pump stats / health labels (T1772) ---------------------------------
+
+    #[test]
+    fn sanitize_label_fps_maps_nan_and_infinities_to_zero() {
+        // `PumpStats`' integer counters/uptime cannot actually yield a
+        // non-finite rate today, so this guard is defensive — but it
+        // is pinned directly: NaN (and ±inf) become 0, finite rates
+        // pass through unchanged, and this is *not* the config
+        // sanitiser (which would fall back to DEFAULT_FPS).
+        assert_eq!(sanitize_label_fps(f64::NAN), 0.0);
+        assert_eq!(sanitize_label_fps(f64::INFINITY), 0.0);
+        assert_eq!(sanitize_label_fps(f64::NEG_INFINITY), 0.0);
+        assert_eq!(sanitize_label_fps(0.0), 0.0);
+        assert_eq!(sanitize_label_fps(29.75), 29.75);
+        assert_eq!(sanitize_fps(f64::NAN), DEFAULT_FPS);
+    }
+
+    #[test]
+    fn pump_stats_label_exact_table_at_fixed_now() {
+        // Exact strings at a fixed `now`: fps is
+        // `frames_emitted / uptime_sec(now)` (started_at_unix_ms up to
+        // now), `{fps:.0}`-rounded; counts are
+        // frames_emitted/frames_dropped_stale verbatim.
+        let cases: [(PumpStats, u64, &str); 7] = [
+            // 120 frames / 1.5 s = 80 fps.
+            (
+                PumpStats {
+                    frames_emitted: 120,
+                    frames_dropped_stale: 3,
+                    bytes_emitted: 480,
+                    started_at_unix_ms: 1_000,
+                },
+                2_500,
+                "80 fps · 120 frames · 3 dropped",
+            ),
+            // Zero uptime (now == start): fps guarded to 0.
+            (
+                PumpStats {
+                    frames_emitted: 45,
+                    frames_dropped_stale: 0,
+                    bytes_emitted: 0,
+                    started_at_unix_ms: 1_000,
+                },
+                1_000,
+                "0 fps · 45 frames · 0 dropped",
+            ),
+            // Clock skew (now before start): uptime saturates to 0.
+            (
+                PumpStats {
+                    frames_emitted: 45,
+                    frames_dropped_stale: 2,
+                    bytes_emitted: 0,
+                    started_at_unix_ms: 2_000,
+                },
+                1_000,
+                "0 fps · 45 frames · 2 dropped",
+            ),
+            // Default/never-emitted stats.
+            (PumpStats::default(), 5_000, "0 fps · 0 frames · 0 dropped"),
+            // Rounding up: 119 / 4 s = 29.75 -> "30".
+            (
+                PumpStats {
+                    frames_emitted: 119,
+                    frames_dropped_stale: 1,
+                    bytes_emitted: 0,
+                    started_at_unix_ms: 0,
+                },
+                4_000,
+                "30 fps · 119 frames · 1 dropped",
+            ),
+            // Rounding down: 254 / 10 s = 25.4 -> "25".
+            (
+                PumpStats {
+                    frames_emitted: 254,
+                    frames_dropped_stale: 7,
+                    bytes_emitted: 0,
+                    started_at_unix_ms: 0,
+                },
+                10_000,
+                "25 fps · 254 frames · 7 dropped",
+            ),
+            // Large counts verbatim (no grouping separators).
+            (
+                PumpStats {
+                    frames_emitted: 1_234_567,
+                    frames_dropped_stale: 890,
+                    bytes_emitted: 0,
+                    started_at_unix_ms: 0,
+                },
+                1_000,
+                "1234567 fps · 1234567 frames · 890 dropped",
+            ),
+        ];
+        for (stats, now_ms, expected) in cases {
+            assert_eq!(
+                pump_stats_label_at(&stats, now_ms),
+                expected,
+                "stats {stats:?} now {now_ms}"
+            );
+        }
+    }
+
+    #[test]
+    fn pump_health_label_stalled_suffix_table_at_fixed_now() {
+        // Exact composition: unstalled == the stats label; stalled ==
+        // stats label + " · Stalled" suffix.
+        let stats = PumpStats {
+            frames_emitted: 120,
+            frames_dropped_stale: 3,
+            bytes_emitted: 480,
+            started_at_unix_ms: 1_000,
+        };
+        assert_eq!(
+            pump_health_label_at(&stats, false, 2_500),
+            "80 fps · 120 frames · 3 dropped"
+        );
+        assert_eq!(
+            pump_health_label_at(&stats, false, 2_500),
+            pump_stats_label_at(&stats, 2_500)
+        );
+        assert_eq!(
+            pump_health_label_at(&stats, true, 2_500),
+            "80 fps · 120 frames · 3 dropped · Stalled"
+        );
+
+        let zero = PumpStats::default();
+        assert_eq!(
+            pump_health_label_at(&zero, false, 5_000),
+            "0 fps · 0 frames · 0 dropped"
+        );
+        assert_eq!(
+            pump_health_label_at(&zero, true, 5_000),
+            "0 fps · 0 frames · 0 dropped · Stalled"
+        );
+    }
+
+    #[test]
+    fn pump_stats_and_health_labels_public_wrappers() {
+        // Zero emitted: the fps segment is 0 at any `now`, so the
+        // wall-clock wrappers are exact without a timing race.
+        let zero = PumpStats {
+            frames_emitted: 0,
+            frames_dropped_stale: 5,
+            bytes_emitted: 0,
+            started_at_unix_ms: 0,
+        };
+        assert_eq!(pump_stats_label(&zero), "0 fps · 0 frames · 5 dropped");
+        assert_eq!(pump_health_label(&zero, false), "0 fps · 0 frames · 5 dropped");
+        assert_eq!(
+            pump_health_label(&zero, true),
+            "0 fps · 0 frames · 5 dropped · Stalled"
+        );
+
+        // Non-zero wrapper: 4 frames over ~2 s = ~2 fps. The `{:.0}`
+        // rounding band [1.5, 2.5) tolerates ~0.6 s of elapsed time
+        // after the `now` capture, so this stays exact.
+        let recent = PumpStats {
+            frames_emitted: 4,
+            frames_dropped_stale: 1,
+            bytes_emitted: 64,
+            started_at_unix_ms: now_unix_ms().saturating_sub(2_000),
+        };
+        assert_eq!(pump_stats_label(&recent), "2 fps · 4 frames · 1 dropped");
+        assert_eq!(
+            pump_health_label(&recent, true),
+            "2 fps · 4 frames · 1 dropped · Stalled"
+        );
     }
 
     // --- error type ---------------------------------------------------------

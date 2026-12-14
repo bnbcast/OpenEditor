@@ -2151,6 +2151,215 @@ pub fn char_range_of_run(clip: &TextClip, run_index: usize) -> Option<(usize, us
     None
 }
 
+// ---------------------------------------------------------------------------
+// Emphasis animation value (pure, T1786)
+// ---------------------------------------------------------------------------
+//
+// Mirrors the web `EmphasisAnimation` shape in
+// `packages/core/src/graphics/types.ts` (lines 87-125, verified
+// read-only): `EmphasisAnimationType` is the 26-member string union
+// copied verbatim into [`EMPHASIS_ANIMATION_KINDS`] below, and the
+// interface's core fields are `type` / `speed` / `intensity` / `loop`
+// (lines 115-119; the remaining fields — `focusPoint`, `zoomScale`,
+// `holdDuration`, `startTime`, `animationDuration` — are optional web
+// extras this native struct deliberately does not carry). The project
+// model stores the whole object opaquely as
+// `emphasis_animation: Option<Value>` (`model.rs`, "EmphasisAnimation;
+// not yet ported"), so [`emphasis_animation_value`] builds the `Value`
+// a caller assigns there and [`parse_emphasis_animation`] reads one
+// back. Neither touches the T1670 runs / T1762 lookups above.
+
+/// Every valid web emphasis kind, verbatim from `EmphasisAnimationType`
+/// (`packages/core/src/graphics/types.ts:87-113`). Matching is exact
+/// (case-sensitive, no trimming); anything else is invalid. `"none"`
+/// is a real web kind (the explicit no-animation value), so it
+/// validates like any other member.
+pub const EMPHASIS_ANIMATION_KINDS: [&str; 26] = [
+    "none",
+    "pulse",
+    "shake",
+    "bounce",
+    "float",
+    "spin",
+    "flash",
+    "heartbeat",
+    "swing",
+    "wobble",
+    "jello",
+    "rubber-band",
+    "tada",
+    "vibrate",
+    "flicker",
+    "glow",
+    "breathe",
+    "wave",
+    "tilt",
+    "zoom-pulse",
+    "focus-zoom",
+    "pan-left",
+    "pan-right",
+    "pan-up",
+    "pan-down",
+    "ken-burns",
+];
+
+/// Minimum sanitized emphasis speed. `types.ts:115-119` types `speed`
+/// as a bare `number` and documents no range, so this fallback range
+/// (`0.1..=10`) is the documented native clamp (see
+/// `sanitize_emphasis_speed`).
+pub const MIN_EMPHASIS_SPEED: f64 = 0.1;
+
+/// Maximum sanitized emphasis speed (fallback range `0.1..=10`; no
+/// range is documented in `types.ts`, see [`MIN_EMPHASIS_SPEED`]).
+pub const MAX_EMPHASIS_SPEED: f64 = 10.0;
+
+/// Emphasis speed used when a non-finite speed is sanitized (`1.0`, the
+/// web UI's `DEFAULT_EMPHASIS.speed` —
+/// `apps/web/src/components/editor/inspector/EmphasisAnimationSection.tsx:144-149`).
+pub const DEFAULT_EMPHASIS_SPEED: f64 = 1.0;
+
+/// Minimum sanitized emphasis intensity. `types.ts:115-119` types
+/// `intensity` as a bare `number` and documents no range, so this
+/// fallback range (`0..=1`) is the documented native clamp (see
+/// `sanitize_emphasis_intensity`).
+pub const MIN_EMPHASIS_INTENSITY: f64 = 0.0;
+
+/// Maximum sanitized emphasis intensity (fallback range `0..=1`; no
+/// range is documented in `types.ts`, see [`MIN_EMPHASIS_INTENSITY`]).
+pub const MAX_EMPHASIS_INTENSITY: f64 = 1.0;
+
+/// Emphasis intensity used when a non-finite intensity is sanitized
+/// (`1.0`, the web UI's `DEFAULT_EMPHASIS.intensity` —
+/// `apps/web/src/components/editor/inspector/EmphasisAnimationSection.tsx:144-149`).
+pub const DEFAULT_EMPHASIS_INTENSITY: f64 = 1.0;
+
+/// Whether `kind` is one of the 26 web `EmphasisAnimationType` members
+/// ([`EMPHASIS_ANIMATION_KINDS`]). Exact match only.
+fn is_emphasis_animation_kind(kind: &str) -> bool {
+    EMPHASIS_ANIMATION_KINDS.contains(&kind)
+}
+
+/// Sanitize an emphasis speed: finite values clamp to
+/// `MIN_EMPHASIS_SPEED..=MAX_EMPHASIS_SPEED` (`0.1..=10`, the fallback
+/// range documented on [`MIN_EMPHASIS_SPEED`] — `types.ts` documents
+/// no range); non-finite values fall back to
+/// [`DEFAULT_EMPHASIS_SPEED`] (`1.0`) rather than clamping to an end,
+/// matching this module's other sanitizers.
+fn sanitize_emphasis_speed(speed: f64) -> f64 {
+    if speed.is_finite() {
+        speed.clamp(MIN_EMPHASIS_SPEED, MAX_EMPHASIS_SPEED)
+    } else {
+        DEFAULT_EMPHASIS_SPEED
+    }
+}
+
+/// Sanitize an emphasis intensity: finite values clamp to
+/// `MIN_EMPHASIS_INTENSITY..=MAX_EMPHASIS_INTENSITY` (`0..=1`, the
+/// fallback range documented on [`MIN_EMPHASIS_INTENSITY`] —
+/// `types.ts` documents no range); non-finite values fall back to
+/// [`DEFAULT_EMPHASIS_INTENSITY`] (`1.0`).
+fn sanitize_emphasis_intensity(intensity: f64) -> f64 {
+    if intensity.is_finite() {
+        intensity.clamp(MIN_EMPHASIS_INTENSITY, MAX_EMPHASIS_INTENSITY)
+    } else {
+        DEFAULT_EMPHASIS_INTENSITY
+    }
+}
+
+/// The native emphasis animation: the core fields of web
+/// `EmphasisAnimation` (`packages/core/src/graphics/types.ts:115-125`).
+///
+/// Field names here are the mandated native spellings (`kind` /
+/// `looping`); serde renames them to the exact web keys — `kind` is
+/// `"type"` and `looping` is `"loop"`, while `speed` / `intensity`
+/// already match — so serializing this struct yields precisely
+/// `{type, speed, intensity, loop}` and deserializing reads that
+/// shape. All four fields are required (as in the web interface);
+/// there are no serde defaults. The web's optional extras
+/// (`focusPoint`, `zoomScale`, `holdDuration`, `startTime`,
+/// `animationDuration`) have no counterpart here and are dropped by
+/// [`parse_emphasis_animation`].
+///
+/// Values built via [`emphasis_animation_value`] /
+/// [`parse_emphasis_animation`] are sanitized (valid kind, speed
+/// clamped to `0.1..=10`, intensity to `0..=1`); a struct decoded
+/// directly through serde keeps its numbers verbatim — use the
+/// parser when sanitization is wanted.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EmphasisAnimation {
+    /// Web `type`: one of [`EMPHASIS_ANIMATION_KINDS`].
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// Web `speed` (sanitized to `0.1..=10` by the builder/parser).
+    pub speed: f64,
+    /// Web `intensity` (sanitized to `0..=1` by the builder/parser).
+    pub intensity: f64,
+    /// Web `loop`.
+    #[serde(rename = "loop")]
+    pub looping: bool,
+}
+
+/// Build the project-model `emphasis_animation` value for a text clip
+/// from its parts, using the exact web keys
+/// (`{"type": kind, "speed": …, "intensity": …, "loop": looping}`),
+/// suitable for `model` clips' `emphasis_animation: Option<Value>`
+/// field. Pure.
+///
+/// `kind` must be one of the 26 web kinds in
+/// [`EMPHASIS_ANIMATION_KINDS`] (exact match); any other spelling —
+/// including empty, differently-cased, or whitespace-padded — yields
+/// `None` and builds nothing. `speed` / `intensity` are sanitized via
+/// `sanitize_emphasis_speed` / `sanitize_emphasis_intensity` (finite:
+/// clamped to `0.1..=10` / `0..=1`, the fallback ranges documented on
+/// [`MIN_EMPHASIS_SPEED`] / [`MIN_EMPHASIS_INTENSITY`] since
+/// `types.ts` documents no numeric range; non-finite: `1.0` / `1.0`).
+pub fn emphasis_animation_value(
+    kind: &str,
+    speed: f64,
+    intensity: f64,
+    looping: bool,
+) -> Option<serde_json::Value> {
+    if !is_emphasis_animation_kind(kind) {
+        return None;
+    }
+    Some(serde_json::json!({
+        "type": kind,
+        "speed": sanitize_emphasis_speed(speed),
+        "intensity": sanitize_emphasis_intensity(intensity),
+        "loop": looping,
+    }))
+}
+
+/// Parse an [`EmphasisAnimation`] from a project-model
+/// `emphasis_animation` value (the shape [`emphasis_animation_value`]
+/// builds / the web `EmphasisAnimation` JSON). Pure.
+///
+/// Returns `None` for a non-object `value`, for a missing or
+/// wrong-typed required key (`type` must be a string `kind`, `speed` /
+/// `intensity` numbers, `loop` a bool — the four required web fields),
+/// and for a `type` that is not one of the 26 web kinds in
+/// [`EMPHASIS_ANIMATION_KINDS`]. Extra keys are ignored, so a web
+/// value carrying the optional extras (`focusPoint`, `zoomScale`,
+/// `holdDuration`, `startTime`, `animationDuration`, …) parses to its
+/// core fields. `speed` / `intensity` are sanitized exactly as in
+/// [`emphasis_animation_value`] (clamped to `0.1..=10` / `0..=1`).
+pub fn parse_emphasis_animation(value: &serde_json::Value) -> Option<EmphasisAnimation> {
+    let object = value.as_object()?;
+    let kind = object.get("type")?.as_str()?;
+    if !is_emphasis_animation_kind(kind) {
+        return None;
+    }
+    let speed = object.get("speed")?.as_f64()?;
+    let intensity = object.get("intensity")?.as_f64()?;
+    let looping = object.get("loop")?.as_bool()?;
+    Some(EmphasisAnimation {
+        kind: kind.to_string(),
+        speed: sanitize_emphasis_speed(speed),
+        intensity: sanitize_emphasis_intensity(intensity),
+        looping,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4342,5 +4551,251 @@ mod tests {
         assert_eq!(run_index_at_char(&c, 1), Some(1));
         assert_eq!(run_index_at_char(&c, 2), None, "len");
         assert_eq!(run_style_at_char(&c, 0), Some(red_run_style()));
+    }
+
+    // -- emphasis animation value (T1786) ------------------------------------
+
+    /// The 26 web kinds, written out independently of
+    /// [`EMPHASIS_ANIMATION_KINDS`] (verbatim from
+    /// `EmphasisAnimationType`, `packages/core/src/graphics/types.ts:87-113`)
+    /// so a typo in the constant cannot silently agree with itself.
+    const WEB_EMPHASIS_KINDS: [&str; 26] = [
+        "none",
+        "pulse",
+        "shake",
+        "bounce",
+        "float",
+        "spin",
+        "flash",
+        "heartbeat",
+        "swing",
+        "wobble",
+        "jello",
+        "rubber-band",
+        "tada",
+        "vibrate",
+        "flicker",
+        "glow",
+        "breathe",
+        "wave",
+        "tilt",
+        "zoom-pulse",
+        "focus-zoom",
+        "pan-left",
+        "pan-right",
+        "pan-up",
+        "pan-down",
+        "ken-burns",
+    ];
+
+    #[test]
+    fn emphasis_animation_roundtrips_each_web_kind() {
+        assert_eq!(EMPHASIS_ANIMATION_KINDS, WEB_EMPHASIS_KINDS);
+        for kind in WEB_EMPHASIS_KINDS {
+            // Both loop spellings round-trip; alternate by position so
+            // `loop: true` and `loop: false` are each covered.
+            let looping = WEB_EMPHASIS_KINDS.iter().position(|k| *k == kind).unwrap() % 2 == 0;
+            let value = emphasis_animation_value(kind, 1.5, 0.5, looping)
+                .unwrap_or_else(|| panic!("builder rejected web kind {kind}"));
+            // Exactly the web keys — no native `kind`/`looping` leak.
+            assert_eq!(
+                value,
+                serde_json::json!({
+                    "type": kind, "speed": 1.5, "intensity": 0.5, "loop": looping,
+                }),
+                "builder value for {kind}"
+            );
+            let parsed = parse_emphasis_animation(&value)
+                .unwrap_or_else(|| panic!("parser rejected web kind {kind}"));
+            assert_eq!(
+                parsed,
+                EmphasisAnimation {
+                    kind: kind.to_string(),
+                    speed: 1.5,
+                    intensity: 0.5,
+                    looping,
+                },
+                "roundtrip for {kind}"
+            );
+            // Serde names are the web keys: re-serializing the parsed
+            // struct reproduces the builder's value byte-for-field,
+            // and direct serde decoding of the value agrees.
+            assert_eq!(
+                serde_json::to_value(&parsed).expect("serialize parsed emphasis"),
+                value,
+                "serde re-serialization for {kind}"
+            );
+            let decoded: EmphasisAnimation =
+                serde_json::from_value(value.clone()).expect("serde decode emphasis");
+            assert_eq!(decoded, parsed, "serde decode for {kind}");
+        }
+    }
+
+    #[test]
+    fn emphasis_animation_rejects_invalid_kinds() {
+        for bad in [
+            "",
+            "Pulse",
+            "PULSE",
+            "pulse ",
+            " pulse",
+            "zoom_pulse",
+            "ken_burns",
+            "rubber_band",
+            "unknown",
+            "nonee",
+        ] {
+            assert_eq!(
+                emphasis_animation_value(bad, 1.0, 1.0, true),
+                None,
+                "builder kind {bad:?}"
+            );
+            assert_eq!(
+                parse_emphasis_animation(&serde_json::json!({
+                    "type": bad, "speed": 1.0, "intensity": 1.0, "loop": true,
+                })),
+                None,
+                "parser kind {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn emphasis_animation_sanitizes_speed_and_intensity() {
+        // `types.ts` documents no numeric range, so the fallback
+        // clamps are speed `0.1..=10` / intensity `0..=1`; non-finite
+        // falls back to the defaults (1.0 / 1.0), not an endpoint.
+        assert_eq!(MIN_EMPHASIS_SPEED, 0.1);
+        assert_eq!(MAX_EMPHASIS_SPEED, 10.0);
+        assert_eq!(MIN_EMPHASIS_INTENSITY, 0.0);
+        assert_eq!(MAX_EMPHASIS_INTENSITY, 1.0);
+        for (input, expected) in [
+            (f64::NAN, DEFAULT_EMPHASIS_SPEED),
+            (f64::INFINITY, DEFAULT_EMPHASIS_SPEED),
+            (f64::NEG_INFINITY, DEFAULT_EMPHASIS_SPEED),
+            (-1.0, MIN_EMPHASIS_SPEED),
+            (0.0, MIN_EMPHASIS_SPEED),
+            (0.05, MIN_EMPHASIS_SPEED),
+            (0.1, 0.1),
+            (1.0, 1.0),
+            (3.0, 3.0),
+            (10.0, 10.0),
+            (10.5, MAX_EMPHASIS_SPEED),
+            (1e30, MAX_EMPHASIS_SPEED),
+        ] {
+            let value = emphasis_animation_value("pulse", input, 0.5, true)
+                .expect("pulse is a web kind");
+            assert_eq!(
+                value["speed"].as_f64(),
+                Some(expected),
+                "builder speed {input}"
+            );
+            // `json!` encodes non-finite f64 as null, so the parser
+            // sees a missing speed and returns `None` there; the
+            // non-finite fallback itself is covered by the builder.
+            let hand_built = serde_json::json!({
+                "type": "pulse", "speed": input, "intensity": 0.5, "loop": true,
+            });
+            if input.is_finite() {
+                let parsed = parse_emphasis_animation(&hand_built)
+                    .expect("hand-built pulse parses");
+                assert_eq!(parsed.speed, expected, "parser speed {input}");
+            } else {
+                assert_eq!(parse_emphasis_animation(&hand_built), None, "parser speed {input}");
+            }
+        }
+        // Same table for intensity.
+        for (input, expected) in [
+            (f64::NAN, DEFAULT_EMPHASIS_INTENSITY),
+            (f64::INFINITY, DEFAULT_EMPHASIS_INTENSITY),
+            (f64::NEG_INFINITY, DEFAULT_EMPHASIS_INTENSITY),
+            (-2.0, MIN_EMPHASIS_INTENSITY),
+            (-0.5, MIN_EMPHASIS_INTENSITY),
+            (0.0, 0.0),
+            (0.25, 0.25),
+            (0.5, 0.5),
+            (1.0, 1.0),
+            (1.5, MAX_EMPHASIS_INTENSITY),
+            (2.0, MAX_EMPHASIS_INTENSITY),
+            (1e30, MAX_EMPHASIS_INTENSITY),
+        ] {
+            let value = emphasis_animation_value("shake", 1.0, input, false)
+                .expect("shake is a web kind");
+            assert_eq!(
+                value["intensity"].as_f64(),
+                Some(expected),
+                "builder intensity {input}"
+            );
+            assert_eq!(value["loop"], serde_json::json!(false));
+            // As for speed above: non-finite inputs encode as null
+            // under `json!`, so only finite inputs reach the parser.
+            let hand_built = serde_json::json!({
+                "type": "shake", "speed": 1.0, "intensity": input, "loop": false,
+            });
+            if input.is_finite() {
+                let parsed = parse_emphasis_animation(&hand_built)
+                    .expect("hand-built shake parses");
+                assert_eq!(parsed.intensity, expected, "parser intensity {input}");
+            } else {
+                assert_eq!(
+                    parse_emphasis_animation(&hand_built),
+                    None,
+                    "parser intensity {input}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn emphasis_animation_parser_rejects_non_objects_and_bad_fields() {
+        // Non-object values (incl. the model's `None` as JSON null).
+        for value in [
+            serde_json::Value::Null,
+            serde_json::json!("pulse"),
+            serde_json::json!(42),
+            serde_json::json!(1.5),
+            serde_json::json!(true),
+            serde_json::json!(["pulse", 1.0, 0.5, true]),
+        ] {
+            assert_eq!(parse_emphasis_animation(&value), None, "non-object {value}");
+        }
+        // Objects missing a required web field, or with a wrong-typed
+        // one, parse to `None` (matching is on the web keys only:
+        // native `kind`/`looping` spellings do not substitute).
+        for value in [
+            serde_json::json!({}),
+            serde_json::json!({"type": "pulse"}),
+            serde_json::json!({"type": "pulse", "speed": 1.0, "intensity": 0.5}),
+            serde_json::json!({"kind": "pulse", "speed": 1.0, "intensity": 0.5, "looping": true}),
+            serde_json::json!({"type": 42, "speed": 1.0, "intensity": 0.5, "loop": true}),
+            serde_json::json!({"type": "pulse", "speed": "1", "intensity": 0.5, "loop": true}),
+            serde_json::json!({"type": "pulse", "speed": 1.0, "intensity": "0.5", "loop": true}),
+            serde_json::json!({"type": "pulse", "speed": 1.0, "intensity": 0.5, "loop": "true"}),
+            serde_json::json!({"type": "pulse", "speed": null, "intensity": 0.5, "loop": true}),
+        ] {
+            assert_eq!(parse_emphasis_animation(&value), None, "bad fields {value}");
+        }
+        // Extra keys are ignored: a web value carrying the optional
+        // extras parses to its core fields (with clamping applied).
+        let with_extras = serde_json::json!({
+            "type": "ken-burns",
+            "speed": 99.0,
+            "intensity": -1.0,
+            "loop": false,
+            "focusPoint": {"x": 0.5, "y": 0.5},
+            "zoomScale": 1.5,
+            "holdDuration": 0.3,
+            "startTime": 1.0,
+            "animationDuration": 4.0,
+        });
+        assert_eq!(
+            parse_emphasis_animation(&with_extras),
+            Some(EmphasisAnimation {
+                kind: "ken-burns".to_string(),
+                speed: MAX_EMPHASIS_SPEED,
+                intensity: MIN_EMPHASIS_INTENSITY,
+                looping: false,
+            })
+        );
     }
 }

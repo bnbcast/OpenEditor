@@ -1532,6 +1532,104 @@ pub fn build_args(ctx: &Value) -> Result<Vec<String>, String> {
 }
 
 // ---------------------------------------------------------------------------
+// Whole-file stream copy (T1806): the smart-render copy path,
+// deliberately separate from the encode-only `build_args` above. This
+// builder performs no re-encode; the caller gates on
+// `stream_copy_eligible` (probe match) before using it.
+// ---------------------------------------------------------------------------
+
+/// Build the whole-file ffmpeg stream-copy argv:
+///
+/// ```text
+/// -hide_banner -protocol_whitelist file -i <input> -map 0 -c copy <output>
+/// ```
+///
+/// Whole-file copy: `-map 0` copies every stream of the single input
+/// without decoding or re-encoding, so the output retains the source's
+/// codecs, dimensions and other properties verbatim. This builder
+/// performs no probe or dimension check itself -- the caller gates on
+/// [`stream_copy_eligible`] (requested dims equal to the probed source
+/// dims) and must not use this argv when they differ, since nothing
+/// here would scale, filter or otherwise conform the picture to the
+/// requested export. The `file` protocol whitelist mirrors the
+/// per-input hardening of `build_args` (T858), narrowed to `file`
+/// because the only input is a local file. `input`/`output` are pushed
+/// verbatim as single argv elements (no shell quoting needed).
+pub fn build_stream_copy_args(input: &str, output: &str) -> Vec<String> {
+    vec![
+        "-hide_banner".to_string(),
+        "-protocol_whitelist".to_string(),
+        "file".to_string(),
+        "-i".to_string(),
+        input.to_string(),
+        "-map".to_string(),
+        "0".to_string(),
+        "-c".to_string(),
+        "copy".to_string(),
+        output.to_string(),
+    ]
+}
+
+/// One requested dimension for [`stream_copy_eligible`]: `ctx.<key>`
+/// first, then `settings.<key>` (the same precedence and shadowing as
+/// `validate_export_ctx`: a present-but-malformed ctx value does not
+/// fall back to a valid settings value). Absent/null in both places
+/// yields `None`; a present value must be a positive integer fitting
+/// `u32`, with the same field-naming errors as `validate_export_ctx`.
+fn stream_copy_ctx_dim(
+    ctx: &Value,
+    settings: &Value,
+    key: &str,
+) -> Result<Option<u32>, String> {
+    if field(ctx, key).is_none() && field(settings, key).is_none() {
+        return Ok(None);
+    }
+    let value = positive_int(ctx, settings, key)?;
+    u32::try_from(value).map(Some).map_err(|_| {
+        format!("ctx.{key} (or settings.{key}) must be a positive integer that fits in u32")
+    })
+}
+
+/// Whether a whole-file stream copy ([`build_stream_copy_args`]) is
+/// eligible for `ctx` given the probed source dimensions: the
+/// requested width/height read from `ctx` equal `probe_w`/`probe_h`.
+///
+/// Dimension keys and precedence mirror `validate_export_ctx`:
+/// `ctx.width`/`ctx.height` first, falling back to
+/// `settings.width`/`settings.height`. The outcomes differ from that
+/// validator in one deliberate way -- absence is not an error here:
+///
+/// | requested dims | result |
+/// | --- | --- |
+/// | both present, equal to the probe | `Ok(true)` |
+/// | both present, either differs from the probe | `Ok(false)` |
+/// | either dim absent/null in both `ctx` and `settings` | `Ok(false)` (documented: no requested size to match, so no copy) |
+/// | a present dim malformed (non-number, string number, fractional, `<= 0`, or `> u32::MAX`) | `Err` naming `ctx.<key>` (or `settings.<key>`), mirroring `positive_int` / `validate_export_ctx` |
+/// | `ctx.settings` present and non-null but not an object | `Err` naming `ctx.settings`, mirroring `validate_export_ctx` |
+///
+/// A malformed present dim is an `Err` even when the other dim is
+/// absent: silently answering `Ok(false)` would hide a broken ctx
+/// behind the absent case. Integral floats (`1920.0`) are accepted,
+/// exactly as in `positive_int`.
+pub fn stream_copy_eligible(ctx: &Value, probe_w: u32, probe_h: u32) -> Result<bool, String> {
+    // Fallback container for width/height: a present, non-null
+    // `settings` must be an object (the builder's rule); an absent/null
+    // one leaves only the ctx copies (see `validate_export_ctx`).
+    let null_settings = Value::Null;
+    let settings = match field(ctx, "settings") {
+        Some(s) if s.is_object() => s,
+        Some(_) => return Err("ctx.settings must be an object".to_string()),
+        None => &null_settings,
+    };
+    let width = stream_copy_ctx_dim(ctx, settings, "width")?;
+    let height = stream_copy_ctx_dim(ctx, settings, "height")?;
+    Ok(match (width, height) {
+        (Some(w), Some(h)) => w == probe_w && h == probe_h,
+        _ => false,
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Tests (the pure core; the Electron expectations they pin are in
 // apps/desktop/test/build-args.test.ts).
 // ---------------------------------------------------------------------------
@@ -3725,5 +3823,111 @@ mod tests {
         assert_eq!(thread_queue_size(1920, 1080), 64);
         assert_eq!(thread_queue_size(3840, 2160), 16);
         assert_eq!(thread_queue_size(7680, 4320), 4);
+    }
+
+    #[test]
+    fn stream_copy_args_exact_golden() {
+        // T1806: whole-file stream copy, exact argv (no encode args, no
+        // `-y`, `file`-only whitelist, output last).
+        let args = build_stream_copy_args("/tmp/in.mp4", "/tmp/out.mp4");
+        let expected: Vec<String> = [
+            "-hide_banner",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+            "/tmp/in.mp4",
+            "-map",
+            "0",
+            "-c",
+            "copy",
+            "/tmp/out.mp4",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(args, expected);
+    }
+
+    #[test]
+    fn stream_copy_eligible_matrix() {
+        // Match: ctx dims.
+        assert_eq!(
+            stream_copy_eligible(&json!({ "width": 1920, "height": 1080 }), 1920, 1080),
+            Ok(true)
+        );
+        // Match via the settings fallback (the `validate_export_ctx` keys).
+        assert_eq!(
+            stream_copy_eligible(
+                &json!({ "settings": { "width": 1920, "height": 1080 } }),
+                1920,
+                1080
+            ),
+            Ok(true)
+        );
+        // Ctx wins over settings (same precedence as the builder).
+        let ctx = json!({
+            "width": 1280, "height": 720,
+            "settings": { "width": 1920, "height": 1080 }
+        });
+        assert_eq!(stream_copy_eligible(&ctx, 1280, 720), Ok(true));
+        assert_eq!(stream_copy_eligible(&ctx, 1920, 1080), Ok(false));
+        // Integral floats are accepted, mirroring `positive_int`.
+        assert_eq!(
+            stream_copy_eligible(&json!({ "width": 1920.0, "height": 1080.0 }), 1920, 1080),
+            Ok(true)
+        );
+
+        // Mismatch on either dim.
+        let ctx = json!({ "width": 1920, "height": 1080 });
+        assert_eq!(stream_copy_eligible(&ctx, 1280, 1080), Ok(false));
+        assert_eq!(stream_copy_eligible(&ctx, 1920, 720), Ok(false));
+        assert_eq!(stream_copy_eligible(&ctx, 0, 0), Ok(false));
+
+        // Absent (either dim, in both places) is Ok(false), not an Err.
+        assert_eq!(stream_copy_eligible(&json!({}), 1920, 1080), Ok(false));
+        assert_eq!(
+            stream_copy_eligible(&json!({ "width": null, "height": null }), 1920, 1080),
+            Ok(false)
+        );
+        assert_eq!(
+            stream_copy_eligible(&json!({ "width": 1920 }), 1920, 1080),
+            Ok(false)
+        );
+        assert_eq!(
+            stream_copy_eligible(&json!({ "settings": { "height": 1080 } }), 1920, 1080),
+            Ok(false)
+        );
+
+        // Malformed dims: Err naming the offending key.
+        for (ctx, key) in [
+            (json!({ "width": "1920", "height": 1080 }), "ctx.width"),
+            (json!({ "width": 1920.5, "height": 1080 }), "ctx.width"),
+            (json!({ "width": 1920, "height": 0 }), "ctx.height"),
+            (json!({ "width": 1920, "height": -1080 }), "ctx.height"),
+            (json!({ "width": 1920, "height": true }), "ctx.height"),
+            (json!({ "settings": { "width": 1920, "height": "1080" } }), "ctx.height"),
+        ] {
+            let err = stream_copy_eligible(&ctx, 1920, 1080)
+                .expect_err("malformed dim must be rejected");
+            assert!(err.contains(key), "{key}: {err}");
+        }
+        // Beyond u32: Err naming the key and the u32 bound.
+        let err = stream_copy_eligible(
+            &json!({ "width": 4294967296u64, "height": 1080 }),
+            1920,
+            1080,
+        )
+        .expect_err("oversized width must be rejected");
+        assert!(err.contains("ctx.width"), "{err}");
+        assert!(err.contains("u32"), "{err}");
+        // A present-but-malformed ctx dim shadows a valid settings dim
+        // (no fallback), mirroring `validate_export_ctx`.
+        let ctx = json!({
+            "width": "1920", "height": 1080,
+            "settings": { "width": 1920 }
+        });
+        let err = stream_copy_eligible(&ctx, 1920, 1080)
+            .expect_err("shadowed malformed width must be rejected");
+        assert!(err.contains("ctx.width"), "{err}");
     }
 }

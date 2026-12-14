@@ -50,6 +50,18 @@
 //! callers holding `project.sequences` pass `(id, name)` pairs to
 //! [`render_nested_sequence_section`] for the highlighted list.
 //!
+//! Audio-effects section (T1766, migration 3.5.12 partial):
+//! [`render_audio_effects_section`] hosts the audio-rack panel
+//! ([`crate::audio_rack::render_audio_rack_panel`], 22 known kinds,
+//! state-only — no DSP) under an "Audio effects" heading, and
+//! [`render_inspector`] renders it for audio-carrying kinds from the
+//! [`ClipPropsView::audio_fx`] snapshot. [`model::Clip`] has no rack
+//! field (the model rack lives on the track / timeline master), so
+//! `from_model_clip*` starts `audio_fx` from the empty default and
+//! `apply_to_model_clip` never writes it back; app follow-up: seed
+//! the field with `AudioRackPanelState::from_model(track_or_master_rack)`
+//! and persist with `apply_to_model` where that wiring lands.
+//!
 //! Wire-up in the app crate: declare `mod inspector;` and, in the update
 //! closure, call [`render_inspector_panel`]:
 //!
@@ -861,6 +873,24 @@ pub struct ClipPropsView {
     /// [`render_nested_sequence_section`]). Display-only, sanitized
     /// like [`group_id`](Self::group_id).
     pub nested_sequence_name: Option<String>,
+    /// Audio-rack panel state for the Audio effects section (T1766);
+    /// only meaningful for kinds that carry audio (see
+    /// [`ClipKind::has_audio`]). State-only view state: the hosted
+    /// panel ([`crate::audio_rack::render_audio_rack_panel`]) edits
+    /// effects in place and runs no DSP (see its
+    /// `crate::audio_rack::STATE_ONLY_NOTE`).
+    ///
+    /// `model::Clip` has no rack field — the model rack lives on
+    /// `model::Track::audio_rack` / `model::Timeline::master_audio_rack`
+    /// — so this is neither read from nor written to the model clip:
+    /// `from_model_clip*` starts it from the empty default (exactly
+    /// like [`pan`](Self::pan) / [`stabilization`](Self::stabilization))
+    /// and [`apply_to_model_clip`](Self::apply_to_model_clip) leaves it
+    /// unwritten, so rebuilding the view resets it. Callers holding a
+    /// track/master rack seed it explicitly via
+    /// `crate::audio_rack::AudioRackPanelState::from_model` and persist
+    /// with `apply_to_model` (app follow-up).
+    pub audio_fx: crate::audio_rack::AudioRackPanelState,
 }
 
 /// Alias matching the shorthand name used for the inspector's bound struct.
@@ -896,6 +926,7 @@ impl ClipPropsView {
             group_id: None,
             nested_sequence_id: None,
             nested_sequence_name: None,
+            audio_fx: crate::audio_rack::AudioRackPanelState::default(),
         }
     }
 
@@ -1164,7 +1195,10 @@ impl ClipPropsView {
     /// `clip.group_id` (see [`linked_group_id`]) and
     /// [`nested_sequence_id`](Self::nested_sequence_id) /
     /// [`nested_sequence_name`](Self::nested_sequence_name) from
-    /// [`nested_sequence_info`]. Bounded fields are clamped by
+    /// [`nested_sequence_info`]. [`audio_fx`](Self::audio_fx) likewise
+    /// starts from the empty default: `model::Clip` has no rack field
+    /// to read (the rack lives on the track / timeline master — see
+    /// the field docs). Bounded fields are clamped by
     /// [`sanitize`](Self::sanitize).
     pub fn from_model_clip(clip: &model::Clip) -> Self {
         Self::from_model_clip_with_kind(clip, ClipKind::Video)
@@ -1250,6 +1284,11 @@ impl ClipPropsView {
             group_id: linked_group_id(clip),
             nested_sequence_id,
             nested_sequence_name,
+            // `model::Clip` has no rack field (the rack lives on the
+            // track / timeline master), so the Audio effects panel
+            // starts empty; callers seed it via
+            // `AudioRackPanelState::from_model` (see the field docs).
+            audio_fx: crate::audio_rack::AudioRackPanelState::default(),
         };
         view.sanitize();
         view
@@ -1324,9 +1363,14 @@ impl ClipPropsView {
     /// [`nested_sequence_id`](Self::nested_sequence_id)) are likewise
     /// not written: `clip.group_id`, `clip.media_id`, and
     /// `clip.metadata` are preserved untouched, so a default
-    /// (`None`) snapshot can never clear a real link/nest. All other
-    /// model fields (identity, in/out points, effects, anchor, ...)
-    /// are left untouched.
+    /// (`None`) snapshot can never clear a real link/nest.
+    /// [`audio_fx`](Self::audio_fx) is likewise not written (T1766):
+    /// `model::Clip` has no rack field — the rack lives on the track /
+    /// timeline master — so persistence goes through
+    /// `crate::audio_rack::AudioRackPanelState::apply_to_model` at the
+    /// app boundary, not through this adapter. All other model fields
+    /// (identity, in/out points, effects, anchor, ...) are left
+    /// untouched.
     ///
     /// Timing is plain-trim semantics: writing `start_time`/`duration`
     /// moves this clip's end (`start_time + duration`) but never
@@ -2302,6 +2346,33 @@ fn show_nested_sequence(
         });
 }
 
+/// Render the Audio effects inspector section (T1766, migration
+/// 3.5.12 partial): an "Audio effects" collapsing section hosting the
+/// audio-rack panel ([`crate::audio_rack::render_audio_rack_panel`]:
+/// one row per effect slot of the 22 known kinds, stored volume/pan
+/// when present, and the add-effect menu).
+///
+/// Pure pass-through: this fn adds only the section heading and
+/// delegates every widget to the audio-rack panel, which mutates
+/// `rack` in place. State only — no DSP runs and nothing is persisted
+/// here (the panel shows
+/// [`crate::audio_rack::STATE_ONLY_NOTE`]); seeding from a model rack
+/// and applying back (`AudioRackPanelState::from_model` /
+/// `apply_to_model` on the track / master rack) is app follow-up, as
+/// documented on [`ClipPropsView::audio_fx`]. [`render_inspector`]
+/// calls this for audio-carrying kinds (see [`ClipKind::has_audio`])
+/// after the Audio section; it is also callable standalone.
+pub fn render_audio_effects_section(
+    ui: &mut egui::Ui,
+    rack: &mut crate::audio_rack::AudioRackPanelState,
+) {
+    let _ = egui::CollapsingHeader::new("Audio effects")
+        .default_open(true)
+        .show(ui, |ui| {
+            crate::audio_rack::render_audio_rack_panel(ui, rack);
+        });
+}
+
 /// Render the inspector contents into an existing `ui`.
 ///
 /// Intended to be called from a right-hand side panel, e.g.
@@ -2552,6 +2623,16 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
                         );
                         ui.label(PAN_MUTE_VIEW_ONLY_NOTE);
                     });
+                ui.add_space(8.0);
+            }
+
+            // Audio effects (T1766, migration 3.5.12 partial: the
+            // audio-rack panel, state-only — no DSP): same
+            // audio-carrying gate as the Audio section above, hosted
+            // from the view's `audio_fx` snapshot (empty unless a
+            // caller seeded it — see `ClipPropsView::audio_fx`).
+            if clip.kind.has_audio() {
+                render_audio_effects_section(ui, &mut clip.audio_fx);
                 ui.add_space(8.0);
             }
 
@@ -5244,5 +5325,88 @@ mod tests {
         // preset row and alignment buttons leave state/positions alone.
         assert_eq!(state.rate, 1.0);
         assert_eq!((view.position_x, view.position_y), (12.5, -7.25));
+    }
+
+    #[test]
+    fn audio_fx_defaults_empty_in_new_and_from_model_views() {
+        // `new` / `Default` views carry an empty rack panel state.
+        let view = ClipPropsView::new(ClipKind::Audio, "take.wav");
+        assert!(view.audio_fx.rack.is_empty());
+        assert_eq!(view.audio_fx.rack.len(), 0);
+        assert!(!view.audio_fx.is_add_menu_open());
+        assert!(ClipPropsView::default().audio_fx.rack.is_empty());
+
+        // `model::Clip` has no rack field, so `from_model_clip*`
+        // starts empty too (see `ClipPropsView::audio_fx`).
+        let mut clip = sample_model_clip();
+        let view = ClipPropsView::from_model_clip(&clip);
+        assert!(view.audio_fx.rack.is_empty());
+        assert_eq!(view.audio_fx.rack.len(), 0);
+
+        // Edits stay in the view: `apply_to_model_clip` neither
+        // consumes nor writes the rack (persistence is app follow-up
+        // via `AudioRackPanelState::apply_to_model`).
+        let mut view = ClipPropsView::from_model_clip(&clip);
+        assert!(view
+            .audio_fx
+            .add_effect(crate::audio_rack::AudioRackEffectKind::Eq)
+            .is_some());
+        view.apply_to_model_clip(&mut clip);
+        assert_eq!(view.audio_fx.rack.len(), 1);
+    }
+
+    #[test]
+    fn audio_effects_section_and_inspector_wiring_render_headless() {
+        // Headless render of the standalone section over a rack
+        // seeded from a model rack — logic smoke only: no
+        // interaction is simulated and rendering alone must not
+        // mutate the rack.
+        let model_rack = crate::model::AudioRack {
+            effects: vec![
+                crate::model::AudioRackEffect {
+                    id: "fx-eq".to_string(),
+                    effect_type: "eq".to_string(),
+                    params: std::collections::BTreeMap::new(),
+                    bypassed: false,
+                    automation: None,
+                    extra: std::collections::BTreeMap::new(),
+                },
+                crate::model::AudioRackEffect {
+                    id: "fx-comp".to_string(),
+                    effect_type: "compressor".to_string(),
+                    params: std::collections::BTreeMap::new(),
+                    bypassed: true,
+                    automation: None,
+                    extra: std::collections::BTreeMap::new(),
+                },
+            ],
+            volume: Some(1.25),
+            pan: Some(-0.5),
+            extra: std::collections::BTreeMap::new(),
+        };
+        let mut rack = crate::audio_rack::AudioRackPanelState::from_model(&model_rack);
+        let rack_before = rack.clone();
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_audio_effects_section(ui, &mut rack);
+            });
+        });
+        assert_eq!(rack, rack_before);
+        assert_eq!(rack.rack.len(), 2);
+
+        // The full inspector wires the section for audio-carrying
+        // kinds: rendering keeps the selection and the seeded rack.
+        let mut view = ClipPropsView::new(ClipKind::Audio, "take.wav");
+        view.audio_fx = rack_before.clone();
+        let mut selected = Some(view);
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_inspector(ui, &mut selected);
+            });
+        });
+        let view = selected.expect("selection survives render");
+        assert_eq!(view.audio_fx, rack_before);
     }
 }

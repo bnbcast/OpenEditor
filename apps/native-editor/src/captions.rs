@@ -94,6 +94,12 @@
 //! into the left cue: trimmed texts joined with a single space, times
 //! spanning left-start to right-end (sanitized, degenerate spans kept),
 //! and the left speaker unless it is blank.
+//! [`shifted_cues`] is the Vec-returning single-set shift (delegating to
+//! the in-place [`shift_cues`] on a clone, then sanitizing bounds) and
+//! [`merge_cue_sets`] combines a base set with an offset extra set:
+//! blank/degenerate cues dropped via `exportable_cues`, stable-sorted by
+//! (start, end) with base before extra on exact ties, and overlapping
+//! pairs both kept for caller QC to flag.
 //! [`CaptionsPanelState`] wraps them (`shift_cues` / `shift_selected` /
 //! `nudge_selected_edge` / `trim_cues_to_range` /
 //! `split_selected_at_playhead` / `merge_selected_with_next`) keeping the
@@ -904,6 +910,93 @@ pub fn merge_cues(
     cues[first_index].speaker = speaker;
     cues.remove(second_index);
     true
+}
+
+// ---------------------------------------------------------------------------
+// Pure helpers: Vec-returning single-set shift + merge two cue sets
+// ---------------------------------------------------------------------------
+
+/// Return `cues` shifted by `offset_sec` as a new vec: the single-set
+/// Vec-returning counterpart of the in-place [`shift_cues`] (whose
+/// `&mut [CaptionCueView] -> usize` signature is preserved unchanged, so
+/// this copy-returning form needs its own name). [`shift_cue_set`] is an
+/// alias for this fn.
+///
+/// * Delegation: the clone is retimed by [`shift_cues`] itself, so the
+///   timing rules are identical — both edges move together (duration
+///   preserved) and a negative shift applies only
+///   `max(offset_sec, -start_sec)` per cue, landing a cue that would
+///   cross zero exactly on `start_sec == 0.0` with its duration intact.
+/// * Offset sanitizing: a non-finite `offset_sec` behaves as `0.0`
+///   (finite negative offsets are kept).
+/// * Bound sanitizing: afterwards every bound passes through
+///   `sanitize_sec` (non-finite or negative -> `0.0`), so output starts
+///   are always `>= 0.0`. For ordinary finite, non-negative cues this is
+///   the identity after the shift; it only floors pre-existing
+///   negative/non-finite bounds (including the `offset_sec == 0.0` case,
+///   where [`shift_cues`] is a no-op).
+/// * No filtering, no sorting: cue count, order, text and speaker are
+///   preserved verbatim (blank/degenerate cues survive here;
+///   [`merge_cue_sets`] drops them via `exportable_cues`). The input
+///   slice is untouched. Pure.
+pub fn shifted_cues(cues: &[CaptionCueView], offset_sec: f64) -> Vec<CaptionCueView> {
+    let offset_sec = if offset_sec.is_finite() {
+        offset_sec
+    } else {
+        0.0
+    };
+    let mut shifted = cues.to_vec();
+    shift_cues(&mut shifted, offset_sec);
+    for cue in &mut shifted {
+        cue.start_sec = sanitize_sec(cue.start_sec);
+        cue.end_sec = sanitize_sec(cue.end_sec);
+    }
+    shifted
+}
+
+/// Alias for [`shifted_cues`] (the Vec-returning single-set shift),
+/// named in parallel with [`merge_cue_sets`]. Delegates unchanged.
+pub fn shift_cue_set(cues: &[CaptionCueView], offset_sec: f64) -> Vec<CaptionCueView> {
+    shifted_cues(cues, offset_sec)
+}
+
+/// Merge `base` and `extra` into one sorted cue vec, shifting only
+/// `extra` by `offset_sec` via [`shifted_cues`] (a non-finite
+/// `offset_sec` behaves as `0.0`); `base` is unshifted (it passes
+/// through `shifted_cues(.., 0.0)` only so its times sanitize
+/// identically to the shifted extra cues).
+///
+/// * Filtering reuses `exportable_cues`: blank-text cues (trimmed-empty
+///   `text`) are dropped, as are degenerate cues whose sanitized end is
+///   at/before their sanitized start. Surviving text/speaker are
+///   preserved verbatim on clones (no trimming).
+/// * Sorting is by `(start_sec, end_sec)` (times are sanitized before
+///   the sort, so raw and sanitized keys agree) and is *stable*: the
+///   concatenation is base-then-extra, so exact `(start, end)` ties
+///   keep base before extra (and each set's internal order), while a
+///   differing end breaks a start tie before stability applies. The
+///   sort always runs, even with one side empty.
+/// * Overlapping pairs are **both kept**: no dedupe, no clamping and no
+///   merging of overlaps (unlike [`merge_cues`]) — the caller flags
+///   them afterwards, e.g. [`run_caption_qc`]'s
+///   [`CaptionQcKind::OverlappingCues`].
+///
+/// The input slices are untouched. Pure.
+pub fn merge_cue_sets(
+    base: &[CaptionCueView],
+    extra: &[CaptionCueView],
+    offset_sec: f64,
+) -> Vec<CaptionCueView> {
+    let offset_sec = if offset_sec.is_finite() {
+        offset_sec
+    } else {
+        0.0
+    };
+    // Base first, so the stable sort in `exportable_cues` keeps base
+    // before extra on exact (start, end) ties.
+    let mut combined = shifted_cues(base, 0.0);
+    combined.extend(shifted_cues(extra, offset_sec));
+    exportable_cues(&combined).into_iter().cloned().collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -5529,6 +5622,152 @@ mod tests {
         assert!(!state.merge_selected_with_next());
         assert_eq!(state.selected, None);
         assert_eq!(state.cues, before);
+    }
+
+    // -- cue set merge: shifted_cues / merge_cue_sets (T1776) ------------------
+
+    #[test]
+    fn shifted_cues_offset_math_preserves_duration_text_speaker_and_input() {
+        let cues = vec![
+            CaptionCueView::new(1.0, 3.0, "a", Some("Ada".to_string())),
+            cue(5.0, 6.0, "b"),
+            cue(7.0, 8.0, "   "),
+        ];
+        let shifted = shifted_cues(&cues, 2.5);
+        // Alias delegates unchanged.
+        assert_eq!(shift_cue_set(&cues, 2.5), shifted);
+        assert_eq!(shifted.len(), 3, "shift alone never filters (blank kept)");
+        assert_eq!((shifted[0].start_sec, shifted[0].end_sec), (3.5, 5.5));
+        assert_eq!(shifted[0].duration_sec(), 2.0);
+        assert_eq!(shifted[0].speaker, Some("Ada".to_string()));
+        assert_eq!((shifted[1].start_sec, shifted[1].end_sec), (7.5, 8.5));
+        assert_eq!((shifted[2].start_sec, shifted[2].end_sec), (9.5, 10.5));
+        // Input untouched; non-finite offset is identity (after sanitize).
+        assert_eq!((cues[0].start_sec, cues[0].end_sec), (1.0, 3.0));
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(shifted_cues(&cues, bad), cues, "offset {bad}");
+        }
+    }
+
+    #[test]
+    fn shifted_cues_negative_shift_clamps_start_to_zero_via_sanitize() {
+        // Applied-delta clamp in shift_cues lands "a" on 0 with its
+        // duration intact; sanitize_sec then floors bounds at 0.0.
+        let cues = vec![cue(1.0, 3.0, "a"), cue(0.0, 2.0, "b")];
+        let shifted = shifted_cues(&cues, -5.0);
+        assert_eq!((shifted[0].start_sec, shifted[0].end_sec), (0.0, 2.0));
+        assert_eq!(shifted[0].duration_sec(), 2.0);
+        assert_eq!((shifted[1].start_sec, shifted[1].end_sec), (0.0, 2.0));
+        assert!(shifted.iter().all(|c| c.start_sec >= 0.0));
+        // Pre-existing negative bound floors to 0.0 via sanitize_sec even at offset 0.
+        let shifted = shifted_cues(&[cue(-2.0, 3.0, "neg")], 0.0);
+        assert_eq!((shifted[0].start_sec, shifted[0].end_sec), (0.0, 3.0));
+    }
+
+    #[test]
+    fn merge_cue_sets_offsets_extra_sorts_and_keeps_overlaps_and_speakers() {
+        let base = vec![
+            CaptionCueView::new(8.0, 10.0, "late", Some("Ada".to_string())),
+            CaptionCueView::new(0.0, 4.0, "base", Some("Ada".to_string())),
+        ];
+        let extra = vec![
+            CaptionCueView::new(0.0, 1.0, "shifted", Some("Bob".to_string())),
+            cue(5.0, 6.0, "mid"),
+        ];
+        let merged = merge_cue_sets(&base, &extra, 2.0);
+        // Extra +2: "shifted" -> (2,3), "mid" -> (7,8); combined by (start,end).
+        assert_eq!(
+            merged.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
+            vec!["base", "shifted", "mid", "late"]
+        );
+        assert_eq!(
+            merged
+                .iter()
+                .map(|c| (c.start_sec, c.end_sec))
+                .collect::<Vec<_>>(),
+            vec![(0.0, 4.0), (2.0, 3.0), (7.0, 8.0), (8.0, 10.0)]
+        );
+        // Overlapping pair BOTH kept (no dedupe/clamp): "base" (0,4) contains "shifted" (2,3).
+        assert_eq!(merged.len(), 4);
+        assert_eq!(merged[1].speaker, Some("Bob".to_string()));
+        assert_eq!(merged[3].speaker, Some("Ada".to_string()));
+        // Inputs untouched (extra not shifted in place).
+        assert_eq!((extra[0].start_sec, extra[0].end_sec), (0.0, 1.0));
+        assert_eq!((base[0].start_sec, base[0].end_sec), (8.0, 10.0));
+    }
+
+    #[test]
+    fn merge_cue_sets_stable_sort_base_before_extra_on_exact_ties() {
+        let base = vec![cue(1.0, 3.0, "base"), cue(0.0, 1.0, "base-early")];
+        let extra = vec![cue(1.0, 3.0, "extra"), cue(1.0, 2.0, "extra-shorter")];
+        let merged = merge_cue_sets(&base, &extra, 0.0);
+        // (start,end) order; end breaks the start=1 tie first
+        // ("extra-shorter" end 2 before end-3 cues), and the exact
+        // (1,3) tie keeps base before extra (stable sort over the
+        // base-then-extra concatenation).
+        assert_eq!(
+            merged.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
+            vec!["base-early", "extra-shorter", "base", "extra"]
+        );
+    }
+
+    #[test]
+    fn merge_cue_sets_drops_blank_and_degenerate_cues() {
+        let base = vec![
+            cue(0.0, 1.0, "   "),
+            cue(1.0, 2.0, "keep"),
+            cue(2.0, 2.0, "zero-length"),
+            cue(3.0, 2.0, "backwards"),
+        ];
+        let extra = vec![
+            cue(0.0, 1.0, ""),
+            CaptionCueView::new(4.0, 5.0, "  padded  ", Some("Bob".to_string())),
+            cue(5.0, 6.0, " \t\n"),
+        ];
+        let merged = merge_cue_sets(&base, &extra, 0.0);
+        // Blank-text cues drop (and, via exportable_cues reuse,
+        // degenerate end<=start cues drop too); surviving text is
+        // verbatim, padding included.
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].text, "keep");
+        assert_eq!(merged[1].text, "  padded  ");
+        assert_eq!(merged[1].speaker, Some("Bob".to_string()));
+    }
+
+    #[test]
+    fn merge_cue_sets_negative_offset_clamps_extra_start_to_zero() {
+        let extra = vec![cue(1.0, 3.0, "x"), cue(10.0, 11.0, "y")];
+        let merged = merge_cue_sets(&[], &extra, -5.0);
+        assert_eq!(
+            merged
+                .iter()
+                .map(|c| (c.start_sec, c.end_sec))
+                .collect::<Vec<_>>(),
+            vec![(0.0, 2.0), (5.0, 6.0)]
+        );
+        assert!(merged.iter().all(|c| c.start_sec >= 0.0));
+        // Non-finite offset sanitizes to 0.0 (identity apart from filtering/sorting).
+        for bad in [f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                merge_cue_sets(&[], &[cue(1.0, 2.0, "x")], bad),
+                vec![cue(1.0, 2.0, "x")],
+                "offset {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn merge_cue_sets_empty_inputs() {
+        assert!(merge_cue_sets(&[], &[], 1.0).is_empty());
+        // Offset applies only to extra: base alone is unshifted (still sorted/filtered).
+        assert_eq!(
+            merge_cue_sets(&[cue(2.0, 3.0, "a")], &[], 99.0),
+            vec![cue(2.0, 3.0, "a")]
+        );
+        assert_eq!(
+            merge_cue_sets(&[], &[cue(2.0, 3.0, "a")], 0.0),
+            vec![cue(2.0, 3.0, "a")]
+        );
     }
 
     // -- caption find & replace: options + count ------------------------------

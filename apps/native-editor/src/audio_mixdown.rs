@@ -320,6 +320,215 @@ fn validate_clip(index: usize, clip: &MixdownClip) -> Result<ValidatedClip, Stri
     })
 }
 
+/// Preflight-validate `clips` for [`build_timeline_mixdown_args`],
+/// collecting one warning per defect instead of aborting at the
+/// first invalid clip like the builder. This is the one canonical
+/// preflight validator (there is deliberately no
+/// `mixdown_plan_warnings` alias); [`first_validation_error`] is the
+/// `Option` convenience over it. The builder remains authoritative:
+/// it re-validates and rejects with a single named error.
+///
+/// Warnings are emitted in clip order, then in the check order
+/// below, each formatted `clip {i}: ...` (`i` is 0-based), with
+/// these exact patterns (`{v}`/`{d}` rendered via `Display`):
+///
+/// - `source path must not be empty`
+/// - `source_in_sec must be finite (got {v})`, else
+///   `source_in_sec must be >= 0 (got {v})`
+/// - `source_out_sec must be finite (got {v})`, else
+///   `source_out_sec must be greater than source_in_sec (got {v} <= {v})`
+///   -- this is also the non-positive-duration check: [`MixdownClip`]
+///   has no duration field, so the source duration is
+///   `source_out_sec - source_in_sec`.
+/// - `timeline_start_sec must be finite (got {v})`, else
+///   `timeline_start_sec must be >= 0 (got {v})`
+/// - `timeline_start_sec {v} is too large to express as a millisecond delay`
+/// - `gain must be finite (got {v})`, else `gain must be >= 0 (got {v})`
+/// - `pan must be finite (got {v})`, else
+///   `pan must be within -1.0..=1.0 (got {v}); out-of-range pan is rejected, not clamped`
+/// - `speed must be finite (got {v})`, else
+///   `speed {v} is outside the supported range {MIN_SPEED}..={MAX_SPEED}`
+///   (the [`atempo_chain`] wording)
+/// - `fade_in_sec must be finite (got {v})`, else
+///   `fade_in_sec must be >= 0 (got {v})`, and likewise `fade_out_sec`
+/// - `effective duration must be > 0 (got {d}s)` -- reached only when
+///   the source span and speed pass their own checks but
+///   [`MixdownClip::effective_duration_sec`] is still `<= 0` (e.g.
+///   underflow), so a non-positive span reports only above.
+/// - `fade_in_sec + fade_out_sec ({a} + {b}) exceeds the clip's effective duration {d}s`
+/// - `timeline end (start {v} + duration {d}) is not finite`
+///
+/// Dependent checks (effective duration, fade sum, timeline end)
+/// are skipped when a field they derive from already warned, so
+/// one root defect yields one warning per clip/field; a non-finite
+/// and a range failure of the same field likewise yield a single
+/// warning (the finite pattern).
+///
+/// Only fields that exist on [`MixdownClip`] are checked: there is
+/// no `sample_rate` field (the mixdown output rate is the fixed
+/// [`OUTPUT_SAMPLE_RATE_HZ`]), hence no `sample_rate == 0` warning.
+/// An empty `clips` slice yields no warnings -- there is no clip to
+/// index -- while [`build_timeline_mixdown_args`] still rejects an
+/// empty plan. Pure: reads the clips, touches no I/O.
+pub fn validate_mixdown_clips(clips: &[MixdownClip]) -> Vec<String> {
+    let mut warnings: Vec<String> = Vec::new();
+    for (index, clip) in clips.iter().enumerate() {
+        let reject = |message: String| format!("clip {index}: {message}");
+
+        if clip.source.as_os_str().is_empty() {
+            warnings.push(reject("source path must not be empty".to_string()));
+        }
+
+        let source_in_finite = clip.source_in_sec.is_finite();
+        if !source_in_finite {
+            warnings.push(reject(format!(
+                "source_in_sec must be finite (got {})",
+                clip.source_in_sec
+            )));
+        } else if clip.source_in_sec < 0.0 {
+            warnings.push(reject(format!(
+                "source_in_sec must be >= 0 (got {})",
+                clip.source_in_sec
+            )));
+        }
+
+        let source_out_finite = clip.source_out_sec.is_finite();
+        let span_positive = source_in_finite
+            && source_out_finite
+            && clip.source_out_sec > clip.source_in_sec;
+        if !source_out_finite {
+            warnings.push(reject(format!(
+                "source_out_sec must be finite (got {})",
+                clip.source_out_sec
+            )));
+        } else if source_in_finite && clip.source_out_sec <= clip.source_in_sec {
+            warnings.push(reject(format!(
+                "source_out_sec must be greater than source_in_sec (got {} <= {})",
+                clip.source_out_sec, clip.source_in_sec
+            )));
+        }
+
+        let timeline_start_finite = clip.timeline_start_sec.is_finite();
+        if !timeline_start_finite {
+            warnings.push(reject(format!(
+                "timeline_start_sec must be finite (got {})",
+                clip.timeline_start_sec
+            )));
+        } else if clip.timeline_start_sec < 0.0 {
+            warnings.push(reject(format!(
+                "timeline_start_sec must be >= 0 (got {})",
+                clip.timeline_start_sec
+            )));
+        }
+
+        // Delay expressibility (builder rule): only meaningful for a
+        // finite, non-negative start.
+        let delay_ok = if timeline_start_finite && clip.timeline_start_sec >= 0.0 {
+            let delay_ms = (clip.timeline_start_sec * 1000.0).round();
+            let ok = delay_ms.is_finite() && delay_ms <= i64::MAX as f64;
+            if !ok {
+                warnings.push(reject(format!(
+                    "timeline_start_sec {} is too large to express as a millisecond delay",
+                    clip.timeline_start_sec
+                )));
+            }
+            ok
+        } else {
+            false
+        };
+
+        if !clip.gain.is_finite() {
+            warnings.push(reject(format!(
+                "gain must be finite (got {})",
+                clip.gain
+            )));
+        } else if clip.gain < 0.0 {
+            warnings.push(reject(format!(
+                "gain must be >= 0 (got {})",
+                clip.gain
+            )));
+        }
+
+        if !clip.pan.is_finite() {
+            warnings.push(reject(format!(
+                "pan must be finite (got {})",
+                clip.pan
+            )));
+        } else if !(-1.0..=1.0).contains(&clip.pan) {
+            warnings.push(reject(format!(
+                "pan must be within -1.0..=1.0 (got {}); out-of-range pan is rejected, not clamped",
+                clip.pan
+            )));
+        }
+
+        let speed_finite = clip.speed.is_finite();
+        let speed_in_range = speed_finite && (MIN_SPEED..=MAX_SPEED).contains(&clip.speed);
+        if !speed_finite {
+            warnings.push(reject(format!(
+                "speed must be finite (got {})",
+                clip.speed
+            )));
+        } else if !speed_in_range {
+            warnings.push(reject(format!(
+                "speed {} is outside the supported range {MIN_SPEED}..={MAX_SPEED}",
+                clip.speed
+            )));
+        }
+
+        let mut fades_ok = true;
+        for (name, fade) in [
+            ("fade_in_sec", clip.fade_in_sec),
+            ("fade_out_sec", clip.fade_out_sec),
+        ] {
+            if !fade.is_finite() {
+                warnings.push(reject(format!("{name} must be finite (got {fade})")));
+                fades_ok = false;
+            } else if fade < 0.0 {
+                warnings.push(reject(format!("{name} must be >= 0 (got {fade})")));
+                fades_ok = false;
+            }
+        }
+
+        let effective_duration_sec = clip.effective_duration_sec();
+        if span_positive && speed_in_range && effective_duration_sec <= 0.0 {
+            warnings.push(reject(format!(
+                "effective duration must be > 0 (got {effective_duration_sec}s)"
+            )));
+        }
+
+        if fades_ok
+            && effective_duration_sec > 0.0
+            && clip.fade_in_sec + clip.fade_out_sec > effective_duration_sec + 1e-9
+        {
+            warnings.push(reject(format!(
+                "fade_in_sec + fade_out_sec ({} + {}) exceeds the clip's effective duration {}s",
+                clip.fade_in_sec, clip.fade_out_sec, effective_duration_sec
+            )));
+        }
+
+        if timeline_start_finite
+            && delay_ok
+            && span_positive
+            && speed_finite
+            && !clip.timeline_end_sec().is_finite()
+        {
+            warnings.push(reject(format!(
+                "timeline end (start {} + duration {}) is not finite",
+                clip.timeline_start_sec, effective_duration_sec
+            )));
+        }
+    }
+    warnings
+}
+
+/// First preflight warning for `clips`:
+/// `validate_mixdown_clips(clips).into_iter().next()`, i.e.
+/// `Some("clip {i}: ...")` for the first defect in emission order,
+/// or `None` when the clips are clean (including an empty slice).
+pub fn first_validation_error(clips: &[MixdownClip]) -> Option<String> {
+    validate_mixdown_clips(clips).into_iter().next()
+}
+
 /// Build the ffmpeg argv (without the program name) that renders
 /// `clips` onto one timeline and mixes them down to the WAV at
 /// `output_wav`.
@@ -1756,6 +1965,189 @@ mod tests {
         let err = build_timeline_mixdown_args(&[base_clip(), bad], Path::new("out.wav")).unwrap_err();
         assert!(err.starts_with("clip 1: "), "{err}");
         assert!(err.contains("pan"), "{err}");
+    }
+
+    // --- preflight validator: validate_mixdown_clips / first_validation_error
+    //
+    // Fixtures mirror `base_clip` above (the canonical clean clip);
+    // each defect mutates exactly one field of it and must produce
+    // exactly one warning with the exact documented pattern.
+
+    #[test]
+    fn validate_mixdown_clips_clean_fixture_has_no_warnings() {
+        assert_eq!(validate_mixdown_clips(&[base_clip()]), Vec::<String>::new());
+        assert_eq!(
+            validate_mixdown_clips(&[base_clip(), base_clip()]),
+            Vec::<String>::new()
+        );
+        // No clips -> no per-clip warnings (the builder still
+        // rejects an empty plan; see the validator docs). There is
+        // no sample_rate field to check on MixdownClip.
+        assert_eq!(validate_mixdown_clips(&[]), Vec::<String>::new());
+        assert_eq!(first_validation_error(&[base_clip()]), None);
+        assert_eq!(first_validation_error(&[]), None);
+    }
+
+    #[test]
+    fn validate_mixdown_clips_each_defect_warns_exactly_once() {
+        let cases: Vec<(&str, Box<dyn Fn(&mut MixdownClip)>, &str)> = vec![
+            (
+                "empty source",
+                Box::new(|c: &mut MixdownClip| c.source = PathBuf::new()),
+                "clip 0: source path must not be empty",
+            ),
+            (
+                "negative source_in",
+                Box::new(|c: &mut MixdownClip| c.source_in_sec = -0.5),
+                "clip 0: source_in_sec must be >= 0 (got -0.5)",
+            ),
+            (
+                "zero source duration",
+                Box::new(|c: &mut MixdownClip| c.source_out_sec = c.source_in_sec),
+                "clip 0: source_out_sec must be greater than source_in_sec (got 0 <= 0)",
+            ),
+            (
+                "negative source duration",
+                Box::new(|c: &mut MixdownClip| c.source_out_sec = -1.0),
+                "clip 0: source_out_sec must be greater than source_in_sec (got -1 <= 0)",
+            ),
+            (
+                "negative timeline start",
+                Box::new(|c: &mut MixdownClip| c.timeline_start_sec = -1.0),
+                "clip 0: timeline_start_sec must be >= 0 (got -1)",
+            ),
+            (
+                "negative gain",
+                Box::new(|c: &mut MixdownClip| c.gain = -0.5),
+                "clip 0: gain must be >= 0 (got -0.5)",
+            ),
+            (
+                "pan out of range",
+                Box::new(|c: &mut MixdownClip| c.pan = 1.5),
+                "clip 0: pan must be within -1.0..=1.0 (got 1.5); out-of-range pan is rejected, not clamped",
+            ),
+            (
+                "speed out of range",
+                Box::new(|c: &mut MixdownClip| c.speed = 4.5),
+                "clip 0: speed 4.5 is outside the supported range 0.25..=4",
+            ),
+            (
+                "negative fade_in",
+                Box::new(|c: &mut MixdownClip| c.fade_in_sec = -0.5),
+                "clip 0: fade_in_sec must be >= 0 (got -0.5)",
+            ),
+            (
+                "fades exceed duration",
+                Box::new(|c: &mut MixdownClip| {
+                    c.fade_in_sec = 3.0;
+                    c.fade_out_sec = 2.0;
+                }),
+                "clip 0: fade_in_sec + fade_out_sec (3 + 2) exceeds the clip's effective duration 4s",
+            ),
+        ];
+        for (name, mutate, expected) in cases {
+            let mut clip = base_clip();
+            mutate(&mut clip);
+            assert_eq!(
+                validate_mixdown_clips(&[clip]),
+                vec![expected.to_string()],
+                "case {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_mixdown_clips_zero_effective_duration_warns_once() {
+        // No duration field exists: the smallest positive subnormal
+        // span at max speed underflows the effective duration to 0
+        // even though span and speed pass their own checks.
+        let mut clip = base_clip();
+        clip.source_out_sec = f64::from_bits(1);
+        clip.speed = MAX_SPEED;
+        assert_eq!(
+            validate_mixdown_clips(&[clip]),
+            vec!["clip 0: effective duration must be > 0 (got 0s)".to_string()]
+        );
+    }
+
+    #[test]
+    fn validate_mixdown_clips_non_finite_fields_each_warn_once() {
+        let cases: Vec<(&str, Box<dyn Fn(&mut MixdownClip)>, &str)> = vec![
+            (
+                "NaN source_in",
+                Box::new(|c: &mut MixdownClip| c.source_in_sec = f64::NAN),
+                "clip 0: source_in_sec must be finite (got NaN)",
+            ),
+            (
+                "infinite source_out",
+                Box::new(|c: &mut MixdownClip| c.source_out_sec = f64::INFINITY),
+                "clip 0: source_out_sec must be finite (got inf)",
+            ),
+            (
+                "NaN timeline start",
+                Box::new(|c: &mut MixdownClip| c.timeline_start_sec = f64::NAN),
+                "clip 0: timeline_start_sec must be finite (got NaN)",
+            ),
+            (
+                "NaN gain",
+                Box::new(|c: &mut MixdownClip| c.gain = f32::NAN),
+                "clip 0: gain must be finite (got NaN)",
+            ),
+            (
+                "infinite pan",
+                Box::new(|c: &mut MixdownClip| c.pan = f32::INFINITY),
+                "clip 0: pan must be finite (got inf)",
+            ),
+            (
+                "NaN fade_in",
+                Box::new(|c: &mut MixdownClip| c.fade_in_sec = f64::NAN),
+                "clip 0: fade_in_sec must be finite (got NaN)",
+            ),
+            (
+                "negative infinite fade_out",
+                Box::new(|c: &mut MixdownClip| c.fade_out_sec = f64::NEG_INFINITY),
+                "clip 0: fade_out_sec must be finite (got -inf)",
+            ),
+            (
+                "NaN speed",
+                Box::new(|c: &mut MixdownClip| c.speed = f64::NAN),
+                "clip 0: speed must be finite (got NaN)",
+            ),
+        ];
+        for (name, mutate, expected) in cases {
+            let mut clip = base_clip();
+            mutate(&mut clip);
+            assert_eq!(
+                validate_mixdown_clips(&[clip]),
+                vec![expected.to_string()],
+                "case {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_mixdown_clips_collects_in_order_and_first_error_matches() {
+        let mut bad_timeline = base_clip();
+        bad_timeline.timeline_start_sec = -1.0;
+        let mut bad_gain_pan = base_clip();
+        bad_gain_pan.gain = -0.5;
+        bad_gain_pan.pan = 1.5;
+        let clips = vec![base_clip(), bad_timeline, bad_gain_pan];
+        let warnings = validate_mixdown_clips(&clips);
+        assert_eq!(
+            warnings,
+            vec![
+                "clip 1: timeline_start_sec must be >= 0 (got -1)".to_string(),
+                "clip 2: gain must be >= 0 (got -0.5)".to_string(),
+                "clip 2: pan must be within -1.0..=1.0 (got 1.5); out-of-range pan is rejected, not clamped"
+                    .to_string(),
+            ]
+        );
+        assert_eq!(first_validation_error(&clips), warnings.first().cloned());
+        assert_eq!(
+            first_validation_error(&clips),
+            Some("clip 1: timeline_start_sec must be >= 0 (got -1)".to_string())
+        );
     }
 
     // --- extractor: mixdown_clips_from_project[_with_skipped] ----------------

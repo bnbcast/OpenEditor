@@ -292,6 +292,146 @@ pub fn map_stereo_to_channel(frame: (f32, f32), channels: u16, channel_index: u1
 }
 
 // ---------------------------------------------------------------------------
+// Fade gains (T1802): pure linear fade-in/fade-out gain helpers. These
+// compute gains only; applying them to samples (and any transport/clip
+// plumbing that supplies the window times) is the caller's job.
+// ---------------------------------------------------------------------------
+
+/// Gain factor of one fade-in window at `time_sec` (valid windows only;
+/// see [`fade_gain_at`] for what "valid" means).
+fn fade_in_factor(time_sec: f64, start: f64, dur: f64) -> f32 {
+    if time_sec < start {
+        0.0
+    } else if dur > 0.0 && time_sec < start + dur {
+        ((time_sec - start) / dur).clamp(0.0, 1.0) as f32
+    } else {
+        // At/after the window end -- or, for a finite `dur <= 0`, at/after
+        // the instant step at `start`.
+        1.0
+    }
+}
+
+/// Gain factor of one fade-out window at `time_sec` (valid windows only;
+/// see [`fade_gain_at`] for what "valid" means).
+fn fade_out_factor(time_sec: f64, start: f64, dur: f64) -> f32 {
+    if time_sec < start {
+        1.0
+    } else if dur > 0.0 && time_sec < start + dur {
+        (1.0 - (time_sec - start) / dur).clamp(0.0, 1.0) as f32
+    } else {
+        // At/after the window end -- or, for a finite `dur <= 0`, at/after
+        // the instant step at `start`.
+        0.0
+    }
+}
+
+/// Combined linear fade gain at `time_sec` for a fade-in window
+/// (`fade_in_start`/`fade_in_dur`) and a fade-out window
+/// (`fade_out_start`/`fade_out_dur`), each in seconds. Pure.
+///
+/// A window is *valid* iff both its start and its duration are finite.
+/// For a valid window with a finite-positive duration:
+///
+/// - fade-in ramps linearly `0 -> 1` over
+///   `[fade_in_start, fade_in_start + fade_in_dur)`: it is `0` before
+///   the start (including exactly at the start) and `1` at/after the
+///   end;
+/// - fade-out ramps linearly `1 -> 0` over
+///   `[fade_out_start, fade_out_start + fade_out_dur)`: it is `1`
+///   before the start (including exactly at the start) and `0`
+///   at/after the end.
+///
+/// With both windows valid and non-overlapping the gain is therefore
+/// `0` before the fade-in, `1` between windows, and `0` after the
+/// fade-out. Overlapping windows **multiply**: the result is
+/// `fade_in_factor * fade_out_factor` (e.g. both at `0.75` gives
+/// `0.5625`, not `0.75`), clamped into `0.0..=1.0`.
+///
+/// Edge rules, by window:
+///
+/// - **Finite duration `<= 0` (zero or negative) is an instant step at
+///   the window start**, with no ramp interval: fade-in is `0` for
+///   `time_sec < fade_in_start` and `1` for `time_sec >= fade_in_start`;
+///   fade-out is `1` for `time_sec < fade_out_start` and `0` for
+///   `time_sec >= fade_out_start`. (For a negative duration the nominal
+///   end `start + dur` is ignored; the step is still at `start`.)
+/// - **A non-finite start or duration makes the whole window absent**
+///   (its factor is `1.0`, gain unaffected) -- this is the exception to
+///   the instant-step rule above, so a non-finite duration is *not* a
+///   step. Pass a non-finite start and/or duration (NaN by convention)
+///   to disable a window.
+///
+/// Non-finite `time_sec`: NaN yields `0.0` when at least one valid
+/// window exists and `1.0` (unaffected) when neither window is valid;
+/// `+inf`/`-inf` follow the ordinary comparisons (after every window /
+/// before every window respectively).
+pub fn fade_gain_at(
+    time_sec: f64,
+    fade_in_start: f64,
+    fade_in_dur: f64,
+    fade_out_start: f64,
+    fade_out_dur: f64,
+) -> f32 {
+    let fade_in_valid = fade_in_start.is_finite() && fade_in_dur.is_finite();
+    let fade_out_valid = fade_out_start.is_finite() && fade_out_dur.is_finite();
+    if time_sec.is_nan() {
+        return if fade_in_valid || fade_out_valid {
+            0.0
+        } else {
+            1.0
+        };
+    }
+    let gain_in = if fade_in_valid {
+        fade_in_factor(time_sec, fade_in_start, fade_in_dur)
+    } else {
+        1.0
+    };
+    let gain_out = if fade_out_valid {
+        fade_out_factor(time_sec, fade_out_start, fade_out_dur)
+    } else {
+        1.0
+    };
+    (gain_in * gain_out).clamp(0.0, 1.0)
+}
+
+/// Per-sample fade gains for a block of `count` samples whose first
+/// sample sits at `start_sec`, advancing `1 / sample_rate` seconds per
+/// sample: sample `i` uses [`fade_gain_at`] at
+/// `start_sec + i as f64 / sample_rate as f64` with the given windows
+/// (same semantics and edge rules as [`fade_gain_at`]). Pure.
+///
+/// A zero `sample_rate` cannot place samples in time, so it yields
+/// `vec![1.0; count]` (unity gains) regardless of the windows or of
+/// `start_sec` -- documented precedence: the rate check comes first.
+/// `count == 0` always yields an empty vec. A non-finite `start_sec`
+/// propagates through the per-sample times exactly as documented for
+/// [`fade_gain_at`]'s `time_sec`.
+pub fn fade_gains_for_block(
+    start_sec: f64,
+    sample_rate: u32,
+    count: usize,
+    fade_in_start: f64,
+    fade_in_dur: f64,
+    fade_out_start: f64,
+    fade_out_dur: f64,
+) -> Vec<f32> {
+    if sample_rate == 0 {
+        return vec![1.0; count];
+    }
+    (0..count)
+        .map(|i| {
+            fade_gain_at(
+                start_sec + i as f64 / sample_rate as f64,
+                fade_in_start,
+                fade_in_dur,
+                fade_out_start,
+                fade_out_dur,
+            )
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
 // Typed errors + events
 // ---------------------------------------------------------------------------
 
@@ -2892,6 +3032,173 @@ mod tests {
         assert_eq!(map_stereo_to_channel((1.0, 0.5), 2, 1), 0.5);
         assert_eq!(map_stereo_to_channel((1.0, 0.5), 6, 2), 1.0, "extras duplicate L");
         assert_eq!(map_stereo_to_channel((1.0, 0.5), 0, 0), 0.0);
+    }
+
+    // --- Fade gains (T1802) -------------------------------------------------
+    // All table values are exactly representable binary fractions, so
+    // the assertions are exact `assert_eq!`, not approximations.
+
+    #[test]
+    fn fade_gain_at_ramps_midpoints_and_edges() {
+        // Fade-in [1, 3), plateau [3, 5], fade-out [5, 7).
+        let gain = |t: f64| fade_gain_at(t, 1.0, 2.0, 5.0, 2.0);
+        assert_eq!(gain(0.0), 0.0, "before fade-in");
+        assert_eq!(gain(1.0), 0.0, "fade-in start edge");
+        assert_eq!(gain(2.0), 0.5, "fade-in midpoint");
+        assert_eq!(gain(2.5), 0.75, "fade-in three-quarters");
+        assert_eq!(gain(3.0), 1.0, "fade-in end edge");
+        assert_eq!(gain(4.0), 1.0, "between windows");
+        assert_eq!(gain(5.0), 1.0, "fade-out start edge");
+        assert_eq!(gain(6.0), 0.5, "fade-out midpoint");
+        assert_eq!(gain(6.5), 0.25, "fade-out three-quarters down");
+        assert_eq!(gain(7.0), 0.0, "fade-out end edge");
+        assert_eq!(gain(8.0), 0.0, "after fade-out");
+    }
+
+    #[test]
+    fn fade_gain_at_overlapping_windows_multiply() {
+        // Fade-in [0, 4), fade-out [2, 6): the gain is the product.
+        let gain = |t: f64| fade_gain_at(t, 0.0, 4.0, 2.0, 4.0);
+        assert_eq!(gain(1.0), 0.25, "0.25 * 1");
+        assert_eq!(gain(2.0), 0.5, "0.5 * 1 (fade-out start edge)");
+        assert_eq!(gain(3.0), 0.5625, "0.75 * 0.75, multiplied not maxed");
+        assert_eq!(gain(4.0), 0.5, "1 * 0.5 (fade-in end edge)");
+        assert_eq!(gain(5.0), 0.25, "1 * 0.25");
+        assert_eq!(gain(6.0), 0.0, "1 * 0 (fade-out end edge)");
+    }
+
+    #[test]
+    fn fade_gain_at_instant_step_for_nonpositive_durations() {
+        let absent = f64::NAN;
+        // Zero-duration fade-in steps 0 -> 1 at its start (inclusive).
+        let step_in = |t: f64| fade_gain_at(t, 2.0, 0.0, absent, absent);
+        assert_eq!(step_in(1.0), 0.0, "before the step");
+        assert_eq!(step_in(2.0), 1.0, "at the step");
+        assert_eq!(step_in(3.0), 1.0, "after the step");
+        // Zero-duration fade-out steps 1 -> 0 at its start (inclusive).
+        let step_out = |t: f64| fade_gain_at(t, absent, absent, 6.0, 0.0);
+        assert_eq!(step_out(5.0), 1.0, "before the step");
+        assert_eq!(step_out(6.0), 0.0, "at the step");
+        assert_eq!(step_out(7.0), 0.0, "after the step");
+        // Negative durations are the same instant step at the start;
+        // the nominal end (start + dur) is ignored.
+        assert_eq!(fade_gain_at(1.0, 2.0, -2.0, absent, absent), 0.0);
+        assert_eq!(fade_gain_at(2.0, 2.0, -2.0, absent, absent), 1.0);
+        assert_eq!(fade_gain_at(5.0, absent, absent, 6.0, -1.0), 1.0);
+        assert_eq!(fade_gain_at(6.0, absent, absent, 6.0, -1.0), 0.0);
+    }
+
+    #[test]
+    fn fade_gain_at_nonfinite_windows_are_ignored() {
+        let absent = (f64::NAN, f64::NAN);
+        // Every non-finite start/duration pairing disables that window
+        // (factor 1) -- notably a non-finite duration is NOT a step.
+        let invalid = [
+            (f64::NAN, 2.0),
+            (1.0, f64::NAN),
+            (1.0, f64::INFINITY),
+            (1.0, f64::NEG_INFINITY),
+            (f64::INFINITY, 2.0),
+            (f64::NEG_INFINITY, 2.0),
+        ];
+        for (start, dur) in invalid {
+            for t in [0.0, 1.0, 2.0, 50.0] {
+                assert_eq!(
+                    fade_gain_at(t, start, dur, absent.0, absent.1),
+                    1.0,
+                    "ignored fade-in ({start}, {dur}) at {t}"
+                );
+                assert_eq!(
+                    fade_gain_at(t, absent.0, absent.1, start, dur),
+                    1.0,
+                    "ignored fade-out ({start}, {dur}) at {t}"
+                );
+            }
+        }
+        // Ignoring one window leaves the other fully in force.
+        assert_eq!(fade_gain_at(2.0, f64::NAN, 2.0, 5.0, 2.0), 1.0);
+        assert_eq!(fade_gain_at(6.0, f64::NAN, 2.0, 5.0, 2.0), 0.5);
+        assert_eq!(fade_gain_at(2.0, 1.0, 2.0, f64::NAN, 2.0), 0.5);
+        assert_eq!(fade_gain_at(6.0, 1.0, 2.0, f64::NAN, 2.0), 1.0);
+    }
+
+    #[test]
+    fn fade_gain_at_nonfinite_time() {
+        let absent = f64::NAN;
+        // NaN time: silenced when a valid window exists, unaffected
+        // (unity) when no window is valid.
+        assert_eq!(fade_gain_at(f64::NAN, 1.0, 2.0, 5.0, 2.0), 0.0);
+        assert_eq!(fade_gain_at(f64::NAN, 1.0, 2.0, absent, absent), 0.0);
+        assert_eq!(fade_gain_at(f64::NAN, absent, absent, absent, absent), 1.0);
+        // Infinities follow the ordinary comparisons.
+        assert_eq!(
+            fade_gain_at(f64::INFINITY, 1.0, 2.0, 5.0, 2.0),
+            0.0,
+            "after fade-out"
+        );
+        assert_eq!(
+            fade_gain_at(f64::INFINITY, 1.0, 2.0, absent, absent),
+            1.0,
+            "after fade-in"
+        );
+        assert_eq!(
+            fade_gain_at(f64::NEG_INFINITY, 1.0, 2.0, 5.0, 2.0),
+            0.0,
+            "before fade-in"
+        );
+        assert_eq!(
+            fade_gain_at(f64::NEG_INFINITY, absent, absent, 5.0, 2.0),
+            1.0,
+            "before fade-out"
+        );
+    }
+
+    #[test]
+    fn fade_gains_for_block_table() {
+        let absent = f64::NAN;
+        // Rate 0 -> unity block, whatever the windows/start say.
+        assert_eq!(
+            fade_gains_for_block(0.0, 0, 4, 0.0, 2.0, 5.0, 2.0),
+            vec![1.0, 1.0, 1.0, 1.0],
+            "zero rate"
+        );
+        assert_eq!(
+            fade_gains_for_block(f64::NAN, 0, 2, 0.0, 2.0, 5.0, 2.0),
+            vec![1.0, 1.0],
+            "zero rate wins over NaN start"
+        );
+        // Empty block is empty at any rate.
+        assert_eq!(
+            fade_gains_for_block(0.0, 48_000, 0, 0.0, 2.0, 5.0, 2.0),
+            Vec::<f32>::new()
+        );
+        assert_eq!(
+            fade_gains_for_block(0.0, 0, 0, 0.0, 2.0, 5.0, 2.0),
+            Vec::<f32>::new()
+        );
+        // 2 Hz block (0.5 s steps) starting at the fade-in start edge.
+        assert_eq!(
+            fade_gains_for_block(1.0, 2, 5, 1.0, 2.0, absent, absent),
+            vec![0.0, 0.25, 0.5, 0.75, 1.0],
+            "fade-in ramp"
+        );
+        // Same spacing across the fade-out.
+        assert_eq!(
+            fade_gains_for_block(5.0, 2, 5, absent, absent, 5.0, 2.0),
+            vec![1.0, 0.75, 0.5, 0.25, 0.0],
+            "fade-out ramp"
+        );
+        // NaN start propagates per-sample (documented time_sec rule).
+        assert_eq!(
+            fade_gains_for_block(f64::NAN, 48_000, 2, 1.0, 2.0, absent, absent),
+            vec![0.0, 0.0],
+            "NaN start with a valid window"
+        );
+        assert_eq!(
+            fade_gains_for_block(f64::NAN, 48_000, 2, absent, absent, absent, absent),
+            vec![1.0, 1.0],
+            "NaN start with no valid window"
+        );
     }
 
     #[test]

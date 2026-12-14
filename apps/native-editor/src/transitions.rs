@@ -20,6 +20,13 @@
 //! [`transition_for_pair`] resolves the single transition governing a
 //! cut (exact pair first, then edge fallback).
 //!
+//! Transition handle geometry (T1783): [`transition_handles`] /
+//! [`TransitionHandles`] / [`handles_fit`] are pure data for a
+//! transition centred on a cut — how much handle exists on each side
+//! of the cut inside the neighbouring clips, and the duration that
+//! geometry allows. No timeline handles are drawn or dragged here;
+//! rendering/interaction stays with the timeline caller.
+//!
 //! Per-kind defaults (T872): [`TRANSITION_KIND_INFOS`] gives every
 //! [`TransitionKind`] its own display name (the [`TransitionKind::label`]
 //! strings), default duration and `[min, max]` duration range — all
@@ -1678,6 +1685,155 @@ pub fn transition_for_pair(
     transition_for_clip(clip_a_id, transitions, TransitionEdge::Out, f64::NAN).or_else(|| {
         transition_for_clip(clip_b_id, transitions, TransitionEdge::In, f64::NAN)
     })
+}
+
+// ---------------------------------------------------------------------------
+// Transition handle geometry (T1783)
+// ---------------------------------------------------------------------------
+
+/// Available transition handles on both sides of one cut, in seconds:
+/// how far a transition centred on the cut may extend into the
+/// previous clip (`before_sec`, from the cut back to the previous
+/// clip's start) and into the next clip (`after_sec`, from the cut
+/// forward to the next clip's end) — see [`transition_handles`].
+///
+/// Pure data: nothing here is drawn or dragged on a timeline. A side
+/// whose neighbour span is unknown is *unbounded* and reads as
+/// `f64::INFINITY` (never `0.0`, which would wrongly say "no room"):
+/// a finite handle says exactly how far the transition may reach on
+/// that side before it would spill past the neighbour clip's outer
+/// edge. Fields are plain values produced by [`transition_handles`];
+/// they may also be built by hand, and [`handles_fit`] checks any
+/// values safely (see there).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TransitionHandles {
+    /// Handle before the cut, in seconds: `cut - prev_start`, clamped
+    /// to `>= 0.0`, or `f64::INFINITY` when the previous span (or the
+    /// cut itself) is missing/non-finite and so imposes no limit.
+    pub before_sec: f64,
+    /// Handle after the cut, in seconds: `next_end - cut`, clamped to
+    /// `>= 0.0`, or `f64::INFINITY` when the next span (or the cut
+    /// itself) is missing/non-finite and so imposes no limit.
+    pub after_sec: f64,
+    /// `duration_sec` as clamped by this geometry (see
+    /// [`transition_handles`]): always finite and `>= 0.0` for values
+    /// produced there. [`handles_fit`] recomputes the fit from
+    /// `before_sec`/`after_sec` and ignores this field, so a different
+    /// duration can be checked against the same handles.
+    pub clamped_duration_sec: f64,
+}
+
+/// Transition handle geometry at one cut (T1783): the handles a
+/// transition *centred on the cut* — spanning
+/// `[cut - duration/2, cut + duration/2]` — has inside its two
+/// neighbouring clips, plus the duration that geometry allows.
+///
+/// `prev_clip_span` / `next_clip_span` are each clip's timeline
+/// `(start_sec, end_sec)` span, or `None` when that neighbour is
+/// unknown. The available handles need only the outer bounds:
+///
+/// - before: `cut_time_sec - prev_start` (previous clip's start);
+/// - after: `next_end - cut_time_sec` (next clip's end);
+///
+/// each clamped to `>= 0.0` (a previous clip starting after the cut,
+/// or a next clip ending before it, leaves no handle on that side).
+/// Only those outer bounds are consulted — the inner bounds
+/// (`prev_end` / `next_start`) do not shorten a handle when the clips
+/// gap or overlap at the cut. `clamped_duration_sec` is then
+/// `min(duration_sec, 2 * before, 2 * after)`: the whole centred
+/// span must fit, so each side contributes twice its handle.
+///
+/// Missing spans are *unbounded on that side*: with no previous span
+/// `before_sec` is `f64::INFINITY` and only the after side limits the
+/// duration (`min(duration, 2 * after)`); with neither span the
+/// requested duration passes through untouched. A zero-length
+/// neighbour at the cut is not missing — it yields a `0.0` handle on
+/// that side and clamps the duration to `0.0`.
+///
+/// Sanitising (all inputs): a span counts as missing when either
+/// bound is non-finite (the span is treated whole — a corrupt end
+/// makes its start untrustworthy too); a non-finite `cut_time_sec`
+/// makes *both* handles unbounded, since neither outer bound can be
+/// measured from an unknown cut; a non-finite or `<= 0.0`
+/// `duration_sec` reads as "no transition" (`0.0`, missing-duration
+/// included — unlike [`effective_transition_duration_sec`]'s stored
+/// durations this is caller-computed geometry, so nothing is silently
+/// substituted). Finite values are otherwise used as given, even
+/// negative timeline positions: only the resulting handles and the
+/// clamped duration are floored at `0.0`.
+///
+/// This is geometry only: no panel clamp ([`clamp_duration_sec`] /
+/// [`clamp_transition_duration`]) and no half-clip cap
+/// ([`effective_transition_duration_sec`]) is applied — pass an
+/// already-sanitised duration in. For handles built by this function
+/// the result is well-defined throughout: `before_sec`/`after_sec`
+/// are each finite `>= 0.0` or `+INFINITY`, and
+/// `clamped_duration_sec` is always finite `>= 0.0` (the difference
+/// of two finite inputs can only overflow to `±INFINITY`, which the
+/// `>= 0.0` floor or the `min` absorbs). Pure. No timeline handles are
+/// created — callers render/drag from these numbers themselves.
+pub fn transition_handles(
+    cut_time_sec: f64,
+    duration_sec: f64,
+    prev_clip_span: Option<(f64, f64)>,
+    next_clip_span: Option<(f64, f64)>,
+) -> TransitionHandles {
+    // A span with any non-finite bound is missing whole; a non-finite
+    // cut has no measurable distance to either outer bound.
+    let prev_span = prev_clip_span.filter(|span| span.0.is_finite() && span.1.is_finite());
+    let next_span = next_clip_span.filter(|span| span.0.is_finite() && span.1.is_finite());
+    let cut_sec = if cut_time_sec.is_finite() {
+        Some(cut_time_sec)
+    } else {
+        None
+    };
+    let requested_sec = if duration_sec.is_finite() && duration_sec > 0.0 {
+        duration_sec
+    } else {
+        0.0
+    };
+
+    let before_sec = match (cut_sec, prev_span) {
+        (Some(cut), Some((prev_start, _))) => (cut - prev_start).max(0.0),
+        _ => f64::INFINITY,
+    };
+    let after_sec = match (cut_sec, next_span) {
+        (Some(cut), Some((_, next_end))) => (next_end - cut).max(0.0),
+        _ => f64::INFINITY,
+    };
+    // 2.0 * INFINITY == INFINITY, so an unbounded side never limits.
+    let clamped_duration_sec = requested_sec
+        .min(2.0 * before_sec)
+        .min(2.0 * after_sec);
+
+    TransitionHandles {
+        before_sec,
+        after_sec,
+        clamped_duration_sec,
+    }
+}
+
+/// Whether a centred transition of `duration_sec` fits inside
+/// `handles` (T1783): its half-duration must fit on each side —
+/// `duration_sec <= 2 * before_sec` and `<= 2 * after_sec`
+/// (equivalently `duration_sec / 2 <=` each handle). This recomputes
+/// from the two handle fields and ignores
+/// [`TransitionHandles::clamped_duration_sec`], so any duration —
+/// not just the one the handles were built with — can be checked
+/// against the same cut geometry.
+///
+/// `duration_sec` must be finite and `>= 0.0`; negative or
+/// non-finite durations never fit (not even `+INFINITY` against
+/// unbounded `f64::INFINITY` handles). A `0.0` duration ("no
+/// transition") fits any well-formed handles. Handles are otherwise
+/// taken as given: a hand-built negative or NaN handle fits nothing
+/// (the comparisons fail), and an `f64::INFINITY` handle admits every
+/// finite duration on that side. Pure.
+pub fn handles_fit(handles: &TransitionHandles, duration_sec: f64) -> bool {
+    duration_sec.is_finite()
+        && duration_sec >= 0.0
+        && duration_sec <= 2.0 * handles.before_sec
+        && duration_sec <= 2.0 * handles.after_sec
 }
 
 /// Per-cut transition state for one track: a transition per cut index
@@ -3834,6 +3990,324 @@ mod tests {
             pair_transition_windows(0.0, 10.0, 10.0, 3.0, f64::NAN),
             ((9.0, 10.0), (10.0, 11.0))
         );
+    }
+
+    #[test]
+    fn transition_handles_table_symmetric_asymmetric_missing_and_zero() {
+        // (name, cut, duration, prev span, next span, expected)
+        // All values are exact binary fractions, so == is exact.
+        let inf = f64::INFINITY;
+        let cases: [(
+            &str,
+            f64,
+            f64,
+            Option<(f64, f64)>,
+            Option<(f64, f64)>,
+            TransitionHandles,
+        ); 19] = [
+            // Symmetric neighbours, centred duration fits untouched.
+            (
+                "symmetric_fits",
+                10.0,
+                2.0,
+                Some((0.0, 10.0)),
+                Some((10.0, 20.0)),
+                TransitionHandles {
+                    before_sec: 10.0,
+                    after_sec: 10.0,
+                    clamped_duration_sec: 2.0,
+                },
+            ),
+            // Symmetric neighbours, duration clamped to 2 * handle.
+            (
+                "symmetric_clamped",
+                10.0,
+                30.0,
+                Some((0.0, 10.0)),
+                Some((10.0, 20.0)),
+                TransitionHandles {
+                    before_sec: 10.0,
+                    after_sec: 10.0,
+                    clamped_duration_sec: 20.0,
+                },
+            ),
+            // Asymmetric: short previous clip, duration exactly 2 * before.
+            (
+                "asymmetric_prev_exact_fit",
+                10.0,
+                4.0,
+                Some((8.0, 10.0)),
+                Some((10.0, 20.0)),
+                TransitionHandles {
+                    before_sec: 2.0,
+                    after_sec: 10.0,
+                    clamped_duration_sec: 4.0,
+                },
+            ),
+            // Asymmetric: short previous clip limits the duration.
+            (
+                "asymmetric_prev_limits",
+                10.0,
+                6.0,
+                Some((8.0, 10.0)),
+                Some((10.0, 20.0)),
+                TransitionHandles {
+                    before_sec: 2.0,
+                    after_sec: 10.0,
+                    clamped_duration_sec: 4.0,
+                },
+            ),
+            // Asymmetric: short next clip limits the duration.
+            (
+                "asymmetric_next_limits",
+                10.0,
+                6.0,
+                Some((0.0, 10.0)),
+                Some((10.0, 12.0)),
+                TransitionHandles {
+                    before_sec: 10.0,
+                    after_sec: 2.0,
+                    clamped_duration_sec: 4.0,
+                },
+            ),
+            // Missing spans: unbounded on that side, duration untouched.
+            (
+                "both_spans_missing",
+                10.0,
+                2.0,
+                None,
+                None,
+                TransitionHandles {
+                    before_sec: inf,
+                    after_sec: inf,
+                    clamped_duration_sec: 2.0,
+                },
+            ),
+            (
+                "prev_missing_only_next_limits",
+                10.0,
+                6.0,
+                None,
+                Some((10.0, 12.0)),
+                TransitionHandles {
+                    before_sec: inf,
+                    after_sec: 2.0,
+                    clamped_duration_sec: 4.0,
+                },
+            ),
+            (
+                "next_missing_only_prev_limits",
+                10.0,
+                6.0,
+                Some((9.0, 10.0)),
+                None,
+                TransitionHandles {
+                    before_sec: 1.0,
+                    after_sec: inf,
+                    clamped_duration_sec: 2.0,
+                },
+            ),
+            // A span with any non-finite bound is missing whole (even
+            // though only one bound feeds each handle).
+            (
+                "non_finite_spans_treated_missing",
+                10.0,
+                2.0,
+                Some((f64::NAN, 10.0)),
+                Some((10.0, inf)),
+                TransitionHandles {
+                    before_sec: inf,
+                    after_sec: inf,
+                    clamped_duration_sec: 2.0,
+                },
+            ),
+            // A non-finite cut measures to neither outer bound.
+            (
+                "non_finite_cut_unbounded_both_sides",
+                f64::NAN,
+                2.0,
+                Some((0.0, 10.0)),
+                Some((10.0, 20.0)),
+                TransitionHandles {
+                    before_sec: inf,
+                    after_sec: inf,
+                    clamped_duration_sec: 2.0,
+                },
+            ),
+            (
+                "infinite_cut_unbounded_both_sides",
+                inf,
+                2.0,
+                Some((0.0, 10.0)),
+                Some((10.0, 20.0)),
+                TransitionHandles {
+                    before_sec: inf,
+                    after_sec: inf,
+                    clamped_duration_sec: 2.0,
+                },
+            ),
+            // Non-finite / negative duration: no transition, handles kept.
+            (
+                "non_finite_duration_clamps_to_zero",
+                10.0,
+                f64::NAN,
+                Some((0.0, 10.0)),
+                Some((10.0, 20.0)),
+                TransitionHandles {
+                    before_sec: 10.0,
+                    after_sec: 10.0,
+                    clamped_duration_sec: 0.0,
+                },
+            ),
+            (
+                "negative_duration_clamps_to_zero",
+                10.0,
+                -2.0,
+                Some((0.0, 10.0)),
+                Some((10.0, 20.0)),
+                TransitionHandles {
+                    before_sec: 10.0,
+                    after_sec: 10.0,
+                    clamped_duration_sec: 0.0,
+                },
+            ),
+            (
+                "zero_duration_stays_zero",
+                10.0,
+                0.0,
+                Some((0.0, 10.0)),
+                Some((10.0, 20.0)),
+                TransitionHandles {
+                    before_sec: 10.0,
+                    after_sec: 10.0,
+                    clamped_duration_sec: 0.0,
+                },
+            ),
+            // Zero-length clips at the cut: a real 0.0 handle (present
+            // span), not the unbounded missing-span case.
+            (
+                "both_clips_zero_length_at_cut",
+                10.0,
+                2.0,
+                Some((10.0, 10.0)),
+                Some((10.0, 10.0)),
+                TransitionHandles {
+                    before_sec: 0.0,
+                    after_sec: 0.0,
+                    clamped_duration_sec: 0.0,
+                },
+            ),
+            (
+                "prev_zero_length_only",
+                10.0,
+                2.0,
+                Some((10.0, 10.0)),
+                Some((10.0, 20.0)),
+                TransitionHandles {
+                    before_sec: 0.0,
+                    after_sec: 10.0,
+                    clamped_duration_sec: 0.0,
+                },
+            ),
+            (
+                "next_zero_length_only",
+                10.0,
+                2.0,
+                Some((0.0, 10.0)),
+                Some((10.0, 10.0)),
+                TransitionHandles {
+                    before_sec: 10.0,
+                    after_sec: 0.0,
+                    clamped_duration_sec: 0.0,
+                },
+            ),
+            // Handles floor at 0.0 when the outer bound lies past the cut.
+            (
+                "outer_bounds_past_cut_clamp_handles_to_zero",
+                10.0,
+                2.0,
+                Some((12.0, 20.0)),
+                Some((0.0, 8.0)),
+                TransitionHandles {
+                    before_sec: 0.0,
+                    after_sec: 0.0,
+                    clamped_duration_sec: 0.0,
+                },
+            ),
+            // Only the outer bounds are consulted: a gap at the cut
+            // does not shorten either handle.
+            (
+                "gap_uses_outer_bounds_only",
+                10.0,
+                2.0,
+                Some((0.0, 8.0)),
+                Some((12.0, 20.0)),
+                TransitionHandles {
+                    before_sec: 10.0,
+                    after_sec: 10.0,
+                    clamped_duration_sec: 2.0,
+                },
+            ),
+        ];
+        for (name, cut, duration, prev, next, expected) in cases {
+            let got = transition_handles(cut, duration, prev, next);
+            assert_eq!(got, expected, "{name}");
+            // The clamped duration always fits its own handles.
+            assert!(
+                handles_fit(&got, got.clamped_duration_sec),
+                "{name}: clamped duration {} must fit {got:?}",
+                got.clamped_duration_sec
+            );
+        }
+    }
+
+    #[test]
+    fn handles_fit_checks_half_duration_against_both_sides() {
+        // Handles 2s / 3s: durations up to 4s fit, anything past the
+        // tighter side does not; 0 ("no transition") always fits.
+        let tight = transition_handles(10.0, 99.0, Some((8.0, 10.0)), Some((10.0, 13.0)));
+        assert_eq!(
+            tight,
+            TransitionHandles {
+                before_sec: 2.0,
+                after_sec: 3.0,
+                clamped_duration_sec: 4.0,
+            }
+        );
+        assert!(handles_fit(&tight, 0.0));
+        assert!(handles_fit(&tight, 4.0)); // exactly 2 * before
+        assert!(!handles_fit(&tight, 5.0));
+        assert!(!handles_fit(&tight, 6.0)); // fits after alone, not before
+        assert!(!handles_fit(&tight, -1.0));
+        assert!(!handles_fit(&tight, f64::NAN));
+        assert!(!handles_fit(&tight, f64::INFINITY));
+
+        // Unbounded (both spans missing): any finite duration fits,
+        // a non-finite one never does.
+        let unbounded = transition_handles(10.0, 2.0, None, None);
+        assert!(handles_fit(&unbounded, 1_000_000.0));
+        assert!(!handles_fit(&unbounded, f64::INFINITY));
+        assert!(!handles_fit(&unbounded, f64::NAN));
+
+        // Zero handles (zero-length clips at the cut): only 0 fits.
+        let zero = transition_handles(
+            10.0,
+            2.0,
+            Some((10.0, 10.0)),
+            Some((10.0, 10.0)),
+        );
+        assert!(handles_fit(&zero, 0.0));
+        assert!(!handles_fit(&zero, 0.5));
+
+        // The fit is recomputed from before/after, ignoring the
+        // clamped_duration_sec the handles were built with.
+        let manual = TransitionHandles {
+            before_sec: 2.0,
+            after_sec: 2.0,
+            clamped_duration_sec: 0.0,
+        };
+        assert!(handles_fit(&manual, 4.0));
+        assert!(!handles_fit(&manual, 5.0));
     }
 
     #[test]

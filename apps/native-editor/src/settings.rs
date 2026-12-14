@@ -1011,6 +1011,125 @@ impl Settings {
     }
 }
 
+/// Maximum characters kept from an underlying serde error detail by
+/// the lenient JSON import/export helpers below, so a malformed (or
+/// huge) input cannot produce an unbounded error string. The
+/// helpers prefix the truncated detail with a short label naming the
+/// failure (see [`settings_from_json_lenient`]).
+const SETTINGS_JSON_ERROR_MAX_CHARS: usize = 200;
+
+/// Truncate a serde error detail to
+/// [`SETTINGS_JSON_ERROR_MAX_CHARS`] chars (char-boundary safe).
+fn truncate_settings_json_error(message: &str) -> String {
+    message.chars().take(SETTINGS_JSON_ERROR_MAX_CHARS).collect()
+}
+
+/// Serialize `settings` as pretty JSON (the pure export counterpart
+/// of [`Settings::save_to_path`]'s serialization).
+///
+/// Pure: no I/O and no saving — callers write the returned string
+/// themselves when they want it persisted. The value is serialized
+/// as-is (exactly like `save_to_path`); call
+/// [`Settings::sanitize_all`] first if the in-memory value may hold
+/// unsanitized direct assignments.
+pub fn settings_to_json_pretty(settings: &Settings) -> Result<String, String> {
+    serde_json::to_string_pretty(settings).map_err(|err| err.to_string())
+}
+
+/// Parse settings from JSON text leniently: missing fields take
+/// their per-field defaults and unknown fields are ignored.
+///
+/// `Settings` carries no `deny_unknown_fields` attribute, so serde's
+/// default already ignores unknown keys; this helper only adds the
+/// object-shape requirement, the [`serde_json::Value`] round-trip,
+/// and sanitizing on top. A known field with a wrong JSON type is
+/// still an `Err` — lenient covers absent/unknown keys, not lossy
+/// type coercion. Malformed JSON and type mismatches yield an error
+/// naming the parse failure with the serde detail truncated to
+/// [`SETTINGS_JSON_ERROR_MAX_CHARS`] chars; a well-formed non-object
+/// top level (`[]`, `"x"`, `null`, …) yields exactly
+/// `"settings JSON must be an object"`. The parsed value is run
+/// through [`Settings::sanitize_all`] before being returned.
+///
+/// This import does **not** save: it is pure parsing with no file
+/// I/O. The caller persists the result (e.g. via
+/// [`Settings::save`] / [`Settings::save_to_path`]) if desired.
+pub fn settings_from_json_lenient(text: &str) -> Result<Settings, String> {
+    let object = parse_settings_json_object(text)?;
+    settings_from_json_value(serde_json::Value::Object(object))
+}
+
+/// Shallow-merge a settings JSON patch over `base`: every key in
+/// `patch_text`'s top-level object replaces the same key in `base`
+/// (nested values are replaced wholesale, not merged recursively),
+/// and keys absent from the patch keep their `base` values.
+///
+/// Implemented as `to_value(base)`, inserting each patch entry into
+/// the resulting object, then deserializing via
+/// [`serde_json::from_value`] with [`Settings::sanitize_all`]
+/// applied — so unknown patch keys are ignored (see
+/// [`settings_from_json_lenient`]) and patched values are clamped /
+/// normalized like a fresh import. Errors are the same as
+/// [`settings_from_json_lenient`]'s (malformed patch JSON, a
+/// non-object patch, or a wrongly-typed known field). `base` is not
+/// mutated.
+///
+/// Pure: like [`settings_from_json_lenient`], merging does **not**
+/// save — the caller persists the returned settings if desired.
+pub fn merge_settings_json(base: &Settings, patch_text: &str) -> Result<Settings, String> {
+    let patch = parse_settings_json_object(patch_text)?;
+    let base_value = serde_json::to_value(base).map_err(|err| {
+        format!(
+            "failed to serialize settings: {}",
+            truncate_settings_json_error(&err.to_string())
+        )
+    })?;
+    let mut merged = match base_value {
+        serde_json::Value::Object(map) => map,
+        _ => return Err("settings JSON must be an object".to_string()),
+    };
+    for (key, value) in patch {
+        merged.insert(key, value);
+    }
+    settings_from_json_value(serde_json::Value::Object(merged))
+}
+
+/// Parse `text` as a JSON object for the lenient settings helpers:
+/// malformed JSON is an `Err` naming the serde parse failure (detail
+/// truncated to [`SETTINGS_JSON_ERROR_MAX_CHARS`] chars), and any
+/// well-formed non-object top level is exactly
+/// `"settings JSON must be an object"`.
+fn parse_settings_json_object(
+    text: &str,
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    let value: serde_json::Value = serde_json::from_str(text).map_err(|err| {
+        format!(
+            "invalid settings JSON: {}",
+            truncate_settings_json_error(&err.to_string())
+        )
+    })?;
+    match value {
+        serde_json::Value::Object(map) => Ok(map),
+        _ => Err("settings JSON must be an object".to_string()),
+    }
+}
+
+/// Deserialize settings from an already-parsed JSON object value and
+/// sanitize the result (the shared tail of
+/// [`settings_from_json_lenient`] / [`merge_settings_json`]). A
+/// wrongly-typed known field is an `Err` naming the serde failure
+/// (detail truncated like [`parse_settings_json_object`]'s).
+fn settings_from_json_value(value: serde_json::Value) -> Result<Settings, String> {
+    let mut settings: Settings = serde_json::from_value(value).map_err(|err| {
+        format!(
+            "invalid settings JSON: {}",
+            truncate_settings_json_error(&err.to_string())
+        )
+    })?;
+    settings.sanitize_all();
+    Ok(settings)
+}
+
 /// Trim an optional string preference: `None` or blank/whitespace-only
 /// -> `None`, otherwise the trimmed value.
 fn trimmed_option(value: Option<&str>) -> Option<String> {
@@ -4309,5 +4428,139 @@ mod tests {
         assert_eq!(loaded.default_audio_channels, None);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_json_pretty_roundtrips_through_lenient_import() {
+        let mut expected = Settings::default();
+        expected.language = "fr".to_string();
+        expected.theme_dark = false;
+        expected.theme_auto = true;
+        expected.set_export_quality(95);
+        expected.set_autosave_interval_sec(600);
+        expected.set_last_export_dir(Some("  /tmp/exports  "));
+        expected.set_render_cache_enabled(false);
+
+        let text = settings_to_json_pretty(&expected).expect("settings serialize pretty");
+        // Pretty, not compact: keys sit on their own indented lines.
+        assert!(text.contains("\"language\": \"fr\""), "json: {text}");
+        assert!(text.contains('\n'), "pretty JSON is multiline: {text}");
+
+        let parsed =
+            settings_from_json_lenient(&text).expect("pretty JSON parses back leniently");
+        assert_eq!(parsed, expected);
+    }
+
+    #[test]
+    fn settings_from_json_lenient_ignores_unknown_keys_and_sanitizes() {
+        // Unknown keys (of any shape) are ignored — `Settings` has no
+        // `deny_unknown_fields` — while known values are parsed and
+        // sanitized (`sanitize_all` applied on import).
+        let parsed = settings_from_json_lenient(
+            r#"{
+                "language": "fr",
+                "theme_dark": false,
+                "future_unknown_key": {"nested": [1, 2, 3]},
+                "another_unknown": 123,
+                "last_export_dir": "  /tmp/exports  ",
+                "default_audio_channels": "bogus",
+                "export_quality": 999
+            }"#,
+        )
+        .expect("unknown keys are ignored leniently");
+        assert_eq!(parsed.language, "fr");
+        assert!(!parsed.theme_dark);
+        // Missing fields take their per-field defaults.
+        assert_eq!(parsed.export_format, DEFAULT_EXPORT_FORMAT);
+        assert_eq!(parsed.autosave_interval_sec, DEFAULT_AUTOSAVE_INTERVAL_SEC);
+        // sanitize_all ran: padding trimmed, unknown preset -> None,
+        // out-of-range quality clamped.
+        assert_eq!(parsed.last_export_dir.as_deref(), Some("/tmp/exports"));
+        assert_eq!(parsed.default_audio_channels, None);
+        assert_eq!(parsed.export_quality, MAX_EXPORT_QUALITY);
+    }
+
+    #[test]
+    fn settings_from_json_lenient_rejects_non_object_top_level() {
+        for json in [r#"[]"#, r#""settings""#, "42", "null", "true"] {
+            assert_eq!(
+                settings_from_json_lenient(json).unwrap_err(),
+                "settings JSON must be an object",
+                "json: {json}"
+            );
+        }
+        // The merge patch has the same object requirement.
+        let base = Settings::default();
+        assert_eq!(
+            merge_settings_json(&base, "[]").unwrap_err(),
+            "settings JSON must be an object"
+        );
+    }
+
+    #[test]
+    fn settings_from_json_lenient_rejects_malformed_json() {
+        for json in ["", "{", "not json", r#"{"language":}"#] {
+            let err = settings_from_json_lenient(json).unwrap_err();
+            assert!(
+                err.starts_with("invalid settings JSON: "),
+                "json {json:?} err: {err}"
+            );
+            // The serde detail is truncated to 200 chars after the label.
+            assert!(
+                err.chars().count() <= "invalid settings JSON: ".len() + 200,
+                "json {json:?} err too long: {err}"
+            );
+        }
+        // A known field with the wrong type is still an error
+        // (lenient covers unknown/missing keys, not type coercion),
+        // as is a malformed merge patch.
+        let err = settings_from_json_lenient(r#"{"language": 123}"#).unwrap_err();
+        assert!(
+            err.starts_with("invalid settings JSON: "),
+            "type-mismatch err: {err}"
+        );
+        let base = Settings::default();
+        assert!(
+            merge_settings_json(&base, "{")
+                .unwrap_err()
+                .starts_with("invalid settings JSON: ")
+        );
+    }
+
+    #[test]
+    fn merge_settings_json_overrides_patch_keys_and_preserves_base() {
+        let mut base = Settings::default();
+        base.language = "fr".to_string();
+        base.theme_dark = false;
+        base.set_export_format("mkv");
+        base.set_autosave_interval_sec(600);
+        base.set_export_quality(42);
+
+        let merged = merge_settings_json(
+            &base,
+            r#"{
+                "theme_dark": true,
+                "export_quality": 10,
+                "last_export_dir": "  /tmp/patched  ",
+                "unknown_patch_key": "ignored"
+            }"#,
+        )
+        .expect("shallow merge applies leniently");
+
+        // Patch keys replace base keys (and are sanitized on the way in).
+        assert!(merged.theme_dark);
+        assert_eq!(merged.export_quality, 10);
+        assert_eq!(merged.last_export_dir.as_deref(), Some("/tmp/patched"));
+        // Keys absent from the patch keep their base values.
+        assert_eq!(merged.language, "fr");
+        assert_eq!(merged.export_format, "mkv");
+        assert_eq!(merged.autosave_interval_sec, 600);
+        // The base value is untouched (merge is pure borrowing input).
+        assert!(!base.theme_dark);
+        assert_eq!(base.export_quality, 42);
+
+        // An empty patch object preserves the whole base.
+        let unchanged = merge_settings_json(&base, "{}").expect("empty patch merges");
+        assert_eq!(unchanged, base);
     }
 }

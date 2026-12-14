@@ -1685,6 +1685,42 @@ pub fn visible_shape_clips(
         .collect()
 }
 
+/// The clips visible at `time_sec`, in slice order (paint order).
+///
+/// At-time spelling of [`visible_shape_clips`]: delegates to it so
+/// the span test is exactly `ShapeOverlayClip::is_visible_at`'s —
+/// half-open `start <= t < start + duration` (visible at the start,
+/// gone at the exact end), as used by the painter
+/// (`render_shape_overlay`). A non-finite `time_sec` yields an
+/// empty vec (each clip's `is_visible_at` rejects it). Pure.
+pub fn shape_clips_at_time<'a>(
+    clips: &'a [ShapeOverlayClip],
+    time_sec: f64,
+) -> Vec<&'a ShapeOverlayClip> {
+    visible_shape_clips(clips, time_sec)
+}
+
+/// The topmost clip visible at `time_sec`, or `None`.
+///
+/// "Topmost" follows the vec z-order used by the painter and the
+/// T1306 z-order ops: `render_shape_overlay` paints
+/// [`visible_shape_clips`] sequentially in slice order, so later
+/// clips paint over earlier ones and the front is the last entry
+/// (see [`bring_to_front`]). This therefore returns the last
+/// visible clip in vec order — the visible one with the highest
+/// index — reusing `ShapeOverlayClip::is_visible_at`'s exact
+/// half-open span test. A non-finite `time_sec` yields `None`.
+/// Pure.
+pub fn topmost_shape_at_time<'a>(
+    clips: &'a [ShapeOverlayClip],
+    time_sec: f64,
+) -> Option<&'a ShapeOverlayClip> {
+    clips
+        .iter()
+        .rev()
+        .find(|clip| clip.is_visible_at(time_sec))
+}
+
 /// Stroke width to paint with: the clip's width when finite and
 /// positive, else core's [`DEFAULT_STROKE_WIDTH`] (so a `line` never
 /// gets a zero/invisible or non-finite stroke from crafted data).
@@ -3061,6 +3097,66 @@ mod tests {
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0].id, "s1");
         assert!(visible_shape_clips(&clips, f64::NAN).is_empty());
+    }
+
+    #[test]
+    fn shape_clips_at_time_boundaries_topmost_and_sanitize() {
+        // `back` spans [2, 5), `front` spans [3, 6) (half-open, as in
+        // `overlay_visibility_is_half_open_like_text_clips`).
+        let mut back = overlay_clip(ShapeKind::Rect, [0.0, 0.0, 1.0, 1.0]);
+        back.id = "back".to_string();
+        let mut front = back.clone();
+        front.id = "front".to_string();
+        front.start_sec = 3.0;
+        let clips = vec![back, front];
+
+        let ids_at = |time_sec: f64| -> Vec<String> {
+            shape_clips_at_time(&clips, time_sec)
+                .iter()
+                .map(|clip| clip.id.clone())
+                .collect()
+        };
+        let owned = |ids: &[&str]| -> Vec<String> {
+            ids.iter().map(|id| id.to_string()).collect()
+        };
+
+        // Start inclusive, exact end exclusive (painter semantics),
+        // slice order preserved.
+        assert_eq!(ids_at(1.999), owned(&[]), "before start");
+        assert_eq!(ids_at(2.0), owned(&["back"]), "visible at start");
+        assert_eq!(ids_at(2.5), owned(&["back"]));
+        assert_eq!(ids_at(3.0), owned(&["back", "front"]), "overlap, in order");
+        assert_eq!(ids_at(5.0), owned(&["front"]), "back gone at exact end");
+        assert_eq!(ids_at(4.999), owned(&["back", "front"]));
+        assert_eq!(ids_at(6.0), owned(&[]), "front gone at exact end");
+
+        // Same span test as `visible_shape_clips`.
+        let via_visible: Vec<String> = visible_shape_clips(&clips, 3.0)
+            .iter()
+            .map(|clip| clip.id.clone())
+            .collect();
+        assert_eq!(ids_at(3.0), via_visible);
+
+        // Topmost = last visible in vec order (front of the z-order);
+        // a not-yet-visible later clip is skipped.
+        assert_eq!(topmost_shape_at_time(&clips, 2.5).map(|c| c.id.as_str()), Some("back"));
+        assert_eq!(
+            topmost_shape_at_time(&clips, 3.0).map(|c| c.id.as_str()),
+            Some("front"),
+            "last in vec order wins on overlap"
+        );
+        assert_eq!(topmost_shape_at_time(&clips, 5.0).map(|c| c.id.as_str()), Some("front"));
+        assert_eq!(topmost_shape_at_time(&clips, 6.0), None);
+        assert_eq!(topmost_shape_at_time(&clips, 1.999), None);
+
+        // Empty input and non-finite times sanitize to empty / None.
+        let empty: &[ShapeOverlayClip] = &[];
+        assert!(shape_clips_at_time(empty, 2.0).is_empty());
+        assert_eq!(topmost_shape_at_time(empty, 2.0), None);
+        for bad_time in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(shape_clips_at_time(&clips, bad_time).is_empty(), "{bad_time}");
+            assert_eq!(topmost_shape_at_time(&clips, bad_time), None, "{bad_time}");
+        }
     }
 
     #[test]

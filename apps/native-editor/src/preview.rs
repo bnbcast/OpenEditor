@@ -736,6 +736,119 @@ pub fn fit_size(src: Vec2, avail: Vec2) -> Vec2 {
     Vec2::new((x as f32).min(avail.x), (y as f32).min(avail.y))
 }
 
+/// Whether `box_rect` can host a fitted/covered content rect: all
+/// edges and the centre finite, with a strictly positive size. This
+/// is the invalid-box test shared by [`fit_rect`]/[`fill_rect`] (and,
+/// via a box anchored at the origin, [`content_offset_px`]): zero-size,
+/// inverted (`max < min`), and non-finite boxes are invalid. The
+/// centre is checked too, because an extreme-but-finite box (both
+/// edges near `f32::MAX`) can overflow it to infinity.
+fn fit_box_is_valid(box_rect: Rect) -> bool {
+    let size = box_rect.size();
+    box_rect.min.x.is_finite()
+        && box_rect.min.y.is_finite()
+        && box_rect.max.x.is_finite()
+        && box_rect.max.y.is_finite()
+        && size.x.is_finite()
+        && size.y.is_finite()
+        && size.x > 0.0
+        && size.y > 0.0
+        && box_rect.center().x.is_finite()
+        && box_rect.center().y.is_finite()
+}
+
+/// Whether a content extent pair can be fitted/covered: both extents
+/// finite and strictly positive (note `NaN <= 0.0` is false, so the
+/// finiteness check is required).
+fn fit_content_is_valid(content_w: f32, content_h: f32) -> bool {
+    content_w.is_finite() && content_h.is_finite() && content_w > 0.0 && content_h > 0.0
+}
+
+/// Centred letterbox rect for `content_w`x`content_h` content inside
+/// `box_rect`: the largest rect with the content's aspect ratio that
+/// fits inside the box (upscaling allowed, via [`fit_size`]), centred
+/// on the box centre so any slack is split evenly on opposite sides.
+/// For valid inputs the result is inside `box_rect`. Pure.
+///
+/// Degenerate inputs are defined, not clamped to a guess: an invalid
+/// box (see `fit_box_is_valid`: non-finite edge/centre, or
+/// non-positive/inverted size) is returned as-is, whatever the
+/// content; with a valid box, invalid content (either extent
+/// non-finite or `<= 0.0`) yields the centred zero-size rect at the
+/// box centre. The invalid-box rule wins when both are invalid.
+pub fn fit_rect(content_w: f32, content_h: f32, box_rect: egui::Rect) -> egui::Rect {
+    if !fit_box_is_valid(box_rect) {
+        return box_rect;
+    }
+    let center = box_rect.center();
+    if !fit_content_is_valid(content_w, content_h) {
+        return Rect::from_center_size(center, Vec2::ZERO);
+    }
+    let size = fit_size(Vec2::new(content_w, content_h), box_rect.size());
+    Rect::from_center_size(center, size)
+}
+
+/// Centred cover rect for `content_w`x`content_h` content inside
+/// `box_rect`: the smallest rect with the content's aspect ratio
+/// that covers the box entirely (scale
+/// `max(box_w / content_w, box_h / content_h)`, computed in `f64`
+/// like [`fit_size`]), centred on the box centre. One axis matches
+/// the box exactly; the other meets or exceeds it. Pure.
+///
+/// Overflow is allowed and intended: on the exceeding axis the rect
+/// extends outside `box_rect`, equally on both sides, so callers
+/// must clip (e.g. via the painter/sub-rect) if paint has to stay
+/// inside the box -- use [`fit_rect`] for containment instead. Each
+/// size axis is clamped to `f32::MAX` after the `f64` computation, so
+/// extreme-but-finite ratios stay finite instead of overflowing to
+/// infinity on the cast back to `f32`.
+///
+/// Degenerate inputs follow [`fit_rect`] exactly: an invalid box is
+/// returned as-is, and invalid content in a valid box yields the
+/// centred zero-size rect at the box centre.
+pub fn fill_rect(content_w: f32, content_h: f32, box_rect: egui::Rect) -> egui::Rect {
+    if !fit_box_is_valid(box_rect) {
+        return box_rect;
+    }
+    let center = box_rect.center();
+    if !fit_content_is_valid(content_w, content_h) {
+        return Rect::from_center_size(center, Vec2::ZERO);
+    }
+    let box_size = box_rect.size();
+    let scale =
+        (box_size.x as f64 / content_w as f64).max(box_size.y as f64 / content_h as f64);
+    let width = (content_w as f64 * scale).clamp(0.0, f32::MAX as f64) as f32;
+    let height = (content_h as f64 * scale).clamp(0.0, f32::MAX as f64) as f32;
+    Rect::from_center_size(center, Vec2::new(width, height))
+}
+
+/// `(offset, size)` of the [`fit_rect`] letterboxed content for a
+/// `src_w`x`src_h` source inside a `box_w`x`box_h` box anchored at
+/// the origin: `offset` is the fitted rect's top-left corner
+/// relative to the box origin, `size` its extent. The "px" units are
+/// the same egui points as `box_w`/`box_h` (no DPI scaling), and the
+/// source dimensions are converted `u32 as f32` into [`fit_rect`].
+/// Pure; delegates to [`fit_rect`].
+///
+/// Degenerates: a zero source dimension (the only invalid content a
+/// `u32` pair can express) in a valid box yields
+/// `(box centre, Vec2::ZERO)`; an invalid box (either extent
+/// non-finite or `<= 0.0`) yields `(Vec2::ZERO, Vec2::ZERO)`, there
+/// being no box to offset within.
+pub fn content_offset_px(
+    src_w: u32,
+    src_h: u32,
+    box_w: f32,
+    box_h: f32,
+) -> (egui::Vec2, egui::Vec2) {
+    let box_rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(box_w, box_h));
+    if !fit_box_is_valid(box_rect) {
+        return (Vec2::ZERO, Vec2::ZERO);
+    }
+    let fitted = fit_rect(src_w as f32, src_h as f32, box_rect);
+    (fitted.min.to_vec2(), fitted.size())
+}
+
 /// `mm:ss.s` label for a time in seconds (minutes may exceed 59).
 /// Total tenths are rounded as an integer first (saturating for huge
 /// inputs), so the seconds field can never render as `60.0` at a
@@ -4718,6 +4831,212 @@ mod tests {
         let up = fit_size(Vec2::new(1e-30, 1e-30), Vec2::new(80.0, 40.0));
         assert!(up.x.is_finite() && up.y.is_finite(), "{up}");
         assert!(up.x <= 80.0 && up.y <= 40.0, "{up}");
+    }
+
+    #[test]
+    fn fit_rect_centers_letterboxed_content() {
+        let assert_rect = |actual: Rect, min: Pos2, max: Pos2| {
+            assert!((actual.min.x - min.x).abs() < 1e-4, "{actual:?} min != {min:?}");
+            assert!((actual.min.y - min.y).abs() < 1e-4, "{actual:?} min != {min:?}");
+            assert!((actual.max.x - max.x).abs() < 1e-4, "{actual:?} max != {max:?}");
+            assert!((actual.max.y - max.y).abs() < 1e-4, "{actual:?} max != {max:?}");
+        };
+        // 16:9 in a square box (offset from the origin): full width,
+        // 56.25 tall, slack split evenly above/below.
+        let square = Rect::from_min_size(Pos2::new(10.0, 20.0), Vec2::new(100.0, 100.0));
+        assert_rect(
+            fit_rect(1920.0, 1080.0, square),
+            Pos2::new(10.0, 41.875),
+            Pos2::new(110.0, 98.125),
+        );
+        // Tall content in a wide box: full height, 56.25 wide.
+        let wide = Rect::from_min_size(Pos2::ZERO, Vec2::new(200.0, 100.0));
+        assert_rect(
+            fit_rect(1080.0, 1920.0, wide),
+            Pos2::new(71.875, 0.0),
+            Pos2::new(128.125, 100.0),
+        );
+        // Exact fit (same size, and same aspect scaled up) is the box.
+        let exact_box = Rect::from_min_size(Pos2::new(5.0, 5.0), Vec2::new(200.0, 100.0));
+        assert_eq!(fit_rect(200.0, 100.0, exact_box), exact_box);
+        assert_eq!(fit_rect(20.0, 10.0, exact_box), exact_box);
+        // Extreme-but-finite square content fits inside the wide box.
+        assert_rect(
+            fit_rect(1e30, 1e30, wide),
+            Pos2::new(50.0, 0.0),
+            Pos2::new(150.0, 100.0),
+        );
+    }
+
+    #[test]
+    fn fill_rect_covers_with_overflow_and_matches_exact_fit() {
+        let assert_rect = |actual: Rect, min: Pos2, max: Pos2| {
+            assert!((actual.min.x - min.x).abs() < 1e-3, "{actual:?} min != {min:?}");
+            assert!((actual.min.y - min.y).abs() < 1e-3, "{actual:?} min != {min:?}");
+            assert!((actual.max.x - max.x).abs() < 1e-3, "{actual:?} max != {max:?}");
+            assert!((actual.max.y - max.y).abs() < 1e-3, "{actual:?} max != {max:?}");
+        };
+        // 16:9 covering a square box: height matches, width overflows
+        // equally on both sides (177.77.. wide, centred on 50).
+        let square = Rect::from_min_size(Pos2::ZERO, Vec2::new(100.0, 100.0));
+        let covered = fill_rect(1920.0, 1080.0, square);
+        assert_rect(
+            covered,
+            Pos2::new(-38.8889, 0.0),
+            Pos2::new(138.8889, 100.0),
+        );
+        assert!(covered.width() > square.width(), "{covered:?}");
+        // Tall content covering a wide box: width matches, height overflows.
+        let wide = Rect::from_min_size(Pos2::ZERO, Vec2::new(200.0, 100.0));
+        let covered = fill_rect(1080.0, 1920.0, wide);
+        assert_rect(
+            covered,
+            Pos2::new(0.0, -127.7778),
+            Pos2::new(200.0, 227.7778),
+        );
+        assert!(covered.height() > wide.height(), "{covered:?}");
+        // Exact fit (same size, and same aspect scaled up) is the box.
+        let exact_box = Rect::from_min_size(Pos2::new(5.0, 5.0), Vec2::new(200.0, 100.0));
+        assert_eq!(fill_rect(200.0, 100.0, exact_box), exact_box);
+        assert_eq!(fill_rect(20.0, 10.0, exact_box), exact_box);
+        // Extreme-but-finite ratio: cover stays finite and overflows.
+        let covered = fill_rect(1.0, 1e-30, square);
+        assert!(covered.width().is_finite() && covered.width() > 1e31, "{covered:?}");
+        assert!((covered.height() - 100.0).abs() < 1e-3, "{covered:?}");
+        assert!(covered.min.x < square.min.x, "{covered:?}");
+    }
+
+    #[test]
+    fn fit_and_fill_rect_degenerate_tables() {
+        let fns: [fn(f32, f32, Rect) -> Rect; 2] = [fit_rect, fill_rect];
+        let box_rect = Rect::from_min_size(Pos2::new(10.0, 20.0), Vec2::new(100.0, 50.0));
+        let center = Pos2::new(60.0, 45.0);
+        // Invalid content in a valid box: centred zero-size rect.
+        for bad in [
+            (0.0, 10.0),
+            (10.0, 0.0),
+            (-1.0, 10.0),
+            (10.0, -1.0),
+            (f32::NAN, 10.0),
+            (10.0, f32::NAN),
+            (f32::INFINITY, 10.0),
+            (10.0, f32::NEG_INFINITY),
+        ] {
+            for f in fns {
+                let out = f(bad.0, bad.1, box_rect);
+                assert_eq!(out.min, center, "content={bad:?}");
+                assert_eq!(out.max, center, "content={bad:?}");
+            }
+        }
+        // Invalid finite boxes are returned as-is -- with valid
+        // content, and also when the content is invalid too (the
+        // invalid-box rule wins).
+        let bad_boxes = [
+            Rect::from_min_max(Pos2::new(10.0, 20.0), Pos2::new(10.0, 70.0)),
+            Rect::from_min_max(Pos2::new(10.0, 20.0), Pos2::new(110.0, 20.0)),
+            Rect::from_min_max(Pos2::new(10.0, 20.0), Pos2::new(10.0, 20.0)),
+            Rect::from_min_max(Pos2::new(110.0, 20.0), Pos2::new(10.0, 70.0)),
+            Rect::from_min_max(Pos2::new(10.0, 70.0), Pos2::new(110.0, 20.0)),
+            Rect::from_min_max(Pos2::new(110.0, 70.0), Pos2::new(10.0, 20.0)),
+        ];
+        for bad_box in bad_boxes {
+            for f in fns {
+                assert_eq!(f(100.0, 100.0, bad_box), bad_box);
+                assert_eq!(f(0.0, 0.0, bad_box), bad_box);
+                assert_eq!(f(f32::NAN, f32::NAN, bad_box), bad_box);
+            }
+        }
+        // Non-finite boxes are returned as-is componentwise (NaN != NaN,
+        // so compare with a NaN-aware equality).
+        let same = |a: f32, b: f32| a == b || (a.is_nan() && b.is_nan());
+        let nonfinite_boxes = [
+            Rect::from_min_max(Pos2::new(f32::NAN, 20.0), Pos2::new(110.0, 70.0)),
+            Rect::from_min_max(Pos2::new(10.0, f32::NAN), Pos2::new(110.0, 70.0)),
+            Rect::from_min_max(Pos2::new(10.0, 20.0), Pos2::new(f32::INFINITY, 70.0)),
+            Rect::from_min_max(Pos2::new(10.0, 20.0), Pos2::new(110.0, f32::NEG_INFINITY)),
+        ];
+        for bad_box in nonfinite_boxes {
+            for f in fns {
+                let out = f(1920.0, 1080.0, bad_box);
+                assert!(
+                    same(out.min.x, bad_box.min.x)
+                        && same(out.min.y, bad_box.min.y)
+                        && same(out.max.x, bad_box.max.x)
+                        && same(out.max.y, bad_box.max.y),
+                    "{out:?} != {bad_box:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn content_offset_px_delegates_to_fit_rect() {
+        let assert_pair = |actual: (Vec2, Vec2), offset: Vec2, size: Vec2| {
+            assert!((actual.0.x - offset.x).abs() < 1e-4, "{actual:?} offset != {offset}");
+            assert!((actual.0.y - offset.y).abs() < 1e-4, "{actual:?} offset != {offset}");
+            assert!((actual.1.x - size.x).abs() < 1e-4, "{actual:?} size != {size}");
+            assert!((actual.1.y - size.y).abs() < 1e-4, "{actual:?} size != {size}");
+        };
+        // 16:9 in a square box, tall in a wide box, and exact fit.
+        assert_pair(
+            content_offset_px(1920, 1080, 100.0, 100.0),
+            Vec2::new(0.0, 21.875),
+            Vec2::new(100.0, 56.25),
+        );
+        assert_pair(
+            content_offset_px(1080, 1920, 200.0, 100.0),
+            Vec2::new(71.875, 0.0),
+            Vec2::new(56.25, 100.0),
+        );
+        assert_eq!(
+            content_offset_px(640, 480, 640.0, 480.0),
+            (Vec2::ZERO, Vec2::new(640.0, 480.0))
+        );
+        // Upscaling to fill the box is allowed.
+        assert_eq!(
+            content_offset_px(10, 10, 50.0, 50.0),
+            (Vec2::ZERO, Vec2::new(50.0, 50.0))
+        );
+        // Delegation: for valid boxes the pair is fit_rect's min/size
+        // (including the invalid-content centred zero-size case).
+        for (sw, sh, bw, bh) in [
+            (1920, 1080, 100.0, 100.0),
+            (1080, 1920, 200.0, 100.0),
+            (0, 1080, 100.0, 100.0),
+            (1920, 0, 100.0, 50.0),
+        ] {
+            let expected = fit_rect(
+                sw as f32,
+                sh as f32,
+                Rect::from_min_size(Pos2::ZERO, Vec2::new(bw, bh)),
+            );
+            let (offset, size) = content_offset_px(sw, sh, bw, bh);
+            assert_eq!(offset, expected.min.to_vec2(), "{sw}x{sh} in {bw}x{bh}");
+            assert_eq!(size, expected.size(), "{sw}x{sh} in {bw}x{bh}");
+        }
+        // Invalid content (zero source dimension): centred, zero size.
+        for src in [(0, 1080), (1920, 0), (0, 0)] {
+            assert_eq!(
+                content_offset_px(src.0, src.1, 100.0, 100.0),
+                (Vec2::new(50.0, 50.0), Vec2::ZERO),
+                "src={src:?}"
+            );
+        }
+        // Invalid box: no box to offset within.
+        for bad_box in [
+            (0.0, 100.0),
+            (100.0, 0.0),
+            (-10.0, 100.0),
+            (100.0, -10.0),
+            (f32::NAN, 100.0),
+            (100.0, f32::INFINITY),
+        ] {
+            assert_eq!(
+                content_offset_px(1920, 1080, bad_box.0, bad_box.1),
+                (Vec2::ZERO, Vec2::ZERO),
+                "box={bad_box:?}"
+            );
+        }
     }
 
     #[test]

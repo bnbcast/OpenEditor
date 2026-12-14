@@ -30,6 +30,12 @@
 //! file extension (files with no extension group under `""`), with
 //! saturating per-extension sums, sorted largest first.
 //!
+//! Cache entry stats ([`RenderCacheStats`] / [`cache_stats_for_dir`] /
+//! [`cache_stats_label`]): top-level `.json` entry sidecars in a cache
+//! directory, counting each sidecar and summing the lengths of the
+//! payload files their `payload_path`s name (best-effort), formatted
+//! against a caller-supplied limit with [`format_cache_bytes`].
+//!
 //! Clearing ([`clear_cache_contents`]): removes the *contents* of the
 //! cache directory (files and subdirectories), keeping the directory
 //! itself. The `dry_run` parameter is explicit by design: tests (and
@@ -375,6 +381,127 @@ pub fn format_bytes(bytes: u64) -> String {
         unit += 1;
     }
     format!("{value:.1} {}", UNITS[unit])
+}
+
+/// Human-readable byte size for the cache-entry stats label
+/// ([`cache_stats_label`]): the trimmed sibling of [`format_bytes`].
+///
+/// Delegates to [`format_bytes`] (exact bytes below 1 KiB; otherwise
+/// one decimal in the largest 1024-based binary unit keeping the
+/// value >= 1 — `B`/`KiB`/`MiB`/`GiB`/`TiB`, capping at `PiB` exactly
+/// as `format_bytes` does) and trims a trailing `.0`, so whole units
+/// read `"1 KiB"` / `"20 GiB"` while fractions keep their decimal
+/// (`"1.5 KiB"`).
+pub fn format_cache_bytes(bytes: u64) -> String {
+    let text = format_bytes(bytes);
+    if let Some((number, unit)) = text.rsplit_once(' ') {
+        if let Some(trimmed) = number.strip_suffix(".0") {
+            return format!("{trimmed} {unit}");
+        }
+    }
+    text
+}
+
+// ---------------------------------------------------------------------------
+// Cache entry stats (entry count / payload total against a limit)
+// ---------------------------------------------------------------------------
+
+/// Entry-level cache totals for one cache directory, as scanned by
+/// [`cache_stats_for_dir`] and rendered by [`cache_stats_label`]:
+/// how many entries the cache holds, how much payload they account
+/// for, and the limit the total is measured against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RenderCacheStats {
+    /// Number of top-level `.json` entry sidecars found in the cache
+    /// directory (see [`cache_stats_for_dir`] for exactly what
+    /// counts, including sidecars whose payload is missing or whose
+    /// JSON does not parse).
+    pub entry_count: usize,
+    /// Sum of the payload lengths named by the entries'
+    /// `payload_path`s, saturating at `u64::MAX`. Payload bytes only:
+    /// the `.json` sidecars themselves are not counted (contrast
+    /// [`dir_stats`], which totals every regular file in the tree).
+    pub total_bytes: u64,
+    /// Size limit in bytes the total is measured against, passed
+    /// through verbatim from [`cache_stats_for_dir`]'s argument —
+    /// never clamped here (the panel state's
+    /// [`RenderCachePanelState::set_limit_bytes`] is the clamping
+    /// site).
+    pub limit_bytes: u64,
+}
+
+/// Scan `dir`'s cache entries and total them against `limit_bytes`
+/// (stored verbatim in [`RenderCacheStats::limit_bytes`]).
+///
+/// Best-effort and read-only, mirroring
+/// [`lookup_render_cache_entry_with_key`]'s tolerance: it never
+/// errors and never writes.
+///
+/// Counting: top-level entries only (no recursion —
+/// [`preview_frame_cache_path`] names entries directly under the
+/// cache directory), filtered to the lowercase `.json` extension
+/// ([`PREVIEW_FRAME_ENTRY_EXTENSION`], the entry sidecars). Every
+/// such file increments [`RenderCacheStats::entry_count`], whether
+/// or not it then parses or its payload still exists.
+///
+/// Sizing: each counted sidecar that parses as a [`RenderCacheEntry`]
+/// contributes the length of the payload its `payload_path` names —
+/// read verbatim first (the stored path is authoritative, as in
+/// [`load_preview_frame`]), with a relative `payload_path` also
+/// tried against `dir` when the verbatim lookup fails. Unparseable
+/// entries and missing/unreadable payloads contribute zero bytes
+/// (the entry still counts). The byte total saturates at
+/// `u64::MAX`.
+///
+/// A missing (or otherwise unreadable / non-directory) `dir` scans
+/// as all zeros: `entry_count == 0`, `total_bytes == 0`, and
+/// `limit_bytes` exactly as passed.
+pub fn cache_stats_for_dir(dir: &Path, limit_bytes: u64) -> RenderCacheStats {
+    let mut stats = RenderCacheStats {
+        entry_count: 0,
+        total_bytes: 0,
+        limit_bytes,
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return stats;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some(PREVIEW_FRAME_ENTRY_EXTENSION) {
+            continue;
+        }
+        stats.entry_count = stats.entry_count.saturating_add(1);
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(entry) = serde_json::from_str::<RenderCacheEntry>(&text) else {
+            continue;
+        };
+        // The stored payload_path is authoritative (verbatim first,
+        // as in load_preview_frame); a bare relative name is also
+        // tried against dir as a fallback.
+        let metadata = std::fs::metadata(&entry.payload_path)
+            .or_else(|_| std::fs::metadata(dir.join(&entry.payload_path)));
+        if let Ok(metadata) = metadata {
+            stats.total_bytes = stats.total_bytes.saturating_add(metadata.len());
+        }
+    }
+    stats
+}
+
+/// Stats-label text for [`RenderCacheStats`], exactly
+/// `"{count} entries · {size} of {limit}"` — e.g.
+/// `"2 entries · 1.5 KiB of 20 GiB"`. Both sizes go through
+/// [`format_cache_bytes`]; the separator is a space, a middle dot
+/// (`·`), and a space. The noun is always the literal `entries`
+/// (even for `0` or `1`): the template is fixed, not pluralized.
+pub fn cache_stats_label(stats: &RenderCacheStats) -> String {
+    format!(
+        "{} entries · {} of {}",
+        stats.entry_count,
+        format_cache_bytes(stats.total_bytes),
+        format_cache_bytes(stats.limit_bytes)
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -3608,6 +3735,115 @@ mod tests {
         );
         assert!(entry_path.exists(), "the legacy miss does not delete the entry");
         assert!(payload_path.exists(), "the legacy miss does not delete the payload");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn format_cache_bytes_scales_binary_units_and_trims_point_zero() {
+        // Formatting table: exact bytes below 1 KiB, one decimal
+        // otherwise, with a trailing ".0" trimmed.
+        assert_eq!(format_cache_bytes(0), "0 B");
+        assert_eq!(format_cache_bytes(512), "512 B");
+        assert_eq!(format_cache_bytes(1023), "1023 B");
+        assert_eq!(format_cache_bytes(1024), "1 KiB");
+        assert_eq!(format_cache_bytes(1536), "1.5 KiB");
+        assert_eq!(format_cache_bytes(1024 * 1024), "1 MiB");
+        assert_eq!(format_cache_bytes(1024 * 1024 * 3 / 2), "1.5 MiB");
+        assert_eq!(format_cache_bytes(20 * GIB_BYTES), "20 GiB");
+        assert_eq!(format_cache_bytes(1024 * GIB_BYTES), "1 TiB");
+        // Inherited from format_bytes: the largest unit is PiB.
+        assert_eq!(format_cache_bytes(1024 * 1024 * GIB_BYTES), "1 PiB");
+    }
+
+    #[test]
+    fn cache_stats_for_dir_counts_json_entries_and_sums_payloads() {
+        let base = temp_dir("cache-stats");
+        let cache = base.join("cache");
+        let payload_a = cache.join("a.frame");
+        let payload_b = cache.join("b.frame");
+        write_file(&payload_a, &vec![0_u8; 1024]);
+        write_file(&payload_b, &vec![0_u8; 512]);
+        // Fake T1654 sidecars (legacy payload_path-only JSON parses
+        // via the serde defaults) at the conventional
+        // preview_frame_cache_path locations.
+        for (key, payload) in [(1_u64, &payload_a), (2, &payload_b)] {
+            let entry = preview_frame_cache_path(&cache, key);
+            let json = format!(
+                "{{\"payload_path\":{}}}\n",
+                serde_json::to_string(payload).expect("serialize payload path")
+            );
+            write_file(&entry, json.as_bytes());
+        }
+        // An entry whose payload is gone: counts, contributes 0.
+        let missing_payload = cache.join("gone.frame");
+        let missing_entry = preview_frame_cache_path(&cache, 3);
+        let json = format!(
+            "{{\"payload_path\":{}}}\n",
+            serde_json::to_string(&missing_payload).expect("serialize payload path")
+        );
+        write_file(&missing_entry, json.as_bytes());
+        // A corrupt .json: counts as an entry, contributes 0.
+        write_file(&cache.join("corrupt.json"), b"not json");
+        // Ignored: non-json files (even an unreferenced payload) and
+        // entries in subdirectories (the scan is top-level only).
+        write_file(&cache.join("notes.txt"), &vec![9_u8; 9999]);
+        write_file(&cache.join("orphan.frame"), &vec![9_u8; 7777]);
+        let nested_payload = cache.join("sub").join("nested.frame");
+        write_file(&nested_payload, &vec![9_u8; 8888]);
+        let nested_entry = cache.join("sub").join("nested.json");
+        let json = format!(
+            "{{\"payload_path\":{}}}\n",
+            serde_json::to_string(&nested_payload).expect("serialize payload path")
+        );
+        write_file(&nested_entry, json.as_bytes());
+
+        let stats = cache_stats_for_dir(&cache, 20 * GIB_BYTES);
+        assert_eq!(stats.entry_count, 4, "two good + missing-payload + corrupt");
+        assert_eq!(stats.total_bytes, 1536, "payloads only, not sidecars");
+        assert_eq!(stats.limit_bytes, 20 * GIB_BYTES);
+        assert_eq!(cache_stats_label(&stats), "4 entries · 1.5 KiB of 20 GiB");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cache_stats_for_dir_resolves_relative_payload_path_against_dir() {
+        let base = temp_dir("cache-stats-relative");
+        let cache = base.join("cache");
+        write_file(&cache.join("rel.frame"), &vec![0_u8; 100]);
+        // Bare relative payload_path: the verbatim lookup misses
+        // (no such file relative to the cwd), so the dir fallback
+        // is what sizes this entry.
+        write_file(&cache.join("rel.json"), b"{\"payload_path\":\"rel.frame\"}\n");
+
+        let stats = cache_stats_for_dir(&cache, 2048);
+        assert_eq!(stats.entry_count, 1);
+        assert_eq!(stats.total_bytes, 100);
+        // The label template never singularizes "entries".
+        assert_eq!(cache_stats_label(&stats), "1 entries · 100 B of 2 KiB");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cache_stats_for_dir_missing_and_empty_dirs_are_zero() {
+        let base = temp_dir("cache-stats-missing");
+        let missing = cache_stats_for_dir(&base.join("nope").join("deeper"), 2048);
+        assert_eq!(
+            missing,
+            RenderCacheStats {
+                entry_count: 0,
+                total_bytes: 0,
+                limit_bytes: 2048,
+            },
+            "missing dir -> zero counts, limit passed through"
+        );
+        assert_eq!(cache_stats_label(&missing), "0 entries · 0 B of 2 KiB");
+
+        let empty = base.join("empty");
+        std::fs::create_dir_all(&empty).expect("create empty cache dir");
+        assert_eq!(cache_stats_for_dir(&empty, 2048), missing);
 
         let _ = std::fs::remove_dir_all(&base);
     }

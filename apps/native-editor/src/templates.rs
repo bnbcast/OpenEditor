@@ -118,6 +118,11 @@
 //! `Some(customized_spec)` — built once by
 //! [`apply_placeholder_values`] — and closes; apply that spec with
 //! [`apply_template`] / [`apply_template_to_project`] as usual.
+//!
+//! Before applying, [`validate_placeholder_values`] reports unknown
+//! placeholder ids and blank overrides of non-blank defaults, and
+//! [`missing_placeholder_values`] lists slot ids with no provided
+//! value (see their docs for the exact rules and problem strings).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -2459,6 +2464,100 @@ pub fn render_template_preview_modal(
     show_template_preview_window(ctx, spec, state)
 }
 
+// ---------------------------------------------------------------------------
+// Template placeholder value validation
+// ---------------------------------------------------------------------------
+
+/// Problems with `values` as placeholder overrides for `spec`, in the
+/// [`apply_placeholder_values`] keying scheme (exact, case-sensitive
+/// match on [`TemplateTextSlot::placeholder_id`]): one string per
+/// problem, empty when there are none. This is a pure check — `spec`
+/// and `values` are not mutated and nothing is applied.
+///
+/// [`TemplateTextSlot`] has no `required` flag (its fields are the
+/// placeholder id, label, `default_text`, timing and position), so a
+/// slot is *not* flagged merely because its resolved copy (the
+/// provided value when present, otherwise `default_text`) is blank.
+/// Exactly two kinds of problem are reported, in this order:
+///
+/// 1. Unknown placeholder ids — a key in `values` matching no text
+///    slot of `spec` (which [`apply_placeholder_values`] would
+///    silently ignore), reported as
+///    `"unknown placeholder id: {id}"`, sorted lexicographically
+///    by id.
+/// 2. Blank overrides of a non-blank default — a slot whose provided
+///    value is blank (`value.trim().is_empty()`, so a whitespace-only
+///    value counts) while its `default_text` is non-blank, reported
+///    as `"placeholder '{id}' has a blank value; its text clip will
+///    be skipped"`, in `spec.text_slots` order. This is the value
+///    [`apply_placeholder_values`] would install as the slot's copy,
+///    after which the appliers skip blank-copy slots (`template_text_clips`
+///    drops them), so the clip would silently disappear.
+///
+/// An absent value is never flagged (the slot keeps its default), and
+/// a blank provided value against a blank `default_text` is not
+/// flagged either: such a slot's clip is skipped because of the
+/// authored default alone, so nothing is silently dropped. A provided
+/// value with non-blank content surrounded by whitespace is likewise
+/// fine (it is used verbatim, as [`apply_placeholder_values`] does).
+///
+/// An empty result means no unknown ids and no harmful blank
+/// overrides; it does *not* mean every slot was provided — see
+/// [`missing_placeholder_values`] for the slots with no value at all.
+pub fn validate_placeholder_values(
+    spec: &TemplateSpec,
+    values: &HashMap<String, String>,
+) -> Vec<String> {
+    let known_ids: BTreeSet<&str> = spec
+        .text_slots
+        .iter()
+        .map(|slot| slot.placeholder_id)
+        .collect();
+    let mut unknown_ids: Vec<&String> = values
+        .keys()
+        .filter(|id| !known_ids.contains(id.as_str()))
+        .collect();
+    unknown_ids.sort();
+    let mut problems: Vec<String> = unknown_ids
+        .iter()
+        .map(|id| format!("unknown placeholder id: {id}"))
+        .collect();
+    for slot in spec.text_slots {
+        let provided_blank = values
+            .get(slot.placeholder_id)
+            .is_some_and(|value| value.trim().is_empty());
+        if provided_blank && !slot.default_text.trim().is_empty() {
+            problems.push(format!(
+                "placeholder '{}' has a blank value; its text clip will be skipped",
+                slot.placeholder_id
+            ));
+        }
+    }
+    problems
+}
+
+/// Ids of `spec`'s text slots that have no entry in `values`, in
+/// `spec.text_slots` order: the slots [`apply_placeholder_values`]
+/// would leave at their authored `default_text`.
+///
+/// Every slot without a provided value is listed regardless of its
+/// default — including a slot whose `default_text` is blank. A
+/// present-but-blank value counts as provided (it is not missing;
+/// see [`validate_placeholder_values`] for the blank-override
+/// problem), and unknown ids in `values` fill no slot. An empty
+/// result therefore means every slot has an entry, not that the
+/// entries are valid or non-blank.
+pub fn missing_placeholder_values(
+    spec: &TemplateSpec,
+    values: &HashMap<String, String>,
+) -> Vec<String> {
+    spec.text_slots
+        .iter()
+        .filter(|slot| !values.contains_key(slot.placeholder_id))
+        .map(|slot| slot.placeholder_id.to_string())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4156,6 +4255,122 @@ mod tests {
         assert_eq!(customized.text_slots[0].default_text, "");
         assert_eq!(customized.text_slots[1].default_text, "CEO, Company Inc.");
         assert_eq!(template_clip_count(&customized), 1);
+    }
+
+    #[test]
+    fn validate_placeholder_values_flags_unknown_ids_sorted() {
+        let spec = spec("builtin-lower-third");
+        // HashMap iteration order is unspecified; unknown ids must
+        // come back sorted, and a known id alongside them is fine.
+        let values: HashMap<String, String> = HashMap::from([
+            ("zebra".to_string(), "ignored".to_string()),
+            ("name".to_string(), "Ada Lovelace".to_string()),
+            ("alpha".to_string(), "ignored".to_string()),
+        ]);
+
+        assert_eq!(
+            validate_placeholder_values(spec, &values),
+            [
+                "unknown placeholder id: alpha",
+                "unknown placeholder id: zebra",
+            ]
+        );
+    }
+
+    #[test]
+    fn validate_placeholder_values_flags_blank_overrides_of_nonblank_defaults() {
+        let spec = spec("builtin-lower-third");
+        // Empty and whitespace-only provided values both count as
+        // blank. Unknown ids sort first; blanks follow in slot order
+        // (`name` before `title`), regardless of map order.
+        let values: HashMap<String, String> = HashMap::from([
+            ("title".to_string(), String::new()),
+            ("name".to_string(), "   ".to_string()),
+            ("zzz-unknown".to_string(), "ignored".to_string()),
+        ]);
+
+        assert_eq!(
+            validate_placeholder_values(spec, &values),
+            [
+                "unknown placeholder id: zzz-unknown",
+                "placeholder 'name' has a blank value; its text clip will be skipped",
+                "placeholder 'title' has a blank value; its text clip will be skipped",
+            ]
+        );
+        // The flagged consequence is real: applying these values
+        // blanks both slots, and blank-copy slots get no text clip.
+        assert_eq!(
+            template_clip_count(&apply_placeholder_values(spec, &values)),
+            0
+        );
+
+        // Slots carry no `required` flag, so a blank/absent value is
+        // only a problem when it overrides a non-blank default: a
+        // slot whose authored default is already blank is never
+        // flagged, whether the value is provided blank or absent.
+        let mut custom = *spec;
+        custom.text_slots = Box::leak(
+            Vec::from([TemplateTextSlot {
+                placeholder_id: "tagline",
+                label: "Tagline",
+                default_text: "",
+                start_time: 0.0,
+                duration: 1.0,
+                position: model::Point { x: 0.5, y: 0.5 },
+            }])
+            .into_boxed_slice(),
+        );
+        assert!(
+            validate_placeholder_values(
+                &custom,
+                &HashMap::from([("tagline".to_string(), "  ".to_string())]),
+            )
+            .is_empty()
+        );
+        assert!(validate_placeholder_values(&custom, &HashMap::new()).is_empty());
+    }
+
+    #[test]
+    fn missing_placeholder_values_lists_slots_without_a_provided_value() {
+        let spec = spec("builtin-lower-third");
+
+        // Slot order, regardless of default text.
+        assert_eq!(
+            missing_placeholder_values(spec, &HashMap::new()),
+            ["name", "title"]
+        );
+        assert_eq!(
+            missing_placeholder_values(
+                spec,
+                &HashMap::from([("name".to_string(), "Ada Lovelace".to_string())]),
+            ),
+            ["title"]
+        );
+        // A present-but-blank value counts as provided, and unknown
+        // ids fill no slot.
+        let values: HashMap<String, String> = HashMap::from([
+            ("name".to_string(), String::new()),
+            ("nope".to_string(), "ignored".to_string()),
+        ]);
+        assert_eq!(missing_placeholder_values(spec, &values), ["title"]);
+    }
+
+    #[test]
+    fn validate_and_missing_are_empty_when_all_values_are_good() {
+        let spec = spec("builtin-lower-third");
+        let all_provided: HashMap<String, String> = HashMap::from([
+            ("name".to_string(), "Ada Lovelace".to_string()),
+            ("title".to_string(), "CTO".to_string()),
+        ]);
+        assert!(validate_placeholder_values(spec, &all_provided).is_empty());
+        assert!(missing_placeholder_values(spec, &all_provided).is_empty());
+
+        // A partially provided map is still valid (absent slots keep
+        // their defaults) even though it is missing a value.
+        let partial: HashMap<String, String> =
+            HashMap::from([("name".to_string(), "Ada Lovelace".to_string())]);
+        assert!(validate_placeholder_values(spec, &partial).is_empty());
+        assert_eq!(missing_placeholder_values(spec, &partial), ["title"]);
     }
 
     #[test]

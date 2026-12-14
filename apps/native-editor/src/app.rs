@@ -43,7 +43,14 @@
 //!   + audio mixdown); without one the legacy path feeds the runner
 //!   by per-frame synchronous preview grabs of the selected (else
 //!   first visual) clip's source — single-clip only (see
-//!   `start_export`).
+//!   `start_export`). Queue persistence (T1765): the queue snapshot
+//!   at `queue_path` ([`crate::export_queue::default_queue_path`]) is
+//!   restored by the production entry points after `blank`
+//!   construction and re-saved best-effort on enqueue / cancel /
+//!   finish (`persist_export_queue`); a dialog range, when set, is
+//!   threaded to `export_specs_from_project_ranged` (T1723), and
+//!   probed timeline-source dimensions feed the dialog's resolution
+//!   hints on open (T1734).
 //! - Undo: [`undo::CommandStack`] over a shared-handle mirror of the
 //!   timeline clips (`undo::MoveClipCommand` with an index-based apply
 //!   fn); timeline drags are recorded on release.
@@ -714,6 +721,46 @@ fn media_path(item: &model::MediaItem) -> Option<PathBuf> {
     from_native.or(from_file).map(PathBuf::from)
 }
 
+/// Probed source dimensions for the export dialog's resolution hints
+/// (T1765 / T1734): one `(width, height)` per visual timeline clip, in
+/// `clip_media` order with duplicates kept (the dialog's suggestion
+/// counts frequencies — see
+/// [`crate::export_dialog::ExportDialogState::set_source_dimensions`]),
+/// looked up by path in the media pool exactly as `export_source`
+/// resolves its pooled bound. Only probed pool dimensions
+/// ([`media_pool::MediaItem::width`] / `height`, filled by
+/// `apply_media_probe`) count: typed-model metadata dims are
+/// deliberately not used, because pool-added items record the
+/// composition size there instead of a probe result
+/// (`model_media_item` fallback), which would fake a source size.
+/// Unprobed / audio / pathless clips contribute nothing, so an
+/// all-unprobed timeline yields an empty vec (the dialog's guarded
+/// no-hints behavior). Pure; no I/O.
+fn probed_clip_source_dimensions(
+    clip_media: &[ClipMediaRef],
+    pool_items: &[media_pool::MediaItem],
+) -> Vec<(u32, u32)> {
+    clip_media
+        .iter()
+        .filter_map(|meta| {
+            if !matches!(
+                meta.kind,
+                inspector::ClipKind::Video | inspector::ClipKind::Image
+            ) {
+                return None;
+            }
+            let path = meta.path.as_ref()?;
+            let item = pool_items.iter().find(|i| &i.path == path)?;
+            match (item.width, item.height) {
+                (Some(width), Some(height)) if width > 0 && height > 0 => {
+                    Some((width, height))
+                }
+                _ => None,
+            }
+        })
+        .collect()
+}
+
 /// Parse `#rrggbb` / `rrggbb` into linear RGBA `[f32; 4]`.
 /// Retained for its unit tests after text seeding migrated to the
 /// bridge's guarded parser (T1261 T1) and shapes to the snapshot
@@ -1315,6 +1362,13 @@ pub struct NativeEditorApp {
     /// Shared export queue the dialog enqueues on and the runner
     /// claims from (`Arc<Mutex<>>` is what the dialog helpers take).
     export_queue: Arc<Mutex<crate::export_queue::ExportQueue>>,
+    /// On-disk export-queue snapshot path (T1765, AUDIT-QUEUE-PERSIST-3105):
+    /// seeded once in [`Self::blank`] (the sole constructor) from
+    /// [`crate::export_queue::default_queue_path`]; restored at startup
+    /// by the production entry points (see
+    /// `load_persisted_export_queue`) and re-saved on queue changes
+    /// (`persist_export_queue`). Tests override it with a temp path.
+    queue_path: PathBuf,
     /// Queue id of the in-flight export job, when one is running.
     /// Cleared once the job reaches a terminal state and its worker
     /// handle has been joined (see `poll_export_job`).
@@ -1612,6 +1666,7 @@ impl NativeEditorApp {
             export_dialog: crate::export_dialog::ExportDialogState::default(),
             export_open: false,
             export_queue: Arc::new(Mutex::new(crate::export_queue::ExportQueue::new())),
+            queue_path: crate::export_queue::default_queue_path(),
             export_job_id: None,
             export_runner: None,
             export_handle: None,
@@ -1709,6 +1764,12 @@ impl NativeEditorApp {
 
     pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
         let mut app = Self::blank(settings::Settings::load());
+        // T1765 queue persistence: restore the on-disk export queue
+        // snapshot right after `blank` construction (the single hook
+        // shared with `with_preview_source`; `blank` itself stays
+        // disk-free for headless tests). A load failure only notes
+        // the status line — startup never blocks on it.
+        app.load_persisted_export_queue();
         // T730/T1651 (MIGRATION 3.17.5): spawn the async font loader
         // instead of the synchronous `fonts::try_load_fonts` read, so
         // startup no longer blocks on reading the ~19 MB system CJK
@@ -1765,6 +1826,10 @@ impl NativeEditorApp {
         app.preview.transport.frame_rate = app.transport.frame_rate();
         app.preview.set_source(path, width, height);
         app.status_line = "Preview spike source loaded (no project)".to_string();
+        // T1765: same post-`blank` restore hook as `new`, placed
+        // after the spike status above so a restore failure's note
+        // is not overwritten by it (on success it stays).
+        app.load_persisted_export_queue();
         app
     }
 
@@ -3806,6 +3871,14 @@ impl NativeEditorApp {
                 self.export_dialog.settings.output_path = PathBuf::from(dir).join(file_name);
             }
         }
+        // T1765 source hints (T1734): re-supply the probed dimensions
+        // of the timeline's visual sources on every open, before the
+        // window shows. The setter drops zero pairs, so an empty vec
+        // (no timeline clip probed yet) simply clears stale hints and
+        // hides both hint labels — no fake dimensions are invented.
+        let source_dimensions =
+            probed_clip_source_dimensions(&self.clip_media, self.media_pool.items());
+        self.export_dialog.set_source_dimensions(source_dimensions);
         self.export_open = true;
     }
 
@@ -4258,18 +4331,45 @@ impl NativeEditorApp {
             };
             let extract_width = self.export_dialog.settings.width;
             let extract_height = self.export_dialog.settings.height;
-            let extracted = self.project_file.as_ref().map(|f| {
-                crate::export::export_specs_from_project(
-                    &f.project,
-                    &|id: &str| {
-                        media_map
-                            .iter()
-                            .find(|(media_id, _)| media_id == id)
-                            .map(|(_, path)| path.clone())
-                    },
-                    extract_width,
-                    extract_height,
+            // T1765 range threading (T1723): when either dialog range
+            // bound is set, materialize the effective range over the
+            // app timeline duration (`export_duration_sec`, the same
+            // helper the legacy branch below uses) and extract
+            // ranged; with no bound set the plain extractor call is
+            // kept byte-identical. The caption burn-in reject above
+            // stays first, before any extraction either way.
+            let export_range = if self.export_dialog.range_in_sec.is_some()
+                || self.export_dialog.range_out_sec.is_some()
+            {
+                Some(
+                    self.export_dialog
+                        .effective_range(self.export_duration_sec()),
                 )
+            } else {
+                None
+            };
+            let extracted = self.project_file.as_ref().map(|f| {
+                let media_paths = |id: &str| {
+                    media_map
+                        .iter()
+                        .find(|(media_id, _)| media_id == id)
+                        .map(|(_, path)| path.clone())
+                };
+                match export_range {
+                    Some(range) => crate::export::export_specs_from_project_ranged(
+                        &f.project,
+                        &media_paths,
+                        extract_width,
+                        extract_height,
+                        Some(range),
+                    ),
+                    None => crate::export::export_specs_from_project(
+                        &f.project,
+                        &media_paths,
+                        extract_width,
+                        extract_height,
+                    ),
+                }
             });
             match extracted {
                 Some(Err(error)) => {
@@ -4466,6 +4566,12 @@ impl NativeEditorApp {
             duration_sec,
             None,
         );
+        // T1765 save-on-change: the confirm above enqueues (and
+        // claims) internally, so persist the queue snapshot right
+        // after it regardless of the start outcome — a job left
+        // queued by a failed worker start is queue state worth
+        // keeping too. Best-effort: see `persist_export_queue`.
+        self.persist_export_queue();
         match started {
             Some((runner, handle)) => {
                 self.export_runner = Some(runner);
@@ -4589,6 +4695,12 @@ impl NativeEditorApp {
         // and allocates the id `run_next_in_background_native`
         // claims below.
         let job_id = self.export_dialog.enqueue_to_queue(&self.export_queue);
+        // T1765 save-on-change: persist right after the enqueue, so
+        // the snapshot holds the job as `Queued` before the claim
+        // below (a `Running` snapshot would restore as `Queued`
+        // anyway, and `poll_export_job` re-persists the terminal
+        // write-back). Best-effort: see `persist_export_queue`.
+        self.persist_export_queue();
         self.export_dialog.started = true;
         self.export_dialog.progress = None;
         self.export_dialog.result = None;
@@ -4646,7 +4758,68 @@ impl NativeEditorApp {
             return;
         };
         if crate::export_queue::cancel_export(&self.export_queue, job_id, runner) {
+            // T1765 save-on-change: the cancel flipped the job to
+            // `Cancelled` under the lock; persist that transition
+            // now (`poll_export_job` persists again at the join).
+            self.persist_export_queue();
             self.status_line = "Cancelling export…".to_string();
+        }
+    }
+
+    /// Queue snapshot path to load from / save to (T1765): the seeded
+    /// [`Self::queue_path`], falling back to
+    /// [`crate::export_queue::default_queue_path`] only when the field
+    /// was blanked (defensive; `blank` always seeds it).
+    fn queue_path_or_default(&self) -> PathBuf {
+        if self.queue_path.as_os_str().is_empty() {
+            crate::export_queue::default_queue_path()
+        } else {
+            self.queue_path.clone()
+        }
+    }
+
+    /// Persist the export queue snapshot to [`Self::queue_path`]
+    /// (T1765, AUDIT-QUEUE-PERSIST-3105): clone the queue under its
+    /// lock, then save the snapshot with the lock released (the
+    /// export_queue.rs audit shape), so the file write never blocks
+    /// the worker's write-backs. Best-effort by design — a failed
+    /// save is silently ignored (`let _`, mirroring the file layer's
+    /// settings-save precedent in this shell): the in-memory queue
+    /// stays authoritative for this session and the next
+    /// save-on-change retries the snapshot.
+    pub(crate) fn persist_export_queue(&self) {
+        let snapshot = {
+            let queue = self
+                .export_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            queue.clone()
+        };
+        let _ = crate::export_queue::save_queue_snapshot(
+            &self.queue_path_or_default(),
+            &snapshot,
+        );
+    }
+
+    /// Restore the export queue from its on-disk snapshot (T1765):
+    /// on success the loaded queue replaces the contents of the
+    /// shared `Arc` (same handle — dialog/worker clones keep working;
+    /// a missing file loads as an empty queue, so first run is a
+    /// no-op). On failure (malformed snapshot, unreadable path) the
+    /// fresh empty queue is kept and only the status line notes it —
+    /// startup never blocks on queue restore.
+    fn load_persisted_export_queue(&mut self) {
+        match crate::export_queue::load_queue_snapshot(&self.queue_path_or_default()) {
+            Ok(loaded) => {
+                let mut queue = self
+                    .export_queue
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                *queue = loaded;
+            }
+            Err(error) => {
+                self.status_line = format!("Export queue could not be restored: {error}");
+            }
         }
     }
 
@@ -4713,6 +4886,12 @@ impl NativeEditorApp {
                         }
                         self.export_runner = None;
                         self.export_job_id = None;
+                        // T1765 save-on-change: the worker's terminal
+                        // write-back (`Done`/`Failed`/`Cancelled`) is
+                        // final once the handle has joined — persist
+                        // it here, once per finished job, rather than
+                        // on every poll that merely observes it.
+                        self.persist_export_queue();
                     }
                 }
             }
@@ -8047,6 +8226,132 @@ mod tests {
     }
 
     #[test]
+    fn blank_queue_path_defaults_and_persist_writes_loadable_snapshot() {
+        // T1765: `blank` seeds the default snapshot path, and the
+        // persist helper (with the field overridden to a temp path)
+        // writes a snapshot the file layer can load back.
+        let app = NativeEditorApp::blank(settings::Settings::default());
+        assert_eq!(
+            app.queue_path,
+            crate::export_queue::default_queue_path(),
+            "blank queue_path is the export_queue default snapshot path"
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "openreel-t1765-queue-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.queue_path = dir.join("export-queue.json");
+        app.persist_export_queue();
+        let loaded = crate::export_queue::load_queue_snapshot(&app.queue_path)
+            .expect("persisted empty queue loads back");
+        assert!(loaded.is_empty(), "empty queue round-trips as empty");
+
+        // Startup restore: a snapshot holding one job replaces the
+        // shared queue's contents in place.
+        let mut stored = crate::export_queue::ExportQueue::new();
+        stored.enqueue(
+            crate::export::ExportSettings::default(),
+            "output.mp4".to_string(),
+        );
+        crate::export_queue::save_queue_snapshot(&app.queue_path, &stored)
+            .expect("seed queue snapshot");
+        app.load_persisted_export_queue();
+        {
+            let queue = app
+                .export_queue
+                .lock()
+                .expect("export queue lock");
+            assert_eq!(queue.len(), 1, "restore replaces queue contents");
+            assert_eq!(queue.jobs[0].label, "output.mp4");
+        }
+
+        // A malformed snapshot must not block startup: the queue
+        // stays as-is and only the status line notes the failure.
+        std::fs::write(&app.queue_path, b"not json").expect("seed garbage snapshot");
+        app.load_persisted_export_queue();
+        assert!(
+            app.status_line.contains("could not be restored"),
+            "restore failure is noted on the status line: {}",
+            app.status_line
+        );
+        {
+            let queue = app
+                .export_queue
+                .lock()
+                .expect("export queue lock");
+            assert_eq!(queue.len(), 1, "failed restore keeps the live queue");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn probed_clip_source_dimensions_skip_unprobed_and_keep_duplicates() {
+        // T1765/T1734: only probed pool dims of visual timeline clips
+        // count — unprobed and audio clips contribute nothing, and
+        // repeat clips keep their duplicate pairs (frequency counts).
+        let mut probed = media_pool::MediaItem::new("a.mp4");
+        probed.width = Some(1920);
+        probed.height = Some(1080);
+        let unprobed = media_pool::MediaItem::new("b.mp4");
+        let mut audio = media_pool::MediaItem::new("c.wav");
+        audio.width = Some(640);
+        audio.height = Some(360);
+        let clip = |path: &str, kind: inspector::ClipKind| ClipMediaRef {
+            model_clip_id: None,
+            model_media_id: None,
+            path: Some(PathBuf::from(path)),
+            kind,
+            text_id: None,
+        };
+        let clip_media = vec![
+            clip("a.mp4", inspector::ClipKind::Video),
+            clip("b.mp4", inspector::ClipKind::Video),
+            clip("a.mp4", inspector::ClipKind::Video),
+            clip("c.wav", inspector::ClipKind::Audio),
+            clip("missing.mp4", inspector::ClipKind::Video),
+        ];
+        assert_eq!(
+            probed_clip_source_dimensions(
+                &clip_media,
+                &[probed, unprobed, audio]
+            ),
+            vec![(1920, 1080), (1920, 1080)]
+        );
+    }
+
+    #[test]
+    fn open_export_dialog_without_probed_dims_clears_source_hints() {
+        // T1765/T1734 skip-if-no-dims: a timeline clip whose pool item
+        // was never probed yields no dimensions, so opening the
+        // dialog clears any stale stored pairs (hints hidden) instead
+        // of inheriting them.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.media_pool.add_path("unprobed.mp4");
+        app.clip_media.push(ClipMediaRef {
+            model_clip_id: None,
+            model_media_id: None,
+            path: Some(PathBuf::from("unprobed.mp4")),
+            kind: inspector::ClipKind::Video,
+            text_id: None,
+        });
+        app.export_dialog
+            .set_source_dimensions(vec![(640, 360)]);
+        app.open_export_dialog();
+        assert!(app.export_open);
+        assert!(
+            app.export_dialog.source_dimensions.is_empty(),
+            "unprobed sources must not surface stale/fake hint dimensions"
+        );
+    }
+
+    #[test]
     fn blank_panel_fields_start_idle() {
         let app = NativeEditorApp::blank(settings::Settings::default());
         assert!(!app.keyframes_open);
@@ -9198,6 +9503,19 @@ mod tests {
         app.project_file = Some(file);
         app.export_dialog.loudnorm = true;
         let expected_output = app.export_dialog.settings.output_path.clone();
+        // T1765: point the queue snapshot at a temp dir so the
+        // save-on-enqueue persist does not touch the real default
+        // snapshot path on this machine.
+        let queue_dir = std::env::temp_dir().join(format!(
+            "openreel-t1765-native-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&queue_dir).expect("temp queue dir");
+        app.queue_path = queue_dir.join("export-queue.json");
 
         app.start_export();
 
@@ -9235,6 +9553,12 @@ mod tests {
         let handle = app.export_handle.take().expect("native worker handle");
         assert_eq!(handle.join().expect("native worker joins"), job_id);
 
+        // T1765: the enqueue persisted a loadable one-job snapshot.
+        let persisted = crate::export_queue::load_queue_snapshot(&app.queue_path)
+            .expect("enqueue persisted a loadable queue snapshot");
+        assert_eq!(persisted.len(), 1, "persisted snapshot holds the enqueued job");
+        let _ = std::fs::remove_dir_all(&queue_dir);
+
         // Terminal state syncs into the dialog like the legacy path
         // (poll_export_job's sync_from_queue step, without egui).
         {
@@ -9258,6 +9582,70 @@ mod tests {
             ),
             other => panic!("expected stage-named dialog failure, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn start_export_with_dialog_range_uses_ranged_extractor() {
+        // T1765 range threading (T1723): with either dialog bound set,
+        // `start_export` materializes `effective_range` over the app
+        // timeline duration and extracts ranged — the native plan's
+        // duration (hence `export_total_frames`) is the 2 s range
+        // length, not the full 4 s clip. The `None` path stays the
+        // plain extractor call (covered by the eligible test above).
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state =
+            welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        let mut file = minimal_project_file(&state);
+        let pool_item =
+            media_pool::MediaItem::new("openreel-t1765-no-such-source.mp4");
+        let mut media_item =
+            model_media_item(&pool_item, "media-1".to_string(), (1280, 720));
+        media_item.metadata.has_audio = Some(false);
+        file.project.media_library.items.push(media_item);
+        file.project.timeline.tracks[0].clips.push(model_clip_for_pool(
+            "clip-1".to_string(),
+            "media-1".to_string(),
+            "track-1".to_string(),
+            "clip one".to_string(),
+            0.0,
+            4.0,
+        ));
+        app.project_file = Some(file);
+        app.transport.set_duration(4.0);
+        app.export_dialog.settings.fps = 25.0;
+        app.export_dialog.range_in_sec = Some(1.0);
+        app.export_dialog.range_out_sec = Some(3.0);
+        // Keep the save-on-enqueue persist off the real snapshot path.
+        let queue_dir = std::env::temp_dir().join(format!(
+            "openreel-t1765-ranged-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&queue_dir).expect("temp queue dir");
+        app.queue_path = queue_dir.join("export-queue.json");
+
+        app.start_export();
+
+        let job_id = app.export_job_id.expect("ranged native job claimed");
+        assert_eq!(
+            app.export_total_frames,
+            crate::export_dialog::frame_count_for_duration(2.0, 25.0),
+            "ranged plan duration is the 2 s dialog range, not the full clip"
+        );
+        {
+            let queue = app
+                .export_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert_eq!(queue.len(), 1, "single enqueue on the ranged path");
+            assert!(queue.get(job_id).is_some());
+        }
+        let handle = app.export_handle.take().expect("native worker handle");
+        assert_eq!(handle.join().expect("native worker joins"), job_id);
+        let _ = std::fs::remove_dir_all(&queue_dir);
     }
 
     #[test]
@@ -10347,8 +10735,11 @@ mod tests {
         let mut app = NativeEditorApp::blank(settings::Settings::default());
         let (tx, rx) = std::sync::mpsc::channel();
         app.share_state.upload_rx = Some(rx);
-        tx.send(Ok("http://localhost:8787/#/share/uuid-1".to_string()))
-            .expect("send ok");
+        tx.send(Ok(crate::share::ShareUploadSuccess {
+            url: "http://localhost:8787/#/share/uuid-1".to_string(),
+            expires_at_unix: None,
+        }))
+        .expect("send ok");
         app.poll_share_upload(&egui::Context::default());
         assert_eq!(
             app.share_state.link.as_deref(),
@@ -10378,7 +10769,8 @@ mod tests {
     #[test]
     fn share_start_upload_guards_pending() {
         let mut app = NativeEditorApp::blank(settings::Settings::default());
-        let (_tx, rx) = std::sync::mpsc::channel::<Result<String, String>>();
+        let (_tx, rx) =
+            std::sync::mpsc::channel::<Result<crate::share::ShareUploadSuccess, String>>();
         app.share_state.upload_rx = Some(rx);
         assert!(!app.start_share_upload(PathBuf::from("x.mp4")));
         assert!(app.status_line.contains("already in progress"));

@@ -786,6 +786,108 @@ pub fn markers_between(markers: &[MarkerView], start_sec: f64, end_sec: f64) -> 
 }
 
 // ---------------------------------------------------------------------------
+// Range query helpers: indices in range / nearest / at-or-before
+// ---------------------------------------------------------------------------
+//
+// Index-returning companions to [`markers_between`] (which clones and
+// sorts). These operate directly on a `&[MarkerView]` slice (the panel
+// view type; its time field is `time_sec`) and return positions in that
+// slice, so callers can map hits back to selection/panel rows without
+// cloning. All three share the file's validation rule, `valid_time_sec`:
+// a time is usable only when finite and `>= 0.0` (`-0.0` normalizes to
+// `0.0`). Invalid *stored* marker times are skipped entirely — never
+// coerced to `0.0` via `sanitize_sec` — so a corrupt `NaN`/`-inf` marker
+// cannot spuriously match a range starting at `0.0`.
+
+/// Indices (in ascending slice-index order) of the markers whose
+/// sanitized time falls in the half-open range `[start_sec, end_sec)`:
+/// a marker exactly at `start_sec` is included, a marker exactly at
+/// `end_sec` is excluded. The input slice is not modified or sorted;
+/// when the slice is kept sorted by time (the panel order, see
+/// [`sort_markers`]) the indices are therefore also in time order.
+/// Cf. [`markers_between`], the clone-and-sort counterpart: for a
+/// sorted slice of valid markers, mapping these indices through the
+/// slice yields exactly `markers_between(markers, start_sec, end_sec)`.
+///
+/// An invalid bound (non-finite or negative, per [`valid_time_sec`]),
+/// an empty range (`end_sec == start_sec`), or a swapped range
+/// (`end_sec < start_sec`) yields an empty vec. Markers whose stored
+/// time is invalid are skipped. Pure.
+pub fn marker_indices_in_range(
+    markers: &[MarkerView],
+    start_sec: f64,
+    end_sec: f64,
+) -> Vec<usize> {
+    let (Some(start_sec), Some(end_sec)) = (valid_time_sec(start_sec), valid_time_sec(end_sec))
+    else {
+        return Vec::new();
+    };
+    if end_sec <= start_sec {
+        return Vec::new();
+    }
+    markers
+        .iter()
+        .enumerate()
+        .filter_map(|(index, marker)| {
+            let time_sec = valid_time_sec(marker.time_sec)?;
+            (time_sec >= start_sec && time_sec < end_sec).then_some(index)
+        })
+        .collect()
+}
+
+/// Index of the marker nearest to `time_sec`, by absolute distance
+/// `|marker_time - time_sec|` over sanitized times (see the section
+/// docs): the smallest distance wins, and an exact tie goes to the
+/// *earlier* index in slice order (the scan only replaces the best on a
+/// strictly smaller distance, as in [`remove_beat_at`]). Works on any
+/// slice order — no sorting assumption is needed.
+///
+/// Returns `None` for an empty slice, a slice with no marker at a valid
+/// time, or an invalid query time (non-finite or negative per
+/// `valid_time_sec`; `-0.0` is valid and queries `0.0`). Pure.
+pub fn nearest_marker_index(markers: &[MarkerView], time_sec: f64) -> Option<usize> {
+    let query_sec = valid_time_sec(time_sec)?;
+    let mut best: Option<(usize, f64)> = None;
+    for (index, marker) in markers.iter().enumerate() {
+        let Some(marker_sec) = valid_time_sec(marker.time_sec) else {
+            continue;
+        };
+        let distance = (marker_sec - query_sec).abs();
+        if distance.is_finite()
+            && best.map_or(true, |(_, best_distance)| distance < best_distance)
+        {
+            best = Some((index, distance));
+        }
+    }
+    best.map(|(index, _)| index)
+}
+
+/// Index of the last marker at or before `time_sec`: the last marker in
+/// slice order whose sanitized time is `<= time_sec` (inclusive).
+///
+/// Sorted assumption: this is designed for slices sorted ascending by
+/// time (the panel order maintained by [`sort_markers`] /
+/// [`sorted_markers`]); on such a slice the result is the greatest
+/// marker time `<= time_sec`, and among markers sharing that exact
+/// time it is the last duplicate. On an unsorted slice the documented
+/// fallback is the literal slice-order meaning — the last index whose
+/// time satisfies `<= time_sec`, which need not be the greatest such
+/// time — so sort first (e.g. [`sorted_markers`]) if temporal semantics
+/// are needed on unordered input.
+///
+/// Returns `None` when no valid marker time is `<= time_sec` (in
+/// particular for an empty slice, a slice whose valid markers all lie
+/// after `time_sec`, or a slice with no valid marker times), or when
+/// the query time is invalid (non-finite or negative per
+/// `valid_time_sec`; `-0.0` is valid and queries `0.0`). Pure.
+pub fn marker_at_or_before(markers: &[MarkerView], time_sec: f64) -> Option<usize> {
+    let query_sec = valid_time_sec(time_sec)?;
+    markers
+        .iter()
+        .rposition(|marker| valid_time_sec(marker.time_sec).map_or(false, |t| t <= query_sec))
+}
+
+// ---------------------------------------------------------------------------
 // Beat markers: cadence list operations on `model::TimelineBeatMarker`
 // ---------------------------------------------------------------------------
 //
@@ -2065,6 +2167,222 @@ mod tests {
         assert_eq!(all.len(), markers.len());
         assert_eq!(all[0].label, "before");
         assert_eq!(all[all.len() - 1].label, "after");
+    }
+
+    // -- range query helpers: indices / nearest / at-or-before --------------
+
+    #[test]
+    fn marker_indices_in_range_table_half_open_invalid_swapped_and_edges() {
+        // Sorted: indices 0..=5 at times 0, 2, 5, 5, 9, 12.
+        let markers = vec![
+            view(0.0, "a", "#111111"),
+            view(2.0, "b", "#222222"),
+            view(5.0, "c-first", "#333333"),
+            view(5.0, "c-second", "#444444"),
+            view(9.0, "d", "#555555"),
+            view(12.0, "e", "#666666"),
+        ];
+        let cases: &[(f64, f64, &[usize])] = &[
+            (2.0, 9.0, &[1, 2, 3]),       // start inclusive, end exclusive, both dups
+            (0.0, 13.0, &[0, 1, 2, 3, 4, 5]), // covers everything
+            (0.0, 12.0, &[0, 1, 2, 3, 4]),    // marker exactly at end excluded
+            (5.0, 6.0, &[2, 3]),              // both markers at 5.0
+            (3.0, 5.0, &[]),                  // gap; 5.0 itself excluded
+            (12.0, 13.0, &[5]),               // last marker, start-inclusive
+            (13.0, 99.0, &[]),                // past the end
+            (5.0, 5.0, &[]),                  // empty range
+            (0.0, 0.0, &[]),                  // empty range at zero
+            (9.0, 2.0, &[]),                  // swapped bounds -> empty
+            (f64::NAN, 9.0, &[]),             // invalid bounds -> empty
+            (0.0, f64::NAN, &[]),
+            (0.0, f64::INFINITY, &[]),
+            (f64::NEG_INFINITY, 9.0, &[]),
+            (-1.0, 9.0, &[]),
+            (0.0, -1.0, &[]),
+            (-0.0, 2.0, &[0]), // -0.0 bound is valid, normalized to 0.0
+        ];
+        for &(start, end, expected) in cases {
+            assert_eq!(
+                marker_indices_in_range(&markers, start, end),
+                expected,
+                "[{start}, {end})"
+            );
+        }
+        // Cross-check against markers_between on the sorted slice:
+        // mapping the indices yields exactly the cloned+sorted result
+        // (and the input was not modified).
+        let before = markers.clone();
+        let indices = marker_indices_in_range(&markers, 2.0, 9.0);
+        let mapped: Vec<MarkerView> = indices.iter().map(|&i| markers[i].clone()).collect();
+        assert_eq!(mapped, markers_between(&markers, 2.0, 9.0));
+        assert_eq!(markers, before, "input slice untouched");
+
+        assert!(marker_indices_in_range(&[], 0.0, 10.0).is_empty(), "empty slice");
+    }
+
+    #[test]
+    fn marker_indices_in_range_skips_invalid_marker_times_and_keeps_slice_order() {
+        // Invalid stored times are skipped (never sanitized to 0.0);
+        // valid neighbors keep their original indices.
+        let markers = vec![
+            view(f64::NAN, "nan", "#111111"),
+            view(-1.0, "neg", "#222222"),
+            view(0.0, "zero", "#333333"),
+            view(f64::INFINITY, "inf", "#444444"),
+            view(5.0, "five", "#555555"),
+            view(f64::NEG_INFINITY, "neg-inf", "#666666"),
+        ];
+        assert_eq!(marker_indices_in_range(&markers, 0.0, 10.0), [2, 4]);
+
+        // Unsorted input: indices come back in slice order, not
+        // re-sorted by time (unlike markers_between).
+        let unsorted = vec![
+            view(5.0, "five-a", "#111111"),
+            view(2.0, "two", "#222222"),
+            view(5.0, "five-b", "#333333"),
+            view(9.0, "nine", "#444444"),
+        ];
+        assert_eq!(marker_indices_in_range(&unsorted, 0.0, 6.0), [0, 1, 2]);
+        assert_eq!(marker_indices_in_range(&unsorted, 5.0, 9.0), [0, 2]);
+    }
+
+    #[test]
+    fn nearest_marker_index_table_ties_edges_and_invalid() {
+        // Sorted: indices 0..=4 at times 0, 2, 5, 9, 12.
+        let markers = vec![
+            view(0.0, "a", "#111111"),
+            view(2.0, "b", "#222222"),
+            view(5.0, "c", "#333333"),
+            view(9.0, "d", "#444444"),
+            view(12.0, "e", "#555555"),
+        ];
+        let cases: &[(f64, Option<usize>)] = &[
+            (0.0, Some(0)),     // exact first
+            (5.0, Some(2)),     // exact
+            (12.0, Some(4)),    // exact last
+            (4.0, Some(2)),     // dist 1 to 5 beats 2 to 2
+            (6.0, Some(2)),     // dist 1 to 5 beats 3 to 9
+            (11.0, Some(4)),    // dist 1 to 12
+            (100.0, Some(4)),   // past the end -> last
+            (3.5, Some(1)),     // tie 2 vs 5 (1.5 each, binary-exact) -> earlier
+            (7.0, Some(2)),     // tie 5 vs 9 (2 each) -> earlier
+            (1.0, Some(0)),     // tie 0 vs 2 (1 each) -> earlier
+            (10.5, Some(3)),    // tie 9 vs 12 (1.5 each) -> earlier
+            (-0.0, Some(0)),    // -0.0 query is valid, normalizes to 0.0
+        ];
+        for &(query, expected) in cases {
+            assert_eq!(
+                nearest_marker_index(&markers, query),
+                expected,
+                "query {query}"
+            );
+        }
+
+        // Before the first / after the last on a shifted slice, and a
+        // single-marker slice.
+        let shifted = vec![view(5.0, "a", ""), view(10.0, "b", "")];
+        assert_eq!(nearest_marker_index(&shifted, 0.0), Some(0));
+        assert_eq!(nearest_marker_index(&shifted, 99.0), Some(1));
+        assert_eq!(nearest_marker_index(&[view(3.0, "only", "")], 0.0), Some(0));
+
+        // Duplicate times: distance ties go to the earlier index.
+        let dups = vec![
+            view(5.0, "first", ""),
+            view(5.0, "second", ""),
+            view(10.0, "third", ""),
+        ];
+        assert_eq!(nearest_marker_index(&dups, 5.0), Some(0), "exact dup tie");
+        assert_eq!(nearest_marker_index(&dups, 6.0), Some(0), "both dups dist 1");
+
+        // Unsorted slice: nearest by distance regardless of order.
+        let unsorted = vec![view(10.0, "a", ""), view(0.0, "b", ""), view(5.0, "c", "")];
+        assert_eq!(nearest_marker_index(&unsorted, 4.0), Some(2));
+        assert_eq!(nearest_marker_index(&unsorted, 9.0), Some(0));
+    }
+
+    #[test]
+    fn nearest_marker_index_invalid_query_empty_and_invalid_markers() {
+        let markers = vec![view(0.0, "a", ""), view(5.0, "b", "")];
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+            assert_eq!(nearest_marker_index(&markers, bad), None, "query {bad}");
+        }
+        assert_eq!(nearest_marker_index(&[], 1.0), None, "empty slice");
+
+        // Invalid stored times are skipped, not coerced to 0.0; their
+        // indices are simply never returned.
+        let dirty = vec![view(f64::NAN, "nan", ""), view(5.0, "five", ""), view(-2.0, "neg", "")];
+        assert_eq!(nearest_marker_index(&dirty, 0.0), Some(1));
+        let all_bad = vec![
+            view(f64::NAN, "nan", ""),
+            view(-1.0, "neg", ""),
+            view(f64::INFINITY, "inf", ""),
+        ];
+        assert_eq!(nearest_marker_index(&all_bad, 1.0), None, "no valid marker times");
+    }
+
+    #[test]
+    fn marker_at_or_before_table_sorted_ties_and_edges() {
+        // Sorted: indices 0..=4 at times 0, 5, 5, 10, 15.
+        let markers = vec![
+            view(0.0, "a", "#111111"),
+            view(5.0, "b-first", "#222222"),
+            view(5.0, "b-second", "#333333"),
+            view(10.0, "c", "#444444"),
+            view(15.0, "d", "#555555"),
+        ];
+        let cases: &[(f64, Option<usize>)] = &[
+            (15.0, Some(4)),  // exact last
+            (100.0, Some(4)), // past the end -> last
+            (10.0, Some(3)),  // exact
+            (7.0, Some(2)),   // between 5 and 10 -> last marker at 5
+            (5.0, Some(2)),   // exact dup time -> last duplicate index
+            (4.0, Some(0)),   // between 0 and 5
+            (0.0, Some(0)),   // exact first
+            (-0.0, Some(0)),  // -0.0 query is valid, normalizes to 0.0
+        ];
+        for &(query, expected) in cases {
+            assert_eq!(
+                marker_at_or_before(&markers, query),
+                expected,
+                "query {query}"
+            );
+        }
+        // Label-level pin for the duplicate tie: 5.0 lands on the
+        // second of the two markers at 5.0.
+        let at_five = marker_at_or_before(&markers, 5.0).expect("marker at 5");
+        assert_eq!(markers[at_five].label, "b-second");
+
+        // Before the first marker: nothing is at-or-before the query.
+        let shifted = vec![view(5.0, "a", ""), view(10.0, "b", "")];
+        assert_eq!(marker_at_or_before(&shifted, 0.0), None);
+        assert_eq!(marker_at_or_before(&shifted, 4.999), None);
+        assert_eq!(marker_at_or_before(&shifted, 5.0), Some(0));
+    }
+
+    #[test]
+    fn marker_at_or_before_invalid_query_empty_invalid_markers_and_unsorted_fallback() {
+        let markers = vec![view(0.0, "a", ""), view(5.0, "b", "")];
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+            assert_eq!(marker_at_or_before(&markers, bad), None, "query {bad}");
+        }
+        assert_eq!(marker_at_or_before(&[], 1.0), None, "empty slice");
+
+        // Invalid stored times are skipped, not coerced to 0.0, so
+        // they cannot satisfy a small query.
+        let dirty = vec![view(f64::NAN, "nan", ""), view(5.0, "five", ""), view(10.0, "ten", "")];
+        assert_eq!(marker_at_or_before(&dirty, 0.0), None);
+        assert_eq!(marker_at_or_before(&dirty, 7.0), Some(1));
+        assert_eq!(marker_at_or_before(&dirty, 10.0), Some(2));
+        let all_bad = vec![view(f64::NAN, "nan", ""), view(-1.0, "neg", "")];
+        assert_eq!(marker_at_or_before(&all_bad, 99.0), None, "no valid marker times");
+
+        // Documented unsorted fallback (sorted slices are the
+        // precondition): the literal last index in slice order whose
+        // time is <= the query — here index 2 (time 0.0), even though
+        // the greater time 5.0 sits at index 0. Sorting first would
+        // give the temporal answer instead.
+        let unsorted = vec![view(5.0, "a", ""), view(10.0, "b", ""), view(0.0, "c", "")];
+        assert_eq!(marker_at_or_before(&unsorted, 7.0), Some(2));
     }
 
     // -- seek on marker click ------------------------------------------------

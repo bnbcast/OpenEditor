@@ -18,7 +18,9 @@
 //!   Before that rename, an existing non-empty target is renamed to its
 //!   rolling backup ([`backup_path_for`], `<path>.bak`, replaced on every
 //!   overwriting save), so a crash mid-save still leaves the previous save
-//!   available via [`load_backup`].
+//!   available via [`load_backup`]. Opt-in numbered multi-backup rotation
+//!   ([`numbered_backup_path_for`] / [`rotate_backups`]) is additive:
+//!   `save_project` itself still keeps only that single rolling `.bak`.
 //! * Typed-model load/save ([`load_project_model`],
 //!   [`save_project_model`]) over `crate::model::ProjectFile`, plus
 //!   [`default_project_file`] building a minimal new project from a
@@ -514,6 +516,203 @@ pub fn backup_path_for(path: &Path) -> PathBuf {
 /// usual [`ProjectIoError`]s (missing backup -> [`ProjectIoError::Io`]).
 pub fn load_backup(path: &Path) -> Result<ProjectModel> {
     load_project(backup_path_for(path))
+}
+
+/// Numbered rolling-backup sibling path for `path` at `index`:
+/// `".bak{index}"` appended to the *full* file name, mirroring
+/// [`backup_path_for`]'s append-`.bak` convention (never
+/// `Path::with_extension`, for the same collision reasons) —
+/// `movie.oreel` index 1 -> `movie.oreel.bak1`, index 2 ->
+/// `movie.oreel.bak2`; `w5.openreel.json` index 2 ->
+/// `w5.openreel.json.bak2`; extensionless `movie` index 1 ->
+/// `movie.bak1`. Index 0 formats literally to `.bak0`; rotation
+/// ([`rotate_backups`]) uses indices `1..=keep`, with index 1 the
+/// newest numbered backup and the unnumbered [`backup_path_for`]
+/// `.bak` as its source.
+///
+/// Named `numbered_backup_path_for`, not an overloaded
+/// `backup_path_for(path, index)`: [`backup_path_for`] already names
+/// the unnumbered rolling backup with established callers, and Rust
+/// has no overloading, so the numbered variant is additive only.
+pub fn numbered_backup_path_for(path: &Path, index: u32) -> PathBuf {
+    let mut os_path = path.as_os_str().to_owned();
+    os_path.push(format!(".bak{index}"));
+    PathBuf::from(os_path)
+}
+
+/// Indices of numbered backups (`<path>.bak{index}`) present beside
+/// `path`, ascending, deduplicated. A missing parent directory
+/// yields an empty list. Non-UTF-8 names and names whose suffix
+/// after `.bak` is not a plain number are ignored.
+fn existing_numbered_backup_indices(
+    path: &Path,
+) -> std::result::Result<Vec<u32>, String> {
+    let file_name = match path.file_name().and_then(|name| name.to_str()) {
+        Some(name) => name,
+        None => return Ok(Vec::new()),
+    };
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let prefix = format!("{file_name}.bak");
+    let entries = match fs::read_dir(&parent) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => {
+            return Err(format!(
+                "failed to list backups in {}: {err}",
+                parent.display()
+            ))
+        }
+    };
+    let mut indices = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|err| {
+            format!("failed to list backups in {}: {err}", parent.display())
+        })?;
+        let name = entry.file_name();
+        let name = match name.to_str() {
+            Some(name) => name,
+            None => continue,
+        };
+        let rest = match name.strip_prefix(prefix.as_str()) {
+            Some(rest) => rest,
+            None => continue,
+        };
+        if rest.is_empty() || !rest.bytes().all(|byte| byte.is_ascii_digit()) {
+            continue;
+        }
+        if let Ok(index) = rest.parse::<u32>() {
+            indices.push(index);
+        }
+    }
+    indices.sort_unstable();
+    indices.dedup();
+    Ok(indices)
+}
+
+/// Rotate `path`'s rolling backups, keeping at most `keep` numbered
+/// copies: the unnumbered [`backup_path_for`] `.bak` (newest) becomes
+/// `.bak1`, each existing `.bak{n}` shifts to `.bak{n + 1}`, and
+/// backups at or beyond the limit are deleted. Missing steps (no
+/// `.bak`, gaps in the numbered sequence, no parent directory) are
+/// skipped, so rotating with no backups at all is `Ok(vec![])`.
+/// Returns the kept numbered paths newest-first (`.bak1` first).
+///
+/// `keep == 0` deletes every backup — the unnumbered `.bak` and all
+/// numbered `.bak{n}` beside `path` — returns an empty list, and
+/// never touches `path` itself.
+///
+/// Additive helper only: [`save_project`] still maintains the single
+/// rolling `.bak` exactly as before; callers opt into multi-backup
+/// rotation by calling this explicitly. Renames use `fs::rename`;
+/// failures other than a vanished source are reported as `Err(String)`
+/// (a failed midway rotation may leave earlier steps applied).
+pub fn rotate_backups(
+    project_path: &Path,
+    keep: usize,
+) -> std::result::Result<Vec<PathBuf>, String> {
+    let unnumbered = backup_path_for(project_path);
+    let indices = existing_numbered_backup_indices(project_path)?;
+
+    if keep == 0 {
+        for index in indices.iter().rev() {
+            let backup = numbered_backup_path_for(project_path, *index);
+            match fs::remove_file(&backup) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(format!(
+                        "failed to delete backup {}: {err}",
+                        backup.display()
+                    ))
+                }
+            }
+        }
+        match fs::remove_file(&unnumbered) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(format!(
+                    "failed to delete backup {}: {err}",
+                    unnumbered.display()
+                ))
+            }
+        }
+        return Ok(Vec::new());
+    }
+
+    // Delete at/beyond the limit first (descending), freeing `.bak{keep}`
+    // as the shift destination below.
+    for index in indices.iter().rev() {
+        if (*index as usize) < keep {
+            continue;
+        }
+        let backup = numbered_backup_path_for(project_path, *index);
+        match fs::remove_file(&backup) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(format!(
+                    "failed to delete backup {}: {err}",
+                    backup.display()
+                ))
+            }
+        }
+    }
+
+    // Shift existing numbered backups up by one, descending so each
+    // destination was just vacated (or deleted / never existed).
+    for index in indices.iter().rev() {
+        if *index == 0 || (*index as usize) >= keep {
+            continue;
+        }
+        let dest_index = match (*index).checked_add(1) {
+            Some(dest_index) => dest_index,
+            None => {
+                return Err(format!(
+                    "backup index overflow rotating {}",
+                    project_path.display()
+                ))
+            }
+        };
+        let source = numbered_backup_path_for(project_path, *index);
+        let dest = numbered_backup_path_for(project_path, dest_index);
+        match fs::rename(&source, &dest) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(format!(
+                    "failed to rotate backup {} -> {}: {err}",
+                    source.display(),
+                    dest.display()
+                ))
+            }
+        }
+    }
+
+    // Newest unnumbered `.bak` becomes `.bak1`.
+    let first = numbered_backup_path_for(project_path, 1);
+    match fs::rename(&unnumbered, &first) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!(
+                "failed to rotate backup {} -> {}: {err}",
+                unnumbered.display(),
+                first.display()
+            ))
+        }
+    }
+
+    let kept_indices = existing_numbered_backup_indices(project_path)?;
+    let kept: Vec<PathBuf> = kept_indices
+        .into_iter()
+        .filter(|index| *index >= 1 && (*index as usize) <= keep)
+        .map(|index| numbered_backup_path_for(project_path, index))
+        .collect();
+    Ok(kept)
 }
 
 /// Save `value` as pretty-printed JSON to `path`, atomically: serialize
@@ -2532,6 +2731,90 @@ mod tests {
         );
         assert_eq!(load_project(&path).unwrap().value, v1);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotate_backups_keep_two_shifts_newest_and_prunes_beyond_keep() {
+        // Naming mirrors `backup_path_for`: the suffix is appended to
+        // the FULL file name, never a `with_extension` replacement.
+        let dir_prefix = Path::new("some").join("dir");
+        assert_eq!(
+            numbered_backup_path_for(&dir_prefix.join("movie.oreel"), 1),
+            dir_prefix.join("movie.oreel.bak1")
+        );
+        assert_eq!(
+            numbered_backup_path_for(&dir_prefix.join("w5.openreel.json"), 2),
+            dir_prefix.join("w5.openreel.json.bak2")
+        );
+        assert_eq!(
+            numbered_backup_path_for(&dir_prefix.join("movie"), 1),
+            dir_prefix.join("movie.bak1")
+        );
+
+        let dir = temp_test_dir("t1789-rotate-backups");
+        let path = dir.join("movie.oreel");
+        fs::write(&path, "current").unwrap();
+        let newest = backup_path_for(&path);
+        let bak1 = numbered_backup_path_for(&path, 1);
+        let bak2 = numbered_backup_path_for(&path, 2);
+        let bak3 = numbered_backup_path_for(&path, 3);
+        fs::write(&newest, "newest-backup").unwrap();
+        fs::write(&bak1, "backup-1").unwrap();
+        fs::write(&bak2, "backup-2").unwrap();
+        fs::write(&bak3, "backup-3").unwrap();
+
+        let kept = rotate_backups(&path, 2).unwrap();
+
+        // Exact resulting set, newest-first: the old unnumbered `.bak`
+        // is now `.bak1`, old `.bak1` is now `.bak2`; old `.bak2` /
+        // `.bak3` are pruned, and the project file itself is untouched.
+        assert_eq!(kept, vec![bak1.clone(), bak2.clone()]);
+        assert_eq!(fs::read_to_string(&bak1).unwrap(), "newest-backup");
+        assert_eq!(fs::read_to_string(&bak2).unwrap(), "backup-1");
+        assert!(!newest.exists());
+        assert!(!bak3.exists());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "current");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotate_backups_missing_all_is_ok_empty() {
+        let dir = temp_test_dir("t1789-rotate-backups-missing");
+        let path = dir.join("movie.oreel");
+
+        // No project file and no backups of any kind.
+        assert_eq!(rotate_backups(&path, 2).unwrap(), Vec::<PathBuf>::new());
+        assert!(rotate_backups(&path, 0).unwrap().is_empty());
+        // Parent directory does not even exist yet.
+        let absent_path = dir.join("nope").join("movie.oreel");
+        assert!(rotate_backups(&absent_path, 2).unwrap().is_empty());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotate_backups_keep_zero_deletes_all_backups() {
+        let dir = temp_test_dir("t1789-rotate-backups-zero");
+        let path = dir.join("movie.oreel");
+        fs::write(&path, "current").unwrap();
+        let newest = backup_path_for(&path);
+        let bak1 = numbered_backup_path_for(&path, 1);
+        let bak2 = numbered_backup_path_for(&path, 2);
+        fs::write(&newest, "newest-backup").unwrap();
+        fs::write(&bak1, "backup-1").unwrap();
+        fs::write(&bak2, "backup-2").unwrap();
+
+        assert!(rotate_backups(&path, 0).unwrap().is_empty());
+        assert!(!newest.exists());
+        assert!(!bak1.exists());
+        assert!(!bak2.exists());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "current");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
 
         let _ = fs::remove_dir_all(&dir);
     }

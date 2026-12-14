@@ -74,6 +74,14 @@
 //! read) can be listed as available yet fail or be skipped at load
 //! time.
 //!
+//! # Font preview samples
+//!
+//! [`font_sample_text`] returns a preview string for a font path by
+//! file-name heuristic only (no filesystem access): CJK candidates
+//! ([`is_cjk_font_candidate`]) get `FONT_SAMPLE_CJK`, emoji fonts
+//! (`seguiemj`/`emoji` in the file name) get `FONT_SAMPLE_EMOJI`, and
+//! everything else gets `FONT_SAMPLE_LATIN`.
+//!
 //! # Load status
 //!
 //! Every [`try_load_fonts`] call records its *final* outcome in a
@@ -279,6 +287,92 @@ fn split_last_resort(system_paths: &[PathBuf]) -> (&[PathBuf], &[PathBuf]) {
             (main, last_resort)
         }
         _ => (system_paths, &[]),
+    }
+}
+
+/// Latin preview sample returned by [`font_sample_text`] for fonts
+/// whose file name matches neither the CJK nor the emoji heuristic.
+pub const FONT_SAMPLE_LATIN: &str = "The quick brown fox 0123456789";
+
+/// CJK preview sample returned by [`font_sample_text`] for
+/// [`is_cjk_font_candidate`] paths: CJK glyphs plus Latin/digit probes.
+pub const FONT_SAMPLE_CJK: &str = "永中文字 AaBb 0123";
+
+/// Emoji preview sample returned by [`font_sample_text`] for emoji
+/// fonts (file name containing `seguiemj` or `emoji`): emoji glyphs
+/// plus Latin/digit probes.
+pub const FONT_SAMPLE_EMOJI: &str = "😀 🎉 AaBb 0123";
+
+/// Lower-cased (ASCII) file name of `path`, or an empty string when
+/// the path has no file name or it is not valid UTF-8. Only the file
+/// name is considered — directory components never classify a font.
+fn lower_file_name(path: &Path) -> String {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .map(|name| name.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+/// File-name tokens marking a CJK font candidate, matched against the
+/// lower-cased file name (see [`is_cjk_font_candidate`]). The first
+/// four are the generic family tokens; the rest are the stems of the
+/// `SYSTEM_FONT_PATHS` guesses (`msyh`/`msjh` are the Microsoft
+/// YaHei/JhengHei abbreviations, alongside SimHei, PingFang,
+/// Hiragino, STHeiti, and WenQuanYi).
+const CJK_FONT_NAME_TOKENS: &[&str] = &[
+    "cjk",
+    "yahei",
+    "simsun",
+    "noto",
+    "msyh",
+    "msjh",
+    "simhei",
+    "pingfang",
+    "hiragino",
+    "stheiti",
+    "wqy",
+];
+
+/// Whether `path`'s file name marks it as a CJK font candidate: the
+/// lower-cased file name contains any token in
+/// `CJK_FONT_NAME_TOKENS` (`cjk`/`yahei`/`simsun`/`noto`, plus the
+/// `SYSTEM_FONT_PATHS` stems `msyh`, `msjh`, `simhei`, `pingfang`,
+/// `hiragino`, `stheiti`, `wqy`). Directory components are ignored,
+/// and paths without a (UTF-8) file name are never candidates.
+///
+/// This is a purely lexical preview heuristic — it reads no file and
+/// parses no font, so it says nothing about a font's actual glyph
+/// coverage. It mirrors the name-based classification already used
+/// for the `seguiemj.ttf` last resort (`LAST_RESORT_FONT_NAME`).
+pub fn is_cjk_font_candidate(path: &Path) -> bool {
+    let name = lower_file_name(path);
+    CJK_FONT_NAME_TOKENS.iter().any(|token| name.contains(token))
+}
+
+/// Whether `path`'s file name marks it as an emoji font: the
+/// lower-cased file name contains `seguiemj` (the stem of
+/// `LAST_RESORT_FONT_NAME`) or `emoji`.
+fn is_emoji_font_candidate(path: &Path) -> bool {
+    let name = lower_file_name(path);
+    name.contains("seguiemj") || name.contains("emoji")
+}
+
+/// Preview sample text for the font at `font_path`, chosen by
+/// file-name classification only (no filesystem access): CJK
+/// candidates ([`is_cjk_font_candidate`]) return [`FONT_SAMPLE_CJK`],
+/// emoji fonts (`seguiemj`/`emoji` in the file name — e.g. the
+/// `seguiemj.ttf` last resort, which contains no CJK token) return
+/// [`FONT_SAMPLE_EMOJI`], and everything else returns
+/// [`FONT_SAMPLE_LATIN`]. CJK is checked first, so a name matching
+/// both heuristics gets the CJK sample. Paths without a file name
+/// get the Latin sample.
+pub fn font_sample_text(font_path: &Path) -> String {
+    if is_cjk_font_candidate(font_path) {
+        FONT_SAMPLE_CJK.to_owned()
+    } else if is_emoji_font_candidate(font_path) {
+        FONT_SAMPLE_EMOJI.to_owned()
+    } else {
+        FONT_SAMPLE_LATIN.to_owned()
     }
 }
 
@@ -2004,6 +2098,113 @@ mod tests {
                 .iter()
                 .map(|s| &s.path)
                 .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn font_sample_consts_are_nonempty_and_distinct() {
+        assert_eq!(FONT_SAMPLE_LATIN, "The quick brown fox 0123456789");
+        assert_eq!(FONT_SAMPLE_CJK, "永中文字 AaBb 0123");
+        assert_eq!(FONT_SAMPLE_EMOJI, "😀 🎉 AaBb 0123");
+        for sample in [FONT_SAMPLE_LATIN, FONT_SAMPLE_CJK, FONT_SAMPLE_EMOJI] {
+            assert!(!sample.is_empty(), "{sample:?}");
+            assert!(!sample.trim().is_empty(), "{sample:?}");
+        }
+        // The emoji sample really carries non-ASCII (emoji) glyphs.
+        assert!(FONT_SAMPLE_EMOJI.chars().any(|ch| !ch.is_ascii()));
+        assert_ne!(FONT_SAMPLE_LATIN, FONT_SAMPLE_CJK);
+        assert_ne!(FONT_SAMPLE_LATIN, FONT_SAMPLE_EMOJI);
+        assert_ne!(FONT_SAMPLE_CJK, FONT_SAMPLE_EMOJI);
+    }
+
+    #[test]
+    fn is_cjk_font_candidate_windows_filename_table() {
+        // `cjk`/`yahei`/`simsun`/`noto` tokens, plus the
+        // `SYSTEM_FONT_PATHS` stems (the `msyh`/`msjh` YaHei/JhengHei
+        // abbreviations, SimHei, PingFang, Hiragino, STHeiti, WenQuanYi).
+        // Matching is case-insensitive; Windows spellings are used here
+        // (substring matching keeps them valid on other hosts too).
+        let cjk = [
+            r"C:\Windows\Fonts\msyh.ttc",
+            r"C:\Windows\Fonts\msjh.ttc",
+            r"C:\Windows\Fonts\simsun.ttc",
+            r"C:\Windows\Fonts\simhei.ttf",
+            r"C:\Windows\Fonts\MSYH.TTC",
+            "Microsoft YaHei.ttf",
+            "NotoSansCJK-Regular.ttc",
+            "NotoSansSC-Regular.otf",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "PingFang.ttc",
+            "Hiragino Sans GB.ttc",
+            "STHeiti Medium.ttc",
+            "wqy-microhei.ttc",
+            "wqy-zenhei.ttc",
+            "CustomCJKFont.ttf",
+        ];
+        for path in cjk {
+            assert!(is_cjk_font_candidate(Path::new(path)), "{path}");
+        }
+
+        let not_cjk = [
+            r"C:\Windows\Fonts\arial.ttf",
+            r"C:\Windows\Fonts\seguiemj.ttf",
+            r"C:\Windows\Fonts\SEGUIEMJ.TTF",
+            "DejaVuSans.ttf",
+            "ComicSansMS.ttf",
+            "Helvetica.ttc",
+            "",
+            "..",
+        ];
+        for path in not_cjk {
+            assert!(!is_cjk_font_candidate(Path::new(path)), "{path}");
+        }
+
+        // Only the file name classifies: a `noto` directory component
+        // does not make `arial.ttf` a CJK candidate.
+        #[cfg(target_os = "windows")]
+        assert!(!is_cjk_font_candidate(Path::new(r"C:\fonts\noto\arial.ttf")));
+    }
+
+    #[test]
+    fn font_sample_text_classifies_windows_filenames() {
+        let cases: &[(&str, &str)] = &[
+            // CJK candidates (checked first).
+            (r"C:\Windows\Fonts\msyh.ttc", FONT_SAMPLE_CJK),
+            (r"C:\Windows\Fonts\msjh.ttc", FONT_SAMPLE_CJK),
+            (r"C:\Windows\Fonts\simsun.ttc", FONT_SAMPLE_CJK),
+            (r"C:\Windows\Fonts\simhei.ttf", FONT_SAMPLE_CJK),
+            (r"C:\Windows\Fonts\MSYH.TTC", FONT_SAMPLE_CJK),
+            ("Microsoft YaHei.ttf", FONT_SAMPLE_CJK),
+            ("NotoSansCJK-Regular.ttc", FONT_SAMPLE_CJK),
+            ("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", FONT_SAMPLE_CJK),
+            // Emoji fonts: `seguiemj` (no CJK token) or `emoji` in the name.
+            (r"C:\Windows\Fonts\seguiemj.ttf", FONT_SAMPLE_EMOJI),
+            (r"C:\Windows\Fonts\SEGUIEMJ.TTF", FONT_SAMPLE_EMOJI),
+            ("SegoeUIEmoji.ttf", FONT_SAMPLE_EMOJI),
+            ("ColorEmoji.ttf", FONT_SAMPLE_EMOJI),
+            // Default Latin sample.
+            (r"C:\Windows\Fonts\arial.ttf", FONT_SAMPLE_LATIN),
+            (r"C:\Windows\Fonts\times.ttf", FONT_SAMPLE_LATIN),
+            ("DejaVuSans.ttf", FONT_SAMPLE_LATIN),
+            ("", FONT_SAMPLE_LATIN),
+            ("..", FONT_SAMPLE_LATIN),
+        ];
+        for &(path, expected) in cases {
+            assert_eq!(font_sample_text(Path::new(path)).as_str(), expected, "{path}");
+        }
+
+        // The exact documented samples come back through the helper.
+        assert_eq!(
+            font_sample_text(Path::new("arial.ttf")).as_str(),
+            "The quick brown fox 0123456789"
+        );
+        assert_eq!(
+            font_sample_text(Path::new("simsun.ttc")).as_str(),
+            "永中文字 AaBb 0123"
+        );
+        assert_eq!(
+            font_sample_text(Path::new("seguiemj.ttf")),
+            FONT_SAMPLE_EMOJI.to_owned()
         );
     }
 }

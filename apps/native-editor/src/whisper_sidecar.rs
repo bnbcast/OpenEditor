@@ -885,6 +885,73 @@ pub fn parse_whisper_json(json: &str) -> Result<Vec<TranscriptSegment>, Transcri
         .collect())
 }
 
+/// Format integer milliseconds as an SRT timestamp `HH:MM:SS,mmm`.
+/// Negative input clamps to `00:00:00,000`. Hours are a minimum of two
+/// digits and unbounded (values of 100+ hours expand past two digits).
+pub fn format_srt_timestamp(ms: i64) -> String {
+    let ms = ms.max(0);
+    let h = ms / 3_600_000;
+    let m = (ms / 60_000) % 60;
+    let s = (ms / 1_000) % 60;
+    let millis = ms % 1_000;
+    format!("{h:02}:{m:02}:{s:02},{millis:03}")
+}
+
+/// Format integer milliseconds as a WebVTT timestamp `HH:MM:SS.mmm`:
+/// [`format_srt_timestamp`] with the comma separator replaced by a dot.
+/// Negative input clamps to `00:00:00.000` (see that function).
+pub fn format_vtt_timestamp(ms: i64) -> String {
+    format_srt_timestamp(ms).replace(',', ".")
+}
+
+/// Parse an SRT (`HH:MM:SS,mmm`) or WebVTT (`HH:MM:SS.mmm`) timestamp
+/// back into integer milliseconds; the inverse of
+/// [`format_srt_timestamp`]/[`format_vtt_timestamp`]. Surrounding
+/// whitespace is trimmed and either separator (comma or dot) is
+/// accepted. The parse is strict: hours need at least two digits,
+/// minutes/seconds exactly two digits and below 60, and the
+/// millisecond field exactly three digits. Anything malformed —
+/// including `""`, `"abc"`, `"1:2:3"`, or a value that overflows
+/// `i64` milliseconds — yields `None`.
+pub fn parse_srt_timestamp(text: &str) -> Option<i64> {
+    fn digits(value: &str) -> Option<i64> {
+        if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        value.parse().ok()
+    }
+
+    let text = text.trim();
+    let separator = text.find(|c| c == ',' || c == '.')?;
+    let (hms, millis_part) = text.split_at(separator);
+    let millis_str = &millis_part[1..];
+    if millis_str.len() != 3 {
+        return None;
+    }
+    let millis = digits(millis_str)?;
+    let mut parts = hms.split(':');
+    let hours_str = parts.next()?;
+    let minutes_str = parts.next()?;
+    let seconds_str = parts.next()?;
+    if parts.next().is_some() || hours_str.len() < 2 {
+        return None;
+    }
+    if minutes_str.len() != 2 || seconds_str.len() != 2 {
+        return None;
+    }
+    let hours = digits(hours_str)?;
+    let minutes = digits(minutes_str)?;
+    let seconds = digits(seconds_str)?;
+    if minutes >= 60 || seconds >= 60 {
+        return None;
+    }
+    hours
+        .checked_mul(3_600_000)?
+        .checked_add(minutes.checked_mul(60_000)?)?
+        .checked_add(seconds.checked_mul(1_000)?)?
+        .checked_add(millis)
+}
+
 impl WhisperSidecarBackend {
     /// Transcribe `req.wav_path` by spawning `whisper-cli` (see the
     /// module docs for the full flow) and keep the measured word
@@ -1838,5 +1905,53 @@ mod tests {
             json_path_for_prefix(&first).extension().unwrap(),
             std::ffi::OsStr::new("json")
         );
+    }
+
+    #[test]
+    fn srt_and_vtt_timestamps_format_milliseconds() {
+        assert_eq!(format_srt_timestamp(0), "00:00:00,000");
+        assert_eq!(format_srt_timestamp(999), "00:00:00,999");
+        assert_eq!(format_srt_timestamp(61_001), "00:01:01,001");
+        assert_eq!(format_srt_timestamp(3_661_001), "01:01:01,001");
+        // Hours are unbounded past two digits.
+        assert_eq!(format_srt_timestamp(360_000_000), "100:00:00,000");
+        assert_eq!(format_vtt_timestamp(0), "00:00:00.000");
+        assert_eq!(format_vtt_timestamp(999), "00:00:00.999");
+        assert_eq!(format_vtt_timestamp(61_001), "00:01:01.001");
+        assert_eq!(format_vtt_timestamp(3_661_001), "01:01:01.001");
+        assert_eq!(format_vtt_timestamp(360_000_000), "100:00:00.000");
+    }
+
+    #[test]
+    fn srt_and_vtt_timestamps_clamp_negative_to_zero() {
+        assert_eq!(format_srt_timestamp(-1), "00:00:00,000");
+        assert_eq!(format_srt_timestamp(-61_001), "00:00:00,000");
+        assert_eq!(format_vtt_timestamp(-1), "00:00:00.000");
+        assert_eq!(format_vtt_timestamp(-61_001), "00:00:00.000");
+    }
+
+    #[test]
+    fn parse_srt_timestamp_roundtrips_formatted_values() {
+        for ms in [0, 999, 61_001, 3_661_001, 360_000_000] {
+            assert_eq!(parse_srt_timestamp(&format_srt_timestamp(ms)), Some(ms));
+            assert_eq!(parse_srt_timestamp(&format_vtt_timestamp(ms)), Some(ms));
+        }
+        // Dot separator and surrounding whitespace are accepted.
+        assert_eq!(parse_srt_timestamp("00:01:01.001"), Some(61_001));
+        assert_eq!(parse_srt_timestamp("  01:01:01,001  "), Some(3_661_001));
+        // A clamped negative formats as zero, so it parses back to zero.
+        assert_eq!(parse_srt_timestamp(&format_srt_timestamp(-5)), Some(0));
+    }
+
+    #[test]
+    fn parse_srt_timestamp_rejects_malformed_input() {
+        assert_eq!(parse_srt_timestamp("1:2:3"), None);
+        assert_eq!(parse_srt_timestamp("abc"), None);
+        assert_eq!(parse_srt_timestamp(""), None);
+        assert_eq!(parse_srt_timestamp("   "), None);
+        assert_eq!(parse_srt_timestamp("00:00:00"), None);
+        assert_eq!(parse_srt_timestamp("00:00:00,00"), None);
+        assert_eq!(parse_srt_timestamp("00:60:00,000"), None);
+        assert_eq!(parse_srt_timestamp("00:00:60,000"), None);
     }
 }

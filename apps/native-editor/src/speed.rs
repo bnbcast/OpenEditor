@@ -57,6 +57,16 @@
 //! this helper only builds the chain, and the panel state only
 //! records the choice.
 //!
+//! Export-readiness helpers (T1775) add [`ramp_export_blockers`] and
+//! [`constant_rate_exportable`]: until speed-ramp export lands, the
+//! mixdown/export extractor rejects clips whose speed is not `1.0`
+//! (T1411), so any in-range ramp key whose sanitized rate is not
+//! `1.0` (within `1e-9`, via [`constant_rate_exportable`]) blocks
+//! export and is reported as
+//! `"speed ramp not exportable yet: key at {t}s rate {r}"`. An empty
+//! ramp — or one whose sanitized keys are all `1.0` — has no
+//! blockers and takes the constant-rate path.
+//!
 //! Wire-up in the app crate: hold a [`SpeedState`] field and, inside any
 //! panel/window, call [`render_speed_panel`]:
 //!
@@ -929,6 +939,66 @@ pub fn segment_boundaries(keys: &[SpeedKey], duration_sec: f64) -> Vec<f64> {
         .into_iter()
         .map(|key| key.time_sec)
         .filter(|t| *t > 0.0 && *t < duration_sec)
+        .collect()
+}
+
+/// Whether a constant playback `rate` is exportable as-is, with no
+/// speed handling (T1775): `rate` is finite and within `1e-9` of
+/// normal speed (`1.0`), i.e.
+/// `rate.is_finite() && (rate - 1.0).abs() < 1e-9` (the same epsilon
+/// as [`preset_for_rate`] / [`SpeedState::is_preset`]).
+///
+/// Unlike the panel-facing [`clamp_rate`], the rate is **not**
+/// clamped or defaulted first: non-finite rates (`NaN`, `±inf`),
+/// which `clamp_rate` maps to `1.0`, are `false` here, as is every
+/// finite rate `1e-9` or more away from `1.0` (`2.0`, `0.5`, `0.0`,
+/// `99.0`, …). Callers holding a sanitized rate pass it as-is.
+pub fn constant_rate_exportable(rate: f64) -> bool {
+    rate.is_finite() && (rate - 1.0).abs() < 1e-9
+}
+
+/// Why a speed ramp cannot be exported yet (T1775): one message per
+/// blocking ramp key, in ascending key-time order.
+///
+/// The keys are sanitized first via [`sanitize_speed_keys`] —
+/// keys with negative/non-finite times are dropped, rates are
+/// clamped via [`clamp_rate`] (so a `NaN` rate becomes `1.0` and
+/// never blocks, while `99.0` becomes `4.0` and blocks as rate
+/// `4`), times are sorted, and exact duplicate times keep the
+/// first key. A sanitized key is a blocker iff its time lies
+/// within `[0, duration_sec]` (sanitized times are already
+/// `>= 0`, so the range test is `time_sec <= duration_sec`) and
+/// its sanitized rate is not exportable as constant normal speed
+/// ([`constant_rate_exportable`] is false; a rate within `1e-9`
+/// of `1.0` does not block). Each blocker is formatted exactly as
+/// `"speed ramp not exportable yet: key at {t}s rate {r}"` with
+/// `{t}` / `{r}` the sanitized time/rate in `Display` form (e.g.
+/// `"speed ramp not exportable yet: key at 2.5s rate 0.5"`).
+///
+/// This pairs with the extractor's cuts-only rejection of
+/// speed-`!= 1` clips (T1411): until ramped-speed export lands,
+/// any in-range non-`1.0` key would change the clip's timing in a
+/// way export cannot yet render. An empty ramp (including one
+/// whose keys are all dropped by sanitizing), or one whose
+/// in-range sanitized keys are all `1.0`, yields an empty `Vec`:
+/// the constant-rate (`1.0`) path exports it unchanged.
+///
+/// Duration is the inclusive interval endpoint here — unlike
+/// [`segment_boundaries`], whose endpoints are existing segment
+/// edges, a key at exactly `duration_sec` blocks and a key beyond
+/// it is ignored. Degenerate durations follow plain interval
+/// semantics: `0.0` contains only a key at `0.0`, `+inf` contains
+/// every sanitized key, and `NaN` or a negative duration contains
+/// no key time, so it yields an empty `Vec`.
+pub fn ramp_export_blockers(keys: &[SpeedKey], duration_sec: f64) -> Vec<String> {
+    sanitize_speed_keys(keys)
+        .into_iter()
+        .filter(|key| key.time_sec <= duration_sec && !constant_rate_exportable(key.rate))
+        .map(|key| {
+            let t = key.time_sec;
+            let r = key.rate;
+            format!("speed ramp not exportable yet: key at {t}s rate {r}")
+        })
         .collect()
 }
 
@@ -2293,5 +2363,132 @@ mod tests {
         spans.extend(bounds.iter().copied());
         spans.push(4.0);
         assert_eq!(spans, vec![0.0, 1.0, 3.0, 4.0]);
+    }
+
+    // --- export readiness: ramp blockers / constant rate (T1775) -----------
+
+    #[test]
+    fn constant_rate_exportable_is_finite_and_within_1e_9_of_unity() {
+        for rate in [1.0, DEFAULT_RATE, 1.0 + 5e-10, 1.0 - 5e-10] {
+            assert!(constant_rate_exportable(rate), "rate {rate}");
+        }
+        for rate in [1.0 + 2e-9, 1.0 - 2e-9, 2.0, 0.5, 0.0, -1.0, 99.0] {
+            assert!(!constant_rate_exportable(rate), "rate {rate}");
+        }
+        // No clamping/defaulting first (unlike `clamp_rate`, which
+        // maps these to 1.0): non-finite rates are not exportable.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(clamp_rate(bad), DEFAULT_RATE, "clamp {bad}");
+            assert!(!constant_rate_exportable(bad), "rate {bad}");
+        }
+    }
+
+    #[test]
+    fn ramp_export_blockers_empty_and_all_unity_ramps_are_empty() {
+        // Empty ramp: the constant-rate path, no blockers (for any
+        // duration, including degenerate ones).
+        assert_eq!(ramp_export_blockers(&[], 10.0), Vec::<String>::new());
+        assert!(ramp_export_blockers(&[], 0.0).is_empty());
+        assert!(ramp_export_blockers(&[], f64::NAN).is_empty());
+        // All-1.0 keys (start, interior and end inclusive): no blockers.
+        let unity = [sk(0.0, 1.0), sk(2.5, 1.0), sk(10.0, 1.0)];
+        assert_eq!(ramp_export_blockers(&unity, 10.0), Vec::<String>::new());
+        // Within the 1e-9 unity tolerance of `constant_rate_exportable`:
+        // also not a blocker.
+        assert!(ramp_export_blockers(&[sk(1.0, 1.0 + 5e-10)], 10.0).is_empty());
+        // Keys dropped by sanitizing (non-finite/negative times) never
+        // block, whatever rate they carry.
+        let invalid = [sk(f64::NAN, 2.0), sk(-1.0, 2.0), sk(f64::INFINITY, 2.0)];
+        assert!(ramp_export_blockers(&invalid, 10.0).is_empty());
+    }
+
+    #[test]
+    fn ramp_export_blockers_mixed_keys_exact_strings_in_time_order() {
+        // Scrambled input: sanitizing sorts ascending, so the
+        // messages come out in time order; the 1.0 key at 1.5s does
+        // not block, and rate 99.0 is reported at its clamped 4.0.
+        let raw = [
+            sk(2.5, 0.5),
+            sk(0.0, 0.25),
+            sk(1.0, 2.0),
+            sk(1.5, 1.0),
+            sk(4.0, 99.0),
+        ];
+        assert_eq!(
+            ramp_export_blockers(&raw, 10.0),
+            vec![
+                "speed ramp not exportable yet: key at 0s rate 0.25".to_string(),
+                "speed ramp not exportable yet: key at 1s rate 2".to_string(),
+                "speed ramp not exportable yet: key at 2.5s rate 0.5".to_string(),
+                "speed ramp not exportable yet: key at 4s rate 4".to_string(),
+            ]
+        );
+        // Sanitizing dedupes exact times keep-first, before blocking:
+        // a leading 1.0 wins over a later duplicate, and vice versa.
+        assert!(ramp_export_blockers(&[sk(1.0, 1.0), sk(1.0, 2.0)], 10.0).is_empty());
+        assert_eq!(
+            ramp_export_blockers(&[sk(1.0, 2.0), sk(1.0, 1.0)], 10.0),
+            vec!["speed ramp not exportable yet: key at 1s rate 2".to_string()]
+        );
+    }
+
+    #[test]
+    fn ramp_export_blockers_beyond_duration_ignored_but_end_included() {
+        let keys = [
+            sk(0.0, 1.0),
+            sk(5.0, 2.0),
+            sk(10.0, 0.5), // exactly at the duration: still in [0, 10]
+            sk(10.5, 2.0), // beyond the clip: ignored
+            sk(100.0, 4.0), // beyond the clip: ignored
+        ];
+        assert_eq!(
+            ramp_export_blockers(&keys, 10.0),
+            vec![
+                "speed ramp not exportable yet: key at 5s rate 2".to_string(),
+                "speed ramp not exportable yet: key at 10s rate 0.5".to_string(),
+            ]
+        );
+        // Duration 0: the interval is the single point 0.
+        assert_eq!(
+            ramp_export_blockers(&[sk(0.0, 2.0), sk(1.0, 2.0)], 0.0),
+            vec!["speed ramp not exportable yet: key at 0s rate 2".to_string()]
+        );
+        // +inf contains every sanitized key; NaN / negative contain none.
+        let spread = [sk(0.0, 2.0), sk(1.0, 2.0), sk(100.0, 2.0)];
+        assert_eq!(
+            ramp_export_blockers(&spread, f64::INFINITY),
+            vec![
+                "speed ramp not exportable yet: key at 0s rate 2".to_string(),
+                "speed ramp not exportable yet: key at 1s rate 2".to_string(),
+                "speed ramp not exportable yet: key at 100s rate 2".to_string(),
+            ]
+        );
+        assert!(ramp_export_blockers(&spread, f64::NAN).is_empty());
+        assert!(ramp_export_blockers(&spread, -1.0).is_empty());
+    }
+
+    #[test]
+    fn ramp_export_blockers_nan_rates_sanitize_to_unity_and_never_block() {
+        // Pinned sanitize behaviour: non-finite rates fall back to
+        // 1.0 via `clamp_rate`, so those keys block nothing...
+        assert_eq!(
+            sanitize_speed_keys(&[sk(1.0, f64::NAN)]),
+            vec![sk(1.0, DEFAULT_RATE)]
+        );
+        let non_finite_rates = [
+            sk(0.0, f64::NAN),
+            sk(1.0, f64::INFINITY),
+            sk(2.0, f64::NEG_INFINITY),
+        ];
+        assert!(ramp_export_blockers(&non_finite_rates, 10.0).is_empty());
+        // ...while finite out-of-range rates clamp to the range ends
+        // and block at those sanitized values (99 -> 4, 0 -> 0.1).
+        assert_eq!(
+            ramp_export_blockers(&[sk(3.0, 99.0), sk(4.0, 0.0)], 10.0),
+            vec![
+                "speed ramp not exportable yet: key at 3s rate 4".to_string(),
+                "speed ramp not exportable yet: key at 4s rate 0.1".to_string(),
+            ]
+        );
     }
 }

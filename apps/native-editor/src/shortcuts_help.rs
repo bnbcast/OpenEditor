@@ -81,6 +81,12 @@
 //! shims offer them; they always copy the full list, even when the
 //! search query filters the rows on screen.
 //!
+//! Duplicate-chord detection (T1800): [`find_shortcut_conflicts`]
+//! groups catalog rows by their trimmed, lowercased chord label
+//! (the same trim/case normalization [`filter_shortcuts`] applies)
+//! and reports only chords bound to more than one row, sorted by
+//! chord.
+//!
 //! Guided tour (Migration 3.12.5, partial): [`HELP_TOUR_STEPS`] and
 //! [`HelpTourState`] are the pure tour catalog/state (navigation
 //! clamps at both ends; [`HelpTourState::finish`] records the current
@@ -246,6 +252,64 @@ pub fn shortcuts_to_markdown() -> String {
         out.push_str(&format!("\n| {key} | {action} |"));
     }
     out
+}
+
+/// One row of the shortcuts catalog: `(chord label, action description)`.
+///
+/// This is the representation [`SHORTCUTS`] already uses — there is
+/// no separate key/modifiers struct in this file: the first element
+/// is the fully composed chord label, with modifiers joined by
+/// `+` (e.g. `"Ctrl/Cmd+Shift+S"`, `"Alt+Shift+Left Arrow"`, and
+/// the unmodified `"Space"`), and the second is its action
+/// description. The alias names that tuple so
+/// [`find_shortcut_conflicts`] can accept [`SHORTCUTS`] directly.
+pub type ShortcutEntryType = (&'static str, &'static str);
+
+/// A chord bound to more than one catalog row (T1800).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShortcutConflict {
+    /// Normalized chord label: trimmed and lowercased (see
+    /// [`find_shortcut_conflicts`]).
+    pub chord: String,
+    /// Action descriptions of every row bound to `chord`, in the
+    /// order the rows appear in the input entries.
+    pub descriptions: Vec<String>,
+}
+
+/// Group `entries` by normalized chord label and report the chords
+/// bound to more than one row (T1800), sorted by chord.
+///
+/// There is no chord-formatting helper in this file to reuse and
+/// no separate key/modifiers fields to compose: each entry's first
+/// element (see [`ShortcutEntryType`]) is already the composed
+/// chord label, e.g. `"Ctrl/Cmd+Shift+S"`. Normalization follows
+/// the catalog's existing convention — the same trim + lowercase
+/// [`filter_shortcuts`] applies to its query — so `"Ctrl/Cmd+S"`,
+/// `"ctrl/cmd+s"` and `" Ctrl/Cmd+S "` all group together (internal
+/// spacing such as the `"+ / ="` zoom label is part of the label
+/// and is left as-is). Only groups with more than one entry are
+/// reported; singleton chords are omitted. Within a conflict,
+/// descriptions keep input order.
+pub fn find_shortcut_conflicts(entries: &[ShortcutEntryType]) -> Vec<ShortcutConflict> {
+    use std::collections::BTreeMap;
+
+    // BTreeMap iteration is in sorted chord order, so the result
+    // comes out sorted by chord with no separate sort pass.
+    let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for &(key, action) in entries {
+        grouped
+            .entry(key.trim().to_lowercase())
+            .or_default()
+            .push(action.to_owned());
+    }
+    grouped
+        .into_iter()
+        .filter(|(_, descriptions)| descriptions.len() > 1)
+        .map(|(chord, descriptions)| ShortcutConflict {
+            chord,
+            descriptions,
+        })
+        .collect()
 }
 
 /// Whether a key press should open this help window (T793, D7): plain
@@ -1425,5 +1489,80 @@ mod tests {
         });
         assert!(idle_state.open);
         assert_eq!(idle_state.tour.current, None);
+    }
+
+    #[test]
+    fn find_shortcut_conflicts_real_catalog_has_none() {
+        // T1800: inspected all 35 SHORTCUTS chord labels by hand
+        // (Space, J/K/L, Shift+L, the arrow/Home/End/zoom rows, Delete
+        // vs Shift+Delete, every Ctrl/Cmd+ chord incl. Ctrl/Cmd+Z vs
+        // Ctrl/Cmd+Shift+Z vs Ctrl/Cmd+Y, Alt(+Shift)+arrows, `[`/`]`,
+        // N, `?`, Escape, Enter, Shift+Enter): every label is
+        // distinct even after trimming/lowercasing — near-misses such
+        // as `L`/`Shift+L` and `Ctrl/Cmd+Z`/`Ctrl/Cmd+Shift+Z` differ
+        // in the chord itself — so the pinned conflict count is 0.
+        let conflicts = find_shortcut_conflicts(SHORTCUTS);
+        assert_eq!(
+            conflicts.len(),
+            0,
+            "real SHORTCUTS catalog must have no duplicate chords"
+        );
+        assert!(conflicts.is_empty());
+        assert_eq!(conflicts, Vec::<ShortcutConflict>::new());
+    }
+
+    #[test]
+    fn find_shortcut_conflicts_detects_normalized_duplicates_sorted() {
+        // Synthetic catalog: case/whitespace variants of a chord are
+        // one conflict, a singleton (`J`) is not reported, conflicts
+        // sort by normalized chord (`ctrl/cmd+o` < `ctrl/cmd+s` <
+        // `space`), and descriptions keep input order within a group.
+        let entries: [ShortcutEntryType; 8] = [
+            ("Ctrl/Cmd+S", "Save project"),
+            (" space ", "Play / pause (duplicate row)"),
+            ("Ctrl/Cmd+O", "Open project"),
+            ("ctrl/cmd+s", "Save again"),
+            ("SPACE", "Play again"),
+            ("Ctrl/Cmd+O ", "Open again"),
+            ("J", "Shuttle reverse"),
+            (" ctrl/cmd+o", "Open third"),
+        ];
+        assert_eq!(
+            find_shortcut_conflicts(&entries),
+            vec![
+                ShortcutConflict {
+                    chord: "ctrl/cmd+o".to_owned(),
+                    descriptions: vec![
+                        "Open project".to_owned(),
+                        "Open again".to_owned(),
+                        "Open third".to_owned(),
+                    ],
+                },
+                ShortcutConflict {
+                    chord: "ctrl/cmd+s".to_owned(),
+                    descriptions: vec!["Save project".to_owned(), "Save again".to_owned()],
+                },
+                ShortcutConflict {
+                    chord: "space".to_owned(),
+                    descriptions: vec![
+                        "Play / pause (duplicate row)".to_owned(),
+                        "Play again".to_owned(),
+                    ],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn find_shortcut_conflicts_empty_and_singleton_inputs_are_empty() {
+        let empty: &[ShortcutEntryType] = &[];
+        assert!(find_shortcut_conflicts(empty).is_empty());
+
+        let distinct: [ShortcutEntryType; 3] = [
+            ("Space", "Play / pause"),
+            ("K", "Shuttle stop"),
+            ("Shift+K", "Not a real binding, still a distinct chord"),
+        ];
+        assert!(find_shortcut_conflicts(&distinct).is_empty());
     }
 }

@@ -398,6 +398,125 @@ pub fn nearest_preset(
         .find(|preset| preset.width == width && preset.height == height)
 }
 
+/// Values substituted into an output-filename template by
+/// [`render_output_filename`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct OutputNameVars {
+    /// Project name, substituted for `{name}` after
+    /// [`sanitize_output_stem`] (see [`render_output_filename`]).
+    pub project_name: String,
+    /// Frame width in pixels, substituted for `{width}` in decimal.
+    pub width: u32,
+    /// Frame height in pixels, substituted for `{height}` in decimal.
+    pub height: u32,
+    /// Frames per second, substituted for `{fps}` via
+    /// `format_frame_rate`: whole rates bare (`30`), other rates in
+    /// shortest round-trip form (`29.97`).
+    pub fps: f64,
+    /// Date stamp, substituted for `{date}` verbatim: the caller owns
+    /// its format (e.g. `2026-12-14`) and it is neither reformatted nor
+    /// sanitized.
+    pub date_stamp: String,
+}
+
+/// Make `stem` safe to embed as (part of) an output filename: every
+/// path separator / illegal filename character -- `\`, `/`, `:`, `*`,
+/// `?`, `"`, `<`, `>` or `|` -- is replaced with `-` (each such
+/// character individually; runs are not collapsed, so `a//b` becomes
+/// `a--b`), then leading/trailing dots and whitespace (including
+/// spaces) are trimmed. Internal dots and spaces are preserved, and
+/// hyphens introduced by that replacement are kept even at the ends
+/// (`"/name/"` becomes `"-name-"`).
+///
+/// If nothing remains after trimming -- an empty, all-whitespace or
+/// all-dots stem -- the fallback `"export"` is returned.
+pub fn sanitize_output_stem(stem: &str) -> String {
+    let replaced: String = stem
+        .chars()
+        .map(|c| {
+            if matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = replaced.trim_matches(|c| c == '.' || c.is_whitespace());
+    if trimmed.is_empty() {
+        "export".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Render an output filename from `template` by replacing the tokens
+/// `{name}`, `{width}`, `{height}`, `{fps}` and `{date}` with the
+/// corresponding [`OutputNameVars`] values:
+///
+/// - `{name}`: `project_name`, passed through [`sanitize_output_stem`]
+///   first. Sanitizing applies to this substituted value *only*: the
+///   template literal (including any `/`, `:` or `.` in it) and the
+///   other substitutions are preserved verbatim, so a template such as
+///   `exports/{name}_{width}x{height}` keeps its path separator while
+///   an illegal character in the project name becomes `-`.
+/// - `{width}` / `{height}`: decimal, verbatim.
+/// - `{fps}`: via `format_frame_rate`, the number formatter shared
+///   with the ffmpeg arguments -- whole rates bare (`30`), other
+///   rates in shortest round-trip form (`29.97`).
+/// - `{date}`: `date_stamp`, verbatim as supplied (not sanitized).
+///
+/// Any other `{...}` token (including `{}` and case variants such as
+/// `{Name}`) and an unclosed `{` are left verbatim. Substitution is a
+/// single pass: inserted values are never rescanned, so a project
+/// name that literally contains `{width}` stays `{width}` in the
+/// output.
+pub fn render_output_filename(template: &str, vars: &OutputNameVars) -> String {
+    let name = sanitize_output_stem(&vars.project_name);
+    let width = vars.width.to_string();
+    let height = vars.height.to_string();
+    let fps = format_frame_rate(vars.fps);
+    let mut out = String::with_capacity(template.len());
+    let mut i = 0;
+    while i < template.len() {
+        let ch = template[i..]
+            .chars()
+            .next()
+            .expect("i is always at a char boundary within template");
+        if ch != '{' {
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        let Some(close_offset) = template[i + 1..].find('}') else {
+            // Unclosed '{': copied verbatim, like the rest of the tail.
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        };
+        let close = i + 1 + close_offset;
+        let replacement = match &template[i + 1..close] {
+            "name" => Some(name.as_str()),
+            "width" => Some(width.as_str()),
+            "height" => Some(height.as_str()),
+            "fps" => Some(fps.as_str()),
+            "date" => Some(vars.date_stamp.as_str()),
+            _ => None,
+        };
+        match replacement {
+            Some(value) => {
+                out.push_str(value);
+                i = close + 1;
+            }
+            // Unknown token: the whole `{...}` is left verbatim.
+            None => {
+                out.push_str(&template[i..close + 1]);
+                i = close + 1;
+            }
+        }
+    }
+    out
+}
+
 /// Suggest an export resolution from source dimensions (MIGRATION
 /// 3.10.1 PARTIAL source-match, pure helper for the export dialog):
 /// the dominant (mode) dimensions among `sources`.
@@ -6709,6 +6828,130 @@ mod tests {
             (2560, 1441),
         ] {
             assert_eq!(nearest_preset(width, height), None, "{width}x{height}");
+        }
+    }
+
+    #[test]
+    fn render_output_filename_substitutes_all_tokens() {
+        let vars = OutputNameVars {
+            project_name: "My Video".to_string(),
+            width: 1920,
+            height: 1080,
+            fps: 30.0,
+            date_stamp: "2026-12-14".to_string(),
+        };
+        assert_eq!(
+            render_output_filename("{name}_{width}x{height}_{fps}_{date}.mp4", &vars),
+            "My Video_1920x1080_30_2026-12-14.mp4"
+        );
+        // Repeated tokens substitute at every occurrence.
+        assert_eq!(
+            render_output_filename("{width}x{height}-{width}x{height}", &vars),
+            "1920x1080-1920x1080"
+        );
+        // A template with no tokens is returned unchanged.
+        assert_eq!(render_output_filename("plain.mp4", &vars), "plain.mp4");
+        assert_eq!(render_output_filename("", &vars), "");
+
+        // Only the {name} value is sanitized: separators and other
+        // filename-illegal characters in the template literal itself
+        // are preserved verbatim, while those in the project name
+        // become '-'.
+        let vars = OutputNameVars {
+            project_name: "a/b:c*d".to_string(),
+            ..vars
+        };
+        assert_eq!(
+            render_output_filename("exports/fixed:{name}.mp4", &vars),
+            "exports/fixed:a-b-c-d.mp4"
+        );
+
+        // An empty project name sanitizes to the "export" fallback.
+        let vars = OutputNameVars {
+            project_name: String::new(),
+            ..vars
+        };
+        assert_eq!(render_output_filename("{name}.mp4", &vars), "export.mp4");
+    }
+
+    #[test]
+    fn render_output_filename_unknown_tokens_left_verbatim() {
+        let vars = OutputNameVars {
+            project_name: "proj".to_string(),
+            width: 1280,
+            height: 720,
+            fps: 30.0,
+            date_stamp: "2026-12-14".to_string(),
+        };
+        // Unknown tokens, the empty token, a case variant and an
+        // unclosed '{' all pass through untouched; known tokens
+        // around them still substitute.
+        assert_eq!(
+            render_output_filename("{name}|{codec}|{}|{Name}|{name", &vars),
+            "proj|{codec}|{}|{Name}|{name"
+        );
+        // Substitution is single-pass: a token-shaped project name is
+        // not rescanned and expanded a second time.
+        let vars = OutputNameVars {
+            project_name: "{width}".to_string(),
+            ..vars
+        };
+        assert_eq!(render_output_filename("{name}", &vars), "{width}");
+    }
+
+    #[test]
+    fn render_output_filename_fps_integer_if_whole_else_shortest() {
+        let base = OutputNameVars {
+            project_name: "proj".to_string(),
+            width: 1920,
+            height: 1080,
+            fps: 30.0,
+            date_stamp: "2026-12-14".to_string(),
+        };
+        for (fps, expected) in [
+            (30.0, "clip-30"),
+            (60.0, "clip-60"),
+            (29.97, "clip-29.97"),
+            (23.976, "clip-23.976"),
+        ] {
+            let vars = OutputNameVars { fps, ..base.clone() };
+            assert_eq!(
+                render_output_filename("clip-{fps}", &vars),
+                expected,
+                "fps={fps}"
+            );
+        }
+    }
+
+    #[test]
+    fn sanitize_output_stem_table() {
+        let cases = [
+            // Empty after trimming -> documented "export" fallback.
+            ("", "export"),
+            ("   ", "export"),
+            ("...", "export"),
+            (" . . ", "export"),
+            // Clean stems (including internal spaces/dots) unchanged.
+            ("plain", "plain"),
+            ("My Video", "My Video"),
+            ("my.project.v2", "my.project.v2"),
+            ("café", "café"),
+            // Each illegal character becomes '-', runs not collapsed;
+            // hyphens so produced are kept even at the ends.
+            ("a/b", "a-b"),
+            ("a\\b", "a-b"),
+            ("a//b", "a--b"),
+            ("a:b*c?d\"e<f>g|h", "a-b-c-d-e-f-g-h"),
+            ("/leading", "-leading"),
+            ("trailing/", "trailing-"),
+            // Only the ends are trimmed, of dots and spaces.
+            ("..hidden..", "hidden"),
+            ("  padded  ", "padded"),
+            (".name.", "name"),
+            (" ..name.. ", "name"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(sanitize_output_stem(input), expected, "input={input:?}");
         }
     }
 

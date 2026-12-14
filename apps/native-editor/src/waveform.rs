@@ -1660,6 +1660,92 @@ pub fn peaks_cache_stale(cached: &PeaksCacheKey, path: &Path) -> bool {
     }
 }
 
+/// One peaks-cache file considered by [`plan_peaks_eviction`] and
+/// [`cache_total_bytes`], as `(path, bytes, mtime)`:
+///
+/// - `path`: the cache (sidecar) file a deletion plan can name;
+/// - `bytes`: the file's size in bytes (e.g. `metadata.len()`);
+/// - `mtime`: the file's modification time as a signed count that is
+///   consistent across entries (e.g. Unix seconds or nanoseconds;
+///   only the ordering is used here, and negative/pre-epoch values
+///   sort before positive ones).
+///
+/// A plain tuple alias (rather than a new struct) so a directory scan
+/// can hand its `(path, len, mtime)` triples straight to the planner:
+/// there is no existing cache-entry type or peaks-directory scan
+/// helper in this module to reuse. Callers supply one entry per cache
+/// file; paths are not de-duplicated, so a repeated path would appear
+/// repeatedly in a plan.
+pub type PeaksCacheEntryInfo = (PathBuf, u64, i64);
+
+/// Total size in bytes of `entries`, summed with saturating addition:
+/// an empty slice totals `0`, and a sum past `u64::MAX` saturates at
+/// `u64::MAX` instead of wrapping. Pure; mtimes are ignored.
+pub fn cache_total_bytes(entries: &[PeaksCacheEntryInfo]) -> u64 {
+    entries
+        .iter()
+        .fold(0_u64, |total, (_, bytes, _)| total.saturating_add(*bytes))
+}
+
+/// Pure peaks-cache eviction plan: the paths to delete, oldest first,
+/// so that the bytes remaining in `entries` (see
+/// [`cache_total_bytes`]) fit within `max_bytes`. Deletes nothing
+/// itself; callers apply the returned paths (in the given order) to
+/// the filesystem.
+///
+/// Order: entries are sorted by mtime ascending (oldest first) and
+/// evicted in that order until the remaining total is `<= max_bytes`.
+/// The newest entry is therefore last in line, but it is *not*
+/// exempt: if it alone exceeds `max_bytes`, it is evicted too (last).
+/// The check runs before each eviction, so reaching exactly
+/// `max_bytes` stops the plan — and a zero-byte entry inside the
+/// evicted oldest prefix is included even though it frees nothing.
+///
+/// Ties: the sort is stable, so entries with equal mtimes keep their
+/// input relative order in eviction order — an earlier-listed tied
+/// entry is evicted before a later-listed one, i.e. the later-listed
+/// ("newest" in listing order) tied entry is kept preferentially when
+/// the budget cuts through a tie group. The tie-break is input order,
+/// not path spelling; a caller whose scan order is arbitrary controls
+/// tied preference only through that order.
+///
+/// `max_bytes == 0` is a documented special case: a zero budget
+/// evicts *every* entry, oldest first — including zero-byte entries
+/// and the newest entry — rather than stopping at the (already
+/// fitting) total `0` a zero-byte-only cache would have. For
+/// `max_bytes > 0`, zero total always fits, so nothing is evicted.
+/// Empty `entries` always yields an empty plan, at any budget.
+pub fn plan_peaks_eviction(
+    entries: &[PeaksCacheEntryInfo],
+    max_bytes: u64,
+) -> Vec<PathBuf> {
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    // Stable sort by mtime ascending: equal mtimes keep input order
+    // in eviction order (see the tie documentation above).
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    order.sort_by_key(|&index| entries[index].2);
+    if max_bytes == 0 {
+        // Zero budget clears the whole cache, oldest first (see doc).
+        return order
+            .iter()
+            .map(|&index| entries[index].0.clone())
+            .collect();
+    }
+    let mut remaining = cache_total_bytes(entries);
+    let mut plan = Vec::new();
+    for &index in &order {
+        if remaining <= max_bytes {
+            break;
+        }
+        let (path, bytes, _) = &entries[index];
+        remaining = remaining.saturating_sub(*bytes);
+        plan.push(path.clone());
+    }
+    plan
+}
+
 /// Clamps `value` to `0.0..=1.0`; `NaN` counts as `0.0`, `+inf` saturates
 /// to `1.0` and `-inf` to `0.0` (via `f32::clamp`).
 fn clamp01(value: f32) -> f32 {
@@ -5266,5 +5352,167 @@ mod tests {
         assert!(cache_key_matches(&one, &recomputed));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn peaks_entry(name: &str, bytes: u64, mtime: i64) -> PeaksCacheEntryInfo {
+        (PathBuf::from(name), bytes, mtime)
+    }
+
+    #[test]
+    fn cache_total_bytes_sums_and_saturates_at_u64_max() {
+        assert_eq!(cache_total_bytes(&[]), 0);
+        assert_eq!(cache_total_bytes(&[peaks_entry("zero", 0, 1)]), 0);
+        assert_eq!(
+            cache_total_bytes(&[
+                peaks_entry("a", 100, 3),
+                peaks_entry("b", 250, 1),
+                peaks_entry("c", 0, 2),
+            ]),
+            350
+        );
+        // Saturating: an overflowing sum pins at u64::MAX, never wraps.
+        for entries in [
+            vec![peaks_entry("max", u64::MAX, 1), peaks_entry("one", 1, 2)],
+            vec![
+                peaks_entry("max", u64::MAX, 1),
+                peaks_entry("max-again", u64::MAX, 2),
+            ],
+        ] {
+            assert_eq!(cache_total_bytes(&entries), u64::MAX);
+        }
+    }
+
+    #[test]
+    fn plan_peaks_eviction_empty_and_under_budget_evict_nothing() {
+        // Empty entries: an empty plan at any budget, including zero.
+        assert!(plan_peaks_eviction(&[], 0).is_empty());
+        assert!(plan_peaks_eviction(&[], 1_000).is_empty());
+
+        let entries = vec![peaks_entry("old", 100, 1), peaks_entry("new", 200, 2)];
+        // Under budget and exact-fit budget (total == max) both keep all.
+        for max_bytes in [300, 301, u64::MAX] {
+            assert!(
+                plan_peaks_eviction(&entries, max_bytes).is_empty(),
+                "max_bytes={max_bytes} must evict nothing"
+            );
+        }
+        // Zero-byte entries total 0, which fits even a 1-byte budget.
+        let zeroes = vec![peaks_entry("z1", 0, 1), peaks_entry("z2", 0, 2)];
+        assert!(plan_peaks_eviction(&zeroes, 1).is_empty());
+    }
+
+    #[test]
+    fn plan_peaks_eviction_over_budget_evicts_oldest_first_until_it_fits() {
+        // Input order is deliberately not mtime order: the mtime sort,
+        // not the listing, decides eviction order (total is 300).
+        let entries = vec![
+            peaks_entry("new", 100, 300),
+            peaks_entry("old", 100, 100),
+            peaks_entry("mid", 100, 200),
+        ];
+        let cases: &[(u64, &[&str])] = &[
+            (250, &["old"]),
+            (200, &["old"]),
+            (199, &["old", "mid"]),
+            (100, &["old", "mid"]),
+            // Below the newest entry's own size: the newest is evicted
+            // last, not exempted, so the plan can reach the budget.
+            (99, &["old", "mid", "new"]),
+            (1, &["old", "mid", "new"]),
+        ];
+        for &(max_bytes, expected_names) in cases {
+            let expected: Vec<PathBuf> = expected_names
+                .iter()
+                .map(|&name| PathBuf::from(name))
+                .collect();
+            assert_eq!(
+                plan_peaks_eviction(&entries, max_bytes),
+                expected,
+                "max_bytes={max_bytes}"
+            );
+        }
+
+        // A single entry larger than the budget is evicted.
+        assert_eq!(
+            plan_peaks_eviction(&[peaks_entry("only", 500, 7)], 100),
+            vec![PathBuf::from("only")]
+        );
+        // A zero-byte entry in the evicted oldest prefix is included
+        // even though it frees nothing (total 100, budget 50).
+        let with_zero_oldest = vec![peaks_entry("zero", 0, 1), peaks_entry("big", 100, 2)];
+        assert_eq!(
+            plan_peaks_eviction(&with_zero_oldest, 50),
+            vec![PathBuf::from("zero"), PathBuf::from("big")]
+        );
+    }
+
+    #[test]
+    fn plan_peaks_eviction_ties_keep_later_listed_entry() {
+        // Equal mtimes keep input order in eviction order: when the
+        // budget cuts through the a/b tie group, the earlier-listed
+        // tied entry goes and the later-listed one is kept.
+        let entries = vec![
+            peaks_entry("a", 100, 10),
+            peaks_entry("b", 100, 10),
+            peaks_entry("c", 100, 20),
+        ];
+        assert_eq!(
+            plan_peaks_eviction(&entries, 200),
+            vec![PathBuf::from("a")]
+        );
+        assert_eq!(
+            plan_peaks_eviction(&entries, 100),
+            vec![PathBuf::from("a"), PathBuf::from("b")]
+        );
+        // Reversing the tied listing order reverses which tied entry
+        // is kept: the tie-break is listing order, not path spelling.
+        let reversed = vec![
+            peaks_entry("b", 100, 10),
+            peaks_entry("a", 100, 10),
+            peaks_entry("c", 100, 20),
+        ];
+        assert_eq!(
+            plan_peaks_eviction(&reversed, 200),
+            vec![PathBuf::from("b")]
+        );
+        // All entries tied: only the last-listed survives a 1-entry budget.
+        let all_tied = vec![
+            peaks_entry("first", 100, 5),
+            peaks_entry("second", 100, 5),
+            peaks_entry("third", 100, 5),
+        ];
+        assert_eq!(
+            plan_peaks_eviction(&all_tied, 100),
+            vec![PathBuf::from("first"), PathBuf::from("second")]
+        );
+    }
+
+    #[test]
+    fn plan_peaks_eviction_max_zero_evicts_everything_oldest_first() {
+        // Documented special case: max_bytes == 0 evicts EVERY entry,
+        // oldest first — including the zero-byte entry and the newest.
+        let entries = vec![
+            peaks_entry("new", 100, 300),
+            peaks_entry("old", 100, 100),
+            peaks_entry("mid", 100, 200),
+            peaks_entry("zero", 0, 150),
+        ];
+        assert_eq!(
+            plan_peaks_eviction(&entries, 0),
+            vec![
+                PathBuf::from("old"),
+                PathBuf::from("zero"),
+                PathBuf::from("mid"),
+                PathBuf::from("new"),
+            ]
+        );
+        // Zero-byte-only cache: still evicted at max 0 (unlike any
+        // positive budget, where total 0 fits and nothing is evicted).
+        let zeroes = vec![peaks_entry("z1", 0, 1), peaks_entry("z2", 0, 2)];
+        assert_eq!(
+            plan_peaks_eviction(&zeroes, 0),
+            vec![PathBuf::from("z1"), PathBuf::from("z2")]
+        );
+        assert!(plan_peaks_eviction(&zeroes, 1).is_empty());
     }
 }

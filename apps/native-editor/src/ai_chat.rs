@@ -110,6 +110,13 @@
 //! clipboard (`ui.ctx().copy_text`, as in the captions panel); the
 //! export functions themselves perform no I/O.
 //!
+//! [`export_chat_markdown`] / [`export_chat_text`] are a second,
+//! additive export pair (`# AI Chat` header, `## You` headings via
+//! [`ChatRole::label`]) that — unlike the conversation pair above —
+//! renders any [`ToolCallCard`] as a `## Tool: {name} ({status})`
+//! heading with its args-summary line, so a tool-card-only message
+//! with empty text is still represented. Both are pure (no I/O).
+//!
 //! Tool-call cards (additive, partial): a [`ChatMsg`] may carry an
 //! optional [`ToolCallCard`] in its `tool_card` field (`None` for
 //! ordinary turns — every existing constructor leaves it `None`, and
@@ -746,6 +753,16 @@ impl ChatState {
         export_conversation_plain(self)
     }
 
+    /// Method form of `export_chat_markdown`.
+    pub fn export_chat_markdown(&self) -> String {
+        export_chat_markdown(self)
+    }
+
+    /// Method form of `export_chat_text`.
+    pub fn export_chat_text(&self) -> String {
+        export_chat_text(self)
+    }
+
     /// The most recent message, if any.
     pub fn last_message(&self) -> Option<&ChatMsg> {
         self.messages.last()
@@ -939,6 +956,100 @@ pub fn export_conversation_plain(state: &ChatState) -> String {
     let mut out = String::new();
     for message in &state.messages {
         out.push_str(&format!("{}: {}\n", message.role.label(), message.text));
+    }
+    out
+}
+
+/// Serialise the conversation as markdown under a `# AI Chat` header.
+///
+/// This is a second, additive export pair alongside
+/// [`export_conversation_markdown`] (different header and headings);
+/// unlike that pair it renders tool cards (see below). Format
+/// (messages in stored order, oldest first):
+///
+/// - a `# AI Chat` header line followed by a blank line — an empty
+///   conversation is exactly `"# AI Chat\n\n"`;
+/// - per message, a `## {Label}` heading using [`ChatRole::label`]
+///   (`You` / `Assistant` / `Error`), a blank line, then the body
+///   text verbatim;
+/// - every message block is terminated by a blank line, so blocks
+///   are blank-line separated (including a trailing blank line after
+///   the last block).
+///
+/// A message carrying a [`ToolCallCard`] renders instead as
+/// `## Tool: {name} ({status})` (status via
+/// [`ToolCallStatus::label`]), followed by the card's `args_summary`
+/// on its own line when non-empty, then — when the message text is
+/// non-empty — a blank line and the text verbatim. A tool-card-only
+/// message with empty text is therefore still included, represented
+/// by its card heading (and args-summary line) alone; messages are
+/// never skipped. [`ChatRole::Error`] messages are included under a
+/// `## Error` heading, as in [`export_conversation_markdown`]. Body
+/// text is inserted verbatim (no trimming or escaping). Pure: never
+/// mutates `state` and performs no I/O.
+pub fn export_chat_markdown(state: &ChatState) -> String {
+    let mut out = String::from("# AI Chat\n\n");
+    for message in &state.messages {
+        if let Some(card) = tool_card_for_message(message) {
+            out.push_str(&format!(
+                "## Tool: {} ({})\n",
+                card.name,
+                card.status.label()
+            ));
+            if !card.args_summary.is_empty() {
+                out.push_str(&format!("{}\n", card.args_summary));
+            }
+            if !message.text.is_empty() {
+                out.push_str(&format!("\n{}\n", message.text));
+            }
+            out.push('\n');
+        } else {
+            out.push_str(&format!(
+                "## {}\n\n{}\n\n",
+                message.role.label(),
+                message.text
+            ));
+        }
+    }
+    out
+}
+
+/// Serialise the conversation as plain text: one line per message,
+/// oldest first, with no header. An empty conversation is the empty
+/// string.
+///
+/// Ordinary messages render as `"{Label}: {text}\n"` where `{Label}`
+/// is [`ChatRole::label`] (`You` / `Assistant` / `Error`), with the
+/// text inserted as-is. A message carrying a [`ToolCallCard`]
+/// renders instead as `"Tool: {name} ({status}): ..."` (status via
+/// [`ToolCallStatus::label`]), followed by the non-empty parts among
+/// the card's `args_summary` and the message text, joined with
+/// `" — "`; with neither part it is just the `Tool:` prefix. Either
+/// way a tool-card-only message with empty text keeps its line.
+/// Pure: never mutates `state` and performs no I/O.
+pub fn export_chat_text(state: &ChatState) -> String {
+    let mut out = String::new();
+    for message in &state.messages {
+        if let Some(card) = tool_card_for_message(message) {
+            out.push_str(&format!(
+                "Tool: {} ({})",
+                card.name,
+                card.status.label()
+            ));
+            let mut parts: Vec<&str> = Vec::new();
+            if !card.args_summary.is_empty() {
+                parts.push(card.args_summary.as_str());
+            }
+            if !message.text.is_empty() {
+                parts.push(message.text.as_str());
+            }
+            if !parts.is_empty() {
+                out.push_str(&format!(": {}", parts.join(" — ")));
+            }
+            out.push('\n');
+        } else {
+            out.push_str(&format!("{}: {}\n", message.role.label(), message.text));
+        }
     }
     out
 }
@@ -3306,6 +3417,93 @@ mod tests {
             "# AI Conversation\n\n## User\n\nhi\n\n"
         );
         assert_eq!(export_conversation_plain(&state), "You: hi\n\n");
+    }
+
+    // -- chat export: export_chat_markdown / export_chat_text --------------
+
+    #[test]
+    fn export_chat_empty_state_is_header_only() {
+        // Markdown: exactly the "# AI Chat" header plus its blank
+        // line. Plain: empty string (no header). Method forms agree.
+        assert_eq!(export_chat_markdown(&ChatState::default()), "# AI Chat\n\n");
+        assert_eq!(export_chat_markdown(&configured()), "# AI Chat\n\n");
+        assert_eq!(ChatState::default().export_chat_markdown(), "# AI Chat\n\n");
+        assert_eq!(export_chat_text(&ChatState::default()), "");
+        assert_eq!(configured().export_chat_text(), "");
+    }
+
+    #[test]
+    fn export_chat_mixed_roles_exact() {
+        let state = state_with(vec![
+            ChatMsg::user("Make it vertical"),
+            ChatMsg::assistant("Done."),
+            ChatMsg::error("No API key is set."),
+        ]);
+        let before = state.clone();
+
+        // `## You` / `## Assistant` / `## Error` headings (via
+        // `ChatRole::label`), blank-line separated blocks, each block
+        // terminated by a blank line.
+        assert_eq!(
+            export_chat_markdown(&state),
+            "# AI Chat\n\n## You\n\nMake it vertical\n\n## Assistant\n\nDone.\n\n## Error\n\nNo API key is set.\n\n"
+        );
+        assert_eq!(
+            export_chat_text(&state),
+            "You: Make it vertical\nAssistant: Done.\nError: No API key is set.\n"
+        );
+        assert_eq!(state.export_chat_markdown(), export_chat_markdown(&state));
+        assert_eq!(state.export_chat_text(), export_chat_text(&state));
+        assert_eq!(state, before, "export is pure");
+    }
+
+    #[test]
+    fn export_chat_error_role_exact() {
+        // Error-role messages are included in both forms.
+        let state = state_with(vec![ChatMsg::error("boom")]);
+        assert_eq!(
+            export_chat_markdown(&state),
+            "# AI Chat\n\n## Error\n\nboom\n\n"
+        );
+        assert_eq!(export_chat_text(&state), "Error: boom\n");
+    }
+
+    #[test]
+    fn export_chat_tool_card_rendering() {
+        let state = state_with(vec![
+            // Tool-card-only message (empty text): represented by its
+            // card heading and args-summary line alone.
+            ChatMsg::assistant("").with_tool_card(ToolCallCard::new(
+                "apply_vertical_crop",
+                "crop to 9:16",
+                ToolCallStatus::Done,
+            )),
+            // Card with empty args summary: no args line, then body.
+            ChatMsg::assistant("Cropped.").with_tool_card(ToolCallCard::new(
+                "resize_frame",
+                "",
+                ToolCallStatus::Running,
+            )),
+            // Card with both args summary and body text.
+            ChatMsg::assistant("Trimmed.").with_tool_card(ToolCallCard::new(
+                "trim_timeline",
+                "0-5s",
+                ToolCallStatus::Pending,
+            )),
+        ]);
+        let before = state.clone();
+
+        assert_eq!(
+            export_chat_markdown(&state),
+            "# AI Chat\n\n## Tool: apply_vertical_crop (Done)\ncrop to 9:16\n\n## Tool: resize_frame (Running)\n\nCropped.\n\n## Tool: trim_timeline (Pending)\n0-5s\n\nTrimmed.\n\n"
+        );
+        assert_eq!(
+            export_chat_text(&state),
+            "Tool: apply_vertical_crop (Done): crop to 9:16\nTool: resize_frame (Running): Cropped.\nTool: trim_timeline (Pending): 0-5s — Trimmed.\n"
+        );
+        assert_eq!(state.export_chat_markdown(), export_chat_markdown(&state));
+        assert_eq!(state.export_chat_text(), export_chat_text(&state));
+        assert_eq!(state, before, "export is pure");
     }
 
     // -- non-blocking worker: spawn + poll -----------------------------------

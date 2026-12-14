@@ -76,6 +76,10 @@ pub const EXPORT_QUEUE_SNAPSHOT_ENV_VAR: &str = "OPENREEL_EXPORT_QUEUE_PATH";
 /// to the process working directory (see [`default_queue_snapshot_path`]).
 pub const DEFAULT_QUEUE_SNAPSHOT_FILE_NAME: &str = "export-queue.json";
 
+/// File name of the named export-presets file, resolved inside
+/// `crate::settings::config_dir()` (see [`presets_file_path`]).
+pub const NAMED_EXPORT_PRESETS_FILE_NAME: &str = "export-dialog-presets.json";
+
 const MIN_DIMENSION_PX: u32 = 16;
 const MAX_DIMENSION_PX: u32 = 16_384;
 const MIN_FPS: f64 = 0.1;
@@ -555,6 +559,194 @@ fn default_queue_snapshot_path_from(env_override: Option<&str>) -> PathBuf {
         return PathBuf::from(override_path);
     }
     PathBuf::from(DEFAULT_QUEUE_SNAPSHOT_FILE_NAME)
+}
+
+// ---------------------------------------------------------------------------
+// Named export presets file persistence
+// ---------------------------------------------------------------------------
+
+/// Default location of the named export-presets file:
+/// `crate::settings::config_dir()/export-dialog-presets.json` -- the
+/// per-user config dir (`$OPENREEL_CONFIG_DIR`, else
+/// `%APPDATA%/OpenEditor`, else `$XDG_CONFIG_HOME/OpenEditor`, else
+/// `$HOME/.config/OpenEditor`), so named presets are global to the
+/// user, not stored per project. `crate::settings::config_dir` is
+/// `pub`, so this resolves exactly like
+/// `crate::settings::settings_path`.
+pub fn presets_file_path() -> PathBuf {
+    crate::settings::config_dir().join(NAMED_EXPORT_PRESETS_FILE_NAME)
+}
+
+/// Read the named-presets file at `path` as a `name -> settings JSON`
+/// map: a missing file yields an empty map (the first-run state, not
+/// an error), while any other read failure, invalid JSON, or a
+/// non-object top level is an `Err` naming `path` (the corrupt file
+/// is left in place for the caller to inspect or overwrite). Entry
+/// values are *not* validated here -- [`load_named_export_preset`]
+/// validates the one entry it returns via
+/// [`ExportDialogState::restore_settings_json`], and
+/// [`save_named_export_preset`] preserves untouched entries verbatim.
+fn load_named_presets_map(path: &Path) -> Result<serde_json::Map<String, Value>, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(serde_json::Map::new())
+        }
+        Err(err) => {
+            return Err(format!(
+                "failed to read named export presets from {}: {err}",
+                path.display()
+            ))
+        }
+    };
+    let value: Value = serde_json::from_str(&text).map_err(|err| {
+        format!(
+            "invalid named export presets in {}: {err}",
+            path.display()
+        )
+    })?;
+    let Some(map) = value.as_object() else {
+        return Err(format!(
+            "invalid named export presets in {}: top level must be a JSON object mapping preset names to export settings",
+            path.display()
+        ));
+    };
+    Ok(map.clone())
+}
+
+/// Write `map` to `path` as pretty JSON, following the settings
+/// `save_to_path` atomic pattern: parent directories are created,
+/// the write goes to a sibling `.tmp` file that is then renamed over
+/// the destination (best-effort replace on Windows, where `rename`
+/// refuses to replace an existing file), so an interrupted save
+/// cannot leave a half-written presets file. Failures name `path`
+/// and leave any previous file in place.
+fn write_named_presets_map_atomically(
+    path: &Path,
+    map: &serde_json::Map<String, Value>,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|err| {
+                format!(
+                    "failed to create named export presets dir {}: {err}",
+                    parent.display()
+                )
+            })?;
+        }
+    }
+    let mut json = serde_json::to_string_pretty(&Value::Object(map.clone())).map_err(|err| {
+        format!(
+            "failed to serialize named export presets for {}: {err}",
+            path.display()
+        )
+    })?;
+    json.push('\n');
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, &json).map_err(|err| {
+        format!(
+            "failed to write named export presets to {}: {err}",
+            path.display()
+        )
+    })?;
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(first_error) => {
+            // Windows `rename` refuses to replace an existing file.
+            let _ = std::fs::remove_file(path);
+            match std::fs::rename(&tmp, path) {
+                Ok(()) => Ok(()),
+                Err(_) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    Err(format!(
+                        "failed to save named export presets to {}: {first_error}",
+                        path.display()
+                    ))
+                }
+            }
+        }
+    }
+}
+
+/// Save `state`'s settings under `name` in the named-presets file at
+/// `path`, inserting (or overwriting) that one entry and atomically
+/// rewriting the whole file (temp sibling + rename, see
+/// [`write_named_presets_map_atomically`]; missing parent dirs are
+/// created). A missing presets file starts from an empty map; a
+/// malformed existing file is an `Err` naming `path` rather than
+/// being silently clobbered, and any other entries are preserved
+/// verbatim.
+///
+/// `name` is trimmed: a blank (empty or whitespace-only) name is an
+/// `Err` and nothing is written, and the trimmed name is the stored
+/// key. Only the settings are stored, via the existing
+/// [`ExportDialogState::snapshot_settings_json`] (the seven
+/// [`ExportSettings`] fields, sanitized as there): the dialog-only
+/// burn-in/loudnorm toggles, range fields and source dimensions are
+/// deliberately *not* persisted, exactly as in a plain settings
+/// snapshot.
+pub fn save_named_export_preset(
+    path: &Path,
+    name: &str,
+    state: &ExportDialogState,
+) -> Result<(), String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("export preset name must not be blank".to_string());
+    }
+    let mut map = load_named_presets_map(path)?;
+    map.insert(name.to_string(), state.snapshot_settings_json());
+    write_named_presets_map_atomically(path, &map)
+}
+
+/// Load the settings saved under `name` (trimmed, exactly as
+/// [`save_named_export_preset`] stores it) from the named-presets
+/// file at `path`. A missing file or a missing name yields
+/// `Ok(None)` -- no preset by that name yet is a normal first-run
+/// state. Invalid JSON, a non-object top level, or an entry that
+/// [`ExportDialogState::restore_settings_json`] rejects is an `Err`
+/// naming `path` (the restore error, naming the offending field, is
+/// included for a bad entry).
+///
+/// Deserialization reuses the snapshot restore path rather than a
+/// second parser: the stored value is restored onto a fresh
+/// [`ExportDialogState::default`] via
+/// [`ExportDialogState::restore_settings_json`] and that state's
+/// `settings` are returned, so missing fields fall back to
+/// [`ExportSettings::default`] and present values are sanitized
+/// exactly as a settings snapshot restore sanitizes them. The
+/// dialog-only toggles/range/source dimensions are never persisted
+/// (see [`save_named_export_preset`]), so nothing else comes back.
+pub fn load_named_export_preset(
+    path: &Path,
+    name: &str,
+) -> Result<Option<ExportSettings>, String> {
+    let map = load_named_presets_map(path)?;
+    let Some(value) = map.get(name.trim()) else {
+        return Ok(None);
+    };
+    let mut restored = ExportDialogState::default();
+    restored.restore_settings_json(value).map_err(|err| {
+        format!(
+            "invalid named export preset {:?} in {}: {err}",
+            name.trim(),
+            path.display()
+        )
+    })?;
+    Ok(Some(restored.settings))
+}
+
+/// Sorted names of every preset stored in the named-presets file at
+/// `path`. A missing file yields an empty list; a malformed file is
+/// an `Err` naming `path` (see [`load_named_presets_map`]). Entry
+/// values are not validated -- this only lists keys, so a preset
+/// whose settings are bad still lists its name (loading it via
+/// [`load_named_export_preset`] is what reports the bad entry).
+pub fn list_named_export_presets(path: &Path) -> Result<Vec<String>, String> {
+    let map = load_named_presets_map(path)?;
+    let mut names: Vec<String> = map.keys().cloned().collect();
+    names.sort();
+    Ok(names)
 }
 
 /// Show the native save dialog for the export output, pre-filled with
@@ -3095,5 +3287,223 @@ mod tests {
             "OPENREEL_EXPORT_QUEUE_PATH",
             "public default reads this variable on every call"
         );
+    }
+
+    #[test]
+    fn presets_file_path_resolves_inside_config_dir() {
+        let path = presets_file_path();
+        assert_eq!(
+            path,
+            crate::settings::config_dir().join(NAMED_EXPORT_PRESETS_FILE_NAME)
+        );
+        assert_eq!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("export-dialog-presets.json")
+        );
+        assert_eq!(path.parent(), Some(crate::settings::config_dir().as_path()));
+    }
+
+    #[test]
+    fn named_export_presets_roundtrip_two_presets_and_list_sorted() {
+        let dir = queue_snapshot_temp_dir("named-presets-roundtrip");
+        // Nested path: the save creates missing parents.
+        let path = dir.join("nested").join("presets.json");
+
+        let mut web_settings = ExportSettings::new("web.mp4");
+        web_settings.width = 1280;
+        web_settings.height = 720;
+        web_settings.fps = 29.97;
+        web_settings.video_bitrate_kbps = 8000;
+        // 0 is a real value (AAC default), not a missing field.
+        web_settings.audio_bitrate_kbps = 0;
+        let mut web_state = ExportDialogState::new(web_settings.clone());
+        // Dialog-only fields are not persisted (snapshot_settings_json
+        // stores settings only); setting them must not affect the
+        // round-tripped settings.
+        web_state.burn_in_captions = true;
+        web_state.loudnorm = true;
+        web_state.range_in_sec = Some(1.0);
+        web_state.range_out_sec = Some(4.0);
+        web_state.set_source_dimensions(vec![(1920, 1080)]);
+
+        let mut archive_settings = ExportSettings::new("archive.mkv");
+        archive_settings.format = ExportFormat::Mkv;
+        archive_settings.width = 1920;
+        archive_settings.height = 1080;
+        archive_settings.fps = 24.0;
+        archive_settings.video_bitrate_kbps = 12_000;
+        archive_settings.audio_bitrate_kbps = 192;
+        let archive_state = ExportDialogState::new(archive_settings.clone());
+
+        // Save in reverse alphabetical order: listing must sort.
+        save_named_export_preset(&path, "web", &web_state).expect("save web preset");
+        save_named_export_preset(&path, "archive", &archive_state)
+            .expect("save archive preset");
+        assert!(path.is_file());
+
+        let loaded_web =
+            load_named_export_preset(&path, "web").expect("load web preset");
+        assert_eq!(loaded_web, Some(web_settings.clone()));
+        let loaded_archive =
+            load_named_export_preset(&path, "archive").expect("load archive preset");
+        assert_eq!(loaded_archive, Some(archive_settings));
+
+        // Lookup trims the name, exactly as saving stored it.
+        assert_eq!(
+            load_named_export_preset(&path, "  web  ").expect("trimmed lookup loads"),
+            Some(web_settings)
+        );
+
+        assert_eq!(
+            list_named_export_presets(&path).expect("list presets"),
+            vec!["archive".to_string(), "web".to_string()]
+        );
+
+        // On disk each entry is exactly the seven settings fields of
+        // the snapshot (no dialog-only toggles/range leaked in).
+        let text = std::fs::read_to_string(&path).expect("presets file reads back");
+        let value: Value = serde_json::from_str(&text).expect("presets file is JSON");
+        let map = value.as_object().expect("presets file is an object");
+        assert_eq!(map.len(), 2);
+        for name in ["web", "archive"] {
+            let entry = map[name].as_object().expect("preset entry is an object");
+            assert_eq!(entry.len(), 7, "{name} entry must hold settings only");
+            for dialog_only in ["burn_in_captions", "loudnorm", "range_in_sec", "source_dimensions"] {
+                assert!(!entry.contains_key(dialog_only), "{dialog_only} leaked");
+            }
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn named_export_preset_overwrite_same_name_replaces_settings() {
+        let dir = queue_snapshot_temp_dir("named-presets-overwrite");
+        let path = dir.join("presets.json");
+
+        let mut first = ExportSettings::new("draft.mp4");
+        first.width = 1280;
+        first.height = 720;
+        save_named_export_preset(&path, "web", &ExportDialogState::new(first))
+            .expect("save first web preset");
+
+        let mut second = ExportSettings::new("final.mp4");
+        second.width = 640;
+        second.height = 360;
+        second.fps = 24.0;
+        save_named_export_preset(&path, "web", &ExportDialogState::new(second.clone()))
+            .expect("overwrite web preset");
+
+        assert_eq!(
+            load_named_export_preset(&path, "web").expect("load overwritten preset"),
+            Some(second)
+        );
+        assert_eq!(
+            list_named_export_presets(&path).expect("list after overwrite"),
+            vec!["web".to_string()],
+            "overwriting must not duplicate the name"
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn named_export_preset_missing_file_and_name_load_none() {
+        let dir = queue_snapshot_temp_dir("named-presets-missing");
+        let path = dir.join("nested").join("presets.json");
+
+        // Missing file: None / empty list, never an Err.
+        assert_eq!(
+            load_named_export_preset(&path, "web").expect("missing file loads as None"),
+            None
+        );
+        assert_eq!(
+            list_named_export_presets(&path).expect("missing file lists empty"),
+            Vec::<String>::new()
+        );
+
+        // Missing name in an existing file: still None.
+        save_named_export_preset(&path, "web", &ExportDialogState::default())
+            .expect("save web preset");
+        assert_eq!(
+            load_named_export_preset(&path, "nope").expect("missing name loads as None"),
+            None
+        );
+        // A blank lookup name can never have been saved, so it is
+        // simply a missing name.
+        assert_eq!(
+            load_named_export_preset(&path, "   ").expect("blank name loads as None"),
+            None
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn save_named_export_preset_blank_name_is_err_and_writes_nothing() {
+        let dir = queue_snapshot_temp_dir("named-presets-blank");
+        let path = dir.join("presets.json");
+        let state = ExportDialogState::default();
+
+        for name in ["", "   ", "\t\n"] {
+            let err = save_named_export_preset(&path, name, &state)
+                .expect_err("blank preset name must fail");
+            assert!(err.contains("blank"), "{name:?}: {err}");
+        }
+        assert!(!path.exists(), "a rejected save must not create the file");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn named_export_presets_malformed_file_is_err_naming_path() {
+        let dir = queue_snapshot_temp_dir("named-presets-malformed");
+        let path = dir.join("presets.json");
+        let shown_path = path.display().to_string();
+        let state = ExportDialogState::default();
+
+        // Invalid JSON: load, list and save all fail naming the path,
+        // and save does not clobber the corrupt file.
+        std::fs::write(&path, "{ not json").unwrap();
+        for err in [
+            load_named_export_preset(&path, "web")
+                .expect_err("malformed presets must fail to load"),
+            list_named_export_presets(&path)
+                .expect_err("malformed presets must fail to list"),
+            save_named_export_preset(&path, "web", &state)
+                .expect_err("save must not clobber a malformed file"),
+        ] {
+            assert!(err.contains(&shown_path), "{err}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "{ not json",
+            "failed save leaves the corrupt file in place"
+        );
+
+        // Valid JSON with a non-object top level is malformed here too.
+        std::fs::write(&path, "[]").unwrap();
+        let err = load_named_export_preset(&path, "web")
+            .expect_err("non-object presets file must fail");
+        assert!(err.contains(&shown_path), "{err}");
+
+        // A bad entry fails only its own load (naming path *and* the
+        // offending field, via the restore error); listing keys and
+        // loading other names are unaffected.
+        std::fs::write(&path, r#"{"bad": {"width": "1280"}, "web": {}}"#).unwrap();
+        let err = load_named_export_preset(&path, "bad")
+            .expect_err("wrong-typed preset entry must fail");
+        assert!(err.contains(&shown_path), "{err}");
+        assert!(err.contains("width"), "{err}");
+        assert_eq!(
+            load_named_export_preset(&path, "web").expect("sibling preset still loads"),
+            Some(ExportSettings::default())
+        );
+        assert_eq!(
+            list_named_export_presets(&path).expect("keys still list"),
+            vec!["bad".to_string(), "web".to_string()]
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

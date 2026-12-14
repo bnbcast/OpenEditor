@@ -1955,6 +1955,91 @@ fn bin_names_equal(left: &str, right: &str) -> bool {
     left.to_lowercase() == right.to_lowercase()
 }
 
+/// Panel view mode for [`MediaPool::show_panel`] (T1768,
+/// AUDIT-MEDIA-37 §3.7.1; the web `AssetsPanel` large/small/list
+/// views): the one-row-per-item list, or a grid of thumbnail cells at
+/// a large or small size (see [`cell_size`] / [`grid_columns`]).
+///
+/// Plain runtime UI state like the rest of the panel state: the pool
+/// itself is not serializable (it owns an mpsc receiver; see
+/// [`MediaPool`]), so this enum deliberately carries no serde derive
+/// and nothing persists it to project JSON. [`Self::default`] is
+/// [`Self::List`], preserving the pre-existing row rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum MediaPoolViewMode {
+    /// One horizontal row per item (the original panel rendering).
+    #[default]
+    List,
+    /// Grid of large cells, [`GRID_LARGE_CELL_SIZE`] wide.
+    GridLarge,
+    /// Grid of small cells, [`GRID_SMALL_CELL_SIZE`] wide.
+    GridSmall,
+}
+
+/// Cell width (points) of a [`MediaPoolViewMode::GridLarge`] cell:
+/// the thumbnail placeholder box and cell content are laid out this
+/// wide in large-grid mode.
+pub const GRID_LARGE_CELL_SIZE: f32 = 160.0;
+
+/// Cell width (points) of a [`MediaPoolViewMode::GridSmall`] cell;
+/// see [`GRID_LARGE_CELL_SIZE`].
+pub const GRID_SMALL_CELL_SIZE: f32 = 96.0;
+
+impl MediaPoolViewMode {
+    /// Every [`MediaPoolViewMode`] variant, in declaration order, for
+    /// building a view selector (the panel's toggle iterates the
+    /// modes with [`Self::label`]).
+    pub const ALL: [Self; 3] = [Self::List, Self::GridLarge, Self::GridSmall];
+
+    /// Label for this mode's entry in the panel's view toggle:
+    /// `"List"` / `"Large grid"` / `"Grid"` (the small grid is the
+    /// plain "Grid"; the toggle order is List, Grid, Large grid).
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::List => "List",
+            Self::GridLarge => "Large grid",
+            Self::GridSmall => "Grid",
+        }
+    }
+
+    /// Whether this mode renders items as grid cells (either size)
+    /// rather than list rows. Pure.
+    pub fn is_grid(self) -> bool {
+        matches!(self, Self::GridLarge | Self::GridSmall)
+    }
+}
+
+/// Cell width in points for `mode`'s grid rendering
+/// ([`GRID_LARGE_CELL_SIZE`] / [`GRID_SMALL_CELL_SIZE`]). List mode
+/// has no grid cells and yields `0.0` -- callers must not divide by
+/// the result without checking [`MediaPoolViewMode::is_grid`] (or
+/// use [`grid_columns`], which handles list mode). Pure and total.
+pub fn cell_size(mode: MediaPoolViewMode) -> f32 {
+    match mode {
+        MediaPoolViewMode::List => 0.0,
+        MediaPoolViewMode::GridLarge => GRID_LARGE_CELL_SIZE,
+        MediaPoolViewMode::GridSmall => GRID_SMALL_CELL_SIZE,
+    }
+}
+
+/// Number of grid columns that fit in `view_width` points at
+/// `mode`'s [`cell_size`]: `floor(view_width / cell_size)`, clamped
+/// to a minimum of 1 so a narrow panel still shows one column. Pure
+/// and total: a non-finite or non-positive `view_width`, and list
+/// mode (which has no cells), all yield the minimum of 1.
+///
+/// Cell spacing in the actual egui grid is on top of this estimate,
+/// so a panel exactly N cells wide lays its last column slightly
+/// past the edge and the grid scrolls/clips it; [`cell_size`] alone
+/// is the documented column unit.
+pub fn grid_columns(view_width: f32, mode: MediaPoolViewMode) -> usize {
+    let cell = cell_size(mode);
+    if !view_width.is_finite() || view_width <= 0.0 || cell <= 0.0 {
+        return 1;
+    }
+    ((view_width / cell).floor() as usize).max(1)
+}
+
 /// The media pool: imported items plus duration-probe plumbing.
 ///
 /// Holds an mpsc receiver fed by per-item probe threads; call
@@ -2022,6 +2107,19 @@ pub struct MediaPool {
     /// different bin) and not by [`Self::clear`]. Starts at `0` via
     /// `Default`, so the first bin of a fresh pool is `"bin-1"`.
     bins_counter: u64,
+    /// Panel view mode (T1768): the [`MediaPoolViewMode`] the panel's
+    /// view toggle writes and [`Self::show_panel`] renders (list rows
+    /// or large/small grid cells; see [`grid_columns`]). Defaults to
+    /// [`MediaPoolViewMode::List`] via `Default`, like `sort` above.
+    /// Unlike the neighboring private fields this one is `pub` (the
+    /// panel state is read/written directly by callers by field; see
+    /// also [`Self::media_view_mode`] / [`Self::set_view_mode`]):
+    /// pools are built via [`Self::new`] / `Default` (no exhaustive
+    /// `MediaPool { .. }` literal exists in this file or the crate --
+    /// the app shell constructs `MediaPool::new()`), so adding the
+    /// field breaks no construction. [`Self::clear`] leaves it
+    /// untouched, like `sort`/`filter_query`.
+    pub view_mode: MediaPoolViewMode,
 }
 
 /// Sort order for [`MediaPool::sorted_items`].
@@ -2316,6 +2414,21 @@ impl MediaPool {
     /// [`filter_media_items`]).
     pub fn set_filter_query(&mut self, query: impl Into<String>) {
         self.filter_query = query.into();
+    }
+
+    /// Current panel view mode (T1768; see [`MediaPoolViewMode`]).
+    /// [`MediaPoolViewMode::List`] on a fresh pool. The field itself
+    /// is also directly accessible as `pool.view_mode`.
+    pub fn media_view_mode(&self) -> MediaPoolViewMode {
+        self.view_mode
+    }
+
+    /// Set the panel view mode rendered by [`Self::show_panel`]
+    /// (the panel's view toggle writes the same field). Only changes
+    /// how visible items are laid out; items, sort, and filter state
+    /// are untouched.
+    pub fn set_view_mode(&mut self, mode: MediaPoolViewMode) {
+        self.view_mode = mode;
     }
 
     /// Borrowed view of the pooled items the panel should show
@@ -2689,7 +2802,7 @@ impl MediaPool {
     /// bookkeeping (a late probe result for a dropped id is ignored
     /// on arrival; a re-added same-path item starts unassigned). The
     /// bin-id counter is *not* reset, so a post-clear bin never
-    /// reuses a pre-clear bin's id within this pool. Sort/filter
+    /// reuses a pre-clear bin's id within this pool. Sort/filter/view-mode
     /// panel state is untouched, as before. Also advances the work
     /// generation ([`next_generation`], like
     /// [`Self::advance_generation`]): contents replaced after a clear
@@ -2830,16 +2943,71 @@ impl MediaPool {
         drained
     }
 
+    /// List-mode thumbnail mark for one item: the existing
+    /// `"[thumb]"` label shown when the item carries a thumbnail
+    /// texture slot (texture painting lands with generation; until
+    /// then just mark the slot -- see [`MediaItem::thumb`]). Shared
+    /// by the list row; the grid cell paints the same mark inside its
+    /// [`Self::render_grid_thumb_box`].
+    fn render_thumb_placeholder(ui: &mut egui::Ui, item: &MediaItem) {
+        if item.thumb.is_some() {
+            ui.label("[thumb]");
+        }
+    }
+
+    /// Grid-mode thumbnail placeholder box for one item: a filled
+    /// `cell`-wide (16:9) rectangle standing in for the item's
+    /// thumbnail -- the grid counterpart of
+    /// [`Self::render_thumb_placeholder`], painting the same
+    /// `"[thumb]"` mark centered in the box when a thumbnail texture
+    /// is present. Purely presentational; filling the slot remains
+    /// the app shell's texture-upload follow-up (see the T1741
+    /// thumbnail-cache backend above).
+    fn render_grid_thumb_box(ui: &mut egui::Ui, item: &MediaItem, cell: f32) {
+        let size = egui::vec2(cell, cell * 9.0 / 16.0);
+        let (rect, _response) =
+            ui.allocate_exact_size(size, egui::Sense::hover());
+        let painter = ui.painter();
+        painter.rect_filled(rect, 4.0, egui::Color32::from_gray(36));
+        if item.thumb.is_some() {
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "[thumb]",
+                egui::FontId::proportional(11.0),
+                egui::Color32::from_gray(160),
+            );
+        }
+    }
+
+    /// The per-item "Add to timeline" button shared by the list row
+    /// and the grid cell: pushes [`MediaPoolAction::AddToTimeline`]
+    /// for `item` onto `actions` when clicked (the integrator maps
+    /// it via [`add_media_to_timeline`]).
+    fn render_add_to_timeline_button(
+        ui: &mut egui::Ui,
+        item: &MediaItem,
+        actions: &mut Vec<MediaPoolAction>,
+    ) {
+        if ui.button("Add to timeline").clicked() {
+            actions.push(MediaPoolAction::AddToTimeline(item.id));
+        }
+    }
+
     /// Render the media pool panel into `ui`: an "Import media" button
     /// (backed by the injected `pick_files` dialog closure), a search
-    /// box and a sort selector bound to the pool's `filter_query` /
-    /// `sort` state (T1360), then one row per *visible* item (see
+    /// box, a sort selector, and a view-mode toggle (List / Grid /
+    /// Large grid; T1768) bound to the pool's `filter_query` /
+    /// `sort` / `view_mode` state (T1360), then one row (list mode) or
+    /// grid cell (grid modes) per *visible* item (see
     /// [`Self::visible_items`]: filtered by the query, ordered by the
-    /// sort, legacy [`PoolSort::Name`] order at the defaults) -- kind,
-    /// name, "Proxy" badge when a proxy is present, duration/probing
-    /// state, thumbnail placeholder -- with an "Add to timeline"
-    /// button. Requests probes for unprobed items and polls results
-    /// before drawing. Returns the actions clicked this frame
+    /// sort, legacy [`PoolSort::Name`] order at the defaults) -- in
+    /// either layout: kind, name, "Proxy" badge when a proxy is
+    /// present, duration/probing state, thumbnail placeholder --
+    /// with an "Add to timeline" button (the same shared button in
+    /// list rows and grid cells). Requests probes for unprobed items
+    /// and polls results before drawing. Returns the actions clicked
+    /// this frame
     /// (usually empty or one [`MediaPoolAction::AddToTimeline`]).
     pub fn show_panel(
         &mut self,
@@ -2872,6 +3040,21 @@ impl MediaPool {
                     }
                 });
         });
+        // T1768 view-mode toggle, bound directly to the pool's
+        // `view_mode` state (see [`MediaPoolViewMode`]); toggle order
+        // is List, Grid (small), Large grid, with [`MediaPoolViewMode::label`]
+        // labels. Rendered in the header area above the empty-pool
+        // early return, so the mode is selectable before any import.
+        ui.horizontal(|ui| {
+            ui.label("View:");
+            for mode in [
+                MediaPoolViewMode::List,
+                MediaPoolViewMode::GridSmall,
+                MediaPoolViewMode::GridLarge,
+            ] {
+                ui.selectable_value(&mut self.view_mode, mode, mode.label());
+            }
+        });
         ui.separator();
         if self.items.is_empty() {
             ui.label("No media imported yet.");
@@ -2893,24 +3076,83 @@ impl MediaPool {
             .iter()
             .map(|item| probe_status_label_for(self, item))
             .collect();
+        // T1768: lay the same visible items out as list rows or as
+        // grid cells per `view_mode`. Both layouts show the same
+        // per-item information and use the shared
+        // [`Self::render_add_to_timeline_button`] (and the
+        // `"[thumb]"` placeholder pattern, as a label in list rows
+        // and as a painted box in grid cells); `visible_items`
+        // ordering/filtering is identical either way.
+        let mode = self.view_mode;
+        let cell = cell_size(mode);
+        let columns = grid_columns(ui.available_width(), mode);
+        let grid_id = match mode {
+            MediaPoolViewMode::GridLarge => "media_pool_grid_large",
+            _ => "media_pool_grid_small",
+        };
         egui::ScrollArea::vertical().show(ui, |ui| {
-            for (item, status_label) in visible.into_iter().zip(&status_labels) {
-                ui.horizontal(|ui| {
-                    if item.thumb.is_some() {
-                        // Thumbnail painting lands with generation;
-                        // until then just mark the slot.
-                        ui.label("[thumb]");
+            match mode {
+                MediaPoolViewMode::List => {
+                    for (item, status_label) in
+                        visible.iter().zip(&status_labels)
+                    {
+                        ui.horizontal(|ui| {
+                            Self::render_thumb_placeholder(ui, *item);
+                            ui.label(format!("[{}]", item.kind.label()));
+                            ui.label(&item.name);
+                            if item.proxy_path.is_some() {
+                                ui.label("Proxy");
+                            }
+                            ui.label(status_label.as_str());
+                            Self::render_add_to_timeline_button(
+                                ui, *item, &mut *actions,
+                            );
+                        });
                     }
-                    ui.label(format!("[{}]", item.kind.label()));
-                    ui.label(&item.name);
-                    if item.proxy_path.is_some() {
-                        ui.label("Proxy");
-                    }
-                    ui.label(status_label.as_str());
-                    if ui.button("Add to timeline").clicked() {
-                        actions.push(MediaPoolAction::AddToTimeline(item.id));
-                    }
-                });
+                }
+                MediaPoolViewMode::GridLarge | MediaPoolViewMode::GridSmall => {
+                    // Collect clicks into a grid-local vec (returned
+                    // from the Grid closure) and extend `actions`
+                    // after it returns, rather than capturing the
+                    // outer `actions` in the nested Grid closure.
+                    let grid_actions = egui::Grid::new(grid_id)
+                        .num_columns(columns)
+                        .spacing([8.0, 8.0])
+                        .show(ui, |ui| {
+                            let mut grid_actions: Vec<MediaPoolAction> =
+                                Vec::new();
+                            for (index, (item, status_label)) in visible
+                                .iter()
+                                .zip(&status_labels)
+                                .enumerate()
+                            {
+                                ui.vertical(|ui| {
+                                    ui.set_width(cell);
+                                    Self::render_grid_thumb_box(ui, *item, cell);
+                                    ui.label(format!(
+                                        "[{}]",
+                                        item.kind.label()
+                                    ));
+                                    ui.label(&item.name);
+                                    if item.proxy_path.is_some() {
+                                        ui.label("Proxy");
+                                    }
+                                    ui.label(status_label.as_str());
+                                    Self::render_add_to_timeline_button(
+                                        ui,
+                                        *item,
+                                        &mut grid_actions,
+                                    );
+                                });
+                                if (index + 1) % columns == 0 {
+                                    ui.end_row();
+                                }
+                            }
+                            grid_actions
+                        })
+                        .inner;
+                    actions.extend(grid_actions);
+                }
             }
         });
         actions
@@ -6285,5 +6527,157 @@ mod tests {
         assert_eq!(bin_item_names(pool.items_in_bin(None)), vec!["a.mp4"]);
         assert_eq!(pool.create_bin("Selects").as_deref(), Some("bin-2"));
         assert_eq!(pool.bins_counter, 2);
+    }
+
+    // -- panel view mode (T1768, AUDIT-MEDIA-37 §3.7.1) ------------------
+
+    #[test]
+    fn view_mode_defaults_to_list_and_setter_round_trips() {
+        assert_eq!(MediaPoolViewMode::default(), MediaPoolViewMode::List);
+        let mut pool = MediaPool::new();
+        assert_eq!(pool.view_mode, MediaPoolViewMode::List);
+        assert_eq!(pool.media_view_mode(), MediaPoolViewMode::List);
+        assert_eq!(MediaPool::default().view_mode, MediaPoolViewMode::List);
+        assert_eq!(
+            MediaPool::default().media_view_mode(),
+            MediaPoolViewMode::List
+        );
+        assert!(!MediaPoolViewMode::List.is_grid());
+        assert!(MediaPoolViewMode::GridLarge.is_grid());
+        assert!(MediaPoolViewMode::GridSmall.is_grid());
+
+        // Direct field write and the setter are the same state.
+        pool.view_mode = MediaPoolViewMode::GridLarge;
+        assert_eq!(pool.media_view_mode(), MediaPoolViewMode::GridLarge);
+        pool.set_view_mode(MediaPoolViewMode::GridSmall);
+        assert_eq!(pool.view_mode, MediaPoolViewMode::GridSmall);
+        pool.set_view_mode(MediaPoolViewMode::List);
+        assert_eq!(pool.media_view_mode(), MediaPoolViewMode::List);
+
+        // `clear` (like sort/filter) leaves the view mode untouched.
+        pool.set_view_mode(MediaPoolViewMode::GridLarge);
+        pool.add_path("/media/beach.png");
+        pool.clear();
+        assert_eq!(pool.view_mode, MediaPoolViewMode::GridLarge);
+    }
+
+    #[test]
+    fn view_mode_labels_and_all_cover_every_variant_once() {
+        assert_eq!(MediaPoolViewMode::List.label(), "List");
+        assert_eq!(MediaPoolViewMode::GridSmall.label(), "Grid");
+        assert_eq!(MediaPoolViewMode::GridLarge.label(), "Large grid");
+        assert_eq!(
+            MediaPoolViewMode::ALL,
+            [
+                MediaPoolViewMode::List,
+                MediaPoolViewMode::GridLarge,
+                MediaPoolViewMode::GridSmall,
+            ]
+        );
+        let mut labels: Vec<&str> =
+            MediaPoolViewMode::ALL.iter().map(|mode| mode.label()).collect();
+        assert!(labels.iter().all(|label| !label.is_empty()));
+        labels.sort_unstable();
+        labels.dedup();
+        assert_eq!(labels.len(), MediaPoolViewMode::ALL.len());
+    }
+
+    #[test]
+    fn cell_size_table_for_each_view_mode() {
+        assert_eq!(GRID_LARGE_CELL_SIZE, 160.0);
+        assert_eq!(GRID_SMALL_CELL_SIZE, 96.0);
+        assert_eq!(cell_size(MediaPoolViewMode::GridLarge), 160.0);
+        assert_eq!(cell_size(MediaPoolViewMode::GridSmall), 96.0);
+        // List mode has no grid cells (see `cell_size` docs).
+        assert_eq!(cell_size(MediaPoolViewMode::List), 0.0);
+    }
+
+    #[test]
+    fn grid_columns_table_clamps_to_minimum_one() {
+        use MediaPoolViewMode::{GridLarge, GridSmall, List};
+        // Large cells are 160 wide: floor(view_width / 160), min 1.
+        for (width, expected) in [
+            (0.0_f32, 1_usize),
+            (-160.0, 1),
+            (80.0, 1),
+            (159.0, 1),
+            (160.0, 1),
+            (319.0, 1),
+            (320.0, 2),
+            (479.0, 2),
+            (480.0, 3),
+            (1000.0, 6),
+        ] {
+            assert_eq!(grid_columns(width, GridLarge), expected, "width {width}");
+        }
+        // Small cells are 96 wide: floor(view_width / 96), min 1.
+        for (width, expected) in [
+            (0.0_f32, 1_usize),
+            (95.0, 1),
+            (96.0, 1),
+            (191.0, 1),
+            (192.0, 2),
+            (480.0, 5),
+            (960.0, 10),
+        ] {
+            assert_eq!(grid_columns(width, GridSmall), expected, "width {width}");
+        }
+        // List mode and non-finite widths fall back to the minimum.
+        assert_eq!(grid_columns(480.0, List), 1);
+        assert_eq!(grid_columns(f32::NAN, GridLarge), 1);
+        assert_eq!(grid_columns(f32::INFINITY, GridSmall), 1);
+        assert_eq!(grid_columns(f32::NEG_INFINITY, GridLarge), 1);
+    }
+
+    #[test]
+    fn show_panel_headless_render_smoke_all_view_modes() {
+        // Headless smoke (the `Context::default` + `ctx.run` pattern
+        // used across this crate's panel tests): image items need no
+        // duration probe, so rendering spawns no probe threads, and
+        // with no input events no button is clicked. List and both
+        // grid modes must render without panicking, return no
+        // actions, and leave the mode + item order untouched.
+        let mut pool = MediaPool::new();
+        pool.add_path("/media/beach.png");
+        pool.add_path("/media/city.png");
+        pool.add_path("/media/cover.png");
+        let ctx = egui::Context::default();
+        for mode in [
+            MediaPoolViewMode::List,
+            MediaPoolViewMode::GridSmall,
+            MediaPoolViewMode::GridLarge,
+        ] {
+            pool.set_view_mode(mode);
+            let mut actions: Vec<MediaPoolAction> = Vec::new();
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut pick_files = || Vec::<PathBuf>::new();
+                    actions = pool.show_panel(ui, &mut pick_files);
+                });
+            });
+            assert!(actions.is_empty(), "no click may fire headless ({mode:?})");
+            assert_eq!(pool.view_mode, mode);
+            assert_eq!(pool.media_view_mode(), mode);
+            assert_eq!(
+                visible_item_names(&pool),
+                vec!["beach.png", "city.png", "cover.png"],
+                "view mode must not reorder items ({mode:?})"
+            );
+        }
+
+        // Empty pool in a grid mode: the header (incl. the view
+        // toggle site) still renders and nothing is probed/added.
+        let mut empty = MediaPool::new();
+        empty.set_view_mode(MediaPoolViewMode::GridLarge);
+        let mut actions: Vec<MediaPoolAction> = Vec::new();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut pick_files = || Vec::<PathBuf>::new();
+                actions = empty.show_panel(ui, &mut pick_files);
+            });
+        });
+        assert!(actions.is_empty());
+        assert_eq!(empty.view_mode, MediaPoolViewMode::GridLarge);
+        assert!(empty.is_empty());
     }
 }

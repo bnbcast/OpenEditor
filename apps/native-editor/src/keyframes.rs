@@ -123,6 +123,16 @@
 //! entry by a delta, dropping entries that would go negative. All are
 //! pure list operations on the integrator-owned vec.
 //!
+//! Typed clipboard ops on the full model keyframes (T1774):
+//! [`copy_keyframes`] copies selected [`model::Keyframe`]s by index
+//! into a [`KeyframeClipboard`] sorted by `time` with ids stripped to
+//! the empty default, and [`paste_keyframes`] rebases them so the
+//! first entry lands at a destination time, mints fresh ids, and
+//! returns the inserted count. Unlike the bare-secs ops above,
+//! property, value, easing and every other model field travel with
+//! the copy, and time collisions are kept (both entries, sorted by
+//! time) rather than deduped.
+//!
 //! Lane unification (T1204, `KEYFRAME-LANES-DESIGN.md` §5–§6):
 //! `model::Clip.keyframes` is the canonical store and
 //! `TimelineClip::keyframe_secs` a derived cache — the sorted,
@@ -1958,6 +1968,114 @@ pub fn paste_keyframes_at(secs: &mut Vec<f32>, pasted: &[f32], at_sec: f32) -> u
         if add_keyframe_at(secs, offset + at_sec).is_some() {
             inserted += 1;
         }
+    }
+    inserted
+}
+
+// ---------------------------------------------------------------------------
+// Typed clipboard ops on `model::Keyframe` (T1774)
+// ---------------------------------------------------------------------------
+
+/// Clipboard payload for full model keyframes: the entries selected by
+/// [`copy_keyframes`], sorted by `time` ascending with every `id`
+/// stripped to the empty default (`String::new()`). The stripped id is
+/// the "no identity" sentinel for this type — a clipboard entry never
+/// carries a usable identity, so [`paste_keyframes`] always assigns a
+/// freshly minted id instead of resurrecting (or colliding with) a
+/// source id. Every other `model::Keyframe` field (`time`, `property`,
+/// `value`, `easing`, handles and `extra`) is stored verbatim.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct KeyframeClipboard {
+    pub entries: Vec<model::Keyframe>,
+}
+
+/// Copy the keyframes at `indices` out of `keyframes` into a
+/// [`KeyframeClipboard`]: one entry per in-bounds index occurrence;
+/// out-of-bounds indices are skipped (never panicking, never
+/// clamped to a valid entry). The entries are sorted by `time`
+/// ascending (stable for equal times, which keep their relative
+/// `indices` order); a non-finite `time` compares equal to its
+/// neighbours like [`sort_keyframes`]. Source ids are **not**
+/// preserved — each copied entry's `id` is stripped to the empty
+/// default (see [`KeyframeClipboard`]); all other fields are cloned
+/// verbatim and the source slice is untouched. Pure.
+pub fn copy_keyframes(
+    keyframes: &[model::Keyframe],
+    indices: &[usize],
+) -> KeyframeClipboard {
+    let mut entries: Vec<model::Keyframe> = indices
+        .iter()
+        .filter_map(|&index| keyframes.get(index))
+        .cloned()
+        .collect();
+    for entry in &mut entries {
+        entry.id = String::new();
+    }
+    entries.sort_by(|a, b| a.time.partial_cmp(&b.time).unwrap_or(Ordering::Equal));
+    KeyframeClipboard { entries }
+}
+
+/// Paste `clipboard` into the integrator-owned `target` vec so its
+/// first entry lands exactly at clip-local `at_sec`, returning how
+/// many entries were actually inserted.
+///
+/// The shift is `offset = at_sec - first.time`, where `first` is the
+/// first entry as stored (`entries.first()` — the earliest entry for a
+/// clipboard built by [`copy_keyframes`], which sorts by time); each
+/// entry's new time is `entry.time + offset`, so the copied spacing
+/// is preserved. A non-finite `at_sec` inserts nothing (`0` returned,
+/// `target` untouched, `id_mint` never called — never coerced to
+/// `0.0`), and an entry whose shifted time is non-finite (a non-finite
+/// stored time, or a sum overflowing to infinity) is skipped, also
+/// without calling `id_mint`.
+///
+/// Every inserted entry is a verbatim clone of its clipboard entry
+/// apart from `time` and `id`: `id` is `id_mint(n)`, where `n` is the
+/// 0-based count of entries already inserted by this paste (so the
+/// mint arguments are `0, 1, 2, …` over the inserted entries, in
+/// clipboard order, with no gaps from skipped entries). Uniqueness of
+/// the minted ids is the caller's responsibility; a minted id that
+/// duplicates an existing one is still assigned verbatim.
+///
+/// **Collisions are kept, never deduped** (unlike
+/// [`paste_keyframes_at`] on the bare secs vec): an entry landing on
+/// an existing time — even an exact time+property+value duplicate of
+/// an existing entry or of an earlier entry in the same paste — is
+/// inserted anyway. When at least one entry is inserted, `target` is
+/// left sorted by `time` ascending (stable, so at equal times
+/// pre-existing entries stay before pasted ones and pasted entries
+/// keep clipboard order); when nothing is inserted, `target` is
+/// untouched, unsorted or not. There is deliberately **no**
+/// negative-time or duration check (a finite negative shifted time is
+/// kept verbatim, like the stored model times this op moves); the
+/// caller gates the destination if wanted.
+pub fn paste_keyframes(
+    clipboard: &KeyframeClipboard,
+    target: &mut Vec<model::Keyframe>,
+    at_sec: f64,
+    mut id_mint: impl FnMut(usize) -> String,
+) -> usize {
+    if !at_sec.is_finite() {
+        return 0;
+    }
+    let Some(first) = clipboard.entries.first() else {
+        return 0;
+    };
+    let offset = at_sec - first.time;
+    let mut inserted = 0usize;
+    for entry in &clipboard.entries {
+        let time = entry.time + offset;
+        if !time.is_finite() {
+            continue;
+        }
+        let mut pasted = entry.clone();
+        pasted.time = time;
+        pasted.id = id_mint(inserted);
+        target.push(pasted);
+        inserted += 1;
+    }
+    if inserted > 0 {
+        target.sort_by(|a, b| a.time.partial_cmp(&b.time).unwrap_or(Ordering::Equal));
     }
     inserted
 }
@@ -3993,6 +4111,257 @@ mod tests {
         assert_eq!(paste_keyframes_at(&mut dest, &copied, 2.0), 3);
         assert_eq!(dest, vec![2.0, 2.5, 3.0, 4.0]);
         assert_eq!(source, [0.5, 1.0, 1.5, 2.0, 2.5], "copy source untouched");
+    }
+
+    // -- typed clipboard ops on `model::Keyframe` (T1774) --------------------
+
+    #[test]
+    fn copy_keyframes_subset_skips_oob_sorts_by_time_and_strips_ids() {
+        let source = vec![
+            model_keyframe("late", 2.0, "position.x", serde_json::json!(20.0), "hold"),
+            model_keyframe("early", 0.5, "position.x", serde_json::json!(5.0), "linear"),
+            model_keyframe(
+                "mid",
+                1.5,
+                "opacity",
+                serde_json::json!(0.75),
+                "ease-in-out",
+            ),
+            model_keyframe("skipped", 3.0, "position.y", serde_json::json!(30.0), "linear"),
+        ];
+        // Indices are deliberately out of time order and include
+        // out-of-bounds entries, which are skipped (not clamped).
+        let clipboard = copy_keyframes(&source, &[2, 0, 99, 1, usize::MAX]);
+        let times: Vec<f64> = clipboard.entries.iter().map(|entry| entry.time).collect();
+        assert_eq!(times, vec![0.5, 1.5, 2.0], "sorted by time");
+        // Ids are stripped to the empty default; everything else
+        // (property, value, easing, handles, extra) is verbatim.
+        assert!(clipboard.entries.iter().all(|entry| entry.id.is_empty()));
+        let properties: Vec<&str> = clipboard
+            .entries
+            .iter()
+            .map(|entry| entry.property.as_str())
+            .collect();
+        assert_eq!(properties, vec!["position.x", "opacity", "position.x"]);
+        let values: Vec<Value> = clipboard
+            .entries
+            .iter()
+            .map(|entry| entry.value.clone())
+            .collect();
+        assert_eq!(
+            values,
+            vec![
+                serde_json::json!(5.0),
+                serde_json::json!(0.75),
+                serde_json::json!(20.0)
+            ]
+        );
+        let easings: Vec<&str> = clipboard
+            .entries
+            .iter()
+            .map(|entry| entry.easing.as_str())
+            .collect();
+        assert_eq!(easings, vec!["linear", "ease-in-out", "hold"]);
+        assert_eq!(
+            clipboard.entries[2].bezier_handles,
+            source[0].bezier_handles
+        );
+        assert_eq!(clipboard.entries[0].extra, source[1].extra);
+        // The source slice is untouched, ids included.
+        assert_eq!(source[0].id, "late");
+        assert_eq!(source[2].id, "mid");
+        // Empty selection / empty source copy nothing.
+        assert!(copy_keyframes(&source, &[]).entries.is_empty());
+        assert!(copy_keyframes(&[], &[0, 1]).entries.is_empty());
+    }
+
+    #[test]
+    fn paste_keyframes_offset_math_exact_and_mint_calls() {
+        let source = vec![
+            model_keyframe("a", 1.0, "position.x", serde_json::json!(1.0), "linear"),
+            model_keyframe("b", 2.5, "position.x", serde_json::json!(2.0), "hold"),
+            model_keyframe("c", 4.0, "position.x", serde_json::json!(3.0), "linear"),
+        ];
+        let clipboard = copy_keyframes(&source, &[2, 0, 1]);
+        let mut target = vec![model_keyframe(
+            "existing",
+            0.0,
+            "position.x",
+            serde_json::json!(99.0),
+            "linear",
+        )];
+        let mut mint_calls: Vec<usize> = Vec::new();
+        // offset = 10.0 - 1.0 = 9.0: 1.0 -> 10.0, 2.5 -> 11.5, 4.0 -> 13.0.
+        let inserted = paste_keyframes(&clipboard, &mut target, 10.0, |n| {
+            mint_calls.push(n);
+            format!("minted-{n}")
+        });
+        assert_eq!(inserted, 3);
+        assert_eq!(mint_calls, vec![0, 1, 2], "one mint per inserted entry");
+        let times: Vec<f64> = target.iter().map(|entry| entry.time).collect();
+        assert_eq!(times, vec![0.0, 10.0, 11.5, 13.0]);
+        let ids: Vec<&str> = target.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(ids, vec!["existing", "minted-0", "minted-1", "minted-2"]);
+        let values: Vec<Value> = target.iter().map(|entry| entry.value.clone()).collect();
+        assert_eq!(
+            values,
+            vec![
+                serde_json::json!(99.0),
+                serde_json::json!(1.0),
+                serde_json::json!(2.0),
+                serde_json::json!(3.0)
+            ]
+        );
+        let easings: Vec<&str> = target.iter().map(|entry| entry.easing.as_str()).collect();
+        assert_eq!(easings, vec!["linear", "linear", "hold", "linear"]);
+        // Neither the clipboard nor the source times/ids moved.
+        let clipboard_times: Vec<f64> = clipboard
+            .entries
+            .iter()
+            .map(|entry| entry.time)
+            .collect();
+        assert_eq!(clipboard_times, vec![1.0, 2.5, 4.0]);
+        assert!(clipboard.entries.iter().all(|entry| entry.id.is_empty()));
+        assert_eq!(source[0].id, "a");
+    }
+
+    #[test]
+    fn paste_keyframes_empty_clipboard_and_nonfinite_at_insert_nothing() {
+        let source = vec![model_keyframe(
+            "a",
+            1.0,
+            "position.x",
+            serde_json::json!(1.0),
+            "linear",
+        )];
+        let clipboard = copy_keyframes(&source, &[0]);
+        let mut target = vec![model_keyframe(
+            "existing",
+            0.0,
+            "position.x",
+            serde_json::json!(99.0),
+            "linear",
+        )];
+        let original = target.clone();
+        let mut mint_calls: Vec<usize> = Vec::new();
+        // Empty clipboard: nothing inserted, mint never called.
+        assert_eq!(
+            paste_keyframes(&KeyframeClipboard::default(), &mut target, 5.0, |n| {
+                mint_calls.push(n);
+                format!("minted-{n}")
+            }),
+            0
+        );
+        assert_eq!(
+            paste_keyframes(
+                &KeyframeClipboard { entries: Vec::new() },
+                &mut target,
+                5.0,
+                |n| {
+                    mint_calls.push(n);
+                    format!("minted-{n}")
+                }
+            ),
+            0
+        );
+        // Non-finite destination: sanitized to a no-op, never to 0.0.
+        for at_sec in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                paste_keyframes(&clipboard, &mut target, at_sec, |n| {
+                    mint_calls.push(n);
+                    format!("minted-{n}")
+                }),
+                0,
+                "at_sec {at_sec} inserts nothing"
+            );
+        }
+        assert!(mint_calls.is_empty(), "mint never called");
+        assert_eq!(target, original, "target untouched");
+    }
+
+    #[test]
+    fn paste_keyframes_keeps_both_on_collision_and_exact_duplicate() {
+        let source = vec![model_keyframe(
+            "src",
+            1.0,
+            "position.x",
+            serde_json::json!(7.0),
+            "linear",
+        )];
+        let clipboard = copy_keyframes(&source, &[0]);
+        // The pasted entry is an exact time+property+value duplicate of
+        // the existing entry (apart from id): both are kept, existing
+        // first at the equal time (stable sort).
+        let mut target = vec![model_keyframe(
+            "existing",
+            10.0,
+            "position.x",
+            serde_json::json!(7.0),
+            "linear",
+        )];
+        assert_eq!(
+            paste_keyframes(&clipboard, &mut target, 10.0, |n| format!("minted-{n}")),
+            1
+        );
+        assert_eq!(target.len(), 2);
+        let times: Vec<f64> = target.iter().map(|entry| entry.time).collect();
+        assert_eq!(times, vec![10.0, 10.0]);
+        let ids: Vec<&str> = target.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(ids, vec!["existing", "minted-0"]);
+
+        // Duplicates within the clipboard itself are likewise kept.
+        let entry = model_keyframe(
+            "stored",
+            1.0,
+            "position.x",
+            serde_json::json!(7.0),
+            "linear",
+        );
+        let dup_clipboard = KeyframeClipboard {
+            entries: vec![entry.clone(), entry],
+        };
+        let mut target: Vec<model::Keyframe> = Vec::new();
+        assert_eq!(
+            paste_keyframes(&dup_clipboard, &mut target, 5.0, |n| format!("minted-{n}")),
+            2
+        );
+        let times: Vec<f64> = target.iter().map(|entry| entry.time).collect();
+        assert_eq!(times, vec![5.0, 5.0]);
+        let ids: Vec<&str> = target.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(ids, vec!["minted-0", "minted-1"]);
+    }
+
+    #[test]
+    fn paste_keyframes_skips_nonfinite_times_without_minting() {
+        // Manually built clipboard: the NaN-time entry's shifted time
+        // is non-finite, so it is skipped and consumes no mint call
+        // (mint arguments stay contiguous over the inserted entries).
+        let clipboard = KeyframeClipboard {
+            entries: vec![
+                model_keyframe("a", 1.0, "position.x", serde_json::json!(1.0), "linear"),
+                model_keyframe(
+                    "bad",
+                    f64::NAN,
+                    "position.x",
+                    serde_json::json!(2.0),
+                    "linear",
+                ),
+                model_keyframe("c", 2.0, "position.x", serde_json::json!(3.0), "linear"),
+            ],
+        };
+        let mut target: Vec<model::Keyframe> = Vec::new();
+        let mut mint_calls: Vec<usize> = Vec::new();
+        // offset = 10.0 - 1.0 = 9.0: 1.0 -> 10.0, 2.0 -> 11.0.
+        let inserted = paste_keyframes(&clipboard, &mut target, 10.0, |n| {
+            mint_calls.push(n);
+            format!("minted-{n}")
+        });
+        assert_eq!(inserted, 2);
+        assert_eq!(mint_calls, vec![0, 1]);
+        let times: Vec<f64> = target.iter().map(|entry| entry.time).collect();
+        assert_eq!(times, vec![10.0, 11.0]);
+        let ids: Vec<&str> = target.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(ids, vec!["minted-0", "minted-1"]);
     }
 
     #[test]

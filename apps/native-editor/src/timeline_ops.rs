@@ -1401,6 +1401,187 @@ pub fn overwrite_clip_at(
     duration_sec
 }
 
+// ---------------------------------------------------------------------------
+// T1805: ripple trim at an absolute end / start (on `Vec<TimelineClip>`)
+// ---------------------------------------------------------------------------
+//
+// Mirrors `crate::timeline::ripple_trim_clip` (read in `timeline.rs`):
+// trimming changes the addressed clip's `duration_sec` by a delta and
+// shifts every following same-track clip by that delta — shortening
+// pulls followers left, lengthening pushes them right — so no gap or
+// overlap opens at the trimmed clip's end. "Following" is temporal,
+// not slice position: same-track clips whose sanitized start is at or
+// after the trimmed clip's old sanitized end shift (an adjacent
+// follower starting exactly at the old end moves with it), while
+// preceding clips, same-track clips overlapping the trimmed span
+// (starting before the old end), and clips on other tracks are
+// untouched. Shifted starts clamp to `>= 0.0`; clips shift in place,
+// so every other field carries along verbatim. A same-duration trim
+// applies (`true`) and shifts nothing. There was previously no ripple
+// trim in this module (only the T794 ripple-delete wrappers above);
+// `timeline.rs`'s version operates on `&mut [TimelineClip]` and takes
+// a new *duration*, so these `Vec` forms adapt it to absolute edges:
+// [`ripple_trim_end_at`] converts `new_end_sec` to a duration against
+// the clip's sanitized start, [`ripple_trim_start_at`] converts
+// `new_start_sec` against the clip's sanitized old end (below).
+//
+// Minimum-duration floor: `timeline.rs`'s `ripple_trim_clip` itself
+// only rejects a non-positive duration, but the existing trim ops
+// floor every trim at `trim_min_duration_sec` in `timeline.rs` —
+// `MIN_CLIP_DURATION_SEC` (`0.1`s, `crate::timeline::MIN_CLIP_DURATION_SEC`),
+// or the clip's own sanitized duration when already shorter, so a
+// trim never shrinks a sub-minimum clip further. These ops reuse that
+// floor ([`ripple_trim_min_duration_sec`]) and *reject* (`false`, vec
+// untouched) a trim whose new duration would fall below it, rather
+// than clamping the edge to the floor.
+//
+// Start-edge semantics (the documented choice for this op): a ripple
+// trim of the head edge mirrors the web planner's ripple-in
+// (`prepareBaseToolEdit` in `timeline-tool-edit.ts`: for
+// `edge == "left"` the preview keeps `startTime` and applies
+// `duration -= delta`, and `plan` shifts entries starting at or after
+// the old end by that duration delta; see also the "ripple in" case
+// in `trim-monitor.test.ts`, where the incoming clip keeps its start
+// while its duration shrinks and the next clip shifts left). So
+// `ripple_trim_start_at` derives the head delta
+// `new_start_sec - old_start` from the desired absolute head edge,
+// stores `old_end - new_start_sec` as the new duration, leaves the
+// clip's stored `start_sec` anchored verbatim (the timeline head
+// stays pinned at the preceding cut), and ripples followers by the
+// resulting duration delta (`old_start - new_start_sec`). Trimming
+// the head later therefore shortens the clip from its tail and pulls
+// followers left; extending the head earlier lengthens it and pushes
+// followers right. The duration-preserving alternative (move the
+// stored start, keep the duration, shift this clip and its followers)
+// is not a trim — it adds/removes no timeline length and is exactly
+// the suffix move [`slide_with_followers`] already provides under its
+// own name — so it is deliberately not this op's semantics.
+//
+// Sanitizing mirrors the ops above: a non-finite edge argument
+// (`NaN`/±∞) rejects untouched; a negative finite edge sanitizes to
+// `0.0` for the geometry; stored starts/durations are sanitized
+// (non-finite/negative counts as `0.0`) for the computation, all math
+// is in `f64` capped at `f32::MAX` on store, and untouched clips are
+// carried verbatim. Linked groups follow the other structural ops:
+// track-local only, so a `group_id` partner on another track is never
+// shifted. No snapping or collision handling is added on top of the
+// ripple (the shift itself preserves the follower layout).
+
+/// Duration floor for a T1805 ripple trim whose clip currently lasts
+/// `old_duration_sec` (already sanitized, in `f64`): mirrors
+/// `timeline.rs`'s private `trim_min_duration_sec` —
+/// `MIN_CLIP_DURATION_SEC` (`0.1`s), or the clip's own duration when
+/// already shorter.
+fn ripple_trim_min_duration_sec(old_duration_sec: f64) -> f64 {
+    (crate::timeline::MIN_CLIP_DURATION_SEC as f64).min(old_duration_sec)
+}
+
+/// Shift every same-track follower of the clip at `clip_index` by
+/// `delta_sec` (see the T1805 section docs): followers are the
+/// same-track clips whose sanitized start is at or after
+/// `old_end_sec`. The addressed clip itself never shifts here.
+fn ripple_trim_shift_followers(
+    clips: &mut [TimelineClip],
+    clip_index: usize,
+    track: usize,
+    old_end_sec: f64,
+    delta_sec: f64,
+) {
+    if delta_sec == 0.0 {
+        return;
+    }
+    for (index, clip) in clips.iter_mut().enumerate() {
+        if index == clip_index || clip.track != track {
+            continue;
+        }
+        let start_sec = sanitize_non_negative(clip.start_sec) as f64;
+        if start_sec >= old_end_sec {
+            clip.start_sec = clamp_non_negative_to_f32(start_sec + delta_sec);
+        }
+    }
+}
+
+/// Ripple-trim the end of `clips[clip_index]` to `new_end_sec`:
+/// the clip's duration becomes `new_end_sec - start_sec` and every
+/// following same-track clip shifts by the duration delta (see the
+/// T1805 section docs, which also define the floor and sanitizing).
+///
+/// Returns `true` when the trim applied — including a trim to the
+/// clip's current end, which rewrites the (sanitized) duration and
+/// shifts nothing. Returns `false`, leaving `clips` completely
+/// untouched, on an out-of-range `clip_index`, a non-finite
+/// `new_end_sec`, or a new duration that is `<= 0.0` or below the
+/// minimum-duration floor (`ripple_trim_min_duration_sec`).
+pub fn ripple_trim_end_at(
+    clips: &mut Vec<TimelineClip>,
+    clip_index: usize,
+    new_end_sec: f32,
+) -> bool {
+    if !new_end_sec.is_finite() {
+        return false;
+    }
+    let (track, start_sec, old_duration_sec, old_end_sec) = {
+        let Some(clip) = clips.get(clip_index) else {
+            return false;
+        };
+        let (start_sec, end_sec) = edit_clip_span_sec(clip);
+        (clip.track, start_sec, end_sec - start_sec, end_sec)
+    };
+    let new_duration_sec = sanitize_non_negative(new_end_sec) as f64 - start_sec;
+    if new_duration_sec <= 0.0
+        || new_duration_sec < ripple_trim_min_duration_sec(old_duration_sec)
+    {
+        return false;
+    }
+    let delta_sec = new_duration_sec - old_duration_sec;
+    clips[clip_index].duration_sec = clamp_non_negative_to_f32(new_duration_sec);
+    ripple_trim_shift_followers(clips, clip_index, track, old_end_sec, delta_sec);
+    true
+}
+
+/// Ripple-trim the head of `clips[clip_index]` towards
+/// `new_start_sec`: the new duration is `old_end - new_start_sec`,
+/// the clip's stored `start_sec` stays anchored, and every following
+/// same-track clip shifts by the duration delta
+/// `old_start - new_start_sec` (see the T1805 section docs for why
+/// the start is anchored rather than moved, and for the floor and
+/// sanitizing rules).
+///
+/// Returns `true` when the trim applied — including a trim to the
+/// clip's current start, which shifts nothing. Returns `false`,
+/// leaving `clips` completely untouched, on an out-of-range
+/// `clip_index`, a non-finite `new_start_sec`, or a new duration
+/// that is `<= 0.0` or below the minimum-duration floor
+/// (`ripple_trim_min_duration_sec`).
+pub fn ripple_trim_start_at(
+    clips: &mut Vec<TimelineClip>,
+    clip_index: usize,
+    new_start_sec: f32,
+) -> bool {
+    if !new_start_sec.is_finite() {
+        return false;
+    }
+    let (track, old_duration_sec, old_end_sec) = {
+        let Some(clip) = clips.get(clip_index) else {
+            return false;
+        };
+        let (start_sec, end_sec) = edit_clip_span_sec(clip);
+        (clip.track, end_sec - start_sec, end_sec)
+    };
+    let new_duration_sec = old_end_sec - sanitize_non_negative(new_start_sec) as f64;
+    if new_duration_sec <= 0.0
+        || new_duration_sec < ripple_trim_min_duration_sec(old_duration_sec)
+    {
+        return false;
+    }
+    let delta_sec = new_duration_sec - old_duration_sec;
+    // Anchored head (see the section docs): only the duration is
+    // rewritten; `start_sec` is carried verbatim.
+    clips[clip_index].duration_sec = clamp_non_negative_to_f32(new_duration_sec);
+    ripple_trim_shift_followers(clips, clip_index, track, old_end_sec, delta_sec);
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3321,5 +3502,157 @@ mod tests {
         assert_eq!(right.track, 0);
         // ...and the partner on track 1 is untouched.
         assert_eq!(clips[2], partner);
+    }
+
+    // --- T1805: ripple trim at absolute end / start --------------------------
+
+    fn ripple_trim_base() -> Vec<TimelineClip> {
+        vec![
+            labelled_clip(0, 0.0, 4.0, "a"),
+            labelled_clip(0, 4.0, 2.0, "b"),
+            labelled_clip(0, 6.0, 2.0, "c"),
+            labelled_clip(1, 4.0, 2.0, "x"),
+        ]
+    }
+
+    #[test]
+    fn ripple_trim_end_at_shifts_same_track_followers() {
+        // Shorten a 0..4 -> end 2: followers starting at/after the old
+        // end (b at 4, c at 6) shift left by 2; the other track and
+        // a's own start are untouched.
+        let mut clips = ripple_trim_base();
+        let other_track = clips[3].clone();
+        assert!(ripple_trim_end_at(&mut clips, 0, 2.0));
+        let a = find_labelled(&clips, "a");
+        approx(a.start_sec, 0.0);
+        approx(a.duration_sec, 2.0);
+        approx(a.end_sec(), 2.0);
+        approx(find_labelled(&clips, "b").start_sec, 2.0);
+        approx(find_labelled(&clips, "c").start_sec, 4.0);
+        assert_eq!(clips[3], other_track);
+
+        // Lengthen a -> end 6: followers shift right by 2.
+        let mut clips = ripple_trim_base();
+        assert!(ripple_trim_end_at(&mut clips, 0, 6.0));
+        approx(find_labelled(&clips, "a").duration_sec, 6.0);
+        approx(find_labelled(&clips, "b").start_sec, 6.0);
+        approx(find_labelled(&clips, "c").start_sec, 8.0);
+        approx(find_labelled(&clips, "x").start_sec, 4.0);
+
+        // Trimming a middle clip only ripples its own followers: a
+        // (preceding) and x (other track) stay put.
+        let mut clips = ripple_trim_base();
+        let preceding = clips[0].clone();
+        assert!(ripple_trim_end_at(&mut clips, 1, 5.0));
+        approx(find_labelled(&clips, "b").duration_sec, 1.0);
+        approx(find_labelled(&clips, "c").start_sec, 5.0);
+        assert_eq!(clips[0], preceding);
+
+        // A same-track clip overlapping the trimmed span (starting
+        // before its old end) does not shift, as in
+        // `timeline::ripple_trim_clip`.
+        let mut overlapping = vec![
+            labelled_clip(0, 0.0, 4.0, "a"),
+            labelled_clip(0, 2.0, 2.0, "o"),
+            labelled_clip(0, 4.0, 2.0, "b"),
+        ];
+        assert!(ripple_trim_end_at(&mut overlapping, 0, 2.0));
+        approx(find_labelled(&overlapping, "o").start_sec, 2.0);
+        approx(find_labelled(&overlapping, "b").start_sec, 2.0);
+
+        // Same end applies (`true`) and shifts nothing.
+        let mut clips = ripple_trim_base();
+        let before = clips.clone();
+        assert!(ripple_trim_end_at(&mut clips, 0, 4.0));
+        assert_eq!(clips, before);
+    }
+
+    #[test]
+    fn ripple_trim_start_at_anchors_start_and_shifts_followers() {
+        // Web ripple-in semantics (see the T1805 section docs):
+        // trimming b's head towards 5 shortens b by 1 from its tail —
+        // its start stays anchored at 4 — and c shifts left by 1.
+        let mut clips = ripple_trim_base();
+        let preceding = clips[0].clone();
+        let other_track = clips[3].clone();
+        assert!(ripple_trim_start_at(&mut clips, 1, 5.0));
+        let b = find_labelled(&clips, "b");
+        approx(b.start_sec, 4.0);
+        approx(b.duration_sec, 1.0);
+        approx(b.end_sec(), 5.0);
+        approx(find_labelled(&clips, "c").start_sec, 5.0);
+        assert_eq!(clips[0], preceding);
+        assert_eq!(clips[3], other_track);
+
+        // Extending the head towards 3 lengthens b by 1 (start still
+        // anchored) and pushes c right by 1.
+        let mut clips = ripple_trim_base();
+        assert!(ripple_trim_start_at(&mut clips, 1, 3.0));
+        let b = find_labelled(&clips, "b");
+        approx(b.start_sec, 4.0);
+        approx(b.duration_sec, 3.0);
+        approx(b.end_sec(), 7.0);
+        approx(find_labelled(&clips, "c").start_sec, 7.0);
+        approx(find_labelled(&clips, "x").start_sec, 4.0);
+
+        // Trimming to the current start applies and shifts nothing.
+        let mut clips = ripple_trim_base();
+        let before = clips.clone();
+        assert!(ripple_trim_start_at(&mut clips, 1, 4.0));
+        assert_eq!(clips, before);
+    }
+
+    #[test]
+    fn ripple_trim_at_rejects_below_min_duration_untouched() {
+        // End trim to a 0.05s duration: below the 0.1s floor.
+        let mut clips = ripple_trim_base();
+        let before = clips.clone();
+        assert!(!ripple_trim_end_at(&mut clips, 0, 0.05));
+        assert_eq!(clips, before);
+        // Exactly at the floor applies.
+        assert!(ripple_trim_end_at(&mut clips, 0, 0.1));
+        approx(
+            find_labelled(&clips, "a").duration_sec,
+            crate::timeline::MIN_CLIP_DURATION_SEC,
+        );
+        approx(find_labelled(&clips, "b").start_sec, 0.1);
+
+        // Start trim leaving a 0.05s duration (old end 6, head to
+        // 5.95): below the floor, rejected untouched.
+        let mut clips = ripple_trim_base();
+        let before = clips.clone();
+        assert!(!ripple_trim_start_at(&mut clips, 1, 5.95));
+        assert_eq!(clips, before);
+
+        // A sub-minimum clip's floor is its own duration (0.05s):
+        // shrinking it at either edge is rejected untouched.
+        let mut tiny = vec![
+            labelled_clip(0, 4.0, 0.05, "tiny"),
+            labelled_clip(0, 4.05, 2.0, "c"),
+        ];
+        let before = tiny.clone();
+        assert!(!ripple_trim_end_at(&mut tiny, 0, 4.02));
+        assert!(!ripple_trim_start_at(&mut tiny, 0, 4.04));
+        assert_eq!(tiny, before);
+    }
+
+    #[test]
+    fn ripple_trim_at_rejects_oob_and_non_finite_untouched() {
+        let mut clips = ripple_trim_base();
+        let before = clips.clone();
+        assert!(!ripple_trim_end_at(&mut clips, 99, 2.0));
+        assert!(!ripple_trim_end_at(&mut clips, usize::MAX, 2.0));
+        assert!(!ripple_trim_start_at(&mut clips, 99, 1.0));
+        assert!(!ripple_trim_start_at(&mut clips, usize::MAX, 1.0));
+        for bad_edge in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(!ripple_trim_end_at(&mut clips, 0, bad_edge), "end {bad_edge}");
+            assert!(!ripple_trim_start_at(&mut clips, 1, bad_edge), "start {bad_edge}");
+        }
+        assert_eq!(clips, before);
+
+        let mut empty: Vec<TimelineClip> = Vec::new();
+        assert!(!ripple_trim_end_at(&mut empty, 0, 2.0));
+        assert!(!ripple_trim_start_at(&mut empty, 0, 0.0));
+        assert!(empty.is_empty());
     }
 }
