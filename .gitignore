@@ -147,3 +147,6 @@ apps/native-editor/android/keystore.properties
 *.zip
 .turbo/
 .vite/
+
+# Agent CI harvest logs (untracked evidence, kept outside repo history)
+ci-logs/
