@@ -62,8 +62,10 @@
 //! Incremental application (additive): [`append_ai_chunk`] /
 //! [`append_ai_chunks`] fold a single streamed [`AiChunk`] (or a slice
 //! of them) directly into `messages` as each chunk arrives — text
-//! merges into a trailing assistant message or opens a new one,
-//! [`AiChunk::Done`] is a no-op acknowledgement, and
+//! merges into a trailing assistant message or opens a new one, a
+//! [`AiChunk::ToolCall`] delta accumulates per tool index into a
+//! `Running` tool card on its own assistant message,
+//! [`AiChunk::Done`] flips `Running` tool cards to `Done`, and
 //! [`AiChunk::Error`] appends a [`ChatRole::Error`] message — unlike
 //! [`run_reply`]'s buffered finalize-or-replace-partial semantics.
 //! See their docs for the exact rules (empty text is a `false` no-op).
@@ -155,13 +157,16 @@
 //! the panel a card-bearing message renders a card row (tool name
 //! bold, args summary small, status as a coloured label) instead of
 //! its plain text bubble; role, text, export, and provider history
-//! are unchanged. No tool execution lives here and no backend emits
-//! cards yet — a host/backend records them via `record_tool_call`.
+//! are unchanged. No tool execution lives here: a host/backend
+//! records cards via `record_tool_call`, and [`append_ai_chunk`]
+//! also creates/refreshes a `Running` card from streamed
+//! [`AiChunk::ToolCall`] deltas.
 //!
 //! This module depends only on `eframe::egui` (plus `std`) and avoids
 //! version-specific APIs (the crate targets egui 0.29; see
 //! `Cargo.toml`).
 
+use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use egui::{Color32, Context, RichText, Ui};
@@ -573,6 +578,9 @@ pub fn effective_chat_mode(state: &ChatState) -> ChatMode {
 /// exactly as before the seam existed. `mode` is the additive
 /// user-facing Manual/AI selection (see [`ChatMode`]): it defaults
 /// to [`ChatMode::Ai`] and, this wave, changes no send behaviour.
+/// `tool_accumulators`/`tool_message_indices` hold the per-tool-index
+/// streamed-call accumulation for [`append_ai_chunk`]'s
+/// [`AiChunk::ToolCall`] arm (see their fields).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatState {
     /// Conversation, oldest first.
@@ -625,6 +633,21 @@ pub struct ChatState {
     /// follow-up host wiring must honour [`ChatMode::Manual`] as
     /// "no backend send" via [`effective_chat_mode`].
     pub mode: ChatMode,
+    /// Streamed tool-call accumulation, keyed by the tool
+    /// `index` in [`AiChunk::ToolCall`]: `(id, name, arguments)` —
+    /// `id`/`name` are the latest non-`None` values seen for that
+    /// index, `arguments` is every `arguments_fragment` appended
+    /// in arrival order. Written only by [`append_ai_chunk`]'s
+    /// `ToolCall` arm; entries are independent per index, so
+    /// interleaved deltas never mix. Cleared by `new_chat` and
+    /// pruned by the truncation ops with their messages.
+    pub tool_accumulators: HashMap<u64, (Option<String>, Option<String>, String)>,
+    /// Tool `index` → index into `messages` of the assistant
+    /// message carrying that call's [`ToolCallCard`], recorded by
+    /// [`append_ai_chunk`]'s `ToolCall` arm when the first delta
+    /// for an index opens its message. Cleared by `new_chat` and
+    /// pruned by the truncation ops with their messages.
+    pub tool_message_indices: HashMap<u64, usize>,
 }
 
 impl Default for ChatState {
@@ -642,6 +665,8 @@ impl Default for ChatState {
             send_mode: ChatSendMode::LegacyStub,
             send_requested: false,
             mode: ChatMode::Ai,
+            tool_accumulators: HashMap::new(),
+            tool_message_indices: HashMap::new(),
         }
     }
 }
@@ -816,17 +841,20 @@ impl ChatState {
     }
 
     /// Start a new conversation: clears `messages`, `draft`,
-    /// `ai_error`, `editing_last_user`, and any pending
-    /// `send_requested`, keeping the connection selection
-    /// (`provider`/`model`/`api_key_set`), `send_mode`, and
-    /// `mode` (like `send_mode`, a user preference, not
-    /// conversation).
+    /// `ai_error`, `editing_last_user`, any pending
+    /// `send_requested`, and the streamed tool-call accumulation
+    /// (`tool_accumulators`/`tool_message_indices`), keeping the
+    /// connection selection (`provider`/`model`/`api_key_set`),
+    /// `send_mode`, and `mode` (like `send_mode`, a user
+    /// preference, not conversation).
     pub fn new_chat(&mut self) {
         self.messages.clear();
         self.draft.clear();
         self.ai_error = None;
         self.editing_last_user = false;
         self.send_requested = false;
+        self.tool_accumulators.clear();
+        self.tool_message_indices.clear();
     }
 
     /// Clear the conversation, keeping the connection settings.
@@ -921,6 +949,7 @@ pub fn edit_last_user_message(state: &mut ChatState, new_text: &str) -> bool {
     };
     state.messages[index].text = trimmed.to_string();
     state.messages.truncate(index + 1);
+    prune_tool_call_state(state, index + 1);
     state.ai_error = None;
     state.editing_last_user = false;
     true
@@ -959,6 +988,7 @@ pub fn regenerate_last_reply(state: &mut ChatState) -> bool {
         None => return false,
     };
     state.messages.truncate(index + 1);
+    prune_tool_call_state(state, index + 1);
     state.ai_error = None;
     true
 }
@@ -971,6 +1001,28 @@ pub fn regenerate_last_reply(state: &mut ChatState) -> bool {
 /// implementation to drift from `new_chat`.
 pub fn clear_conversation(state: &mut ChatState) {
     state.new_chat();
+}
+
+/// Drop streamed tool-call accumulation whose message sits at or
+/// beyond `keep` (called by every truncation op right after it
+/// truncates `messages`): `tool_message_indices` entries into the
+/// removed tail are dropped together with their `tool_accumulators`
+/// entries, so a later [`AiChunk::ToolCall`] for the same tool index
+/// starts fresh instead of refreshing a stale message. Accumulators
+/// with no mapping (host-seeded via the pub fields) are left alone.
+fn prune_tool_call_state(state: &mut ChatState, keep: usize) {
+    let mut removed = Vec::new();
+    state.tool_message_indices.retain(|index, message_index| {
+        if *message_index < keep {
+            true
+        } else {
+            removed.push(*index);
+            false
+        }
+    });
+    for index in removed {
+        state.tool_accumulators.remove(&index);
+    }
 }
 
 /// Drop every message from `index` onward, keeping
@@ -987,18 +1039,21 @@ pub fn clear_conversation(state: &mut ChatState) {
 /// Tool cards die with their messages: cards live on the messages
 /// themselves (see the module docs), so truncating a message also
 /// drops the [`ToolCallCard`] it carries — there is no separate card
-/// store to clean up.
+/// store to clean up, and the per-index accumulation maps are pruned
+/// to the surviving prefix.
 ///
-/// Only `messages` is mutated: `draft`, `ai_error`, and every other
-/// field of `state` are left untouched (unlike `new_chat` /
-/// `clear_conversation`, nothing is cleared; unlike
-/// `edit_last_user_message` / `regenerate_last_reply`, `ai_error`
-/// is not cleared either). Pure state transition: no backend call
-/// and no I/O.
+/// Only `messages` is mutated, plus the `tool_message_indices` /
+/// `tool_accumulators` entries pointing into the removed tail:
+/// `draft`, `ai_error`, and every other field of `state` are left
+/// untouched (unlike `new_chat` / `clear_conversation`, nothing is
+/// cleared; unlike `edit_last_user_message` /
+/// `regenerate_last_reply`, `ai_error` is not cleared either). Pure
+/// state transition: no backend call and no I/O.
 pub fn truncate_chat_from(state: &mut ChatState, index: usize) -> usize {
     let keep = index.min(state.messages.len());
     let removed = state.messages.len() - keep;
     state.messages.truncate(keep);
+    prune_tool_call_state(state, keep);
     removed
 }
 
@@ -1350,7 +1405,8 @@ pub fn export_chat_text(state: &ChatState) -> String {
 // ---------------------------------------------------------------------------
 
 /// One streamed chunk from an [`AiBackend`]: reply text in arrival
-/// order, an explicit successful end, or a terminal backend error.
+/// order, an explicit successful end, a terminal backend error, or
+/// one streamed tool-call delta ([`AiChunk::ToolCall`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AiChunk {
     /// Reply text; successive chunks append in order.
@@ -1361,6 +1417,20 @@ pub enum AiChunk {
     /// returned [`AiError`]; [`run_reply`] maps it to
     /// [`AiError::Transport`].
     Error(String),
+    /// One streamed tool-call delta (producer side): `index`
+    /// identifies the call within the reply (interleaved indices
+    /// accumulate independently), `id`/`name` are carried on
+    /// whichever delta(s) supply them (`None` thereafter), and
+    /// `arguments_fragment` is appended verbatim to the call's
+    /// accumulated arguments. [`append_ai_chunk`] folds these into
+    /// a `Running` [`ToolCallCard`]; the buffered [`run_reply`] /
+    /// worker collectors ignore them (text only).
+    ToolCall {
+        index: u64,
+        id: Option<String>,
+        name: Option<String>,
+        arguments_fragment: String,
+    },
 }
 
 /// Fold one streamed [`AiChunk`] into `state.messages` immediately,
@@ -1382,12 +1452,15 @@ pub enum AiChunk {
 ///   whitespace-only text is a real streaming chunk (e.g. `" world"`),
 ///   but an *empty* string is a no-op returning `false` and changing
 ///   nothing.
-/// - [`AiChunk::Done`]: a finalize no-op returning `true`. Text has
+/// - [`AiChunk::Done`]: a finalize returning `true`. Text has
 ///   already been appended incrementally, so there is nothing
-///   buffered to flush and no message is created or modified —
-///   `Done` alone opens no empty assistant message (mirroring
-///   [`run_reply`]). It still returns `true` for the successful
-///   terminal chunk, so [`append_ai_chunks`] counts it as applied.
+///   buffered to flush and no message is created — `Done` alone
+///   opens no empty assistant message (mirroring [`run_reply`]).
+///   The one modification: every [`ToolCallCard`] still
+///   [`ToolCallStatus::Running`] flips to [`ToolCallStatus::Done`]
+///   (pending/done/failed cards are untouched). It still returns
+///   `true` for the successful terminal chunk, so
+///   [`append_ai_chunks`] counts it as applied.
 /// - [`AiChunk::Error`]: pushes a [`ChatMsg::error`] message and
 ///   returns `true`, leaving any already-streamed partial assistant
 ///   text untouched (unlike [`run_reply`], which discards buffered
@@ -1397,8 +1470,22 @@ pub enum AiChunk {
 ///   detail surfaces as the generic `"AI transport failed."` instead
 ///   of an empty error bubble.
 ///
+/// - [`AiChunk::ToolCall`]: one streamed tool-call delta. The
+///   per-index accumulator (`tool_accumulators[index]`) records
+///   `id`/`name` when present (`Some`) and appends
+///   `arguments_fragment`; the first delta for an index also pushes
+///   a new assistant message carrying a [`ToolCallStatus::Running`]
+///   [`ToolCallCard`] (display name: accumulated name, else id,
+///   else `"tool"`; args summary: the accumulated fragment) and
+///   records it in `tool_message_indices[index]`; later deltas
+///   refresh that message's card in place via [`record_tool_call`]
+///   (status stays `Running`). Always returns `true` — even an
+///   empty fragment may carry `id`/`name`. Interleaved indices
+///   accumulate independently.
+///
 /// No other state is touched (`draft`, `ai_error`, connection fields
-/// all stay as they were). There is also no stream-closed tracking:
+/// all stay as they were) beyond the tool maps above and the `Done`
+/// card flip. There is also no stream-closed tracking:
 /// a chunk fed after `Done`/`Error` is applied by the same rules as
 /// any other, so the caller owns stopping at the terminal chunk.
 pub fn append_ai_chunk(state: &mut ChatState, chunk: &AiChunk) -> bool {
@@ -1413,7 +1500,68 @@ pub fn append_ai_chunk(state: &mut ChatState, chunk: &AiChunk) -> bool {
             }
             true
         }
-        AiChunk::Done => true,
+        AiChunk::Done => {
+            for message in &mut state.messages {
+                if let Some(card) = &mut message.tool_card {
+                    if card.status == ToolCallStatus::Running {
+                        card.status = ToolCallStatus::Done;
+                    }
+                }
+            }
+            true
+        }
+        AiChunk::ToolCall {
+            index,
+            id,
+            name,
+            arguments_fragment,
+        } => {
+            let (display_name, accumulated) = {
+                let entry = state
+                    .tool_accumulators
+                    .entry(*index)
+                    .or_insert_with(|| (None, None, String::new()));
+                if id.is_some() {
+                    entry.0 = id.clone();
+                }
+                if name.is_some() {
+                    entry.1 = name.clone();
+                }
+                entry.2.push_str(arguments_fragment);
+                let display_name = entry
+                    .1
+                    .clone()
+                    .filter(|value| !value.is_empty())
+                    .or_else(|| entry.0.clone().filter(|value| !value.is_empty()))
+                    .unwrap_or_else(|| "tool".to_string());
+                (display_name, entry.2.clone())
+            };
+            let card = ToolCallCard::new(display_name, accumulated, ToolCallStatus::Running);
+            let mapped = state.tool_message_indices.get(index).copied();
+            let existing = match mapped {
+                Some(message_index)
+                    if state
+                        .messages
+                        .get(message_index)
+                        .map(|message| message.is_assistant())
+                        .unwrap_or(false) =>
+                {
+                    Some(message_index)
+                }
+                _ => None,
+            };
+            match existing {
+                Some(message_index) => {
+                    record_tool_call(state, message_index, card);
+                }
+                None => {
+                    state.messages.push(ChatMsg::assistant("").with_tool_card(card));
+                    let message_index = state.messages.len() - 1;
+                    state.tool_message_indices.insert(*index, message_index);
+                }
+            }
+            true
+        }
         AiChunk::Error(message) => {
             state.messages.push(ChatMsg::error(
                 AiError::Transport(message.clone()).to_string(),
@@ -1425,8 +1573,9 @@ pub fn append_ai_chunk(state: &mut ChatState, chunk: &AiChunk) -> bool {
 
 /// Apply `chunks` to `state` in order via [`append_ai_chunk`],
 /// returning how many were applied (returned `true`): every
-/// non-empty [`AiChunk::Text`], [`AiChunk::Done`], and
-/// [`AiChunk::Error`] counts; an empty `Text("")` does not, and an
+/// non-empty [`AiChunk::Text`], every [`AiChunk::ToolCall`],
+/// [`AiChunk::Done`], and [`AiChunk::Error`] counts; an empty
+/// `Text("")` does not, and an
 /// empty slice is `0` with nothing changed. See
 /// [`append_ai_chunk`] for the per-chunk rules.
 pub fn append_ai_chunks(state: &mut ChatState, chunks: &[AiChunk]) -> usize {
@@ -1583,6 +1732,9 @@ impl AiBackend for NotWiredAiBackend {
 ///   successfully — on [`AiChunk::Done`] followed by `Ok`, or on a
 ///   plain `Ok` return. No text (e.g. `Done` alone) appends no
 ///   assistant message. Any stale `ai_error` is cleared.
+///   [`AiChunk::ToolCall`] deltas are ignored by this buffered seam
+///   (they carry no reply text and are not terminal; the live
+///   [`append_ai_chunk`] seam is where they land).
 /// - Failure: a terminal [`AiChunk::Error`] (mapped to
 ///   [`AiError::Transport`] when the backend then returns `Ok`) or a
 ///   returned `Err` (which takes precedence over any chunk) fails the
@@ -1625,6 +1777,11 @@ pub fn run_reply(state: &mut AiChatState, backend: &dyn AiBackend) -> Result<(),
             AiChunk::Error(message) => {
                 saw_terminal = true;
                 chunk_error = Some(message);
+            }
+            AiChunk::ToolCall { .. } => {
+                // Buffered text seam: tool deltas carry no reply
+                // text and are not terminal (the live
+                // `append_ai_chunk` seam lands them as cards).
             }
         }
     };
@@ -1911,6 +2068,10 @@ fn collect_backend_reply(backend: &HttpAiBackend, history: &[ChatMsg]) -> Backen
             AiChunk::Error(message) => {
                 saw_terminal = true;
                 chunk_error = Some(message);
+            }
+            AiChunk::ToolCall { .. } => {
+                // Worker collects reply text only (`BackendReply`
+                // has no tool field); tool deltas are not terminal.
             }
         }
     };
@@ -3047,6 +3208,20 @@ mod tests {
         state
     }
 
+    fn tool_delta(
+        index: u64,
+        id: Option<&str>,
+        name: Option<&str>,
+        arguments_fragment: &str,
+    ) -> AiChunk {
+        AiChunk::ToolCall {
+            index,
+            id: id.map(|value| value.to_string()),
+            name: name.map(|value| value.to_string()),
+            arguments_fragment: arguments_fragment.to_string(),
+        }
+    }
+
     #[test]
     fn run_reply_appends_text_chunks_in_order_on_done() {
         let mut state = state_with(vec![ChatMsg::user("hi")]);
@@ -3213,6 +3388,161 @@ mod tests {
             state.messages,
             vec![ChatMsg::user("hi"), ChatMsg::assistant("Hello")]
         );
+    }
+
+    #[test]
+    fn append_ai_chunk_tool_call_interleaved_indices_accumulate_separately() {
+        let mut state = state_with(vec![ChatMsg::user("hi")]);
+
+        // Unknown indices first: each creates its own assistant
+        // tool message; later fragments extend only their own call.
+        assert!(append_ai_chunk(
+            &mut state,
+            &tool_delta(0, Some("call_0"), Some("crop"), "{\"top\":")
+        ));
+        assert!(append_ai_chunk(
+            &mut state,
+            &tool_delta(1, Some("call_1"), Some("resize"), "{\"w\":")
+        ));
+        assert!(append_ai_chunk(&mut state, &tool_delta(0, None, None, "9}")));
+        assert!(append_ai_chunk(&mut state, &tool_delta(1, None, None, "16}")));
+
+        assert_eq!(state.messages.len(), 3);
+        assert!(state.messages[1].is_assistant());
+        assert_eq!(state.messages[1].text, "");
+        assert_eq!(
+            tool_card_for_message(&state.messages[1]),
+            Some(&ToolCallCard::new(
+                "crop",
+                "{\"top\":9}",
+                ToolCallStatus::Running
+            ))
+        );
+        assert_eq!(
+            tool_card_for_message(&state.messages[2]),
+            Some(&ToolCallCard::new(
+                "resize",
+                "{\"w\":16}",
+                ToolCallStatus::Running
+            ))
+        );
+        // Per-index accumulators and message mappings stay separate.
+        assert_eq!(
+            state.tool_accumulators.get(&0),
+            Some(&(
+                Some("call_0".to_string()),
+                Some("crop".to_string()),
+                "{\"top\":9}".to_string()
+            ))
+        );
+        assert_eq!(
+            state
+                .tool_accumulators
+                .get(&1)
+                .map(|entry| entry.2.as_str()),
+            Some("{\"w\":16}")
+        );
+        assert_eq!(state.tool_message_indices.get(&0), Some(&1));
+        assert_eq!(state.tool_message_indices.get(&1), Some(&2));
+
+        // Truncating the tool messages prunes their accumulation too.
+        assert_eq!(truncate_chat_from(&mut state, 1), 2);
+        assert!(state.tool_message_indices.is_empty());
+        assert!(state.tool_accumulators.is_empty());
+    }
+
+    #[test]
+    fn append_ai_chunk_done_flips_running_tool_cards_to_done() {
+        let mut state = state_with(vec![ChatMsg::user("hi")]);
+        assert!(append_ai_chunk(
+            &mut state,
+            &tool_delta(0, None, Some("crop"), "{}")
+        ));
+        assert!(append_ai_chunk(
+            &mut state,
+            &tool_delta(1, None, Some("resize"), "{}")
+        ));
+        // A pre-existing Failed card is not Running: untouched by Done.
+        assert!(state.record_tool_call(
+            0,
+            ToolCallCard::new("old", "", ToolCallStatus::Failed)
+        ));
+
+        assert!(append_ai_chunk(&mut state, &AiChunk::Done));
+
+        assert_eq!(
+            tool_card_for_message(&state.messages[1]),
+            Some(&ToolCallCard::new("crop", "{}", ToolCallStatus::Done))
+        );
+        assert_eq!(
+            tool_card_for_message(&state.messages[2]),
+            Some(&ToolCallCard::new("resize", "{}", ToolCallStatus::Done))
+        );
+        assert_eq!(
+            tool_card_for_message(&state.messages[0])
+                .map(|card| card.status),
+            Some(ToolCallStatus::Failed)
+        );
+    }
+
+    #[test]
+    fn append_ai_chunk_tool_call_unknown_index_creates_and_name_falls_back() {
+        let mut state = ChatState::new();
+
+        // No id/name at all: the display name falls back to "tool".
+        assert!(append_ai_chunk(&mut state, &tool_delta(7, None, None, "x")));
+        assert_eq!(state.messages.len(), 1);
+        assert_eq!(
+            tool_card_for_message(&state.messages[0]),
+            Some(&ToolCallCard::new(
+                "tool",
+                "x",
+                ToolCallStatus::Running
+            ))
+        );
+
+        // A name (and id) arriving in a later delta renames the
+        // same card on the same message; the fragment appends.
+        assert!(append_ai_chunk(
+            &mut state,
+            &tool_delta(7, Some("call_7"), Some("trim"), "y")
+        ));
+        assert_eq!(state.messages.len(), 1);
+        assert_eq!(
+            tool_card_for_message(&state.messages[0]).map(|card| card.name.as_str()),
+            Some("trim")
+        );
+        assert_eq!(
+            tool_card_for_message(&state.messages[0])
+                .map(|card| card.args_summary.as_str()),
+            Some("xy")
+        );
+
+        // Id-only index: display name falls back to the id, and a
+        // fragment-only delta counts as applied via the batch form.
+        assert!(append_ai_chunk(
+            &mut state,
+            &tool_delta(8, Some("call_8"), None, "")
+        ));
+        assert_eq!(
+            tool_card_for_message(&state.messages[1]).map(|card| card.name.as_str()),
+            Some("call_8")
+        );
+        assert_eq!(
+            append_ai_chunks(&mut state, &[tool_delta(8, None, None, "z")]),
+            1
+        );
+        assert_eq!(
+            tool_card_for_message(&state.messages[1])
+                .map(|card| card.args_summary.as_str()),
+            Some("z")
+        );
+
+        // new_chat drops the accumulated indices with the messages.
+        state.new_chat();
+        assert!(state.messages.is_empty());
+        assert!(state.tool_accumulators.is_empty());
+        assert!(state.tool_message_indices.is_empty());
     }
 
     #[test]

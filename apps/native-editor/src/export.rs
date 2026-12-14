@@ -52,7 +52,11 @@
 //! with it. [`write_captions_ass_sidecar`] renders `cues` with the
 //! captions module's default-style ASS builder and writes the sidecar
 //! file a caller then passes to the burn-in builder/runner (empty cue
-//! slices are rejected there -- see its docs).
+//! slices are rejected there -- see its docs);
+//! [`write_captions_ass_sidecar_styled`] is the same writer with an
+//! optional persisted [`model::SubtitleStyle`] mapped through
+//! [`ass_style_from_subtitle`] (`None` is byte-identical to the
+//! existing default-style writer).
 //! [`ass_style_from_subtitle`] maps a [`model::SubtitleStyle`] onto
 //! the captions builder's style struct and
 //! [`subtitle_style_to_ass_style`] renders that mapping as the
@@ -1387,16 +1391,22 @@ pub fn ffmpeg_has_subtitles_filter(filters_output: &str) -> bool {
     editor_core::ffmpeg::has_filter(&names, "subtitles")
 }
 
-/// Write the caption burn-in ASS sidecar for `cues` to `out` and return
-/// `out` (`out.to_path_buf()`), so callers can thread the returned path
-/// straight into the burn-in builder/runner.
+/// Write the caption burn-in ASS sidecar for `cues` to `path` and
+/// return `path` (`path.to_path_buf()`), so callers can thread the
+/// returned path straight into the burn-in builder/runner.
 ///
 /// The document is rendered by
-/// [`crate::captions::build_ass_with_style`] with
-/// [`crate::captions::AssStyle::default()`] -- the actual builder the
-/// captions panel's "Copy ASS" export uses (with the panel's chosen
-/// style there, the default here) -- then written with `fs::write`
-/// (an existing `out` is truncated/replaced).
+/// [`crate::captions::build_ass_with_style`] and written with
+/// `fs::write` (an existing `path` is truncated/replaced). The
+/// style it burns in is the mapped persisted style when `style` is
+/// `Some(..)` -- `ass_style_from_subtitle(style)` (see that fn for
+/// the field-for-field mapping and for the model fields ASS/the
+/// builder cannot represent) -- and
+/// [`crate::captions::AssStyle::default()`] when `style` is `None`,
+/// exactly as [`write_captions_ass_sidecar`] renders. Writing that
+/// builder's default is the captions panel's "Copy ASS" shape with
+/// no chosen style; `None` here is byte-identical to
+/// [`write_captions_ass_sidecar`]'s output.
 ///
 /// Empty `cues` are rejected before any IO with
 /// `Err("no captions to burn in")`: a sidecar with zero cues is
@@ -1408,7 +1418,7 @@ pub fn ffmpeg_has_subtitles_filter(filters_output: &str) -> bool {
 /// (mirroring SRT), so the written document may carry fewer
 /// `Dialogue:` lines than `cues.len()`.
 ///
-/// When `out` has a non-empty parent, the parent is created with
+/// When `path` has a non-empty parent, the parent is created with
 /// `fs::create_dir_all` first (idempotent when it already exists, as
 /// it does by construction for [`TempExportDir::captions_ass_path`] --
 /// the call is kept so arbitrary destinations work too); a bare
@@ -1417,38 +1427,89 @@ pub fn ffmpeg_has_subtitles_filter(filters_output: &str) -> bool {
 /// path(s) and the io error, never a guessed/partial success.
 ///
 /// Integrator note (app bundle 3B-2): write the sidecar into
-/// `TempExportDir::captions_ass_path()` with this fn, then pass the
+/// `TempExportDir::captions_ass_path()` with this fn (or the
+/// default-style [`write_captions_ass_sidecar`]), then pass the
 /// returned path to `ExportRunner::with_burn_in_ass`
 /// (`crate::export_queue`, T1518), behind the dialog probe gate
 /// (T1509: [`ffmpeg_has_subtitles_filter`]) -- degrade to no burn-in
 /// when the probe fails or this errs.
-pub fn write_captions_ass_sidecar(
+///
+/// Caller follow-up (T2192, verified read-only against
+/// `crate::export_queue`): no caller there passes cues or a style to
+/// either sidecar writer today -- `ExportRunner` only stores the
+/// finished sidecar `path` (`burn_in_ass`). Wiring the persisted
+/// style in therefore belongs in the app layer that builds `cues`
+/// from the project and hands the sidecar path to the runner, e.g.:
+///
+/// ```ignore
+/// // NOTE (path, cues, style) argument order, as in
+/// // `captions::write_ass_file`; the legacy writer keeps its
+/// // historical (cues, out) order and delegates here with `None`.
+/// let first_style = project
+///     .timeline
+///     .subtitles
+///     .iter()
+///     .find_map(|subtitle| subtitle.style.as_ref());
+/// let sidecar = write_captions_ass_sidecar_styled(
+///     &temp_dir.captions_ass_path(),
+///     &cues,
+///     first_style,
+)?;
+/// runner.set_burn_in_ass(Some(sidecar)); // or .with_burn_in_ass(..)
+/// ```
+///
+/// `model::Subtitle.style` is per-cue while the ASS builder emits a
+/// single `Default` style, so a caller passes the one style it wants
+/// burned in (a uniform/panel style, e.g. the first styled cue's as
+/// sketched) -- per-cue varying styles are not represented here.
+pub fn write_captions_ass_sidecar_styled(
+    path: &Path,
     cues: &[crate::captions::CaptionCueView],
-    out: &Path,
+    style: Option<&model::SubtitleStyle>,
 ) -> Result<PathBuf, String> {
     if cues.is_empty() {
         return Err("no captions to burn in".to_string());
     }
-    if out.as_os_str().is_empty() {
+    if path.as_os_str().is_empty() {
         return Err("caption sidecar output path must not be empty".to_string());
     }
-    if let Some(parent) = out.parent() {
+    if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|e| {
                 format!(
                     "failed to create parent directory '{}' for caption sidecar '{}': {e}",
                     parent.display(),
-                    out.display()
+                    path.display()
                 )
             })?;
         }
     }
-    let ass =
-        crate::captions::build_ass_with_style(cues, &crate::captions::AssStyle::default());
-    fs::write(out, ass).map_err(|e| {
-        format!("failed to write caption sidecar '{}': {e}", out.display())
+    let ass_style = style.map(ass_style_from_subtitle).unwrap_or_default();
+    let ass = crate::captions::build_ass_with_style(cues, &ass_style);
+    fs::write(path, ass).map_err(|e| {
+        format!("failed to write caption sidecar '{}': {e}", path.display())
     })?;
-    Ok(out.to_path_buf())
+    Ok(path.to_path_buf())
+}
+
+/// Write the caption burn-in ASS sidecar for `cues` to `out` and return
+/// `out` (`out.to_path_buf()`), so callers can thread the returned path
+/// straight into the burn-in builder/runner.
+///
+/// Backwards-compatible default-style writer: delegates to
+/// [`write_captions_ass_sidecar_styled`] with `style = None`, i.e.
+/// [`crate::captions::build_ass_with_style`] with
+/// [`crate::captions::AssStyle::default()`] -- byte-identical output
+/// (and identical validation/errors) to the former standalone body
+/// here. See the styled fn for the full contract (empty-cue
+/// rejection, parent creation, named `Err`s, integrator note); pass a
+/// persisted [`model::SubtitleStyle`] through that fn instead when
+/// the burn-in should carry the project's subtitle style.
+pub fn write_captions_ass_sidecar(
+    cues: &[crate::captions::CaptionCueView],
+    out: &Path,
+) -> Result<PathBuf, String> {
+    write_captions_ass_sidecar_styled(out, cues, None)
 }
 
 /// Parse a CSS-style hex colour into its `(red, green, blue)` bytes:
@@ -6694,6 +6755,95 @@ mod tests {
         assert!(err.contains(&blocker.display().to_string()), "{err}");
         assert!(err.contains(&out.display().to_string()), "{err}");
         assert!(!out.exists());
+    }
+
+    #[test]
+    fn write_captions_ass_sidecar_styled_red_style_differs_from_default_golden() {
+        // T2192: a `Some` persisted style is mapped through
+        // `ass_style_from_subtitle` into the burn-in ASS. Red
+        // `#FF0000` (everything else builder-default) lands as the
+        // opaque ASS primary `&H000000FF` and differs from the
+        // default-style document only there.
+        let dir = TempExportDir::create("captions-ass-sidecar-styled-red")
+            .expect("create temp export dir");
+        let cues = vec![caption_sidecar_cue(0.0, 1.5, "Hello")];
+        let style = subtitle_style_for_ass("Arial", 48.0, "#FF0000", "bottom", None);
+        let out = dir.captions_ass_path();
+
+        let returned = write_captions_ass_sidecar_styled(&out, &cues, Some(&style))
+            .expect("write styled caption sidecar");
+        assert_eq!(returned, out);
+        assert!(out.is_file());
+
+        let content = std::fs::read_to_string(&out).expect("read styled caption sidecar");
+        let expected_line = "Style: Default,Arial,48,&H000000FF,&H0000FFFF,&H00000000,\
+                             &H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1";
+        assert!(content.contains(expected_line), "{content:?}");
+        assert!(
+            content.contains("Dialogue: 0,0:00:00.00,0:00:01.50,Default,,0,0,0,,Hello"),
+            "{content:?}"
+        );
+        // Exactly the mapped-style builder output, and not the
+        // default-style document the legacy writer produces.
+        assert_eq!(
+            content,
+            crate::captions::build_ass_with_style(&cues, &ass_style_from_subtitle(&style))
+        );
+        assert_ne!(
+            content,
+            crate::captions::build_ass_with_style(
+                &cues,
+                &crate::captions::AssStyle::default()
+            )
+        );
+    }
+
+    #[test]
+    fn write_captions_ass_sidecar_styled_none_matches_default_writer_byte_identical() {
+        // T2192: `None` must reproduce the pre-existing writer
+        // byte for byte (the legacy fn now just delegates here).
+        let dir = TempExportDir::create("captions-ass-sidecar-styled-none")
+            .expect("create temp export dir");
+        let cues = vec![
+            caption_sidecar_cue(0.0, 1.5, "Hello"),
+            caption_sidecar_cue(2.0, 3.5, "World"),
+        ];
+        let default_out = dir.captions_ass_path();
+        let styled_out = dir.path().join("captions-styled-none.ass");
+
+        let default_returned = write_captions_ass_sidecar(&cues, &default_out)
+            .expect("write default caption sidecar");
+        let styled_returned = write_captions_ass_sidecar_styled(&styled_out, &cues, None)
+            .expect("write styled(None) caption sidecar");
+        assert_eq!(default_returned, default_out);
+        assert_eq!(styled_returned, styled_out);
+
+        let default_bytes = std::fs::read(&default_out).expect("read default sidecar");
+        let styled_bytes = std::fs::read(&styled_out).expect("read styled(None) sidecar");
+        assert_eq!(styled_bytes, default_bytes);
+        assert_eq!(
+            String::from_utf8(styled_bytes).expect("sidecar is UTF-8"),
+            crate::captions::build_ass_with_style(
+                &cues,
+                &crate::captions::AssStyle::default()
+            )
+        );
+    }
+
+    #[test]
+    fn write_captions_ass_sidecar_styled_rejects_empty_cues() {
+        // The styled writer owns the shared validation the legacy
+        // writer delegates to: empty cues err before any IO, styled
+        // or not.
+        let dir = TempExportDir::create("captions-ass-sidecar-styled-empty")
+            .expect("create temp export dir");
+        let out = dir.captions_ass_path();
+        let style = subtitle_style_for_ass("Arial", 48.0, "#FF0000", "bottom", None);
+
+        let err = write_captions_ass_sidecar_styled(&out, &[], Some(&style))
+            .expect_err("empty cues must be rejected");
+        assert_eq!(err, "no captions to burn in");
+        assert!(!out.exists(), "no sidecar file may be written for empty cues");
     }
 
     fn subtitle_style_for_ass(

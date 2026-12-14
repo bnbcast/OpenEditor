@@ -988,6 +988,11 @@ fn probe_connection(
             AiChunk::Text(text) => reply.push_str(&text),
             AiChunk::Error(message) => chunk_error = Some(message),
             AiChunk::Done => {}
+            // Probe only cares about the text/error/done connectivity
+            // signal: tool-call deltas carry no reply text and are not
+            // terminal, so they are ignored (an all-tool-call reply
+            // still succeeds via the empty-reply backend-name fallback).
+            AiChunk::ToolCall { .. } => {}
         }
     });
     if let Some(message) = chunk_error {

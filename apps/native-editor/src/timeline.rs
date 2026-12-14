@@ -18,10 +18,13 @@
 //! [`track_at_y`]/[`track_at_y_in_layout`]/[`track_row_top_y`],
 //! [`drag_preview_track`] (T2019 drag-preview track resolution),
 //! [`move_clip_to_track`] (T1740 vertical/cross-track move helpers;
-//! not yet wired into the widget drag — see the behaviour bullet),
+//! wired into the widget drag in T2188 — see the behaviour bullet),
 //! [`trim_edge_at_x`], [`trim_left_start_sec`], [`trim_right_end_sec`],
 //! [`split_at_playhead`], [`freeze_frame_at`], [`delete_selected`],
-//! [`duplicate_selected`], [`linked_indices`]/
+//! [`duplicate_selected`], [`copy_clips_to_clipboard`]/
+//! [`paste_clips_from_clipboard`]/[`ClipClipboard`] (T2195 detached
+//! clip clipboard for the later app Cut/Copy/Paste wiring),
+//! [`linked_indices`]/
 //! [`clip_is_selection_outlined`] (T2056 selection-outline
 //! predicate),
 //! [`selection_range_indices`]/[`selection_range_inclusive_count`]/
@@ -134,18 +137,15 @@
 //!   `Ctrl`/`Cmd` toggles and `Shift` extends in
 //!   [`TimelineState::selection_set`], exact modifiers — see the
 //!   range/multi-select bullet below);
-//!   dragging the body moves horizontally only in the widget (no
-//!   track change during a drag, no collision handling for moves —
-//!   overlapping clips can be created). The pure cross-track helpers
-//!   [`track_at_y`]/[`track_at_y_in_layout`] (hit-test),
-//!   [`drag_preview_track`] (T2019 `None`-fallback preview-track
-//!   resolution) and [`move_clip_to_track`] (non-ripple,
-//!   overlap-rejecting move) exist since T1740/T2019 but are
-//!   deliberately NOT wired into `ClipDrag` yet:
-//!   a vertical preview needs a `ClipDrag` track field, a track-aware
-//!   paint range/`clip_pixel_rect`, and a track-carrying outcome
-//!   (`ClipMove` has no track field today) — see the follow-up
-//!   snippet on [`move_clip_to_track`]. While dragging within
+//!   dragging the body moves horizontally and, since T2188, across
+//!   track rows: the `DragMode::Move` arm resolves a preview track
+//!   per frame via [`drag_preview_track`] (T2019 `None`-fallback),
+//!   the preview paints on that row, and [`ClipMove`] carries the
+//!   track on preview/drop. Same-track moves still permit overlap;
+//!   a cross-track drop applies via [`apply_clip_move`]/
+//!   [`move_clip_to_track`] (T1740/T2061) and is rejected untouched
+//!   when it would overlap a clip already on the target track.
+//!   While dragging within
 //!   [`TRIM_EDGE_PX`] of the left/right edge
 //!   trims that edge (minimum [`MIN_CLIP_DURATION_SEC`], clamped to the
 //!   neighbouring clip on the same track). Clips on a track locked
@@ -1050,6 +1050,11 @@ struct ClipDrag {
     /// Current trimmed duration (equals `original_duration_sec` for
     /// moves).
     preview_duration_sec: f32,
+    /// Track row the clip is being dragged to (T2188 cross-track
+    /// drag): initialised to `clip.track` at drag start and updated
+    /// per frame in the `DragMode::Move` arm via
+    /// [`drag_preview_track`]; trim arms leave it untouched.
+    pub preview_track: usize,
     /// Move vs. edge-trim for this drag.
     mode: DragMode,
 }
@@ -1587,11 +1592,17 @@ fn clip_click_selection_action(cmd: bool, alt: bool, shift: bool) -> ClipClickSe
 }
 
 /// A clip move reported by the widget: clip `clip_index` should start
-/// at `start_sec`.
+/// at `start_sec` on track `track` (T2188: equal to the clip's current
+/// track for same-track moves and keyboard nudges). Readonly callers
+/// should apply it via [`apply_clip_move`] rather than writing
+/// `start_sec`/`track` blindly, so a cross-track drop overlapping the
+/// target track is rejected untouched.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ClipMove {
     pub clip_index: usize,
     pub start_sec: f32,
+    /// Target track row (T2188 cross-track drags).
+    pub track: usize,
 }
 
 /// A clip trim reported by the widget: clip `clip_index` should span
@@ -2285,6 +2296,7 @@ fn apply_keyboard_nudge_to_outcome(
     let mv = ClipMove {
         clip_index,
         start_sec,
+        track: clip.track,
     };
     outcome.preview_move = Some(mv);
     outcome.moved_clip = Some(mv);
@@ -2789,11 +2801,8 @@ pub fn track_at_y_in_layout(y: f32, canvas_min_y: f32, rows: usize) -> Option<us
 
 /// Track a vertical clip drag should preview on (T2019): a pure
 /// composition of [`track_at_y_in_layout`] with a hold-current
-/// fallback, for the `ClipDrag` wiring follow-up documented below
-/// (this fn is lib-only pure logic; the widget drag does not call
-/// it yet, and adding a `preview_track` field plus track-aware
-/// paint/outcome remains follow-up work — see [`move_clip_to_track`]
-/// steps 3–4).
+/// fallback. The widget `DragMode::Move` arm calls it per frame
+/// since T2188 (see the wiring sketch below, now implemented).
 ///
 /// `track_count` is the painted row count, passed straight through
 /// as [`track_at_y_in_layout`]'s `rows`; `current_track` is the
@@ -2823,7 +2832,7 @@ pub fn track_at_y_in_layout(y: f32, canvas_min_y: f32, rows: usize) -> Option<us
 /// at least one row, so this is unreachable there; pure callers
 /// with no rows should treat the result as "no previewable row".
 ///
-/// # Widget wiring (follow-up, deliberately not done in T2019)
+/// # Widget wiring (implemented in T2188; sketch as written in T2019)
 ///
 /// 1. `ClipDrag`: add `preview_track: usize`, initialised to
 ///    `clip.track` where the `ClipDrag { .. }` literal is built at
@@ -2866,7 +2875,8 @@ pub fn drag_preview_track(
 /// Move the clip at `clip_index` to `target_track` at `at_time_sec`,
 /// logically remove + non-ripple insert (T1740), mirroring
 /// `timeline_ops::insert_clip_at(.., ripple = false)` (T1692)
-/// semantics on this module's flat `Vec<TimelineClip>`:
+/// semantics on this module's flat `&mut [TimelineClip]` slice
+/// (`&mut Vec<TimelineClip>` callers coerce):
 ///
 /// - The moved interval is
 ///   `[at_time_sec, at_time_sec + duration)` with the clip's
@@ -2905,7 +2915,7 @@ pub fn drag_preview_track(
 /// overlap). A finite negative `at_time_sec` clamps to `0.0`, as in
 /// `insert_clip_at`.
 ///
-/// # Pointer wiring (follow-up, deliberately not done in T1740)
+/// # Pointer wiring (implemented in T2188; sketch as written in T1740)
 ///
 /// The widget drag cannot use this yet (see the section audit
 /// above). Exact insertion points, all inside
@@ -2952,7 +2962,7 @@ pub fn drag_preview_track(
 ///    callers apply the reported track+start the same way they
 ///    apply `moved_clip` today.
 pub fn move_clip_to_track(
-    clips: &mut Vec<TimelineClip>,
+    clips: &mut [TimelineClip],
     clip_index: usize,
     target_track: usize,
     at_time_sec: f32,
@@ -3001,8 +3011,8 @@ pub fn move_clip_to_track(
 ///   (a finite negative start clamps to `0.0`). This branch must NOT
 ///   delegate to [`move_clip_to_track`], which no-ops same-track
 ///   moves per T1740. Like the existing drag/`moved_clip` path
-///   (`apply_move_and_trim`, which likewise only writes `start_sec`
-///   here), it intentionally permits same-track overlap and leaves
+///   (`apply_move_and_trim` routes the final report through this fn
+///   since T2188), it intentionally permits same-track overlap and leaves
 ///   the duration and every other field verbatim.
 /// - `new_track != clip.track` (cross-track move): delegates
 ///   verbatim to [`move_clip_to_track`] — note the argument-order
@@ -3021,7 +3031,7 @@ pub fn move_clip_to_track(
 /// move is in place, so slice order and every other index stay
 /// valid. Returns `true` when the clip was retimed/moved.
 pub fn apply_clip_move(
-    clips: &mut Vec<TimelineClip>,
+    clips: &mut [TimelineClip],
     index: usize,
     new_start_sec: f32,
     new_track: usize,
@@ -3964,6 +3974,186 @@ pub fn duplicate_selected(
     adjust_drag_after_insert(state, new_index);
     state.selected = Some(new_index);
     Some(new_index)
+}
+
+// ---------------------------------------------------------------------------
+// T2195: detached clip clipboard (copy/paste, pure helpers)
+// ---------------------------------------------------------------------------
+//
+// `duplicate_selected` above is the stateful single-clip form (it
+// needs `&mut TimelineState`, inserts the copy after the original,
+// and selects it), and `crate::timeline_ops::duplicate_clips_at_offset`
+// (T2071) is the in-place same-vec form (addressed by indices into the
+// vec being extended, shifted by a caller offset, minted group ids).
+// Neither fits the later app Cut/Copy/Paste wiring: the source clips
+// and the paste target may be different vecs (the sources may since
+// have been edited, moved or deleted), and a paste target is an
+// absolute time, not an offset from each source. So the clipboard is
+// a *detached snapshot*: [`copy_clips_to_clipboard`] clones the
+// addressed clips into a [`ClipClipboard`] the caller stores, and
+// [`paste_clips_from_clipboard`] re-bases those clones onto any
+// target vec. This section is pure library code only — no widget or
+// key handling and no OS clipboard; the app wiring owns storing the
+// `ClipClipboard` and choosing the paste time/track.
+
+/// A detached snapshot of copied timeline clips (T2195), produced by
+/// [`copy_clips_to_clipboard`] and consumed by
+/// [`paste_clips_from_clipboard`]. `TimelineClip` derives `Clone`, so
+/// this container derives `Debug`/`Clone`/`PartialEq` the same way.
+///
+/// The clones are deep with respect to the clip values (label,
+/// peaks, keyframes, group id): editing or deleting the source
+/// clips after the copy does not affect the snapshot. A `thumb`
+/// texture id is carried verbatim, with the same lifetime caveat as
+/// [`TimelineClip::thumb`] (the caller must keep the owning texture
+/// handle alive while a pasted clip paints). The pub field also lets
+/// callers (and tests) build a clipboard by hand:
+/// `ClipClipboard { clips: vec![..] }`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClipClipboard {
+    /// The copied clips, stored verbatim (see
+    /// [`copy_clips_to_clipboard`] for the ordering/dedup rules) in
+    /// the order [`paste_clips_from_clipboard`] appends them.
+    pub clips: Vec<TimelineClip>,
+}
+
+/// Snapshot the clips at `indices` into a detached [`ClipClipboard`]
+/// (T2195): the library half of Copy (and of Cut, whose deletion
+/// half stays with the caller/`delete_selected`-style helpers, since
+/// no selection state is passed here).
+///
+/// - **Selection/order.** Valid indices are stored in **ascending
+///   slice-index order**, regardless of the order they are given in,
+///   and a repeated index copies once — clipboard-as-selection-set
+///   semantics, like [`SelectionSet::selected_sorted`]. This
+///   deliberately differs from `crate::timeline_ops::duplicate_clips_at_offset`
+///   (T2071), which copies in literal input order and copies a
+///   repeated index repeatedly: a clipboard snapshot of a selection
+///   is a set, and its stored order is what paste appends/returns.
+/// - **Validity.** Out-of-range indices (`>= clips.len()`) are
+///   skipped and produce nothing. An empty `indices`, an empty
+///   `clips`, or all-out-of-range indices yield an empty clipboard.
+/// - **Content.** Each stored clip is a verbatim clone of its source
+///   — every field carried unchanged, including a stored
+///   `start_sec`/`duration_sec` even if unsanitised by direct
+///   assignment, the label (no derived `"… copy"` suffix, unlike
+///   [`duplicate_selected`]), `group_id`, peaks, thumb, keyframes
+///   (clip-local, so no rebasing) and speed rate. Sanitization only
+///   happens at paste time, for the start computation. The source
+///   slice is borrowed immutably and never modified.
+pub fn copy_clips_to_clipboard(clips: &[TimelineClip], indices: &[usize]) -> ClipClipboard {
+    let mut valid: Vec<usize> = indices
+        .iter()
+        .copied()
+        .filter(|&index| index < clips.len())
+        .collect();
+    valid.sort_unstable();
+    valid.dedup();
+    ClipClipboard {
+        clips: valid.into_iter().map(|index| clips[index].clone()).collect(),
+    }
+}
+
+/// Paste the clips in `clipboard` onto the end of `target`,
+/// re-based so the earliest copied clip starts at `at_sec`, and
+/// return the new slice indices of the pasted clips (T2195).
+///
+/// The stored relative offsets are preserved: with `min_start` the
+/// smallest sanitized start among the copied clips (each stored
+/// start sanitized via `sanitize_non_negative`, so non-finite or
+/// negative stored starts count as `0.0`), each pasted clip's start
+/// is `original_start - min_start + at_sec`. The arithmetic mirrors
+/// `crate::timeline_ops::duplicate_clips_at_offset` (T2071): it goes
+/// through [`nudged_start_sec`] (sanitized stored start plus the
+/// derived offset, computed in `f64`, clamped to `>= 0.0` and capped
+/// at `f32::MAX`) — the same helpers that op uses. `at_sec` itself
+/// is sanitized the same way a clip start is: a finite negative
+/// value clamps to `0.0` (preserving the relative offsets instead
+/// of clamping each clip individually).
+///
+/// - **Non-finite `at_sec`** (`NaN`/±∞) rejects the paste entirely,
+///   mirroring that op's non-finite-offset rejection: an empty vec
+///   is returned and `target` is left completely untouched; the
+///   value is never coerced to `0.0`. An empty clipboard likewise
+///   returns an empty vec untouched.
+/// - **Tracks.** With `track_override: Some(track)`, *every* pasted
+///   clip lands on that track — relative track offsets are not
+///   preserved (a linked audio/video pair collapses onto the one
+///   track), and the track is not clamped to any existing track
+///   count (rows are derived from the slice, so a new track value
+///   pastes onto a new row; track policy is the caller's, as with
+///   the other helpers). With `None`, each pasted clip keeps its
+///   copied track.
+/// - **Content/group/id.** Each pasted clip is a verbatim clone of
+///   its clipboard clip apart from `start_sec` (above) and `track`
+///   (when overridden): duration, label (no `"… copy"` suffix,
+///   unlike [`duplicate_selected`]), colour, peaks, thumb,
+///   keyframes and speed rate carry over unchanged, and
+///   `group_id` is **preserved verbatim**. That is a deliberate
+///   deviation from T2071's duplicate, which mints a fresh id into
+///   `group_id` and so breaks source-group linkage: a pasted linked
+///   pair stays linked to *each other* — and, as a consequence the
+///   caller must know about, to any still-present source clips
+///   sharing the same `group_id` (see [`linked_indices`]); clear
+///   `group_id` on the returned indices afterwards to unlink.
+///   Consistently, there is **no `id_mint` parameter** (another
+///   deliberate deviation from the T2071-shaped signature this
+///   helper was specified with): a [`TimelineClip`] has no `id`
+///   field to mint into — its only identifier field is `group_id`,
+///   and overwriting it with minted ids would defeat paste-linking.
+/// - **Append order/return.** Pasted clips are pushed onto the end
+///   of `target` in clipboard order, after all pre-existing clips,
+///   which keep their slice positions and values; the returned vec
+///   holds their new indices in that same order
+///   (`old_len, old_len + 1, …`) for the caller to select/record.
+///   The clipboard is only borrowed, so it can be pasted repeatedly.
+/// - **No collision policy.** There is no ripple, snapping or
+///   overlap handling (mirroring the duplicate helpers): a pasted
+///   clip may land on any existing clip. No selection state is
+///   touched (none is passed).
+pub fn paste_clips_from_clipboard(
+    clipboard: &ClipClipboard,
+    target: &mut Vec<TimelineClip>,
+    at_sec: f32,
+    track_override: Option<usize>,
+) -> Vec<usize> {
+    if clipboard.clips.is_empty() || !at_sec.is_finite() {
+        return Vec::new();
+    }
+    // Earliest copied start, sanitized the way `TimelineClip::new`
+    // and the T2071 duplicate sanitize starts (non-finite/negative
+    // counts as 0.0). At least one clip is present (checked above),
+    // so the fold always lands on a finite sanitized start.
+    let min_start_sec = clipboard
+        .clips
+        .iter()
+        .map(|clip| sanitize_non_negative(clip.start_sec))
+        .fold(f32::INFINITY, f32::min);
+    let offset_sec = sanitize_non_negative(at_sec) - min_start_sec;
+    if !offset_sec.is_finite() {
+        return Vec::new();
+    }
+    // Build the pasted clips first, from an immutable borrow of the
+    // clipboard; `target` is only extended once every start has
+    // been computed, so a failure above leaves it untouched.
+    // `nudged_start_sec` sanitizes each stored start itself and
+    // returns `None` only for a non-finite delta (excluded above).
+    let mut pasted: Vec<TimelineClip> = Vec::with_capacity(clipboard.clips.len());
+    for clip in &clipboard.clips {
+        let Some(start_sec) = nudged_start_sec(clip.start_sec, offset_sec) else {
+            return Vec::new();
+        };
+        let mut copy = clip.clone();
+        copy.start_sec = start_sec;
+        if let Some(track) = track_override {
+            copy.track = track;
+        }
+        pasted.push(copy);
+    }
+    let base_index = target.len();
+    let new_indices: Vec<usize> = (base_index..base_index + pasted.len()).collect();
+    target.extend(pasted);
+    new_indices
 }
 
 // ---------------------------------------------------------------------------
@@ -5425,16 +5615,25 @@ pub fn cell_rects(clip_rect: Rect, cell_w: f32) -> Vec<Rect> {
 /// length-preserving edits shared by [`timeline_ui`] and
 /// [`timeline_ui_vec`]). Preview and final reports carry the same
 /// values on the release frame, so applying both is idempotent.
+///
+/// Cross-track drags (T2188): a same-track `preview_move` writes
+/// `start_sec` live as before, but a cross-track preview does not
+/// mutate the clip yet — the widget paints the ghost on the preview
+/// row, and only the drop (`moved_clip`) applies, via
+/// [`apply_clip_move`], whose target-track overlap reject then
+/// leaves the clip at its old track/start untouched. A keyboard
+/// nudge reports the clip's current track in both fields, so it is
+/// unaffected (preview writes the start, final rewrites the same).
 fn apply_move_and_trim(clips: &mut [TimelineClip], outcome: &TimelineOutcome) {
     if let Some(mv) = outcome.preview_move {
         if let Some(clip) = clips.get_mut(mv.clip_index) {
-            clip.start_sec = mv.start_sec;
+            if mv.track == clip.track {
+                clip.start_sec = mv.start_sec;
+            }
         }
     }
     if let Some(mv) = outcome.moved_clip {
-        if let Some(clip) = clips.get_mut(mv.clip_index) {
-            clip.start_sec = mv.start_sec;
-        }
+        apply_clip_move(clips, mv.clip_index, mv.start_sec, mv.track);
     }
     if let Some(trim) = outcome.preview_trim {
         if let Some(clip) = clips.get_mut(trim.clip_index) {
@@ -5753,10 +5952,10 @@ pub fn timeline_ui_readonly(
                 Vec2::new(timeline_width, TRACK_HEIGHT),
             )
         };
-        let clip_pixel_rect = |start_sec: f32, duration_sec: f32, clip: &TimelineClip| {
+        let clip_pixel_rect = |start_sec: f32, duration_sec: f32, track: usize| {
             let x0 = x_at_sec(start_sec, origin_x, px_per_sec);
             let x1 = x_at_sec(start_sec + duration_sec, origin_x, px_per_sec).max(x0 + 2.0);
-            let row = track_rect(clip.track);
+            let row = track_rect(track);
             Rect::from_min_max(
                 Pos2::new(x0, row.min.y + 3.0),
                 Pos2::new(x1, row.max.y - 3.0),
@@ -5801,7 +6000,7 @@ pub fn timeline_ui_readonly(
         // Painted ranges for this frame, after interaction. A drag
         // that ended this frame is recorded here so the release frame
         // still paints the clip at its final range.
-        let mut paint_ranges: Vec<Option<(f32, f32)>> = vec![None; clips.len()];
+        let mut paint_ranges: Vec<Option<(f32, f32, usize)>> = vec![None; clips.len()];
         for (index, clip) in clips.iter().enumerate() {
             let (rect_start, rect_duration) = match state.drag {
                 Some(drag) if drag.clip_index == index => {
@@ -5834,7 +6033,9 @@ pub fn timeline_ui_readonly(
             ) {
                 continue;
             }
-            let clip_rect = clip_pixel_rect(rect_start, rect_duration, clip);
+            // Hit rect stays on `clip.track` even mid-cross-track-drag
+            // (T2188): only the painted preview moves rows.
+            let clip_rect = clip_pixel_rect(rect_start, rect_duration, clip.track);
             // Edge grab zones are judged on the rect painted this frame;
             // once a trim drag starts its mode is latched in `ClipDrag`,
             // so the moving edge does not need re-detection mid-drag.
@@ -5951,6 +6152,7 @@ pub fn timeline_ui_readonly(
                         original_duration_sec: clip.duration_sec,
                         preview_start_sec: clip.start_sec,
                         preview_duration_sec: clip.duration_sec,
+                        preview_track: clip.track,
                         mode: match hovered_edge {
                             Some(TrimEdge::Left) => DragMode::TrimLeft,
                             Some(TrimEdge::Right) => DragMode::TrimRight,
@@ -6007,14 +6209,33 @@ pub fn timeline_ui_readonly(
                                 content_duration,
                                 snap_threshold_sec,
                             );
+                            // Cross-track preview (T2188): resolve the
+                            // row under the pointer, holding the
+                            // previous preview track on a `None` region
+                            // (pass `drag.preview_track`, not
+                            // `clip.track`); trim arms leave it untouched.
+                            let preview_track = ui
+                                .input(|input| input.pointer.interact_pos())
+                                .map(|pos| {
+                                    drag_preview_track(
+                                        pos.y,
+                                        canvas.min.y,
+                                        rows,
+                                        drag.preview_track,
+                                    )
+                                })
+                                .unwrap_or(drag.preview_track);
                             if let Some(active) = state.drag.as_mut() {
                                 active.preview_start_sec = preview;
+                                active.preview_track = preview_track;
                             }
                             outcome.preview_move = Some(ClipMove {
                                 clip_index: index,
                                 start_sec: preview,
+                                track: preview_track,
                             });
-                            paint_ranges[index] = Some((preview, drag.original_duration_sec));
+                            paint_ranges[index] =
+                                Some((preview, drag.original_duration_sec, preview_track));
                         }
                         DragMode::TrimLeft => {
                             let desired_start = drag.original_start_sec + delta_sec;
@@ -6031,7 +6252,8 @@ pub fn timeline_ui_readonly(
                                 start_sec: new_start,
                                 duration_sec: new_duration,
                             });
-                            paint_ranges[index] = Some((new_start, new_duration));
+                            paint_ranges[index] =
+                                Some((new_start, new_duration, drag.preview_track));
                         }
                         DragMode::TrimRight => {
                             let desired_end = original_end_sec + delta_sec;
@@ -6053,8 +6275,11 @@ pub fn timeline_ui_readonly(
                                 start_sec: drag.original_start_sec,
                                 duration_sec: new_duration,
                             });
-                            paint_ranges[index] =
-                                Some((drag.original_start_sec, new_duration));
+                            paint_ranges[index] = Some((
+                                drag.original_start_sec,
+                                new_duration,
+                                drag.preview_track,
+                            ));
                         }
                     }
                 }
@@ -6067,17 +6292,18 @@ pub fn timeline_ui_readonly(
                 if let Some(finished) = state.drag.take() {
                     match finished.mode {
                         DragMode::Move => {
-                            let start_sec = outcome
+                            let (start_sec, track) = outcome
                                 .preview_move
                                 .filter(|mv| mv.clip_index == index)
-                                .map(|mv| mv.start_sec)
-                                .unwrap_or(finished.preview_start_sec);
+                                .map(|mv| (mv.start_sec, mv.track))
+                                .unwrap_or((finished.preview_start_sec, finished.preview_track));
                             outcome.moved_clip = Some(ClipMove {
                                 clip_index: index,
                                 start_sec,
+                                track,
                             });
                             paint_ranges[index] =
-                                Some((start_sec, finished.original_duration_sec));
+                                Some((start_sec, finished.original_duration_sec, track));
                         }
                         DragMode::TrimLeft | DragMode::TrimRight => {
                             let trim = outcome
@@ -6089,15 +6315,19 @@ pub fn timeline_ui_readonly(
                                     duration_sec: finished.preview_duration_sec,
                                 });
                             outcome.trimmed_clip = Some(trim);
-                            paint_ranges[index] = Some((trim.start_sec, trim.duration_sec));
+                            paint_ranges[index] =
+                                Some((trim.start_sec, trim.duration_sec, finished.preview_track));
                         }
                     }
                 }
             }
             if let Some(active) = state.drag {
                 if active.clip_index == index {
-                    paint_ranges[index] =
-                        Some((active.preview_start_sec, active.preview_duration_sec));
+                    paint_ranges[index] = Some((
+                        active.preview_start_sec,
+                        active.preview_duration_sec,
+                        active.preview_track,
+                    ));
                 }
             }
         }
@@ -6305,7 +6535,7 @@ pub fn timeline_ui_readonly(
                 if let Some(mv) = nudged {
                     if let Some(clip) = clips.get(mv.clip_index) {
                         paint_ranges[mv.clip_index] =
-                            Some((mv.start_sec, clip.duration_sec));
+                            Some((mv.start_sec, clip.duration_sec, mv.track));
                     }
                 } else {
                     // No nudge landed this frame (no arrow chord, a
@@ -6586,8 +6816,8 @@ pub fn timeline_ui_readonly(
                 }
             }
             for (index, clip) in clips.iter().enumerate() {
-                let (start_sec, duration_sec) =
-                    paint_ranges[index].unwrap_or((clip.start_sec, clip.duration_sec));
+                let (start_sec, duration_sec, paint_track) = paint_ranges[index]
+                    .unwrap_or((clip.start_sec, clip.duration_sec, clip.track));
                 // Culling point (clips, painting only): skip clips whose
                 // painted-range interval (the drag/trim preview range
                 // when present, else the clip's own) lies fully outside
@@ -6602,7 +6832,7 @@ pub fn timeline_ui_readonly(
                 if !intersects_viewport(start_sec, start_sec + duration_sec, view_time_range) {
                     continue;
                 }
-                let rect = clip_pixel_rect(start_sec, duration_sec, clip);
+                let rect = clip_pixel_rect(start_sec, duration_sec, paint_track);
                 let is_primary = state.selected == Some(index);
                 let is_selected = linked_highlight[index];
                 // T2056: outline-only multi-selection extension — the
@@ -6613,8 +6843,8 @@ pub fn timeline_ui_readonly(
                 } else {
                     clip.color
                 };
-                if state.track_hidden(clip.track) {
-                    // Eye off in the track header: paint the clip dimmed.
+                if state.track_hidden(paint_track) {
+                    // Eye off in the (painted) track header: dimmed.
                     fill = darken(fill, 0.45);
                 }
                 painter.rect_filled(rect, Rounding::same(3.0), fill);
@@ -8516,6 +8746,7 @@ mod tests {
                 original_duration_sec: 2.0,
                 preview_start_sec: 9.0,
                 preview_duration_sec: 2.0,
+                preview_track: 0,
                 mode: DragMode::Move,
             }),
             ..Default::default()
@@ -8643,6 +8874,7 @@ mod tests {
                 original_duration_sec: 2.0,
                 preview_start_sec: 4.0,
                 preview_duration_sec: 2.0,
+                preview_track: 0,
                 mode: DragMode::Move,
             }),
             ..Default::default()
@@ -8867,6 +9099,226 @@ mod tests {
         assert_eq!(duplicate_selected(&mut state, &mut clips), Some(1));
         assert!(clips[0].keyframe_secs.is_empty());
         assert!(clips[1].keyframe_secs.is_empty());
+    }
+
+    // -- editing: clip clipboard (T2195) ------------------------------------
+
+    #[test]
+    fn copy_clips_to_clipboard_stores_valid_indices_ascending_deduped_and_verbatim() {
+        let color = Color32::from_rgb(200, 40, 40);
+        let clips = vec![
+            TimelineClip::new(0, 2.0, 3.0, "a", color)
+                .with_peaks(vec![0.1, 0.2])
+                .with_thumb(TextureId::User(7))
+                .with_keyframes(vec![0.0, 1.5])
+                .with_group_id("av-1")
+                .with_speed_rate(2.0),
+            TimelineClip::new(1, 5.0, 2.0, "b", color),
+            TimelineClip::new(2, 9.0, 1.0, "c", color),
+        ];
+        let before = clips.clone();
+        // Input order is deliberately descending, with repeats and
+        // out-of-range entries interleaved: the snapshot is stored
+        // in ascending slice-index order, each valid clip once.
+        let clipboard = copy_clips_to_clipboard(&clips, &[2, 0, 99, 2, usize::MAX, 0]);
+        assert_eq!(
+            clipboard.clips,
+            vec![clips[0].clone(), clips[2].clone()],
+            "ascending, deduped, verbatim (peaks/thumb/keyframes/group/speed included)"
+        );
+        let labels: Vec<&str> = clipboard
+            .clips
+            .iter()
+            .map(|clip| clip.label.as_str())
+            .collect();
+        assert_eq!(labels, vec!["a", "c"]);
+        assert_eq!(clips, before, "source slice untouched");
+    }
+
+    #[test]
+    fn copy_clips_to_clipboard_empty_inputs_yield_empty_clipboard() {
+        let clips = vec![clip(0, 0.0, 2.0)];
+        let empty_indices: &[usize] = &[];
+        let all_oob: &[usize] = &[1, 99, usize::MAX];
+        for indices in [empty_indices, all_oob] {
+            assert_eq!(
+                copy_clips_to_clipboard(&clips, indices),
+                ClipClipboard { clips: Vec::new() },
+                "indices {indices:?}"
+            );
+        }
+        // An empty source slice has no valid indices either way.
+        assert!(copy_clips_to_clipboard(&[], &[0]).clips.is_empty());
+        assert!(copy_clips_to_clipboard(&[], &[]).clips.is_empty());
+    }
+
+    #[test]
+    fn paste_clips_from_clipboard_rebases_on_earliest_copied_clip_and_appends() {
+        let color = Color32::from_rgb(80, 140, 220);
+        let source = vec![
+            TimelineClip::new(0, 2.0, 2.0, "a", color).with_group_id("av-1"),
+            TimelineClip::new(1, 5.0, 3.0, "b", color).with_group_id("av-1"),
+            TimelineClip::new(0, 9.0, 1.0, "c", color),
+        ];
+        // Given in descending order; stored ascending (a, then b),
+        // which is the order paste appends and returns.
+        let clipboard = copy_clips_to_clipboard(&source, &[1, 0]);
+        let clipboard_before = clipboard.clone();
+
+        let mut target = vec![clip(0, 0.0, 1.0)];
+        let before = target.clone();
+        let new_indices = paste_clips_from_clipboard(&clipboard, &mut target, 10.0, None);
+        assert_eq!(new_indices, vec![1, 2]);
+        assert_eq!(target.len(), 3);
+        assert_eq!(&target[..1], &before[..], "pre-existing clips untouched");
+        // a: 2 - 2 + 10 = 10; b: 5 - 2 + 10 = 13 (the 3s gap between
+        // the copied clips is preserved), tracks/durations kept,
+        // and the verbatim group id keeps the pasted pair linked.
+        let mut expected_a = source[0].clone();
+        expected_a.start_sec = 10.0;
+        assert_eq!(target[1], expected_a);
+        let mut expected_b = source[1].clone();
+        expected_b.start_sec = 13.0;
+        assert_eq!(target[2], expected_b);
+        assert_eq!(clipboard, clipboard_before, "clipboard only borrowed");
+    }
+
+    #[test]
+    fn paste_clips_from_clipboard_track_override_puts_every_paste_on_one_track() {
+        let clips = vec![
+            TimelineClip::new(0, 2.0, 2.0, "a", Color32::WHITE),
+            TimelineClip::new(1, 5.0, 2.0, "b", Color32::WHITE),
+        ];
+        let clipboard = copy_clips_to_clipboard(&clips, &[0, 1]);
+        let mut target: Vec<TimelineClip> = Vec::new();
+
+        let new_indices =
+            paste_clips_from_clipboard(&clipboard, &mut target, 0.0, Some(3));
+        assert_eq!(new_indices, vec![0, 1]);
+        // Re-based at 0 with relative offsets kept (0 and 3), but
+        // both clips collapsed onto the override track.
+        approx(target[0].start_sec, 0.0);
+        approx(target[1].start_sec, 3.0);
+        assert_eq!(target[0].track, 3);
+        assert_eq!(target[1].track, 3);
+
+        // The same clipboard pasted again with no override keeps
+        // each copied clip's own track (and is not consumed).
+        let new_indices = paste_clips_from_clipboard(&clipboard, &mut target, 10.0, None);
+        assert_eq!(new_indices, vec![2, 3]);
+        assert_eq!(target[2].track, 0);
+        assert_eq!(target[3].track, 1);
+        approx(target[2].start_sec, 10.0);
+        approx(target[3].start_sec, 13.0);
+    }
+
+    #[test]
+    fn paste_clips_from_clipboard_empty_clipboard_and_non_finite_at_are_noops() {
+        let mut target = vec![clip(0, 0.0, 1.0)];
+        let before = target.clone();
+
+        // Empty clipboard: nothing pasted, target untouched.
+        let empty = ClipClipboard { clips: Vec::new() };
+        assert_eq!(
+            paste_clips_from_clipboard(&empty, &mut target, 5.0, None),
+            Vec::<usize>::new()
+        );
+        assert_eq!(target, before);
+
+        // Non-finite paste times reject like T2071's non-finite
+        // offset: empty result, target untouched (never coerced to
+        // 0), whatever the track override.
+        let clipboard = copy_clips_to_clipboard(&target, &[0]);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(
+                paste_clips_from_clipboard(&clipboard, &mut target, bad, Some(2)),
+                Vec::<usize>::new(),
+                "at_sec {bad}"
+            );
+            assert_eq!(target, before, "at_sec {bad}");
+        }
+    }
+
+    #[test]
+    fn paste_clips_from_clipboard_clamps_negative_at_and_sanitizes_stored_starts() {
+        // A NaN stored start counts as 0.0 for the min-start and
+        // start computations (sanitize_non_negative), without the
+        // clipboard's stored values being rewritten.
+        let mut unsanitised = clip(0, 0.0, 2.0);
+        unsanitised.label = "x".to_owned();
+        unsanitised.start_sec = f32::NAN;
+        let mut later = clip(1, 4.0, 2.0);
+        later.label = "y".to_owned();
+        let clipboard = ClipClipboard {
+            clips: vec![unsanitised, later],
+        };
+        let mut target: Vec<TimelineClip> = Vec::new();
+
+        // A finite negative `at_sec` clamps to 0.0 as a whole, so
+        // the sanitized relative offset (4s from the NaN clip) is
+        // preserved rather than clamped per clip.
+        let new_indices =
+            paste_clips_from_clipboard(&clipboard, &mut target, -5.0, None);
+        assert_eq!(new_indices, vec![0, 1]);
+        approx(target[0].start_sec, 0.0);
+        approx(target[1].start_sec, 4.0);
+        assert!(
+            clipboard.clips[0].start_sec.is_nan(),
+            "clipboard stored start untouched"
+        );
+
+        // A pasted sum past f32::MAX caps there (via
+        // nudged_start_sec) instead of overflowing to infinity.
+        let mut first = clip(0, 0.0, 1.0);
+        first.label = "first".to_owned();
+        let mut at_max = clip(0, f32::MAX, 1.0);
+        at_max.label = "at-max".to_owned();
+        let clipboard = ClipClipboard {
+            clips: vec![first, at_max],
+        };
+        let mut target: Vec<TimelineClip> = Vec::new();
+        assert_eq!(
+            paste_clips_from_clipboard(&clipboard, &mut target, f32::MAX, None),
+            vec![0, 1]
+        );
+        assert_eq!(target[1].start_sec, f32::MAX);
+        assert!(target[1].start_sec.is_finite());
+    }
+
+    #[test]
+    fn clipboard_snapshot_is_detached_from_source_edits_and_paste_is_repeatable() {
+        let mut source = vec![TimelineClip::new(
+            0,
+            2.0,
+            2.0,
+            "a",
+            Color32::WHITE,
+        )];
+        let clipboard = copy_clips_to_clipboard(&source, &[0]);
+        // Editing the source after the copy must not leak into the
+        // snapshot: the clipboard holds its own clones.
+        source[0].label = "mutated".to_owned();
+        source[0].start_sec = 99.0;
+
+        let mut target: Vec<TimelineClip> = Vec::new();
+        assert_eq!(
+            paste_clips_from_clipboard(&clipboard, &mut target, 10.0, None),
+            vec![0]
+        );
+        assert_eq!(target[0].label, "a");
+        approx(target[0].start_sec, 10.0);
+
+        // The clipboard is borrowed, so a second paste (before or
+        // after) replays the same relaid-out clips.
+        assert_eq!(
+            paste_clips_from_clipboard(&clipboard, &mut target, 20.0, None),
+            vec![1]
+        );
+        assert_eq!(target[1].label, "a");
+        approx(target[1].start_sec, 20.0);
+        assert_eq!(clipboard.clips.len(), 1);
+        assert_eq!(clipboard.clips[0].label, "a");
+        approx(clipboard.clips[0].start_sec, 2.0);
     }
 
     // -- editing: roll / slide / slip (T557) ------------------------------
@@ -12438,6 +12890,53 @@ mod tests {
         let mut clips = vec![clip(0, 0.0, 0.0)];
         let before = clips.clone();
         assert!(!apply_clip_move(&mut clips, 0, 0.0, 1));
+        assert_eq!(clips, before);
+    }
+
+    // -- apply_move_and_trim cross-track funnel (T2188) --------------------
+    // No egui widget harness exists here (T749/T900 precedent), so the
+    // widget drag is covered at the funnel it feeds each frame: a
+    // cross-track preview alone mutates nothing, the drop applies via
+    // `apply_clip_move`, and an overlapping drop rejects untouched.
+    #[test]
+    fn apply_move_and_trim_cross_track_preview_defers_and_drop_applies() {
+        let mv = ClipMove {
+            clip_index: 0,
+            start_sec: 2.0,
+            track: 1,
+        };
+        // Preview only: untouched (the widget paints the ghost row).
+        let mut clips = vec![clip(0, 0.0, 4.0), clip(1, 10.0, 2.0)];
+        let before = clips.clone();
+        let mut outcome = TimelineOutcome::default();
+        outcome.preview_move = Some(mv);
+        apply_move_and_trim(&mut clips, &outcome);
+        assert_eq!(clips, before);
+        // Drop (preview + final same frame, as on release): applied.
+        outcome.moved_clip = Some(mv);
+        apply_move_and_trim(&mut clips, &outcome);
+        assert_eq!(clips[0].track, 1);
+        approx(clips[0].start_sec, 2.0);
+        approx(clips[0].duration_sec, 4.0);
+        assert_eq!(clips[1], before[1]);
+        // Same-track preview still writes the start live.
+        let mut clips = vec![clip(0, 0.0, 4.0)];
+        let mut outcome = TimelineOutcome::default();
+        outcome.preview_move = Some(ClipMove {
+            clip_index: 0,
+            start_sec: 3.0,
+            track: 0,
+        });
+        apply_move_and_trim(&mut clips, &outcome);
+        approx(clips[0].start_sec, 3.0);
+        assert_eq!(clips[0].track, 0);
+        // Overlapping cross-track drop: old track AND start kept.
+        let mut clips = vec![clip(0, 0.0, 4.0), clip(1, 2.0, 4.0)];
+        let before = clips.clone();
+        let mut outcome = TimelineOutcome::default();
+        outcome.preview_move = Some(mv);
+        outcome.moved_clip = Some(mv);
+        apply_move_and_trim(&mut clips, &outcome);
         assert_eq!(clips, before);
     }
 }

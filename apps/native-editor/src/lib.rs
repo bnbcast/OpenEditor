@@ -92,8 +92,7 @@ pub use project_io::{
 /// frame. App wiring (follow-up, not done here): cache one result at
 /// startup and pass it to `effective_dark` at the apply site in
 /// `app.rs:9376` (`settings::apply_theme(ctx, self.settings.theme_dark)`
-/// in `NativeEditorApp::update`), instead of
-/// `settings::apply_theme(ctx, self.settings.theme_dark)` today.
+/// in `NativeEditorApp::update`).
 pub fn system_dark_mode() -> bool {
     system_dark_mode_impl()
 }

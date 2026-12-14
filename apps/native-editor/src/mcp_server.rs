@@ -86,6 +86,20 @@
 //! [`PendingAction::SelectClip`] for a non-empty trimmed label
 //! (connection threads re-take the shared `Mutex` briefly
 //! for this; snapshot clones are read views and are never mutated).
+//! The mutating clip tools (`delete_clip`, `trim_clip`, `split_clip`)
+//! validate their `index` against the snapshot clip mirror (an
+//! out-of-range index is a tool error and queues nothing), clamp their
+//! numeric arguments, and queue [`PendingAction::DeleteClip`] /
+//! [`PendingAction::TrimClip`] / [`PendingAction::SplitClip`] likewise;
+//! their `index` is the [`McpClipInfo::index`] snapshot position from
+//! `list_clips`. Every mutating tool (including `seek` / `select_clip`)
+//! is gated in `call_tool` by the confirmation policy: under
+//! [`McpConfirmationPolicy::ConfirmMutations`] a mutating call returns a
+//! `CONFIRMATION_REQUIRED` tool error ("confirmation required") and
+//! queues nothing, until confirmation is supplied out-of-band by
+//! flipping [`NativeMcpState::confirmation_policy`] back to
+//! [`McpConfirmationPolicy::AllowAll`] (the app/settings follow-up owns
+//! that flip; there is no per-call confirmation flag).
 //! The queue lives inside [`NativeMcpState::pending`] under that same
 //! lock, is capped at [`MAX_PENDING_ACTIONS`] (oldest evicted), and is
 //! consumed FIFO via [`NativeMcpState::take_pending_actions`]. The
@@ -138,11 +152,15 @@
 //!   [`NativeMcpState::tools`] (default: `get_app_state`,
 //!   `get_timeline_state`, `get_selected_clip`, `seek`,
 //!   `get_project_info`, `get_playback_state`, `list_pending_actions`,
-//!   `select_clip`, `list_clips`, `get_clip`, `get_timeline_summary`),
+//!   `select_clip`, `list_clips`, `get_clip`, `get_timeline_summary`,
+//!   `delete_clip`, `trim_clip`, `split_clip`),
 //!   each with its own
 //!   `inputSchema` ([`NativeToolInfo::input_schema`]): `seek` requires
-//!   numeric `time_sec`, `select_clip` requires string `label` and
-//!   `get_clip` requires integer `index`; the remaining tools keep the
+//!   numeric `time_sec`, `select_clip` requires string `label`,
+//!   `get_clip` / `delete_clip` / `trim_clip` / `split_clip` require
+//!   integer `index` (`trim_clip` also takes optional numeric
+//!   `start_sec` / `duration_sec`, at least one required, and
+//!   `split_clip` requires numeric `at_sec`); the remaining tools keep the
 //!   permissive `{type: object, properties: {}}` schema (plus
 //!   `additionalProperties: true`, as before). Entries carry MCP
 //!   `annotations` hints (see [`NativeToolAnnotations`]); still no
@@ -171,9 +189,12 @@
 //! - No client tracking or watch-folder origin bypass; chunked
 //!   `Transfer-Encoding` requests are rejected (400), clients must
 //!   send `Content-Length` — all as in desktop-tauri. The
-//!   confirmation policy is lib-level state only for now
-//!   ([`McpConfirmationPolicy`] / [`MUTATING_MCP_TOOLS`]): app
-//!   enforcement and settings persistence are follow-ups (see
+//!   confirmation policy is enforced lib-side in `call_tool`
+//!   ([`McpConfirmationPolicy`] / [`MUTATING_MCP_TOOLS`]): under
+//!   `ConfirmMutations` mutating tools are blocked with a
+//!   `CONFIRMATION_REQUIRED` tool error and queue nothing; supplying
+//!   confirmation out-of-band (flipping the policy to `AllowAll`) and
+//!   settings persistence are app follow-ups (see
 //!   [`NativeMcpState::confirmation_policy`]).
 //! - Body cap mirrors Electron/desktop-tauri: 4 MiB.
 //! - Path-guard policy is partial (MIGRATION 3.13.1): [`McpPathGuard`]
@@ -181,8 +202,8 @@
 //!   [`NativeMcpState::guard_path`] is the entry point future
 //!   path-taking tools must call before any filesystem access. No
 //!   current tool takes a filesystem-path argument (`seek` takes a
-//!   numeric `time_sec`, `select_clip` a `label`, `get_clip` an
-//!   `index`), so nothing in `call_tool` is guarded yet — the guard is
+//!   numeric `time_sec`, `select_clip` a `label`, and the clip tools
+//!   an `index` plus numeric times), so nothing in `call_tool` is guarded yet — the guard is
 //!   API + tests only at this stage. The default guard is deny-all
 //!   (empty `allowed_roots` fails closed); callers opt in by assigning
 //!   [`NativeMcpState::path_guard`] directly (e.g. under the app lock)
@@ -300,6 +321,15 @@ impl NativeToolAnnotations {
         idempotent_hint: true,
         open_world_hint: false,
     };
+    /// Destructive and non-idempotent (`delete_clip`: deleting by
+    /// snapshot index twice deletes a different second clip once the
+    /// first removal shifts the mirror).
+    pub const DESTRUCTIVE: Self = Self {
+        read_only_hint: false,
+        destructive_hint: true,
+        idempotent_hint: false,
+        open_world_hint: false,
+    };
     /// Conservative default for tools registered without declared
     /// annotations ([`NativeToolInfo::new`]): claim neither read-only,
     /// idempotent nor non-destructive for undeclared behaviour.
@@ -377,6 +407,71 @@ fn get_clip_input_schema() -> Value {
     })
 }
 
+/// `delete_clip` input schema: required integer `index` (zero-based
+/// position in the [`NativeMcpState::clips`] mirror, as listed by
+/// `list_clips`).
+fn delete_clip_input_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "index": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Zero-based index of the clip to delete in the mirrored clip list (see list_clips).",
+            },
+        },
+        "required": ["index"],
+        "additionalProperties": true,
+    })
+}
+
+/// `trim_clip` input schema: required integer `index` plus optional
+/// numeric `start_sec` / `duration_sec` (at least one of the two must
+/// be supplied; enforced host-side in `call_tool`).
+fn trim_clip_input_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "index": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Zero-based index of the clip to trim in the mirrored clip list (see list_clips).",
+            },
+            "start_sec": {
+                "type": "number",
+                "description": "New absolute timeline start in seconds; clamped to >= 0. When duration_sec is omitted the clip end stays fixed.",
+            },
+            "duration_sec": {
+                "type": "number",
+                "description": "New duration in seconds; clamped to at least the minimum trim duration. When start_sec is omitted the clip start stays fixed.",
+            },
+        },
+        "required": ["index"],
+        "additionalProperties": true,
+    })
+}
+
+/// `split_clip` input schema: required integer `index` and numeric
+/// `at_sec` (absolute timeline time strictly inside the clip splits it).
+fn split_clip_input_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "index": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Zero-based index of the clip to split in the mirrored clip list (see list_clips).",
+            },
+            "at_sec": {
+                "type": "number",
+                "description": "Absolute timeline time in seconds to split the clip at; clamped to the clip's [startSec, startSec+durationSec] span from the snapshot.",
+            },
+        },
+        "required": ["index", "at_sec"],
+        "additionalProperties": true,
+    })
+}
+
 /// One entry in the `tools/list` registry served by this host.
 ///
 /// `input_schema` is serialized as `inputSchema` by [`tools_list_value`]
@@ -429,8 +524,9 @@ impl NativeToolInfo {
 /// host actually implements in-process. Later waves replace/extend this
 /// with the full editor tool registry. Each entry also declares its MCP
 /// `annotations` (see [`NativeToolAnnotations`]) and its per-tool
-/// `inputSchema` (see [`NativeToolInfo::input_schema`]); `seek` and
-/// `select_clip` are the non-read-only default tools.
+/// `inputSchema` (see [`NativeToolInfo::input_schema`]); `seek`,
+/// `select_clip`, `delete_clip`, `trim_clip` and `split_clip` are the
+/// non-read-only (mutating, see [`MUTATING_MCP_TOOLS`]) default tools.
 pub fn default_tools() -> Vec<NativeToolInfo> {
     vec![
         NativeToolInfo::new_with_annotations(
@@ -485,7 +581,8 @@ pub fn default_tools() -> Vec<NativeToolInfo> {
             "list_pending_actions",
             "Peek at the MCP mutation actions queued for the editor \
              (count and actions: seek with positionSec, selectClip with \
-             label) without draining the queue. Read-only; the editor \
+             label, deleteClip / trimClip / splitClip with index) \
+             without draining the queue. Read-only; the editor \
              drains and applies them app-side.",
             NativeToolAnnotations::READ_ONLY,
         ),
@@ -524,6 +621,46 @@ pub fn default_tools() -> Vec<NativeToolInfo> {
              duration_sec (0 when no duration is known). Read-only.",
             NativeToolAnnotations::READ_ONLY,
         ),
+        NativeToolInfo::new_with_annotations(
+            "delete_clip",
+            "Queue deletion of the mirrored clip at the given \
+             zero-based index (see list_clips; index is the \
+             McpClipInfo.index snapshot position). The request is \
+             queued for the editor to apply and reported as index \
+             with queued true (applied is false until the editor \
+             drains it). Destructive; blocked when the confirmation \
+             policy requires confirmation.",
+            NativeToolAnnotations::DESTRUCTIVE,
+        )
+        .with_input_schema(delete_clip_input_schema()),
+        NativeToolInfo::new_with_annotations(
+            "trim_clip",
+            "Queue a trim of the mirrored clip at the given \
+             zero-based index (see list_clips): pass start_sec \
+             (new absolute timeline start, seconds) and/or \
+             duration_sec (new duration, seconds); at least one is \
+             required. Values are clamped (start_sec to >= 0, \
+             duration_sec to the minimum trim duration). The request \
+             is queued for the editor to apply and reported with \
+             queued true (applied is false until the editor drains \
+             it); blocked when the confirmation policy requires \
+             confirmation.",
+            NativeToolAnnotations::IDEMPOTENT,
+        )
+        .with_input_schema(trim_clip_input_schema()),
+        NativeToolInfo::new_with_annotations(
+            "split_clip",
+            "Queue splitting the mirrored clip at the given \
+             zero-based index (see list_clips) at absolute timeline \
+             time at_sec (seconds; clamped to the clip's snapshot \
+             span and strictly-inside at drain). The request is \
+             queued for the editor to apply and reported with \
+             queued true (applied is false until the editor drains \
+             it); blocked when the confirmation policy requires \
+             confirmation.",
+            NativeToolAnnotations::IDEMPOTENT,
+        )
+        .with_input_schema(split_clip_input_schema()),
     ]
 }
 
@@ -552,13 +689,43 @@ pub fn mcp_tool_names() -> Vec<String> {
 /// for the app to drain and apply (see the module docs). `Seek` is
 /// produced by the `seek` tool via [`NativeMcpState::queue_seek`];
 /// `SelectClip` is produced by the `select_clip` tool via
-/// [`NativeMcpState::queue_select_clip`].
+/// [`NativeMcpState::queue_select_clip`]; `DeleteClip`, `TrimClip` and
+/// `SplitClip` are produced by the `delete_clip` / `trim_clip` /
+/// `split_clip` tools via [`NativeMcpState::queue_delete_clip`] /
+/// [`NativeMcpState::queue_trim_clip`] /
+/// [`NativeMcpState::queue_split_clip`].
+///
+/// The clip-mutating variants address a clip by `index`: the
+/// zero-based [`McpClipInfo::index`] snapshot position from
+/// `list_clips`, validated against the snapshot at enqueue time. The
+/// app drain applies queued actions in FIFO order against its live
+/// timeline (which `update_mcp` mirrors into the snapshot in the same
+/// order), so an earlier queued structural edit (delete/split) shifts
+/// what a later queued index addresses — the same sequential
+/// semantics as any queued index-addressed edit.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PendingAction {
     /// Move the editor playhead to `position_sec` (already clamped).
     Seek { position_sec: f64 },
     /// Select the clip carrying `label`.
     SelectClip { label: String },
+    /// Delete the mirror clip at snapshot position `index`.
+    DeleteClip { index: usize },
+    /// Trim the mirror clip at snapshot position `index`: set its
+    /// absolute timeline start to `new_start` and/or its duration to
+    /// `new_duration` (already clamped at enqueue; at least one is
+    /// `Some`). With only `new_start`, the clip end stays fixed; with
+    /// only `new_duration`, the clip start stays fixed (and followers
+    /// ripple); with both, start and duration are set as given.
+    TrimClip {
+        index: usize,
+        new_start: Option<f64>,
+        new_duration: Option<f64>,
+    },
+    /// Split the mirror clip at snapshot position `index` at absolute
+    /// timeline time `at_sec` (already clamped to the snapshot clip
+    /// span at enqueue; the app drain re-validates strictly-inside).
+    SplitClip { index: usize, at_sec: f64 },
 }
 
 /// Maximum number of [`PendingAction`]s held in [`NativeMcpState::pending`]:
@@ -568,40 +735,55 @@ pub const MAX_PENDING_ACTIONS: usize = 64;
 
 /// Whether mutating MCP tools may run without a confirmation gate.
 ///
-/// This is a lib-level policy type only at this stage: the app-side
-/// enforcement (consulting [`mcp_tool_requires_confirmation`] before
-/// dispatching a mutating tool) is a follow-up, and persisting the
-/// policy through settings is a separate follow-up wave (the settings
-/// MCP roots exist; a policy field there is not part of this wave).
-/// Nothing in `call_tool` enforces this yet, so assigning
-/// [`Self::ConfirmMutations`] to [`NativeMcpState::confirmation_policy`]
-/// does not change dispatch behavior until that follow-up lands.
+/// `call_tool` enforces this lib-side: under
+/// [`Self::ConfirmMutations`], a call to a mutating tool (see
+/// [`MUTATING_MCP_TOOLS`]) returns a `CONFIRMATION_REQUIRED` tool error
+/// ("confirmation required") and queues nothing — there is no
+/// per-call confirmation flag. Confirmation is therefore supplied
+/// out-of-band by flipping [`NativeMcpState::confirmation_policy`]
+/// back to [`Self::AllowAll`] (the app/settings follow-up owns that
+/// flip and any persisting of the policy through settings; the
+/// settings MCP roots exist, but no policy field lands in this wave).
+/// Read-only tools are never gated under either policy.
 ///
-/// [`Self::AllowAll`] is the `Default` and preserves current
-/// behavior exactly: the mutating tools (see [`MUTATING_MCP_TOOLS`])
-/// queue a [`PendingAction`] immediately, with no confirmation gate.
+/// [`Self::AllowAll`] is the `Default` and preserves the original
+/// behavior exactly: the mutating tools queue a [`PendingAction`]
+/// immediately, with no confirmation gate.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum McpConfirmationPolicy {
     /// Mutating tools run/queue immediately; nothing requires
     /// confirmation (current behavior, and the default).
     #[default]
     AllowAll,
-    /// Mutating tools should require confirmation before dispatch
-    /// (enforced app-side in a follow-up; read-only tools never
-    /// require confirmation under either policy).
+    /// Mutating tools require confirmation before dispatch
+    /// (enforced in `call_tool`: blocked with a
+    /// `CONFIRMATION_REQUIRED` tool error until the policy is flipped
+    /// back to `AllowAll` out-of-band; read-only tools never require
+    /// confirmation under either policy).
     ConfirmMutations,
 }
 
 /// Names of the default tools whose `call_tool` branch enqueues a
 /// [`PendingAction`] into the live state via the `pending_sink`:
-/// `seek` (via [`NativeMcpState::queue_seek`]) and `select_clip`
-/// (via [`NativeMcpState::queue_select_clip`]). Exactly those two —
+/// `seek` (via [`NativeMcpState::queue_seek`]), `select_clip`
+/// (via [`NativeMcpState::queue_select_clip`]), `delete_clip`
+/// (via [`NativeMcpState::queue_delete_clip`]), `trim_clip`
+/// (via [`NativeMcpState::queue_trim_clip`]) and `split_clip`
+/// (via [`NativeMcpState::queue_split_clip`]). Exactly those five —
 /// every other default tool (`get_app_state`, `get_timeline_state`,
 /// `get_timeline_summary`, `get_selected_clip`, `get_project_info`,
 /// `get_playback_state`, `list_pending_actions`, `list_clips`,
 /// `get_clip`) is a read-only snapshot report whose branch enqueues
-/// nothing (`list_pending_actions` only peeks at the queue).
-pub const MUTATING_MCP_TOOLS: &[&str] = &["seek", "select_clip"];
+/// nothing (`list_pending_actions` only peeks at the queue). These
+/// five are also exactly the tools gated by
+/// [`McpConfirmationPolicy::ConfirmMutations`] in `call_tool`.
+pub const MUTATING_MCP_TOOLS: &[&str] = &[
+    "seek",
+    "select_clip",
+    "delete_clip",
+    "trim_clip",
+    "split_clip",
+];
 
 /// Whether `name` (trimmed) is one of the mutating MCP tools in
 /// [`MUTATING_MCP_TOOLS`].
@@ -841,10 +1023,11 @@ pub struct NativeMcpState {
     /// Confirmation policy for mutating MCP tools (see
     /// [`McpConfirmationPolicy`]); [`McpConfirmationPolicy::AllowAll`]
     /// (the default in both [`Self::new`] and `Default`) preserves
-    /// current behavior — no confirmation gate. Lib-level state only
-    /// for now: `call_tool` does not enforce it yet (app enforcement
-    /// is a follow-up), and settings persistence is a separate
-    /// follow-up wave.
+    /// current behavior — no confirmation gate. `call_tool` enforces
+    /// it lib-side (under `ConfirmMutations` mutating tools are
+    /// blocked with `CONFIRMATION_REQUIRED` and queue nothing);
+    /// settings persistence and the out-of-band confirmation flip are
+    /// app follow-ups.
     pub confirmation_policy: McpConfirmationPolicy,
     /// Current bearer token (`""` until [`start_native_mcp`] sets one;
     /// an empty expected token fails closed in `token_matches`).
@@ -949,8 +1132,8 @@ impl NativeMcpState {
     /// construction the same thing is available via
     /// [`Self::set_confirmation_policy`] under the lock. The default
     /// (no call) stays [`McpConfirmationPolicy::AllowAll`].
-    /// Lib-level state only for now: `call_tool` does not enforce it
-    /// yet (see [`McpConfirmationPolicy`]).
+    /// `call_tool` enforces the policy lib-side (see
+    /// [`McpConfirmationPolicy`]).
     pub fn with_confirmation_policy(mut self, policy: McpConfirmationPolicy) -> Self {
         self.confirmation_policy = policy;
         self
@@ -959,8 +1142,10 @@ impl NativeMcpState {
     /// Plain setter: replace [`Self::confirmation_policy`] with
     /// `policy` in place (the post-construction counterpart to
     /// [`Self::with_confirmation_policy`], for use on the live state
-    /// under the `Mutex` lock). Lib-level state only for now:
-    /// `call_tool` does not enforce it yet (see
+    /// under the `Mutex` lock). This flip is also the out-of-band
+    /// confirmation supply `call_tool` honours: setting
+    /// [`McpConfirmationPolicy::AllowAll`] re-enables mutating tools
+    /// previously blocked under `ConfirmMutations` (see
     /// [`McpConfirmationPolicy`]).
     pub fn set_confirmation_policy(&mut self, policy: McpConfirmationPolicy) {
         self.confirmation_policy = policy;
@@ -981,7 +1166,8 @@ impl NativeMcpState {
     /// default tools (`get_app_state`, `get_timeline_state`,
     /// `get_selected_clip`, `seek`, `get_project_info`,
     /// `get_playback_state`, `list_pending_actions`, `select_clip`,
-    /// `list_clips`, `get_clip`, `get_timeline_summary`) have handlers
+    /// `list_clips`, `get_clip`, `get_timeline_summary`, `delete_clip`,
+    /// `trim_clip`, `split_clip`) have handlers
     /// in this minimal host.
     /// Re-registering an existing name updates only its description (its
     /// annotations and input schema are kept); a newly registered tool
@@ -1003,8 +1189,10 @@ impl NativeMcpState {
     /// action is dropped (evicted) so the newest
     /// [`MAX_PENDING_ACTIONS`] requests are always retained.
     /// Low-level primitive behind [`Self::queue_seek`] /
-    /// [`Self::queue_select_clip`]; a raw `Seek` queued this way is
-    /// NOT sanitized — prefer `queue_seek`.
+    /// [`Self::queue_select_clip`] / [`Self::queue_delete_clip`] /
+    /// [`Self::queue_trim_clip`] / [`Self::queue_split_clip`]; a raw
+    /// action queued this way is NOT sanitized — prefer the
+    /// `queue_*` helpers.
     pub fn queue_action(&mut self, action: PendingAction) {
         while self.pending.len() >= MAX_PENDING_ACTIONS {
             self.pending.pop_front();
@@ -1041,6 +1229,56 @@ impl NativeMcpState {
             label: trimmed.to_string(),
         });
         true
+    }
+
+    /// Queue deletion of the mirrored clip at snapshot `index` for
+    /// the app to apply on its next drain. Out-of-range indexes
+    /// (against this state's current [`Self::clips`] mirror) queue
+    /// nothing and return `false`.
+    pub fn queue_delete_clip(&mut self, index: usize) -> bool {
+        if self.clips.get(index).is_none() {
+            return false;
+        }
+        self.queue_action(PendingAction::DeleteClip { index });
+        true
+    }
+
+    /// Queue a trim of the mirrored clip at snapshot `index` for the
+    /// app to apply on its next drain. Sanitizes like the `trim_clip`
+    /// tool: out-of-range indexes, a both-`None` trim, and non-finite
+    /// values queue nothing and return `None`; finite values are
+    /// clamped (`new_start` to `>= 0.0`, `new_duration` to at least
+    /// the clip's minimum trim duration). Returns the clamped
+    /// `(new_start, new_duration)` pair actually queued.
+    pub fn queue_trim_clip(
+        &mut self,
+        index: usize,
+        new_start: Option<f64>,
+        new_duration: Option<f64>,
+    ) -> Option<(Option<f64>, Option<f64>)> {
+        let clip = self.clips.get(index)?;
+        let (new_start, new_duration) = clamped_trim_values(clip, new_start, new_duration)?;
+        self.queue_action(PendingAction::TrimClip {
+            index,
+            new_start,
+            new_duration,
+        });
+        Some((new_start, new_duration))
+    }
+
+    /// Queue a split of the mirrored clip at snapshot `index` at
+    /// absolute timeline time `at_sec` for the app to apply on its
+    /// next drain. Sanitizes like the `split_clip` tool: out-of-range
+    /// indexes and non-finite times queue nothing and return `None`;
+    /// finite times are clamped to the clip's snapshot
+    /// `[startSec, startSec + durationSec]` span. Returns the clamped
+    /// time actually queued (the tool result's `atSec`); the app
+    /// drain re-validates that it lands strictly inside the clip.
+    pub fn queue_split_clip(&mut self, index: usize, at_sec: f64) -> Option<f64> {
+        let clip = self.clips.get(index)?;
+        let at_sec = clamped_split_at_sec(clip, at_sec)?;
+        self.queue_action(PendingAction::SplitClip { index, at_sec });
+        Some(at_sec)
     }
 
     /// Number of queued actions awaiting [`Self::take_pending_actions`].
@@ -1956,6 +2194,9 @@ fn handle_rpc_message(
                     draining is app-side), seek (queues the clamped target for \
                     the editor to apply; applied:false, queued:true), select_clip \
                     (queues a clip selection by label; applied:false, queued:true), \
+                    delete_clip / trim_clip / split_clip (queue an edit of the \
+                    mirrored clip at a list_clips index; applied:false, \
+                    queued:true, blocked under the confirmation policy), \
                     list_clips / get_clip (read the mirrored clip list by index), \
                     and get_timeline_summary (track/clip counts and duration). \
                     The full tool registry arrives in later waves.",
@@ -2180,7 +2421,8 @@ pub fn run_stdio_reader<R: BufRead, W: Write>(
 /// order. `inputSchema` is the tool's own
 /// [`NativeToolInfo::input_schema`] (serialized under that camel-case
 /// name, matching the `Serialize` rename): specific schemas for
-/// `seek` / `select_clip` / `get_clip`, the permissive
+/// `seek` / `select_clip` / `get_clip` / `delete_clip` / `trim_clip` /
+/// `split_clip`, the permissive
 /// `{type: object, properties: {}, additionalProperties: true}` for
 /// the rest. The `annotations` object carries the four
 /// MCP 2025-11-25 hints from the tool's [`NativeToolAnnotations`].
@@ -2363,7 +2605,10 @@ pub fn playback_state_snapshot(state: &NativeMcpState) -> Value {
 
 /// `list_pending_actions` snapshot object: a peek at the FIFO queue in
 /// the state snapshot (`count` plus each action as
-/// `{kind: "seek", positionSec}` or `{kind: "selectClip", label}`, in
+/// `{kind: "seek", positionSec}`, `{kind: "selectClip", label}`,
+/// `{kind: "deleteClip", index}`,
+/// `{kind: "trimClip", index, newStart, newDuration}` (nulls when
+/// omitted) or `{kind: "splitClip", index, atSec}`, in
 /// queue order). This never drains: it only reads the snapshot clone's
 /// copy of the deque, leaving the live queue intact for the app-side
 /// drain ([`NativeMcpState::take_pending_actions`] in `update_mcp`,
@@ -2378,6 +2623,24 @@ pub fn pending_actions_snapshot(state: &NativeMcpState) -> Value {
             }
             PendingAction::SelectClip { label } => {
                 json!({"kind": "selectClip", "label": label})
+            }
+            PendingAction::DeleteClip { index } => {
+                json!({"kind": "deleteClip", "index": index})
+            }
+            PendingAction::TrimClip {
+                index,
+                new_start,
+                new_duration,
+            } => {
+                json!({
+                    "kind": "trimClip",
+                    "index": index,
+                    "newStart": new_start,
+                    "newDuration": new_duration,
+                })
+            }
+            PendingAction::SplitClip { index, at_sec } => {
+                json!({"kind": "splitClip", "index": index, "atSec": at_sec})
             }
         })
         .collect();
@@ -2435,6 +2698,88 @@ fn clip_index_arg(arguments: &Value) -> Option<usize> {
     usize::try_from(raw).ok()
 }
 
+/// Optional numeric `tools/call` argument: `Ok(None)` when the key is
+/// absent, `Ok(Some(value))` for a finite JSON number, and `Err(())`
+/// when the key is present but non-numeric or non-finite (callers turn
+/// that into the tool's `INVALID_ARGUMENT` error, rather than silently
+/// treating a present-but-bad value as omitted).
+fn optional_numeric_arg(arguments: &Value, key: &str) -> Result<Option<f64>, ()> {
+    match arguments.get(key) {
+        None => Ok(None),
+        Some(value) => value
+            .as_f64()
+            .filter(|value| value.is_finite())
+            .map(Some)
+            .ok_or(()),
+    }
+}
+
+/// Minimum-duration floor for a `trim_clip` of `clip`, mirroring
+/// `timeline.rs`'s `trim_min_duration_sec` (`MIN_CLIP_DURATION_SEC`,
+/// 0.1s, or the clip's own duration when already shorter — a trim
+/// never shrinks a sub-minimum clip further). This host is standalone
+/// (no `timeline` import), so the 0.1s floor is mirrored literally.
+fn trim_min_duration_sec_for_clip(clip: &McpClipInfo) -> f64 {
+    if clip.duration_sec.is_finite() && clip.duration_sec > 0.0 {
+        0.1f64.min(clip.duration_sec)
+    } else {
+        0.1
+    }
+}
+
+/// Sanitized `[start, end]` span of a mirrored clip (non-finite or
+/// negative parts count as `0.0`, as in the seek clamp's inputs).
+fn sanitized_clip_span(clip: &McpClipInfo) -> (f64, f64) {
+    let start_sec = if clip.start_sec.is_finite() && clip.start_sec > 0.0 {
+        clip.start_sec
+    } else {
+        0.0
+    };
+    let duration_sec = if clip.duration_sec.is_finite() && clip.duration_sec > 0.0 {
+        clip.duration_sec
+    } else {
+        0.0
+    };
+    (start_sec, start_sec + duration_sec)
+}
+
+/// Clamp a `trim_clip` request for `clip`: `None` when both values are
+/// omitted or either present value is non-finite; otherwise
+/// `new_start` clamped to `>= 0.0` and `new_duration` clamped to at
+/// least [`trim_min_duration_sec_for_clip`]. The app drain re-clamps
+/// against live neighbours (e.g. the previous same-track clip for a
+/// start-only trim) via the existing timeline trim ops.
+fn clamped_trim_values(
+    clip: &McpClipInfo,
+    new_start: Option<f64>,
+    new_duration: Option<f64>,
+) -> Option<(Option<f64>, Option<f64>)> {
+    if new_start.is_none() && new_duration.is_none() {
+        return None;
+    }
+    if new_start.is_some_and(|value| !value.is_finite())
+        || new_duration.is_some_and(|value| !value.is_finite())
+    {
+        return None;
+    }
+    Some((
+        new_start.map(|value| value.max(0.0)),
+        new_duration.map(|value| value.max(trim_min_duration_sec_for_clip(clip))),
+    ))
+}
+
+/// Clamp a `split_clip` time for `clip` into its sanitized snapshot
+/// span `[start, end]`; `None` for non-finite input. (A time clamped
+/// onto an edge queues honestly and is then rejected strictly-inside
+/// by the app's split op at drain.)
+fn clamped_split_at_sec(clip: &McpClipInfo, at_sec: f64) -> Option<f64> {
+    if !at_sec.is_finite() {
+        return None;
+    }
+    let (start_sec, end_sec) = sanitized_clip_span(clip);
+    Some(at_sec.clamp(start_sec, end_sec))
+}
+
 /// Clamp a requested seek target into the timeline: always `>= 0`, and
 /// `<= duration_sec` when the app has reported a positive duration.
 fn clamp_seek_target(state: &NativeMcpState, requested_sec: f64) -> f64 {
@@ -2468,12 +2813,24 @@ fn make_tool_error(code: &str, message: &str, hint: &str) -> Value {
 /// still `applied: false` (nothing has moved/been selected yet; the
 /// app applies it on drain, see the module docs) but `queued: true`.
 /// Snapshot-only dispatch (`pending_sink: None`) queues nothing and
-/// reports `queued: false`. `get_clip` index failures never reach
+/// reports `queued: false`. `delete_clip` / `trim_clip` / `split_clip`
+/// likewise validate their `index` against the snapshot clip mirror
+/// (missing/invalid or out-of-range indexes are `INVALID_ARGUMENT`
+/// tool errors and queue nothing), clamp their numeric arguments,
+/// and queue on the sink path. Before any mutating branch,
+/// [`mcp_tool_requires_confirmation`] gates every tool in
+/// [`MUTATING_MCP_TOOLS`] under
+/// [`McpConfirmationPolicy::ConfirmMutations`]: such calls return a
+/// `CONFIRMATION_REQUIRED` tool error ("confirmation required") and
+/// queue nothing (confirmation is supplied out-of-band by flipping
+/// the policy to `AllowAll`; there is no per-call flag). `get_clip`
+/// index failures never reach
 /// this function over RPC (the `tools/call` arm in
 /// [`handle_rpc_message`] answers them `-32602` invalid params first);
 /// the arm's tool-error fallback below covers direct dispatch. No tool
 /// here takes a filesystem-path argument (checked: `seek` numeric
-/// `time_sec`, `select_clip` `label`, `get_clip` `index`), so the
+/// `time_sec`, `select_clip` `label`, the clip tools `index` plus
+/// numeric times), so the
 /// [`McpPathGuard`] is not applied in dispatch yet; a future
 /// path-taking tool must route its path argument through
 /// [`NativeMcpState::guard_path`] before touching the filesystem.
@@ -2487,8 +2844,27 @@ fn call_tool(
     arguments: &Value,
     pending_sink: Option<&Mutex<NativeMcpState>>,
 ) -> Value {
+    // Confirmation gate (lib-side, before every enqueue branch): under
+    // `ConfirmMutations` a mutating tool is blocked outright — a tool
+    // error result, NOT a JSON-RPC protocol error, mirroring the other
+    // `call_tool` failures — and nothing is queued, on either the sink
+    // path or snapshot-only dispatch. `call_tool` gains no new
+    // parameter for this: confirmation is supplied out-of-band by
+    // flipping `state.confirmation_policy` to `AllowAll` (the
+    // app/settings follow-up owns that flip). Read-only tools are
+    // never gated (`mcp_tool_requires_confirmation` is false for them
+    // under either policy).
+    if mcp_tool_requires_confirmation(state.confirmation_policy, name) {
+        return make_tool_error(
+            "CONFIRMATION_REQUIRED",
+            &format!(
+                "confirmation required: tool `{}` is mutating and the MCP confirmation policy is ConfirmMutations",
+                name.trim()
+            ),
+            "Mutating MCP tools are blocked until confirmation is supplied out-of-band by flipping the confirmation policy to AllowAll (app/settings follow-up); read-only tools are unaffected.",
+        );
+    }
     match name {
-        "get_app_state" => make_tool_ok(app_state_snapshot(state)),
         "get_timeline_state" => make_tool_ok(timeline_state_snapshot(state)),
         "get_timeline_summary" => make_tool_ok(timeline_summary_snapshot(state)),
         "get_selected_clip" => make_tool_ok(selected_clip_snapshot(state)),
@@ -2514,6 +2890,197 @@ fn call_tool(
                     "Tool `get_clip` requires a non-negative integer index argument",
                     "Pass {\"index\": <zero-based clip index>}; see list_clips for the mirrored clips.",
                 ),
+            },
+        },
+        "delete_clip" => match clip_index_arg(arguments) {
+            None => make_tool_error(
+                "INVALID_ARGUMENT",
+                "Tool `delete_clip` requires a non-negative integer index argument",
+                "Pass {\"index\": <zero-based clip index>}; see list_clips for the mirrored clips.",
+            ),
+            Some(index) => match state.clips.get(index) {
+                None => make_tool_error(
+                    "INVALID_ARGUMENT",
+                    &format!("Invalid params: unknown clip index: {index}"),
+                    "Call list_clips to see the mirrored clips and their indexes, then retry.",
+                ),
+                Some(clip) => {
+                    let label = clip.label.clone();
+                    // Mirror the `select_clip` arm: queue into the live
+                    // state on the production sink path, report honestly
+                    // `queued: false` without one; `applied` stays false
+                    // until the app drains the queue and deletes the
+                    // mirror clip at this index. The index was validated
+                    // against the snapshot above, so an out-of-range
+                    // index queues nothing (tool error, never enqueued).
+                    let (queued, pending_actions) = match pending_sink {
+                        Some(sink) => {
+                            let mut guard = lock(sink);
+                            let queued = guard.queue_delete_clip(index);
+                            (queued, guard.pending_action_count())
+                        }
+                        None => (false, state.pending_action_count()),
+                    };
+                    make_tool_ok(json!({
+                        "index": index,
+                        "label": label,
+                        "applied": false,
+                        "queued": queued,
+                        "pendingActions": pending_actions,
+                    }))
+                }
+            },
+        },
+        "trim_clip" => match clip_index_arg(arguments) {
+            None => make_tool_error(
+                "INVALID_ARGUMENT",
+                "Tool `trim_clip` requires a non-negative integer index argument",
+                "Pass {\"index\": <zero-based clip index>, \"start_sec\": <seconds>, \"duration_sec\": <seconds>}; at least one of start_sec/duration_sec is required. See list_clips for the mirrored clips.",
+            ),
+            Some(index) => match state.clips.get(index) {
+                None => make_tool_error(
+                    "INVALID_ARGUMENT",
+                    &format!("Invalid params: unknown clip index: {index}"),
+                    "Call list_clips to see the mirrored clips and their indexes, then retry.",
+                ),
+                Some(clip) => {
+                    let label = clip.label.clone();
+                    match (
+                        optional_numeric_arg(arguments, "start_sec"),
+                        optional_numeric_arg(arguments, "duration_sec"),
+                    ) {
+                        (Ok(new_start), Ok(new_duration))
+                            if !(new_start.is_none() && new_duration.is_none()) =>
+                        {
+                            // `new_start`/`new_duration` reported are the
+                            // clamped values actually queued on the sink
+                            // path (clamped against the live clip), else
+                            // the snapshot-clamped values; `applied`
+                            // stays false until the app drains the queue
+                            // and trims. The app drain re-clamps against
+                            // live neighbours via the timeline trim ops.
+                            let snapshot_clamped =
+                                clamped_trim_values(clip, new_start, new_duration);
+                            let (queued, clamped_start, clamped_duration, pending_actions) =
+                                match pending_sink {
+                                    Some(sink) => {
+                                        let mut guard = lock(sink);
+                                        match guard.queue_trim_clip(
+                                            index,
+                                            new_start,
+                                            new_duration,
+                                        ) {
+                                            Some((start, duration)) => (
+                                                true,
+                                                start,
+                                                duration,
+                                                guard.pending_action_count(),
+                                            ),
+                                            None => {
+                                                let (start, duration) = snapshot_clamped
+                                                    .unwrap_or((new_start, new_duration));
+                                                (
+                                                    false,
+                                                    start,
+                                                    duration,
+                                                    guard.pending_action_count(),
+                                                )
+                                            }
+                                        }
+                                    }
+                                    None => {
+                                        let (start, duration) =
+                                            snapshot_clamped.unwrap_or((new_start, new_duration));
+                                        (false, start, duration, state.pending_action_count())
+                                    }
+                                };
+                            make_tool_ok(json!({
+                                "index": index,
+                                "label": label,
+                                "newStart": clamped_start,
+                                "newDuration": clamped_duration,
+                                "applied": false,
+                                "queued": queued,
+                                "pendingActions": pending_actions,
+                            }))
+                        }
+                        (Ok(_), Ok(_)) => make_tool_error(
+                            "INVALID_ARGUMENT",
+                            "Tool `trim_clip` requires at least one of the numeric start_sec / duration_sec arguments (seconds)",
+                            "Pass {\"index\": <zero-based clip index>, \"start_sec\": <seconds>} and/or {\"duration_sec\": <seconds>}; see list_clips/get_clip for the mirrored clip's current start/duration.",
+                        ),
+                        _ => make_tool_error(
+                            "INVALID_ARGUMENT",
+                            "Tool `trim_clip` requires numeric start_sec/duration_sec arguments (seconds)",
+                            "Pass a finite number for start_sec and/or duration_sec (start_sec is an absolute timeline start); see list_clips/get_clip for the mirrored clip's current start/duration.",
+                        ),
+                    }
+                }
+            },
+        },
+        "split_clip" => match clip_index_arg(arguments) {
+            None => make_tool_error(
+                "INVALID_ARGUMENT",
+                "Tool `split_clip` requires a non-negative integer index argument",
+                "Pass {\"index\": <zero-based clip index>, \"at_sec\": <seconds>}; see list_clips for the mirrored clips.",
+            ),
+            Some(index) => match state.clips.get(index) {
+                None => make_tool_error(
+                    "INVALID_ARGUMENT",
+                    &format!("Invalid params: unknown clip index: {index}"),
+                    "Call list_clips to see the mirrored clips and their indexes, then retry.",
+                ),
+                Some(clip) => {
+                    let label = clip.label.clone();
+                    match arguments
+                        .get("at_sec")
+                        .and_then(Value::as_f64)
+                        .filter(|value| value.is_finite())
+                    {
+                        Some(requested_sec) => {
+                            // `atSec` reported is the clamped value
+                            // actually queued on the sink path (clamped
+                            // against the live clip span), else the
+                            // snapshot-clamped value; `applied` stays
+                            // false until the app drains the queue and
+                            // splits (which re-validates strictly-inside).
+                            let snapshot_at_sec = clamped_split_at_sec(clip, requested_sec);
+                            let (queued, at_sec, pending_actions) = match pending_sink {
+                                Some(sink) => {
+                                    let mut guard = lock(sink);
+                                    match guard.queue_split_clip(index, requested_sec) {
+                                        Some(clamped) => {
+                                            (true, clamped, guard.pending_action_count())
+                                        }
+                                        None => (
+                                            false,
+                                            snapshot_at_sec.unwrap_or(requested_sec),
+                                            guard.pending_action_count(),
+                                        ),
+                                    }
+                                }
+                                None => (
+                                    false,
+                                    snapshot_at_sec.unwrap_or(requested_sec),
+                                    state.pending_action_count(),
+                                ),
+                            };
+                            make_tool_ok(json!({
+                                "index": index,
+                                "label": label,
+                                "atSec": at_sec,
+                                "applied": false,
+                                "queued": queued,
+                                "pendingActions": pending_actions,
+                            }))
+                        }
+                        None => make_tool_error(
+                            "INVALID_ARGUMENT",
+                            "Tool `split_clip` requires a numeric at_sec argument (seconds)",
+                            "Pass {\"index\": <zero-based clip index>, \"at_sec\": <absolute timeline seconds strictly inside the clip>}; see list_clips/get_clip for the mirrored clip's span.",
+                        ),
+                    }
+                }
             },
         },
         "select_clip" => {
@@ -2600,7 +3167,7 @@ fn call_tool(
         _ if state.tools.iter().any(|tool| tool.name == name) => make_tool_error(
             "UNSUPPORTED",
             &format!("Tool `{name}` is registered but not implemented in the minimal native host yet"),
-            "This minimal native MCP host implements get_app_state, get_timeline_state, get_timeline_summary, get_selected_clip, seek, get_project_info, get_playback_state, list_pending_actions, select_clip, list_clips and get_clip only; the full tool registry arrives in later waves.",
+            "This minimal native MCP host implements get_app_state, get_timeline_state, get_timeline_summary, get_selected_clip, seek, get_project_info, get_playback_state, list_pending_actions, select_clip, list_clips, get_clip, delete_clip, trim_clip and split_clip only; the full tool registry arrives in later waves.",
         ),
         _ => make_tool_error(
             "NOT_FOUND",
@@ -3017,17 +3584,20 @@ mod tests {
     #[test]
     fn default_tools_carry_mcp_annotations() {
         // Annotations addition: every default tool carries the four MCP
-        // 2025-11-25 hints; `seek` and `select_clip` are the only
-        // non-read-only ones.
+        // 2025-11-25 hints; the mutating tools (`seek`, `select_clip`,
+        // `delete_clip`, `trim_clip`, `split_clip`) are the only
+        // non-read-only ones, and `delete_clip` alone is destructive
+        // and non-idempotent (its snapshot index shifts after a
+        // deletion, so repeating it deletes a different clip).
         // Field spellings mirror `packages/agent/src/mcp-tools.ts`
         // (`McpToolAnnotations`); desktop-tauri `mcp.rs` has none to mirror.
         let tools = default_tools();
-        assert_eq!(tools.len(), 11);
+        assert_eq!(tools.len(), 14);
 
         // Struct level, looping over `default_tools()`: every read-only
-        // tool has `readOnlyHint` true; `seek`/`select_clip` do not.
+        // tool has `readOnlyHint` true; the mutating tools do not.
         for tool in &tools {
-            if tool.name == "seek" || tool.name == "select_clip" {
+            if MUTATING_MCP_TOOLS.contains(&tool.name.as_str()) {
                 assert!(
                     !tool.annotations.read_only_hint,
                     "{} must not be read-only",
@@ -3036,12 +3606,29 @@ mod tests {
             } else {
                 assert!(tool.annotations.read_only_hint, "{} must be read-only", tool.name);
             }
-            assert!(
-                !tool.annotations.destructive_hint,
-                "{} must not be destructive",
-                tool.name
-            );
-            assert!(tool.annotations.idempotent_hint, "{} must be idempotent", tool.name);
+            if tool.name == "delete_clip" {
+                assert!(
+                    tool.annotations.destructive_hint,
+                    "{} must be destructive",
+                    tool.name
+                );
+                assert!(
+                    !tool.annotations.idempotent_hint,
+                    "{} must not be idempotent",
+                    tool.name
+                );
+            } else {
+                assert!(
+                    !tool.annotations.destructive_hint,
+                    "{} must not be destructive",
+                    tool.name
+                );
+                assert!(
+                    tool.annotations.idempotent_hint,
+                    "{} must be idempotent",
+                    tool.name
+                );
+            }
             assert!(
                 !tool.annotations.open_world_hint,
                 "{} must not be open-world",
@@ -3053,7 +3640,7 @@ mod tests {
         // with name/inputSchema unchanged (tool count unaffected).
         let listed = tools_list_value(&tools);
         let array = listed.as_array().expect("tools/list result is an array");
-        assert_eq!(array.len(), 11);
+        assert_eq!(array.len(), 14);
         let read_only = json!({
             "readOnlyHint": true,
             "destructiveHint": false,
@@ -3066,6 +3653,12 @@ mod tests {
             "idempotentHint": true,
             "openWorldHint": false,
         });
+        let delete_annotations = json!({
+            "readOnlyHint": false,
+            "destructiveHint": true,
+            "idempotentHint": false,
+            "openWorldHint": false,
+        });
         for (tool, listed_tool) in tools.iter().zip(array.iter()) {
             assert_eq!(listed_tool["name"], json!(tool.name));
             assert_eq!(listed_tool["description"], json!(tool.description));
@@ -3075,7 +3668,9 @@ mod tests {
                 listed_tool["inputSchema"]["additionalProperties"],
                 json!(true)
             );
-            let expected = if tool.name == "seek" || tool.name == "select_clip" {
+            let expected = if tool.name == "delete_clip" {
+                &delete_annotations
+            } else if MUTATING_MCP_TOOLS.contains(&tool.name.as_str()) {
                 &seek_annotations
             } else {
                 &read_only
@@ -3112,7 +3707,10 @@ mod tests {
                 "select_clip",
                 "list_clips",
                 "get_clip",
-                "get_timeline_summary"
+                "get_timeline_summary",
+                "delete_clip",
+                "trim_clip",
+                "split_clip"
             ]
         );
         assert_eq!(state.route, "welcome");
@@ -3169,11 +3767,11 @@ mod tests {
     fn register_tool_upserts_by_name() {
         let mut state = NativeMcpState::default();
         state.register_tool("get_app_state", "updated");
-        assert_eq!(state.tools.len(), 11);
+        assert_eq!(state.tools.len(), 14);
         assert_eq!(state.tools[0].description, "updated");
         state.register_tool("other_tool", "other");
-        assert_eq!(state.tools.len(), 12);
-        assert_eq!(state.tools[11].name, "other_tool");
+        assert_eq!(state.tools.len(), 15);
+        assert_eq!(state.tools[14].name, "other_tool");
     }
 
     #[test]
@@ -3255,7 +3853,10 @@ mod tests {
                 "select_clip",
                 "list_clips",
                 "get_clip",
-                "get_timeline_summary"
+                "get_timeline_summary",
+                "delete_clip",
+                "trim_clip",
+                "split_clip"
             ]
         );
         // Every listed tool carries a per-tool inputSchema (specific
@@ -3885,9 +4486,10 @@ mod tests {
     #[test]
     fn per_tool_input_schemas_are_present_and_distinct() {
         // Per-tool inputSchema: every default tool carries its own
-        // schema in tools/list; seek/select_clip/get_clip declare
-        // their required argument, the rest keep the permissive
-        // {type: object, properties: {}} shape.
+        // schema in tools/list; seek/select_clip/get_clip/delete_clip/
+        // trim_clip/split_clip declare their required argument(s), the
+        // rest keep the permissive {type: object, properties: {}}
+        // shape.
         let tools = default_tools();
         let listed = tools_list_value(&tools);
         let array = listed.as_array().expect("tools/list result is an array");
@@ -3914,6 +4516,26 @@ mod tests {
         let get_clip = &by_name("get_clip")["inputSchema"];
         assert_eq!(get_clip["properties"]["index"]["type"], json!("integer"));
         assert_eq!(get_clip["required"], json!(["index"]));
+
+        let delete_clip = &by_name("delete_clip")["inputSchema"];
+        assert_eq!(delete_clip["properties"]["index"]["type"], json!("integer"));
+        assert_eq!(delete_clip["required"], json!(["index"]));
+
+        let trim_clip = &by_name("trim_clip")["inputSchema"];
+        assert_eq!(trim_clip["properties"]["index"]["type"], json!("integer"));
+        assert_eq!(trim_clip["properties"]["start_sec"]["type"], json!("number"));
+        assert_eq!(
+            trim_clip["properties"]["duration_sec"]["type"],
+            json!("number")
+        );
+        // Only `index` is schema-required; at-least-one-of
+        // start_sec/duration_sec is enforced host-side in `call_tool`.
+        assert_eq!(trim_clip["required"], json!(["index"]));
+
+        let split_clip = &by_name("split_clip")["inputSchema"];
+        assert_eq!(split_clip["properties"]["index"]["type"], json!("integer"));
+        assert_eq!(split_clip["properties"]["at_sec"]["type"], json!("number"));
+        assert_eq!(split_clip["required"], json!(["index", "at_sec"]));
 
         // No-parameter tools keep the permissive schema.
         for name in [
@@ -3942,9 +4564,15 @@ mod tests {
         assert_ne!(*seek, permissive);
         assert_ne!(*select_clip, permissive);
         assert_ne!(*get_clip, permissive);
+        assert_ne!(*delete_clip, permissive);
+        assert_ne!(*trim_clip, permissive);
+        assert_ne!(*split_clip, permissive);
         assert_ne!(*seek, *select_clip);
         assert_ne!(*seek, *get_clip);
         assert_ne!(*select_clip, *get_clip);
+        assert_ne!(*get_clip, *delete_clip);
+        assert_ne!(*trim_clip, *split_clip);
+        assert_ne!(*delete_clip, *trim_clip);
 
         // Tools built via the plain constructors default to permissive.
         assert_eq!(
@@ -4030,6 +4658,287 @@ mod tests {
         assert_eq!(structured["queued"], json!(false));
         assert_eq!(structured["pendingActions"], json!(0));
         assert!(state.pending.is_empty());
+    }
+
+    #[test]
+    fn delete_trim_split_tool_calls_queue_clamped_actions_without_applying() {
+        // Producers for PendingAction::DeleteClip / TrimClip /
+        // SplitClip, mirroring the seek/select_clip live-sink pattern:
+        // queue into live state, applied stays false until the app
+        // drains. sample_state mirror:
+        //   0: Intro clip @0.0/5.0, 1: Outro clip @5.0/25.0.
+        let live = Mutex::new(sample_state());
+        let snapshot = lock(&live).clone();
+        let call = |name: &str, arguments: Value| {
+            let message = json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments},
+            });
+            handle_rpc_message(&message, &snapshot, Some(&live)).expect("tools/call replies")
+        };
+
+        // delete_clip by snapshot index.
+        let reply = call("delete_clip", json!({"index": 1}));
+        let result = &reply["result"];
+        assert_eq!(result["isError"], json!(false));
+        let structured = &result["structuredContent"];
+        assert_eq!(structured["index"], json!(1));
+        assert_eq!(structured["label"], json!("Outro clip"));
+        assert_eq!(structured["applied"], json!(false));
+        assert_eq!(structured["queued"], json!(true));
+        assert_eq!(structured["pendingActions"], json!(1));
+        assert_eq!(
+            lock(&live).pending[0],
+            PendingAction::DeleteClip { index: 1 }
+        );
+
+        // trim_clip clamps: start to >= 0, duration to the 0.1s floor
+        // (Outro lasts 25s, so its floor is the full 0.1).
+        let reply = call(
+            "trim_clip",
+            json!({"index": 1, "start_sec": -2.0, "duration_sec": 0.0}),
+        );
+        let structured = &reply["result"]["structuredContent"];
+        assert_eq!(reply["result"]["isError"], json!(false));
+        assert_eq!(structured["index"], json!(1));
+        assert_eq!(structured["newStart"], json!(0.0));
+        assert_eq!(structured["newDuration"], json!(0.1));
+        assert_eq!(structured["applied"], json!(false));
+        assert_eq!(structured["queued"], json!(true));
+        assert_eq!(structured["pendingActions"], json!(2));
+
+        // trim_clip duration-only: newStart reports null (omitted).
+        let reply = call("trim_clip", json!({"index": 0, "duration_sec": 2.5}));
+        let structured = &reply["result"]["structuredContent"];
+        assert_eq!(structured["newStart"], Value::Null);
+        assert_eq!(structured["newDuration"], json!(2.5));
+        assert_eq!(structured["pendingActions"], json!(3));
+
+        // split_clip clamps at_sec into the snapshot clip span
+        // (Outro spans [5.0, 30.0], so 999 clamps to its end).
+        let reply = call("split_clip", json!({"index": 1, "at_sec": 999.0}));
+        let structured = &reply["result"]["structuredContent"];
+        assert_eq!(structured["index"], json!(1));
+        assert_eq!(structured["label"], json!("Outro clip"));
+        assert_eq!(structured["atSec"], json!(30.0));
+        assert_eq!(structured["applied"], json!(false));
+        assert_eq!(structured["queued"], json!(true));
+        assert_eq!(structured["pendingActions"], json!(4));
+
+        // split_clip in-range passes through as-is.
+        let reply = call("split_clip", json!({"index": 0, "at_sec": 2.5}));
+        assert_eq!(
+            reply["result"]["structuredContent"]["atSec"],
+            json!(2.5)
+        );
+
+        // Nothing was applied to the snapshot mirror itself; the live
+        // queue holds exactly the clamped actions, in order.
+        assert_eq!(snapshot.clips.len(), 2);
+        let drained = lock(&live).take_pending_actions();
+        assert_eq!(
+            drained,
+            vec![
+                PendingAction::DeleteClip { index: 1 },
+                PendingAction::TrimClip {
+                    index: 1,
+                    new_start: Some(0.0),
+                    new_duration: Some(0.1),
+                },
+                PendingAction::TrimClip {
+                    index: 0,
+                    new_start: None,
+                    new_duration: Some(2.5),
+                },
+                PendingAction::SplitClip {
+                    index: 1,
+                    at_sec: 30.0,
+                },
+                PendingAction::SplitClip {
+                    index: 0,
+                    at_sec: 2.5,
+                },
+            ]
+        );
+        assert!(lock(&live).pending.is_empty());
+
+        // Snapshot-only dispatch queues nothing and says so honestly.
+        for (name, arguments) in [
+            ("delete_clip", json!({"index": 0})),
+            ("trim_clip", json!({"index": 0, "duration_sec": 2.0})),
+            ("split_clip", json!({"index": 0, "at_sec": 2.0})),
+        ] {
+            let state = sample_state();
+            let result = call_tool(&state, name, &arguments, None);
+            assert_eq!(result["isError"], json!(false), "{name}");
+            assert_eq!(result["structuredContent"]["applied"], json!(false));
+            assert_eq!(result["structuredContent"]["queued"], json!(false));
+            assert_eq!(result["structuredContent"]["pendingActions"], json!(0));
+            assert!(state.pending.is_empty());
+        }
+    }
+
+    #[test]
+    fn delete_trim_split_invalid_and_oob_queue_nothing() {
+        // Missing/invalid params and out-of-range indexes are
+        // `INVALID_ARGUMENT` tool errors (not JSON-RPC errors, unlike
+        // `get_clip`'s protocol-layer index check) and enqueue nothing.
+        let live = Mutex::new(sample_state());
+        let snapshot = lock(&live).clone();
+        let call = |name: &str, arguments: Value| {
+            let message = json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments},
+            });
+            handle_rpc_message(&message, &snapshot, Some(&live)).expect("tools/call replies")
+        };
+
+        for (name, arguments) in [
+            ("delete_clip", json!({})),
+            ("delete_clip", json!({"index": -1})),
+            ("delete_clip", json!({"index": 1.5})),
+            ("delete_clip", json!({"index": "1"})),
+            ("delete_clip", json!({"index": 99})),
+            ("trim_clip", json!({"duration_sec": 2.0})),
+            ("trim_clip", json!({"index": 99, "duration_sec": 2.0})),
+            ("trim_clip", json!({"index": 0})),
+            ("trim_clip", json!({"index": 0, "start_sec": "soon"})),
+            ("trim_clip", json!({"index": 0, "duration_sec": -1.0, "start_sec": "soon"})),
+            ("split_clip", json!({"at_sec": 1.0})),
+            ("split_clip", json!({"index": 99, "at_sec": 1.0})),
+            ("split_clip", json!({"index": 0})),
+            ("split_clip", json!({"index": 0, "at_sec": "soon"})),
+        ] {
+            let reply = call(name, arguments);
+            assert_eq!(reply["result"]["isError"], json!(true), "{name}");
+            assert_eq!(
+                reply["result"]["structuredContent"]["error"]["code"],
+                json!("INVALID_ARGUMENT"),
+                "{name}"
+            );
+        }
+        assert!(lock(&live).pending.is_empty());
+
+        // Direct queueing rejects the same shapes.
+        let mut guard = lock(&live);
+        assert!(!guard.queue_delete_clip(99));
+        assert_eq!(guard.queue_trim_clip(0, None, None), None);
+        assert_eq!(guard.queue_trim_clip(99, Some(0.0), None), None);
+        assert_eq!(guard.queue_trim_clip(0, Some(f64::NAN), None), None);
+        assert_eq!(guard.queue_trim_clip(0, None, Some(f64::INFINITY)), None);
+        assert_eq!(guard.queue_split_clip(99, 1.0), None);
+        assert_eq!(guard.queue_split_clip(0, f64::NAN), None);
+        assert!(guard.pending.is_empty());
+    }
+
+    #[test]
+    fn confirmations_policy_blocks_mutating_tools_and_flip_reenables() {
+        // T2012 enforcement, lib-side in `call_tool`: under
+        // ConfirmMutations every mutating tool (incl. seek /
+        // select_clip) is blocked with CONFIRMATION_REQUIRED and
+        // queues nothing; read-only tools still answer. Confirmation
+        // is supplied out-of-band by flipping the policy to AllowAll
+        // (next snapshot then enqueues again).
+        let mut initial = sample_state();
+        initial.confirmation_policy = McpConfirmationPolicy::ConfirmMutations;
+        let live = Mutex::new(initial);
+        let snapshot = lock(&live).clone();
+        assert_eq!(
+            snapshot.confirmation_policy,
+            McpConfirmationPolicy::ConfirmMutations
+        );
+        let call = |name: &str, arguments: Value| {
+            let message = json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments},
+            });
+            handle_rpc_message(&message, &snapshot, Some(&live)).expect("tools/call replies")
+        };
+
+        for (name, arguments) in [
+            ("seek", json!({"time_sec": 1.0})),
+            ("select_clip", json!({"label": "Outro clip"})),
+            ("delete_clip", json!({"index": 0})),
+            ("trim_clip", json!({"index": 0, "duration_sec": 2.0})),
+            ("split_clip", json!({"index": 0, "at_sec": 2.0})),
+        ] {
+            let reply = call(name, arguments);
+            let result = &reply["result"];
+            assert_eq!(result["isError"], json!(true), "{name}");
+            assert_eq!(
+                result["structuredContent"]["error"]["code"],
+                json!("CONFIRMATION_REQUIRED"),
+                "{name}"
+            );
+            let message = result["structuredContent"]["error"]["message"]
+                .as_str()
+                .expect("error message");
+            assert!(message.contains("confirmation required"), "{name}: {message}");
+            assert!(lock(&live).pending.is_empty(), "{name} must not enqueue");
+        }
+
+        // Read-only tools are unaffected under ConfirmMutations.
+        for name in ["get_app_state", "list_clips", "get_timeline_state"] {
+            let reply = call(name, json!({}));
+            assert_eq!(reply["result"]["isError"], json!(false), "{name}");
+        }
+        assert!(lock(&live).pending.is_empty());
+
+        // Out-of-band confirmation: flip the live policy to AllowAll;
+        // the next per-request snapshot carries it and enqueues again.
+        lock(&live).set_confirmation_policy(McpConfirmationPolicy::AllowAll);
+        let flipped = lock(&live).clone();
+        let message = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "delete_clip", "arguments": {"index": 0}},
+        });
+        let reply =
+            handle_rpc_message(&message, &flipped, Some(&live)).expect("tools/call replies");
+        assert_eq!(reply["result"]["isError"], json!(false));
+        assert_eq!(reply["result"]["structuredContent"]["queued"], json!(true));
+        assert_eq!(
+            lock(&live).pending[0],
+            PendingAction::DeleteClip { index: 0 }
+        );
+    }
+
+    #[test]
+    fn list_pending_actions_includes_mutating_clip_kinds() {
+        let mut state = sample_state();
+        assert!(state.queue_delete_clip(0));
+        assert_eq!(
+            state.queue_trim_clip(1, Some(6.0), None),
+            Some((Some(6.0), None))
+        );
+        assert_eq!(state.queue_split_clip(1, 10.0), Some(10.0));
+
+        let message = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "list_pending_actions", "arguments": {}},
+        });
+        let reply = handle_rpc_message(&message, &state, None).expect("tools/call replies");
+        let structured = &reply["result"]["structuredContent"];
+        assert_eq!(structured["count"], json!(3));
+        assert_eq!(
+            structured["actions"],
+            json!([
+                {"kind": "deleteClip", "index": 0},
+                {"kind": "trimClip", "index": 1, "newStart": 6.0, "newDuration": null},
+                {"kind": "splitClip", "index": 1, "atSec": 10.0},
+            ])
+        );
+        // Peek, not take (as for seek/selectClip).
+        assert_eq!(state.pending_action_count(), 3);
     }
 
     #[test]
@@ -4234,7 +5143,10 @@ mod tests {
                 "select_clip",
                 "list_clips",
                 "get_clip",
-                "get_timeline_summary"
+                "get_timeline_summary",
+                "delete_clip",
+                "trim_clip",
+                "split_clip"
             ]
         );
         for tool in tools {
@@ -4469,7 +5381,7 @@ mod tests {
         // tool and removes none).
         let mut state =
             NativeMcpState::default().with_allowed_roots([PathBuf::from("/tmp/foo")]);
-        assert_eq!(state.tools.len(), 11);
+        assert_eq!(state.tools.len(), 14);
         assert_eq!(
             state.path_guard,
             McpPathGuard::new(vec![PathBuf::from("/tmp/foo")])
@@ -4553,7 +5465,10 @@ mod tests {
                 "select_clip",
                 "list_clips",
                 "get_clip",
-                "get_timeline_summary"
+                "get_timeline_summary",
+                "delete_clip",
+                "trim_clip",
+                "split_clip"
             ]
         );
         // The shared per-tool schema rides along over stdio too.
@@ -4678,7 +5593,7 @@ mod tests {
         assert_eq!(status.port, None);
         assert_eq!(status.endpoint_path, None);
         assert_eq!(status.tool_count, state.tools.len());
-        assert_eq!(status.tool_count, 11);
+        assert_eq!(status.tool_count, 14);
         assert_eq!(status.connections_served, 0);
         assert!(!state.running);
         assert!(state.token.is_empty());
@@ -4724,8 +5639,8 @@ mod tests {
             mcp_server_status(&state).tool_count
         );
 
-        // Default/`new` states carry `default_tools()` (11 tools per
-        // T1947): assert against its length dynamically rather than
+        // Default/`new` states carry `default_tools()` (14 tools):
+        // assert against its length dynamically rather than
         // hard-coding the count, so registry growth stays green.
         let expected = default_tools().len();
         assert_eq!(mcp_state_tool_count(&NativeMcpState::default()), expected);
@@ -4972,11 +5887,17 @@ mod tests {
     }
 
     #[test]
-    fn mutating_mcp_tools_are_exactly_seek_and_select_clip() {
+    fn mutating_mcp_tools_are_exactly_the_enqueuing_tools() {
         // Exactly the `call_tool` branches that enqueue a
         // `PendingAction` via the pending sink (`queue_seek` /
-        // `queue_select_clip`); read tools are excluded.
-        assert_eq!(MUTATING_MCP_TOOLS, &["seek", "select_clip"]);
+        // `queue_select_clip` / `queue_delete_clip` / `queue_trim_clip`
+        // / `queue_split_clip`) — and therefore exactly the tools the
+        // confirmation gate blocks under `ConfirmMutations`; read
+        // tools are excluded.
+        assert_eq!(
+            MUTATING_MCP_TOOLS,
+            &["seek", "select_clip", "delete_clip", "trim_clip", "split_clip"]
+        );
 
         let tools = default_tools();
         let default_names: Vec<&str> = tools
@@ -4993,6 +5914,9 @@ mod tests {
         // Names are trimmed before matching.
         assert!(is_mutating_mcp_tool("  seek  "));
         assert!(is_mutating_mcp_tool("\tselect_clip\n"));
+        assert!(is_mutating_mcp_tool(" delete_clip "));
+        assert!(is_mutating_mcp_tool("\ttrim_clip\n"));
+        assert!(is_mutating_mcp_tool("  split_clip"));
         assert!(!is_mutating_mcp_tool(""));
         assert!(!is_mutating_mcp_tool("unknown_tool"));
 
