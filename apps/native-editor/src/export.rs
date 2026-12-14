@@ -1454,7 +1454,7 @@ pub fn ffmpeg_has_subtitles_filter(filters_output: &str) -> bool {
 ///     &temp_dir.captions_ass_path(),
 ///     &cues,
 ///     first_style,
-)?;
+/// )?;
 /// runner.set_burn_in_ass(Some(sidecar)); // or .with_burn_in_ass(..)
 /// ```
 ///
