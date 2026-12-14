@@ -270,6 +270,132 @@ pub(crate) fn whisper_decode_budget(duration_opt: Option<f64>) -> Duration {
     )
 }
 
+/// `transcript.rs::sanitize_sec` rule, duplicated locally (that
+/// helper is private to `transcript.rs`): non-finite or non-positive
+/// times become `0.0`. Used only to clamp/shift measured word tuples
+/// in [`clamp_shift_segments_with_words`]; segment fields themselves
+/// go through the public `clamp_segments_to_span` /
+/// `shift_segments_to_timeline` helpers.
+fn sanitize_transcribe_sec(sec: f64) -> f64 {
+    if sec.is_finite() && sec > 0.0 {
+        sec
+    } else {
+        0.0
+    }
+}
+
+/// Clamp `segments` to the source span `[span_start_sec, span_end_sec]`
+/// then shift segment AND word times by `offset_sec`
+/// (source -> timeline), preserving the segment <-> words pairing
+/// (T2179): the public `clamp_segments_to_span` /
+/// `shift_segments_to_timeline` operate on plain
+/// `TranscriptSegment`s and drop/clamp entries in place, so each
+/// entry is run through those helpers as a one-element vec (exact
+/// segment semantics, no reimplementation) while its words are
+/// clamped to the same sanitized span, shifted by the same offset,
+/// and dropped when degenerate after either step. Order is
+/// preserved; words keep output order. A non-finite offset shifts
+/// by `0.0`, matching `shift_segments_to_timeline`.
+fn clamp_shift_segments_with_words(
+    segments: Vec<crate::whisper_sidecar::SegmentWithWords>,
+    span_start_sec: f64,
+    span_end_sec: f64,
+    offset_sec: f64,
+) -> Vec<crate::whisper_sidecar::SegmentWithWords> {
+    let span_start_sec = sanitize_transcribe_sec(span_start_sec);
+    let span_end_sec = sanitize_transcribe_sec(span_end_sec);
+    let offset_sec = if offset_sec.is_finite() {
+        offset_sec
+    } else {
+        0.0
+    };
+    let mut placed = Vec::with_capacity(segments.len());
+    for entry in segments {
+        let segment = entry.segment;
+        let words = entry.words;
+        // Segment clamp/shift via the public plain-segment helpers on
+        // a one-element vec: a dropped segment drops its words too,
+        // and shifting preserves the one-element length.
+        let mut segment_vec = vec![segment];
+        crate::transcript::clamp_segments_to_span(
+            &mut segment_vec,
+            span_start_sec,
+            span_end_sec,
+        );
+        if segment_vec.is_empty() {
+            continue;
+        }
+        crate::transcript::shift_segments_to_timeline(&mut segment_vec, offset_sec);
+        let Some(segment) = segment_vec.into_iter().next() else {
+            continue;
+        };
+        // Words: clamp to the same source span, shift by the same
+        // offset, drop when degenerate after either step (blank text
+        // drops too; the sidecar parser already trims/skips these,
+        // and `subtitle_words_from_timed_words` re-checks at attach).
+        let mut placed_words = Vec::with_capacity(words.len());
+        for (text, start_sec, end_sec) in words {
+            let text = text.trim().to_string();
+            if text.is_empty() {
+                continue;
+            }
+            let start_sec = sanitize_transcribe_sec(start_sec).max(span_start_sec);
+            let end_sec = sanitize_transcribe_sec(end_sec).min(span_end_sec);
+            if end_sec <= start_sec {
+                continue;
+            }
+            let start_sec = sanitize_transcribe_sec(start_sec + offset_sec);
+            let end_sec = sanitize_transcribe_sec(end_sec + offset_sec);
+            if end_sec <= start_sec {
+                continue;
+            }
+            placed_words.push((text, start_sec, end_sec));
+        }
+        placed.push(crate::whisper_sidecar::SegmentWithWords::new(
+            segment,
+            placed_words,
+        ));
+    }
+    placed
+}
+
+/// `segments_with_words` reordered into the order
+/// `crate::transcript::segments_to_cues` emits cues for the same
+/// plain segments (T2179): sanitized survivors only, sorted by
+/// start then end (stable; segment times sanitized exactly as
+/// `segments_to_cues` sanitizes them). Index `i` of the result
+/// therefore pairs with generated caption cue `i` in
+/// `poll_transcribe`, which is the alignment
+/// `apply_timed_words_to_subtitles` requires (it pairs by index,
+/// before any other sorting).
+fn word_segments_in_cue_order(
+    segments: Vec<crate::whisper_sidecar::SegmentWithWords>,
+) -> Vec<crate::whisper_sidecar::SegmentWithWords> {
+    let mut entries: Vec<crate::whisper_sidecar::SegmentWithWords> = segments
+        .into_iter()
+        .filter_map(|entry| match entry.segment.sanitized() {
+            Some(clean) => Some(crate::whisper_sidecar::SegmentWithWords::new(
+                clean,
+                entry.words,
+            )),
+            None => None,
+        })
+        .collect();
+    entries.sort_by(|a, b| {
+        a.segment
+            .start_sec
+            .partial_cmp(&b.segment.start_sec)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                a.segment
+                    .end_sec
+                    .partial_cmp(&b.segment.end_sec)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
+    entries
+}
+
 /// One transcription job, run entirely off the UI thread (T1293
 /// §7.2): model preflight (the sidecar's exact `ModelMissing` texts,
 /// before any decode/spawn), source → 16 kHz mono temp WAV decode
@@ -279,17 +405,19 @@ pub(crate) fn whisper_decode_budget(duration_opt: Option<f64>) -> Duration {
 /// goes through `editor_core::ffmpeg::run_command_timed` directly
 /// instead (RUNNER-TIMEOUT-POLICY §8 P0-2 branch #10), since the
 /// runner's exists-check only accepts real paths), the existing
-/// `WhisperSidecarBackend::transcribe`, then clamp to the used span
-/// and shift source times onto the timeline (T1390 pure helpers).
-/// The temp WAV is deleted on EVERY path before the result returns.
+/// `WhisperSidecarBackend::transcribe_with_words` (word-timings
+/// mode, T2179), then clamp to the used span and shift segment and
+/// word source times onto the timeline (T1390 pure helpers, pairing
+/// preserved by [`clamp_shift_segments_with_words`]). The temp WAV
+/// is deleted on EVERY path before the result returns.
 fn run_transcribe_job(
     source: TranscribeSource,
     temp_wav: PathBuf,
     model_path: Option<String>,
     language: Option<String>,
-) -> Result<Vec<crate::transcript::TranscriptSegment>, crate::transcript::TranscribeError> {
-    use crate::transcript::{TranscribeError as E, Transcriber as _};
-    let result = (|| -> Result<Vec<crate::transcript::TranscriptSegment>, E> {
+) -> Result<Vec<crate::whisper_sidecar::SegmentWithWords>, crate::transcript::TranscribeError> {
+    use crate::transcript::TranscribeError as E;
+    let result = (|| -> Result<Vec<crate::whisper_sidecar::SegmentWithWords>, E> {
         // Model preflight, sidecar texts verbatim (whisper_sidecar.rs
         // resolve_model; T1293 §7.2 accepts the two duplicated literals).
         match &model_path {
@@ -415,32 +543,40 @@ fn run_transcribe_job(
             language,
             model_path.clone(),
         );
+        // T2179: measured word timings end-to-end (the T1732
+        // follow-up). `settings.rs` has no word-timings preference
+        // (its Whisper fields are `whisper_model_path` /
+        // `whisper_language` / `whisper_cli_path` only), so the
+        // worker sets the backend flag directly, exactly as the
+        // T1833 follow-up example in `transcript.rs` documents
+        // (`WhisperSidecarBackend::new().with_word_timings(true)`):
+        // `-ojf` instead of `-oj` in the same argv position. The
+        // cost is the larger JSON parse; segment text/times are
+        // unchanged, and `poll_transcribe` still feeds the plain
+        // segments to the existing transcript/captions paths, with
+        // the measured words attached to the model subtitles at
+        // captions write-back.
         let backend = match &model_path {
             Some(m) => crate::whisper_sidecar::WhisperSidecarBackend::new()
-                .with_model(PathBuf::from(m)),
-            None => crate::whisper_sidecar::WhisperSidecarBackend::new(),
+                .with_model(PathBuf::from(m))
+                .with_word_timings(true),
+            None => crate::whisper_sidecar::WhisperSidecarBackend::new().with_word_timings(true),
         };
-        // T1732 P0: plain trait `transcribe()` (backend `word_timings`
-        // defaults to `false` above). Switching to the concrete
-        // `transcribe_with_words` and mapping `SegmentWithWords` words
-        // onto `model::SubtitleWord`s is the documented follow-up (see
-        // `poll_transcribe` / transcript.rs module docs); measured
-        // words are not fabricated here.
-        let mut segments = backend.transcribe(&req)?;
+        let segments_with_words = backend.transcribe_with_words(&req)?;
         // Clamp to the used source span, then shift source -> timeline
         // (landed T1390 signatures: offset args are
-        // (timeline_start, in_point); clamp/shift are in-place).
-        crate::transcript::clamp_segments_to_span(
-            &mut segments,
-            source.in_point_sec,
-            source.source_out_sec,
-        );
+        // (timeline_start, in_point)); the segment <-> words pairing
+        // is preserved across both steps.
         let offset = crate::transcript::source_to_timeline_offset(
             source.timeline_start_sec,
             source.in_point_sec,
         );
-        crate::transcript::shift_segments_to_timeline(&mut segments, offset);
-        Ok(segments)
+        Ok(clamp_shift_segments_with_words(
+            segments_with_words,
+            source.in_point_sec,
+            source.source_out_sec,
+            offset,
+        ))
     })();
     let _ = std::fs::remove_file(&temp_wav); // every path (T1293 §4)
     result
@@ -1740,8 +1876,23 @@ pub struct NativeEditorApp {
     /// project switch makes the worker's send fail silently after
     /// it has already deleted its temp WAV.
     transcribe_rx: Option<std::sync::mpsc::Receiver<
-        Result<Vec<crate::transcript::TranscriptSegment>, crate::transcript::TranscribeError>,
+        Result<
+            Vec<crate::whisper_sidecar::SegmentWithWords>,
+            crate::transcript::TranscribeError,
+        >,
     >>,
+    /// Measured word timings of the last successful transcription
+    /// whose generated captions have not been written back yet
+    /// (T2179, path (b)): set by `poll_transcribe` alongside the
+    /// T1732 captions REPLACE (in `segments_to_cues` order, via
+    /// [`word_segments_in_cue_order`], so index `i` pairs with
+    /// `captions_panel.cues[i]`), consumed and cleared by
+    /// `captions_window`'s `take_changed` write-back after
+    /// `apply_captions_to_model` materialises the model subtitles,
+    /// and cleared on project rebuild. `CaptionCueView` has no
+    /// `words` field, so the words cannot ride the panel views;
+    /// they attach to `project.timeline.subtitles` instead.
+    pending_word_segments: Option<Vec<crate::whisper_sidecar::SegmentWithWords>>,
     markers_panel: crate::markers::MarkersPanelState,
     markers_open: bool,
     /// Last markers vec written back to the typed model (T1248 §2):
@@ -1976,6 +2127,7 @@ impl NativeEditorApp {
             },
             transcript_open: false,
             transcribe_rx: None,
+            pending_word_segments: None,
             markers_panel: crate::markers::MarkersPanelState::default(),
             markers_open: false,
             markers_last_snapshot: Vec::new(),
@@ -3347,9 +3499,29 @@ impl NativeEditorApp {
         // consume the signal, say so honestly, and do not dirty (§0.4).
         if self.captions_panel.take_changed() {
             let cues = self.captions_panel.cues.clone();
+            // T2179 path (b): measured words retained by
+            // `poll_transcribe` attach HERE, after
+            // `apply_captions_to_model` materialises the model
+            // subtitles (`project.timeline.subtitles`) the panel
+            // views convert to — `CaptionCueView` has no `words`
+            // field to carry them. Taken (consumed) on every
+            // write-back attempt, including the no-project case
+            // below, so stale measured words can never attach to a
+            // later unrelated captions edit; later edits keep the
+            // attached words via `apply_to_model`'s verbatim
+            // preservation. Pairing is positional (cue order, set
+            // in `poll_transcribe`), matching
+            // `apply_captions_to_model`'s own index contract.
+            let pending_words = self.pending_word_segments.take();
             let applied = {
                 if let Some(f) = self.project_file.as_mut() {
                     crate::captions::apply_captions_to_model(&mut f.project, &cues);
+                    if let Some(segments) = pending_words.as_deref() {
+                        crate::transcript::apply_timed_words_to_subtitles(
+                            &mut f.project.timeline.subtitles,
+                            segments,
+                        );
+                    }
                     true
                 } else {
                     false
@@ -4781,14 +4953,22 @@ impl NativeEditorApp {
             return;
         };
         match rx.try_recv() {
-            Ok(Ok(segments)) => {
+            Ok(Ok(segments_with_words)) => {
+                // T2179: plain segments extracted for the existing
+                // transcript/captions paths (behavior preserved
+                // verbatim); the measured words stay paired in
+                // `segments_with_words` for the model write-back
+                // below.
+                let segments: Vec<crate::transcript::TranscriptSegment> = segments_with_words
+                    .iter()
+                    .map(|entry| entry.segment.clone())
+                    .collect();
                 self.transcript_panel.apply_transcription(&segments);
                 self.transcript_panel.transcribe_pending = false;
                 // T1732 auto-captions write-back (AUDIT-TRANSCRIPT-38
                 // §3.8.5): populate the captions panel from the SAME
                 // segments, via the existing `segments_to_cues`
-                // conversion (sanitize/sort; words synthetic — see the
-                // measured-words follow-up below). REPLACE semantics:
+                // conversion (sanitize/sort). REPLACE semantics:
                 // `captions_panel.cues` becomes exactly the generated
                 // cues, mirroring web auto-caption generate (not an
                 // append/merge into existing captions). Setting
@@ -4807,14 +4987,24 @@ impl NativeEditorApp {
                 // `apply_transcription` leaves alone when nothing was
                 // added) is preserved verbatim.
                 //
-                // Measured word timings are deliberately NOT written
-                // (documented follow-up, T1732 scope P0): the worker
-                // keeps the plain trait `transcribe()` (backend
-                // `word_timings` defaults to `false`), `transcript.rs`
-                // has no `SegmentWithWords -> model::SubtitleWord`
-                // mapping, and `CaptionCueView` carries no words, so
-                // writing `subtitle.words` by index is deferred until
-                // the worker switches to `transcribe_with_words`.
+                // Measured word timings (T2179, path (b) by struct
+                // evidence): `CaptionCueView` (captions.rs) carries
+                // only start/end/text/speaker — no `words` field —
+                // and `CaptionCueView::to_model` hard-codes
+                // `words: None`, so measured words cannot ride the
+                // panel views. They are retained in
+                // `pending_word_segments` in `segments_to_cues`
+                // order (sanitized survivors, sorted by start/end —
+                // [`word_segments_in_cue_order`]), so index `i`
+                // pairs with generated caption cue `i`, and are
+                // attached by index to
+                // `project.timeline.subtitles` in `captions_window`
+                // after `apply_captions_to_model` materialises them,
+                // via `apply_timed_words_to_subtitles` (T1833);
+                // consumed/cleared at that write-back (and on
+                // project rebuild). An empty result below replaces
+                // nothing, so any already-retained words for
+                // still-unwritten captions stay untouched.
                 let generated = crate::transcript::segments_to_cues(&segments);
                 if !generated.is_empty() {
                     let generated_count = generated.len();
@@ -4831,6 +5021,8 @@ impl NativeEditorApp {
                         .collect();
                     self.captions_panel.selected = None;
                     self.captions_panel.changed = true;
+                    self.pending_word_segments =
+                        Some(word_segments_in_cue_order(segments_with_words));
                     self.status_line = format!("Generated {generated_count} captions");
                 }
             }
@@ -6387,8 +6579,11 @@ impl NativeEditorApp {
         // T1293 §7.4: drop any in-flight transcription receiver so a
         // stale job cannot land segments in the new project (the
         // detached worker still deletes its temp WAV; its send then
-        // fails silently).
+        // fails silently). T2179: likewise drop any retained
+        // measured words — they belong to the replaced project's
+        // generated captions, whose panel was just reset above.
         self.transcribe_rx = None;
+        self.pending_word_segments = None;
         self.markers_panel = crate::markers::MarkersPanelState::default();
         self.markers_last_snapshot = Vec::new();
         // T1263 §A8.1: a collab session belongs to one project room,
@@ -11208,12 +11403,16 @@ mod tests {
         app.captions_panel.selected = Some(0);
         assert!(!app.captions_panel.changed);
         let (tx, rx) = std::sync::mpsc::channel::<Result<
-            Vec<crate::transcript::TranscriptSegment>,
+            Vec<crate::whisper_sidecar::SegmentWithWords>,
             crate::transcript::TranscribeError,
         >>();
         let segment = crate::transcript::TranscriptSegment::new(1.0, 2.0, "hello", None)
             .expect("valid segment");
-        tx.send(Ok(vec![segment])).expect("send result");
+        tx.send(Ok(vec![crate::whisper_sidecar::SegmentWithWords::new(
+            segment,
+            vec![("hello".to_string(), 1.0, 2.0)],
+        )]))
+        .expect("send result");
         app.transcribe_rx = Some(rx);
         app.transcript_panel.transcribe_pending = true;
         app.poll_transcribe(&egui::Context::default());
@@ -11234,6 +11433,16 @@ mod tests {
         assert_eq!(app.captions_panel.selected, None);
         assert!(app.captions_panel.changed);
         assert_eq!(app.status_line, "Generated 1 captions");
+        // T2179: measured words retained (cue order) for the
+        // captions write-back; the plain segment above still fed
+        // the transcript panel unchanged.
+        let pending = app
+            .pending_word_segments
+            .as_ref()
+            .expect("measured words retained for write-back");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].segment.text, "hello");
+        assert_eq!(pending[0].words, vec![("hello".to_string(), 1.0, 2.0)]);
     }
 
     #[test]
@@ -11252,7 +11461,7 @@ mod tests {
         app.captions_panel.selected = Some(0);
         app.status_line = "previous status".to_string();
         let (tx, rx) = std::sync::mpsc::channel::<Result<
-            Vec<crate::transcript::TranscriptSegment>,
+            Vec<crate::whisper_sidecar::SegmentWithWords>,
             crate::transcript::TranscribeError,
         >>();
         tx.send(Ok(vec![])).expect("send result");
@@ -11266,13 +11475,15 @@ mod tests {
         assert_eq!(app.captions_panel.selected, Some(0));
         assert!(!app.captions_panel.changed);
         assert_eq!(app.status_line, "previous status");
+        // T2179: nothing generated, so no measured words retained.
+        assert!(app.pending_word_segments.is_none());
     }
 
     #[test]
     fn poll_transcribe_error_preserves_cues_and_surfaces_verbatim() {
         let mut app = NativeEditorApp::blank(settings::Settings::default());
         let (tx, rx) = std::sync::mpsc::channel::<Result<
-            Vec<crate::transcript::TranscriptSegment>,
+            Vec<crate::whisper_sidecar::SegmentWithWords>,
             crate::transcript::TranscribeError,
         >>();
         tx.send(Err(crate::transcript::TranscribeError::ModelMissing(
@@ -11292,6 +11503,171 @@ mod tests {
             "error: {:?}",
             app.transcript_panel.transcribe_error
         );
+        // T2179: an error retains no measured words.
+        assert!(app.pending_word_segments.is_none());
+    }
+
+    #[test]
+    fn clamp_shift_segments_with_words_clamps_shifts_and_preserves_pairing() {
+        // T2179 worker placement: segment clamp/drop semantics come
+        // from the public plain-segment helpers (one-element vecs);
+        // words clamp to the same source span, shift by the same
+        // offset, and drop when degenerate after either step. All
+        // times are dyadic fractions, so equality is exact.
+        let entry = |start: f64,
+                     end: f64,
+                     text: &str,
+                     words: Vec<(&str, f64, f64)>|
+         -> crate::whisper_sidecar::SegmentWithWords {
+            crate::whisper_sidecar::SegmentWithWords::new(
+                crate::transcript::TranscriptSegment::new(start, end, text, None)
+                    .expect("valid segment"),
+                words
+                    .into_iter()
+                    .map(|(text, start_sec, end_sec)| (text.to_string(), start_sec, end_sec))
+                    .collect(),
+            )
+        };
+        let placed = clamp_shift_segments_with_words(
+            vec![
+                entry(
+                    0.5,
+                    2.5,
+                    "hello world",
+                    vec![
+                        ("before", 0.0, 0.875), // wholly before span -> drop
+                        ("hello", 0.75, 1.5),   // straddles in-point -> clamp
+                        ("world", 1.5, 2.75),   // straddles out-point -> clamp
+                        ("after", 2.25, 3.0),   // wholly after span -> drop
+                    ],
+                ),
+                entry(3.0, 4.0, "outside", vec![("outside", 3.0, 4.0)]),
+                entry(1.25, 1.75, "inside", vec![("inside", 1.25, 1.75)]),
+            ],
+            1.0,
+            2.0,
+            10.0,
+        );
+        assert_eq!(placed.len(), 2, "outside segment drops with its words");
+        // Straddler: segment clamped to the span, then shifted.
+        assert_eq!(placed[0].segment.start_sec, 11.0);
+        assert_eq!(placed[0].segment.end_sec, 12.0);
+        assert_eq!(placed[0].segment.text, "hello world");
+        assert_eq!(
+            placed[0].words,
+            vec![
+                ("hello".to_string(), 11.0, 11.5),
+                ("world".to_string(), 11.5, 12.0),
+            ]
+        );
+        assert_eq!(placed[1].segment.start_sec, 11.25);
+        assert_eq!(placed[1].segment.end_sec, 11.75);
+        assert_eq!(
+            placed[1].words,
+            vec![("inside".to_string(), 11.25, 11.75)]
+        );
+    }
+
+    #[test]
+    fn poll_transcribe_then_captions_writeback_attaches_measured_words_to_model() {
+        // T2179 path (b) end-to-end: worker payload (out of order)
+        // -> poll retains words in cue order -> captions write-back
+        // attaches them to `project.timeline.subtitles` by index
+        // and consumes the retention. Times are dyadic, exact.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state =
+            welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        app.project_file = Some(minimal_project_file(&state));
+        let (tx, rx) = std::sync::mpsc::channel::<Result<
+            Vec<crate::whisper_sidecar::SegmentWithWords>,
+            crate::transcript::TranscribeError,
+        >>();
+        let entry = |start: f64,
+                     end: f64,
+                     text: &str,
+                     words: Vec<(&str, f64, f64)>|
+         -> crate::whisper_sidecar::SegmentWithWords {
+            crate::whisper_sidecar::SegmentWithWords::new(
+                crate::transcript::TranscriptSegment::new(start, end, text, None)
+                    .expect("valid segment"),
+                words
+                    .into_iter()
+                    .map(|(text, start_sec, end_sec)| (text.to_string(), start_sec, end_sec))
+                    .collect(),
+            )
+        };
+        // Deliberately out of order: cue-order retention must pair
+        // index 0 with the earlier segment, not input order.
+        tx.send(Ok(vec![
+            entry(
+                3.0,
+                4.0,
+                "second",
+                vec![("second", 3.0, 3.5), ("cue", 3.5, 4.0)],
+            ),
+            entry(
+                1.0,
+                2.0,
+                "first",
+                vec![("first", 1.0, 1.5), ("words", 1.5, 2.0)],
+            ),
+        ]))
+        .expect("send result");
+        app.transcribe_rx = Some(rx);
+        app.transcript_panel.transcribe_pending = true;
+        app.poll_transcribe(&egui::Context::default());
+        // Plain-segment path preserved + captions replaced in cue
+        // (sorted) order, measured words retained in the same order.
+        assert_eq!(app.transcript_panel.cues.len(), 2);
+        assert_eq!(app.captions_panel.cues.len(), 2);
+        assert_eq!(app.captions_panel.cues[0].text, "first");
+        assert_eq!(app.captions_panel.cues[1].text, "second");
+        let pending = app
+            .pending_word_segments
+            .as_ref()
+            .expect("measured words retained until write-back");
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[0].segment.text, "first");
+        assert_eq!(pending[1].segment.text, "second");
+        // Captions write-back: words land on the model subtitles.
+        app.captions_open = true;
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.captions_window(ctx),
+        );
+        assert!(app.dirty, "caption write-back must dirty");
+        assert!(
+            app.pending_word_segments.is_none(),
+            "retained words consumed at write-back"
+        );
+        let file = app.project_file.as_ref().expect("typed project");
+        let subtitles = &file.project.timeline.subtitles;
+        assert_eq!(subtitles.len(), 2);
+        assert_eq!(subtitles[0].text, "first");
+        let first_words = subtitles[0].words.as_ref().expect("measured words attached");
+        assert_eq!(first_words.len(), 2);
+        assert_eq!(first_words[0].text, "first");
+        assert_eq!(first_words[0].start_time, 1.0);
+        assert_eq!(first_words[0].end_time, 1.5);
+        assert_eq!(first_words[1].text, "words");
+        assert_eq!(first_words[1].start_time, 1.5);
+        assert_eq!(first_words[1].end_time, 2.0);
+        assert_eq!(subtitles[1].text, "second");
+        let second_words = subtitles[1].words.as_ref().expect("measured words attached");
+        assert_eq!(second_words.len(), 2);
+        assert_eq!(second_words[0].text, "second");
+        assert_eq!(second_words[0].start_time, 3.0);
+        assert_eq!(second_words[0].end_time, 3.5);
+        assert_eq!(second_words[1].text, "cue");
+        assert_eq!(second_words[1].start_time, 3.5);
+        assert_eq!(second_words[1].end_time, 4.0);
     }
 
     #[test]
