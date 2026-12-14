@@ -260,13 +260,13 @@ jobs:
           try {
             if (-not ([System.Management.Automation.PSTypeName]'NativeSmokeDpi').Type) {
               Add-Type -ErrorAction Stop -TypeDefinition @"
-using System;
-using System.Runtime.InteropServices;
-public static class NativeSmokeDpi {
-  [DllImport("user32.dll", SetLastError = true)]
-  public static extern bool SetProcessDPIAware();
-}
-"@
+              using System;
+              using System.Runtime.InteropServices;
+              public static class NativeSmokeDpi {
+                [DllImport("user32.dll", SetLastError = true)]
+                public static extern bool SetProcessDPIAware();
+              }
+          "@
             }
             $dpiAware = [NativeSmokeDpi]::SetProcessDPIAware()
             Write-Host "SetProcessDPIAware returned $dpiAware (best-effort DPI awareness before rect reads; non-gating)"

@@ -120,6 +120,8 @@ apps/desktop-tauri/src-tauri/resources/vst3host/
 apps/desktop/.cache/
 # Desktop-Tauri bundled Blender sidecars (large; fetched out-of-band under src-tauri/resources/rigging/blender/, never committed)
 apps/desktop-tauri/src-tauri/resources/rigging/blender/
+# Desktop-Tauri license texts (staged in CI from apps/desktop/LICENSES/; tauri.conf bundle.resources "resources/licenses/")
+apps/desktop-tauri/src-tauri/resources/licenses/
 
 # Env files (keep the tracked example)
 .env.*

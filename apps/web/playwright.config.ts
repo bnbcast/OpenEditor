@@ -46,7 +46,9 @@ export default defineConfig({
       ...planGrep("gpu"),
       // e2e/soak/* is the opt-in long-form soak (playwright.soak.config.ts), never part of the default run.
       // e2e/mobile/* runs only under the mobile-pixel project below.
-      testIgnore: [/fallback-.*\.spec\.ts$/, /[\\/]soak[\\/]/, /[\\/]mobile[\\/]/],
+      // Manual screenshot-audit specs (shots-*.spec.ts, incl. mobile/) are evidence runs, not CI gates:
+      // excluded here and from mobile-pixel below; run via a dedicated audit config in future (T1257 soak-pattern).
+      testIgnore: [/fallback-.*\.spec\.ts$/, /[\\/]soak[\\/]/, /[\\/]mobile[\\/]/, /[\\/]shots-\d.*\.spec\.ts$/],
       use: {
         launchOptions: {
           args: GPU_ARGS,
@@ -88,6 +90,8 @@ export default defineConfig({
       name: "mobile-pixel",
       ...planGrep("mobile-pixel"),
       testMatch: /[\\/]mobile[\\/].*\.spec\.ts$/,
+      // Manual shots-* audits excluded (see gpu comment above).
+      testIgnore: /[\\/]shots-\d.*\.spec\.ts$/,
       use: {
         ...devices["Pixel 7"],
         hasTouch: true,

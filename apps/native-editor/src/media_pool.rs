@@ -307,7 +307,7 @@ pub fn media_id_for_path(path: &Path) -> MediaId {
 /// `next_generation(u64::MAX) == 1` -- so the values increase strictly
 /// (monotonic) through every value except the single wrap, and no
 /// generation is ever `0`. `0` is reserved as the initial /
-/// ungenerationed generation ([`GenerationToken::default()`], a fresh
+/// ungenerationed generation (`GenerationToken::default()`, a fresh
 /// [`MediaPool`]) and is never re-issued after a wrap, so a post-wrap
 /// generation can never collide with the pre-first-advance one. Pure.
 ///
@@ -817,8 +817,8 @@ pub fn generate_thumbnail_sidecar(
 /// `current_generation` (typically [`MediaPool::generation_token`]
 /// captured at request time versus [`MediaPool::work_generation`]
 /// re-read when the request is about to run), returns `Err` naming
-/// the mismatch
-/// *before* any argument validation or ffmpeg spawn, so a request
+/// the mismatch *before* any argument validation or ffmpeg spawn,
+/// so a request
 /// superseded by a welcome/media switch ([`MediaPool::advance_generation`]
 /// / [`MediaPool::clear`]) costs nothing. A matching generation runs
 /// the plain synchronous generate unchanged.
@@ -1273,7 +1273,7 @@ pub struct MediaPool {
     /// time, so results issued before a welcome/media switch
     /// ([`Self::advance_generation`] / [`Self::clear`]) are dropped
     /// as stale instead of landing on a replacement item. Starts at
-    /// `0` ([`GenerationToken::default()`]'s value); only ever moves
+    /// `0` (`GenerationToken::default()`'s value); only ever moves
     /// via [`next_generation`]. Private like every other field here:
     /// pools are built via [`Self::new`] / `Default` (the app shell
     /// uses `MediaPool::new()`), so adding this field breaks no
@@ -1338,9 +1338,10 @@ impl MediaPool {
     /// (unapplied, and not marked done -- the item becomes
     /// re-probeable at the new generation). Pooled items and their
     /// already-probed fields are kept. Call on a welcome/media
-    /// switch (project load/switch comments aside, anything that
-    /// conceptually replaces the pool's contents) that does not go
-    /// through [`Self::clear`]; `clear` advances implicitly. Returns
+    /// switch (project load, media-pool replacement -- anything that
+    /// conceptually supersedes the context results were requested
+    /// for) that does not go through [`Self::clear`]; `clear`
+    /// advances implicitly. Returns
     /// the new generation's token.
     ///
     /// Cancelling is cooperative, not a thread kill: an in-flight
@@ -2410,11 +2411,14 @@ mod tests {
         // but changes nothing.
         let mut probe = MediaProbe::default();
         probe.duration = Some(1.0);
-        tx.send(ProbeResult {
-            id: MediaId(999),
-            path: PathBuf::from("/media/gone.mp4"),
-            probe: Some(probe),
-            error: None,
+        tx.send(ProbeEnvelope {
+            generation,
+            result: ProbeResult {
+                id: MediaId(999),
+                path: PathBuf::from("/media/gone.mp4"),
+                probe: Some(probe),
+                error: None,
+            },
         })
         .expect("send unknown-id result");
         assert_eq!(pool.poll_probe_results(), 1);
@@ -2422,11 +2426,14 @@ mod tests {
         assert_eq!(pool.get(id).and_then(|item| item.width), Some(1920));
         // A failed probe (probe: None) is consumed, changes no probed
         // field, and records its reason on the item.
-        tx.send(ProbeResult {
-            id,
-            path: PathBuf::from("/media/clip.mp4"),
-            probe: None,
-            error: Some("no probe data from ffmpeg".to_string()),
+        tx.send(ProbeEnvelope {
+            generation,
+            result: ProbeResult {
+                id,
+                path: PathBuf::from("/media/clip.mp4"),
+                probe: None,
+                error: Some("no probe data from ffmpeg".to_string()),
+            },
         })
         .expect("send failed-probe result");
         assert_eq!(pool.poll_probe_results(), 1);
@@ -2440,11 +2447,14 @@ mod tests {
         probe.duration = Some(12.5);
         probe.has_video = true;
         probe.has_audio = true;
-        tx.send(ProbeResult {
-            id,
-            path: PathBuf::from("/media/clip.mp4"),
-            probe: Some(probe),
-            error: None,
+        tx.send(ProbeEnvelope {
+            generation,
+            result: ProbeResult {
+                id,
+                path: PathBuf::from("/media/clip.mp4"),
+                probe: Some(probe),
+                error: None,
+            },
         })
         .expect("send recovery-probe result");
         assert_eq!(pool.poll_probe_results(), 1);
@@ -2453,17 +2463,206 @@ mod tests {
         assert_eq!(item.duration_sec, Some(12.5));
         // A failure carrying no reason still records a generic one,
         // so it never lands reason-less again.
-        tx.send(ProbeResult {
-            id,
-            path: PathBuf::from("/media/clip.mp4"),
-            probe: None,
-            error: None,
+        tx.send(ProbeEnvelope {
+            generation,
+            result: ProbeResult {
+                id,
+                path: PathBuf::from("/media/clip.mp4"),
+                probe: None,
+                error: None,
+            },
         })
         .expect("send reason-less failed-probe result");
         assert_eq!(pool.poll_probe_results(), 1);
         let item = pool.get(id).expect("item still pooled after fallback");
         assert_eq!(item.probe_error.as_deref(), Some("probe failed"));
         assert_eq!(item.duration_sec, Some(12.5));
+    }
+
+    #[test]
+    fn next_generation_is_monotonic_and_skips_zero() {
+        // Skip-0 is at both ends of the range: `0` (the initial
+        // generation) is handed out once, before any advance, and
+        // never re-issued after a wrap.
+        assert_eq!(next_generation(0), 1);
+        assert_eq!(next_generation(1), 2);
+        assert_eq!(next_generation(41), 42);
+        assert_eq!(next_generation(u64::MAX - 1), u64::MAX);
+        assert_eq!(next_generation(u64::MAX), 1);
+        assert_ne!(next_generation(u64::MAX), 0);
+
+        // A long chain strictly increases and never revisits a value
+        // (or zero), and each token matches only its own generation.
+        let mut current = 0_u64;
+        let mut previous = GenerationToken::default();
+        assert_eq!(previous.value(), 0);
+        assert!(previous.matches(0));
+        for _ in 0..100 {
+            current = next_generation(current);
+            assert!(current > previous.value(), "monotonic: {current}");
+            assert_ne!(current, 0);
+            let token = GenerationToken::new(current);
+            assert!(token.matches(current));
+            assert!(!token.matches(previous.value()));
+            previous = token;
+        }
+        // Tokens compare/order by raw value.
+        assert!(GenerationToken::new(1) < GenerationToken::new(2));
+        assert!(!GenerationToken::new(5).matches(6));
+        assert!(!GenerationToken::new(0).matches(1));
+    }
+
+    #[test]
+    fn pool_advance_generation_and_clear_cancel_in_flight_work() {
+        let mut pool = MediaPool::new();
+        assert_eq!(pool.work_generation(), 0);
+        let id = pool.add_path("/media/clip.mp4");
+        pool.probe_pending.insert(id);
+        pool.probe_done.insert(id);
+        let stale = pool.generation_token();
+        assert!(pool.is_generation_current(stale));
+
+        // Advance (a welcome/media switch): generation moves on,
+        // pending/done are cancelled, items are kept.
+        let fresh = pool.advance_generation();
+        assert_eq!(fresh.value(), next_generation(stale.value()));
+        assert_ne!(fresh, stale);
+        assert_eq!(pool.work_generation(), fresh.value());
+        assert!(!pool.is_generation_current(stale));
+        assert!(pool.is_generation_current(fresh));
+        assert!(fresh.matches(pool.work_generation()));
+        assert_eq!(pool.probe_pending_count(), 0);
+        assert!(!pool.probe_pending.contains(&id));
+        assert!(!pool.probe_done.contains(&id));
+        assert!(pool.get(id).is_some(), "advance keeps pooled items");
+
+        // `clear` (the usual switch path) implicitly advances too.
+        pool.clear();
+        assert_eq!(pool.work_generation(), next_generation(fresh.value()));
+        assert!(!pool.is_generation_current(fresh));
+        assert!(pool.is_empty());
+    }
+
+    #[test]
+    fn pool_poll_drops_stale_generation_results() {
+        // Fake-injection pattern (as in `pool_poll_applies_probe_results`),
+        // but the first results are tagged with the pre-switch
+        // generation: a welcome/media switch happened while their
+        // (simulated) probes were in flight.
+        let mut pool = MediaPool::new();
+        let id = pool.add_path("/media/clip.mp4");
+        let (tx, rx) = channel::<ProbeEnvelope>();
+        pool.probe_rx = Some(rx);
+        pool.probe_pending.insert(id);
+        let stale = pool.generation_token();
+        let fresh = pool.advance_generation();
+        assert!(!stale.matches(pool.work_generation()));
+
+        // Stale success: consumed (poll count unchanged) but dropped
+        // wholesale -- no probed field lands, no error is recorded,
+        // and the id is NOT marked done, so the item stays
+        // re-probeable at the new generation.
+        let mut probe = MediaProbe::default();
+        probe.duration = Some(99.0);
+        probe.width = Some(640);
+        probe.height = Some(360);
+        probe.has_video = true;
+        probe.has_audio = true;
+        tx.send(ProbeEnvelope {
+            generation: stale,
+            result: ProbeResult {
+                id,
+                path: PathBuf::from("/media/clip.mp4"),
+                probe: Some(probe),
+                error: None,
+            },
+        })
+        .expect("send stale probe result");
+        assert_eq!(pool.poll_probe_results(), 1);
+        let item = pool.get(id).expect("item still pooled after stale drop");
+        assert_eq!(item.duration_sec, None);
+        assert_eq!(item.width, None);
+        assert_eq!(item.height, None);
+        assert_eq!(item.has_video, None);
+        assert_eq!(item.has_audio, None);
+        assert_eq!(item.probe_error, None);
+        assert_eq!(pool.probe_pending_count(), 0);
+        assert!(
+            !pool.probe_done.contains(&id),
+            "stale result must not mark the id done (re-probeable)"
+        );
+
+        // Stale failure: likewise dropped -- its reason must not be
+        // stamped onto the (replacement) item.
+        tx.send(ProbeEnvelope {
+            generation: stale,
+            result: ProbeResult {
+                id,
+                path: PathBuf::from("/media/clip.mp4"),
+                probe: None,
+                error: Some("stale failure".to_string()),
+            },
+        })
+        .expect("send stale failed-probe result");
+        assert_eq!(pool.poll_probe_results(), 1);
+        let item = pool.get(id).expect("item still pooled after stale failure");
+        assert_eq!(item.probe_error, None);
+        assert!(!pool.probe_done.contains(&id));
+
+        // A result at the current generation applies as before.
+        let mut probe = MediaProbe::default();
+        probe.duration = Some(12.5);
+        probe.width = Some(1920);
+        probe.height = Some(1080);
+        probe.has_video = true;
+        tx.send(ProbeEnvelope {
+            generation: fresh,
+            result: ProbeResult {
+                id,
+                path: PathBuf::from("/media/clip.mp4"),
+                probe: Some(probe),
+                error: None,
+            },
+        })
+        .expect("send fresh probe result");
+        assert_eq!(pool.poll_probe_results(), 1);
+        let item = pool.get(id).expect("item still pooled after fresh result");
+        assert_eq!(item.duration_sec, Some(12.5));
+        assert_eq!(item.width, Some(1920));
+        assert_eq!(item.height, Some(1080));
+        assert_eq!(item.has_video, Some(true));
+        assert_eq!(item.probe_error, None);
+        assert!(pool.probe_done.contains(&id));
+    }
+
+    #[test]
+    fn generate_thumbnail_with_generation_rejects_stale_before_spawn() {
+        // Stale token: rejected up front (before validation/spawn),
+        // even with otherwise-valid arguments -- no ffmpeg runs.
+        let clip = Path::new("/media/clip.mp4");
+        let err = generate_thumbnail_sidecar_with_generation(
+            clip,
+            0.0,
+            320,
+            GenerationToken::new(1),
+            2,
+        )
+        .expect_err("stale generation must be refused");
+        assert!(err.contains("stale"), "unexpected error: {err}");
+        assert!(err.contains('1'), "error names the token: {err}");
+
+        // Matching generation falls through to the plain generator's
+        // validation (still pre-spawn here: zero width), proving the
+        // gate delegates rather than short-circuiting everything.
+        let err = generate_thumbnail_sidecar_with_generation(
+            clip,
+            0.0,
+            0,
+            GenerationToken::new(2),
+            2,
+        )
+        .expect_err("zero width must still be refused");
+        assert!(err.contains("> 0"), "unexpected error: {err}");
     }
 
     #[test]

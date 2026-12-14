@@ -36,7 +36,15 @@
 //! [`MixerState::apply_master_to_timeline`] wrappers): the same
 //! linear `volume` conversion in both directions, creating the
 //! master rack on write when absent while preserving its effects/
-//! `extra` and leaving `pan` untouched. This is unrelated to
+//! `extra` and leaving `pan` untouched. The master limiter toggle
+//! ([`MixerState::master_limiter_enabled`], default `true`) is
+//! state-only for now: neither `Timeline` nor its
+//! `master_audio_rack` (`AudioRack`: effects/volume/pan/`extra`
+//! only) carries a limiter-enabled field, so the master sync/apply
+//! wrappers neither read nor write it — they leave it exactly as-is
+//! while syncing the gain. The mixdown design (T1107) reads it
+//! downstream to gate its `alimiter` stage; no audio path in this
+//! module consumes it yet. This is unrelated to
 //! `timeline.rs`'s `TimelineState.track_mixer` vec, which is not
 //! read or written here. `solo_safe`, automation, rack effects/
 //! `extra`, and per-clip volumes are otherwise left untouched.
@@ -473,7 +481,7 @@ pub fn display_name_for_track(track_names: &[String], index: usize) -> String {
 
 /// Whole-mixer state: one [`TrackMixerState`] per track plus the
 /// master (mix-bus) gain applied after every track.
-#[derive(Clone, Debug, PartialEq, Default)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MixerState {
     /// Per-track mixer state, in track order.
     pub tracks: Vec<TrackMixerState>,
@@ -498,11 +506,44 @@ pub struct MixerState {
     /// range and sanitising as the track faders; there is no master
     /// mute in this prototype.
     pub master_gain_db: f32,
+    /// Whether the master limiter is enabled (`true` by default in
+    /// every constructor — see the manual [`Default`] impl below,
+    /// since a derived `Default` would give `false`).
+    ///
+    /// State-only for panel/model sync: the project model has no
+    /// counterpart field — neither `Timeline` nor
+    /// `Timeline.master_audio_rack` (`AudioRack`) carries a
+    /// limiter-enabled field — so
+    /// [`MixerState::sync_master_from_timeline`] and
+    /// [`MixerState::apply_master_to_timeline`] neither read nor
+    /// write it (they sync `master_gain_db` only and leave this flag
+    /// exactly as-is, unlike the gain's absent-volume-reads-as-unity
+    /// rule). The downstream mixdown design (T1107, which applies
+    /// `alimiter` after the mix) reads this flag to gate that stage;
+    /// nothing in this module renders audio with it yet.
+    /// [`MixerState::sanitize`] preserves it (a `bool` needs no
+    /// clamping); [`MixerState::reset`] restores it to `true`.
+    pub master_limiter_enabled: bool,
+}
+
+impl Default for MixerState {
+    /// Empty track/name lists, unity master gain, and the master
+    /// limiter enabled (`master_limiter_enabled: true`) — hence the
+    /// manual impl instead of a derived one (which would default the
+    /// flag to `false`).
+    fn default() -> Self {
+        Self {
+            tracks: Vec::new(),
+            track_names: Vec::new(),
+            master_gain_db: 0.0,
+            master_limiter_enabled: true,
+        }
+    }
 }
 
 impl MixerState {
     /// Create a mixer from `tracks` (each sanitized) with unity
-    /// master gain. `track_names` starts as blank placeholders
+    /// master gain and the master limiter enabled. `track_names` starts as blank placeholders
     /// parallel to `tracks` (one `""` per track, rendered as
     /// `Track {i+1}`); supply real names via
     /// [`MixerState::sync_track_names`] or build the state with
@@ -513,18 +554,27 @@ impl MixerState {
             tracks,
             track_names,
             master_gain_db: 0.0,
+            master_limiter_enabled: true,
         };
         state.sanitize();
         state
     }
 
     /// Clamp every track gain and the master gain into `-60..=12` in
-    /// place (non-finite -> `0.0`); mute/solo toggles are untouched.
+    /// place (non-finite -> `0.0`); mute/solo toggles and
+    /// `master_limiter_enabled` are untouched (a `bool` needs no
+    /// clamping, so either value is preserved exactly).
     pub fn sanitize(&mut self) {
         for track in &mut self.tracks {
             track.sanitize();
         }
         self.master_gain_db = clamp_gain_db(self.master_gain_db);
+    }
+
+    /// Restore [`Default`]: no tracks/names, unity master gain, and
+    /// the master limiter enabled.
+    pub fn reset(&mut self) {
+        *self = Self::default();
     }
 
     /// Sanitized display label for row `index` (see
@@ -638,7 +688,10 @@ impl MixerState {
     /// Sync `master_gain_db` from `timeline.master_audio_rack` (see
     /// [`master_gain_db_from_timeline`]): an absent rack/volume or a
     /// non-finite stored volume reads as unity (`0.0` dB). Only the
-    /// master field changes; the per-track rows are untouched.
+    /// master gain field changes; the per-track rows are untouched.
+    /// `master_limiter_enabled` is state-only (the model has no
+    /// limiter field to read — see its field docs) and is left
+    /// exactly as-is, whatever the timeline holds.
     pub fn sync_master_from_timeline(&mut self, timeline: &model::Timeline) {
         self.master_gain_db = master_gain_db_from_timeline(timeline);
     }
@@ -648,6 +701,8 @@ impl MixerState {
     /// empty effects list when absent, otherwise its effects/`extra`
     /// and `pan` are preserved. Only the master rack's `volume`
     /// changes; the per-track rows are untouched.
+    /// `master_limiter_enabled` is state-only (no model field to
+    /// write it to) and is neither written nor altered here.
     pub fn apply_master_to_timeline(&self, timeline: &mut model::Timeline) {
         apply_master_gain_db(timeline, self.master_gain_db);
     }
@@ -915,7 +970,9 @@ pub fn track_names_from_tracks(tracks: &[model::Track]) -> Vec<String> {
 
 /// Whole-mixer state built from `tracks`: one sanitized
 /// [`TrackMixerState`] per **audio** track, in audio-track order,
-/// with unity master gain. This constructor only receives tracks,
+/// with unity master gain and the master limiter enabled (the
+/// default; this tracks-only constructor cannot read the timeline,
+/// and the limiter flag is state-only in any case). This constructor only receives tracks,
 /// so it cannot read the timeline-level master; callers holding
 /// the `Timeline` should call
 /// [`MixerState::sync_master_from_timeline`] (or
@@ -951,6 +1008,7 @@ pub fn mixer_state_and_bindings_from_tracks(
         tracks: bindings.iter().map(|binding| binding.state).collect(),
         track_names: track_names_from_tracks(tracks),
         master_gain_db: 0.0,
+        master_limiter_enabled: true,
     };
     (mixer, bindings)
 }
@@ -1122,14 +1180,16 @@ pub fn render_track_mixer_row(ui: &mut Ui, label: &str, track: &mut TrackMixerSt
 /// Render the mixer panel into an existing `ui`: a heading, one row
 /// per track (label, mute/solo toggles, gain fader and pan slider —
 /// see [`render_track_mixer_row`]), then a separator and the master
-/// gain slider. Each row's label is
+/// section: the master gain slider with a "Master limiter" checkbox
+/// bound directly to [`MixerState::master_limiter_enabled`] beside
+/// it. Each row's label is
 /// [`MixerState::track_display_name`] over `state.track_names`: the
 /// trimmed stored name when present and non-blank, else the
 /// auto-label `Track 1`, `Track 2`, … — so a shorter/longer
 /// `track_names` vec (see the field docs) renders safely, and the
 /// stored names themselves are never rewritten. An empty mixer
 /// shows a `No audio tracks` placeholder row but still renders the
-/// master slider.
+/// master slider and limiter checkbox.
 ///
 /// Mutates `state` in place (state only, no side effects); all gains
 /// and track pans are sanitized before and after the widgets run.
@@ -1154,13 +1214,16 @@ pub fn render_mixer_panel(ui: &mut Ui, state: &mut MixerState) {
     }
 
     ui.separator();
-    ui.add(
-        Slider::new(&mut state.master_gain_db, MIN_GAIN_DB..=MAX_GAIN_DB)
-            .text("Master")
-            .clamping(egui::SliderClamping::Always)
-            .show_value(true)
-            .custom_formatter(|v, _| format!("{v:+.1} dB")),
-    );
+    ui.horizontal(|ui| {
+        ui.add(
+            Slider::new(&mut state.master_gain_db, MIN_GAIN_DB..=MAX_GAIN_DB)
+                .text("Master")
+                .clamping(egui::SliderClamping::Always)
+                .show_value(true)
+                .custom_formatter(|v, _| format!("{v:+.1} dB")),
+        );
+        ui.checkbox(&mut state.master_limiter_enabled, "Master limiter");
+    });
 
     state.sanitize();
 }
@@ -2697,6 +2760,7 @@ mod tests {
             tracks: tracks_before.clone(),
             track_names: vec!["Lead".to_string()],
             master_gain_db: 9.0,
+            master_limiter_enabled: false,
         };
 
         // Sync from an absent rack resets a dirty master to unity.

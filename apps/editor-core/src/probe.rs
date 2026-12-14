@@ -294,7 +294,7 @@ pub fn parse_duration_secs(stderr: &str) -> Option<f64> {
 /// Integrator note: `MediaProbe` has no raw fps string field —
 /// `frame_rate` is `Option<f64>` — and no Rust parser of ffprobe
 /// `avg_frame_rate`/`r_frame_rate` JSON exists in this repo today,
-/// so no existing parse site was replaced. This is the helper such
+/// so no such parse site was replaced. This is the helper such
 /// a site should call on the raw string (feed `avg_frame_rate`,
 /// falling back to `r_frame_rate`; `"0/0"` maps to `None` rather
 /// than dividing by zero). Inside this file, `parse_ffmpeg_probe`
@@ -630,9 +630,12 @@ pub fn parse_ffmpeg_probe(stderr: &str) -> MediaProbe {
             probe.width = Some(u64::from(w));
             probe.height = Some(u64::from(h));
         }
-        let fps = number_before(line, "fps")
-            .filter(|v| *v > 0.0)
-            .or_else(|| number_before(line, "tbr").filter(|v| *v > 0.0));
+        // Via `parse_frame_rate` (T1285) instead of a bare `f64`
+        // parse: fraction tokens (`30000/1001 fps`) now parse, and
+        // non-finite / out-of-`(0, 1000]` values fall back to `tbr`
+        // (then `None`) instead of being stored.
+        let fps = frame_rate_before(line, "fps")
+            .or_else(|| frame_rate_before(line, "tbr"));
         if let Some(fps) = fps {
             probe.frame_rate = Some(fps);
         }
@@ -1116,5 +1119,176 @@ mod tests {
             probe.audio_streams[0].tags.title.as_deref(),
             Some("Headerless")
         );
+    }
+
+    // --- parse_frame_rate / format_frame_rate (T1285) ---------------------
+    // `MediaProbe` has no raw fps string field and no Rust
+    // `avg_frame_rate` parse site exists to rewire, so these pin the
+    // new pub helpers directly; the probe-level test below pins the
+    // `fps`/`tbr` site in `parse_ffmpeg_probe` that now routes
+    // through `parse_frame_rate`.
+
+    #[test]
+    fn parse_frame_rate_accepts_decimal_and_fraction_forms() {
+        for (input, expected) in [
+            ("30/1", 30.0),
+            ("25/1", 25.0),
+            // NTSC rationals in ffprobe `avg_frame_rate` shape.
+            ("30000/1001", 30000.0 / 1001.0),
+            ("24000/1001", 24000.0 / 1001.0),
+            ("60000/1001", 60000.0 / 1001.0),
+            ("120000/1001", 120000.0 / 1001.0),
+            ("48000/1001", 48000.0 / 1001.0),
+            ("30", 30.0),
+            ("29.97", 29.97),
+            ("23.976", 23.976),
+            ("59.94", 59.94),
+            ("0.5", 0.5),
+            ("1/2", 0.5),
+            // Outer whitespace is trimmed (spaces, tab, newline).
+            (" 29.97 ", 29.97),
+            ("\t30000/1001\n", 30000.0 / 1001.0),
+            // Cap is inclusive, in both forms.
+            ("1000", 1000.0),
+            ("1000/1", 1000.0),
+            ("2000/2", 1000.0),
+        ] {
+            let got = parse_frame_rate(input).unwrap_or_else(|| panic!("{input:?}"));
+            assert!(
+                (got - expected).abs() < 1e-9,
+                "{input:?}: got {got}, expected {expected}"
+            );
+        }
+        // Exact integer results stay exact.
+        assert_eq!(parse_frame_rate("30/1"), Some(30.0));
+        assert_eq!(parse_frame_rate("30"), Some(30.0));
+    }
+
+    #[test]
+    fn parse_frame_rate_rejects_zero_denominators_unknowns_negatives_and_over_cap() {
+        for input in [
+            // Zero denominator / ffprobe unknown / plain zero.
+            "30/0",
+            "30/0.0",
+            "0/0",
+            "0/1",
+            "0",
+            "0.0",
+            // Negative anywhere, even when the quotient is positive.
+            "-30",
+            "-29.97",
+            "-30/1",
+            "30/-1",
+            "-30000/-1001",
+            // Over the 1000 cap (both forms, just past the boundary).
+            "1001",
+            "1001/1",
+            "1000.001",
+            "2000/1",
+            // Non-finite operands / results.
+            "inf",
+            "NaN",
+            "inf/1",
+            "30/inf",
+            "1e309",
+        ] {
+            assert_eq!(parse_frame_rate(input), None, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn parse_frame_rate_rejects_junk() {
+        for input in [
+            "",
+            "   ",
+            "N/A",
+            "unknown",
+            "abc",
+            // Suffixed tokens are junk for a whole-value parser; the
+            // probe extracts the token before `fps`/`tbr` itself.
+            "30fps",
+            "29.97abc",
+            "30000/1001fps",
+            // Malformed rationals.
+            "30/1/2",
+            "30/",
+            "/1",
+            "/",
+            "30//1",
+            // No internal whitespace within the token.
+            "30 /1",
+            "30/ 1",
+            "30 / 1",
+            "3 0",
+            // Other junk shapes.
+            "1_000",
+            "30,25",
+            ".",
+            "--30",
+            "30..0",
+        ] {
+            assert_eq!(parse_frame_rate(input), None, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn format_frame_rate_trims_three_decimal_formatting() {
+        for (fps, expected) in [
+            (30.0, "30"),
+            (25.0, "25"),
+            (1000.0, "1000"),
+            (0.0, "0"),
+            (29.97, "29.97"),
+            (23.976, "23.976"),
+            (59.94, "59.94"),
+            (119.88, "119.88"),
+            (0.5, "0.5"),
+            // Exact NTSC rationals round to 3 decimals, no relabelling.
+            (30000.0 / 1001.0, "29.97"),
+            (24000.0 / 1001.0, "23.976"),
+            (60000.0 / 1001.0, "59.94"),
+            (120000.0 / 1001.0, "119.88"),
+        ] {
+            assert_eq!(format_frame_rate(fps), expected, "{fps}");
+        }
+        // Round-trip through the parser lands on the trimmed form.
+        assert_eq!(
+            format_frame_rate(parse_frame_rate("30000/1001").expect("ntsc rate")),
+            "29.97"
+        );
+    }
+
+    #[test]
+    fn parse_ffmpeg_probe_frame_rate_routes_fps_and_tbr_through_parse_frame_rate() {
+        // Fraction token before `fps` now parses (the bare `f64`
+        // parse before T1285 dropped it) and `fps` wins over `tbr`.
+        let stderr = "Input #0, mov, from 'clip.mp4':\n\
+              Duration: 00:00:01.00, start: 0, bitrate: 1 kb/s\n\
+              Stream #0:0: Video: h264 (High), yuv420p, 1920x1080 [SAR 1:1 DAR 16:9], 30000/1001 fps, 25 tbr, 90k tbn\n";
+        let probe = parse_ffmpeg_probe(stderr);
+        let fps = probe.frame_rate.expect("fraction fps");
+        assert!((fps - 30000.0 / 1001.0).abs() < 1e-9, "frame rate was {fps}");
+
+        // An unusable `fps` token (ffprobe-style `0/0`) falls back to
+        // `tbr`, exactly as a `0 fps` token did before T1285.
+        let stderr = "Input #0, mov, from 'clip.mp4':\n\
+              Duration: 00:00:01.00, start: 0, bitrate: 1 kb/s\n\
+              Stream #0:0: Video: h264 (High), yuv420p, 1920x1080 [SAR 1:1 DAR 16:9], 0/0 fps, 25 tbr, 90k tbn\n";
+        let probe = parse_ffmpeg_probe(stderr);
+        assert_eq!(probe.frame_rate, Some(25.0));
+
+        // Over-cap rates are dropped by the (0, 1000] gate; the
+        // stream still counts as video, just with no frame rate.
+        for rate in ["2000 fps", "inf fps"] {
+            let stderr = format!(
+                "Input #0, mov, from 'clip.mp4':\n\
+                 Duration: 00:00:01.00, start: 0, bitrate: 1 kb/s\n\
+                 Stream #0:0: Video: h264 (High), yuv420p, 1920x1080 \
+                 [SAR 1:1 DAR 16:9], {rate}, 90k tbn\n"
+            );
+            let probe = parse_ffmpeg_probe(&stderr);
+            assert!(probe.has_video, "{rate}");
+            assert_eq!(probe.frame_rate, None, "{rate}");
+        }
     }
 }

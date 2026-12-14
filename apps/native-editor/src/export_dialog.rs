@@ -126,6 +126,90 @@ pub fn progress_fraction(frame: Option<u64>, total_frames: u64) -> Option<f32> {
     Some(frame.min(total_frames) as f32 / total_frames as f32)
 }
 
+/// Audio bitrate (kbit/s) assumed for the size estimate when
+/// [`ExportSettings::audio_bitrate_kbps`] is `0`: `0` omits `-b:a` and
+/// lets ffmpeg pick its AAC default, and `192` is the audio bitrate of
+/// [`ExportSettings::default`] (inherited by every export preset), so
+/// it is the documented stand-in for that default.
+const ESTIMATED_DEFAULT_AUDIO_BITRATE_KBPS: u32 = 192;
+
+/// Estimated video bitrate of an export, in Mbit/s: the settings'
+/// explicit [`ExportSettings::video_bitrate_kbps`] field converted
+/// directly (`kbps / 1000`, matching ffmpeg's `-b:v <n>k` kbit/s).
+///
+/// [`ExportSettings`] carries no quality/resolution enum to consult --
+/// presets are already resolved into the kbps field -- so no lookup
+/// table is involved and the result is independent of width, height,
+/// fps, and format. A (encoder-invalid) `0` field yields `0.0`.
+pub fn estimate_video_bitrate_mbps(settings: &ExportSettings) -> f64 {
+    settings.video_bitrate_kbps as f64 / 1000.0
+}
+
+/// Estimated output size in bytes for `duration_sec` seconds at the
+/// settings' bitrates: `(video_bps + audio_bps) * duration_sec / 8`,
+/// rounded to the nearest byte (half away from zero, via `f64::round`).
+///
+/// `video_bps` is [`ExportSettings::video_bitrate_kbps`] and
+/// `audio_bps` is [`ExportSettings::audio_bitrate_kbps`], each scaled
+/// from kbit/s by 1000 -- except that an audio field of `0` (ffmpeg's
+/// AAC default, `-b:a` omitted) is estimated at
+/// [`ESTIMATED_DEFAULT_AUDIO_BITRATE_KBPS`] (192 kbit/s). Container
+/// overhead is ignored, so this is a payload estimate, not a promise
+/// about the exact muxed file size.
+///
+/// An invalid duration (non-finite or `<= 0.0`) yields `0`; an absurd
+/// finite product saturates at `u64::MAX` via the float-to-int cast.
+/// [`ExportDialogState`] stores no duration/timeline length: callers
+/// that know the timeline duration pass it here directly, while the
+/// dialog's own `ui` derives `total_frames / fps` for its
+/// "Estimated size" label.
+pub fn estimate_output_bytes(settings: &ExportSettings, duration_sec: f64) -> u64 {
+    if !duration_sec.is_finite() || duration_sec <= 0.0 {
+        return 0;
+    }
+    let video_bps = settings.video_bitrate_kbps as f64 * 1000.0;
+    let audio_bitrate_kbps = if settings.audio_bitrate_kbps == 0 {
+        ESTIMATED_DEFAULT_AUDIO_BITRATE_KBPS
+    } else {
+        settings.audio_bitrate_kbps
+    };
+    let audio_bps = audio_bitrate_kbps as f64 * 1000.0;
+    ((video_bps + audio_bps) * duration_sec / 8.0).round() as u64
+}
+
+/// Human-readable byte size: exact bytes below 1 KiB (`"512 B"`),
+/// otherwise the largest binary unit (1024-based, as in
+/// `render_cache_panel::format_bytes`) that keeps the value >= 1,
+/// shown with one decimal trimmed of a trailing `.0` (`"1.2 GB"`,
+/// `"345 MB"`, `"12 KB"`, `"1.5 KB"`). A value that rounds up to
+/// `1024.0` of its unit is promoted to the next one (`"1 MB"`, not
+/// `"1024 KB"`); the largest unit is EB, so `u64::MAX` renders in EB.
+pub fn format_bytes_human(bytes: u64) -> String {
+    const UNITS: [&str; 7] = ["B", "KB", "MB", "GB", "TB", "PB", "EB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64;
+    let mut unit = 0usize;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    // One-decimal rounding can push e.g. 1023.999 KB to "1024.0 KB";
+    // promote so the label stays in the largest unit keeping the
+    // *displayed* value >= 1 (and < 1024 below the cap).
+    let rounded = (value * 10.0).round() / 10.0;
+    if rounded >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    let mut text = format!("{value:.1}");
+    if let Some(trimmed) = text.strip_suffix(".0") {
+        text = trimmed.to_string();
+    }
+    format!("{text} {}", UNITS[unit])
+}
+
 /// Middle-truncate `path` for display to at most `max_len` characters,
 /// keeping both ends: a string of length `<= max_len` is returned
 /// unchanged; a longer string becomes `head + '…' + tail` with exactly
@@ -950,6 +1034,21 @@ impl ExportDialogState {
                 ui.end_row();
             });
 
+        // Estimated output size (T1295): `ExportDialogState` holds no
+        // duration/timeline-length field, so derive the duration from
+        // the `total_frames` the caller already passes for progress
+        // (`total_frames / fps`); with the frame count unknown (0) the
+        // label is omitted. Integrators that know the timeline
+        // duration directly can call `estimate_output_bytes` instead.
+        if total_frames > 0 && self.settings.fps.is_finite() && self.settings.fps > 0.0 {
+            let duration_sec = total_frames as f64 / self.settings.fps;
+            let estimated_bytes = estimate_output_bytes(&self.settings, duration_sec);
+            ui.label(format!(
+                "Estimated size: ~{}",
+                format_bytes_human(estimated_bytes)
+            ));
+        }
+
         let validation_error = settings_error(&self.settings);
         if let Some(error) = &validation_error {
             ui.colored_label(egui::Color32::LIGHT_RED, error.clone());
@@ -1093,6 +1192,110 @@ mod tests {
         assert_eq!(progress_fraction(None, 100), None);
         assert_eq!(progress_fraction(Some(1), 0), None);
         assert_eq!(progress_fraction(None, 0), None);
+    }
+
+    #[test]
+    fn estimate_video_bitrate_mbps_uses_kbps_field_directly() {
+        // The settings carry an explicit kbps field (default 5000), so
+        // the estimate is that field / 1000 -- no quality/resolution
+        // table is consulted.
+        assert_eq!(
+            estimate_video_bitrate_mbps(&ExportSettings::default()),
+            5.0
+        );
+        for (kbps, mbps) in [(15_000u32, 15.0f64), (8_000, 8.0), (50_000, 50.0)] {
+            let mut settings = ExportSettings::default();
+            settings.video_bitrate_kbps = kbps;
+            assert_eq!(estimate_video_bitrate_mbps(&settings), mbps, "{kbps} kbps");
+        }
+        let mut settings = ExportSettings::default();
+        settings.video_bitrate_kbps = 1234;
+        assert!(
+            (estimate_video_bitrate_mbps(&settings) - 1.234).abs() < 1e-12,
+            "1234 kbps -> {} Mbps",
+            estimate_video_bitrate_mbps(&settings)
+        );
+        // Resolution/fps/format do not feed the estimate.
+        settings.width = 640;
+        settings.height = 480;
+        settings.fps = 24.0;
+        settings.format = ExportFormat::Mkv;
+        assert!((estimate_video_bitrate_mbps(&settings) - 1.234).abs() < 1e-12);
+        // Zero stays zero (the encoder rejects it; the estimate does
+        // not invent a replacement bitrate).
+        settings.video_bitrate_kbps = 0;
+        assert_eq!(estimate_video_bitrate_mbps(&settings), 0.0);
+    }
+
+    #[test]
+    fn estimate_output_bytes_hand_values() {
+        // Defaults: 5000 kbps video + 192 kbps audio = 5_192_000 bps.
+        let settings = ExportSettings::default();
+        // 5_192_000 bps * 10 s / 8 = 6_490_000 B.
+        assert_eq!(estimate_output_bytes(&settings, 10.0), 6_490_000);
+        // 5_192_000 bps * 1 s / 8 = 649_000 B.
+        assert_eq!(estimate_output_bytes(&settings, 1.0), 649_000);
+
+        // Audio field 0 (ffmpeg AAC default) estimates at 192 kbps:
+        // (8_000_000 + 192_000) bps * 2 s / 8 = 2_048_000 B.
+        let mut settings = ExportSettings::default();
+        settings.video_bitrate_kbps = 8_000;
+        settings.audio_bitrate_kbps = 0;
+        assert_eq!(estimate_output_bytes(&settings, 2.0), 2_048_000);
+        assert_eq!(
+            ESTIMATED_DEFAULT_AUDIO_BITRATE_KBPS,
+            ExportSettings::default().audio_bitrate_kbps
+        );
+
+        // An explicit audio field is used verbatim:
+        // (1_000_000 + 128_000) bps * 8 s / 8 = 1_128_000 B.
+        let mut settings = ExportSettings::default();
+        settings.video_bitrate_kbps = 1000;
+        settings.audio_bitrate_kbps = 128;
+        assert_eq!(estimate_output_bytes(&settings, 8.0), 1_128_000);
+
+        // The result is rounded to the nearest byte:
+        // (1_000 + 1_000) bps * 0.003 s / 8 = 0.75 B -> 1 B.
+        let mut settings = ExportSettings::default();
+        settings.video_bitrate_kbps = 1;
+        settings.audio_bitrate_kbps = 1;
+        assert_eq!(estimate_output_bytes(&settings, 0.003), 1);
+    }
+
+    #[test]
+    fn estimate_output_bytes_rejects_invalid_durations_with_zero() {
+        let settings = ExportSettings::default();
+        for duration in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                estimate_output_bytes(&settings, duration),
+                0,
+                "duration={duration}"
+            );
+        }
+    }
+
+    #[test]
+    fn format_bytes_human_scales_binary_units_and_trims_point_zero() {
+        // Below 1 KiB: exact bytes, no unit scaling.
+        assert_eq!(format_bytes_human(0), "0 B");
+        assert_eq!(format_bytes_human(1), "1 B");
+        assert_eq!(format_bytes_human(512), "512 B");
+        assert_eq!(format_bytes_human(1023), "1023 B");
+        // One decimal, with a trailing ".0" trimmed.
+        assert_eq!(format_bytes_human(1024), "1 KB");
+        assert_eq!(format_bytes_human(1536), "1.5 KB");
+        assert_eq!(format_bytes_human(12 * 1024), "12 KB");
+        assert_eq!(format_bytes_human(1024 * 1024), "1 MB");
+        assert_eq!(format_bytes_human(345 * 1024 * 1024), "345 MB");
+        assert_eq!(format_bytes_human(1024 * 1024 * 1024), "1 GB");
+        // 1_288_490_189 B = 1.2000... GiB, displayed to one decimal.
+        assert_eq!(format_bytes_human(1_288_490_189), "1.2 GB");
+        assert_eq!(format_bytes_human(1536 * 1024 * 1024), "1.5 GB");
+        assert_eq!(format_bytes_human(1024u64.pow(4)), "1 TB");
+        // Rounding up to 1024.0 of a unit promotes to the next unit:
+        // 1024*1024 - 1 B is 1023.999... KB, displayed as 1 MB.
+        assert_eq!(format_bytes_human(1024 * 1024 - 1), "1 MB");
+        assert!(format_bytes_human(u64::MAX).ends_with(" EB"));
     }
 
     #[test]

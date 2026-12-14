@@ -91,6 +91,15 @@
 //! color::apply_white_balance(&mut frame, 3200.0, 0.0);
 //! ```
 //!
+//! White-balance panel (T1280): [`ColorPanelState`] holds the
+//! panel's `kelvin` (default 6500) and `tint` (default 0.0) alongside
+//! the preset-grading [`EffectState`] ([`render_color_panel`]'s
+//! signature is unchanged); [`render_white_balance_section`] /
+//! [`render_color_panel_with_white_balance`] render the Kelvin/Tint
+//! sliders and reset button, [`apply_white_balance_to_frame`] applies
+//! the state to preview-frame RGBA bytes, and
+//! [`reset_white_balance`] restores 6500 K / tint 0.0.
+//!
 //! 3D LUT scope (T1215): [`Lut3d`] is a CPU-sampled 3D colour lattice
 //! (preview design option D input) holding `size^3` interleaved RGB
 //! entries with red varying fastest; [`Lut3d::sample`] trilinearly
@@ -1401,6 +1410,119 @@ pub fn apply_white_balance(rgba: &mut [u8], kelvin: f64, tint: f32) {
     }
 }
 
+/// White-balance panel state (T1280): the kelvin/tint held by the
+/// color panel between frames.
+///
+/// The preset-grading state itself remains [`EffectState`] (see
+/// [`render_color_panel`], whose signature is unchanged); an
+/// integrator showing the white-balance controls holds one of these
+/// alongside it, renders [`render_white_balance_section`] (or the
+/// one-call [`render_color_panel_with_white_balance`]), and applies
+/// the values to preview-frame RGBA bytes with
+/// [`apply_white_balance_to_frame`]. [`Self::default`] is
+/// daylight-neutral: `kelvin` 6500 ([`WHITE_BALANCE_DEFAULT_KELVIN`])
+/// and `tint` 0.0.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ColorPanelState {
+    /// Colour temperature in kelvin, `1000.0..=40000.0` (default
+    /// 6500.0 daylight; see [`WHITE_BALANCE_DEFAULT_KELVIN`]).
+    pub kelvin: f64,
+    /// Green/magenta tint, `-1.0..=1.0` (default 0.0 neutral; see
+    /// [`kelvin_to_rgb_gains`] for the exact model).
+    pub tint: f32,
+}
+
+impl Default for ColorPanelState {
+    fn default() -> Self {
+        Self {
+            kelvin: WHITE_BALANCE_DEFAULT_KELVIN,
+            tint: 0.0,
+        }
+    }
+}
+
+impl ColorPanelState {
+    /// Create a daylight-neutral state (same as [`Self::default`]).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Clamp every numeric field into its valid range in place:
+    /// finite `kelvin` clamps to `1000.0..=40000.0`, non-finite
+    /// `kelvin` falls back to 6500 K; finite `tint` clamps to
+    /// `-1.0..=1.0`, non-finite `tint` to 0.0 (the same sanitization
+    /// as [`kelvin_to_rgb_gains`]).
+    pub fn sanitize(&mut self) {
+        self.kelvin = sanitize_white_balance_kelvin(self.kelvin);
+        self.tint = sanitize_white_balance_tint(self.tint);
+    }
+
+    /// Restore daylight-neutral defaults (6500 K, tint 0.0); see
+    /// [`reset_white_balance`].
+    pub fn reset(&mut self) {
+        reset_white_balance(self);
+    }
+}
+
+/// Restores `state` to daylight-neutral white balance (kelvin 6500,
+/// tint 0.0) in place. Pure: no rendering.
+pub fn reset_white_balance(state: &mut ColorPanelState) {
+    state.kelvin = WHITE_BALANCE_DEFAULT_KELVIN;
+    state.tint = 0.0;
+}
+
+/// Applies `state`'s white balance to packed RGBA bytes in place
+/// (stride 4, byte order R, G, B, A; alpha untouched, trailing
+/// incomplete pixel untouched) by delegating to
+/// [`apply_white_balance`] with `state.kelvin`/`state.tint` — the
+/// panel-to-preview apply hook. Out-of-range or non-finite field
+/// values sanitize exactly as in [`kelvin_to_rgb_gains`].
+pub fn apply_white_balance_to_frame(state: &ColorPanelState, rgba: &mut [u8]) {
+    apply_white_balance(rgba, state.kelvin, state.tint);
+}
+
+/// The white-balance section for the color panel layout: a Kelvin
+/// slider (`1000..=40000` K, step 100), a Tint slider (`-1..=1`), and
+/// a "Reset white balance" button restoring 6500 K / tint 0.0 (see
+/// [`reset_white_balance`]). Fields are sanitized after the controls,
+/// as in the effects panel. Call it inside the same panel as
+/// [`render_color_panel`] (or use
+/// [`render_color_panel_with_white_balance`]), and apply the result
+/// to preview-frame bytes with [`apply_white_balance_to_frame`].
+pub fn render_white_balance_section(ui: &mut Ui, state: &mut ColorPanelState) {
+    ui.label("White Balance");
+    ui.add(
+        egui::Slider::new(&mut state.kelvin, 1000.0..=40000.0)
+            .step_by(100.0)
+            .suffix("K")
+            .text("Kelvin")
+            .clamping(egui::SliderClamping::Always),
+    );
+    ui.add(
+        egui::Slider::new(&mut state.tint, -1.0..=1.0)
+            .text("Tint")
+            .clamping(egui::SliderClamping::Always),
+    );
+    if ui.button("Reset white balance").clicked() {
+        reset_white_balance(state);
+    }
+    state.sanitize();
+}
+
+/// [`render_color_panel`] plus the [`render_white_balance_section`]
+/// below it, in one call. Convenience wrapper for integrators holding
+/// both the preset-grading [`EffectState`] and the white-balance
+/// [`ColorPanelState`]; the original panel signature is unchanged.
+pub fn render_color_panel_with_white_balance(
+    ui: &mut Ui,
+    effects: &mut EffectState,
+    white_balance: &mut ColorPanelState,
+) {
+    render_color_panel(ui, effects);
+    ui.add_space(4.0);
+    render_white_balance_section(ui, white_balance);
+}
+
 // --- 3D LUT scope ----------------------------------------------------------
 
 /// Smallest lattice side accepted by [`Lut3d::new`] /
@@ -2567,6 +2689,140 @@ mod tests {
         let mut empty: [u8; 0] = [];
         apply_white_balance(&mut empty, 3200.0, 1.0);
         assert!(empty.is_empty());
+    }
+
+    // --- white-balance panel state (T1280) ---------------------------------
+
+    #[test]
+    fn white_balance_panel_state_defaults_and_new_are_daylight_neutral() {
+        let default = ColorPanelState::default();
+        assert_eq!(default.kelvin, 6500.0);
+        assert_eq!(default.kelvin, WHITE_BALANCE_DEFAULT_KELVIN);
+        assert_eq!(default.tint, 0.0);
+        assert_eq!(ColorPanelState::new(), default);
+        // Struct-update syntax over Default keeps the neutral fields.
+        let warm = ColorPanelState {
+            kelvin: 3200.0,
+            ..ColorPanelState::default()
+        };
+        assert_eq!(warm.kelvin, 3200.0);
+        assert_eq!(warm.tint, 0.0);
+    }
+
+    #[test]
+    fn white_balance_reset_restores_daylight_defaults() {
+        let mut state = ColorPanelState {
+            kelvin: 3200.0,
+            tint: -0.75,
+        };
+        reset_white_balance(&mut state);
+        assert_eq!(state.kelvin, 6500.0);
+        assert_eq!(state.tint, 0.0);
+        assert_eq!(state, ColorPanelState::default());
+
+        // Method form agrees, and resetting a neutral state is a no-op.
+        let mut state = ColorPanelState {
+            kelvin: 9000.0,
+            tint: 1.0,
+        };
+        state.reset();
+        assert_eq!(state, ColorPanelState::default());
+        reset_white_balance(&mut state);
+        assert_eq!(state, ColorPanelState::default());
+    }
+
+    #[test]
+    fn white_balance_panel_state_sanitize_clamps_and_neutralizes() {
+        let mut state = ColorPanelState {
+            kelvin: 500.0,
+            tint: 2.0,
+        };
+        state.sanitize();
+        assert_eq!(state.kelvin, WHITE_BALANCE_MIN_KELVIN);
+        assert_eq!(state.tint, 1.0);
+
+        let mut state = ColorPanelState {
+            kelvin: 1.0e9,
+            tint: -5.0,
+        };
+        state.sanitize();
+        assert_eq!(state.kelvin, WHITE_BALANCE_MAX_KELVIN);
+        assert_eq!(state.tint, -1.0);
+
+        // Non-finite fields fall back to the daylight-neutral defaults.
+        for (kelvin, tint) in [
+            (f64::NAN, f32::NAN),
+            (f64::INFINITY, f32::INFINITY),
+            (f64::NEG_INFINITY, f32::NEG_INFINITY),
+        ] {
+            let mut state = ColorPanelState { kelvin, tint };
+            state.sanitize();
+            assert_eq!(state, ColorPanelState::default(), "{kelvin}/{tint}");
+        }
+    }
+
+    #[test]
+    fn apply_white_balance_to_frame_delegates_to_apply_white_balance() {
+        // Golden values from the apply_white_balance tests above.
+        let warm = ColorPanelState {
+            kelvin: 3200.0,
+            tint: 0.0,
+        };
+        let mut frame = [128_u8, 128, 128, 255];
+        apply_white_balance_to_frame(&warm, &mut frame);
+        assert_eq!(frame, [178, 128, 86, 255]);
+
+        let magenta = ColorPanelState {
+            kelvin: 6500.0,
+            tint: 1.0,
+        };
+        let mut frame = [128_u8, 128, 128, 255];
+        apply_white_balance_to_frame(&magenta, &mut frame);
+        assert_eq!(frame, [128, 96, 126, 255]);
+
+        // The default (daylight-neutral) state is identity-ish.
+        let mut frame = [128_u8, 128, 128, 255];
+        apply_white_balance_to_frame(&ColorPanelState::default(), &mut frame);
+        assert_eq!(frame, [128, 128, 126, 255]);
+
+        // Delegation agrees byte-for-byte with the direct fn on a
+        // multi-pixel buffer (alpha and trailing partial pixel kept).
+        let state = ColorPanelState {
+            kelvin: 9000.0,
+            tint: -0.5,
+        };
+        let source: [u8; 11] = [10, 20, 30, 40, 250, 240, 230, 220, 7, 8, 9];
+        let mut via_state = source;
+        let mut via_fn = source;
+        apply_white_balance_to_frame(&state, &mut via_state);
+        apply_white_balance(&mut via_fn, state.kelvin, state.tint);
+        assert_eq!(via_state, via_fn);
+        assert_eq!(via_state[3], 40);
+        assert_eq!(via_state[7], 220);
+        assert_eq!(&via_state[8..], &source[8..]);
+    }
+
+    #[test]
+    fn white_balance_section_render_smoke_leaves_in_range_state_unchanged() {
+        let ctx = egui::Context::default();
+        let mut wb = ColorPanelState::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_white_balance_section(ui, &mut wb);
+            });
+        });
+        assert_eq!(wb, ColorPanelState::default());
+
+        // The combined panel wrapper renders the preset grid and the
+        // white-balance section; without input neither state mutates.
+        let mut effects = EffectState::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_color_panel_with_white_balance(ui, &mut effects, &mut wb);
+            });
+        });
+        assert_eq!(wb, ColorPanelState::default());
+        assert_eq!(effects, EffectState::default());
     }
 
     // --- 3D LUT ------------------------------------------------------------

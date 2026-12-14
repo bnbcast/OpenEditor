@@ -1146,9 +1146,9 @@ pub fn read_project_lock(lock_path: &Path) -> Option<ProjectLockInfo> {
 ///     create exactly once. Losing that race to a third instance
 ///     reports `HeldBy` the new holder (or `Io` contention when the
 ///     new file is unreadable at that instant).
-///   * unreadable/corrupt ( [`read_project_lock`] is `None`): the
+///   * unreadable/corrupt ([`read_project_lock`] is `None`): the
 ///     file's mtime decides, per design §3.1's unreadable rule. Age
-///     `> [`PROJECT_LOCK_STALE_S`]` by mtime -> stale, same
+///     by mtime over [`PROJECT_LOCK_STALE_S`] -> stale, same
 ///     remove + retry-once takeover. Age `<= 120` (future mtimes
 ///     included) -> `Err(HeldBy(synthetic))` with `pid == 0`, empty
 ///     `hostname`/`app_version`, and `started_at_unix ==
@@ -2715,4 +2715,273 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
- 
+    // --- project lock (T1221; PROJECT-LOCK-DESIGN.md §§2-3) ---
+
+    fn lock_test_info(pid: u32, started_at_unix: i64, heartbeat_unix: i64) -> ProjectLockInfo {
+        ProjectLockInfo {
+            pid,
+            hostname: "test-host".to_string(),
+            started_at_unix,
+            app_version: "0.0.0-test".to_string(),
+            heartbeat_unix,
+        }
+    }
+
+    fn lock_now_unix() -> i64 {
+        i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn lock_path_for_is_dot_basename_lock_sibling() {
+        // Design §2.1 option B (desktop parity): `.` + FULL basename +
+        // `.lock` — never a `.oreel.lock` visible spelling, and never
+        // the file stem (so `movie.oreel`/`movie.json` cannot collide).
+        let dir = Path::new("some").join("dir");
+        assert_eq!(
+            lock_path_for(&dir.join("movie.oreel")),
+            dir.join(".movie.oreel.lock")
+        );
+        assert_eq!(
+            lock_path_for(&dir.join("w5.openreel.json")),
+            dir.join(".w5.openreel.json.lock")
+        );
+        assert_eq!(lock_path_for(&dir.join("movie")), dir.join(".movie.lock"));
+        assert_eq!(
+            lock_path_for(Path::new("movie.oreel")),
+            PathBuf::from(".movie.oreel.lock")
+        );
+    }
+
+    #[test]
+    fn lock_is_stale_boundary_future_and_extremes() {
+        let info = lock_test_info(111, 900, 1000);
+        assert!(!lock_is_stale(&info, 1000));
+        // Exactly PROJECT_LOCK_STALE_S old is still held; one more
+        // second is stale (design §9 boundary).
+        assert!(!lock_is_stale(&info, 1000 + PROJECT_LOCK_STALE_S));
+        assert!(lock_is_stale(&info, 1000 + PROJECT_LOCK_STALE_S + 1));
+        // Future heartbeats are never stale (age saturates to 0;
+        // design §3.1) — however far in the future.
+        assert!(!lock_is_stale(&info, 999));
+        assert!(!lock_is_stale(&info, 0));
+        assert!(!lock_is_stale(&info, 1000 - 10_000));
+        // Extremes saturate instead of wrapping/panicking.
+        assert!(!lock_is_stale(&lock_test_info(111, 0, i64::MAX), 0));
+        assert!(lock_is_stale(&lock_test_info(111, 0, i64::MIN), 0));
+    }
+
+    #[test]
+    fn acquire_read_refresh_and_release_round_trip() {
+        let dir = temp_test_dir("t1221-lock-roundtrip");
+        let project = dir.join("movie.oreel");
+        let started = 1_700_000_000;
+        let info = lock_test_info(111, started, started);
+
+        // First acquire wins exclusively and writes `info` as-is.
+        let lock_path = try_acquire_project_lock(&project, &info, started).unwrap();
+        assert_eq!(lock_path, lock_path_for(&project));
+        assert!(lock_path.exists());
+        assert_eq!(read_project_lock(&lock_path), Some(info.clone()));
+
+        // Stateless core: re-acquiring with the same `info` while the
+        // heartbeat is fresh reports HeldBy(own info), not Ok.
+        assert_eq!(
+            try_acquire_project_lock(&project, &info, started),
+            Err(LockAcquireError::HeldBy(info.clone()))
+        );
+
+        // Refresh (heartbeat beat) rewrites the heartbeat only.
+        let mut refreshed = info.clone();
+        refreshed.heartbeat_unix = started + 30;
+        assert!(refresh_project_lock(&lock_path, &refreshed));
+        assert_eq!(read_project_lock(&lock_path), Some(refreshed.clone()));
+
+        // Releases keyed on the wrong pid or started_at_unix refuse
+        // and leave the lock in place (never delete a successor's).
+        assert!(!release_project_lock(&lock_path, 999, started));
+        assert!(!release_project_lock(&lock_path, 111, started + 1));
+        assert_eq!(read_project_lock(&lock_path), Some(refreshed));
+
+        // Correct (pid, started) releases; a second release is a no-op.
+        assert!(release_project_lock(&lock_path, 111, started));
+        assert!(!lock_path.exists());
+        assert_eq!(read_project_lock(&lock_path), None);
+        assert!(!release_project_lock(&lock_path, 111, started));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn acquire_held_conflict_reports_existing_holder_untouched() {
+        let dir = temp_test_dir("t1221-lock-held");
+        let project = dir.join("movie.oreel");
+        let t0 = 1_700_000_000;
+        let holder = lock_test_info(111, t0, t0);
+        let lock_path = try_acquire_project_lock(&project, &holder, t0).unwrap();
+
+        // A second instance (different pid/started) 10 s later, well
+        // within the stale window: HeldBy with the holder's exact
+        // info, and the file still names the holder.
+        let contender = lock_test_info(222, t0 + 10, t0 + 10);
+        assert_eq!(
+            try_acquire_project_lock(&project, &contender, t0 + 10),
+            Err(LockAcquireError::HeldBy(holder.clone()))
+        );
+        assert_eq!(read_project_lock(&lock_path), Some(holder));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn acquire_stale_takeover_at_boundary_with_injected_now() {
+        let dir = temp_test_dir("t1221-lock-stale-takeover");
+        let project = dir.join("movie.oreel");
+        let t0 = 1_700_000_000;
+        let holder = lock_test_info(111, t0, t0);
+        let lock_path = try_acquire_project_lock(&project, &holder, t0).unwrap();
+
+        let contender = lock_test_info(222, t0 + 121, t0 + 121);
+        // At exactly +120 s the holder is still fresh: held.
+        assert_eq!(
+            try_acquire_project_lock(&project, &contender, t0 + PROJECT_LOCK_STALE_S),
+            Err(LockAcquireError::HeldBy(holder))
+        );
+        // At +121 s the heartbeat is stale: takeover removes the old
+        // lock and the contender's body is what remains on disk.
+        assert_eq!(
+            try_acquire_project_lock(&project, &contender, t0 + 121).unwrap(),
+            lock_path
+        );
+        assert_eq!(read_project_lock(&lock_path), Some(contender));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refresh_mismatch_missing_and_corrupt_leave_file_untouched() {
+        let dir = temp_test_dir("t1221-lock-refresh-guard");
+        let project = dir.join("movie.oreel");
+        let started = 1_700_000_000;
+        let info = lock_test_info(111, started, started);
+        let lock_path = try_acquire_project_lock(&project, &info, started).unwrap();
+        let bytes_before = fs::read(&lock_path).unwrap();
+
+        // Wrong pid, then wrong started_at_unix: refused, byte-identical.
+        assert!(!refresh_project_lock(
+            &lock_path,
+            &lock_test_info(222, started, started + 30)
+        ));
+        assert!(!refresh_project_lock(
+            &lock_path,
+            &lock_test_info(111, started + 1, started + 30)
+        ));
+        assert_eq!(fs::read(&lock_path).unwrap(), bytes_before);
+
+        // Missing lock file: refused, and not recreated.
+        let missing_lock = lock_path_for(&dir.join("missing.oreel"));
+        assert!(!refresh_project_lock(&missing_lock, &info));
+        assert!(!missing_lock.exists());
+
+        // Corrupt lock file: refused, garbage untouched.
+        let corrupt_lock = lock_path_for(&dir.join("corrupt.oreel"));
+        fs::write(&corrupt_lock, b"not a lock").unwrap();
+        assert!(!refresh_project_lock(&corrupt_lock, &info));
+        assert_eq!(fs::read(&corrupt_lock).unwrap(), b"not a lock".to_vec());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_lock_reads_none_young_is_held_old_is_taken_over() {
+        // Defined corrupt policy (design §3.1 unreadable rule):
+        // `read_project_lock` is None; acquire then applies the
+        // 120 s threshold to the lock file's MTIME — young (or
+        // future mtime) is HeldBy a synthetic pid-0 holder, file
+        // untouched; older than 120 s by mtime is stale and is
+        // taken over. The injected `now` makes the old branch
+        // testable without backdating mtimes (std cannot).
+        let dir = temp_test_dir("t1221-lock-corrupt");
+        let project = dir.join("movie.oreel");
+        let lock_path = lock_path_for(&project);
+        fs::write(&lock_path, b"not json at all {{{").unwrap();
+        assert_eq!(read_project_lock(&lock_path), None);
+
+        let wall_now = lock_now_unix();
+        let contender = lock_test_info(222, wall_now, wall_now);
+
+        // Young corrupt lock: synthetic-held, garbage untouched.
+        match try_acquire_project_lock(&project, &contender, wall_now) {
+            Err(LockAcquireError::HeldBy(holder)) => {
+                assert_eq!(holder.pid, 0);
+                assert!(holder.hostname.is_empty());
+                assert!(holder.app_version.is_empty());
+            }
+            other => panic!("young corrupt lock must be synthetic-held, got: {other:?}"),
+        }
+        assert_eq!(
+            fs::read_to_string(&lock_path).unwrap(),
+            "not json at all {{{"
+        );
+
+        // Same corrupt file, `now` past the mtime threshold: stale
+        // takeover succeeds and our body replaces the garbage.
+        let later = wall_now + PROJECT_LOCK_STALE_S + 1;
+        assert_eq!(
+            try_acquire_project_lock(&project, &contender, later).unwrap(),
+            lock_path
+        );
+        assert_eq!(read_project_lock(&lock_path), Some(contender.clone()));
+        assert!(release_project_lock(
+            &lock_path,
+            contender.pid,
+            contender.started_at_unix
+        ));
+
+        // Empty file (heartbeat truncate window) reads None and is
+        // likewise young-held rather than stolen.
+        let empty_project = dir.join("empty.oreel");
+        let empty_lock = lock_path_for(&empty_project);
+        fs::write(&empty_lock, b"").unwrap();
+        assert_eq!(read_project_lock(&empty_lock), None);
+        assert!(matches!(
+            try_acquire_project_lock(&empty_project, &contender, lock_now_unix()),
+            Err(LockAcquireError::HeldBy(holder)) if holder.pid == 0
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn acquire_directory_lock_path_and_missing_parent_are_io_errors() {
+        let dir = temp_test_dir("t1221-lock-io");
+        let info = lock_test_info(111, 1_700_000_000, 1_700_000_000);
+
+        // Lock path occupied by a directory: Io, never a panic, and
+        // the directory is left alone.
+        let blocked_project = dir.join("blocked.oreel");
+        let blocked_lock = lock_path_for(&blocked_project);
+        fs::create_dir(&blocked_lock).unwrap();
+        assert!(matches!(
+            try_acquire_project_lock(&blocked_project, &info, lock_now_unix()),
+            Err(LockAcquireError::Io(_))
+        ));
+        assert!(blocked_lock.is_dir());
+
+        // Missing parent directory: Io (acquire creates no
+        // directories), and nothing is created.
+        let missing_project = dir.join("no-such-dir").join("movie.oreel");
+        assert!(matches!(
+            try_acquire_project_lock(&missing_project, &info, lock_now_unix()),
+            Err(LockAcquireError::Io(_))
+        ));
+        assert!(!lock_path_for(&missing_project).exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

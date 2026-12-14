@@ -1163,7 +1163,8 @@ struct WebSocketInner {
 ///   [`ws_url_for_room`]).
 /// * A valid `ws://` URL spawns the worker and returns `Ok(())`
 ///   immediately; the handshake happens in the worker.
-///   [`Self::is_connected`] is `false` until `welcome` arrives.
+///   [`CollabTransport::is_connected`] is `false` until `welcome`
+///   arrives.
 ///   Handshake/network failures surface asynchronously as
 ///   [`CollabEvent::Error`] carrying the HTTP status or IO text
 ///   (e.g. `collaboration handshake failed (HTTP 403 ...)`) and
@@ -2005,7 +2006,7 @@ impl CollabSession {
     /// on a loopback-backed session -- one built via
     /// [`Self::loopback_session`], [`Self::loopback`], or
     /// `Self::from_transport(loopback_pair(..))`. On the
-    /// [`WebSocketTransport`] stub (e.g. [`Self::websocket_stub`]
+    /// [`WebSocketStub`] stub (e.g. [`Self::websocket_stub`]
     /// / `default()`) it fails honestly with
     /// [`CollabError::NotConfigured`] and mirrors that into the
     /// state exactly like [`Self::connect`]; use
@@ -2207,7 +2208,7 @@ impl CollabSession {
 }
 
 impl Default for CollabSession {
-    /// The [`WebSocketTransport`] stub session: connects fail with
+    /// The [`WebSocketStub`] stub session: connects fail with
     /// [`CollabError::NotConfigured`] until a real transport is
     /// wired in.
     fn default() -> Self {
@@ -2231,11 +2232,11 @@ impl fmt::Debug for CollabSession {
 // WebSocket wire protocol (T922 Phase P0): pure protocol layer
 // ---------------------------------------------------------------------------
 //
-// No sockets and no new dependencies (serde_json is already a crate
-// dependency): this is the test-locked pure-logic phase of the design
-// in `ci-logs/COLLAB-PROTOCOL-DESIGN.md` (§§3-5, P0 in §12). A future
-// blocking-tungstenite transport can sit underneath
-// [`CollabSession`] and drive exactly these functions.
+// Pure logic only in this section (serde_json is already a crate
+// dependency): the test-locked protocol layer of the design in
+// `ci-logs/COLLAB-PROTOCOL-DESIGN.md` (§§3-5, P0 in §12). The P1
+// blocking-tungstenite [`WebSocketTransport`] above sits underneath
+// [`CollabSession`] and drives exactly these functions.
 //
 // Outbound frames mirror the web `ClientMessage` union field-for-field
 // (`packages/collab/src/protocol.ts:79-86`, design §4.1):
@@ -3728,7 +3729,11 @@ mod tests {
 
     #[test]
     fn websocket_stub_connect_fails_honestly() {
-        let mut ws = WebSocketTransport::new();
+        // T922 P1 split: `WebSocketTransport` is now the real
+        // blocking transport, so the honest-stub contract formerly
+        // pinned on it is pinned on `WebSocketStub` (itself, no
+        // longer a type alias) instead. Assertions unchanged.
+        let mut ws = WebSocketStub::new();
         assert!(!ws.is_connected());
         assert_eq!(
             ws.connect("wss://collab.example.test"),
@@ -3752,13 +3757,408 @@ mod tests {
             "stub error keeps the existing cloud-not-configured text"
         );
 
-        // The alias constructs the same stub.
+        // Fresh stubs construct identically from `new()`/`default()`.
         let mut stub = WebSocketStub::new();
         assert_eq!(
             stub.connect("https://collab.example.test"),
             Err(CollabError::NotConfigured)
         );
         assert!(!stub.is_connected());
+    }
+
+    // -- real WebSocketTransport (T922 P1): loopback ws server -------------
+    //
+    // The server side is `tungstenite::accept` on a `TcpListener`
+    // bound to 127.0.0.1:0 in a spawned thread -- loopback only, no
+    // external network, and every wait is bounded by a 5s deadline.
+
+    fn ws_test_deadline() -> std::time::Instant {
+        std::time::Instant::now() + std::time::Duration::from_secs(5)
+    }
+
+    /// Poll `transport` until `ready` accepts the accumulated events
+    /// or the deadline passes; returns everything drained.
+    fn ws_poll_until<F>(transport: &mut WebSocketTransport, ready: F) -> Vec<CollabEvent>
+    where
+        F: Fn(&[CollabEvent]) -> bool,
+    {
+        let deadline = ws_test_deadline();
+        let mut events = Vec::new();
+        loop {
+            events.extend(transport.poll_events());
+            if ready(&events) || std::time::Instant::now() >= deadline {
+                return events;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// Read the next text/binary-as-utf8 frame from a test server
+    /// socket, skipping would-block ticks, or `None` at the deadline
+    /// / on a socket error.
+    fn ws_server_read_text(
+        socket: &mut tungstenite::WebSocket<std::net::TcpStream>,
+        deadline: std::time::Instant,
+    ) -> Option<String> {
+        loop {
+            match socket.read() {
+                Ok(tungstenite::Message::Text(text)) => return Some(text),
+                Ok(tungstenite::Message::Binary(bytes)) => {
+                    if let Ok(text) = String::from_utf8(bytes) {
+                        return Some(text);
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    if super::ws_err_is_would_block(&error)
+                        && std::time::Instant::now() < deadline
+                    {
+                        continue;
+                    }
+                    return None;
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                return None;
+            }
+        }
+    }
+
+    /// Bind a loopback listener and spawn a one-connection test
+    /// server running `script` against the accepted socket.
+    /// Returns the ephemeral port and the server thread handle.
+    fn spawn_ws_test_server<F>(script: F) -> (u16, std::thread::JoinHandle<()>)
+    where
+        F: FnOnce(&mut tungstenite::WebSocket<std::net::TcpStream>) + Send + 'static,
+    {
+        let listener =
+            std::net::TcpListener::bind(("127.0.0.1", 0)).expect("loopback listener binds");
+        let port = listener.local_addr().expect("listener has an addr").port();
+        let handle = std::thread::spawn(move || {
+            let Some(stream) = listener.incoming().next() else {
+                return;
+            };
+            let Ok(stream) = stream else {
+                return;
+            };
+            // Generous timeout for the handshake, then a short poll
+            // tick for the script's reads.
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let Ok(mut socket) = tungstenite::accept(stream) else {
+                return;
+            };
+            let _ = socket
+                .get_mut()
+                .set_read_timeout(Some(std::time::Duration::from_millis(200)));
+            script(&mut socket);
+        });
+        (port, handle)
+    }
+
+    #[test]
+    fn websocket_transport_hello_welcome_peers_presence_and_close() {
+        let (hello_tx, hello_rx) = std::sync::mpsc::channel::<String>();
+        let (frames_tx, frames_rx) = std::sync::mpsc::channel::<String>();
+        let (close_tx, close_rx) = std::sync::mpsc::channel::<Option<u16>>();
+        let (port, server) = spawn_ws_test_server(move |socket| {
+            let Some(hello) = ws_server_read_text(socket, ws_test_deadline()) else {
+                return;
+            };
+            let _ = hello_tx.send(hello);
+            // welcome lists Grace AND ourselves: the transport must
+            // filter its own clientId out of the diff (no self-echo).
+            let welcome = r##"{"type":"welcome","clientId":"c-native","role":"editor","seq":7,"peers":[{"clientId":"c-web","user":{"id":"u-web","name":"Grace Hopper","color":"#30a46c"},"role":"editor","presence":{"playhead":3.5,"selection":[],"sequenceId":null}},{"clientId":"c-native","user":{"id":"u-me","name":"Ada Lovelace","color":"#e5484d"},"role":"editor","presence":{"playhead":0.0,"selection":[],"sequenceId":null}}]}"##;
+            if socket
+                .send(tungstenite::Message::Text(welcome.to_string()))
+                .is_err()
+            {
+                return;
+            }
+            // Garbage and a phase-2 frame must be dropped silently
+            // -- no events, and the following peers frame still works.
+            let _ = socket.send(tungstenite::Message::Text("not json {{{".to_string()));
+            let _ = socket.send(tungstenite::Message::Text(
+                r#"{"type":"op","seq":8}"#.to_string(),
+            ));
+            let peers = r##"{"type":"peers","peers":[{"clientId":"c-web","user":{"id":"u-web","name":"Grace Hopper","color":"#30a46c"},"role":"editor","presence":{"playhead":9.0,"selection":[],"sequenceId":null}}]}"##;
+            if socket
+                .send(tungstenite::Message::Text(peers.to_string()))
+                .is_err()
+            {
+                return;
+            }
+            // Forward client frames until it disconnects.
+            let deadline = ws_test_deadline();
+            while std::time::Instant::now() < deadline {
+                match socket.read() {
+                    Ok(tungstenite::Message::Text(text)) => {
+                        if frames_tx.send(text).is_err() {
+                            return;
+                        }
+                    }
+                    Ok(tungstenite::Message::Close(frame)) => {
+                        let code = frame.map(|frame| u16::from(frame.code));
+                        let _ = close_tx.send(code);
+                        return;
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        if super::ws_err_is_would_block(&error) {
+                            continue;
+                        }
+                        return;
+                    }
+                }
+            }
+        });
+
+        let identity = CollabIdentity::new("c-native", "test-invite-key", "Ada Lovelace", "#e5484d");
+        let mut transport = WebSocketTransport::new().with_identity(identity.clone());
+        let url = format!(
+            "ws://127.0.0.1:{port}/v1/collab/rooms/r_0123456789abcdef0123456789abcdef/ws"
+        );
+        assert_eq!(transport.connect(&url), Ok(()));
+        assert_eq!(transport.attempted_url(), Some(url.as_str()));
+        // Sent before `welcome`: the worker must hold it and flush
+        // exactly one presence frame after joining.
+        transport.send_presence(&presence("Ada Lovelace", "#e5484d", 12.5));
+
+        let events = ws_poll_until(&mut transport, |events| {
+            events.iter().any(|event| {
+                matches!(event, CollabEvent::PresenceUpdated(p) if p.playhead_sec == 9.0)
+            })
+        });
+        assert_eq!(
+            events,
+            vec![
+                joined("Grace Hopper", "#30a46c"),
+                CollabEvent::PresenceUpdated(presence("Grace Hopper", "#30a46c", 3.5)),
+                CollabEvent::PresenceUpdated(presence("Grace Hopper", "#30a46c", 9.0)),
+            ],
+            "welcome join + peers move; self filtered, garbage dropped"
+        );
+        assert!(transport.is_connected(), "live after welcome");
+
+        // Hello was frame #1, with the identity fields (key in the
+        // body only) and a null lastSeq on first connect.
+        let hello = hello_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("server received hello");
+        let hello_json: serde_json::Value =
+            serde_json::from_str(&hello).expect("hello is JSON");
+        assert_eq!(hello_json["type"].as_str(), Some("hello"));
+        assert_eq!(hello_json["clientId"].as_str(), Some("c-native"));
+        assert_eq!(hello_json["name"].as_str(), Some("Ada Lovelace"));
+        assert_eq!(hello_json["color"].as_str(), Some("#e5484d"));
+        assert_eq!(hello_json["key"].as_str(), Some("test-invite-key"));
+        assert!(hello_json["lastSeq"].is_null(), "first connect: lastSeq null");
+        assert_eq!(hello, hello_frame(&identity), "exact web hello shape");
+
+        // The queued presence arrived with the exact web shape.
+        let frame = frames_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("server received presence");
+        let frame_json: serde_json::Value =
+            serde_json::from_str(&frame).expect("presence is JSON");
+        assert_eq!(frame_json["type"].as_str(), Some("presence"));
+        assert_eq!(frame_json["presence"]["playhead"].as_f64(), Some(12.5));
+        assert_eq!(
+            frame_json["presence"]["selection"].as_array().map(Vec::len),
+            Some(0)
+        );
+        assert!(frame_json["presence"]["sequenceId"].is_null());
+        assert_eq!(
+            frame,
+            presence_frame(&presence("Ada Lovelace", "#e5484d", 12.5), "c-native"),
+            "exact web presence shape (no clientId on the wire)"
+        );
+
+        // Local disconnect = close 1000, transport fully stopped.
+        transport.disconnect();
+        assert!(!transport.is_connected());
+        assert_eq!(transport.attempted_url(), None);
+        assert_eq!(transport.poll_events(), vec![]);
+        let close_code = close_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("server observed the close frame");
+        assert_eq!(close_code, Some(1000), "close 1000 \"left\" on disconnect");
+        let _ = server.join();
+    }
+
+    #[test]
+    fn websocket_transport_default_identity_hello_is_anon_unknown() {
+        let (hello_tx, hello_rx) = std::sync::mpsc::channel::<String>();
+        let (port, server) = spawn_ws_test_server(move |socket| {
+            let Some(hello) = ws_server_read_text(socket, ws_test_deadline()) else {
+                return;
+            };
+            let _ = hello_tx.send(hello);
+            // Drain until the client disconnects (or the deadline).
+            let deadline = ws_test_deadline();
+            while std::time::Instant::now() < deadline {
+                match socket.read() {
+                    Ok(tungstenite::Message::Close(_)) => return,
+                    Ok(_) => {}
+                    Err(error) => {
+                        if super::ws_err_is_would_block(&error) {
+                            continue;
+                        }
+                        return;
+                    }
+                }
+            }
+        });
+
+        // No with_identity: the hello must be the anonymous default.
+        let mut transport = WebSocketTransport::new();
+        assert_eq!(transport.identity(), None);
+        let url = format!("ws://127.0.0.1:{port}/v1/collab/rooms/r_0123/ws");
+        assert_eq!(transport.connect(&url), Ok(()));
+        let hello = hello_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("server received hello");
+        assert_eq!(hello, hello_frame(&CollabIdentity::default()));
+        let hello_json: serde_json::Value =
+            serde_json::from_str(&hello).expect("hello is JSON");
+        assert_eq!(hello_json["clientId"].as_str(), Some("anon"));
+        assert_eq!(hello_json["name"].as_str(), Some("Unknown"));
+
+        transport.disconnect();
+        let _ = server.join();
+    }
+
+    #[test]
+    fn websocket_transport_close_4403_maps_to_error_event() {
+        let (port, server) = spawn_ws_test_server(|socket| {
+            // Consume the hello, then reject like a bad invite key:
+            // close 4403 "forbidden" (design §5.5).
+            if ws_server_read_text(socket, ws_test_deadline()).is_none() {
+                return;
+            }
+            let code: tungstenite::protocol::frame::coding::CloseCode = 4403u16.into();
+            let _ = socket.send(tungstenite::Message::Close(Some(
+                tungstenite::protocol::frame::CloseFrame {
+                    code,
+                    reason: "forbidden".into(),
+                },
+            )));
+            // Drain until the client drops its socket / deadline.
+            let deadline = ws_test_deadline();
+            while std::time::Instant::now() < deadline {
+                match socket.read() {
+                    Ok(_) => {}
+                    Err(error) => {
+                        if super::ws_err_is_would_block(&error) {
+                            continue;
+                        }
+                        return;
+                    }
+                }
+            }
+        });
+
+        let mut transport = WebSocketTransport::new();
+        let url = format!("ws://127.0.0.1:{port}/v1/collab/rooms/r_0123/ws");
+        assert_eq!(transport.connect(&url), Ok(()));
+        let events = ws_poll_until(&mut transport, |events| {
+            events.iter().any(|event| {
+                matches!(event, CollabEvent::Error(m) if m.contains("4403"))
+            })
+        });
+        assert!(
+            events.iter().any(|event| {
+                matches!(event, CollabEvent::Error(m) if m.contains("forbidden"))
+            }),
+            "4403 maps to a forbidden Error event: {events:?}"
+        );
+        assert!(!transport.is_connected(), "terminal close marks disconnected");
+        transport.disconnect();
+        let _ = server.join();
+    }
+
+    #[test]
+    fn websocket_transport_connect_validation_is_synchronous_and_honest() {
+        let mut transport = WebSocketTransport::new();
+        assert_eq!(transport.identity(), None);
+        assert!(!transport.is_connected());
+
+        // Blank: NotConfigured, and the attempt clears (stub parity).
+        assert_eq!(transport.connect("  "), Err(CollabError::NotConfigured));
+        assert_eq!(transport.attempted_url(), None);
+
+        // loopback:// is LoopbackTransport-only; other schemes and a
+        // missing authority are InvalidUrl.
+        assert!(matches!(
+            transport.connect("loopback://rooms/abc"),
+            Err(CollabError::InvalidUrl(_))
+        ));
+        assert!(matches!(
+            transport.connect("ftp://127.0.0.1/some/path"),
+            Err(CollabError::InvalidUrl(_))
+        ));
+        assert!(matches!(
+            transport.connect("ws://"),
+            Err(CollabError::InvalidUrl(_))
+        ));
+
+        // Bare origin: no room configured in P1, so NotConfigured
+        // instead of inventing one.
+        assert_eq!(
+            transport.connect("ws://127.0.0.1:9"),
+            Err(CollabError::NotConfigured)
+        );
+
+        // wss:// needs the (P2) TLS feature: a synchronous Transport
+        // error naming it, for both wss:// and https:// spellings.
+        for url in [
+            "wss://127.0.0.1:9/v1/collab/rooms/r_x/ws",
+            "https://127.0.0.1:9/v1/collab/rooms/r_x/ws",
+        ] {
+            match transport.connect(url) {
+                Err(CollabError::Transport(message)) => {
+                    assert!(message.contains("wss"), "message names wss: {message}");
+                }
+                other => panic!("expected Transport error for {url}, got {other:?}"),
+            }
+        }
+
+        assert!(!transport.is_connected(), "validation failures never connect");
+        assert_eq!(
+            transport.attempted_url(),
+            Some("https://127.0.0.1:9/v1/collab/rooms/r_x/ws"),
+            "the last attempt is remembered for diagnostics"
+        );
+        // Presence before connect goes nowhere.
+        transport.send_presence(&presence("Ada Lovelace", "#e5484d", 1.0));
+        assert_eq!(transport.poll_events(), vec![]);
+        transport.disconnect();
+        assert_eq!(transport.attempted_url(), None);
+    }
+
+    #[test]
+    fn websocket_transport_refused_connect_emits_error_event() {
+        // Port 1 on loopback refuses immediately: connect() itself
+        // spawns the worker and returns Ok; the failure lands as an
+        // Error event (no auto-reconnect in P1).
+        let mut transport = WebSocketTransport::new();
+        assert_eq!(
+            transport.connect("ws://127.0.0.1:1/v1/collab/rooms/r_0123/ws"),
+            Ok(())
+        );
+        let events = ws_poll_until(&mut transport, |events| {
+            events
+                .iter()
+                .any(|event| matches!(event, CollabEvent::Error(_)))
+        });
+        assert!(
+            events.iter().any(|event| {
+                matches!(event, CollabEvent::Error(m) if m.contains("failed"))
+            }),
+            "handshake/connect failure surfaces as an Error event: {events:?}"
+        );
+        assert!(!transport.is_connected());
+        transport.disconnect();
+        assert_eq!(transport.poll_events(), vec![]);
     }
 
     #[test]

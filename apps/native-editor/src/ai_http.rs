@@ -25,11 +25,13 @@
 //!   `http://` endpoints (Ollama on `:11434`, custom local servers
 //!   like LM Studio on `:1234`) do. A `ureq`+rustls follow-up is
 //!   the designed path to real `https` (design §6).
-//! - **No chunked transfer coding.** A response with
-//!   `Transfer-Encoding: chunked` fails with
-//!   `Transport("chunked unsupported")`. Servers that reply with a
-//!   `Content-Length` (or close the connection) work; chunked
-//!   servers are a documented v1 limit.
+//! - **Chunked transfer coding is supported.** A response with
+//!   `Transfer-Encoding: chunked` (Ollama on loopback replies
+//!   this way) is accumulated until its terminating `0` chunk
+//!   and trailers, then decoded by [`decode_chunked_body`] under
+//!   the same 16 MiB cap as the other body paths. Chunk framing
+//!   is strict `CRLF` (a bare `LF` is rejected); chunk
+//!   extensions are ignored and trailers are skipped.
 //! - No redirects are followed (a 3xx is a non-2xx error, so a key
 //!   can never be steered to another host), no retries (the web's
 //!   429/5xx backoff is a later phase), and the request is a single
@@ -85,9 +87,6 @@ pub const ERROR_MESSAGE_MAX_CHARS: usize = 200;
 /// Exact honest-error message when the base URL is `https://`:
 /// std-only HTTP cannot do TLS (design §6).
 pub const HTTPS_REQUIRES_TLS_MESSAGE: &str = "https requires TLS backend (ureq follow-up)";
-
-/// Exact honest-error message for chunked responses (v1 limit).
-pub const CHUNKED_UNSUPPORTED_MESSAGE: &str = "chunked unsupported";
 
 /// Connect timeout for the TCP dial.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -391,11 +390,210 @@ pub fn parse_anthropic_response(json: &str) -> Result<String, AiError> {
 }
 
 // ---------------------------------------------------------------------------
+// Chunked transfer coding (RFC 9112 §7.1)
+// ---------------------------------------------------------------------------
+
+/// Internal result of scanning a chunk-framed prefix: either the
+/// terminating `0` chunk plus its trailer block were seen, or more
+/// bytes are needed (with the offset/reason decode reports as a
+/// truncation error at EOF).
+enum ChunkedOutcome {
+    Complete { decoded: Vec<u8> },
+    Incomplete { offset: usize, reason: String },
+}
+
+/// Find the end (index of `CR`) of the next strict-`CRLF` line at or
+/// after `start`. `Ok(None)` means the buffer ends mid-line (a
+/// trailing lone `CR` included) — the caller treats that as
+/// incomplete, not malformed. A bare `LF`, or a `CR` followed by a
+/// non-`LF` byte that is already present, is a definitive error.
+fn find_chunk_crlf(body: &[u8], start: usize) -> Result<Option<usize>, String> {
+    let mut i = start;
+    while i < body.len() {
+        match body[i] {
+            b'\r' => {
+                if i + 1 >= body.len() {
+                    return Ok(None);
+                }
+                if body[i + 1] == b'\n' {
+                    return Ok(Some(i));
+                }
+                return Err(format!(
+                    "missing CRLF in chunked body at offset {i}: CR not followed by LF"
+                ));
+            }
+            b'\n' => {
+                return Err(format!(
+                    "missing CRLF in chunked body at offset {i}: bare LF \
+                     (chunked coding requires CRLF)"
+                ));
+            }
+            _ => i += 1,
+        }
+    }
+    Ok(None)
+}
+
+/// Trim ASCII space/tab padding around a chunk-size token.
+fn trim_chunk_size_token(mut token: &[u8]) -> &[u8] {
+    while matches!(token.first(), Some(b' ' | b'\t')) {
+        token = &token[1..];
+    }
+    while matches!(token.last(), Some(b' ' | b'\t')) {
+        token = &token[..token.len() - 1];
+    }
+    token
+}
+
+/// Scan chunk framing without copying chunk data unless `collect`.
+/// Chunk-size lines are hex (extensions after `;` ignored) and all
+/// line/data terminators are strict `CRLF`. After the `0` chunk,
+/// trailer lines are skipped up to the empty line that ends them.
+fn parse_chunked_prefix(body: &[u8], collect: bool) -> Result<ChunkedOutcome, String> {
+    let mut decoded: Vec<u8> = Vec::new();
+    let mut offset: usize = 0;
+    loop {
+        let size_line_start = offset;
+        let Some(line_end) = find_chunk_crlf(body, offset)? else {
+            return Ok(ChunkedOutcome::Incomplete {
+                offset: size_line_start,
+                reason: "incomplete chunk size line".to_string(),
+            });
+        };
+        let line = &body[offset..line_end];
+        let raw_size = line.split(|&b| b == b';').next().unwrap_or(line);
+        let size_token = trim_chunk_size_token(raw_size);
+        if size_token.is_empty() || !size_token.iter().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!(
+                "invalid chunk size at offset {size_line_start}: {:?} \
+                 is not valid hexadecimal",
+                String::from_utf8_lossy(size_token)
+            ));
+        }
+        // All-hexdigit ASCII, so this conversion cannot fail on
+        // shape; only an over-large value can overflow `usize`.
+        let size_text = std::str::from_utf8(size_token).map_err(|_| {
+            format!("invalid chunk size at offset {size_line_start}: not valid UTF-8")
+        })?;
+        let size: usize = usize::from_str_radix(size_text, 16).map_err(|_| {
+            format!(
+                "invalid chunk size at offset {size_line_start}: \
+                 {size_text:?} overflows the chunk size range"
+            )
+        })?;
+        offset = line_end + 2;
+
+        if size == 0 {
+            // Optional trailer section: lines up to an empty line.
+            loop {
+                let trailer_start = offset;
+                let Some(trailer_end) = find_chunk_crlf(body, offset)? else {
+                    return Ok(ChunkedOutcome::Incomplete {
+                        offset: trailer_start,
+                        reason: "incomplete chunk trailer".to_string(),
+                    });
+                };
+                if trailer_end == trailer_start {
+                    return Ok(ChunkedOutcome::Complete { decoded });
+                }
+                offset = trailer_end + 2;
+            }
+        }
+
+        let data_start = offset;
+        let Some(data_end) = data_start.checked_add(size) else {
+            return Ok(ChunkedOutcome::Incomplete {
+                offset: data_start,
+                reason: format!("chunk data of {size} bytes not yet received"),
+            });
+        };
+        if body.len() < data_end {
+            return Ok(ChunkedOutcome::Incomplete {
+                offset: data_start,
+                reason: format!("expected {size} chunk-data bytes"),
+            });
+        }
+        // The CRLF after chunk data is mandatory and strict.
+        if body.len() == data_end {
+            return Ok(ChunkedOutcome::Incomplete {
+                offset: data_end,
+                reason: "missing CRLF after chunk data".to_string(),
+            });
+        }
+        if body[data_end] != b'\r' {
+            return Err(format!(
+                "missing CRLF after chunk data at offset {data_end}"
+            ));
+        }
+        if body.len() == data_end + 1 {
+            return Ok(ChunkedOutcome::Incomplete {
+                offset: data_end,
+                reason: "incomplete CRLF after chunk data".to_string(),
+            });
+        }
+        if body[data_end + 1] != b'\n' {
+            return Err(format!(
+                "missing CRLF after chunk data at offset {data_end}"
+            ));
+        }
+        if collect {
+            decoded.extend_from_slice(&body[data_start..data_end]);
+        }
+        offset = data_end + 2;
+    }
+}
+
+/// Decode an HTTP `chunked` transfer-coded body (RFC 9112 §7.1):
+/// hex chunk-size lines (extensions after `;` ignored), chunk
+/// data, and a terminating `0` chunk whose trailers are skipped
+/// to the end of the trailer block.
+///
+/// Framing is **strict `CRLF`**: size lines, the CRLF after each
+/// chunk's data, trailer lines, and the final empty line must
+/// all end in `\r\n` — a bare `LF` is rejected (no bare-`LF`
+/// tolerance), so a server speaking `\n`-only framing fails
+/// honestly instead of being silently mis-parsed.
+///
+/// Errors are `Err(String)` with offset context: invalid hex /
+/// overflowing chunk sizes (`invalid chunk size at offset N`),
+/// truncated input (`truncated chunked body at offset N: ...`),
+/// a missing CRLF after chunk data (`missing CRLF after chunk
+/// data at offset N`), and bare-LF framing. Bytes after the
+/// terminating trailer block are ignored. Pure: no I/O.
+pub fn decode_chunked_body(body: &[u8]) -> Result<Vec<u8>, String> {
+    match parse_chunked_prefix(body, true)? {
+        ChunkedOutcome::Complete { decoded } => Ok(decoded),
+        ChunkedOutcome::Incomplete { offset, reason } => Err(format!(
+            "truncated chunked body at offset {offset}: {reason}"
+        )),
+    }
+}
+
+/// Whether `raw` already holds a complete chunk-framed body (the
+/// terminating `0` chunk plus the empty line ending its
+/// trailers). Scans chunk sizes/framing only (no data is copied
+/// or decoded). Incomplete *and* malformed prefixes both report
+/// `false`: malformation is surfaced by [`decode_chunked_body`]
+/// once the read loop reaches EOF.
+fn chunked_complete(raw: &[u8]) -> bool {
+    matches!(
+        parse_chunked_prefix(raw, false),
+        Ok(ChunkedOutcome::Complete { .. })
+    )
+}
+
+/// Read-loop predicate: `raw` ends with a complete `0` chunk and
+/// trailer terminator. See [`chunked_complete`].
+fn is_complete_chunked(raw: &[u8]) -> bool {
+    chunked_complete(raw)
+}
+
+// ---------------------------------------------------------------------------
 // Backend
 // ---------------------------------------------------------------------------
 
 /// Phase-1 HTTP [`AiBackend`]: std-only `http://` transport (see
-/// the module docs for the `https` and chunked limitations).
+/// the module docs for the remaining `https` limitation).
 ///
 /// `api_key` is held only for this backend's lifetime — the
 /// integrator fetches it from the keychain when constructing the
@@ -705,18 +903,52 @@ impl AiBackend for HttpAiBackend {
                 .map(|(_, v)| v.as_str())
         };
 
-        // Chunked transfer coding is a documented v1 limit: most
-        // local servers send Content-Length; a chunked reply is
-        // rejected outright rather than mis-parsed.
-        if header_value("transfer-encoding")
-            .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
-        {
-            return Err(AiError::Transport(
-                CHUNKED_UNSUPPORTED_MESSAGE.to_string(),
-            ));
+        // Chunked transfer coding (Ollama replies chunked):
+        // accumulate the raw chunk-framed bytes until the
+        // terminating 0-chunk + trailers are complete (or EOF),
+        // never buffering more than the 16 MiB cap plus one byte
+        // of overshoot (mirroring the close-delimited branch
+        // below), then decode. `Transfer-Encoding: chunked`
+        // takes precedence over `Content-Length` (first match
+        // arm below); the Content-Length arm is unchanged.
+        let is_chunked = headers.iter().any(|(name, value)| {
+            name == "transfer-encoding" && value.to_ascii_lowercase().contains("chunked")
+        });
+        let mut chunked_body: Option<Vec<u8>> = None;
+        if is_chunked {
+            let mut raw: Vec<u8> = Vec::new();
+            let mut buf = [0u8; 8192];
+            loop {
+                if is_complete_chunked(&raw) {
+                    break;
+                }
+                if raw.len() > MAX_RESPONSE_BYTES {
+                    return Err(AiError::Transport(
+                        "AI HTTP response failed: response too large".to_string(),
+                    ));
+                }
+                let want = buf.len().min(MAX_RESPONSE_BYTES + 1 - raw.len());
+                let n = reader.read(&mut buf[..want]).map_err(|e| {
+                    AiError::Transport(format!("AI HTTP response failed: {e}"))
+                })?;
+                if n == 0 {
+                    break; // EOF: decode below reports truncation/malformation.
+                }
+                raw.extend_from_slice(&buf[..n]);
+            }
+            let decoded = decode_chunked_body(&raw).map_err(|e| {
+                AiError::Transport(format!("AI HTTP response failed: {e}"))
+            })?;
+            if decoded.len() > MAX_RESPONSE_BYTES {
+                return Err(AiError::Transport(
+                    "AI HTTP response failed: response too large".to_string(),
+                ));
+            }
+            chunked_body = Some(decoded);
         }
 
         let body_bytes: Vec<u8> = match header_value("content-length") {
+            _ if is_chunked => chunked_body.expect("chunked body decoded above"),
             Some(text) => {
                 let len: usize = text.parse().map_err(|_| {
                     AiError::Transport(
@@ -1079,6 +1311,123 @@ mod tests {
         }
     }
 
+    // -- chunked transfer coding (pure decoder) --------------------------------
+
+    #[test]
+    fn decode_chunked_body_single_multi_extensions_and_trailers() {
+        // Single chunk.
+        assert_eq!(
+            decode_chunked_body(b"5\r\nhello\r\n0\r\n\r\n"),
+            Ok(b"hello".to_vec())
+        );
+        // Multiple chunks, incl. an uppercase-hex multi-digit size
+        // and leading zeros in a size line.
+        assert_eq!(
+            decode_chunked_body(b"5\r\nhello\r\nA\r\n0123456789\r\n005\r\n worl\r\n1\r\nd\r\n0\r\n\r\n"),
+            Ok(b"hello0123456789 world".to_vec())
+        );
+        // Empty body is just the terminating chunk.
+        assert_eq!(decode_chunked_body(b"0\r\n\r\n"), Ok(Vec::new()));
+        // Extensions on data and terminating chunks are ignored;
+        // trailers are skipped to the final empty line.
+        assert_eq!(
+            decode_chunked_body(
+                b"5;foo=bar; x=y\r\nhello\r\n0;done=yes\r\nX-Trailer: one\r\nAnother: two\r\n\r\n"
+            ),
+            Ok(b"hello".to_vec())
+        );
+        // Chunk data is opaque: CRLF/CR/LF inside it survive.
+        assert_eq!(
+            decode_chunked_body(b"4\r\na\r\nb\r\n0\r\n\r\n"),
+            Ok(b"a\r\nb".to_vec())
+        );
+    }
+
+    #[test]
+    fn decode_chunked_body_rejects_bad_hex_truncation_and_missing_crlf() {
+        // Bad hex (first and later chunk), with offset context.
+        for (raw, offset) in [
+            (b"zz\r\nhello\r\n0\r\n\r\n".as_slice(), "offset 0"),
+            (b"\r\nhello\r\n0\r\n\r\n".as_slice(), "offset 0"),
+            (b"5\r\nhello\r\nzz\r\nx\r\n0\r\n\r\n".as_slice(), "offset 10"),
+            (b"fffffffffffffffff\r\nx\r\n0\r\n\r\n".as_slice(), "offset 0"),
+        ] {
+            match decode_chunked_body(raw) {
+                Err(message) => {
+                    assert!(message.contains("invalid chunk size"), "{message}");
+                    assert!(message.contains(offset), "{message}");
+                }
+                Ok(bytes) => panic!("expected bad-hex error for {raw:?}, got {bytes:?}"),
+            }
+        }
+        // Truncated: partial size line, partial data, data with no
+        // following CRLF, partial trailer block, and empty input.
+        for raw in [
+            b"".as_slice(),
+            b"5".as_slice(),
+            b"5\r".as_slice(),
+            b"5\r\nhel".as_slice(),
+            b"5\r\nhello".as_slice(),
+            b"5\r\nhello\r".as_slice(),
+            b"5\r\nhello\r\n0\r\n".as_slice(),
+            b"5\r\nhello\r\n0\r\nX-Trailer: y\r\n".as_slice(),
+        ] {
+            match decode_chunked_body(raw) {
+                Err(message) => {
+                    assert!(message.contains("truncated"), "{raw:?}: {message}");
+                    assert!(message.contains("offset"), "{raw:?}: {message}");
+                }
+                Ok(bytes) => panic!("expected truncation error for {raw:?}, got {bytes:?}"),
+            }
+        }
+        // Missing CRLF after chunk data (wrong bytes in either
+        // position) names the data-end offset (3 + 5 = 8).
+        for raw in [
+            b"5\r\nhelloXX0\r\n\r\n".as_slice(),
+            b"5\r\nhello\rX0\r\n\r\n".as_slice(),
+        ] {
+            match decode_chunked_body(raw) {
+                Err(message) => {
+                    assert!(message.contains("missing CRLF after chunk data"), "{message}");
+                    assert!(message.contains("offset 8"), "{message}");
+                }
+                Ok(bytes) => panic!("expected missing-CRLF error for {raw:?}, got {bytes:?}"),
+            }
+        }
+        // Strict CRLF: bare-LF framing is rejected, not tolerated.
+        match decode_chunked_body(b"5\nhello\n0\n\n") {
+            Err(message) => {
+                assert!(message.contains("bare LF"), "{message}");
+                assert!(message.contains("offset 1"), "{message}");
+            }
+            Ok(bytes) => panic!("expected bare-LF error, got {bytes:?}"),
+        }
+    }
+
+    #[test]
+    fn chunked_complete_only_at_the_terminating_crlf() {
+        // Every split point of a complete wire (sizes, data, CRLF
+        // pairs, trailers) is incomplete until the final byte.
+        let wire = b"5;ext=1\r\nhello\r\n0\r\nX-Trailer: y\r\n\r\n";
+        for end in 0..wire.len() {
+            assert!(
+                !chunked_complete(&wire[..end]),
+                "prefix {end} must be incomplete"
+            );
+            assert!(
+                !is_complete_chunked(&wire[..end]),
+                "prefix {end} must be incomplete"
+            );
+        }
+        assert!(chunked_complete(wire));
+        assert!(is_complete_chunked(wire));
+        // Empty terminating chunk, and malformed input, cases.
+        assert!(chunked_complete(b"0\r\n\r\n"));
+        assert!(!chunked_complete(b""));
+        assert!(!chunked_complete(b"zz\r\nhello\r\n0\r\n\r\n"));
+        assert!(!chunked_complete(b"5\r\nhelloXX0\r\n\r\n"));
+    }
+
     // -- backend: https rejection + prechecks ----------------------------------
 
     #[test]
@@ -1287,8 +1636,43 @@ mod tests {
     }
 
     #[test]
-    fn loopback_chunked_response_is_rejected_as_documented() {
-        let raw = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+    fn loopback_chunked_response_is_decoded_and_streams_text() {
+        // Ollama-style chunked reply: JSON split across two
+        // chunks (first with an extension), a trailer, and a
+        // mixed-case Transfer-Encoding value.
+        let body = r#"{"choices":[{"message":{"content":"ready"}}]}"#;
+        let (first, second) = body.split_at(17);
+        let raw = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: Chunked\r\nConnection: close\r\n\r\n{:x};ext=1\r\n{}\r\n{:x}\r\n{}\r\n0\r\nX-Trailer: done\r\n\r\n",
+            first.len(),
+            first,
+            second.len(),
+            second
+        );
+        let (port, server) = serve_once(raw);
+        let backend = HttpAiBackend::new(
+            format!("http://127.0.0.1:{port}/v1"),
+            "m",
+            None,
+            AiProviderKind::Compatible,
+        );
+        let mut chunks = Vec::new();
+        let result = backend.stream_reply(&[ChatMsg::user("hi")], &mut |c| chunks.push(c));
+        assert_eq!(result, Ok(()));
+        assert_eq!(
+            chunks,
+            vec![AiChunk::Text("ready".to_string()), AiChunk::Done]
+        );
+        let request = server.join().expect("server thread");
+        assert!(
+            request.starts_with("POST /v1/chat/completions HTTP/1.1\r\n"),
+            "request: {request}"
+        );
+    }
+
+    #[test]
+    fn loopback_malformed_chunked_response_is_a_transport_error() {
+        let raw = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nzz\r\nhello\r\n0\r\n\r\n"
             .to_string();
         let (port, server) = serve_once(raw);
         let backend = HttpAiBackend::new(
@@ -1298,10 +1682,13 @@ mod tests {
             AiProviderKind::Compatible,
         );
         let mut chunks = Vec::new();
-        assert_eq!(
-            backend.stream_reply(&[ChatMsg::user("hi")], &mut |c| chunks.push(c)),
-            Err(AiError::Transport("chunked unsupported".to_string()))
-        );
+        match backend.stream_reply(&[ChatMsg::user("hi")], &mut |c| chunks.push(c)) {
+            Err(AiError::Transport(message)) => {
+                assert!(message.contains("invalid chunk size"), "message: {message}");
+                assert!(message.contains("offset 0"), "message: {message}");
+            }
+            other => panic!("expected chunked Transport, got {other:?}"),
+        }
         assert!(chunks.is_empty());
         let _request = server.join().expect("server thread");
     }

@@ -205,11 +205,11 @@ fn finite_sample_abs(sample: f32) -> f32 {
 /// Sanitized peak of one channel in one bucket: the maximum finite
 /// absolute sample in the bucket's floor-partition range
 /// `[bucket * n / buckets, (bucket + 1) * n / buckets)`, clamped to
-/// `0.0..=1.0` via [`clamp01`]. An empty range (possible when
+/// `0.0..=1.0` via `clamp01`. An empty range (possible when
 /// `buckets > n`) falls back to the single sample at
 /// `min(start, n - 1)`, sanitized the same way. An empty channel, or
 /// `buckets == 0`, yields `0.0`. u128 intermediates keep the products
-/// from overflowing on any target (as in [`bucket_boundary`]).
+/// from overflowing on any target (as in `bucket_boundary`).
 fn channel_bucket_peak(samples: &[f32], bucket: usize, buckets: usize) -> f32 {
     if samples.is_empty() || buckets == 0 {
         return 0.0;
@@ -238,7 +238,7 @@ fn channel_bucket_peak(samples: &[f32], bucket: usize, buckets: usize) -> f32 {
 /// yields an empty vec, and empty input yields `vec![0.0; buckets]`.
 /// A bucket's peak is the maximum absolute *finite* sample in its
 /// range (non-finite samples count as `0.0`, including `±inf`),
-/// clamped to `0.0..=1.0` via [`clamp01`].
+/// clamped to `0.0..=1.0` via `clamp01`.
 ///
 /// When `buckets > samples.len()`, some floor ranges are empty; an
 /// empty range yields the sanitized, clamped absolute value of the
@@ -1207,11 +1207,7 @@ mod tests {
         // Sanitizing and clamping apply per channel before the max:
         // left [inf -> 0, 2.0 -> 1.0], right [NaN -> 0, -0.5].
         assert_eq!(
-            peaks_from_stereo(
-                &[f32::INFINITY, 2.0],
-                &[f32::NAN, -0.5],
-                2,
-            ),
+            peaks_from_stereo(&[f32::INFINITY, 2.0], &[f32::NAN, -0.5], 2),
             vec![0.0, 1.0]
         );
     }

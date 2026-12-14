@@ -634,15 +634,38 @@ where
             while !thread_stop.load(Ordering::SeqCst) {
                 let enabled_now = thread_enabled.load(Ordering::SeqCst);
                 state.set_enabled(enabled_now);
+                // Apply a queued manual-save mark before mirroring
+                // dirty: the mark clears this poll's pending demand
+                // (and, for MarkSaved, restarts the interval), while
+                // edits queued after the mark re-dirty just below.
+                if let Some(mark) = lock_save_mark(&thread_save_mark).take() {
+                    match mark {
+                        // Never move last_saved backwards: a worker
+                        // write that raced the manual save may have
+                        // recorded a later time.
+                        WorkerSaveMark::MarkSaved(at_ms) => {
+                            state.mark_saved(at_ms.max(state.last_saved));
+                        }
+                        WorkerSaveMark::ClearPending => {
+                            state.dirty = false;
+                        }
+                    }
+                    retry_not_before_ms = 0;
+                }
                 if thread_dirty.load(Ordering::SeqCst) {
                     state.mark_dirty();
                 }
                 publish_state(&thread_shared, state);
 
                 let now_ms = system_now_ms();
-                if now_ms >= retry_not_before_ms
-                    && should_autosave_now(&state, now_ms / MS_PER_SEC, enabled_now)
-                {
+                let due = now_ms >= retry_not_before_ms
+                    && should_autosave_now(&state, now_ms / MS_PER_SEC, enabled_now);
+                // Re-check the save-mark slot at the last moment: a
+                // manual save that landed after the poll-top take
+                // suppresses this write; the next poll applies the mark.
+                let save_mark_pending =
+                    due && lock_save_mark(&thread_save_mark).is_some();
+                if due && !save_mark_pending {
                     // Clear before writing: an edit during the write
                     // re-sets the flag and is re-mirrored below/next
                     // poll instead of being cleared by this save.
@@ -658,7 +681,14 @@ where
                         Err(_) => {
                             // Keep dirty (state untouched) and restore
                             // the flag; pace the retry by interval_ms.
-                            thread_dirty.store(true, Ordering::SeqCst);
+                            // Unless a manual save landed during the
+                            // write: its queued mark supersedes this
+                            // failure. The handle clears the flag under
+                            // the slot lock, so checking under the same
+                            // lock cannot race that clear.
+                            if lock_save_mark(&thread_save_mark).is_none() {
+                                thread_dirty.store(true, Ordering::SeqCst);
+                            }
                             retry_not_before_ms =
                                 system_now_ms().saturating_add(interval_ms);
                         }
@@ -678,6 +708,7 @@ where
         stop,
         dirty,
         enabled,
+        save_mark,
         shared_state,
     }
 }
@@ -1811,5 +1842,112 @@ mod tests {
             elapsed < std::time::Duration::from_secs(2),
             "shutdown must join promptly (one 100ms poll chunk + slack), took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn worker_mark_saved_suppresses_pending_autosave_write() {
+        use std::sync::atomic::AtomicUsize;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let writer_calls = Arc::clone(&calls);
+        let handle = spawn_autosave_worker(
+            move || -> Result<(), String> {
+                writer_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            50,
+        );
+
+        assert!(!handle.needs_autosave(), "fresh worker is clean");
+        // Let clean polls pass so the worker is parked in its sleep
+        // chunk, then dirty + manual-save back to back: the queued
+        // mark must be applied before any due check writes.
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        handle.mark_dirty();
+        assert!(handle.needs_autosave(), "edit pending autosave");
+        handle.mark_saved();
+        assert!(!handle.needs_autosave(), "manual save clears the demand");
+        let snapshot = handle.state_snapshot();
+        assert!(!snapshot.dirty, "snapshot reflects the manual save");
+        assert!(
+            snapshot.last_saved > 0,
+            "save recorded at now: {snapshot:?}"
+        );
+
+        // Several poll chunks: the worker consumes the mark and must
+        // not write what was just saved manually. (If its private
+        // dirty flag survived, the never-saved sentinel would make
+        // it due immediately and this counter would move.)
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "manual save must suppress the pending autosave write"
+        );
+        assert!(!handle.state_snapshot().dirty);
+        assert!(!handle.needs_autosave());
+
+        // The worker is still alive and functional: a later edit
+        // autosaves normally (paced 1s from the manual save).
+        handle.mark_dirty();
+        assert!(handle.needs_autosave());
+        assert!(
+            wait_until(3000, || calls.load(Ordering::SeqCst) >= 1),
+            "edit after the manual save must autosave again"
+        );
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn worker_clear_pending_drops_demand_without_recording_save() {
+        use std::sync::atomic::AtomicUsize;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let writer_calls = Arc::clone(&calls);
+        let handle = spawn_autosave_worker(
+            move || -> Result<(), String> {
+                writer_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            50,
+        );
+
+        // Park in a clean sleep chunk (as above), then dirty and
+        // immediately clear the pending demand.
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        handle.mark_dirty();
+        assert!(handle.needs_autosave());
+        handle.clear_pending();
+        assert!(!handle.needs_autosave(), "clear drops the demand at once");
+        let snapshot = handle.state_snapshot();
+        assert!(!snapshot.dirty);
+        assert_eq!(
+            snapshot.last_saved, 0,
+            "clear_pending records no save (never-saved sentinel kept)"
+        );
+
+        // Worker consumption must clear its private dirty flag too:
+        // with last_saved still 0, a leftover dirty would be due
+        // immediately via the sentinel branch and would write here.
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "cleared demand must not write"
+        );
+        let snapshot = handle.state_snapshot();
+        assert!(!snapshot.dirty);
+        assert_eq!(snapshot.last_saved, 0, "still no save recorded");
+
+        // Sentinel preserved: the next edit is again due immediately.
+        handle.mark_dirty();
+        assert!(handle.needs_autosave());
+        assert!(
+            wait_until(2000, || calls.load(Ordering::SeqCst) >= 1),
+            "edit after clear_pending autosaves (immediately: never saved)"
+        );
+
+        handle.shutdown();
     }
 }

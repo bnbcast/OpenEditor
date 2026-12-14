@@ -406,9 +406,9 @@ pub fn apply_clip_move(clips: &mut Vec<Clip>, clip_id: &str, start: f64) {
 /// leaves the other stale, and `undo` applies `from_start_sec`).
 pub struct MoveClipCommand<C> {
     pub clip_id: String,
-    /// Start (seconds) before the move; applied by `undo`. Kept equal
-    /// to [`from_start_sec`](Self::from_start_sec) by every constructor
-    /// and by [`with_from_start_sec`](Self::with_from_start_sec).
+    /// Start (seconds) before the move; applied by `undo` via its
+    /// `from_start_sec` twin. Kept equal to `from_start_sec` by every
+    /// constructor and by `with_from_start_sec`.
     pub from_start: f64,
     pub to_start: f64,
     /// Start (seconds) before the move; applied by `undo`. This is the
@@ -449,15 +449,13 @@ impl<C> MoveClipCommand<C> {
 
     /// Move the clip at positional `clip_index` in `clips` from
     /// `from_start_sec` to `to_start` (seconds), using `apply`. The
-    /// index is recorded as the decimal string [`clip_id`], exactly as
+    /// index is recorded as the decimal string `clip_id`, exactly as
     /// the timeline app records it (`apply_timeline_move` in `app.rs`
     /// parses it back), so [`moved_clip_index`](Self::moved_clip_index)
     /// recovers it without any extra stored field. Argument order is
     /// `(clips, from_start_sec, to_start, clip_index, apply)` (T1251's
     /// `new_with_from(old_start, new_start, index)` sketch, with the
     /// shared handle first to match `with_apply`).
-    ///
-    /// [`clip_id`]: Self::clip_id
     pub fn new_with_from(
         clips: SharedClips<C>,
         from_start_sec: f64,
@@ -478,7 +476,7 @@ impl<C> MoveClipCommand<C> {
         self
     }
 
-    /// Positional index encoded in [`clip_id`](Self::clip_id), if it is
+    /// Positional index encoded in `clip_id`, if it is
     /// one: the timeline app records a move of clip `n` with
     /// `clip_id == n.to_string()` (see [`new_with_from`](Self::new_with_from)
     /// and `apply_timeline_move` in `app.rs`), so this agrees with that
@@ -508,11 +506,15 @@ impl<C> MoveClipCommand<C> {
 
 impl<C> Undoable for MoveClipCommand<C> {
     fn undo(&mut self) {
-        self.set_start(self.from_start);
+        self.set_start(self.from_start_sec);
     }
 
     fn redo(&mut self) {
         self.set_start(self.to_start);
+    }
+
+    fn moved_clip_index(&self) -> Option<usize> {
+        self.clip_index()
     }
 
     fn label(&self) -> &str {
@@ -522,7 +524,9 @@ impl<C> Undoable for MoveClipCommand<C> {
 
 impl MoveClipCommand<Clip> {
     /// Move clip `clip_id` in `clips` from `from_start` to `to_start`,
-    /// using [`apply_clip_move`].
+    /// using [`apply_clip_move`]. Signature unchanged by T1251:
+    /// `from_start` is recorded into both `from_start` and
+    /// `from_start_sec` (see the type docs).
     pub fn new(
         clips: SharedClips<Clip>,
         clip_id: impl Into<String>,
@@ -531,10 +535,54 @@ impl MoveClipCommand<Clip> {
     ) -> Self {
         Self::with_apply(clips, clip_id, from_start, to_start, apply_clip_move)
     }
+
+    // NOTE: no `Clip`-specialized `new_with_from` — it would duplicate
+    // the generic inherent method for `MoveClipCommand<Clip>`. Demo
+    // callers use the generic form with `apply_clip_move`, or `new`.
 }
 
 /// Convenience alias for the common demo-clip instantiation.
 pub type ClipMoveCommand = MoveClipCommand<Clip>;
+
+/// Clone the single clip at `index` from the live timeline list into
+/// the undo mirror list: `undo_clips[index] = timeline_clips[index]`
+/// (one clip deep-cloned, every other index untouched). This is the
+/// targeted replacement for a whole-vector mirror sync on panel-edit
+/// paths that touch one clip (e.g. a keyframes edit on the selected
+/// clip): the app calls it when the edit changed, instead of
+/// re-cloning the entire timeline into the mirror (T1251 /
+/// UNDO-CLONE-COST-AUDIT recommendations; PERF-FIX-PLAN Phase 4a/4d).
+///
+/// Generic over the clip type `T: Clone` (matching this module's
+/// no-concrete-clip-type design), so the timeline app's
+/// `&mut Vec<timeline::TimelineClip>` / `&[timeline::TimelineClip]`
+/// call sites need no conversion: the element type is inferred.
+///
+/// Returns `true` when the clone happened. Returns `false` — leaving
+/// both vectors completely untouched, never panicking — when `index`
+/// is out of range in *either* vector (including a shorter mirror:
+/// the caller owns the wholesale-sync fallback that re-establishes
+/// index alignment, exactly as the keyframes-window inline sync in
+/// `app.rs` did before this helper existed). The two lists must be
+/// index-aligned for the sync to be meaningful; this helper checks
+/// bounds only, not alignment of lengths beyond `index`, so a caller
+/// that knows the lists have diverged structurally should wholesale
+/// sync instead. No contiguous-range variant is provided: every
+/// current panel/move edit addresses one index, and structural edits
+/// change lengths/alignment (insert/remove), which a range sync
+/// cannot express — a range helper would be dead API (T1251 item 3,
+/// skipped deliberately).
+pub fn sync_clip_from_timeline<T: Clone>(
+    undo_clips: &mut Vec<T>,
+    timeline_clips: &[T],
+    index: usize,
+) -> bool {
+    if index >= undo_clips.len() || index >= timeline_clips.len() {
+        return false;
+    }
+    undo_clips[index] = timeline_clips[index].clone();
+    true
+}
 
 /// Trims one clip: `redo` applies `after` and `undo` applies `before`,
 /// each a `(start, duration)` pair in seconds, to the clip at
@@ -1336,6 +1384,181 @@ mod tests {
         ghost.undo();
         assert_eq!(start_of(&clips, "c1"), 0.0);
         assert_eq!(start_of(&clips, "c2"), 100.0);
+    }
+
+    #[test]
+    fn from_start_sec_roundtrip_via_new_with_from_and_builder() {
+        // Index-addressed clips (ids are the decimal indices, as the
+        // timeline app records them) for the `new_with_from` forms.
+        let clips: SharedClips<Clip> = Rc::new(RefCell::new(vec![
+            Clip::new("0", 1.0),
+            Clip::new("1", 100.0),
+        ]));
+
+        // Generic `new_with_from(clips, from, to, index, apply)`:
+        // records `from` into both fields and the index into `clip_id`.
+        let cmd = MoveClipCommand::<Clip>::new_with_from(
+            clips.clone(),
+            1.0,
+            5.0,
+            0,
+            apply_clip_move,
+        );
+        assert_eq!(cmd.from_start_sec, 1.0);
+        assert_eq!(cmd.from_start, 1.0, "alias kept equal at construction");
+        assert_eq!(cmd.moved_clip_index(), Some(0));
+
+        let mut stack = CommandStack::new();
+        stack.execute(Box::new(cmd));
+        assert_eq!(start_of(&clips, "0"), 5.0, "execute applies `to`");
+        assert!(stack.undo());
+        assert_eq!(
+            start_of(&clips, "0"),
+            1.0,
+            "undo restores `from_start_sec`"
+        );
+        assert!(stack.redo());
+        assert_eq!(start_of(&clips, "0"), 5.0);
+
+        // The generic `new_with_from` again, plus the
+        // `with_from_start_sec` builder updating both fields.
+        let mut cmd = MoveClipCommand::<Clip>::new_with_from(
+            clips.clone(),
+            5.0,
+            9.0,
+            0,
+            apply_clip_move,
+        )
+        .with_from_start_sec(2.5);
+        assert_eq!(cmd.from_start_sec, 2.5);
+        assert_eq!(cmd.from_start, 2.5, "builder updates the alias too");
+        cmd.redo();
+        assert_eq!(start_of(&clips, "0"), 9.0);
+        cmd.undo();
+        assert_eq!(start_of(&clips, "0"), 2.5, "undo applies the built `from`");
+
+        // Plain `new()` also populates `from_start_sec` from its
+        // `from_start` argument (signature unchanged).
+        let cmd = MoveClipCommand::new(clips.clone(), "1", 100.0, 42.0);
+        assert_eq!(cmd.from_start_sec, 100.0);
+        assert_eq!(cmd.from_start, 100.0);
+    }
+
+    #[test]
+    fn moved_clip_index_parses_clip_id_and_stack_peeks_dispatch() {
+        let clips = demo_clips();
+
+        // Inherent parse: decimal index ids parse, everything the
+        // timeline apply fn would reject does not.
+        assert_eq!(
+            MoveClipCommand::new(clips.clone(), "2", 0.0, 1.0).moved_clip_index(),
+            Some(2)
+        );
+        assert_eq!(
+            MoveClipCommand::new(clips.clone(), "2", 0.0, 1.0).clip_index(),
+            Some(2)
+        );
+        for bad in ["c1", "nope", "-1", "", " 1", "99999999999999999999999"] {
+            assert_eq!(
+                MoveClipCommand::new(clips.clone(), bad, 0.0, 1.0).moved_clip_index(),
+                None,
+                "clip_id {bad:?} must not parse as an index"
+            );
+        }
+
+        // Stack peeks dispatch through the trait object: read before
+        // the pop, per the peek docs.
+        let indexed: SharedClips<Clip> = Rc::new(RefCell::new(vec![
+            Clip::new("0", 0.0),
+            Clip::new("1", 10.0),
+        ]));
+        let mut stack = CommandStack::new();
+        assert_eq!(stack.peek_undo_moved_clip_index(), None);
+        assert_eq!(stack.peek_redo_moved_clip_index(), None);
+
+        stack.execute(Box::new(MoveClipCommand::new(
+            indexed.clone(),
+            "1",
+            10.0,
+            20.0,
+        )));
+        assert_eq!(stack.peek_undo_moved_clip_index(), Some(1));
+        assert_eq!(stack.peek_redo_moved_clip_index(), None);
+
+        assert!(stack.undo());
+        assert_eq!(stack.peek_undo_moved_clip_index(), None);
+        assert_eq!(stack.peek_redo_moved_clip_index(), Some(1));
+
+        assert!(stack.redo());
+        assert_eq!(stack.peek_undo_moved_clip_index(), Some(1));
+        assert_eq!(stack.peek_redo_moved_clip_index(), None);
+
+        // Non-move commands inherit the trait default `None`, so the
+        // peeks fall back to wholesale restore for them.
+        let target: SharedClips<i32> = Rc::new(RefCell::new(vec![1, 2]));
+        let mut stack = CommandStack::new();
+        stack.execute(Box::new(snapshot_command(
+            target.clone(),
+            "snap",
+            &[1, 2],
+            &[3, 4],
+        )));
+        assert_eq!(stack.peek_undo_moved_clip_index(), None);
+        assert!(stack.undo());
+        assert_eq!(stack.peek_redo_moved_clip_index(), None);
+    }
+
+    #[test]
+    fn sync_clip_from_timeline_changes_only_that_index() {
+        let timeline = vec![
+            Clip::new("a", 1.0),
+            Clip::new("b", 2.0),
+            Clip::new("c", 3.0),
+        ];
+        // Stale mirror: same ids, sentinel starts that must survive
+        // everywhere except the synced index.
+        let mut mirror = vec![
+            Clip::new("a", 91.0),
+            Clip::new("b", 92.0),
+            Clip::new("c", 93.0),
+        ];
+        let sentinel_a = mirror[0].clone();
+        let sentinel_c = mirror[2].clone();
+
+        assert!(sync_clip_from_timeline(&mut mirror, &timeline, 1));
+
+        assert_eq!(mirror[1], timeline[1], "synced index now mirrors live");
+        assert_eq!(mirror[0], sentinel_a, "index below untouched");
+        assert_eq!(mirror[2], sentinel_c, "index above untouched");
+        assert_eq!(mirror.len(), timeline.len(), "length unchanged");
+    }
+
+    #[test]
+    fn sync_clip_from_timeline_oob_is_false_and_untouched() {
+        let timeline = vec![Clip::new("a", 1.0), Clip::new("b", 2.0)];
+
+        // Index == len and far OOB, in a same-length mirror.
+        let mut mirror = vec![Clip::new("a", 9.0), Clip::new("b", 8.0)];
+        let before = mirror.clone();
+        assert!(!sync_clip_from_timeline(&mut mirror, &timeline, 2));
+        assert!(!sync_clip_from_timeline(&mut mirror, &timeline, 99));
+        assert_eq!(mirror, before, "failed sync must not mutate the mirror");
+
+        // In range for the timeline but past a shorter mirror.
+        let mut short_mirror = vec![Clip::new("a", 9.0)];
+        let before = short_mirror.clone();
+        assert!(!sync_clip_from_timeline(&mut short_mirror, &timeline, 1));
+        assert_eq!(short_mirror, before);
+
+        // In range for the mirror but past a shorter timeline.
+        let mut long_mirror = vec![
+            Clip::new("a", 9.0),
+            Clip::new("b", 8.0),
+            Clip::new("c", 7.0),
+        ];
+        let before = long_mirror.clone();
+        assert!(!sync_clip_from_timeline(&mut long_mirror, &timeline, 2));
+        assert_eq!(long_mirror, before);
     }
 
     #[test]

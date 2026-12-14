@@ -824,6 +824,107 @@ mod tests {
     }
 
     #[test]
+    fn t1226_state_from_json_invalid_completed_sanitized_without_clamping() {
+        // Only `Done` entries: dropped, leaving an empty list. Other
+        // fields are untouched.
+        let loaded = state_from_json(
+            r#"{"current":"Welcome","completed":["Done","Done"],"skip_on_startup":true}"#,
+        )
+        .expect("parses");
+        assert!(loaded.completed.is_empty());
+        assert!(loaded.skip_on_startup);
+
+        // Existing rules only: drop `Done` + dedupe (first
+        // occurrence). No clamping to `current` and no reordering:
+        // a "future" step (Shortcuts while still at Welcome) is
+        // preserved in place.
+        let loaded = state_from_json(
+            r#"{"current":"Welcome","completed":["Shortcuts","Done","Welcome","Shortcuts"]}"#,
+        )
+        .expect("parses");
+        assert_eq!(loaded.current(), Welcome);
+        assert_eq!(loaded.completed, vec![Shortcuts, Welcome]);
+
+        // Unknown step ids are not sanitized away: serde rejects
+        // them (in `completed` as in `current`).
+        assert!(state_from_json(r#"{"completed":["Bogus"]}"#).is_err());
+        assert!(state_from_json(r#"{"completed":["Welcome","Bogus"]}"#).is_err());
+    }
+
+    #[test]
+    fn t1226_direct_deserialization_sanitizes_completed_settings_path() {
+        // T1120 caveat: `settings.rs` embeds the state and reaches
+        // it via serde's derived `Deserialize` (not via
+        // `state_from_json`), and `sanitize_all` leaves it
+        // untouched — so the derive itself must sanitize.
+        let loaded: OnboardingState = serde_json::from_str(
+            r#"{"current":"Templates","completed":["Welcome","Done","Welcome","Format"],"skip_on_startup":true}"#,
+        )
+        .expect("parses");
+        assert_eq!(loaded.current(), Templates);
+        assert_eq!(loaded.completed, vec![Welcome, Format]);
+        assert!(loaded.skip_on_startup);
+        assert!(!loaded.skipped);
+
+        // Absent `completed` still defaults to empty.
+        let loaded: OnboardingState =
+            serde_json::from_str(r#"{"current":"Format"}"#).expect("parses");
+        assert!(loaded.completed.is_empty());
+    }
+
+    #[test]
+    fn t1226_sanitized_method_is_idempotent_and_leaves_valid_unchanged() {
+        let dirty = OnboardingState {
+            current: Templates,
+            completed: vec![Welcome, Done, Welcome, Format, Done],
+            skip_on_startup: true,
+            skipped: false,
+        };
+        let once = dirty.sanitized();
+        assert_eq!(once.completed, vec![Welcome, Format]);
+        // Only `completed` changed.
+        assert_eq!(once.current(), Templates);
+        assert!(once.skip_on_startup);
+        assert!(!once.skipped);
+        // Idempotent.
+        assert_eq!(once.clone().sanitized(), once);
+        assert_eq!(once.clone().sanitized().sanitized(), once);
+
+        // A valid (mid-flow) state is returned unchanged.
+        let mut valid = OnboardingState::new();
+        valid.advance();
+        valid.advance();
+        valid.set_skip_on_startup(true);
+        assert_eq!(valid.clone().sanitized(), valid);
+
+        // Fresh and genuinely-completed/skipped states too.
+        assert_eq!(OnboardingState::new().sanitized(), OnboardingState::new());
+        let mut skipped = OnboardingState::new();
+        skipped.skip();
+        assert_eq!(skipped.clone().sanitized(), skipped);
+    }
+
+    #[test]
+    fn t1226_sanitize_loaded_state_sanitizes_a_copy() {
+        let dirty = OnboardingState {
+            current: Format,
+            completed: vec![Welcome, Welcome, Done],
+            skip_on_startup: false,
+            skipped: false,
+        };
+        let cleaned = sanitize_loaded_state(&dirty);
+        assert_eq!(cleaned.completed, vec![Welcome]);
+        assert_eq!(cleaned.current(), Format);
+        // The input is not mutated (shared-reference API).
+        assert_eq!(dirty.completed, vec![Welcome, Welcome, Done]);
+
+        // Valid state passes through unchanged.
+        let mut valid = OnboardingState::new();
+        valid.advance();
+        assert_eq!(sanitize_loaded_state(&valid), valid);
+    }
+
+    #[test]
     fn save_and_load_state_roundtrip_via_project_io_in_tempdir() {
         let dir = temp_test_dir("t1010-roundtrip");
         // Nested path: save_project creates missing parents.

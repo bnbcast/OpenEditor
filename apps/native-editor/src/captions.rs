@@ -1727,6 +1727,7 @@ impl CaptionsPanelState {
         self.selected = order.iter().position(|&idx| idx == inserted_idx);
         validated_apply_order(&mut self.cues, &order);
         self.draft_text.clear();
+        self.changed = true;
         cue
     }
 
@@ -1743,6 +1744,7 @@ impl CaptionsPanelState {
             }
         };
         let removed = delete_cue(&mut self.cues, idx)?;
+        self.changed = true;
         self.selected = if self.cues.is_empty() {
             None
         } else if idx < self.cues.len() {
@@ -1758,10 +1760,14 @@ impl CaptionsPanelState {
     /// identical duplicates stay distinct); a stale out-of-bounds selection
     /// is cleared.
     pub fn sort_cues(&mut self) {
+        let before = self.cues.clone();
         let selected = self.selected.filter(|idx| *idx < self.cues.len());
         let order = sorted_order(&self.cues);
         self.selected = selected.and_then(|idx| order.iter().position(|&i| i == idx));
         validated_apply_order(&mut self.cues, &order);
+        if !same_cues(&self.cues, &before) {
+            self.changed = true;
+        }
     }
 
     /// Shift every cue by `delta_sec` (see [`shift_cues`] for the
@@ -1774,6 +1780,9 @@ impl CaptionsPanelState {
         let selected = self.selected.filter(|idx| *idx < self.cues.len());
         let shifted = shift_cues(&mut self.cues, delta_sec);
         self.selected = selected;
+        if shifted > 0 {
+            self.changed = true;
+        }
         shifted
     }
 
@@ -1791,7 +1800,11 @@ impl CaptionsPanelState {
                 return false;
             }
         };
-        shift_cues(&mut self.cues[idx..idx + 1], delta_sec) == 1
+        let shifted = shift_cues(&mut self.cues[idx..idx + 1], delta_sec) == 1;
+        if shifted {
+            self.changed = true;
+        }
+        shifted
     }
 
     /// Nudge one edge of the selected cue (see [`nudge_cue_times`]),
@@ -1807,7 +1820,11 @@ impl CaptionsPanelState {
                 return false;
             }
         };
-        nudge_cue_times(&mut self.cues[idx], edge, delta_sec)
+        let nudged = nudge_cue_times(&mut self.cues[idx], edge, delta_sec);
+        if nudged {
+            self.changed = true;
+        }
+        nudged
     }
 
     /// Split the selected cue at `playhead_sec` (see [`split_cue_at`]),
@@ -1832,6 +1849,7 @@ impl CaptionsPanelState {
             // Left half keeps the split cue's index, so the selection
             // is already clamped onto it.
             self.selected = Some(idx);
+            self.changed = true;
         }
         split
     }
@@ -1857,6 +1875,7 @@ impl CaptionsPanelState {
             // The merged cue keeps the left cue's index, so the selection
             // is already on it.
             self.selected = Some(idx);
+            self.changed = true;
         }
         merged
     }
@@ -1873,12 +1892,18 @@ impl CaptionsPanelState {
         if sanitized_trim_range(range_start, range_end).is_none() {
             return 0;
         }
+        let before = self.cues.clone();
         let selected = self.selected.filter(|idx| *idx < self.cues.len());
         let removed = trim_cues_to_range(&mut self.cues, range_start, range_end);
         self.selected = match selected {
             Some(idx) if !self.cues.is_empty() => Some(idx.min(self.cues.len() - 1)),
             _ => None,
         };
+        // A clamp-only trim removes nothing yet still changes times, so
+        // compare the snapshot rather than trusting `removed` alone.
+        if !same_cues(&self.cues, &before) {
+            self.changed = true;
+        }
         removed
     }
 

@@ -114,6 +114,102 @@ pub fn build_decode_args(spec: &DecodeSpec<'_>) -> Vec<String> {
     args
 }
 
+/// ffmpeg argv extracting the 16 kHz mono WAV Whisper consumes from
+/// `input`, writing `output` last:
+///
+/// `-hide_banner -protocol_whitelist file -i <input> -vn -ac 1 -ar 16000
+/// -c:a pcm_s16le -f wav <output>`
+///
+/// Exact order, mirroring this crate's one-shot local-file builders
+/// (`audio_probe::build_loudnorm_measure_args`): only `-hide_banner`
+/// heads the argv (the decode head's `-loglevel error -nostdin
+/// -noautorotate` are not repeated here), and `-protocol_whitelist
+/// file` immediately precedes `-i`, narrowed to local files. `-vn`
+/// drops video, `-ac 1` downmixes to mono, `-ar 16000` resamples to
+/// Whisper's 16 kHz, and `-c:a pcm_s16le -f wav` emits 16-bit PCM WAV.
+/// `output` is the final argv element. Pure argv construction: no
+/// spawn and no `-y` (the caller owns any existing-file handling).
+pub fn build_whisper_wav_args(input: &str, output: &str) -> Vec<String> {
+    build_whisper_wav_args_inner(input, output, None)
+}
+
+/// [`build_whisper_wav_args`] restricted to
+/// `[start_sec, start_sec + duration_sec)`:
+///
+/// `-hide_banner -protocol_whitelist file -ss <start_sec>
+/// [-t <duration_sec>] -i <input> -vn -ac 1 -ar 16000 -c:a pcm_s16le
+/// -f wav <output>`
+///
+/// `-ss` is an input option before `-i` (fast input seeking, as in
+/// `build_decode_args`); `-t` follows it, also before `-i`, when
+/// `duration_sec > 0`. `duration_sec == 0` means "to end of input":
+/// no `-t` is emitted. `-ss` is emitted even when `start_sec == 0`, so
+/// the seek position is explicit. Numbers are rendered by
+/// `crate::audio_probe::fmt_f64` (`{:.4}` with trailing zeros trimmed).
+///
+/// # Errors
+/// `Err` when `start_sec` or `duration_sec` is negative or non-finite
+/// (`NaN`, `±inf`); no argv is produced in that case.
+pub fn build_whisper_wav_args_for_range(
+    input: &str,
+    output: &str,
+    start_sec: f64,
+    duration_sec: f64,
+) -> Result<Vec<String>, String> {
+    if !start_sec.is_finite() || start_sec < 0.0 {
+        return Err(format!(
+            "start_sec must be finite and >= 0, got {start_sec}"
+        ));
+    }
+    if !duration_sec.is_finite() || duration_sec < 0.0 {
+        return Err(format!(
+            "duration_sec must be finite and >= 0, got {duration_sec}"
+        ));
+    }
+    Ok(build_whisper_wav_args_inner(
+        input,
+        output,
+        Some((start_sec, duration_sec)),
+    ))
+}
+
+/// Shared body of [`build_whisper_wav_args`] /
+/// [`build_whisper_wav_args_for_range`]; `range` is pre-validated by the
+/// ranged builder (`None` = whole input).
+fn build_whisper_wav_args_inner(
+    input: &str,
+    output: &str,
+    range: Option<(f64, f64)>,
+) -> Vec<String> {
+    let mut args: Vec<String> = ["-hide_banner", "-protocol_whitelist", "file"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    if let Some((start_sec, duration_sec)) = range {
+        args.push("-ss".to_string());
+        args.push(crate::audio_probe::fmt_f64(start_sec));
+        if duration_sec > 0.0 {
+            args.push("-t".to_string());
+            args.push(crate::audio_probe::fmt_f64(duration_sec));
+        }
+    }
+    args.extend([
+        "-i".to_string(),
+        input.to_string(),
+        "-vn".to_string(),
+        "-ac".to_string(),
+        "1".to_string(),
+        "-ar".to_string(),
+        "16000".to_string(),
+        "-c:a".to_string(),
+        "pcm_s16le".to_string(),
+        "-f".to_string(),
+        "wav".to_string(),
+        output.to_string(),
+    ]);
+    args
+}
+
 // ---------------------------------------------------------------------------
 // Tests (pure builder/helpers; ffmpeg itself is not spawned here). Ported
 // from media_ops.rs: `decode_args_mirror_build_decode_args_one_shot` and
@@ -177,5 +273,122 @@ mod tests {
         assert!(!j.contains("-ss"), "{j}");
         assert!(j.contains("scale=640:360:flags=fast_bilinear:in_color_matrix=bt601"), "{j}");
         assert!(j.contains("-pix_fmt rgba64le"), "{j}");
+    }
+
+    #[test]
+    fn whisper_wav_args_exact_argv() {
+        let args = build_whisper_wav_args("in.mov", "whisper.wav");
+        let expected: Vec<String> = [
+            "-hide_banner",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+            "in.mov",
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-c:a",
+            "pcm_s16le",
+            "-f",
+            "wav",
+            "whisper.wav",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(args, expected);
+        // Whitelist immediately precedes `-i`; output is last.
+        let i = args.iter().position(|a| a == "-i").unwrap();
+        assert_eq!(args[i - 2].as_str(), "-protocol_whitelist");
+        assert_eq!(args[i - 1].as_str(), "file");
+        assert_eq!(args.last().unwrap().as_str(), "whisper.wav");
+    }
+
+    #[test]
+    fn whisper_wav_args_for_range_exact_argv() {
+        let args = build_whisper_wav_args_for_range("in.mov", "whisper.wav", 1.5, 2.5).unwrap();
+        let expected: Vec<String> = [
+            "-hide_banner",
+            "-protocol_whitelist",
+            "file",
+            "-ss",
+            "1.5",
+            "-t",
+            "2.5",
+            "-i",
+            "in.mov",
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-c:a",
+            "pcm_s16le",
+            "-f",
+            "wav",
+            "whisper.wav",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(args, expected);
+        // Whitelist precedes the `-ss`/`-t` input options, which precede `-i`.
+        assert_eq!(args[1].as_str(), "-protocol_whitelist");
+        assert_eq!(args[2].as_str(), "file");
+        let ss = args.iter().position(|a| a == "-ss").unwrap();
+        let i = args.iter().position(|a| a == "-i").unwrap();
+        assert!(ss < i, "{args:?}");
+        assert_eq!(args.last().unwrap().as_str(), "whisper.wav");
+    }
+
+    #[test]
+    fn whisper_wav_args_for_range_zero_duration_omits_t() {
+        // duration 0 = to end of input: `-ss` stays, `-t` is omitted.
+        let args = build_whisper_wav_args_for_range("in.mov", "whisper.wav", 1.5, 0.0).unwrap();
+        let j = joined(&args);
+        assert!(j.contains("-protocol_whitelist file -ss 1.5 -i in.mov"), "{j}");
+        assert!(!args.iter().any(|a| a == "-t"), "{j}");
+        assert_eq!(args.last().unwrap().as_str(), "whisper.wav");
+
+        // `-ss` is explicit even at 0, so range(0, 0) differs from the
+        // plain builder only by that pair.
+        let zero = build_whisper_wav_args_for_range("in.mov", "whisper.wav", 0.0, 0.0).unwrap();
+        let j = joined(&zero);
+        assert!(j.contains("-ss 0 -i in.mov"), "{j}");
+        assert!(!zero.iter().any(|a| a == "-t"), "{j}");
+    }
+
+    #[test]
+    fn whisper_wav_args_for_range_rejects_negative_and_nonfinite() {
+        for (start, duration) in [
+            (-1.0, 1.0),
+            (f64::NAN, 1.0),
+            (f64::INFINITY, 1.0),
+            (f64::NEG_INFINITY, 1.0),
+            (0.0, -0.5),
+            (0.0, f64::NAN),
+            (0.0, f64::INFINITY),
+            (0.0, f64::NEG_INFINITY),
+        ] {
+            assert!(
+                build_whisper_wav_args_for_range("in.mov", "whisper.wav", start, duration)
+                    .is_err(),
+                "start={start} duration={duration}"
+            );
+        }
+        assert_eq!(
+            build_whisper_wav_args_for_range("in.mov", "whisper.wav", -1.0, 1.0),
+            Err("start_sec must be finite and >= 0, got -1".to_string())
+        );
+        assert_eq!(
+            build_whisper_wav_args_for_range("in.mov", "whisper.wav", 0.0, f64::INFINITY),
+            Err("duration_sec must be finite and >= 0, got inf".to_string())
+        );
+        // -0.0 is neither negative nor > 0: accepted, renders as `0`, no `-t`.
+        let neg_zero =
+            build_whisper_wav_args_for_range("in.mov", "whisper.wav", -0.0, -0.0).unwrap();
+        assert!(joined(&neg_zero).contains("-ss 0 -i in.mov"), "{neg_zero:?}");
     }
 }

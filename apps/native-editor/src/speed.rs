@@ -772,9 +772,7 @@ pub const ATEMPO_MAX_FACTOR: f64 = 2.0;
 /// `clamp_rate(rate)` explicitly.
 pub fn atempo_decompose(rate: f64) -> Result<Vec<f64>, String> {
     if !rate.is_finite() || rate <= 0.0 {
-        return Err(format!(
-            "atempo rate must be finite and positive, got {rate}"
-        ));
+        return Err(format!("atempo rate must be finite and positive, got {rate}"));
     }
     let mut factors = Vec::new();
     let mut remaining = rate;
@@ -854,6 +852,7 @@ pub fn segment_boundaries(keys: &[SpeedKey], duration_sec: f64) -> Vec<f64> {
 }
 
 /// Playback speed settings for one clip.
+///
 /// `rate` is expected to stay within `0.1..=4.0`; call [`Self::sanitize`]
 /// after any untrusted edit (the panel does this before and after its
 /// widgets run, and [`Self::effective_duration`] clamps on the fly
@@ -2070,11 +2069,7 @@ mod tests {
         // Only endpoint keys: nothing to split at.
         assert!(segment_boundaries(&[sk(0.0, 2.0), sk(10.0, 0.5)], 10.0).is_empty());
         // All-invalid keys sanitize away.
-        assert!(segment_boundaries(
-            &[sk(-1.0, 1.0), sk(f64::NAN, 1.0)],
-            10.0
-        )
-        .is_empty());
+        assert!(segment_boundaries(&[sk(-1.0, 1.0), sk(f64::NAN, 1.0)], 10.0).is_empty());
         // Non-finite or non-positive durations have no interior.
         let keys = [sk(1.0, 1.0), sk(5.0, 2.0)];
         for duration in [0.0, -0.0, -5.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {

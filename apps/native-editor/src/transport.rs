@@ -1,6 +1,7 @@
 //! Transport + timeline-view state and egui keyboard shortcuts (T506).
 //!
-//! Pure state (no widget rendering beyond [`handle_shortcuts`]): the app
+//! Pure state, plus the loop toolbar row ([`render_loop_status_row`])
+//! and the egui keyboard shortcuts ([`handle_shortcuts`]): the app
 //! owns a [`TransportState`] and a [`TimelineViewState`], calls
 //! `transport.tick(dt)` once per frame while playing, and calls
 //! [`handle_shortcuts`] once per frame before its widgets.
@@ -747,6 +748,18 @@ impl TransportState {
         }
     }
 
+    /// Pure toolbar label for the loop status (T1213): the same string
+    /// as [`Self::format_loop_range`] - `"Loop mm:ss.s–mm:ss.s"` (e.g.
+    /// `"Loop 00:12.0–00:34.5"`) while [`Self::loop_range_display`] is
+    /// `Some`, and `"Loop off"` otherwise (looping disabled, or an
+    /// unset/partial/invalid effective range). Factored out so the
+    /// label text is unit-testable without an egui frame; see
+    /// [`render_loop_status_row`], which paints it as a visible label
+    /// only in the `Some` case and as the toggle's tooltip otherwise.
+    pub fn loop_status_label(&self) -> String {
+        self.format_loop_range()
+    }
+
     /// Toggle play/pause (the Space action): pauses when playing in
     /// either direction, otherwise plays forward at normal speed.
     pub fn toggle_playing(&mut self) {
@@ -824,6 +837,55 @@ impl TransportState {
     /// web-mirrored tiers.
     pub fn shuttle_forward(&mut self) {
         self.apply_shuttle_press(1, Instant::now());
+    }
+
+    /// Apply one J/K/L press via the stateless ladder (T1282): the new
+    /// rate is [`shuttle_rate_after`] on the stored [`Self::rate`]
+    /// (J [`ShuttleKey::Reverse`] one rung down [`SHUTTLE_LADDER`], K
+    /// [`ShuttleKey::Pause`] to `0.0`, L [`ShuttleKey::Forward`] one
+    /// rung up, with that helper's sanitize/snap/clamp rules), stored
+    /// back in `rate`, with `playing` derived as `rate != 0.0` — the
+    /// same playback fields [`Self::set_rate`] drives, so no separate
+    /// shuttle-rate field exists. The playhead, duration, fps and loop
+    /// state are untouched. Returns the new rate.
+    ///
+    /// Tracking fields: `Pause` clears the windowed-escalation
+    /// tracking ([`Self::last_shuttle_dir`] /
+    /// [`Self::last_shuttle_press`], like the K/stop reset in
+    /// [`Self::stop`]); `Reverse`/`Forward` record their direction and
+    /// `Instant::now()`, so the windowed `shuttle_reverse` /
+    /// `shuttle_forward` path sees the last pressed direction. The
+    /// ladder itself ignores that tracking and timing entirely.
+    ///
+    /// Integrator notes: this deliberately bypasses
+    /// [`Self::set_rate`], whose [`MAX_SHUTTLE_RATE`] (4.0) clamp
+    /// would flatten the `±8.0` rungs; the stored ladder rate is
+    /// therefore observable as-is, but the next [`Self::tick`] still
+    /// clamps `rate` to `±MAX_SHUTTLE_RATE` (rewriting it) until that
+    /// cap is raised. Also, `Pause` here is *not* [`Self::stop`]:
+    /// `Pause` sets rate `0.0`, `stop` resets rate to `1.0`;
+    /// [`handle_shortcuts`] still routes K to
+    /// [`Self::shuttle_stop`] (the T901 behaviour), so wiring K to
+    /// `apply_shuttle(ShuttleKey::Pause)` is an integrator choice.
+    pub fn apply_shuttle(&mut self, key: ShuttleKey) -> f64 {
+        let rate = shuttle_rate_after(self.rate, key);
+        self.rate = rate;
+        self.playing = rate != 0.0;
+        match key {
+            ShuttleKey::Reverse => {
+                self.last_shuttle_dir = -1;
+                self.last_shuttle_press = Some(Instant::now());
+            }
+            ShuttleKey::Forward => {
+                self.last_shuttle_dir = 1;
+                self.last_shuttle_press = Some(Instant::now());
+            }
+            ShuttleKey::Pause => {
+                self.last_shuttle_dir = 0;
+                self.last_shuttle_press = None;
+            }
+        }
+        rate
     }
 
     /// Advance the playhead by `dt_sec * rate` seconds when playing.
@@ -1370,6 +1432,71 @@ pub fn handle_shortcuts(
     } else {
         false
     }
+}
+
+// ---------------------------------------------------------------------------
+// Transport toolbar row
+// ---------------------------------------------------------------------------
+
+/// Loop controls for a transport toolbar row (T1213): the loop toggle
+/// button, then - next to it - the loop status label and progress.
+///
+/// This file had no toolbar render function (and no loop toggle
+/// button) before T1213, so the row is added here whole; call it once
+/// per frame inside the caller's toolbar `Ui` (e.g. an existing
+/// `ui.horizontal` row). Layout, left to right:
+///
+/// - Toggle button: `"Loop on"` while [`TransportState::loop_enabled`]
+///   is set, `"Loop"` otherwise (the state-dependent label style of
+///   the preview transport's Play/Pause button); a click calls
+///   [`TransportState::toggle_loop`].
+/// - Status, only while [`TransportState::loop_range_display`] is
+///   `Some` (looping on with an effective range): a visible
+///   [`TransportState::loop_status_label`] label
+///   (`"Loop 00:12.0–00:34.5"`) plus a small progress bar
+///   ([`egui::ProgressBar`], 80px wide, at the snapshot's progress),
+///   then a `"Clear loop"` small button whose click calls
+///   [`TransportState::clear_loop_range`] (which leaves
+///   `loop_enabled` untouched, so looping falls back to
+///   full-timeline). The display snapshot is re-read after the toggle
+///   click, so the label/progress appear (or vanish) on the same
+///   frame the toggle changes state.
+/// - No status widgets while `loop_range_display` is `None`
+///   (looping off, or looping on with an unset/partial/invalid
+///   effective range): nothing is painted next to the toggle, and the
+///   `"Loop off"` fallback label is exposed only as the toggle
+///   button's tooltip ([`TransportState::loop_status_label`]).
+pub fn render_loop_status_row(ui: &mut egui::Ui, transport: &mut TransportState) {
+    ui.horizontal(|ui| {
+        let toggle_label = if transport.loop_enabled {
+            "Loop on"
+        } else {
+            "Loop"
+        };
+        let toggle = ui.button(toggle_label);
+        if toggle.clicked() {
+            transport.toggle_loop();
+        }
+        match transport.loop_range_display() {
+            Some(display) => {
+                let progress = display.progress;
+                ui.label(transport.loop_status_label());
+                ui.add(egui::ProgressBar::new(progress).desired_width(80.0));
+                if ui
+                    .small_button("Clear loop")
+                    .on_hover_text("Clear marked loop range")
+                    .clicked()
+                {
+                    transport.clear_loop_range();
+                }
+            }
+            None => {
+                // No visible status label; "Loop off" shows only as
+                // the toggle button's tooltip in this case.
+                let _ = toggle.on_hover_text(transport.loop_status_label());
+            }
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -2069,6 +2196,109 @@ mod tests {
         assert_eq!(t.format_loop_range(), "Loop off");
     }
 
+    // --- loop status label + toolbar row (T1213) ---------------------------
+
+    #[test]
+    fn loop_status_label_is_off_or_formatted_range() {
+        // Default state (looping off, no range): "Loop off".
+        let mut t = TransportState::new(60.0, 30.0);
+        assert_eq!(t.loop_status_label(), "Loop off");
+
+        // A marked range alone is not enough: looping must be on for
+        // there to be a display snapshot.
+        assert!(t.set_loop_in(12.0));
+        assert!(t.set_loop_out(34.5));
+        assert_eq!(t.loop_status_label(), "Loop off");
+
+        // Looping on with an effective range: the formatted range,
+        // wherever the playhead is.
+        assert!(t.toggle_loop());
+        t.seek_clamped(20.0);
+        assert_eq!(t.loop_status_label(), "Loop 00:12.0–00:34.5");
+        assert_eq!(t.loop_status_label(), t.format_loop_range());
+
+        // Looping on but the range cleared / only partially marked
+        // again: back to "Loop off" (the tooltip-only case in the row).
+        t.clear_loop_range();
+        assert!(t.loop_enabled);
+        assert_eq!(t.loop_status_label(), "Loop off");
+        assert!(t.set_loop_in(12.0));
+        assert_eq!(t.loop_status_label(), "Loop off");
+
+        // Toggling looping back off also returns to "Loop off", even
+        // with a complete range marked.
+        assert!(t.set_loop_out(34.5));
+        assert!(!t.toggle_loop());
+        assert_eq!(t.loop_status_label(), "Loop off");
+    }
+
+    #[test]
+    fn render_loop_status_row_smoke_renders_without_mutating() {
+        use egui::{CentralPanel, RawInput};
+
+        // One frame of the row in a panel, as a toolbar caller would
+        // render it (the `render_crop_panel` smoke pattern). With no
+        // pointer input nothing is clicked, so the state must come
+        // through each frame untouched - in the `Some` branch
+        // (visible label + progress bar + clear button) and in the
+        // `None` branch (toggle tooltip only) alike. The click paths
+        // themselves are the already-tested `toggle_loop` /
+        // `clear_loop_range` methods.
+        let ctx = Context::default();
+
+        // Looping off, no range marked.
+        let mut t = TransportState::new(60.0, 30.0);
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                render_loop_status_row(ui, &mut t);
+            });
+        });
+        assert!(!t.loop_enabled, "rendering must not toggle loop");
+        assert_eq!(t.loop_range_display(), None);
+
+        // Valid range marked but looping off.
+        assert!(t.set_loop_in(12.0));
+        assert!(t.set_loop_out(34.5));
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                render_loop_status_row(ui, &mut t);
+            });
+        });
+        assert!(!t.loop_enabled);
+        assert_eq!(t.loop_in_sec, Some(12.0));
+        assert_eq!(t.loop_out_sec, Some(34.5));
+
+        // Looping on with an effective range: the `Some` branch,
+        // mid-range at 20s of 12..34.5.
+        assert!(t.toggle_loop());
+        t.seek_clamped(20.0);
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                render_loop_status_row(ui, &mut t);
+            });
+        });
+        assert!(t.loop_enabled);
+        assert_eq!(t.loop_in_sec, Some(12.0));
+        assert_eq!(t.loop_out_sec, Some(34.5));
+        assert_eq!(t.loop_status_label(), "Loop 00:12.0–00:34.5");
+        let display = t.loop_range_display().expect("active range displays");
+        approx(display.progress as f64, 8.0 / 22.5, 1e-6);
+
+        // Looping on with only a partial range: the `None` branch.
+        t.clear_loop_range();
+        assert!(t.set_loop_in(12.0));
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                render_loop_status_row(ui, &mut t);
+            });
+        });
+        assert!(t.loop_enabled, "rendering must not toggle loop");
+        assert_eq!(t.loop_in_sec, Some(12.0));
+        assert_eq!(t.loop_out_sec, None);
+        assert_eq!(t.loop_range_display(), None);
+        assert_eq!(t.loop_status_label(), "Loop off");
+    }
+
     #[test]
     fn shuttle_keys_escalate_and_cap() {
         let mut t = TransportState::new(60.0, 30.0);
@@ -2132,6 +2362,163 @@ mod tests {
 
         // No direction: the documented reset rate.
         assert_eq!(next_shuttle_rate(-4.0, 0, true), 1.0);
+    }
+
+    // --- J/K/L shuttle ladder (T1282) ------------------------------------------
+
+    #[test]
+    fn shuttle_ladder_walks_forward_and_clamps_at_top() {
+        assert_eq!(SHUTTLE_LADDER, [-8.0, -4.0, -2.0, -1.0, 0.0, 1.0, 2.0, 4.0, 8.0]);
+        assert_eq!(*SHUTTLE_LADDER.last().unwrap(), MAX_LADDER_SHUTTLE_RATE);
+
+        // Repeated L from 0: 1 -> 2 -> 4 -> 8 -> 8 (top rung clamps).
+        let mut rate = 0.0;
+        for expected in [1.0, 2.0, 4.0, 8.0, 8.0] {
+            rate = shuttle_rate_after(rate, ShuttleKey::Forward);
+            assert_eq!(rate, expected, "repeated L");
+        }
+
+        // Repeated L walks the whole ladder through zero: L from -4 is
+        // -2 (a gradual walk), not the windowed path's restart at +1.
+        let mut rate = -8.0;
+        for expected in [-4.0, -2.0, -1.0, 0.0, 1.0, 2.0, 4.0, 8.0, 8.0] {
+            rate = shuttle_rate_after(rate, ShuttleKey::Forward);
+            assert_eq!(rate, expected, "L walking up from -8");
+        }
+    }
+
+    #[test]
+    fn shuttle_ladder_walks_reverse_and_clamps_at_bottom() {
+        // Repeated J from 0 mirrors L through zero to the bottom clamp.
+        let mut rate = 0.0;
+        for expected in [-1.0, -2.0, -4.0, -8.0, -8.0] {
+            rate = shuttle_rate_after(rate, ShuttleKey::Reverse);
+            assert_eq!(rate, expected, "repeated J");
+        }
+
+        // Repeated J walks the whole ladder down from the top.
+        let mut rate = 8.0;
+        for expected in [4.0, 2.0, 1.0, 0.0, -1.0, -2.0, -4.0, -8.0, -8.0] {
+            rate = shuttle_rate_after(rate, ShuttleKey::Reverse);
+            assert_eq!(rate, expected, "J walking down from 8");
+        }
+    }
+
+    #[test]
+    fn shuttle_pause_from_any_current_is_zero() {
+        for current in [
+            -8.0, -4.0, -2.0, -1.0, 0.0, 1.0, 2.0, 4.0, 8.0, // on-ladder
+            2.5, -0.5, 100.0, -100.0, // off-ladder / past the ends
+            f64::NAN, f64::INFINITY, f64::NEG_INFINITY, // non-finite
+        ] {
+            assert_eq!(
+                shuttle_rate_after(current, ShuttleKey::Pause),
+                0.0,
+                "K from {current}"
+            );
+        }
+    }
+
+    #[test]
+    fn shuttle_rate_after_snaps_off_ladder_in_travel_direction() {
+        // Forward = smallest rung strictly above the current,
+        // Reverse = largest rung strictly below it (2.5: L -> 4, J -> 2).
+        let cases: [(f64, f64, f64); 10] = [
+            (2.5, 4.0, 2.0),
+            (-2.5, -2.0, -4.0),
+            (0.5, 1.0, 0.0),
+            (-0.5, 0.0, -1.0),
+            (1.5, 2.0, 1.0),
+            (-1.5, -1.0, -2.0),
+            (3.0, 4.0, 2.0),
+            (4.5, 8.0, 4.0),
+            (7.9, 8.0, 4.0),
+            (-7.9, -4.0, -8.0),
+        ];
+        for (current, forward, reverse) in cases {
+            assert_eq!(
+                shuttle_rate_after(current, ShuttleKey::Forward),
+                forward,
+                "L from {current}"
+            );
+            assert_eq!(
+                shuttle_rate_after(current, ShuttleKey::Reverse),
+                reverse,
+                "J from {current}"
+            );
+        }
+    }
+
+    #[test]
+    fn shuttle_rate_after_sanitizes_before_snapping() {
+        // Finite past-the-ends currents clamp to [-8, 8] first...
+        assert_eq!(shuttle_rate_after(100.0, ShuttleKey::Forward), 8.0);
+        assert_eq!(shuttle_rate_after(100.0, ShuttleKey::Reverse), 4.0);
+        assert_eq!(shuttle_rate_after(-100.0, ShuttleKey::Forward), -4.0);
+        assert_eq!(shuttle_rate_after(-100.0, ShuttleKey::Reverse), -8.0);
+        // ...but non-finite currents become 0.0 first (not a clamp to
+        // an end): L -> 1, J -> -1, from NaN and both infinities.
+        for current in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                shuttle_rate_after(current, ShuttleKey::Forward),
+                1.0,
+                "L from non-finite {current}"
+            );
+            assert_eq!(
+                shuttle_rate_after(current, ShuttleKey::Reverse),
+                -1.0,
+                "J from non-finite {current}"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_shuttle_sets_rate_playing_and_returns_rate() {
+        let mut t = TransportState::new(60.0, 30.0);
+        t.seek_clamped(10.0);
+        // Stored default rate is 1.0 (stopped): L steps the ladder to 2.
+        assert_eq!(t.apply_shuttle(ShuttleKey::Forward), 2.0);
+        assert_eq!(t.rate, 2.0);
+        assert!(t.playing, "non-zero ladder rate plays");
+        assert_eq!(t.last_shuttle_dir, 1);
+        assert!(t.last_shuttle_press.is_some());
+        assert_eq!(t.playhead_sec, 10.0, "shuttle never moves the playhead");
+
+        // L, L reaches the top rung (stored as-is, above the T901
+        // set_rate/tick cap of MAX_SHUTTLE_RATE) and clamps there.
+        assert_eq!(t.apply_shuttle(ShuttleKey::Forward), 4.0);
+        assert_eq!(t.apply_shuttle(ShuttleKey::Forward), 8.0);
+        assert_eq!(t.rate, 8.0);
+        assert_eq!(t.apply_shuttle(ShuttleKey::Forward), 8.0, "top rung clamps");
+
+        // J walks back down through zero; landing on 0 pauses.
+        for expected in [4.0, 2.0, 1.0, 0.0] {
+            assert_eq!(t.apply_shuttle(ShuttleKey::Reverse), expected);
+            assert_eq!(t.rate, expected);
+            assert_eq!(t.playing, expected != 0.0, "playing derives from rate");
+        }
+        assert_eq!(t.last_shuttle_dir, -1);
+        // One more J crosses zero into reverse playback.
+        assert_eq!(t.apply_shuttle(ShuttleKey::Reverse), -1.0);
+        assert!(t.playing);
+
+        // K from a reverse rate pauses at exactly 0 and clears the
+        // windowed-escalation tracking (unlike stop(), rate is not
+        // reset to 1.0 here).
+        assert_eq!(t.apply_shuttle(ShuttleKey::Pause), 0.0);
+        assert_eq!(t.rate, 0.0);
+        assert!(!t.playing);
+        assert_eq!(t.last_shuttle_dir, 0);
+        assert_eq!(t.last_shuttle_press, None);
+
+        // Off-ladder stored rates snap in the direction of travel.
+        t.rate = 2.5;
+        t.playing = false;
+        assert_eq!(t.apply_shuttle(ShuttleKey::Forward), 4.0);
+        assert!(t.playing);
+        t.rate = 2.5;
+        assert_eq!(t.apply_shuttle(ShuttleKey::Reverse), 2.0);
+        assert!(t.playing);
     }
 
     #[test]

@@ -351,10 +351,7 @@ fn sanitize_word_sec(sec: f64) -> f64 {
 /// in milliseconds (preferred, `/ 1000.0`), else numeric `start`/`end`
 /// already in seconds. Missing/non-numeric times are
 /// `Err(Failed(..))`.
-fn word_times_sec(
-    word: &serde_json::Value,
-    key: &str,
-) -> Result<(f64, f64), TranscribeError> {
+fn word_times_sec(word: &serde_json::Value, key: &str) -> Result<(f64, f64), TranscribeError> {
     if let Some(offsets) = word.get("offsets") {
         let offsets = offsets.as_object().ok_or_else(|| {
             invalid_whisper_json(format!(
@@ -744,9 +741,7 @@ mod tests {
     #[test]
     fn word_timings_builder_defaults_false_and_toggles() {
         assert!(!WhisperSidecarBackend::new().word_timings);
-        assert!(WhisperSidecarBackend::new()
-            .with_word_timings(true)
-            .word_timings);
+        assert!(WhisperSidecarBackend::new().with_word_timings(true).word_timings);
         // Toggling back off restores the plain mode.
         assert!(!WhisperSidecarBackend::new()
             .with_word_timings(true)

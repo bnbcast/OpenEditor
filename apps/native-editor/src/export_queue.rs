@@ -9,7 +9,11 @@
 //! a queued *or running* job becomes [`JobState::Cancelled`]; terminal jobs
 //! (`Done` / `Failed` / `Cancelled`) are left untouched. `clear_finished`
 //! removes terminal jobs only -- queued and running jobs always survive it,
-//! in their original order.
+//! in their original order. [`ExportQueue::retry_job`] /
+//! [`ExportQueue::retry_all_failed`] are the one transition out of a
+//! terminal state: a `Failed` job (only `Failed`, and only under the
+//! [`MAX_JOB_ATTEMPTS`] retry cap) goes back to `Queued` in place;
+//! `Done` / `Cancelled` jobs are never retried (see `retry_job`).
 //!
 //! Runners claim the first queued job (state -> `Running`), execute it on
 //! one background thread, and write the result back
@@ -74,8 +78,9 @@
 //!
 //! Queue persistence (MIGRATION 3.10.5: [`queue_to_json`] /
 //! [`queue_from_json`] / [`save_queue_to_path`] / [`load_queue_from_path`])
-//! stores queue STATE only -- each job's id, label, settings and state,
-//! plus the `next_id` counter -- never runners, threads, or cancel flags.
+//! stores queue STATE only -- each job's id, label, settings, state and
+//! retry count (`attempts`, T1294), plus the `next_id` counter -- never
+//! runners, threads, or cancel flags.
 //! A job saved mid-encode ([`JobState::Running`]) is restored as
 //! [`JobState::Queued`] (see [`queue_from_json`]): an interrupted encode
 //! restarts from the first frame and is never resumed mid-encode.
@@ -114,8 +119,11 @@ impl fmt::Display for ExportJobId {
 /// Lifecycle state of one [`ExportJob`].
 ///
 /// `Done`, `Failed` and `Cancelled` are terminal (see
-/// [`JobState::is_terminal`]): no transition leaves them except removal via
-/// [`ExportQueue::clear_finished`].
+/// [`JobState::is_terminal`]): no runner transition leaves them and
+/// [`ExportQueue::clear_finished`] removes them. The one exception is
+/// an explicit [`ExportQueue::retry_job`], which returns a `Failed`
+/// job (under the [`MAX_JOB_ATTEMPTS`] cap) to [`JobState::Queued`];
+/// `Done` and `Cancelled` never leave via retry.
 #[derive(Debug, Clone, PartialEq)]
 pub enum JobState {
     /// Waiting its turn in the queue.
@@ -157,7 +165,18 @@ impl JobState {
     }
 }
 
+/// Maximum number of times [`retry_job`] will re-queue one job after a
+/// failure (T1294). [`ExportJob::attempts`] counts those successful
+/// re-queues; a retry that would exceed this cap returns `false` and
+/// leaves the failed job untouched.
+pub const MAX_JOB_ATTEMPTS: u32 = 3;
+
 /// One export waiting in (or finished in) an [`ExportQueue`].
+///
+/// `attempts` was added in T1294: a grep for `ExportJob {` literals
+/// found none outside this module (the export dialog enqueues via
+/// [`ExportQueue::enqueue`]), so the new field breaks no in-workspace
+/// literal construction.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExportJob {
     /// Queue-allocated identity (see [`ExportJobId`]).
@@ -170,6 +189,13 @@ pub struct ExportJob {
     /// Current lifecycle state; a freshly built job is
     /// [`JobState::Queued`].
     pub state: JobState,
+    /// How many times [`ExportQueue::retry_job`] has re-queued this job
+    /// after a failure (`0` for a never-retried job). Only a successful
+    /// retry increments it -- claims/runs do not -- so it counts
+    /// retries, not total runs, and is capped at [`MAX_JOB_ATTEMPTS`].
+    /// Persisted in [`ExportJobSnapshot`]; snapshots written before
+    /// this field existed restore as `0`.
+    pub attempts: u32,
 }
 
 impl ExportJob {
@@ -185,6 +211,7 @@ impl ExportJob {
             settings,
             label: label.into(),
             state: JobState::Queued,
+            attempts: 0,
         }
     }
 }
@@ -283,6 +310,20 @@ impl ExportQueue {
         } else {
             false
         }
+    }
+
+    /// Re-queue a failed job for another run; method form of the free
+    /// `retry_job` function (see there for the full Failed-only rules,
+    /// the [`MAX_JOB_ATTEMPTS`] cap, and what is cleared).
+    pub fn retry_job(&mut self, id: ExportJobId) -> bool {
+        crate::export_queue::retry_job(self, id)
+    }
+
+    /// Re-queue every retryable [`JobState::Failed`] job and return how
+    /// many were re-queued; method form of the free `retry_all_failed`
+    /// function (see there).
+    pub fn retry_all_failed(&mut self) -> usize {
+        crate::export_queue::retry_all_failed(self)
     }
 
     /// Remove every terminal job (`Done` / `Failed` / `Cancelled`),
@@ -485,6 +526,85 @@ impl ExportQueue {
     }
 }
 
+/// Re-queue one failed job so a runner claims it again (T1294):
+/// `Failed -> Queued`, in place (queue position, `id`, `settings`
+/// and `label` are preserved verbatim).
+///
+/// Failed-only by design. Returns `true` only for a
+/// [`JobState::Failed`] job that is under the retry cap; every other
+/// state (`Queued`, `Running { .. }`, `Done { .. }` and `Cancelled`)
+/// and unknown ids return `false` with the job untouched. `Cancelled`
+/// is deliberately excluded even though it is also terminal:
+/// cancellation is an explicit user stop (often of a still-running
+/// runner whose late result must stay discarded), so resurrecting it
+/// here would fight that intent -- to re-run cancelled work, enqueue
+/// a fresh job. A failed job, by contrast, has no live runner (its
+/// failure was the runner's terminal write-back), so retrying it is
+/// purely "run this again".
+///
+/// Clearing: [`ExportJob`] has no separate error, progress, or
+/// timestamp fields -- the error lives in `Failed { error }` and
+/// progress in `Running { progress01 }` -- so assigning `Queued`
+/// discards the recorded error (and any progress is gone with the
+/// prior `Running` state; the next claim restarts at
+/// `Running { progress01: 0.0 }`). There are no started/finished
+/// timestamps on the job to reset.
+///
+/// Attempts cap: a successful retry increments `job.attempts` by
+/// one; once `attempts` reaches [`MAX_JOB_ATTEMPTS`] further retries
+/// return `false` and leave the job `Failed` (error and attempts
+/// unchanged). `attempts` counts successful retries, not runs (the
+/// claim path does not increment it).
+///
+/// Collision-guard interaction: a terminal job does not block its
+/// `settings.output_path`, but a retried job is `Queued` again, so
+/// it blocks that path exactly like any queued job
+/// ([`output_path_in_use`] / [`enqueue_checked`] treat it as in use,
+/// and the claim picker skips queued colliders against a `Running`
+/// job). Retry creates no bypass around the T919 guard, and it
+/// cannot resurrect a cancelled-then-cleared job, because clearance
+/// removes the job itself (unknown id -> `false`).
+///
+/// Method form: [`ExportQueue::retry_job`].
+pub fn retry_job(queue: &mut ExportQueue, id: ExportJobId) -> bool {
+    let Some(job) = queue.jobs.iter_mut().find(|job| job.id == id) else {
+        return false;
+    };
+    if !matches!(job.state, JobState::Failed { .. }) {
+        return false;
+    }
+    if job.attempts >= MAX_JOB_ATTEMPTS {
+        return false;
+    }
+    job.attempts += 1;
+    job.state = JobState::Queued;
+    true
+}
+
+/// Re-queue every retryable [`JobState::Failed`] job in `queue` (see
+/// [`retry_job`] for the per-job rules, including the
+/// [`MAX_JOB_ATTEMPTS`] cap) and return how many jobs were re-queued.
+/// Jobs at the cap and jobs in every other state are left untouched
+/// and are not counted. Queue order is preserved (retries are
+/// in-place state flips, not moves to the back).
+///
+/// Method form: [`ExportQueue::retry_all_failed`].
+pub fn retry_all_failed(queue: &mut ExportQueue) -> usize {
+    let failed_ids: Vec<ExportJobId> = queue
+        .jobs
+        .iter()
+        .filter(|job| matches!(job.state, JobState::Failed { .. }))
+        .map(|job| job.id)
+        .collect();
+    let mut retried = 0;
+    for id in failed_ids {
+        if retry_job(queue, id) {
+            retried += 1;
+        }
+    }
+    retried
+}
+
 /// Whether any job in `queue` is [`JobState::Running`].
 ///
 /// Free-function form of [`ExportQueue::has_running_job`] for callers
@@ -612,7 +732,8 @@ fn lock_queue(queue: &Mutex<ExportQueue>) -> MutexGuard<'_, ExportQueue> {
 }
 
 // Queue persistence (MIGRATION 3.10.5): queue STATE only -- jobs (id,
-// label, settings, state) plus the `next_id` allocator counter. Runners,
+// label, settings, state, retry attempts) plus the `next_id` allocator
+// counter. Runners,
 // threads, cancel flags, and the `Arc<Mutex<...>>` wrapper the app holds
 // are transient runtime objects and are never serialized; a restored
 // queue is a plain `ExportQueue` the caller wraps again.

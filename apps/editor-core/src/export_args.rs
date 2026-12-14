@@ -972,29 +972,39 @@ pub fn build_args(ctx: &Value) -> Result<Vec<String>, String> {
     }
     // Embedded-caption sidecar as the next input (`pipe:0` is 0, the mixdown
     // WAV is 1 when present, so the sidecar is 2 with audio and 1 without).
-    // Segment + sidecar was rejected above, so this is whole-file only.
+    // Segment + sidecar was rejected above, so this is whole-file only. When
+    // burning in, the sidecar is NOT an input at all (the `subtitles` filter
+    // opens it; see the `-vf` construction below), so there is no index and
+    // no pinned subtitle map.
     let audio_input_index: Option<usize> =
         if segment.is_none() && audio_wav_path.is_some() {
             Some(1)
         } else {
             None
         };
-    let caption_input_index: Option<usize> = caption_sidecar_path.as_ref().map(|_| {
+    let mux_sidecar_path: Option<&str> = if caption_burn_in {
+        None
+    } else {
+        caption_sidecar_path.as_deref()
+    };
+    let caption_input_index: Option<usize> = mux_sidecar_path.map(|_| {
         if audio_input_index.is_some() {
             2
         } else {
             1
         }
     });
-    if let Some(sidecar) = &caption_sidecar_path {
+    if let Some(sidecar) = mux_sidecar_path {
         // T858: repeated before this `-i` too (per-input, as above) --
         // the sidecar is a local temp file, covered by `file`.
         args.push("-protocol_whitelist".to_string());
         args.push("file,pipe".to_string());
         args.push("-i".to_string());
-        args.push(sidecar.clone());
+        args.push(sidecar.to_string());
     }
-    // Pinned stream selection with captions (Electron `captionMuxArgs`):
+    // Pinned stream selection with captions, mux case only (Electron
+    // `captionMuxArgs`; burn-in has no subtitle stream to pin -- its index
+    // is `None` above, so this block is skipped entirely when burning):
     // without it ffmpeg's default selection could skip the subtitle (or
     // pick the wrong inputs once the sidecar shifted the numbering), which
     // is exactly the silently-dropped-caption failure this fixes.
@@ -1014,12 +1024,22 @@ pub fn build_args(ctx: &Value) -> Result<Vec<String>, String> {
     }
     // SDR colour pipeline, verbatim: the canvas is sRGB, players read
     // untagged HD as BT.709, and ffmpeg's RGB->YUV default is BT.601.
-    // A valid `ctx.videoFilter` appends to the same single `-vf` arg.
+    // A valid `ctx.videoFilter` appends to the same single `-vf` arg, and
+    // caption burn-in's `subtitles=...` appends LAST (after the filter),
+    // still in this one arg: captions draw over the scaled/graded picture.
+    // This is the builder's only `-vf` site (whole-file and segment alike;
+    // segment + burn-in was rejected above), so no separate burn-in-only
+    // `-vf` element is ever added.
     args.push("-vf".to_string());
-    args.push(match &video_filter {
+    let mut vf_value = match &video_filter {
         Some(filter) => format!("scale=out_color_matrix=bt709:out_range=tv,{filter}"),
         None => "scale=out_color_matrix=bt709:out_range=tv".to_string(),
-    });
+    };
+    if let Some(subtitles) = &caption_burn_in_filter {
+        vf_value.push(',');
+        vf_value.push_str(subtitles);
+    }
+    args.push(vf_value);
     args.push("-colorspace".to_string());
     args.push("bt709".to_string());
     args.push("-color_primaries".to_string());
@@ -1777,6 +1797,303 @@ mod tests {
     }
 
     #[test]
+    fn caption_burn_in_with_audio_burns_instead_of_muxing() {
+        // Exact golden (design §6.5 worked shape): mp4 x264, mixdown WAV,
+        // burn-in on. The sidecar is NOT an input (no third `-i`, no
+        // whitelist pair for it, no pinned maps / `mov_text`); instead
+        // `,subtitles='...'` rides last in the single `-vf` arg.
+        let mut ctx = base_ctx();
+        ctx["captionSidecarPath"] = json!("/tmp/captions.ass");
+        ctx["captionBurnIn"] = json!(true);
+        let args = build_args(&ctx).expect("burn-in ctx builds");
+        let expected: Vec<String> = [
+            "-y",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "-s",
+            "1920x1080",
+            "-r",
+            "30",
+            "-thread_queue_size",
+            "64",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-i",
+            "pipe:0",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-i",
+            "/tmp/audio.wav",
+            "-vf",
+            "scale=out_color_matrix=bt709:out_range=tv,subtitles='/tmp/captions.ass'",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-color_range",
+            "tv",
+            "-c:v",
+            "libx264",
+            "-threads",
+            "0",
+            "-crf",
+            "22",
+            "-preset",
+            "fast",
+            "-g",
+            "60",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-movflags",
+            "+faststart",
+            "-progress",
+            "pipe:2",
+            "-nostats",
+            "/tmp/out.mp4",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(args, expected);
+        assert!(!args.iter().any(|a| a == "-map"), "{}", args.join(" "));
+        assert!(!args.iter().any(|a| a == "mov_text"), "{}", args.join(" "));
+        assert!(
+            !args.iter().any(|a| a == "/tmp/captions.ass"),
+            "{}",
+            args.join(" ")
+        );
+    }
+
+    #[test]
+    fn caption_burn_in_without_audio() {
+        let mut ctx = base_ctx();
+        ctx["audioWavPath"] = Value::Null;
+        ctx["captionSidecarPath"] = json!("/tmp/captions.ass");
+        ctx["captionBurnIn"] = json!(true);
+        let args = build_args(&ctx).expect("video-only burn-in ctx builds");
+        assert!(
+            pair(
+                &args,
+                "-vf",
+                "scale=out_color_matrix=bt709:out_range=tv,subtitles='/tmp/captions.ass'"
+            ),
+            "{}",
+            args.join(" ")
+        );
+        // Sole input is the pipe; no sidecar input and no audio codec.
+        assert_eq!(args.iter().filter(|a| *a == "-i").count(), 1, "{}", args.join(" "));
+        assert!(!args.iter().any(|a| a == "/tmp/captions.ass"), "{}", args.join(" "));
+        assert!(!args.iter().any(|a| a == "-c:a"), "{}", args.join(" "));
+    }
+
+    #[test]
+    fn caption_burn_in_appends_after_video_filter() {
+        let mut ctx = base_ctx();
+        ctx["videoFilter"] = json!("eq=brightness=0.25:contrast=1.2");
+        ctx["captionSidecarPath"] = json!("/tmp/captions.ass");
+        ctx["captionBurnIn"] = json!(true);
+        let args = build_args(&ctx).expect("burn-in + videoFilter builds");
+        // Subtitles is LAST in the chain, after the videoFilter, and the
+        // whole chain stays in one `-vf` element.
+        assert!(
+            pair(
+                &args,
+                "-vf",
+                "scale=out_color_matrix=bt709:out_range=tv,\
+                 eq=brightness=0.25:contrast=1.2,subtitles='/tmp/captions.ass'"
+            ),
+            "{}",
+            args.join(" ")
+        );
+        assert_eq!(args.iter().filter(|a| *a == "-vf").count(), 1);
+    }
+
+    #[test]
+    fn caption_burn_in_windows_path_escaping() {
+        // Design §5.2 verified rule, table-driven through the shared helper:
+        // `\` -> `/`, then `:` -> `\:`, single-quoted; spaces/commas/
+        // brackets/semicolons inside the quotes are safe (probed PASS).
+        for (path, fragment) in [
+            ("/tmp/captions.ass", "subtitles='/tmp/captions.ass'"),
+            (
+                "C:\\Users\\A B\\cap,test\\captions.ass",
+                "subtitles='C\\:/Users/A B/cap,test/captions.ass'",
+            ),
+            (
+                "/tmp/cap test/captions.ass",
+                "subtitles='/tmp/cap test/captions.ass'",
+            ),
+            (
+                "/tmp/cap[test]/captions.ass",
+                "subtitles='/tmp/cap[test]/captions.ass'",
+            ),
+            (
+                "/tmp/cap;test/captions.ass",
+                "subtitles='/tmp/cap;test/captions.ass'",
+            ),
+        ] {
+            assert_eq!(
+                subtitles_filter_arg(path).expect("path escapes"),
+                fragment,
+                "{path}"
+            );
+        }
+
+        let mut ctx = base_ctx();
+        ctx["captionSidecarPath"] = json!("C:\\Users\\A B\\cap,test\\captions.ass");
+        ctx["captionBurnIn"] = json!(true);
+        let args = build_args(&ctx).expect("windows burn-in ctx builds");
+        assert!(
+            pair(
+                &args,
+                "-vf",
+                "scale=out_color_matrix=bt709:out_range=tv,\
+                 subtitles='C\\:/Users/A B/cap,test/captions.ass'"
+            ),
+            "{}",
+            args.join(" ")
+        );
+    }
+
+    #[test]
+    fn caption_burn_in_absent_false_and_null_are_byte_identical_to_baseline() {
+        // Baseline = today's mux shape (sidecar present, no burn-in key);
+        // `false`/null must reproduce it exactly (existing goldens pin the
+        // same argv from the other side).
+        let mut mux_ctx = base_ctx();
+        mux_ctx["captionSidecarPath"] = json!("/tmp/captions.srt");
+        let baseline = build_args(&mux_ctx).expect("mux baseline builds");
+        for value in [json!(false), Value::Null] {
+            let mut ctx = mux_ctx.clone();
+            ctx["captionBurnIn"] = value.clone();
+            assert_eq!(
+                build_args(&ctx).expect("burn-in off builds"),
+                baseline,
+                "captionBurnIn {value} must keep the baseline argv"
+            );
+        }
+        // `false` without a sidecar is the plain default argv.
+        let mut ctx = base_ctx();
+        ctx["captionBurnIn"] = json!(false);
+        assert_eq!(
+            build_args(&ctx).expect("false no-sidecar builds"),
+            build_args(&base_ctx()).expect("default builds")
+        );
+    }
+
+    #[test]
+    fn caption_burn_in_bad_type_is_rejected() {
+        for value in [json!("yes"), json!(1), json!({}), json!([])] {
+            let mut ctx = base_ctx();
+            ctx["captionSidecarPath"] = json!("/tmp/captions.ass");
+            ctx["captionBurnIn"] = value.clone();
+            let err = build_args(&ctx).expect_err("non-bool captionBurnIn must be rejected");
+            assert!(
+                err.contains("ctx.captionBurnIn must be a boolean"),
+                "captionBurnIn={value}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn caption_burn_in_requires_sidecar() {
+        // Absent sidecar.
+        let mut ctx = base_ctx();
+        ctx["captionBurnIn"] = json!(true);
+        let err = build_args(&ctx).expect_err("burn-in without sidecar must be rejected");
+        assert!(err.contains("ctx.captionBurnIn"), "{err}");
+        assert!(err.contains("ctx.captionSidecarPath"), "{err}");
+
+        // Null / blank sidecar counts as absent (the parser's rule).
+        for sidecar in [Value::Null, json!(""), json!("   ")] {
+            let mut ctx = base_ctx();
+            ctx["captionSidecarPath"] = sidecar.clone();
+            ctx["captionBurnIn"] = json!(true);
+            let err = build_args(&ctx).expect_err("burn-in with blank sidecar must be rejected");
+            assert!(err.contains("ctx.captionBurnIn"), "sidecar={sidecar}: {err}");
+            assert!(err.contains("ctx.captionSidecarPath"), "sidecar={sidecar}: {err}");
+        }
+    }
+
+    #[test]
+    fn caption_burn_in_in_segment_mode_is_rejected_not_dropped() {
+        let mut ctx = segment_ctx();
+        ctx["captionSidecarPath"] = json!("/tmp/captions.ass");
+        ctx["captionBurnIn"] = json!(true);
+        let err = build_args(&ctx).expect_err("segment + burn-in must be rejected");
+        assert!(
+            err.contains("unsupported captionBurnIn in segment mode yet"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn caption_burn_in_mkv_is_rejected_requiring_mp4() {
+        // The design scopes burn-in to whole-file MP4 and defines no mkv
+        // shape, so this is a named Err (not a guessed argv) -- and it must
+        // be the burn-in error, not the mux sidecar's mkv error.
+        let mut ctx = mkv_ctx();
+        ctx["captionSidecarPath"] = json!("/tmp/captions.ass");
+        ctx["captionBurnIn"] = json!(true);
+        let err = build_args(&ctx).expect_err("mkv + burn-in must be rejected");
+        assert!(err.contains("captionBurnIn"), "{err}");
+        assert!(err.contains("caption burn-in requires mp4"), "{err}");
+    }
+
+    #[test]
+    fn caption_burn_in_rejects_apostrophe_control_and_url_paths() {
+        for path in [
+            "/tmp/cap'test/captions.ass",
+            "/tmp/captions\n.ass",
+            "/tmp/captions\t.ass",
+            "https://example.com/captions.ass",
+        ] {
+            let mut ctx = base_ctx();
+            ctx["captionSidecarPath"] = json!(path);
+            ctx["captionBurnIn"] = json!(true);
+            let err = build_args(&ctx).expect_err("unrepresentable burn-in path must be rejected");
+            assert!(
+                err.contains("ctx.captionSidecarPath"),
+                "path={path:?}: {err}"
+            );
+        }
+        // The rejection is burn-in-only: the same apostrophe path muxes
+        // fine as a plain `-i` argv element when burn-in is off.
+        let mut ctx = base_ctx();
+        ctx["captionSidecarPath"] = json!("/tmp/cap'test/captions.srt");
+        let args = build_args(&ctx).expect("muxed apostrophe sidecar builds");
+        assert!(pair(&args, "-i", "/tmp/cap'test/captions.srt"), "{}", args.join(" "));
+    }
+
+    #[test]
+    fn caption_burn_in_ignores_language_but_validates_type() {
+        // There is no subtitle stream to tag when burning: a valid language
+        // emits no metadata, but a non-string language is still an Err.
+        let mut ctx = base_ctx();
+        ctx["captionSidecarPath"] = json!("/tmp/captions.ass");
+        ctx["captionBurnIn"] = json!(true);
+        ctx["captionLanguage"] = json!("eng");
+        let args = build_args(&ctx).expect("burn-in + language builds");
+        assert!(!args.iter().any(|a| a == "-metadata:s:s:0"), "{}", args.join(" "));
+        assert!(!args.join(" ").contains("language=eng"), "{}", args.join(" "));
+
+        let mut ctx = base_ctx();
+        ctx["captionSidecarPath"] = json!("/tmp/captions.ass");
+        ctx["captionBurnIn"] = json!(true);
+        ctx["captionLanguage"] = json!(42);
+        let err = build_args(&ctx).expect_err("non-string language must be rejected");
+        assert!(err.contains("ctx.captionLanguage must be a string"), "{err}");
+    }
+
+    #[test]
     fn video_filter_appends_after_pinned_scale_as_single_arg() {
         let baseline = build_args(&base_ctx()).expect("default ctx builds");
 
@@ -1935,6 +2252,20 @@ mod tests {
         ctx["audioWavPath"] = Value::Null;
         ctx["captionSidecarPath"] = json!("/tmp/captions.srt");
         scan(&build_args(&ctx).expect("pipe+sidecar builds"), 2);
+
+        // Caption burn-in adds no `-i` (the `subtitles` filter opens the
+        // sidecar itself, it is not a demuxer input): pipe+WAV+burn-in is
+        // 2 inputs, pipe-only+burn-in is 1.
+        let mut ctx = base_ctx();
+        ctx["captionSidecarPath"] = json!("/tmp/captions.ass");
+        ctx["captionBurnIn"] = json!(true);
+        scan(&build_args(&ctx).expect("pipe+wav+burn-in builds"), 2);
+
+        let mut ctx = base_ctx();
+        ctx["audioWavPath"] = Value::Null;
+        ctx["captionSidecarPath"] = json!("/tmp/captions.ass");
+        ctx["captionBurnIn"] = json!(true);
+        scan(&build_args(&ctx).expect("pipe-only+burn-in builds"), 1);
 
         // Segment mode: pipe only (WAV ignored there): 1 input.
         scan(&build_args(&segment_ctx()).expect("segment builds"), 1);

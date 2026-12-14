@@ -4767,4 +4767,8 @@ mod tests {
         let (tx, rx) = mpsc::channel::<Result<String, String>>();
         state.upload_rx = Some(rx);
         let cloned = state.clone();
-        assert
+        assert!(cloned.upload_rx.is_none(), "a clone starts with no upload");
+        assert_eq!(cloned, state, "equality ignores the receiver");
+        drop(tx);
+    }
+}

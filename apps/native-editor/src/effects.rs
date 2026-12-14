@@ -117,7 +117,7 @@
 //! });
 //! ```
 
-use egui::{Slider, Ui};
+use egui::{RichText, Slider, Ui};
 use std::path::Path;
 
 /// Minimum brightness / contrast / saturation slider value.
@@ -558,13 +558,37 @@ pub fn ffmpeg_filter_chain(effects: &[EffectState]) -> Option<String> {
     }
 }
 
+/// Human-readable preview of the export filter chain for `effects`,
+/// for showing the user exactly what will be appended at export.
+///
+/// When [`ffmpeg_filter_chain`] yields a chain, the chain is returned
+/// verbatim — it is a `-vf` fragment only (see [`ffmpeg_filter_chain`]:
+/// no `scale=` segment or other export `-vf` prefix is fabricated
+/// here), so the panel displays precisely the fragment an integrator
+/// appends after the export builder's own `scale=…` segment. When
+/// there is no chain (empty, all-disabled, or all-neutral slice) the
+/// text is exactly `"No effects (passthrough)"`.
+pub fn chain_preview_text(effects: &[EffectState]) -> String {
+    match ffmpeg_filter_chain(effects) {
+        Some(chain) => chain,
+        None => "No effects (passthrough)".to_string(),
+    }
+}
+
+/// [`chain_preview_text`] for the single state held by the effects
+/// panel (`render_effects_panel` edits one [`EffectState`], not a
+/// slice), treating it as a one-element slice.
+pub fn chain_preview_text_for_state(state: &EffectState) -> String {
+    chain_preview_text(std::slice::from_ref(state))
+}
+
 /// FNV-1a 64 offset basis (fixed forever, so hashes are stable).
 const FNV1A64_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
 /// FNV-1a 64 prime (fixed forever, so hashes are stable).
 const FNV1A64_PRIME: u64 = 0x100000001b3;
 
 /// Feed `bytes` into a running FNV-1a 64 hash starting at `hash`:
-/// per byte, xor then multiply by [`FNV1A64_PRIME`] (wrapping).
+/// per byte, xor then multiply by `FNV1A64_PRIME` (wrapping).
 fn fnv1a64_update(mut hash: u64, bytes: &[u8]) -> u64 {
     for &byte in bytes {
         hash ^= u64::from(byte);
@@ -573,7 +597,7 @@ fn fnv1a64_update(mut hash: u64, bytes: &[u8]) -> u64 {
     hash
 }
 
-/// FNV-1a 64 hash of `bytes` from [`FNV1A64_OFFSET_BASIS`]. The
+/// FNV-1a 64 hash of `bytes` from `FNV1A64_OFFSET_BASIS`. The
 /// empty input hashes to the offset basis itself.
 fn fnv1a64(bytes: &[u8]) -> u64 {
     fnv1a64_update(FNV1A64_OFFSET_BASIS, bytes)
@@ -652,9 +676,9 @@ pub fn effects_chain_fingerprint(effects: &[EffectState]) -> u64 {
 /// exactly `ffmpeg_filter_chain(effects).is_some()`.
 ///
 /// `false` for empty, all-disabled, all-neutral and
-/// sanitize-to-neutral slices — precisely the cases whose
-/// [`effects_fingerprint`] equals the empty fingerprint — and
-/// `true` as soon as one state emits an `eq=`/`gblur=` fragment.
+/// sanitize-to-neutral slices (all of which fingerprint like
+/// `&[]`), and `true` as soon as one state emits an
+/// `eq=`/`gblur=` fragment.
 /// Integrators may use it to choose the plain preview grab over
 /// the effects grab (their argv is identical when this is `false`).
 pub fn has_visible_effects(effects: &[EffectState]) -> bool {
@@ -841,7 +865,10 @@ pub fn load_effects_from_path(path: &Path) -> Result<Vec<EffectState>, String> {
 /// [`EFFECT_PRESETS`], applying it on click via [`apply_preset`]; the
 /// currently matching preset is highlighted and each label carries the
 /// preset's description as hover text), one slider per adjustment
-/// (with its value shown), and a Reset button restoring the defaults.
+/// (with its value shown), a small muted [`chain_preview_text_for_state`]
+/// label under the sliders showing the export `-vf` fragment the current
+/// state produces (or the passthrough text when it produces none), and
+/// a Reset button restoring the defaults.
 /// Sliders are greyed out while disabled, but the preset row stays
 /// clickable (applying a preset re-enables the state). Mutates `state`
 /// in place (state only, no side effects); values are sanitized before
@@ -916,6 +943,11 @@ pub fn render_effects_panel(ui: &mut Ui, state: &mut EffectState) {
             .show_value(true)
             .custom_formatter(|v, _| format!("{v:.0} px")),
     );
+
+    // Export transparency: show the exact `-vf` fragment this state
+    // contributes (verbatim chain), or the passthrough text.
+    ui.add_space(4.0);
+    ui.label(RichText::new(chain_preview_text_for_state(state)).small());
 
     ui.add_space(4.0);
     if ui.button("Reset").clicked() {
@@ -1229,6 +1261,58 @@ mod tests {
         for token in ["hue=", "negate", "colorchannelmixer=", "vignette=", "boxblur="] {
             assert!(!chain.contains(token), "{token} in {chain}");
         }
+    }
+
+    // --- chain preview text (chain_preview_text / _for_state) ---------------
+
+    #[test]
+    fn chain_preview_empty_is_passthrough_exact() {
+        assert_eq!(chain_preview_text(&[]), "No effects (passthrough)");
+    }
+
+    #[test]
+    fn chain_preview_eq_effect_is_chain_verbatim() {
+        let s = state(25.0, 0.0, 0.0, 0.0);
+        let text = chain_preview_text(&[s.clone()]);
+        assert!(text.contains("eq="), "{text}");
+        // Verbatim `-vf` fragment: exactly what `ffmpeg_filter_chain`
+        // returns, with no invented prefix or `scale=` segment.
+        assert_eq!(text, ffmpeg_filter_chain(&[s]).expect("non-neutral"));
+        assert_eq!(text, "eq=brightness=0.25");
+    }
+
+    #[test]
+    fn chain_preview_disabled_is_passthrough() {
+        let mut disabled = state(50.0, 20.0, -30.0, 4.0);
+        disabled.enabled = false;
+        assert_eq!(
+            chain_preview_text(&[disabled]),
+            "No effects (passthrough)"
+        );
+    }
+
+    #[test]
+    fn chain_preview_for_state_matches_slice_version() {
+        let s = state(0.0, 20.0, 50.0, 0.0);
+        assert_eq!(
+            chain_preview_text_for_state(&s),
+            chain_preview_text(std::slice::from_ref(&s))
+        );
+        assert_eq!(
+            chain_preview_text_for_state(&s),
+            "eq=contrast=1.2:saturation=1.5"
+        );
+        // Neutral and disabled single states preview as passthrough.
+        assert_eq!(
+            chain_preview_text_for_state(&EffectState::default()),
+            "No effects (passthrough)"
+        );
+        let mut disabled = s.clone();
+        disabled.enabled = false;
+        assert_eq!(
+            chain_preview_text_for_state(&disabled),
+            "No effects (passthrough)"
+        );
     }
 
     // --- preview cache-key fingerprints (T1109 Phase 1) ---------------------

@@ -2343,6 +2343,124 @@ mod tests {
     }
 
     #[test]
+    fn prompts_list_returns_summarize_project_descriptor() {
+        let state = sample_state();
+        let message = json!({"jsonrpc": "2.0", "id": 7, "method": "prompts/list"});
+        let reply = handle_rpc_message(&message, &state, None).expect("prompts/list replies");
+        assert_eq!(reply["id"], json!(7));
+        let prompts = reply["result"]["prompts"].as_array().expect("prompts array");
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(
+            prompts[0],
+            json!({
+                "name": "summarize_project",
+                "description": "Summarize the current project structure",
+                "arguments": [],
+            })
+        );
+        assert_eq!(
+            prompts_list_value(),
+            json!([{
+                "name": SUMMARIZE_PROJECT_PROMPT_NAME,
+                "description": SUMMARIZE_PROJECT_PROMPT_DESCRIPTION,
+                "arguments": [],
+            }])
+        );
+    }
+
+    #[test]
+    fn prompts_get_embeds_project_info_snapshot() {
+        let state = sample_state();
+        let message = json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "prompts/get",
+            "params": {"name": "summarize_project"},
+        });
+        let reply = handle_rpc_message(&message, &state, None).expect("prompts/get replies");
+        assert_eq!(reply["id"], json!(8));
+        let result = &reply["result"];
+        assert_eq!(
+            result["description"],
+            json!("Summarize the current project structure")
+        );
+        let messages = result["messages"].as_array().expect("messages array");
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["role"], json!("user"));
+        assert_eq!(messages[0]["content"]["type"], json!("text"));
+        let text = messages[0]["content"]["text"].as_str().expect("text content");
+        let snapshot = project_info_snapshot(&state).to_string();
+        assert_eq!(text, format!("Summarize this OpenEditor project: {snapshot}"));
+        assert!(text.contains("\"projectName\":\"Demo\""), "text: {text}");
+        assert!(text.contains("\"route\":\"editor\""), "text: {text}");
+        let embedded: Value = serde_json::from_str(
+            text.strip_prefix("Summarize this OpenEditor project: ")
+                .expect("text prefix"),
+        )
+        .expect("embedded snapshot is JSON");
+        assert_eq!(embedded, project_info_snapshot(&state));
+        assert_eq!(embedded["projectName"], json!("Demo"));
+        assert_eq!(embedded["route"], json!("editor"));
+
+        // No project open: the embedded snapshot reports a null name.
+        let unopened = NativeMcpState {
+            project_name: None,
+            ..sample_state()
+        };
+        let reply =
+            handle_rpc_message(&message, &unopened, None).expect("prompts/get replies");
+        let text = reply["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .expect("text content");
+        assert!(text.contains("\"projectName\":null"), "text: {text}");
+        assert!(text.contains("\"route\":\"editor\""), "text: {text}");
+    }
+
+    #[test]
+    fn prompts_get_unknown_or_missing_name_is_invalid_params() {
+        let state = sample_state();
+
+        // Unknown name: JSON-RPC -32602 (invalid params), id preserved,
+        // and the requested name named in the message.
+        let unknown = json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "prompts/get",
+            "params": {"name": "nope_prompt"},
+        });
+        let reply = handle_rpc_message(&unknown, &state, None).expect("prompts/get replies");
+        assert_eq!(reply["id"], json!(9));
+        assert_eq!(reply["error"]["code"], json!(-32602));
+        assert!(reply.get("result").is_none(), "reply: {reply}");
+        assert_eq!(
+            reply["error"]["message"],
+            json!("Invalid params: unknown prompt: nope_prompt")
+        );
+
+        // Missing, empty, or non-string name is the same invalid-params
+        // error, as is a request with no `params` at all.
+        for params in [json!({}), json!({"name": ""}), json!({"name": 42})] {
+            let missing = json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "prompts/get",
+                "params": params,
+            });
+            let reply = handle_rpc_message(&missing, &state, None).expect("prompts/get replies");
+            assert_eq!(reply["error"]["code"], json!(-32602));
+            assert_eq!(
+                reply["error"]["message"],
+                json!("Invalid params: missing prompt name")
+            );
+            assert!(reply.get("result").is_none(), "reply: {reply}");
+        }
+        let no_params = json!({"jsonrpc": "2.0", "id": 11, "method": "prompts/get"});
+        let reply = handle_rpc_message(&no_params, &state, None).expect("prompts/get replies");
+        assert_eq!(reply["error"]["code"], json!(-32602));
+        assert!(reply.get("result").is_none(), "reply: {reply}");
+    }
+
+    #[test]
     fn get_playback_state_tool_call_returns_ratio_remaining_and_at_end() {
         let state = sample_state(); // playhead 12.5 of 30.0
         let message = json!({

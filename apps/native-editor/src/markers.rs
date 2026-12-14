@@ -304,6 +304,103 @@ pub fn views_from_model(markers: &[model::Marker]) -> Vec<MarkerView> {
     markers.iter().map(MarkerView::from_model).collect()
 }
 
+static MARKER_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Mint a fresh marker id: `"marker-<pid>-<nanos>-<counter>"`, unique
+/// within the process without a uuid dependency.
+///
+/// Deviation / usage note: `MARKERS-APPLY-DESIGN` §4.1 assumed
+/// `crate::project_io::fresh_id` would be widened to `pub(crate)`. It is
+/// currently a private `fn` in `project_io.rs` (read-only for this
+/// task, which is confined to `markers.rs`), so this replicates its
+/// exact scheme (`"{prefix}-<pid>-<nanos>-<counter>"`) locally with
+/// the `"marker"` prefix. Integrator follow-up: widen
+/// `project_io::fresh_id` to `pub(crate)`, replace this body with
+/// `crate::project_io::fresh_id("marker")`, and drop
+/// `MARKER_ID_COUNTER`. Callers must still guard against collisions
+/// with existing ids (see [`apply_markers_to_project`]).
+pub(crate) fn mint_marker_id() -> String {
+    let counter = MARKER_ID_COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    format!("marker-{}-{nanos}-{counter}", std::process::id())
+}
+
+/// Snapshot of `project.timeline.markers` as panel views, in model
+/// (slice) order — the inverse of [`apply_markers_to_project`]. Ids are
+/// carried; no sorting happens here (cf.
+/// [`MarkersPanelState::from_model`], which sorts for display). Pure.
+pub fn markers_snapshot_from_project(project: &model::Project) -> Vec<MarkerView> {
+    views_from_model(&project.timeline.markers)
+}
+
+/// Replace `project.timeline.markers` with `markers`, in panel order
+/// (wholesale replacement; never sorted here — sorting is the panel's
+/// job). Model markers absent from `markers` are deleted.
+///
+/// Matching is by `id`, first wins on both sides:
+///
+/// - a view whose non-empty `id` matches a model marker overwrites
+///   only `time`/`label`/`color` on a clone of that marker (see
+///   [`MarkerView::apply_to_model`]), preserving `id`, `duration`,
+///   `comment`, `kind`, `author`, `status`, `replies`, `created_at`
+///   and `extra` verbatim. A second view with an already-consumed
+///   matched id is skipped; duplicate model ids resolve to the first
+///   occurrence. Legacy model markers with `id == ""` are never
+///   matched (empty view id means "new") and are dropped.
+/// - a view with an empty or unknown `id` is a new marker: a fresh id
+///   is minted via [`mint_marker_id`] (a supplied-but-unknown id is
+///   not trusted/preserved) and the marker is built fresh with all
+///   optional fields empty. Duplicate unmatched ids each mint a
+///   distinct fresh id (count preserved).
+///
+/// Time is validated first via `valid_time_sec` (T780): a view with a
+/// non-finite or negative time is skipped entirely and consumes
+/// nothing (a later valid view with the same id can still match; the
+/// skipped view's model counterpart, if any, is dropped), and `-0.0`
+/// is normalized to `0.0`. `label`/`color` are overwritten verbatim
+/// (deliberately not sanitized here; panel add paths already
+/// trim/sanitize). Infallible; touches only `project.timeline.markers`
+/// (`modified_at` etc. are the caller's job).
+pub fn apply_markers_to_project(project: &mut model::Project, markers: &[MarkerView]) {
+    // First-wins id index over existing markers; "" ids excluded
+    // (empty view id means "new", never a match).
+    let mut by_id: HashMap<&str, &model::Marker> = HashMap::new();
+    for existing in &project.timeline.markers {
+        if !existing.id.is_empty() {
+            by_id.entry(existing.id.as_str()).or_insert(existing);
+        }
+    }
+    let mut consumed: HashSet<String> = HashSet::new();
+    let mut result: Vec<model::Marker> = Vec::with_capacity(markers.len());
+    for view in markers {
+        // T780 validation first: invalid times skip + consume nothing.
+        let Some(time_sec) = valid_time_sec(view.time_sec) else {
+            continue;
+        };
+        let mut view = view.clone();
+        view.time_sec = time_sec; // normalize -0.0 -> 0.0 (valid_time_sec)
+        match by_id.get(view.id.as_str()) {
+            Some(base) if consumed.insert(view.id.clone()) => {
+                result.push(view.apply_to_model(base));
+            }
+            Some(_) => continue, // duplicate view id: first wins
+            None => {
+                // New: empty id, or unknown/stale id — always mint.
+                let mut id = mint_marker_id();
+                while by_id.contains_key(id.as_str()) || consumed.contains(&id) {
+                    id = mint_marker_id();
+                }
+                consumed.insert(id.clone());
+                result.push(view.to_model_with_id(id));
+            }
+        }
+    }
+    project.timeline.markers = result;
+}
+
 // ---------------------------------------------------------------------------
 // JSON interchange: {time, label, color} objects
 // ---------------------------------------------------------------------------
@@ -327,13 +424,16 @@ struct MarkerJsonEntry<'a> {
 ///
 /// Fields are emitted as stored: no trimming/sanitizing happens on
 /// export, so [`markers_from_json`] of the result yields the sanitized
-/// form of `markers` (see its docs) — exactly `markers` itself when
-/// every entry is already sanitized (finite `>= 0.0` time, trimmed
-/// non-blank label, lowercase `#rrggbb` color). A non-finite `time_sec`
+/// form of `markers` (see its docs, with `id` reset to `""`) — exactly
+/// `markers` itself when every entry is already sanitized (finite
+/// `>= 0.0` time, trimmed non-blank label, lowercase `#rrggbb` color)
+/// and has an empty `id`. A non-finite `time_sec`
 /// serializes as JSON `null` (serde_json cannot represent it) and is
-/// therefore dropped on import. Only the three view fields cross this
-/// boundary; `id`/`duration`/`comment`/… of a model marker are not
-/// emitted (cf. the lossy fresh-marker [`MarkerView::to_model`]).
+/// therefore dropped on import. Only the three edited view fields
+/// cross this boundary; `id`/`duration`/`comment`/… of a model marker
+/// are not emitted (cf. the lossy fresh-marker
+/// [`MarkerView::to_model`], which preserves `id` but drops the
+/// model-only fields).
 /// Infallible: serialization of strings/floats cannot fail here; an
 /// (unreachable) error falls back to `"[]"`.
 pub fn markers_to_json(markers: &[MarkerView]) -> String {
@@ -460,6 +560,7 @@ fn marker_view_from_json_value(
         Some(_) => return None,
     };
     Some(MarkerView {
+        id: String::new(),
         time_sec,
         label,
         color,
@@ -510,6 +611,7 @@ pub fn make_marker_at_playhead(
     color: impl Into<String>,
 ) -> MarkerView {
     MarkerView {
+        id: String::new(),
         time_sec: clamp_time_sec(playhead_sec, duration_sec),
         label: label.into(),
         color: color.into(),
@@ -605,6 +707,7 @@ pub fn add_marker(
         trimmed.to_string()
     };
     let marker = MarkerView {
+        id: String::new(),
         time_sec,
         label,
         color: sanitize_marker_color(color),
@@ -1076,12 +1179,13 @@ mod tests {
     fn conversion_roundtrip_model_view_model_preserves_unmapped_fields() {
         let original = model_marker();
         let view = MarkerView::from_model(&original);
+        assert_eq!(view.id, "m-1", "from_model now carries the model id");
         assert_eq!(view.time_sec, 2.5);
         assert_eq!(view.label, "Intro");
         assert_eq!(view.color, "#ef4444");
 
         // Applying the (unedited) view back onto the original restores it
-        // exactly, including id/duration/comment/kind/review fields the
+        // exactly, including duration/comment/kind/review fields the
         // view does not carry.
         let restored = view.apply_to_model(&original);
         assert_eq!(restored, original);
@@ -1089,7 +1193,10 @@ mod tests {
 
     #[test]
     fn conversion_roundtrip_view_model_view() {
-        let view = view(4.0, "Middle", "#22c55e");
+        // D1: the view carries `id`, so round-trip equality is through
+        // `new_with_id` (a plain `view(..)` has id "" and no longer
+        // equals a view from an `m-9` model marker).
+        let view = MarkerView::new_with_id("m-9", 4.0, "Middle", "#22c55e");
         let model = view.to_model_with_id("m-9");
         assert_eq!(model.id, "m-9");
         assert_eq!(model.time, 4.0);
@@ -1100,10 +1207,12 @@ mod tests {
         assert_eq!(model.kind, None);
         assert!(model.extra.is_empty());
         assert_eq!(MarkerView::from_model(&model), view);
-        // Through-clone trait conversions agree; `to_model` uses a
-        // placeholder empty id.
+        // Through-clone trait conversions agree; `to_model` preserves
+        // the view id ("" only for id-less views).
         assert_eq!(MarkerView::from(model.clone()), view);
-        assert_eq!(model::Marker::from(view.clone()).id, "");
+        assert_eq!(view.to_model().id, "m-9");
+        assert_eq!(view(4.0, "Middle", "#22c55e").to_model().id, "");
+        assert_eq!(model::Marker::from(view.clone()).id, "m-9");
         assert_eq!(MarkerView::from_model(&model::Marker::from(&view)), view);
     }
 
@@ -1807,4 +1916,6 @@ mod tests {
         assert_eq!(
             markers_from_json_with_report(r#"{"markers": []}"#),
             Ok((Vec::new(), 0))
- 
+        );
+    }
+}

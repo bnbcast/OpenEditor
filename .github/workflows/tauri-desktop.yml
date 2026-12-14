@@ -215,6 +215,23 @@ jobs:
           fi
           find apps/desktop-tauri/src-tauri/resources -type f | sort
 
+      # License texts are committed under apps/desktop/LICENSES/, but
+      # tauri.conf.json declares bundle.resources "resources/licenses/"
+      # -> "licenses" under src-tauri (staging-required; the staged copy
+      # is gitignored). Copy them in before Setup Rust/any cargo build:
+      # tauri-build errors on a missing bundle.resources dir.
+      - name: Stage license texts
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p apps/desktop-tauri/src-tauri/resources/licenses
+          cp -r apps/desktop/LICENSES/. apps/desktop-tauri/src-tauri/resources/licenses/
+          test -s apps/desktop-tauri/src-tauri/resources/licenses/FFMPEG.md || { echo "::error::license text apps/desktop-tauri/src-tauri/resources/licenses/FFMPEG.md missing/empty after staging from apps/desktop/LICENSES/ - cannot stage bundle.resources licenses"; exit 1; }
+          test -s apps/desktop-tauri/src-tauri/resources/licenses/GPL-2.0.txt || { echo "::error::license text apps/desktop-tauri/src-tauri/resources/licenses/GPL-2.0.txt missing/empty after staging from apps/desktop/LICENSES/ - cannot stage bundle.resources licenses"; exit 1; }
+          test -s apps/desktop-tauri/src-tauri/resources/licenses/GPL-3.0.txt || { echo "::error::license text apps/desktop-tauri/src-tauri/resources/licenses/GPL-3.0.txt missing/empty after staging from apps/desktop/LICENSES/ - cannot stage bundle.resources licenses"; exit 1; }
+          test -s apps/desktop-tauri/src-tauri/resources/licenses/BLENDER.md || { echo "::error::license text apps/desktop-tauri/src-tauri/resources/licenses/BLENDER.md missing/empty after staging from apps/desktop/LICENSES/ - cannot stage bundle.resources licenses"; exit 1; }
+          ls -lh apps/desktop-tauri/src-tauri/resources/licenses
+
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:

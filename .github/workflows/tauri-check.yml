@@ -166,8 +166,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p apps/desktop-tauri/src-tauri/resources/vst3host/win32-x64 apps/desktop-tauri/src-tauri/resources/rigging
-          ls -ld apps/desktop-tauri/src-tauri/resources/vst3host/win32-x64 apps/desktop-tauri/src-tauri/resources/rigging
+          mkdir -p apps/desktop-tauri/src-tauri/resources/vst3host/win32-x64 apps/desktop-tauri/src-tauri/resources/rigging apps/desktop-tauri/src-tauri/resources/licenses
+          ls -ld apps/desktop-tauri/src-tauri/resources/vst3host/win32-x64 apps/desktop-tauri/src-tauri/resources/rigging apps/desktop-tauri/src-tauri/resources/licenses
 
       # Plain `cargo test` (no --offline/--locked): CI may reach the crates
       # registry, and there is no committed Cargo.lock to lock against yet.

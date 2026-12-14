@@ -465,8 +465,8 @@ fn sanitize_clip_duration(value: f64) -> f64 {
     }
 }
 
-/// Sanitize a `(start, end)` time pair (subtitle cue or word): each end
-/// is clamped via [`sanitize_non_negative_time`] first, then an
+/// Sanitize a `(start, end)` time pair (subtitle cue or word): each
+/// value is clamped via [`sanitize_non_negative_time`] first, then an
 /// inverted pair (`end < start`) is repaired to
 /// `end = start + MIN_CLIP_DURATION_SEC` (the `0.1` s house minimum,
 /// also `captions::MIN_CUE_DURATION_SEC`). Zero-length pairs
@@ -2450,5 +2450,223 @@ mod tests {
             assert_eq!(track.display_name(4), "Track 5", "name {blank:?}");
             assert_eq!(track.display_name(9), "Track 10", "name {blank:?}");
         }
+    }
+
+    // sanitize_timeline_times / sanitize_project tests. Hand-built via
+    // serde JSON like test_clip / the inline fixture above; corruption
+    // that JSON cannot spell (NaN/infinity) is patched in afterwards,
+    // mirroring test_clip's approach.
+    fn test_subtitle(start_time: f64, end_time: f64) -> Subtitle {
+        let mut subtitle: Subtitle =
+            serde_json::from_str(r#"{"id":"sub-test","text":"Hello","startTime":0,"endTime":0}"#)
+                .expect("minimal subtitle JSON must parse");
+        subtitle.start_time = start_time;
+        subtitle.end_time = end_time;
+        subtitle
+    }
+
+    fn test_subtitle_word(start_time: f64, end_time: f64) -> SubtitleWord {
+        let mut word: SubtitleWord =
+            serde_json::from_str(r#"{"text":"Hello","startTime":0,"endTime":0}"#)
+                .expect("minimal subtitle word JSON must parse");
+        word.start_time = start_time;
+        word.end_time = end_time;
+        word
+    }
+
+    fn test_project() -> Project {
+        serde_json::from_str(
+            r##"{
+              "id": "p-test", "name": "Test project",
+              "createdAt": 0, "modifiedAt": 0,
+              "settings": {"width": 1920, "height": 1080, "frameRate": 30,
+                           "sampleRate": 48000, "channels": 2},
+              "mediaLibrary": {"items": []},
+              "timeline": {
+                "duration": 5, "markers": [],
+                "subtitles": [{"id": "sub-1", "text": "Hi",
+                               "startTime": 0, "endTime": 1}],
+                "masterAudioRack": {"effects": [], "volume": 1, "pan": 0},
+                "tracks": [{
+                  "id": "trk-test", "name": "Audio", "type": "audio",
+                  "audioRack": {"effects": [], "volume": 0.9, "pan": -0.5},
+                  "clips": [{
+                    "id": "clip-test", "mediaId": "media-test",
+                    "trackId": "trk-test",
+                    "startTime": 0, "duration": 2, "inPoint": 0, "outPoint": 2,
+                    "effects": [], "audioEffects": [],
+                    "transform": {"position": {"x": 0.5, "y": 0.5},
+                                  "scale": {"x": 1, "y": 1}, "rotation": 0,
+                                  "anchor": {"x": 0.5, "y": 0.5}, "opacity": 1},
+                    "volume": 0.75, "keyframes": []
+                  }],
+                  "transitions": [], "locked": false, "hidden": false,
+                  "muted": false, "solo": false
+                }]
+              }
+            }"##,
+        )
+        .expect("minimal project JSON must parse")
+    }
+
+    #[test]
+    fn sanitize_timeline_times_repairs_corrupt_clip_times() {
+        assert_eq!(MIN_CLIP_DURATION_SEC, 0.1);
+        let mut nan_clip = test_clip(f64::NAN, -5.0);
+        nan_clip.in_point = -1.0;
+        nan_clip.out_point = f64::NAN;
+        let mut inf_clip = test_clip(f64::INFINITY, f64::INFINITY);
+        inf_clip.in_point = f64::INFINITY;
+        inf_clip.out_point = -2.0;
+        let mut tiny_clip = test_clip(1.5, 0.05);
+        tiny_clip.in_point = 0.5;
+        tiny_clip.out_point = 2.0;
+        let nan_duration = test_clip(3.0, f64::NAN);
+        let mut timeline =
+            test_timeline(vec![test_track(vec![nan_clip, inf_clip, tiny_clip, nan_duration])]);
+        timeline.duration = f64::NAN;
+
+        sanitize_timeline_times(&mut timeline);
+
+        assert_eq!(timeline.duration, 0.0);
+        let clips = &timeline.tracks[0].clips;
+        // Non-finite/negative start, in and out -> 0.0; bad duration -> floor.
+        assert_eq!(
+            (
+                clips[0].start_time,
+                clips[0].duration,
+                clips[0].in_point,
+                clips[0].out_point
+            ),
+            (0.0, MIN_CLIP_DURATION_SEC, 0.0, 0.0)
+        );
+        assert_eq!(
+            (
+                clips[1].start_time,
+                clips[1].duration,
+                clips[1].in_point,
+                clips[1].out_point
+            ),
+            (0.0, MIN_CLIP_DURATION_SEC, 0.0, 0.0)
+        );
+        // Finite sub-floor duration floors up; valid times are kept.
+        assert_eq!(clips[2].start_time, 1.5);
+        assert_eq!(clips[2].duration, MIN_CLIP_DURATION_SEC);
+        assert_eq!((clips[2].in_point, clips[2].out_point), (0.5, 2.0));
+        // NaN duration floors (load repair, not the inspector's 1.0 placeholder).
+        assert_eq!(clips[3].start_time, 3.0);
+        assert_eq!(clips[3].duration, MIN_CLIP_DURATION_SEC);
+    }
+
+    #[test]
+    fn sanitize_timeline_times_repairs_inverted_subtitles() {
+        let mut inverted = test_subtitle(5.0, 2.0);
+        inverted.words = Some(vec![
+            test_subtitle_word(3.0, 1.0),
+            test_subtitle_word(f64::NAN, f64::NEG_INFINITY),
+        ]);
+        let mut timeline = test_timeline(Vec::new());
+        timeline.duration = 6.0;
+        timeline.subtitles = vec![
+            inverted,
+            test_subtitle(f64::NAN, -3.0),
+            test_subtitle(f64::NEG_INFINITY, f64::INFINITY),
+            test_subtitle(1.0, 1.0),
+            test_subtitle(2.0, 2.05),
+        ];
+
+        sanitize_timeline_times(&mut timeline);
+
+        assert_eq!(timeline.duration, 6.0);
+        let subs = &timeline.subtitles;
+        // Inverted cue: end repaired to start + MIN.
+        assert_eq!(subs[0].start_time, 5.0);
+        assert_eq!(subs[0].end_time, 5.0 + MIN_CLIP_DURATION_SEC);
+        let words = subs[0].words.as_ref().unwrap();
+        assert_eq!(words[0].end_time, 3.0 + MIN_CLIP_DURATION_SEC);
+        assert_eq!((words[1].start_time, words[1].end_time), (0.0, 0.0));
+        // Each end independently sanitized to 0.0 when non-finite/negative.
+        assert_eq!((subs[1].start_time, subs[1].end_time), (0.0, 0.0));
+        assert_eq!((subs[2].start_time, subs[2].end_time), (0.0, 0.0));
+        // Zero-length and positive sub-minimum spans are preserved.
+        assert_eq!((subs[3].start_time, subs[3].end_time), (1.0, 1.0));
+        assert_eq!((subs[4].start_time, subs[4].end_time), (2.0, 2.05));
+    }
+
+    #[test]
+    fn sanitize_timeline_times_leaves_valid_timeline_unchanged() {
+        let mut freeze_clip = test_clip(1.0, 2.0);
+        freeze_clip.in_point = 2.0;
+        freeze_clip.out_point = 2.0; // in == out (freeze) is valid, preserved
+        let mut subtitle = test_subtitle(0.5, 2.5);
+        subtitle.words = Some(vec![test_subtitle_word(0.5, 1.0)]);
+        let mut timeline =
+            test_timeline(vec![test_track(vec![freeze_clip, test_clip(4.0, 0.5)])]);
+        timeline.duration = 6.0;
+        timeline.subtitles = vec![subtitle, test_subtitle(3.0, 3.0)];
+
+        let before = timeline.clone();
+        sanitize_timeline_times(&mut timeline);
+        assert_eq!(timeline, before);
+    }
+
+    #[test]
+    fn sanitize_project_repairs_times_and_non_finite_gains() {
+        let mut project = test_project();
+        // Finite-gain duplicate-id clip (pins: finite gains preserved verbatim,
+        // and NO id dedupe — both clips keep id "clip-test").
+        let mut finite_clip = project.timeline.tracks[0].clips[0].clone();
+        finite_clip.volume = 2.0;
+        finite_clip.start_time = 3.0;
+        finite_clip.duration = 1.0;
+        project.timeline.tracks[0].clips.push(finite_clip);
+
+        project.timeline.master_audio_rack.as_mut().unwrap().volume = Some(f64::INFINITY);
+        project.timeline.subtitles[0].start_time = 4.0;
+        project.timeline.subtitles[0].end_time = 2.0;
+        let track = &mut project.timeline.tracks[0];
+        track.audio_rack.as_mut().unwrap().volume = Some(f64::NAN);
+        let clip = &mut track.clips[0];
+        clip.start_time = -2.0;
+        clip.duration = f64::NAN;
+        clip.in_point = f64::INFINITY;
+        clip.out_point = -1.0;
+        clip.volume = f64::NEG_INFINITY;
+
+        sanitize_project(&mut project);
+
+        let track = &project.timeline.tracks[0];
+        let clips = &track.clips;
+        assert_eq!(
+            (
+                clips[0].start_time,
+                clips[0].duration,
+                clips[0].in_point,
+                clips[0].out_point
+            ),
+            (0.0, MIN_CLIP_DURATION_SEC, 0.0, 0.0)
+        );
+        assert_eq!(clips[0].volume, 1.0);
+        assert_eq!(clips[0].id, "clip-test");
+        assert_eq!(clips[1].id, "clip-test", "duplicate ids are not deduped");
+        assert_eq!(clips[1].volume, 2.0);
+        assert_eq!((clips[1].start_time, clips[1].duration), (3.0, 1.0));
+        // Linear-gain unity (0 dB) fallback, not silence.
+        assert_eq!(track.audio_rack.as_ref().unwrap().volume, Some(1.0));
+        assert_eq!(track.audio_rack.as_ref().unwrap().pan, Some(-0.5));
+        assert_eq!(
+            project.timeline.master_audio_rack.as_ref().unwrap().volume,
+            Some(1.0)
+        );
+        let subtitle = &project.timeline.subtitles[0];
+        assert_eq!(subtitle.end_time, 4.0 + MIN_CLIP_DURATION_SEC);
+    }
+
+    #[test]
+    fn sanitize_project_leaves_valid_project_unchanged() {
+        let mut project = test_project();
+        let before = project.clone();
+        sanitize_project(&mut project);
+        assert_eq!(project, before);
     }
 }

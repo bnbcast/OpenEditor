@@ -989,7 +989,7 @@ pub fn lane_properties_from_views(keyframes: &[KeyframeView]) -> Vec<String> {
 fn lane_properties_from_iters<'a>(properties: impl Iterator<Item = &'a str>) -> Vec<String> {
     let mut lanes: Vec<String> = Vec::new();
     for property in properties {
-        if !lanes.iter().any(|lane| lane == property) {
+        if !lanes.iter().any(|lane| lane.as_str() == property) {
             lanes.push(property.to_string());
         }
     }
@@ -1086,9 +1086,11 @@ fn sort_model_keyframes(keyframes: &mut [model::Keyframe]) {
 /// Seed value per lane:
 ///
 /// - lane already present: its interpolated value at `at_sec`
-///   ([`lane_value_at`] over the lane's views, evaluated with
-///   `interpolation`'s curve), so a mid-segment key lies on the
-///   existing curve and does not distort it — unless any key on
+///   ([`lane_value_at`] over the lane's views, evaluated with the
+///   preceding key's easing curve when the panel can name it
+///   (`linear`/`hold`), otherwise linear — the documented panel
+///   lossiness for wider model easings), so a mid-segment key lies
+///   on the existing curve and does not distort it — unless any key on
 ///   the lane holds a non-numeric model value, in which case the
 ///   lane is skipped (a numeric seed would fabricate data; see the
 ///   non-numeric guard on [`apply_panel_views_to_clip`]);
@@ -1152,7 +1154,19 @@ pub fn add_keyframe_time_synchronized(
                     .cloned()
                     .collect();
                 let lane_views = views_from_model(&lane_model);
-                lane_value_at(&lane_views, lane, at_sec, interpolation.to_easing_curve())
+                // Curve of the segment being seeded: the preceding
+                // key's easing when the panel can name it, else
+                // linear (panel lossiness for wider model easings).
+                // `interpolation` itself only stamps the *new* key's
+                // easing, it does not re-evaluate the existing lane.
+                let curve = lane_model
+                    .iter()
+                    .filter(|keyframe| keyframe.time.is_finite() && keyframe.time <= at_sec)
+                    .max_by(|a, b| a.time.partial_cmp(&b.time).unwrap_or(Ordering::Equal))
+                    .and_then(Interpolation::from_model)
+                    .map(Interpolation::to_easing_curve)
+                    .unwrap_or(EasingCurve::Linear);
+                lane_value_at(&lane_views, lane, at_sec, curve)
             }
         } else {
             match KeyframeProperty::from_wire_str(lane) {
@@ -4166,5 +4180,625 @@ mod tests {
         state.sync_from_clip(&sample_clip());
         assert_eq!(state.chosen_curve, EasingCurve::SmoothStep);
         assert_eq!(state.interpolation, Interpolation::Linear);
+    }
+
+    // -- lane unification: derived secs (T1204) ------------------------------
+
+    #[test]
+    fn derived_keyframe_secs_unions_lanes_sorts_dedupes_and_drops_invalid() {
+        let lanes = vec![
+            view(2.0, "opacity", 0.5),
+            view(0.5, "volume", 0.6),
+            view(1.0, "opacity", 0.9),
+            view(1.0, "position.x", 10.0),
+            view(2.0, "scale.x", 1.0),
+            view(-1.0, "opacity", 0.0),
+            view(f64::NAN, "opacity", 0.0),
+            view(f64::INFINITY, "opacity", 0.0),
+            view(99.0, "volume", 1.0),
+            view(-0.0, "volume", 0.0),
+            view(0.5, "opacity", 0.1),
+        ];
+        let original = lanes.clone();
+        assert_eq!(
+            derived_keyframe_secs(&lanes),
+            vec![0.0, 0.5, 1.0, 2.0, 99.0],
+            "union across lanes, sorted, deduped; negative/non-finite dropped, \
+             past-duration kept (painters filter)"
+        );
+        assert_eq!(lanes, original, "projection does not mutate its input");
+        assert!(derived_keyframe_secs(&[]).is_empty());
+    }
+
+    #[test]
+    fn derived_keyframe_secs_from_model_matches_views_projection() {
+        let mut clip = sample_clip();
+        clip.keyframes = vec![
+            model_keyframe("b", 2.0, "volume", serde_json::json!(0.6), "linear"),
+            // Non-numeric lane values still contribute their times.
+            model_keyframe("a", 1.0, "opacity", serde_json::json!("#ff0000"), "linear"),
+            model_keyframe("c", 1.0, "position.x", serde_json::json!(3.0), "linear"),
+            model_keyframe("d", f64::NAN, "opacity", serde_json::json!(0.0), "linear"),
+            model_keyframe("e", -2.0, "opacity", serde_json::json!(0.0), "linear"),
+        ];
+        let model_secs = derived_keyframe_secs_from_model(&clip.keyframes);
+        assert_eq!(model_secs, vec![1.0, 2.0]);
+        assert_eq!(model_secs, derived_keyframe_secs(&views_from_clip(&clip)));
+        assert!(
+            derived_keyframe_secs_from_model(&[]).is_empty(),
+            "no lanes, no secs"
+        );
+    }
+
+    #[test]
+    fn lane_properties_first_appearance_and_lane_value_at_any_property() {
+        let mut clip = sample_clip();
+        clip.keyframes = vec![
+            model_keyframe("v2", 2.0, "volume", serde_json::json!(0.6), "linear"),
+            model_keyframe("o1", 0.0, "opacity", serde_json::json!(0.0), "linear"),
+            model_keyframe("v1", 0.0, "volume", serde_json::json!(0.2), "linear"),
+            model_keyframe("r1", 0.0, "rotation", serde_json::json!(0.0), "linear"),
+            model_keyframe("r2", 4.0, "rotation", serde_json::json!(90.0), "linear"),
+        ];
+        // Model slice order: first appearance wins, duplicates removed.
+        assert_eq!(
+            lane_properties(&clip.keyframes),
+            vec![
+                "volume".to_string(),
+                "opacity".to_string(),
+                "rotation".to_string()
+            ]
+        );
+        let views = views_from_clip(&clip);
+        // Views are sorted by (time, property) first, so their
+        // first-appearance order is the sorted lanes' order.
+        assert_eq!(
+            lane_properties_from_views(&views),
+            vec![
+                "opacity".to_string(),
+                "rotation".to_string(),
+                "volume".to_string()
+            ]
+        );
+
+        // Arbitrary (panel-unaddable) lane interpolates; endpoints clamp.
+        assert_eq!(
+            lane_value_at(&views, "rotation", 2.0, EasingCurve::Linear),
+            Some(45.0)
+        );
+        assert_eq!(
+            lane_value_at(&views, "rotation", -10.0, EasingCurve::Linear),
+            Some(0.0)
+        );
+        assert_eq!(
+            lane_value_at(&views, "rotation", 99.0, EasingCurve::Linear),
+            Some(90.0)
+        );
+        assert_eq!(
+            lane_value_at(&views, "rotation", 3.9, EasingCurve::Hold),
+            Some(0.0),
+            "Hold keeps the previous key's value"
+        );
+        assert_eq!(lane_value_at(&views, "opacity", 1.0, EasingCurve::Linear), Some(0.0));
+        assert_eq!(lane_value_at(&views, "missing", 1.0, EasingCurve::Linear), None);
+        assert_eq!(lane_value_at(&[], "opacity", 1.0, EasingCurve::Linear), None);
+    }
+
+    // -- lane unification: synchronized add/remove (T1204) --------------------
+
+    #[test]
+    fn add_keyframe_time_synchronized_seeds_chosen_lane_and_preserves_existing_at_time() {
+        let mut clip = sample_clip();
+        let volume_at_time =
+            model_keyframe("vol-1", 1.0, "volume", serde_json::json!(0.6), "ease-in-out");
+        let opacity_start =
+            model_keyframe("op-0", 0.0, "opacity", serde_json::json!(0.0), "linear");
+        let opacity_end =
+            model_keyframe("op-2", 2.0, "opacity", serde_json::json!(1.0), "linear");
+        clip.keyframes = vec![
+            opacity_start.clone(),
+            volume_at_time.clone(),
+            opacity_end.clone(),
+        ];
+
+        let mint_calls = std::cell::Cell::new(0usize);
+        let mut mint = |property: &str, at_sec: f64| {
+            mint_calls.set(mint_calls.get() + 1);
+            format!("minted-{property}-{at_sec}-{}", mint_calls.get())
+        };
+        let inserted = add_keyframe_time_synchronized(
+            &mut clip,
+            1.0,
+            &["position.x".to_string()],
+            Interpolation::Linear,
+            &mut mint,
+        );
+        assert_eq!(inserted, 1);
+        assert_eq!(mint_calls.get(), 1);
+        assert_eq!(
+            clip.keyframes
+                .iter()
+                .map(|keyframe| (keyframe.time, keyframe.property.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                (0.0, "opacity"),
+                (1.0, "position.x"),
+                (1.0, "volume"),
+                (2.0, "opacity")
+            ],
+            "sorted by (time, property) after the synchronized add"
+        );
+        let seeded = clip
+            .keyframes
+            .iter()
+            .find(|keyframe| keyframe.property == "position.x")
+            .expect("chosen lane seeded");
+        assert_eq!(
+            seeded.value,
+            serde_json::json!(12.5),
+            "absent known lane seeds from the clip field"
+        );
+        assert!(seeded.id.starts_with("minted-position.x-"), "{}", seeded.id);
+        assert_eq!(seeded.easing, "linear");
+        assert!(
+            clip.keyframes.contains(&volume_at_time),
+            "existing lane at the same time preserved exactly"
+        );
+        assert!(clip.keyframes.contains(&opacity_start));
+        assert!(clip.keyframes.contains(&opacity_end));
+
+        // Exact duplicate on the seeded lane: nothing inserted, the
+        // mint is not called again, existing keys untouched.
+        let before = clip.keyframes.clone();
+        assert_eq!(
+            add_keyframe_time_synchronized(
+                &mut clip,
+                1.0,
+                &["position.x".to_string()],
+                Interpolation::Linear,
+                &mut mint,
+            ),
+            0
+        );
+        assert_eq!(mint_calls.get(), 1);
+        assert_eq!(clip.keyframes, before);
+    }
+
+    #[test]
+    fn add_keyframe_time_synchronized_seeds_present_lanes_at_interpolated_values() {
+        let mut clip = sample_clip();
+        let originals = vec![
+            model_keyframe("op0", 0.0, "opacity", serde_json::json!(0.0), "linear"),
+            model_keyframe("op2", 2.0, "opacity", serde_json::json!(1.0), "linear"),
+            model_keyframe("vo0", 0.0, "volume", serde_json::json!(0.2), "linear"),
+            model_keyframe("vo2", 2.0, "volume", serde_json::json!(0.6), "linear"),
+        ];
+        clip.keyframes = originals.clone();
+
+        let seed_lanes = lane_properties(&clip.keyframes);
+        assert_eq!(
+            seed_lanes,
+            vec!["opacity".to_string(), "volume".to_string()]
+        );
+        let mint_calls = std::cell::Cell::new(0usize);
+        let mut mint = |property: &str, at_sec: f64| {
+            mint_calls.set(mint_calls.get() + 1);
+            format!("minted-{property}-{at_sec}-{}", mint_calls.get())
+        };
+        let inserted = add_keyframe_time_synchronized(
+            &mut clip,
+            1.0,
+            &seed_lanes,
+            Interpolation::Hold,
+            &mut mint,
+        );
+        assert_eq!(inserted, 2, "both present lanes seeded at the new time");
+        assert_eq!(mint_calls.get(), 2);
+
+        let opacity_mid = clip
+            .keyframes
+            .iter()
+            .find(|keyframe| keyframe.property == "opacity" && keyframe.time == 1.0)
+            .expect("opacity mid-segment key");
+        assert_eq!(
+            opacity_mid.value,
+            serde_json::json!(0.5),
+            "linear segment midpoint 0 -> 1"
+        );
+        assert_eq!(
+            opacity_mid.easing, "hold",
+            "new keys carry the caller interpolation"
+        );
+        let volume_mid = clip
+            .keyframes
+            .iter()
+            .find(|keyframe| keyframe.property == "volume" && keyframe.time == 1.0)
+            .expect("volume mid-segment key");
+        let volume_value = volume_mid.value.as_f64().expect("numeric seed");
+        assert!(
+            (volume_value - 0.4).abs() < 1e-12,
+            "volume midpoint 0.2 -> 0.6 seeds ~0.4, got {volume_value}"
+        );
+        for original in &originals {
+            assert!(
+                clip.keyframes.contains(original),
+                "existing {} key preserved",
+                original.property
+            );
+        }
+        assert_eq!(
+            derived_keyframe_secs_from_model(&clip.keyframes),
+            vec![0.0, 1.0, 2.0],
+            "union gains the synchronized time once"
+        );
+    }
+
+    #[test]
+    fn add_keyframe_time_synchronized_for_property_scale_seeds_both_axes() {
+        let mut clip = sample_clip();
+        let mint_calls = std::cell::Cell::new(0usize);
+        let mut mint = |property: &str, at_sec: f64| {
+            mint_calls.set(mint_calls.get() + 1);
+            format!("minted-{property}-{at_sec}-{}", mint_calls.get())
+        };
+        let inserted = add_keyframe_time_synchronized_for_property(
+            &mut clip,
+            2.0,
+            KeyframeProperty::Scale,
+            Interpolation::Linear,
+            &mut mint,
+        );
+        assert_eq!(inserted, 2, "Scale seeds the scale.x/scale.y pair");
+        assert_eq!(clip.keyframes.len(), 2);
+        assert_eq!(clip.keyframes[0].property, "scale.x");
+        assert_eq!(clip.keyframes[0].value, serde_json::json!(1.5));
+        assert!(clip.keyframes[0].id.starts_with("minted-scale.x-"));
+        assert_eq!(clip.keyframes[1].property, "scale.y");
+        assert_eq!(clip.keyframes[1].value, serde_json::json!(2.0));
+        assert!(clip.keyframes[1].id.starts_with("minted-scale.y-"));
+
+        // The property wrapper preserves an existing other lane at the
+        // same time (here: opacity) while seeding the chosen lane.
+        let mut clip = sample_clip();
+        let opacity_at_time =
+            model_keyframe("op-2", 2.0, "opacity", serde_json::json!(0.3), "linear");
+        clip.keyframes = vec![opacity_at_time.clone()];
+        let inserted = add_keyframe_time_synchronized_for_property(
+            &mut clip,
+            2.0,
+            KeyframeProperty::PositionX,
+            Interpolation::Linear,
+            &mut mint,
+        );
+        assert_eq!(inserted, 1);
+        assert!(clip.keyframes.contains(&opacity_at_time));
+        let seeded = clip
+            .keyframes
+            .iter()
+            .find(|keyframe| keyframe.property == "position.x")
+            .expect("position.x seeded");
+        assert_eq!(seeded.value, serde_json::json!(12.5));
+    }
+
+    #[test]
+    fn add_keyframe_time_synchronized_guards_invalid_time_unknown_and_non_numeric() {
+        let mut clip = sample_clip();
+        clip.keyframes = vec![
+            model_keyframe(
+                "c0",
+                0.0,
+                "effect.color",
+                serde_json::json!("#ff0000"),
+                "linear",
+            ),
+            model_keyframe(
+                "c2",
+                2.0,
+                "effect.color",
+                serde_json::json!("#00ff00"),
+                "linear",
+            ),
+        ];
+        let before = clip.keyframes.clone();
+        let mint_calls = std::cell::Cell::new(0usize);
+        let mut mint = |property: &str, at_sec: f64| {
+            mint_calls.set(mint_calls.get() + 1);
+            format!("minted-{property}-{at_sec}-{}", mint_calls.get())
+        };
+
+        for bad_time in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+            assert_eq!(
+                add_keyframe_time_synchronized(
+                    &mut clip,
+                    bad_time,
+                    &["opacity".to_string()],
+                    Interpolation::Linear,
+                    &mut mint,
+                ),
+                0,
+                "invalid time {bad_time} inserts nothing"
+            );
+        }
+        assert_eq!(
+            add_keyframe_time_synchronized(
+                &mut clip,
+                1.0,
+                &["rotation".to_string()],
+                Interpolation::Linear,
+                &mut mint,
+            ),
+            0,
+            "absent unknown lane is skipped, not fabricated as 0.0"
+        );
+        assert_eq!(
+            add_keyframe_time_synchronized(
+                &mut clip,
+                1.0,
+                &["effect.color".to_string()],
+                Interpolation::Linear,
+                &mut mint,
+            ),
+            0,
+            "present non-numeric lane is skipped, not seeded numerically"
+        );
+        assert_eq!(clip.keyframes, before, "guards leave the lane list untouched");
+        assert_eq!(mint_calls.get(), 0, "mint is never called for skipped lanes");
+    }
+
+    #[test]
+    fn remove_keyframe_time_synchronized_removes_all_lanes_within_eps() {
+        let mut clip = sample_clip();
+        let keep_outside =
+            model_keyframe("outside", 1.001, "volume", serde_json::json!(0.6), "linear");
+        let keep_late =
+            model_keyframe("late", 2.0, "opacity", serde_json::json!(1.0), "linear");
+        let keep_nan =
+            model_keyframe("nan", f64::NAN, "opacity", serde_json::json!(0.0), "linear");
+        clip.keyframes = vec![
+            model_keyframe("op1", 1.0, "opacity", serde_json::json!(0.5), "linear"),
+            model_keyframe("vo1", 1.0, "volume", serde_json::json!(0.6), "linear"),
+            model_keyframe(
+                "pos-eps",
+                1.00005,
+                "position.x",
+                serde_json::json!(3.0),
+                "linear",
+            ),
+            keep_outside.clone(),
+            keep_late.clone(),
+            keep_nan.clone(),
+        ];
+
+        assert_eq!(remove_keyframe_time_synchronized(&mut clip, f64::NAN), 0);
+        assert_eq!(clip.keyframes.len(), 6, "non-finite time removes nothing");
+
+        assert_eq!(remove_keyframe_time_synchronized(&mut clip, 1.0), 3);
+        assert_eq!(
+            clip.keyframes,
+            vec![keep_outside, keep_late, keep_nan],
+            "all lanes at/within eps of 1.0 removed; outside-eps and \
+             non-finite-time keys retained in stored order"
+        );
+        assert_eq!(remove_keyframe_time_synchronized(&mut clip, 1.0), 0);
+    }
+
+    // -- lane unification: panel write-back (T1204) ---------------------------
+
+    #[test]
+    fn apply_panel_views_to_clip_preserves_easing_and_handles_on_untouched_lanes() {
+        let mut clip = sample_clip();
+        let opacity =
+            model_keyframe("k-op", 0.0, "opacity", serde_json::json!(0.0), "ease-in-out");
+        let volume = model_keyframe("k-vol", 0.0, "volume", serde_json::json!(0.2), "hold");
+        let position =
+            model_keyframe("k-pos", 2.0, "position.x", serde_json::json!(10.0), "bezier");
+        clip.keyframes = vec![opacity.clone(), volume.clone(), position.clone()];
+
+        let mut state = KeyframesPanelState::from_clip(&clip);
+        // The panel-wide interpolation must not be forced onto
+        // existing keys by write-back (blanket `to_models` would).
+        state.interpolation = Interpolation::Linear;
+        let opacity_index = state
+            .keyframes
+            .iter()
+            .position(|view| view.id.as_deref() == Some("k-op"))
+            .expect("opacity view seeded by id");
+        assert!(set_keyframe_value(&mut state.keyframes, opacity_index, 0.9));
+
+        let mint_calls = std::cell::Cell::new(0usize);
+        let mut mint = |view: &KeyframeView| {
+            mint_calls.set(mint_calls.get() + 1);
+            format!("minted-{}-{}", view.property, mint_calls.get())
+        };
+        apply_panel_views_to_clip(&state, &mut clip, &mut mint);
+
+        assert_eq!(mint_calls.get(), 0, "every view matched a baseline id");
+        assert_eq!(clip.keyframes.len(), 3);
+        assert_eq!(
+            clip.keyframes
+                .iter()
+                .map(|keyframe| keyframe.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["k-op", "k-vol", "k-pos"],
+            "ids preserved, sorted by (time, property)"
+        );
+        let applied_opacity = clip
+            .keyframes
+            .iter()
+            .find(|keyframe| keyframe.id == "k-op")
+            .expect("opacity key still present");
+        assert_eq!(applied_opacity.value, serde_json::json!(0.9), "edit landed");
+        assert_eq!(
+            applied_opacity.easing, "ease-in-out",
+            "edited key keeps its baseline easing"
+        );
+        assert_eq!(applied_opacity.bezier_handles, opacity.bezier_handles);
+        assert_eq!(applied_opacity.extra, opacity.extra);
+        assert!(
+            clip.keyframes.contains(&volume),
+            "untouched volume lane preserved exactly (easing/handles)"
+        );
+        assert!(
+            clip.keyframes.contains(&position),
+            "untouched position lane preserved exactly (custom easing)"
+        );
+    }
+
+    #[test]
+    fn apply_panel_views_to_clip_mints_new_keys_and_drops_deleted_ids() {
+        let mut clip = sample_clip();
+        let keep = model_keyframe("keep", 0.0, "opacity", serde_json::json!(0.1), "ease");
+        let drop = model_keyframe("drop", 1.0, "volume", serde_json::json!(0.6), "linear");
+        clip.keyframes = vec![keep.clone(), drop.clone()];
+
+        let mut state = KeyframesPanelState::from_clip(&clip);
+        state.interpolation = Interpolation::Hold;
+        state
+            .keyframes
+            .retain(|view| view.id.as_deref() != Some("drop"));
+        state.keyframes.push(view(1.5, "opacity", 0.75));
+        state.keyframes.push(view_with_id(3.0, "volume", 0.9, "pre-minted"));
+
+        let mint_calls = std::cell::Cell::new(0usize);
+        let mut mint = |view: &KeyframeView| {
+            mint_calls.set(mint_calls.get() + 1);
+            format!("minted-{}-{}", view.property, mint_calls.get())
+        };
+        apply_panel_views_to_clip(&state, &mut clip, &mut mint);
+
+        assert_eq!(
+            mint_calls.get(),
+            1,
+            "only the id-less view is minted; the pre-minted id is carried"
+        );
+        assert_eq!(clip.keyframes.len(), 3);
+        assert!(
+            clip.keyframes.contains(&keep),
+            "untouched key preserved exactly (panel-unnamable easing)"
+        );
+        assert!(
+            !clip.keyframes.iter().any(|keyframe| keyframe.id == "drop"),
+            "deleted-by-absence id is gone"
+        );
+        let minted = clip
+            .keyframes
+            .iter()
+            .find(|keyframe| keyframe.time == 1.5)
+            .expect("new key landed");
+        assert!(minted.id.starts_with("minted-opacity-"), "{}", minted.id);
+        assert_eq!(minted.easing, "hold", "new keys use panel interpolation");
+        assert_eq!(minted.value, serde_json::json!(0.75));
+        let preminted = clip
+            .keyframes
+            .iter()
+            .find(|keyframe| keyframe.time == 3.0)
+            .expect("pre-minted key landed");
+        assert_eq!(preminted.id, "pre-minted");
+        assert_eq!(preminted.easing, "hold");
+        assert_eq!(
+            clip.keyframes
+                .iter()
+                .map(|keyframe| keyframe.time)
+                .collect::<Vec<_>>(),
+            vec![0.0, 1.5, 3.0],
+            "write-back is sorted by (time, property)"
+        );
+    }
+
+    #[test]
+    fn apply_panel_views_to_clip_never_rewrites_non_numeric_baseline_values() {
+        let color = model_keyframe(
+            "k-color",
+            0.5,
+            "effect.color",
+            serde_json::json!("#ff0000"),
+            "ease",
+        );
+        let opacity =
+            model_keyframe("k-op", 0.5, "opacity", serde_json::json!(0.25), "linear");
+
+        let mut clip = sample_clip();
+        clip.keyframes = vec![color.clone(), opacity.clone()];
+        let mut state = KeyframesPanelState::from_clip(&clip);
+        // The colour view carries the coerced 0.0 placeholder; even
+        // deliberate value/time edits to it must not write back.
+        let color_index = state
+            .keyframes
+            .iter()
+            .position(|view| view.id.as_deref() == Some("k-color"))
+            .expect("colour view seeded by id");
+        state.keyframes[color_index].value = 123.0;
+        state.keyframes[color_index].at_sec = 9.0;
+        // A non-finite edit to a numeric lane is likewise carried
+        // over untouched instead of becoming JSON null.
+        let opacity_index = state
+            .keyframes
+            .iter()
+            .position(|view| view.id.as_deref() == Some("k-op"))
+            .expect("opacity view seeded by id");
+        state.keyframes[opacity_index].value = f64::NAN;
+
+        let mint_calls = std::cell::Cell::new(0usize);
+        let mut mint = |view: &KeyframeView| {
+            mint_calls.set(mint_calls.get() + 1);
+            format!("minted-{}-{}", view.property, mint_calls.get())
+        };
+        apply_panel_views_to_clip(&state, &mut clip, &mut mint);
+        assert_eq!(mint_calls.get(), 0);
+        assert!(
+            clip.keyframes.contains(&color),
+            "non-numeric baseline carried exactly (value, time, easing)"
+        );
+        assert!(
+            clip.keyframes.contains(&opacity),
+            "non-finite view value does not overwrite a numeric baseline"
+        );
+
+        // Deleting the non-numeric view (id absent) still deletes it:
+        // the guard protects its *value*, not its existence.
+        let mut clip = sample_clip();
+        clip.keyframes = vec![color.clone(), opacity.clone()];
+        let mut state = KeyframesPanelState::from_clip(&clip);
+        state
+            .keyframes
+            .retain(|view| view.id.as_deref() != Some("k-color"));
+        apply_panel_views_to_clip(&state, &mut clip, &mut mint);
+        assert_eq!(clip.keyframes, vec![opacity]);
+    }
+
+    #[test]
+    fn keyframe_view_id_capture_serde_default_and_to_model() {
+        let model = model_keyframe("k1", 1.0, "opacity", serde_json::json!(0.5), "linear");
+        let identified = KeyframeView::from_model(&model);
+        assert_eq!(identified.id, Some("k1".to_string()));
+        assert_eq!(view(1.0, "opacity", 0.5).id, None, "new() has no identity");
+
+        let mut placeholder = model.clone();
+        placeholder.id = String::new();
+        assert_eq!(
+            KeyframeView::from_model(&placeholder).id,
+            None,
+            "empty placeholder ids normalize to None"
+        );
+
+        // Serde: old JSON without `id` decodes to None; None is
+        // omitted on write; Some(id) round-trips.
+        let decoded: KeyframeView =
+            serde_json::from_str(r#"{"at_sec":1.0,"property":"opacity","value":0.5}"#)
+                .expect("legacy view JSON without id");
+        assert_eq!(decoded, view(1.0, "opacity", 0.5));
+        let encoded_none = serde_json::to_string(&decoded).unwrap();
+        assert!(!encoded_none.contains("\"id\""), "{encoded_none}");
+        let encoded_some = serde_json::to_string(&identified).unwrap();
+        assert!(encoded_some.contains("\"id\":\"k1\""), "{encoded_some}");
+        assert_eq!(
+            serde_json::from_str::<KeyframeView>(&encoded_some).unwrap(),
+            identified
+        );
+
+        // `to_model` carries a present id; id-less views keep the
+        // historical empty placeholder.
+        assert_eq!(identified.to_model().id, "k1");
+        assert_eq!(view(1.0, "opacity", 0.5).to_model().id, "");
     }
 }
