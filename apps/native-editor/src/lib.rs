@@ -7,8 +7,11 @@
 
 #![forbid(unsafe_code)]
 
+pub mod about;
 pub mod app;
+pub mod autosave;
 pub mod captions;
+pub mod color;
 pub mod effects;
 pub mod export;
 pub mod export_dialog;
@@ -23,7 +26,9 @@ pub mod model;
 pub mod preview;
 pub mod project_io;
 pub mod settings;
+pub mod share;
 pub mod shortcuts_help;
+pub mod speed;
 pub mod templates;
 pub mod text_clip;
 pub mod timeline;

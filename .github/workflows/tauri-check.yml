@@ -18,6 +18,7 @@ on:
     branches: ["main"]
     paths:
       - "apps/desktop-tauri/**"
+      - "apps/editor-core/**"
       - "apps/web/src/desktop/**"
       - "apps/web/src/services/tauri-export-backend.ts"
       - ".github/workflows/tauri-*.yml"

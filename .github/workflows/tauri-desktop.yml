@@ -17,6 +17,12 @@ name: Tauri Desktop (Rust)
 on:
   push:
     tags: ["tauri-v*"]
+    # apps/editor-core is a path dependency of desktop-tauri
+    # (src-tauri/Cargo.toml). Path filters are not evaluated for tag
+    # pushes, so this does not gate tauri-v* tag builds; the branch-push
+    # compile gate for editor-core changes is tauri-check.yml.
+    paths:
+      - "apps/editor-core/**"
   workflow_dispatch:
     inputs:
       release:

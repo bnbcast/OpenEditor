@@ -1,17 +1,22 @@
 name: Native Check (Rust)
 
 # Fast compile+test gate for the native editor crate
-# (apps/native-editor): `cargo test` + report-only `cargo clippy` on
-# windows-latest. Runs on push to main when native-editor files change,
-# plus manual workflow_dispatch. Setup below deliberately mirrors the
-# Rust job in tauri-check.yml (same actions/checkout, Rust toolchain,
-# and Cargo cache pins) so both gates compile the same way.
+# (apps/native-editor) and the editor core crate (apps/editor-core):
+# `cargo test` for both, plus report-only `cargo clippy` for
+# native-editor, on windows-latest. Runs on push to main when
+# native-editor or editor-core files change (native-editor does not
+# depend on editor-core yet, but editor-core is gated now so a future
+# path dependency is covered), plus manual workflow_dispatch. Setup below
+# deliberately mirrors the Rust job in tauri-check.yml (same
+# actions/checkout, Rust toolchain, and Cargo cache pins) so both gates
+# compile the same way.
 
 on:
   push:
     branches: ["main"]
     paths:
       - "apps/native-editor/**"
+      - "apps/editor-core/**"
       - ".github/workflows/native-check.yml"
   workflow_dispatch:
 
@@ -49,7 +54,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             apps/native-editor/target
-          key: ${{ runner.os }}-cargo-x86_64-pc-windows-msvc-native-editor-${{ hashFiles('apps/native-editor/Cargo.lock', 'apps/native-editor/Cargo.toml') }}
+            apps/editor-core/target
+          key: ${{ runner.os }}-cargo-x86_64-pc-windows-msvc-native-editor-${{ hashFiles('apps/native-editor/Cargo.lock', 'apps/native-editor/Cargo.toml', 'apps/editor-core/Cargo.lock', 'apps/editor-core/Cargo.toml') }}
           restore-keys: |
             ${{ runner.os }}-cargo-x86_64-pc-windows-msvc-native-editor-
 
@@ -64,6 +70,20 @@ jobs:
           set +e
           set -o pipefail
           cargo test --manifest-path apps/native-editor/Cargo.toml 2>&1 | tee native-editor-cargo-test.log
+          status=${PIPESTATUS[0]}
+          echo "cargo test exit code: $status"
+          exit "$status"
+
+      # Editor core crate: same plain `cargo test` rationale as above
+      # (no committed Cargo.lock to lock against yet). Native-editor does
+      # not depend on editor-core yet, but gating it here covers a future
+      # path dependency.
+      - name: Cargo test (editor-core)
+        shell: bash
+        run: |
+          set +e
+          set -o pipefail
+          cargo test --manifest-path apps/editor-core/Cargo.toml 2>&1 | tee editor-core-cargo-test.log
           status=${PIPESTATUS[0]}
           echo "cargo test exit code: $status"
           exit "$status"
@@ -91,4 +111,5 @@ jobs:
           retention-days: 7
           path: |
             native-editor-cargo-test.log
+            editor-core-cargo-test.log
             native-editor-clippy.log

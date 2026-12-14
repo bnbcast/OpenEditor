@@ -10,7 +10,9 @@
 //! small pure helpers ([`x_at_sec`], [`sec_at_x`], [`seek_from_x`],
 //! [`drag_delta_sec`], [`moved_start_sec`], [`snap_start_sec`],
 //! [`trim_edge_at_x`], [`trim_left_start_sec`], [`trim_right_end_sec`],
-//! [`split_at_playhead`], [`delete_selected`], [`duplicate_selected`],
+//! [`split_at_playhead`], [`freeze_frame_at`], [`delete_selected`],
+//! [`duplicate_selected`],
+//! [`ripple_delete_at`], [`ripple_delete_selected`],
 //! [`format_timecode`], [`choose_tick_step_sec`],
 //! [`peaks_for_clip_range`], [`peak_bar_rects`]) that are unit-tested
 //! without a `Context`.
@@ -662,6 +664,17 @@ fn derived_copy_label(label: &str) -> String {
     }
 }
 
+/// Label for a freeze-frame held copy: `"Intro"` becomes
+/// `"Intro (freeze)"`; an empty label becomes bare `"(freeze)"` so the
+/// held copy stays identifiable.
+fn derived_freeze_label(label: &str) -> String {
+    if label.is_empty() {
+        "(freeze)".to_string()
+    } else {
+        format!("{label} (freeze)")
+    }
+}
+
 /// Index of the first clip strictly containing `playhead_sec`
 /// (`start < playhead < end`), if any. Non-finite playheads contain
 /// nothing; edges/boundaries are not "strictly inside" (see
@@ -716,6 +729,107 @@ pub fn split_at_playhead(clips: &mut Vec<TimelineClip>, playhead_sec: f32) -> bo
     true
 }
 
+/// Freeze-frame `clips[clip_idx]` at `at_sec`: insert a held copy of the
+/// clip lasting `hold_sec` seconds and return `true`. The held copy
+/// starts at `at_sec`, keeps the clip's track/colour/peaks, and is
+/// labelled with the `"(freeze)"` suffix (see `derived_freeze_label`).
+///
+/// In the middle of the clip (`start < at_sec < end`) this mirrors
+/// [`split_at_playhead`] targeted at `clip_idx` (that helper splits the
+/// first clip containing a playhead, so it cannot be reused directly
+/// here): the original keeps its index/start/track/colour/label/peaks
+/// shortened to end at `at_sec`, the freeze copy is inserted after it,
+/// and the remainder keeps the derived split label (see
+/// `derived_split_label`) with its duration preserved but shifted later
+/// by `hold_sec`, so the three pieces are contiguous and the clip's end
+/// moves out by `hold_sec`. At the clip's edges no zero-duration piece
+/// is produced: `at_sec == start` inserts the freeze at the clip's
+/// index and shifts the (otherwise unchanged) clip later by `hold_sec`,
+/// and `at_sec == end` leaves the clip unchanged and appends the freeze
+/// right after it.
+///
+/// Only the frozen clip's remainder shifts: later clips are neither
+/// rippled nor collision-checked (as with [`duplicate_selected`]), so a
+/// caller wanting a full insert-edit ripple shifts them itself. There
+/// is no state/selection parameter: at the start edge the freeze copy
+/// takes `clip_idx` (the original moves to `clip_idx + 1`); in the
+/// middle/at the end an existing selection index still points at the
+/// first piece.
+///
+/// No-ops (return `false`, slice unchanged) when `clip_idx` is out of
+/// range, the clip has zero (sanitized) duration, `at_sec` is
+/// non-finite or outside `[start_sec, end_sec]`, or `hold_sec` is
+/// non-finite or `<= 0.0`.
+pub fn freeze_frame_at(
+    clips: &mut Vec<TimelineClip>,
+    clip_idx: usize,
+    at_sec: f32,
+    hold_sec: f32,
+) -> bool {
+    if !at_sec.is_finite() {
+        return false;
+    }
+    let hold_sec = sanitize_non_negative(hold_sec);
+    if hold_sec <= 0.0 {
+        return false;
+    }
+    let Some(original) = clips.get(clip_idx).cloned() else {
+        return false;
+    };
+    let start_sec = sanitize_non_negative(original.start_sec);
+    let end_sec = sanitize_non_negative(original.end_sec());
+    if end_sec <= start_sec || at_sec < start_sec || at_sec > end_sec {
+        return false;
+    }
+    // The remainder resumes (and the clip ends) `hold_sec` later; a hold
+    // so large that this overflows `f32` would corrupt the shifted
+    // start via `TimelineClip::new` sanitization, so refuse it.
+    let resume_sec = at_sec + hold_sec;
+    if !resume_sec.is_finite() {
+        return false;
+    }
+
+    let mut freeze = TimelineClip::new(
+        original.track,
+        at_sec,
+        hold_sec,
+        derived_freeze_label(&original.label),
+        original.color,
+    );
+    // `new` defaults peaks to None; the held copy keeps the original
+    // clip's peaks verbatim (`None` stays `None`), as in a split.
+    freeze.peaks = original.peaks.clone();
+
+    if at_sec == end_sec {
+        // End edge: no right piece to split off; the freeze simply
+        // extends the clip by `hold_sec`.
+        clips.insert(clip_idx + 1, freeze);
+        return true;
+    }
+    if at_sec == start_sec {
+        // Start edge: hold the first frame before the clip plays; the
+        // clip itself is unchanged apart from starting `hold_sec` later.
+        clips[clip_idx].start_sec = start_sec + hold_sec;
+        clips.insert(clip_idx, freeze);
+        return true;
+    }
+
+    // Middle: split at `at_sec` (split_at_playhead-style code targeted
+    // at `clip_idx`), shifting the remainder out by the hold.
+    let mut right_piece = TimelineClip::new(
+        original.track,
+        resume_sec,
+        end_sec - at_sec,
+        derived_split_label(&original.label),
+        original.color,
+    );
+    right_piece.peaks = original.peaks.clone();
+    clips[clip_idx].duration_sec = at_sec - start_sec;
+    clips.insert(clip_idx + 1, freeze);
+    clips.insert(clip_idx + 2, right_piece);
+    true
+}
+
 /// Keep an in-progress drag pointing at the same clip after the clip at
 /// `removed_index` is taken out (dropping the drag if it was that clip).
 fn adjust_drag_after_remove(state: &mut TimelineState, removed_index: usize) {
@@ -757,6 +871,94 @@ pub fn delete_selected(state: &mut TimelineState, clips: &mut Vec<TimelineClip>)
     clips.remove(index);
     state.selected = None;
     adjust_drag_after_remove(state, index);
+    true
+}
+
+/// Ripple-delete the clip at global slice index `idx` in `clips`:
+/// remove it and shift every following clip on the same track left by
+/// the removed clip's duration, closing the gap it leaves. Returns
+/// `true` if a clip was removed.
+///
+/// `track` must match `clips[idx].track`; a mismatch (or an
+/// out-of-range `idx`) is a no-op returning `false`. "Following" is
+/// temporal, not slice position: same-track clips starting at or
+/// after the removed clip's end shift, while preceding clips and
+/// clips on other tracks are untouched, so slice order does not
+/// matter. Shifting is by exactly the removed duration (an existing
+/// gap before a follower shrinks by that much but is not snapped
+/// shut), clamped to `>= 0.0`. Clips shift in place, so their
+/// label, colour and `peaks` are carried along verbatim (peaks are
+/// not re-bucketed, matching the [`split_at_playhead`] and
+/// [`duplicate_selected`] approximation).
+pub fn ripple_delete_at(clips: &mut Vec<TimelineClip>, track: usize, idx: usize) -> bool {
+    let (duration_sec, removed_end_sec) = {
+        let Some(removed) = clips.get(idx) else {
+            return false;
+        };
+        if removed.track != track {
+            return false;
+        }
+        (
+            sanitize_non_negative(removed.duration_sec),
+            sanitize_non_negative(removed.end_sec()),
+        )
+    };
+    clips.remove(idx);
+    for clip in clips.iter_mut() {
+        if clip.track != track {
+            continue;
+        }
+        let start_sec = sanitize_non_negative(clip.start_sec);
+        if start_sec >= removed_end_sec {
+            // In-place shift: label, colour and peaks carry along.
+            clip.start_sec = sanitize_non_negative(start_sec - duration_sec);
+        }
+    }
+    true
+}
+
+/// Ripple-delete the selected clip (see [`ripple_delete_at`]):
+/// remove it, shift following same-track clips left by its duration
+/// (their `peaks` are carried along), and clear the selection.
+/// Returns `true` if a clip was removed. With no selection this is a
+/// no-op; a stale selection past the end of the slice is cleared and
+/// also returns `false`. An in-progress drag is dropped if it was
+/// dragging the removed clip, shifted to keep pointing at the same
+/// clip otherwise, and — when that clip itself ripples left — its
+/// drag anchors shift by the same amount.
+pub fn ripple_delete_selected(state: &mut TimelineState, clips: &mut Vec<TimelineClip>) -> bool {
+    let Some(index) = state.selected else {
+        return false;
+    };
+    let Some(removed) = clips.get(index).cloned() else {
+        state.selected = None;
+        return false;
+    };
+    let duration_sec = sanitize_non_negative(removed.duration_sec);
+    let removed_end_sec = sanitize_non_negative(removed.end_sec());
+    // Capture before removal reindexes the slice: is an active drag
+    // sitting on a clip that is about to ripple left?
+    let drag_will_shift = state.drag.is_some_and(|drag| {
+        drag.clip_index != index
+            && clips.get(drag.clip_index).is_some_and(|clip| {
+                clip.track == removed.track
+                    && sanitize_non_negative(clip.start_sec) >= removed_end_sec
+            })
+    });
+    if !ripple_delete_at(clips, removed.track, index) {
+        state.selected = None;
+        return false;
+    }
+    state.selected = None;
+    adjust_drag_after_remove(state, index);
+    if drag_will_shift {
+        if let Some(drag) = state.drag.as_mut() {
+            drag.original_start_sec =
+                sanitize_non_negative(drag.original_start_sec - duration_sec);
+            drag.preview_start_sec =
+                sanitize_non_negative(drag.preview_start_sec - duration_sec);
+        }
+    }
     true
 }
 
@@ -1895,6 +2097,131 @@ mod tests {
         });
         assert!(delete_selected(&mut state, &mut clips));
         assert_eq!(state.dragging_clip(), Some(1));
+    }
+
+    // -- editing: ripple delete -----------------------------------------------
+
+    #[test]
+    fn ripple_delete_at_closes_gap_and_carries_peaks() {
+        let following_peaks = vec![0.25, 0.75];
+        let other_peaks = vec![0.5];
+        let mut clips = vec![
+            clip(0, 0.0, 2.0),
+            clip(0, 2.0, 2.0).with_peaks(vec![0.9]),
+            clip(0, 4.0, 3.0).with_peaks(following_peaks.clone()),
+            clip(1, 4.0, 3.0).with_peaks(other_peaks.clone()),
+            clip(0, 9.0, 1.0),
+        ];
+        assert!(ripple_delete_at(&mut clips, 0, 1));
+        assert_eq!(clips.len(), 4);
+        // Preceding same-track clip is untouched.
+        approx(clips[0].start_sec, 0.0);
+        approx(clips[0].duration_sec, 2.0);
+        // The follower ripples left by the removed duration (2.0),
+        // closing the gap, and carries its peaks along.
+        approx(clips[1].start_sec, 2.0);
+        approx(clips[1].duration_sec, 3.0);
+        assert_eq!(clips[1].peaks, Some(following_peaks));
+        // Other tracks are untouched, peaks included.
+        assert_eq!(clips[2].track, 1);
+        approx(clips[2].start_sec, 4.0);
+        assert_eq!(clips[2].peaks, Some(other_peaks));
+        // Every later same-track clip shifts, not just the neighbour.
+        approx(clips[3].start_sec, 7.0);
+        assert_eq!(clips[3].peaks, None);
+    }
+
+    #[test]
+    fn ripple_delete_selected_shifts_by_duration_and_leaves_other_tracks() {
+        let following_peaks = vec![0.3, 0.6];
+        let mut clips = vec![
+            clip(0, 0.0, 2.0),
+            clip(0, 2.0, 2.0),
+            clip(0, 10.0, 2.0).with_peaks(following_peaks.clone()),
+            clip(1, 10.0, 2.0),
+        ];
+        let mut state = TimelineState::default();
+        state.selected = Some(1);
+        assert!(ripple_delete_selected(&mut state, &mut clips));
+        assert_eq!(clips.len(), 3);
+        approx(clips[0].start_sec, 0.0);
+        // Shifted left by exactly the removed duration (2.0): the
+        // pre-existing gap shrinks but is not snapped shut.
+        approx(clips[1].start_sec, 8.0);
+        assert_eq!(clips[1].peaks, Some(following_peaks));
+        // Other track untouched.
+        assert_eq!(clips[2].track, 1);
+        approx(clips[2].start_sec, 10.0);
+        assert_eq!(state.selected, None);
+    }
+
+    #[test]
+    fn ripple_delete_last_clip_leaves_earlier_clips_unchanged() {
+        let mut clips = vec![clip(0, 0.0, 2.0), clip(1, 2.0, 2.0), clip(0, 4.0, 2.0)];
+        let mut state = TimelineState::default();
+        state.selected = Some(2);
+        assert!(ripple_delete_selected(&mut state, &mut clips));
+        assert_eq!(clips.len(), 2);
+        approx(clips[0].start_sec, 0.0);
+        approx(clips[1].start_sec, 2.0);
+        assert_eq!(state.selected, None);
+
+        // The last clip *on its track* likewise ripples nothing,
+        // even when another track's clip follows it in the slice.
+        let mut clips = vec![clip(0, 8.0, 2.0), clip(1, 8.0, 2.0)];
+        assert!(ripple_delete_at(&mut clips, 0, 0));
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].track, 1);
+        approx(clips[0].start_sec, 8.0);
+    }
+
+    #[test]
+    fn ripple_delete_stale_selection_or_index_is_noop() {
+        let mut clips = vec![clip(0, 0.0, 2.0), clip(1, 2.0, 2.0)];
+        let before = clips.clone();
+        let mut state = TimelineState::default();
+        // No selection: no-op.
+        assert!(!ripple_delete_selected(&mut state, &mut clips));
+        assert_eq!(clips, before);
+        assert_eq!(state.selected, None);
+        // Stale selection: cleared, nothing removed or shifted.
+        state.selected = Some(9);
+        assert!(!ripple_delete_selected(&mut state, &mut clips));
+        assert_eq!(clips, before);
+        assert_eq!(state.selected, None);
+        // Stale index / track mismatch for the pure helper: no-op.
+        assert!(!ripple_delete_at(&mut clips, 0, 9));
+        assert_eq!(clips, before);
+        assert!(!ripple_delete_at(&mut clips, 1, 0));
+        assert_eq!(clips, before);
+        // Stale selection on an empty timeline is cleared too.
+        let mut empty: Vec<TimelineClip> = Vec::new();
+        state.selected = Some(0);
+        assert!(!ripple_delete_selected(&mut state, &mut empty));
+        assert!(empty.is_empty());
+        assert_eq!(state.selected, None);
+    }
+
+    #[test]
+    fn ripple_delete_selected_shifts_an_active_drag_with_its_clip() {
+        let mut clips = vec![clip(0, 0.0, 2.0), clip(0, 2.0, 2.0), clip(0, 4.0, 2.0)];
+        let mut state = TimelineState::default();
+        state.selected = Some(1);
+        state.drag = Some(ClipDrag {
+            clip_index: 2,
+            grab_pointer_sec: 5.0,
+            original_start_sec: 4.0,
+            original_duration_sec: 2.0,
+            preview_start_sec: 4.0,
+            preview_duration_sec: 2.0,
+            mode: DragMode::Move,
+        });
+        assert!(ripple_delete_selected(&mut state, &mut clips));
+        approx(clips[1].start_sec, 2.0);
+        assert_eq!(state.dragging_clip(), Some(1));
+        let drag = state.drag.expect("drag on the follower survives");
+        approx(drag.original_start_sec, 2.0);
+        approx(drag.preview_start_sec, 2.0);
     }
 
     // -- editing: duplicate ---------------------------------------------------
