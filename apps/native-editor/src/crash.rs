@@ -255,7 +255,7 @@ mod tests {
         );
         assert_eq!(
             crash_log_path(env_from(&[("HOME", "/home/u")])),
-            expected(Path::new("/home/u").join(".config"))
+            expected(&Path::new("/home/u").join(".config"))
         );
         assert_eq!(
             crash_log_path(env_from(&[])),
