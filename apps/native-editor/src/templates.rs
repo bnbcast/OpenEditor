@@ -810,6 +810,28 @@ pub fn template_has_text_slots(spec: &TemplateSpec) -> bool {
     !spec.text_slots.is_empty()
 }
 
+/// Placeholder ids of `spec`'s text/copy slots, in slot order: each
+/// [`TemplateTextSlot::placeholder_id`] in `spec.text_slots` order.
+/// Media placeholder slots have no ids on the spec, so e.g. the
+/// slideshow (6 placeholders) yields only `["caption"]`.
+pub fn template_placeholder_ids(spec: &TemplateSpec) -> Vec<&'static str> {
+    spec.text_slots
+        .iter()
+        .map(|slot| slot.placeholder_id)
+        .collect()
+}
+
+/// Whether `spec` has a text/copy slot whose
+/// [`TemplateTextSlot::placeholder_id`] exactly matches
+/// `placeholder_id`. The match is exact: case-sensitive, with no
+/// trimming or normalisation, so `"Caption"` and `" caption"` do not
+/// match the slideshow's `"caption"`.
+pub fn template_has_placeholder(spec: &TemplateSpec, placeholder_id: &str) -> bool {
+    spec.text_slots
+        .iter()
+        .any(|slot| slot.placeholder_id == placeholder_id)
+}
+
 /// Monogram for a template name, mirroring the web `TemplateThumb`
 /// `initialsFor`: the first letters of the first two `[A-Za-z0-9]+`
 /// words of the name, uppercased; a single word contributes one letter,
@@ -3688,6 +3710,59 @@ mod tests {
         empty.text_slots = &[];
         assert_eq!(template_text_slot_count(&empty), 0);
         assert!(!template_has_text_slots(&empty));
+    }
+
+    #[test]
+    fn template_placeholder_ids_and_has_placeholder_match_builtin_slideshow() {
+        // The slideshow's six placeholders are five (id-less) photos
+        // plus one caption text slot.
+        let slideshow = spec("builtin-slideshow");
+        assert_eq!(template_placeholder_ids(slideshow), vec!["caption"]);
+        assert!(template_has_placeholder(slideshow, "caption"));
+        // Exact match only: case, surrounding whitespace and other ids
+        // (and the empty string) do not match.
+        assert!(!template_has_placeholder(slideshow, "Caption"));
+        assert!(!template_has_placeholder(slideshow, " caption"));
+        assert!(!template_has_placeholder(slideshow, "caption "));
+        assert!(!template_has_placeholder(slideshow, "name"));
+        assert!(!template_has_placeholder(slideshow, ""));
+
+        // Ids come back in slot order for multi-slot templates.
+        let lower_third = spec("builtin-lower-third");
+        assert_eq!(template_placeholder_ids(lower_third), vec!["name", "title"]);
+        assert!(template_has_placeholder(lower_third, "title"));
+
+        // Every built-in: ids are exactly its text slots' placeholder
+        // ids, and each one is found by `template_has_placeholder`.
+        for template in BUILTIN_TEMPLATES {
+            let expected: Vec<&str> = template
+                .text_slots
+                .iter()
+                .map(|slot| slot.placeholder_id)
+                .collect();
+            assert_eq!(template_placeholder_ids(template), expected, "{}", template.id);
+            assert_eq!(
+                template_placeholder_ids(template).len(),
+                template_text_slot_count(template),
+                "{}",
+                template.id
+            );
+            for id in template_placeholder_ids(template) {
+                assert!(template_has_placeholder(template, id), "{}", template.id);
+            }
+        }
+    }
+
+    #[test]
+    fn template_placeholder_ids_empty_custom_spec_is_empty() {
+        // Empty spec: no text slots (mirrors the empty-spec fixture in
+        // `template_text_slot_count_empty_custom_spec_is_zero` above).
+        let mut empty = *spec("builtin-lower-third");
+        empty.duration_secs = 0;
+        empty.text_slots = &[];
+        assert_eq!(template_placeholder_ids(&empty), Vec::<&'static str>::new());
+        assert!(!template_has_placeholder(&empty, "caption"));
+        assert!(!template_has_placeholder(&empty, ""));
     }
 
     #[test]

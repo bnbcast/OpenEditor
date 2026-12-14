@@ -50,7 +50,12 @@
 //!   finish (`persist_export_queue`); a dialog range, when set, is
 //!   threaded to `export_specs_from_project_ranged` (T1723), and
 //!   probed timeline-source dimensions feed the dialog's resolution
-//!   hints on open (T1734).
+//!   hints on open (T1734). At a job's terminal join gate
+//!   `poll_export_job` drains the queue (T2069): the next queued job
+//!   is claimed+spawned through `run_next_in_background_native` with
+//!   a plan rebuilt from the current typed project + that job's
+//!   settings, or left `Queued` with a "needs re-export" status when
+//!   no plan can be rebuilt (see `drain_next_queued_export`).
 //! - Undo: [`undo::CommandStack`] over a shared-handle mirror of the
 //!   timeline clips (`undo::MoveClipCommand` with an index-based apply
 //!   fn); timeline drags are recorded on release.
@@ -5330,6 +5335,13 @@ impl NativeEditorApp {
                         // still unwinding cannot stack duplicates on
                         // repeated polls.
                         self.push_toast(severity, &message, EXPORT_TOAST_TTL_SECS);
+                        // AUDIT-QUEUE-PERSIST (T2069): drain the next
+                        // queued job at this same join gate, once per
+                        // finished job -- `export_job_id` was just
+                        // cleared above, so no later poll re-enters
+                        // here for this job. See
+                        // `drain_next_queued_export`.
+                        self.drain_next_queued_export();
                     }
                 }
             }
@@ -5340,6 +5352,208 @@ impl NativeEditorApp {
                 self.status_line = "Export job no longer in queue".to_string();
                 self.export_job_id = None;
                 self.export_runner = None;
+            }
+        }
+    }
+
+    /// Drain the next queued export after a job terminates (T2069,
+    /// AUDIT-QUEUE-PERSIST): called once, at `poll_export_job`'s join
+    /// gate, after the finished job's terminal write-back, persist
+    /// and toast. The worker thread already wrote the terminal state
+    /// (`finish_claimed` / `finish_as_cancelled` under the queue lock,
+    /// before its handle reads finished), and `sync_from_queue` only
+    /// mirrors it into the dialog -- so there is nothing left to
+    /// finish here, and deliberately no call to
+    /// `export_queue::finish_job_and_claim_next`: its claim would
+    /// flip the next job to `Running` with no worker, plan or runner
+    /// behind it (an orphan claim, discarding the claimed settings).
+    ///
+    /// Instead this peeks `next_queued` without claiming, rebuilds a
+    /// native plan, and spawns through the same claim+spawn entry
+    /// point the dialog start uses
+    /// (`run_next_in_background_native`, see `start_native_export`):
+    /// that claim is single-flight/atomic under the queue lock and
+    /// restores the job to `Queued` if the thread cannot spawn, so a
+    /// job is never left `Running` without a worker. A queued job
+    /// carries only its `ExportSettings` (no plan/provider is
+    /// persisted in the queue snapshot), so drain semantics are:
+    /// CURRENT typed project (mirror edits flushed via
+    /// `sync_typed_from_mirror`, exactly as `start_export`) rendered
+    /// with the queued job's own settings -- plain (unranged)
+    /// extraction, since `ExportSettings` has no range field; the
+    /// loudnorm toggle is the dialog's current one (threaded as in
+    /// `start_native_export`) and no caption burn-in is applied (the
+    /// native path rejects burn-in at start and queued settings
+    /// carry none). The dialog adopts the claimed job's settings so
+    /// its progress/result mirror the job now running.
+    ///
+    /// Honest no-start outcomes (job left `Queued`, never claimed):
+    /// no typed project (the legacy single-clip provider path is
+    /// inseparable from `confirm_and_start_export`, which enqueues a
+    /// duplicate job, plus its K7 gate/provider closure in
+    /// `start_export` -- factoring that out was judged invasive, so
+    /// legacy-provider jobs are not drain-started), invalid queued
+    /// settings, or an extractor failure on the current project. Each
+    /// names the job in `status_line` as needing a re-export; the
+    /// finished job's toast above remains its record. In-session
+    /// dialog enqueues cannot queue behind a running job today
+    /// (`start_export` returns while `export_job_id` is set), so this
+    /// drains jobs queued via the queue API in-session and jobs
+    /// restored from the snapshot once a later in-session job ends.
+    fn drain_next_queued_export(&mut self) {
+        let (next_id, next_settings) = {
+            let queue = self
+                .export_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match queue.next_queued() {
+                Some(job) => (job.id, job.settings.clone()),
+                None => return,
+            }
+        };
+        if self.project_file.is_none() {
+            self.status_line = format!(
+                "Queued export {next_id} needs re-export (plan not retained: \
+                 no typed project to rebuild the native plan from)"
+            );
+            return;
+        }
+        if let Some(error) = crate::export_dialog::settings_error(&next_settings) {
+            self.status_line =
+                format!("Queued export {next_id} needs re-export: {error}");
+            return;
+        }
+        // Rebuild the plan from the current project (mirror edits
+        // flushed first, as in `start_export`) at the queued job's
+        // settings size; the queue lock is not held across this.
+        self.sync_typed_from_mirror();
+        let media_map: Vec<(String, PathBuf)> = match &self.project_file {
+            Some(f) => f
+                .project
+                .media_library
+                .items
+                .iter()
+                .filter_map(|item| {
+                    media_path(item).map(|path| (item.id.clone(), path))
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        let extracted = self.project_file.as_ref().map(|f| {
+            let media_paths = |id: &str| {
+                media_map
+                    .iter()
+                    .find(|(media_id, _)| media_id == id)
+                    .map(|(_, path)| path.clone())
+            };
+            crate::export::export_specs_from_project(
+                &f.project,
+                &media_paths,
+                next_settings.width,
+                next_settings.height,
+            )
+        });
+        let tuple = match extracted {
+            Some(Ok(tuple)) => tuple,
+            Some(Err(error)) => {
+                // Extractor errors are already `stage 'extract':`
+                // prefixed by construction; never double-prefix
+                // (the `start_export` precedent).
+                let message = if error.starts_with("stage 'extract':") {
+                    error
+                } else {
+                    format!("stage 'extract': {error}")
+                };
+                self.status_line =
+                    format!("Queued export {next_id} needs re-export: {message}");
+                return;
+            }
+            // The typed project vanished between the check above and
+            // extraction (unreachable single-threaded, defensive).
+            None => {
+                self.status_line = format!(
+                    "Queued export {next_id} needs re-export (plan not retained: \
+                     no typed project to rebuild the native plan from)"
+                );
+                return;
+            }
+        };
+        let plan = crate::export_queue::NativeExportPlan::from(tuple);
+        let clip_scope = if plan.audio_clips.is_empty() {
+            format!("{} clips", plan.video_clips.len())
+        } else {
+            format!("{} clips, with audio", plan.video_clips.len())
+        };
+        let fps = {
+            let job_fps = next_settings.fps;
+            if job_fps.is_finite() && job_fps > 0.0 {
+                job_fps
+            } else {
+                self.transport.frame_rate()
+            }
+        };
+        self.export_total_frames =
+            crate::export_dialog::frame_count_for_duration(plan.duration_sec, fps);
+        let runner = Arc::new(
+            crate::export_queue::ExportRunner::new(crate::export_queue::ExportRunnerConfig {
+                ffmpeg_program: crate::export::ffmpeg_program(),
+                wav_path: None,
+                duration_sec: plan.duration_sec,
+                total_frames: 0,
+            })
+            .with_loudnorm(self.export_dialog.loudnorm),
+        );
+        match crate::export_queue::run_next_in_background_native(
+            Arc::clone(&self.export_queue),
+            Arc::clone(&runner),
+            plan,
+        ) {
+            Some(handle) => {
+                // The claim inside the spawn is authoritative: read
+                // the running job back (it is the peeked job unless a
+                // concurrent claim intervened) and track that id.
+                let (claimed_id, claimed_settings) = {
+                    let queue = self
+                        .export_queue
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let claimed = queue
+                        .running_job_id()
+                        .and_then(|id| queue.get(id).map(|job| (id, job.settings.clone())));
+                    claimed.unwrap_or((next_id, next_settings.clone()))
+                };
+                self.export_runner = Some(runner);
+                self.export_handle = Some(handle);
+                self.export_job_id = Some(claimed_id);
+                self.export_dialog.settings = claimed_settings.clone();
+                self.export_dialog.started = true;
+                self.export_dialog.progress = None;
+                self.export_dialog.result = None;
+                let output = claimed_settings.output_path.to_string_lossy().into_owned();
+                self.status_line =
+                    format!("Exporting {output} ({clip_scope} — native timeline export)");
+                // Persist the claim (a `Running` snapshot restores
+                // as `Queued`), as the dialog start persists its
+                // enqueue.
+                self.persist_export_queue();
+                // §S3.2 write-back, as on the native start above.
+                if let Some(parent) = std::path::Path::new(&output).parent() {
+                    if !parent.as_os_str().is_empty() {
+                        self.settings
+                            .set_last_export_dir(Some(&parent.to_string_lossy()));
+                        let _ = self.settings.save();
+                    }
+                }
+            }
+            None => {
+                // Single-flight refusal or a thread-spawn failure
+                // (the spawn fn restored any claim to `Queued`):
+                // the job stays queued and is named, never claimed
+                // without a worker.
+                self.status_line = format!(
+                    "Queued export {next_id} needs re-export \
+                     (failed to start the export worker thread)"
+                );
             }
         }
     }
@@ -11316,6 +11530,249 @@ mod tests {
         }
         let handle = app.export_handle.take().expect("native worker handle");
         assert_eq!(handle.join().expect("native worker joins"), job_id);
+        let _ = std::fs::remove_dir_all(&queue_dir);
+    }
+
+    /// T2069 drain-test scaffold: a blank app whose queue already
+    /// holds a terminally `Failed` first job (tracked as in-flight
+    /// with an immediately-finished trivial worker handle, so
+    /// `poll_export_job` reaches its join gate) and a second job
+    /// still `Queued` behind it. Returns the app, the temp queue
+    /// dir, and the two job ids.
+    fn drain_test_app(
+        tag: &str,
+        with_typed_project: bool,
+    ) -> (NativeEditorApp, PathBuf, crate::export_queue::ExportJobId, crate::export_queue::ExportJobId)
+    {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        if with_typed_project {
+            let state =
+                welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+            app.project_file = Some(minimal_project_file(&state));
+        }
+        let queue_dir = std::env::temp_dir().join(format!(
+            "openreel-t2069-{tag}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&queue_dir).expect("temp queue dir");
+        app.queue_path = queue_dir.join("export-queue.json");
+        let (first_id, second_id) = {
+            let mut queue = app
+                .export_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let first_id = queue.enqueue(
+                crate::export::ExportSettings::new("first.mp4"),
+                "first.mp4",
+            );
+            let second_id = queue.enqueue(
+                crate::export::ExportSettings::new("second.mp4"),
+                "second.mp4",
+            );
+            let first = queue
+                .jobs
+                .iter_mut()
+                .find(|job| job.id == first_id)
+                .expect("first job enqueued");
+            first.state = crate::export_queue::JobState::Failed {
+                error: "boom".to_string(),
+            };
+            (first_id, second_id)
+        };
+        app.export_job_id = Some(first_id);
+        app.export_handle = Some(std::thread::spawn(move || first_id));
+        app.export_runner = Some(Arc::new(crate::export_queue::ExportRunner::new(
+            crate::export_queue::ExportRunnerConfig::default(),
+        )));
+        (app, queue_dir, first_id, second_id)
+    }
+
+    #[test]
+    fn poll_export_job_drains_next_queued_native_job() {
+        // T2069 (AUDIT-QUEUE-PERSIST): when the running native job
+        // terminates and its handle joins, poll claims+spawns the
+        // next queued job (plan rebuilt from the current project +
+        // that job's settings) instead of leaving it queued, and
+        // the finished job's terminal state is left untouched. The
+        // bogus clip source makes both workers fail named at stage
+        // 'video' (missing input or missing ffmpeg), as in the
+        // eligible-start test above.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state =
+            welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        let mut file = minimal_project_file(&state);
+        let pool_item =
+            media_pool::MediaItem::new("openreel-t2069-no-such-source.mp4");
+        let mut media_item =
+            model_media_item(&pool_item, "media-1".to_string(), (1280, 720));
+        media_item.metadata.has_audio = Some(false);
+        file.project.media_library.items.push(media_item);
+        file.project.timeline.tracks[0].clips.push(model_clip_for_pool(
+            "clip-1".to_string(),
+            "media-1".to_string(),
+            "track-1".to_string(),
+            "clip one".to_string(),
+            0.0,
+            4.0,
+        ));
+        app.project_file = Some(file);
+        let queue_dir = std::env::temp_dir().join(format!(
+            "openreel-t2069-drain-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&queue_dir).expect("temp queue dir");
+        app.queue_path = queue_dir.join("export-queue.json");
+
+        app.start_export();
+        let first_id = app.export_job_id.expect("first native job claimed");
+        let second_id = {
+            let mut queue = app
+                .export_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            queue.enqueue(
+                crate::export::ExportSettings::new("second.mp4"),
+                "second.mp4",
+            )
+        };
+
+        // Poll until the first worker terminates and the join gate
+        // drains into the second job (bounded; the bogus-source
+        // worker fails fast either way).
+        let ctx = egui::Context::default();
+        for _ in 0..200 {
+            app.poll_export_job(&ctx);
+            if app.export_job_id == Some(second_id) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            app.export_job_id,
+            Some(second_id),
+            "terminal poll drained the next queued job: {}",
+            app.status_line
+        );
+        assert!(app.export_runner.is_some(), "drained job has a runner");
+        assert!(app.export_handle.is_some(), "drained job has a worker handle");
+        assert!(
+            app.status_line.contains("Exporting second.mp4")
+                && app.status_line.contains("native timeline export"),
+            "drain start status per start_native_export shape: {}",
+            app.status_line
+        );
+        {
+            let queue = app
+                .export_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match queue.get(first_id).expect("first job in queue").state.clone() {
+                crate::export_queue::JobState::Failed { error } => assert!(
+                    error.starts_with("stage 'video':"),
+                    "finished job's terminal write-back preserved (no double-finish): {error}"
+                ),
+                other => panic!("expected first job Failed at stage 'video', got {other:?}"),
+            }
+            let second_state = queue.get(second_id).expect("second job in queue").state.clone();
+            assert!(
+                matches!(
+                    second_state,
+                    crate::export_queue::JobState::Running { .. }
+                        | crate::export_queue::JobState::Failed { .. }
+                ),
+                "drained job was claimed+started, not left queued: {second_state:?}"
+            );
+        }
+        let handle = app.export_handle.take().expect("drained worker handle");
+        assert_eq!(handle.join().expect("drained worker joins"), second_id);
+        let _ = std::fs::remove_dir_all(&queue_dir);
+    }
+
+    #[test]
+    fn poll_export_job_drain_without_typed_project_leaves_job_queued() {
+        // T2069 honest no-start: with no typed project there is no
+        // native plan to rebuild (and the legacy provider path is
+        // not drain-started), so the queued job is NOT claimed --
+        // it stays `Queued` and the status line names it as needing
+        // a re-export, while the finished job's state is preserved.
+        let (mut app, queue_dir, first_id, second_id) =
+            drain_test_app("no-project", false);
+        let ctx = egui::Context::default();
+        for _ in 0..200 {
+            app.poll_export_job(&ctx);
+            if app.status_line.contains("needs re-export") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            app.status_line.contains(&format!("Queued export {second_id} needs re-export"))
+                && app.status_line.contains("plan not retained"),
+            "queued job named as needing re-export: {}",
+            app.status_line
+        );
+        assert_eq!(app.export_job_id, None, "nothing claimed without a worker");
+        assert!(app.export_runner.is_none());
+        let queue = app
+            .export_queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match queue.get(first_id).expect("first job").state.clone() {
+            crate::export_queue::JobState::Failed { error } => {
+                assert_eq!(error, "boom", "finished job preserved verbatim")
+            }
+            other => panic!("expected first job Failed preserved, got {other:?}"),
+        }
+        assert_eq!(
+            queue.get(second_id).expect("second job").state,
+            crate::export_queue::JobState::Queued,
+            "unrebuildable queued job left queued, never orphan-claimed"
+        );
+        drop(queue);
+        let _ = std::fs::remove_dir_all(&queue_dir);
+    }
+
+    #[test]
+    fn poll_export_job_drain_extract_failure_leaves_job_queued() {
+        // T2069 honest no-start: a typed project is present but the
+        // current timeline extracts to nothing (empty minimal
+        // project), so the drain names the stage-'extract' failure
+        // and leaves the queued job `Queued` (never claimed).
+        let (mut app, queue_dir, _first_id, second_id) =
+            drain_test_app("extract-fail", true);
+        let ctx = egui::Context::default();
+        for _ in 0..200 {
+            app.poll_export_job(&ctx);
+            if app.status_line.contains("needs re-export") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            app.status_line.contains(&format!("Queued export {second_id} needs re-export"))
+                && app.status_line.contains("stage 'extract':"),
+            "extract failure named on the queued job: {}",
+            app.status_line
+        );
+        assert_eq!(app.export_job_id, None);
+        let queue = app
+            .export_queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(
+            queue.get(second_id).expect("second job").state,
+            crate::export_queue::JobState::Queued,
+            "extract-failed queued job left queued"
+        );
+        drop(queue);
         let _ = std::fs::remove_dir_all(&queue_dir);
     }
 

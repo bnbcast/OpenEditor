@@ -26,6 +26,8 @@
 //! [`SelectionSet`] (T1979 multi-select state; stored on
 //! [`TimelineState::selection_set`] and wired into clip clicks
 //! since T2047 — see [`SelectionSet`]),
+//! [`clear_clip_selection`]/[`has_multi_selection`] (T2077
+//! clear/query helpers over that selection),
 //! [`ripple_delete_at`], [`ripple_delete_selected`], [`ripple_trim_clip`],
 //! [`roll_edit`], [`slide_clip`], [`slip_clip`]/[`SlipState`],
 //! [`keyboard_nudge_delta_sec`], [`keyboard_alt_nudge_delta_sec`],
@@ -4188,6 +4190,39 @@ impl SelectionSet {
         self.indices.retain(|&index| index < len);
         before - self.indices.len()
     }
+}
+
+/// Clear the whole clip selection (T2077): empties
+/// [`TimelineState::selection_set`] via [`SelectionSet::clear`]
+/// and sets the primary [`TimelineState::selected`] to `None`.
+/// This is the clearing counterpart of the T2047 selection
+/// helpers ([`TimelineState::select_clip_only`],
+/// [`TimelineState::toggle_clip_selection`],
+/// [`TimelineState::extend_selection_to`]): when those helpers
+/// mediate, the documented invariant is that `selected` is
+/// `Some(i)` only when `i` is in the set, and `None` exactly
+/// when the set is empty (see the `selection_set` field docs).
+/// Clearing both fields restores that invariant trivially —
+/// empty set / `None` primary — from any prior state, including
+/// one drifted by direct assignment to the pub fields, and
+/// clearing an already-empty selection is a no-op. Only the two
+/// selection fields are touched; e.g. the playhead, tool and
+/// linked-selection flag are unchanged.
+pub fn clear_clip_selection(state: &mut TimelineState) {
+    state.selection_set.clear();
+    state.selected = None;
+}
+
+/// Whether the clip selection is a multi-selection (T2077):
+/// [`TimelineState::selection_set`] holds more than one index
+/// (`len() > 1`). Counts only the set itself — a singleton set
+/// (even with a linked group derived from it) and an empty set
+/// are not multi-selections, and the primary
+/// [`TimelineState::selected`] is not consulted, so a drifted
+/// state with a `Some` primary but an empty set reads as `false`
+/// and one with two set members but no primary reads as `true`.
+pub fn has_multi_selection(state: &TimelineState) -> bool {
+    state.selection_set.len() > 1
 }
 
 // ---------------------------------------------------------------------------
@@ -10223,6 +10258,118 @@ mod tests {
         assert!(!state.select_clip(&clips, 99));
         assert_eq!(state.selected, Some(1));
         assert_eq!(state.selection_set.selected_sorted(), vec![1]);
+    }
+
+    #[test]
+    fn clear_clip_selection_empties_set_and_primary_and_is_idempotent() {
+        // Already-empty (default) state: clearing is a no-op.
+        let mut state = TimelineState::default();
+        clear_clip_selection(&mut state);
+        assert_eq!(state.selected, None);
+        assert!(state.selection_set.is_empty());
+        assert_eq!(state.selection_set.selected_sorted(), Vec::<usize>::new());
+        assert!(!has_multi_selection(&state));
+
+        // Singleton selection: both fields are cleared.
+        state.select_clip_only(2);
+        assert_eq!(state.selected, Some(2));
+        assert_eq!(state.selection_set.selected_sorted(), vec![2]);
+        clear_clip_selection(&mut state);
+        assert_eq!(state.selected, None);
+        assert!(state.selection_set.is_empty());
+        assert_eq!(state.selection_set.len(), 0);
+        // No clip outlines as selected any more (T2056 predicate).
+        assert!(!clip_is_selection_outlined(&state, 2, &[]));
+
+        // Multi-selection built through the T2047 helpers: the
+        // whole set goes, not just the primary.
+        state.select_clip_only(1);
+        state.toggle_clip_selection(3);
+        state.extend_selection_to(4);
+        assert_eq!(state.selection_set.selected_sorted(), vec![1, 3, 4]);
+        assert_eq!(state.selected, Some(4));
+        assert!(has_multi_selection(&state));
+        state.playhead_sec = 12.5;
+        clear_clip_selection(&mut state);
+        assert_eq!(state.selected, None);
+        assert!(state.selection_set.is_empty());
+        assert!(!has_multi_selection(&state));
+        // Only the selection fields are touched.
+        assert_eq!(state.playhead_sec, 12.5);
+        // Clearing again is a no-op, and selection can be rebuilt.
+        clear_clip_selection(&mut state);
+        assert_eq!(state.selected, None);
+        assert!(state.selection_set.is_empty());
+        state.select_clip_only(5);
+        assert_eq!(state.selected, Some(5));
+        assert_eq!(state.selection_set.selected_sorted(), vec![5]);
+
+        // Drifted state (direct pub-field assignment): a primary
+        // with no set members, and a set with no primary — either
+        // way both fields end empty / `None` (invariant restored).
+        let mut drifted_primary_only = TimelineState::default();
+        drifted_primary_only.selected = Some(9);
+        clear_clip_selection(&mut drifted_primary_only);
+        assert_eq!(drifted_primary_only.selected, None);
+        assert!(drifted_primary_only.selection_set.is_empty());
+
+        let mut drifted_set_only = TimelineState::default();
+        drifted_set_only.selection_set.extend_range(7, 8);
+        assert_eq!(drifted_set_only.selected, None);
+        clear_clip_selection(&mut drifted_set_only);
+        assert_eq!(drifted_set_only.selected, None);
+        assert!(drifted_set_only.selection_set.is_empty());
+    }
+
+    #[test]
+    fn has_multi_selection_is_selection_set_len_gt_1_table() {
+        // Directly built sets of each size: only len > 1 counts.
+        let cases: &[(&[usize], bool)] = &[
+            (&[], false),
+            (&[2], false),
+            (&[1, 3], true),
+            (&[0, 1, 2], true),
+            (&[0, 1, 2, 3], true),
+        ];
+        for &(indices, expected) in cases {
+            let mut state = TimelineState::default();
+            state.selection_set = SelectionSet {
+                indices: indices.iter().copied().collect(),
+            };
+            assert_eq!(
+                has_multi_selection(&state),
+                expected,
+                "selection {indices:?}"
+            );
+            assert_eq!(has_multi_selection(&state), state.selection_set.len() > 1);
+        }
+
+        // Through the T2047 helpers: singleton is not multi (even
+        // though linked expansion may name more clips), toggling a
+        // second clip on is multi, and toggling back down is not.
+        let mut state = TimelineState::default();
+        assert!(!has_multi_selection(&state));
+        state.select_clip_only(2);
+        assert!(!has_multi_selection(&state));
+        state.toggle_clip_selection(4);
+        assert_eq!(state.selection_set.selected_sorted(), vec![2, 4]);
+        assert!(has_multi_selection(&state));
+        state.toggle_clip_selection(4);
+        assert_eq!(state.selection_set.selected_sorted(), vec![2]);
+        assert!(!has_multi_selection(&state));
+        state.toggle_clip_selection(2);
+        assert!(state.selection_set.is_empty());
+        assert!(!has_multi_selection(&state));
+
+        // The primary alone does not count: drifted
+        // `selected = Some(..)` with an empty set is not multi,
+        // and a two-member set with no primary still is.
+        let mut drifted = TimelineState::default();
+        drifted.selected = Some(1);
+        assert!(!has_multi_selection(&drifted));
+        drifted.selection_set.extend_range(0, 1);
+        drifted.selected = None;
+        assert!(has_multi_selection(&drifted));
     }
 
     #[test]

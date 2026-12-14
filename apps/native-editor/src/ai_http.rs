@@ -19,7 +19,8 @@
 //!
 //! Pure SSE streaming helpers ([`build_openai_request_streaming`],
 //! [`SseParser`], [`parse_sse_openai_events`] /
-//! [`parse_sse_events`], [`parse_openai_tool_call_delta`]) are
+//! [`parse_sse_events`], [`parse_openai_tool_call_delta`] /
+//! [`parse_anthropic_tool_delta`]) are
 //! provided for a future streaming transport; they are not wired
 //! into `stream_reply`, which still sends the non-streaming request
 //! and parses one whole response.
@@ -1275,6 +1276,145 @@ pub fn parse_openai_tool_call_delta(body: &str) -> Option<ToolCallDelta> {
             .unwrap_or_default()
             .to_string(),
     })
+}
+
+// ---------------------------------------------------------------------------
+// Anthropic streaming tool-use deltas (pure parser, unwired)
+// ---------------------------------------------------------------------------
+
+/// One streamed Anthropic tool-use delta (see
+/// [`parse_anthropic_tool_delta`]). `index` is the top-level
+/// content-block `index` identifying which block this fragment
+/// belongs to (accumulation by index is a follow-up; see the
+/// parser docs), `id`/`name` are `Some` only on a
+/// `content_block_start` `tool_use` block that carries them as
+/// strings (later `input_json_delta` fragments carry neither),
+/// and `input_fragment` is the raw `partial_json` string piece to
+/// concatenate — never parsed here, because a fragment is usually
+/// not valid JSON on its own. On the opening
+/// `content_block_start` event the fragment is always `""`: that
+/// event carries an (empty) `input` object, not a JSON text
+/// fragment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnthropicToolDelta {
+    /// Top-level content-block `index`; `0` when absent or not a
+    /// non-negative integer (see [`parse_anthropic_tool_delta`]).
+    pub index: u64,
+    /// `content_block.id` on a `tool_use` start block, when present
+    /// as a string; otherwise `None`.
+    pub id: Option<String>,
+    /// `content_block.name` on a `tool_use` start block, when
+    /// present as a string; otherwise `None`.
+    pub name: Option<String>,
+    /// `delta.partial_json` verbatim on an `input_json_delta`, or
+    /// `""` on a start block / when missing or non-string.
+    pub input_fragment: String,
+}
+
+/// Parse the tool-use delta from ONE Anthropic Messages SSE
+/// `data:` JSON body, returning its content-block `index`, tool
+/// `id`/`name` (start blocks only), and raw input fragment as an
+/// [`AnthropicToolDelta`]:
+///
+/// - `type == "content_block_start"` with
+///   `content_block.type == "tool_use"`: `index` from the
+///   top-level `index` field, `id`/`name` from `content_block`,
+///   and an empty `input_fragment` (the start block's `input` is
+///   the empty object `{}`, not a text fragment).
+/// - `type == "content_block_delta"` with
+///   `delta.type == "input_json_delta"`: `index` from the
+///   top-level `index` field, `id`/`name` are `None`, and
+///   `input_fragment` is `delta.partial_json` verbatim.
+///   Concatenating the fragments per `index` (a follow-up) yields
+///   the full tool input JSON.
+///
+/// `body` is the payload of one SSE `data:` line (JSON only,
+/// without the `data:` prefix or the preceding `event:` line),
+/// not a whole SSE stream. This parser is deliberately standalone
+/// and does not reuse [`SseParser`]: that parser's Anthropic
+/// handling is text-only (`content_block_delta` `text_delta`
+/// pieces; tool-input deltas yield nothing), and `AiChunk` has no
+/// tool variant — today a tool delta emitted by a provider would
+/// be silently dropped by the streaming layer, and
+/// `HttpAiBackend` still sends the plain non-streaming builders
+/// (`build_anthropic_request`, not the opt-in
+/// [`build_anthropic_request_with_tools`]). Wiring this up
+/// (backend follow-up, not done here) needs raw-payload access
+/// from the SSE layer (or an `SseParser` mode that also surfaces
+/// tool deltas), a tool-carrying `AiChunk` variant, an accumulator
+/// that concatenates `input_fragment` per `index` (start block
+/// first, then `input_json_delta` fragments in arrival order)
+/// and parses the completed JSON at block stop, and backend use
+/// of a tools-carrying streaming request. Until then the honest
+/// scope is this pure parser on a body string the future caller
+/// extracts from a raw `data:` line, complementing
+/// [`parse_openai_tool_call_delta`].
+///
+/// Absence/malformation rules (pure parser, no I/O, no error type
+/// — mirroring [`parse_openai_tool_call_delta`]):
+///
+/// - Malformed JSON returns `None`.
+/// - Any other top-level `type` — text blocks/deltas,
+///   `thinking_delta`, `message_start`, `ping`,
+///   `content_block_stop`, `message_stop`, error shapes, a
+///   missing/non-string `type` — returns `None`, as does a
+///   `content_block_start` whose `content_block` is missing or is
+///   not `tool_use`, and a `content_block_delta` whose `delta` is
+///   missing or is not `input_json_delta`.
+/// - A missing `index` defaults to `0` (documented choice: it
+///   keeps a lone tool block addressable); a non-`u64` `index`
+///   (negative, float, string, …) likewise falls back to `0` via
+///   `as_u64`.
+/// - `id` and `name` are `Some` only when present as JSON strings
+///   (verbatim, including `""`); a missing or non-string value
+///   yields `None`.
+/// - `input_fragment` is `""` on a start block, and on an
+///   `input_json_delta` it is the verbatim `partial_json` string
+///   piece, or `""` when missing or non-string (the delta still
+///   identifies its block by `index`).
+pub fn parse_anthropic_tool_delta(body: &str) -> Option<AnthropicToolDelta> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let index = value
+        .get("index")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    match value.get("type").and_then(|t| t.as_str()) {
+        Some("content_block_start") => {
+            let block = value.get("content_block")?;
+            if block.get("type").and_then(|t| t.as_str()) != Some("tool_use") {
+                return None;
+            }
+            Some(AnthropicToolDelta {
+                index,
+                id: block
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+                name: block
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+                input_fragment: String::new(),
+            })
+        }
+        Some("content_block_delta") => {
+            let delta = value.get("delta")?;
+            if delta.get("type").and_then(|t| t.as_str()) != Some("input_json_delta") {
+                return None;
+            }
+            Some(AnthropicToolDelta {
+                index,
+                id: None,
+                name: None,
+                input_fragment: delta
+                    .get("partial_json")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+            })
+        }
+        _ => None,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3178,6 +3318,162 @@ data: {"type":"message_stop"}
             r#"{"choices":[{"delta":{"tool_calls":[{"id":"call_x"}]}}]"#,
         ] {
             assert_eq!(parse_openai_tool_call_delta(raw), None, "body {raw:?}");
+        }
+    }
+
+    // -- Anthropic tool-use deltas (pure parser, unwired) ----------------------
+
+    #[test]
+    fn parse_anthropic_tool_delta_golden_start_and_input_fragments() {
+        // Realistic Anthropic streaming shape (mirroring the
+        // `content_block_start` / `content_block_delta` fixtures in
+        // `anthropic_sse_fixture`): the `tool_use` start block
+        // carries the tool id + name and an empty `input` object,
+        // so the fragment is empty.
+        assert_eq!(
+            parse_anthropic_tool_delta(
+                r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_abc123","name":"get_weather","input":{}}}"#
+            ),
+            Some(AnthropicToolDelta {
+                index: 1,
+                id: Some("toolu_abc123".to_string()),
+                name: Some("get_weather".to_string()),
+                input_fragment: String::new(),
+            })
+        );
+        // `input_json_delta` fragments: no id/name, only the next
+        // raw piece of the input JSON text. Concatenating the two
+        // pieces below yields `{"location": "San Francisco"}`.
+        assert_eq!(
+            parse_anthropic_tool_delta(
+                r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"location\":"}}"#
+            ),
+            Some(AnthropicToolDelta {
+                index: 1,
+                id: None,
+                name: None,
+                input_fragment: "{\"location\":".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_anthropic_tool_delta(
+                r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":" \"San Francisco\"}"}}"#
+            ),
+            Some(AnthropicToolDelta {
+                index: 1,
+                id: None,
+                name: None,
+                input_fragment: " \"San Francisco\"}".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn parse_anthropic_tool_delta_missing_index_and_non_string_fields() {
+        // Missing `index` defaults to 0 on both event kinds
+        // (documented choice).
+        assert_eq!(
+            parse_anthropic_tool_delta(
+                r#"{"type":"content_block_start","content_block":{"type":"tool_use","id":"toolu_x","name":"list_media","input":{}}}"#
+            ),
+            Some(AnthropicToolDelta {
+                index: 0,
+                id: Some("toolu_x".to_string()),
+                name: Some("list_media".to_string()),
+                input_fragment: String::new(),
+            })
+        );
+        assert_eq!(
+            parse_anthropic_tool_delta(
+                r#"{"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{}"}}"#
+            ),
+            Some(AnthropicToolDelta {
+                index: 0,
+                id: None,
+                name: None,
+                input_fragment: "{}".to_string(),
+            })
+        );
+        // A non-`u64` `index` (here a string) likewise falls back
+        // to 0 via `as_u64`.
+        assert_eq!(
+            parse_anthropic_tool_delta(
+                r#"{"type":"content_block_delta","index":"1","delta":{"type":"input_json_delta","partial_json":"{}"}}"#
+            ),
+            Some(AnthropicToolDelta {
+                index: 0,
+                id: None,
+                name: None,
+                input_fragment: "{}".to_string(),
+            })
+        );
+        // Start block with a non-string id and a missing name:
+        // still a delta, with both fields `None`.
+        assert_eq!(
+            parse_anthropic_tool_delta(
+                r#"{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":42,"input":{}}}"#
+            ),
+            Some(AnthropicToolDelta {
+                index: 2,
+                id: None,
+                name: None,
+                input_fragment: String::new(),
+            })
+        );
+        // `input_json_delta` with a missing or non-string
+        // `partial_json`: the fragment is `""` (documented).
+        for raw in [
+            r#"{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta"}}"#,
+            r#"{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":42}}"#,
+        ] {
+            assert_eq!(
+                parse_anthropic_tool_delta(raw),
+                Some(AnthropicToolDelta {
+                    index: 2,
+                    id: None,
+                    name: None,
+                    input_fragment: String::new(),
+                }),
+                "body {raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_anthropic_tool_delta_non_tool_events_are_none() {
+        for raw in [
+            // Text start block (the shape in `anthropic_sse_fixture`).
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            // Text / thinking deltas carry no tool input.
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hel"}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"skip"}}"#,
+            // A `tool_use` start without its `content_block`, and an
+            // `input_json_delta` event without its `delta` object.
+            r#"{"type":"content_block_start","index":1}"#,
+            r#"{"type":"content_block_delta","index":1}"#,
+            // Other Anthropic event types from the SSE fixture.
+            r#"{"type":"message_start","message":{"id":"msg_1","content":[]}}"#,
+            r#"{"type":"ping"}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+            r#"{"type":"message_stop"}"#,
+            r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
+            r#"{}"#,
+            r#"{"nope":1}"#,
+        ] {
+            assert_eq!(parse_anthropic_tool_delta(raw), None, "body {raw:?}");
+        }
+    }
+
+    #[test]
+    fn parse_anthropic_tool_delta_malformed_json_is_none() {
+        for raw in [
+            "{not json",
+            "",
+            // Truncated start / delta bodies (valid prefix, no close).
+            r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_x""#,
+            r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"loc""#,
+        ] {
+            assert_eq!(parse_anthropic_tool_delta(raw), None, "body {raw:?}");
         }
     }
 

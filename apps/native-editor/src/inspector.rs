@@ -10,7 +10,7 @@
 //! bind the view to [`crate::model::Clip`] without replacing the standalone
 //! struct or its widgets-facing API.
 //!
-//! Stabilization persistence bridge (T1421): the opt-in free functions
+//! Stabilization persistence bridge (T1421): the free functions
 //! [`stabilization_from_model_value`] / [`stabilization_to_model_value`] /
 //! [`stabilization_state_from_model_clip`] /
 //! [`apply_stabilization_to_model_clip`] persist only the legacy
@@ -188,8 +188,9 @@ pub const DEFAULT_LEGACY_STRENGTH: f64 = 50.0;
 /// settings below stores view state only and runs no processing.
 pub const STABILIZATION_UNAVAILABLE_NOTE: &str = "Analysis not available in native build yet";
 /// Honest Phase-0 stub notice shown under the stabilization controls
-/// (see [`stabilization_stub_notice`]): the controls are preview/view
-/// state only — nothing is applied, analysed, or saved.
+/// (see [`stabilization_stub_notice`]): the controls themselves are
+/// preview/view state only — this section applies, analyses, and
+/// saves nothing (persistence is the adapter write-back, T2057).
 pub const STABILIZATION_STUB_NOTICE: &str =
     "Preview only — stabilization is not applied or saved yet";
 /// Honest availability note shown in the audio section: `model::Clip` has
@@ -3884,30 +3885,50 @@ mod tests {
             StabilizationState::default()
         );
 
-        // Write-back deliberately out: an edited view applied via
-        // `apply_to_model_clip` leaves the model value verbatim.
+        // Write-back (T2057): seeding alone reports no stabilization
+        // change; editing smoothness reports only that entry (enabled
+        // is unchanged), and `apply_to_model_clip` writes the new
+        // strength while preserving every unknown key verbatim.
         let mut view = ClipPropsView::from_model_clip(&clip);
-        view.stabilization.enabled = true;
-        view.stabilization.smoothness = 0.9;
-        // Documented limitation: `changed_fields` lists are UNCHANGED
-        // by T2048, so a stabilization-only edit alone does not dirty
-        // the view.
-        assert!(
-            changed_fields(&view, &clip).is_empty(),
-            "stabilization-only edit must not dirty (changed_fields unchanged)"
-        );
+        assert_eq!(changed_fields(&view, &clip), Vec::<&'static str>::new());
         assert!(!has_unsynced_changes(&view, &clip));
 
+        view.stabilization.enabled = true;
+        // 0.75 (an exact binary fraction) so strength 75.0 is exact.
+        view.stabilization.smoothness = 0.75;
+        assert_eq!(
+            changed_fields(&view, &clip),
+            vec!["stabilization_smoothness"]
+        );
+        assert!(has_unsynced_changes(&view, &clip));
+
         view.apply_to_model_clip(&mut clip);
-        assert_eq!(clip.stabilization, Some(model_value));
+        assert_eq!(
+            clip.stabilization,
+            Some(serde_json::json!({
+                "enabled": true,
+                "strength": 75.0,
+                "cropMode": "auto",
+                "warp": {"smoothness": 73.0},
+                "warpAnalysis": {"sentinel": "T2048"}
+            }))
+        );
+        // The subset round-trips back into the view state, and the
+        // applied view is clean again against the updated clip.
+        assert_eq!(
+            stabilization_from_model(&clip),
+            StabilizationState::new(true, 0.75)
+        );
+        assert_eq!(changed_fields(&view, &clip), Vec::<&'static str>::new());
+        assert!(!has_unsynced_changes(&view, &clip));
     }
 
     // --- legacy stabilization bridge (T1421, opt-in) ---
     //
-    // The `ClipPropsView` adapters are read-wired only (pinned by
-    // `model_adapter_seeds_stabilization_from_model_but_apply_leaves_it_untouched`:
-    // seeding reads the model, `apply_to_model_clip` does not write);
-    // these tests cover the explicit bridge free functions.
+    // The `ClipPropsView` adapters are wired both ways (pinned by
+    // `model_adapter_seeds_stabilization_from_model_and_apply_writes_it_back`:
+    // seeding reads the model, `apply_to_model_clip` writes it back);
+    // these tests cover the explicit bridge free functions directly.
 
     #[test]
     fn stabilization_bridge_absent_garbage_and_unknown_keys_read_as_default() {
@@ -4085,11 +4106,10 @@ mod tests {
         let mut clip = sample_model_clip();
         assert!(clip.stabilization.is_none());
 
-        // Opt-in only (contrast
-        // `model_adapter_seeds_stabilization_from_model_but_apply_leaves_it_untouched`
-        // above, which pins that `apply_to_model_clip` still does not
-        // auto-touch the field): the bridge writes Some(...) even
-        // from an absent value.
+        // The bridge writes Some(...) even from an absent value. (The
+        // `ClipPropsView` adapter reaches the same write via its
+        // view-level wrapper `stabilization_to_model`, T2057 — pinned
+        // in the T2020/T2057 tests below.)
         apply_stabilization_to_model_clip(&mut clip, &StabilizationState::new(true, 1.0));
         assert_eq!(
             clip.stabilization,
@@ -4123,12 +4143,13 @@ mod tests {
     //
     // `model::Clip` has no typed stabilization fields (only the opaque
     // `Option<Value>`), so these wrap the T1421 bridge above at the
-    // `view.stabilization` level. The read wrapper is wired into
-    // `from_model_clip*` seeding (T2048, pinned above); the wrappers
-    // stay unwired from `apply_to_model_clip` / `changed_fields`
-    // (pinned below): the view fields map only onto the legacy
+    // `view.stabilization` level. Both wrappers are wired into the
+    // adapters: the read wrapper into `from_model_clip*` seeding
+    // (T2048, pinned above) and the write wrapper into
+    // `apply_to_model_clip` / both `changed_fields` lists (T2057,
+    // pinned below). The view fields map only onto the legacy
     // `{enabled, strength}` subset of the web object, not 1:1 onto the
-    // whole opaque value.
+    // whole opaque value — unknown keys survive the write merge.
 
     #[test]
     fn stabilization_view_wrappers_roundtrip_and_preserve_unknown_keys() {
@@ -4156,10 +4177,11 @@ mod tests {
         assert_eq!(view.stabilization, read);
         view.stabilization = read;
 
-        // Edit the view, then persist explicitly: subset overwritten,
-        // every web-only key preserved opaquely.
+        // Edit the view, then persist via the adapter (which calls
+        // `stabilization_to_model`, T2057): subset overwritten, every
+        // web-only key preserved opaquely.
         view.stabilization = StabilizationState::new(true, 0.75);
-        stabilization_to_model(&mut clip, &view);
+        view.apply_to_model_clip(&mut clip);
         assert_eq!(
             clip.stabilization,
             Some(serde_json::json!({
@@ -4179,24 +4201,51 @@ mod tests {
     }
 
     #[test]
-    fn stabilization_to_model_absent_writes_some_but_apply_and_changed_fields_stay_unwired() {
+    fn stabilization_to_model_absent_writes_some_and_apply_and_changed_fields_are_wired() {
         let mut clip = sample_model_clip();
         assert!(clip.stabilization.is_none());
 
-        // A view differing from the model only in stabilization is not
-        // a "changed field" in either list, and not a modification:
-        // T2048 wired only the read seeding (`from_model_clip*` seeds
-        // the absent value as the default baseline below), while
-        // `stabilization` deliberately stays out of both lists — so
-        // stabilization-only edits alone do not dirty (documented
-        // limitation; the lists are unchanged).
+        // T2048 seeded the read side (`from_model_clip*` seeds the
+        // absent value as the default baseline below); T2057 wires
+        // the write side: a view differing from the model only in
+        // stabilization IS reported in both lists (one entry per
+        // differing derived field) and dirties the view.
         let baseline = ClipPropsView::from_model_clip(&clip);
         let mut view = baseline.clone();
-        view.stabilization = StabilizationState::new(true, 0.25);
-        assert!(changed_fields(&view, &clip).is_empty());
+        // No difference yet: neither entry appears.
+        assert_eq!(changed_fields(&view, &clip), Vec::<&'static str>::new());
         assert!(!has_unsynced_changes(&view, &clip));
         assert!(!inspector_view_is_modified(&view, &baseline));
         assert_eq!(count_changed_fields(&view, &baseline), 0);
+
+        // Enabled-only difference: only `stabilization_enabled`.
+        view.stabilization.enabled = true;
+        assert_eq!(
+            changed_fields(&view, &clip),
+            vec!["stabilization_enabled"]
+        );
+        assert!(has_unsynced_changes(&view, &clip));
+        assert!(inspector_view_is_modified(&view, &baseline));
+        assert_eq!(count_changed_fields(&view, &baseline), 1);
+
+        // Smoothness-only difference on top of the baseline: only
+        // `stabilization_smoothness` against the model, and both
+        // entries against the baseline view.
+        let mut smoothness_only = baseline.clone();
+        smoothness_only.stabilization.smoothness = 0.25;
+        assert_eq!(
+            changed_fields(&smoothness_only, &clip),
+            vec!["stabilization_smoothness"]
+        );
+
+        view.stabilization = StabilizationState::new(true, 0.25);
+        assert_eq!(
+            changed_fields(&view, &clip),
+            vec!["stabilization_enabled", "stabilization_smoothness"]
+        );
+        assert!(has_unsynced_changes(&view, &clip));
+        assert!(inspector_view_is_modified(&view, &baseline));
+        assert_eq!(count_changed_fields(&view, &baseline), 2);
 
         // Explicit wrapper: absent -> Some(...), even when disabled.
         stabilization_to_model(&mut clip, &view);
@@ -4211,19 +4260,20 @@ mod tests {
             Some(serde_json::json!({"enabled": false, "strength": 0.0}))
         );
 
-        // The generic adapter still does not write the field: a later
-        // view edit reaches the model only via the explicit wrapper.
+        // The generic adapter now writes the field too (T2057): a
+        // later view edit reaches the model through
+        // `apply_to_model_clip`, exactly as via the explicit wrapper.
         view.stabilization = StabilizationState::new(true, 1.0);
         view.apply_to_model_clip(&mut clip);
         assert_eq!(
             clip.stabilization,
-            Some(serde_json::json!({"enabled": false, "strength": 0.0}))
+            Some(serde_json::json!({"enabled": true, "strength": 100.0}))
         );
 
         // Dirty (unsanitized) view smoothness clamps through the
         // bridge on write, without mutating the borrowed view.
         view.stabilization.smoothness = 2.0;
-        stabilization_to_model(&mut clip, &view);
+        view.apply_to_model_clip(&mut clip);
         assert_eq!(view.stabilization.smoothness, 2.0);
         assert_eq!(
             clip.stabilization,
@@ -5808,6 +5858,31 @@ mod tests {
         view.volume = 0.7;
         assert_eq!(changed_fields(&view, &clip), vec!["volume"]);
 
+        // Stabilization (T2057): absent model value derives the
+        // default (disabled, 0.5), so each field reports only when it
+        // itself differs.
+        let mut view = ClipPropsView::from_model_clip(&clip);
+        view.stabilization.enabled = true;
+        assert_eq!(
+            changed_fields(&view, &clip),
+            vec!["stabilization_enabled"]
+        );
+
+        let mut view = ClipPropsView::from_model_clip(&clip);
+        view.stabilization.smoothness = 0.9;
+        assert_eq!(
+            changed_fields(&view, &clip),
+            vec!["stabilization_smoothness"]
+        );
+
+        let mut view = ClipPropsView::from_model_clip(&clip);
+        view.stabilization.enabled = true;
+        view.stabilization.smoothness = 0.9;
+        assert_eq!(
+            changed_fields(&view, &clip),
+            vec!["stabilization_enabled", "stabilization_smoothness"]
+        );
+
         // Multiple flips report in deterministic field order,
         // regardless of the order they were edited in.
         let mut view = ClipPropsView::from_model_clip(&clip);
@@ -5846,8 +5921,8 @@ mod tests {
         view.align = "left".to_string();
         view.show_background = true;
         view.background_color = [1.0, 0.0, 0.0, 1.0];
-        view.stabilization.enabled = true;
-        view.stabilization.smoothness = 0.9;
+        // `stabilization` is model-backed since T2057 and is covered
+        // by its own tests; it is deliberately not flipped here.
         // The legacy mirror is derived from scale_x_percent and
         // ignored on write-back, so a stale direct write is not dirty.
         view.scale_percent = 42.0;
@@ -5924,6 +5999,23 @@ mod tests {
         clip.volume = f64::INFINITY;
         let view = ClipPropsView::new(ClipKind::Video, "clip");
         assert_eq!(changed_fields(&view, &clip), Vec::<&'static str>::new());
+
+        // Stabilization sanitizes the same way (T2057): a NaN view
+        // smoothness falls back to the default the absent model value
+        // derives, and an out-of-range smoothness saturates onto a
+        // model strength already at the bound — neither is a change.
+        let clip = sample_model_clip();
+        let mut view = ClipPropsView::from_model_clip(&clip);
+        view.stabilization.smoothness = f32::NAN;
+        assert_eq!(changed_fields(&view, &clip), Vec::<&'static str>::new());
+
+        let mut clip = sample_model_clip();
+        clip.stabilization =
+            Some(serde_json::json!({"enabled": true, "strength": 100.0}));
+        let mut view = ClipPropsView::from_model_clip(&clip);
+        view.stabilization.smoothness = 2.0;
+        assert_eq!(changed_fields(&view, &clip), Vec::<&'static str>::new());
+        assert!(!has_unsynced_changes(&view, &clip));
     }
 
     #[test]
@@ -5937,12 +6029,16 @@ mod tests {
         view.text_content = "hello".to_string();
         // A model-backed edit not yet applied to the clip.
         view.volume = 0.9;
+        // A stabilization-only edit is model-backed too (T2057), so it
+        // also blocks the refresh via `has_unsynced_changes`.
+        view.stabilization.smoothness = 0.9;
         let before = view.clone();
 
         assert!(has_unsynced_changes(&view, &clip));
         assert!(!refreshed_from_model(&mut view, &clip));
         assert_eq!(view, before);
         assert_eq!(view.volume, 0.9);
+        assert_eq!(view.stabilization.smoothness, 0.9);
         assert_eq!(view.pan, -0.5);
     }
 
@@ -5976,6 +6072,9 @@ mod tests {
         view.rotation_degrees = f32::NAN;
         view.opacity = 2.0;
         view.volume = f32::INFINITY;
+        // Absent model stabilization derives the default smoothness,
+        // so a NaN write sanitizes clean (T2057).
+        view.stabilization.smoothness = f32::NAN;
         assert!(!has_unsynced_changes(&view, &clip));
 
         assert!(refreshed_from_model(&mut view, &clip));
@@ -5989,6 +6088,7 @@ mod tests {
         assert_eq!(view.rotation_degrees, 0.0);
         assert_eq!(view.opacity, 1.0);
         assert_eq!(view.volume, 1.0);
+        assert_eq!(view.stabilization, StabilizationState::default());
         assert_eq!(changed_fields(&view, &clip), Vec::<&'static str>::new());
 
         // Context / view-only state preserved, not rebuilt away.

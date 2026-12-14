@@ -95,6 +95,13 @@
 //! history assigned directly or stamped non-monotonically need not
 //! be in timestamp order.
 //!
+//! Overall latest / total (T2086): [`share_history_latest`] applies
+//! the same maximum-[`ShareHistoryEntry::generated_at_unix`] scan
+//! (ties to the last entry in stored order) across the whole
+//! [`ShareState::history`] with no project filter, and
+//! [`share_history_total_links`] returns the length of that history
+//! via [`ShareState::history`].
+//!
 //! Expiry preset picker (T1822): [`EXPIRY_PRESET_OPTIONS`] pins the
 //! panel's selectable next-upload lifetimes in hours -- the same
 //! units as the `expires_hours` field of [`ShareUploadRequest`]
@@ -1176,6 +1183,44 @@ pub fn share_history_latest_for_project<'a>(
         }
     }
     latest
+}
+
+/// Latest history entry overall (T2086): the entry in
+/// [`ShareState::history`] with the maximum
+/// [`ShareHistoryEntry::generated_at_unix`], or `None` when the
+/// history is empty.
+///
+/// This is the unfiltered counterpart of
+/// [`share_history_latest_for_project`] (T2065), reusing its scan
+/// pattern verbatim: the timestamp, not stored position, is the
+/// primary key, and when several entries share the maximum
+/// timestamp the *last* such entry in stored order wins (the scan
+/// replaces the current best unless the candidate is strictly
+/// older). Unlike the per-project lookup there is no query to
+/// trim and no project matching, so every stored entry is a
+/// candidate regardless of its `project_id` (including a blank
+/// one). Like T2065, no link deduping or blank-link filtering is
+/// done and state is never mutated; a reference to the stored
+/// entry is returned.
+pub fn share_history_latest<'a>(state: &'a ShareState) -> Option<&'a ShareHistoryEntry> {
+    let mut latest: Option<&'a ShareHistoryEntry> = None;
+    for entry in state.history() {
+        match latest {
+            Some(current) if entry.generated_at_unix < current.generated_at_unix => {}
+            _ => latest = Some(entry),
+        }
+    }
+    latest
+}
+
+/// Total number of stored history entries (T2086): the length of
+/// [`ShareState::history`], via the [`ShareState::history`]
+/// accessor. This is a plain count of stored entries -- no link
+/// deduping or blank-link filtering is done (see
+/// [`dedupe_share_history`] for that cleanup) -- and state is
+/// never mutated.
+pub fn share_history_total_links(state: &ShareState) -> usize {
+    state.history().len()
 }
 
 // ---------------------------------------------------------------------------
@@ -5003,6 +5048,117 @@ mod tests {
             Some("https://example.test/p/a2"),
             "max generated_at_unix wins over stored (prepend) position"
         );
+    }
+
+    #[test]
+    fn share_history_latest_picks_max_generated_at_not_position() {
+        let mut state = ShareState::default();
+        // Stored order deliberately disagrees with timestamp order
+        // and spans projects: the overall max-timestamp entry is
+        // neither the first nor the last entry in the slice. There
+        // is no project filter, so the blank-project entry below is
+        // a candidate too (it just does not hold the maximum).
+        state.history = vec![
+            share_history_entry("https://example.test/p/a1", "a", ShareRole::Viewer, 100),
+            share_history_entry("https://example.test/p/blank", "", ShareRole::Viewer, 200),
+            share_history_entry("https://example.test/p/b", "b", ShareRole::Editor, 300),
+            share_history_entry("https://example.test/p/a3", "a", ShareRole::Viewer, 500),
+            share_history_entry("https://example.test/p/b2", "b", ShareRole::Viewer, 400),
+        ];
+
+        let latest = share_history_latest(&state);
+        assert_eq!(latest, Some(&state.history[3]));
+        assert_eq!(latest.expect("non-empty").link, "https://example.test/p/a3");
+        assert_eq!(latest.expect("non-empty").generated_at_unix, 500);
+
+        // A single entry is returned as-is, even with a negative
+        // timestamp (the scan has no zero sentinel).
+        let mut single = ShareState::default();
+        single.history = vec![share_history_entry(
+            "https://example.test/p/neg",
+            "a",
+            ShareRole::Viewer,
+            -42,
+        )];
+        assert_eq!(share_history_latest(&single), Some(&single.history[0]));
+
+        // Pure read-only projection: nothing removed or reordered.
+        assert_eq!(state.history.len(), 5);
+        assert_eq!(state.history[0].link, "https://example.test/p/a1");
+    }
+
+    #[test]
+    fn share_history_latest_ties_go_to_last_in_stored_order() {
+        let mut state = ShareState::default();
+        state.history = vec![
+            share_history_entry("https://example.test/p/a1", "a", ShareRole::Viewer, 500),
+            share_history_entry("https://example.test/p/b", "b", ShareRole::Editor, 499),
+            // Same maximum timestamp as `a1`, later in stored
+            // order and a different project: an intermediate
+            // equal-maximum candidate the scan must advance past.
+            share_history_entry("https://example.test/p/b2", "b", ShareRole::Viewer, 500),
+            share_history_entry("https://example.test/p/a2", "a", ShareRole::Viewer, 500),
+        ];
+
+        assert_eq!(
+            share_history_latest(&state),
+            Some(&state.history[3]),
+            "equal-maximum entries: the last in stored order wins"
+        );
+    }
+
+    #[test]
+    fn share_history_latest_none_when_empty_and_record_history_built_history() {
+        assert_eq!(share_history_latest(&ShareState::default()), None);
+
+        // `record_history` prepends, so the stored order is
+        // most-recent-first; with increasing timestamps the latest
+        // entry overall is at the front.
+        let mut state = ShareState::default();
+        state.record_history("https://example.test/p/a1", "a", ShareRole::Viewer, 100);
+        state.record_history("https://example.test/p/b", "b", ShareRole::Editor, 200);
+        state.record_history("https://example.test/p/a2", "a", ShareRole::Editor, 300);
+        assert_eq!(
+            share_history_latest(&state).map(|e| e.link.as_str()),
+            Some("https://example.test/p/a2")
+        );
+
+        // The timestamp is primary even here: a later-recorded
+        // entry stamped with a *smaller* `now_unix` is prepended
+        // by `record_history` but does not become "latest".
+        state.record_history("https://example.test/p/a0", "a", ShareRole::Viewer, 50);
+        assert_eq!(
+            share_history_latest(&state).map(|e| e.link.as_str()),
+            Some("https://example.test/p/a2"),
+            "max generated_at_unix wins over stored (prepend) position"
+        );
+    }
+
+    #[test]
+    fn share_history_total_links_counts_stored_entries_via_history_accessor() {
+        // Empty history counts zero.
+        assert_eq!(share_history_total_links(&ShareState::default()), 0);
+
+        // Entries recorded via `record_history` are counted.
+        let mut state = ShareState::default();
+        state.record_history("https://example.test/p/a1", "a", ShareRole::Viewer, 100);
+        state.record_history("https://example.test/p/b", "b", ShareRole::Editor, 200);
+        state.record_history("https://example.test/p/a2", "a", ShareRole::Editor, 300);
+        assert_eq!(share_history_total_links(&state), 3);
+        assert_eq!(share_history_total_links(&state), state.history().len());
+
+        // A directly assigned history is counted verbatim: no
+        // deduping of the repeated link and no blank-link
+        // filtering (that cleanup is `dedupe_share_history`).
+        let mut raw = ShareState::default();
+        raw.history = vec![
+            share_history_entry("https://example.test/p/a", "a", ShareRole::Viewer, 100),
+            share_history_entry("https://example.test/p/a", "a", ShareRole::Viewer, 200),
+            share_history_entry("", "b", ShareRole::Editor, 300),
+            share_history_entry("https://example.test/p/blank", "", ShareRole::Viewer, 400),
+        ];
+        assert_eq!(share_history_total_links(&raw), 4);
+        assert_eq!(share_history_total_links(&raw), raw.history().len());
     }
 
     #[test]

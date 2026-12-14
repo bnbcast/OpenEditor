@@ -1017,6 +1017,30 @@ pub fn last_user_text(state: &ChatState) -> Option<&str> {
         .map(|msg| msg.text.as_str())
 }
 
+/// Text of the most recent [`ChatRole::Error`] message, if any.
+/// Scans `state.messages` in reverse (newest first) for the first
+/// message satisfying [`ChatMsg::is_error`]; `None` when the
+/// conversation is empty or contains no error message (e.g.
+/// user-only or assistant-only). Pure: never mutates `state`.
+///
+/// Selection is purely role-based: an error message counts even
+/// when its text is empty or it carries a [`ToolCallCard`]
+/// (see [`ChatMsg::with_tool_card`]) — tool-card presence never
+/// disqualifies an error turn, and a later user/assistant turn
+/// does not hide an earlier error message.
+///
+/// Only `messages` are scanned: the `ai_error` field is not a
+/// message and is never consulted here, so a state whose only
+/// error lives in `ai_error` still returns `None`.
+pub fn last_error_text(state: &ChatState) -> Option<&str> {
+    state
+        .messages
+        .iter()
+        .rev()
+        .find(|msg| msg.is_error())
+        .map(|msg| msg.text.as_str())
+}
+
 /// Count messages by role as `(user, assistant, error)`, in that
 /// order. Pure: never mutates `state`.
 pub fn message_count_by_role(state: &ChatState) -> (usize, usize, usize) {
@@ -1029,6 +1053,13 @@ pub fn message_count_by_role(state: &ChatState) -> (usize, usize, usize) {
         }
     }
     counts
+}
+
+/// Count [`ChatRole::Error`] messages. Delegates to
+/// [`message_count_by_role`]'s third element so there is no second
+/// counting implementation to drift. Pure: never mutates `state`.
+pub fn chat_error_count(state: &ChatState) -> usize {
+    message_count_by_role(state).2
 }
 
 /// Count messages carrying a [`ToolCallCard`] (see
@@ -3778,6 +3809,98 @@ mod tests {
             ChatMsg::user("").with_tool_card(card),
         ]);
         assert_eq!(last_user_text(&empty_text), Some(""));
+    }
+
+    #[test]
+    fn last_error_text_empty_and_no_error() {
+        let empty = ChatState::default();
+        assert_eq!(last_error_text(&empty), None);
+
+        let no_error = state_with(vec![
+            ChatMsg::user("u1"),
+            ChatMsg::assistant("a1"),
+            ChatMsg::user("u2"),
+        ]);
+        assert_eq!(
+            last_error_text(&no_error),
+            None,
+            "no error turn yet"
+        );
+
+        // The `ai_error` slot is not a message: it alone never
+        // surfaces here (only scanned `Error` messages count).
+        let mut ai_error_only = state_with(vec![ChatMsg::user("u1")]);
+        ai_error_only.ai_error = Some("panel error".to_string());
+        assert_eq!(last_error_text(&ai_error_only), None);
+        assert_eq!(chat_error_count(&ai_error_only), 0);
+    }
+
+    #[test]
+    fn last_error_text_scans_reverse_for_most_recent_error() {
+        let state = state_with(vec![
+            ChatMsg::error("e1"),
+            ChatMsg::user("u1"),
+            ChatMsg::error("e2"),
+            ChatMsg::assistant("a1"),
+            ChatMsg::user("u2"),
+        ]);
+        let before = state.clone();
+
+        // Trailing user/assistant turns are skipped; newest error wins.
+        assert_eq!(last_error_text(&state), Some("e2"));
+        assert_eq!(last_message(&state), Some(&ChatMsg::user("u2")));
+        assert_eq!(state, before, "lookups are pure");
+    }
+
+    #[test]
+    fn last_error_text_tool_card_error_counts_role_based() {
+        // Pin: selection is role-based only — an error carrying a
+        // ToolCallCard (even with empty text) still counts, and its
+        // text is returned verbatim.
+        let card = ToolCallCard::new("resize_frame", "", ToolCallStatus::Running);
+        let state = state_with(vec![
+            ChatMsg::assistant("plain earlier reply"),
+            ChatMsg::error("earlier failure"),
+            ChatMsg::error("Resizing failed.").with_tool_card(card.clone()),
+            ChatMsg::user("and then?"),
+        ]);
+        assert_eq!(last_error_text(&state), Some("Resizing failed."));
+        assert!(
+            last_message(&state).unwrap().is_user(),
+            "trailing user turn is still the last message"
+        );
+
+        // Empty-text tool-card error counts too: `Some("")`, not
+        // `None`, and not skipped for an earlier plain error message.
+        let empty_text = state_with(vec![
+            ChatMsg::error("earlier").with_tool_card(card.clone()),
+            ChatMsg::error("").with_tool_card(card),
+        ]);
+        assert_eq!(last_error_text(&empty_text), Some(""));
+    }
+
+    #[test]
+    fn chat_error_count_counts_only_errors_without_mutating() {
+        assert_eq!(chat_error_count(&ChatState::default()), 0);
+
+        let no_error = state_with(vec![ChatMsg::user("u1"), ChatMsg::assistant("a1")]);
+        assert_eq!(chat_error_count(&no_error), 0);
+
+        let state = state_with(vec![
+            ChatMsg::user("u1"),
+            ChatMsg::assistant("a1"),
+            ChatMsg::error("e1"),
+            ChatMsg::user("u2"),
+            ChatMsg::user("u3"),
+            ChatMsg::assistant("a2"),
+            ChatMsg::error("e2"),
+        ]);
+        let before = state.clone();
+
+        // Third element of `message_count_by_role`, and nothing else.
+        assert_eq!(chat_error_count(&state), 2);
+        assert_eq!(chat_error_count(&state), message_count_by_role(&state).2);
+        assert_eq!(state, before, "counting is pure");
     }
 
     #[test]

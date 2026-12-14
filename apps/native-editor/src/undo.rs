@@ -298,6 +298,14 @@ pub struct NamedVersions<C> {
     versions: Vec<HistoryVersion<C>>,
 }
 
+impl<C: std::fmt::Debug> std::fmt::Debug for NamedVersions<C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NamedVersions")
+            .field("versions", &self.versions)
+            .finish()
+    }
+}
+
 impl<C> NamedVersions<C> {
     /// Empty container (see also the `Default` impl).
     pub fn new() -> Self {

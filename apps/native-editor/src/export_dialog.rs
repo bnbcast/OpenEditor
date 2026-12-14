@@ -247,6 +247,56 @@ pub fn export_duration_label(total_frames: u64, fps: f64) -> String {
     crate::preview::format_timecode(export_duration_sec(total_frames, fps))
 }
 
+/// One bound of [`export_range_label`]: `value` seconds with one
+/// decimal (`"{value:.1}"`), a trailing `.0` trimmed, and an `s`
+/// suffix -- `2.0` -> `"2s"`, `2.5` -> `"2.5s"`, `0.0` -> `"0s"`.
+/// `-0.0` is normalized to `"0s"` (its `{:.1}` form would be
+/// `"-0.0"`). Callers pass [`ExportDialogState::effective_range`]
+/// output, which is finite and non-negative, so no non-finite
+/// formatting is reachable in practice.
+fn format_range_seconds(value: f64) -> String {
+    let value = if value == 0.0 { 0.0 } else { value };
+    let text = format!("{value:.1}");
+    format!("{}s", text.strip_suffix(".0").unwrap_or(&text))
+}
+
+/// Human-readable label of `state`'s export range for a timeline of
+/// `total_duration_sec` seconds (T2090).
+///
+/// * Both range fields unset ([`ExportDialogState::range_in_sec`]
+///   and [`ExportDialogState::range_out_sec`] are `None`): exactly
+///   `"Full timeline"`, whatever `total_duration_sec` is -- no
+///   range was selected, so there is nothing to format (and an
+///   invalid total cannot turn an unset range into a partial one).
+/// * Otherwise: [`ExportDialogState::effective_range`] applied to
+///   `total_duration_sec` (stored bounds clamped to
+///   `0.0..=total_duration_sec`, `None`/`NaN` falling back to the
+///   timeline ends, an inverted pair collapsing to `(end, end)`;
+///   an invalid total -- non-finite or `<= 0.0` -- yields
+///   `(0.0, 0.0)`), formatted in trimmed seconds as one bound,
+///   `" - "`, the other bound, where each bound is `"{value:.1}"`
+///   with a trailing `.0` trimmed (see `format_range_seconds`):
+///   e.g. `(2.0, 10.0)` -> `"2s - 10s"`, `(0.0, 5.5)` ->
+///   `"0s - 5.5s"`, and an invalid total with a partial range ->
+///   `"0s - 0s"`. Deliberately *not*
+///   `crate::preview::format_timecode` (unlike
+///   [`export_duration_label`]): a range selection reads more
+///   naturally as plain timeline seconds.
+///
+/// Pure display helper: it reads the dialog-only range fields and
+/// mutates nothing.
+pub fn export_range_label(state: &ExportDialogState, total_duration_sec: f64) -> String {
+    if state.range_in_sec.is_none() && state.range_out_sec.is_none() {
+        return "Full timeline".to_string();
+    }
+    let (start, end) = state.effective_range(total_duration_sec);
+    format!(
+        "{} - {}",
+        format_range_seconds(start),
+        format_range_seconds(end)
+    )
+}
+
 /// Frame rate for [`export_settings_summary`], trimmed the
 /// `crate::export` way: whole rates bare (`30`, not `30.0`), other
 /// rates in shortest round-trip form (`29.97`).
@@ -3594,6 +3644,70 @@ mod tests {
                 (0.0, 0.0),
                 "duration={duration}"
             );
+        }
+    }
+
+    #[test]
+    fn export_range_label_full_timeline_when_both_bounds_unset() {
+        let state = ExportDialogState::default();
+        assert_eq!(export_range_label(&state, 10.0), "Full timeline");
+        // An invalid total cannot turn an unset range into a partial
+        // one: the both-`None` check wins first.
+        for total in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                export_range_label(&state, total),
+                "Full timeline",
+                "total={total}"
+            );
+        }
+    }
+
+    #[test]
+    fn export_range_label_formats_partial_range_in_trimmed_seconds() {
+        let mut state = ExportDialogState::default();
+        // Start only: the unset end falls back to the timeline end,
+        // and a trailing ".0" is trimmed per bound.
+        state.range_in_sec = Some(2.0);
+        assert_eq!(export_range_label(&state, 10.0), "2s - 10s");
+        // End only: the unset start falls back to 0.
+        state.range_in_sec = None;
+        state.range_out_sec = Some(5.0);
+        assert_eq!(export_range_label(&state, 10.0), "0s - 5s");
+        // Both set, fractional bounds keep their one decimal.
+        state.range_in_sec = Some(2.5);
+        state.range_out_sec = Some(5.5);
+        assert_eq!(export_range_label(&state, 10.0), "2.5s - 5.5s");
+        // Bounds are rounded to one decimal (`2.26` -> `2.3`,
+        // `5.24` -> `5.2`).
+        state.range_in_sec = Some(2.26);
+        state.range_out_sec = Some(5.24);
+        assert_eq!(export_range_label(&state, 10.0), "2.3s - 5.2s");
+        // Out-of-bounds bounds clamp to `0.0..=total` via
+        // `effective_range`, exactly as for `(2.0, 10.0)` above.
+        state.range_in_sec = Some(-3.0);
+        state.range_out_sec = Some(99.0);
+        assert_eq!(export_range_label(&state, 10.0), "0s - 10s");
+        // An inverted pair collapses to `(end, end)`.
+        state.range_in_sec = Some(8.0);
+        state.range_out_sec = Some(3.0);
+        assert_eq!(export_range_label(&state, 10.0), "3s - 3s");
+        // `Some(NaN)` is still a *set* field, so this is not the
+        // "Full timeline" case: `effective_range` falls both bounds
+        // back to the timeline ends.
+        state.range_in_sec = Some(f64::NAN);
+        state.range_out_sec = Some(f64::NAN);
+        assert_eq!(export_range_label(&state, 10.0), "0s - 10s");
+    }
+
+    #[test]
+    fn export_range_label_invalid_total_with_partial_range_is_zero_zero() {
+        let mut state = ExportDialogState::default();
+        state.range_in_sec = Some(2.0);
+        state.range_out_sec = Some(5.0);
+        // `effective_range` yields `(0.0, 0.0)` for an invalid total,
+        // which formats as trimmed zero seconds on both sides.
+        for total in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(export_range_label(&state, total), "0s - 0s", "total={total}");
         }
     }
 

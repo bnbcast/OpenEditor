@@ -389,6 +389,38 @@ pub fn whisper_model_file_ok(path: &Path) -> bool {
     validate_whisper_model_file(path).is_ok()
 }
 
+/// Display name for a Whisper model path (T2084): the path's
+/// `file_name`, converted lossily (`to_string_lossy`) and trimmed of
+/// surrounding whitespace — so `models/ggml-tiny.bin` displays as
+/// `ggml-tiny.bin` and a padded `"  ggml-base.bin  "` file name
+/// displays without its padding. An empty path, a path with no
+/// `file_name` (e.g. a root `/` or `..`), or a `file_name` that trims
+/// to empty yields exactly `"No model selected"`. Pure; no filesystem
+/// access.
+pub fn whisper_model_display_name(model_path: &Path) -> String {
+    let Some(file_name) = model_path.file_name() else {
+        return "No model selected".to_string();
+    };
+    let file_name = file_name.to_string_lossy();
+    let trimmed = file_name.trim();
+    if trimmed.is_empty() {
+        "No model selected".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Whether a model path names the bundled tiny model (T2084): `true`
+/// iff the same trimmed, lossy `file_name` used by
+/// [`whisper_model_display_name`] equals
+/// [`DEFAULT_WHISPER_MODEL_FILENAME`] (`"ggml-tiny.bin"`, T1907) —
+/// case-sensitive, so `GGML-TINY.BIN` is not tiny. An empty path or a
+/// path with no `file_name` is never tiny (its display name is
+/// `"No model selected"`). Pure; no filesystem access.
+pub fn whisper_model_is_tiny(model_path: &Path) -> bool {
+    whisper_model_display_name(model_path) == DEFAULT_WHISPER_MODEL_FILENAME
+}
+
 /// Pre-transcription preflight (T1986): validate `model_path` with
 /// [`validate_whisper_model_file`] (T1838) and normalize `threads` with
 /// the same `normalized_threads` clamp used by
@@ -1741,6 +1773,46 @@ mod tests {
         // T1907: pin the public default; the resolution test above pins
         // the staged paths independently with the literal name.
         assert_eq!(DEFAULT_WHISPER_MODEL_FILENAME, "ggml-tiny.bin");
+    }
+
+    #[test]
+    fn whisper_model_display_name_and_is_tiny_paths_table() {
+        // T2084: (path, expected display name, expected is_tiny). The
+        // display name is the trimmed, lossy `file_name`, or exactly
+        // "No model selected" when there is none / it trims to empty;
+        // is_tiny compares that same name to
+        // DEFAULT_WHISPER_MODEL_FILENAME (case-sensitive).
+        let cases: &[(&str, &str, bool)] = &[
+            ("", "No model selected", false),
+            ("   ", "No model selected", false),
+            ("/", "No model selected", false),
+            ("..", "No model selected", false),
+            ("ggml-tiny.bin", "ggml-tiny.bin", true),
+            ("models/ggml-tiny.bin", "ggml-tiny.bin", true),
+            ("resources/models/ggml-tiny.bin", "ggml-tiny.bin", true),
+            ("  ggml-tiny.bin  ", "ggml-tiny.bin", true),
+            ("ggml-base.bin", "ggml-base.bin", false),
+            ("models/ggml-small.en.bin", "ggml-small.en.bin", false),
+            ("  ggml-base.bin  ", "ggml-base.bin", false),
+            ("ggml-tiny.bin.bak", "ggml-tiny.bin.bak", false),
+            ("GGML-TINY.BIN", "GGML-TINY.BIN", false),
+            ("models/", "models", false),
+        ];
+        for (path, expected_display, expected_is_tiny) in cases {
+            let path = Path::new(path);
+            assert_eq!(
+                whisper_model_display_name(path),
+                *expected_display,
+                "path: {path:?}"
+            );
+            assert_eq!(
+                whisper_model_is_tiny(path),
+                *expected_is_tiny,
+                "path: {path:?}"
+            );
+        }
+        // The tiny expectation is tied to the T1907 const itself.
+        assert!(whisper_model_is_tiny(Path::new(DEFAULT_WHISPER_MODEL_FILENAME)));
     }
 
     #[test]

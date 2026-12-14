@@ -36,6 +36,10 @@
 //!   [`crate::welcome::recent_display_name`]),
 //!   [`project_file_name`] (path-derived full file name, extension
 //!   kept, else `"Untitled project"`),
+//!   [`format_file_size`] (1024-based human-readable byte count:
+//!   `B`/`KiB`/`MiB`/`GiB`, one decimal trimmed) and
+//!   [`project_file_size_label`] (that label for a path's metadata
+//!   length, or exactly `"unknown size"` when metadata fails),
 //!   and [`autosave_path_for`] (the canonical autosave sibling path;
 //!   `autosave.rs` owns only scheduling state and defines no path
 //!   convention, so this module is the single source for it).
@@ -1112,6 +1116,47 @@ pub fn project_file_name(path: &Path) -> String {
         }
     }
     crate::welcome::UNTITLED_PROJECT_DISPLAY_NAME.to_string()
+}
+
+/// Format a byte count as a human-readable, 1024-based size label.
+///
+/// Units are `B`, `KiB`, `MiB`, and `GiB` (1024-based: 1 KiB = 1024 B,
+/// 1 MiB = 1024 KiB, 1 GiB = 1024 MiB), capped at `GiB` — larger counts
+/// stay in GiB (1 TiB formats as `"1024 GiB"`) rather than gaining a
+/// `TiB` unit. Values under 1024 are shown as a plain integer byte
+/// count with no decimal (`0` -> `"0 B"`, `1023` -> `"1023 B"`).
+/// Larger values are shown with exactly one decimal place, rounded to
+/// the nearest tenth, with a trailing `".0"` trimmed (`1024` ->
+/// `"1 KiB"`, `1536` -> `"1.5 KiB"`, `10240` -> `"10 KiB"`,
+/// `1048576` -> `"1 MiB"`, `1073741824` -> `"1 GiB"`).
+pub fn format_file_size(bytes: u64) -> String {
+    const UNITS: [&str; 3] = ["KiB", "MiB", "GiB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    let formatted = format!("{value:.1}");
+    let trimmed = formatted.strip_suffix(".0").unwrap_or(&formatted);
+    format!("{trimmed} {}", UNITS[unit])
+}
+
+/// Human-readable size label for the file at `path`: the byte length
+/// from [`fs::metadata`] formatted via [`format_file_size`] (so an
+/// empty file is `"0 B"` and a 1536-byte file is `"1.5 KiB"`).
+///
+/// On any metadata error (missing file, permission failure, ...) this
+/// returns exactly `"unknown size"` — no path, error text, or fallback
+/// size is mixed in — so callers can show the label verbatim.
+pub fn project_file_size_label(path: &Path) -> String {
+    match fs::metadata(path) {
+        Ok(metadata) => format_file_size(metadata.len()),
+        Err(_) => "unknown size".to_owned(),
+    }
 }
 
 /// Report produced by [`validate_project_file`] /
@@ -4230,5 +4275,56 @@ mod tests {
         // so only the underlying constants are pinned here.
         assert_eq!(PROJECT_FILTER_NAME, "OpenReel Project");
         assert_eq!(*PROJECT_EXTENSIONS, ["oreel", "openreel", "json"]);
+    }
+
+    // --- File-size labels (T2088) ---
+
+    #[test]
+    fn format_file_size_table_b_kib_mib_gib_trimmed() {
+        // 1024-based; B plain integer, larger units one decimal
+        // rounded to the nearest tenth with a trailing ".0" trimmed,
+        // capped at GiB (no TiB unit).
+        let cases: &[(u64, &str)] = &[
+            (0, "0 B"),
+            (1, "1 B"),
+            (512, "512 B"),
+            (1023, "1023 B"),
+            (1024, "1 KiB"),
+            (1126, "1.1 KiB"),
+            (1536, "1.5 KiB"),
+            (10240, "10 KiB"),
+            (1048576, "1 MiB"),
+            (1572864, "1.5 MiB"),
+            (1073741824, "1 GiB"),
+            (1610612736, "1.5 GiB"),
+            (1099511627776, "1024 GiB"),
+        ];
+        for &(bytes, expected) in cases {
+            assert_eq!(format_file_size(bytes), expected, "bytes={bytes}");
+        }
+    }
+
+    #[test]
+    fn project_file_size_label_formats_real_file_and_unknown_on_error() {
+        let dir = temp_test_dir("t2088-file-size");
+
+        // A real 1536-byte temp file labels via its metadata length.
+        let path = dir.join("sized.oreel");
+        fs::write(&path, vec![0u8; 1536]).unwrap();
+        assert_eq!(project_file_size_label(&path), "1.5 KiB");
+
+        // An empty temp file is exactly "0 B".
+        let empty = dir.join("empty.oreel");
+        fs::write(&empty, b"").unwrap();
+        assert_eq!(project_file_size_label(&empty), "0 B");
+
+        // Any metadata error (here: missing file) is exactly
+        // "unknown size", with nothing else mixed in.
+        assert_eq!(
+            project_file_size_label(&dir.join("missing.oreel")),
+            "unknown size"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

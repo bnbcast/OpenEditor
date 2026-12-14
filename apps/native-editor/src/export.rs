@@ -52,7 +52,14 @@
 //! with it. [`write_captions_ass_sidecar`] renders `cues` with the
 //! captions module's default-style ASS builder and writes the sidecar
 //! file a caller then passes to the burn-in builder/runner (empty cue
-//! slices are rejected there -- see its docs). Integrator note: no
+//! slices are rejected there -- see its docs).
+//! [`ass_style_from_subtitle`] maps a [`model::SubtitleStyle`] onto
+//! the captions builder's style struct and
+//! [`subtitle_style_to_ass_style`] renders that mapping as the
+//! builder's exact `Style:` line, for callers that carry a persisted
+//! subtitle style instead of the default; [`ass_color_from_hex`] is
+//! the shared `#hex` -> ASS `&HAABBGGRR` colour conversion (see
+//! their docs for the fields ASS cannot represent). Integrator note: no
 //! queue/app wiring lives here -- the
 //! export-queue ctx should set `captionBurnIn=true` plus the sidecar
 //! path only when the probe passes (editor-core T1264), degrading to
@@ -426,6 +433,28 @@ pub fn nearest_preset(
     EXPORT_RESOLUTION_PRESETS
         .iter()
         .find(|preset| preset.width == width && preset.height == height)
+}
+
+/// Build [`ExportSettings`] from a built-in resolution-preset label/name,
+/// matched against [`EXPORT_RESOLUTION_PRESETS`] via [`preset_by_name`]
+/// (trimmed, ASCII case-insensitive), so `"720p"`, `" 1080P "`, `"4k"`,
+/// `"Vertical"` and `"Square"` all match.
+///
+/// On a match the result is [`ExportSettings::default()`] with only
+/// `width`/`height` replaced by the preset's dimensions (via
+/// [`apply_resolution_preset`]): `output_path`, `fps`,
+/// `video_bitrate_kbps`, `audio_bitrate_kbps` and `format` stay at the
+/// defaults. Unlike [`ExportPreset::settings`], this does not select a
+/// frame rate or bitrate -- a resolution preset carries dimensions only.
+///
+/// Matching is exact-name only (no dimension parsing, no fallback): an
+/// unknown, blank, partial or decorated label -- e.g. `"720"`,
+/// `"4K UHD"` or `"1920x1080"` -- returns `None`.
+pub fn settings_from_resolution_label(label: &str) -> Option<ExportSettings> {
+    let preset = preset_by_name(label)?;
+    let mut settings = ExportSettings::default();
+    apply_resolution_preset(&mut settings, preset);
+    Some(settings)
 }
 
 /// Values substituted into an output-filename template by
@@ -1404,6 +1433,207 @@ pub fn write_captions_ass_sidecar(
         format!("failed to write caption sidecar '{}': {e}", out.display())
     })?;
     Ok(out.to_path_buf())
+}
+
+/// Parse a CSS-style hex colour into its `(red, green, blue)` bytes:
+/// an optional leading `#`, then either 6 hex digits (`RRGGBB`, the
+/// shape `model::SubtitleStyle` colours use) or the 3-digit shorthand
+/// (`RGB`, each nibble duplicated: `F` -> `FF`). Case-insensitive,
+/// surrounding whitespace ignored.
+///
+/// Anything else -- named colours, `rgb()`/`rgba()`, the keyword
+/// `transparent`, an 8-digit `#RRGGBBAA`, a wrong digit count, or
+/// non-hex digits -- returns `None`; callers substitute their own
+/// documented fallback (this module falls back to opaque white, see
+/// [`ass_color_from_hex`] / [`ass_style_from_subtitle`]). Pure.
+fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
+    let trimmed = hex.trim();
+    let digits = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    match digits.len() {
+        3 => {
+            let nibble = |index: usize| -> Option<u8> {
+                let digit = u8::from_str_radix(&digits[index..index + 1], 16).ok()?;
+                Some(digit * 17)
+            };
+            Some((nibble(0)?, nibble(1)?, nibble(2)?))
+        }
+        6 => {
+            let value = u32::from_str_radix(digits, 16).ok()?;
+            Some((
+                ((value >> 16) & 0xFF) as u8,
+                ((value >> 8) & 0xFF) as u8,
+                (value & 0xFF) as u8,
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Convert a CSS-style hex colour (see `parse_hex_rgb` for the
+/// accepted shapes) to an ASS `&HAABBGGRR` colour: the literal
+/// prefix `&H`, then the alpha byte, then blue, green and red as
+/// two-digit uppercase hex each -- **blue first**, the reverse of
+/// the `#RRGGBB` input order. E.g. `"#FF0000"` at alpha `0x00` ->
+/// `&H000000FF`, `"#123456"` at alpha `0x80` -> `&H80563412`,
+/// `"#f5d547"` at alpha `0x00` -> `&H0047D5F5`.
+///
+/// `alpha` is emitted verbatim as the ASS `AA` byte. Note ASS alpha
+/// is inverted relative to CSS opacity: `00` is fully opaque and
+/// `FF` fully transparent, so a caller converting an opacity value
+/// must invert it (`255 - opacity`) first. This helper deliberately
+/// does not guess: `model::SubtitleStyle` carries no alpha field
+/// (its colours are bare strings), so no alpha is ever derived from
+/// e.g. `background_color` here.
+///
+/// Invalid hex (anything [`parse_hex_rgb`] rejects) falls back to
+/// opaque white, `&H00FFFFFF`, **regardless of `alpha`** -- the
+/// fallback is a fixed literal, identical to the builder's default
+/// primary colour, so an unparseable persisted colour renders white
+/// instead of corrupting the comma-separated `Style:` line. Pure.
+pub fn ass_color_from_hex(hex: &str, alpha: u8) -> String {
+    match parse_hex_rgb(hex) {
+        Some((red, green, blue)) => format!("&H{alpha:02X}{blue:02X}{green:02X}{red:02X}"),
+        None => "&H00FFFFFF".to_string(),
+    }
+}
+
+/// Convert a model `font_size` (points, fractional) to the ASS
+/// `Fontsize` integer: rounded to nearest (halves away from zero),
+/// saturating the float-to-int cast. Non-finite input falls back to
+/// `fallback` (the builder default); the caller sanitizes, which
+/// clamps the result into the builder's valid `12..=200` range.
+fn ass_font_size_from_model(font_size: f64, fallback: u32) -> u32 {
+    if font_size.is_finite() {
+        font_size.round() as u32
+    } else {
+        fallback
+    }
+}
+
+/// Convert the optional model `stroke_width` to the ASS `Outline`
+/// integer: `None` and non-finite values fall back to `fallback`
+/// (the builder default); finite values are rounded, saturating the
+/// float-to-int cast (negative -> `0`, i.e. no outline). The caller
+/// sanitizes, which clamps the result to at most `16`.
+fn ass_outline_width_from_model(stroke_width: Option<f64>, fallback: u8) -> u8 {
+    match stroke_width {
+        Some(width) if width.is_finite() => width.round() as u8,
+        _ => fallback,
+    }
+}
+
+/// Convert a model `position` (`"top" | "center" | "bottom"`, the
+/// only values the persistence model documents) to the ASS
+/// numpad `Alignment`: `8` = top-center, `5` = middle-center,
+/// `2` = bottom-center. Matching trims whitespace and ignores case;
+/// any other value (including empty) falls back to `fallback` (the
+/// builder default, bottom-center). The model carries no horizontal
+/// position, so every mapped alignment is horizontally centered.
+fn ass_alignment_from_subtitle_position(position: &str, fallback: u8) -> u8 {
+    match position.trim().to_ascii_lowercase().as_str() {
+        "top" => 8,
+        "center" => 5,
+        "bottom" => 2,
+        _ => fallback,
+    }
+}
+
+/// Map a persisted [`model::SubtitleStyle`] onto the captions
+/// module's ASS style struct ([`crate::captions::AssStyle`], the
+/// parameter type of [`crate::captions::build_ass_with_style`]), so
+/// a styled burn-in sidecar can be rendered with the caller's
+/// `build_ass_with_style(cues, &ass_style_from_subtitle(&style))`
+/// instead of the default style [`write_captions_ass_sidecar`] uses.
+/// The returned style is already
+/// [`crate::captions::AssStyle::sanitized`] (the builder would
+/// sanitize again, idempotently). Pure; spawns nothing.
+///
+/// Field-for-field mapping -- only fields that exist on **both**
+/// structs are mapped; every other model field is listed below with
+/// the builder behaviour that replaces it:
+///
+/// * `font_family` -> `font_name` (verbatim clone; sanitizing trims
+///   it, collapses whitespace runs and neutralizes `,`/CR/LF, and a
+///   blank family falls back to `Arial`);
+/// * `font_size` -> `font_size` (rounded to the nearest integer --
+///   no points-to-PlayRes scaling, the model's size is taken at
+///   face value like every other field; non-finite falls back to
+///   the builder default `48`, then sanitizing clamps to `12..=200`);
+/// * `color` -> `primary_color` (parsed as `#RRGGBB`/`#RGB` hex,
+///   see [`ass_color_from_hex`]; an unparseable colour -- a colour
+///   name, `rgba(...)`, `transparent`, ... -- falls back to the
+///   builder default opaque white `(255, 255, 255)`. There is never
+///   an alpha component: `AssStyle` stores a bare RGB triple and
+///   `SubtitleStyle` has no alpha field, so the rendered primary is
+///   always opaque (`&H00BBGGRR`), and no alpha is derived from
+///   `background_color`);
+/// * `stroke_width` -> `outline_width` (`None`/non-finite -> the
+///   builder default `2`; finite values rounded, then sanitizing
+///   clamps to at most `16`; `0` stays `0`, i.e. no outline);
+/// * `position` -> `alignment` (`"top"` -> `8`, `"center"` -> `5`,
+///   `"bottom"` -> `2`, anything else -> the builder default `2`;
+///   case-insensitive, whitespace-trimmed);
+/// * `play_res_x` / `play_res_y` have no model counterpart and keep
+///   the builder defaults (`1920`x`1080`).
+///
+/// Model fields with **no** `AssStyle` counterpart are dropped,
+/// leaving the builder's hard-coded values in
+/// [`crate::captions::build_ass_with_style`]: `background_color`
+/// (no `BackColour` field; the builder emits opaque black
+/// `BackColour`/`OutlineColour` with `BorderStyle` 1, not a filled
+/// box -- this includes any alpha inside an `rgba(...)` background,
+/// which is not consulted at all), `highlight_color` /
+/// `upcoming_color` (no `SecondaryColour` field; the builder emits
+/// fixed yellow), `stroke_color` (no `OutlineColour` field; fixed
+/// black -- only `stroke_width` above survives), `shadow_color` /
+/// `shadow_blur` / `shadow_offset_x` / `shadow_offset_y` (the
+/// builder emits `Shadow` 0), `box_padding_x` / `box_padding_y` /
+/// `box_radius` / `safe_margin` (the builder emits fixed 10-unit
+/// margins), and the opaque `extra` map.
+pub fn ass_style_from_subtitle(style: &model::SubtitleStyle) -> crate::captions::AssStyle {
+    let defaults = crate::captions::AssStyle::default();
+    crate::captions::AssStyle {
+        font_name: style.font_family.clone(),
+        font_size: ass_font_size_from_model(style.font_size, defaults.font_size),
+        primary_color: parse_hex_rgb(&style.color).unwrap_or(defaults.primary_color),
+        outline_width: ass_outline_width_from_model(style.stroke_width, defaults.outline_width),
+        alignment: ass_alignment_from_subtitle_position(&style.position, defaults.alignment),
+        play_res_x: defaults.play_res_x,
+        play_res_y: defaults.play_res_y,
+    }
+    .sanitized()
+}
+
+/// Render [`ass_style_from_subtitle`] as the single ASS `Style:`
+/// line, byte-identical to the line
+/// [`crate::captions::build_ass_with_style`] emits for the mapped
+/// style extracted from its document between the `[V4+ Styles]`
+/// `Format:` declaration and the `[Events]` section. Fields are in
+/// that `Format:` order (23 fields): `Default`, the mapped font
+/// name/size/primary colour (in ASS `&HAABBGGRR` form), the
+/// builder's fixed yellow secondary and black outline/back
+/// colours, no bold/italic/underline/strikeout, 100% scale, no
+/// spacing/angle, border style 1, the mapped outline width, shadow
+/// 0, the mapped alignment, 10-unit margins and encoding 1.
+///
+/// The returned line has **no trailing newline** (the builder
+/// appends one when the line lands in a document); callers splicing
+/// it into a hand-built document add their own. Pure; writes no
+/// files. Mapping and fallback rules: [`ass_style_from_subtitle`].
+pub fn subtitle_style_to_ass_style(style: &model::SubtitleStyle) -> String {
+    let ass_style = ass_style_from_subtitle(style);
+    format!(
+        "Style: {},{},{},{},&H0000FFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,{},0,{},10,10,10,1",
+        crate::captions::ASS_DEFAULT_STYLE_NAME,
+        ass_style.font_name,
+        ass_style.font_size,
+        ass_style.primary_color_ass(),
+        ass_style.outline_width,
+        ass_style.alignment,
+    )
 }
 
 /// Clamp one inspector `smoothness` value into `0.0..=1.0`, mirroring
@@ -6417,6 +6647,218 @@ mod tests {
         assert!(!out.exists());
     }
 
+    fn subtitle_style_for_ass(
+        font_family: &str,
+        font_size: f64,
+        color: &str,
+        position: &str,
+        stroke_width: Option<f64>,
+    ) -> model::SubtitleStyle {
+        model::SubtitleStyle {
+            font_family: font_family.to_string(),
+            font_size,
+            color: color.to_string(),
+            background_color: "#000000".to_string(),
+            position: position.to_string(),
+            highlight_color: None,
+            upcoming_color: None,
+            stroke_color: None,
+            stroke_width,
+            shadow_color: None,
+            shadow_blur: None,
+            shadow_offset_x: None,
+            shadow_offset_y: None,
+            box_padding_x: None,
+            box_padding_y: None,
+            box_radius: None,
+            safe_margin: None,
+            extra: std::collections::BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn ass_color_from_hex_golden_conversions_and_invalid_fallback() {
+        // Golden: &H{AA}{BB}{GG}{RR} -- alpha verbatim first, then
+        // blue/green/red (reverse of the #RRGGBB input order).
+        for (hex, alpha, expected) in [
+            ("#FF0000", 0x00u8, "&H000000FF"),
+            ("#00FF00", 0x00, "&H0000FF00"),
+            ("#0000FF", 0x00, "&H00FF0000"),
+            ("#123456", 0x80, "&H80563412"),
+            ("#f5d547", 0x00, "&H0047D5F5"),
+            // No leading '#', lowercase digits, surrounding space.
+            ("123456", 0x00, "&H00563412"),
+            (" #00ff00 ", 0x00, "&H0000FF00"),
+            // 3-digit shorthand expands each nibble (F -> FF).
+            ("#fff", 0xFF, "&HFFFFFFFF"),
+            ("#102", 0x00, "&H00220011"),
+        ] {
+            assert_eq!(
+                ass_color_from_hex(hex, alpha),
+                expected,
+                "hex {hex:?} alpha {alpha:#04x}"
+            );
+        }
+        // Golden fallback: invalid hex -> the fixed literal
+        // &H00FFFFFF whatever alpha was passed (never the alpha).
+        for hex in [
+            "",
+            "#12345",
+            "#1234567",
+            "#GGGGGG",
+            "red",
+            "transparent",
+            "rgba(0, 0, 0, 0.8)",
+        ] {
+            assert_eq!(
+                ass_color_from_hex(hex, 0x80),
+                "&H00FFFFFF",
+                "invalid hex {hex:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ass_style_from_subtitle_maps_core_fields() {
+        // The Pop preset shape from `style_card_to_model` (Inter 28
+        // #111111 on #f5d547 bottom, no optionals): only core fields
+        // map -- background is dropped, optionals take defaults.
+        let style = subtitle_style_for_ass("Inter", 28.0, "#111111", "bottom", None);
+        assert_eq!(
+            ass_style_from_subtitle(&style),
+            crate::captions::AssStyle {
+                font_name: "Inter".to_string(),
+                font_size: 28,
+                primary_color: (0x11, 0x11, 0x11),
+                outline_width: 2,
+                alignment: 2,
+                play_res_x: 1920,
+                play_res_y: 1080,
+            }
+        );
+        // Hex parsing is the same one `ass_color_from_hex` uses.
+        let style = subtitle_style_for_ass("Roboto", 22.0, "#123456", "top", Some(5.0));
+        let mapped = ass_style_from_subtitle(&style);
+        assert_eq!(mapped.primary_color, (0x12, 0x34, 0x56));
+        assert_eq!(mapped.primary_color_ass(), "&H00563412");
+        assert_eq!(mapped.outline_width, 5);
+    }
+
+    #[test]
+    fn ass_style_from_subtitle_position_font_size_and_stroke_rules() {
+        // position -> numpad alignment (top-center / middle-center /
+        // bottom-center); unknown and empty fall back to bottom (2).
+        for (position, expected) in [
+            ("top", 8u8),
+            ("center", 5),
+            ("bottom", 2),
+            (" TOP ", 8),
+            ("Center", 5),
+            ("left", 2),
+            ("", 2),
+        ] {
+            let style = subtitle_style_for_ass("Inter", 28.0, "#111111", position, None);
+            assert_eq!(
+                ass_style_from_subtitle(&style).alignment,
+                expected,
+                "position {position:?}"
+            );
+        }
+        // font_size: rounded, non-finite -> builder default 48,
+        // finite extremes clamped by sanitizing to 12..=200.
+        for (font_size, expected) in [
+            (22.4f64, 22u32),
+            (22.6, 23),
+            (f64::NAN, 48),
+            (f64::INFINITY, 48),
+            (9_999.0, 200),
+            (1.0, 12),
+        ] {
+            let style = subtitle_style_for_ass("Inter", font_size, "#111111", "bottom", None);
+            assert_eq!(
+                ass_style_from_subtitle(&style).font_size,
+                expected,
+                "font_size {font_size}"
+            );
+        }
+        // stroke_width -> outline_width: None/non-finite -> default
+        // 2, rounded, 0 kept, clamped to at most 16 by sanitizing.
+        for (stroke_width, expected) in [
+            (None, 2u8),
+            (Some(0.0), 0),
+            (Some(4.6), 5),
+            (Some(f64::NAN), 2),
+            (Some(f64::INFINITY), 2),
+            (Some(99.0), 16),
+        ] {
+            let style =
+                subtitle_style_for_ass("Inter", 28.0, "#111111", "bottom", stroke_width);
+            assert_eq!(
+                ass_style_from_subtitle(&style).outline_width,
+                expected,
+                "stroke_width {stroke_width:?}"
+            );
+        }
+        // Unparseable colour and blank family take the builder
+        // defaults (opaque white primary, Arial).
+        let style = subtitle_style_for_ass("   ", 28.0, "transparent", "bottom", None);
+        let mapped = ass_style_from_subtitle(&style);
+        assert_eq!(mapped.font_name, "Arial");
+        assert_eq!(mapped.primary_color, (255, 255, 255));
+    }
+
+    #[test]
+    fn subtitle_style_to_ass_style_golden_line_matches_builder() {
+        // Golden: the exact 23-field line `build_ass_with_style`
+        // emits for the mapped style (fixed secondary/outline/back
+        // colours, margins 10 given the model has no counterparts).
+        let style = subtitle_style_for_ass("Inter", 28.0, "#111111", "bottom", None);
+        let expected = "Style: Default,Inter,28,&H00111111,&H0000FFFF,&H00000000,\
+                        &H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1";
+        let line = subtitle_style_to_ass_style(&style);
+        assert_eq!(line, expected);
+        assert!(!line.ends_with('\n'), "standalone line, no newline: {line:?}");
+        let fields: Vec<&str> = line.trim_start_matches("Style: ").split(',').collect();
+        assert_eq!(fields.len(), 23, "V4+ Style field count: {fields:?}");
+        assert_eq!(fields[1], "Inter", "font name");
+        assert_eq!(fields[2], "28", "font size");
+        assert_eq!(fields[3], "&H00111111", "primary colour (opaque, BBGGRR)");
+        assert_eq!(fields[16], "2", "outline width (builder default)");
+        assert_eq!(fields[18], "2", "alignment (bottom-center)");
+
+        // Cross-check against the real builder: its emitted Style
+        // line for the mapped style is the same line, byte for byte.
+        let cues = vec![caption_sidecar_cue(0.0, 1.5, "Hello")];
+        let doc = crate::captions::build_ass_with_style(
+            &cues,
+            &ass_style_from_subtitle(&style),
+        );
+        let builder_line = doc
+            .lines()
+            .find(|candidate| candidate.starts_with("Style: "))
+            .expect("builder emits one Style line");
+        assert_eq!(builder_line, expected);
+
+        // Second golden: custom font/colour/position/stroke land in
+        // the same field positions (mirrors the captions module's
+        // own custom-style golden, with size 72 / red / top).
+        let style = subtitle_style_for_ass("Courier New", 72.0, "#FF0000", "top", Some(5.0));
+        assert_eq!(
+            subtitle_style_to_ass_style(&style),
+            "Style: Default,Courier New,72,&H000000FF,&H0000FFFF,&H00000000,\
+             &H00000000,0,0,0,0,100,100,0,0,1,5,0,8,10,10,10,1"
+        );
+
+        // Third golden: every mapped input invalid/absent -> the
+        // builder-default line (Arial 48 white, outline 2, bottom).
+        let style = subtitle_style_for_ass("", f64::NAN, "not-a-colour", "middle", None);
+        assert_eq!(
+            subtitle_style_to_ass_style(&style),
+            "Style: Default,Arial,48,&H00FFFFFF,&H0000FFFF,&H00000000,\
+             &H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1"
+        );
+    }
+
     fn vidstab_test_settings() -> VidstabSettings {
         VidstabSettings::new(0.5)
     }
@@ -7106,6 +7548,66 @@ mod tests {
             (2560, 1441),
         ] {
             assert_eq!(nearest_preset(width, height), None, "{width}x{height}");
+        }
+    }
+
+    #[test]
+    fn settings_from_resolution_label_known_labels_keep_default_fields() {
+        // Every built-in preset name maps to its dimensions over
+        // ExportSettings::default(); all other fields stay at the defaults.
+        for preset in EXPORT_RESOLUTION_PRESETS {
+            let got = settings_from_resolution_label(preset.name)
+                .unwrap_or_else(|| panic!("{} must be a known label", preset.name));
+            let mut expected = ExportSettings::default();
+            apply_resolution_preset(&mut expected, preset);
+            assert_eq!(got, expected, "{}", preset.name);
+            assert_eq!(
+                (got.width, got.height),
+                (preset.width, preset.height),
+                "{}",
+                preset.name
+            );
+        }
+
+        // Pin the defaults explicitly for one case (not just relative to
+        // ExportSettings::default()).
+        let expected = ExportSettings {
+            width: 1280,
+            height: 720,
+            ..ExportSettings::default()
+        };
+        assert_eq!(settings_from_resolution_label("720p"), Some(expected));
+
+        // Trimmed / ASCII case-insensitive matching, like preset_by_name.
+        for (input, width, height) in [
+            (" 720P ", 1280, 720),
+            ("1080p", 1920, 1080),
+            ("\t1440P\n", 2560, 1440),
+            ("4k", 3840, 2160),
+            (" vertical ", 1080, 1920),
+            ("SQUARE", 1080, 1080),
+        ] {
+            let got = settings_from_resolution_label(input)
+                .unwrap_or_else(|| panic!("{input:?} must match"));
+            assert_eq!((got.width, got.height), (width, height), "input={input:?}");
+            assert_eq!(got.output_path, PathBuf::from("output.mp4"), "input={input:?}");
+            assert_eq!(got.fps, 30.0, "input={input:?}");
+            assert_eq!(got.video_bitrate_kbps, 5000, "input={input:?}");
+            assert_eq!(got.audio_bitrate_kbps, 192, "input={input:?}");
+            assert_eq!(got.format, ExportFormat::Mp4, "input={input:?}");
+        }
+    }
+
+    #[test]
+    fn settings_from_resolution_label_unknown_labels_return_none() {
+        // Blank, partial, decorated, dimension-string and otherwise
+        // unknown labels match no preset name.
+        for input in ["", "   ", "720", "1080", "4K UHD", "ultra", "720p50", "1920x1080"] {
+            assert_eq!(
+                settings_from_resolution_label(input),
+                None,
+                "input={input:?}"
+            );
         }
     }
 

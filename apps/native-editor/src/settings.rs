@@ -2027,427 +2027,462 @@ fn show_settings_window(
         window = window.open(open);
     }
     let _response = window.show(ctx, |ui| {
-        // Language combo: autonyms are shown untranslated by design,
-        // so each entry stays readable in its own language.
-        let selected_text = settings.language_name().to_owned();
-        egui::ComboBox::from_label(translate("Language"))
-            .selected_text(selected_text)
-            .show_ui(ui, |ui| {
-                // T1707: the follow-system sentinel first. It is not
-                // a shipped locale (`LANGUAGES`/`i18n::LOCALES` stay
-                // the six real locales); `effective_language`
-                // resolves it against the detected locale at startup.
-                ui.selectable_value(
-                    &mut settings.language,
-                    SYSTEM_LANGUAGE.to_string(),
-                    translate("System"),
-                );
-                for (code, name) in LANGUAGES {
-                    ui.selectable_value(&mut settings.language, (*code).to_string(), *name);
+        // Settings tabs: index copied to a local before the
+        // groups render, so the guards below read only that
+        // copy. Mapping: General 0 unnamed top block, Audio 1
+        // Voiceover, Export 2, AI 3 Whisper, System 4 MCP plus
+        // Render cache plus Window.
+        ui.horizontal(|ui| {
+            for (i, name) in SETTINGS_TABS.iter().copied().enumerate() {
+                if ui.selectable_label(settings_current_tab(ctx) == i, name).clicked() {
+                    set_settings_current_tab(ctx, i);
                 }
-            });
-
-        ui.separator();
-        ui.label(translate("Theme"));
-        // T1707: Auto next to Dark. While auto is on the manual
-        // choice is meaningless (the effective theme comes from the
-        // OS via `effective_dark`), so Dark is disabled — the
-        // `add_enabled(false, …)` pattern (`voiceover.rs` Checkbox
-        // row) driven by `!theme_auto` — but its stored value is
-        // preserved so turning auto off restores it.
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut settings.theme_auto, translate("Auto"));
-            ui.add_enabled(
-                !settings.theme_auto,
-                egui::Checkbox::new(&mut settings.theme_dark, translate("Dark")),
-            );
-        });
-
-        ui.separator();
-        ui.checkbox(
-            &mut settings.autosave,
-            translate("Automatically save projects"),
-        );
-
-        // Autosave interval (T1755): seconds DragValue bound
-        // directly to the Settings field, next to the autosave
-        // checkbox above. Range note: the widget range is the
-        // setter clamp (`set_autosave_interval_sec`,
-        // 60..=1800s = the web 1..30-minute clamp), so the direct
-        // binding stays inside the clamp the way the export
-        // quality DragValue below does. Shown even while autosave
-        // is off so the stored interval is visible (and editable)
-        // for when it is re-enabled; a no-input frame leaves it
-        // untouched.
-        ui.horizontal(|ui| {
-            ui.label(translate("Autosave interval (s)"));
-            ui.add(
-                egui::DragValue::new(&mut settings.autosave_interval_sec)
-                    .range(MIN_AUTOSAVE_INTERVAL_SEC..=MAX_AUTOSAVE_INTERVAL_SEC)
-                    .suffix(" s"),
-            );
-        });
-
-        // --- Export (T1202) ---
-        ui.separator();
-        ui.label(translate("Export"));
-
-        // `export_quality` is a persisted `u8` percent (0..=100),
-        // not an enum with discrete values, so it gets a DragValue
-        // rather than a selectable-value combo (there are no presets
-        // to select); the widget range keeps the direct field
-        // binding inside the setter clamp (`set_export_quality`).
-        ui.horizontal(|ui| {
-            ui.label(translate("Export quality"));
-            ui.add(
-                egui::DragValue::new(&mut settings.export_quality)
-                    .range(0..=MAX_EXPORT_QUALITY)
-                    .suffix("%"),
-            );
-        });
-
-        // `export_format` is a String preference validated against
-        // EXPORT_FORMATS (mp4/mov/mkv/webm), but the engine only
-        // supports Mp4/Mkv today, so the combo offers only
-        // `export_format_options()`. A stored mov/webm value still
-        // shows as the current selection (`selected_text` below) —
-        // it just is not an offered option until the engine
-        // supports it; a small muted suffix note then flags that
-        // the stored format is unsupported (the stored value itself
-        // is left unchanged).
-        let selected_format = settings.export_format.clone();
-        ui.horizontal(|ui| {
-            egui::ComboBox::from_label(translate("Export format"))
-                .selected_text(selected_format)
-                .show_ui(ui, |ui| {
-                    for format in export_format_options() {
-                        ui.selectable_value(
-                            &mut settings.export_format,
-                            format.to_string(),
-                            format,
-                        );
-                    }
-                });
-            if !stored_format_supported(&settings.export_format) {
-                ui.label(
-                    egui::RichText::new(translate(
-                        "Stored format not supported by native engine (mp4/mkv only)",
-                    ))
-                    .small()
-                    .weak(),
-                );
             }
         });
-
-        // Display-only: `last_export_dir` is written by the export
-        // dialog's Browse flow, not typed here. Seeding that picker
-        // from (and writing back to) this field is app.rs/export
-        // wiring, out of scope for this window — hence no picker or
-        // editable control here. Same for `last_open_dir` (written
-        // by the open dialog flow).
-        ui.label(format!(
-            "{}: {}",
-            translate("Last export folder"),
-            settings.last_export_dir.as_deref().unwrap_or("None")
-        ));
-        ui.label(format!(
-            "{}: {}",
-            translate("Last open folder"),
-            settings.last_open_dir.as_deref().unwrap_or("None")
-        ));
-
-        // --- Voiceover (T1202) ---
+        let current_tab = settings_current_tab(ctx);
         ui.separator();
-        ui.label(translate("Voiceover"));
-
-        // Display-only: the recording device is chosen in the
-        // voiceover panel (its own `state.device_name`), not edited
-        // here; `None` means the system default microphone (see the
-        // field docs).
-        ui.label(format!(
-            "{}: {}",
-            translate("Voiceover device"),
-            settings
-                .voiceover_device
-                .as_deref()
-                .unwrap_or("System default")
-        ));
-
-        // Audio output (T1755): display-only, mirroring the
-        // voiceover device label above — the playback device is
-        // chosen in the preview/audio panel, not edited here;
-        // `None` means the system default output (see the field
-        // docs). The second label is the read-only enumerated
-        // summary (`audio_preview::output_device_summary` over
-        // `enumerate_output_devices`): enumeration runs per frame
-        // while this window is open — a settings-window-only cost
-        // (it never panics; no host/devices yields
-        // "No output devices") — and mutates nothing.
-        ui.label(format!(
-            "{}: {}",
-            translate("Audio output device"),
-            settings
-                .audio_output_device
-                .as_deref()
-                .unwrap_or("System default")
-        ));
-        ui.label(crate::audio_preview::output_device_summary(
-            &crate::audio_preview::enumerate_output_devices(),
-        ));
-
-        // Default audio channels (T1755): combo over
-        // AUDIO_CHANNEL_PRESETS plus the `None` system-default
-        // entry (the web "Default audio channels" select offers
-        // the same presets — see that const). A stored unknown
-        // value (programmatic assignment bypassing sanitize)
-        // still shows as the current selection, like the export
-        // format combo above; sanitize/setter clear it to `None`.
-        let selected_channels = match settings.default_audio_channels.as_deref() {
-            None => translate("System default"),
-            Some("file") => translate("Use file"),
-            Some("mono") => translate("Mono"),
-            Some("stereo") => translate("Stereo"),
-            Some(other) => other.to_string(),
-        };
-        egui::ComboBox::from_label(translate("Default audio channels"))
-            .selected_text(selected_channels)
-            .show_ui(ui, |ui| {
-                ui.selectable_value(
-                    &mut settings.default_audio_channels,
-                    None,
-                    translate("System default"),
-                );
-                for preset in AUDIO_CHANNEL_PRESETS {
-                    let label = match *preset {
-                        "file" => translate("Use file"),
-                        "mono" => translate("Mono"),
-                        _ => translate("Stereo"),
-                    };
+        // Tab 0 General: the unnamed top block.
+        if current_tab == 0 {
+            // Language combo: autonyms are shown untranslated by design,
+            // so each entry stays readable in its own language.
+            let selected_text = settings.language_name().to_owned();
+            egui::ComboBox::from_label(translate("Language"))
+                .selected_text(selected_text)
+                .show_ui(ui, |ui| {
+                    // T1707: the follow-system sentinel first. It is not
+                    // a shipped locale (`LANGUAGES`/`i18n::LOCALES` stay
+                    // the six real locales); `effective_language`
+                    // resolves it against the detected locale at startup.
                     ui.selectable_value(
-                        &mut settings.default_audio_channels,
-                        Some((*preset).to_string()),
-                        label,
+                        &mut settings.language,
+                        SYSTEM_LANGUAGE.to_string(),
+                        translate("System"),
+                    );
+                    for (code, name) in LANGUAGES {
+                        ui.selectable_value(&mut settings.language, (*code).to_string(), *name);
+                    }
+                });
+
+            ui.separator();
+            ui.label(translate("Theme"));
+            // T1707: Auto next to Dark. While auto is on the manual
+            // choice is meaningless (the effective theme comes from the
+            // OS via `effective_dark`), so Dark is disabled — the
+            // `add_enabled(false, …)` pattern (`voiceover.rs` Checkbox
+            // row) driven by `!theme_auto` — but its stored value is
+            // preserved so turning auto off restores it.
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut settings.theme_auto, translate("Auto"));
+                ui.add_enabled(
+                    !settings.theme_auto,
+                    egui::Checkbox::new(&mut settings.theme_dark, translate("Dark")),
+                );
+            });
+
+            ui.separator();
+            ui.checkbox(
+                &mut settings.autosave,
+                translate("Automatically save projects"),
+            );
+
+            // Autosave interval (T1755): seconds DragValue bound
+            // directly to the Settings field, next to the autosave
+            // checkbox above. Range note: the widget range is the
+            // setter clamp (`set_autosave_interval_sec`,
+            // 60..=1800s = the web 1..30-minute clamp), so the direct
+            // binding stays inside the clamp the way the export
+            // quality DragValue below does. Shown even while autosave
+            // is off so the stored interval is visible (and editable)
+            // for when it is re-enabled; a no-input frame leaves it
+            // untouched.
+            ui.horizontal(|ui| {
+                ui.label(translate("Autosave interval (s)"));
+                ui.add(
+                    egui::DragValue::new(&mut settings.autosave_interval_sec)
+                        .range(MIN_AUTOSAVE_INTERVAL_SEC..=MAX_AUTOSAVE_INTERVAL_SEC)
+                        .suffix(" s"),
+                );
+            });
+        }
+
+        // Tab 2 Export: the Export heading block.
+        if current_tab == 2 {
+            // --- Export (T1202) ---
+            ui.separator();
+            ui.label(translate("Export"));
+
+            // `export_quality` is a persisted `u8` percent (0..=100),
+            // not an enum with discrete values, so it gets a DragValue
+            // rather than a selectable-value combo (there are no presets
+            // to select); the widget range keeps the direct field
+            // binding inside the setter clamp (`set_export_quality`).
+            ui.horizontal(|ui| {
+                ui.label(translate("Export quality"));
+                ui.add(
+                    egui::DragValue::new(&mut settings.export_quality)
+                        .range(0..=MAX_EXPORT_QUALITY)
+                        .suffix("%"),
+                );
+            });
+
+            // `export_format` is a String preference validated against
+            // EXPORT_FORMATS (mp4/mov/mkv/webm), but the engine only
+            // supports Mp4/Mkv today, so the combo offers only
+            // `export_format_options()`. A stored mov/webm value still
+            // shows as the current selection (`selected_text` below) —
+            // it just is not an offered option until the engine
+            // supports it; a small muted suffix note then flags that
+            // the stored format is unsupported (the stored value itself
+            // is left unchanged).
+            let selected_format = settings.export_format.clone();
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_label(translate("Export format"))
+                    .selected_text(selected_format)
+                    .show_ui(ui, |ui| {
+                        for format in export_format_options() {
+                            ui.selectable_value(
+                                &mut settings.export_format,
+                                format.to_string(),
+                                format,
+                            );
+                        }
+                    });
+                if !stored_format_supported(&settings.export_format) {
+                    ui.label(
+                        egui::RichText::new(translate(
+                            "Stored format not supported by native engine (mp4/mkv only)",
+                        ))
+                        .small()
+                        .weak(),
                     );
                 }
             });
 
-        // Countdown DragValue bound directly to the Settings field.
-        // Range note: the T1202 task text said 0..=10, but the
-        // field's own clamp — MAX_VOICEOVER_COUNTDOWN_SEC (5.0),
-        // applied by `sanitize_all`/`set_voiceover_countdown_sec`
-        // and mirroring `voiceover::MAX_PRE_ROLL_SECONDS` — caps
-        // persisted values at 5.0, so the widget uses that bound
-        // instead of offering values that would silently clamp on
-        // reload.
-        ui.horizontal(|ui| {
-            ui.label(translate("Voiceover countdown (s)"));
-            ui.add(
-                egui::DragValue::new(&mut settings.voiceover_countdown_sec)
-                    .range(0.0..=MAX_VOICEOVER_COUNTDOWN_SEC)
-                    .speed(0.1),
-            );
-        });
-
-        ui.checkbox(
-            &mut settings.voiceover_muted_while_recording,
-            translate("Mute playback while recording"),
-        );
-
-        // Sync note (integrator work, app.rs): the controls above
-        // write the Settings fields directly and persist via the
-        // existing changed -> save() path in app.rs
-        // `settings_window`. The voiceover panel's twins
-        // (`VoiceoverPanelState.prefs` / `device_name` in
-        // voiceover.rs) are separate state and are NOT synced by
-        // this window; syncing Settings <-> panel is integrator
-        // work in app.rs `voiceover_window` (copy the Settings
-        // prefs in before render, clone-compare back + save()
-        // after, mirroring the mixer pattern).
-
-        // --- Whisper (T1389) ---
-        ui.separator();
-        ui.label(translate("Whisper"));
-
-        // `whisper_model_path` / `whisper_language` /
-        // `whisper_cli_path` are `Option<String>`s, which egui's
-        // TextEdit cannot bind
-        // directly, so each field gets a local `String` seeded from
-        // the field (`None` -> empty, shown as the hint) and pushed
-        // back through its setter only when the edit changed this
-        // frame — the setter trims (blank -> `None`), and the
-        // clone-compare `changed` below makes the app.rs wrapper
-        // persist via `save()`, same as the groups above. Gating on
-        // `response.changed()` (rather than syncing every frame)
-        // keeps a no-input frame from touching settings, including
-        // trimming a programmatically assigned value early.
-        let mut whisper_model_path_text =
-            settings.whisper_model_path.clone().unwrap_or_default();
-        ui.horizontal(|ui| {
-            ui.label(translate("Whisper model"));
-            let response = ui.add(
-                egui::TextEdit::singleline(&mut whisper_model_path_text)
-                    .hint_text("ggml model file (optional)"),
-            );
-            if response.changed() {
-                settings.set_whisper_model_path(Some(whisper_model_path_text.clone()));
-            }
-        });
-
-        let mut whisper_language_text =
-            settings.whisper_language.clone().unwrap_or_default();
-        ui.horizontal(|ui| {
-            ui.label(translate("Whisper language"));
-            let response = ui.add(
-                egui::TextEdit::singleline(&mut whisper_language_text).hint_text("auto"),
-            );
-            if response.changed() {
-                settings.set_whisper_language(Some(whisper_language_text.clone()));
-            }
-        });
-
-        let mut whisper_cli_path_text =
-            settings.whisper_cli_path.clone().unwrap_or_default();
-        ui.horizontal(|ui| {
-            ui.label(translate("Whisper CLI"));
-            let response = ui.add(
-                egui::TextEdit::singleline(&mut whisper_cli_path_text)
-                    .hint_text("whisper-cli path (optional)"),
-            );
-            if response.changed() {
-                settings.set_whisper_cli_path(Some(whisper_cli_path_text.clone()));
-            }
-        });
-
-        // --- MCP (T1843, AUDIT-MCP-313) ---
-        ui.separator();
-        ui.label(translate("MCP"));
-
-        // `mcp_allowed_roots` is a `Vec<String>`, so it gets the
-        // Whisper/Render-cache local-seed treatment in list form:
-        // a local `String` seeded with one root per line
-        // (`join("\n")`) and pushed back through
-        // `set_mcp_allowed_roots` only when the edit changed
-        // this frame — the setter parses the lines, trims each,
-        // drops blanks, and dedupes keeping first-occurrence
-        // order, and the clone-compare `changed` below makes
-        // the app.rs wrapper persist via `save()`. A no-input
-        // frame therefore leaves the stored list untouched.
-        // Existence is not checked here or at load; the T1663
-        // lexical guard decides at use (see the field docs).
-        let mut mcp_allowed_roots_text = settings.mcp_allowed_roots.join("\n");
-        ui.label(translate("MCP allowed roots"));
-        let response = ui.add(
-            egui::TextEdit::multiline(&mut mcp_allowed_roots_text)
-                .hint_text("one allowed root per line")
-                .desired_rows(3)
-                .desired_width(ui.available_width()),
-        );
-        if response.changed() {
-            settings.set_mcp_allowed_roots(
-                mcp_allowed_roots_text
-                    .lines()
-                    .map(|line| line.to_string())
-                    .collect(),
-            );
+            // Display-only: `last_export_dir` is written by the export
+            // dialog's Browse flow, not typed here. Seeding that picker
+            // from (and writing back to) this field is app.rs/export
+            // wiring, out of scope for this window — hence no picker or
+            // editable control here. Same for `last_open_dir` (written
+            // by the open dialog flow).
+            ui.label(format!(
+                "{}: {}",
+                translate("Last export folder"),
+                settings.last_export_dir.as_deref().unwrap_or("None")
+            ));
+            ui.label(format!(
+                "{}: {}",
+                translate("Last open folder"),
+                settings.last_open_dir.as_deref().unwrap_or("None")
+            ));
         }
 
-        // --- Render cache (T1655) ---
-        ui.separator();
-        ui.label(translate("Render cache"));
+        // Tab 1 Audio: the Voiceover heading block.
+        if current_tab == 1 {
+            // --- Voiceover (T1202) ---
+            ui.separator();
+            ui.label(translate("Voiceover"));
 
-        ui.checkbox(
-            &mut settings.render_cache_enabled,
-            translate("Enable render cache"),
-        );
+            // Display-only: the recording device is chosen in the
+            // voiceover panel (its own `state.device_name`), not edited
+            // here; `None` means the system default microphone (see the
+            // field docs).
+            ui.label(format!(
+                "{}: {}",
+                translate("Voiceover device"),
+                settings
+                    .voiceover_device
+                    .as_deref()
+                    .unwrap_or("System default")
+            ));
 
-        // `render_cache_dir` is an `Option<String>`, so it gets
-        // the Whisper rows' local-seed treatment: a local
-        // `String` seeded from the field (`None` -> empty, shown
-        // as the hint), pushed back through its setter only when
-        // the edit changed this frame — the setter trims
-        // (blank -> `None`), and the clone-compare `changed`
-        // below makes the app.rs wrapper persist via `save()`.
-        let mut render_cache_dir_text =
-            settings.render_cache_dir.clone().unwrap_or_default();
-        ui.horizontal(|ui| {
-            ui.label(translate("Render cache directory"));
+            // Audio output (T1755): display-only, mirroring the
+            // voiceover device label above — the playback device is
+            // chosen in the preview/audio panel, not edited here;
+            // `None` means the system default output (see the field
+            // docs). The second label is the read-only enumerated
+            // summary (`audio_preview::output_device_summary` over
+            // `enumerate_output_devices`): enumeration runs per frame
+            // while this window is open — a settings-window-only cost
+            // (it never panics; no host/devices yields
+            // "No output devices") — and mutates nothing.
+            ui.label(format!(
+                "{}: {}",
+                translate("Audio output device"),
+                settings
+                    .audio_output_device
+                    .as_deref()
+                    .unwrap_or("System default")
+            ));
+            ui.label(crate::audio_preview::output_device_summary(
+                &crate::audio_preview::enumerate_output_devices(),
+            ));
+
+            // Default audio channels (T1755): combo over
+            // AUDIO_CHANNEL_PRESETS plus the `None` system-default
+            // entry (the web "Default audio channels" select offers
+            // the same presets — see that const). A stored unknown
+            // value (programmatic assignment bypassing sanitize)
+            // still shows as the current selection, like the export
+            // format combo above; sanitize/setter clear it to `None`.
+            let selected_channels = match settings.default_audio_channels.as_deref() {
+                None => translate("System default"),
+                Some("file") => translate("Use file"),
+                Some("mono") => translate("Mono"),
+                Some("stereo") => translate("Stereo"),
+                Some(other) => other.to_string(),
+            };
+            egui::ComboBox::from_label(translate("Default audio channels"))
+                .selected_text(selected_channels)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        &mut settings.default_audio_channels,
+                        None,
+                        translate("System default"),
+                    );
+                    for preset in AUDIO_CHANNEL_PRESETS {
+                        let label = match *preset {
+                            "file" => translate("Use file"),
+                            "mono" => translate("Mono"),
+                            _ => translate("Stereo"),
+                        };
+                        ui.selectable_value(
+                            &mut settings.default_audio_channels,
+                            Some((*preset).to_string()),
+                            label,
+                        );
+                    }
+                });
+
+            // Countdown DragValue bound directly to the Settings field.
+            // Range note: the T1202 task text said 0..=10, but the
+            // field's own clamp — MAX_VOICEOVER_COUNTDOWN_SEC (5.0),
+            // applied by `sanitize_all`/`set_voiceover_countdown_sec`
+            // and mirroring `voiceover::MAX_PRE_ROLL_SECONDS` — caps
+            // persisted values at 5.0, so the widget uses that bound
+            // instead of offering values that would silently clamp on
+            // reload.
+            ui.horizontal(|ui| {
+                ui.label(translate("Voiceover countdown (s)"));
+                ui.add(
+                    egui::DragValue::new(&mut settings.voiceover_countdown_sec)
+                        .range(0.0..=MAX_VOICEOVER_COUNTDOWN_SEC)
+                        .speed(0.1),
+                );
+            });
+
+            ui.checkbox(
+                &mut settings.voiceover_muted_while_recording,
+                translate("Mute playback while recording"),
+            );
+
+            // Sync note (integrator work, app.rs): the controls above
+            // write the Settings fields directly and persist via the
+            // existing changed -> save() path in app.rs
+            // `settings_window`. The voiceover panel's twins
+            // (`VoiceoverPanelState.prefs` / `device_name` in
+            // voiceover.rs) are separate state and are NOT synced by
+            // this window; syncing Settings <-> panel is integrator
+            // work in app.rs `voiceover_window` (copy the Settings
+            // prefs in before render, clone-compare back + save()
+            // after, mirroring the mixer pattern).
+        }
+
+        // Tab 3 AI: the Whisper heading block.
+        if current_tab == 3 {
+            // --- Whisper (T1389) ---
+            ui.separator();
+            ui.label(translate("Whisper"));
+
+            // `whisper_model_path` / `whisper_language` /
+            // `whisper_cli_path` are `Option<String>`s, which egui's
+            // TextEdit cannot bind
+            // directly, so each field gets a local `String` seeded from
+            // the field (`None` -> empty, shown as the hint) and pushed
+            // back through its setter only when the edit changed this
+            // frame — the setter trims (blank -> `None`), and the
+            // clone-compare `changed` below makes the app.rs wrapper
+            // persist via `save()`, same as the groups above. Gating on
+            // `response.changed()` (rather than syncing every frame)
+            // keeps a no-input frame from touching settings, including
+            // trimming a programmatically assigned value early.
+            let mut whisper_model_path_text =
+                settings.whisper_model_path.clone().unwrap_or_default();
+            ui.horizontal(|ui| {
+                ui.label(translate("Whisper model"));
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut whisper_model_path_text)
+                        .hint_text("ggml model file (optional)"),
+                );
+                if response.changed() {
+                    settings.set_whisper_model_path(Some(whisper_model_path_text.clone()));
+                }
+            });
+
+            let mut whisper_language_text =
+                settings.whisper_language.clone().unwrap_or_default();
+            ui.horizontal(|ui| {
+                ui.label(translate("Whisper language"));
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut whisper_language_text).hint_text("auto"),
+                );
+                if response.changed() {
+                    settings.set_whisper_language(Some(whisper_language_text.clone()));
+                }
+            });
+
+            let mut whisper_cli_path_text =
+                settings.whisper_cli_path.clone().unwrap_or_default();
+            ui.horizontal(|ui| {
+                ui.label(translate("Whisper CLI"));
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut whisper_cli_path_text)
+                        .hint_text("whisper-cli path (optional)"),
+                );
+                if response.changed() {
+                    settings.set_whisper_cli_path(Some(whisper_cli_path_text.clone()));
+                }
+            });
+        }
+
+        // Tab 4 System: the MCP heading block.
+        if current_tab == 4 {
+            // --- MCP (T1843, AUDIT-MCP-313) ---
+            ui.separator();
+            ui.label(translate("MCP"));
+
+            // `mcp_allowed_roots` is a `Vec<String>`, so it gets the
+            // Whisper/Render-cache local-seed treatment in list form:
+            // a local `String` seeded with one root per line
+            // (`join("\n")`) and pushed back through
+            // `set_mcp_allowed_roots` only when the edit changed
+            // this frame — the setter parses the lines, trims each,
+            // drops blanks, and dedupes keeping first-occurrence
+            // order, and the clone-compare `changed` below makes
+            // the app.rs wrapper persist via `save()`. A no-input
+            // frame therefore leaves the stored list untouched.
+            // Existence is not checked here or at load; the T1663
+            // lexical guard decides at use (see the field docs).
+            let mut mcp_allowed_roots_text = settings.mcp_allowed_roots.join("\n");
+            ui.label(translate("MCP allowed roots"));
             let response = ui.add(
-                egui::TextEdit::singleline(&mut render_cache_dir_text)
-                    .hint_text("system default (optional)"),
+                egui::TextEdit::multiline(&mut mcp_allowed_roots_text)
+                    .hint_text("one allowed root per line")
+                    .desired_rows(3)
+                    .desired_width(ui.available_width()),
             );
             if response.changed() {
-                settings.set_render_cache_dir(Some(render_cache_dir_text.clone()));
+                settings.set_mcp_allowed_roots(
+                    mcp_allowed_roots_text
+                        .lines()
+                        .map(|line| line.to_string())
+                        .collect(),
+                );
             }
-        });
+        }
 
-        // Max size: the stored field is bytes, but the widget
-        // edits decimal GB via the pure conversion helpers
-        // (`render_cache_max_gb` seeds the local, `speed(0.5)`
-        // gives half-GB drag steps, `set_render_cache_max_gb`
-        // converts back and clamps to the panel-mirrored byte
-        // range). Gated on `response.changed()` like the
-        // Whisper rows, so a no-input frame never rewrites the
-        // stored bytes through the lossy-ish GB round-trip.
-        let render_cache_min_gb =
-            MIN_RENDER_CACHE_MAX_BYTES as f64 / RENDER_CACHE_BYTES_PER_GB;
-        let render_cache_max_gb_limit =
-            MAX_RENDER_CACHE_MAX_BYTES as f64 / RENDER_CACHE_BYTES_PER_GB;
-        let mut render_cache_max_gb_local = render_cache_max_gb(settings);
-        ui.horizontal(|ui| {
-            ui.label(translate("Render cache max size"));
-            let response = ui.add(
-                egui::DragValue::new(&mut render_cache_max_gb_local)
-                    .range(render_cache_min_gb..=render_cache_max_gb_limit)
-                    .speed(0.5)
-                    .suffix(" GB"),
+        // Tab 4 System: the Render cache heading block.
+        if current_tab == 4 {
+            // --- Render cache (T1655) ---
+            ui.separator();
+            ui.label(translate("Render cache"));
+
+            ui.checkbox(
+                &mut settings.render_cache_enabled,
+                translate("Enable render cache"),
             );
-            if response.changed() {
-                set_render_cache_max_gb(settings, render_cache_max_gb_local);
-            }
-        });
 
-        // Sync note (integrator work, app.rs): like the
-        // voiceover/whisper groups, these controls write the
-        // Settings fields directly and persist via the existing
-        // changed -> save() path. The render-cache panel's own
-        // state (`RenderCachePanelState { dir, limit_bytes }`
-        // in render_cache_panel.rs) is separate and is NOT
-        // synced by this window: wiring Settings ->
-        // panel (seed `dir`/`limit_bytes` from
-        // `render_cache_dir`/`render_cache_max_bytes`, honor
-        // `render_cache_enabled`, and write panel edits back)
-        // is integrator work in app.rs, mirroring the mixer
-        // pattern. Until then these are persisted preferences
-        // only (see the field docs).
+            // `render_cache_dir` is an `Option<String>`, so it gets
+            // the Whisper rows' local-seed treatment: a local
+            // `String` seeded from the field (`None` -> empty, shown
+            // as the hint), pushed back through its setter only when
+            // the edit changed this frame — the setter trims
+            // (blank -> `None`), and the clone-compare `changed`
+            // below makes the app.rs wrapper persist via `save()`.
+            let mut render_cache_dir_text =
+                settings.render_cache_dir.clone().unwrap_or_default();
+            ui.horizontal(|ui| {
+                ui.label(translate("Render cache directory"));
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut render_cache_dir_text)
+                        .hint_text("system default (optional)"),
+                );
+                if response.changed() {
+                    settings.set_render_cache_dir(Some(render_cache_dir_text.clone()));
+                }
+            });
 
-        // --- Window (T1202): display-only ---
-        ui.separator();
-        ui.label(translate("Window"));
+            // Max size: the stored field is bytes, but the widget
+            // edits decimal GB via the pure conversion helpers
+            // (`render_cache_max_gb` seeds the local, `speed(0.5)`
+            // gives half-GB drag steps, `set_render_cache_max_gb`
+            // converts back and clamps to the panel-mirrored byte
+            // range). Gated on `response.changed()` like the
+            // Whisper rows, so a no-input frame never rewrites the
+            // stored bytes through the lossy-ish GB round-trip.
+            let render_cache_min_gb =
+                MIN_RENDER_CACHE_MAX_BYTES as f64 / RENDER_CACHE_BYTES_PER_GB;
+            let render_cache_max_gb_limit =
+                MAX_RENDER_CACHE_MAX_BYTES as f64 / RENDER_CACHE_BYTES_PER_GB;
+            let mut render_cache_max_gb_local = render_cache_max_gb(settings);
+            ui.horizontal(|ui| {
+                ui.label(translate("Render cache max size"));
+                let response = ui.add(
+                    egui::DragValue::new(&mut render_cache_max_gb_local)
+                        .range(render_cache_min_gb..=render_cache_max_gb_limit)
+                        .speed(0.5)
+                        .suffix(" GB"),
+                );
+                if response.changed() {
+                    set_render_cache_max_gb(settings, render_cache_max_gb_local);
+                }
+            });
 
-        // No editable controls for these fields (per the T1102
-        // audit): both app.rs viewport builders hardcode 1440x900
-        // today and nothing restores
-        // `window_width`/`window_height`/`window_maximized` into
-        // NativeOptions, so an editable control here would persist
-        // a value nothing applies (the dead-autosave pattern). Show
-        // the stored values until the builders are wired; then this
-        // group can gain DragValues via `set_window_size` /
-        // `set_window_maximized`.
-        ui.label(format!(
-            "{}: {:.0} x {:.0}",
-            translate("Window size"),
-            settings.window_width,
-            settings.window_height
-        ));
-        ui.label(format!(
-            "{}: {}",
-            translate("Window maximized"),
-            if settings.window_maximized {
-                "Yes"
-            } else {
-                "No"
-            }
-        ));
+            // Sync note (integrator work, app.rs): like the
+            // voiceover/whisper groups, these controls write the
+            // Settings fields directly and persist via the existing
+            // changed -> save() path. The render-cache panel's own
+            // state (`RenderCachePanelState { dir, limit_bytes }`
+            // in render_cache_panel.rs) is separate and is NOT
+            // synced by this window: wiring Settings ->
+            // panel (seed `dir`/`limit_bytes` from
+            // `render_cache_dir`/`render_cache_max_bytes`, honor
+            // `render_cache_enabled`, and write panel edits back)
+            // is integrator work in app.rs, mirroring the mixer
+            // pattern. Until then these are persisted preferences
+            // only (see the field docs).
+        }
+
+        // Tab 4 System: the Window heading block.
+        if current_tab == 4 {
+            // --- Window (T1202): display-only ---
+            ui.separator();
+            ui.label(translate("Window"));
+
+            // No editable controls for these fields (per the T1102
+            // audit): both app.rs viewport builders hardcode 1440x900
+            // today and nothing restores
+            // `window_width`/`window_height`/`window_maximized` into
+            // NativeOptions, so an editable control here would persist
+            // a value nothing applies (the dead-autosave pattern). Show
+            // the stored values until the builders are wired; then this
+            // group can gain DragValues via `set_window_size` /
+            // `set_window_maximized`.
+            ui.label(format!(
+                "{}: {:.0} x {:.0}",
+                translate("Window size"),
+                settings.window_width,
+                settings.window_height
+            ));
+            ui.label(format!(
+                "{}: {}",
+                translate("Window maximized"),
+                if settings.window_maximized {
+                    "Yes"
+                } else {
+                    "No"
+                }
+            ));
+        }
 
         // `onboarding_state` intentionally has no control here: it
         // is first-run progress state, not a user preference (T1102).

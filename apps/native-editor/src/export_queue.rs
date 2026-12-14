@@ -796,6 +796,45 @@ pub fn running_job_id(queue: &ExportQueue) -> Option<ExportJobId> {
     queue.running_job_id()
 }
 
+/// Whether any job in `queue` is [`JobState::Queued`] (T2091).
+///
+/// Pure snapshot query: unlike [`peek_next_queued_id`], this does not
+/// consult the single-flight slot, so it stays `true` for a queued job
+/// waiting behind a `Running` job.
+pub fn has_queued_jobs(queue: &ExportQueue) -> bool {
+    queue
+        .jobs
+        .iter()
+        .any(|job| matches!(job.state, JobState::Queued))
+}
+
+/// The id of the job `claim_next_single_flight` would claim next,
+/// without claiming it (T2091).
+///
+/// Mirrors the single-flight claim eligibility exactly: `None` when
+/// any job is [`JobState::Running`] (the flight slot is taken), even
+/// if a job is [`JobState::Queued`]; otherwise the first `Queued`
+/// job in queue order, or `None` when nothing is queued. When
+/// nothing is running the claim's output-collision picker cannot
+/// skip the front of the line, so this first-queued id is exactly
+/// the id a claim would take.
+///
+/// This is stricter than [`ExportQueue::next_queued`], which reports
+/// the first queued job regardless of a running job. Snapshot only
+/// (see [`has_running_job`] for the race caveat): the authoritative
+/// check remains the one the claim makes under the queue lock, and
+/// this peek never mutates `queue`.
+pub fn peek_next_queued_id(queue: &ExportQueue) -> Option<ExportJobId> {
+    if queue.has_running_job() {
+        return None;
+    }
+    queue
+        .jobs
+        .iter()
+        .find(|job| matches!(job.state, JobState::Queued))
+        .map(|job| job.id)
+}
+
 /// The first job in `queue` with `id`, in queue order, if any (T2032).
 ///
 /// State-agnostic: jobs in every [`JobState`] (`Queued`, `Running`,
@@ -7686,6 +7725,114 @@ mod tests {
         let done_job = job_by_id_mut(&mut queue, done).expect("done job mutably by id");
         done_job.label = "c (archived)".to_string();
         assert_eq!(job_by_id(&queue, done).unwrap().label, "c (archived)");
+    }
+
+    #[test]
+    fn peek_next_queued_id_and_has_queued_jobs_mirror_single_flight_in_mixed_states() {
+        // T2091: peek mirrors `claim_next_single_flight` eligibility --
+        // `None` whenever any job is Running, otherwise the first
+        // Queued job in queue order -- while `has_queued_jobs` only
+        // asks whether a Queued job exists. Mixed-state fixtures
+        // mirror T2032 (one job per state, assigned via `queue.jobs`).
+        let empty = ExportQueue::new();
+        assert_eq!(peek_next_queued_id(&empty), None);
+        assert!(!has_queued_jobs(&empty));
+
+        // Terminal-only queue: nothing queued, nothing running.
+        let mut terminal = ExportQueue::new();
+        let _done = terminal.enqueue(settings("a.mp4"), "a");
+        let _failed = terminal.enqueue(settings("b.mp4"), "b");
+        let _cancelled = terminal.enqueue(settings("c.mp4"), "c");
+        terminal.jobs[0].state = JobState::Done {
+            path: PathBuf::from("a.mp4"),
+        };
+        terminal.jobs[1].state = JobState::Failed {
+            error: "boom".to_string(),
+        };
+        terminal.jobs[2].state = JobState::Cancelled;
+        let terminal_before = terminal.clone();
+        assert_eq!(peek_next_queued_id(&terminal), None);
+        assert!(!has_queued_jobs(&terminal));
+        assert_eq!(terminal, terminal_before, "peeks never mutate the queue");
+
+        // Nothing running, terminals ahead of two queued jobs: the
+        // first Queued in vec order wins, and it stays Queued.
+        let mut queue = ExportQueue::new();
+        let done = queue.enqueue(settings("a.mp4"), "a");
+        let failed = queue.enqueue(settings("b.mp4"), "b");
+        let cancelled = queue.enqueue(settings("c.mp4"), "c");
+        let first_queued = queue.enqueue(settings("d.mp4"), "d");
+        let second_queued = queue.enqueue(settings("e.mp4"), "e");
+        queue.jobs[0].state = JobState::Done {
+            path: PathBuf::from("a.mp4"),
+        };
+        queue.jobs[1].state = JobState::Failed {
+            error: "boom".to_string(),
+        };
+        queue.jobs[2].state = JobState::Cancelled;
+        assert_eq!(done, ExportJobId(1));
+        assert_eq!(failed, ExportJobId(2));
+        assert_eq!(cancelled, ExportJobId(3));
+        let queue_before = queue.clone();
+        assert_eq!(peek_next_queued_id(&queue), Some(first_queued));
+        assert_ne!(peek_next_queued_id(&queue), Some(second_queued));
+        assert!(has_queued_jobs(&queue));
+        assert_eq!(queue, queue_before, "peek does not claim the job");
+        assert_eq!(
+            queue.get(first_queued).unwrap().state,
+            JobState::Queued,
+            "peeked job is still queued"
+        );
+
+        // A Running job ahead of the queued jobs takes the single
+        // flight slot: peek refuses (`None`, like the claim) even
+        // though a queued job exists -- unlike `next_queued`, which
+        // still reports the front of the line.
+        let mut running_first = ExportQueue::new();
+        let running = running_first.enqueue(settings("a.mp4"), "a");
+        let queued = running_first.enqueue(settings("b.mp4"), "b");
+        running_first.jobs[0].state = JobState::Running { progress01: 0.5 };
+        let running_before = running_first.clone();
+        assert_eq!(peek_next_queued_id(&running_first), None);
+        assert!(has_queued_jobs(&running_first), "queued behind a running job");
+        assert_eq!(
+            running_first.next_queued().map(|job| job.id),
+            Some(queued),
+            "next_queued has no single-flight guard; peek does"
+        );
+        assert_eq!(running_first, running_before, "peek never mutates");
+        assert_eq!(
+            running_first.get(running).unwrap().state,
+            JobState::Running { progress01: 0.5 }
+        );
+        assert_eq!(running_first.get(queued).unwrap().state, JobState::Queued);
+
+        // Running *after* a queued job blocks the peek too: the
+        // single-flight refusal looks at the whole queue, not only
+        // the jobs ahead of the first queued one.
+        let mut running_last = ExportQueue::new();
+        let queued = running_last.enqueue(settings("a.mp4"), "a");
+        let _done = running_last.enqueue(settings("b.mp4"), "b");
+        let running = running_last.enqueue(settings("c.mp4"), "c");
+        running_last.jobs[1].state = JobState::Done {
+            path: PathBuf::from("b.mp4"),
+        };
+        running_last.jobs[2].state = JobState::Running { progress01: 0.25 };
+        assert_eq!(peek_next_queued_id(&running_last), None);
+        assert!(has_queued_jobs(&running_last));
+        assert_eq!(running_last.get(queued).unwrap().state, JobState::Queued);
+        assert_eq!(
+            running_last.get(running).unwrap().state,
+            JobState::Running { progress01: 0.25 }
+        );
+
+        // Running with nothing queued behind it: both queries are
+        // empty-handed.
+        let mut running_only = ExportQueue::new();
+        let _running = running_only.enqueue(settings("a.mp4"), "a");
+        running_only.jobs[0].state = JobState::Running { progress01: 0.0 };
+        assert_eq!(peek_next_queued_id(&running_only), None);
+        assert!(!has_queued_jobs(&running_only));
     }
 
     #[test]

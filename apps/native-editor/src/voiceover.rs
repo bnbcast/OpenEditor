@@ -1891,6 +1891,65 @@ pub fn longest_take_index(takes: &[RecordedTake]) -> Option<usize> {
     longest.map(|(index, _)| index)
 }
 
+/// Indices into `takes` sorted by sanitized duration (T2083): the
+/// shared core of [`takes_sorted_by_duration_desc`] /
+/// [`takes_sorted_by_duration_asc`], which the `descending` flag
+/// selects between. Durations come from
+/// [`sanitized_take_duration_sec`] (finite `> 0.0` kept verbatim,
+/// everything else `None`), with `None` mapped to `0.0` -- so an
+/// invalid/empty take (zero, negative, NaN, +/-infinity, or already
+/// collapsed to `0.0` by [`RecordedTake::new`]) sorts as duration
+/// `0.0`: first ascending, last descending. Ordering is **stable**
+/// (`slice::sort_by`): takes with equal (sanitized) durations keep
+/// their original slice order in *both* directions, so ascending is
+/// deliberately not the reverse of descending (a reversed list would
+/// flip every tie group, invalid takes included). Returns one index
+/// per input take (no de-duplication, unlike [`sorted_takes`]); an
+/// empty slice yields an empty vec. The input slice is untouched.
+fn takes_sorted_by_duration(takes: &[RecordedTake], descending: bool) -> Vec<usize> {
+    use std::cmp::Ordering;
+
+    let durations: Vec<f64> = takes
+        .iter()
+        .map(|take| sanitized_take_duration_sec(take).unwrap_or(0.0))
+        .collect();
+    let mut indices: Vec<usize> = (0..takes.len()).collect();
+    indices.sort_by(|&a, &b| {
+        // Sanitized durations are always finite and `>= 0.0`, so the
+        // comparison never actually fails; `Equal` only keeps the
+        // stable tie order if it somehow did.
+        let ordering = durations[a]
+            .partial_cmp(&durations[b])
+            .unwrap_or(Ordering::Equal);
+        if descending {
+            ordering.reverse()
+        } else {
+            ordering
+        }
+    });
+    indices
+}
+
+/// Indices into `takes` sorted by sanitized duration descending
+/// (T2083): longest first. See the shared core
+/// `takes_sorted_by_duration` for the sanitizing, invalid-as-`0.0`
+/// (invalid takes sort last), and stable-tie (original slice order)
+/// rules.
+pub fn takes_sorted_by_duration_desc(takes: &[RecordedTake]) -> Vec<usize> {
+    takes_sorted_by_duration(takes, true)
+}
+
+/// Indices into `takes` sorted by sanitized duration ascending
+/// (T2083): shortest first. See the shared core
+/// `takes_sorted_by_duration` for the sanitizing, invalid-as-`0.0`
+/// (invalid takes sort first), and stable-tie (original slice order)
+/// rules. Not the reverse of [`takes_sorted_by_duration_desc`]:
+/// tie groups (including the invalid group) keep slice order here
+/// too.
+pub fn takes_sorted_by_duration_asc(takes: &[RecordedTake]) -> Vec<usize> {
+    takes_sorted_by_duration(takes, false)
+}
+
 /// On-disk size of the take file at `path` (T2067), in bytes: the
 /// `len()` of [`std::fs::metadata`] for `path`. Any metadata error --
 /// a missing file, a permission failure, a dangling path, ... --
@@ -1914,7 +1973,7 @@ pub fn take_file_size_label(path: &Path) -> String {
 }
 
 /// Human-readable byte size (T2067) -- the pure core of
-/// [`take_file_size_label`'s formatting: exact bytes below 1 KiB
+/// [`take_file_size_label`]'s formatting: exact bytes below 1 KiB
 /// (`"512 B"`), otherwise one decimal in the largest 1024-based
 /// binary unit that keeps the value >= 1 (`"1.5 KiB"`, `"20.0 GiB"`),
 /// capping at PiB for absurd totals. Defined locally in this module
@@ -7057,6 +7116,126 @@ mod tests {
             longest_take_index(&[raw(2.0), raw(2.0)]),
             Some(0),
             "equal pair -> first index"
+        );
+    }
+
+    // --- T2083: takes sorted by duration --------------------------------
+
+    #[test]
+    fn takes_sorted_by_duration_orders_ties_and_invalid() {
+        let raw = |duration_sec: f64| RecordedTake {
+            path: "take.wav".to_string(),
+            duration_sec,
+            device: None,
+        };
+        assert!(takes_sorted_by_duration_desc(&[]).is_empty());
+        assert!(takes_sorted_by_duration_asc(&[]).is_empty());
+        assert_eq!(takes_sorted_by_duration_desc(&[raw(1.0)]), vec![0]);
+        assert_eq!(takes_sorted_by_duration_asc(&[raw(f64::NAN)]), vec![0]);
+
+        // Struct literals so genuinely invalid durations reach the
+        // helper as-is; `RecordedTake::new` collapses the same values
+        // to the `0.0` invalid sentinel, which sorts identically
+        // (asserted below).
+        //   idx:  0    1    2    3    4     5    6     7     8
+        let takes = vec![
+            raw(2.0),
+            raw(1.0),
+            raw(3.0),
+            raw(2.0),
+            raw(f64::NAN),
+            raw(0.0),
+            raw(-1.0),
+            raw(f64::INFINITY),
+            raw(1.0),
+        ];
+        // Descending: 3.0, the 2.0 tie in slice order, the 1.0 tie in
+        // slice order, then every invalid take as 0.0 LAST, still in
+        // slice order. (+infinity sanitizes to 0.0 -- it does not win.)
+        assert_eq!(
+            takes_sorted_by_duration_desc(&takes),
+            vec![2, 0, 3, 1, 8, 4, 5, 6, 7]
+        );
+        // Ascending: every invalid take as 0.0 FIRST in slice order,
+        // then 1.0, 2.0, and 3.0 groups, each in slice order. This is
+        // not `desc().rev()` (which would be [7, 6, 5, 4, 8, 1, 3, 0, 2]
+        // and would flip every tie group).
+        assert_eq!(
+            takes_sorted_by_duration_asc(&takes),
+            vec![4, 5, 6, 7, 1, 8, 0, 3, 2]
+        );
+        // Pure: the input slice is untouched.
+        assert_eq!(takes[2].duration_sec, 3.0);
+        assert!(takes[4].duration_sec.is_nan());
+
+        // Invalid values collapsed to 0.0 by `RecordedTake::new` sort
+        // as 0.0 too: last descending, first ascending.
+        let collapsed = vec![
+            recorded_take("a.wav", f64::NAN),
+            recorded_take("b.wav", 5.0),
+            recorded_take("c.wav", -2.0),
+        ];
+        assert_eq!(takes_sorted_by_duration_desc(&collapsed), vec![1, 0, 2]);
+        assert_eq!(takes_sorted_by_duration_asc(&collapsed), vec![0, 2, 1]);
+    }
+
+    // --- T2067: take file sizes ------------------------------------------
+
+    #[test]
+    fn format_take_size_bytes_scales_binary_units() {
+        // Below 1 KiB: exact bytes, no unit scaling.
+        assert_eq!(format_take_size_bytes(0), "0 B");
+        assert_eq!(format_take_size_bytes(512), "512 B");
+        assert_eq!(format_take_size_bytes(1023), "1023 B");
+        // At/above 1 KiB: one decimal in the largest 1024-based unit
+        // that keeps the value >= 1.
+        assert_eq!(format_take_size_bytes(1024), "1.0 KiB");
+        assert_eq!(format_take_size_bytes(1536), "1.5 KiB");
+        assert_eq!(format_take_size_bytes(1024 * 1024), "1.0 MiB");
+        assert_eq!(format_take_size_bytes(20 * 1024 * 1024 * 1024), "20.0 GiB");
+        assert_eq!(format_take_size_bytes(1024 * 1024 * 1024 * 1024), "1.0 TiB");
+        assert!(
+            format_take_size_bytes(u64::MAX).ends_with(" PiB"),
+            "huge totals cap at PiB: {}",
+            format_take_size_bytes(u64::MAX)
+        );
+    }
+
+    #[test]
+    fn take_file_size_reads_temp_file_sizes() {
+        let cases: [(u64, &str); 4] = [
+            (0, "0 B"),
+            (512, "512 B"),
+            (1536, "1.5 KiB"),
+            (1024 * 1024, "1.0 MiB"),
+        ];
+        for (size, expected_label) in cases {
+            let path = std::env::temp_dir().join(format!(
+                "openreel-voiceover-t2067-{size}-{}.wav",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&path);
+            std::fs::write(&path, vec![0u8; size as usize]).expect("write temp take");
+            let bytes = take_file_size_bytes(&path);
+            let label = take_file_size_label(&path);
+            let _ = std::fs::remove_file(&path);
+            assert_eq!(bytes, Some(size), "size of {size}-byte temp take");
+            assert_eq!(label, expected_label, "label of {size}-byte temp take");
+        }
+    }
+
+    #[test]
+    fn take_file_size_missing_file_is_none_and_unknown_label() {
+        let path = std::env::temp_dir().join(format!(
+            "openreel-voiceover-t2067-missing-{}.wav",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(take_file_size_bytes(&path), None, "missing take has no size");
+        assert_eq!(
+            take_file_size_label(&path),
+            "unknown size",
+            "missing take labels exactly as unknown size"
         );
     }
 

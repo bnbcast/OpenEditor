@@ -2029,6 +2029,66 @@ pub fn duplicate_clips_at_offset(
     new_indices
 }
 
+// ---------------------------------------------------------------------------
+// T2092: delete clips at slice indices (on `Vec<TimelineClip>`)
+// ---------------------------------------------------------------------------
+//
+// The single-clip deletes in this module are ripple deletes
+// ([`ripple_delete_at_index_ops`], which also shifts following
+// same-track clips left). There was no plain bulk form that simply
+// removes a set of addressed clips, so a caller deleting a
+// multi-selection had to open-code the removal loop — and get the
+// index-shifting wrong: removing ascending positions shifts every
+// later clip down one slot, so the next addressed position then
+// names the wrong clip. [`delete_clips_at_indices`] is that loop as
+// a reusable op: the addressed positions are de-duplicated and
+// removed in descending order, so each removal only affects
+// positions above the one just removed and every remaining target
+// still names the clip it named on entry.
+
+/// Delete the clips at slice positions `indices` from `clips`
+/// (plain removal, **not** a ripple delete: no following clip is
+/// shifted, trimmed or otherwise rewritten, and no track or
+/// linked-group expansion happens — the caller lists every clip to
+/// remove and owns any selection repair afterwards, since no
+/// selection state is passed here).
+///
+/// `indices` are positions into `clips` as it is on entry, taken as
+/// a set: they are de-duplicated (a repeated index removes its clip
+/// once and counts once), out-of-range indices are ignored (valid
+/// only — they remove nothing and count for nothing), and input
+/// order does not matter (the surviving distinct valid indices are
+/// removed in descending order; see the T2092 section docs).
+/// Survivors keep their relative slice order and are carried
+/// verbatim.
+///
+/// Returns the number of clips actually removed (the count of
+/// distinct valid indices). An empty `indices`, an empty `clips`,
+/// or indices that are all out of range return `0` and leave
+/// `clips` completely untouched.
+pub fn delete_clips_at_indices(clips: &mut Vec<TimelineClip>, indices: &[usize]) -> usize {
+    if indices.is_empty() || clips.is_empty() {
+        return 0;
+    }
+    let mut valid: Vec<usize> = indices
+        .iter()
+        .copied()
+        .filter(|&index| index < clips.len())
+        .collect();
+    if valid.is_empty() {
+        return 0;
+    }
+    valid.sort_unstable();
+    valid.dedup();
+    let removed_count = valid.len();
+    // Descending removal: deleting a higher position does not shift
+    // the positions of the lower targets still to remove.
+    for &index in valid.iter().rev() {
+        clips.remove(index);
+    }
+    removed_count
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4801,5 +4861,79 @@ mod tests {
         assert_eq!(clips[2].group_id, None);
         approx(clips[2].start_sec, 6.0);
         assert_eq!(clips[2].label, "src");
+    }
+
+    // --- T2092: delete clips at slice indices --------------------------------
+
+    #[test]
+    fn delete_clips_at_indices_mixed_duplicate_oob_and_unordered() {
+        // Mixed input: unsorted, duplicated and out-of-range indices
+        // together. Distinct valid positions are 4 (e), 2 (c) and
+        // 0 (a); the repeat of 2 counts once, 99 and usize::MAX are
+        // ignored, and input order must not matter.
+        let mut clips = vec![
+            labelled_clip(0, 0.0, 2.0, "a"),
+            labelled_clip(1, 2.0, 2.0, "b"),
+            labelled_clip(0, 4.0, 2.0, "c"),
+            labelled_clip(1, 6.0, 2.0, "d"),
+            labelled_clip(0, 8.0, 2.0, "e"),
+        ];
+        let before = clips.clone();
+        let removed =
+            delete_clips_at_indices(&mut clips, &[4, 2, 99, 2, 0, usize::MAX, 2]);
+        assert_eq!(removed, 3);
+        // Survivors b and d keep their relative order, are carried
+        // verbatim (no ripple shifting of followers), and only the
+        // three distinct valid clips are gone.
+        assert_eq!(clips, vec![before[1].clone(), before[3].clone()]);
+        let labels: Vec<&str> = clips.iter().map(|clip| clip.label.as_str()).collect();
+        assert_eq!(labels, vec!["b", "d"]);
+    }
+
+    #[test]
+    fn delete_clips_at_indices_order_does_not_matter() {
+        // The same set addressed in ascending, descending and
+        // shuffled order removes exactly the same clips: descending
+        // removal inside the op makes every ordering equivalent
+        // (an ascending-op removal would delete the wrong clips or
+        // panic here).
+        let make_clips = || {
+            vec![
+                labelled_clip(0, 0.0, 2.0, "a"),
+                labelled_clip(0, 2.0, 2.0, "b"),
+                labelled_clip(0, 4.0, 2.0, "c"),
+                labelled_clip(0, 6.0, 2.0, "d"),
+            ]
+        };
+        for indices in [&[1, 3][..], &[3, 1][..], &[3, 1, 3, 1][..]] {
+            let mut clips = make_clips();
+            let before = clips.clone();
+            assert_eq!(delete_clips_at_indices(&mut clips, indices), 2);
+            assert_eq!(clips, vec![before[0].clone(), before[2].clone()]);
+        }
+        // Deleting every clip (shuffled, with a duplicate) empties
+        // the vec and counts each clip once.
+        let mut clips = make_clips();
+        assert_eq!(delete_clips_at_indices(&mut clips, &[2, 0, 3, 1, 1]), 4);
+        assert!(clips.is_empty());
+    }
+
+    #[test]
+    fn delete_clips_at_indices_empty_and_all_oob_are_zero_untouched() {
+        let mut clips = vec![
+            labelled_clip(0, 0.0, 2.0, "a"),
+            labelled_clip(0, 2.0, 2.0, "b"),
+        ];
+        let before = clips.clone();
+        // Empty indices: nothing to do, vec untouched.
+        assert_eq!(delete_clips_at_indices(&mut clips, &[]), 0);
+        assert_eq!(clips, before);
+        // All out of range (including a repeat): still 0, untouched.
+        assert_eq!(delete_clips_at_indices(&mut clips, &[2, 99, 99]), 0);
+        assert_eq!(clips, before);
+        // An empty vec has no valid index at all.
+        let mut empty: Vec<TimelineClip> = Vec::new();
+        assert_eq!(delete_clips_at_indices(&mut empty, &[0, 1]), 0);
+        assert!(empty.is_empty());
     }
 }

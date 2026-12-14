@@ -2720,6 +2720,41 @@ impl TranscriptSegment {
     }
 }
 
+/// Index of the first segment whose sanitized `[start, end)` span
+/// contains `time_sec`, or `None` (T2080). This is the
+/// [`TranscriptSegment`] counterpart of [`cue_index_at_playhead`] /
+/// [`word_index_at_playhead`] for the view types: a boundary time
+/// belongs to the *next* segment, a time before the first segment, in
+/// a gap, or at/after the last segment's end matches nothing, and
+/// when segments overlap the first match in slice order wins (the
+/// slice is not sorted; linear scan, like the playhead helpers).
+///
+/// Each segment is sanitized via [`TranscriptSegment::sanitized`]
+/// (times through `sanitize_sec`: negative/non-finite become `0.0`)
+/// before its span is tested. Segments that do not survive
+/// sanitizing are **skipped** — the scan continues past them to
+/// later segments — which covers stored times that are degenerate
+/// after sanitizing (sanitized end <= start, e.g. an inverted or
+/// zero-length span, or a `NaN`/infinite end collapsing to `0.0`) as
+/// well as blank-text segments; the returned index is always into
+/// the original `segments` slice. Note the `sanitize_sec` rule cuts
+/// both ways: a `NaN`/negative *start* sanitizes to `0.0`, so such a
+/// segment can still match `[0.0, end)` when it survives.
+///
+/// `time_sec` itself is **not** sanitized: a non-finite time
+/// (`NaN`/±∞) always yields `None`, and a negative time matches
+/// nothing (sanitized starts are never below `0.0`). Pure.
+pub fn segment_index_at_time(segments: &[TranscriptSegment], time_sec: f64) -> Option<usize> {
+    if !time_sec.is_finite() {
+        return None;
+    }
+    segments.iter().position(|segment| {
+        segment
+            .sanitized()
+            .is_some_and(|clean| clean.start_sec <= time_sec && time_sec < clean.end_sec)
+    })
+}
+
 /// What a transcription attempt needs: the WAV file to transcribe and
 /// the optional language / model overrides. Paths stay plain strings so
 /// the trait stays storage-agnostic (same choice as voiceover's
@@ -6650,6 +6685,75 @@ mod tests {
         assert_eq!(negative.end_sec, 1.5);
         // Blank speaker becomes None.
         assert_eq!(negative.speaker, None);
+    }
+
+    #[test]
+    fn segment_index_at_time_boundaries_and_invalid_stored_times() {
+        // T2080: sanitized half-open [start, end) spans on
+        // TranscriptSegments, mirroring cue_index_at_playhead.
+        let segments = vec![
+            segment(1.0, 3.0, "one", None),
+            segment(5.0, 7.0, "two", None),
+            // Degenerate (end == start): never contains a time.
+            segment(9.0, 9.0, "flat", None),
+        ];
+        let cases: [(f64, Option<usize>); 11] = [
+            (-1.0, None),       // before first (time not sanitized)
+            (0.999, None),      // still before first segment
+            (1.0, Some(0)),     // start is inclusive
+            (2.999, Some(0)),   // interior, just before end
+            (3.0, None),        // end is exclusive (gap)
+            (4.0, None),        // gap between segments
+            (5.0, Some(1)),     // second segment start
+            (6.999, Some(1)),   // second segment interior
+            (7.0, None),        // after last real segment's end
+            (9.0, None),        // degenerate segment never matches
+            (f64::NAN, None),   // non-finite time
+        ];
+        for (time, expected) in cases {
+            assert_eq!(
+                segment_index_at_time(&segments, time),
+                expected,
+                "segment at time {time}"
+            );
+        }
+        assert_eq!(segment_index_at_time(&[], 1.0), None);
+        assert_eq!(segment_index_at_time(&segments, f64::INFINITY), None);
+        assert_eq!(segment_index_at_time(&segments, f64::NEG_INFINITY), None);
+        // Contiguous boundary belongs to the next segment.
+        let contiguous = vec![segment(1.0, 3.0, "a", None), segment(3.0, 5.0, "b", None)];
+        assert_eq!(segment_index_at_time(&contiguous, 3.0), Some(1));
+        // Overlaps: first entry in slice order wins (segments are kept
+        // overlapping as reported; see segments_to_cues).
+        let overlapping = vec![segment(0.0, 3.0, "wide", None), segment(1.0, 2.0, "narrow", None)];
+        assert_eq!(segment_index_at_time(&overlapping, 1.5), Some(0));
+        assert_eq!(segment_index_at_time(&overlapping, 2.5), Some(0));
+        // Invalid stored times are skipped and the scan continues to
+        // a later segment: inverted and zero-length spans, a NaN end
+        // and an infinite end (both sanitize to 0.0 -> end <= start),
+        // and a blank-text segment (all dropped by sanitized()).
+        let with_invalid = vec![
+            segment(3.0, 1.0, "inverted", None),
+            segment(1.0, 1.0, "flat", None),
+            segment(0.0, f64::NAN, "nan end", None),
+            segment(0.0, f64::INFINITY, "inf end", None),
+            segment(0.0, 4.0, "  ", None),
+            segment(1.0, 2.0, "valid", None),
+        ];
+        assert_eq!(segment_index_at_time(&with_invalid, 1.5), Some(5));
+        assert_eq!(segment_index_at_time(&with_invalid, 0.5), None);
+        // Negative/NaN starts sanitize to 0.0 via sanitize_sec, so
+        // t=0.0 is inside such a surviving segment.
+        let negative = vec![segment(-5.0, 1.5, "neg", None)];
+        assert_eq!(segment_index_at_time(&negative, 0.0), Some(0));
+        assert_eq!(segment_index_at_time(&negative, -1.0), None);
+        let nan_start = vec![segment(f64::NAN, 2.0, "nan start", None)];
+        assert_eq!(segment_index_at_time(&nan_start, 0.0), Some(0));
+        assert_eq!(segment_index_at_time(&nan_start, 1.999), Some(0));
+        assert_eq!(segment_index_at_time(&nan_start, 2.0), None);
+        // Segment starting exactly at 0.0 contains t=0.0.
+        let at_zero = vec![segment(0.0, 1.0, "zero", None)];
+        assert_eq!(segment_index_at_time(&at_zero, 0.0), Some(0));
     }
 
     #[test]

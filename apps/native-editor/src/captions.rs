@@ -169,10 +169,16 @@
 //! which has no native port yet, and [`CaptionCueView`] carries only
 //! text/times/speaker, so these builders take pairs exactly as web
 //! does. Invalid pair counts (0 or > [`CEA608_SEI_MAX_PAIRS`]) yield
-//! an empty payload/NAL/hex instead of web's throw; inserting the NAL
-//! into AVCC samples / MP4 files (`insertSeiIntoAvccSample` in
-//! `cea608-sei.ts`, `export/caption-sei-embed.ts`) is not ported —
-//! the integrator owns sample muxing.
+//! an empty payload/NAL/hex instead of web's throw. Inserting a
+//! built SEI NAL into an AVCC sample is ported as
+//! [`insert_sei_into_avcc_sample`] (4-byte length prefixes) /
+//! [`insert_sei_into_avcc_sample_with_length_size`] (web's avcC
+//! `lengthSize` parameter, `cea608-sei.ts:169-196`): `Some` only
+//! when the SEI was inserted directly before the first VCL NAL,
+//! `None` for web's unchanged cases (already-A53 / no-VCL /
+//! malformed-before-VCL). The file-level MP4 pass
+//! (`export/caption-sei-embed.ts`, box/sample-table patching around
+//! the same call at its line 271) remains the integrator's muxing.
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -3212,9 +3218,11 @@ fn escape_rbsp(rbsp: &[u8]) -> Vec<u8> {
 ///
 /// Invalid pair counts yield an empty vec (see
 /// [`build_sei_caption_payload`]). Inserting the NAL before the
-/// first VCL NAL of an AVCC sample is *not* included — web's
-/// `insertSeiIntoAvccSample` / file-level embed pass remain the
-/// integrator's muxing step. Pure; writes no files.
+/// first VCL NAL of an AVCC sample is a separate step —
+/// [`insert_sei_into_avcc_sample`] /
+/// [`insert_sei_into_avcc_sample_with_length_size`] (web's
+/// `insertSeiIntoAvccSample`); the file-level embed pass remains
+/// the integrator's muxing step. Pure; writes no files.
 pub fn build_cea608_sei_nal(pairs: &[Cc608Pair]) -> Vec<u8> {
     let payload = build_sei_caption_payload(pairs);
     if payload.is_empty() {
@@ -3234,6 +3242,190 @@ pub fn build_cea608_sei_nal(pairs: &[Cc608Pair]) -> Vec<u8> {
     nal.push(0x06); // SEI NAL unit header (forbidden_zero_bit 0, nal_ref_idc 0, type 6)
     nal.extend_from_slice(&escape_rbsp(&rbsp));
     nal
+}
+
+// ---------------------------------------------------------------------------
+// Insert a SEI NAL into an AVCC sample (web parity)
+// ---------------------------------------------------------------------------
+
+/// Big-endian length prefix of `length_size` bytes at `at`, accumulated
+/// exactly as web does (`length = length * 256 + sample[at + i]`,
+/// `cea608-sei.ts:136` / `:175`). Callers guarantee `length_size` in
+/// `1..=4` and `at + length_size <= sample.len()`, so the indexing
+/// here cannot panic.
+fn avcc_length_at(sample: &[u8], at: usize, length_size: usize) -> usize {
+    let mut length = 0usize;
+    for i in 0..length_size {
+        length = length * 256 + sample[at + i] as usize;
+    }
+    length
+}
+
+/// True when `sample` already carries an A/53 cc_data SEI, mirroring
+/// web `hasA53Sei` (`cea608-sei.ts:145-162`): walk the length-prefixed
+/// NALs (stopping at a zero/overrunning length, exactly as web), and
+/// inside each type-6 (SEI) NAL raw-scan for the T.35 signature
+/// `B5 00 31 'G' 'A' '9' '4'` starting after the NAL header. Web's scan
+/// bound is kept bug-for-bug: `i + 7 < nal_end`, so a signature ending
+/// on the very last NAL byte is *not* detected (and emulation
+/// prevention is not decoded — the raw bytes are scanned). Callers
+/// guarantee `length_size` in `1..=4`. Private: only the insert below
+/// needs it. Pure.
+fn has_a53_sei(sample: &[u8], length_size: usize) -> bool {
+    // itu_t_t35_country_code (US), provider_code (ATSC), 'G' 'A' '9' '4'.
+    const A53_SIGNATURE: [u8; 7] = [0xb5, 0x00, 0x31, 0x47, 0x41, 0x39, 0x34];
+    let mut at = 0usize;
+    // Web: `while (at + lengthSize < sample.length)` — at least one NAL
+    // payload byte must remain after the prefix. `at <= sample.len()`
+    // is an invariant here, so the subtraction form cannot underflow.
+    while sample.len() - at > length_size {
+        let length = avcc_length_at(sample, at, length_size);
+        let nal_start = at + length_size;
+        // Web breaks before looking at the NAL type when the length is
+        // zero or runs past the end of the sample (`cea608-sei.ts:152`).
+        let nal_end = match nal_start.checked_add(length) {
+            Some(end) if length > 0 && end <= sample.len() => end,
+            _ => break,
+        };
+        if sample[nal_start] & 0x1f == 6 {
+            let scan_end = nal_end.saturating_sub(7);
+            let mut i = nal_start + 1;
+            while i < scan_end {
+                if sample[i..i + 7] == A53_SIGNATURE {
+                    return true;
+                }
+                i += 1;
+            }
+        }
+        at = nal_end;
+    }
+    false
+}
+
+/// Insert `sei_nal` (a complete SEI NAL unit *without* a length
+/// prefix, e.g. from [`build_cea608_sei_nal`]) into an AVCC sample
+/// whose NALs carry `length_size`-byte big-endian length prefixes,
+/// mirroring web `insertSeiIntoAvccSample`
+/// (`packages/core/src/captions/cea608-sei.ts:169-196`):
+///
+/// * **Position:** directly before the first VCL NAL unit
+///   (`nal_unit_type` 1..=5, web `:179`), i.e. after any access unit
+///   delimiter (9), SPS (7), PPS (8) or earlier SEI (6), as the
+///   standard requires for an SEI of the primary picture (web
+///   `:164-167`). The inserted bytes are
+///   `sample[..insert_at] ++ BE(length_size, sei_nal.len()) ++
+///   sei_nal ++ sample[insert_at..]`, so the output is
+///   `sample.len() + length_size + sei_nal.len()` bytes.
+/// * **Return mapping (the `Option` adaptation):** `Some(out)` iff
+///   the SEI was inserted. `None` exactly where web returns the
+///   sample *unchanged* (`:170`, `:185`): the sample already carries
+///   an A/53 cc_data SEI anywhere (`has_a53_sei`, web `:145-162` —
+///   checked before the insertion scan, so even an A53 SEI *after*
+///   the first slice suppresses insertion), or no VCL NAL is reached
+///   because the scan ends or breaks first. Callers treat `None`
+///   like web's file-level embed treating `next === old` as "skip
+///   this sample" (`export/caption-sei-embed.ts:271-272`).
+/// * **Malformed samples:** the scan breaks (=> `None`, no output)
+///   on a truncated length header (fewer than `length_size + 1`
+///   bytes remain, web's `while` condition `:173`), a zero NAL
+///   length, or a claimed length running past the sample end
+///   (`:177`) — all *before* the type check, so a VCL header whose
+///   claimed length overruns the sample is not inserted before
+///   either. Bytes after the first VCL are never examined (web
+///   breaks at `:182`) and are copied verbatim, so trailing
+///   malformation does not suppress an insertion.
+/// * **Native guards (documented deviations where web would emit
+///   corrupt bytes):** an empty `sei_nal` (e.g. the builders' output
+///   for invalid pair counts) yields `None` instead of web's
+///   zero-length NAL; `length_size` outside `1..=4` yields `None`
+///   (the avcC `lengthSizeMinusOne` field is 2 bits, so web's
+///   `avcLengthSize` at `cea608-sei.ts:198-205` only ever yields
+///   1..=4); and an SEI longer than the prefix can represent yields
+///   `None` instead of web's modulo-`256^length_size` truncation of
+///   the length (`:189-191`).
+///
+/// Pure: `sample` and `sei_nal` are borrowed and untouched; writes
+/// no files. The caller supplies `length_size` from the stream's
+/// avcC (`caption-sei-embed.ts:184`).
+pub fn insert_sei_into_avcc_sample_with_length_size(
+    sample: &[u8],
+    length_size: usize,
+    sei_nal: &[u8],
+) -> Option<Vec<u8>> {
+    // Largest SEI length representable in `length_size` bytes.
+    let max_sei_len = match length_size {
+        1 => u8::MAX as usize,
+        2 => u16::MAX as usize,
+        3 => (1 << 24) - 1,
+        4 => u32::MAX as usize,
+        _ => return None,
+    };
+    if sei_nal.is_empty() || sei_nal.len() > max_sei_len {
+        return None;
+    }
+    // Web returns the sample unchanged when it already carries an
+    // A/53 SEI (`cea608-sei.ts:170`, `hasA53Sei` at `:145-162`).
+    if has_a53_sei(sample, length_size) {
+        return None;
+    }
+    let mut at = 0usize;
+    let mut insert_at = None;
+    // Web: `while (at + lengthSize < sample.length)` (`:173`); the
+    // subtraction form is equivalent under `at <= sample.len()`.
+    while sample.len() - at > length_size {
+        let length = avcc_length_at(sample, at, length_size);
+        let nal_start = at + length_size;
+        // Web breaks on `length <= 0 || nalStart + length >
+        // sample.length` BEFORE checking the NAL type (`:177-178`).
+        let nal_end = match nal_start.checked_add(length) {
+            Some(end) if length > 0 && end <= sample.len() => end,
+            _ => break,
+        };
+        // First VCL NAL (types 1..=5, `:179`): insert at the start
+        // of its length prefix (`:180-181`).
+        if (1..=5).contains(&(sample[nal_start] & 0x1f)) {
+            insert_at = Some(at);
+            break;
+        }
+        at = nal_end;
+    }
+    // No VCL reached (or a guard broke the scan first): web returns
+    // the sample unchanged (`:185`), native `None`.
+    let insert_at = insert_at?;
+    let total_len = sample
+        .len()
+        .checked_add(length_size)?
+        .checked_add(sei_nal.len())?;
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(&sample[..insert_at]);
+    // Length prefix, written backwards exactly as web does
+    // (`cea608-sei.ts:188-192`); the `max_sei_len` guard above means
+    // nothing is truncated away here.
+    let mut prefix = vec![0u8; length_size];
+    let mut n = sei_nal.len();
+    for i in (0..length_size).rev() {
+        prefix[i] = (n & 0xff) as u8;
+        n /= 256;
+    }
+    out.extend_from_slice(&prefix);
+    out.extend_from_slice(sei_nal);
+    out.extend_from_slice(&sample[insert_at..]);
+    Some(out)
+}
+
+/// Insert `sei_nal` into `sample` assuming **4-byte** NAL length
+/// prefixes — the common avcC shape and web `avcLengthSize`'s
+/// fallback (`cea608-sei.ts:198-205`; the file-level embed passes
+/// the avcC-derived size, usually 4, at
+/// `caption-sei-embed.ts:184,271`). Thin delegate to
+/// [`insert_sei_into_avcc_sample_with_length_size`] with
+/// `length_size == 4`: same insertion point (directly before the
+/// first VCL NAL) and same `Some` = inserted / `None` =
+/// web-unchanged mapping (see that fn). Streams whose avcC declares
+/// a 1-, 2- or 3-byte prefix must use the sized variant — this fn
+/// would misparse them. Pure.
+pub fn insert_sei_into_avcc_sample(sample: &[u8], sei_nal: &[u8]) -> Option<Vec<u8>> {
+    insert_sei_into_avcc_sample_with_length_size(sample, 4, sei_nal)
 }
 
 // ---------------------------------------------------------------------------
@@ -6106,6 +6298,255 @@ mod tests {
         assert!(build_sei_caption_payload(&too_many).is_empty());
         assert!(build_cea608_sei_nal(&too_many).is_empty());
         assert_eq!(sei_payload_hex(&too_many), "");
+    }
+
+    // -- CEA-608 SEI insertion into AVCC samples ------------------------------
+    //
+    // Test-local mirrors of web `cea608-sei.test.ts:59` (`nal(...)`)
+    // and `avccNalTypes` (`cea608-sei.ts:130-143`), generalized to any
+    // prefix width. Native `None` below maps web's "return sample
+    // unchanged" (same reference) results; `Some(out)` maps web's new
+    // array with the SEI inserted.
+
+    fn avcc_sample_nal(length_size: usize, header: u8, size: usize) -> Vec<u8> {
+        let mut nal = Vec::with_capacity(length_size + size);
+        for shift in (0..length_size).rev() {
+            nal.push(((size >> (8 * shift)) & 0xff) as u8);
+        }
+        nal.push(header);
+        nal.extend(std::iter::repeat(0x55).take(size - 1));
+        nal
+    }
+
+    fn avcc_sample_nal_types(sample: &[u8], length_size: usize) -> Vec<u8> {
+        let mut types = Vec::new();
+        let mut at = 0usize;
+        while at + length_size < sample.len() {
+            let mut length = 0usize;
+            for i in 0..length_size {
+                length = length * 256 + sample[at + i] as usize;
+            }
+            at += length_size;
+            if length == 0 || at + length > sample.len() {
+                break;
+            }
+            types.push(sample[at] & 0x1f);
+            at += length;
+        }
+        types
+    }
+
+    #[test]
+    fn insert_sei_matches_web_golden_before_first_picture_nal() {
+        // Transcription of cea608-sei.test.ts:58-68: AUD(9), SPS(7),
+        // PPS(8), IDR slice(5); the SEI lands before the slice, once.
+        let sample: Vec<u8> = [
+            avcc_sample_nal(4, 0x09, 2),
+            avcc_sample_nal(4, 0x67, 4),
+            avcc_sample_nal(4, 0x68, 3),
+            avcc_sample_nal(4, 0x65, 6),
+        ]
+        .concat();
+        let sei = build_cea608_sei_nal(&[(0x94, 0x20)]);
+        assert_eq!(
+            sei,
+            vec![
+                0x06, 0x04, 0x0e, 0xb5, 0x00, 0x31, 0x47, 0x41, 0x39, 0x34, 0x03, 0x41, 0xff,
+                0xfc, 0x94, 0x20, 0xff, 0x80,
+            ]
+        );
+        let out = insert_sei_into_avcc_sample(&sample, &sei).expect("SEI inserted");
+        assert_eq!(avcc_sample_nal_types(&out, 4), vec![9, 7, 8, 6, 5]);
+        assert_eq!(out.len(), sample.len() + 4 + sei.len());
+        // Full byte golden: the sample up to the slice (offset 21),
+        // the 4-byte big-endian SEI length (18 = 0x12), the SEI NAL,
+        // then the slice NAL verbatim.
+        let expected: Vec<u8> = vec![
+            0, 0, 0, 2, 0x09, 0x55, // AUD
+            0, 0, 0, 4, 0x67, 0x55, 0x55, 0x55, // SPS
+            0, 0, 0, 3, 0x68, 0x55, 0x55, // PPS
+            0, 0, 0, 0x12, // SEI length prefix (18)
+            0x06, 0x04, 0x0e, 0xb5, 0x00, 0x31, 0x47, 0x41, 0x39, 0x34, 0x03, 0x41, 0xff,
+            0xfc, 0x94, 0x20, 0xff, 0x80, // SEI NAL
+            0, 0, 0, 6, 0x65, 0x55, 0x55, 0x55, 0x55, 0x55, // IDR slice
+        ];
+        assert_eq!(out, expected);
+        // Web test line 66: re-inserting returns the same sample
+        // (`toBe(out)`) because hasA53Sei now matches. Native maps
+        // web's unchanged return to None.
+        assert_eq!(insert_sei_into_avcc_sample(&out, &sei), None);
+        // Web test line 67: SPS-only sample (8 bytes, no picture NAL)
+        // is unchanged in web; native None.
+        let sps_only = avcc_sample_nal(4, 0x67, 4);
+        assert_eq!(sps_only.len(), 8);
+        assert_eq!(insert_sei_into_avcc_sample(&sps_only, &sei), None);
+        // hasA53Sei scans the whole sample before the insertion scan
+        // (web :170 before :173), so an A53 SEI *after* the slice
+        // also suppresses insertion.
+        let mut sei_after_slice = avcc_sample_nal(4, 0x65, 6);
+        sei_after_slice.extend_from_slice(&[0, 0, 0, 18]);
+        sei_after_slice.extend_from_slice(&sei);
+        assert_eq!(insert_sei_into_avcc_sample(&sei_after_slice, &sei), None);
+    }
+
+    #[test]
+    fn insert_sei_lands_after_earlier_nals_directly_before_first_vcl() {
+        let sei = build_cea608_sei_nal(&[(0x94, 0x20)]);
+        // An earlier non-A53 SEI (type 6, 0x55 filler: no signature)
+        // stays before the inserted SEI. Insertion is directly
+        // before the first VCL NAL (types 1..=5; here a type-1 slice,
+        // header 0x41), after AUD/SPS/PPS/earlier SEI (web :164-167).
+        let slice = avcc_sample_nal(4, 0x41, 5);
+        let sample: Vec<u8> = [
+            avcc_sample_nal(4, 0x09, 2),
+            avcc_sample_nal(4, 0x06, 3),
+            slice.clone(),
+        ]
+        .concat();
+        let out = insert_sei_into_avcc_sample(&sample, &sei).expect("SEI inserted");
+        assert_eq!(avcc_sample_nal_types(&out, 4), vec![9, 6, 6, 1]);
+        let insert_at = sample.len() - slice.len();
+        assert_eq!(&out[..insert_at], &sample[..insert_at]);
+        assert_eq!(&out[insert_at..insert_at + 4], &[0u8, 0, 0, 18]);
+        assert_eq!(
+            &out[insert_at + 4..insert_at + 4 + sei.len()],
+            sei.as_slice()
+        );
+        assert_eq!(&out[out.len() - slice.len()..], slice.as_slice());
+
+        // The A53 signature inside a non-SEI NAL (here an SPS payload)
+        // does not count as an existing caption SEI: only type-6 NALs
+        // are scanned (web :153).
+        let mut sample2 = vec![0, 0, 0, 9, 0x67];
+        sample2.extend_from_slice(&[0xb5, 0x00, 0x31, 0x47, 0x41, 0x39, 0x34, 0x55]);
+        sample2.extend_from_slice(&avcc_sample_nal(4, 0x65, 6));
+        let out2 = insert_sei_into_avcc_sample(&sample2, &sei).expect("SEI inserted");
+        assert_eq!(avcc_sample_nal_types(&out2, 4), vec![7, 6, 5]);
+
+        // VCL as the very first NAL: insertion at offset 0.
+        let first_slice = avcc_sample_nal(4, 0x65, 6);
+        let out3 = insert_sei_into_avcc_sample(&first_slice, &sei).expect("SEI inserted");
+        assert_eq!(avcc_sample_nal_types(&out3, 4), vec![6, 5]);
+        assert_eq!(&out3[..4], &[0u8, 0, 0, 18]);
+        assert_eq!(&out3[4 + sei.len()..], first_slice.as_slice());
+    }
+
+    #[test]
+    fn insert_sei_with_length_size_prefixes_sei_at_web_width() {
+        // Web's caller passes the avcC-derived length size
+        // (`caption-sei-embed.ts:184,271`); only 4 is the default.
+        let sei = build_cea608_sei_nal(&[(0x94, 0x20)]); // 18 bytes
+        let slice2 = avcc_sample_nal(2, 0x65, 6);
+        let sample2: Vec<u8> = [
+            avcc_sample_nal(2, 0x09, 2),
+            avcc_sample_nal(2, 0x67, 4),
+            slice2.clone(),
+        ]
+        .concat();
+        let out = insert_sei_into_avcc_sample_with_length_size(&sample2, 2, &sei)
+            .expect("SEI inserted");
+        assert_eq!(avcc_sample_nal_types(&out, 2), vec![9, 7, 6, 5]);
+        assert_eq!(out.len(), sample2.len() + 2 + sei.len());
+        let insert_at2 = sample2.len() - slice2.len();
+        assert_eq!(&out[..insert_at2], &sample2[..insert_at2]);
+        assert_eq!(&out[insert_at2..insert_at2 + 2], &[0u8, 18]);
+        assert_eq!(
+            &out[insert_at2 + 2..insert_at2 + 2 + sei.len()],
+            sei.as_slice()
+        );
+        assert_eq!(&out[out.len() - slice2.len()..], slice2.as_slice());
+
+        // 1-byte prefixes, exact bytes with a hand-built tiny SEI.
+        let sample1 = vec![2, 0x09, 0x55, 3, 0x65, 0x55, 0x55];
+        let tiny_sei = vec![0x06, 0x04, 0x80];
+        assert_eq!(
+            insert_sei_into_avcc_sample_with_length_size(&sample1, 1, &tiny_sei),
+            Some(vec![2, 0x09, 0x55, 3, 0x06, 0x04, 0x80, 3, 0x65, 0x55, 0x55])
+        );
+        // 255 bytes exactly fits a 1-byte prefix; 256 does not. Web
+        // would silently truncate the length to its low byte
+        // (`cea608-sei.ts:189-191`); native returns None instead.
+        let slice1 = vec![2, 0x65, 0x55];
+        let out_max = insert_sei_into_avcc_sample_with_length_size(
+            &slice1,
+            1,
+            &vec![0x06u8; 255],
+        )
+        .expect("SEI inserted");
+        assert_eq!(out_max[0], 255);
+        assert_eq!(out_max.len(), 1 + 255 + slice1.len());
+        assert_eq!(
+            insert_sei_into_avcc_sample_with_length_size(&slice1, 1, &vec![0x06u8; 256]),
+            None
+        );
+        // Outside avcC's 1..=4 length sizes, and an empty SEI (the
+        // builders' invalid-pair-count output), insert nothing.
+        assert_eq!(
+            insert_sei_into_avcc_sample_with_length_size(&sample1, 0, &tiny_sei),
+            None
+        );
+        assert_eq!(
+            insert_sei_into_avcc_sample_with_length_size(&sample1, 5, &tiny_sei),
+            None
+        );
+        assert_eq!(
+            insert_sei_into_avcc_sample(&avcc_sample_nal(4, 0x65, 6), &[]),
+            None
+        );
+    }
+
+    #[test]
+    fn insert_sei_returns_none_when_scan_breaks_before_first_vcl() {
+        // Every case below makes web break its scan before finding a
+        // VCL (:173/:177 guards) and return the sample unchanged
+        // (:185); native maps that unchanged return to None.
+        let sei = build_cea608_sei_nal(&[(0x94, 0x20)]);
+        let slice = avcc_sample_nal(4, 0x65, 6);
+        // Empty sample and truncated length header (fewer than
+        // length_size + 1 bytes: the `while` condition fails at once).
+        assert_eq!(insert_sei_into_avcc_sample(&[], &sei), None);
+        assert_eq!(insert_sei_into_avcc_sample(&[0, 0, 0], &sei), None);
+        // Valid SPS, then a truncated trailing length header.
+        let mut trailing = avcc_sample_nal(4, 0x67, 4);
+        trailing.extend_from_slice(&[0, 0]);
+        assert_eq!(insert_sei_into_avcc_sample(&trailing, &sei), None);
+        // Zero-length NAL before the slice: web breaks on
+        // `length <= 0` and never reaches the slice.
+        let mut zero_len = vec![0, 0, 0, 0];
+        zero_len.extend_from_slice(&slice);
+        assert_eq!(insert_sei_into_avcc_sample(&zero_len, &sei), None);
+        // Claimed length overruns the sample (SPS claiming 100).
+        assert_eq!(
+            insert_sei_into_avcc_sample(&[0, 0, 0, 100, 0x67, 0x55], &sei),
+            None
+        );
+        // Slice claiming 6 bytes with only 3 present: the length
+        // check runs BEFORE the type check (web :177-178), so even a
+        // visible VCL header is not inserted before.
+        assert_eq!(
+            insert_sei_into_avcc_sample(&[0, 0, 0, 6, 0x65, 0x55, 0x55], &sei),
+            None
+        );
+        // Valid SPS, then an overrunning slice header.
+        let mut overrun = avcc_sample_nal(4, 0x67, 4);
+        overrun.extend_from_slice(&[0, 0, 0, 100, 0x65, 0x55]);
+        assert_eq!(insert_sei_into_avcc_sample(&overrun, &sei), None);
+    }
+
+    #[test]
+    fn insert_sei_still_inserts_when_bytes_after_first_vcl_are_malformed() {
+        // Faithful web behaviour: the scan breaks at the first VCL
+        // (`cea608-sei.ts:179-182`) and the rest of the sample is
+        // copied verbatim, so malformation *after* that NAL does not
+        // suppress insertion (contrast the previous test).
+        let sei = build_cea608_sei_nal(&[(0x94, 0x20)]);
+        let mut sample = avcc_sample_nal(4, 0x65, 6);
+        sample.extend_from_slice(&[0, 0, 0, 100, 0x67]); // claims 100, has 1
+        let out = insert_sei_into_avcc_sample(&sample, &sei).expect("SEI inserted");
+        assert_eq!(avcc_sample_nal_types(&out, 4), vec![6, 5]);
+        assert_eq!(out.len(), sample.len() + 4 + sei.len());
+        assert_eq!(&out[..4], &[0u8, 0, 0, 18]);
+        assert_eq!(&out[4 + sei.len()..], sample.as_slice());
     }
 
     // -- cue timing: shift ----------------------------------------------------

@@ -546,6 +546,33 @@ pub fn builtin_preset_count() -> usize {
     EFFECT_PRESETS.len()
 }
 
+/// Index of the built-in preset called `name`, if any (T2093).
+///
+/// The index counterpart of [`preset_by_name`]: matching mirrors it
+/// exactly — trims surrounding whitespace and ignores ASCII case,
+/// so `"vivid"`, `"VIVID"` and `"  Vivid  "` all find `Vivid` (and
+/// `"soft blur"` finds `Soft Blur`); empty/whitespace-only input
+/// and unknown names (including `"Warm"` — there is no warmth
+/// preset) return `None`. The returned index is into
+/// [`EFFECT_PRESETS`] (panel display order), equivalently
+/// [`preset_names`], so `Some(i)` holds exactly when
+/// `preset_by_name(name)` returns `EFFECT_PRESETS.get(i)`.
+///
+/// Implemented via [`preset_names`] rather than a second scan of
+/// [`EFFECT_PRESETS`] so the two lookups cannot drift apart: the
+/// names compared are precisely those [`preset_names`] exposes, in
+/// the same order. Pure: no state is read or mutated beyond the
+/// static table.
+pub fn builtin_preset_index_by_name(name: &str) -> Option<usize> {
+    let needle = name.trim();
+    if needle.is_empty() {
+        return None;
+    }
+    preset_names()
+        .iter()
+        .position(|preset_name| preset_name.eq_ignore_ascii_case(needle))
+}
+
 /// Built-in presets whose name or description contains `query`,
 /// in [`EFFECT_PRESETS`] (panel display) order (T1781,
 /// AUDIT-EFFECTS-36 §3.6.1).
@@ -3107,6 +3134,64 @@ mod tests {
     fn preset_by_name_misses_unknown_empty_and_warm() {
         for query in ["", "   ", "vividd", "Vivid!", "Warm", "warm"] {
             assert_eq!(preset_by_name(query), None, "{query:?}");
+        }
+    }
+
+    #[test]
+    fn builtin_preset_index_by_name_is_case_insensitive_and_trims() {
+        let cases: &[(&str, Option<usize>)] = &[
+            ("Vivid", Some(0)),
+            ("vivid", Some(0)),
+            ("VIVID", Some(0)),
+            ("  Vivid  ", Some(0)),
+            ("\tvIvId\n", Some(0)),
+            ("Muted", Some(1)),
+            ("mono", Some(2)),
+            ("  soft blur ", Some(3)),
+            ("SOFT BLUR", Some(3)),
+            ("Bright", Some(4)),
+            ("DARK MOODY", Some(5)),
+            ("  dark moody\t", Some(5)),
+            ("Faded", Some(6)),
+            ("neutral", Some(7)),
+            ("NEUTRAL\n", Some(7)),
+        ];
+        for (query, expected) in cases {
+            assert_eq!(
+                builtin_preset_index_by_name(query),
+                *expected,
+                "{query:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn builtin_preset_index_by_name_misses_unknown_empty_and_warm() {
+        // Exact name (after trim/case), not a substring.
+        for query in ["", "   ", "vividd", "Vivid!", "Viv", "Warm", "warm"] {
+            assert_eq!(builtin_preset_index_by_name(query), None, "{query:?}");
+        }
+    }
+
+    #[test]
+    fn builtin_preset_index_by_name_agrees_with_preset_by_name_and_preset_names() {
+        let names = preset_names();
+        assert_eq!(names.len(), builtin_preset_count());
+        for (index, name) in names.iter().enumerate() {
+            for query in [name.to_string(), name.to_lowercase(), name.to_uppercase()] {
+                let query = format!("  {query}  ");
+                assert_eq!(
+                    builtin_preset_index_by_name(&query),
+                    Some(index),
+                    "{query:?}"
+                );
+                assert_eq!(
+                    preset_by_name(&query),
+                    EFFECT_PRESETS.get(index),
+                    "{query:?}"
+                );
+            }
+            assert_eq!(names[index], EFFECT_PRESETS[index].name);
         }
     }
 

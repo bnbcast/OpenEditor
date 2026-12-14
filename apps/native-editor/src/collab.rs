@@ -2620,6 +2620,33 @@ impl CollabSession {
         self.local_playhead_sec = sanitize_playhead_sec(playhead_sec);
     }
 
+    /// Playhead (seconds) of the local (`is_self`) participant, if
+    /// the state has one: [`sanitize_playhead_sec`] applied to the
+    /// session's local playhead -- the value [`Self::sync_from_state`]
+    /// announces for the self participant (via
+    /// [`PresenceUpdate::from_participant`]; `Participant` itself
+    /// carries no playhead field) -- or `None` when there is no
+    /// self participant, regardless of [`Self::local_playhead_sec`].
+    /// Cf. [`Self::peer_playhead_sec`] for remote participants.
+    pub fn self_playhead_sec(&self) -> Option<f64> {
+        if self.state.self_participant().is_none() {
+            return None;
+        }
+        Some(sanitize_playhead_sec(self.local_playhead_sec))
+    }
+
+    /// Display name of the local (`is_self`) participant:
+    /// [`sanitize_display_name`] applied to the self participant's
+    /// name (so a blank/controls-only name also yields
+    /// [`UNKNOWN_DISPLAY_NAME`]), or [`UNKNOWN_DISPLAY_NAME`] when
+    /// there is no self participant.
+    pub fn self_display_name(&self) -> String {
+        match self.state.self_participant() {
+            Some(me) => sanitize_display_name(&me.name),
+            None => UNKNOWN_DISPLAY_NAME.to_string(),
+        }
+    }
+
     /// Push the local participant's presence (sanitized name/colour
     /// from the state's `is_self` participant, playhead from
     /// [`Self::local_playhead_sec`]). No-op while disconnected or
@@ -6440,6 +6467,61 @@ mod tests {
             vec!["Katherine Johnson".to_string(), "Unknown".to_string()]
         );
         assert_eq!(dirty.participant_count(), 2);
+    }
+
+    #[test]
+    fn session_self_playhead_and_display_name_require_self_participant() {
+        // No self participant (empty stub session): no self
+        // playhead and the "Unknown" fallback, even after a local
+        // playhead is set. Mirrors the T2027 `no_self` fixture.
+        let mut no_self = CollabSession::websocket_stub();
+        assert_eq!(no_self.self_playhead_sec(), None);
+        assert_eq!(no_self.self_display_name(), UNKNOWN_DISPLAY_NAME.to_string());
+        no_self.set_local_playhead_sec(9.0);
+        assert_eq!(no_self.self_playhead_sec(), None);
+        no_self
+            .state
+            .add_participant(Participant::with_default_color("Zoe Zebra", false));
+        assert_eq!(no_self.self_playhead_sec(), None);
+        assert_eq!(no_self.self_display_name(), "Unknown");
+
+        // With a self participant: the sanitized local playhead
+        // (`0.0` until set) and the sanitized display name.
+        // Mirrors the T2027 Grace Hopper self fixture.
+        let mut session = CollabSession::websocket_stub();
+        session
+            .state
+            .add_participant(Participant::with_default_color("Grace Hopper", true));
+        assert_eq!(session.self_playhead_sec(), Some(0.0));
+        assert_eq!(session.self_display_name(), "Grace Hopper");
+        session.set_local_playhead_sec(7.5);
+        assert_eq!(session.self_playhead_sec(), Some(7.5));
+        assert_eq!(
+            session.self_playhead_sec(),
+            Some(session.local_playhead_sec())
+        );
+        for dirty_sec in [-3.0, f64::NAN, f64::INFINITY] {
+            session.set_local_playhead_sec(dirty_sec);
+            assert_eq!(session.self_playhead_sec(), Some(0.0), "sec={dirty_sec}");
+        }
+
+        // Directly seeded dirty/blank self names sanitize like
+        // display names (collapsed spacing, controls stripped,
+        // blank -> "Unknown").
+        let mut dirty = CollabSession::websocket_stub();
+        dirty.state.add_participant(Participant::new(
+            "  Grace   Hopper\u{0001} ",
+            "#12a594",
+            true,
+        ));
+        dirty.set_local_playhead_sec(2.0);
+        assert_eq!(dirty.self_display_name(), "Grace Hopper");
+        assert_eq!(dirty.self_playhead_sec(), Some(2.0));
+
+        let mut blank = CollabSession::websocket_stub();
+        blank.state.add_participant(Participant::new("", "#12a594", true));
+        assert_eq!(blank.self_display_name(), UNKNOWN_DISPLAY_NAME.to_string());
+        assert_eq!(blank.self_playhead_sec(), Some(0.0));
     }
 
     // -- websocket wire protocol (T922 Phase P0) ------------------------------

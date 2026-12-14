@@ -141,6 +141,13 @@
 //! [`TransitionsState`]). Nearest ties keep the earlier index,
 //! at-or-before ties keep the last index (see each function).
 //!
+//! Clearing + counting stored cuts (T2082): [`clear_transitions`]
+//! empties the sparse `cuts` map and resets `selected_cut` to the
+//! `0` empty-state sentinel (leaving `track_name`/`query` untouched),
+//! and [`transition_cut_count`] is the free-function form of
+//! [`TransitionsState::len`] — stored sparse entries only, not the
+//! track's total cut count.
+//!
 //! Source of truth (web / core):
 //! - `packages/core/src/types/effects.ts` — `TRANSITION_TYPES` (the exact
 //!   wire strings mirrored by [`TransitionKind::as_str`]) and
@@ -2117,6 +2124,48 @@ impl TransitionsState {
 }
 
 // ---------------------------------------------------------------------------
+// Clearing + counting stored cuts (T2082)
+// ---------------------------------------------------------------------------
+
+/// Clear every stored cut transition from `state` (T2082): empties
+/// the sparse `cuts` map (`state.cuts.clear()`) and resets
+/// `selected_cut` to `0`.
+///
+/// `0` is the empty-state sentinel already used throughout this file:
+/// [`TransitionsState::default`] / [`TransitionsState::new`] select
+/// cut `0`, [`TransitionsState::clamp_selected`] selects `0` when the
+/// cut count is `0`, and an empty [`load_cuts_into_state`] falls back
+/// to `0`. Since `cuts` is a sparse `BTreeMap<usize, CutTransition>`
+/// (T1927), `0` here selects nothing stored — `state.get(0)` is
+/// `None` after clearing (and [`TransitionsState::selected`] still
+/// returns the `crossfade` default without inserting anything, as
+/// it does for any unstored cut).
+///
+/// Every other field is left untouched: `track_name` and `query`
+/// (the kind-picker search text) survive verbatim, so panel identity
+/// and search state are preserved across a clear; clear them
+/// separately if a full reset to [`TransitionsState::default`] is
+/// wanted instead. Clearing an already-empty state is a no-op apart
+/// from the `selected_cut = 0` reset.
+pub fn clear_transitions(state: &mut TransitionsState) {
+    state.cuts.clear();
+    state.selected_cut = 0;
+}
+
+/// Number of cut transitions currently stored in `state` (T2082):
+/// the free-function form of [`TransitionsState::len`] (T1927),
+/// delegating to it directly.
+///
+/// This counts stored entries in the sparse `cuts` map only — a
+/// state storing only cut `5` counts `1`, not `6`. It is NOT the
+/// track's total cut count (`clips.len().saturating_sub(1)`; see
+/// [`render_transitions_panel`]): unstored cuts have no entry and
+/// are not counted. Pure read.
+pub fn transition_cut_count(state: &TransitionsState) -> usize {
+    state.len()
+}
+
+// ---------------------------------------------------------------------------
 // Active transitions at a time (T1905)
 // ---------------------------------------------------------------------------
 
@@ -2293,7 +2342,7 @@ pub fn nearest_cut_index_at_time(cut_times: &[f64], time_sec: f64) -> Option<usi
 /// (inclusive — a cut exactly at `time_sec` counts), the one with
 /// the greatest cut time; `None` when no valid entry qualifies.
 /// Ties (duplicate greatest cut times, which compare equal —
-// `0.0`/`-0.0` included) keep the LAST index: unlike
+/// `0.0`/`-0.0` included) keep the LAST index: unlike
 /// [`nearest_cut_index_at_time`] (ties keep the earlier index),
 /// the scan replaces the incumbent on `>=`, so the final duplicate
 /// wins. Pure read.
@@ -6414,6 +6463,107 @@ mod tests {
     }
 
     #[test]
+    fn nearest_cut_index_at_time_table() {
+        // (cut_times, time_sec, expected). Distances/ties use
+        // binary-exact values, so tie behaviour is exact: ties
+        // keep the EARLIER index. Invalid entries (non-finite or
+        // negative) are skipped; non-finite/negative time is None.
+        let cases: [(&[f64], f64, Option<usize>); 22] = [
+            (&[5.0, 10.0, 20.0], 5.0, Some(0)),
+            (&[5.0, 10.0, 20.0], 6.25, Some(0)),
+            (&[5.0, 10.0, 20.0], 8.75, Some(1)),
+            (&[5.0, 10.0, 20.0], 0.0, Some(0)),
+            (&[5.0, 10.0, 20.0], 100.0, Some(2)),
+            // Equidistant (2.5 from both): earlier index wins.
+            (&[5.0, 10.0, 20.0], 7.5, Some(0)),
+            (&[5.0, 10.0, 20.0], 15.0, Some(1)),
+            // Duplicate cut times: earlier index wins the tie.
+            (&[10.0, 5.0, 10.0], 10.0, Some(0)),
+            // Unsorted slice: scan-all minimum, ties still earlier
+            // index (20.0 at 0 is equidistant with 10.0 at 1).
+            (&[20.0, 10.0, 5.0], 6.0, Some(2)),
+            (&[20.0, 10.0], 15.0, Some(0)),
+            // `-0.0` is a valid zero, as a cut and as the time.
+            (&[-0.0, 5.0], 0.0, Some(0)),
+            (&[0.0, 5.0], -0.0, Some(0)),
+            // Empty / all-invalid slices.
+            (&[], 5.0, None),
+            (&[f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0], 5.0, None),
+            // Invalid entries skipped, valid neighbours unaffected.
+            (&[f64::NAN, 10.0, 20.0], 10.0, Some(1)),
+            (&[f64::INFINITY, 5.0], 5.0, Some(1)),
+            // Negative cut skipped even though |-5.0| alone would
+            // be nearer to 0.0 than 10.0.
+            (&[-5.0, 10.0], 0.0, Some(1)),
+            (&[5.0, f64::NAN], 9.0, Some(0)),
+            // Non-finite / negative time.
+            (&[5.0, 10.0], f64::NAN, None),
+            (&[5.0, 10.0], f64::INFINITY, None),
+            (&[5.0, 10.0], f64::NEG_INFINITY, None),
+            (&[0.0, 5.0], -1.0, None),
+        ];
+        for (cut_times, time_sec, expected) in cases {
+            assert_eq!(
+                nearest_cut_index_at_time(cut_times, time_sec),
+                expected,
+                "cut_times={cut_times:?} time={time_sec}"
+            );
+        }
+    }
+
+    #[test]
+    fn cut_index_at_or_before_table() {
+        // (cut_times, time_sec, expected). At-or-before is
+        // inclusive; the greatest qualifying cut time wins and
+        // duplicate greatest times keep the LAST index (contrast
+        // `nearest_cut_index_at_time`, ties keep the earlier).
+        // Invalid entries (non-finite or negative) are skipped;
+        // non-finite/negative time is None; input need not be sorted.
+        let cases: [(&[f64], f64, Option<usize>); 25] = [
+            (&[5.0, 10.0, 20.0], 5.0, Some(0)),
+            (&[5.0, 10.0, 20.0], 7.5, Some(0)),
+            (&[5.0, 10.0, 20.0], 10.0, Some(1)),
+            (&[5.0, 10.0, 20.0], 100.0, Some(2)),
+            // Before the first cut: nothing qualifies.
+            (&[5.0, 10.0, 20.0], 4.5, None),
+            (&[5.0, 10.0, 20.0], 0.0, None),
+            // Duplicate greatest qualifying time: last index wins.
+            (&[5.0, 10.0, 10.0, 20.0], 10.0, Some(2)),
+            (&[10.0, 5.0, 10.0], 10.0, Some(2)),
+            (&[5.0, 5.0], 5.0, Some(1)),
+            // `0.0`/`-0.0` compare equal: last index wins the tie.
+            (&[0.0, -0.0], 0.0, Some(1)),
+            (&[0.0, 5.0], -0.0, Some(0)),
+            // Unsorted: greatest qualifying cut time, not slice order.
+            (&[20.0, 5.0, 10.0], 15.0, Some(2)),
+            (&[20.0, 5.0, 10.0], 6.0, Some(1)),
+            (&[10.0, 20.0, 5.0], 9.0, Some(2)),
+            (&[10.0, 20.0, 5.0], 4.0, None),
+            (&[20.0, 5.0, 10.0], 20.0, Some(0)),
+            // Empty / all-invalid slices.
+            (&[], 5.0, None),
+            (&[f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0], 100.0, None),
+            // Invalid entries skipped, valid neighbours unaffected.
+            (&[f64::NAN, 10.0, 20.0], 15.0, Some(1)),
+            (&[f64::INFINITY, 5.0], 100.0, Some(1)),
+            // Negative cut skipped even though -1.0 <= 0.0.
+            (&[-1.0, 5.0], 0.0, None),
+            (&[10.0, -5.0, 20.0], 15.0, Some(0)),
+            // Non-finite / negative time.
+            (&[5.0, 10.0], f64::NAN, None),
+            (&[5.0, 10.0], f64::INFINITY, None),
+            (&[0.0, 5.0], -1.0, None),
+        ];
+        for (cut_times, time_sec, expected) in cases {
+            assert_eq!(
+                cut_index_at_or_before(cut_times, time_sec),
+                expected,
+                "cut_times={cut_times:?} time={time_sec}"
+            );
+        }
+    }
+
+    #[test]
     fn transition_pixel_rects_table() {
         let cut = |duration_sec: f64| CutTransition {
             kind: TransitionKind::Crossfade,
@@ -6567,5 +6717,86 @@ mod tests {
             transition_pixel_rects(&[1e37], &one, 100.0, 0.0, 1e40),
             Vec::<(usize, f32, f32)>::new()
         );
+    }
+
+    // --- clearing + counting stored cuts (T2082) ---------------------------
+
+    #[test]
+    fn clear_transitions_empties_cuts_resets_selection_keeps_panel_fields() {
+        let mut state = TransitionsState::default();
+        state.set_cut(0, CutTransition::new(TransitionKind::Zoom, 1.5));
+        state.set_cut(2, CutTransition::new(TransitionKind::Wipe, 0.75));
+        state.set_cut(5, CutTransition::new(TransitionKind::Glitch, 0.5));
+        state.selected_cut = 5;
+        state.track_name = Some("V2".to_string());
+        state.set_query("wi");
+        assert_eq!(transition_cut_count(&state), 3);
+        assert_eq!(transition_cut_count(&state), state.len());
+
+        clear_transitions(&mut state);
+
+        assert!(state.is_empty());
+        assert_eq!(state.len(), 0);
+        assert_eq!(transition_cut_count(&state), 0);
+        assert!(state.cuts.is_empty());
+        assert_eq!(state.get(0), None);
+        assert_eq!(state.get(2), None);
+        assert_eq!(state.get(5), None);
+        // 0 is the empty-state sentinel: nothing is stored at the
+        // selected cut, and the pure `selected()` default read
+        // inserts nothing.
+        assert_eq!(state.selected_cut, 0, "0-sentinel reset");
+        assert_eq!(state.selected(), CutTransition::default());
+        assert_eq!(transition_cut_count(&state), 0, "selected() inserted nothing");
+        // Panel fields survive a clear untouched.
+        assert_eq!(state.track_name.as_deref(), Some("V2"));
+        assert_eq!(state.query, "wi");
+    }
+
+    #[test]
+    fn clear_transitions_on_empty_state_only_resets_an_arbitrary_selection() {
+        let mut state = TransitionsState::new();
+        state.selected_cut = 9;
+        state.track_name = None;
+        state.set_query("flash");
+
+        clear_transitions(&mut state);
+
+        assert!(state.is_empty());
+        assert_eq!(transition_cut_count(&state), 0);
+        assert_eq!(state.selected_cut, 0);
+        assert_eq!(state.track_name, None);
+        assert_eq!(state.query, "flash");
+
+        // Idempotent: clearing the cleared state changes nothing.
+        clear_transitions(&mut state);
+        assert!(state.is_empty());
+        assert_eq!(state.selected_cut, 0);
+        assert_eq!(state.query, "flash");
+    }
+
+    #[test]
+    fn transition_cut_count_counts_sparse_stored_entries_not_max_index() {
+        let mut state = TransitionsState::default();
+        assert_eq!(transition_cut_count(&state), 0);
+        assert_eq!(transition_cut_count(&state), state.len());
+
+        // Sparse map (T1927): only cut 5 stored -> 1, not 6.
+        state.set_cut(5, CutTransition::new(TransitionKind::Crossfade, 1.0));
+        assert_eq!(transition_cut_count(&state), 1);
+        assert_eq!(transition_cut_count(&state), state.len());
+
+        state.set_cut(1, CutTransition::new(TransitionKind::Wipe, 0.5));
+        assert_eq!(transition_cut_count(&state), 2);
+        assert_eq!(transition_cut_count(&state), state.len());
+
+        // Overwriting an existing index does not change the count.
+        state.set_cut(5, CutTransition::new(TransitionKind::Zoom, 1.5));
+        assert_eq!(transition_cut_count(&state), 2);
+        assert_eq!(transition_cut_count(&state), state.len());
+
+        clear_transitions(&mut state);
+        assert_eq!(transition_cut_count(&state), 0);
+        assert_eq!(transition_cut_count(&state), state.len());
     }
 }

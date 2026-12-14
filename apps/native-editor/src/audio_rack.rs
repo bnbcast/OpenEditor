@@ -837,6 +837,80 @@ impl AudioRackPanelState {
 }
 
 // ---------------------------------------------------------------------------
+// Rack view / panel state for a track (project lookup)
+// ---------------------------------------------------------------------------
+
+/// The model audio rack of the track identified by `track_id`, if any:
+/// the first track in the main timeline whose trimmed `id` equals the
+/// trimmed query. Shared by [`rack_view_for_track`] and
+/// [`rack_panel_state_for_track`] so the two lookups cannot disagree.
+fn track_audio_rack_for_id<'a>(
+    project: &'a model::ProjectFile,
+    track_id: &str,
+) -> Option<&'a model::AudioRack> {
+    let needle = track_id.trim();
+    if needle.is_empty() {
+        return None;
+    }
+    let track = project
+        .project
+        .timeline
+        .tracks
+        .iter()
+        .find(|track| track.id.trim() == needle)?;
+    track.audio_rack.as_ref()
+}
+
+/// View of the audio rack on the track identified by `track_id`, or
+/// `None` if there is no such rack. Pure: `project` is never mutated.
+///
+/// The query `track_id` is trimmed first; a blank query (empty or
+/// whitespace-only after trimming) yields `None` without matching —
+/// not even a track whose stored id is blank. Search scope is
+/// `project.project.timeline.tracks` (the main timeline) in stored
+/// order, comparing the trimmed query against each track's trimmed
+/// `id` exactly (case-sensitive); the first match wins when a
+/// hand-edited file duplicates an id. Sequences' own timelines
+/// (`project.project.sequences[].timeline.tracks`) are deliberately
+/// not searched. `None` when no track matches, or when the first
+/// matching track's `audio_rack` is `None`.
+///
+/// Conversion delegates to [`rack_view_from_model`], so the effects
+/// (in rack order, params untouched), `volume` and `pan` are
+/// preserved faithfully, and a model's `bypassed` becomes
+/// `enabled = !bypassed` — bypassed stays bypassed, never inverted.
+pub fn rack_view_for_track(
+    project: &model::ProjectFile,
+    track_id: &str,
+) -> Option<AudioRackView> {
+    Some(rack_view_from_model(track_audio_rack_for_id(
+        project, track_id,
+    )?))
+}
+
+/// Panel state seeded from the audio rack on the track identified by
+/// `track_id`, or `None` if there is no such rack. Pure: `project` is
+/// never mutated.
+///
+/// Same lookup rule as [`rack_view_for_track`]: the query is trimmed
+/// (blank yields `None`), the main timeline
+/// (`project.project.timeline.tracks`) is searched in order with
+/// trimmed, case-sensitive id comparison and the first match winning,
+/// sequences' timelines are not searched, and a missing track or a
+/// `None` `audio_rack` yields `None`. Conversion delegates to
+/// [`AudioRackPanelState::from_model`], so effects, `volume`/`pan`
+/// and bypass state carry over exactly as in [`rack_view_for_track`]
+/// (and the add-effect menu starts closed).
+pub fn rack_panel_state_for_track(
+    project: &model::ProjectFile,
+    track_id: &str,
+) -> Option<AudioRackPanelState> {
+    Some(AudioRackPanelState::from_model(track_audio_rack_for_id(
+        project, track_id,
+    )?))
+}
+
+// ---------------------------------------------------------------------------
 // Export filter chain (pure builder — no DSP, no export wiring)
 // ---------------------------------------------------------------------------
 
@@ -2469,5 +2543,319 @@ mod tests {
         assert!(err.contains(&path_text), "{err}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- rack view / panel state for a track -------------------------------
+    //
+    // Fixtures mirror `effects::project_with_tracks` (effects.rs
+    // T1996 tests): a minimal `ProjectFile` built around the given
+    // main-timeline tracks, whose racks come from the `model_rack()`
+    // fixture above.
+
+    fn track_with_rack(id: &str, audio_rack: Option<model::AudioRack>) -> model::Track {
+        model::Track {
+            id: id.to_string(),
+            track_type: model::TrackType::Audio,
+            mode: Some("standard".to_string()),
+            role: None,
+            name: id.to_string(),
+            clips: Vec::new(),
+            transitions: Vec::new(),
+            locked: false,
+            hidden: false,
+            muted: false,
+            solo: false,
+            sync_lock: None,
+            solo_safe: None,
+            group_id: None,
+            audio_rack,
+            plugin_rack: None,
+            output: None,
+            automation: None,
+            automation_mode: None,
+            sends: None,
+            surround_pan: None,
+            extra: BTreeMap::new(),
+        }
+    }
+
+    fn project_with_tracks_for_rack(tracks: Vec<model::Track>) -> model::ProjectFile {
+        model::ProjectFile {
+            version: model::SCHEMA_VERSION.to_string(),
+            minimum_reader_version: None,
+            capabilities: None,
+            project: model::Project {
+                id: "project-1".to_string(),
+                name: "Project".to_string(),
+                created_at: 111,
+                modified_at: 222,
+                settings: model::ProjectSettings {
+                    width: 640,
+                    height: 480,
+                    frame_rate: 24.0,
+                    sample_rate: 44_100,
+                    channels: 1,
+                    channel_layout: None,
+                    working_color_space: None,
+                    sequence_color_space: None,
+                    color_management: None,
+                    aces_output: None,
+                    ocio: None,
+                    graphics_white_nits: None,
+                    start_timecode: None,
+                    pixel_aspect_ratio: None,
+                    field_order: None,
+                    vr: None,
+                    extra: BTreeMap::new(),
+                },
+                media_library: model::MediaLibrary {
+                    items: Vec::new(),
+                    ingest_preset: None,
+                    desktop_ingest: None,
+                    extra: BTreeMap::new(),
+                },
+                timeline: model::Timeline {
+                    tracks,
+                    subtitles: Vec::new(),
+                    duration: 0.0,
+                    markers: Vec::new(),
+                    beat_markers: None,
+                    beat_analysis: None,
+                    background_fill_mode: None,
+                    layout_background_color: None,
+                    master_audio_rack: None,
+                    master_plugin_rack: None,
+                    audio_buses: None,
+                    mixer_snapshots: None,
+                    extra: BTreeMap::new(),
+                },
+                text_clips: None,
+                shape_clips: None,
+                svg_clips: None,
+                sticker_clips: None,
+                sequences: None,
+                active_sequence_id: None,
+                open_sequence_ids: None,
+                compound_clips: None,
+                nested_instances: None,
+                motion_compositions: None,
+                motion_instances: None,
+                generated_shaders: None,
+                graphic_instances: None,
+                bins: None,
+                smart_bins: None,
+                capabilities: None,
+                minimum_reader_version: None,
+                extra: BTreeMap::new(),
+            },
+            extra: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn rack_for_track_returns_intact_rack_and_preserves_bypass() {
+        let project = project_with_tracks_for_rack(vec![track_with_rack(
+            "track-1",
+            Some(model_rack()),
+        )]);
+        let before = project.clone();
+
+        // Rack intact: same conversion as rack_view_from_model /
+        // AudioRackView::from_model over the model_rack() fixture —
+        // effects in order (ids/kinds/params), volume and pan.
+        let expected_view = rack_view_from_model(&model_rack());
+        let view = rack_view_for_track(&project, "track-1").expect("track-1 has a rack");
+        assert_eq!(view, expected_view);
+        assert_eq!(view, AudioRackView::from_model(&model_rack()));
+        assert_eq!(view.len(), 2);
+        assert_eq!(view.effects[0].id, "fx-eq");
+        assert_eq!(view.effects[0].kind, "eq");
+        assert_eq!(view.effects[0].params, model_rack().effects[0].params);
+        assert_eq!(view.effects[1].id, "fx-comp");
+        assert_eq!(view.effects[1].kind, "compressor");
+        assert_eq!(view.effects[1].params, model_rack().effects[1].params);
+        assert_eq!(view.volume, Some(1.25));
+        assert_eq!(view.pan, Some(-0.5));
+
+        // Bypassed stays bypassed: enabled is exactly !bypassed,
+        // never inverted, in both entry points and back to the model.
+        assert!(view.effects[0].enabled && !view.effects[0].is_bypassed());
+        assert!(!view.effects[1].enabled);
+        assert!(view.effects[1].is_bypassed() && view.effects[1].bypassed());
+        assert!(!view.to_model().effects[0].bypassed);
+        assert!(view.to_model().effects[1].bypassed);
+        assert_eq!(view.apply_to_model(&model_rack()), model_rack());
+
+        // Panel-state form: same rack, menu closed.
+        let state =
+            rack_panel_state_for_track(&project, "track-1").expect("track-1 has a rack");
+        assert_eq!(state, AudioRackPanelState::from_model(&model_rack()));
+        assert_eq!(state.rack, view);
+        assert!(!state.is_add_menu_open() && !state.add_menu_open);
+        assert!(state.rack.effects[1].is_bypassed(), "bypass preserved");
+
+        // Pure lookup: the project is untouched.
+        assert_eq!(project, before);
+    }
+
+    #[test]
+    fn rack_for_track_finds_second_track_padded_ids_and_first_duplicate() {
+        let mut second_rack = model_rack();
+        second_rack.volume = Some(0.5);
+        second_rack.pan = Some(0.25);
+        second_rack.effects[0].id = "fx-second".to_string();
+
+        let project = project_with_tracks_for_rack(vec![
+            track_with_rack("track-1", Some(model_rack())),
+            track_with_rack("track-2", Some(second_rack.clone())),
+            track_with_rack("  track-padded  ", Some(model_rack())),
+        ]);
+
+        // Second track found (not the first), via both entry points.
+        let view = rack_view_for_track(&project, "track-2").expect("second track");
+        assert_eq!(view, rack_view_from_model(&second_rack));
+        assert_eq!(view.volume, Some(0.5));
+        assert_eq!(view.pan, Some(0.25));
+        assert_eq!(view.effects[0].id, "fx-second");
+        assert_eq!(
+            rack_panel_state_for_track(&project, "track-2").expect("second track")
+                .rack,
+            view
+        );
+
+        // Padded query matches the trimmed stored id.
+        assert_eq!(
+            rack_view_for_track(&project, "  track-2\t"),
+            Some(view.clone())
+        );
+        assert_eq!(
+            rack_panel_state_for_track(&project, "\ntrack-2 "),
+            Some(AudioRackPanelState::from_model(&second_rack))
+        );
+
+        // Stored ids are trimmed for comparison too, so a padded
+        // stored id is found by its unpadded (and padded) spelling.
+        let padded_view = rack_view_from_model(&model_rack());
+        assert_eq!(
+            rack_view_for_track(&project, "track-padded"),
+            Some(padded_view.clone())
+        );
+        assert_eq!(
+            rack_view_for_track(&project, "  track-padded  "),
+            Some(padded_view)
+        );
+
+        // Duplicate ids: the first track wins for both entry points.
+        let mut dup_second = model_rack();
+        dup_second.volume = Some(9.9);
+        dup_second.pan = Some(0.9);
+        dup_second.effects[0].id = "fx-dup-second".to_string();
+        let duplicated = project_with_tracks_for_rack(vec![
+            track_with_rack("track-dup", Some(model_rack())),
+            track_with_rack("track-dup", Some(dup_second)),
+        ]);
+        let dup_view = rack_view_for_track(&duplicated, "track-dup").expect("dup track");
+        assert_eq!(dup_view, rack_view_from_model(&model_rack()));
+        assert_eq!(dup_view.volume, Some(1.25));
+        assert_eq!(dup_view.effects[0].id, "fx-eq", "not the second duplicate");
+        assert_eq!(
+            rack_panel_state_for_track(&duplicated, "track-dup")
+                .expect("dup track")
+                .rack,
+            dup_view
+        );
+
+        // First match wins even when it has no rack: the lookup does
+        // not fall through to the second duplicate.
+        let dup_rackless_first = project_with_tracks_for_rack(vec![
+            track_with_rack("track-dup", None),
+            track_with_rack("track-dup", Some(model_rack())),
+        ]);
+        assert_eq!(rack_view_for_track(&dup_rackless_first, "track-dup"), None);
+        assert_eq!(
+            rack_panel_state_for_track(&dup_rackless_first, "track-dup"),
+            None
+        );
+    }
+
+    #[test]
+    fn rack_for_track_blank_missing_case_mismatch_and_missing_rack_are_none() {
+        let project = project_with_tracks_for_rack(vec![
+            // Blank stored ids are present to prove a blank query
+            // matches nothing — not even them.
+            track_with_rack("", Some(model_rack())),
+            track_with_rack("   ", Some(model_rack())),
+            track_with_rack("track-1", Some(model_rack())),
+            track_with_rack("track-no-rack", None),
+        ]);
+
+        for blank in ["", "   ", "\t\n"] {
+            assert_eq!(
+                rack_view_for_track(&project, blank),
+                None,
+                "query {blank:?}"
+            );
+            assert_eq!(
+                rack_panel_state_for_track(&project, blank),
+                None,
+                "query {blank:?}"
+            );
+        }
+        // ...while a non-blank query still finds the real track past
+        // the blank-id entries.
+        assert!(rack_view_for_track(&project, "track-1").is_some());
+
+        // Missing tracks (and an empty timeline) are None.
+        for missing in ["missing", "track-2"] {
+            assert_eq!(rack_view_for_track(&project, missing), None, "{missing}");
+            assert_eq!(
+                rack_panel_state_for_track(&project, missing),
+                None,
+                "{missing}"
+            );
+        }
+        let empty = project_with_tracks_for_rack(vec![]);
+        assert_eq!(rack_view_for_track(&empty, "track-1"), None);
+        assert_eq!(rack_panel_state_for_track(&empty, "track-1"), None);
+
+        // Comparison is case-sensitive (after trimming both sides).
+        for casing in ["TRACK-1", "Track-1"] {
+            assert_eq!(rack_view_for_track(&project, casing), None, "{casing}");
+            assert_eq!(
+                rack_panel_state_for_track(&project, casing),
+                None,
+                "{casing}"
+            );
+        }
+
+        // Track present but audio_rack is None: None, both entry points.
+        assert_eq!(rack_view_for_track(&project, "track-no-rack"), None);
+        assert_eq!(rack_panel_state_for_track(&project, "track-no-rack"), None);
+
+        // Sequences' timelines are not searched: a track that exists
+        // only inside a sequence does not resolve.
+        let mut seq_only = project_with_tracks_for_rack(vec![]);
+        let seq_source = project_with_tracks_for_rack(vec![track_with_rack(
+            "seq-track",
+            Some(model_rack()),
+        )]);
+        let seq_settings = seq_only.project.settings.clone();
+        let seq_timeline = seq_source.project.timeline.clone();
+        seq_only.project.sequences = Some(vec![model::Sequence {
+            id: "seq-1".to_string(),
+            name: "Sequence 1".to_string(),
+            settings: seq_settings,
+            timeline: seq_timeline,
+            in_point: None,
+            out_point: None,
+            color: None,
+            bin_id: None,
+            source_track_ids: None,
+            created_at: 0,
+            modified_at: 0,
+            extra: BTreeMap::new(),
+        }]);
+        assert_eq!(rack_view_for_track(&seq_only, "seq-track"), None);
+        assert_eq!(rack_panel_state_for_track(&seq_only, "seq-track"), None);
     }
 }
