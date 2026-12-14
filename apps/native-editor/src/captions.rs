@@ -66,19 +66,21 @@
 //! are the import/export pair names for the SRT/WebVTT builders and
 //! delegate to [`build_srt`] / [`build_vtt`] unchanged.
 //!
-//! Pure import parsers ([`parse_srt`] / [`parse_vtt`]) invert the SRT /
-//! WebVTT builders: they take file text and return cues (or a `String`
-//! error naming the offending block), touch no panel state (in
-//! particular not the T1247 `changed` flag — an integrator that loads
-//! parsed cues into a [`CaptionsPanelState`] owns the flag itself),
+//! Pure import parsers ([`parse_srt`] / [`parse_vtt`] / [`parse_ass`])
+//! invert the SRT / WebVTT / ASS builders: they take file text and return
+//! cues (or a `String` error naming the offending block), touch no panel
+//! state (in particular not the T1247 `changed` flag — an integrator that
+//! loads parsed cues into a [`CaptionsPanelState`] owns the flag itself),
 //! and write no files. Speaker handling is asymmetric, matching the
 //! formats: SRT is plain text, so [`parse_srt`] always yields
 //! `speaker: None` (the `Speaker: ` prefix [`to_srt`] emits is parsed
 //! back as ordinary text — documented loss), while WebVTT
 //! `<v Name>…</v>` voice tags round-trip through [`to_vtt`] /
-//! [`parse_vtt`]. Degenerate imported cues (sanitized end at/before
-//! start, or blank text) are dropped, mirroring `exportable_cues`, and
-//! file order is preserved (no sorting).
+//! [`parse_vtt`] and [`parse_ass`] mirrors [`build_ass`] (a structural
+//! `Speaker` Format field when present, otherwise the builder's
+//! `Speaker: ` text prefix — see its docs). Degenerate imported cues
+//! (sanitized end at/before start, or blank text) are dropped, mirroring
+//! `exportable_cues`, and file order is preserved (no sorting).
 //!
 //! File IO wrappers ([`cues_from_srt_file`] / [`cues_from_vtt_file`] /
 //! [`write_srt_file`] / [`write_vtt_file`]) are the thin path-based
@@ -2780,6 +2782,282 @@ pub fn build_ass_with_style(cues: &[CaptionCueView], style: &AssStyle) -> String
 }
 
 // ---------------------------------------------------------------------------
+// ASS import: pure parse_ass (mirrors build_ass / build_ass_with_style)
+// ---------------------------------------------------------------------------
+
+/// Parse one ASS timestamp token `H:MM:SS.cc` into seconds — the exact
+/// shape [`ass_timecode`] emits: hours with any number of digits,
+/// minutes/seconds exactly two digits and below 60, and centiseconds
+/// exactly two digits (ASS has centisecond, not millisecond,
+/// resolution). Pure.
+fn parse_ass_timestamp(token: &str) -> Result<f64, String> {
+    let token = token.trim();
+    let (main, centis) = token
+        .split_once('.')
+        .ok_or_else(|| format!("timestamp {token:?} must be H:MM:SS.cc"))?;
+    if centis.len() != 2 || !centis.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(format!(
+            "timestamp {token:?} centiseconds part {centis:?} must be exactly two digits"
+        ));
+    }
+    let centis_part = centis.parse::<u64>().map_err(|_| {
+        format!("timestamp {token:?} centiseconds part {centis:?} is out of range")
+    })?;
+    let parts: Vec<&str> = main.split(':').collect();
+    if parts.len() != 3 {
+        return Err(format!("timestamp {token:?} must be H:MM:SS.cc"));
+    }
+    let (hours_part, minutes_part, seconds_part) = (parts[0], parts[1], parts[2]);
+    if minutes_part.len() != 2 || seconds_part.len() != 2 {
+        return Err(format!(
+            "timestamp {token:?} minutes and seconds parts must be two digits"
+        ));
+    }
+    let hours = parse_timestamp_component(hours_part, token, "hours")?;
+    let minutes = parse_timestamp_component(minutes_part, token, "minutes")?;
+    let seconds = parse_timestamp_component(seconds_part, token, "seconds")?;
+    if minutes >= 60 || seconds >= 60 {
+        return Err(format!(
+            "timestamp {token:?} minutes and seconds must be below 60"
+        ));
+    }
+    Ok(hours as f64 * 3600.0
+        + minutes as f64 * 60.0
+        + seconds as f64
+        + centis_part as f64 / 100.0)
+}
+
+/// Remove well-formed ASS override blocks `{\...}` (a `{`, a backslash,
+/// then everything up to and including the first `}`) from `text` — the
+/// same pass as `caption_qc_visible_rows`. A `{` that opens no such
+/// block (no backslash, or no later `}`) is left as literal text.
+/// [`build_ass_with_style`] emits no override blocks (its braces are
+/// parenthesized instead, so they survive this strip as parentheses);
+/// this handles files from other ASS writers. Pure.
+fn strip_ass_override_tags(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut stripped: Vec<char> = Vec::with_capacity(chars.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '{' && chars.get(i + 1) == Some(&'\\') {
+            if let Some(rel) = chars[i + 2..].iter().position(|&c| c == '}') {
+                i = i + 2 + rel + 1;
+                continue;
+            }
+        }
+        stripped.push(chars[i]);
+        i += 1;
+    }
+    stripped.iter().collect()
+}
+
+/// Split off the `Speaker: ` prefix [`build_ass_with_style`] writes into
+/// the Dialogue `Text` field, returning `(speaker, body)`. The builder
+/// emits the prefix only for a non-blank speaker (trimmed, single-line),
+/// so recovery takes the text up to the first `: ` as the speaker when
+/// it is a single non-blank line and a non-blank body follows; otherwise
+/// the text is returned whole with `speaker: None`. This is inherently
+/// ambiguous for source text that merely begins `Word: ` — such text is
+/// read back as a speaker, which is exactly the builder's own encoding.
+/// Pure.
+fn split_ass_speaker_prefix(text: &str) -> (Option<String>, String) {
+    if let Some(pos) = text.find(": ") {
+        let candidate = text[..pos].trim();
+        let body = &text[pos + 2..];
+        if !candidate.is_empty() && !candidate.contains('\n') && !body.trim().is_empty() {
+            return (Some(candidate.to_string()), body.to_string());
+        }
+    }
+    (None, text.to_string())
+}
+
+/// Parse a SubStation Alpha (ASS) document into cues, mirroring the
+/// output shape of [`build_ass`] / [`build_ass_with_style`]. Pure: reads
+/// no files and touches no panel state (see the module docs on
+/// `changed`).
+///
+/// * The `[Events]` section is required (recognized case-insensitively);
+///   its absence — including empty input — is an `Err`. Everything
+///   outside `[Events]` (including the `[V4+ Styles]` `Format:` line),
+///   `;` comment lines, and `Comment:` events inside it are ignored.
+/// * Dialogue fields are mapped by **name** from the `[Events]`
+///   `Format:` line (names trimmed and matched case-insensitively), not
+///   by fixed indices, so a reordered Format parses correctly.
+///   `Start`, `End`, and `Text` are required; a Format missing one is an
+///   `Err` naming the Format line. With no Format line in `[Events]`,
+///   the standard order `build_ass` emits (Layer, Start, End, Style,
+///   Name, MarginL, MarginR, MarginV, Effect, Text) is assumed.
+/// * Commas in `Text` survive: the fields before `Text` are split off
+///   first and the fields after it (when Text is not last) are carved
+///   from the end of the line, so the remainder rejoined with its commas
+///   is the text — with the builder's Text-last order that is simply
+///   splitting into `n_fields - 1` fields plus the text remainder. A
+///   `Dialogue:` line with fewer commas than the Format needs is an
+///   `Err` naming its line.
+/// * Timestamps are `H:MM:SS.cc` (see [`parse_ass_timestamp`]); a
+///   malformed Start/End token is an `Err` naming the 1-based line
+///   number in the file and the token.
+/// * `\N` in text becomes a newline; well-formed `{\...}` override
+///   blocks are stripped (see `strip_ass_override_tags` — `build_ass`
+///   emits none, parenthesizing braces instead, so builder braces come
+///   back as parentheses).
+/// * Speaker, in precedence order: a non-blank structural `Speaker`
+///   Format field when the Format includes one; otherwise the
+///   `Speaker: ` prefix recovery in `split_ass_speaker_prefix`,
+///   mirroring the builder, which writes no speaker field at all (its
+///   Format has no `Speaker` field and its `Name` field is left empty —
+///   the sanitized speaker is prefixed onto the Text). When neither is
+///   present, `speaker` is `None`.
+/// * Cues whose sanitized end is at/before their start, or whose text is
+///   blank, are dropped (the `exportable_cues` rule). File order is
+///   preserved; no sorting is done.
+pub fn parse_ass(text: &str) -> Result<Vec<CaptionCueView>, String> {
+    let normalized = text
+        .trim_start_matches('\u{feff}')
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    let mut in_events = false;
+    let mut events_found = false;
+    let mut format_fields: Option<Vec<String>> = None;
+    let mut format_line_no: Option<usize> = None;
+    let mut dialogues: Vec<(usize, String)> = Vec::new();
+
+    for (index, line) in normalized.lines().enumerate() {
+        let line_no = index + 1;
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            let section = trimmed[1..trimmed.len() - 1].trim();
+            in_events = section.eq_ignore_ascii_case("events");
+            if in_events {
+                events_found = true;
+            }
+            continue;
+        }
+        if !in_events || trimmed.is_empty() || trimmed.starts_with(';') {
+            continue;
+        }
+        let Some((key, value)) = trimmed.split_once(':') else {
+            continue;
+        };
+        if key.trim().eq_ignore_ascii_case("format") {
+            // The first Format line in [Events] wins.
+            if format_fields.is_none() {
+                format_fields = Some(
+                    value
+                        .split(',')
+                        .map(|field| field.trim().to_ascii_lowercase())
+                        .collect(),
+                );
+                format_line_no = Some(line_no);
+            }
+        } else if key.trim().eq_ignore_ascii_case("dialogue") {
+            let content = value
+                .strip_prefix(' ')
+                .or_else(|| value.strip_prefix('\t'))
+                .unwrap_or(value);
+            dialogues.push((line_no, content.to_string()));
+        }
+        // `Comment:` events and any other [Events] lines are ignored.
+    }
+
+    if !events_found {
+        return Err("ASS: missing [Events] section".to_string());
+    }
+
+    // No Format line: assume the standard order build_ass emits.
+    let default_fields: Vec<String> = [
+        "layer", "start", "end", "style", "name", "marginl", "marginr", "marginv", "effect",
+        "text",
+    ]
+    .iter()
+    .map(|field| field.to_string())
+    .collect();
+    let fields = format_fields.unwrap_or(default_fields);
+    let start_idx = fields.iter().position(|field| field == "start");
+    let end_idx = fields.iter().position(|field| field == "end");
+    let text_idx = fields.iter().position(|field| field == "text");
+    let speaker_idx = fields.iter().position(|field| field == "speaker");
+    let mut missing: Vec<&str> = Vec::new();
+    if start_idx.is_none() {
+        missing.push("Start");
+    }
+    if end_idx.is_none() {
+        missing.push("End");
+    }
+    if text_idx.is_none() {
+        missing.push("Text");
+    }
+    if !missing.is_empty() {
+        let names = missing.join(", ");
+        return Err(match format_line_no {
+            Some(line_no) => {
+                format!("ASS line {line_no}: [Events] Format is missing required {names} field(s)")
+            }
+            None => format!("ASS: [Events] Format is missing required {names} field(s)"),
+        });
+    }
+    let (start_idx, end_idx, text_idx) = (
+        start_idx.unwrap(),
+        end_idx.unwrap(),
+        text_idx.unwrap(),
+    );
+    let n_fields = fields.len();
+
+    let mut cues: Vec<CaptionCueView> = Vec::new();
+    for (line_no, content) in &dialogues {
+        let field_count_err = || {
+            format!(
+                "ASS line {line_no}: Dialogue has fewer fields than the {n_fields}-field Format"
+            )
+        };
+        // Fields before Text split off the front; fields after Text are
+        // carved from the end, so commas inside Text are rejoined into
+        // the Text value (with Text last, the remainder after the first
+        // n_fields - 1 commas is the text, verbatim).
+        let mut values: Vec<String> = vec![String::new(); n_fields];
+        let mut rest: &str = content.as_str();
+        for idx in 0..text_idx {
+            let Some(pos) = rest.find(',') else {
+                return Err(field_count_err());
+            };
+            values[idx] = rest[..pos].to_string();
+            rest = &rest[pos + 1..];
+        }
+        let after_count = n_fields - text_idx - 1;
+        let mut trailing: Vec<String> = Vec::with_capacity(after_count);
+        let mut text_part = rest;
+        for _ in 0..after_count {
+            let Some(pos) = text_part.rfind(',') else {
+                return Err(field_count_err());
+            };
+            trailing.push(text_part[pos + 1..].to_string());
+            text_part = &text_part[..pos];
+        }
+        trailing.reverse();
+        values[text_idx] = text_part.to_string();
+        for (offset, value) in trailing.into_iter().enumerate() {
+            values[text_idx + 1 + offset] = value;
+        }
+
+        let start_sec = parse_ass_timestamp(&values[start_idx])
+            .map_err(|error| format!("ASS line {line_no}: {error}"))?;
+        let end_sec = parse_ass_timestamp(&values[end_idx])
+            .map_err(|error| format!("ASS line {line_no}: {error}"))?;
+        let raw_text = strip_ass_override_tags(&values[text_idx]).replace(r"\N", "\n");
+        let (speaker, text) = match speaker_idx {
+            Some(idx) if !values[idx].trim().is_empty() => {
+                (Some(values[idx].trim().to_string()), raw_text)
+            }
+            _ => split_ass_speaker_prefix(&raw_text),
+        };
+        if let Some(cue) = imported_cue(start_sec, end_sec, text, speaker) {
+            cues.push(cue);
+        }
+    }
+    Ok(cues)
+}
+
+// ---------------------------------------------------------------------------
 // Pure CEA-608 SEI payload builders (ATSC A/53 cc_data, web parity)
 // ---------------------------------------------------------------------------
 
@@ -4908,6 +5186,155 @@ mod tests {
         assert_eq!(parse_srt("\n \n\r\n").unwrap(), vec![]);
     }
 
+    // -- SRT / VTT file IO wrappers: cues_from_*_file / write_*_file ----------
+
+    /// Unique empty directory under the OS temp dir for one test (the
+    /// crate has no `tempfile` dev-dependency; same pattern as
+    /// `project_io`'s / `waveform`'s tests).
+    fn caption_files_temp_dir(tag: &str) -> std::path::PathBuf {
+        let unique = format!(
+            "openreel-native-editor-{tag}-caption-files-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        );
+        let dir = std::env::temp_dir().join(unique);
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// One speaker cue plus one speakerless cue, already in start order
+    /// (the builders sort, so file round-trips keep this order).
+    fn caption_files_sample_cues() -> Vec<CaptionCueView> {
+        vec![
+            CaptionCueView::new(0.5, 1.5, "Hello world", Some("Ada".to_string())),
+            cue(2.0, 3.5, "No speaker"),
+        ]
+    }
+
+    #[test]
+    fn srt_file_write_read_roundtrip_speaker_prefix_is_lossy_text() {
+        let dir = caption_files_temp_dir("srt-roundtrip");
+        let cues = caption_files_sample_cues();
+        let path = dir.join("captions.srt");
+
+        write_srt_file(&path, &cues).expect("write SRT file");
+        // The file holds exactly the pure builder's output.
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read written SRT file"),
+            to_srt(&cues)
+        );
+
+        let parsed = cues_from_srt_file(&path).expect("read SRT file");
+        // Lossy pin (T1661): `speaker` always parses back as `None`, and
+        // the `Ada: ` prefix `to_srt` emitted is ordinary text now. The
+        // speakerless cue and every time round-trip exactly.
+        assert_eq!(
+            parsed,
+            vec![cue(0.5, 1.5, "Ada: Hello world"), cue(2.0, 3.5, "No speaker")]
+        );
+        assert_eq!(parsed[0].speaker, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vtt_file_write_read_roundtrip_recovers_speaker() {
+        let dir = caption_files_temp_dir("vtt-roundtrip");
+        let cues = caption_files_sample_cues();
+        let path = dir.join("captions.vtt");
+
+        write_vtt_file(&path, &cues).expect("write WebVTT file");
+        // The file holds exactly the pure builder's output.
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read written WebVTT file"),
+            to_vtt(&cues)
+        );
+
+        // Unlike SRT, the `<v Ada>` voice tag round-trips the speaker,
+        // so the cues come back exactly as written.
+        let parsed = cues_from_vtt_file(&path).expect("read WebVTT file");
+        assert_eq!(parsed, cues);
+        assert_eq!(parsed[0].speaker, Some("Ada".to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn caption_files_missing_file_err_names_path() {
+        let dir = caption_files_temp_dir("missing");
+
+        let missing_srt = dir.join("missing.srt");
+        let err = cues_from_srt_file(&missing_srt).unwrap_err();
+        assert!(
+            err.contains(&missing_srt.display().to_string()),
+            "{err:?}"
+        );
+        assert!(err.contains("failed to read SRT file"), "{err:?}");
+
+        let missing_vtt = dir.join("missing.vtt");
+        let err = cues_from_vtt_file(&missing_vtt).unwrap_err();
+        assert!(
+            err.contains(&missing_vtt.display().to_string()),
+            "{err:?}"
+        );
+        assert!(err.contains("failed to read WebVTT file"), "{err:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn caption_files_malformed_err_names_path_and_block() {
+        let dir = caption_files_temp_dir("malformed");
+
+        let srt_path = dir.join("bad.srt");
+        std::fs::write(&srt_path, "1\n00:00:02,000 -> 00:00:03,000\nbad arrow\n")
+            .expect("write malformed SRT fixture");
+        let err = cues_from_srt_file(&srt_path).unwrap_err();
+        assert!(err.contains(&srt_path.display().to_string()), "{err:?}");
+        assert!(err.contains("block 1"), "{err:?}");
+
+        let vtt_path = dir.join("bad.vtt");
+        std::fs::write(&vtt_path, "00:00:01.000 --> 00:00:02.000\nno header\n")
+            .expect("write malformed WebVTT fixture");
+        let err = cues_from_vtt_file(&vtt_path).unwrap_err();
+        assert!(err.contains(&vtt_path.display().to_string()), "{err:?}");
+        assert!(err.contains("missing WEBVTT header"), "{err:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_srt_and_vtt_files_create_parent_dirs() {
+        let dir = caption_files_temp_dir("create-parent");
+        let cues = caption_files_sample_cues();
+
+        // Neither nested parent exists yet; the writes must create them.
+        let srt_path = dir.join("nested").join("deeper").join("captions.srt");
+        assert!(!srt_path.parent().unwrap().exists());
+        write_srt_file(&srt_path, &cues).expect("write SRT into new parent dirs");
+        assert!(srt_path.is_file());
+        // Readable back through the matching reader (lossy speaker, as above).
+        assert_eq!(
+            cues_from_srt_file(&srt_path).expect("read SRT from new parent dirs"),
+            vec![cue(0.5, 1.5, "Ada: Hello world"), cue(2.0, 3.5, "No speaker")]
+        );
+
+        let vtt_path = dir.join("other").join("nested").join("captions.vtt");
+        assert!(!vtt_path.parent().unwrap().exists());
+        write_vtt_file(&vtt_path, &cues).expect("write WebVTT into new parent dirs");
+        assert!(vtt_path.is_file());
+        assert_eq!(
+            cues_from_vtt_file(&vtt_path).expect("read WebVTT from new parent dirs"),
+            cues
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // -- ASS export -----------------------------------------------------------
 
     #[test]
@@ -5339,6 +5766,148 @@ mod tests {
         );
         let fields: Vec<&str> = style_line.trim_start_matches("Style: ").split(',').collect();
         assert_eq!(fields.len(), 23, "V4+ Style field count: {fields:?}");
+    }
+
+    // -- ASS import: parse_ass ------------------------------------------------
+
+    #[test]
+    fn parse_ass_roundtrips_build_ass_speaker_times_and_text() {
+        // Already sorted with centisecond-exact times (the builder sorts
+        // and rounds to centiseconds, so those are the semantics a
+        // round trip preserves).
+        let cues = vec![
+            CaptionCueView::new(0.5, 1.5, "Hello, world", Some("Ada Lovelace".to_string())),
+            cue(2.0, 4.0, "Second\n\nthird line"),
+            CaptionCueView::new(65.25, 66.0, "Later", Some("Bob".to_string())),
+        ];
+        let doc = build_ass(&cues);
+        let parsed = parse_ass(&doc).expect("own ASS parses");
+        // Speaker (builder's Text prefix), times, and text (comma and
+        // \N newlines included) all survive.
+        assert_eq!(parsed, cues);
+        assert_eq!(build_ass(&parsed), doc);
+        assert_eq!(parse_ass(&build_ass(&[])).unwrap(), vec![]);
+
+        // Builder-semantics loss: braces are parenthesized on export and
+        // cannot be un-parenthesized on import.
+        let lossy = vec![CaptionCueView::new(
+            0.0,
+            1.0,
+            "{now}",
+            Some("{Ada}".to_string()),
+        )];
+        assert_eq!(
+            parse_ass(&build_ass(&lossy)).expect("lossy ASS parses"),
+            vec![CaptionCueView::new(
+                0.0,
+                1.0,
+                "(now)",
+                Some("(Ada)".to_string())
+            )]
+        );
+    }
+
+    #[test]
+    fn parse_ass_maps_format_fields_by_name_with_speaker_field_and_overrides() {
+        // Start/End swapped around a non-last Text, plus a structural
+        // Speaker field, a [V4+ Styles] Format that must be ignored, a
+        // {\...} override, a comma inside the override and in the text,
+        // and a \N break. Field/key name case is mixed.
+        let input = concat!(
+            "[Script Info]\nTitle: ignore me\n\n",
+            "[V4+ Styles]\nFormat: Name, Fontname\nStyle: Default,Arial\n\n",
+            "[Events]\n",
+            "FORMAT: End, TEXT, Start, Speaker, Style, Layer\n",
+            "Dialogue: 0:00:02.50,Hello, {\\pos(10,20)}world\\Nnext,0:00:01.00,Ada Lovelace,Default,0\n",
+            // Blank Speaker field falls back to the builder's prefix.
+            "dialogue: 0:00:04.00,Bob: second, cue,0:00:03.00,,Default,0\n",
+        );
+        assert_eq!(
+            parse_ass(input).expect("reordered ASS parses"),
+            vec![
+                CaptionCueView::new(
+                    1.0,
+                    2.5,
+                    "Hello, world\nnext",
+                    Some("Ada Lovelace".to_string()),
+                ),
+                CaptionCueView::new(3.0, 4.0, "second, cue", Some("Bob".to_string())),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_ass_missing_events_and_malformed_timestamps_name_lines() {
+        for missing in [
+            "",
+            "   \n\n",
+            "[Script Info]\nTitle: x\n",
+            "[V4+ Styles]\nFormat: Name, Fontname\n",
+        ] {
+            let err = parse_ass(missing).unwrap_err();
+            assert!(err.contains("missing"), "{missing:?}: {err:?}");
+            assert!(err.contains("[Events]"), "{missing:?}: {err:?}");
+        }
+        // An [Events] section with no Dialogue lines is valid and empty.
+        assert_eq!(parse_ass("[Events]\n").unwrap(), vec![]);
+
+        // The malformed token is on file line 4.
+        let err = parse_ass(
+            "[Events]\n\
+             Format: Layer, Start, End, Text\n\
+             Dialogue: 0,0:00:00.00,0:00:01.00,ok\n\
+             Dialogue: 0,0:00:02.00,bogus,bad\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("line 4"), "{err:?}");
+        assert!(err.contains("bogus"), "{err:?}");
+
+        // Each malformed Start token sits on file line 3.
+        for token in ["0:00:01", "0:00:01.0", "0:00:01.000", "0:60:01.00", "00:01.00"] {
+            let input = format!(
+                "[Events]\nFormat: Start, End, Text\nDialogue: {token},0:00:02.00,x\n"
+            );
+            let err = parse_ass(&input).unwrap_err();
+            assert!(err.contains("line 3"), "{token:?}: {err:?}");
+            assert!(err.contains(token), "{token:?}: {err:?}");
+        }
+
+        // A Format missing the required Text field names its own line.
+        let err = parse_ass("[Events]\nFormat: Start, End\nDialogue: 0:00:01.00,0:00:02.00,x\n")
+            .unwrap_err();
+        assert!(err.contains("line 2"), "{err:?}");
+        assert!(err.contains("Text"), "{err:?}");
+
+        // Fewer commas than the Format needs names the Dialogue line.
+        let err =
+            parse_ass("[Events]\nFormat: Start, End, Text\nDialogue: 0:00:01.00,0:00:02.00\n")
+                .unwrap_err();
+        assert!(err.contains("line 3"), "{err:?}");
+        assert!(err.contains("Dialogue"), "{err:?}");
+    }
+
+    #[test]
+    fn parse_ass_drops_degenerate_and_blank_ignores_comments_and_defaults_format() {
+        // No Format line in [Events]: the standard builder order is
+        // assumed. File order is preserved (no sorting).
+        let input = concat!(
+            "[Events]\n",
+            "; a comment line\n",
+            "Comment: 0,0:00:09.00,0:00:10.00,commented out\n",
+            "Dialogue: 0,0:00:05.00,0:00:06.00,Default,,0,0,0,,kept first in file\n",
+            "Dialogue: 0,0:00:03.00,0:00:02.00,Default,,0,0,0,,backwards\n",
+            "Dialogue: 0,0:00:04.00,0:00:04.00,Default,,0,0,0,,zero length\n",
+            "Dialogue: 0,0:00:07.00,0:00:08.00,Default,,0,0,0,,   \n",
+            "Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,early\n",
+        );
+        let expected = vec![cue(5.0, 6.0, "kept first in file"), cue(0.0, 1.0, "early")];
+        assert_eq!(
+            parse_ass(input).expect("default-format ASS parses"),
+            expected
+        );
+        // BOM and CRLF endings are tolerated identically.
+        let crlf = format!("\u{feff}{}", input.replace('\n', "\r\n"));
+        assert_eq!(parse_ass(&crlf).expect("CRLF ASS parses"), expected);
     }
 
     // -- CEA-608 SEI payload (web cea608-sei.test.ts goldens) ------------------

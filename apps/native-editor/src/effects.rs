@@ -91,7 +91,9 @@
 //! explicit translation between the two shapes is
 //! [`effect_state_from_model`] / [`effect_states_from_model`] /
 //! [`model_effects_from_state`] (T1372, mapping table on the first of
-//! those). [`EffectState`] derives no serde traits
+//! those), plus the by-clip-id lookup [`effect_state_for_clip`]
+//! (T1996) that finds a clip in a project file and folds its bridged
+//! states into one seeding [`EffectState`]. [`EffectState`] derives no serde traits
 //! (only `Clone`/`Debug`/`PartialEq`), so these helpers build/parse
 //! `serde_json::Value` manually rather than adding a derive: missing
 //! keys fall back to the neutral [`EffectState::default`] values,
@@ -529,6 +531,19 @@ pub fn preset_by_name(name: &str) -> Option<&'static EffectPreset> {
 /// display) order.
 pub fn preset_names() -> Vec<&'static str> {
     EFFECT_PRESETS.iter().map(|preset| preset.name).collect()
+}
+
+/// Number of built-in presets (T2034): exactly
+/// `EFFECT_PRESETS.len()`.
+///
+/// This is the static built-in table count — the counterpart of
+/// [`preset_names`], whose length it equals. User presets are
+/// excluded: for the owned user-preset slice see
+/// [`user_preset_count`] (T1959), which counts only that slice and
+/// never the built-in [`EFFECT_PRESETS`] table. Pure: no state is
+/// read or mutated beyond the static table.
+pub fn builtin_preset_count() -> usize {
+    EFFECT_PRESETS.len()
 }
 
 /// Built-in presets whose name or description contains `query`,
@@ -1143,6 +1158,95 @@ pub fn effect_state_from_model(effect: &crate::model::Effect) -> Option<EffectSt
 /// disabled states), not filtered out.
 pub fn effect_states_from_model(effects: &[crate::model::Effect]) -> Vec<EffectState> {
     effects.iter().filter_map(effect_state_from_model).collect()
+}
+
+/// Look up the seeded [`EffectState`] for one clip in a project file
+/// (T1996).
+///
+/// Adaptation note: the existing bridges do **not** return a per-clip
+/// map or `Vec<(String, EffectState)>` keyed by clip id --
+/// [`effect_states_from_model`] takes a single clip's
+/// `&[crate::model::Effect]` slice and returns one single-field
+/// state per known-kind entry, in slice order. This wrapper supplies
+/// the missing by-clip-id step: it trims `clip_id` (a blank or
+/// whitespace-only id yields `None`, and never matches even a clip
+/// whose stored id is blank), finds the first clip whose trimmed
+/// `id` equals the trimmed `clip_id` (case-sensitive, like other id
+/// lookups), delegates to [`effect_states_from_model`] on that
+/// clip's `effects` only (`audio_effects` are ignored -- they are
+/// not the visual adjustments this panel edits), and folds the
+/// resulting single-field states back into one combined state --
+/// the inverse of the explosion [`model_effects_from_state`]
+/// documents, so a clip saved as separate brightness / contrast /
+/// saturation / blur entries seeds the panel whole instead of
+/// showing only its first entry.
+///
+/// Search scope: `project.project.timeline.tracks[].clips[]` (the
+/// main timeline), in track-then-clip order; the first match wins
+/// if a hand-edited file duplicates an id. Sequences' own timelines
+/// and the separate text/shape/svg/sticker clip collections are not
+/// searched. `None` when no clip matches, when the clip's `effects`
+/// are empty, or when every entry is an unknown kind (skipped by
+/// the bridge, never coerced); a known-kind entry that converts to
+/// a neutral state still yields `Some` (sanitized by the bridge).
+/// Folding: fields are taken from the first state in slice order
+/// whose value for that field is non-neutral (`0` leaves the field
+/// for a later duplicate entry) -- well-formed files hold at most
+/// one entry per kind, so this only matters for hand-edited
+/// duplicates -- and `enabled` is copied from the first known-kind
+/// state (well-formed exploded entries all share one `enabled`;
+/// mixed files collapse to that first flag, lossily). Pure: the
+/// project is never mutated.
+///
+/// App follow-up (seed-on-selection, not wired here -- this helper
+/// has no app callers yet, like the bridges): on selection change
+/// the app shell should seed its panel state with
+/// `effect_state_for_clip(file, selected_clip_id).unwrap_or_default()`
+/// (the `None` cases above seed the neutral, enabled default), and
+/// on edit persist back through [`model_effects_from_state`],
+/// reminting the empty effect ids it emits (see
+/// `fresh_model_effect`) into the selected clip's `effects`.
+pub fn effect_state_for_clip(
+    project: &crate::model::ProjectFile,
+    clip_id: &str,
+) -> Option<EffectState> {
+    let needle = clip_id.trim();
+    if needle.is_empty() {
+        return None;
+    }
+    let clip = project
+        .project
+        .timeline
+        .tracks
+        .iter()
+        .flat_map(|track| track.clips.iter())
+        .find(|clip| clip.id.trim() == needle)?;
+    let mut states = effect_states_from_model(&clip.effects).into_iter();
+    let first = states.next()?;
+    let mut combined = EffectState {
+        enabled: first.enabled,
+        ..EffectState::default()
+    };
+    for state in std::iter::once(first).chain(states) {
+        // First non-neutral value per field wins: a `0.0` here is
+        // "this single-field state did not set the field" (or set
+        // it neutrally), so it never overwrites -- and a duplicate
+        // entry later in the slice can still fill a field an
+        // earlier neutral entry left at `0.0`.
+        if combined.brightness == 0.0 {
+            combined.brightness = state.brightness;
+        }
+        if combined.contrast == 0.0 {
+            combined.contrast = state.contrast;
+        }
+        if combined.saturation == 0.0 {
+            combined.saturation = state.saturation;
+        }
+        if combined.blur_px == 0.0 {
+            combined.blur_px = state.blur_px;
+        }
+    }
+    Some(combined)
 }
 
 /// Build one fresh `model::Effect` for [`model_effects_from_state`]:
@@ -2876,6 +2980,13 @@ mod tests {
     }
 
     #[test]
+    fn builtin_preset_count_equals_preset_names_len_and_is_nonzero() {
+        assert_eq!(builtin_preset_count(), preset_names().len());
+        assert_eq!(builtin_preset_count(), EFFECT_PRESETS.len());
+        assert!(builtin_preset_count() > 0);
+    }
+
+    #[test]
     fn presets_have_the_specified_values() {
         // (name, brightness, contrast, saturation, blur_px): only the
         // named fields differ from neutral; there is no Warm preset
@@ -4045,6 +4156,323 @@ mod tests {
             );
             assert_eq!(effect_state_from_model(&back[0]), Some(roundtrip_state));
         }
+    }
+
+    // --- effect_state_for_clip (T1996) --------------------------------------
+    //
+    // Fixtures mirror `model_fx` above for the bridged entries and
+    // the literal ProjectFile/Track/Clip construction used by the
+    // `templates` tests for the surrounding project shell.
+
+    fn clip_with_effects(id: &str, effects: Vec<crate::model::Effect>) -> crate::model::Clip {
+        crate::model::Clip {
+            id: id.to_string(),
+            media_id: "media-1".to_string(),
+            track_id: "track-1".to_string(),
+            start_time: 0.0,
+            duration: 1.0,
+            in_point: 0.0,
+            out_point: 1.0,
+            effects,
+            audio_effects: Vec::new(),
+            transform: crate::model::Transform::default(),
+            blend_mode: None,
+            blend_opacity: None,
+            color_grading: None,
+            volume: 1.0,
+            surround_pan: None,
+            channel_map: None,
+            fade: None,
+            automation: None,
+            keyframes: Vec::new(),
+            speed: None,
+            reversed: None,
+            smooth_slow_mo: None,
+            time_interpolation: None,
+            interpolation_quality: None,
+            stabilization: None,
+            emphasis_animation: None,
+            chroma_key: None,
+            object_removal: None,
+            speed_keyframes: None,
+            freeze_frames: None,
+            pitch_correction: None,
+            color_interpretation: None,
+            ocio_input_space: None,
+            audio_type: None,
+            audio_track_index: None,
+            label: None,
+            markers: None,
+            metadata: None,
+            group_id: None,
+            extra: std::collections::BTreeMap::new(),
+        }
+    }
+
+    fn track_with_clips(id: &str, clips: Vec<crate::model::Clip>) -> crate::model::Track {
+        crate::model::Track {
+            id: id.to_string(),
+            track_type: crate::model::TrackType::Video,
+            mode: Some("standard".to_string()),
+            role: None,
+            name: id.to_string(),
+            clips,
+            transitions: Vec::new(),
+            locked: false,
+            hidden: false,
+            muted: false,
+            solo: false,
+            sync_lock: None,
+            solo_safe: None,
+            group_id: None,
+            audio_rack: None,
+            plugin_rack: None,
+            output: None,
+            automation: None,
+            automation_mode: None,
+            sends: None,
+            surround_pan: None,
+            extra: std::collections::BTreeMap::new(),
+        }
+    }
+
+    fn project_with_tracks(tracks: Vec<crate::model::Track>) -> crate::model::ProjectFile {
+        crate::model::ProjectFile {
+            version: crate::model::SCHEMA_VERSION.to_string(),
+            minimum_reader_version: None,
+            capabilities: None,
+            project: crate::model::Project {
+                id: "project-1".to_string(),
+                name: "Project".to_string(),
+                created_at: 111,
+                modified_at: 222,
+                settings: crate::model::ProjectSettings {
+                    width: 640,
+                    height: 480,
+                    frame_rate: 24.0,
+                    sample_rate: 44_100,
+                    channels: 1,
+                    channel_layout: None,
+                    working_color_space: None,
+                    sequence_color_space: None,
+                    color_management: None,
+                    aces_output: None,
+                    ocio: None,
+                    graphics_white_nits: None,
+                    start_timecode: None,
+                    pixel_aspect_ratio: None,
+                    field_order: None,
+                    vr: None,
+                    extra: std::collections::BTreeMap::new(),
+                },
+                media_library: crate::model::MediaLibrary {
+                    items: Vec::new(),
+                    ingest_preset: None,
+                    desktop_ingest: None,
+                    extra: std::collections::BTreeMap::new(),
+                },
+                timeline: crate::model::Timeline {
+                    tracks,
+                    subtitles: Vec::new(),
+                    duration: 0.0,
+                    markers: Vec::new(),
+                    beat_markers: None,
+                    beat_analysis: None,
+                    background_fill_mode: None,
+                    layout_background_color: None,
+                    master_audio_rack: None,
+                    master_plugin_rack: None,
+                    audio_buses: None,
+                    mixer_snapshots: None,
+                    extra: std::collections::BTreeMap::new(),
+                },
+                text_clips: None,
+                shape_clips: None,
+                svg_clips: None,
+                sticker_clips: None,
+                sequences: None,
+                active_sequence_id: None,
+                open_sequence_ids: None,
+                compound_clips: None,
+                nested_instances: None,
+                motion_compositions: None,
+                motion_instances: None,
+                generated_shaders: None,
+                graphic_instances: None,
+                bins: None,
+                smart_bins: None,
+                capabilities: None,
+                minimum_reader_version: None,
+                extra: std::collections::BTreeMap::new(),
+            },
+            extra: std::collections::BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn for_clip_folds_bridged_entries_into_one_state_across_tracks() {
+        let file = project_with_tracks(vec![
+            track_with_clips("track-1", vec![clip_with_effects("clip-a", vec![])]),
+            track_with_clips(
+                "track-2",
+                vec![clip_with_effects(
+                    "clip-b",
+                    vec![
+                        model_fx("brightness", vec![("value", serde_json::json!(20))], true),
+                        // Unknown kinds are skipped by the bridge, not coerced.
+                        model_fx("sepia", vec![("amount", serde_json::json!(1))], true),
+                        model_fx("contrast", vec![("value", serde_json::json!(1.25))], true),
+                        model_fx("saturation", vec![("value", serde_json::json!(0.5))], true),
+                        model_fx("blur", vec![("radius", serde_json::json!(3))], true),
+                    ],
+                )],
+            ),
+        ]);
+        // Every field of the combined state comes from its own
+        // single-field bridged entry (contrast 1.25 -> 25,
+        // saturation 0.5 -> -50), not just the first entry.
+        let expected = state(20.0, 25.0, -50.0, 3.0);
+        assert_eq!(effect_state_for_clip(&file, "clip-b"), Some(expected.clone()));
+        // The lookup id is trimmed.
+        assert_eq!(effect_state_for_clip(&file, "  clip-b  "), Some(expected));
+        // A found clip with no effects at all seeds nothing.
+        assert_eq!(effect_state_for_clip(&file, "clip-a"), None);
+    }
+
+    #[test]
+    fn for_clip_blank_missing_and_unknown_only_yield_none() {
+        let mut audio_only = clip_with_effects("clip-audio", vec![]);
+        audio_only.audio_effects.push(model_fx(
+            "brightness",
+            vec![("value", serde_json::json!(20))],
+            true,
+        ));
+        let file = project_with_tracks(vec![track_with_clips(
+            "track-1",
+            vec![
+                audio_only,
+                clip_with_effects(
+                    "clip-sepia",
+                    vec![model_fx(
+                        "sepia",
+                        vec![("amount", serde_json::json!(1))],
+                        true,
+                    )],
+                ),
+                clip_with_effects(
+                    " clip-padded ",
+                    vec![model_fx(
+                        "blur",
+                        vec![("radius", serde_json::json!(2))],
+                        true,
+                    )],
+                ),
+            ],
+        )]);
+        assert_eq!(effect_state_for_clip(&file, ""), None);
+        assert_eq!(effect_state_for_clip(&file, "   "), None);
+        assert_eq!(effect_state_for_clip(&file, "missing"), None);
+        // Only `effects` are bridged; `audio_effects` never seed it.
+        assert_eq!(effect_state_for_clip(&file, "clip-audio"), None);
+        assert_eq!(effect_state_for_clip(&file, "clip-sepia"), None);
+        // Stored ids are trimmed for comparison, but matching
+        // stays case-sensitive.
+        assert_eq!(
+            effect_state_for_clip(&file, "clip-padded"),
+            Some(state(0.0, 0.0, 0.0, 2.0))
+        );
+        assert_eq!(effect_state_for_clip(&file, "CLIP-PADDED"), None);
+    }
+
+    #[test]
+    fn for_clip_neutral_disabled_duplicates_and_first_match_rules() {
+        // A known kind converting to a neutral state is still
+        // Some (with that entry's `enabled`), mirroring
+        // `effect_state_from_model`; disabled values survive.
+        let neutral = project_with_tracks(vec![track_with_clips(
+            "track-1",
+            vec![clip_with_effects(
+                "clip-n",
+                vec![model_fx(
+                    "brightness",
+                    vec![("value", serde_json::json!(0))],
+                    false,
+                )],
+            )],
+        )]);
+        assert_eq!(
+            effect_state_for_clip(&neutral, "clip-n"),
+            Some(EffectState {
+                enabled: false,
+                ..EffectState::default()
+            })
+        );
+
+        let mut disabled_contrast = state(0.0, 25.0, 0.0, 0.0);
+        disabled_contrast.enabled = false;
+        let disabled = project_with_tracks(vec![track_with_clips(
+            "track-1",
+            vec![clip_with_effects(
+                "clip-d",
+                vec![model_fx(
+                    "contrast",
+                    vec![("value", serde_json::json!(1.25))],
+                    false,
+                )],
+            )],
+        )]);
+        assert_eq!(
+            effect_state_for_clip(&disabled, "clip-d"),
+            Some(disabled_contrast)
+        );
+
+        // Duplicate entries: the first non-neutral value per field
+        // wins, and `enabled` comes from the first known entry.
+        let mut dup_expected = state(10.0, 0.0, 0.0, 2.0);
+        dup_expected.enabled = false;
+        let dup = project_with_tracks(vec![track_with_clips(
+            "track-1",
+            vec![clip_with_effects(
+                "clip-dup",
+                vec![
+                    model_fx("blur", vec![("radius", serde_json::json!(2))], false),
+                    model_fx("blur", vec![("radius", serde_json::json!(5))], true),
+                    model_fx("brightness", vec![("value", serde_json::json!(10))], true),
+                    model_fx("brightness", vec![("value", serde_json::json!(20))], true),
+                ],
+            )],
+        )]);
+        assert_eq!(effect_state_for_clip(&dup, "clip-dup"), Some(dup_expected));
+
+        // Duplicate clip ids across tracks: first match wins.
+        let duplicated = project_with_tracks(vec![
+            track_with_clips(
+                "track-1",
+                vec![clip_with_effects(
+                    "clip-x",
+                    vec![model_fx(
+                        "brightness",
+                        vec![("value", serde_json::json!(10))],
+                        true,
+                    )],
+                )],
+            ),
+            track_with_clips(
+                "track-2",
+                vec![clip_with_effects(
+                    "clip-x",
+                    vec![model_fx(
+                        "brightness",
+                        vec![("value", serde_json::json!(99))],
+                        true,
+                    )],
+                )],
+            ),
+        ]);
+        assert_eq!(
+            effect_state_for_clip(&duplicated, "clip-x"),
+            Some(state(10.0, 0.0, 0.0, 0.0))
+        );
     }
 
     // --- clip entry animation builders (T1667, migration 3.6.2 partial) --

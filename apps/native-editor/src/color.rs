@@ -3315,6 +3315,64 @@ pub fn color_grade_filter_chain(grade: &ColorGradeState) -> Option<String> {
     }
 }
 
+/// Build the ffmpeg `lut3d` segment for one `.cube` file (T2023), as a
+/// standalone segment separate from [`color_grade_filter_chain`]
+/// (which is unchanged: wheels -> HSL -> curves only). An integrator
+/// appends this segment to the export `-vf` chain with `,` when it
+/// returns `Some`, e.g. `lut3d='look.cube'`.
+///
+/// Path escaping reuses the crate's pub filter-path escaper,
+/// `crate::export::escape_subtitles_filter_path`: `\` -> `/`, every
+/// `:` -> `\:` (so a Windows drive colon cannot split filter
+/// options), wrapped in single quotes. Inside those quotes the
+/// remaining filtergraph delimiters (`,`, `;`, `[`, `]`) and spaces
+/// need no escaping (the export module documents them as probed
+/// PASS), so the full minimal set `\` `:` `,` `;` `[` `]` is covered
+/// by the reused escaper's conversion, colon escape and quoting.
+/// Its named rejects propagate verbatim: a path containing `'`
+/// (no working escape inside the quotes), a control character, or
+/// `://` (a remote protocol must never be opened by the filter).
+/// A blank path (empty or whitespace-only) is rejected first, with
+/// `"LUT cube path must not be empty"`, before the intensity cases
+/// below — so a blank path is an `Err` even at intensity `0`.
+///
+/// `intensity` is sanitized with the existing
+/// `sanitize_lut_intensity` (finite values clamp to `0.0..=1.0`;
+/// non-finite values fall back to the `1.0` default). Then:
+///
+/// - sanitized intensity `>= 0.999` (full strength, incl. values
+///   clamped from above `1`): `Ok(Some("lut3d=<escaped>"))`, with no
+///   extra `lut3d` options appended;
+/// - sanitized intensity `0` (incl. values clamped from below):
+///   `Ok(None)` — identity, no segment to append;
+/// - any other (partial) intensity: `Err("partial LUT intensity
+///   requires blend path")`. This is deliberate and honest: ffmpeg
+///   `lut3d` has no blend/intensity option (its `interp` option
+///   selects preview/identity sampling, not a mix factor), so a
+///   partial intensity cannot be mapped onto a single `lut3d`
+///   segment. Mapping it would require a dual-path graph (original
+///   branch + `lut3d` branch + `blend`), which this single-segment
+///   helper does not build; callers needing partial strength use
+///   the CPU blend paths ([`apply_lut_with_intensity`] /
+///   [`LutPickerState::blended_lut`]) or build that graph themselves.
+pub fn lut3d_filter_chain(
+    cube_path: &str,
+    intensity: f32,
+) -> Result<Option<String>, String> {
+    if cube_path.trim().is_empty() {
+        return Err("LUT cube path must not be empty".to_string());
+    }
+    let intensity = sanitize_lut_intensity(intensity);
+    if intensity == 0.0 {
+        return Ok(None);
+    }
+    if intensity < 0.999 {
+        return Err("partial LUT intensity requires blend path".to_string());
+    }
+    let escaped = crate::export::escape_subtitles_filter_path(Path::new(cube_path))?;
+    Ok(Some(format!("lut3d={escaped}")))
+}
+
 /// One wheels row in [`render_color_grade_section`]: the row label
 /// plus one `DragValue` per channel (`R`, `G`, `B`) over `range`.
 fn render_color_wheel_row(
@@ -6346,5 +6404,94 @@ LUT_3D_SIZE 2
         let path = color_grade_presets_path();
         assert!(path.ends_with(COLOR_GRADE_PRESETS_FILE_NAME));
         assert_eq!(path.parent(), Some(config_dir.as_path()));
+    }
+
+    // --- lut3d filter segment (T2023) ------------------------------------
+
+    #[test]
+    fn lut3d_filter_chain_full_intensity_exact_strings() {
+        assert_eq!(
+            lut3d_filter_chain("look.cube", 1.0),
+            Ok(Some("lut3d='look.cube'".to_string()))
+        );
+        // Sanitized threshold: 0.999 and anything clamped to 1.0 is
+        // full strength; non-finite falls back to the 1.0 default
+        // via sanitize_lut_intensity.
+        for intensity in [0.999_f32, 1.5, f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            assert_eq!(
+                lut3d_filter_chain("look.cube", intensity),
+                Ok(Some("lut3d='look.cube'".to_string())),
+                "intensity {intensity}"
+            );
+        }
+        // Windows path with spaces and filtergraph delimiters: the
+        // reused escaper forward-slashes backslashes, escapes the
+        // drive colon and single-quotes; `,`, `;`, `[`, `]` and the
+        // space pass through unchanged inside the quotes.
+        assert_eq!(
+            lut3d_filter_chain(r"C:\Users\A B\cap,test\[x];y\look.cube", 1.0),
+            Ok(Some(r"lut3d='C\:/Users/A B/cap,test/[x];y/look.cube'".to_string()))
+        );
+    }
+
+    #[test]
+    fn lut3d_filter_chain_zero_intensity_is_identity_none() {
+        for intensity in [0.0_f32, -0.0, -1.0] {
+            assert_eq!(
+                lut3d_filter_chain("look.cube", intensity),
+                Ok(None),
+                "intensity {intensity}"
+            );
+        }
+    }
+
+    #[test]
+    fn lut3d_filter_chain_partial_intensity_is_honest_err() {
+        // Any non-zero intensity below the 0.999 full threshold,
+        // however small, is a partial blend a single lut3d segment
+        // cannot express (see the fn docs) -- exact Err, never a
+        // faked segment or a silent identity.
+        for intensity in [0.001_f32, 0.5, 0.998] {
+            assert_eq!(
+                lut3d_filter_chain("look.cube", intensity),
+                Err("partial LUT intensity requires blend path".to_string()),
+                "intensity {intensity}"
+            );
+        }
+    }
+
+    #[test]
+    fn lut3d_filter_chain_blank_path_is_err() {
+        for path in ["", "   ", "\t"] {
+            assert_eq!(
+                lut3d_filter_chain(path, 1.0),
+                Err("LUT cube path must not be empty".to_string()),
+                "path {path:?}"
+            );
+        }
+        // Blank is checked before the intensity cases (documented
+        // precedence), so it is an Err even at identity intensity.
+        assert_eq!(
+            lut3d_filter_chain("", 0.0),
+            Err("LUT cube path must not be empty".to_string())
+        );
+    }
+
+    #[test]
+    fn lut3d_filter_chain_propagates_escaper_rejects() {
+        // Apostrophe: no working escape inside the quotes -- reject.
+        let err = lut3d_filter_chain(r"C:\Users\O'Brien\look.cube", 1.0)
+            .expect_err("apostrophe path must be rejected");
+        assert!(err.contains("single quote"), "{err}");
+
+        // Control character -- reject.
+        let err = lut3d_filter_chain("/tmp/cap\ntest/look.cube", 1.0)
+            .expect_err("control-char path must be rejected");
+        assert!(err.contains("control"), "{err}");
+
+        // Remote-protocol shape -- reject before the filter opens it.
+        let err = lut3d_filter_chain("https://example.com/look.cube", 1.0)
+            .expect_err("URL path must be rejected");
+        assert!(err.contains("://"), "{err}");
     }
 }

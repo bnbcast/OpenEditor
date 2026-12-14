@@ -2617,11 +2617,16 @@ impl EngineState {
         self.ring.flush_and_reposition(0, generation, 0.0, &self.shared);
     }
 
-    fn handle_decode_and_load(&mut self, ffmpeg: PathBuf, source: PathBuf) {
+    fn handle_decode_and_load(
+        &mut self,
+        ffmpeg: PathBuf,
+        source: PathBuf,
+        device_name: Option<String>,
+    ) {
         let cmd_tx = self.cmd_tx.clone();
         let spawned = std::thread::Builder::new()
             .name("openreel-preview-audio-decode".to_string())
-            .spawn(move || run_decode_worker(ffmpeg, source, cmd_tx));
+            .spawn(move || run_decode_worker(ffmpeg, source, cmd_tx, device_name));
         if let Err(error) = spawned {
             self.fail_load(format!("failed to start preview audio decode: {error}"));
         }
@@ -2652,13 +2657,17 @@ impl EngineState {
                 Cmd::Load {
                     wav_path,
                     owned_temp,
-                } => self.load_from_path(wav_path, owned_temp),
-                Cmd::LoadDecoded { source } => {
-                    self.load_from_path(source.wav_path, true)
-                }
-                Cmd::DecodeAndLoad { ffmpeg, source } => {
-                    self.handle_decode_and_load(ffmpeg, source)
-                }
+                    device_name,
+                } => self.load_from_path(wav_path, owned_temp, device_name),
+                Cmd::LoadDecoded {
+                    source,
+                    device_name,
+                } => self.load_from_path(source.wav_path, true, device_name),
+                Cmd::DecodeAndLoad {
+                    ffmpeg,
+                    source,
+                    device_name,
+                } => self.handle_decode_and_load(ffmpeg, source, device_name),
                 Cmd::DecodeFailed { message } => self.fail_load(message),
                 Cmd::Play { reply } => {
                     let result = self.handle_play();
@@ -2810,6 +2819,20 @@ impl AudioPreviewHandle {
     /// as `Loaded`; any failure as `EngineError` -- both via
     /// [`Self::drain_events`]. Never blocks the caller on the decode.
     pub fn load_source(&mut self, ffmpeg: &Path, source: &Path) {
+        self.load_source_with_device(ffmpeg, source, None);
+    }
+
+    /// Like [`Self::load_source`], but the preview stream is built
+    /// on the output device named by `device_name` (T2009;
+    /// `None`/blank = system default, unchanged). An unknown named
+    /// device surfaces as a `StreamError` event after `Loaded`;
+    /// the source stays loaded.
+    pub fn load_source_with_device(
+        &mut self,
+        ffmpeg: &Path,
+        source: &Path,
+        device_name: Option<&str>,
+    ) {
         if !self.ensure_engine_or_event() {
             return;
         }
@@ -2817,6 +2840,7 @@ impl AudioPreviewHandle {
             let _ = tx.send(Cmd::DecodeAndLoad {
                 ffmpeg: ffmpeg.to_path_buf(),
                 source: source.to_path_buf(),
+                device_name: device_name.map(|name| name.to_string()),
             });
         }
     }
@@ -2826,6 +2850,15 @@ impl AudioPreviewHandle {
     /// device work, so a missing/corrupt file is a deterministic
     /// `EngineError` event; success arrives as `Loaded`.
     pub fn load_wav(&mut self, path: impl AsRef<Path>) {
+        self.load_wav_with_device(path, None);
+    }
+
+    /// Like [`Self::load_wav`], but the preview stream is built on
+    /// the output device named by `device_name` (T2009; `None`/blank
+    /// = system default, unchanged). An unknown named device
+    /// surfaces as a `StreamError` event after `Loaded`; the source
+    /// stays loaded.
+    pub fn load_wav_with_device(&mut self, path: impl AsRef<Path>, device_name: Option<&str>) {
         if !self.ensure_engine_or_event() {
             return;
         }
@@ -2833,6 +2866,7 @@ impl AudioPreviewHandle {
             let _ = tx.send(Cmd::Load {
                 wav_path: path.as_ref().to_path_buf(),
                 owned_temp: false,
+                device_name: device_name.map(|name| name.to_string()),
             });
         }
     }
@@ -2841,11 +2875,23 @@ impl AudioPreviewHandle {
     /// sketch entry point). The source is treated as an owned temp:
     /// deleted on unload/replace/shutdown.
     pub fn load(&mut self, source: PreviewAudioSource) {
+        self.load_with_device(source, None);
+    }
+
+    /// Like [`Self::load`], but the preview stream is built on the
+    /// output device named by `device_name` (T2009; `None`/blank =
+    /// system default, unchanged). An unknown named device surfaces
+    /// as a `StreamError` event after `Loaded`; the source stays
+    /// loaded.
+    pub fn load_with_device(&mut self, source: PreviewAudioSource, device_name: Option<&str>) {
         if !self.ensure_engine_or_event() {
             return;
         }
         if let Some(tx) = self.cmd_tx.clone() {
-            let _ = tx.send(Cmd::LoadDecoded { source });
+            let _ = tx.send(Cmd::LoadDecoded {
+                source,
+                device_name: device_name.map(|name| name.to_string()),
+            });
         }
     }
 
@@ -3808,6 +3854,88 @@ mod tests {
             Ok(_device) => {}
             Err(_err) => {}
         }
+    }
+
+    // --- Named-device preview routing (T2009) --------------------------------
+
+    #[test]
+    fn resolve_preview_device_none_and_blank_mean_default() {
+        // None/blank -> Ok(None): no host is touched and the caller
+        // keeps the existing default-device probe unchanged.
+        for name in [None, Some(""), Some("   "), Some("\t\n")] {
+            match resolve_preview_device(name) {
+                Ok(None) => {}
+                Ok(Some(_)) => panic!("{name:?} must resolve to the default path (None)"),
+                Err(err) => panic!("{name:?} must not be an error, got {err}"),
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_preview_device_unknown_name_err_contains_name() {
+        // Host may have devices on CI, but this name is guaranteed to miss.
+        let unknown = "OpenReel T2009 device definitely not present 9f3k2";
+        match resolve_preview_device(Some(unknown)) {
+            Err(err) => assert!(err.contains(unknown), "err must contain name: {err}"),
+            Ok(_) => panic!("unknown device name must be Err"),
+        }
+        // The request is trimmed before lookup, so a padded unknown
+        // name is reported trimmed.
+        match resolve_preview_device(Some("  OpenReel T2009 missing 9f3k2  ")) {
+            Err(err) => {
+                assert!(err.contains("OpenReel T2009 missing 9f3k2"), "{err}");
+            }
+            Ok(_) => panic!("unknown padded device name must be Err"),
+        }
+    }
+
+    #[test]
+    fn handle_load_wav_unknown_device_emits_stream_error_after_loaded() {
+        // A valid WAV on an unknown named device: validation/reader
+        // succeed (`Loaded`, source stays loaded), then the engine's
+        // stream build fails through the existing `StreamError`
+        // reporting path -- deterministic with or without a host.
+        let path = std::env::temp_dir().join(format!(
+            "openreel-preview-audio-t2009-unknown-{}.wav",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        {
+            let spec = hound::WavSpec {
+                channels: 2,
+                sample_rate: 48_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let mut writer = hound::WavWriter::create(&path, spec).expect("write t2009 wav");
+            for _ in 0..480u32 {
+                writer.write_sample(0i16).expect("left sample");
+                writer.write_sample(0i16).expect("right sample");
+            }
+            writer.finalize().expect("finalize t2009 wav");
+        }
+
+        let unknown = "OpenReel T2009 device definitely not present 9f3k2";
+        let mut handle = AudioPreviewHandle::new();
+        handle.load_wav_with_device(&path, Some(unknown));
+        let events = collect_until(&mut handle, 3_000, |event| {
+            matches!(event, PreviewAudioEvent::StreamError(_))
+        });
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, PreviewAudioEvent::Loaded { .. })),
+            "Loaded expected before the device failure: {events:?}"
+        );
+        let message = events.iter().find_map(|event| match event {
+            PreviewAudioEvent::StreamError(message) => Some(message.clone()),
+            _ => None,
+        });
+        let message = message.expect("StreamError event drained");
+        assert!(message.contains(unknown), "{message}");
+        assert!(handle.is_loaded(), "source stays loaded on device failure");
+        drop(handle);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

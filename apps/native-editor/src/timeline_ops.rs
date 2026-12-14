@@ -1833,10 +1833,7 @@ pub fn shift_clips_after_index(
 /// module), so the placed clip starts gap-free at the furthest
 /// same-track end however the clips are stored. Always applies:
 /// there is no rejection case.
-pub fn append_clip_at_track_end(
-    clips: &mut Vec<TimelineClip>,
-    mut clip: TimelineClip,
-) -> f32 {
+pub fn append_clip_at_track_end(clips: &mut Vec<TimelineClip>, mut clip: TimelineClip) -> f32 {
     let track = clip.track;
     let mut max_end_sec = 0.0f64;
     for existing in clips.iter() {
@@ -1852,6 +1849,79 @@ pub fn append_clip_at_track_end(
     clip.start_sec = start_sec;
     clips.push(clip);
     start_sec
+}
+
+// ---------------------------------------------------------------------------
+// T2033: clips overlapping a half-open range on one track
+// ---------------------------------------------------------------------------
+//
+// The insert/overwrite edits above test overlap internally, but
+// there was no reusable read-only query for "which clips on this
+// track intersect this range", so a caller (delete-range,
+// ripple-region, selection-by-range) had to open-code the loop.
+// The two helpers below are that loop as a pure query; they
+// borrow `clips` immutably and never rewrite stored values.
+
+/// Indices into `clips` (in slice order, not temporal order)
+/// of every clip on `track` whose sanitized span positively
+/// overlaps the half-open range `[start_sec, end_sec)`:
+/// `max(clip_start, start_sec) < min(clip_end, end_sec)`,
+/// with the clip span from [`edit_clip_span_sec`] (a
+/// non-finite or negative stored start/duration counts as
+/// `0.0`, so such a clip can still match from its sanitized
+/// span, and a zero-duration clip never matches).
+///
+/// "Positively" is half-open: merely touching an edge is not
+/// an overlap, so a clip ending exactly at `start_sec` or
+/// starting exactly at `end_sec` is excluded. E.g. for
+/// `[2.0, 6.0)` clips spanning `1..3`, `3..4` and `5..8`
+/// match, while `0..2` and `6..8` do not.
+///
+/// Invalid bounds are **not** clamped or swapped: the result
+/// is empty when either bound is non-finite (`NaN`/±∞) or
+/// negative, when the bounds are swapped (`end_sec <
+/// start_sec`), or when the range is empty (`end_sec ==
+/// start_sec`).
+pub fn clips_overlapping_range(
+    clips: &[TimelineClip],
+    track: usize,
+    start_sec: f64,
+    end_sec: f64,
+) -> Vec<usize> {
+    if !start_sec.is_finite()
+        || !end_sec.is_finite()
+        || start_sec < 0.0
+        || end_sec < 0.0
+        || end_sec <= start_sec
+    {
+        return Vec::new();
+    }
+    let mut indices = Vec::new();
+    for (index, clip) in clips.iter().enumerate() {
+        if clip.track != track {
+            continue;
+        }
+        let (clip_start_sec, clip_end_sec) = edit_clip_span_sec(clip);
+        if clip_start_sec.max(start_sec) < clip_end_sec.min(end_sec) {
+            indices.push(index);
+        }
+    }
+    indices
+}
+
+/// Whether any clip on `track` positively overlaps the
+/// half-open range `[start_sec, end_sec)` (touching an edge
+/// does not count; invalid or swapped bounds match nothing —
+/// see [`clips_overlapping_range`]). Delegates to
+/// [`clips_overlapping_range`] and reports whether its result
+/// is non-empty.
+pub fn any_clip_overlapping(
+    clips: &[TimelineClip],
+    track: usize,
+    start_sec: f64,
+    end_sec: f64,
+) -> bool {
+    !clips_overlapping_range(clips, track, start_sec, end_sec).is_empty()
 }
 
 #[cfg(test)]
@@ -4245,10 +4315,7 @@ mod tests {
     fn append_clip_at_track_end_empty_vec_starts_at_zero() {
         let mut clips: Vec<TimelineClip> = Vec::new();
         // The incoming stored start (99.0) is ignored.
-        let placed = append_clip_at_track_end(
-            &mut clips,
-            labelled_clip(2, 99.0, 3.0, "new"),
-        );
+        let placed = append_clip_at_track_end(&mut clips, labelled_clip(2, 99.0, 3.0, "new"));
         approx(placed, 0.0);
         assert_eq!(clips.len(), 1);
         approx(clips[0].start_sec, 0.0);
@@ -4298,10 +4365,7 @@ mod tests {
             labelled_clip(0, 3.0, 1.0, "trailing-slice"),
             labelled_clip(1, 0.0, 50.0, "other-track"),
         ];
-        let placed = append_clip_at_track_end(
-            &mut clips,
-            labelled_clip(0, 123.0, 2.5, "new"),
-        );
+        let placed = append_clip_at_track_end(&mut clips, labelled_clip(0, 123.0, 2.5, "new"));
         approx(placed, 10.0);
         assert_eq!(clips.len(), 5);
         let new = find_labelled(&clips, "new");
@@ -4312,10 +4376,7 @@ mod tests {
         assert_eq!(clips[0].label, "furthest");
 
         // A second append follows gap-free after the first (12.5).
-        let placed = append_clip_at_track_end(
-            &mut clips,
-            labelled_clip(0, 0.0, 1.0, "next"),
-        );
+        let placed = append_clip_at_track_end(&mut clips, labelled_clip(0, 0.0, 1.0, "next"));
         approx(placed, 12.5);
         approx(find_labelled(&clips, "next").start_sec, 12.5);
     }
@@ -4330,12 +4391,131 @@ mod tests {
             labelled_clip(0, 20.0, 1.0, "bad-duration"),
         ];
         clips[1].duration_sec = f32::INFINITY;
-        let placed = append_clip_at_track_end(
-            &mut clips,
-            labelled_clip(0, 0.0, 1.0, "new"),
-        );
+        let placed = append_clip_at_track_end(&mut clips, labelled_clip(0, 0.0, 1.0, "new"));
         approx(placed, 20.0);
         assert!(clips[1].duration_sec.is_infinite());
         approx(find_labelled(&clips, "new").start_sec, 20.0);
+    }
+
+    // --- T2033: clips overlapping a range --------------------------------------
+
+    fn overlap_range_base() -> Vec<TimelineClip> {
+        // Slice order is deliberately not temporal order.
+        vec![
+            labelled_clip(0, 0.0, 2.0, "ends-at-start"), // 0..2
+            labelled_clip(0, 6.0, 2.0, "starts-at-end"), // 6..8
+            labelled_clip(0, 1.0, 2.0, "straddles-left"), // 1..3
+            labelled_clip(1, 2.0, 4.0, "other-track"), // track 1, 2..6
+            labelled_clip(0, 5.0, 3.0, "straddles-right"), // 5..8
+            labelled_clip(0, 3.0, 1.0, "inside"),       // 3..4
+            labelled_clip(0, 0.0, 10.0, "contains"),     // 0..10
+            labelled_clip(0, 0.0, 1.0, "before"),        // 0..1
+            labelled_clip(0, 8.0, 1.0, "after"),         // 8..9
+            labelled_clip(0, 4.0, 0.0, "zero-inside"),   // 4..4
+        ]
+    }
+
+    #[test]
+    fn clips_overlapping_range_positive_overlap_excludes_touching() {
+        let clips = overlap_range_base();
+        // [2, 6) on track 0: straddles-left, straddles-right,
+        // inside and contains positively overlap, reported in
+        // slice order. ends-at-start (ends at 2.0),
+        // starts-at-end (starts at 6.0), before/after
+        // (disjoint), zero-inside (empty span within the
+        // range) and the track-1 clip are excluded.
+        assert_eq!(
+            clips_overlapping_range(&clips, 0, 2.0, 6.0),
+            vec![2, 4, 5, 6]
+        );
+        assert!(any_clip_overlapping(&clips, 0, 2.0, 6.0));
+        // Another track only sees its own clip.
+        assert_eq!(clips_overlapping_range(&clips, 1, 2.0, 6.0), vec![3]);
+        assert!(any_clip_overlapping(&clips, 1, 5.9, 6.0));
+        // At [6, 8) the clip starting at 6.0 positively
+        // overlaps, along with straddles-right and contains.
+        assert_eq!(
+            clips_overlapping_range(&clips, 0, 6.0, 8.0),
+            vec![1, 4, 6]
+        );
+        // A range only touched on both sides matches nothing:
+        // left ends at 2.0 exactly, right starts at 4.0.
+        let touching = vec![
+            labelled_clip(0, 0.0, 2.0, "left"),
+            labelled_clip(0, 4.0, 2.0, "right"),
+        ];
+        assert_eq!(
+            clips_overlapping_range(&touching, 0, 2.0, 4.0),
+            Vec::<usize>::new()
+        );
+        assert!(!any_clip_overlapping(&touching, 0, 2.0, 4.0));
+        // Empty slice, a range past every clip, and an
+        // unknown track all match nothing.
+        let empty: Vec<TimelineClip> = Vec::new();
+        assert_eq!(
+            clips_overlapping_range(&empty, 0, 0.0, 10.0),
+            Vec::<usize>::new()
+        );
+        assert!(!any_clip_overlapping(&empty, 0, 0.0, 10.0));
+        assert_eq!(
+            clips_overlapping_range(&clips, 0, 100.0, 200.0),
+            Vec::<usize>::new()
+        );
+        assert!(!any_clip_overlapping(&clips, 99, 0.0, 100.0));
+    }
+
+    #[test]
+    fn clips_overlapping_range_invalid_swapped_bounds_are_empty() {
+        let clips = overlap_range_base();
+        // Non-finite, negative, swapped and empty bounds are
+        // invalid: empty / false, never clamped or swapped.
+        for (start_sec, end_sec) in [
+            (f64::NAN, 6.0),
+            (2.0, f64::NAN),
+            (f64::INFINITY, 6.0),
+            (2.0, f64::INFINITY),
+            (f64::NEG_INFINITY, 6.0),
+            (2.0, f64::NEG_INFINITY),
+            (-1.0, 6.0),
+            (2.0, -1.0),
+            (6.0, 2.0),
+            (2.0, 2.0),
+        ] {
+            assert_eq!(
+                clips_overlapping_range(&clips, 0, start_sec, end_sec),
+                Vec::<usize>::new(),
+                "bounds {start_sec}..{end_sec}"
+            );
+            assert!(
+                !any_clip_overlapping(&clips, 0, start_sec, end_sec),
+                "bounds {start_sec}..{end_sec}"
+            );
+        }
+    }
+
+    #[test]
+    fn clips_overlapping_range_sanitizes_spans_via_edit_clip_span_sec() {
+        // Stored spans sanitize via edit_clip_span_sec: a NaN
+        // start counts from 0.0 (0..3), a negative start
+        // counts from 0.0 (0..4), while a negative or infinite
+        // duration counts as 0.0 (empty span, never matches).
+        let mut clips = vec![
+            labelled_clip(0, 0.0, 3.0, "nan-start"),
+            labelled_clip(0, 2.5, 1.0, "neg-duration"),
+            labelled_clip(0, 2.5, 1.0, "inf-duration"),
+            labelled_clip(0, 0.0, 4.0, "neg-start"),
+        ];
+        clips[0].start_sec = f32::NAN;
+        clips[1].duration_sec = -1.0;
+        clips[2].duration_sec = f32::INFINITY;
+        clips[3].start_sec = -5.0;
+        assert_eq!(clips_overlapping_range(&clips, 0, 2.0, 4.0), vec![0, 3]);
+        assert!(any_clip_overlapping(&clips, 0, 2.0, 4.0));
+        // Still stored verbatim: the query sanitizes only for
+        // matching, via the shared helper.
+        assert!(clips[0].start_sec.is_nan());
+        approx(clips[1].duration_sec, -1.0);
+        assert!(clips[2].duration_sec.is_infinite());
+        approx(clips[3].start_sec, -5.0);
     }
 }

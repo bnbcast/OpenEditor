@@ -2506,6 +2506,80 @@ pub fn build_txt_from_model(
     )
 }
 
+/// One `[{mm:ss.s}] …` line for [`transcript_cues_to_txt`] /
+/// [`transcript_segment_to_txt`], without its trailing newline: the
+/// timestamp is `crate::preview::format_timecode(start_sec)`
+/// (`mm:ss.s`; minutes may exceed 59, and that helper sanitizes
+/// negative/non-finite input), the speaker segment (`{speaker}: `) is
+/// present only when `speaker` survives `sanitized_speaker_name`
+/// (trimmed; `\r`/`\n` flattened to spaces — so `None`, empty, and
+/// whitespace-only speakers are omitted entirely, never replaced with
+/// a fallback label), and the text is trimmed with every `\r`/`\n`
+/// replaced by a space (each character is replaced individually, so a
+/// `\r\n` pair yields two spaces, matching `sanitized_speaker_name`).
+/// Returns `None` when the text is blank after trimming. Pure.
+fn txt_line(start_sec: f64, speaker: Option<&str>, text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let text = trimmed.replace(['\r', '\n'], " ");
+    let stamp = crate::preview::format_timecode(start_sec);
+    match speaker.and_then(sanitized_speaker_name) {
+        Some(speaker) => Some(format!("[{stamp}] {speaker}: {text}")),
+        None => Some(format!("[{stamp}] {text}")),
+    }
+}
+
+/// Serialize `cues` as a plain-text transcript (T2022): one
+/// `[{mm:ss.s}] {speaker}: {text}` line per selectable cue (same
+/// selection/sort as [`build_srt`] via `selectable_cues` — blank text
+/// and cues whose sanitized end is not after their start are skipped),
+/// each line terminated by `\n`; an empty selection yields `""`. The
+/// `{speaker}: ` segment is omitted when the cue's speaker is `None`
+/// or blank after sanitizing (see `txt_line` for the timestamp format
+/// and the trimmed, CR/LF-flattened text rule). Unlike [`build_txt`]
+/// (optional whole-second `HH:MM:SS` timestamps/speakers, internal
+/// line breaks preserved), this builder always emits the one-decimal
+/// `mm:ss.s` timestamp, always emits a surviving speaker, and flattens
+/// the text onto a single line. The cue `text` is always used — never
+/// a `words` join — even for cues with measured `words`. Pure; writes
+/// no files.
+pub fn transcript_cues_to_txt(cues: &[TranscriptCueView]) -> String {
+    let mut out = String::new();
+    for cue in selectable_cues(cues) {
+        if let Some(line) = txt_line(cue.start_sec, cue.speaker.as_deref(), &cue.text) {
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Serialize backend `segments` as a plain-text transcript (T2022):
+/// the same `[{mm:ss.s}] {speaker}: {text}` lines as
+/// [`transcript_cues_to_txt`] (see `txt_line` for the timestamp,
+/// speaker-omission, and trimmed/CR-LF-flattened text rules), mapped
+/// directly from each segment's `start_sec`/`speaker`/`text` fields.
+/// Segments are emitted in slice order — no sorting, and `end_sec` is
+/// not consulted (the line carries only the start) — unlike
+/// [`segments_to_cues`], which sanitizes, drops, and sorts. Segments
+/// whose text is blank after trimming are skipped; an empty input (or
+/// all-blank text) yields `""`. Each line is terminated by `\n`.
+/// Pure; writes no files.
+pub fn transcript_segment_to_txt(segments: &[TranscriptSegment]) -> String {
+    let mut out = String::new();
+    for segment in segments {
+        if let Some(line) =
+            txt_line(segment.start_sec, segment.speaker.as_deref(), &segment.text)
+        {
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Transcription backend seam (T688): trait + honest not-wired backend
 // ---------------------------------------------------------------------------
@@ -3920,6 +3994,11 @@ pub fn render_transcript_panel(ui: &mut Ui, state: &mut TranscriptPanelState) ->
 /// `None`, a playhead in a gap between cues, or a non-finite playhead
 /// highlights nothing extra and clears `last_sync_cue`. Search/click
 /// highlighting is unchanged and composes with sync highlighting.
+///
+/// Selected-word ops (T1982): when a word is selected, a small row
+/// under the cue list edits its `words` vec via the T1730 ops
+/// (Apply/edit, Split word, Merge with next, Nudge earlier/later);
+/// with no selection (or a stale out-of-bounds one) no row renders.
 pub fn render_transcript_panel_with_playhead(
     ui: &mut Ui,
     state: &mut TranscriptPanelState,
@@ -4207,6 +4286,169 @@ pub fn render_transcript_panel_with_playhead(
                 });
             }
         });
+
+    // Selected-word ops (T1982): a small row under the cue list, shown
+    // only when a word is selected and still in bounds (the words above
+    // render per T1732 as `selectable_label`s; clicking one sets
+    // `selected_word`). It wires the T1730 word ops over the selected
+    // cue's `words` vec: Apply -> [`edit_word_text`] on the
+    // `word_edit_draft` bound to the TextEdit below, Split word ->
+    // [`split_word_at`] at the midpoint char count, Merge with next ->
+    // [`merge_word_with_next`], and the Nudge buttons -> [`retime_word`]
+    // shifted by -/+0.1s (the op clamps to the neighbour window).
+    // Disabled states mirror each op's preconditions cheaply from a
+    // snapshot taken before the TextEdit borrows the draft: Apply needs
+    // a non-blank draft, Split needs a mid-word char offset
+    // (`0 < midpoint < char_len`), Merge needs a next word, and a nudge
+    // needs its clamped span to keep `end > start` (the same
+    // sanitize/clamp arithmetic `retime_word` applies). The ops
+    // re-check every guard on click, so a stale snapshot can at worst
+    // no-op. A no-input frame only renders the row (the headless
+    // invariant): no button is clicked, so no op runs. Split/merge/
+    // nudge/edit all keep the selection valid at the same index (the
+    // first half / merged word / retimed word). Writing edits back to
+    // the model and refreshing the parent cue's `text` stay the
+    // caller's job (see the ops' section note).
+    if let Some((cue_index, word_index)) = state.selected_word {
+        // Owned snapshot (text, times, counts, neighbour window) so no
+        // reference into `cues` is held while the TextEdit mutably
+        // borrows `word_edit_draft` or an op mutably borrows the words.
+        let snapshot = state.cues.get(cue_index).and_then(|cue| {
+            cue.words.get(word_index).map(|word| {
+                (
+                    word.text.clone(),
+                    word.start_sec,
+                    word.end_sec,
+                    cue.words.len(),
+                    word.text.chars().count(),
+                    if word_index == 0 {
+                        0.0
+                    } else {
+                        sanitize_sec(cue.words[word_index - 1].end_sec)
+                    },
+                    if word_index + 1 >= cue.words.len() {
+                        f64::INFINITY
+                    } else {
+                        sanitize_sec(cue.words[word_index + 1].start_sec)
+                    },
+                )
+            })
+        });
+        if let Some((
+            selected_text,
+            word_start_sec,
+            word_end_sec,
+            word_count,
+            char_len,
+            lo_sec,
+            hi_sec,
+        )) = snapshot
+        {
+            let midpoint = char_len / 2;
+            let can_split = midpoint > 0 && midpoint < char_len;
+            let can_merge = word_index + 1 < word_count;
+            let can_nudge = |delta: f64| -> bool {
+                let new_start = word_start_sec + delta;
+                let new_end = word_end_sec + delta;
+                if !new_start.is_finite() || !new_end.is_finite() {
+                    return false;
+                }
+                sanitize_sec(new_start).max(lo_sec) < sanitize_sec(new_end).min(hi_sec)
+            };
+            let can_nudge_earlier = can_nudge(-0.1);
+            let can_nudge_later = can_nudge(0.1);
+            let mut apply_clicked = false;
+            let mut split_clicked = false;
+            let mut merge_clicked = false;
+            let mut earlier_clicked = false;
+            let mut later_clicked = false;
+            ui.horizontal(|ui| {
+                ui.label(format!("Selected word: {selected_text}"));
+                ui.label("Edit word:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.word_edit_draft)
+                        .hint_text("Edit word"),
+                );
+                // `edit_word_text` rejects blank-after-trim input, so
+                // Apply is disabled exactly while the draft is blank.
+                // Read after the TextEdit so a keystroke this frame
+                // enables it in the same frame.
+                let can_apply = !state.word_edit_draft.trim().is_empty();
+                if ui
+                    .add_enabled(can_apply, egui::Button::new("Apply"))
+                    .clicked()
+                {
+                    apply_clicked = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(can_split, egui::Button::new("Split word"))
+                    .clicked()
+                {
+                    split_clicked = true;
+                }
+                if ui
+                    .add_enabled(can_merge, egui::Button::new("Merge with next"))
+                    .clicked()
+                {
+                    merge_clicked = true;
+                }
+                if ui
+                    .add_enabled(can_nudge_earlier, egui::Button::new("Nudge word earlier"))
+                    .clicked()
+                {
+                    earlier_clicked = true;
+                }
+                if ui
+                    .add_enabled(can_nudge_later, egui::Button::new("Nudge word later"))
+                    .clicked()
+                {
+                    later_clicked = true;
+                }
+            });
+            // Apply the clicked op after the UI rows: each op re-checks
+            // its guards (`false` = untouched) and only the selected
+            // cue's words vec is touched. The draft is cloned first so
+            // its borrow never overlaps the words borrow.
+            if apply_clicked {
+                let draft = state.word_edit_draft.clone();
+                if let Some(cue) = state.cues.get_mut(cue_index) {
+                    let _ = edit_word_text(&mut cue.words, word_index, &draft);
+                }
+            }
+            if split_clicked {
+                if let Some(cue) = state.cues.get_mut(cue_index) {
+                    let _ = split_word_at(&mut cue.words, word_index, midpoint);
+                }
+            }
+            if merge_clicked {
+                if let Some(cue) = state.cues.get_mut(cue_index) {
+                    let _ = merge_word_with_next(&mut cue.words, word_index);
+                }
+            }
+            if earlier_clicked {
+                if let Some(cue) = state.cues.get_mut(cue_index) {
+                    let _ = retime_word(
+                        &mut cue.words,
+                        word_index,
+                        word_start_sec - 0.1,
+                        word_end_sec - 0.1,
+                    );
+                }
+            }
+            if later_clicked {
+                if let Some(cue) = state.cues.get_mut(cue_index) {
+                    let _ = retime_word(
+                        &mut cue.words,
+                        word_index,
+                        word_start_sec + 0.1,
+                        word_end_sec + 0.1,
+                    );
+                }
+            }
+        }
+    }
 
     if let Some((cue_index, word_index)) = pending_click {
         state.click_word(cue_index, word_index)
@@ -6104,6 +6346,119 @@ mod tests {
         assert_eq!(state.build_txt(false, false), "First\nSecond\n");
     }
 
+    // -- T2022: transcript_cues_to_txt / transcript_segment_to_txt -------------------
+
+    #[test]
+    fn transcript_cues_to_txt_golden_sorted_speaker_and_timestamp_format() {
+        // Intentionally unsorted input: selectable_cues sorts by start.
+        // `3661.0` pins preview::format_timecode's mm:ss.s shape with
+        // minutes past 59 ("61:01.0"), unlike build_txt's HH:MM:SS.
+        let cues = vec![
+            TranscriptCueView::new(
+                "b",
+                3661.0,
+                3663.0,
+                "World",
+                Some("Bob".to_string()),
+                vec![],
+            ),
+            TranscriptCueView::new(
+                "c",
+                2.0,
+                4.0,
+                "No speaker",
+                None,
+                vec![],
+            ),
+            TranscriptCueView::new(
+                "a",
+                0.5,
+                1.5,
+                "Hello",
+                Some("Ada".to_string()),
+                vec![],
+            ),
+        ];
+        assert_eq!(
+            transcript_cues_to_txt(&cues),
+            "[00:00.5] Ada: Hello\n[00:02.0] No speaker\n[61:01.0] Bob: World\n"
+        );
+        assert_eq!(transcript_cues_to_txt(&[]), "");
+    }
+
+    #[test]
+    fn transcript_cues_to_txt_speaker_omission_trim_and_cr_lf_flattening() {
+        let one = |speaker: Option<&str>, text: &str| {
+            vec![TranscriptCueView::new(
+                "a",
+                0.0,
+                1.0,
+                text,
+                speaker.map(str::to_string),
+                vec![],
+            )]
+        };
+        // Text trimmed; no speaker segment for None.
+        assert_eq!(
+            transcript_cues_to_txt(&one(None, "  hello  ")),
+            "[00:00.0] hello\n"
+        );
+        // Blank-after-sanitizing speaker: omitted, never a fallback label.
+        assert_eq!(
+            transcript_cues_to_txt(&one(Some(" \n\r\n "), "hello")),
+            "[00:00.0] hello\n"
+        );
+        // Speaker through sanitized_speaker_name: trimmed, each CR/LF
+        // flattened to a space (two newlines -> two spaces).
+        assert_eq!(
+            transcript_cues_to_txt(&one(Some(" Ada\n\nBob "), "hello")),
+            "[00:00.0] Ada  Bob: hello\n"
+        );
+        // Text: trimmed, every CR/LF flattened to a space (\r\n -> two
+        // spaces, lone \n -> one), so the payload stays on one line.
+        assert_eq!(
+            transcript_cues_to_txt(&one(Some("Ada"), "  hello\r\nworld\nagain  ")),
+            "[00:00.0] Ada: hello  world again\n"
+        );
+        // Blank text is not selectable.
+        assert_eq!(transcript_cues_to_txt(&one(Some("Ada"), "   ")), "");
+        // Degenerate span (end not after start) is not selectable.
+        let degenerate = vec![TranscriptCueView::new("x", 3.0, 3.0, "nope", None, vec![])];
+        assert_eq!(transcript_cues_to_txt(&degenerate), "");
+        // Cue text is the payload, never a words join.
+        let word_timed = vec![TranscriptCueView::new(
+            "a",
+            0.0,
+            2.0,
+            "cue text",
+            None,
+            vec![
+                TranscriptWordView::new("wrong", 0.0, 1.0),
+                TranscriptWordView::new("join", 1.0, 2.0),
+            ],
+        )];
+        assert_eq!(transcript_cues_to_txt(&word_timed), "[00:00.0] cue text\n");
+    }
+
+    #[test]
+    fn transcript_segment_to_txt_golden_direct_mapping_preserves_order() {
+        // Direct field mapping in slice order: deliberately unsorted,
+        // and emitted as given (no segments_to_cues sort/drop).
+        let segments = vec![
+            segment(2.0, 4.0, "World", None),
+            segment(0.5, 1.5, "  Hello\nthere  ", Some(" Ada ")),
+            segment(3.0, 4.0, "   ", Some("Bob")),
+            segment(3661.0, 3662.0, "Later", Some("  ")),
+        ];
+        // Blank text skipped; blank speaker omitted; speaker padded
+        // name sanitized; text trimmed and newline flattened.
+        assert_eq!(
+            transcript_segment_to_txt(&segments),
+            "[00:02.0] World\n[00:00.5] Ada: Hello there\n[61:01.0] Later\n"
+        );
+        assert_eq!(transcript_segment_to_txt(&[]), "");
+    }
+
     // -- builders from the model + state ------------------------------------------
 
     #[test]
@@ -7039,6 +7394,81 @@ mod tests {
         });
         assert_eq!(seek, None, "no click in a headless pass");
         assert_eq!(state.last_sync_cue, None);
+        assert_eq!(state.cues, cues_before);
+    }
+
+    #[test]
+    fn render_transcript_panel_selected_word_row_headless_smoke() {
+        // T1982 render smoke (logical): the headless harness cannot
+        // assert pixels or simulate clicks, so it pins the state
+        // contract the selected-word row keys off, for both the
+        // selected and unselected cases, plus the no-click invariant:
+        // - present: `click_word` selects the fixture's last word of
+        //   cue 0 and seeds `word_edit_draft` from it; a headless
+        //   render (row's TextEdit + buttons drawn, none clicked)
+        //   returns no seek and mutates neither cues, selection, nor
+        //   draft — the T1730 ops run only on click, and are
+        //   unit-tested separately (`edit_word_text_*` etc.).
+        // - absent: no selection (fresh `new`/`Default`/`from_model`
+        //   draft is empty) renders with no row and nothing changes.
+        // - stale: an out-of-bounds `selected_word` renders no row
+        //   (the snapshot misses) and mutates nothing.
+        let ctx = egui::Context::default();
+
+        // Present: selected word (last in its cue, so Merge is the
+        // disabled-at-the-render path) + seeded draft survive a render.
+        let mut state = TranscriptPanelState::new(search_fixture());
+        assert_eq!(state.click_word(0, 1), Some(1.0));
+        assert_eq!(state.selected_word, Some((0, 1)));
+        assert_eq!(state.word_edit_draft, "World");
+        assert_eq!(
+            state.selected_word_view().map(|word| word.text.as_str()),
+            Some("World")
+        );
+        let cues_before = state.cues.clone();
+        let mut seek = Some(0.0);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                seek = render_transcript_panel(ui, &mut state);
+            });
+        });
+        assert_eq!(seek, None, "no click in a headless pass");
+        assert_eq!(state.selected_word, Some((0, 1)));
+        assert_eq!(
+            state.word_edit_draft, "World",
+            "render must not rewrite the draft"
+        );
+        assert_eq!(state.cues, cues_before, "no button clicked, no op runs");
+
+        // Absent: no selection, empty draft in every constructor.
+        let mut state = TranscriptPanelState::new(search_fixture());
+        assert_eq!(state.selected_word, None);
+        assert!(state.word_edit_draft.is_empty());
+        assert!(TranscriptPanelState::default().word_edit_draft.is_empty());
+        assert!(TranscriptPanelState::from_model(&[]).word_edit_draft.is_empty());
+        let cues_before = state.cues.clone();
+        seek = Some(0.0);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                seek = render_transcript_panel(ui, &mut state);
+            });
+        });
+        assert_eq!(seek, None, "no click in a headless pass");
+        assert_eq!(state.selected_word, None);
+        assert!(state.word_edit_draft.is_empty());
+        assert_eq!(state.cues, cues_before);
+
+        // Stale selection: row snapshot misses, render is a no-op.
+        let mut state = TranscriptPanelState::new(search_fixture());
+        state.selected_word = Some((99, 0));
+        let cues_before = state.cues.clone();
+        seek = Some(0.0);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                seek = render_transcript_panel(ui, &mut state);
+            });
+        });
+        assert_eq!(seek, None, "no click in a headless pass");
         assert_eq!(state.cues, cues_before);
     }
 

@@ -73,7 +73,10 @@
 //! Future-compositing pure builders (no wiring in this change):
 //! [`concat_filter_complex`] and [`audio_mixdown_filter_complex`] build
 //! exact `-filter_complex` strings, and [`build_mixdown_args`] builds the
-//! standalone WAV-mixdown argv on top of the latter. [`ExportClipSpec`],
+//! standalone WAV-mixdown argv on top of the latter. [`XfadeJoin`] /
+//! [`xfade_join_filter`] (T2024) build the single two-stream `xfade`
+//! join fragment, validating the transition name against the same
+//! allowlist as `crate::transitions`. [`ExportClipSpec`],
 //! [`concat_video_filter_complex`] and [`build_concat_export_args`] add
 //! the P0 cuts-only video-only concat shape on top of those.
 //! [`export_specs_from_project`] (Phase 0) snapshots a typed
@@ -1979,6 +1982,147 @@ pub fn concat_video_filter_complex(inputs: usize) -> Option<String> {
 /// [`format_frame_rate`]'s formatting rule.
 fn format_concat_sec(sec: f64) -> String {
     format_frame_rate(sec)
+}
+
+/// One two-stream ffmpeg `xfade` join (T2024): the transition at the cut
+/// between a left stream and a right stream, as consumed by
+/// [`xfade_join_filter`].
+///
+/// Unlike `crate::transitions::XfadeStep` (whose `kind` is a
+/// `TransitionKind` enum resolved to an ffmpeg name by
+/// `crate::transitions::xfade_transition_name`), `transition` here is
+/// the already-resolved ffmpeg `xfade` name; [`xfade_join_filter`]
+/// validates it against the same allowlist (see
+/// `XFADE_JOIN_TRANSITIONS`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct XfadeJoin {
+    /// Cumulative timeline position, in seconds, at which this
+    /// transition starts within the joined stream (finite, `>= 0`;
+    /// `-0.0` is a valid zero). The caller computes it; this value is
+    /// emitted verbatim, never clamped.
+    pub offset_sec: f64,
+    /// Transition duration in seconds (finite, `> 0`). Emitted
+    /// verbatim: there is no per-kind clamp here, because the ffmpeg
+    /// name carries no [`crate::transitions::TransitionKind`] to clamp
+    /// against -- an invalid duration is rejected instead.
+    pub duration_sec: f64,
+    /// ffmpeg `xfade` transition name (e.g. `"fade"`, `"wipeleft"`);
+    /// must be in `XFADE_JOIN_TRANSITIONS` or [`xfade_join_filter`]
+    /// rejects it by name.
+    pub transition: String,
+}
+
+/// ffmpeg `xfade` transition names accepted by [`xfade_join_filter`],
+/// mirroring exactly -- in the same order -- the values of
+/// `crate::transitions::XFADE_TRANSITIONS` (the names
+/// `crate::transitions::build_xfade_args` /
+/// `crate::transitions::build_xfade_chain_filter` can emit). Model
+/// kind names that are not ffmpeg `xfade` names (`"wipe"`, `"slide"`,
+/// `"crossfade"`, `"zoom"`, ...) and ffmpeg names outside that table
+/// (`"glitch"`, ...) are deliberately NOT accepted.
+const XFADE_JOIN_TRANSITIONS: [&str; 10] = [
+    "fade",
+    "fadeblack",
+    "fadewhite",
+    "wipeleft",
+    "slideleft",
+    "zoomin",
+    "circleopen",
+    "radial",
+    "pixelize",
+    "dissolve",
+];
+
+/// Normalise one stream label for [`xfade_join_filter`]: a single
+/// surrounding `[...]` pair is stripped (so `"0:v"` and `"[0:v]"` are
+/// equivalent), then the result must be non-empty and free of ffmpeg
+/// filtergraph-structure characters.
+fn xfade_join_label(name: &str, label: &str) -> Result<String, String> {
+    let label = label
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(label);
+    if label.is_empty()
+        || label
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '[' | ']' | ';' | ','))
+    {
+        return Err(format!(
+            "xfade_join_filter: {name} must be a non-empty label containing no \
+             '[', ']', ';', ',' or whitespace, got {label:?}"
+        ));
+    }
+    Ok(label.to_string())
+}
+
+/// Build the single-join ffmpeg `xfade` filter fragment (T2024) that
+/// joins a left stream to a right stream, e.g. for
+/// `left_label = "0:v"`, `right_label = "1:v"`, `out_label = "v"`:
+///
+/// `"[0:v][1:v]xfade=transition=fade:duration=1:offset=4.5[v]"`.
+///
+/// Labels may be passed bare (`"0:v"`) or bracketed (`"[0:v]"`); a
+/// single surrounding `[...]` pair is stripped either way. Numbers go
+/// through this module's existing seconds formatter
+/// ([`format_concat_sec`], i.e. [`format_frame_rate`]: whole seconds
+/// bare, other values in shortest round-trip form). This is the
+/// two-stream sibling of
+/// `crate::transitions::build_xfade_chain_filter` for a caller that
+/// already holds an ffmpeg transition *name* rather than a
+/// `TransitionKind`; chaining beyond two streams stays with the
+/// caller (or that builder).
+///
+/// Pure: `join` is only read, and nothing is clamped. Validation
+/// (every failure is an `Err` naming the offending field/value):
+///
+/// - `join.transition` not in `XFADE_JOIN_TRANSITIONS` -- the exact
+///   allowlist of `crate::transitions::XFADE_TRANSITIONS`, see that
+///   const's docs. Rejected by name, never coerced to a substitute;
+/// - `join.offset_sec` negative or non-finite (`-0.0` is a valid
+///   zero and renders as `0`);
+/// - `join.duration_sec` non-finite or `<= 0.0`;
+/// - any label empty (after stripping one `[...]` pair) or
+///   containing whitespace, `[`, `]`, `;` or `,`.
+///
+/// The caller owns the graph around the fragment: the two input
+/// streams must already be padded/scaled to a common size/framerate
+/// for `xfade`, and `out_label` is the label to consume downstream.
+pub fn xfade_join_filter(
+    join: &XfadeJoin,
+    left_label: &str,
+    right_label: &str,
+    out_label: &str,
+) -> Result<String, String> {
+    if !XFADE_JOIN_TRANSITIONS.contains(&join.transition.as_str()) {
+        return Err(format!(
+            "xfade_join_filter: unsupported transition {:?}; allowed transitions are: {}",
+            join.transition,
+            XFADE_JOIN_TRANSITIONS.join(", ")
+        ));
+    }
+    if !join.offset_sec.is_finite() || join.offset_sec < 0.0 {
+        return Err(format!(
+            "xfade_join_filter: offset_sec must be finite and >= 0, got {} \
+             for transition {:?}",
+            join.offset_sec, join.transition
+        ));
+    }
+    if !join.duration_sec.is_finite() || join.duration_sec <= 0.0 {
+        return Err(format!(
+            "xfade_join_filter: duration_sec must be finite and > 0, got {} \
+             for transition {:?}",
+            join.duration_sec, join.transition
+        ));
+    }
+    let left_label = xfade_join_label("left_label", left_label)?;
+    let right_label = xfade_join_label("right_label", right_label)?;
+    let out_label = xfade_join_label("out_label", out_label)?;
+    Ok(format!(
+        "[{left_label}][{right_label}]xfade=transition={}:duration={}:offset={}[{out_label}]",
+        join.transition,
+        format_concat_sec(join.duration_sec),
+        format_concat_sec(join.offset_sec)
+    ))
 }
 
 /// Build the ffmpeg argv (without the program name) for a P0 cuts-only
@@ -7342,6 +7486,141 @@ mod tests {
                 smart_render_eligible(&settings(), &[(probe_width, probe_height)]),
                 "{probe_width}x{probe_height}"
             );
+        }
+    }
+
+    // --- two-stream xfade join (T2024) -------------------------------------
+
+    #[test]
+    fn xfade_join_filter_exact_string() {
+        let join = XfadeJoin {
+            offset_sec: 4.5,
+            duration_sec: 1.0,
+            transition: "fade".to_string(),
+        };
+        assert_eq!(
+            xfade_join_filter(&join, "0:v", "1:v", "v"),
+            Ok("[0:v][1:v]xfade=transition=fade:duration=1:offset=4.5[v]".to_string())
+        );
+        // Bare named labels land inside the brackets verbatim.
+        assert_eq!(
+            xfade_join_filter(&join, "a", "b", "out"),
+            Ok("[a][b]xfade=transition=fade:duration=1:offset=4.5[out]".to_string())
+        );
+        // Bracketed labels are normalised to the same graph.
+        assert_eq!(
+            xfade_join_filter(&join, "[0:v]", "[1:v]", "[v]"),
+            Ok("[0:v][1:v]xfade=transition=fade:duration=1:offset=4.5[v]".to_string())
+        );
+        // `-0.0` is a valid zero offset and renders as `0` via the
+        // existing seconds formatter.
+        let zero = XfadeJoin {
+            offset_sec: -0.0,
+            duration_sec: 0.75,
+            transition: "wipeleft".to_string(),
+        };
+        assert_eq!(
+            xfade_join_filter(&zero, "0:v", "1:v", "v"),
+            Ok("[0:v][1:v]xfade=transition=wipeleft:duration=0.75:offset=0[v]".to_string())
+        );
+    }
+
+    #[test]
+    fn xfade_join_filter_allowlist_mirrors_transitions_table() {
+        // The accepted set is exactly the `XFADE_TRANSITIONS` values
+        // in `crate::transitions`, in the same order -- not a subset
+        // or superset invented here.
+        let mirrored: Vec<&str> = crate::transitions::XFADE_TRANSITIONS
+            .iter()
+            .map(|(_, name)| *name)
+            .collect();
+        assert_eq!(mirrored.len(), 10);
+        assert_eq!(
+            XFADE_JOIN_TRANSITIONS.as_slice(),
+            mirrored.as_slice(),
+            "xfade_join_filter allowlist must mirror transitions.rs"
+        );
+
+        for name in mirrored {
+            let join = XfadeJoin {
+                offset_sec: 2.0,
+                duration_sec: 1.0,
+                transition: name.to_string(),
+            };
+            let out = xfade_join_filter(&join, "0:v", "1:v", "v")
+                .unwrap_or_else(|err| panic!("{name} must be accepted: {err}"));
+            assert_eq!(
+                out,
+                format!("[0:v][1:v]xfade=transition={name}:duration=1:offset=2[v]")
+            );
+        }
+    }
+
+    #[test]
+    fn xfade_join_filter_rejects_unsupported_transition() {
+        // Model kind names, kinds with no direct `xfade` equivalent,
+        // other ffmpeg names, wrong case, and padded/empty names are
+        // all outside the mirrored allowlist.
+        for bad in [
+            "glitch",
+            "push",
+            "crossfade",
+            "wipe",
+            "slide",
+            "zoom",
+            "Fade",
+            "FADE",
+            "fade ",
+            " fade",
+            "",
+        ] {
+            let join = XfadeJoin {
+                offset_sec: 0.0,
+                duration_sec: 1.0,
+                transition: bad.to_string(),
+            };
+            let err = xfade_join_filter(&join, "0:v", "1:v", "v")
+                .expect_err("unsupported transition must be rejected");
+            assert!(err.contains("transition"), "{err}");
+            if !bad.is_empty() {
+                assert!(err.contains(bad), "{err}");
+            }
+        }
+    }
+
+    #[test]
+    fn xfade_join_filter_rejects_bad_numbers_and_labels() {
+        let ok = |offset_sec: f64, duration_sec: f64| XfadeJoin {
+            offset_sec,
+            duration_sec,
+            transition: "fade".to_string(),
+        };
+
+        for bad_offset in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let err = xfade_join_filter(&ok(bad_offset, 1.0), "0:v", "1:v", "v")
+                .expect_err("bad offset must be rejected");
+            assert!(err.contains("offset_sec"), "{err}");
+        }
+        for bad_duration in [0.0, -0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let err = xfade_join_filter(&ok(0.0, bad_duration), "0:v", "1:v", "v")
+                .expect_err("bad duration must be rejected");
+            assert!(err.contains("duration_sec"), "{err}");
+        }
+
+        let join = ok(0.0, 1.0);
+        for (left, right, out, field) in [
+            ("", "1:v", "v", "left_label"),
+            ("0:v", "", "v", "right_label"),
+            ("0:v", "1:v", "", "out_label"),
+            ("[]", "1:v", "v", "left_label"),
+            ("a;b", "1:v", "v", "left_label"),
+            ("0:v", "a b", "v", "right_label"),
+            ("0:v", "1:v", "[v", "out_label"),
+            ("0:v", "1:v", "v]x", "out_label"),
+        ] {
+            let err = xfade_join_filter(&join, left, right, out)
+                .expect_err("bad label must be rejected");
+            assert!(err.contains(field), "{err}");
         }
     }
 

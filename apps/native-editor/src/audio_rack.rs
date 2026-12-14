@@ -661,6 +661,47 @@ pub fn rack_is_bypassed(rack: &AudioRackView) -> bool {
     rack_enabled_effect_count(rack) == 0
 }
 
+/// First effect in `rack` whose stored [`AudioRackEffectView::kind`]
+/// equals `kind`, or `None` if there is no such effect. Pure.
+///
+/// The query `kind` is trimmed of surrounding whitespace first; a
+/// blank query (empty or whitespace-only after trimming) yields
+/// `None` without matching — not even an effect whose stored `kind`
+/// is blank. Comparison against the stored `kind` is otherwise
+/// exact (case-sensitive, stored raw wire string verbatim — trimming
+/// the query does not make it case-insensitive, and untrimmed stored
+/// whitespace does not match). Because `kind` is the raw open-union
+/// string, unknown kinds preserved verbatim (e.g. `"futureFx"`, for
+/// which [`AudioRackEffectView::known_kind`] is `None`) are findable
+/// by their exact string, like known ones. Duplicate kinds are not
+/// rejected: the first match in rack (signal-chain) order wins, as
+/// documented here and in [`rack_effect_index_by_kind`], which this
+/// delegates to so the two helpers cannot disagree.
+pub fn rack_effect_by_kind<'a>(
+    rack: &'a AudioRackView,
+    kind: &str,
+) -> Option<&'a AudioRackEffectView> {
+    let index = rack_effect_index_by_kind(rack, kind)?;
+    Some(&rack.effects[index])
+}
+
+/// Index of the first effect in `rack` whose stored
+/// [`AudioRackEffectView::kind`] equals `kind`, or `None` if there
+/// is no such effect. Pure.
+///
+/// Same rule as [`rack_effect_by_kind`]: the query `kind` is trimmed,
+/// a blank query yields `None`, comparison against the stored raw
+/// `kind` string is otherwise exact (case-sensitive, stored value
+/// verbatim, unknown kinds included), and the first match in rack
+/// order wins when a kind appears more than once.
+pub fn rack_effect_index_by_kind(rack: &AudioRackView, kind: &str) -> Option<usize> {
+    let kind = kind.trim();
+    if kind.is_empty() {
+        return None;
+    }
+    rack.effects.iter().position(|effect| effect.kind == kind)
+}
+
 /// Drop every param entry whose value is not a finite number, in
 /// place: for each effect in `rack`, retain only the `params`
 /// entries with finite numeric values (integers/floats kept exactly
@@ -1685,6 +1726,107 @@ mod tests {
         assert_eq!(rack_effect_count(&all_enabled), 2);
         assert_eq!(rack_enabled_effect_count(&all_enabled), 2);
         assert!(!rack_is_bypassed(&all_enabled));
+    }
+
+    // --- lookup by kind ------------------------------------------------------
+
+    #[test]
+    fn rack_effect_by_kind_and_index_find_first_trimmed_match() {
+        // model_rack fixture (T1948): fx-eq ("eq", enabled) at 0,
+        // fx-comp ("compressor", bypassed) at 1.
+        let view = AudioRackView::from_model(&model_rack());
+        assert_eq!(rack_effect_index_by_kind(&view, "eq"), Some(0));
+        assert_eq!(rack_effect_by_kind(&view, "eq"), Some(&view.effects[0]));
+        assert_eq!(rack_effect_index_by_kind(&view, "compressor"), Some(1));
+        assert_eq!(
+            rack_effect_by_kind(&view, "compressor"),
+            Some(&view.effects[1])
+        );
+
+        // The query is trimmed before comparison.
+        assert_eq!(rack_effect_index_by_kind(&view, "  eq\t"), Some(0));
+        assert_eq!(
+            rack_effect_by_kind(&view, "\ncompressor "),
+            Some(&view.effects[1])
+        );
+
+        // The returned reference is the actual slot (here the
+        // bypassed compressor), and the two helpers agree.
+        let found = rack_effect_by_kind(&view, "compressor").expect("compressor present");
+        assert!(std::ptr::eq(found, &view.effects[1]));
+        assert_eq!(found.id, "fx-comp");
+        assert!(found.is_bypassed(), "enabled state is irrelevant to lookup");
+        assert_eq!(
+            rack_effect_index_by_kind(&view, "compressor"),
+            Some(view.effects.iter().position(|e| std::ptr::eq(e, found)).unwrap())
+        );
+
+        // Duplicates resolve to the first slot in rack order; an
+        // unknown kind stored verbatim in the raw `kind: String` is
+        // findable by its exact string.
+        let dup = AudioRackView {
+            effects: vec![
+                AudioRackEffectView::new("fx-eq-1", "eq", true, BTreeMap::new()),
+                AudioRackEffectView::new("fx-vol", "gain", true, BTreeMap::new()),
+                AudioRackEffectView::new("fx-eq-2", "eq", false, BTreeMap::new()),
+                AudioRackEffectView::new("fx-future", "futureFx", true, BTreeMap::new()),
+            ],
+            volume: Some(1.25),
+            pan: Some(-0.5),
+        };
+        assert_eq!(rack_effect_index_by_kind(&dup, "eq"), Some(0), "first match wins");
+        let first_eq = rack_effect_by_kind(&dup, "eq").expect("eq present");
+        assert!(std::ptr::eq(first_eq, &dup.effects[0]), "not the second eq");
+        assert_eq!(first_eq.id, "fx-eq-1");
+        assert_eq!(rack_effect_index_by_kind(&dup, "gain"), Some(1));
+        assert_eq!(rack_effect_index_by_kind(&dup, "futureFx"), Some(3));
+        assert_eq!(
+            rack_effect_by_kind(&dup, "futureFx"),
+            Some(&dup.effects[3])
+        );
+    }
+
+    #[test]
+    fn rack_effect_by_kind_and_index_blank_and_missing_are_none() {
+        // Blank-kind slots are present to prove a blank query matches
+        // nothing — not even them.
+        let rack = AudioRackView {
+            effects: vec![
+                AudioRackEffectView::new("fx-blank", "", true, BTreeMap::new()),
+                AudioRackEffectView::new("fx-spaces", "   ", true, BTreeMap::new()),
+                AudioRackEffectView::new("fx-eq", "eq", true, BTreeMap::new()),
+            ],
+            volume: None,
+            pan: None,
+        };
+        for blank in ["", "   ", "\t\n"] {
+            assert_eq!(
+                rack_effect_by_kind(&rack, blank),
+                None,
+                "query {blank:?}"
+            );
+            assert_eq!(
+                rack_effect_index_by_kind(&rack, blank),
+                None,
+                "query {blank:?}"
+            );
+        }
+        // ...while a non-blank query still finds the real effect past
+        // the blank-kind entries.
+        assert_eq!(rack_effect_index_by_kind(&rack, "eq"), Some(2));
+        assert_eq!(rack_effect_by_kind(&rack, " eq "), Some(&rack.effects[2]));
+
+        // Missing kinds, case mismatches (comparison is exact after
+        // trimming the query; stored values are verbatim), and empty
+        // racks are all `None`.
+        let view = AudioRackView::from_model(&model_rack());
+        assert_eq!(rack_effect_by_kind(&view, "reverb"), None);
+        assert_eq!(rack_effect_index_by_kind(&view, "reverb"), None);
+        assert_eq!(rack_effect_by_kind(&view, "EQ"), None, "case-sensitive");
+        assert_eq!(rack_effect_index_by_kind(&view, "EQ"), None, "case-sensitive");
+        assert_eq!(rack_effect_by_kind(&view, "Eq"), None, "case-sensitive");
+        assert_eq!(rack_effect_index_by_kind(&AudioRackView::default(), "eq"), None);
+        assert_eq!(rack_effect_by_kind(&AudioRackView::default(), "eq"), None);
     }
 
     // --- rack param sanitization -------------------------------------------

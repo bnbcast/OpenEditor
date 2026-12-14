@@ -75,6 +75,16 @@
 //! generated for another project is never returned for the wrong
 //! project. [`share_link_matches_project`] is its boolean delegate.
 //!
+//! Project-filtered history views (T2028):
+//! [`share_history_for_project`] returns references to the
+//! [`ShareState::history`] entries whose
+//! [`ShareHistoryEntry::project_id`] exactly matches the trimmed
+//! query (a blank query yields no entries), in stored order, and
+//! [`share_history_project_ids`] lists the distinct project ids in
+//! the history in first-appearance order. Both are pure read-only
+//! projections; neither dedupes entries by link nor mutates state
+//! (see [`dedupe_share_history`] for that cleanup).
+//!
 //! Expiry preset picker (T1822): [`EXPIRY_PRESET_OPTIONS`] pins the
 //! panel's selectable next-upload lifetimes in hours -- the same
 //! units as the `expires_hours` field of [`ShareUploadRequest`]
@@ -1064,6 +1074,57 @@ pub fn share_history_urls(state: &ShareState) -> Vec<String> {
         .iter()
         .map(|entry| entry.link.clone())
         .collect()
+}
+
+/// History entries for one project (T2028): references to the
+/// [`ShareState::history`] entries whose
+/// [`ShareHistoryEntry::project_id`] exactly matches `project_id`,
+/// in stored history order (most recent first for histories built
+/// via [`ShareState::record_history`]).
+///
+/// The query is trimmed of surrounding whitespace first, and a
+/// blank query (`""` or whitespace-only) yields an empty vec --
+/// even if an entry's `project_id` is itself blank -- so a blank
+/// query never matches anything. Matching against the entries is
+/// otherwise exact: case-sensitive, with no trimming or
+/// normalization of the stored `project_id`s, so `"Proj1"`,
+/// `"proj1 "`, and `"/proj1"` do not match a `"proj1"` query (and
+/// vice versa). No link deduping or blank-link filtering is done
+/// here; call [`dedupe_share_history`] first for a cleaned-up
+/// history. Never mutates state.
+pub fn share_history_for_project<'a>(
+    state: &'a ShareState,
+    project_id: &str,
+) -> Vec<&'a ShareHistoryEntry> {
+    let project_id = project_id.trim();
+    if project_id.is_empty() {
+        return Vec::new();
+    }
+    state
+        .history
+        .iter()
+        .filter(|entry| entry.project_id == project_id)
+        .collect()
+}
+
+/// Distinct project ids in [`ShareState::history`] (T2028): each
+/// entry's [`ShareHistoryEntry::project_id`] cloned verbatim, in
+/// first-appearance order (the order entries are stored, most
+/// recent first for histories built via
+/// [`ShareState::record_history`]), with duplicates removed by
+/// exact string equality -- no trimming or case normalization, so
+/// `"a"`, `"a "`, and `"A"` are three distinct ids. Blank ids are
+/// kept verbatim like any other value (unlike
+/// [`share_history_for_project`], whose blank *query* matches
+/// nothing). Empty when the history is empty; never mutates state.
+pub fn share_history_project_ids(state: &ShareState) -> Vec<String> {
+    let mut project_ids: Vec<String> = Vec::new();
+    for entry in &state.history {
+        if !project_ids.contains(&entry.project_id) {
+            project_ids.push(entry.project_id.clone());
+        }
+    }
+    project_ids
 }
 
 // ---------------------------------------------------------------------------
@@ -2520,22 +2581,30 @@ impl ShareState {
         self.show_panel_with(ui, project_id, &|id: &str| default_share_link(id));
     }
 
-    /// Draw the share panel into `ui`: a Generate button that sets
-    /// [`Self::link`] via the injected `generate` closure, the link in
-    /// a text field that stays selectable for manual copying, and a
-    /// Copy button that copies it via the egui context and sets
-    /// [`Self::copied`]. Generating a fresh link clears `copied`.
+    /// Draw the share panel into `ui`: the stored link in a text
+    /// field that stays selectable for manual copying, and a Copy
+    /// button that copies it via the egui context and sets
+    /// [`Self::copied`].
     ///
-    /// The Generate button is disabled (with a "No project selected"
-    /// hint) when `project_id` sanitizes to empty, so the bare base
-    /// URL is never offered as a link. A link generated for a
+    /// T1988 (AUDIT-COLLAB-312): the placeholder "Generate link"
+    /// button (which set [`Self::link`] via the injected `generate`
+    /// closure / [`Self::generate_with`], producing the dead
+    /// `/p/{id}` route) is no longer rendered -- the real generate
+    /// path is the app-side cloud upload ([`Self::generate_async`]),
+    /// whose server link lands in [`Self::link`] via `poll_upload`
+    /// and is displayed/copied here. The `generate` parameter is kept
+    /// (as `_generate`) for tests/back-compat but is
+    /// deprecated-unwired: this render never calls it.
+    ///
+    /// A "No project selected" hint is shown when `project_id`
+    /// sanitizes to empty. A link generated for a
     /// different project is cleared before rendering (see
     /// `clear_if_generated_for_other_project`), so the previous
     /// project's link is never shown under "Share this project".
     ///
     /// T784: a Viewer/Editor role selector (via [`Self::set_role`], so
-    /// changing it drops a stale link) is shown above the Generate
-    /// button. Picking Editor makes the next
+    /// changing it drops a stale link) is shown above the link.
+    /// Picking Editor makes the next
     /// generated link carry `role=editor`; Viewer keeps the bare
     /// legacy link. T1689: the [`expiry_label`] (computed against the
     /// current system time at render) is shown next to the generated
@@ -2544,8 +2613,7 @@ impl ShareState {
     /// (never auto-cleared; see [`Self::clear_expired_link`] for the
     /// explicit opt-in clear). Expiry itself is set programmatically
     /// ([`Self::set_expires_at_unix`]/[`Self::set_expires_at_str`]);
-    /// the panel only displays it, and its Generate button still
-    /// uses plain [`Self::generate_with`] (expiry encoding remains
+    /// the panel only displays it (expiry encoding remains
     /// opt-in via [`Self::generate_with_expiry`] /
     /// [`Self::current_link_with_expiry`], T999).
     ///
@@ -2570,7 +2638,7 @@ impl ShareState {
         &mut self,
         ui: &mut Ui,
         project_id: &str,
-        generate: &dyn Fn(&str) -> String,
+        _generate: &dyn Fn(&str) -> String,
     ) {
         self.clear_if_generated_for_other_project(project_id);
 
@@ -2612,14 +2680,15 @@ impl ShareState {
                 }
             });
 
-        let can_generate = can_generate_link(project_id);
-        if ui
-            .add_enabled(can_generate, Button::new("Generate link"))
-            .clicked()
-        {
-            self.generate_with(project_id, generate);
-        }
-        if !can_generate {
+        // T1988 (AUDIT-COLLAB-312): the placeholder "Generate link"
+        // button that called `generate_with(project_id, _generate)`
+        // is intentionally not rendered -- its `/p/{id}` link is a
+        // dead route beside the app-side real upload button
+        // (`generate_async`). `_generate`/`generate_with` are kept
+        // for tests/back-compat (deprecated-unwired). The "Expires"
+        // preset above remains the upload affordance consumed by
+        // `generate_async` (T1756/T1822).
+        if !can_generate_link(project_id) {
             ui.label("No project selected");
         }
 
@@ -2689,14 +2758,17 @@ impl ShareState {
     }
 }
 
-/// Draw the share panel into `ui` with the default placeholder link
-/// builder ([`default_share_link`]). See [`show_share_panel_with`].
+/// Draw the share panel into `ui` (default placeholder builder kept
+/// for back-compat, deprecated-unwired since T1988; no Generate
+/// button is rendered). See [`show_share_panel_with`].
 pub fn show_share_panel(ui: &mut Ui, state: &mut ShareState, project_id: &str) {
     state.show_panel(ui, project_id);
 }
 
-/// Draw the share panel into `ui`, generating links via the injected
-/// `generate` closure. See [`ShareState::show_panel_with`].
+/// Draw the share panel into `ui`. The injected `generate` closure
+/// is kept for tests/back-compat but is deprecated-unwired since
+/// T1988: the panel no longer renders the placeholder Generate
+/// button that invoked it. See [`ShareState::show_panel_with`].
 pub fn show_share_panel_with(
     ui: &mut Ui,
     state: &mut ShareState,
@@ -2706,16 +2778,19 @@ pub fn show_share_panel_with(
     state.show_panel_with(ui, project_id, generate);
 }
 
-/// Show the share panel as a closable window, using the default
-/// placeholder link builder. While `open` is `false` this is a no-op;
-/// closing the window (close box) sets it to `false`.
+/// Show the share panel as a closable window (default placeholder
+/// builder kept for back-compat, deprecated-unwired since T1988).
+/// While `open` is `false` this is a no-op; closing the window
+/// (close box) sets it to `false`.
 pub fn show_share_window(ctx: &Context, open: &mut bool, state: &mut ShareState, project_id: &str) {
     show_share_window_with(ctx, open, state, project_id, &|id: &str| {
         default_share_link(id)
     });
 }
 
-/// [`show_share_window`] with an injected link-builder closure.
+/// [`show_share_window`] with an injected link-builder closure
+/// (kept for back-compat, deprecated-unwired since T1988: the panel
+/// render no longer invokes it).
 pub fn show_share_window_with(
     ctx: &Context,
     open: &mut bool,
@@ -4644,6 +4719,129 @@ mod tests {
     }
 
     #[test]
+    fn share_history_for_project_exact_match_preserving_order() {
+        let mut state = ShareState::default();
+        state.history = vec![
+            share_history_entry("https://example.test/p/a1", "a", ShareRole::Viewer, 100),
+            share_history_entry("https://example.test/p/b", "b", ShareRole::Editor, 200),
+            share_history_entry("https://example.test/p/a2", "a", ShareRole::Editor, 300),
+            // Case differs: not an exact match for `"a"`.
+            share_history_entry("https://example.test/p/A", "A", ShareRole::Viewer, 400),
+            // Trailing space differs: stored ids are not trimmed.
+            share_history_entry("https://example.test/p/a-space", "a ", ShareRole::Viewer, 500),
+            share_history_entry("https://example.test/p/c", "c", ShareRole::Viewer, 600),
+            share_history_entry("https://example.test/p/a3", "a", ShareRole::Viewer, 700),
+        ];
+
+        let matches = share_history_for_project(&state, "a");
+        assert_eq!(
+            matches,
+            vec![&state.history[0], &state.history[2], &state.history[6]],
+            "only exact project_id matches, in stored order"
+        );
+        // The returned references are the stored entries verbatim.
+        assert_eq!(matches[1].link, "https://example.test/p/a2");
+        assert_eq!(matches[1].project_id, "a");
+        assert_eq!(matches[1].role, ShareRole::Editor);
+        assert_eq!(matches[1].generated_at_unix, 300);
+
+        assert_eq!(
+            share_history_for_project(&state, "b"),
+            vec![&state.history[1]]
+        );
+        assert_eq!(
+            share_history_for_project(&state, "a "),
+            vec![&state.history[0], &state.history[2], &state.history[6]],
+            "the query is trimmed to `a`; the stored `a ` entry is not \
+             matched (stored ids are compared verbatim)"
+        );
+        assert!(share_history_for_project(&state, "missing").is_empty());
+    }
+
+    #[test]
+    fn share_history_for_project_trims_query_and_blank_query_matches_nothing() {
+        let mut state = ShareState::default();
+        state.history = vec![
+            share_history_entry("https://example.test/p/a", "a", ShareRole::Viewer, 100),
+            share_history_entry("https://example.test/p/blank", "", ShareRole::Viewer, 200),
+            share_history_entry(
+                "https://example.test/p/spaces",
+                "   ",
+                ShareRole::Viewer,
+                300,
+            ),
+            share_history_entry("https://example.test/p/b", "b", ShareRole::Editor, 400),
+        ];
+
+        // Surrounding whitespace on the query is ignored.
+        assert_eq!(
+            share_history_for_project(&state, "  a  "),
+            vec![&state.history[0]]
+        );
+        assert_eq!(
+            share_history_for_project(&state, "\tb\n"),
+            vec![&state.history[3]]
+        );
+
+        // A blank query matches nothing -- not even the blank or
+        // whitespace-only stored project ids above.
+        for blank in ["", "   ", "\t\n "] {
+            assert_eq!(
+                share_history_for_project(&state, blank),
+                Vec::<&ShareHistoryEntry>::new(),
+                "blank query {blank:?} must yield no entries"
+            );
+        }
+
+        let empty = ShareState::default();
+        assert!(share_history_for_project(&empty, "a").is_empty());
+    }
+
+    #[test]
+    fn share_history_project_ids_distinct_in_first_appearance_order() {
+        let mut state = ShareState::default();
+        assert_eq!(share_history_project_ids(&state), Vec::<String>::new());
+
+        state.history = vec![
+            share_history_entry("https://example.test/p/1", "b", ShareRole::Viewer, 100),
+            share_history_entry("https://example.test/p/2", "a", ShareRole::Viewer, 200),
+            share_history_entry("https://example.test/p/3", "b", ShareRole::Editor, 300),
+            share_history_entry("https://example.test/p/4", "c", ShareRole::Viewer, 400),
+            share_history_entry("https://example.test/p/5", "a", ShareRole::Viewer, 500),
+            // Exact-string distinctness: neither is a duplicate of `"a"`.
+            share_history_entry("https://example.test/p/6", "a ", ShareRole::Viewer, 600),
+            share_history_entry("https://example.test/p/7", "A", ShareRole::Viewer, 700),
+            share_history_entry("https://example.test/p/8", "c", ShareRole::Viewer, 800),
+        ];
+        assert_eq!(
+            share_history_project_ids(&state),
+            vec![
+                "b".to_string(),
+                "a".to_string(),
+                "c".to_string(),
+                "a ".to_string(),
+                "A".to_string(),
+            ],
+            "distinct ids in first-appearance (stored) order"
+        );
+
+        // Blank ids are kept verbatim, once each (contrast the
+        // blank-*query* rule of `share_history_for_project`).
+        let mut blanks = ShareState::default();
+        blanks.history = vec![
+            share_history_entry("https://example.test/p/1", "", ShareRole::Viewer, 100),
+            share_history_entry("https://example.test/p/2", "x", ShareRole::Viewer, 200),
+            share_history_entry("https://example.test/p/3", "", ShareRole::Viewer, 300),
+            share_history_entry("https://example.test/p/4", " ", ShareRole::Viewer, 400),
+            share_history_entry("https://example.test/p/5", "x", ShareRole::Viewer, 500),
+        ];
+        assert_eq!(
+            share_history_project_ids(&blanks),
+            vec!["".to_string(), "x".to_string(), " ".to_string()]
+        );
+    }
+
+    #[test]
     fn generate_records_a_history_entry_on_each_successful_path() {
         // `generate` (default builder, Viewer): bare link recorded.
         let mut state = ShareState::default();
@@ -4781,6 +4979,59 @@ mod tests {
         });
         assert_eq!(state.link.as_deref(), Some("https://example.test/p/proj1"));
         assert!(!state.copied);
+    }
+
+    #[test]
+    fn panel_renders_upload_link_without_placeholder_generate() {
+        // T1988 (AUDIT-COLLAB-312): the placeholder "Generate link"
+        // button (`/p/{id}` dead route) is removed from the panel
+        // render. Smoke: a server link stored by the real upload
+        // path (`generate_async` -> `poll_upload` ->
+        // `store_server_link_for`, T1756) still renders/displays
+        // unchanged, the next-upload expiry preset (the upload
+        // affordance `generate_async` consumes, T1822) is kept, and
+        // rendering never invokes the injected placeholder builder
+        // or records a generated link. (`generate()` itself is kept
+        // for tests/back-compat, deprecated-unwired.)
+        let ctx = Context::default();
+        let mut state = ShareState::default();
+        state.store_server_link_for(
+            "http://localhost:8787/#/share/uuid-1",
+            "proj1",
+            Some(1_700_000_000),
+        );
+        state.expiry_preset = Some(24);
+        let before = state.clone();
+        let builder_calls = RefCell::new(0usize);
+
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                show_share_panel(ui, &mut state, "proj1");
+                show_share_panel_with(ui, &mut state, "proj1", &|id: &str| {
+                    *builder_calls.borrow_mut() += 1;
+                    format!("https://app.openreel.video/p/{id}")
+                });
+                state.show_panel(ui, "proj1");
+            });
+        });
+
+        assert_eq!(
+            *builder_calls.borrow(),
+            0,
+            "panel render must not invoke the placeholder builder (T1988)"
+        );
+        assert_eq!(state, before, "render without clicks must not mutate state");
+        assert_eq!(
+            state.link.as_deref(),
+            Some("http://localhost:8787/#/share/uuid-1"),
+            "uploaded server link still present for display/copy"
+        );
+        assert_eq!(
+            state.expiry_preset,
+            Some(24),
+            "next-upload expiry preset (upload affordance) still present"
+        );
+        assert!(state.history.is_empty(), "rendering generated no placeholder link");
     }
 
     #[test]
@@ -4937,9 +5188,10 @@ mod tests {
         let ctx = Context::default();
         let mut state = ShareState::default();
 
-        // Generate is disabled for an empty id (see
-        // `can_generate_link`); rendering must not store the bare
-        // base URL or otherwise mutate state.
+        // T1988: no placeholder Generate button is rendered any
+        // more (an empty id only shows the "No project selected"
+        // hint, see `can_generate_link`); rendering must not store
+        // the bare base URL or otherwise mutate state.
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 show_share_panel(ui, &mut state, " / / ");

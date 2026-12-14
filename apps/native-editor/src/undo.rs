@@ -668,6 +668,49 @@ impl CommandStack {
             .collect()
     }
 
+    /// Label of the current history entry — the last applied entry,
+    /// i.e. the [`HistoryEntry`] with `is_current` set in
+    /// [`history_entries`](Self::history_entries) — returned as an owned
+    /// `String` (cf. [`peek_undo_label`](Self::peek_undo_label), which
+    /// borrows the same top-of-undo-stack command's label directly).
+    ///
+    /// `None` when the undo stack is empty: on an empty history, and
+    /// also after undoing everything, when the cursor sits before the
+    /// first entry and no entry is current (see [`HistoryEntry`]).
+    /// Pure: the stacks are only read, via `history_entries`.
+    pub fn current_history_label(&self) -> Option<String> {
+        self.history_entries()
+            .into_iter()
+            .find(|entry| entry.is_current)
+            .map(|entry| entry.label)
+    }
+
+    /// Labels of the redo branch: the entries after the current one in
+    /// [`history_entries`](Self::history_entries), in the combined
+    /// list's documented order — i.e. the order `redo` would re-apply
+    /// them (oldest future first, *not* the redo vec's own
+    /// most-recently-undone-last order).
+    ///
+    /// When no entry is current (undo stack empty: an empty history,
+    /// or everything undone), every entry is redoable, so all of
+    /// [`history_labels`](Self::history_labels) is the branch. Empty
+    /// when nothing is redoable (all entries applied, or no history).
+    /// A new [`execute`](Self::execute) clears the redo stack, so the
+    /// branch is empty again after a diverging edit. Pure: the stacks
+    /// are only read, via `history_entries`.
+    pub fn redo_branch_labels(&self) -> Vec<String> {
+        let entries = self.history_entries();
+        let branch_start = entries
+            .iter()
+            .position(|entry| entry.is_current)
+            .map(|index| index + 1)
+            .unwrap_or(0);
+        entries[branch_start..]
+            .iter()
+            .map(|entry| entry.label.clone())
+            .collect()
+    }
+
     /// Jump to the state immediately after the history entry at
     /// combined position `index` (see [`HistoryEntry`]), by undoing
     /// or redoing repeatedly: equivalent to
@@ -2751,6 +2794,61 @@ mod tests {
                 index: 0,
             }]
         );
+    }
+
+    #[test]
+    fn current_history_label_and_redo_branch_labels_transitions() {
+        let log = new_log();
+        let mut stack = CommandStack::new();
+
+        // Empty history: no current entry, no redo branch.
+        assert_eq!(stack.current_history_label(), None);
+        assert_eq!(stack.redo_branch_labels(), Vec::<String>::new());
+
+        // Each execute moves the cursor onto the newly applied entry;
+        // with nothing undone the redo branch stays empty.
+        stack.execute(recording("a", &log));
+        assert_eq!(stack.current_history_label(), Some("a".to_string()));
+        assert_eq!(stack.redo_branch_labels(), Vec::<String>::new());
+        stack.execute(recording("b", &log));
+        stack.execute(recording("c", &log));
+        assert_eq!(stack.current_history_label(), Some("c".to_string()));
+        assert_eq!(stack.redo_branch_labels(), Vec::<String>::new());
+
+        // Undo: current retreats one entry per step and the entries
+        // past it become the redo branch, in re-apply order ([b, c]
+        // after undoing twice — not the redo vec's [c, b]).
+        assert!(stack.undo());
+        assert_eq!(stack.current_history_label(), Some("b".to_string()));
+        assert_eq!(stack.redo_branch_labels(), ["c"]);
+        assert!(stack.undo());
+        assert_eq!(stack.current_history_label(), Some("a".to_string()));
+        assert_eq!(stack.redo_branch_labels(), ["b", "c"]);
+
+        // Undo everything: no entry is current, and every entry is
+        // the redoable future.
+        assert!(stack.undo());
+        assert_eq!(stack.current_history_label(), None);
+        assert_eq!(stack.redo_branch_labels(), ["a", "b", "c"]);
+
+        // Redo walks the cursor forward again, draining the branch.
+        assert!(stack.redo());
+        assert_eq!(stack.current_history_label(), Some("a".to_string()));
+        assert_eq!(stack.redo_branch_labels(), ["b", "c"]);
+        assert!(stack.redo());
+        assert!(stack.redo());
+        assert_eq!(stack.current_history_label(), Some("c".to_string()));
+        assert_eq!(stack.redo_branch_labels(), Vec::<String>::new());
+
+        // A diverging execute from a mid-history cursor clears the
+        // redo branch (execute clears the redo stack) and lands on
+        // the new entry.
+        assert!(stack.undo());
+        assert_eq!(stack.redo_branch_labels(), ["c"]);
+        stack.execute(recording("d", &log));
+        assert_eq!(stack.current_history_label(), Some("d".to_string()));
+        assert_eq!(stack.redo_branch_labels(), Vec::<String>::new());
+        assert_eq!(stack.history_labels(), ["a", "b", "d"]);
     }
 
     #[test]

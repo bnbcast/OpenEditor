@@ -833,6 +833,37 @@ pub fn template_by_id(id: &str) -> Option<&'static TemplateSpec> {
     BUILTIN_TEMPLATES.iter().find(|template| template.id == id)
 }
 
+/// The built-in template named `name`, if any: a trimmed,
+/// case-insensitive exact match on [`TemplateSpec::name`] over
+/// [`BUILTIN_TEMPLATES`] (see [`template_by_name_in`]). A blank
+/// `name` (empty or all whitespace) yields `None`, as does a name
+/// that matches no built-in — partial/substring matches (see
+/// [`search_templates`]) and template ids (see [`template_by_id`])
+/// do not count here.
+pub fn template_by_name(name: &str) -> Option<&'static TemplateSpec> {
+    template_by_name_in(BUILTIN_TEMPLATES, name)
+}
+
+/// The first template in `specs` whose [`TemplateSpec::name`] exactly
+/// matches `name`, if any: `name` is trimmed and both sides are
+/// Unicode-lowercased (via `str::to_lowercase`, as in
+/// [`filter_templates`]) for the comparison, so internal spacing
+/// must match exactly but letter case need not. A blank `name`
+/// (empty or all whitespace after trimming) yields `None` without
+/// considering any spec. Slice-parameterised counterpart of
+/// [`template_by_name`]; `specs` order decides which spec wins if
+/// several names match case-insensitively.
+pub fn template_by_name_in<'a>(
+    specs: &'a [TemplateSpec],
+    name: &str,
+) -> Option<&'a TemplateSpec> {
+    let needle = name.trim().to_lowercase();
+    if needle.is_empty() {
+        return None;
+    }
+    specs.iter().find(|spec| spec.name.to_lowercase() == needle)
+}
+
 /// How many built-in templates the pill `category` selects, counted
 /// from [`BUILTIN_TEMPLATES`] (`All` counts every template).
 pub fn count_for(category: TemplateCategory) -> usize {
@@ -2774,6 +2805,60 @@ mod tests {
         assert_eq!(template_by_id("builtin-nope"), None);
         assert_eq!(template_by_id("youtube-intro"), None);
         assert_eq!(template_by_id(""), None);
+    }
+
+    #[test]
+    fn template_by_name_matches_known_name_case_variants_and_trim() {
+        let intro = spec("builtin-youtube-intro");
+        assert_eq!(template_by_name("YouTube Intro"), Some(intro));
+        assert_eq!(template_by_name("youtube intro"), Some(intro));
+        assert_eq!(template_by_name("YOUTUBE INTRO"), Some(intro));
+        assert_eq!(template_by_name("YoUtUbE iNtRo"), Some(intro));
+        assert_eq!(template_by_name("  YouTube Intro  "), Some(intro));
+        assert_eq!(template_by_name("\tYouTube Intro\n"), Some(intro));
+        assert_eq!(
+            template_by_name("tIkToK pRoMo"),
+            Some(spec("builtin-tiktok-promo"))
+        );
+        // Every built-in is found by its own name and its lowercased name.
+        for template in BUILTIN_TEMPLATES {
+            assert_eq!(template_by_name(template.name), Some(template));
+            assert_eq!(
+                template_by_name(&template.name.to_lowercase()),
+                Some(template)
+            );
+        }
+    }
+
+    #[test]
+    fn template_by_name_unknown_partial_id_and_blank_miss() {
+        assert_eq!(template_by_name(""), None);
+        assert_eq!(template_by_name("   "), None);
+        assert_eq!(template_by_name("No Such Template"), None);
+        // Exact match only: neither a substring nor an id counts.
+        assert_eq!(template_by_name("YouTube"), None);
+        assert_eq!(template_by_name("YouTube Intro!"), None);
+        assert_eq!(template_by_name("builtin-youtube-intro"), None);
+    }
+
+    #[test]
+    fn template_by_name_in_uses_the_given_slice() {
+        let subset = &BUILTIN_TEMPLATES[..2];
+        assert_eq!(
+            template_by_name_in(subset, "TIKTOK PROMO"),
+            Some(spec("builtin-tiktok-promo"))
+        );
+        assert_eq!(
+            template_by_name_in(subset, "  youtube intro"),
+            Some(spec("builtin-youtube-intro"))
+        );
+        // A built-in outside the slice, an unknown name and a blank
+        // query all miss, as does any query on an empty slice.
+        assert_eq!(template_by_name_in(subset, "Lower Third"), None);
+        assert_eq!(template_by_name_in(subset, "No Such Template"), None);
+        assert_eq!(template_by_name_in(subset, ""), None);
+        assert_eq!(template_by_name_in(subset, "   "), None);
+        assert_eq!(template_by_name_in(&[], "YouTube Intro"), None);
     }
 
     // -- categories and pill counts ------------------------------------------

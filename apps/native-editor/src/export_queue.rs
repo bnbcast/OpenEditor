@@ -796,6 +796,38 @@ pub fn running_job_id(queue: &ExportQueue) -> Option<ExportJobId> {
     queue.running_job_id()
 }
 
+/// The first job in `queue` with `id`, in queue order, if any (T2032).
+///
+/// State-agnostic: jobs in every [`JobState`] (`Queued`, `Running`,
+/// `Done`, `Failed` and `Cancelled`) match exactly like any other, and
+/// an unknown `id` returns `None`. Free-function form of
+/// [`ExportQueue::get`] for callers holding a plain `&ExportQueue`;
+/// if duplicate ids were pushed into `jobs` by hand, the first match
+/// in queue order is returned.
+pub fn job_by_id(queue: &ExportQueue, id: ExportJobId) -> Option<&ExportJob> {
+    queue.get(id)
+}
+
+/// The index in `queue.jobs` of the first job with `id`, if any
+/// (T2032): `Some(index)` guarantees `queue.jobs[index].id == id` and
+/// that no earlier job carries the same id.
+///
+/// State-agnostic like [`job_by_id`]: jobs in every [`JobState`] match,
+/// and an unknown `id` (or an empty queue) returns `None`.
+pub fn job_index_by_id(queue: &ExportQueue, id: ExportJobId) -> Option<usize> {
+    queue.jobs.iter().position(|job| job.id == id)
+}
+
+/// The first job in `queue` with `id`, in queue order, mutably, if any
+/// (T2032): the mutable counterpart of [`job_by_id`], state-agnostic
+/// like it -- mutations through the returned reference are visible to
+/// later [`job_by_id`] lookups. An unknown `id` (or an empty queue)
+/// returns `None` and leaves `queue` untouched; if duplicate ids were
+/// pushed into `jobs` by hand, only the first match is reachable here.
+pub fn job_by_id_mut(queue: &mut ExportQueue, id: ExportJobId) -> Option<&mut ExportJob> {
+    queue.jobs.iter_mut().find(|job| job.id == id)
+}
+
 /// Terminal outcome of one claimed job, handed to
 /// [`finish_job_and_claim_next`] (T1993). It mirrors the three terminal
 /// [`JobState`] variants and is translated onto the existing per-job
@@ -7463,5 +7495,131 @@ mod tests {
             JobState::Queued,
             "nothing is claimed while a job is running"
         );
+    }
+
+    #[test]
+    fn job_by_id_and_job_index_by_id_find_jobs_in_mixed_states_and_none_for_unknown() {
+        // T2032: lookups are state-agnostic -- one job in each state is
+        // found by id and by index at its queue position -- while an
+        // unknown id (and every query on an empty queue) yields `None`.
+        let empty = ExportQueue::new();
+        assert!(job_by_id(&empty, ExportJobId(1)).is_none());
+        assert_eq!(job_index_by_id(&empty, ExportJobId(1)), None);
+
+        let mut queue = ExportQueue::new();
+        let queued = queue.enqueue(settings("a.mp4"), "a");
+        let running = queue.enqueue(settings("b.mp4"), "b");
+        let done = queue.enqueue(settings("c.mp4"), "c");
+        let failed = queue.enqueue(settings("d.mp4"), "d");
+        let cancelled = queue.enqueue(settings("e.mp4"), "e");
+        queue.jobs[1].state = JobState::Running { progress01: 0.5 };
+        queue.jobs[2].state = JobState::Done {
+            path: PathBuf::from("c.mp4"),
+        };
+        queue.jobs[3].state = JobState::Failed {
+            error: "boom".to_string(),
+        };
+        queue.jobs[4].state = JobState::Cancelled;
+
+        let expected: [(ExportJobId, usize, JobState); 5] = [
+            (queued, 0, JobState::Queued),
+            (
+                running,
+                1,
+                JobState::Running { progress01: 0.5 },
+            ),
+            (
+                done,
+                2,
+                JobState::Done {
+                    path: PathBuf::from("c.mp4"),
+                },
+            ),
+            (
+                failed,
+                3,
+                JobState::Failed {
+                    error: "boom".to_string(),
+                },
+            ),
+            (cancelled, 4, JobState::Cancelled),
+        ];
+        for (id, index, state) in expected {
+            let job = job_by_id(&queue, id).expect("known id in a mixed-state queue");
+            assert_eq!(job.id, id);
+            assert_eq!(job.state, state, "job {id} keeps its own state");
+            assert_eq!(
+                job_index_by_id(&queue, id),
+                Some(index),
+                "job {id} sits at its queue index"
+            );
+            assert_eq!(queue.jobs[index].id, id);
+            // The free lookup agrees with the method form.
+            assert_eq!(job_by_id(&queue, id), queue.get(id));
+        }
+
+        for unknown in [ExportJobId(0), ExportJobId(999)] {
+            assert!(job_by_id(&queue, unknown).is_none(), "unknown {unknown}");
+            assert_eq!(job_index_by_id(&queue, unknown), None, "unknown {unknown}");
+        }
+        assert_eq!(queue.len(), 5, "lookups never mutate the queue");
+    }
+
+    #[test]
+    fn job_by_id_mut_finds_mixed_state_jobs_mutates_only_the_match_and_none_for_unknown() {
+        // T2032: the mutable lookup reaches jobs in any state (here a
+        // Failed and a Done job), the mutation is visible through
+        // `job_by_id`, every other job is untouched, and an unknown id
+        // returns `None` leaving the queue exactly as it was.
+        let mut empty = ExportQueue::new();
+        assert!(job_by_id_mut(&mut empty, ExportJobId(1)).is_none());
+        assert!(empty.is_empty());
+
+        let mut queue = ExportQueue::new();
+        let queued = queue.enqueue(settings("a.mp4"), "a");
+        let failed = queue.enqueue(settings("b.mp4"), "b");
+        let done = queue.enqueue(settings("c.mp4"), "c");
+        queue.jobs[1].state = JobState::Failed {
+            error: "boom".to_string(),
+        };
+        queue.jobs[2].state = JobState::Done {
+            path: PathBuf::from("c.mp4"),
+        };
+
+        let job = job_by_id_mut(&mut queue, failed).expect("failed job by id");
+        job.label = "b (retry)".to_string();
+        job.warning = Some("fallback applied".to_string());
+        let before_unknown = queue.clone();
+        assert!(job_by_id_mut(&mut queue, ExportJobId(999)).is_none());
+        assert_eq!(queue, before_unknown, "unknown id changes nothing");
+
+        let failed_job = job_by_id(&queue, failed).expect("failed job after mutation");
+        assert_eq!(failed_job.label, "b (retry)");
+        assert_eq!(failed_job.warning.as_deref(), Some("fallback applied"));
+        assert_eq!(
+            failed_job.state,
+            JobState::Failed {
+                error: "boom".to_string()
+            },
+            "the mutation touched only the fields it set"
+        );
+        assert_eq!(job_by_id(&queue, queued).unwrap().label, "a", "queued untouched");
+        assert_eq!(job_by_id(&queue, queued).unwrap().state, JobState::Queued);
+        let done_job = job_by_id(&queue, done).expect("done job by id");
+        assert_eq!(done_job.label, "c", "done untouched");
+        assert_eq!(done_job.warning, None);
+        assert_eq!(
+            done_job.state,
+            JobState::Done {
+                path: PathBuf::from("c.mp4")
+            }
+        );
+        assert_eq!(job_index_by_id(&queue, failed), Some(1));
+        assert_eq!(queue.len(), 3, "mutable lookups never add/remove jobs");
+
+        // And the mutable lookup reaches a terminal Done job too.
+        let done_job = job_by_id_mut(&mut queue, done).expect("done job mutably by id");
+        done_job.label = "c (archived)".to_string();
+        assert_eq!(job_by_id(&queue, done).unwrap().label, "c (archived)");
     }
 }

@@ -7,7 +7,10 @@
 //! `max_completion_tokens: 4096`; Anthropic POSTs `{base}/messages`
 //! with `max_tokens: 4096`, `x-api-key` + `anthropic-version:
 //! 2023-06-01` headers, and text-block message content. There is no
-//! `stream` field, no `tools`, and no `system` prompt here: the
+//! `stream` field in the non-streaming builders, no `tools` there
+//! either (the opt-in [`build_openai_request_with_tools`] is the
+//! sole OpenAI tools producer this wave; no Anthropic tools variant
+//! exists — see its docs), and no `system` prompt here: the
 //! native [`ChatMsg`] history has no system/tool roles (the design's
 //! §2.3 "native scope reduction"), so the Anthropic top-level
 //! `system` field — extracted from a system message on the web —
@@ -213,6 +216,39 @@ pub fn build_openai_request(
     build_openai_request_shared(base, model, messages, key, false)
 }
 
+/// Build an OpenAI-wire request carrying tool definitions:
+/// identical to [`build_openai_request`] (same URL, headers,
+/// messages, and token cap; non-streaming — no `stream` field),
+/// except that a non-empty `tools` additionally inserts
+/// `"tools": <tools>` and `"tool_choice": "auto"` into the body.
+///
+/// - `tools` values are inserted verbatim (no schema validation
+///   or normalisation): the caller owns the OpenAI tool shape
+///   (e.g. `{"type":"function","function":{...}}` entries).
+/// - `"tool_choice": "auto"` is the chosen wire default, pinned
+///   explicitly: it is OpenAI's own default tool-choice behaviour
+///   (the model may call a tool at its discretion, or answer
+///   directly), stated here rather than left implicit for
+///   compatible endpoints that may not share that default.
+///
+/// Empty `tools` is byte-identical to [`build_openai_request`]:
+/// neither `tools` nor `tool_choice` is inserted, so URL, headers,
+/// and body all match exactly (pinned by test).
+///
+/// Wire scope (this wave): OpenAI only. There is deliberately no
+/// Anthropic `tools` variant — [`build_anthropic_request`] is
+/// unchanged — until a follow-up carries the Anthropic tool wire
+/// shape.
+pub fn build_openai_request_with_tools(
+    base: &str,
+    model: &str,
+    messages: &[ChatMsg],
+    api_key: Option<&str>,
+    tools: &[serde_json::Value],
+) -> HttpRequestParts {
+    build_openai_request_shared_v2(base, model, messages, api_key, false, tools)
+}
+
 /// Streaming variant of [`build_openai_request`]: identical URL,
 /// headers, messages, and token cap, plus `"stream": true` in the
 /// body, so the endpoint answers with SSE
@@ -230,13 +266,32 @@ pub fn build_openai_request_streaming(
 /// Shared OpenAI-wire request core for [`build_openai_request`] and
 /// [`build_openai_request_streaming`]. With `stream == false` the
 /// body is built exactly as before (no `stream` field), so the
-/// non-streaming request bytes are unchanged.
+/// non-streaming request bytes are unchanged. Delegates to the v2
+/// core with no tools, so both existing builders stay
+/// byte-identical to their pre-tools-request forms.
 fn build_openai_request_shared(
     base: &str,
     model: &str,
     messages: &[ChatMsg],
     key: Option<&str>,
     stream: bool,
+) -> HttpRequestParts {
+    build_openai_request_shared_v2(base, model, messages, key, stream, &[])
+}
+
+/// V2 OpenAI-wire request core: [`build_openai_request_shared`]
+/// plus an optional-by-emptiness `tools` list. A non-empty `tools`
+/// inserts `"tools": <tools>` and `"tool_choice": "auto"` (the
+/// chosen OpenAI-default wire values; see
+/// [`build_openai_request_with_tools`]); an empty `tools` inserts
+/// nothing, leaving the body byte-identical to the shared core's.
+fn build_openai_request_shared_v2(
+    base: &str,
+    model: &str,
+    messages: &[ChatMsg],
+    key: Option<&str>,
+    stream: bool,
+    tools: &[serde_json::Value],
 ) -> HttpRequestParts {
     let mut headers = vec![("Content-Type".to_string(), "application/json".to_string())];
     if let Some(key) = usable_key(key) {
@@ -255,6 +310,20 @@ fn build_openai_request_shared(
             object.insert("stream".to_string(), serde_json::Value::Bool(true));
         }
     }
+    // Empty `tools` inserts nothing: the body stays byte-identical
+    // to `build_openai_request`/`build_openai_request_streaming`.
+    if !tools.is_empty() {
+        if let Some(object) = body_value.as_object_mut() {
+            object.insert(
+                "tools".to_string(),
+                serde_json::Value::Array(tools.to_vec()),
+            );
+            object.insert(
+                "tool_choice".to_string(),
+                serde_json::Value::String("auto".to_string()),
+            );
+        }
+    }
     let body = body_value.to_string();
     HttpRequestParts {
         url: endpoint_url(base, "/chat/completions"),
@@ -269,6 +338,11 @@ fn build_openai_request_shared(
 /// (never the browser-only dangerous-direct-access header), body
 /// `{model, max_tokens: 4096, messages:[{role, content:[{type:
 /// "text", text}]}]}`.
+///
+/// Tools: intentionally none this wave — the tool-calling producer
+/// is OpenAI-only (see [`build_openai_request_with_tools`]); a
+/// future Anthropic variant would need its own translated tool
+/// definitions. This builder is unchanged.
 ///
 /// System handling: on the web the system prompt is a top-level
 /// `system` field extracted from the conversation's system turn
@@ -2604,6 +2678,91 @@ data: {"type":"message_stop"}
                 "stream": true,
             })
         );
+    }
+
+    #[test]
+    fn openai_request_with_tools_empty_tools_is_byte_identical_to_plain() {
+        let plain = build_openai_request(
+            "http://localhost:11434/v1/",
+            "gpt-4o",
+            &sample_history(),
+            Some("sk-test"),
+        );
+        let with_empty_tools = build_openai_request_with_tools(
+            "http://localhost:11434/v1/",
+            "gpt-4o",
+            &sample_history(),
+            Some("sk-test"),
+            &[],
+        );
+        // Equality of the whole (url, headers, body) triple, and of
+        // the body bytes in particular: empty tools inserts no
+        // `tools`/`tool_choice` keys.
+        assert_eq!(
+            (
+                with_empty_tools.url.clone(),
+                with_empty_tools.headers.clone(),
+                with_empty_tools.body.clone()
+            ),
+            (plain.url.clone(), plain.headers.clone(), plain.body.clone())
+        );
+        assert_eq!(with_empty_tools, plain);
+        assert_eq!(with_empty_tools.body, plain.body);
+    }
+
+    #[test]
+    fn openai_request_with_tools_inserts_tools_and_auto_tool_choice() {
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "add_track",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"trackId": {"type": "string"}},
+                    "required": ["trackId"],
+                },
+            },
+        })];
+        let parts = build_openai_request_with_tools(
+            "http://localhost:11434/v1/",
+            "gpt-4o",
+            &sample_history(),
+            Some("sk-test"),
+            &tools,
+        );
+        assert_eq!(parts.url, "http://localhost:11434/v1/chat/completions");
+        assert_eq!(
+            parts.headers,
+            vec![
+                ("Content-Type".to_string(), "application/json".to_string()),
+                ("Authorization".to_string(), "Bearer sk-test".to_string()),
+            ]
+        );
+        let body: serde_json::Value = serde_json::from_str(&parts.body).expect("body json");
+        assert_eq!(
+            body.get("tools").cloned(),
+            Some(serde_json::Value::Array(tools.clone())),
+            "body: {body}"
+        );
+        assert_eq!(
+            body.get("tool_choice").and_then(|v| v.as_str()),
+            Some("auto"),
+            "body: {body}"
+        );
+        assert_eq!(
+            body,
+            json!({
+                "model": "gpt-4o",
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": "hello"},
+                ],
+                "max_completion_tokens": 4096,
+                "tools": tools,
+                "tool_choice": "auto",
+            })
+        );
+        assert!(body.get("stream").is_none(), "body: {body}");
     }
 
     #[test]

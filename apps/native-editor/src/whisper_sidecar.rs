@@ -1049,6 +1049,30 @@ pub fn parse_whisper_json(json: &str) -> Result<Vec<TranscriptSegment>, Transcri
         .collect())
 }
 
+/// Merged transcript text (T2026): each segment's `text` trimmed,
+/// blank segments dropped, and the survivors joined with a single
+/// space. Only the ends of each segment are trimmed — internal
+/// spacing (multiple spaces, tabs, newlines inside a segment) is
+/// preserved verbatim. An empty slice, or one whose segments are all
+/// blank, yields `""`. Pure.
+pub fn merged_transcript_text(segments: &[TranscriptSegment]) -> String {
+    segment_texts(segments).join(" ")
+}
+
+/// Trimmed, non-blank segment texts (T2026): one owned `String` per
+/// segment whose `text` is non-blank after trimming, in order, with
+/// only the ends trimmed (internal spacing preserved; see
+/// [`merged_transcript_text`]). Empty/all-blank input yields an empty
+/// vec. Pure.
+pub fn segment_texts(segments: &[TranscriptSegment]) -> Vec<String> {
+    segments
+        .iter()
+        .map(|segment| segment.text.trim())
+        .filter(|text| !text.is_empty())
+        .map(|text| text.to_string())
+        .collect()
+}
+
 /// Format integer milliseconds as an SRT timestamp `HH:MM:SS,mmm`.
 /// Negative input clamps to `00:00:00,000`. Hours are a minimum of two
 /// digits and unbounded (values of 100+ hours expand past two digits).
@@ -2282,5 +2306,73 @@ mod tests {
         assert!(error.starts_with("model: "), "{error}");
         let _ = fs::remove_file(&valid);
         let _ = fs::remove_file(&bad);
+    }
+
+    /// Struct-literal segment (bypassing `TranscriptSegment::new`, which
+    /// would itself trim/drop blanks) so the T2026 helpers' own
+    /// trim/drop-blank behavior is what is under test.
+    fn segment_with_text(text: &str) -> TranscriptSegment {
+        TranscriptSegment {
+            start_sec: 0.0,
+            end_sec: 1.0,
+            text: text.to_string(),
+            speaker: None,
+        }
+    }
+
+    #[test]
+    fn segment_texts_trims_drops_blanks_and_preserves_internal_spacing() {
+        let segments = vec![
+            segment_with_text("  hello   world  "),
+            segment_with_text(""),
+            segment_with_text("   "),
+            segment_with_text("\tsecond\tline\n"),
+            segment_with_text("third"),
+        ];
+        // Ends trimmed, blanks dropped, in order; internal runs of
+        // spaces/tabs inside a segment are preserved verbatim.
+        assert_eq!(
+            segment_texts(&segments),
+            vec![
+                "hello   world".to_string(),
+                "second\tline".to_string(),
+                "third".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn merged_transcript_text_joins_trimmed_nonblank_with_single_space() {
+        let segments = vec![
+            segment_with_text("  hello   world  "),
+            segment_with_text("   "),
+            segment_with_text("\tsecond\tline\n"),
+            segment_with_text(""),
+            segment_with_text("third"),
+        ];
+        // Exactly one space between surviving segments (regardless of
+        // their original padding); internal spacing preserved.
+        assert_eq!(
+            merged_transcript_text(&segments),
+            "hello   world second\tline third"
+        );
+        // A single surviving segment carries no added spaces.
+        assert_eq!(
+            merged_transcript_text(&[segment_with_text("  only  ")]),
+            "only"
+        );
+    }
+
+    #[test]
+    fn merged_and_segment_texts_empty_and_all_blank_are_empty() {
+        assert_eq!(segment_texts(&[]), Vec::<String>::new());
+        assert_eq!(merged_transcript_text(&[]), "");
+        let blanks = vec![
+            segment_with_text(""),
+            segment_with_text("  \t\n  "),
+            segment_with_text(" "),
+        ];
+        assert_eq!(segment_texts(&blanks), Vec::<String>::new());
+        assert_eq!(merged_transcript_text(&blanks), "");
     }
 }

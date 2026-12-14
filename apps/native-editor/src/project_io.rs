@@ -31,8 +31,10 @@
 //!   [`save_project_as`] (atomic save to a chosen destination, returning
 //!   the written path), [`load_project_file`] (typed load),
 //!   [`project_display_name`] (trimmed project name, else `"Untitled"`),
-//!   [`project_path_display_name`] (path-derived, delegating to
+//!   [`project_path_display_name`] (path-derived stem, delegating to
 //!   [`crate::welcome::recent_display_name`]),
+//!   [`project_file_name`] (path-derived full file name, extension
+//!   kept, else `"Untitled project"`),
 //!   and [`autosave_path_for`] (the canonical autosave sibling path;
 //!   `autosave.rs` owns only scheduling state and defines no path
 //!   convention, so this module is the single source for it).
@@ -1046,6 +1048,41 @@ pub fn project_display_name(file: &model::ProjectFile) -> String {
 /// exactly `welcome`'s, as documented there.
 pub fn project_path_display_name(path: &Path) -> String {
     crate::welcome::recent_display_name(path)
+}
+
+/// Full file name derived from a project file `path`: the lossy,
+/// trimmed [`Path::file_name`], with the extension kept verbatim.
+///
+/// This is distinct from its two sibling display-name helpers:
+///
+/// * [`project_display_name`] takes a loaded [`model::ProjectFile`]
+///   and reads the project's `name` field (fallback `"Untitled"`) —
+///   it never looks at a path at all.
+/// * [`project_path_display_name`] takes a `&Path` but derives the
+///   file *stem*, stripping the trailing extension
+///   (`projects/my.film.oreel` -> `my.film`), via
+///   [`crate::welcome::recent_display_name`].
+/// * [`project_file_name`] (this helper) also takes a `&Path`, but
+///   returns the whole final component including extension
+///   (`projects/my.film.oreel` -> `my.film.oreel`), for callers that
+///   need to show or compare the actual file name on disk.
+///
+/// When `path` has no file name (`None`, e.g. a root or empty path)
+/// or the file name is empty after trimming, this falls back to
+/// [`crate::welcome::UNTITLED_PROJECT_DISPLAY_NAME`] — the same
+/// fallback [`project_path_display_name`] ultimately uses, reused
+/// here rather than duplicating the literal. Pure: no filesystem
+/// access, and non-UTF-8 components are replaced lossily rather
+/// than panicking.
+pub fn project_file_name(path: &Path) -> String {
+    if let Some(file_name) = path.file_name() {
+        let file_name = file_name.to_string_lossy();
+        let file_name = file_name.trim();
+        if !file_name.is_empty() {
+            return file_name.to_string();
+        }
+    }
+    crate::welcome::UNTITLED_PROJECT_DISPLAY_NAME.to_string()
 }
 
 /// Report produced by [`validate_project_file`] /
@@ -2929,6 +2966,44 @@ mod tests {
                 "path {raw:?} must match welcome's documented semantics"
             );
         }
+    }
+
+    #[test]
+    fn project_file_name_keeps_full_file_name_and_extension() {
+        // Paths table: `project_file_name` returns the lossy, trimmed
+        // full file name — extension kept — unlike the stem-derived
+        // `project_path_display_name` pinned just above (e.g.
+        // `my.film.oreel` here vs `my.film` there). Paths with no
+        // usable file name fall back to welcome's untitled constant.
+        let cases: &[(&str, &str)] = &[
+            ("projects/my-film.oreel", "my-film.oreel"),
+            ("projects/my.film.oreel", "my.film.oreel"),
+            ("projects/notes.txt", "notes.txt"),
+            ("projects/archive.tar.gz", "archive.tar.gz"),
+            ("projects/no-extension", "no-extension"),
+            ("projects/  padded name.oreel", "padded name.oreel"),
+            ("projects/café-日本語.oreel", "café-日本語.oreel"),
+            ("projects/🎬 film.oreel", "🎬 film.oreel"),
+            ("my-film.oreel", "my-film.oreel"),
+            (".hidden", ".hidden"),
+            (".hidden.oreel", ".hidden.oreel"),
+            (".oreel", ".oreel"),
+            ("projects/   ", crate::welcome::UNTITLED_PROJECT_DISPLAY_NAME),
+            ("..", crate::welcome::UNTITLED_PROJECT_DISPLAY_NAME),
+            ("/", crate::welcome::UNTITLED_PROJECT_DISPLAY_NAME),
+            ("", crate::welcome::UNTITLED_PROJECT_DISPLAY_NAME),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(
+                project_file_name(Path::new(raw)),
+                *expected,
+                "path {raw:?} must yield its full trimmed file name"
+            );
+        }
+        // Anchor the fallback literal itself (not just the constant),
+        // matching `welcome`'s documented `UNTITLED_PROJECT_DISPLAY_NAME`.
+        assert_eq!(crate::welcome::UNTITLED_PROJECT_DISPLAY_NAME, "Untitled project");
+        assert_eq!(project_file_name(Path::new("/")), "Untitled project");
     }
 
     #[test]

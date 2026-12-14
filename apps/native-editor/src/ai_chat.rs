@@ -971,6 +971,32 @@ pub fn clear_conversation(state: &mut ChatState) {
     state.new_chat();
 }
 
+/// The most recent message, if any. Free-function form of
+/// [`ChatState::last_message`]; pure: never mutates `state`.
+pub fn last_message(state: &ChatState) -> Option<&ChatMsg> {
+    state.messages.last()
+}
+
+/// Text of the most recent [`ChatRole::Assistant`] message, if any.
+/// Scans `state.messages` in reverse (newest first) for the first
+/// message satisfying [`ChatMsg::is_assistant`]; `None` when the
+/// conversation is empty or contains no assistant message (e.g.
+/// user-only or error-only). Pure: never mutates `state`.
+///
+/// Selection is purely role-based: an assistant message counts
+/// even when its text is empty or it carries a [`ToolCallCard`]
+/// (see [`ChatMsg::with_tool_card`]) — tool-card presence never
+/// disqualifies an assistant turn, and a later user/error turn
+/// does not hide an earlier assistant reply.
+pub fn last_assistant_text(state: &ChatState) -> Option<&str> {
+    state
+        .messages
+        .iter()
+        .rev()
+        .find(|msg| msg.is_assistant())
+        .map(|msg| msg.text.as_str())
+}
+
 /// Count messages by role as `(user, assistant, error)`, in that
 /// order. Pure: never mutates `state`.
 pub fn message_count_by_role(state: &ChatState) -> (usize, usize, usize) {
@@ -3608,6 +3634,68 @@ mod tests {
         assert_eq!(message_count_by_role(&state), (3, 2, 1));
         assert_eq!(state.message_count_by_role(), (3, 2, 1));
         assert_eq!(state, before, "counting is pure");
+    }
+
+    #[test]
+    fn last_message_and_last_assistant_text_empty_and_user_only() {
+        let empty = ChatState::default();
+        assert_eq!(last_message(&empty), None);
+        assert_eq!(last_assistant_text(&empty), None);
+        // Method form agrees on empty.
+        assert_eq!(empty.last_message(), None);
+
+        let user_only = state_with(vec![ChatMsg::user("u1"), ChatMsg::user("u2")]);
+        assert_eq!(last_message(&user_only), Some(&ChatMsg::user("u2")));
+        assert_eq!(last_message(&user_only), user_only.last_message());
+        assert_eq!(
+            last_assistant_text(&user_only),
+            None,
+            "no assistant turn yet"
+        );
+    }
+
+    #[test]
+    fn last_assistant_text_scans_reverse_for_most_recent_assistant() {
+        let state = state_with(vec![
+            ChatMsg::assistant("a1"),
+            ChatMsg::user("u2"),
+            ChatMsg::assistant("a2"),
+            ChatMsg::error("e1"),
+            ChatMsg::user("u3"),
+        ]);
+        let before = state.clone();
+
+        // Trailing user/error turns are skipped; newest assistant wins.
+        assert_eq!(last_assistant_text(&state), Some("a2"));
+        assert_eq!(last_message(&state), Some(&ChatMsg::user("u3")));
+        assert_eq!(state, before, "lookups are pure");
+    }
+
+    #[test]
+    fn last_assistant_text_tool_card_assistant_counts_role_based() {
+        // Pin: selection is role-based only — an assistant carrying a
+        // ToolCallCard (even with empty text) still counts, and its
+        // text is returned verbatim.
+        let card = ToolCallCard::new("resize_frame", "", ToolCallStatus::Running);
+        let state = state_with(vec![
+            ChatMsg::user("Make it vertical"),
+            ChatMsg::assistant("plain earlier reply"),
+            ChatMsg::assistant("Resizing.").with_tool_card(card.clone()),
+            ChatMsg::user("and then?"),
+        ]);
+        assert_eq!(last_assistant_text(&state), Some("Resizing."));
+        assert!(
+            last_message(&state).unwrap().is_user(),
+            "trailing user turn is still the last message"
+        );
+
+        // Empty-text tool-card assistant counts too: `Some("")`, not
+        // `None`, and not skipped for an earlier plain assistant reply.
+        let empty_text = state_with(vec![
+            ChatMsg::assistant("earlier").with_tool_card(card.clone()),
+            ChatMsg::assistant("").with_tool_card(card),
+        ]);
+        assert_eq!(last_assistant_text(&empty_text), Some(""));
     }
 
     #[test]

@@ -89,6 +89,9 @@
 //! over a ceiling, for metering/display. They do not read
 //! [`MixerState::master_limiter_enabled`] — the caller gates on
 //! that flag (see above) — and no audio path applies them yet.
+//! [`master_peak_dbfs`] / [`master_peak_label`] (T2039) expose the
+//! derived master-bus peak (loudest audible track meter, after
+//! track faders and the master gain) for display.
 //!
 //! Track gain-automation lanes (MIGRATION 3.4.12 PARTIAL): mixer-side
 //! [`AutomationPoint`]s (`time_sec`, `value_db` — a dB *offset* from
@@ -481,6 +484,84 @@ pub fn master_peak_after_gain(peak_dbfs: f32, gain_db: f32) -> f32 {
         MIN_GAIN_DB
     } else {
         clamp_gain_db(sum)
+    }
+}
+
+/// Master peak in dBFS for display (T2039): the loudest audible
+/// track's held peak meter after its fader, then the master gain.
+///
+/// `MixerState` stores no master meter reading of its own — the
+/// only meter state is each track's
+/// [`TrackMixerState::meter_level`] — so the master peak is
+/// derived here: for each track audible under the mute/solo rule
+/// (see [`any_soloed`] / [`TrackMixerState::is_audible`]), take
+/// [`TrackMixerState::meter_db`] (sanitized there: `NaN` -> the
+/// `-60` dB floor, `+inf`/hot -> `0` dB, level clamped into
+/// `0..=1`) plus its effective fader gain (silenced tracks are
+/// skipped above, so this is [`clamp_gain_db`] of the fader), and
+/// keep the maximum. [`master_peak_after_gain`] then applies
+/// [`MixerState::master_gain_db`]: it sanitizes/clamps that gain
+/// (`-60..=12` dB, non-finite -> `0.0`) and clamps the sum into
+/// `-60..=12` dBFS, normalising `-0.0` to `0.0`. Tracks are not
+/// summed — held peaks need not be simultaneous — so this is the
+/// loudest single contributor, an approximation of the bus peak.
+/// No limiter ceiling is applied here (pure meter math, like the
+/// T1780 helpers): whether a limiter stage follows is the
+/// caller's decision via [`MixerState::master_limiter_enabled`].
+///
+/// With no audible tracks (empty mixer, or every track muted /
+/// solo-suppressed) there is no contributor and the result is
+/// [`SILENCE_DB`] (`-inf`). An audible but silent track instead
+/// reads the finite `-60` dB meter floor through the clamped
+/// sum. Otherwise the result is always finite and in
+/// `-60..=12` dBFS. Pure: `state` is not mutated, and fields are
+/// sanitized on the fly, so dirty directly-written values are
+/// safe.
+pub fn master_peak_dbfs(state: &MixerState) -> f32 {
+    let any_solo = state.any_soloed();
+    let mut peak: Option<f32> = None;
+    for track in &state.tracks {
+        if !track.is_audible(any_solo) {
+            continue;
+        }
+        let candidate = master_peak_after_gain(
+            track.meter_db() + track.effective_gain_db(any_solo),
+            state.master_gain_db,
+        );
+        peak = Some(match peak {
+            Some(current) => current.max(candidate),
+            None => candidate,
+        });
+    }
+    peak.unwrap_or(SILENCE_DB)
+}
+
+/// Format the master peak for display (T2039): `"Peak {:.1} dBFS"`
+/// of [`master_peak_dbfs`] — e.g. a full-scale peak is
+/// `"Peak 0.0 dBFS"`, a half-scale held level (unity faders) is
+/// `"Peak -6.0 dBFS"`, and the `-60` dB meter floor saturates at
+/// `"Peak -60.0 dBFS"`.
+///
+/// Sanitizing follows [`master_peak_after_gain`]'s meter
+/// conventions, deliberately not [`limiter_reduction_db`]'s: that
+/// helper answers "how much reduction", where a non-finite peak
+/// safely reports `0.0` (no reduction); a peak *label* reporting
+/// `0.0` dBFS for an invalid reading would falsely claim full
+/// scale. So a non-finite peak keeps its meter meaning here:
+/// `NaN` reads as silence ([`SILENCE_DB`], `"Peak -inf dBFS"` —
+/// also the no-audible-tracks result from [`master_peak_dbfs`]),
+/// `-inf` likewise stays `"Peak -inf dBFS"`, and `+inf` stays
+/// hot (`"Peak +inf dBFS"`). Finite peaks are formatted
+/// `{:.1}`; `-0.0` never appears because the clamped-sum path
+/// normalises it to `0.0`. Pure: `state` is not mutated.
+pub fn master_peak_label(state: &MixerState) -> String {
+    let peak_dbfs = master_peak_dbfs(state);
+    if peak_dbfs == f32::INFINITY {
+        "Peak +inf dBFS".to_string()
+    } else if peak_dbfs.is_nan() || peak_dbfs == f32::NEG_INFINITY {
+        "Peak -inf dBFS".to_string()
+    } else {
+        format!("Peak {peak_dbfs:.1} dBFS")
     }
 }
 
@@ -1011,6 +1092,247 @@ pub fn remove_automation_point(points: &mut Vec<AutomationPoint>, time_sec: f64)
 /// an absolute linear gain (see the module docs).
 pub fn effective_gain_db_at(base_db: f32, automation: &[AutomationPoint], time_sec: f64) -> f32 {
     clamp_gain_db(clamp_gain_db(base_db) + sample_automation(automation, time_sec))
+}
+
+/// Maximum absolute linear volume of a model volume-automation
+/// point (the model `volume` lanes / `AudioRack.volume` range is
+/// `0..4` in `model.rs`; `1.0` = unity / `0` dB).
+const MODEL_VOLUME_MAX: f64 = 4.0;
+
+/// A sanitized copy of model volume-lane points, mirroring
+/// [`sanitized_automation_points`] for mixer lanes: points with a
+/// non-finite or negative `time` or a non-finite `value` are
+/// dropped, `-0.0` times are normalised to `0.0`, the rest are
+/// sorted ascending by time, and points within
+/// [`AUTOMATION_POINT_EPS_SEC`] of the previous kept point are
+/// collapsed keeping the last. Finite non-positive values are
+/// kept (the conversion floors them) and finite values above the
+/// documented `0..4` range are kept unclamped (the conversion's
+/// final dB clamp bounds them) — unlike mixer points, whose
+/// values are clamped during sanitizing.
+fn sanitized_model_volume_points(
+    points: &[model::AutomationPoint],
+) -> Vec<model::AutomationPoint> {
+    let mut copy: Vec<model::AutomationPoint> = points
+        .iter()
+        .filter(|point| point.time.is_finite() && point.time >= 0.0 && point.value.is_finite())
+        .cloned()
+        .collect();
+    for point in copy.iter_mut() {
+        if point.time == 0.0 {
+            point.time = 0.0;
+        }
+    }
+    copy.sort_by(|left, right| left.time.total_cmp(&right.time));
+    let mut kept: Vec<model::AutomationPoint> = Vec::with_capacity(copy.len());
+    for point in copy.iter() {
+        match kept.last_mut() {
+            Some(last) if point.time - last.time <= AUTOMATION_POINT_EPS_SEC => {
+                *last = point.clone();
+            }
+            _ => kept.push(point.clone()),
+        }
+    }
+    kept
+}
+
+/// Convert a mixer gain-automation lane (dB *offsets* added to the
+/// track fader, rest `0` dB — see [`AutomationPoint`]) into a
+/// model volume lane (absolute *linear* gains `0..4`, rest `1.0`,
+/// *replacing* the rack fader while playing — see the module
+/// docs), baking in `base_db` (T1687). This is the primary API;
+/// [`automation_offsets_to_model_volume`] delegates here with
+/// `base_db = 0.0`.
+///
+/// Why a base is needed: an offset is only meaningful relative to
+/// the fader it offsets. Mixer playback hears
+/// `base_db + offset_db` (see [`effective_gain_db_at`]); model
+/// playback hears the absolute lane value instead of the fader.
+/// To preserve the heard level at a point, the absolute value
+/// must be that sum, frozen at conversion time — pass the
+/// track's current fader gain as `base_db`. The plain form
+/// assumes a unity (`0` dB) fader, which is only correct for a
+/// track whose fader sits at unity (or where the offset alone is
+/// the intended absolute gain); for any other fader it is a
+/// documented approximation that shifts every point by the
+/// fader gain. Either way the semantics change afterwards: a
+/// converted model lane no longer follows later fader moves.
+///
+/// Formula (in `f64`, per point): `base_db` is sanitised via
+/// [`clamp_gain_db`] (non-finite -> `0.0`, saturating at
+/// `-60..=12`), each offset likewise (via the sampler's copy —
+/// see below), and
+/// `value = clamp(10^((base_db + offset_db) / 20), 0, 4)`. The
+/// sum is deliberately *not* clamped to the `-60..=12` fader
+/// range the way [`effective_gain_db_at`] clamps it; only the
+/// result is clamped, to the model's `0..4` range. Output times
+/// are the input `time_sec`s and `extra` is empty (mixer points
+/// carry no `extra` to preserve).
+///
+/// Sanitizing: pure and non-mutating. The input is sanitized on
+/// a copy exactly as in [`sanitize_automation_points`] (via
+/// [`sanitized_automation_points`]): non-finite/negative times
+/// and non-finite values dropped, finite values clamped to
+/// `-60..=12` dB, sorted by time, points within
+/// [`AUTOMATION_POINT_EPS_SEC`] collapsed keeping the last. An
+/// empty (or all-invalid) lane converts to an empty lane — no
+/// rest point (`1.0`) is synthesised; lane presence/absence is
+/// the caller's `Option` decision.
+///
+/// Documented lossy cases: an absolute gain above
+/// `20 * log10(4) ~= 12.04` dB saturates at `4.0` (converting
+/// back then yields `~12.04 - base_db`, not the original
+/// offset). The bare `10^(db/20)` formula is used rather than
+/// [`gain_db_to_linear`]'s floor guard, so an absolute
+/// [`MIN_GAIN_DB`] (`-60` dB) converts to `0.001`, not exact
+/// silence `0.0`, and finite inputs never yield exactly `0.0`
+/// (the smallest sum, both bounds at `-60`, gives `1e-6`).
+/// Converting back with the same base is exact (within float
+/// tolerance) when nothing saturated, was floored, or was
+/// dropped/deduped, per
+/// [`model_volume_to_automation_offsets_with_base`]. Only the
+/// volume lane is handled: no track-index translation (take a
+/// single lane's points, e.g. from `TrackAutomation::points`),
+/// no pan lane, no `automation_mode`.
+pub fn automation_offsets_to_model_volume_with_base(
+    points: &[AutomationPoint],
+    base_db: f32,
+) -> Vec<model::AutomationPoint> {
+    let base = f64::from(clamp_gain_db(base_db));
+    sanitized_automation_points(points)
+        .iter()
+        .map(|point| {
+            let absolute_db = base + f64::from(point.value_db);
+            let value = 10f64.powf(absolute_db / 20.0).clamp(0.0, MODEL_VOLUME_MAX);
+            model::AutomationPoint {
+                time: point.time_sec,
+                value,
+                extra: BTreeMap::new(),
+            }
+        })
+        .collect()
+}
+
+/// Convert a mixer gain-automation lane (dB offsets, rest `0` dB)
+/// into a model volume lane (absolute linear gains `0..4`, rest
+/// `1.0`, replacing the fader), assuming a unity (`0` dB) base
+/// fader: delegates to
+/// [`automation_offsets_to_model_volume_with_base`] with
+/// `base_db = 0.0` (so `0` dB -> `1.0`, `+6.02` dB -> `~2.0`).
+///
+/// This is only the correct bridge for a track whose fader is at
+/// unity at conversion time; for any other fader pass the real
+/// fader gain to the `_with_base` form. See it for the formula,
+/// sanitizing, and the documented lossy cases (saturation at
+/// `4.0`, `-60` dB -> `0.001` rather than exact silence, base
+/// frozen at conversion time, empty lane -> empty lane).
+pub fn automation_offsets_to_model_volume(
+    points: &[AutomationPoint],
+) -> Vec<model::AutomationPoint> {
+    automation_offsets_to_model_volume_with_base(points, 0.0)
+}
+
+/// Convert a model volume lane (absolute *linear* gains,
+/// nominally `0..4`, rest `1.0`, *replacing* the rack fader —
+/// `model::TrackAutomation::volume` points) into a mixer
+/// gain-automation lane (dB *offsets* added to the track fader,
+/// rest `0` dB), relative to `base_db` (T1687). This is the
+/// primary API; [`model_volume_to_automation_offsets`] delegates
+/// here with `base_db = 0.0`.
+///
+/// Why a base is needed: in the model the lane value *is* the
+/// level, while in the mixer the level is `base_db + offset_db`.
+/// To preserve the heard level, the offset must be
+/// `absolute_db - base_db` — `base_db` is the fader gain the
+/// offsets will be added to (pass the track's current fader
+/// gain). The plain form assumes a unity (`0` dB) fader, so its
+/// offsets are just the absolute dB values; against a non-unity
+/// fader that approximation shifts every point by the fader
+/// gain (and after conversion the mixer lane *will* follow
+/// later fader moves, unlike the replaced-fader model lane it
+/// came from).
+///
+/// Formula (in `f64`, per point): `base_db` is sanitised via
+/// [`clamp_gain_db`] (non-finite -> `0.0`, saturating at
+/// `-60..=12`); `absolute_db = 20 * log10(value)` for
+/// `value > 0`, or the finite floor [`MIN_GAIN_DB`] (`-60` dB)
+/// for `value <= 0` — `log10(0)` is `-inf` and negative gains
+/// have no dB at all, so silence is floored rather than mapped
+/// to [`SILENCE_DB`], mirroring `gain_db_from_model_volume`.
+/// The result offset is `clamp_gain_db(absolute_db - base_db)`,
+/// so representable offsets span `-60..=12` dB relative to the
+/// base. Output times are the input `time`s; point `extra` is
+/// dropped (mixer [`AutomationPoint`]s have nowhere to carry
+/// it).
+///
+/// Sanitizing: pure and non-mutating. Input points are sanitized
+/// on a copy mirroring [`sanitize_automation_points`] for model
+/// points (see `sanitized_model_volume_points`): non-finite/
+/// negative times and non-finite values (`NaN`, `±inf`) dropped,
+/// sorted by time, points within [`AUTOMATION_POINT_EPS_SEC`]
+/// collapsed keeping the last. Finite non-positive values are
+/// kept and floored as above; finite values above the documented
+/// `4.0` maximum are *not* pre-clamped — their absolute dB is
+/// converted and then bounded by the offset clamp (with the
+/// plain base `0`, `4.0` and anything above it all read
+/// [`MAX_GAIN_DB`], mirroring the rack-volume bridge). An empty
+/// (or all-invalid) lane converts to an empty lane — no rest
+/// point (`0` dB) is synthesised; lane presence/absence is the
+/// caller's `Option` decision.
+///
+/// Documented lossy cases: `value <= 0` (exact model silence)
+/// becomes the `-60` dB absolute floor — an offset of
+/// `clamp_gain_db(MIN_GAIN_DB - base_db)` — and converting that
+/// back yields `0.001` (plain base) rather than exact `0.0`,
+/// or a larger, less silent value still when the offset clamp
+/// bites (base above `0` dB). Absolute levels whose implied offset falls outside
+/// `-60..=12` dB saturate at the nearer bound (e.g. tiny
+/// positive values plain-convert to [`MIN_GAIN_DB`]). Converting
+/// back and forth with the same base is exact (within float
+/// tolerance) when the value is positive, its implied offset is
+/// in range, and its absolute level is at most `~12.04` dB
+/// (so the forward `4.0` clamp did not bite) — see
+/// [`automation_offsets_to_model_volume_with_base`]. Only the
+/// volume lane is handled: no track-index translation, no pan
+/// lane, no `automation_mode`.
+pub fn model_volume_to_automation_offsets_with_base(
+    points: &[model::AutomationPoint],
+    base_db: f32,
+) -> Vec<AutomationPoint> {
+    let base = f64::from(clamp_gain_db(base_db));
+    sanitized_model_volume_points(points)
+        .iter()
+        .map(|point| {
+            let absolute_db = if point.value <= 0.0 {
+                f64::from(MIN_GAIN_DB)
+            } else {
+                20.0 * point.value.log10()
+            };
+            AutomationPoint {
+                time_sec: point.time,
+                value_db: clamp_gain_db((absolute_db - base) as f32),
+            }
+        })
+        .collect()
+}
+
+/// Convert a model volume lane (absolute linear gains replacing
+/// the fader) into a mixer gain-automation lane (dB offsets
+/// added to the fader), assuming a unity (`0` dB) base fader:
+/// delegates to [`model_volume_to_automation_offsets_with_base`]
+/// with `base_db = 0.0` (so `1.0` -> `0` dB, `2.0` -> `~+6.02`
+/// dB, and `0.0` -> the [`MIN_GAIN_DB`] floor rather than
+/// `-inf`).
+///
+/// This is only the correct bridge when the offsets will play
+/// against a unity fader; for any other fader pass the real
+/// fader gain to the `_with_base` form. See it for the formula,
+/// sanitizing, and the documented lossy cases (silence floor,
+/// `-60..=12` dB offset saturation, dropped `extra`).
+pub fn model_volume_to_automation_offsets(
+    points: &[model::AutomationPoint],
+) -> Vec<AutomationPoint> {
+    model_volume_to_automation_offsets_with_base(points, 0.0)
 }
 
 /// Whole-mixer state: one [`TrackMixerState`] per track plus the
@@ -2194,8 +2516,23 @@ mod tests {
         );
     }
 
+    fn approx_f64(actual: f64, expected: f64) {
+        assert!(
+            (actual - expected).abs() < 1e-4,
+            "expected {expected}, got {actual}"
+        );
+    }
+
     fn auto_point(time_sec: f64, value_db: f32) -> AutomationPoint {
         AutomationPoint { time_sec, value_db }
+    }
+
+    fn model_volume_point(time: f64, value: f64) -> model::AutomationPoint {
+        model::AutomationPoint {
+            time,
+            value,
+            extra: BTreeMap::new(),
+        }
     }
 
     // --- state: defaults / sanitize / reset ----------------------------
@@ -2937,6 +3274,136 @@ mod tests {
         );
         assert_eq!(master_peak_after_gain(f32::NAN, 6.0), SILENCE_DB);
         assert_eq!(master_peak_after_gain(f32::NAN, f32::NAN), SILENCE_DB);
+    }
+
+    // --- master peak label (T2039) -------------------------------------
+
+    fn audible_track(meter_level: f32, gain_db: f32) -> TrackMixerState {
+        let mut t = track(gain_db, false, false);
+        t.meter_level = meter_level;
+        t
+    }
+
+    fn mixer_with_tracks(
+        tracks: Vec<TrackMixerState>,
+        master_gain_db: f32,
+    ) -> MixerState {
+        let mut state = MixerState::default();
+        state.tracks = tracks;
+        state.master_gain_db = master_gain_db;
+        state
+    }
+
+    #[test]
+    fn master_peak_dbfs_is_loudest_audible_post_fader_peak() {
+        // Full scale, unity everywhere.
+        let state = mixer_with_tracks(vec![audible_track(1.0, 0.0)], 0.0);
+        assert_eq!(master_peak_dbfs(&state), 0.0);
+        assert_eq!(master_peak_label(&state), "Peak 0.0 dBFS");
+        // Half-scale held meter: 20*log10(0.5) ~= -6.02 dBFS.
+        let state = mixer_with_tracks(vec![audible_track(0.5, 0.0)], 0.0);
+        approx(master_peak_dbfs(&state), -6.020_6);
+        assert_eq!(master_peak_label(&state), "Peak -6.0 dBFS");
+        // The track fader folds in: a full-scale meter behind a
+        // -6 dB fader peaks at -6 dBFS, not 0.
+        let state = mixer_with_tracks(vec![audible_track(1.0, -6.0)], 0.0);
+        assert_eq!(master_peak_dbfs(&state), -6.0);
+        assert_eq!(master_peak_label(&state), "Peak -6.0 dBFS");
+        // Loudest contributor wins, then the master gain applies:
+        // max(-20, -6.0206) - 3 ~= -9.0206.
+        let state = mixer_with_tracks(
+            vec![audible_track(0.1, 0.0), audible_track(0.5, 0.0)],
+            -3.0,
+        );
+        approx(master_peak_dbfs(&state), -9.020_6);
+        assert_eq!(master_peak_label(&state), "Peak -9.0 dBFS");
+        // Saturating: 0 + 12 (track) + 12 (master) clamps at +12.
+        let state = mixer_with_tracks(vec![audible_track(1.0, 12.0)], 12.0);
+        assert_eq!(master_peak_dbfs(&state), MAX_GAIN_DB);
+        assert_eq!(master_peak_label(&state), "Peak 12.0 dBFS");
+    }
+
+    #[test]
+    fn master_peak_dbfs_silence_and_no_audible_tracks() {
+        // No tracks at all: no contributor reads as silence.
+        let state = MixerState::default();
+        assert_eq!(master_peak_dbfs(&state), SILENCE_DB);
+        assert_eq!(master_peak_label(&state), "Peak -inf dBFS");
+        // An audible but silent track reads the finite floor,
+        // not -inf.
+        let state = mixer_with_tracks(vec![audible_track(0.0, 0.0)], 0.0);
+        assert_eq!(master_peak_dbfs(&state), MIN_GAIN_DB);
+        assert_eq!(master_peak_label(&state), "Peak -60.0 dBFS");
+        // Muted tracks never reach the master bus, however hot
+        // their held meter is.
+        let mut muted = audible_track(1.0, 0.0);
+        muted.muted = true;
+        let state = mixer_with_tracks(
+            vec![muted, audible_track(0.1, 0.0)],
+            0.0,
+        );
+        approx(master_peak_dbfs(&state), -20.0);
+        assert_eq!(master_peak_label(&state), "Peak -20.0 dBFS");
+        // All muted: silence again.
+        let mut muted = audible_track(1.0, 0.0);
+        muted.muted = true;
+        let state = mixer_with_tracks(vec![muted], 0.0);
+        assert_eq!(master_peak_dbfs(&state), SILENCE_DB);
+        assert_eq!(master_peak_label(&state), "Peak -inf dBFS");
+        // Solo: only the soloed track is audible; a hotter
+        // solo-suppressed track does not count.
+        let mut soloed = audible_track(0.1, 0.0);
+        soloed.soloed = true;
+        let state = mixer_with_tracks(
+            vec![soloed, audible_track(1.0, 0.0)],
+            0.0,
+        );
+        approx(master_peak_dbfs(&state), -20.0);
+        assert_eq!(master_peak_label(&state), "Peak -20.0 dBFS");
+    }
+
+    #[test]
+    fn master_peak_label_sanitizes_dirty_inputs() {
+        // Dirty held meters sanitize via `meter_db`: NaN / -inf /
+        // negative read the -60 floor, +inf clamps to full scale.
+        for silent in [f32::NAN, f32::NEG_INFINITY, -0.5] {
+            let state = mixer_with_tracks(vec![audible_track(silent, 0.0)], 0.0);
+            assert_eq!(master_peak_dbfs(&state), MIN_GAIN_DB, "meter {silent}");
+            assert_eq!(
+                master_peak_label(&state),
+                "Peak -60.0 dBFS",
+                "meter {silent}"
+            );
+        }
+        let state = mixer_with_tracks(vec![audible_track(f32::INFINITY, 0.0)], 0.0);
+        assert_eq!(master_peak_dbfs(&state), 0.0);
+        assert_eq!(master_peak_label(&state), "Peak 0.0 dBFS");
+        // Dirty track fader: NaN -> unity (0 dB), out-of-range
+        // saturates via `clamp_gain_db` (999 -> +12: -6.0206 + 12).
+        let state = mixer_with_tracks(vec![audible_track(1.0, f32::NAN)], 0.0);
+        assert_eq!(master_peak_label(&state), "Peak 0.0 dBFS");
+        let state = mixer_with_tracks(vec![audible_track(0.5, 999.0)], 0.0);
+        approx(master_peak_dbfs(&state), 5.979_4);
+        assert_eq!(master_peak_label(&state), "Peak 6.0 dBFS");
+        // Dirty master gain: NaN / +inf -> unity, out-of-range
+        // saturates, and -0.0 never renders as "-0.0".
+        for (master, expected) in [
+            (f32::NAN, "Peak 0.0 dBFS"),
+            (f32::INFINITY, "Peak 0.0 dBFS"),
+            (999.0, "Peak 12.0 dBFS"),
+            (-999.0, "Peak -60.0 dBFS"),
+            (-0.0, "Peak 0.0 dBFS"),
+        ] {
+            let state = mixer_with_tracks(vec![audible_track(1.0, 0.0)], master);
+            assert_eq!(master_peak_label(&state), expected, "master {master}");
+        }
+        // Pure: neither accessor rewrites the stored state.
+        let state = mixer_with_tracks(vec![audible_track(0.5, 999.0)], f32::NAN);
+        let _ = master_peak_dbfs(&state);
+        let _ = master_peak_label(&state);
+        assert_eq!(state.tracks[0].meter_level, 0.5);
+        assert_eq!(state.tracks[0].gain_db, 999.0);
+        assert!(state.master_gain_db.is_nan());
     }
 
     // --- solo / mute logic ---------------------------------------------
@@ -4385,6 +4852,227 @@ mod tests {
         approx(effective_gain_db_at(f32::NAN, &lane, 0.0), -6.0);
         assert_eq!(effective_gain_db_at(-999.0, &[], 0.0), MIN_GAIN_DB);
         assert_eq!(effective_gain_db_at(999.0, &[], 0.0), MAX_GAIN_DB);
+    }
+
+    #[test]
+    fn automation_offsets_to_model_volume_plain_zero_and_six_db() {
+        let points = [
+            auto_point(0.0, 0.0),
+            auto_point(1.0, 6.0206),
+            auto_point(2.0, -6.0206),
+        ];
+        let converted = automation_offsets_to_model_volume(&points);
+        assert_eq!(converted.len(), 3);
+        assert_eq!(converted[0].time, 0.0);
+        assert_eq!(converted[1].time, 1.0);
+        assert_eq!(converted[2].time, 2.0);
+        approx_f64(converted[0].value, 1.0);
+        approx_f64(converted[1].value, 2.0);
+        approx_f64(converted[2].value, 0.5);
+        assert!(converted.iter().all(|point| point.extra.is_empty()));
+        // The plain form delegates with a unity base.
+        assert_eq!(
+            converted,
+            automation_offsets_to_model_volume_with_base(&points, 0.0)
+        );
+        // Empty in -> empty out: no rest point is synthesised.
+        assert!(automation_offsets_to_model_volume(&[]).is_empty());
+    }
+
+    #[test]
+    fn automation_offsets_to_model_volume_with_base_bakes_fader_and_clamps() {
+        let points = [auto_point(0.0, 0.0), auto_point(1.0, 6.0206)];
+
+        // A -6.02 dB fader baked in: rest offset halves, +6.02 doubles to unity.
+        let down = automation_offsets_to_model_volume_with_base(&points, -6.0206);
+        approx_f64(down[0].value, 0.5);
+        approx_f64(down[1].value, 1.0);
+
+        // A +6.02 dB fader: rest doubles, +6.02 dB lands on the model max.
+        let up = automation_offsets_to_model_volume_with_base(&points, 6.0206);
+        approx_f64(up[0].value, 2.0);
+        approx_f64(up[1].value, 4.0);
+
+        // Beyond the model max the sum is not fader-clamped first:
+        // 12 + 12 dB would be ~15.85 linear, saturated to exactly 4.0.
+        let hot = automation_offsets_to_model_volume_with_base(&[auto_point(0.0, 12.0)], 12.0);
+        assert_eq!(hot[0].value, 4.0);
+
+        // Dirty bases sanitise like the fader: NaN -> unity, hot -> +12 dB.
+        let nan_base = automation_offsets_to_model_volume_with_base(&points, f32::NAN);
+        approx_f64(nan_base[0].value, 1.0);
+        let hot_base = automation_offsets_to_model_volume_with_base(&points, 999.0);
+        approx_f64(hot_base[0].value, 3.981_071_7);
+    }
+
+    #[test]
+    fn model_volume_to_automation_offsets_plain_converts_and_floors() {
+        let mut with_extra = model_volume_point(6.0, 1.0);
+        with_extra
+            .extra
+            .insert("vendor".to_string(), serde_json::json!(1));
+        let points = [
+            model_volume_point(0.0, 1.0),
+            model_volume_point(1.0, 2.0),
+            model_volume_point(2.0, 0.5),
+            model_volume_point(3.0, 0.0),
+            model_volume_point(4.0, -2.0),
+            model_volume_point(5.0, 0.001),
+            with_extra,
+        ];
+        let converted = model_volume_to_automation_offsets(&points);
+        assert_eq!(converted.len(), 7);
+        approx(converted[0].value_db, 0.0);
+        approx(converted[1].value_db, 6.0206);
+        approx(converted[2].value_db, -6.0206);
+        // log10(0) is -inf; silence floors at MIN_GAIN_DB, negatives too.
+        assert_eq!(converted[3].value_db, MIN_GAIN_DB);
+        assert_eq!(converted[4].value_db, MIN_GAIN_DB);
+        approx(converted[5].value_db, MIN_GAIN_DB);
+        // Point `extra` has nowhere to go on the mixer side; value still converts.
+        approx(converted[6].value_db, 0.0);
+        assert_eq!(converted[6].time_sec, 6.0);
+        // The plain form delegates with a unity base.
+        assert_eq!(
+            converted,
+            model_volume_to_automation_offsets_with_base(&points, 0.0)
+        );
+        // Empty in -> empty out: no rest point is synthesised.
+        assert!(model_volume_to_automation_offsets(&[]).is_empty());
+    }
+
+    #[test]
+    fn model_volume_to_automation_offsets_with_base_subtracts_base_and_clamps() {
+        let points = [
+            model_volume_point(0.0, 1.0),
+            model_volume_point(1.0, 0.5),
+            model_volume_point(2.0, 2.0),
+        ];
+
+        // Against a -6.02 dB fader the offsets shift up by 6.02 dB,
+        // and the top point's implied +12.04 dB offset saturates.
+        let shifted = model_volume_to_automation_offsets_with_base(&points, -6.0206);
+        approx(shifted[0].value_db, 6.0206);
+        approx(shifted[1].value_db, 0.0);
+        assert_eq!(shifted[2].value_db, MAX_GAIN_DB);
+
+        // Against a +6.02 dB fader a unity point needs a -6.02 dB offset.
+        let down = model_volume_to_automation_offsets_with_base(&points[..1], 6.0206);
+        approx(down[0].value_db, -6.0206);
+
+        // Silence floors at MIN_GAIN_DB absolute, then the base is
+        // subtracted and the offset clamped: -60 - (-6) = -54, and
+        // -60 - 12 = -72 saturates at MIN_GAIN_DB.
+        let silent = [model_volume_point(0.0, 0.0)];
+        assert_eq!(
+            model_volume_to_automation_offsets_with_base(&silent, -6.0)[0].value_db,
+            -54.0
+        );
+        assert_eq!(
+            model_volume_to_automation_offsets_with_base(&silent, 12.0)[0].value_db,
+            MIN_GAIN_DB
+        );
+
+        // A dirty base sanitises like the fader: NaN -> unity base.
+        assert_eq!(
+            model_volume_to_automation_offsets_with_base(&points[..1], f32::NAN)[0].value_db,
+            0.0
+        );
+    }
+
+    #[test]
+    fn automation_model_volume_conversions_sanitize_sort_and_dedupe_dirty_lanes() {
+        // Forward: unsorted, invalid, out-of-range and within-eps
+        // points sanitise exactly like sample_automation's copy,
+        // without mutating the caller's slice.
+        let dirty = vec![
+            auto_point(2.0, 999.0),
+            auto_point(0.0, 0.0),
+            auto_point(0.0005, -6.0206),
+            auto_point(f64::NAN, 0.0),
+            auto_point(-1.0, 0.0),
+            auto_point(3.0, f32::NAN),
+            auto_point(4.0, f32::INFINITY),
+        ];
+        let original = dirty.clone();
+        let converted = automation_offsets_to_model_volume(&dirty);
+        assert_eq!(dirty, original, "input lane is not mutated");
+        assert_eq!(converted.len(), 2);
+        // The 0.0 s point collapsed into its within-eps neighbour (last wins).
+        assert_eq!(converted[0].time, 0.0005);
+        approx_f64(converted[0].value, 0.5);
+        assert_eq!(converted[1].time, 2.0);
+        approx_f64(converted[1].value, 3.981_071_7);
+
+        // Reverse: same sanitising over model points (finite
+        // non-positive kept and floored, finite > 4 not pre-clamped
+        // but bounded by the final offset clamp), input untouched.
+        let dirty_model = vec![
+            model_volume_point(2.0, 4.0),
+            model_volume_point(0.0, 1.0),
+            model_volume_point(0.0005, 0.5),
+            model_volume_point(f64::NAN, 1.0),
+            model_volume_point(-1.0, 1.0),
+            model_volume_point(3.0, f64::NAN),
+            model_volume_point(4.0, f64::INFINITY),
+            model_volume_point(5.0, -2.0),
+        ];
+        let original_model = dirty_model.clone();
+        let offsets = model_volume_to_automation_offsets(&dirty_model);
+        assert_eq!(dirty_model, original_model, "input lane is not mutated");
+        assert_eq!(offsets.len(), 3);
+        assert_eq!(offsets[0].time_sec, 0.0005);
+        approx(offsets[0].value_db, -6.0206);
+        assert_eq!(offsets[1].time_sec, 2.0);
+        assert_eq!(offsets[1].value_db, MAX_GAIN_DB);
+        assert_eq!(offsets[2].time_sec, 5.0);
+        assert_eq!(offsets[2].value_db, MIN_GAIN_DB);
+    }
+
+    #[test]
+    fn automation_model_volume_conversions_roundtrip_in_range() {
+        // Offsets -> model (plain) -> offsets: in-range values round-trip.
+        let offsets = [
+            auto_point(0.0, -12.0),
+            auto_point(1.0, -6.0206),
+            auto_point(2.0, 0.0),
+            auto_point(3.0, 6.0206),
+        ];
+        let back = model_volume_to_automation_offsets(&automation_offsets_to_model_volume(
+            &offsets,
+        ));
+        assert_eq!(back.len(), offsets.len());
+        for (round_tripped, original) in back.iter().zip(offsets.iter()) {
+            assert_eq!(round_tripped.time_sec, original.time_sec);
+            approx(round_tripped.value_db, original.value_db);
+        }
+
+        // With a shared non-unity base the baked fader cancels out.
+        let based = [auto_point(0.0, -6.0), auto_point(1.0, 0.0), auto_point(2.0, 3.0)];
+        let back = model_volume_to_automation_offsets_with_base(
+            &automation_offsets_to_model_volume_with_base(&based, -3.5),
+            -3.5,
+        );
+        assert_eq!(back.len(), based.len());
+        for (round_tripped, original) in back.iter().zip(based.iter()) {
+            assert_eq!(round_tripped.time_sec, original.time_sec);
+            approx(round_tripped.value_db, original.value_db);
+        }
+
+        // Model -> offsets (plain) -> model also round-trips in range.
+        let model = [
+            model_volume_point(0.0, 0.25),
+            model_volume_point(1.0, 1.0),
+            model_volume_point(2.0, 2.0),
+        ];
+        let back = automation_offsets_to_model_volume(&model_volume_to_automation_offsets(
+            &model,
+        ));
+        assert_eq!(back.len(), model.len());
+        for (round_tripped, original) in back.iter().zip(model.iter()) {
+            assert_eq!(round_tripped.time, original.time);
+            approx_f64(round_tripped.value, original.value);
+        }
     }
 
     #[test]

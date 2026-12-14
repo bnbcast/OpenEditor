@@ -2802,6 +2802,46 @@ impl CollabSession {
         snapshot.sort_by(|a, b| a.0.cmp(&b.0));
         snapshot
     }
+
+    /// Names of every remote participant (every non-self entry in
+    /// [`PresenceState::participants`]), sorted ascending by name
+    /// (lexicographic `String` order); an empty vec when there are
+    /// no peers. The local user is identified by the participant's
+    /// `is_self` flag (see [`PresenceState::self_participant`]) --
+    /// the session has no separate client-id/own-name field -- and
+    /// every `is_self` entry is excluded. Each returned name is
+    /// canonicalized with the same presence-name rules sessions
+    /// compare by (`sanitize_presence_name`: controls dropped,
+    /// trimmed, capped, blank -> `"Unknown"`), so transport-fed
+    /// peers match their [`Self::peer_playheads`] keys. The roster
+    /// is the source (not the playhead maps), so a peer that has
+    /// only joined -- no presence yet -- is still listed. One entry
+    /// per non-self participant; see [`Self::participant_count`].
+    pub fn peer_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .state
+            .participants
+            .iter()
+            .filter(|participant| !participant.is_self)
+            .map(|participant| sanitize_presence_name(&participant.name))
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Number of remote participants, excluding the local user
+    /// (every `is_self` entry in [`PresenceState::participants`];
+    /// see [`Self::peer_names`] for how self is identified). A peer
+    /// that has only joined -- not yet sent presence -- counts, as
+    /// the roster is the source. Always equals
+    /// `self.peer_names().len()`.
+    pub fn participant_count(&self) -> usize {
+        self.state
+            .participants
+            .iter()
+            .filter(|participant| !participant.is_self)
+            .count()
+    }
 }
 
 impl Default for CollabSession {
@@ -6300,6 +6340,106 @@ mod tests {
         );
         assert_eq!(after[1], ("Alan Turing".to_string(), 4.0));
         assert_eq!(after[2], ("Katherine Johnson".to_string(), 9.0));
+    }
+
+    #[test]
+    fn session_peer_names_and_participant_count_exclude_self_sorted() {
+        let mut session = CollabSession::websocket_stub();
+
+        // Empty session (and a session listing only self): no peers.
+        assert_eq!(session.peer_names(), vec![]);
+        assert_eq!(session.participant_count(), 0);
+        session
+            .state
+            .add_participant(Participant::with_default_color("Grace Hopper", true));
+        assert_eq!(session.peer_names(), vec![], "only self is not a peer");
+        assert_eq!(session.participant_count(), 0);
+
+        // Peers out of alphabetical order, mirroring the T1987
+        // snapshot fixture: two via presence, Alan via a bare join
+        // (no playhead recorded, but still a roster peer).
+        session.apply_event(&CollabEvent::PresenceUpdated(presence(
+            "Katherine Johnson",
+            "#e5484d",
+            9.0,
+        )));
+        session.apply_event(&CollabEvent::PresenceUpdated(presence(
+            "Ada Lovelace",
+            "#30a46c",
+            2.0,
+        )));
+        session.apply_event(&joined("Alan Turing", "#f76b15"));
+        assert_eq!(session.peer_playhead_sec("Alan Turing"), None);
+
+        // Sorted ascending, self (Grace) excluded, count agrees.
+        assert_eq!(
+            session.peer_names(),
+            vec![
+                "Ada Lovelace".to_string(),
+                "Alan Turing".to_string(),
+                "Katherine Johnson".to_string(),
+            ]
+        );
+        assert_eq!(session.participant_count(), 3);
+        assert_eq!(session.participant_count(), session.peer_names().len());
+
+        // Presence naming the local user updates the self entry; it
+        // never lists self as a peer.
+        session.apply_event(&CollabEvent::PresenceUpdated(presence(
+            "Grace Hopper",
+            "#12a594",
+            99.0,
+        )));
+        assert_eq!(session.participant_count(), 3);
+        assert!(!session.peer_names().contains(&"Grace Hopper".to_string()));
+
+        // A leave removes exactly that peer from the listing.
+        session.apply_event(&CollabEvent::ParticipantLeft("Ada Lovelace".to_string()));
+        assert_eq!(
+            session.peer_names(),
+            vec![
+                "Alan Turing".to_string(),
+                "Katherine Johnson".to_string(),
+            ]
+        );
+        assert_eq!(session.participant_count(), 2);
+
+        // Disconnect drops remote roster entries (keeping self).
+        session.disconnect();
+        assert_eq!(session.peer_names(), vec![]);
+        assert_eq!(session.participant_count(), 0);
+
+        // With no self participant seeded, every roster entry is a
+        // peer (self is the `is_self` flag, not a session field).
+        let mut no_self = CollabSession::websocket_stub();
+        no_self
+            .state
+            .add_participant(Participant::with_default_color("Zoe Zebra", false));
+        no_self
+            .state
+            .add_participant(Participant::with_default_color("Bob Smith", false));
+        assert_eq!(
+            no_self.peer_names(),
+            vec!["Bob Smith".to_string(), "Zoe Zebra".to_string()]
+        );
+        assert_eq!(no_self.participant_count(), 2);
+
+        // Directly seeded dirty names canonicalize like presence
+        // identity names (trimmed; blank -> "Unknown").
+        let mut dirty = CollabSession::websocket_stub();
+        dirty.state.add_participant(Participant::new(
+            "  Katherine Johnson  ",
+            "#e5484d",
+            false,
+        ));
+        dirty
+            .state
+            .add_participant(Participant::new("", "#e5484d", false));
+        assert_eq!(
+            dirty.peer_names(),
+            vec!["Katherine Johnson".to_string(), "Unknown".to_string()]
+        );
+        assert_eq!(dirty.participant_count(), 2);
     }
 
     // -- websocket wire protocol (T922 Phase P0) ------------------------------

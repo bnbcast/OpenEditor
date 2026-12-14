@@ -527,6 +527,27 @@ pub fn default_tools() -> Vec<NativeToolInfo> {
     ]
 }
 
+/// Look up the `inputSchema` of a default tool by name: search
+/// [`default_tools`] for the tool whose name (trimmed) equals `name`
+/// (trimmed) and return a clone of its `inputSchema`
+/// ([`NativeToolInfo::input_schema`], serialized as `inputSchema`).
+/// Returns `None` for an unknown (or empty after trimming) name.
+pub fn mcp_tool_schema(name: &str) -> Option<serde_json::Value> {
+    let needle = name.trim();
+    default_tools()
+        .into_iter()
+        .find(|tool| tool.name.trim() == needle)
+        .map(|tool| tool.input_schema)
+}
+
+/// Names of all default tools (see [`default_tools`]), in registry order.
+pub fn mcp_tool_names() -> Vec<String> {
+    default_tools()
+        .into_iter()
+        .map(|tool| tool.name)
+        .collect()
+}
+
 /// A mutation requested over MCP, queued in [`NativeMcpState::pending`]
 /// for the app to drain and apply (see the module docs). `Seek` is
 /// produced by the `seek` tool via [`NativeMcpState::queue_seek`];
@@ -592,10 +613,7 @@ pub fn is_mutating_mcp_tool(name: &str) -> bool {
 /// `policy`: never under [`McpConfirmationPolicy::AllowAll`], and
 /// under [`McpConfirmationPolicy::ConfirmMutations`] exactly when
 /// `tool_name` (trimmed) is in [`MUTATING_MCP_TOOLS`].
-pub fn mcp_tool_requires_confirmation(
-    policy: McpConfirmationPolicy,
-    tool_name: &str,
-) -> bool {
+pub fn mcp_tool_requires_confirmation(policy: McpConfirmationPolicy, tool_name: &str) -> bool {
     match policy {
         McpConfirmationPolicy::AllowAll => false,
         McpConfirmationPolicy::ConfirmMutations => is_mutating_mcp_tool(tool_name),
@@ -3067,6 +3085,45 @@ mod tests {
     }
 
     #[test]
+    fn mcp_tool_schema_returns_seek_schema_and_none_for_unknown() {
+        let schema = mcp_tool_schema("seek").expect("seek is a default tool");
+        assert_eq!(schema["type"], json!("object"));
+        assert_eq!(schema["required"], json!(["time_sec"]));
+        assert_eq!(schema["properties"]["time_sec"]["type"], json!("number"));
+        // Matches the `inputSchema` carried by the default `seek` tool.
+        let expected = default_tools()
+            .into_iter()
+            .find(|tool| tool.name == "seek")
+            .expect("seek is a default tool")
+            .input_schema;
+        assert_eq!(schema, expected);
+        // The lookup argument is trimmed before matching.
+        assert_eq!(mcp_tool_schema("  seek  "), Some(expected));
+        // Unknown / empty names have no schema.
+        assert_eq!(mcp_tool_schema("unknown_tool"), None);
+        assert_eq!(mcp_tool_schema(""), None);
+        assert_eq!(mcp_tool_schema("  "), None);
+    }
+
+    #[test]
+    fn mcp_tool_names_match_default_tools_in_order() {
+        let tools = default_tools();
+        let names = mcp_tool_names();
+        assert_eq!(names.len(), tools.len());
+        let expected: Vec<String> = tools.iter().map(|tool| tool.name.clone()).collect();
+        assert_eq!(names, expected);
+        // Every default tool name resolves to its own input schema.
+        for tool in &tools {
+            assert_eq!(
+                mcp_tool_schema(&tool.name),
+                Some(tool.input_schema.clone()),
+                "{}",
+                tool.name
+            );
+        }
+    }
+
+    #[test]
     fn register_tool_upserts_by_name() {
         let mut state = NativeMcpState::default();
         state.register_tool("get_app_state", "updated");
@@ -4792,4 +4849,152 @@ mod tests {
         assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
     }
 
- 
+    #[test]
+    fn confirmation_policy_defaults_to_allow_all() {
+        // The enum default preserves current behavior (no gate).
+        assert_eq!(
+            McpConfirmationPolicy::default(),
+            McpConfirmationPolicy::AllowAll
+        );
+        assert_eq!(
+            NativeMcpState::default().confirmation_policy,
+            McpConfirmationPolicy::AllowAll
+        );
+        assert_eq!(
+            NativeMcpState::new("2.0.2", "welcome").confirmation_policy,
+            McpConfirmationPolicy::AllowAll
+        );
+        assert_eq!(
+            sample_state().confirmation_policy,
+            McpConfirmationPolicy::AllowAll
+        );
+        // `stdio_state` spreads `sample_state`, so it inherits this.
+        assert_eq!(
+            stdio_state().confirmation_policy,
+            McpConfirmationPolicy::AllowAll
+        );
+    }
+
+    #[test]
+    fn mutating_mcp_tools_are_exactly_seek_and_select_clip() {
+        // Exactly the `call_tool` branches that enqueue a
+        // `PendingAction` via the pending sink (`queue_seek` /
+        // `queue_select_clip`); read tools are excluded.
+        assert_eq!(MUTATING_MCP_TOOLS, &["seek", "select_clip"]);
+
+        let default_names: Vec<&str> = default_tools()
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect();
+        for name in MUTATING_MCP_TOOLS {
+            assert!(
+                default_names.contains(name),
+                "{name} must be a registered default tool"
+            );
+            assert!(is_mutating_mcp_tool(name), "{name} is mutating");
+        }
+        // Names are trimmed before matching.
+        assert!(is_mutating_mcp_tool("  seek  "));
+        assert!(is_mutating_mcp_tool("\tselect_clip\n"));
+        assert!(!is_mutating_mcp_tool(""));
+        assert!(!is_mutating_mcp_tool("unknown_tool"));
+
+        // Every read-only default tool (incl. `get_timeline_summary`)
+        // is registered but not mutating.
+        for name in [
+            "get_app_state",
+            "get_timeline_state",
+            "get_timeline_summary",
+            "get_selected_clip",
+            "get_project_info",
+            "get_playback_state",
+            "list_pending_actions",
+            "list_clips",
+            "get_clip",
+        ] {
+            assert!(
+                default_names.contains(&name),
+                "{name} must be a registered default tool"
+            );
+            assert!(!is_mutating_mcp_tool(name), "{name} is read-only");
+        }
+    }
+
+    #[test]
+    fn mcp_tool_requires_confirmation_matrix() {
+        let read_tools = [
+            "get_app_state",
+            "get_timeline_state",
+            "get_timeline_summary",
+            "get_selected_clip",
+            "get_project_info",
+            "get_playback_state",
+            "list_pending_actions",
+            "list_clips",
+            "get_clip",
+        ];
+
+        // `AllowAll` (the default): nothing ever requires confirmation.
+        for name in MUTATING_MCP_TOOLS.iter().copied().chain(read_tools) {
+            assert!(
+                !mcp_tool_requires_confirmation(McpConfirmationPolicy::AllowAll, name),
+                "{name} under AllowAll"
+            );
+        }
+        assert!(!mcp_tool_requires_confirmation(
+            McpConfirmationPolicy::AllowAll,
+            " seek "
+        ));
+        assert!(!mcp_tool_requires_confirmation(
+            McpConfirmationPolicy::AllowAll,
+            "unknown_tool"
+        ));
+
+        // `ConfirmMutations`: exactly the mutating tools (trimmed).
+        for name in MUTATING_MCP_TOOLS.iter().copied() {
+            assert!(
+                mcp_tool_requires_confirmation(
+                    McpConfirmationPolicy::ConfirmMutations,
+                    name
+                ),
+                "{name} under ConfirmMutations"
+            );
+        }
+        assert!(mcp_tool_requires_confirmation(
+            McpConfirmationPolicy::ConfirmMutations,
+            "  seek\t"
+        ));
+        assert!(mcp_tool_requires_confirmation(
+            McpConfirmationPolicy::ConfirmMutations,
+            "\nselect_clip "
+        ));
+        for name in read_tools {
+            assert!(
+                !mcp_tool_requires_confirmation(
+                    McpConfirmationPolicy::ConfirmMutations,
+                    name
+                ),
+                "{name} under ConfirmMutations"
+            );
+        }
+        assert!(!mcp_tool_requires_confirmation(
+            McpConfirmationPolicy::ConfirmMutations,
+            "unknown_tool"
+        ));
+        assert!(!mcp_tool_requires_confirmation(
+            McpConfirmationPolicy::ConfirmMutations,
+            ""
+        ));
+    }
+
+    #[test]
+    fn confirmation_policy_participates_in_state_equality() {
+        // The manual `PartialEq` compares snapshot data incl. the
+        // confirmation policy (like `timeline_track_count` before it).
+        let mut changed = sample_state();
+        changed.confirmation_policy = McpConfirmationPolicy::ConfirmMutations;
+        assert_ne!(sample_state(), changed);
+        let same = changed.clone();
+        assert_eq!(changed, same);
+    }
+}

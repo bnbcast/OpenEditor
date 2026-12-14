@@ -1280,6 +1280,10 @@ pub struct ExportDialogState {
     ///
     /// Set exactly by [`Self::apply_named_preset`]
     /// (`"Loaded preset {name}"` / `"Preset not found: {name}"`),
+    /// [`Self::apply_named_preset_at`] (`"Preset index out of range:
+    /// {index}"` when `index` names no entry of [`Self::preset_names`];
+    /// its in-range outcomes delegate to [`Self::apply_named_preset`]
+    /// and set the status from there),
     /// [`Self::save_current_preset`] (`"Saved preset {name}"` /
     /// `"Preset name must not be empty"`), and the `refresh_presets`
     /// cores (cleared on success, the possibly truncated file error
@@ -1295,6 +1299,20 @@ pub struct ExportDialogState {
     /// Outcome of the last export: `Ok(output_path)` on success, the
     /// combined error string on failure.
     pub result: Option<Result<String, String>>,
+}
+
+/// Name of the named preset at `index` in `state`'s
+/// [`ExportDialogState::preset_names`] list, or `None` when `index`
+/// is out of range (including an empty list). Pure read over the
+/// in-memory list, in the order it is stored there (sorted when
+/// populated by [`ExportDialogState::refresh_presets`] /
+/// [`ExportDialogState::refresh_presets_from`]): no file access and
+/// no mutation. This is the read half of
+/// [`ExportDialogState::apply_named_preset_at`], which resolves the
+/// same index against the same list before delegating to the
+/// name-based apply.
+pub fn named_preset_at(state: &ExportDialogState, index: usize) -> Option<&str> {
+    state.preset_names.get(index).map(String::as_str)
 }
 
 impl ExportDialogState {
@@ -1501,6 +1519,53 @@ impl ExportDialogState {
         }
     }
 
+    /// Apply the named preset at `index` in [`Self::preset_names`]
+    /// from the default named-presets file ([`presets_file_path`]) --
+    /// the by-index counterpart of [`Self::apply_named_preset`],
+    /// for pickers that select presets by list position rather than
+    /// by name (see [`named_preset_at`] for the pure read of that
+    /// index). Returns `true` iff a preset was loaded into
+    /// [`Self::settings`].
+    ///
+    /// The name is resolved by cloning `preset_names[index]` (the
+    /// clone is needed because the delegate takes `&mut self`) and
+    /// the call then delegates verbatim to
+    /// [`Self::apply_named_preset`], inheriting its trimming and
+    /// its exact `preset_status` outcomes (`"Loaded preset {name}"`
+    /// on success, `"Preset not found: {name}"` for a listed name
+    /// with no file entry, the truncated file error otherwise).
+    /// Only an out-of-range `index` is handled here, before any
+    /// file access: it returns `false`, sets `preset_status` to
+    /// exactly `"Preset index out of range: {index}"` (consistent
+    /// with the other apply failures above, which always set the
+    /// status rather than failing silently), and leaves
+    /// `settings`, `preset_names`/`preset_name_draft` and the rest
+    /// of the dialog state untouched.
+    pub fn apply_named_preset_at(&mut self, index: usize) -> bool {
+        let Some(name) = self.preset_names.get(index).cloned() else {
+            self.preset_status = Some(format!("Preset index out of range: {index}"));
+            return false;
+        };
+        self.apply_named_preset(&name)
+    }
+
+    /// Path-param core of [`Self::apply_named_preset_at`], over
+    /// [`Self::apply_named_preset_from`] at `path` (see
+    /// [`Self::refresh_presets_from`] for why the cores take the
+    /// path): `index` is resolved against [`Self::preset_names`]
+    /// exactly as there -- cloned, then delegated by name -- and an
+    /// out-of-range `index` returns `false` with `preset_status`
+    /// exactly `"Preset index out of range: {index}"` before any
+    /// file access, leaving everything else untouched. In-range
+    /// outcomes are [`Self::apply_named_preset_from`]'s verbatim.
+    pub fn apply_named_preset_at_from(&mut self, path: &Path, index: usize) -> bool {
+        let Some(name) = self.preset_names.get(index).cloned() else {
+            self.preset_status = Some(format!("Preset index out of range: {index}"));
+            return false;
+        };
+        self.apply_named_preset_from(path, &name)
+    }
+
     /// Save the current [`Self::settings`] under `name` in the default
     /// named-presets file ([`presets_file_path`]), via
     /// [`Self::save_current_preset_to`]. Returns `true` iff the preset
@@ -1688,7 +1753,10 @@ impl ExportDialogState {
     /// [`Self::effective_range`]) is *not* threaded: [`ExportSettings`]
     /// has no range fields and the runner/extractor take no range
     /// (the extractor maps every clip), so confirm enqueues the full
-    /// timeline until that runner wiring lands. Returns the runner and
+    /// timeline until that runner wiring lands. Likewise the
+    /// dialog-only HDR choices are *not* threaded yet: no runner ctx
+    /// keys are set from them here (see [`hdr_ctx_json_fields`] for
+    /// the app/export ctx follow-up seam). Returns the runner and
     /// the worker handle: keep the runner `Arc` to cancel
     /// (`export_queue::cancel_export` with the job id from
     /// [`Self::enqueue_to_queue`]-style bookkeeping -- note the handle's
@@ -1902,6 +1970,35 @@ impl ExportDialogState {
                 "Single-pass loudnorm I=-16 TP=-1.5 (whole-file MP4/MKV; two-pass measured is a follow-up)",
             );
         }
+
+        // HDR colour choices (T1992): a row of three combo-boxes next
+        // to the format selector above, editing the dialog-only
+        // `hdr_color_*` fields (see [`hdr_ctx_json_fields`] for the
+        // app/export ctx follow-up that consumes them; they are not
+        // settings/snapshot fields). Each combo offers `None` as
+        // "Default" plus the editor-core-mirrored allowed values
+        // ([`HDR_PRIMARIES_OPTIONS`] etc.). A headless/no-click render
+        // leaves every choice untouched (see `render_hdr_combo`).
+        ui.horizontal(|ui| {
+            render_hdr_combo(
+                ui,
+                "Primaries",
+                &mut self.hdr_color_primaries,
+                HDR_PRIMARIES_OPTIONS,
+            );
+            render_hdr_combo(
+                ui,
+                "Transfer",
+                &mut self.hdr_color_transfer,
+                HDR_TRANSFER_OPTIONS,
+            );
+            render_hdr_combo(
+                ui,
+                "Colour space",
+                &mut self.hdr_color_space,
+                HDR_COLOR_SPACE_OPTIONS,
+            );
+        });
 
         // Output path: text field plus the native save dialog. The text
         // field edits a lossy UTF-8 view of the `PathBuf` (egui text
@@ -2204,6 +2301,47 @@ impl ExportDialogState {
             self.result = None;
         }
         export_clicked
+    }
+}
+
+/// One HDR colour-choice combo-box (T1992): `label` ("Primaries" /
+/// "Transfer" / "Colour space") over `field`, offering `None` as the
+/// `"Default"` entry plus each value in `options`, and showing the
+/// stored value (or `"Default"` for `None`) as the selected text.
+/// Choosing an entry stores `None` ("Default") or `Some(value)`
+/// into `field`; a no-click/headless render leaves `field`
+/// untouched -- the click is captured in a local during the popup
+/// and only applied afterwards, exactly like the preset combo in
+/// [`render_presets_section`]. A stored value outside `options`
+/// (only reachable by setting the field directly) is shown verbatim
+/// with no entry selected, and is preserved until the user picks.
+fn render_hdr_combo(
+    ui: &mut Ui,
+    label: &str,
+    field: &mut Option<String>,
+    options: &[&str],
+) {
+    // Outer `None` = no click this frame; `Some(None)` = "Default"
+    // picked; `Some(Some(value))` = a concrete value picked.
+    let mut chosen: Option<Option<String>> = None;
+    let selected_text = field.as_deref().unwrap_or("Default").to_owned();
+    egui::ComboBox::from_label(label)
+        .selected_text(selected_text)
+        .show_ui(ui, |ui| {
+            if ui.selectable_label(field.is_none(), "Default").clicked() {
+                chosen = Some(None);
+            }
+            for option in options {
+                if ui
+                    .selectable_label(field.as_deref() == Some(*option), *option)
+                    .clicked()
+                {
+                    chosen = Some(Some((*option).to_string()));
+                }
+            }
+        });
+    if let Some(choice) = chosen {
+        *field = choice;
     }
 }
 
@@ -3002,6 +3140,9 @@ mod tests {
             loudnorm: true,
             range_in_sec: Some(1.5),
             range_out_sec: Some(4.5),
+            hdr_color_primaries: Some("bt2020".to_string()),
+            hdr_color_transfer: Some("smpte2084".to_string()),
+            hdr_color_space: Some("bt2020nc".to_string()),
             source_dimensions: vec![(1920, 1080), (1280, 720)],
             ..Default::default()
         };
@@ -3010,8 +3151,8 @@ mod tests {
         let snapshot = state.snapshot_settings_json();
         assert_eq!(snapshot, settings_to_json_value(&state.settings));
         // Run state and the dialog-only burn-in/loudnorm toggles,
-        // range fields and source dimensions are not persisted:
-        // exactly the seven settings fields.
+        // range fields, HDR choices and source dimensions are not
+        // persisted: exactly the seven settings fields.
         let object = snapshot.as_object().expect("snapshot is an object");
         assert_eq!(object.len(), 7);
         for run_field in [
@@ -3022,20 +3163,29 @@ mod tests {
             "loudnorm",
             "range_in_sec",
             "range_out_sec",
+            "hdr_color_primaries",
+            "hdr_color_transfer",
+            "hdr_color_space",
+            "colorPrimaries",
+            "colorTransfer",
+            "colorSpace",
             "source_dimensions",
         ] {
             assert!(!object.contains_key(run_field), "{run_field} leaked");
         }
 
         // Restoring replaces only the settings; run state, the
-        // burn-in/loudnorm toggles, the range fields and the source
-        // dimensions are untouched.
+        // burn-in/loudnorm toggles, the range fields, the HDR choices
+        // and the source dimensions are untouched.
         let mut restored = ExportDialogState {
             started: true,
             burn_in_captions: true,
             loudnorm: true,
             range_in_sec: Some(0.5),
             range_out_sec: Some(9.0),
+            hdr_color_primaries: Some("bt709".to_string()),
+            hdr_color_transfer: Some("linear".to_string()),
+            hdr_color_space: Some("smpte170m".to_string()),
             source_dimensions: vec![(640, 360)],
             result: Some(Err("keep me".to_string())),
             ..Default::default()
@@ -3062,6 +3212,21 @@ mod tests {
             restored.range_out_sec,
             Some(9.0),
             "restore must not touch the dialog-only range end"
+        );
+        assert_eq!(
+            restored.hdr_color_primaries,
+            Some("bt709".to_string()),
+            "restore must not touch the dialog-only HDR primaries choice"
+        );
+        assert_eq!(
+            restored.hdr_color_transfer,
+            Some("linear".to_string()),
+            "restore must not touch the dialog-only HDR transfer choice"
+        );
+        assert_eq!(
+            restored.hdr_color_space,
+            Some("smpte170m".to_string()),
+            "restore must not touch the dialog-only HDR colour-space choice"
         );
         assert_eq!(
             restored.source_dimensions,
@@ -3136,6 +3301,87 @@ mod tests {
         assert!(state.source_dimensions.is_empty());
         assert!(!state.started);
         assert_eq!(state.result, None);
+    }
+
+    #[test]
+    fn hdr_choices_default_none_and_reset_clears_them() {
+        // `Default` and `new` both start at `None` ("Default" in the
+        // pickers) for all three dialog-only HDR choices, and the
+        // allowed-value tables mirror editor-core's export_args lists
+        // (`COLOR_PRIMARIES_ALLOWED` / `COLOR_TRANSFER_ALLOWED` /
+        // `COLOR_SPACE_ALLOWED`) verbatim, in order.
+        for state in [
+            ExportDialogState::default(),
+            ExportDialogState::new(ExportSettings::new("x.mp4")),
+        ] {
+            assert_eq!(state.hdr_color_primaries, None);
+            assert_eq!(state.hdr_color_transfer, None);
+            assert_eq!(state.hdr_color_space, None);
+        }
+        assert_eq!(
+            HDR_PRIMARIES_OPTIONS,
+            ["bt709", "bt2020", "smpte170m"].as_slice()
+        );
+        assert_eq!(
+            HDR_TRANSFER_OPTIONS,
+            [
+                "bt709",
+                "bt2020_10",
+                "bt2020_12",
+                "arib-std-b67",
+                "smpte2084",
+                "linear"
+            ]
+            .as_slice()
+        );
+        assert_eq!(
+            HDR_COLOR_SPACE_OPTIONS,
+            ["bt709", "bt2020nc", "bt2020c", "smpte170m"].as_slice()
+        );
+
+        let mut state = ExportDialogState::default();
+        state.hdr_color_primaries = Some("bt2020".to_string());
+        state.hdr_color_transfer = Some("smpte2084".to_string());
+        state.hdr_color_space = Some("bt2020nc".to_string());
+        state.reset();
+        assert_eq!(state.hdr_color_primaries, None, "reset clears primaries");
+        assert_eq!(state.hdr_color_transfer, None, "reset clears transfer");
+        assert_eq!(state.hdr_color_space, None, "reset clears colour space");
+    }
+
+    #[test]
+    fn hdr_ctx_json_fields_maps_only_some_choices() {
+        // All `None` ("Default"): no ctx pairs at all (the baseline
+        // `bt709` tag per key is kept downstream).
+        let state = ExportDialogState::default();
+        assert_eq!(hdr_ctx_json_fields(&state), Vec::<(String, String)>::new());
+
+        // A single `Some` emits exactly its one pair.
+        let state = ExportDialogState {
+            hdr_color_transfer: Some("smpte2084".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            hdr_ctx_json_fields(&state),
+            vec![("colorTransfer".to_string(), "smpte2084".to_string())]
+        );
+
+        // All three `Some`: pairs in primaries/transfer/space order
+        // under the editor-core ctx key names, values verbatim.
+        let state = ExportDialogState {
+            hdr_color_primaries: Some("bt2020".to_string()),
+            hdr_color_transfer: Some("bt2020_12".to_string()),
+            hdr_color_space: Some("bt2020c".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            hdr_ctx_json_fields(&state),
+            vec![
+                ("colorPrimaries".to_string(), "bt2020".to_string()),
+                ("colorTransfer".to_string(), "bt2020_12".to_string()),
+                ("colorSpace".to_string(), "bt2020c".to_string()),
+            ]
+        );
     }
 
     #[test]
@@ -3803,6 +4049,44 @@ mod tests {
     }
 
     #[test]
+    fn dialog_ui_headless_render_with_hdr_choices_leaves_state_unchanged() {
+        // HDR choices set (combos show the stored values): a no-click
+        // headless pass neither clicks Export nor changes any choice
+        // (in particular it must not reset a `Some` back to the
+        // "Default" entry, nor materialize a `None`).
+        let ctx = Context::default();
+        let mut state = ExportDialogState {
+            hdr_color_primaries: Some("bt2020".to_string()),
+            hdr_color_transfer: Some("smpte2084".to_string()),
+            hdr_color_space: Some("bt2020nc".to_string()),
+            ..Default::default()
+        };
+        let before = state.clone();
+        let mut clicked = false;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                clicked = state.ui(ui, 90);
+            });
+        });
+        assert!(!clicked, "no click in a headless pass");
+        assert_eq!(state, before);
+        assert_eq!(state.hdr_color_primaries.as_deref(), Some("bt2020"));
+        assert_eq!(state.hdr_color_transfer.as_deref(), Some("smpte2084"));
+        assert_eq!(state.hdr_color_space.as_deref(), Some("bt2020nc"));
+
+        // All-default (`None`) choices likewise survive a render.
+        let mut state = ExportDialogState::default();
+        let before = state.clone();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                clicked = state.ui(ui, 90);
+            });
+        });
+        assert!(!clicked, "no click in a headless pass");
+        assert_eq!(state, before);
+    }
+
+    #[test]
     fn dialog_ui_headless_smoke_render_running_progress_leaves_state_unchanged() {
         let ctx = Context::default();
 
@@ -4435,5 +4719,155 @@ mod tests {
         });
         assert!(!clicked, "no click in a headless pass");
         assert_eq!(state, before, "dialog render must not mutate on no-click");
+    }
+
+    #[test]
+    fn named_preset_at_and_apply_at_from_temp_path() {
+        // The by-index variants resolve `index` against the
+        // in-memory `preset_names` list only (set directly below,
+        // not via a refresh) and delegate to the name-based apply
+        // at `path` -- mirroring the T1820 `_from` tests above, no
+        // flow here touches the real per-user config file.
+        let dir = queue_snapshot_temp_dir("named-presets-dialog-at-index");
+        let path = dir.join("nested").join("presets.json");
+
+        let mut web = ExportSettings::new("web.mp4");
+        web.width = 1280;
+        web.height = 720;
+        web.fps = 29.97;
+        web.video_bitrate_kbps = 8000;
+        web.audio_bitrate_kbps = 0;
+        let mut archive = ExportSettings::new("archive.mp4");
+        archive.width = 640;
+        archive.height = 360;
+        archive.fps = 25.0;
+        archive.video_bitrate_kbps = 2000;
+        archive.audio_bitrate_kbps = 128;
+        save_named_export_preset(&path, "web", &ExportDialogState::new(web.clone()))
+            .expect("web preset saves to the temp file");
+        save_named_export_preset(&path, "archive", &ExportDialogState::new(archive.clone()))
+            .expect("archive preset saves to the temp file");
+
+        let mut state = ExportDialogState::new(ExportSettings::new("keep.mp4"));
+        state.preset_names = vec!["archive".to_string(), "web".to_string()];
+        state.preset_name_draft = "keep me".to_string();
+
+        // `named_preset_at` is the pure read half: stored order,
+        // `None` past the end / for `usize::MAX` / on an empty list.
+        assert_eq!(named_preset_at(&state, 0), Some("archive"));
+        assert_eq!(named_preset_at(&state, 1), Some("web"));
+        assert_eq!(named_preset_at(&state, 2), None);
+        assert_eq!(named_preset_at(&state, usize::MAX), None);
+        assert_eq!(named_preset_at(&ExportDialogState::default(), 0), None);
+
+        // In-range apply by index resolves the stored name and
+        // delegates: only the settings are replaced (exact Loaded
+        // status), draft and name list untouched.
+        assert!(state.apply_named_preset_at_from(&path, 1), "index 1 is web");
+        assert_eq!(state.settings, web, "apply-at must restore the web settings");
+        assert_eq!(
+            state.preset_status.as_deref(),
+            Some("Loaded preset web")
+        );
+        assert_eq!(state.preset_name_draft, "keep me");
+        assert_eq!(
+            state.preset_names,
+            vec!["archive".to_string(), "web".to_string()]
+        );
+
+        assert!(state.apply_named_preset_at_from(&path, 0), "index 0 is archive");
+        assert_eq!(state.settings, archive);
+        assert_eq!(
+            state.preset_status.as_deref(),
+            Some("Loaded preset archive")
+        );
+
+        // Out-of-range index: exact status, `false`, and settings /
+        // draft / names untouched (resolved before any file access).
+        let before = state.settings.clone();
+        assert!(!state.apply_named_preset_at_from(&path, 2));
+        assert_eq!(
+            state.preset_status.as_deref(),
+            Some("Preset index out of range: 2")
+        );
+        assert_eq!(state.settings, before);
+        assert_eq!(state.preset_name_draft, "keep me");
+        assert_eq!(
+            state.preset_names,
+            vec!["archive".to_string(), "web".to_string()]
+        );
+
+        // A listed name with no file entry delegates to the exact
+        // not-found outcome, settings untouched.
+        state.preset_names = vec!["nope".to_string()];
+        assert!(!state.apply_named_preset_at_from(&path, 0));
+        assert_eq!(
+            state.preset_status.as_deref(),
+            Some("Preset not found: nope")
+        );
+        assert_eq!(state.settings, before);
+
+        // A malformed file at a valid index delegates to the file
+        // error arm: `false`, status names the file, settings and
+        // the name list untouched.
+        let bad_path = dir.join("bad.json");
+        std::fs::write(&bad_path, "{ not json").unwrap();
+        state.preset_names = vec!["web".to_string()];
+        assert!(!state.apply_named_preset_at_from(&bad_path, 0));
+        assert_eq!(state.settings, before);
+        assert_eq!(state.preset_names, vec!["web".to_string()]);
+        let status = state
+            .preset_status
+            .clone()
+            .expect("failed apply-at sets status");
+        assert!(
+            status.starts_with("invalid named export presets in "),
+            "apply-at reports the file error: {status:?}"
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn apply_named_preset_at_out_of_range_sets_status() {
+        // Only the out-of-range arms of the default-path wrapper
+        // are exercised: an in-range call delegates to
+        // `apply_named_preset` on the real per-user presets file,
+        // which tests must never touch (see the T1820 `_from`
+        // tests); its in-range behavior is covered via
+        // `apply_named_preset_at_from` above.
+        let mut state = ExportDialogState::new(ExportSettings::new("keep.mp4"));
+        state.preset_names = vec!["web".to_string()];
+        state.preset_status = Some("stale status".to_string());
+        let settings_before = state.settings.clone();
+
+        for index in [1usize, 99] {
+            assert!(!state.apply_named_preset_at(index), "{index}");
+            assert_eq!(
+                state.preset_status,
+                Some(format!("Preset index out of range: {index}")),
+                "{index}"
+            );
+            assert_eq!(state.settings, settings_before, "{index}");
+            assert_eq!(state.preset_names, vec!["web".to_string()], "{index}");
+        }
+
+        assert!(!state.apply_named_preset_at(usize::MAX));
+        assert_eq!(
+            state.preset_status,
+            Some(format!("Preset index out of range: {}", usize::MAX))
+        );
+        assert_eq!(state.settings, settings_before);
+
+        // An empty list makes even index 0 out of range.
+        let mut empty = ExportDialogState::default();
+        let empty_settings = empty.settings.clone();
+        assert!(!empty.apply_named_preset_at(0));
+        assert_eq!(
+            empty.preset_status.as_deref(),
+            Some("Preset index out of range: 0")
+        );
+        assert_eq!(empty.settings, empty_settings);
+        assert!(empty.preset_names.is_empty());
     }
 }

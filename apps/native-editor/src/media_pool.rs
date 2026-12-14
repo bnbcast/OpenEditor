@@ -3291,6 +3291,43 @@ impl MediaPool {
         item.peaks.take().is_some()
     }
 
+    /// Attach a thumbnail texture to pooled item `id` (see
+    /// [`MediaItem::thumb`]), replacing any previously attached
+    /// thumbnail. This is the entry point for the thumbnail
+    /// generation/upload pump (T2015): the app shell uploads a
+    /// generated thumbnail via `egui::Context::load_texture` and
+    /// attaches the resulting handle here, after which the panel
+    /// paints it (T1975). Returns `false` for an unknown `id`
+    /// (nothing is stored, so no stale thumbnail can later attach
+    /// to a re-added same-path item), and `true` otherwise.
+    pub fn attach_thumb(&mut self, id: &MediaId, thumb: egui::TextureHandle) -> bool {
+        let Some(item) = self.items.iter_mut().find(|item| item.id == *id) else {
+            return false;
+        };
+        item.thumb = Some(thumb);
+        true
+    }
+
+    /// Whether pooled item `id` carries a thumbnail texture (see
+    /// [`Self::attach_thumb`] / [`MediaItem::thumb`]). `false` for
+    /// an unknown `id`, as well as for a known item with no
+    /// thumbnail attached.
+    pub fn has_thumb(&self, id: &MediaId) -> bool {
+        self.get(*id).is_some_and(|item| item.thumb.is_some())
+    }
+
+    /// Clear the thumbnail of pooled item `id` (see
+    /// [`Self::attach_thumb`]). Returns `true` only when the item
+    /// existed and had a thumbnail to clear (`Some` -> `None`);
+    /// `false` for an unknown `id` or an item that already has no
+    /// thumbnail.
+    pub fn clear_thumb(&mut self, id: &MediaId) -> bool {
+        let Some(item) = self.items.iter_mut().find(|item| item.id == *id) else {
+            return false;
+        };
+        item.thumb.take().is_some()
+    }
+
     /// Total usable probed duration across the pool (T1916), in
     /// seconds: the sum of every item's [`MediaItem::duration_sec`]
     /// that is `Some` and usable. Unprobed items (`None`) contribute
@@ -4072,6 +4109,75 @@ pub fn render_media_pool_panel(
     pick_files: &mut dyn FnMut() -> Vec<PathBuf>,
 ) -> Vec<MediaPoolAction> {
     pool.show_panel(ui, pick_files)
+}
+
+// ---------------------------------------------------------------------------
+// Reveal a media file in the OS file explorer (T2017)
+// ---------------------------------------------------------------------------
+
+/// Non-spawning `(program, args)` builder for [`reveal_media_path`],
+/// per platform: Windows `("explorer", ["/select,<path>"])`, macOS
+/// `("open", ["-R", "<path>"])`, Linux `("xdg-open", ["<parent>"])`
+/// for an existing file (`xdg-open` has no select-a-file mode, so
+/// its containing folder is opened). This is a delegate to the
+/// same-named builder in `crate::render_cache_panel`
+/// (`pub fn reveal_command(path: &Path) -> Option<(String, Vec<String>)>`),
+/// shared so the two panels can never drift apart; on a platform
+/// with no builder arm (Android, other Unix/non-Unix) it returns
+/// the empty sentinel `("", vec![])` and [`reveal_media_path`]
+/// errors without ever spawning it. Pure: spawns nothing (the
+/// underlying Linux arm does one read-only metadata stat).
+pub fn reveal_command(path: &Path) -> (String, Vec<String>) {
+    crate::render_cache_panel::reveal_command(path)
+        .unwrap_or_else(|| (String::new(), Vec::new()))
+}
+
+/// Reveal `path` (select it, or open its folder) in the operating
+/// system's file explorer, for a "show in folder"/reveal action on
+/// a pooled media file.
+///
+/// Reuse, not a second spawn implementation: after the file guard
+/// below this delegates to
+/// `crate::render_cache_panel::reveal_in_file_explorer`
+/// (`pub fn reveal_in_file_explorer(path: &Path) -> Result<(), String>`,
+/// same crate), which builds the per-platform command via its
+/// `reveal_command` (see [`reveal_command`] for the shapes) and
+/// spawns it without waiting — on Windows
+/// `Command::new("explorer")` with the single
+/// `"/select,<path>"` argument, macOS `open -R`, Linux
+/// `xdg-open` on the file's parent.
+///
+/// File guard, checked first (following links, so a broken symlink
+/// counts as missing): `path` must be an existing regular file.
+/// A missing/unreadable path is an `Err` naming `path`, and an
+/// existing directory (or other non-file) is an `Err` naming
+/// `path` and stating a file was expected — unlike the cache
+/// panel, whose reveal target legitimately is a directory. On
+/// Android there is no supported reveal, so an existing file
+/// returns `Err("unsupported on android")`; other unsupported
+/// platforms surface the delegate's `"unsupported platform"` error.
+pub fn reveal_media_path(path: &Path) -> Result<(), String> {
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => {
+            return Err(format!(
+                "cannot reveal {} in file explorer: expected a file, \
+                 but the path is not a file",
+                path.display()
+            ));
+        }
+        Err(error) => {
+            return Err(format!(
+                "cannot reveal {} in file explorer: path does not exist \
+                 or cannot be accessed: {error}",
+                path.display()
+            ));
+        }
+    }
+    if cfg!(target_os = "android") {
+        return Err("unsupported on android".to_string());
+    }
+    crate::render_cache_panel::reveal_in_file_explorer(path)
 }
 
 #[cfg(test)]
@@ -7785,6 +7891,125 @@ mod tests {
         }
     }
 
+    #[test]
+    fn pool_thumb_attach_clear_has_roundtrip_and_replace() {
+        // T2038: `attach_thumb`/`clear_thumb`/`has_thumb` mirror the
+        // `attach_peaks`/`clear_peaks` contract. Same headless
+        // texture creation as the T1975 paint test above
+        // (`ctx.load_texture` on a `Context::default`).
+        let ctx = egui::Context::default();
+        let load_thumb = |name: &str| {
+            ctx.load_texture(
+                name,
+                egui::ColorImage::new([1, 1], egui::Color32::WHITE),
+                egui::TextureOptions::LINEAR,
+            )
+        };
+
+        let mut pool = MediaPool::new();
+        let id = pool.add_path("/media/beach.png");
+        let thumb_id_of = |pool: &MediaPool, id: MediaId| {
+            pool.get(id)
+                .and_then(|item| item.thumb.as_ref().map(|handle| handle.id()))
+        };
+
+        // No thumbnail yet: `has_thumb` is `false` (known and
+        // unknown alike) and there is nothing to clear.
+        assert!(!pool.has_thumb(&id));
+        assert!(!pool.has_thumb(&MediaId(999)));
+        assert!(!pool.clear_thumb(&id));
+        assert!(!pool.clear_thumb(&MediaId(999)));
+
+        // Unknown id: attach fails and stores nothing (no phantom
+        // item, so nothing can resurrect on a later re-add).
+        let unknown_thumb = load_thumb("t2038-thumb-unknown");
+        let unknown_thumb_id = unknown_thumb.id();
+        assert!(!pool.attach_thumb(&MediaId(999), unknown_thumb));
+        assert!(!pool.has_thumb(&MediaId(999)));
+        assert_eq!(pool.get(MediaId(999)), None);
+        assert_ne!(thumb_id_of(&pool, id), Some(unknown_thumb_id));
+
+        // Known id: attach succeeds and `has_thumb` sees it.
+        let first = load_thumb("t2038-thumb-first");
+        let first_id = first.id();
+        assert!(pool.attach_thumb(&id, first));
+        assert!(pool.has_thumb(&id));
+        assert_eq!(thumb_id_of(&pool, id), Some(first_id));
+
+        // Re-attaching replaces the previous handle (new texture id).
+        let second = load_thumb("t2038-thumb-second");
+        let second_id = second.id();
+        assert_ne!(second_id, first_id);
+        assert!(pool.attach_thumb(&id, second));
+        assert!(pool.has_thumb(&id));
+        assert_eq!(thumb_id_of(&pool, id), Some(second_id));
+
+        // Clear roundtrip: `true` only when a thumbnail was present.
+        assert!(pool.clear_thumb(&id));
+        assert!(!pool.has_thumb(&id));
+        assert_eq!(thumb_id_of(&pool, id), None);
+        assert!(!pool.clear_thumb(&id));
+        assert!(!pool.clear_thumb(&MediaId(999)));
+    }
+
+    #[test]
+    fn attach_thumb_feeds_headless_paint_path() {
+        // T2038/T1975: a thumbnail attached via `attach_thumb`
+        // (instead of seeding `thumb` directly, as the T1975 paint
+        // test above does) reaches the visible painting paths --
+        // list rows (`render_thumb_placeholder`) and both grid modes
+        // (`render_grid_thumb_box`) -- and is retained across renders,
+        // while the thumb-less second item stays thumb-less. Same
+        // `Context::default` + `ctx.run` headless pattern as T1975.
+        let ctx = egui::Context::default();
+        let thumb = ctx.load_texture(
+            "t2038-thumb-painted",
+            egui::ColorImage::new([1, 1], egui::Color32::WHITE),
+            egui::TextureOptions::LINEAR,
+        );
+        let thumb_id = thumb.id();
+
+        let mut pool = MediaPool::new();
+        let first = pool.add_path("/media/beach.png");
+        let second = pool.add_path("/media/city.png");
+        assert!(pool.attach_thumb(&first, thumb));
+        assert!(pool.has_thumb(&first));
+        assert!(!pool.has_thumb(&second));
+
+        for mode in [
+            MediaPoolViewMode::List,
+            MediaPoolViewMode::GridSmall,
+            MediaPoolViewMode::GridLarge,
+        ] {
+            pool.set_view_mode(mode);
+            let mut actions: Vec<MediaPoolAction> = Vec::new();
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut pick_files = || Vec::<PathBuf>::new();
+                    actions = pool.show_panel(ui, &mut pick_files);
+                });
+            });
+            assert!(actions.is_empty(), "no click may fire headless ({mode:?})");
+            assert_eq!(pool.view_mode, mode);
+            assert_eq!(
+                pool.get(first)
+                    .and_then(|item| item.thumb.as_ref().map(|handle| handle.id())),
+                Some(thumb_id),
+                "painting must retain the attached texture ({mode:?})"
+            );
+            assert!(pool.has_thumb(&first), "attached thumb stays ({mode:?})");
+            assert!(
+                !pool.has_thumb(&second),
+                "thumb-less item must stay thumb-less ({mode:?})"
+            );
+            assert_eq!(
+                visible_item_names(&pool),
+                vec!["beach.png", "city.png"],
+                "view mode must not reorder items ({mode:?})"
+            );
+        }
+    }
+
     // -- panel bin filter + bins UI wiring (T1816) ----------------------
 
     #[test]
@@ -8002,5 +8227,88 @@ mod tests {
         assert!(actions.is_empty());
         assert_eq!(empty.bins().len(), 1);
         assert_eq!(empty.bin_filter, MediaPoolBinFilter::Bin("bin-1".to_string()));
+    }
+
+    // -- reveal a media file in the OS file explorer (T2017) -----------
+
+    #[test]
+    fn reveal_media_path_missing_file_errors_naming_path() {
+        let dir = thumb_temp_dir("reveal-missing");
+        let missing = dir.join("nope.mp4");
+        assert!(!missing.exists(), "precondition: the path is missing");
+        let error = reveal_media_path(&missing)
+            .expect_err("a missing media file cannot be revealed");
+        assert!(
+            error.contains(&missing.display().to_string()),
+            "the error names the path: {error}"
+        );
+        assert!(
+            error.contains("file"),
+            "the error states a file was expected: {error}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reveal_media_path_directory_errors_expecting_file() {
+        let dir = thumb_temp_dir("reveal-directory");
+        // Named like a media file, but it is a directory: the media
+        // reveal requires a regular file (unlike the render-cache
+        // panel, whose reveal target is a directory).
+        let directory = dir.join("folder.mp4");
+        std::fs::create_dir_all(&directory).expect("create directory fixture");
+        let error = reveal_media_path(&directory)
+            .expect_err("a directory is not a media file to reveal");
+        assert!(
+            error.contains(&directory.display().to_string()),
+            "the error names the path: {error}"
+        );
+        assert!(
+            error.contains("expected a file"),
+            "the error says a file was expected: {error}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn reveal_media_path_existing_file_ok_in_test_build() {
+        // The delegated spawn is `cfg(not(test))`-gated in
+        // `render_cache_panel`, so this exercises the file guard
+        // and builder without popping a real file manager.
+        let dir = thumb_temp_dir("reveal-existing");
+        let file = dir.join("clip.mp4");
+        std::fs::write(&file, b"x").expect("write media fixture");
+        assert_eq!(reveal_media_path(&file), Ok(()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn reveal_command_shape_on_host_platform() {
+        // Host-cfg shape only (T2017): non-empty program, and the
+        // args carry the path — on Linux `xdg-open` cannot select a
+        // file, so the arg is the file's parent directory instead
+        // (matching `render_cache_panel::reveal_command`).
+        let dir = thumb_temp_dir("reveal-command");
+        let file = dir.join("clip.mp4");
+        std::fs::write(&file, b"x").expect("write media fixture");
+        let (program, args) = reveal_command(&file);
+        assert!(!program.is_empty(), "program must be non-empty");
+        assert!(!args.is_empty(), "args must be non-empty");
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(program, "xdg-open");
+            assert_eq!(args, vec![dir.display().to_string()]);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let path_string = file.display().to_string();
+            assert!(
+                args.iter().any(|arg| arg.contains(&path_string)),
+                "args contain the path string: {args:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

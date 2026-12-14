@@ -1864,6 +1864,58 @@ impl CaptureDevice {
     }
 }
 
+/// Pick which enumerated input device a start should open (T2025):
+/// the input-side mirror of `audio_preview::resolve_output_device_name`
+/// (T1711) over a [`CaptureBackend::enumerate_devices`] list
+/// (`Vec<CaptureDevice>`, e.g. as stored by
+/// [`VoiceoverPanelState::refresh_devices`]).
+///
+/// - `None`, or `Some` blank/whitespace-only: the device marked
+///   `is_default` (first such entry with a usable name), else the
+///   first entry with a usable name -- i.e. the system default when
+///   the backend marked one. Surrounding whitespace on device names
+///   is never significant (names are compared and returned trimmed).
+/// - `Some(name)`: an exact, case-sensitive match of the trimmed
+///   request against a trimmed device name; the canonical (trimmed)
+///   device name is returned. No match yields `None`.
+///
+/// `None` overall when `devices` has no usable (non-blank) name.
+///
+/// Unlike [`resolve_device_name`] (the cpal start path's
+/// vanished-device retry over bare names plus a separate default),
+/// this helper never silently substitutes: an unknown requested name
+/// yields `None` even when a default-marked device exists, so the
+/// caller explicitly falls back (e.g. re-calling with `None`) instead
+/// of recording from a different microphone unnoticed. The default is
+/// likewise derived only from the `is_default` marking inside
+/// `devices`, never from a name outside the list, and
+/// [`DEFAULT_DEVICE_NAME`] gets no placeholder special case here (it
+/// is an ordinary name: it matches only a device literally so named).
+pub fn pick_input_device(
+    devices: &[CaptureDevice],
+    requested: Option<&str>,
+) -> Option<String> {
+    if let Some(wanted) = requested.and_then(trimmed_nonempty) {
+        return devices.iter().find_map(|device| {
+            let trimmed = trimmed_nonempty(&device.name)?;
+            if trimmed == wanted {
+                Some(trimmed)
+            } else {
+                None
+            }
+        });
+    }
+    devices
+        .iter()
+        .filter(|device| device.is_default)
+        .find_map(|device| trimmed_nonempty(&device.name))
+        .or_else(|| {
+            devices
+                .iter()
+                .find_map(|device| trimmed_nonempty(&device.name))
+        })
+}
+
 /// Backend-agnostic capture seam (shapes per the capture audit §4 so
 /// either a cpal backend or an ffmpeg `-f dshow` backend can implement
 /// it). The app owns the (boxed) backend and drives it against the
@@ -7091,6 +7143,109 @@ mod tests {
         assert_eq!(
             resolve_device_name(None, &["  ".to_string()], Some("   ")),
             None
+        );
+    }
+
+    // --- T2025: pick_input_device over enumerated CaptureDevices ----------
+    // Mirrors audio_preview::resolve_output_device_name_table (T1711),
+    // adapted from AudioDeviceInfo to CaptureDevice.
+
+    #[test]
+    fn pick_input_device_table() {
+        let empty: Vec<CaptureDevice> = Vec::new();
+        assert_eq!(pick_input_device(&empty, None), None);
+        assert_eq!(pick_input_device(&empty, Some("")), None);
+        assert_eq!(pick_input_device(&empty, Some("   ")), None);
+        assert_eq!(pick_input_device(&empty, Some("USB Mic")), None);
+
+        let with_default = vec![
+            capture_device("USB Mic", false),
+            capture_device("Built-in Mic", true),
+            capture_device("Headphones", false),
+        ];
+        // None/blank -> the marked default.
+        for requested in [None, Some(""), Some("   ")] {
+            assert_eq!(
+                pick_input_device(&with_default, requested),
+                Some("Built-in Mic".to_string()),
+                "{requested:?}"
+            );
+        }
+        // Exact (case-sensitive) matches; the request is trimmed first.
+        assert_eq!(
+            pick_input_device(&with_default, Some("USB Mic")),
+            Some("USB Mic".to_string())
+        );
+        assert_eq!(
+            pick_input_device(&with_default, Some("  Headphones  ")),
+            Some("Headphones".to_string())
+        );
+        // Unknown / differently-cased names -> None: NO silent
+        // substitution (unlike resolve_device_name's vanished-device
+        // retry above), even though a marked default exists -- the
+        // caller falls back explicitly, e.g. by re-calling with None.
+        assert_eq!(pick_input_device(&with_default, Some("Gone Mic")), None);
+        assert_eq!(
+            pick_input_device(&with_default, Some("built-in mic")),
+            None,
+            "matching is case-sensitive"
+        );
+        // The panel placeholder is an ordinary name here: it matches
+        // only a device literally so named, else None.
+        assert_eq!(
+            pick_input_device(&with_default, Some(DEFAULT_DEVICE_NAME)),
+            None
+        );
+
+        // No marked default -> first usable device (blank entries skipped).
+        let no_default = vec![
+            capture_device("  ", false),
+            capture_device("USB Mic", false),
+            capture_device("Built-in Mic", false),
+        ];
+        assert_eq!(
+            pick_input_device(&no_default, None),
+            Some("USB Mic".to_string())
+        );
+        assert_eq!(
+            pick_input_device(&no_default, Some("  ")),
+            Some("USB Mic".to_string())
+        );
+        assert_eq!(
+            pick_input_device(&no_default, Some("Built-in Mic")),
+            Some("Built-in Mic".to_string())
+        );
+
+        // Multiple marked defaults (fake list) -> the first marked one
+        // with a usable name (a blank marked entry is skipped).
+        let multi_default = vec![
+            capture_device("A", false),
+            capture_device("  ", true),
+            capture_device("B", true),
+            capture_device("C", true),
+        ];
+        assert_eq!(
+            pick_input_device(&multi_default, None),
+            Some("B".to_string())
+        );
+
+        // Real enumeration output is already trimmed; padded/blank fake
+        // names are canonicalised/skipped by the pure helper.
+        let padded = vec![
+            capture_device("  ", true),
+            capture_device("  USB Mic  ", false),
+        ];
+        assert_eq!(
+            pick_input_device(&padded, None),
+            Some("USB Mic".to_string())
+        );
+        assert_eq!(
+            pick_input_device(&padded, Some("USB Mic")),
+            Some("USB Mic".to_string())
+        );
+        assert_eq!(
+            pick_input_device(&padded, Some("  USB Mic  ")),
+            Some("USB Mic".to_string())
         );
     }
 

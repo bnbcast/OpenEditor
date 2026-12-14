@@ -139,6 +139,17 @@
 //! scopes. Validation failures leave the pane untouched (see that
 //! method).
 //!
+//! Frame fingerprint (T2016): [`frame_fingerprint`] is a pure
+//! FNV-1a 64-bit fingerprint over a frame's dimensions (as
+//! little-endian bytes) and every RGBA byte, and [`frames_match`] is
+//! fingerprint equality over two frames — a change-detection guard
+//! (e.g. skipping a redundant LUT re-grade or re-upload when the
+//! retained frame is unchanged) whose `true` is collision-accepting
+//! by design. Hashing is full-frame and therefore O(n) per call, so
+//! callers should fingerprint on frame-replacement events (a newly
+//! grabbed/retained frame), not per repaint. Pure helpers only: no
+//! pane state or call site changes here.
+//!
 //! Colour scopes panel (T1738; MIGRATION 3.3.8 mount): [`paint_scopes`]
 //! (alias [`render_scopes_panel`]) builds the histogram, waveform, and
 //! vectorscope data from that retained frame via the landed builders in
@@ -2314,6 +2325,72 @@ pub fn preview_frame_with_lut(
 ) -> Option<Vec<u8>> {
     let (rgba, _, _) = pane.frame_rgba()?;
     apply_lut_picker_to_frame(rgba, state)
+}
+
+/// Pure FNV-1a 64-bit fingerprint of a frame (T2016): over
+/// `width`'s and `height`'s little-endian bytes (the length/dims
+/// prefix, width first), followed by every byte of `rgba` in order.
+/// The usual FNV-1a constants apply (offset basis
+/// `0xcbf2_9ce4_8422_2325`, prime `0x0000_0100_0000_01b3`, as in
+/// [`effects_fingerprint_local`]). No validation is done:
+/// `rgba.len()` is not checked against `width * height * 4`, so the
+/// slice is hashed exactly as given, whatever the claimed dims —
+/// well-formed `width`/`height` are the caller's responsibility.
+/// An empty `rgba` hashes the dims prefix alone; it is still
+/// deterministic (empty frames at the same dims fingerprint equal,
+/// at different dims differently — hash collisions aside).
+///
+/// Cost: O(n) in `rgba.len()` (+ 8 prefix bytes), single pass, O(1)
+/// extra memory, no allocation — but that is a full-frame hash, so
+/// at 4K (tens of MB of RGBA) each call walks every byte and is
+/// expensive next to a repaint. Call-cadence guidance for the app:
+/// fingerprint only when frame identity is actually in question —
+/// once per newly grabbed/retained frame (on a frame-replacement
+/// event), store the `u64` beside that frame, and compare against
+/// it later to guard a downstream cost such as a LUT re-grade
+/// ([`apply_lut_picker_to_frame`]) or a texture re-upload. Do not
+/// call this per repaint/UI tick or per pumped playback frame:
+/// there, a dirty flag or sequence counter the caller already owns
+/// is the cheaper change signal, and re-hashing the whole frame at
+/// display rate would cost more than much of the work it guards.
+/// Compare with [`frames_match`] when neither side's fingerprint
+/// has been stored.
+pub fn frame_fingerprint(rgba: &[u8], width: u32, height: u32) -> u64 {
+    // FNV-1a 64-bit: offset basis 14695981039346656037, prime 1099511628211.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in width.to_le_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    for byte in height.to_le_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    for &byte in rgba {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Whether two frames fingerprint identically (T2016): exactly
+/// `frame_fingerprint(a, aw, ah) == frame_fingerprint(b, bw, bh)`
+/// — fingerprint equality, collision-accepting by design. `false`
+/// is conclusive (the input tuples differ: a deterministic hash
+/// maps equal inputs to equal outputs), but `true` is not proof of
+/// byte/dims identity: this is a non-cryptographic 64-bit
+/// fingerprint, so distinct inputs can collide onto the same
+/// `u64`. That profile is deliberate for change detection (e.g.
+/// "did the retained frame change since the LUT grade?" — a false
+/// match would only skip a redundant re-grade of an honestly
+/// unchanged-looking frame, never corrupt pixels), and it is the
+/// wrong tool where byte identity must be proven. Cost: two
+/// full-frame O(n) hashes per call (see [`frame_fingerprint`] for
+/// the call-cadence guidance); a caller that already stored one
+/// side's fingerprint should compare hashes directly instead of
+/// paying to re-hash both frames here.
+pub fn frames_match(a: &[u8], aw: u32, ah: u32, b: &[u8], bw: u32, bh: u32) -> bool {
+    frame_fingerprint(a, aw, ah) == frame_fingerprint(b, bw, bh)
 }
 
 impl PreviewPane {
@@ -6332,6 +6409,93 @@ mod tests {
             pane.frame_rgba(),
             Some((rgba.as_slice(), 2, 1)),
             "retained frame is cloned, not graded in place"
+        );
+    }
+
+    // --- frame fingerprint (T2016) -------------------------------------------
+
+    #[test]
+    fn frame_fingerprint_same_bytes_equal_and_one_byte_diff_unequal() {
+        let base: Vec<u8> = vec![10, 20, 30, 255, 40, 50, 60, 255];
+        // Identical bytes at identical dims fingerprint identically,
+        // and match — also across a borrowed copy of the same bytes.
+        assert_eq!(
+            frame_fingerprint(&base, 2, 1),
+            frame_fingerprint(&base.clone(), 2, 1),
+            "same bytes, same dims: same fingerprint"
+        );
+        assert!(frames_match(&base, 2, 1, &base.clone(), 2, 1));
+
+        // A single changed byte (second pixel's green channel) at
+        // the same dims changes the fingerprint and breaks the match.
+        let mut diff = base.clone();
+        diff[5] = 51;
+        assert_ne!(
+            frame_fingerprint(&base, 2, 1),
+            frame_fingerprint(&diff, 2, 1),
+            "one-byte difference changes the fingerprint"
+        );
+        assert!(!frames_match(&base, 2, 1, &diff, 2, 1));
+    }
+
+    #[test]
+    fn frame_fingerprint_dims_diff_unequal_even_with_same_bytes() {
+        let bytes: Vec<u8> = vec![10, 20, 30, 255, 40, 50, 60, 255];
+        // The dims prefix is hashed, so identical bytes claimed at
+        // different dims fingerprint differently and do not match.
+        assert_ne!(
+            frame_fingerprint(&bytes, 2, 1),
+            frame_fingerprint(&bytes, 1, 1),
+            "width is part of the fingerprint"
+        );
+        assert_ne!(
+            frame_fingerprint(&bytes, 2, 1),
+            frame_fingerprint(&bytes, 2, 2),
+            "height is part of the fingerprint"
+        );
+        assert!(!frames_match(&bytes, 2, 1, &bytes, 1, 1));
+        assert!(!frames_match(&bytes, 2, 1, &bytes, 2, 2));
+        // Swapped dims are different dims, not the same frame.
+        assert!(!frames_match(&bytes, 1, 2, &bytes, 2, 1));
+    }
+
+    #[test]
+    fn frame_fingerprint_empty_is_dims_only_hash_and_deterministic() {
+        // Empty rgba hashes the dims prefix alone: deterministic at
+        // fixed dims (equal fingerprints, matching frames)...
+        assert_eq!(
+            frame_fingerprint(&[], 2, 2),
+            frame_fingerprint(&[], 2, 2),
+            "empty at the same dims: same fingerprint every call"
+        );
+        assert!(frames_match(&[], 2, 2, &[], 2, 2));
+
+        // ...but different dims fingerprint differently even with
+        // no bytes at all, including swapped width/height.
+        assert_ne!(
+            frame_fingerprint(&[], 2, 2),
+            frame_fingerprint(&[], 2, 3),
+            "empty frames at different dims differ"
+        );
+        assert_ne!(
+            frame_fingerprint(&[], 2, 3),
+            frame_fingerprint(&[], 3, 2),
+            "swapped dims differ even when empty"
+        );
+        assert!(!frames_match(&[], 2, 2, &[], 3, 2));
+
+        // An empty slice is not a zero-filled frame at the same dims.
+        assert_ne!(
+            frame_fingerprint(&[], 2, 2),
+            frame_fingerprint(&[0, 0, 0, 0], 2, 2),
+            "the hashed bytes themselves count, not just the dims"
+        );
+        assert!(!frames_match(&[], 2, 2, &[0, 0, 0, 0], 2, 2));
+        // Zero dims over empty bytes: still a deterministic value.
+        assert_eq!(
+            frame_fingerprint(&[], 0, 0),
+            frame_fingerprint(&[], 0, 0),
+            "0x0 empty is deterministic too"
         );
     }
 

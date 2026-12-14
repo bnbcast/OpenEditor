@@ -145,6 +145,15 @@
 //! in `O(n)` with no sorted-order assumption, and none modifies the
 //! slice.
 //!
+//! Model-keyframe deletion by time (T2040):
+//! [`delete_keyframe_at_time`] removes the first keyframe (in slice
+//! order) whose sanitized time is within a caller-supplied epsilon
+//! of a query time, and [`delete_keyframes_in_range`] removes every
+//! keyframe in a half-open `[start, end)` range, returning the
+//! count removed. Both reuse the T1884 valid-time rule (invalid
+//! stored times are skipped/retained, never coerced to `0.0`);
+//! an invalid query or bound leaves the vec untouched.
+//!
 //! Model-keyframe time ordering (T1932):
 //! [`sort_model_keyframes_by_time`] stable-sorts a
 //! `Vec<model::Keyframe>` by sanitized `time` only (finite times keep
@@ -2408,6 +2417,114 @@ pub fn keyframe_at_time<'a>(
                 (keyframe_sec - query_sec).abs() <= KEYFRAME_TIME_EPSILON_SEC
             })
     })
+}
+
+// ---------------------------------------------------------------------------
+// Model-keyframe deletion by time / range (T2040)
+// ---------------------------------------------------------------------------
+//
+// Mutating companions to the T1884/T1950 lookups above, sharing their
+// one validation rule ([`valid_keyframe_sec`]): query/bound times are
+// validated through it, stored times are validated through it too —
+// invalid stored entries are skipped (never coerced to `0.0`), so a
+// corrupt `NaN`/`-inf`/negative entry cannot spuriously match a query
+// or range starting at `0.0` (in [`delete_keyframes_in_range`] such
+// entries are simply retained). Neither helper assumes the vec is
+// sorted by time: both scan in slice order (`O(n)`).
+
+/// Remove the first keyframe at (within `epsilon` of) `time_sec`
+/// (T2040), returning whether one was removed: the vec is scanned in
+/// slice order and the **first** entry whose sanitized time matches
+/// is removed (`true`); when no entry matches, `false` is returned
+/// with the vec untouched. Exactly one entry is removed on a hit —
+/// later duplicates, and later entries also within the epsilon (even
+/// an exact hit closer than an earlier within-epsilon entry), stay —
+/// so this is first-in-slice, not closest-match, mirroring
+/// [`keyframe_at_time`]; survivors keep their relative order.
+///
+/// Sanitizing:
+///
+/// - Query: validated through [`valid_keyframe_sec`] (T1884;
+///   `-0.0` becomes `0.0`). An invalid query (non-finite or
+///   negative) removes nothing and returns `false`.
+/// - Stored times: validated through [`valid_keyframe_sec`] as
+///   above; invalid stored times are skipped, never coerced to
+///   `0.0`.
+/// - `epsilon`: used verbatim when finite and `>= 0.0`; otherwise
+///   (non-finite or negative) it sanitizes to `0.0`, i.e. exact
+///   match only (`-0.0` satisfies the `>= 0.0` branch and is
+///   likewise exact-only). A keyframe matches when
+///   `|stored_time - time_sec| <= epsilon`, the boundary inclusive.
+///
+/// An empty vec yields `false`. Pure list operation on the caller's
+/// vec; re-deriving timeline secs / panel rows is the caller's job.
+pub fn delete_keyframe_at_time(
+    keyframes: &mut Vec<model::Keyframe>,
+    time_sec: f64,
+    epsilon: f64,
+) -> bool {
+    let Some(query_sec) = valid_keyframe_sec(time_sec) else {
+        return false;
+    };
+    let epsilon_sec = if epsilon.is_finite() && epsilon >= 0.0 {
+        epsilon
+    } else {
+        0.0
+    };
+    let position = keyframes.iter().position(|keyframe| {
+        valid_keyframe_sec(keyframe.time).map_or(false, |keyframe_sec| {
+            (keyframe_sec - query_sec).abs() <= epsilon_sec
+        })
+    });
+    match position {
+        Some(index) => {
+            keyframes.remove(index);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Remove every keyframe whose sanitized time falls in the half-open
+/// range `[start, end)` (T2040), returning how many were removed:
+/// a keyframe exactly at `start` is removed, a keyframe exactly at
+/// `end` is retained. This mirrors [`keyframe_indices_in_range`]'s
+/// range (see its docs for the deliberate difference from the
+/// inclusive bare-secs `copy_keyframes_in_range`). Survivors are
+/// retained in their original relative order.
+///
+/// Bounds are validated through [`valid_keyframe_sec`] (T1884;
+/// `-0.0` becomes `0.0`): an invalid bound (non-finite or negative,
+/// either side) removes nothing (`0`) and leaves the vec untouched
+/// — bounds are never sanitized/coerced to `0.0` or to "the end".
+/// An empty range (`end == start`) or a swapped range
+/// (`end < start`) likewise removes nothing (`0`, untouched).
+/// Stored times are validated the same way: invalid stored times
+/// are not in any range and are retained, never coerced to `0.0`.
+///
+/// An empty vec yields `0`. Pure list operation on the caller's
+/// vec; re-deriving timeline secs / panel rows is the caller's job.
+pub fn delete_keyframes_in_range(
+    keyframes: &mut Vec<model::Keyframe>,
+    start: f64,
+    end: f64,
+) -> usize {
+    let (Some(start_sec), Some(end_sec)) = (
+        valid_keyframe_sec(start),
+        valid_keyframe_sec(end),
+    ) else {
+        return 0;
+    };
+    if end_sec <= start_sec {
+        return 0;
+    }
+    let before = keyframes.len();
+    keyframes.retain(|keyframe| {
+        valid_keyframe_sec(keyframe.time).map_or(true, |time_sec| {
+            !(time_sec >= start_sec && time_sec < end_sec)
+        })
+    });
+    before - keyframes.len()
 }
 
 // ---------------------------------------------------------------------------
@@ -5066,6 +5183,288 @@ mod tests {
         ];
         assert_eq!(keyframe_at_time(&all_bad, 1.0), None, "no valid times");
         assert_eq!(keyframe_at_time(&all_bad, 0.0), None, "no valid times at zero");
+    }
+
+    // -- model-keyframe deletion by time / range (T2040) --------------------
+
+    #[test]
+    fn delete_keyframe_at_time_first_match_epsilon_boundaries_and_unsorted() {
+        let kf = |id: &str, time: f64| {
+            model_keyframe(id, time, "position.x", serde_json::json!(0.0), "linear")
+        };
+        let ids = |keyframes: &[model::Keyframe]| -> Vec<String> {
+            keyframes
+                .iter()
+                .map(|keyframe| keyframe.id.clone())
+                .collect()
+        };
+
+        // Exact hit in the middle: only that entry is removed, the
+        // survivors keep their relative order.
+        let mut keyframes = vec![
+            kf("a", 0.0),
+            kf("b", 2.0),
+            kf("c", 5.0),
+            kf("d", 9.0),
+        ];
+        assert!(delete_keyframe_at_time(&mut keyframes, 5.0, 0.0));
+        assert_eq!(ids(&keyframes), vec!["a", "b", "d"]);
+
+        // No match within the epsilon: `false`, vec untouched.
+        let before = keyframes.clone();
+        assert!(!delete_keyframe_at_time(&mut keyframes, 3.0, 0.25));
+        assert_eq!(keyframes, before, "no match -> untouched");
+
+        // First in slice order wins, even when a later entry matches
+        // the query exactly (first-match, not closest-match). This
+        // also pins the inclusive boundary: |5.5 - 5.0| == 0.5.
+        let mut within = vec![kf("within-first", 5.5), kf("exact-second", 5.0), kf("far", 9.0)];
+        assert!(delete_keyframe_at_time(&mut within, 5.0, 0.5));
+        assert_eq!(ids(&within), vec!["exact-second", "far"]);
+
+        // Exact duplicates: exactly one (the first) is removed.
+        let mut dups = vec![kf("first", 5.0), kf("second", 5.0)];
+        assert!(delete_keyframe_at_time(&mut dups, 5.0, 0.0));
+        assert_eq!(ids(&dups), vec!["second"]);
+
+        // Unsorted slice: the hit is found at any position.
+        let mut unsorted = vec![kf("a", 10.0), kf("b", 0.0), kf("c", 5.0)];
+        assert!(delete_keyframe_at_time(&mut unsorted, 0.0, 0.0));
+        assert_eq!(ids(&unsorted), vec!["a", "c"]);
+
+        // Epsilon boundaries with binary-exact margins: a difference
+        // of exactly the epsilon matches (both sides); strictly
+        // outside does not.
+        let mut above = vec![kf("five", 5.0)];
+        assert!(
+            delete_keyframe_at_time(&mut above, 5.5, 0.5),
+            "diff == epsilon above (inclusive)"
+        );
+        assert!(above.is_empty());
+        let mut below = vec![kf("five", 5.0)];
+        assert!(
+            delete_keyframe_at_time(&mut below, 4.5, 0.5),
+            "diff == epsilon below (inclusive)"
+        );
+        assert!(below.is_empty());
+        let mut outside = vec![kf("five", 5.0)];
+        let before_outside = outside.clone();
+        assert!(!delete_keyframe_at_time(&mut outside, 5.75, 0.5));
+        assert_eq!(outside, before_outside, "outside epsilon -> untouched");
+
+        // `-0.0` query and stored `-0.0` both normalize to `0.0` and
+        // match exactly, even at epsilon `0.0`.
+        let mut neg_zero = vec![kf("neg-zero", -0.0), kf("five", 5.0)];
+        assert!(delete_keyframe_at_time(&mut neg_zero, -0.0, 0.0));
+        assert_eq!(ids(&neg_zero), vec!["five"]);
+    }
+
+    #[test]
+    fn delete_keyframe_at_time_invalid_query_epsilon_sanitize_and_invalid_stored() {
+        let kf = |id: &str, time: f64| {
+            model_keyframe(id, time, "position.x", serde_json::json!(0.0), "linear")
+        };
+        let ids = |keyframes: &[model::Keyframe]| -> Vec<String> {
+            keyframes
+                .iter()
+                .map(|keyframe| keyframe.id.clone())
+                .collect()
+        };
+
+        // An invalid epsilon sanitizes to `0.0` (exact only): the
+        // off-time entry is passed over (not deleted as "within" a
+        // huge/infinite epsilon) and the exact entry is removed.
+        for epsilon in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+            let mut keyframes = vec![kf("off", 5.5), kf("exact", 5.0)];
+            assert!(
+                delete_keyframe_at_time(&mut keyframes, 5.0, epsilon),
+                "epsilon {epsilon} -> exact only"
+            );
+            assert_eq!(ids(&keyframes), vec!["off"], "epsilon {epsilon}");
+        }
+        // `-0.0` epsilon is likewise exact-only.
+        let mut neg_eps = vec![kf("off", 5.5), kf("exact", 5.0)];
+        assert!(delete_keyframe_at_time(&mut neg_eps, 5.0, -0.0));
+        assert_eq!(ids(&neg_eps), vec!["off"]);
+
+        // Invalid epsilon with no exact hit: `false`, untouched.
+        let mut off_only = vec![kf("off", 5.5)];
+        let before_off = off_only.clone();
+        assert!(!delete_keyframe_at_time(&mut off_only, 5.0, f64::INFINITY));
+        assert_eq!(off_only, before_off);
+
+        // Invalid query: `false`, untouched — even with a wide
+        // epsilon and a `0.0` keyframe present.
+        let mut keyframes = vec![kf("zero", 0.0), kf("five", 5.0)];
+        let before = keyframes.clone();
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+            assert!(
+                !delete_keyframe_at_time(&mut keyframes, bad, 10.0),
+                "query {bad}"
+            );
+        }
+        assert_eq!(keyframes, before, "invalid query -> untouched");
+
+        // Empty vec: `false`.
+        let mut empty: Vec<model::Keyframe> = Vec::new();
+        assert!(!delete_keyframe_at_time(&mut empty, 0.0, 1.0));
+        assert!(empty.is_empty());
+
+        // Invalid stored times are skipped, not coerced to `0.0`: a
+        // genuine later `0.0` is removed and the invalid entries
+        // before it stay.
+        let mut dirty = vec![
+            kf("nan", f64::NAN),
+            kf("neg", -2.0),
+            kf("inf", f64::INFINITY),
+            kf("neg-inf", f64::NEG_INFINITY),
+            kf("zero", 0.0),
+            kf("five", 5.0),
+        ];
+        assert!(delete_keyframe_at_time(&mut dirty, 0.0, 0.0));
+        assert_eq!(ids(&dirty), vec!["nan", "neg", "inf", "neg-inf", "five"]);
+
+        // With no genuine exact hit, invalid entries cannot
+        // spuriously match a query at `0.0`.
+        let mut no_zero = vec![
+            kf("nan", f64::NAN),
+            kf("neg", -1.0),
+            kf("inf", f64::INFINITY),
+            kf("five", 5.0),
+        ];
+        assert!(!delete_keyframe_at_time(&mut no_zero, 0.0, 0.0));
+        assert_eq!(ids(&no_zero), vec!["nan", "neg", "inf", "five"]);
+    }
+
+    #[test]
+    fn delete_keyframes_in_range_half_open_counts_and_edges() {
+        let kf = |id: &str, time: f64| {
+            model_keyframe(id, time, "position.x", serde_json::json!(0.0), "linear")
+        };
+        let ids = |keyframes: &[model::Keyframe]| -> Vec<String> {
+            keyframes
+                .iter()
+                .map(|keyframe| keyframe.id.clone())
+                .collect()
+        };
+        // Indices 0..=5 at times 0, 2, 5, 5, 9, 12.
+        let source = vec![
+            kf("a", 0.0),
+            kf("b", 2.0),
+            kf("c-first", 5.0),
+            kf("c-second", 5.0),
+            kf("d", 9.0),
+            kf("e", 12.0),
+        ];
+
+        // Half-open `[2, 9)`: start inclusive, end exclusive, both
+        // duplicates at 5.0 go; survivors keep their order.
+        let mut keyframes = source.clone();
+        assert_eq!(delete_keyframes_in_range(&mut keyframes, 2.0, 9.0), 3);
+        assert_eq!(ids(&keyframes), vec!["a", "d", "e"]);
+
+        // A keyframe exactly at `end` is retained (`[0, 12)` keeps 12).
+        let mut end_at = source.clone();
+        assert_eq!(delete_keyframes_in_range(&mut end_at, 0.0, 12.0), 5);
+        assert_eq!(ids(&end_at), vec!["e"]);
+
+        // Empty and swapped ranges remove nothing, vec untouched.
+        let mut keep = source.clone();
+        assert_eq!(delete_keyframes_in_range(&mut keep, 5.0, 5.0), 0, "empty range");
+        assert_eq!(keep, source, "empty range -> untouched");
+        assert_eq!(
+            delete_keyframes_in_range(&mut keep, 9.0, 2.0),
+            0,
+            "swapped range"
+        );
+        assert_eq!(keep, source, "swapped range -> untouched");
+        assert_eq!(delete_keyframes_in_range(&mut keep, 0.0, 0.0), 0);
+        assert_eq!(keep, source);
+
+        // A gap range (5.0 itself excluded) and a past-the-end range
+        // remove nothing.
+        assert_eq!(delete_keyframes_in_range(&mut keep, 3.0, 5.0), 0);
+        assert_eq!(keep, source);
+        assert_eq!(delete_keyframes_in_range(&mut keep, 13.0, 99.0), 0);
+        assert_eq!(keep, source);
+
+        // A range covering everything removes all valid entries.
+        let mut all = source.clone();
+        assert_eq!(delete_keyframes_in_range(&mut all, 0.0, 13.0), 6);
+        assert!(all.is_empty(), "covering range empties the vec");
+
+        // `-0.0` bounds are valid and normalize to `0.0`: stored
+        // `-0.0`/`0.0` are at the inclusive start, `2.0` is the
+        // exclusive end.
+        let mut neg_zero = vec![kf("neg-zero", -0.0), kf("zero", 0.0), kf("two", 2.0)];
+        assert_eq!(delete_keyframes_in_range(&mut neg_zero, -0.0, 2.0), 2);
+        assert_eq!(ids(&neg_zero), vec!["two"]);
+
+        // Unsorted slice: removals at any position, survivors keep
+        // slice order.
+        let mut unsorted = vec![
+            kf("nine", 9.0),
+            kf("two", 2.0),
+            kf("five", 5.0),
+            kf("zero", 0.0),
+        ];
+        assert_eq!(delete_keyframes_in_range(&mut unsorted, 2.0, 6.0), 2);
+        assert_eq!(ids(&unsorted), vec!["nine", "zero"]);
+    }
+
+    #[test]
+    fn delete_keyframes_in_range_invalid_bounds_and_stored_times() {
+        let kf = |id: &str, time: f64| {
+            model_keyframe(id, time, "position.x", serde_json::json!(0.0), "linear")
+        };
+        let ids = |keyframes: &[model::Keyframe]| -> Vec<String> {
+            keyframes
+                .iter()
+                .map(|keyframe| keyframe.id.clone())
+                .collect()
+        };
+
+        // Any invalid bound (either side): `0` removed, vec
+        // untouched — never sanitized to `0.0` or to "the end".
+        let mut keyframes = vec![kf("zero", 0.0), kf("five", 5.0)];
+        let before = keyframes.clone();
+        let cases: &[(f64, f64)] = &[
+            (f64::NAN, 9.0),
+            (0.0, f64::NAN),
+            (f64::NAN, f64::NAN),
+            (0.0, f64::INFINITY),
+            (f64::NEG_INFINITY, 9.0),
+            (0.0, f64::NEG_INFINITY),
+            (-1.0, 9.0),
+            (0.0, -1.0),
+        ];
+        for &(start, end) in cases {
+            assert_eq!(
+                delete_keyframes_in_range(&mut keyframes, start, end),
+                0,
+                "[{start}, {end}) invalid bounds -> 0"
+            );
+            assert_eq!(keyframes, before, "[{start}, {end}) untouched");
+        }
+
+        // Invalid stored times are retained (in range or not), never
+        // coerced to `0.0`: even a range starting at `0.0` leaves
+        // them, while the valid `0.0`/`5.0` entries are removed.
+        let mut dirty = vec![
+            kf("nan", f64::NAN),
+            kf("neg", -2.0),
+            kf("zero", 0.0),
+            kf("inf", f64::INFINITY),
+            kf("five", 5.0),
+            kf("neg-inf", f64::NEG_INFINITY),
+        ];
+        assert_eq!(delete_keyframes_in_range(&mut dirty, 0.0, 10.0), 2);
+        assert_eq!(ids(&dirty), vec!["nan", "neg", "inf", "neg-inf"]);
+
+        // Empty vec: `0`.
+        let mut empty: Vec<model::Keyframe> = Vec::new();
+        assert_eq!(delete_keyframes_in_range(&mut empty, 0.0, 10.0), 0);
+        assert!(empty.is_empty());
     }
 
     // -- model-keyframe time ordering (T1932) -------------------------------

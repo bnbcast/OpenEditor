@@ -13,6 +13,7 @@
 //! zoom; wheel wiring is a documented follow-up on [`zoom_at_cursor`]),
 //! [`drag_delta_sec`], [`moved_start_sec`], [`snap_start_sec`],
 //! [`track_at_y`]/[`track_at_y_in_layout`]/[`track_row_top_y`],
+//! [`drag_preview_track`] (T2019 drag-preview track resolution),
 //! [`move_clip_to_track`] (T1740 vertical/cross-track move helpers;
 //! not yet wired into the widget drag — see the behaviour bullet),
 //! [`trim_edge_at_x`], [`trim_left_start_sec`], [`trim_right_end_sec`],
@@ -123,9 +124,11 @@
 //!   dragging the body moves horizontally only in the widget (no
 //!   track change during a drag, no collision handling for moves —
 //!   overlapping clips can be created). The pure cross-track helpers
-//!   [`track_at_y`]/[`track_at_y_in_layout`] (hit-test) and
-//!   [`move_clip_to_track`] (non-ripple, overlap-rejecting move) exist
-//!   since T1740 but are deliberately NOT wired into `ClipDrag` yet:
+//!   [`track_at_y`]/[`track_at_y_in_layout`] (hit-test),
+//!   [`drag_preview_track`] (T2019 `None`-fallback preview-track
+//!   resolution) and [`move_clip_to_track`] (non-ripple,
+//!   overlap-rejecting move) exist since T1740/T2019 but are
+//!   deliberately NOT wired into `ClipDrag` yet:
 //!   a vertical preview needs a `ClipDrag` track field, a track-aware
 //!   paint range/`clip_pixel_rect`, and a track-carrying outcome
 //!   (`ClipMove` has no track field today) — see the follow-up
@@ -2532,6 +2535,82 @@ pub fn track_at_y_in_layout(y: f32, canvas_min_y: f32, rows: usize) -> Option<us
     }
 }
 
+/// Track a vertical clip drag should preview on (T2019): a pure
+/// composition of [`track_at_y_in_layout`] with a hold-current
+/// fallback, for the `ClipDrag` wiring follow-up documented below
+/// (this fn is lib-only pure logic; the widget drag does not call
+/// it yet, and adding a `preview_track` field plus track-aware
+/// paint/outcome remains follow-up work — see [`move_clip_to_track`]
+/// steps 3–4).
+///
+/// `track_count` is the painted row count, passed straight through
+/// as [`track_at_y_in_layout`]'s `rows`; `current_track` is the
+/// caller's current preview track. The result is
+/// `track_at_y_in_layout(pointer_y, canvas_min_y, track_count)`
+/// `.unwrap_or(current_track)`, then clamped to `< track_count`
+/// whenever `track_count > 0` (a hit is already `< track_count`, so
+/// the clamp only bites a stale/out-of-range `current_track`
+/// fallback, which lands on the last row).
+///
+/// Boundaries and gaps are inherited exactly from
+/// [`track_at_y_in_layout`]: a row top is inclusive, a row bottom
+/// is exclusive into the following [`TRACK_GAP`], and gap pixels
+/// already resolve to the next row, so a drag crossing a gap
+/// enters the next track with no dead zone. Every `None` region
+/// instead holds `current_track` (clamped as above): `pointer_y`
+/// above row 0 (overview/ruler/track-header area, skipped), at or
+/// below the last row's bottom including its trailing gap, or
+/// non-finite `pointer_y`/`canvas_min_y`. Note the below-last-row
+/// case deliberately does NOT jump to the last row — it holds the
+/// current preview track, so the preview neither drops nor jumps
+/// while the pointer is outside the painted rows.
+///
+/// `track_count == 0` is the documented exception to the
+/// `< track_count` invariant: there is no valid track to clamp
+/// to, so `current_track` is returned verbatim. The widget paints
+/// at least one row, so this is unreachable there; pure callers
+/// with no rows should treat the result as "no previewable row".
+///
+/// # Widget wiring (follow-up, deliberately not done in T2019)
+///
+/// 1. `ClipDrag`: add `preview_track: usize`, initialised to
+///    `clip.track` where the `ClipDrag { .. }` literal is built at
+///    drag start.
+/// 2. In the `DragMode::Move` arm of the `response.dragged()` block,
+///    next to the existing `snap_start_sec` preview, resolve the
+///    preview track from the pointer's y:
+///
+///    ```ignore
+///    if let Some(pos) = ui.input(|input| input.pointer.interact_pos()) {
+///        // Pass `drag.preview_track` (the previous preview), not
+///        // `clip.track`: on a `None` region this fn then holds the
+///        // previous preview instead of snapping back to the origin.
+///        let target_track =
+///            drag_preview_track(pos.y, canvas.min.y, rows, drag.preview_track);
+///        if let Some(active) = state.drag.as_mut() {
+///            active.preview_track = target_track;
+///        }
+///    }
+///    ```
+///
+///    (`rows`/`canvas` are already in scope there; trim arms leave
+///    `preview_track` untouched.) Painting the preview on
+///    `preview_track` and carrying the track on the drop outcome
+///    stay the follow-up steps 3–4 on [`move_clip_to_track`].
+pub fn drag_preview_track(
+    pointer_y: f32,
+    canvas_min_y: f32,
+    track_count: usize,
+    current_track: usize,
+) -> usize {
+    if track_count == 0 {
+        return current_track;
+    }
+    track_at_y_in_layout(pointer_y, canvas_min_y, track_count)
+        .unwrap_or(current_track)
+        .min(track_count - 1)
+}
+
 /// Move the clip at `clip_index` to `target_track` at `at_time_sec`,
 /// logically remove + non-ripple insert (T1740), mirroring
 /// `timeline_ops::insert_clip_at(.., ripple = false)` (T1692)
@@ -2585,21 +2664,16 @@ pub fn track_at_y_in_layout(y: f32, canvas_min_y: f32, rows: usize) -> Option<us
 ///    `ClipDrag { .. }` literal is built at drag start.
 /// 2. In the `DragMode::Move` arm of the `response.dragged()` block,
 ///    next to the existing `snap_start_sec` preview, resolve the
-///    target row from the pointer's y (clamped to the painted rows;
-///    over the header/ruler above row 0 the preview track is kept —
-///    header skipped — and below the last row it clamps to the last
-///    row rather than dropping the preview):
+///    target row from the pointer's y with [`drag_preview_track`]
+///    (T2019; pass `drag.preview_track` as `current_track` so a
+///    `None` region — over the header/ruler above row 0, or at/below
+///    the last row's bottom — holds the previous preview track
+///    rather than dropping or jumping the preview):
 ///
 ///    ```ignore
 ///    if let Some(pos) = ui.input(|input| input.pointer.interact_pos()) {
-///        let target_track = track_at_y_in_layout(pos.y, canvas.min.y, rows)
-///            .unwrap_or_else(|| {
-///                if pos.y < track_row_top_y(canvas.min.y, 0) {
-///                    drag.preview_track
-///                } else {
-///                    rows - 1 // rows >= 1: track_count's minimum
-///                }
-///            });
+///        let target_track =
+///            drag_preview_track(pos.y, canvas.min.y, rows, drag.preview_track);
 ///        if let Some(active) = state.drag.as_mut() {
 ///            active.preview_track = target_track;
 ///        }
@@ -10985,6 +11059,74 @@ mod tests {
                 "y {y}"
             );
         }
+    }
+
+    // -- drag-preview track resolution (T2019) ---------------------------
+
+    #[test]
+    fn drag_preview_track_resolves_rows_boundaries_and_gaps() {
+        // Canvas at y=100: rows [160, 196), [200, 236), [240, 276)
+        // with 4pt gaps [196, 200) and [236, 240) that already belong
+        // to the next row (as in `track_at_y_in_layout`).
+        // Above row 0 (header/ruler skipped): hold `current_track`.
+        assert_eq!(drag_preview_track(159.9, 100.0, 3, 1), 1);
+        assert_eq!(drag_preview_track(0.0, 100.0, 3, 1), 1);
+        // Row 0: top inclusive, bottom exclusive.
+        assert_eq!(drag_preview_track(160.0, 100.0, 3, 1), 0);
+        assert_eq!(drag_preview_track(195.9, 100.0, 3, 1), 0);
+        // Gap below row 0 already previews row 1 (no dead zone),
+        // proven with a `current_track` distinct from the gap row.
+        assert_eq!(drag_preview_track(196.0, 100.0, 3, 0), 1);
+        assert_eq!(drag_preview_track(199.9, 100.0, 3, 0), 1);
+        // Row 1 and the gap below it.
+        assert_eq!(drag_preview_track(200.0, 100.0, 3, 0), 1);
+        assert_eq!(drag_preview_track(235.9, 100.0, 3, 0), 1);
+        assert_eq!(drag_preview_track(236.0, 100.0, 3, 0), 2);
+        assert_eq!(drag_preview_track(239.9, 100.0, 3, 0), 2);
+        // Last row: top inclusive, bottom (incl. trailing gap) is
+        // `None`, so the current preview track is held — it does
+        // NOT jump to the last row.
+        assert_eq!(drag_preview_track(240.0, 100.0, 3, 1), 2);
+        assert_eq!(drag_preview_track(275.9, 100.0, 3, 1), 2);
+        assert_eq!(drag_preview_track(276.0, 100.0, 3, 1), 1);
+        assert_eq!(drag_preview_track(10_000.0, 100.0, 3, 0), 0);
+    }
+
+    #[test]
+    fn drag_preview_track_fallback_is_clamped_and_hits_override() {
+        // A stale `current_track` on a `None` region clamps to the
+        // last row (`< track_count` whenever `track_count > 0`).
+        assert_eq!(drag_preview_track(159.9, 100.0, 3, 7), 2);
+        assert_eq!(drag_preview_track(276.0, 100.0, 3, 7), 2);
+        assert_eq!(drag_preview_track(f32::NAN, 100.0, 3, 1), 1);
+        assert_eq!(drag_preview_track(f32::INFINITY, 100.0, 3, 1), 1);
+        assert_eq!(drag_preview_track(160.0, f32::NAN, 3, 1), 1);
+        assert_eq!(drag_preview_track(160.0, f32::INFINITY, 3, 1), 1);
+        assert_eq!(drag_preview_track(f32::NAN, 100.0, 3, 7), 2);
+        // A hit overrides even a stale `current_track`.
+        assert_eq!(drag_preview_track(160.0, 100.0, 3, 7), 0);
+        assert_eq!(drag_preview_track(200.0, 100.0, 3, 7), 1);
+        // Single row: every outcome is row 0.
+        assert_eq!(drag_preview_track(160.0, 100.0, 1, 5), 0);
+        assert_eq!(drag_preview_track(9_999.0, 100.0, 1, 5), 0);
+        // The result is always `< track_count` for `track_count > 0`,
+        // whatever the pointer or the stale fallback.
+        for y in [0.0, 159.9, 160.0, 196.0, 240.0, 276.0, f32::NAN] {
+            assert!(
+                drag_preview_track(y, 100.0, 3, 99) < 3,
+                "y {y} must resolve below track_count"
+            );
+        }
+    }
+
+    #[test]
+    fn drag_preview_track_empty_track_count_returns_current() {
+        // Documented exception: with no rows there is nothing to
+        // clamp to, so `current_track` comes back verbatim.
+        assert_eq!(drag_preview_track(160.0, 100.0, 0, 0), 0);
+        assert_eq!(drag_preview_track(160.0, 100.0, 0, 2), 2);
+        assert_eq!(drag_preview_track(0.0, 0.0, 0, 7), 7);
+        assert_eq!(drag_preview_track(f32::NAN, f32::NAN, 0, 3), 3);
     }
 
     #[test]

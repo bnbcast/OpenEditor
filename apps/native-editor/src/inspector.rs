@@ -21,6 +21,14 @@
 //! `StabilizationState::default` and `apply_to_model_clip` still leaves
 //! `clip.stabilization` untouched, so an integrator who wants persistence
 //! must call the bridge explicitly (see [`StabilizationState`]).
+//! [`stabilization_to_model`] / [`stabilization_from_model`] /
+//! [`stabilize_value_from_view`] / [`stabilization_view_from_value`]
+//! (T2020) are the [`ClipPropsView`]-level form of that bridge: they take
+//! or return `view.stabilization` directly and delegate to the T1421
+//! functions above, so an integrator seeds explicitly with
+//! `view.stabilization = stabilization_from_model(clip)` and persists
+//! explicitly with `stabilization_to_model(clip, &view)` — neither the
+//! adapters nor the `changed_fields` lists are wired to them.
 //!
 //! Speed-ramp summary + canvas alignment (T1665, migration 3.5.10 /
 //! 3.5.3 partial): [`speed_keyframes_from_model`] /
@@ -905,6 +913,98 @@ pub fn apply_stabilization_to_model_clip(clip: &mut model::Clip, state: &Stabili
         state,
         clip.stabilization.as_ref(),
     ));
+}
+
+/// Read the stabilization view state from a model clip for
+/// [`ClipPropsView::stabilization`] (T2020).
+///
+/// `model::Clip` has no typed stabilization fields — only the opaque
+/// `Option<Value>` at `model::Clip::stabilization` (`model.rs`, "not yet
+/// ported") — so this delegates to [`stabilization_state_from_model_clip`]
+/// (the T1421 bridge): the returned [`StabilizationState`] carries only
+/// the legacy web subset, `enabled` (`enabled` bool) and `smoothness`
+/// (top-level `strength` number `0..100` mapped via
+/// [`smoothness_from_legacy_strength`]; see
+/// `packages/core/src/types/timeline.ts`, `Clip.stabilization`). Every
+/// other web key (`cropMode`, `analyzed`, `analysisVersion`, `profile`,
+/// `warp`, `warpAnalysis`) has no view field and is ignored here (it is
+/// preserved opaquely on write-back by [`stabilization_to_model`]); in
+/// particular the unrelated `warp.smoothness` (`0..100` on
+/// `WarpSettings`, `packages/core/src/video/stabilization/warp/types.ts`)
+/// is never read as the view's `smoothness`.
+///
+/// Deliberately *not* called by `ClipPropsView::from_model_clip*`, which
+/// still seeds `StabilizationState::default`: integrators who want the
+/// model value in the inspector assign the result explicitly, e.g.
+/// `view.stabilization = stabilization_from_model(clip)`. Absent,
+/// non-object, and wrong-typed values read per-field as documented on
+/// [`stabilization_from_model_value`].
+pub fn stabilization_from_model(clip: &model::Clip) -> StabilizationState {
+    stabilization_state_from_model_clip(clip)
+}
+
+/// Write [`ClipPropsView::stabilization`] into a model clip (T2020).
+///
+/// View-level form of [`apply_stabilization_to_model_clip`]: delegates
+/// with `&view.stabilization`, so the view is borrowed, not mutated,
+/// and a dirty `smoothness` is clamped/fallen back exactly as
+/// [`strength_from_smoothness`] documents (out-of-range clamps to
+/// `0..=100`, non-finite falls back to `50`). Only the legacy web subset
+/// is written — `enabled` verbatim and `strength = smoothness × 100`
+/// (the clear web equivalents in `Clip.stabilization`,
+/// `packages/core/src/types/timeline.ts`) — merged over a clone of the
+/// clip's existing opaque value, so unknown keys (`cropMode`,
+/// `warp`/`warpAnalysis`, `profile`, …) survive untouched, including
+/// across a disable: `enabled: false` still writes
+/// `{"enabled": false, "strength": …}` rather than clearing the field
+/// (see [`stabilization_to_model_value`] for the garbage-value case,
+/// where serialization starts from an empty object). No stabilization
+/// analysis or rendering runs.
+///
+/// Deliberately *not* called by
+/// [`ClipPropsView::apply_to_model_clip`], and `stabilization` is in
+/// neither `changed_fields` list: the view fields do not map 1:1 onto
+/// the whole opaque web object (it also carries `cropMode` and the
+/// other keys above, which have no view counterparts), so the adapters
+/// stay unwired and persistence is this explicit call. Callers who only
+/// need the serialized subset use [`stabilize_value_from_view`].
+pub fn stabilization_to_model(clip: &mut model::Clip, view: &ClipPropsView) {
+    apply_stabilization_to_model_clip(clip, &view.stabilization);
+}
+
+/// Read the stabilization view state from a standalone
+/// `model::Clip::stabilization`-shaped value (T2020).
+///
+/// Value-level counterpart of [`stabilization_from_model`]: delegates
+/// to [`stabilization_from_model_value`] with `Some(value)`, so a
+/// non-object value reads as [`StabilizationState::default`] and a
+/// wrong-typed/absent `enabled`/`strength` falls back per-field
+/// (`false` / [`DEFAULT_SMOOTHNESS`]). Only an object's top-level
+/// `enabled` and `strength` are read (the web equivalents in
+/// `packages/core/src/types/timeline.ts`); unknown keys — including
+/// `warp.smoothness`, a different field from the legacy top-level
+/// `strength` — are ignored, never mapped into the view.
+pub fn stabilization_view_from_value(value: &serde_json::Value) -> StabilizationState {
+    stabilization_from_model_value(Some(value))
+}
+
+/// Serialize [`ClipPropsView::stabilization`] as a fresh
+/// `model::Clip::stabilization` value (T2020).
+///
+/// Value-level counterpart of [`stabilization_to_model`] without a
+/// clip: delegates to [`stabilization_to_model_value`] with no existing
+/// value, producing exactly `{"enabled": …, "strength": …}` — the
+/// legacy web subset (`enabled` verbatim, `strength = smoothness ×
+/// 100` with the clamping/fallback of [`strength_from_smoothness`];
+/// web shape in `packages/core/src/types/timeline.ts`). Because no
+/// existing object is supplied, no unknown keys are preserved and none
+/// are invented (`cropMode`, `warp`, … are absent); callers merging
+/// into a clip that may already carry web-only keys must use
+/// [`stabilization_to_model`] (or [`stabilization_to_model_value`] with
+/// that existing value) instead. Reading the result back with
+/// [`stabilization_view_from_value`] returns the sanitized view state.
+pub fn stabilize_value_from_view(view: &ClipPropsView) -> serde_json::Value {
+    stabilization_to_model_value(&view.stabilization, None)
 }
 
 /// Editable properties of the selected clip, as shown in the inspector.
@@ -3866,6 +3966,198 @@ mod tests {
             serde_json::json!({"sentinel": "T1421-warp-analysis"})
         );
         assert_eq!(stabilization_state_from_model_clip(&clip), disabled);
+    }
+
+    // --- ClipPropsView-level stabilization wrappers (T2020) ---
+    //
+    // `model::Clip` has no typed stabilization fields (only the opaque
+    // `Option<Value>`), so these wrap the T1421 bridge above at the
+    // `view.stabilization` level. They stay unwired from
+    // `from_model_clip*` / `apply_to_model_clip` / `changed_fields`
+    // (pinned below): the view fields map only onto the legacy
+    // `{enabled, strength}` subset of the web object, not 1:1 onto the
+    // whole opaque value.
+
+    #[test]
+    fn stabilization_view_wrappers_roundtrip_and_preserve_unknown_keys() {
+        let mut clip = sample_model_clip();
+        clip.stabilization = Some(serde_json::json!({
+            "enabled": false,
+            "strength": 25.0,
+            "cropMode": "auto",
+            "analyzed": true,
+            "profile": "sentinel-profile",
+            "warp": {"smoothness": 73.0},
+            "warpAnalysis": {"sentinel": "T2020-warp-analysis"}
+        }));
+
+        // Read: only the legacy subset lands in the view fields —
+        // strength 25 -> smoothness 0.25, and the unrelated
+        // `warp.smoothness` (73) is never read as view smoothness.
+        let read = stabilization_from_model(&clip);
+        assert_eq!(read, StabilizationState::new(false, 0.25));
+
+        // Explicit seeding is the integrator's job: `from_model_clip`
+        // still starts from the neutral default (unwired adapter).
+        let mut view = ClipPropsView::from_model_clip(&clip);
+        assert_eq!(view.stabilization, StabilizationState::default());
+        view.stabilization = read;
+
+        // Edit the view, then persist explicitly: subset overwritten,
+        // every web-only key preserved opaquely.
+        view.stabilization = StabilizationState::new(true, 0.75);
+        stabilization_to_model(&mut clip, &view);
+        assert_eq!(
+            clip.stabilization,
+            Some(serde_json::json!({
+                "enabled": true,
+                "strength": 75.0,
+                "cropMode": "auto",
+                "analyzed": true,
+                "profile": "sentinel-profile",
+                "warp": {"smoothness": 73.0},
+                "warpAnalysis": {"sentinel": "T2020-warp-analysis"}
+            }))
+        );
+        assert_eq!(
+            stabilization_from_model(&clip),
+            StabilizationState::new(true, 0.75)
+        );
+    }
+
+    #[test]
+    fn stabilization_to_model_absent_writes_some_and_adapters_stay_unwired() {
+        let mut clip = sample_model_clip();
+        assert!(clip.stabilization.is_none());
+
+        // A view differing from the model only in stabilization is not
+        // a "changed field" in either list, and not a modification:
+        // `stabilization` was deliberately not wired into them.
+        let baseline = ClipPropsView::from_model_clip(&clip);
+        let mut view = baseline.clone();
+        view.stabilization = StabilizationState::new(true, 0.25);
+        assert!(changed_fields(&view, &clip).is_empty());
+        assert!(!has_unsynced_changes(&view, &clip));
+        assert!(!inspector_view_is_modified(&view, &baseline));
+        assert_eq!(count_changed_fields(&view, &baseline), 0);
+
+        // Explicit wrapper: absent -> Some(...), even when disabled.
+        stabilization_to_model(&mut clip, &view);
+        assert_eq!(
+            clip.stabilization,
+            Some(serde_json::json!({"enabled": true, "strength": 25.0}))
+        );
+        view.stabilization = StabilizationState::new(false, 0.0);
+        stabilization_to_model(&mut clip, &view);
+        assert_eq!(
+            clip.stabilization,
+            Some(serde_json::json!({"enabled": false, "strength": 0.0}))
+        );
+
+        // The generic adapter still does not write the field: a later
+        // view edit reaches the model only via the explicit wrapper.
+        view.stabilization = StabilizationState::new(true, 1.0);
+        view.apply_to_model_clip(&mut clip);
+        assert_eq!(
+            clip.stabilization,
+            Some(serde_json::json!({"enabled": false, "strength": 0.0}))
+        );
+
+        // Dirty (unsanitized) view smoothness clamps through the
+        // bridge on write, without mutating the borrowed view.
+        view.stabilization.smoothness = 2.0;
+        stabilization_to_model(&mut clip, &view);
+        assert_eq!(view.stabilization.smoothness, 2.0);
+        assert_eq!(
+            clip.stabilization,
+            Some(serde_json::json!({"enabled": true, "strength": 100.0}))
+        );
+        view.stabilization.smoothness = f32::NAN;
+        stabilization_to_model(&mut clip, &view);
+        assert_eq!(
+            clip.stabilization,
+            Some(serde_json::json!({"enabled": true, "strength": 50.0}))
+        );
+
+        // Absent/garbage model values read as the default state.
+        let mut bare = sample_model_clip();
+        assert_eq!(stabilization_from_model(&bare), StabilizationState::default());
+        bare.stabilization = Some(serde_json::json!("garbage"));
+        assert_eq!(stabilization_from_model(&bare), StabilizationState::default());
+    }
+
+    #[test]
+    fn stabilize_value_from_view_and_view_from_value_use_legacy_subset_only() {
+        // Fresh value: exactly the legacy subset, nothing invented
+        // (no cropMode/warp), endpoints via smoothness x 100.
+        let mut view = ClipPropsView::new(ClipKind::Video, "clip");
+        view.stabilization = StabilizationState::new(true, 0.25);
+        let written = stabilize_value_from_view(&view);
+        assert_eq!(written, serde_json::json!({"enabled": true, "strength": 25.0}));
+        assert_eq!(written.as_object().map(|object| object.len()), Some(2));
+        for (smoothness, strength) in [(0.0, 0.0), (0.5, 50.0), (1.0, 100.0)] {
+            view.stabilization = StabilizationState::new(false, smoothness);
+            assert_eq!(
+                stabilize_value_from_view(&view),
+                serde_json::json!({"enabled": false, "strength": strength}),
+                "smoothness = {smoothness}"
+            );
+        }
+        // Dirty smoothness clamps/falls back; view is not mutated.
+        view.stabilization.smoothness = -1.0;
+        assert_eq!(
+            stabilize_value_from_view(&view)["strength"],
+            serde_json::json!(0.0)
+        );
+        view.stabilization.smoothness = f32::NAN;
+        assert_eq!(
+            stabilize_value_from_view(&view)["strength"],
+            serde_json::json!(50.0)
+        );
+
+        // Read back: top-level strength only — `warp.smoothness` and
+        // `cropMode` are ignored, never mapped into the view.
+        let value = serde_json::json!({
+            "enabled": true, "strength": 75.0,
+            "cropMode": "none", "warp": {"smoothness": 10.0}
+        });
+        assert_eq!(
+            stabilization_view_from_value(&value),
+            StabilizationState::new(true, 0.75)
+        );
+        // Round-trip value -> view -> value for the subset.
+        let mut round = ClipPropsView::new(ClipKind::Video, "clip");
+        round.stabilization = stabilization_view_from_value(&value);
+        assert_eq!(
+            stabilize_value_from_view(&round),
+            serde_json::json!({"enabled": true, "strength": 75.0})
+        );
+
+        // Non-object garbage reads as default; wrong-typed/absent keys
+        // fall back per-field.
+        for garbage in [
+            serde_json::json!("garbage"),
+            serde_json::json!([1, 2, 3]),
+            serde_json::json!(42),
+            serde_json::json!(null),
+            serde_json::json!({}),
+        ] {
+            assert_eq!(
+                stabilization_view_from_value(&garbage),
+                StabilizationState::default(),
+                "garbage = {garbage}"
+            );
+        }
+        assert_eq!(
+            stabilization_view_from_value(
+                &serde_json::json!({"enabled": "yes", "strength": 25.0})
+            ),
+            StabilizationState::new(false, 0.25)
+        );
+        assert_eq!(
+            stabilization_view_from_value(&serde_json::json!({"enabled": true})),
+            StabilizationState::new(true, DEFAULT_SMOOTHNESS)
+        );
     }
 
     #[test]
