@@ -69,6 +69,25 @@
 //! [`RenderCachePanelState::plan_and_maybe_evict`] wires the two
 //! together for the panel's Evict button.
 //!
+//! Keyed entries (v2, migration 3.10.10 partial): before this
+//! section existed the file had no per-entry key, lookup, or store —
+//! invalidation was only the blunt clear/evict above. The v2 core
+//! ([`RenderCacheEntry`], [`render_cache_key_v2`],
+//! [`lookup_render_cache_entry_with_key`] /
+//! [`store_render_cache_entry_with_key`]) keys a cached preview
+//! render on a hash of its source [`crate::waveform::PeaksCacheKey`]
+//! (via `waveform::cache_key_for`: path + mtime nanoseconds + length),
+//! the [`crate::effects::effects_fingerprint`] of its effects, the
+//! render dimensions, and the exact `time_sec` bits. All key fields
+//! on the entry are `#[serde(default)]` options, so a legacy entry
+//! written before keying (JSON with no key fields) still parses —
+//! and is then a *miss*, never an error, because lookup requires an
+//! exact key match. A stale (mismatched or legacy) entry is left on
+//! disk by lookup (read-only) and stays evictable through the
+//! existing oldest-first [`plan_eviction`] / clear paths; stores
+//! stamp the current key, and refuse to write (rather than write
+//! unkeyed) when the source cannot be keyed.
+//!
 //! Showing the cache in the file explorer
 //! ([`reveal_in_file_explorer`]): reveals/selects the cache directory
 //! with the OS file manager — Windows `explorer /select,<path>`,
@@ -91,6 +110,7 @@
 use std::path::{Path, PathBuf};
 
 use egui::{Color32, DragValue, RichText, Ui};
+use serde::{Deserialize, Serialize};
 
 /// Environment variable naming the render-cache directory directly
 /// (used verbatim — no `OpenEditor/render-cache` suffix is appended).
@@ -895,6 +915,293 @@ pub fn execute_eviction(
         }
     }
     Ok(report)
+}
+
+// ---------------------------------------------------------------------------
+// Keyed cache entries (v2)
+// ---------------------------------------------------------------------------
+
+/// Current version of a [`RenderCacheEntry`]: entries written with a
+/// v2 key (see [`render_cache_key_v2`]). Legacy entries carry no
+/// version (`#[serde(default)]` `0`) and no key fields — they parse
+/// but never match a lookup, so they are misses (stale), not errors.
+pub const RENDER_CACHE_ENTRY_VERSION: u32 = 2;
+
+/// On-disk metadata sidecar for one cached preview render, in the
+/// render cache: where the rendered payload lives, and the v2 key it
+/// was rendered under.
+///
+/// Audit note (migration 3.10.10): this type — and any per-entry
+/// lookup/store — did not exist in this file before v2; invalidation
+/// was only the panel's blunt clear / oldest-first eviction. Every
+/// key field is therefore `#[serde(default)]`: a legacy entry (JSON
+/// holding only `payload_path`, no `version`/key fields) deserializes
+/// fine with `version == 0` and all key fields `None`, and every
+/// lookup on it is a miss. `source_modified_unix_nanos` is a decimal
+/// string because `serde_json` numbers cannot hold the `u128` from
+/// [`crate::waveform::PeaksCacheKey`] (mirroring waveform's own v2
+/// sidecar header). The component fields are provenance for
+/// debugging; `key_v2` is the authoritative exact-match key.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RenderCacheEntry {
+    /// Entry format version: [`RENDER_CACHE_ENTRY_VERSION`] for a
+    /// keyed entry, `0` (the serde default) for a legacy entry with
+    /// no key fields.
+    #[serde(default)]
+    pub version: u32,
+    /// Path of the rendered payload (e.g. the cached frame file)
+    /// this entry describes. The only field a legacy entry has.
+    pub payload_path: PathBuf,
+    /// Exact-match v2 key: [`render_cache_key_v2`] over the source,
+    /// effects, dimensions, and time bits the render was made with.
+    /// `None` on a legacy entry.
+    #[serde(default)]
+    pub key_v2: Option<u64>,
+    /// Source media path as supplied when the entry was stamped
+    /// (the `PeaksCacheKey::path` spelling).
+    #[serde(default)]
+    pub source_path: Option<PathBuf>,
+    /// Source mtime as decimal Unix-epoch nanoseconds (see the type
+    /// docs on why this is a string, not a number).
+    #[serde(default)]
+    pub source_modified_unix_nanos: Option<String>,
+    /// Source file length in bytes when stamped.
+    #[serde(default)]
+    pub source_len_bytes: Option<u64>,
+    /// [`crate::effects::effects_fingerprint`] of the effects slice
+    /// the render was made with.
+    #[serde(default)]
+    pub effects_fingerprint: Option<u64>,
+    /// Render width in pixels when stamped.
+    #[serde(default)]
+    pub width: Option<u32>,
+    /// Render height in pixels when stamped.
+    #[serde(default)]
+    pub height: Option<u32>,
+    /// Exact preview time as `f64::to_bits` when stamped.
+    #[serde(default)]
+    pub time_sec_bits: Option<u64>,
+}
+
+/// FNV-1a 64 fold step, duplicated locally (the `effects` module's
+/// copy is private): same constants/algorithm it uses, so keys here
+/// are deterministic across calls, processes, and runs — unlike
+/// `std`'s `DefaultHasher`, which has no cross-release stability
+/// guarantee and so cannot back a persisted cache key. This is a
+/// dedupe fingerprint, not a security hash.
+fn fnv1a64_update_v2(mut hash: u64, bytes: &[u8]) -> u64 {
+    const FNV1A64_PRIME: u64 = 0x100000001b3;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV1A64_PRIME);
+    }
+    hash
+}
+
+/// V2 key hash over an already-built source key: path (length-
+/// prefixed, lossy-decoded like waveform's v2 header recompute),
+/// mtime nanoseconds, length, and duration bits from the
+/// [`crate::waveform::PeaksCacheKey`], then the effects fingerprint,
+/// dimensions, and exact time bits — `0xFF`-separated groups, as in
+/// `crate::effects::preview_request_key`, so field boundaries can
+/// never blur (the source path is the only variable-length field
+/// and is length-prefixed besides).
+fn render_cache_key_v2_hash(
+    source_key: &crate::waveform::PeaksCacheKey,
+    effects_fingerprint: u64,
+    width: u32,
+    height: u32,
+    time_sec_bits: u64,
+) -> u64 {
+    const SEPARATOR: u8 = 0xFF;
+    const FNV1A64_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
+    let source_path = source_key.path.to_string_lossy();
+    let mut hash = FNV1A64_OFFSET_BASIS;
+    hash = fnv1a64_update_v2(hash, b"openreel-render-cache-v2");
+    hash = fnv1a64_update_v2(hash, &[SEPARATOR]);
+    hash = fnv1a64_update_v2(hash, &(source_path.len() as u64).to_le_bytes());
+    hash = fnv1a64_update_v2(hash, source_path.as_bytes());
+    hash = fnv1a64_update_v2(hash, &[SEPARATOR]);
+    hash = fnv1a64_update_v2(hash, &source_key.modified_unix_nanos.to_le_bytes());
+    hash = fnv1a64_update_v2(hash, &source_key.len_bytes.to_le_bytes());
+    hash = fnv1a64_update_v2(hash, &source_key.duration_sec_bits.to_le_bytes());
+    hash = fnv1a64_update_v2(hash, &[SEPARATOR]);
+    hash = fnv1a64_update_v2(hash, &effects_fingerprint.to_le_bytes());
+    hash = fnv1a64_update_v2(hash, &width.to_le_bytes());
+    hash = fnv1a64_update_v2(hash, &height.to_le_bytes());
+    hash = fnv1a64_update_v2(hash, &[SEPARATOR]);
+    hash = fnv1a64_update_v2(hash, &time_sec_bits.to_le_bytes());
+    hash
+}
+
+/// Current v2 key for a preview render of `source_path` at
+/// `width`×`height` and exact time `time_sec_bits`
+/// (`f64::to_bits` of the preview time, caller-owned) under
+/// `effects`: the hash documented on the key fold, over
+/// `waveform::cache_key_for(source_path)` (path + mtime nanoseconds
+/// + length) and
+/// `crate::effects::effects_fingerprint(effects)`.
+///
+/// `None` exactly when `cache_key_for` fails (missing/unreadable
+/// source, unavailable or pre-epoch mtime) — a render whose source
+/// cannot be fingerprinted gets no key, hence is never a hit and
+/// never stamped (see [`store_render_cache_entry_with_key`]).
+pub fn render_cache_key_v2(
+    source_path: &Path,
+    effects: &[crate::effects::EffectState],
+    width: u32,
+    height: u32,
+    time_sec_bits: u64,
+) -> Option<u64> {
+    let source_key = crate::waveform::cache_key_for(source_path)?;
+    Some(render_cache_key_v2_hash(
+        &source_key,
+        crate::effects::effects_fingerprint(effects),
+        width,
+        height,
+        time_sec_bits,
+    ))
+}
+
+/// A [`RenderCacheEntry`] for `payload_path` stamped with the
+/// current v2 key for the given source/effects/dimensions/time (see
+/// [`render_cache_key_v2`]), versioned
+/// [`RENDER_CACHE_ENTRY_VERSION`] with every component field
+/// populated. `None` exactly when [`render_cache_key_v2`] is `None`
+/// (the source cannot be fingerprinted) — callers with an in-memory
+/// store stamp through this; the disk store below is a thin wrapper.
+pub fn render_cache_entry_with_key(
+    payload_path: &Path,
+    source_path: &Path,
+    effects: &[crate::effects::EffectState],
+    width: u32,
+    height: u32,
+    time_sec_bits: u64,
+) -> Option<RenderCacheEntry> {
+    let source_key = crate::waveform::cache_key_for(source_path)?;
+    let effects_fingerprint = crate::effects::effects_fingerprint(effects);
+    Some(RenderCacheEntry {
+        version: RENDER_CACHE_ENTRY_VERSION,
+        payload_path: payload_path.to_path_buf(),
+        key_v2: Some(render_cache_key_v2_hash(
+            &source_key,
+            effects_fingerprint,
+            width,
+            height,
+            time_sec_bits,
+        )),
+        source_path: Some(source_key.path),
+        source_modified_unix_nanos: Some(source_key.modified_unix_nanos.to_string()),
+        source_len_bytes: Some(source_key.len_bytes),
+        effects_fingerprint: Some(effects_fingerprint),
+        width: Some(width),
+        height: Some(height),
+        time_sec_bits: Some(time_sec_bits),
+    })
+}
+
+/// Whether `entry` is a hit for the given source/effects/
+/// dimensions/time: `true` only when the entry is version
+/// [`RENDER_CACHE_ENTRY_VERSION`], carries a key, a current key can
+/// be computed, and the two keys are exactly equal. Everything else
+/// — a legacy entry (no key fields), a source change (mtime/length),
+/// an effects/dimension/time change, or an unkeyable source — is
+/// `false`: a stale miss, left evictable via [`plan_eviction`] /
+/// [`clear_cache_contents`] rather than deleted here.
+pub fn render_cache_entry_matches(
+    entry: &RenderCacheEntry,
+    source_path: &Path,
+    effects: &[crate::effects::EffectState],
+    width: u32,
+    height: u32,
+    time_sec_bits: u64,
+) -> bool {
+    if entry.version != RENDER_CACHE_ENTRY_VERSION {
+        return false;
+    }
+    match (
+        entry.key_v2,
+        render_cache_key_v2(source_path, effects, width, height, time_sec_bits),
+    ) {
+        (Some(stored), Some(current)) => stored == current,
+        _ => false,
+    }
+}
+
+/// Disk lookup: read and parse the entry JSON at `entry_path` and
+/// return it only on an exact v2 key match for the given
+/// source/effects/dimensions/time (see
+/// [`render_cache_entry_matches`]). Every other outcome — missing
+/// or unreadable file, corrupt JSON, a legacy entry with no key
+/// fields, a stale key, or an unkeyable source — is `None` (a miss,
+/// never an `Err` and never a panic).
+///
+/// Read-only: a stale or legacy entry is **not** deleted here; it
+/// stays on disk, evictable through the existing [`plan_eviction`]
+/// / [`clear_cache_contents`] invalidation paths.
+pub fn lookup_render_cache_entry_with_key(
+    entry_path: &Path,
+    source_path: &Path,
+    effects: &[crate::effects::EffectState],
+    width: u32,
+    height: u32,
+    time_sec_bits: u64,
+) -> Option<RenderCacheEntry> {
+    let text = std::fs::read_to_string(entry_path).ok()?;
+    let entry: RenderCacheEntry = serde_json::from_str(&text).ok()?;
+    render_cache_entry_matches(&entry, source_path, effects, width, height, time_sec_bits)
+        .then_some(entry)
+}
+
+/// Disk store: stamp a [`RenderCacheEntry`] for `payload_path` with
+/// the current v2 key (see [`render_cache_entry_with_key`]) and
+/// write it as pretty JSON to `entry_path`, creating its parent
+/// directory chain first ([`ensure_cache_dir_mode_0700`], so a
+/// freshly created cache tree is owner-only on unix). Returns the
+/// entry as written.
+///
+/// The payload file itself is the caller's to write; this only
+/// stamps and persists its metadata sidecar. When the source cannot
+/// be fingerprinted ([`render_cache_key_v2`] is `None`) nothing is
+/// written and an [`std::io::ErrorKind::InvalidInput`] naming the
+/// source is returned — an unkeyed entry would be a permanent
+/// stale miss that looks like a hit to a naive reader, so the store
+/// refuses to produce one. Overwriting an existing entry file (the
+/// re-render-after-invalidation path) is plain replacement.
+pub fn store_render_cache_entry_with_key(
+    entry_path: &Path,
+    payload_path: &Path,
+    source_path: &Path,
+    effects: &[crate::effects::EffectState],
+    width: u32,
+    height: u32,
+    time_sec_bits: u64,
+) -> std::io::Result<RenderCacheEntry> {
+    let Some(entry) = render_cache_entry_with_key(
+        payload_path,
+        source_path,
+        effects,
+        width,
+        height,
+        time_sec_bits,
+    ) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "cannot stamp render cache key for {}: source does not exist or cannot be fingerprinted",
+                source_path.display()
+            ),
+        ));
+    };
+    if let Some(parent) = entry_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        ensure_cache_dir_mode_0700(parent)?;
+    }
+    let json = serde_json::to_string_pretty(&entry).map_err(std::io::Error::other)?;
+    std::fs::write(entry_path, format!("{json}\n"))?;
+    Ok(entry)
 }
 
 // ---------------------------------------------------------------------------
@@ -2571,5 +2878,191 @@ mod tests {
     #[test]
     fn reveal_command_other_platforms_is_none() {
         assert_eq!(reveal_command(Path::new("cache")), None);
+    }
+
+    // --- keyed entries (v2, migration 3.10.10) -----------------------------
+
+    #[test]
+    fn render_cache_key_v2_changes_when_source_file_changes() {
+        let base = temp_dir("keyv2-source-change");
+        let source = base.join("clip.mp4");
+        write_file(&source, b"abc");
+        let effects = [crate::effects::EffectState::default()];
+        let time_bits = 1.5_f64.to_bits();
+
+        let before = render_cache_entry_with_key(
+            Path::new("frame.frm"),
+            &source,
+            &effects,
+            320,
+            240,
+            time_bits,
+        )
+        .expect("stamp entry for an existing source");
+        assert_eq!(before.version, RENDER_CACHE_ENTRY_VERSION);
+        assert_eq!(before.source_len_bytes, Some(3));
+        assert_eq!(
+            render_cache_key_v2(&source, &effects, 320, 240, time_bits),
+            before.key_v2,
+            "the free key fn and the stamped entry agree"
+        );
+        assert!(render_cache_entry_matches(
+            &before, &source, &effects, 320, 240, time_bits
+        ));
+
+        // Append bytes: the length (and usually the mtime) changes,
+        // so the source fingerprint — hence the v2 key — must flip,
+        // and the previously stamped entry becomes a stale miss.
+        {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&source)
+                .expect("open source for append");
+            file.write_all(b"def").expect("append bytes to source");
+        }
+        let after = render_cache_entry_with_key(
+            Path::new("frame.frm"),
+            &source,
+            &effects,
+            320,
+            240,
+            time_bits,
+        )
+        .expect("stamp entry after source change");
+        assert_eq!(after.source_len_bytes, Some(6));
+        assert_ne!(before.key_v2, after.key_v2, "mtime/len change flips the key");
+        assert!(
+            !render_cache_entry_matches(&before, &source, &effects, 320, 240, time_bits),
+            "the pre-change entry is stale after the source changed"
+        );
+        assert!(render_cache_entry_matches(
+            &after, &source, &effects, 320, 240, time_bits
+        ));
+
+        // Dimensions and exact time bits are key components too.
+        assert_ne!(
+            after.key_v2,
+            render_cache_key_v2(&source, &effects, 640, 240, time_bits)
+        );
+        assert_ne!(
+            after.key_v2,
+            render_cache_key_v2(&source, &effects, 320, 240, 2.5_f64.to_bits())
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn render_cache_entry_effects_param_change_is_stale_miss_on_disk_lookup() {
+        let base = temp_dir("keyv2-effects-change");
+        let source = base.join("clip.mp4");
+        write_file(&source, b"source-bytes");
+        let cache = base.join("cache");
+        let payload = cache.join("frame.frm");
+        write_file(&payload, b"frame");
+        let entry_path = cache.join("frame.json");
+        let time_bits = 1.5_f64.to_bits();
+
+        let base_effect = crate::effects::EffectState {
+            brightness: 25.0,
+            contrast: 0.0,
+            saturation: 0.0,
+            blur_px: 0.0,
+            enabled: true,
+        };
+        let stored = store_render_cache_entry_with_key(
+            &entry_path,
+            &payload,
+            &source,
+            &[base_effect.clone()],
+            320,
+            240,
+            time_bits,
+        )
+        .expect("store stamps and writes the entry");
+        assert_eq!(stored.version, RENDER_CACHE_ENTRY_VERSION);
+        assert!(stored.key_v2.is_some(), "the store stamps the current key");
+        assert_eq!(
+            stored.effects_fingerprint,
+            Some(crate::effects::effects_fingerprint(&[base_effect.clone()]))
+        );
+
+        // Same parameters: an exact hit returning the stored entry.
+        let hit = lookup_render_cache_entry_with_key(
+            &entry_path,
+            &source,
+            &[base_effect.clone()],
+            320,
+            240,
+            time_bits,
+        );
+        assert_eq!(hit.as_ref(), Some(&stored));
+
+        // One effects parameter changes: the fingerprint flips, so
+        // the lookup is a miss — and a read-only one: the stale
+        // entry stays on disk, evictable, not deleted by lookup.
+        let mut brighter = base_effect.clone();
+        brighter.brightness = 26.0;
+        assert_ne!(
+            crate::effects::effects_fingerprint(&[base_effect.clone()]),
+            crate::effects::effects_fingerprint(&[brighter.clone()]),
+            "precondition: the parameter change flips the fingerprint"
+        );
+        assert!(!render_cache_entry_matches(
+            &stored, &source, &[brighter.clone()], 320, 240, time_bits
+        ));
+        assert_eq!(
+            lookup_render_cache_entry_with_key(
+                &entry_path,
+                &source,
+                &[brighter],
+                320,
+                240,
+                time_bits,
+            ),
+            None,
+            "effects change -> miss"
+        );
+        assert!(entry_path.exists(), "a stale entry is evictable, not auto-deleted");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn legacy_render_cache_entry_without_key_fields_is_miss_not_error() {
+        let base = temp_dir("keyv2-legacy");
+        let source = base.join("clip.mp4");
+        write_file(&source, b"source-bytes");
+        let cache = base.join("cache");
+        let entry_path = cache.join("frame.json");
+        // Legacy shape: only the payload path, no version/key fields.
+        write_file(&entry_path, b"{\"payload_path\":\"frame.frm\"}\n");
+        let time_bits = 1.5_f64.to_bits();
+
+        let parsed: RenderCacheEntry =
+            serde_json::from_str(&std::fs::read_to_string(&entry_path).expect("read legacy entry"))
+                .expect("legacy entry parses with serde-default key fields");
+        assert_eq!(parsed.version, 0, "no version field -> serde default 0");
+        assert_eq!(parsed.payload_path, PathBuf::from("frame.frm"));
+        assert_eq!(parsed.key_v2, None);
+        assert_eq!(parsed.source_path, None);
+        assert_eq!(parsed.effects_fingerprint, None);
+        assert_eq!(parsed.width, None);
+        assert_eq!(parsed.time_sec_bits, None);
+
+        assert!(
+            !render_cache_entry_matches(&parsed, &source, &[], 320, 240, time_bits),
+            "a legacy entry can never be a hit"
+        );
+        // Disk lookup on the legacy file: a miss (`None`), not an
+        // error/panic — and the file is left in place (evictable).
+        assert_eq!(
+            lookup_render_cache_entry_with_key(&entry_path, &source, &[], 320, 240, time_bits),
+            None
+        );
+        assert!(entry_path.exists(), "the legacy miss does not delete the entry");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

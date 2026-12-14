@@ -80,8 +80,19 @@
 //! inner render, so both the stateful window and the legacy `&mut bool`
 //! shims offer them; they always copy the full list, even when the
 //! search query filters the rows on screen.
+//!
+//! Guided tour (Migration 3.12.5, partial): [`HELP_TOUR_STEPS`] and
+//! [`HelpTourState`] are the pure tour catalog/state (navigation
+//! clamps at both ends; [`HelpTourState::finish`] records the current
+//! step in `seen`). Each step's `anchor` is the real native UI label
+//! a future overlay will highlight — overlay positioning in `app` is
+//! a follow-up, not done here. The stateful window carries the tour
+//! in [`ShortcutsHelpState::tour`] and renders it below the shortcuts
+//! list via [`render_help_tour`]; the `&mut bool` shims pass a
+//! throwaway tour state (same limitation as their missing search
+//! query), so a tour started from a shim does not persist.
 
-use egui::{Context, RichText, TextEdit, Window};
+use egui::{Context, RichText, TextEdit, Ui, Window};
 
 /// `(key, action)` rows shown in the help window, in display order.
 ///
@@ -175,6 +186,10 @@ pub struct ShortcutsHelpState {
     pub open: bool,
     /// Raw search-box text; blank (after trimming) shows every row.
     pub query: String,
+    /// Guided-tour state (Migration 3.12.5, partial): `current` is
+    /// `Some(step)` while the tour section below the shortcuts list
+    /// is showing that step; `None` shows the "Take a tour" button.
+    pub tour: HelpTourState,
 }
 
 /// Rows of [`SHORTCUTS`] matching `query` (T895), in display order.
@@ -294,6 +309,227 @@ pub fn should_block_help_key(ctx: &egui::Context) -> bool {
     ctx.wants_keyboard_input()
 }
 
+/// One step of the guided help tour (Migration 3.12.5, partial).
+///
+/// `anchor` is the real native UI label a future overlay will
+/// highlight to point at the relevant panel or control; overlay
+/// positioning in `app` is a follow-up — this data only names the
+/// label (e.g. `"Import media"`, `"Timeline"`, `"Inspector"`,
+/// `"Export MP4..."`), it does not position anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HelpTourStep {
+    /// Stable, unique step id (recorded in [`HelpTourState::seen`]).
+    pub id: &'static str,
+    /// Short heading shown for the step.
+    pub title: &'static str,
+    /// Explanatory copy shown under the title.
+    pub body: &'static str,
+    /// Exact native UI label this step refers to (for a future
+    /// highlight overlay; unused by the in-panel render).
+    pub anchor: &'static str,
+}
+
+/// The guided-tour steps, in display order (Migration 3.12.5,
+/// partial): welcome/import, timeline basics, preview transport,
+/// inspector, export. Copy names the real native UI labels it
+/// refers to — the welcome screen's `"OpenEditor"` heading and
+/// `"New project"` label, the `"Media Pool"` panel's `"Import
+/// media"` button (`media_pool`), the `"Timeline"` heading
+/// (`app`), the preview's `"Play"`/`"Pause"` and `"Step -"` /
+/// `"Step +"` buttons (`preview`), the `"Inspector"` heading
+/// (`inspector`), and File > `"Export MP4..."` plus the
+/// `"Export Video"` save dialog / `"Export"` button (`app`,
+/// `export_dialog`).
+pub const HELP_TOUR_STEPS: &[HelpTourStep] = &[
+    HelpTourStep {
+        id: "welcome-import",
+        title: "Welcome and import",
+        body: "Start on the welcome screen under the \"OpenEditor\" heading: create a \"New project\" or open a recent project. In the editor, use the \"Media Pool\" panel and its \"Import media\" button to bring media in.",
+        anchor: "Import media",
+    },
+    HelpTourStep {
+        id: "timeline-basics",
+        title: "Timeline basics",
+        body: "The \"Timeline\" panel at the bottom holds your clips left to right. Select a clip, drag it along its track, and use the playhead to position edits; hover or focus the timeline canvas for its keyboard shortcuts.",
+        anchor: "Timeline",
+    },
+    HelpTourStep {
+        id: "preview-transport",
+        title: "Preview transport",
+        body: "The central preview plays the timeline at the playhead. Use its \"Play\"/\"Pause\" button, or \"Step -\"/\"Step +\" to move one frame at a time; Space toggles playback.",
+        anchor: "Play",
+    },
+    HelpTourStep {
+        id: "inspector",
+        title: "Inspector",
+        body: "Select a clip and edit its properties in the right-hand \"Inspector\" panel. With nothing selected it shows \"No clip selected.\"",
+        anchor: "Inspector",
+    },
+    HelpTourStep {
+        id: "export",
+        title: "Export",
+        body: "When the edit is ready, choose File > \"Export MP4...\" (Ctrl+E), then pick the destination in the \"Export Video\" save dialog and confirm with the \"Export\" button.",
+        anchor: "Export MP4...",
+    },
+];
+
+/// State of the guided help tour (Migration 3.12.5, partial): the
+/// step currently showing (`None` = tour not showing) plus the ids
+/// of steps the user finished on ([`finish`](Self::finish)),
+/// deduplicated, in the order finished.
+///
+/// Navigation clamps instead of wrapping or overflowing: `next` at
+/// the last step and `prev` at the first step stay put, and a
+/// hand-set out-of-range `current` resolves to the last step.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HelpTourState {
+    /// Index into [`HELP_TOUR_STEPS`] of the showing step, or
+    /// `None` when the tour is not showing.
+    pub current: Option<usize>,
+    /// Ids of steps finished via [`finish`](Self::finish), in
+    /// order, without duplicates.
+    pub seen: Vec<String>,
+}
+
+impl HelpTourState {
+    /// `current` clamped into the catalog: `None` stays `None`, an
+    /// out-of-range index resolves to the last step.
+    fn resolved_index(&self) -> Option<usize> {
+        if HELP_TOUR_STEPS.is_empty() {
+            return None;
+        }
+        self.current
+            .map(|index| index.min(HELP_TOUR_STEPS.len() - 1))
+    }
+
+    /// Begin (or restart) the tour at the first step. Does not
+    /// clear [`seen`](Self::seen).
+    pub fn start(&mut self) {
+        if !HELP_TOUR_STEPS.is_empty() {
+            self.current = Some(0);
+        }
+    }
+
+    /// The step currently showing, with `current` clamped into the
+    /// catalog; `None` when the tour is not showing.
+    pub fn current_step(&self) -> Option<&'static HelpTourStep> {
+        self.resolved_index()
+            .and_then(|index| HELP_TOUR_STEPS.get(index))
+    }
+
+    /// Advance one step: from `None` this starts the tour at the
+    /// first step; at the last step it stays put (no wrap, no
+    /// auto-finish — call [`finish`](Self::finish)).
+    pub fn next(&mut self) {
+        if HELP_TOUR_STEPS.is_empty() {
+            self.current = None;
+            return;
+        }
+        self.current = Some(match self.resolved_index() {
+            None => 0,
+            Some(index) => (index + 1).min(HELP_TOUR_STEPS.len() - 1),
+        });
+    }
+
+    /// Go back one step: at the first step it stays put, and from
+    /// `None` it stays `None` (back cannot start the tour).
+    pub fn prev(&mut self) {
+        self.current = self.resolved_index().map(|index| index.saturating_sub(1));
+    }
+
+    /// Finish the tour: record the current step's id in
+    /// [`seen`](Self::seen) (once, even on repeated calls) and hide
+    /// the tour (`current` becomes `None`). From `None` it records
+    /// nothing.
+    pub fn finish(&mut self) {
+        if let Some(step) = self.current_step() {
+            if !self.seen.iter().any(|seen| seen == step.id) {
+                self.seen.push(step.id.to_owned());
+            }
+        }
+        self.current = None;
+    }
+
+    /// Skip the tour: hide it (`current` becomes `None`) without
+    /// recording the current step as seen.
+    pub fn skip(&mut self) {
+        self.current = None;
+    }
+
+    /// Forget the tour entirely: hide it and clear
+    /// [`seen`](Self::seen).
+    pub fn reset(&mut self) {
+        self.current = None;
+        self.seen.clear();
+    }
+
+    /// Whether the showing step is the first step.
+    pub fn is_first(&self) -> bool {
+        self.resolved_index() == Some(0)
+    }
+
+    /// Whether the showing step is the last step.
+    pub fn is_last(&self) -> bool {
+        !HELP_TOUR_STEPS.is_empty()
+            && self.resolved_index() == Some(HELP_TOUR_STEPS.len() - 1)
+    }
+}
+
+/// `(current, total)` tour progress (Migration 3.12.5, partial):
+/// `total` is [`HELP_TOUR_STEPS`]`' len; `current` is the 1-based
+/// index of the showing step, or `0` when the tour is not showing.
+/// An out-of-range `current` clamps to the last step.
+pub fn tour_progress(state: &HelpTourState) -> (usize, usize) {
+    let total = HELP_TOUR_STEPS.len();
+    let current = state.resolved_index().map_or(0, |index| index + 1);
+    (current, total)
+}
+
+/// Render the guided tour into `ui` (Migration 3.12.5, partial).
+///
+/// While [`state.current`](HelpTourState::current) is `Some`, this
+/// shows the current step's title and body, a `"Step n of m"`
+/// progress label, and Back / Next / Finish / Skip buttons (Back
+/// disabled on the first step, Next disabled on the last; Finish
+/// records the step as seen via [`HelpTourState::finish`], Skip
+/// hides the tour via [`HelpTourState::skip`]). When the tour is
+/// not showing, this shows a single "Take a tour" button that
+/// starts it at the first step. Overlay highlighting of a step's
+/// `anchor` in the main window is a follow-up; this render is
+/// in-panel only.
+pub fn render_help_tour(ui: &mut Ui, state: &mut HelpTourState) {
+    let Some(step) = state.current_step() else {
+        if ui.button("Take a tour").clicked() {
+            state.start();
+        }
+        return;
+    };
+    let (current, total) = tour_progress(state);
+    ui.label(RichText::new(step.title).strong());
+    ui.label(step.body);
+    ui.label(format!("Step {current} of {total}"));
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(!state.is_first(), egui::Button::new("Back"))
+            .clicked()
+        {
+            state.prev();
+        }
+        if ui
+            .add_enabled(!state.is_last(), egui::Button::new("Next"))
+            .clicked()
+        {
+            state.next();
+        }
+        if ui.button("Finish").clicked() {
+            state.finish();
+        }
+        if ui.button("Skip").clicked() {
+            state.skip();
+        }
+    });
+}
+
 /// Show the shortcuts help window with raw English strings.
 ///
 /// `open` is bound to the window's close box: while it is `false` this
@@ -318,7 +554,12 @@ pub fn render_shortcuts_help(ctx: &Context, open: &mut bool) {
 /// [`render_shortcuts_help_window_with`] with a [`ShortcutsHelpState`]
 /// for the filtered panel.
 pub fn render_shortcuts_help_with(ctx: &Context, open: &mut bool, t: &dyn Fn(&str) -> String) {
-    render_shortcuts_help_inner(ctx, open, None, t);
+    // Throwaway tour state for this frame only (Migration 3.12.5,
+    // partial): same shim limitation as the missing search query —
+    // a tour started here does not persist. Use
+    // [`render_shortcuts_help_window_with`] for a persistent tour.
+    let mut tour = HelpTourState::default();
+    render_shortcuts_help_inner(ctx, open, None, &mut tour, t);
 }
 
 /// Show the shortcuts help window with raw English strings, keeping
@@ -347,8 +588,12 @@ pub fn render_shortcuts_help_window_with(
     state: &mut ShortcutsHelpState,
     t: &dyn Fn(&str) -> String,
 ) {
-    let ShortcutsHelpState { open, query } = state;
-    render_shortcuts_help_inner(ctx, open, Some(query), t);
+    let ShortcutsHelpState {
+        open,
+        query,
+        tour,
+    } = state;
+    render_shortcuts_help_inner(ctx, open, Some(query), tour, t);
 }
 
 /// Shared rendering behind the `&mut bool` shims and the stateful
@@ -359,6 +604,7 @@ fn render_shortcuts_help_inner(
     ctx: &Context,
     open: &mut bool,
     mut query: Option<&mut String>,
+    tour: &mut HelpTourState,
     t: &dyn Fn(&str) -> String,
 ) {
     if !*open {
@@ -415,6 +661,13 @@ fn render_shortcuts_help_inner(
                     }
                 });
 
+            ui.separator();
+            // Guided tour (Migration 3.12.5, partial): below the
+            // shortcuts list. While `tour.current` is `Some` this
+            // renders the current step (title/body, "Step n of m"
+            // progress, Back/Next/Finish/Skip buttons); otherwise
+            // the "Take a tour" button that starts the tour.
+            render_help_tour(ui, &mut *tour);
             ui.add_space(4.0);
             // Modifier-exact and gating rules (T754): timeline keys need
             // the canvas hovered/focused (and a selection for
@@ -816,6 +1069,7 @@ mod tests {
         let mut state = ShortcutsHelpState {
             open: true,
             query: "redo".to_owned(),
+            tour: HelpTourState::default(),
         };
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             render_shortcuts_help_window_with(ctx, &mut state, &|key: &str| key.to_owned());

@@ -65,6 +65,16 @@
 //!   [`MoveClipCommand::moved_clip_index`] parses the positional index
 //!   the timeline app encodes in `clip_id`, so undo/redo restore can
 //!   target the one moved clip (see [`CommandStack::peek_undo_moved_clip_index`]).
+//! - History panel (T1657, MIGRATION 3.4.15 partial): [`CommandStack::history_entries`]
+//!   projects both stacks into one chronological list of [`HistoryEntry`]s
+//!   (applied undo entries oldest-first, then redoable entries in the
+//!   order `redo` would re-apply them) with the cursor — the number of
+//!   applied entries, i.e. `undo_len` — marking the current entry.
+//!   [`CommandStack::jump_to_history_index`] / [`CommandStack::jump_to`]
+//!   move that cursor by repeated `undo`/`redo` (commands apply
+//!   themselves via their shared handle, so no clips argument exists;
+//!   see their docs). The egui list rendering it is
+//!   `timeline_ops::render_history_panel`; mounting it is a follow-up.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -160,6 +170,39 @@ pub type ApplySnapshotFn<T> = fn(&mut Vec<T>, &[T]);
 /// `apply_timeline_move` in `app.rs`; the command stores the recorded
 /// `f32`s verbatim.
 pub type ApplyTrimFn<T> = fn(&mut Vec<T>, usize, f32, f32);
+
+/// One row of the combined undo/redo history projected by
+/// [`CommandStack::history_entries`] for a history panel (T1657).
+///
+/// `index` is the entry's 0-based position in that combined,
+/// chronological list: applied (undo-stack) entries first, oldest to
+/// newest, then redoable (redo-stack) entries in the order `redo`
+/// would re-apply them (oldest future first). It is the argument
+/// [`CommandStack::jump_to_history_index`] accepts: jumping to an entry
+/// lands on the state immediately *after* that entry was applied, so
+/// the current entry's index is `undo_len - 1` and jumping to it is a
+/// no-op. (The pre-first-entry cursor position `0` applied entries —
+/// "before everything" — has no entry; reach it with
+/// [`CommandStack::jump_to`] `(0)`.)
+///
+/// `is_current` is set on exactly the last applied entry
+/// (`index + 1 == undo_len`) when the undo stack is non-empty, and on
+/// no entry when it is empty (cursor before the first entry) or the
+/// history is empty. Entries after the current one — or every entry
+/// when none is current — are the redoable future; that derivation is
+/// left to renderers (e.g. `timeline_ops::render_history_panel` dims
+/// them) rather than stored as a fourth field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryEntry {
+    /// [`Undoable::label`] of the command this entry records (a
+    /// [`CompoundCommand`] contributes its group label, as one entry).
+    pub label: String,
+    /// Whether this entry is the most recently applied one (see the
+    /// type docs for the empty-undo-stack case).
+    pub is_current: bool,
+    /// 0-based position in the combined `history_entries` list.
+    pub index: usize,
+}
 
 /// Undo/redo history. `undo` holds applied commands (most recent last);
 /// `redo` holds undone commands (most recently undone last).
@@ -318,6 +361,121 @@ impl CommandStack {
     /// Label of the command [`redo`](Self::redo) would re-apply next.
     pub fn peek_redo_label(&self) -> Option<&str> {
         self.redo.last().map(|cmd| cmd.label())
+    }
+
+    /// Combined undo+redo history as panel rows, in chronological
+    /// order (T1657; simplified from the web `HistoryPanel.tsx`, which
+    /// merges its action history with a separate clip stack, sorts by
+    /// timestamp, and only highlights the current row — see
+    /// [`HistoryEntry`] for the exact ordering/cursor semantics).
+    ///
+    /// The list is the undo stack oldest-to-newest followed by the
+    /// redo stack in re-apply order — i.e. the redo vec reversed,
+    /// because its last element is the next command `redo` would pop
+    /// while the earliest future state is its first element. The
+    /// cursor between the applied past and the redoable future is at
+    /// position `undo_len`: entries before it are applied, the entry
+    /// at `undo_len - 1` (if any) `is_current`, and the rest are
+    /// redoable. A [`CompoundCommand`] is one entry, labelled with the
+    /// group's label. Pure: the stacks are only read.
+    pub fn history_entries(&self) -> Vec<HistoryEntry> {
+        let undo_len = self.undo.len();
+        let mut entries = Vec::with_capacity(undo_len + self.redo.len());
+        for (index, cmd) in self.undo.iter().enumerate() {
+            entries.push(HistoryEntry {
+                label: cmd.label().to_owned(),
+                is_current: index + 1 == undo_len,
+                index,
+            });
+        }
+        for (offset, cmd) in self.redo.iter().rev().enumerate() {
+            entries.push(HistoryEntry {
+                label: cmd.label().to_owned(),
+                is_current: false,
+                index: undo_len + offset,
+            });
+        }
+        entries
+    }
+
+    /// Labels of [`history_entries`](Self::history_entries) in the
+    /// same combined order (applied oldest-to-newest, then redoable
+    /// in re-apply order), without the current-position marker — use
+    /// `history_entries` when the marker (or an entry's `index`, for
+    /// [`jump_to_history_index`](Self::jump_to_history_index)) is
+    /// needed.
+    pub fn history_labels(&self) -> Vec<String> {
+        self.history_entries()
+            .into_iter()
+            .map(|entry| entry.label)
+            .collect()
+    }
+
+    /// Jump to the state immediately after the history entry at
+    /// combined position `index` (see [`HistoryEntry`]), by undoing
+    /// or redoing repeatedly: equivalent to
+    /// [`jump_to`](Self::jump_to) `(index + 1)`. Jumping to the
+    /// current entry (`index + 1 == undo_len`) is a no-op returning
+    /// `true`.
+    ///
+    /// Note there is no clips-vector argument: unlike the sketch this
+    /// API descends from, this stack's `undo`/`redo` take none —
+    /// commands apply themselves through the shared handle they own
+    /// (see the module docs), so repeated `undo()`/`redo()` calls are
+    /// the whole mechanism.
+    ///
+    /// Returns `false`, leaving both stacks (and the applied state)
+    /// completely untouched, when `index` is out of range
+    /// (`index >= undo_len + redo_len`, including any index on an
+    /// empty history). The loops are bounded by the precomputed step
+    /// count, so this cannot spin even if the stacks were somehow
+    /// inconsistent (`undo`/`redo` returning `false` mid-jump also
+    /// stops with `false`, with the steps already taken kept).
+    pub fn jump_to_history_index(&mut self, index: usize) -> bool {
+        let total_len = self.undo.len() + self.redo.len();
+        if index >= total_len {
+            return false;
+        }
+        self.jump_to(index + 1)
+    }
+
+    /// Move the history cursor to `target_undo_len` applied entries —
+    /// the cursor-position counterpart of
+    /// [`jump_to_history_index`](Self::jump_to_history_index) (which
+    /// targets `index + 1`): `0` undoes everything (the state before
+    /// the first entry, which has no [`HistoryEntry`]), `undo_len +
+    /// redo_len` re-applies everything, and `target_undo_len ==
+    /// undo_len` (the current position) is a no-op returning `true`.
+    /// Implemented as repeated [`undo`](Self::undo) /
+    /// [`redo`](Self::redo) calls (no clips argument — commands own
+    /// their shared target, see [`jump_to_history_index`](Self::jump_to_history_index));
+    /// a new edit is *not* recorded, so this never clears the redo
+    /// branch the way [`execute`](Self::execute) does.
+    ///
+    /// Returns `false`, untouched, when `target_undo_len` exceeds the
+    /// combined `undo_len + redo_len`. Loops are bounded by the
+    /// precomputed distance to the target.
+    pub fn jump_to(&mut self, target_undo_len: usize) -> bool {
+        let total_len = self.undo.len() + self.redo.len();
+        if target_undo_len > total_len {
+            return false;
+        }
+        if target_undo_len < self.undo.len() {
+            let steps = self.undo.len() - target_undo_len;
+            for _ in 0..steps {
+                if !self.undo() {
+                    return false;
+                }
+            }
+        } else if target_undo_len > self.undo.len() {
+            let steps = target_undo_len - self.undo.len();
+            for _ in 0..steps {
+                if !self.redo() {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// Positional index of the clip [`undo`](Self::undo) would revert
@@ -2050,5 +2208,168 @@ mod tests {
         assert_eq!(stack.peek_redo_label(), Some("empty"));
         assert!(stack.redo());
         assert!(entries(&log).is_empty());
+    }
+
+    // --- History panel projection / jump (T1657) ---------------------------
+
+    #[test]
+    fn history_entries_empty_stack_and_labels() {
+        let mut stack = CommandStack::new();
+        assert_eq!(stack.history_entries(), Vec::<HistoryEntry>::new());
+        assert_eq!(stack.history_labels(), Vec::<String>::new());
+        // No entry to jump to, but cursor 0 (current undo_len) is a
+        // valid no-op target for jump_to.
+        assert!(!stack.jump_to_history_index(0));
+        assert!(stack.jump_to(0));
+        assert!(!stack.jump_to(1));
+    }
+
+    #[test]
+    fn history_entries_combined_order_current_marker_and_labels() {
+        let log = new_log();
+        let mut stack = CommandStack::new();
+        stack.execute(recording("a", &log));
+        stack.execute(recording("b", &log));
+        stack.execute(recording("c", &log));
+
+        // All applied: only the last undo entry is current.
+        assert_eq!(
+            stack.history_entries(),
+            [
+                HistoryEntry {
+                    label: "a".to_owned(),
+                    is_current: false,
+                    index: 0,
+                },
+                HistoryEntry {
+                    label: "b".to_owned(),
+                    is_current: false,
+                    index: 1,
+                },
+                HistoryEntry {
+                    label: "c".to_owned(),
+                    is_current: true,
+                    index: 2,
+                },
+            ]
+        );
+        assert_eq!(stack.history_labels(), ["a", "b", "c"]);
+
+        // Undo c then b: redo vec is [c, b], so the combined list must
+        // re-reverse it into re-apply order [b, c] after the applied
+        // [a]; the cursor (undo_len = 1) marks a current.
+        assert!(stack.undo());
+        assert!(stack.undo());
+        assert_eq!(stack.undo_len(), 1);
+        assert_eq!(stack.redo_len(), 2);
+        let entries = stack.history_entries();
+        assert_eq!(
+            entries.iter().map(|e| e.label.as_str()).collect::<Vec<_>>(),
+            ["a", "b", "c"],
+            "redo entries follow in the order redo() re-applies them"
+        );
+        assert_eq!(
+            entries.iter().map(|e| e.index).collect::<Vec<_>>(),
+            [0, 1, 2]
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .map(|e| e.is_current)
+                .collect::<Vec<_>>(),
+            [true, false, false],
+            "last applied entry is current; b/c are the redoable future"
+        );
+        assert_eq!(stack.history_labels(), ["a", "b", "c"]);
+
+        // Undo everything: no entry is current (cursor before the
+        // first entry), but the combined list is unchanged.
+        assert!(stack.undo());
+        let entries = stack.history_entries();
+        assert_eq!(entries.len(), 3);
+        assert!(entries.iter().all(|e| !e.is_current));
+
+        // A compound is one history entry carrying the group label.
+        let mut stack = CommandStack::new();
+        stack.execute(Box::new(compound(
+            "pair",
+            vec![recording("x", &log), recording("y", &log)],
+        )));
+        assert_eq!(
+            stack.history_entries(),
+            [HistoryEntry {
+                label: "pair".to_owned(),
+                is_current: true,
+                index: 0,
+            }]
+        );
+    }
+
+    #[test]
+    fn jump_to_history_index_back_forth_applies_effects_and_bounds() {
+        let clips = demo_clips();
+        let mut stack = CommandStack::new();
+        stack.execute(move_c1(&clips, 0.0, 10.0));
+        stack.execute(move_c1(&clips, 10.0, 20.0));
+        stack.execute(move_c1(&clips, 20.0, 30.0));
+        assert_eq!(start_of(&clips, "c1"), 30.0);
+
+        // Jumping to the current entry (index 2 == undo_len - 1) is a
+        // no-op.
+        assert!(stack.jump_to_history_index(2));
+        assert_eq!(start_of(&clips, "c1"), 30.0);
+        assert_eq!((stack.undo_len(), stack.redo_len()), (3, 0));
+
+        // Back to just after the first entry: two undos applied.
+        assert!(stack.jump_to_history_index(0));
+        assert_eq!(start_of(&clips, "c1"), 10.0);
+        assert_eq!((stack.undo_len(), stack.redo_len()), (1, 2));
+
+        // Forward again to the last entry: two redos applied.
+        assert!(stack.jump_to_history_index(2));
+        assert_eq!(start_of(&clips, "c1"), 30.0);
+        assert_eq!((stack.undo_len(), stack.redo_len()), (3, 0));
+
+        // One step back, then out-of-range jumps refuse untouched.
+        assert!(stack.jump_to_history_index(1));
+        assert_eq!(start_of(&clips, "c1"), 20.0);
+        assert!(!stack.jump_to_history_index(3), "total is 3 entries (0..=2)");
+        assert!(!stack.jump_to_history_index(usize::MAX));
+        assert_eq!(start_of(&clips, "c1"), 20.0);
+        assert_eq!((stack.undo_len(), stack.redo_len()), (2, 1));
+    }
+
+    #[test]
+    fn jump_to_cursor_semantics_zero_current_and_out_of_range() {
+        let clips = demo_clips();
+        let mut stack = CommandStack::new();
+        stack.execute(move_c1(&clips, 0.0, 10.0));
+        stack.execute(move_c1(&clips, 10.0, 20.0));
+        stack.execute(move_c1(&clips, 20.0, 30.0));
+
+        // target == undo_len: the current position, a no-op true.
+        assert!(stack.jump_to(3));
+        assert_eq!(start_of(&clips, "c1"), 30.0);
+
+        // Cursor 0: undo everything (the initial state, which has no
+        // history entry).
+        assert!(stack.jump_to(0));
+        assert_eq!(start_of(&clips, "c1"), 0.0);
+        assert_eq!((stack.undo_len(), stack.redo_len()), (0, 3));
+        assert!(stack.jump_to(0), "already at cursor 0: still a no-op true");
+        assert_eq!(start_of(&clips, "c1"), 0.0);
+
+        // Forward two, then out-of-range targets refuse untouched.
+        assert!(stack.jump_to(2));
+        assert_eq!(start_of(&clips, "c1"), 20.0);
+        assert!(!stack.jump_to(4), "combined total is 3 applied entries max");
+        assert!(!stack.jump_to(usize::MAX));
+        assert_eq!(start_of(&clips, "c1"), 20.0);
+        assert_eq!((stack.undo_len(), stack.redo_len()), (2, 1));
+
+        // Jump to the very end re-applies the whole redoable future.
+        assert!(stack.jump_to(3));
+        assert_eq!(start_of(&clips, "c1"), 30.0);
+        assert!(!stack.can_redo());
     }
 }

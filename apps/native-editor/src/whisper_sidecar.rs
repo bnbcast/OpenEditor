@@ -35,9 +35,18 @@
 //!   "`-ojf` adds per-token entries"). Used *instead of* `-oj`, in the
 //!   same argv position, only when the backend's `word_timings` is
 //!   `true` (see [`WhisperSidecarBackend::with_word_timings`]).
+//! - `-t <n>`: thread count (T1685), emitted *only* when the
+//!   backend's `threads` is `Some(n)` (see
+//!   [`WhisperSidecarBackend::with_threads`]), placed immediately after
+//!   `-l <lang|auto>` and before `-oj`/`-ojf`. `None` (the default)
+//!   omits `-t` entirely, leaving the argv byte-identical to the
+//!   pre-threads form and letting whisper-cli apply its own internal
+//!   default (4 threads, per the T1084 audit correction — not the
+//!   host core count: see [`default_threads`]). There is no
+//!   per-request override: [`TranscribeRequest`] has no threads field,
+//!   so this is backend-level configuration only.
 //! - `-of <prefix>`: output prefix; whisper-cli appends `.json`.
-//! Omitted on purpose (Phase 1): `-t` threads (expose later; upstream
-//! default applies, research §3.2), `-pp` progress (stderr progress
+//! Omitted on purpose (Phase 1): `-pp` progress (stderr progress
 //! parsing is Phase-1.5, research §3.2/§7), `-nt` (keep the default so
 //! timestamps/offsets are preserved), and `-p` (not in the research arg
 //! list; `-t` is the threads flag there).
@@ -96,6 +105,47 @@ const BUNDLED_MODEL_FILE: &str = "ggml-tiny.bin";
 
 /// Exact `Failed` message for a spawn `NotFound` (see the module docs).
 const WHISPER_CLI_NOT_FOUND_MESSAGE: &str = "whisper-cli not found; set OPENREEL_WHISPER_CLI";
+
+/// Maximum explicit thread count accepted for `-t`: larger requests are
+/// clamped to this (see [`WhisperSidecarBackend::with_threads`]).
+const MAX_WHISPER_THREADS: u32 = 1024;
+
+/// whisper-cli's own internal thread count when `-t` is omitted: 4, per
+/// the T1084 audit correction (upstream does *not* default to the host
+/// core count). Used only as [`default_threads`]'s fallback when the
+/// host parallelism cannot be probed.
+const WHISPER_DEFAULT_THREADS: u32 = 4;
+
+/// Host-suggested explicit thread count for `-t` (T1685): the logical
+/// core count from [`std::thread::available_parallelism`], clamped to
+/// `1..=1024`, falling back to [`WHISPER_DEFAULT_THREADS`] (4) when the
+/// host count cannot be probed. Note this is a *suggestion* for callers
+/// who want an explicit `-t` (e.g.
+/// `backend.with_threads(default_threads())`): the `threads: None`
+/// default omits `-t` and whisper-cli itself uses 4 threads regardless
+/// of host size (T1084).
+pub fn default_threads() -> u32 {
+    std::thread::available_parallelism()
+        .map(|count| {
+            u32::try_from(count.get())
+                .unwrap_or(MAX_WHISPER_THREADS)
+                .clamp(1, MAX_WHISPER_THREADS)
+        })
+        .unwrap_or(WHISPER_DEFAULT_THREADS)
+}
+
+/// Normalize an optional explicit thread count: `None` stays `None`,
+/// `Some(0)` (0 means "use the default") becomes `None`, and any larger
+/// value is clamped to `1..=1024`. Applied by
+/// [`WhisperSidecarBackend::with_threads`] and by every argv builder, so
+/// a struct-literal `threads: Some(0)` / `Some(9999)` can never emit an
+/// invalid `-t 0` / absurd `-t` either.
+fn normalized_threads(threads: Option<u32>) -> Option<u32> {
+    match threads {
+        None | Some(0) => None,
+        Some(count) => Some(count.min(MAX_WHISPER_THREADS)),
+    }
+}
 
 /// Per-process counter making temp output prefixes unique within a run
 /// (combined with the pid, per the `project_io` temp-naming pattern).
@@ -278,6 +328,18 @@ pub struct WhisperSidecarBackend {
     /// [`Self::transcribe_with_words`]; the [`Transcriber`] path drops
     /// them — see the module docs).
     pub word_timings: bool,
+    /// Explicit whisper-cli thread count (`-t <n>`, T1685): `None`
+    /// (the default) omits `-t` entirely, so whisper-cli applies its
+    /// own internal default (4 threads per the T1084 audit correction)
+    /// and the spawned argv stays byte-identical to the pre-threads
+    /// behavior. `Some(n)` emits `-t n` immediately after `-l <lang>`
+    /// and before `-oj`/`-ojf`. Prefer [`Self::with_threads`] to set
+    /// it (0 means default → `None`, values clamp to `1..=1024`); the
+    /// argv builders re-normalize either way. There is no per-request
+    /// override — [`TranscribeRequest`] has no threads field — so this
+    /// backend-level setting is the only knob. [`default_threads`]
+    /// gives the host core count as an explicit-value suggestion.
+    pub threads: Option<u32>,
 }
 
 impl WhisperSidecarBackend {
@@ -292,6 +354,7 @@ impl WhisperSidecarBackend {
             program: resolve_program(),
             model_path: None,
             word_timings: false,
+            threads: None,
         }
     }
 
@@ -319,6 +382,24 @@ impl WhisperSidecarBackend {
     pub fn with_word_timings(mut self, word_timings: bool) -> Self {
         self.word_timings = word_timings;
         self
+    }
+
+    /// Builder: set the explicit `whisper-cli` thread count (`-t <n>`,
+    /// T1685). `0` means "use the default" and is stored as `None`, so
+    /// no `-t` is emitted and whisper-cli's own default (4 per the
+    /// T1084 audit correction) applies; any value above 1024 is
+    /// clamped to 1024. `None` (the default until this is called) and
+    /// `with_threads(0)` therefore produce byte-identical argv. For a
+    /// host-sized explicit value, pass [`default_threads`].
+    pub fn with_threads(mut self, threads: u32) -> Self {
+        self.threads = normalized_threads(Some(threads));
+        self
+    }
+
+    /// Host-suggested explicit thread count — see the free
+    /// [`default_threads`] function (kept here as a convenience alias).
+    pub fn default_threads() -> u32 {
+        default_threads()
     }
 
     /// Effective program to spawn, in design §4.2 order:
@@ -393,13 +474,18 @@ impl Default for WhisperSidecarBackend {
 }
 
 /// Shared core of the `build_whisper_args*` builders: `-m <model> -f
-/// <wav> -l <lang|auto>` plus the JSON-mode flag — `-oj`, or `-ojf` in
-/// the *same position* when `word_timings` is set (see the module
-/// docs). Pure; `req` is sanitized internally.
+/// <wav> -l <lang|auto>` plus an optional `-t <n>` (only when
+/// `normalized_threads(threads)` is `Some`, T1685 — immediately after
+/// `-l <lang|auto>`, before the JSON-mode flag) plus the JSON-mode
+/// flag — `-oj`, or `-ojf` in the *same position* when `word_timings`
+/// is set (see the module docs). `None` / `Some(0)` emit no `-t`, so
+/// the argv stays byte-identical to the pre-threads form. Pure; `req`
+/// is sanitized internally.
 fn build_whisper_args_inner(
     req: &TranscribeRequest,
     model: &Path,
     word_timings: bool,
+    threads: Option<u32>,
 ) -> Vec<OsString> {
     let req = req.sanitized();
     let language = req
@@ -408,15 +494,20 @@ fn build_whisper_args_inner(
         .map(str::trim)
         .filter(|language| !language.is_empty())
         .unwrap_or("auto");
-    vec![
+    let mut args = vec![
         OsString::from("-m"),
         model.as_os_str().to_os_string(),
         OsString::from("-f"),
         OsString::from(req.wav_path.as_str()),
         OsString::from("-l"),
         OsString::from(language),
-        OsString::from(if word_timings { "-ojf" } else { "-oj" }),
-    ]
+    ];
+    if let Some(threads) = normalized_threads(threads) {
+        args.push(OsString::from("-t"));
+        args.push(OsString::from(threads.to_string()));
+    }
+    args.push(OsString::from(if word_timings { "-ojf" } else { "-oj" }));
+    args
 }
 
 /// Build the exact `whisper-cli` argv for `req` + `model` *without* an
@@ -429,18 +520,46 @@ fn build_whisper_args_inner(
 /// plain (`-oj`) form; for the word-timings (`-ojf`) form see
 /// [`build_whisper_args_with_word_timings`].
 pub fn build_whisper_args(req: &TranscribeRequest, model: &Path) -> Vec<OsString> {
-    build_whisper_args_inner(req, model, false)
+    build_whisper_args_inner(req, model, false, None)
+}
+
+/// [`build_whisper_args`] with an explicit thread count (T1685):
+/// `-t <n>` immediately after `-l <lang|auto>` and before `-oj`, only
+/// when `threads` normalizes to `Some(n)` (`Some(0)` → omitted, values
+/// >1024 clamped; see `normalized_threads`). `None` is byte-identical
+/// to [`build_whisper_args`]. Pure.
+pub fn build_whisper_args_with_threads(
+    req: &TranscribeRequest,
+    model: &Path,
+    threads: Option<u32>,
+) -> Vec<OsString> {
+    build_whisper_args_inner(req, model, false, threads)
 }
 
 /// [`build_whisper_args`] with the JSON-mode flag chosen by
 /// `word_timings`: `-ojf` instead of `-oj` (same position, immediately
-/// after `-l <lang|auto>`) when set, `-oj` otherwise. Pure.
+/// after `-l <lang|auto>` — or after `-t <n>` when threads are set, see
+/// [`build_whisper_args_with_word_timings_and_threads`]) when set,
+/// `-oj` otherwise. Pure.
 pub fn build_whisper_args_with_word_timings(
     req: &TranscribeRequest,
     model: &Path,
     word_timings: bool,
 ) -> Vec<OsString> {
-    build_whisper_args_inner(req, model, word_timings)
+    build_whisper_args_inner(req, model, word_timings, None)
+}
+
+/// [`build_whisper_args_with_word_timings`] with an explicit thread
+/// count (T1685): `-t <n>` after `-l <lang|auto>`, before `-oj`/`-ojf`,
+/// only when `threads` normalizes to `Some(n)`. `None` is byte-identical
+/// to [`build_whisper_args_with_word_timings`]. Pure.
+pub fn build_whisper_args_with_word_timings_and_threads(
+    req: &TranscribeRequest,
+    model: &Path,
+    word_timings: bool,
+    threads: Option<u32>,
+) -> Vec<OsString> {
+    build_whisper_args_inner(req, model, word_timings, threads)
 }
 
 /// [`build_whisper_args`] plus `-of <output_prefix>` (whisper-cli appends
@@ -458,17 +577,61 @@ pub fn build_whisper_args_with_output(
     build_whisper_args_with_output_and_word_timings(req, model, output_prefix, false)
 }
 
+/// [`build_whisper_args_with_output`] with an explicit thread count
+/// (T1685): `-t <n>` after `-l <lang|auto>`, before `-oj`/`-of`, only
+/// when `threads` normalizes to `Some(n)`. `None` is byte-identical to
+/// [`build_whisper_args_with_output`]. Pure.
+pub fn build_whisper_args_with_output_and_threads(
+    req: &TranscribeRequest,
+    model: &Path,
+    output_prefix: &Path,
+    threads: Option<u32>,
+) -> Vec<OsString> {
+    build_whisper_args_with_output_and_word_timings_and_threads(
+        req,
+        model,
+        output_prefix,
+        false,
+        threads,
+    )
+}
+
 /// [`build_whisper_args_with_output`] with the JSON-mode flag chosen by
 /// `word_timings` (`-ojf` in place of `-oj`, same position, when set)
-/// — the full argv the backend spawns, including
-/// [`WhisperSidecarBackend::transcribe_with_words`]. Pure.
+/// — the full argv the backend spawns in threads-less mode, including
+/// [`WhisperSidecarBackend::transcribe_with_words`] with no explicit
+/// threads. Pure.
 pub fn build_whisper_args_with_output_and_word_timings(
     req: &TranscribeRequest,
     model: &Path,
     output_prefix: &Path,
     word_timings: bool,
 ) -> Vec<OsString> {
-    let mut args = build_whisper_args_inner(req, model, word_timings);
+    build_whisper_args_with_output_and_word_timings_and_threads(
+        req,
+        model,
+        output_prefix,
+        word_timings,
+        None,
+    )
+}
+
+/// Full argv builder (T1685): [`build_whisper_args_with_output_and_word_timings`]
+/// plus an explicit thread count — `-t <n>` immediately after
+/// `-l <lang|auto>` and before `-oj`/`-ojf`, only when `threads`
+/// normalizes to `Some(n)` (`Some(0)` → omitted, >1024 clamped). This
+/// is the argv the backend actually spawns (with its own `threads`),
+/// in this order: `-m <model> -f <wav> -l <lang|auto> [-t <n>] -oj|-ojf
+/// -of <prefix>`. `None` is byte-identical to
+/// [`build_whisper_args_with_output_and_word_timings`]. Pure.
+pub fn build_whisper_args_with_output_and_word_timings_and_threads(
+    req: &TranscribeRequest,
+    model: &Path,
+    output_prefix: &Path,
+    word_timings: bool,
+    threads: Option<u32>,
+) -> Vec<OsString> {
+    let mut args = build_whisper_args_inner(req, model, word_timings, threads);
     args.push(OsString::from("-of"));
     args.push(output_prefix.as_os_str().to_os_string());
     args
@@ -730,6 +893,9 @@ impl WhisperSidecarBackend {
     /// (default) spawns with `-oj` and every returned word list is
     /// empty; `true` spawns with `-ojf` in the same argv position and
     /// parses per-word times via [`parse_whisper_json_with_words`].
+    /// When this backend's `threads` is `Some(n)` the argv also carries
+    /// `-t <n>` between `-l <lang|auto>` and `-oj`/`-ojf` (T1685);
+    /// `None` (the default) spawns the byte-identical threads-less argv.
     /// Failure mapping, checked in order: no/unusable model ->
     /// `ModelMissing` (before any spawn); no/unusable WAV ->
     /// `AudioMissing`; spawn `NotFound` ->
@@ -763,11 +929,12 @@ impl WhisperSidecarBackend {
         let program = self.effective_program();
         let output_prefix = unique_output_prefix();
         let json_path = json_path_for_prefix(&output_prefix);
-        let args = build_whisper_args_with_output_and_word_timings(
+        let args = build_whisper_args_with_output_and_word_timings_and_threads(
             &req,
             &model,
             &output_prefix,
             self.word_timings,
+            self.threads,
         );
 
         let mut command = Command::new(&program);
@@ -902,6 +1069,8 @@ mod tests {
         assert_eq!(fresh.program, resolve_program());
         assert_eq!(fresh.model_path, None);
         assert!(!fresh.word_timings);
+        // T1685: no explicit threads by default (whisper's own default).
+        assert_eq!(fresh.threads, None);
         assert_eq!(WhisperSidecarBackend::default(), fresh);
     }
 
@@ -914,6 +1083,203 @@ mod tests {
             .with_word_timings(true)
             .with_word_timings(false)
             .word_timings);
+    }
+
+    #[test]
+    fn threads_builder_defaults_none_zero_means_default_and_clamps() {
+        // Default: no explicit threads (whisper applies its own default).
+        assert_eq!(WhisperSidecarBackend::new().threads, None);
+        // 0 means "use the default" -> None, never Some(0).
+        assert_eq!(WhisperSidecarBackend::new().with_threads(0).threads, None);
+        // Switching back to 0 restores the default after a set value.
+        assert_eq!(
+            WhisperSidecarBackend::new().with_threads(8).with_threads(0).threads,
+            None
+        );
+        // In-range values pass through; boundaries are kept verbatim.
+        assert_eq!(
+            WhisperSidecarBackend::new().with_threads(1).threads,
+            Some(1)
+        );
+        assert_eq!(
+            WhisperSidecarBackend::new().with_threads(4).threads,
+            Some(4)
+        );
+        assert_eq!(
+            WhisperSidecarBackend::new().with_threads(1024).threads,
+            Some(1024)
+        );
+        // Above the cap clamps to 1024.
+        assert_eq!(
+            WhisperSidecarBackend::new().with_threads(1025).threads,
+            Some(1024)
+        );
+        assert_eq!(
+            WhisperSidecarBackend::new().with_threads(u32::MAX).threads,
+            Some(1024)
+        );
+        // Chaining composes with the other builders in any order...
+        let backend = WhisperSidecarBackend::new()
+            .with_threads(6)
+            .with_word_timings(true)
+            .with_model("ggml-base.bin");
+        assert_eq!(backend.threads, Some(6));
+        assert!(backend.word_timings);
+        assert_eq!(backend.model_path, Some(PathBuf::from("ggml-base.bin")));
+        // ...and `with_threads` does not disturb the default program.
+        assert_eq!(backend.program, resolve_program());
+    }
+
+    #[test]
+    fn default_threads_is_available_parallelism_clamped_in_range() {
+        let expected = std::thread::available_parallelism()
+            .map(|count| {
+                u32::try_from(count.get())
+                    .unwrap_or(1024)
+                    .clamp(1, 1024)
+            })
+            .unwrap_or(4);
+        assert_eq!(default_threads(), expected);
+        assert_eq!(WhisperSidecarBackend::default_threads(), expected);
+        assert!((1..=1024).contains(&default_threads()));
+    }
+
+    #[test]
+    fn build_args_threads_golden_with_and_without() {
+        let req = TranscribeRequest::new("clip.wav", Some("de".to_string()), None);
+        // Without threads (None / pre-T1685 builders): byte-identical
+        // to the existing goldens, `-t` absent everywhere.
+        assert_eq!(
+            build_whisper_args_with_threads(&req, Path::new("ggml-base.bin"), None),
+            os_args(&["-m", "ggml-base.bin", "-f", "clip.wav", "-l", "de", "-oj"])
+        );
+        assert_eq!(
+            build_whisper_args_with_threads(&req, Path::new("ggml-base.bin"), None),
+            build_whisper_args(&req, Path::new("ggml-base.bin"))
+        );
+        assert_eq!(
+            build_whisper_args_with_word_timings_and_threads(
+                &req,
+                Path::new("ggml-base.bin"),
+                true,
+                None,
+            ),
+            os_args(&["-m", "ggml-base.bin", "-f", "clip.wav", "-l", "de", "-ojf"])
+        );
+        assert_eq!(
+            build_whisper_args_with_output_and_threads(
+                &req,
+                Path::new("ggml-base.bin"),
+                Path::new("out-prefix"),
+                None,
+            ),
+            os_args(&[
+                "-m", "ggml-base.bin", "-f", "clip.wav", "-l", "de", "-oj", "-of",
+                "out-prefix"
+            ])
+        );
+        assert_eq!(
+            build_whisper_args_with_output_and_word_timings_and_threads(
+                &req,
+                Path::new("ggml-base.bin"),
+                Path::new("out-prefix"),
+                true,
+                None,
+            ),
+            os_args(&[
+                "-m", "ggml-base.bin", "-f", "clip.wav", "-l", "de", "-ojf", "-of",
+                "out-prefix"
+            ])
+        );
+        // With threads: `-t <n>` immediately after `-l <lang>`, before
+        // `-oj`/`-ojf` (existing order `-m -f -l -oj -of` preserved).
+        assert_eq!(
+            build_whisper_args_with_threads(&req, Path::new("ggml-base.bin"), Some(4)),
+            os_args(&[
+                "-m", "ggml-base.bin", "-f", "clip.wav", "-l", "de", "-t", "4", "-oj"
+            ])
+        );
+        assert_eq!(
+            build_whisper_args_with_word_timings_and_threads(
+                &req,
+                Path::new("ggml-base.bin"),
+                true,
+                Some(8),
+            ),
+            os_args(&[
+                "-m", "ggml-base.bin", "-f", "clip.wav", "-l", "de", "-t", "8", "-ojf"
+            ])
+        );
+        assert_eq!(
+            build_whisper_args_with_output_and_threads(
+                &req,
+                Path::new("ggml-base.bin"),
+                Path::new("out-prefix"),
+                Some(2),
+            ),
+            os_args(&[
+                "-m", "ggml-base.bin", "-f", "clip.wav", "-l", "de", "-t", "2", "-oj",
+                "-of", "out-prefix"
+            ])
+        );
+        assert_eq!(
+            build_whisper_args_with_output_and_word_timings_and_threads(
+                &req,
+                Path::new("ggml-base.bin"),
+                Path::new("out-prefix"),
+                true,
+                Some(8),
+            ),
+            os_args(&[
+                "-m", "ggml-base.bin", "-f", "clip.wav", "-l", "de", "-t", "8", "-ojf",
+                "-of", "out-prefix"
+            ])
+        );
+    }
+
+    #[test]
+    fn build_args_threads_zero_omits_and_over_max_clamps() {
+        let req = TranscribeRequest::new("clip.wav", Some("de".to_string()), None);
+        // Some(0) means default: no `-t` at all, in every builder shape.
+        assert_eq!(
+            build_whisper_args_with_threads(&req, Path::new("ggml-base.bin"), Some(0)),
+            build_whisper_args(&req, Path::new("ggml-base.bin"))
+        );
+        assert_eq!(
+            build_whisper_args_with_output_and_word_timings_and_threads(
+                &req,
+                Path::new("ggml-base.bin"),
+                Path::new("out-prefix"),
+                false,
+                Some(0),
+            ),
+            build_whisper_args_with_output(
+                &req,
+                Path::new("ggml-base.bin"),
+                Path::new("out-prefix"),
+            )
+        );
+        // Over-max values clamp to 1024 in argv; 1 stays 1.
+        assert_eq!(
+            build_whisper_args_with_threads(&req, Path::new("ggml-base.bin"), Some(1025)),
+            os_args(&[
+                "-m", "ggml-base.bin", "-f", "clip.wav", "-l", "de", "-t", "1024",
+                "-oj"
+            ])
+        );
+        assert_eq!(
+            build_whisper_args_with_threads(&req, Path::new("ggml-base.bin"), Some(u32::MAX)),
+            os_args(&[
+                "-m", "ggml-base.bin", "-f", "clip.wav", "-l", "de", "-t", "1024",
+                "-oj"
+            ])
+        );
+        assert_eq!(
+            build_whisper_args_with_threads(&req, Path::new("ggml-base.bin"), Some(1)),
+            os_args(&[
+                "-m", "ggml-base.bin", "-f", "clip.wav", "-l", "de", "-t", "1", "-oj"
+            ])
+        );
     }
 
     #[test]

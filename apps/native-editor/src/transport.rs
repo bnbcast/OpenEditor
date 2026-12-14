@@ -72,6 +72,20 @@ pub const SHUTTLE_LADDER: [f64; 9] = [-8.0, -4.0, -2.0, -1.0, 0.0, 1.0, 2.0, 4.0
 /// Largest magnitude on [`SHUTTLE_LADDER`] (its last rung), as opposed
 /// to the T901 windowed cap [`MAX_SHUTTLE_RATE`] (4.0).
 pub const MAX_LADDER_SHUTTLE_RATE: f64 = 8.0;
+/// Smallest loop range the trim helpers keep (T1688), in seconds:
+/// [`TransportState::nudge_loop_in`] clamps the in point to at most
+/// `out - MIN_LOOP_SEC`, [`TransportState::nudge_loop_out`] clamps the
+/// out point to at least `in + MIN_LOOP_SEC`, and the
+/// `set_loop_*_at_playhead` setters clamp the same way before
+/// delegating to [`TransportState::set_loop_in`] /
+/// [`TransportState::set_loop_out`]. Those plain setters are stricter
+/// in a different way — they *reject* a point that is not strictly
+/// inside the other endpoint, with no minimum gap — so a sub-minimum
+/// range (`out - in < MIN_LOOP_SEC`) is only reachable through them
+/// (or direct field writes), never through the trim helpers. The
+/// `>= 0.0` clamp still wins over the minimum for a pre-existing tiny
+/// range at the timeline start (see the nudge docs).
+pub const MIN_LOOP_SEC: f64 = 0.1;
 
 /// Smallest zoom kept by [`TimelineViewState`], matching `timeline.rs`.
 pub const MIN_PX_PER_SEC: f32 = 1.0;
@@ -130,6 +144,23 @@ fn sanitize_scroll_x(x: f32) -> f32 {
         x
     } else {
         0.0
+    }
+}
+
+/// A stored loop endpoint usable as itself (T1688): finite and
+/// `>= 0.0`, with `-0.0` normalized to `0.0` like the loop setters.
+/// `None` for a non-finite/negative endpoint (only reachable by direct
+/// field writes — [`TransportState::set_loop_in`] /
+/// [`TransportState::set_loop_out`] reject those). The trim helpers
+/// use this for the *other* endpoint's clamp bound: an invalid other
+/// endpoint provides no bound (mirroring [`TransportState::loop_range`],
+/// which reads such a range as no range at all), rather than
+/// sanitizing to `0.0` and clamping against a phantom timeline start.
+fn valid_loop_endpoint(sec: f64) -> Option<f64> {
+    if sec.is_finite() && sec >= 0.0 {
+        Some(if sec == 0.0 { 0.0 } else { sec })
+    } else {
+        None
     }
 }
 
@@ -251,6 +282,100 @@ pub fn shuttle_key_for(key: Key, modifiers: Modifiers) -> Option<ShuttleKey> {
         Key::K => Some(ShuttleKey::Pause),
         Key::L => Some(ShuttleKey::Forward),
         _ => None,
+    }
+}
+
+/// Seconds one Alt+bracket loop-trim press moves an endpoint (T1688);
+/// the same `0.1` as [`MIN_LOOP_SEC`] by design, kept as its own
+/// constant because the keyboard step and the minimum range are
+/// independent choices that happen to coincide.
+pub const LOOP_NUDGE_STEP_SEC: f64 = 0.1;
+/// Shift multiplier on [`LOOP_NUDGE_STEP_SEC`] for Alt+Shift+bracket
+/// presses (T1688): `10x`, i.e. a `1.0s` nudge.
+pub const LOOP_NUDGE_SHIFT_MULTIPLIER: f64 = 10.0;
+
+/// One Alt+bracket loop-trim press (T1688): the endpoint to move and
+/// the signed delta in seconds to move it by (negative = earlier).
+/// Returned by [`loop_nudge_key`] and consumed by `handle_shortcuts`
+/// via [`TransportState::nudge_loop_in`] / [`TransportState::nudge_loop_out`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LoopNudge {
+    /// Move the loop in point by this many seconds (negative earlier).
+    In(f64),
+    /// Move the loop out point by this many seconds (negative earlier).
+    Out(f64),
+}
+
+/// Pure Alt+bracket loop-trim dispatch (T1688): the [`LoopNudge`] for
+/// an `Alt+[` / `Alt+]` press, or `None` for every other chord.
+///
+/// - `Alt+[` (`Key::OpenBracket`, egui 0.29 names — there are no
+///   `BracketLeft/Right`) is
+///   `LoopNudge::In(-LOOP_NUDGE_STEP_SEC)`: the in point *earlier* by
+///   `0.1s`.
+/// - `Alt+]` (`Key::CloseBracket`) is
+///   `LoopNudge::Out(LOOP_NUDGE_STEP_SEC)`: the out point *later* by
+///   `0.1s`.
+/// - Shift is allowed and multiplies the step by
+///   [`LOOP_NUDGE_SHIFT_MULTIPLIER`] (`Alt+Shift+[` in by `-1.0s`,
+///   `Alt+Shift+]` out by `+1.0s`).
+///
+/// `Alt` is required; any `Ctrl`/`Cmd` (`command`/`mac_cmd`)
+/// disqualifies the press, so app-level chords are never stolen.
+/// Only the outward direction is bound here (expand the range); the
+/// inward moves are the direct `nudge_loop_in(+d)` /
+/// `nudge_loop_out(-d)` calls and the playhead setters. Plain `[`/`]`
+/// are deliberately *not* matched: the timeline widget owns them for
+/// selection cycling (exact plain modifiers only), and `Alt+arrows`
+/// already nudge clips there — `Alt+brackets` is the free chord.
+/// Key repeats are allowed by the consuming scan in
+/// `handle_shortcuts` (held-press nudging, like the zoom keys), so
+/// this predicate, like [`shuttle_key_for`], says nothing about
+/// repeats.
+pub fn loop_nudge_key(key: Key, modifiers: Modifiers) -> Option<LoopNudge> {
+    if !modifiers.alt || modifiers.ctrl || modifiers.command || modifiers.mac_cmd {
+        return None;
+    }
+    let step = if modifiers.shift {
+        LOOP_NUDGE_STEP_SEC * LOOP_NUDGE_SHIFT_MULTIPLIER
+    } else {
+        LOOP_NUDGE_STEP_SEC
+    };
+    match key {
+        Key::OpenBracket => Some(LoopNudge::In(-step)),
+        Key::CloseBracket => Some(LoopNudge::Out(step)),
+        _ => None,
+    }
+}
+
+/// Shuttle-rate display label (T1717): the exact, simple string for a
+/// signed shuttle `rate`, for a status readout next to the transport
+/// controls.
+///
+/// Documented choice (deliberately plain, no words such as
+/// `"Paused"`/`"(reverse)"`): a sanitized rate of `0.0` (including
+/// `-0.0`) renders as `"0x"`; every other finite rate renders as
+/// `"{rate}x"` — sign included for reverse rates, so `1.0 -> "1x"`,
+/// `2.5 -> "2.5x"`, `0.25 -> "0.25x"`, `-2.0 -> "-2x"`, and
+/// `-8.0 -> "-8x"`. Rust's `Display` formatting for `f64` already
+/// trims trailing zeros / a bare decimal point (`1.0` prints as
+/// `"1"`, not `"1.0"`), and no other number-formatting helper in
+/// this file suits a bare rate ([`format_transport_timecode`] is a
+/// timecode formatter), so none is reused.
+///
+/// Sanitization: a non-finite `rate` (NaN or ±∞) reads as `0.0`,
+/// hence `"0x"` — never `"NaNx"`/`"infx"`. Finite rates are *not*
+/// clamped to [`MAX_SHUTTLE_RATE`] / [`MAX_LADDER_SHUTTLE_RATE`]:
+/// this is a pure display of the given/stored rate (e.g. a stored
+/// ladder `8.0` shows `"8x"`), not a setter. See
+/// [`TransportState::shuttle_status_label`] for the state-level
+/// delegate.
+pub fn shuttle_label(rate: f64) -> String {
+    let rate = if rate.is_finite() { rate } else { 0.0 };
+    if rate == 0.0 {
+        "0x".to_string()
+    } else {
+        format!("{rate}x")
     }
 }
 
@@ -802,6 +927,16 @@ impl TransportState {
     /// only in the `Some` case and as the toggle's tooltip otherwise.
     pub fn loop_status_label(&self) -> String {
         self.format_loop_range()
+    }
+
+    /// Shuttle-rate status label (T1717): [`shuttle_label`] applied
+    /// to the stored [`Self::rate`] — `"0x"` at rate `0.0` (or a
+    /// non-finite stored rate), otherwise `"{rate}x"` with the sign
+    /// for reverse rates (e.g. `"1x"`, `"2.5x"`, `"-2x"`). Purely
+    /// rate-derived: `playing` is not consulted, so a rate preserved
+    /// across [`Self::pause`] still shows its multiplier.
+    pub fn shuttle_status_label(&self) -> String {
+        shuttle_label(self.rate)
     }
 
     /// Toggle play/pause (the Space action): pauses when playing in
@@ -2828,6 +2963,44 @@ mod tests {
             assert_eq!(shuttle_key_for(key, Modifiers::NONE), None, "{key:?}");
             assert_eq!(shuttle_key_for(key, shift), None, "Shift+{key:?}");
         }
+    }
+
+    #[test]
+    fn shuttle_label_table_t1717() {
+        // Documented simple choice (T1717): sanitized 0 -> "0x", any
+        // other finite rate -> "{rate}x" (Display trims trailing
+        // zeros), sign kept for reverse; non-finite -> "0x".
+        let cases: [(f64, &str); 13] = [
+            (0.0, "0x"),
+            (-0.0, "0x"),
+            (1.0, "1x"),
+            (2.0, "2x"),
+            (4.0, "4x"),
+            (-2.0, "-2x"),
+            (-8.0, "-8x"),
+            (2.5, "2.5x"),
+            (0.25, "0.25x"),
+            (f64::NAN, "0x"),
+            (f64::INFINITY, "0x"),
+            (f64::NEG_INFINITY, "0x"),
+            (-1.0, "-1x"),
+        ];
+        for (rate, expected) in cases {
+            assert_eq!(shuttle_label(rate), expected, "rate {rate}");
+        }
+
+        // State delegate: purely shuttle_label(self.rate), whatever
+        // `playing` is (default rate 1.0, and a direct field write of
+        // a non-finite rate an integrator might make).
+        let mut t = TransportState::new(60.0, 30.0);
+        assert_eq!(t.shuttle_status_label(), "1x");
+        for rate in [0.0, 2.0, -8.0, 2.5, f64::NAN, f64::INFINITY] {
+            t.rate = rate;
+            assert_eq!(t.shuttle_status_label(), shuttle_label(rate), "rate {rate}");
+        }
+        t.rate = -2.0;
+        t.pause();
+        assert_eq!(t.shuttle_status_label(), "-2x", "pause preserves the rate label");
     }
 
     #[test]

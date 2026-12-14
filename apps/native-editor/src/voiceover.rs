@@ -195,8 +195,9 @@ pub fn format_duration(duration_sec: f64) -> String {
 // native prefs shape: deviceId "" <-> `device_name: None`,
 // preRoll <-> `countdown_sec`, targetTrackId "" <-> `target_track: None`,
 // muteDuringRecord <-> `muted_while_recording`. Web `punch` bool has no
-// prefs field here: punch is driven by the panel's In/Out marks being
-// present (see [`punch_plan`]).
+// prefs field here: plan punching is driven by the panel's In/Out marks
+// being present (see [`punch_plan`]), and the T1671 playhead gate lives
+// in [`PunchSettings`] on the panel state (see [`should_record_at`]).
 // ---------------------------------------------------------------------------
 
 /// Clamp a countdown/pre-roll value to `0.0..=5.0`; non-finite -> `0.0`
@@ -329,12 +330,16 @@ fn punch_length_meets_minimum(length_sec: f64) -> bool {
     length_sec >= MIN_PUNCH_SECONDS - MIN_PUNCH_EPSILON_SECONDS
 }
 
-/// Web `punchRange`: the In/Out marks are a punch range only when
-/// Out - In >= [`MIN_PUNCH_SECONDS`] (with the float tolerance of
+/// Web `punchRange` (marks only, playhead-independent): the In/Out
+/// marks are a punch range only when Out - In >=
+/// [`MIN_PUNCH_SECONDS`] (with the float tolerance of
 /// [`punch_length_meets_minimum`]); start clamped at 0. Returns
 /// `None` for non-finite marks or a too-short/inverted range (the
 /// end-before-clamped-start guard is a native sanity tightening).
-pub fn punch_range(mark_in_sec: f64, mark_out_sec: f64) -> Option<(f64, f64)> {
+/// Retained (private) for [`punch_plan`] / [`resolve_record_plan`];
+/// the public playhead-gated [`punch_range`] below is the T1671
+/// record-only-inside gate and does not apply the web minimum.
+fn punch_marks_range(mark_in_sec: f64, mark_out_sec: f64) -> Option<(f64, f64)> {
     if !mark_in_sec.is_finite() || !mark_out_sec.is_finite() {
         return None;
     }
@@ -346,6 +351,184 @@ pub fn punch_range(mark_in_sec: f64, mark_out_sec: f64) -> Option<(f64, f64)> {
         return None;
     }
     Some((start, mark_out_sec))
+}
+
+// ---------------------------------------------------------------------------
+// Punch-in gate (T1671; MIGRATION 3.9.1 PARTIAL): lib-side record-only-
+// inside-the-punch helpers over panel-held [`PunchSettings`]. These are
+// pure level checks (stateless: no edge detection, no transport, no
+// device) complementing the [`PunchCrossingTracker`] edge detector and
+// [`punch_plan`]; the app transport feed that drives them per frame is
+// a follow-up (see the snippet on [`should_record_at`]). The legacy
+// `punch_in_sec`/`punch_out_sec` panel marks still feed `punch_plan`;
+// an integrator setting `punch` from the same timeline marks should
+// set both from one source.
+// ---------------------------------------------------------------------------
+
+/// Panel punch-in settings (T1671): whether recording is gated to a
+/// timeline In/Out range, and that range in seconds. Default is
+/// disabled (`enabled: false`, both marks `0.0`), so a fresh panel
+/// records unpunched exactly as before.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PunchSettings {
+    /// Punch gate on: record only inside `[in_sec, out_sec)`.
+    pub enabled: bool,
+    /// Punch-In timeline mark, seconds.
+    pub in_sec: f64,
+    /// Punch-Out timeline mark, seconds.
+    pub out_sec: f64,
+}
+
+impl PunchSettings {
+    /// Sanitizing constructor (see [`Self::sanitized`]).
+    pub fn new(enabled: bool, in_sec: f64, out_sec: f64) -> Self {
+        Self {
+            enabled,
+            in_sec,
+            out_sec,
+        }
+        .sanitized()
+    }
+
+    /// Clean copy: marks sanitized to `>= 0` (non-finite/negative ->
+    /// `0.0`, the module convention); `enabled` carried verbatim.
+    /// An enabled-but-invalid range (Out <= In after sanitizing) is
+    /// kept as-is for display/editing -- the gating helpers treat it
+    /// as never-inside / never-auto-stop rather than silently
+    /// disabling the gate.
+    pub fn sanitized(&self) -> Self {
+        Self {
+            enabled: self.enabled,
+            in_sec: sanitize_seconds(self.in_sec),
+            out_sec: sanitize_seconds(self.out_sec),
+        }
+    }
+
+    /// Sanitize in place (see [`Self::sanitized`]).
+    pub fn sanitize(&mut self) {
+        *self = self.sanitized();
+    }
+
+    /// The clamped `(in, out)` range when the (sanitized) marks are
+    /// finite with Out > In, else `None`. Independent of `enabled`
+    /// and of any playhead (cf. [`punch_range`]).
+    pub fn range(&self) -> Option<(f64, f64)> {
+        let settings = self.sanitized();
+        clamped_punch_bounds(settings.in_sec, settings.out_sec)
+    }
+
+    /// Whether recording at `playhead_sec` is inside the gate (see
+    /// the free `should_record_at` function).
+    pub fn should_record_at(&self, playhead_sec: f64) -> bool {
+        punch_should_record_at(self, playhead_sec)
+    }
+
+    /// Whether `playhead_sec` has reached punch-Out (see the free
+    /// `punch_auto_stop_at` function).
+    pub fn punch_auto_stop_at(&self, playhead_sec: f64) -> bool {
+        punch_should_auto_stop_at(self, playhead_sec)
+    }
+}
+
+/// Clamped punch bounds shared by the T1671 gate: both marks finite
+/// (start clamped at 0), Out strictly after the clamped start.
+fn clamped_punch_bounds(in_sec: f64, out_sec: f64) -> Option<(f64, f64)> {
+    if !in_sec.is_finite() || !out_sec.is_finite() {
+        return None;
+    }
+    let start = in_sec.max(0.0);
+    if out_sec <= start {
+        return None;
+    }
+    Some((start, out_sec))
+}
+
+/// Playhead-gated punch range (T1671): `Some((in, out))` only when
+/// recording at `playhead_sec` is inside the punch -- record only
+/// inside the punch range -- else `None`.
+///
+/// Rules: both marks must be present and finite with Out > In (the
+/// In mark clamped at 0; a finite negative playhead likewise clamps
+/// to 0). The range is half-open `[in, out)`: the playhead at In is
+/// inside (recording starts), at/after Out it is outside (see
+/// `punch_auto_stop_at`). No minimum-length gate here (any
+/// Out > In counts); the web [`MIN_PUNCH_SECONDS`] gate lives in
+/// the marks-only plan helper used by [`punch_plan`] /
+/// [`resolve_record_plan`]. A non-finite playhead or mark is never
+/// inside.
+pub fn punch_range(
+    playhead_sec: f64,
+    punch_in: Option<f64>,
+    punch_out: Option<f64>,
+) -> Option<(f64, f64)> {
+    let (in_sec, out_sec) = (punch_in?, punch_out?);
+    if !playhead_sec.is_finite() {
+        return None;
+    }
+    let (start, end) = clamped_punch_bounds(in_sec, out_sec)?;
+    let playhead_sec = playhead_sec.max(0.0);
+    if playhead_sec >= start && playhead_sec < end {
+        Some((start, end))
+    } else {
+        None
+    }
+}
+
+fn punch_should_record_at(settings: &PunchSettings, playhead_sec: f64) -> bool {
+    let settings = settings.sanitized();
+    if !settings.enabled {
+        return true;
+    }
+    punch_range(
+        playhead_sec,
+        Some(settings.in_sec),
+        Some(settings.out_sec),
+    )
+    .is_some()
+}
+
+fn punch_should_auto_stop_at(settings: &PunchSettings, playhead_sec: f64) -> bool {
+    let settings = settings.sanitized();
+    if !settings.enabled || !playhead_sec.is_finite() {
+        return false;
+    }
+    match clamped_punch_bounds(settings.in_sec, settings.out_sec) {
+        Some((_, out_sec)) => sanitize_seconds(playhead_sec) >= out_sec,
+        None => false,
+    }
+}
+
+/// Whether recording is allowed at `playhead_sec` under the panel's
+/// punch settings (T1671): disabled -> always `true`; enabled ->
+/// only inside the punch range ([`punch_range`]: `[in, out)` for a
+/// finite playhead and a valid Out > In range, otherwise `false`).
+pub fn should_record_at(state: &VoiceoverPanelState, playhead_sec: f64) -> bool {
+    punch_should_record_at(&state.punch, playhead_sec)
+}
+
+/// Whether the take must auto-stop at `playhead_sec` (T1671):
+/// enabled with a valid range and `playhead >= out` -> `true`;
+/// disabled, invalid-range, or non-finite playhead -> `false`.
+///
+/// App wiring (follow-up, not in this module): the transport owns
+/// the playhead, the panel/backend stay transport-free, so the app
+/// feeds the playhead each frame, e.g.
+///
+/// ```ignore
+/// // app.rs, once per frame while recording:
+/// let playhead = transport.playhead_sec();
+/// self.voiceover.playhead_sec = playhead;
+/// if !voiceover::should_record_at(&self.voiceover, playhead) {
+///     // outside [in, out): punch-in not reached yet / already past
+///     // out -- the integrator gates capture start/discards here.
+/// }
+/// if voiceover::punch_auto_stop_at(&self.voiceover, playhead) {
+///     let take = voiceover::stop_recording(&mut backend)?;
+///     self.voiceover.begin_saving(take.path, take.duration_sec);
+/// }
+/// ```
+pub fn punch_auto_stop_at(state: &VoiceoverPanelState, playhead_sec: f64) -> bool {
+    punch_should_auto_stop_at(&state.punch, playhead_sec)
 }
 
 /// Peak level `0.0..=1.0` of 8-bit time-domain samples (128 = silence).
@@ -439,7 +622,7 @@ pub fn punch_plan(
     let playhead = clamp(playhead_sec);
 
     let punched = match (punch_in_sec, punch_out_sec) {
-        (Some(mark_in), Some(mark_out)) => punch_range(mark_in, mark_out).and_then(|(start, end)| {
+        (Some(mark_in), Some(mark_out)) => punch_marks_range(mark_in, mark_out).and_then(|(start, end)| {
             let (start, end) = (clamp(start), clamp(end));
             if punch_length_meets_minimum(end - start) {
                 Some((start, end))
@@ -648,7 +831,7 @@ pub struct RecordPlan {
 pub fn resolve_record_plan(input: &RecordPlanInput) -> RecordPlan {
     let pre_roll = clamp_pre_roll(input.pre_roll_sec);
     let range = if input.punch {
-        punch_range(input.mark_in_sec, input.mark_out_sec)
+        punch_marks_range(input.mark_in_sec, input.mark_out_sec)
     } else {
         None
     };
@@ -2989,6 +3172,14 @@ pub struct VoiceoverPanelState {
     pub punch_in_sec: Option<f64>,
     /// Timeline punch-Out mark; `None` = no punch mark set.
     pub punch_out_sec: Option<f64>,
+    /// Punch-in gate settings (T1671; see [`PunchSettings`],
+    /// `should_record_at`, `punch_auto_stop_at`). Default
+    /// disabled: recording is not playhead-gated. The integrator
+    /// sets this from the same timeline marks held in
+    /// `punch_in_sec`/`punch_out_sec` (which feed [`punch_plan`]);
+    /// the transport playhead feed that drives the gate each frame
+    /// is app wiring (follow-up, see `should_record_at`).
+    pub punch: PunchSettings,
     /// Timeline duration bounding the punch plan; `0.0` (or invalid)
     /// means unknown/unbounded (see [`punch_plan`]).
     pub timeline_duration_sec: f64,
@@ -3018,6 +3209,7 @@ impl Default for VoiceoverPanelState {
             playhead_sec: 0.0,
             punch_in_sec: None,
             punch_out_sec: None,
+            punch: PunchSettings::default(),
             timeline_duration_sec: 0.0,
             punch_crossing_tracker: PunchCrossingTracker::new(),
         }
@@ -3141,7 +3333,8 @@ impl VoiceoverPanelState {
 
     /// Re-sanitize in place: state cleaned (see
     /// [`VoiceoverState::sanitized`]), meter level clamped, prefs
-    /// cleaned, timeline position/duration sanitized, and the device
+    /// cleaned, timeline position/duration and punch settings
+    /// sanitized, and the device
     /// name mirrored into `prefs.device_name`. The `device_name`
     /// text itself is left alone so typing is never fought mid-edit;
     /// use [`Self::effective_device_name`] for display/backend use.
@@ -3152,6 +3345,7 @@ impl VoiceoverPanelState {
         self.mic_level = sanitize_mic_level(self.mic_level);
         self.prefs.sanitize();
         self.playhead_sec = sanitize_seconds(self.playhead_sec);
+        self.punch.sanitize();
         self.timeline_duration_sec = sanitize_seconds(self.timeline_duration_sec);
         self.sync_prefs_device();
     }
@@ -4524,17 +4718,156 @@ mod tests {
             punch_plan(f64::NAN, None, None, f64::NAN).record_from_sec,
             0.0
         );
-        // Web punchRange goldens.
-        assert_eq!(punch_range(2.0, 5.0), Some((2.0, 5.0)));
-        assert_eq!(punch_range(5.0, 4.0), None);
-        assert_eq!(punch_range(2.0, 2.01), None);
-        assert_eq!(punch_range(2.0, 2.04), None, "MIN_PUNCH_SECONDS - 0.01");
+        // Web punchRange goldens (marks-only helper; the public
+        // playhead-gated `punch_range` is T1671, tested below).
+        assert_eq!(punch_marks_range(2.0, 5.0), Some((2.0, 5.0)));
+        assert_eq!(punch_marks_range(5.0, 4.0), None);
+        assert_eq!(punch_marks_range(2.0, 2.01), None);
+        assert_eq!(punch_marks_range(2.0, 2.04), None, "MIN_PUNCH_SECONDS - 0.01");
         assert_eq!(
-            punch_range(2.0, 2.05),
+            punch_marks_range(2.0, 2.05),
             Some((2.0, 2.05)),
             "exactly MIN_PUNCH_SECONDS counts despite f64 representation"
         );
-        assert_eq!(punch_range(f64::NAN, 5.0), None);
+        assert_eq!(punch_marks_range(f64::NAN, 5.0), None);
+    }
+
+    // --- T1671: punch-in gate (punch_range / PunchSettings / panel) -----
+
+    #[test]
+    fn punch_range_table_half_open_finite_and_clamped() {
+        // (playhead, punch_in, punch_out, expected)
+        let cases: [(f64, Option<f64>, Option<f64>, Option<(f64, f64)>); 21] = [
+            (3.0, Some(2.0), Some(5.0), Some((2.0, 5.0))), // inside
+            (2.0, Some(2.0), Some(5.0), Some((2.0, 5.0))), // at In: inside
+            (4.999, Some(2.0), Some(5.0), Some((2.0, 5.0))), // just before Out
+            (5.0, Some(2.0), Some(5.0), None), // at Out: outside (auto-stop)
+            (5.001, Some(2.0), Some(5.0), None), // past Out
+            (1.999, Some(2.0), Some(5.0), None), // before In
+            (0.0, Some(0.0), Some(5.0), Some((0.0, 5.0))), // at 0 / In = 0
+            (-1.0, Some(0.0), Some(5.0), Some((0.0, 5.0))), // negative playhead clamps to 0
+            (0.5, Some(-2.0), Some(5.0), Some((0.0, 5.0))), // negative In clamps to 0
+            (3.0, Some(5.0), Some(2.0), None), // inverted
+            (3.0, Some(3.0), Some(3.0), None), // equal: Out > In required
+            (0.0, Some(-1.0), Some(0.0), None), // Out <= clamped In (0)
+            (3.0, None, Some(5.0), None), // missing In
+            (3.0, Some(2.0), None, None), // missing Out
+            (3.0, None, None, None), // missing both
+            (f64::NAN, Some(2.0), Some(5.0), None), // NaN playhead
+            (3.0, Some(f64::NAN), Some(5.0), None), // NaN In
+            (3.0, Some(2.0), Some(f64::NAN), None), // NaN Out
+            (3.0, Some(2.0), Some(f64::INFINITY), None), // infinite Out
+            (f64::INFINITY, Some(2.0), Some(5.0), None), // infinite playhead
+            (2.005, Some(2.0), Some(2.01), Some((2.0, 2.01))), // tiny range: no web minimum here
+        ];
+        for (playhead, punch_in, punch_out, expected) in cases {
+            assert_eq!(
+                punch_range(playhead, punch_in, punch_out),
+                expected,
+                "playhead {playhead}, in {punch_in:?}, out {punch_out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn punch_settings_sanitize_and_panel_gating() {
+        // Default is disabled on the struct and on a fresh panel.
+        assert_eq!(
+            PunchSettings::default(),
+            PunchSettings {
+                enabled: false,
+                in_sec: 0.0,
+                out_sec: 0.0
+            }
+        );
+        let mut panel = VoiceoverPanelState::default();
+        assert_eq!(panel.punch, PunchSettings::default());
+        // Disabled: record anywhere (even a garbage playhead), never
+        // auto-stops -- the T1671 gate is opt-in only.
+        for playhead in [0.0, 99.0, f64::NAN] {
+            assert!(should_record_at(&panel, playhead), "disabled at {playhead}");
+            assert!(!punch_auto_stop_at(&panel, playhead), "disabled at {playhead}");
+        }
+
+        // Sanitize: finite marks kept, negative/non-finite -> 0,
+        // enabled carried verbatim; in-place matches the copy fn.
+        let dirty = PunchSettings {
+            enabled: true,
+            in_sec: -3.0,
+            out_sec: f64::INFINITY,
+        };
+        assert_eq!(
+            dirty.sanitized(),
+            PunchSettings {
+                enabled: true,
+                in_sec: 0.0,
+                out_sec: 0.0
+            }
+        );
+        let mut cleaned = dirty;
+        cleaned.sanitize();
+        assert_eq!(cleaned, dirty.sanitized());
+        assert_eq!(PunchSettings::new(true, 2.0, 5.0).range(), Some((2.0, 5.0)));
+        assert_eq!(PunchSettings::new(true, 5.0, 2.0).range(), None);
+        assert_eq!(PunchSettings::new(true, 3.0, 3.0).range(), None);
+        assert_eq!(
+            PunchSettings::new(false, 2.0, 5.0).range(),
+            Some((2.0, 5.0)),
+            "range() reports marks regardless of enabled"
+        );
+
+        // Enabled panel over [2, 5): should_record_at is the
+        // half-open inside check; auto-stop fires at/after Out.
+        panel.punch = PunchSettings::new(true, 2.0, 5.0);
+        for (playhead, record, stop) in [
+            (0.0, false, false),
+            (1.999, false, false),
+            (2.0, true, false),
+            (3.5, true, false),
+            (4.999, true, false),
+            (5.0, false, true),
+            (99.0, false, true),
+            (f64::NAN, false, false),
+            (f64::INFINITY, false, false),
+        ] {
+            assert_eq!(
+                should_record_at(&panel, playhead),
+                record,
+                "should_record_at at {playhead}"
+            );
+            assert_eq!(
+                punch_auto_stop_at(&panel, playhead),
+                stop,
+                "punch_auto_stop_at at {playhead}"
+            );
+            // The settings methods agree with the free fns.
+            assert_eq!(panel.punch.should_record_at(playhead), record);
+            assert_eq!(panel.punch.punch_auto_stop_at(playhead), stop);
+        }
+
+        // Enabled but invalid range (Out <= In): never inside, and
+        // no spurious auto-stop at/after the (invalid) Out mark.
+        panel.punch = PunchSettings::new(true, 5.0, 2.0);
+        for playhead in [0.0, 3.0, 99.0] {
+            assert!(!should_record_at(&panel, playhead), "invalid at {playhead}");
+            assert!(!punch_auto_stop_at(&panel, playhead), "invalid at {playhead}");
+        }
+
+        // Panel sanitize() cleans a directly-edited dirty punch.
+        panel.punch = PunchSettings {
+            enabled: true,
+            in_sec: f64::NAN,
+            out_sec: -1.0,
+        };
+        panel.sanitize();
+        assert_eq!(
+            panel.punch,
+            PunchSettings {
+                enabled: true,
+                in_sec: 0.0,
+                out_sec: 0.0
+            }
+        );
     }
 
     #[test]

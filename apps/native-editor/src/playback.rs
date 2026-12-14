@@ -35,7 +35,13 @@
 //!   mid-stream (the one `frames_dropped_stale` case; the bounded
 //!   channel blocks the reader when full rather than dropping, and
 //!   stale frames the consumer drains in `poll_latest` were already
-//!   counted as emitted).
+//!   counted as emitted). The reader also stamps the time of the
+//!   last successful send, which backs the stall-surfacing pair
+//!   [`FramePump::is_stalled`]/[`FramePump::stall_duration`]: an
+//!   alive supervisor whose child has gone silent for longer than
+//!   a threshold ([`PUMP_STALL_THRESHOLD`] by default) is reported
+//!   stalled — surfacing only, never an automatic kill (see the
+//!   const for the policy basis).
 //!
 //! [`FramePump::poll_latest`] drains the channel to the newest frame,
 //! dropping stale ones — the display-side counterpart of the coalescing
@@ -86,7 +92,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Largest width/height a pump config is clamped to (sanitised).
 pub const MAX_DIMENSION: u32 = 8192;
@@ -100,6 +106,22 @@ pub const MAX_FRAME_BYTES: usize = 512 * 1024 * 1024;
 /// the consumer: when full, the reader blocks and ffmpeg stalls on the
 /// stdout pipe (backpressure) instead of frames queueing in memory.
 pub const PUMP_CHANNEL_CAPACITY: usize = 4;
+/// Default frame-silence budget for stall surfacing
+/// ([`FramePump::is_stalled`]): an alive pump that has emitted no
+/// frame for *longer than* this is reported stalled.
+///
+/// The pump is long-lived by design and exempt from any absolute
+/// timeout (`RUNNER-TIMEOUT-POLICY` §2.4 pump row #24; stall
+/// surfacing is the deferred §8 P3 product decision, with no
+/// policy value specified there). This 5 s default is therefore a
+/// documented local choice: normal playback emits frames at
+/// >= 10 fps, so 5 s of silence is > 50 missed frames — a hung
+/// decode child spinning without output, rather than buffering.
+/// Surfacing only: a stalled result never kills or stops the pump
+/// by itself (the integrator decides via
+/// [`stop`](FramePump::stop)/restart), and exactly-at-threshold
+/// silence is not yet a stall (strictly-greater comparison).
+pub const PUMP_STALL_THRESHOLD: Duration = Duration::from_secs(5);
 
 /// Poll interval when waiting on the ffmpeg child (mirrors
 /// `preview.rs`'s `FFMPEG_POLL_INTERVAL`).
@@ -673,6 +695,12 @@ struct PumpCounters {
     frames_emitted: Arc<AtomicU64>,
     frames_dropped_stale: Arc<AtomicU64>,
     bytes_emitted: Arc<AtomicU64>,
+    /// `Instant` of the last successful send (see
+    /// [`PumpCounters::record_emitted`]); `None` until the first
+    /// frame is emitted. Shared with the owning [`FramePump`] so
+    /// it can answer stall queries. Observational only, like the
+    /// counters: a poisoned lock simply keeps the previous value.
+    last_frame_stamp: Arc<Mutex<Option<Instant>>>,
 }
 
 impl PumpCounters {
@@ -683,6 +711,18 @@ impl PumpCounters {
     fn record_emitted(&self, bytes: u64) {
         self.frames_emitted.fetch_add(1, Ordering::Relaxed);
         self.bytes_emitted.fetch_add(bytes, Ordering::Relaxed);
+        // The emit site proper: `pump_reader` calls this only
+        // after a successful channel send, so this stamp is the
+        // last-emitted time stall detection keys on (not the
+        // consumer-side drain in `poll_latest`).
+        if let Ok(mut slot) = self.last_frame_stamp.lock() {
+            *slot = Some(Instant::now());
+        }
+    }
+
+    /// Time of the last successful frame emit, if any.
+    fn last_frame_at(&self) -> Option<Instant> {
+        self.last_frame_stamp.lock().ok().and_then(|slot| *slot)
     }
 
     fn record_dropped(&self) {
@@ -706,6 +746,37 @@ fn now_unix_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// Stall detection (pure helpers)
+// ---------------------------------------------------------------------------
+
+/// Elapsed time from `last` (the last emitted frame) to `now`:
+/// `Some(now - last)` when `last` is set and not in the future,
+/// `None` when no frame has been emitted yet (`last == None` — a
+/// not-yet-started / never-emitted pump has no silence duration)
+/// or when `last` is after `now` (clock skew / a stale reading —
+/// never reported as a negative or saturating duration).
+pub(crate) fn stall_elapsed(last: Option<Instant>, now: Instant) -> Option<Duration> {
+    let last = last?;
+    if now < last {
+        return None;
+    }
+    Some(now.duration_since(last))
+}
+
+/// Whether the frame silence since `last` has expired `threshold`:
+/// strictly greater than `threshold` — exactly at the threshold is
+/// *not* expired. `None` (no frame emitted yet / not started) and
+/// a future `last` (clock skew) are never expired; see
+/// [`stall_elapsed`].
+pub(crate) fn stall_expired(
+    last: Option<Instant>,
+    now: Instant,
+    threshold: Duration,
+) -> bool {
+    stall_elapsed(last, now).is_some_and(|elapsed| elapsed > threshold)
 }
 
 // ---------------------------------------------------------------------------
@@ -970,6 +1041,14 @@ pub struct FramePump {
     frames_emitted: Arc<AtomicU64>,
     frames_dropped_stale: Arc<AtomicU64>,
     bytes_emitted: Arc<AtomicU64>,
+    /// Shared last-emitted-frame stamp (see
+    /// [`PumpCounters::last_frame_at`]): the reader thread sets it
+    /// on every successful send, this pump reads it for
+    /// [`is_stalled`](FramePump::is_stalled) /
+    /// [`stall_duration`](FramePump::stall_duration). Kept
+    /// separate from [`stats`](FramePump::stats) — `PumpStats`
+    /// is unchanged.
+    last_frame_stamp: Arc<Mutex<Option<Instant>>>,
     /// Plain (non-atomic) start time in unix ms, set once in
     /// [`start`](FramePump::start) and read by
     /// [`stats`](FramePump::stats)/[`uptime_sec`](FramePump::uptime_sec).
@@ -1017,6 +1096,7 @@ impl FramePump {
         let frames_emitted = Arc::clone(&counters.frames_emitted);
         let frames_dropped_stale = Arc::clone(&counters.frames_dropped_stale);
         let bytes_emitted = Arc::clone(&counters.bytes_emitted);
+        let last_frame_stamp = Arc::clone(&counters.last_frame_stamp);
         let started_at_unix_ms = now_unix_ms();
         let (startup_tx, startup_rx) = channel();
 
@@ -1063,6 +1143,7 @@ impl FramePump {
                 frames_emitted,
                 frames_dropped_stale,
                 bytes_emitted,
+                last_frame_stamp,
                 started_at_unix_ms,
             }),
             Ok(Err(msg)) => {
@@ -1112,6 +1193,61 @@ impl FramePump {
             .is_some_and(|handle| !handle.is_finished())
     }
 
+    /// Shared last-emitted-frame stamp, if a frame has been
+    /// emitted yet (updated by the reader thread on every
+    /// successful send — see `PumpCounters::record_emitted`).
+    fn last_frame_snapshot(&self) -> Option<Instant> {
+        self.last_frame_stamp.lock().ok().and_then(|slot| *slot)
+    }
+
+    /// When the reader last successfully emitted a frame, or
+    /// `None` before the first emit. (This is the stored
+    /// `last_frame_at` stamp; [`stats`](FramePump::stats) does
+    /// not carry it.)
+    pub fn last_frame_at(&self) -> Option<Instant> {
+        self.last_frame_snapshot()
+    }
+
+    /// How long it has been since the last emitted frame, as of
+    /// `now`: `Some(now - last_frame_at)` whenever a frame has
+    /// been emitted (hit or healthy — the value is the silence
+    /// duration, compare it against a threshold such as
+    /// [`PUMP_STALL_THRESHOLD`] yourself, or use
+    /// [`is_stalled`](FramePump::is_stalled)), and `None` before
+    /// the first emit or when `now` precedes the last emit
+    /// (clock skew). Unlike the stall queries this does not gate
+    /// on [`is_alive`](FramePump::is_alive): a dead pump's
+    /// silence keeps growing, but a dead pump is EOF/error, not
+    /// a stall.
+    pub fn stall_duration(&self, now: Instant) -> Option<Duration> {
+        stall_elapsed(self.last_frame_snapshot(), now)
+    }
+
+    /// Whether the pump is stalled as of now: alive (the
+    /// supervisor — and thus the ffmpeg child it owns — has not
+    /// exited; the pump holds no direct child handle) with no
+    /// frame emitted for longer than `threshold`. Uses
+    /// [`Instant::now`]; pass [`PUMP_STALL_THRESHOLD`] for the
+    /// default budget. A pump that has emitted no frame yet, a
+    /// stopped/dead pump, and exactly-at-threshold silence are
+    /// never stalled (see `stall_expired`).
+    ///
+    /// Surfacing only: reporting `true` does not stop or kill
+    /// anything — the integrator decides (surface the stderr
+    /// tail, then [`stop`](FramePump::stop)/restart).
+    pub fn is_stalled(&self, threshold: Duration) -> bool {
+        self.is_stalled_with(threshold, Instant::now())
+    }
+
+    /// [`is_stalled`](FramePump::is_stalled) evaluated as of an
+    /// explicit `now` (deterministic form for integrators with
+    /// their own clock, and for tests): alive *and* the silence
+    /// since the last emitted frame is strictly longer than
+    /// `threshold`.
+    pub fn is_stalled_with(&self, threshold: Duration, now: Instant) -> bool {
+        self.is_alive() && stall_expired(self.last_frame_snapshot(), now, threshold)
+    }
+
     /// Snapshot of the reader thread's counters
     /// ([`PumpStats::frames_emitted`]/[`PumpStats::bytes_emitted`] per
     /// successful send, [`PumpStats::frames_dropped_stale`] for a frame
@@ -1124,6 +1260,7 @@ impl FramePump {
             frames_emitted: Arc::clone(&self.frames_emitted),
             frames_dropped_stale: Arc::clone(&self.frames_dropped_stale),
             bytes_emitted: Arc::clone(&self.bytes_emitted),
+            last_frame_at: Arc::clone(&self.last_frame_at),
         }
         .snapshot(self.started_at_unix_ms)
     }
@@ -1313,6 +1450,7 @@ mod tests {
             frames_emitted: Arc::new(AtomicU64::new(0)),
             frames_dropped_stale: Arc::new(AtomicU64::new(0)),
             bytes_emitted: Arc::new(AtomicU64::new(0)),
+            last_frame_at: Arc::new(Mutex::new(None)),
             started_at_unix_ms: 0,
         }
     }
@@ -2190,6 +2328,177 @@ mod tests {
             assert_eq!(latest.rgba, vec![9u8; 4], "start {input}");
             drop(tx);
         }
+    }
+
+    // --- stall surfacing ----------------------------------------------------
+
+    #[test]
+    fn stall_expired_boundary_table() {
+        let base = Instant::now();
+        let threshold = Duration::from_secs(5);
+        // No frame yet (never started / never emitted): never
+        // expired, whatever `now` or threshold.
+        assert!(!stall_expired(None, base, threshold));
+        assert!(!stall_expired(None, base + Duration::from_secs(3600), Duration::ZERO));
+        assert_eq!(stall_elapsed(None, base), None);
+        // Future `last` (clock skew): never expired, no elapsed.
+        let future = base + Duration::from_secs(10);
+        assert!(!stall_expired(Some(future), base, threshold));
+        assert!(!stall_expired(Some(future), base, Duration::ZERO));
+        assert_eq!(stall_elapsed(Some(future), base), None);
+        // Inside / exactly at / past the threshold: strictly
+        // greater, so exactly-at is not expired.
+        assert!(!stall_expired(Some(base), base, threshold));
+        assert!(!stall_expired(
+            Some(base),
+            base + Duration::from_millis(4_999),
+            threshold
+        ));
+        assert!(
+            !stall_expired(Some(base), base + threshold, threshold),
+            "exact threshold is not stalled"
+        );
+        assert!(stall_expired(
+            Some(base),
+            base + threshold + Duration::from_nanos(1),
+            threshold
+        ));
+        assert!(stall_expired(
+            Some(base),
+            base + Duration::from_secs(60),
+            threshold
+        ));
+        assert_eq!(stall_elapsed(Some(base), base + threshold), Some(threshold));
+        assert_eq!(stall_elapsed(Some(base), base), Some(Duration::ZERO));
+        // Zero threshold: only a strictly positive silence expires.
+        assert!(!stall_expired(Some(base), base, Duration::ZERO));
+        assert!(stall_expired(
+            Some(base),
+            base + Duration::from_nanos(1),
+            Duration::ZERO
+        ));
+        // The documented default budget is the 5 s const, with the
+        // same exact-threshold boundary.
+        assert_eq!(PUMP_STALL_THRESHOLD, Duration::from_secs(5));
+        assert!(!stall_expired(
+            Some(base),
+            base + PUMP_STALL_THRESHOLD,
+            PUMP_STALL_THRESHOLD
+        ));
+        assert!(stall_expired(
+            Some(base),
+            base + PUMP_STALL_THRESHOLD + Duration::from_secs(1),
+            PUMP_STALL_THRESHOLD
+        ));
+    }
+
+    #[test]
+    fn reader_stamps_last_frame_at_on_successful_emit_only() {
+        let counters = PumpCounters::new();
+        assert_eq!(counters.last_frame_at(), None);
+        let before = Instant::now();
+        let (tx, rx) = sync_channel(16);
+        let cancel = AtomicBool::new(false);
+        pump_reader(Cursor::new(vec![1u8; 8]), 4, 25.0, 0.0, tx, &cancel, &counters);
+        let after = Instant::now();
+        assert_eq!(collect_frames(&rx).len(), 2);
+        let last = counters.last_frame_at().expect("successful emits stamp last_frame_at");
+        assert!(
+            last >= before && last <= after,
+            "stamp {last:?} within [{before:?}, {after:?}]"
+        );
+
+        // A pre-cancelled reader emits nothing and stamps nothing.
+        let cancelled = PumpCounters::new();
+        let (tx, rx) = sync_channel(16);
+        let cancel = AtomicBool::new(true);
+        pump_reader(Cursor::new(vec![1u8; 8]), 4, 25.0, 0.0, tx, &cancel, &cancelled);
+        assert!(collect_frames(&rx).is_empty());
+        assert_eq!(cancelled.last_frame_at(), None);
+        assert_eq!(cancelled.snapshot(0).frames_emitted, 0);
+    }
+
+    #[test]
+    fn pump_is_stalled_requires_alive_supervisor_and_expired_silence() {
+        let (tx, rx) = channel();
+        let mut pump = test_pump(rx);
+        // Fake a live supervisor (the `is_alive` proxy for "child
+        // not exited"): a thread parked on recv, released by
+        // dropping `done_tx` before `stop()` joins it below.
+        let (done_tx, done_rx) = channel();
+        pump.handle = Some(std::thread::spawn(move || {
+            let _ = done_rx.recv();
+        }));
+        assert!(pump.is_alive());
+
+        let base = Instant::now();
+        // No frame emitted yet: never stalled, however old `now` is.
+        assert_eq!(pump.last_frame_at(), None);
+        assert_eq!(pump.stall_duration(base + Duration::from_secs(3600)), None);
+        assert!(!pump.is_stalled_with(Duration::ZERO, base + Duration::from_secs(3600)));
+
+        // Inject the last-emit stamp directly (a real pump's
+        // reader sets it on every successful send; `test_pump`
+        // has no reader thread).
+        *pump.last_frame_stamp.lock().expect("last_frame_at slot") = Some(base);
+        assert_eq!(pump.last_frame_at(), Some(base));
+        assert_eq!(pump.stall_duration(base), Some(Duration::ZERO));
+        assert_eq!(
+            pump.stall_duration(base + Duration::from_secs(7)),
+            Some(Duration::from_secs(7))
+        );
+        // Boundary through the pump: exact threshold not stalled,
+        // 1 ns past it is.
+        assert!(!pump.is_stalled_with(PUMP_STALL_THRESHOLD, base + PUMP_STALL_THRESHOLD));
+        assert!(pump.is_stalled_with(
+            PUMP_STALL_THRESHOLD,
+            base + PUMP_STALL_THRESHOLD + Duration::from_nanos(1)
+        ));
+        // Clock skew: a `now` before the last emit is never stalled.
+        *pump.last_frame_stamp.lock().expect("last_frame_at slot") =
+            Some(base + Duration::from_secs(10));
+        assert_eq!(pump.stall_duration(base), None);
+        assert!(!pump.is_stalled_with(Duration::ZERO, base));
+
+        // Wall-clock form (`is_stalled`): any strictly positive
+        // silence trips a zero threshold; a generous one does not.
+        *pump.last_frame_stamp.lock().expect("last_frame_at slot") = Some(base);
+        std::thread::sleep(Duration::from_millis(2));
+        assert!(pump.is_stalled(Duration::ZERO));
+        assert!(!pump.is_stalled(Duration::from_secs(3600)));
+
+        // Release the fake supervisor, then stop: a stopped pump
+        // is not alive, hence never stalled.
+        drop(done_tx);
+        pump.stop();
+        assert!(!pump.is_alive());
+        assert!(!pump.is_stalled_with(
+            PUMP_STALL_THRESHOLD,
+            Instant::now() + Duration::from_secs(3600)
+        ));
+        drop(tx);
+    }
+
+    #[test]
+    fn pump_is_stalled_dead_pump_is_false_despite_long_silence() {
+        // `test_pump` has no supervisor handle, so it is never
+        // alive: a long silence is EOF/error territory, not a
+        // stall — even though `stall_duration` still reports it.
+        let (tx, rx) = channel();
+        let pump = test_pump(rx);
+        let base = Instant::now();
+        *pump.last_frame_stamp.lock().expect("last_frame_at slot") = Some(base);
+        assert!(!pump.is_alive());
+        assert!(!pump.is_stalled_with(
+            PUMP_STALL_THRESHOLD,
+            base + Duration::from_secs(3600)
+        ));
+        assert!(!pump.is_stalled(PUMP_STALL_THRESHOLD));
+        assert_eq!(
+            pump.stall_duration(base + Duration::from_secs(9)),
+            Some(Duration::from_secs(9))
+        );
+        drop(tx);
     }
 
     // --- error type ---------------------------------------------------------

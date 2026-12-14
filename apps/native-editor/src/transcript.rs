@@ -105,9 +105,13 @@
 //! many searches reuse, and [`TranscriptIndex`] /
 //! [`search_project_transcripts`] are the project-level convenience
 //! wrappers over `project.timeline` only (per-sequence timelines are
-//! not included). Per-media source transcripts (Option B in the
-//! design) are not implemented: there is no per-asset transcript
-//! store or source monitor in the native app.
+//! not included). Per-media source transcripts (MIGRATION 3.8.3
+//! PARTIAL, Option B in the design): [`SourceTranscriptStore`] is an
+//! in-memory, session-only per-media segment store (P0) keyed by the
+//! media-pool [`crate::media_pool::MediaId`] string form; it is not
+//! persisted to the project model and `app.rs` does not own a field
+//! for it yet (follow-up). The multi-clip search above remains the
+//! timeline-global Option A path and does not consult the store.
 //!
 //! [`matching_cue_count`] counts the visible set (all cues for an empty
 //! query); [`highlighted_cue_count`] counts only cues highlighted by a
@@ -2673,6 +2677,149 @@ pub fn apply_transcription_result(
     shift_segments_to_timeline(&mut segments, offset_sec);
     clamp_segments_to_span(&mut segments, timeline_start_sec, timeline_end_sec);
     apply_transcription(state, &segments)
+}
+
+// ---------------------------------------------------------------------------
+// Per-media source transcripts (MIGRATION 3.8.3 PARTIAL, P0): an
+// in-memory store of source-domain segments keyed by media id.
+// ---------------------------------------------------------------------------
+
+/// Store key for a media id in a [`SourceTranscriptStore`]: the
+/// identity mapping (the input returned unchanged).
+///
+/// Identity is deliberate, not an omission: callers pass the media
+/// pool's string form — [`crate::media_pool::MediaId`]'s `Display`
+/// (`{:016x}`, a zero-padded 16-char hex rendering of the id hash
+/// computed by `media_id_for_path`) — which is already a stable,
+/// hashed string, so re-hashing, trimming, or case-folding it here
+/// would only risk diverging from the id string callers compare
+/// against (e.g. clip `media_id`s built from `MediaId::to_string()`).
+/// Pass the exact string form (no padding added or removed, no
+/// surrounding whitespace): `source_transcript_key("abc")` stays
+/// `"abc"` and does not match the padded `"0000000000000abc"`. Pure.
+pub fn source_transcript_key(media_id: &str) -> String {
+    media_id.to_string()
+}
+
+/// In-memory per-media source-transcript store (MIGRATION 3.8.3
+/// PARTIAL, P0): source-domain [`TranscriptSegment`]s keyed by media
+/// id string (see [`source_transcript_key`]).
+///
+/// Segments are stored in *source-media* seconds (0 = source-file
+/// start, as a [`Transcriber`] backend returns them) — never timeline
+/// seconds. Mapping onto the timeline for a clip stays the caller's
+/// job via [`clamp_segments_to_span`] / [`shift_segments_to_timeline`]
+/// / [`apply_transcription_result`]; display conversion for one
+/// media is [`source_cues_for_media`].
+///
+/// Honest scope: session-only in P0. The store is not serialized into
+/// the project model and no `app.rs` field owns one yet — persisting
+/// source transcripts per media (and wiring this store into the
+/// multi-clip search above, which remains timeline-global) is a
+/// follow-up; `app.rs` will own the field when that lands.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SourceTranscriptStore {
+    pub by_media: HashMap<String, Vec<TranscriptSegment>>,
+}
+
+impl SourceTranscriptStore {
+    /// An empty store (same value as `Default::default()`).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record `segments` for `media_id`, replacing any transcript
+    /// already stored for that media.
+    ///
+    /// Each segment is sanitized via
+    /// [`TranscriptSegment::sanitized`] and segments that do not
+    /// survive (blank text, or sanitized end not strictly after its
+    /// start) are dropped; survivors keep their input order (sorting
+    /// happens on conversion, in [`segments_to_cues`]). When nothing
+    /// survives — including an empty input — any existing entry for
+    /// the media is removed, so the store never holds an empty vec
+    /// and [`Self::get`] returning `None` means "no transcript for
+    /// this media". The key is [`source_transcript_key`].
+    /// Pure state update.
+    pub fn record(&mut self, media_id: &str, segments: Vec<TranscriptSegment>) {
+        let cleaned: Vec<TranscriptSegment> = segments
+            .iter()
+            .filter_map(|segment| segment.sanitized())
+            .collect();
+        let key = source_transcript_key(media_id);
+        if cleaned.is_empty() {
+            self.by_media.remove(&key);
+        } else {
+            self.by_media.insert(key, cleaned);
+        }
+    }
+
+    /// Stored segments for `media_id`, in recorded order, or `None`
+    /// when the media has no stored transcript. The key is
+    /// [`source_transcript_key`]. Pure.
+    pub fn get(&self, media_id: &str) -> Option<&[TranscriptSegment]> {
+        self.by_media
+            .get(&source_transcript_key(media_id))
+            .map(Vec::as_slice)
+    }
+
+    /// Remove any transcript stored for `media_id`; returns `true`
+    /// when an entry was present (and removed). The key is
+    /// [`source_transcript_key`]. Pure state update.
+    pub fn remove(&mut self, media_id: &str) -> bool {
+        self.by_media
+            .remove(&source_transcript_key(media_id))
+            .is_some()
+    }
+
+    /// Number of media with a stored transcript (entries in
+    /// `by_media`; empty transcripts are never stored — see
+    /// [`Self::record`]). Pure.
+    pub fn len(&self) -> usize {
+        self.by_media.len()
+    }
+
+    /// Whether no media has a stored transcript. Pure.
+    pub fn is_empty(&self) -> bool {
+        self.by_media.is_empty()
+    }
+
+    /// Drop every stored transcript. Pure state update.
+    pub fn clear(&mut self) {
+        self.by_media.clear();
+    }
+
+    /// [`source_cues_for_media`] through this store. Pure.
+    pub fn cues_for_media(&self, media_id: &str) -> Vec<TranscriptCueView> {
+        source_cues_for_media(self, media_id)
+    }
+}
+
+/// Cue views for one media's stored source transcript: the stored
+/// segments converted through the same from-segments path the
+/// programme transcript uses ([`segments_to_cues`] — sanitize, sort
+/// by start then end, synthetic evenly-spaced words with
+/// `has_word_timing: false`, ids `"transcribed-1"`, ... in sorted
+/// order), so source times and text are preserved exactly as
+/// recorded (survivors were already sanitized by
+/// [`SourceTranscriptStore::record`]; conversion re-sanitizes
+/// harmlessly).
+///
+/// Unknown media (or a store holding nothing for it) yields an empty
+/// vec, never fabricated cues. Cue ids restart per media, so ids
+/// from two media can collide — a caller merging several media's
+/// cues programme-wide must de-duplicate/re-id itself, the way
+/// [`apply_transcription`] does against existing cues. Times stay in
+/// source-media seconds; timeline placement is the caller's job (see
+/// [`SourceTranscriptStore`]). Pure.
+pub fn source_cues_for_media(
+    store: &SourceTranscriptStore,
+    media_id: &str,
+) -> Vec<TranscriptCueView> {
+    match store.get(media_id) {
+        Some(segments) => segments_to_cues(segments),
+        None => Vec::new(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5255,6 +5402,152 @@ mod tests {
                 "transcribed-2-2"
             ]
         );
+    }
+
+    // -- MIGRATION 3.8.3 PARTIAL: per-media source transcript store (P0) --
+
+    #[test]
+    fn source_store_record_get_replace_remove_and_clear() {
+        let mut store = SourceTranscriptStore::new();
+        assert!(store.is_empty());
+        assert_eq!(store.len(), 0);
+        assert_eq!(store.get("m1"), None);
+        assert!(!store.remove("m1"));
+
+        store.record(
+            "m1",
+            vec![
+                segment(0.0, 1.0, "one", None),
+                segment(1.0, 2.0, "two", Some("Ada")),
+            ],
+        );
+        assert_eq!(store.len(), 1);
+        assert!(!store.is_empty());
+        let expected = [
+            segment(0.0, 1.0, "one", None),
+            segment(1.0, 2.0, "two", Some("Ada")),
+        ];
+        assert_eq!(store.get("m1"), Some(expected.as_slice()));
+
+        // A second media is independent.
+        store.record("m2", vec![segment(5.0, 6.0, "other", None)]);
+        assert_eq!(store.len(), 2);
+        assert_eq!(store.get("m2").map(|segments| segments.len()), Some(1));
+
+        // Re-recording replaces, never appends.
+        store.record("m1", vec![segment(9.0, 10.0, "replaced", None)]);
+        assert_eq!(store.len(), 2);
+        let expected = [segment(9.0, 10.0, "replaced", None)];
+        assert_eq!(store.get("m1"), Some(expected.as_slice()));
+
+        assert!(store.remove("m1"));
+        assert_eq!(store.get("m1"), None);
+        assert!(!store.remove("m1"), "second remove reports no entry");
+        assert_eq!(store.len(), 1);
+
+        store.clear();
+        assert!(store.is_empty());
+        assert_eq!(store.len(), 0);
+        assert_eq!(store.get("m2"), None);
+        assert!(store.by_media.is_empty());
+    }
+
+    #[test]
+    fn source_store_record_sanitizes_drops_blank_and_degenerate() {
+        let mut store = SourceTranscriptStore::default();
+        store.record(
+            "m1",
+            vec![
+                segment(0.0, 2.0, " Hello world ", Some(" Ada ")),
+                segment(2.0, 3.0, "   ", None),
+                segment(3.0, 3.0, "degenerate", None),
+                segment(4.0, 3.0, "inverted", None),
+                segment(1.0, f64::NAN, "no end", None),
+                segment(5.0, 6.0, "later", Some("  ")),
+            ],
+        );
+        // Blank/degenerate segments drop; survivors are stored
+        // sanitized (trimmed text, blank speaker -> None) in input
+        // order.
+        let expected = [
+            segment(0.0, 2.0, "Hello world", Some("Ada")),
+            segment(5.0, 6.0, "later", None),
+        ];
+        assert_eq!(store.get("m1"), Some(expected.as_slice()));
+
+        // Recording nothing that survives replaces the entry with
+        // none: no empty vec is stored.
+        store.record("m1", vec![segment(0.0, 1.0, "  ", None)]);
+        assert_eq!(store.get("m1"), None);
+        assert!(store.is_empty());
+        store.record("m1", vec![segment(0.0, 1.0, "back", None)]);
+        store.record("m1", vec![]);
+        assert_eq!(store.get("m1"), None);
+        assert!(store.is_empty());
+    }
+
+    #[test]
+    fn source_store_key_is_identity_and_matches_media_pool_id_string() {
+        // Identity: no trimming, padding, case-folding, or re-hashing.
+        assert_eq!(source_transcript_key("m1"), "m1");
+        assert_eq!(source_transcript_key(""), "");
+        assert_eq!(source_transcript_key(" ABC "), " ABC ");
+
+        // The intended caller form is the media-pool MediaId string:
+        // Display `{:016x}` (zero-padded 16-char hex of the path hash).
+        let media_id = crate::media_pool::MediaId(0xabc);
+        let key = media_id.to_string();
+        assert_eq!(key, "0000000000000abc");
+        assert_eq!(source_transcript_key(&key), key);
+
+        let mut store = SourceTranscriptStore::new();
+        store.record(&key, vec![segment(0.0, 1.0, "pooled", None)]);
+        assert_eq!(store.get(&key).map(|segments| segments.len()), Some(1));
+        // The unpadded form is a different (identity) key: no match.
+        assert!(store.get("abc").is_none());
+        assert!(store.remove(&key));
+    }
+
+    #[test]
+    fn source_cues_for_media_preserves_times_text_and_speaker() {
+        let mut store = SourceTranscriptStore::new();
+        // Unknown media: empty, never fabricated cues.
+        assert!(source_cues_for_media(&store, "m1").is_empty());
+        assert!(store.cues_for_media("m1").is_empty());
+
+        store.record(
+            "m1",
+            vec![
+                segment(4.0, 6.5, "later line", Some("Bob")),
+                segment(0.5, 2.0, " Hello world ", Some(" Ada ")),
+            ],
+        );
+        // Stored in recorded (input) order...
+        assert_eq!(
+            store.get("m1").map(|segments| segments[0].text.as_str()),
+            Some("later line")
+        );
+        // ...but conversion reuses segments_to_cues, which sorts.
+        let cues = source_cues_for_media(&store, "m1");
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[0].id, "transcribed-1");
+        assert_eq!((cues[0].start_sec, cues[0].end_sec), (0.5, 2.0));
+        assert_eq!(cues[0].text, "Hello world");
+        assert_eq!(cues[0].speaker, Some("Ada".to_string()));
+        assert!(!cues[0].has_word_timing, "segment words are synthetic");
+        assert_eq!(
+            cues[0].words,
+            vec![view_word("Hello", 0.5, 1.25), view_word("world", 1.25, 2.0)]
+        );
+        assert_eq!(cues[1].id, "transcribed-2");
+        assert_eq!((cues[1].start_sec, cues[1].end_sec), (4.0, 6.5));
+        assert_eq!(cues[1].text, "later line");
+        assert_eq!(cues[1].speaker, Some("Bob".to_string()));
+
+        // The store method delegates to the free fn.
+        assert_eq!(store.cues_for_media("m1"), cues);
+        // Other media are unaffected; unknown media stays empty.
+        assert!(source_cues_for_media(&store, "m2").is_empty());
     }
 
     #[test]

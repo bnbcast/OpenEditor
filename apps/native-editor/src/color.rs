@@ -100,6 +100,26 @@
 //! the state to preview-frame RGBA bytes, and
 //! [`reset_white_balance`] restores 6500 K / tint 0.0.
 //!
+//! Combined scopes panel (T1650): [`render_scopes_section`] (flat
+//! packed RGBA) / [`render_scopes_section_with_dimensions`] (frame
+//! bytes plus explicit `width` x `height`) compute both the histogram
+//! and the vectorscope from one frame and paint them stacked under a
+//! "Scopes" heading, and [`render_color_panel_with_scopes`] /
+//! [`render_color_panel_with_scopes_and_dimensions`] append that
+//! section below the white-balance controls in one call (the
+//! existing panel signatures are unchanged). The RGBA bytes and
+//! dimensions are integrator-supplied, as above; the preview pane
+//! retains no raw frame bytes today (it keeps only the egui texture
+//! behind `texture()`/`texture_size()`), so an integrator wanting
+//! live scopes must retain the grabbed frame beside its texture, or
+//! pass `None`, which renders the honest placeholder
+//! [`SCOPES_UNAVAILABLE_LABEL`] instead of painting stale scopes:
+//!
+//! ```ignore
+//! color::render_color_panel_with_scopes_and_dimensions(
+//!     ui, &mut effects, &mut wb, frame_rgba.as_deref(), width, height);
+//! ```
+//!
 //! 3D LUT scope (T1215): [`Lut3d`] is a CPU-sampled 3D colour lattice
 //! (preview design option D input) holding `size^3` interleaved RGB
 //! entries with red varying fastest; [`Lut3d::sample`] trilinearly
@@ -138,6 +158,28 @@
 //! ```ignore
 //! color::apply_color_grade(&mut frame, 3200.0, 0.0, Some(&lut));
 //! ```
+//!
+//! Existing grade-state inventory (before T1668): the preset panel
+//! grades through `crate::effects::EffectState` (`brightness` /
+//! `contrast` / `saturation` in `-100..=100`, `blur_px` in `0..=100`,
+//! `enabled` — ffmpeg `eq`/`gblur` only); white balance is held
+//! separately in [`ColorPanelState`] (`kelvin` / `tint`); look presets
+//! are the 30 [`LOOK_PRESETS`]; and the 3D LUT scope is [`Lut3d`],
+//! composed after white balance by [`apply_color_grade`]. There was
+//! no pre-existing wheels, HSL or curves state.
+//!
+//! Partial colour-grade scope (T1668): [`ColorWheels`],
+//! [`HslAdjustment`], the curves point list and the combined
+//! [`ColorGradeState`] are new, separate state held alongside the
+//! above (no existing panel signature changes). [`wheels_filter_chain`]
+//! (ffmpeg `colorbalance` approximation), [`hsl_filter_chain`]
+//! (`hue` + `eq`) and [`curves_filter_chain`] (`curves=r=`) are pure
+//! builders returning `None` for identity, and
+//! [`render_color_grade_section`] edits a [`ColorGradeState`] in a
+//! panel. These builders are not wired into preview/export by this
+//! change: an integrator appends `color_grade_filter_chain` output to
+//! the export `-vf` value (and may apply the same order for preview)
+//! in the documented wheels -> HSL -> curves order.
 
 use std::path::Path;
 
@@ -1548,6 +1590,134 @@ pub fn render_color_panel_with_white_balance(
     render_white_balance_section(ui, white_balance);
 }
 
+// --- combined scopes section -----------------------------------------------
+
+/// Vectorscope grid used by [`render_scopes_section_with_dimensions`]
+/// (and, through it, [`render_scopes_section`]): the 64x64 grid of the
+/// module-level wiring example.
+pub const SCOPES_VECTORSCOPE_GRID: usize = 64;
+
+/// Placeholder label painted by the combined scopes sections when no
+/// usable preview frame was supplied (`None`, empty, zero dimensions,
+/// or a buffer shorter than `width * height * 4`): scopes are only
+/// ever painted from a real frame, never from stale data.
+pub const SCOPES_UNAVAILABLE_LABEL: &str = "Scopes available during preview";
+
+/// The "Scopes" heading plus [`SCOPES_UNAVAILABLE_LABEL`].
+fn render_scopes_unavailable(ui: &mut Ui) {
+    ui.label("Scopes");
+    ui.label(SCOPES_UNAVAILABLE_LABEL);
+}
+
+/// The combined scopes section for the color panel layout: a "Scopes"
+/// heading under which the histogram section
+/// ([`render_histogram_section`], painting [`paint_histogram`]) and
+/// the vectorscope section ([`render_vectorscope_section`], painting
+/// [`paint_vectorscope`] at [`SCOPES_VECTORSCOPE_GRID`]) are stacked,
+/// both computed from the same `width` x `height` packed RGBA frame
+/// in `rgba` (stride 4, byte order R, G, B, A; alpha ignored — see
+/// [`histogram_from_rgba`] / [`vectorscope_from_rgba`] for the exact
+/// per-pixel formulas and the "bytes beyond the first
+/// `width * height` pixels are ignored" rule).
+///
+/// When `rgba` is `None`/empty, either dimension is `0`, or `rgba`
+/// holds fewer than `width * height * 4` bytes, no scope is painted:
+/// the section shows [`SCOPES_UNAVAILABLE_LABEL`] instead, so a
+/// missing preview frame is never disguised as live scopes. Call it
+/// inside the same panel as [`render_color_panel`] (or use
+/// [`render_color_panel_with_scopes_and_dimensions`]); the frame
+/// bytes/dimensions are integrator-supplied (see the module docs for
+/// the current preview-pane seam).
+pub fn render_scopes_section_with_dimensions(
+    ui: &mut Ui,
+    rgba: Option<&[u8]>,
+    width: u32,
+    height: u32,
+) {
+    let Some(bytes) = rgba.filter(|bytes| !bytes.is_empty()) else {
+        render_scopes_unavailable(ui);
+        return;
+    };
+    if let (Some(hist), Some(scope)) = (
+        histogram_from_rgba(bytes, width, height),
+        vectorscope_from_rgba(bytes, width, height, SCOPES_VECTORSCOPE_GRID),
+    ) {
+        ui.label("Scopes");
+        render_histogram_section(ui, &hist);
+        ui.add_space(4.0);
+        render_vectorscope_section(ui, &scope);
+    } else {
+        render_scopes_unavailable(ui);
+    }
+}
+
+/// [`render_scopes_section_with_dimensions`] for a flat packed-RGBA
+/// buffer holding exactly one frame, without explicit dimensions:
+/// every complete pixel (`len / 4`) in `rgba` is counted.
+///
+/// Both scope computations iterate packed RGBA as a flat
+/// `chunks_exact(4)` sequence with no per-row logic, so for an
+/// exact-frame buffer any `(width, height)` factoring with the same
+/// pixel count yields identical counts; this function expresses that
+/// as a `pixels x 1` shape instead of inventing frame dimensions. An
+/// empty/partial-pixel buffer shows [`SCOPES_UNAVAILABLE_LABEL`]. If
+/// `rgba` may carry bytes beyond the frame (a prefix/suffix of a
+/// larger buffer), prefer [`render_scopes_section_with_dimensions`],
+/// which limits counting to the first `width * height` pixels.
+pub fn render_scopes_section(ui: &mut Ui, rgba: &[u8]) {
+    let pixels = rgba.len() / 4;
+    // A buffer of more than `u32::MAX` pixels cannot be expressed as
+    // a `u32` width; `0` routes it to the placeholder path above.
+    let width = if pixels > u32::MAX as usize {
+        0
+    } else {
+        pixels as u32
+    };
+    render_scopes_section_with_dimensions(ui, Some(rgba), width, 1);
+}
+
+/// [`render_color_panel_with_white_balance`] plus the combined
+/// scopes section ([`render_scopes_section`], flat packed RGBA)
+/// below the white-balance controls, in one call. Convenience
+/// wrapper for integrators holding both panel states and a
+/// preview-frame buffer; `None`/empty `rgba` renders
+/// [`SCOPES_UNAVAILABLE_LABEL`] (see [`render_scopes_section`]).
+/// The existing panel signatures are unchanged.
+pub fn render_color_panel_with_scopes(
+    ui: &mut Ui,
+    effects: &mut EffectState,
+    white_balance: &mut ColorPanelState,
+    rgba: Option<&[u8]>,
+) {
+    render_color_panel_with_white_balance(ui, effects, white_balance);
+    ui.add_space(4.0);
+    match rgba {
+        Some(bytes) => render_scopes_section(ui, bytes),
+        None => render_scopes_unavailable(ui),
+    }
+}
+
+/// [`render_color_panel_with_white_balance`] plus the combined
+/// scopes section ([`render_scopes_section_with_dimensions`]) below
+/// the white-balance controls, in one call. The explicit
+/// `width` x `height` form for integrators whose preview seam
+/// retains frame dimensions alongside the RGBA bytes (e.g. a
+/// preview texture size); see [`render_scopes_section_with_dimensions`]
+/// for the placeholder rules. The existing panel signatures are
+/// unchanged.
+pub fn render_color_panel_with_scopes_and_dimensions(
+    ui: &mut Ui,
+    effects: &mut EffectState,
+    white_balance: &mut ColorPanelState,
+    rgba: Option<&[u8]>,
+    width: u32,
+    height: u32,
+) {
+    render_color_panel_with_white_balance(ui, effects, white_balance);
+    ui.add_space(4.0);
+    render_scopes_section_with_dimensions(ui, rgba, width, height);
+}
+
 // --- 3D LUT scope ----------------------------------------------------------
 
 /// Smallest lattice side accepted by [`Lut3d::new`] /
@@ -2108,6 +2278,578 @@ pub fn grade_is_identity(kelvin: f64, tint: f32, lut: Option<&Lut3d>) -> bool {
         None => true,
         Some(lut) => lut.is_identity(),
     }
+}
+
+// --- partial colour grade: wheels / HSL / curves (T1668) -------------------
+
+/// Smallest lift (shadow offset) accepted by [`ColorWheels`] /
+/// [`wheels_filter_chain`]: ffmpeg `colorbalance` shadow parameters
+/// run `-1.0..=1.0`.
+pub const COLOR_WHEEL_LIFT_MIN: f32 = -1.0;
+/// Largest lift (see [`COLOR_WHEEL_LIFT_MIN`]).
+pub const COLOR_WHEEL_LIFT_MAX: f32 = 1.0;
+/// Smallest gamma (exponent) accepted by [`ColorWheels`] /
+/// [`wheels_filter_chain`]; `1.0` is neutral.
+pub const COLOR_WHEEL_GAMMA_MIN: f32 = 0.25;
+/// Largest gamma (see [`COLOR_WHEEL_GAMMA_MIN`]).
+pub const COLOR_WHEEL_GAMMA_MAX: f32 = 4.0;
+/// Smallest gain (highlight multiplier) accepted by [`ColorWheels`] /
+/// [`wheels_filter_chain`]; `1.0` is neutral. The `0.0..=2.0` range
+/// keeps the `gain - 1` highlight offset (see
+/// [`wheels_filter_chain`]) inside ffmpeg `colorbalance`'s
+/// `-1.0..=1.0` highlight range, so the panel gain slider uses
+/// `0.0..=2.0` rather than the lift range `-1.0..=1.0` (which cannot
+/// represent a gain above the neutral `1.0` multiplier).
+pub const COLOR_WHEEL_GAIN_MIN: f32 = 0.0;
+/// Largest gain (see [`COLOR_WHEEL_GAIN_MIN`]).
+pub const COLOR_WHEEL_GAIN_MAX: f32 = 2.0;
+/// Smallest hue shift in degrees accepted by [`HslAdjustment`] /
+/// [`hsl_filter_chain`].
+pub const HSL_HUE_MIN_DEG: f64 = -180.0;
+/// Largest hue shift in degrees accepted by [`HslAdjustment`] /
+/// [`hsl_filter_chain`].
+pub const HSL_HUE_MAX_DEG: f64 = 180.0;
+/// Smallest HSL saturation offset accepted by [`HslAdjustment`] /
+/// [`hsl_filter_chain`]; `-1.0` maps to ffmpeg `eq` saturation `0`
+/// (greyscale) and `0.0` is neutral.
+pub const HSL_SATURATION_MIN: f64 = -1.0;
+/// Largest HSL saturation offset accepted by [`HslAdjustment`] /
+/// [`hsl_filter_chain`]; `1.0` maps to ffmpeg `eq` saturation `2`.
+pub const HSL_SATURATION_MAX: f64 = 1.0;
+/// Smallest HSL lightness offset accepted by [`HslAdjustment`] /
+/// [`hsl_filter_chain`]; it is passed 1:1 as the ffmpeg `eq`
+/// brightness offset, so `-1.0..=1.0` matches `eq` brightness.
+pub const HSL_LIGHTNESS_MIN: f64 = -1.0;
+/// Largest HSL lightness offset (see [`HSL_LIGHTNESS_MIN`]).
+pub const HSL_LIGHTNESS_MAX: f64 = 1.0;
+/// Honest panel label for the curves scope: point editing is a
+/// separate follow-up; the section only shows the point count and
+/// offers a reset (see [`render_color_grade_section`]).
+pub const CURVE_POINT_EDITING_LABEL: &str = "Curve point editing coming soon";
+
+/// The identity curves point list: the diagonal `(0, 0) -> (1, 1)`.
+pub const CURVE_IDENTITY_POINTS: [(f64, f64); 2] = [(0.0, 0.0), (1.0, 1.0)];
+
+/// Format a finite ffmpeg numeric value compactly (up to 4 decimal
+/// places, trailing zeros and a bare dot trimmed, `-0` normalised to
+/// `0`), mirroring `effects::build_eq_filter`'s formatting so the
+/// grade builders and the `eq` builder agree byte-for-byte on shared
+/// values. Callers pass sanitized (finite) values.
+fn format_grade_number(value: f64) -> String {
+    if value == 0.0 {
+        return "0".to_string();
+    }
+    let mut text = format!("{value:.4}");
+    while text.ends_with('0') {
+        text.pop();
+    }
+    if text.ends_with('.') {
+        text.pop();
+    }
+    if text == "-0" {
+        text = "0".to_string();
+    }
+    text
+}
+
+/// Sanitize one `f32` grade field: finite values clamp to
+/// `min..=max`; non-finite values fall back to `neutral`.
+fn sanitize_grade_f32(value: f32, min: f32, max: f32, neutral: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        neutral
+    }
+}
+
+/// Sanitize one `f64` grade field (see `sanitize_grade_f32`).
+fn sanitize_grade_f64(value: f64, min: f64, max: f64, neutral: f64) -> f64 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        neutral
+    }
+}
+
+/// Lift/gamma/gain colour wheels (T1668): per-channel
+/// (`[red, green, blue]`) shadow lift, midtone gamma and highlight
+/// gain. [`Self::default`] is the identity grade (lift `0`, gamma
+/// `1`, gain `1` per channel); see [`wheels_filter_chain`] for how
+/// the fields map onto ffmpeg `colorbalance` and where that mapping
+/// is only an approximation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ColorWheels {
+    /// Shadow lift per channel, `-1.0..=1.0` (default `0.0`).
+    pub lift: [f32; 3],
+    /// Midtone gamma (exponent) per channel, `0.25..=4.0`
+    /// (default `1.0` neutral).
+    pub gamma: [f32; 3],
+    /// Highlight gain (multiplier) per channel, `0.0..=2.0`
+    /// (default `1.0` neutral; see [`COLOR_WHEEL_GAIN_MIN`]).
+    pub gain: [f32; 3],
+}
+
+impl Default for ColorWheels {
+    fn default() -> Self {
+        Self {
+            lift: [0.0; 3],
+            gamma: [1.0; 3],
+            gain: [1.0; 3],
+        }
+    }
+}
+
+impl ColorWheels {
+    /// Create the identity wheels (same as [`Self::default`]).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Clamp every field into its valid range in place: lift to
+    /// `-1.0..=1.0`, gamma to `0.25..=4.0`, gain to `0.0..=2.0`;
+    /// non-finite values fall back to neutral (`0` lift, `1` gamma
+    /// and gain).
+    pub fn sanitize(&mut self) {
+        for value in &mut self.lift {
+            *value = sanitize_grade_f32(
+                *value,
+                COLOR_WHEEL_LIFT_MIN,
+                COLOR_WHEEL_LIFT_MAX,
+                0.0,
+            );
+        }
+        for value in &mut self.gamma {
+            *value = sanitize_grade_f32(
+                *value,
+                COLOR_WHEEL_GAMMA_MIN,
+                COLOR_WHEEL_GAMMA_MAX,
+                1.0,
+            );
+        }
+        for value in &mut self.gain {
+            *value = sanitize_grade_f32(
+                *value,
+                COLOR_WHEEL_GAIN_MIN,
+                COLOR_WHEEL_GAIN_MAX,
+                1.0,
+            );
+        }
+    }
+
+    /// Whether this is the identity grade after sanitization (lift
+    /// `0`, gamma `1`, gain `1` on every channel); non-finite fields
+    /// sanitize to neutral first, so e.g. all-`NaN` lift/gamma/gain
+    /// is identity.
+    pub fn is_identity(&self) -> bool {
+        let mut clean = *self;
+        clean.sanitize();
+        clean == Self::default()
+    }
+}
+
+/// Midtone offset approximating a gamma exponent at mid-grey:
+/// `0.5^gamma - 0.5`, so a `0.5` input maps to `0.5^gamma` exactly as
+/// an exponent curve would there, and only approximately elsewhere
+/// (see [`wheels_filter_chain`]).
+fn wheel_gamma_to_mids_offset(gamma: f32) -> f64 {
+    0.5_f64.powf(f64::from(gamma)) - 0.5
+}
+
+/// Build the ffmpeg `colorbalance` fragment for `wheels`, e.g.
+/// `"colorbalance=rs=0.1:bs=-0.2:rm=-0.25:rh=0.5"`. Pure: `wheels` is
+/// sanitized on a copy, never mutated. Returns `None` when the
+/// sanitized wheels are identity (so an identity grade emits no
+/// filter segment).
+///
+/// Mapping (ffmpeg `colorbalance` parameters in shadows / mids /
+/// highlights order, non-neutral parameters only):
+///
+/// | wheels field | `colorbalance` parameter | value |
+/// |--------------|--------------------------|-------|
+/// | `lift[c]`    | `rs`/`gs`/`bs`           | `lift[c]` (offset, `-1..=1`) |
+/// | `gamma[c]`   | `rm`/`gm`/`bm`           | `0.5^gamma[c] - 0.5` (see below) |
+/// | `gain[c]`    | `rh`/`gh`/`bh`           | `gain[c] - 1` (offset, `-1..=1`) |
+///
+/// Honest approximation limits: ffmpeg `colorbalance` has no
+/// exponent or multiplier parameters — every parameter is an
+/// additive offset in its tonal region. Lift maps directly onto the
+/// shadow offset. Gain (a multiplier) is approximated by the
+/// additive highlight offset `gain - 1`, exact only in the sense
+/// that a full-white highlight moves by that offset. Gamma (an
+/// exponent) is approximated by a midtone offset chosen so mid-grey
+/// (`0.5`) maps exactly as the exponent would (`0.5^gamma`); away
+/// from mid-grey the offset curve and the exponent curve differ. An
+/// exact exponent curve is available separately by sampling it into
+/// points for [`curves_filter_chain`]; this builder deliberately
+/// stays a single `colorbalance` segment, as specified.
+pub fn wheels_filter_chain(wheels: &ColorWheels) -> Option<String> {
+    let mut clean = *wheels;
+    clean.sanitize();
+    let mut params: Vec<String> = Vec::new();
+    let shadow_names = ["rs", "gs", "bs"];
+    let mids_names = ["rm", "gm", "bm"];
+    let highlight_names = ["rh", "gh", "bh"];
+    for channel in 0..3 {
+        let text = format_grade_number(f64::from(clean.lift[channel]));
+        if text != "0" {
+            params.push(format!("{}={text}", shadow_names[channel]));
+        }
+    }
+    for channel in 0..3 {
+        let text = format_grade_number(wheel_gamma_to_mids_offset(clean.gamma[channel]));
+        if text != "0" {
+            params.push(format!("{}={text}", mids_names[channel]));
+        }
+    }
+    for channel in 0..3 {
+        let text = format_grade_number(f64::from(clean.gain[channel]) - 1.0);
+        if text != "0" {
+            params.push(format!("{}={text}", highlight_names[channel]));
+        }
+    }
+    if params.is_empty() {
+        None
+    } else {
+        Some(format!("colorbalance={}", params.join(":")))
+    }
+}
+
+/// HSL adjustment (T1668): a global hue rotation plus saturation and
+/// lightness offsets. [`Self::default`] (all zeroes) is identity;
+/// see [`hsl_filter_chain`] for the exact ffmpeg mapping and its
+/// approximation limits.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct HslAdjustment {
+    /// Hue rotation in degrees, `-180.0..=180.0` (default `0.0`).
+    pub hue_shift_deg: f64,
+    /// Saturation offset, `-1.0..=1.0` (default `0.0` neutral;
+    /// `-1.0` is greyscale via an `eq` saturation multiplier of `0`).
+    pub saturation: f64,
+    /// Lightness offset, `-1.0..=1.0` (default `0.0` neutral), passed
+    /// 1:1 as the ffmpeg `eq` brightness offset.
+    pub lightness: f64,
+}
+
+impl HslAdjustment {
+    /// Create the identity adjustment (same as [`Self::default`]).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Clamp every field into its valid range in place: hue to
+    /// `-180.0..=180.0` degrees, saturation and lightness to
+    /// `-1.0..=1.0`; non-finite values fall back to neutral (`0.0`).
+    pub fn sanitize(&mut self) {
+        self.hue_shift_deg =
+            sanitize_grade_f64(self.hue_shift_deg, HSL_HUE_MIN_DEG, HSL_HUE_MAX_DEG, 0.0);
+        self.saturation =
+            sanitize_grade_f64(self.saturation, HSL_SATURATION_MIN, HSL_SATURATION_MAX, 0.0);
+        self.lightness =
+            sanitize_grade_f64(self.lightness, HSL_LIGHTNESS_MIN, HSL_LIGHTNESS_MAX, 0.0);
+    }
+
+    /// Whether this is the identity adjustment after sanitization
+    /// (all fields neutral); non-finite fields sanitize to neutral
+    /// first.
+    pub fn is_identity(&self) -> bool {
+        let mut clean = *self;
+        clean.sanitize();
+        clean == Self::default()
+    }
+}
+
+/// Build the ffmpeg fragment for `adjustment`, e.g.
+/// `"hue=h=-45,eq=brightness=0.1:saturation=1.5"`. Pure:
+/// `adjustment` is sanitized on a copy, never mutated. Returns
+/// `None` when the sanitized adjustment is identity.
+///
+/// Segment ordering (documented, deterministic): the `hue=h=`
+/// rotation segment first (when `hue_shift_deg` is non-neutral),
+/// then a single `eq` segment listing `brightness=<lightness>`
+/// (when `lightness` is non-neutral) followed by
+/// `saturation=<1 + saturation>` (when `saturation` is
+/// non-neutral). Neutral parameters are omitted, mirroring
+/// `effects::build_eq_filter`.
+///
+/// Honest approximation limits: ffmpeg has no per-channel HSL
+/// filter in this chain — hue is a global rotation, saturation is
+/// the global `eq` chroma multiplier and lightness is the global
+/// `eq` brightness offset. The field names follow the panel/API
+/// vocabulary; the emitted filter is exactly the segments above.
+pub fn hsl_filter_chain(adjustment: &HslAdjustment) -> Option<String> {
+    let mut clean = *adjustment;
+    clean.sanitize();
+    let mut segments: Vec<String> = Vec::new();
+    let hue_text = format_grade_number(clean.hue_shift_deg);
+    if hue_text != "0" {
+        segments.push(format!("hue=h={hue_text}"));
+    }
+    let mut eq_parts: Vec<String> = Vec::new();
+    let lightness_text = format_grade_number(clean.lightness);
+    if lightness_text != "0" {
+        eq_parts.push(format!("brightness={lightness_text}"));
+    }
+    // Note: saturation_text may legitimately be "0" (sat == -1,
+    // greyscale), so inclusion is keyed on the offset, not the text.
+    let saturation_text = format_grade_number(1.0 + clean.saturation);
+    if clean.saturation != 0.0 {
+        eq_parts.push(format!("saturation={saturation_text}"));
+    }
+    if !eq_parts.is_empty() {
+        segments.push(format!("eq={}", eq_parts.join(":")));
+    }
+    if segments.is_empty() {
+        None
+    } else {
+        Some(segments.join(","))
+    }
+}
+
+/// Sanitize one curves coordinate: finite values clamp to
+/// `0.0..=1.0`; non-finite values fall back to `0.0`.
+fn sanitize_curve_coordinate(value: f64) -> f64 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Sanitize a curves point list (see [`curves_filter_chain`] for the
+/// full contract): coordinates clamp to `0.0..=1.0` (non-finite
+/// become `0.0`), points sort by `x` then `y`, duplicate `x` values
+/// keep only the lowest `y`, and — for lists of at least two points
+/// — the endpoints are forced to `(0, 0)` and `(1, 1)` (supplied
+/// endpoint points are replaced, missing endpoints inserted,
+/// interior points kept). Lists of fewer than two points are
+/// returned clamped and sorted without forced endpoints.
+pub fn sanitize_curve_points(points: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    let mut cleaned: Vec<(f64, f64)> = points
+        .iter()
+        .map(|&(x, y)| (sanitize_curve_coordinate(x), sanitize_curve_coordinate(y)))
+        .collect();
+    cleaned.sort_by(|left, right| {
+        left.0
+            .partial_cmp(&right.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                left.1
+                    .partial_cmp(&right.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
+    if cleaned.len() < 2 {
+        return cleaned;
+    }
+    let mut result: Vec<(f64, f64)> = vec![(0.0, 0.0)];
+    for &(x, y) in &cleaned {
+        if x > 0.0 && x < 1.0 {
+            if let Some(last) = result.last() {
+                if x > last.0 {
+                    result.push((x, y));
+                }
+            }
+        }
+    }
+    result.push((1.0, 1.0));
+    result
+}
+
+/// Build the ffmpeg `curves` fragment for one shared point list,
+/// e.g. `"curves=r='0/0 0.5/0.25 1/1'"`. Pure: `points` is sanitized
+/// on a copy (see [`sanitize_curve_points`]), never mutated.
+///
+/// The single point list is emitted once, on the `r=` channel, in
+/// the specified single-channel form; an integrator wanting the same
+/// curve on green/blue must replicate the point list onto those
+/// channels (or use ffmpeg's own channel options) at wiring time —
+/// this builder does not silently claim `r=` covers them.
+///
+/// Returns `None` when `points` holds fewer than two points, or when
+/// the sanitized curve is the identity diagonal (`y == x` at every
+/// point, endpoints included — e.g. `[(0, 0), (1, 1)]` or any
+/// all-diagonal list, sorted or not). Numbers are formatted with
+/// the grade builders' shared 4-decimal trimming, as in the other
+/// builders.
+pub fn curves_filter_chain(points: &[(f64, f64)]) -> Option<String> {
+    if points.len() < 2 {
+        return None;
+    }
+    let cleaned = sanitize_curve_points(points);
+    if cleaned.iter().all(|&(x, y)| x == y) {
+        return None;
+    }
+    let text = cleaned
+        .iter()
+        .map(|&(x, y)| format!("{}/{}", format_grade_number(x), format_grade_number(y)))
+        .collect::<Vec<String>>()
+        .join(" ");
+    Some(format!("curves=r='{text}'"))
+}
+
+/// Combined partial colour-grade panel state (T1668): the wheels,
+/// HSL adjustment and curves point list held between frames,
+/// alongside (not instead of) [`EffectState`], [`ColorPanelState`]
+/// and [`Lut3d`]. [`Self::default`] is identity on every part
+/// (identity wheels/HSL and the diagonal [`CURVE_IDENTITY_POINTS`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ColorGradeState {
+    /// Lift/gamma/gain wheels (see [`ColorWheels`]).
+    pub wheels: ColorWheels,
+    /// Hue/saturation/lightness adjustment (see [`HslAdjustment`]).
+    pub hsl: HslAdjustment,
+    /// Shared curves points `(x, y)` in `0.0..=1.0` (see
+    /// [`curves_filter_chain`]); identity is `[(0, 0), (1, 1)]`.
+    pub curves_points: Vec<(f64, f64)>,
+}
+
+impl Default for ColorGradeState {
+    fn default() -> Self {
+        Self {
+            wheels: ColorWheels::default(),
+            hsl: HslAdjustment::default(),
+            curves_points: CURVE_IDENTITY_POINTS.to_vec(),
+        }
+    }
+}
+
+impl ColorGradeState {
+    /// Create the identity grade state (same as [`Self::default`]).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sanitize every part in place: wheels and HSL fields clamp to
+    /// their ranges (non-finite to neutral) and `curves_points` is
+    /// replaced by [`sanitize_curve_points`] of itself.
+    pub fn sanitize(&mut self) {
+        self.wheels.sanitize();
+        self.hsl.sanitize();
+        self.curves_points = sanitize_curve_points(&self.curves_points);
+    }
+
+    /// Restore the identity grade (see [`Self::default`]).
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Whether the whole grade is a no-op: identity wheels and HSL
+    /// (after sanitization) and a curves list whose chain is `None`
+    /// (fewer than two points, or the identity diagonal).
+    pub fn is_identity(&self) -> bool {
+        self.wheels.is_identity()
+            && self.hsl.is_identity()
+            && curves_filter_chain(&self.curves_points).is_none()
+    }
+}
+
+/// Build the combined ffmpeg fragment for a [`ColorGradeState`]:
+/// wheels, then HSL, then curves, joined with `,`; parts whose
+/// builder returns `None` contribute nothing, and an identity grade
+/// returns `None`. Pure: `grade` is never mutated. The segment
+/// order is the panel's documented application order
+/// (tonal wheels -> hue/saturation/lightness -> master curve).
+pub fn color_grade_filter_chain(grade: &ColorGradeState) -> Option<String> {
+    let segments: Vec<String> = vec![
+        wheels_filter_chain(&grade.wheels),
+        hsl_filter_chain(&grade.hsl),
+        curves_filter_chain(&grade.curves_points),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if segments.is_empty() {
+        None
+    } else {
+        Some(segments.join(","))
+    }
+}
+
+/// One wheels row in [`render_color_grade_section`]: the row label
+/// plus one `DragValue` per channel (`R`, `G`, `B`) over `range`.
+fn render_color_wheel_row(
+    ui: &mut Ui,
+    label: &str,
+    values: &mut [f32; 3],
+    range: std::ops::RangeInclusive<f32>,
+    speed: f64,
+) {
+    ui.horizontal(|ui| {
+        ui.label(label);
+        for (channel, name) in ["R", "G", "B"].iter().enumerate() {
+            ui.label(*name);
+            ui.add(
+                egui::DragValue::new(&mut values[channel])
+                    .range(range.clone())
+                    .speed(speed),
+            );
+        }
+    });
+}
+
+/// The partial colour-grade section for the color panel layout
+/// (T1668): wheels rows (9 `DragValue`s — Lift `-1..=1`, Gamma
+/// `0.25..=4`, Gain `0..=2`; see [`COLOR_WHEEL_GAIN_MIN`] for why
+/// gain is not `-1..=1`), HSL sliders (hue `-180..=180` degrees,
+/// saturation and lightness `-1..=1`), and the curves summary (point
+/// count, [`CURVE_POINT_EDITING_LABEL`], and a "Reset curves"
+/// button), plus a "Reset color grade" button restoring the whole
+/// [`ColorGradeState`] to identity. Call it inside the same panel as
+/// [`render_color_panel`]; the existing panel signatures are
+/// unchanged. Pure state editing only: apply the result at export
+/// with [`color_grade_filter_chain`]. Fields are sanitized after the
+/// controls, as in the white-balance section.
+pub fn render_color_grade_section(ui: &mut Ui, grade: &mut ColorGradeState) {
+    ui.label("Color Grade");
+    ui.label("Wheels");
+    render_color_wheel_row(
+        ui,
+        "Lift",
+        &mut grade.wheels.lift,
+        COLOR_WHEEL_LIFT_MIN..=COLOR_WHEEL_LIFT_MAX,
+        0.01,
+    );
+    render_color_wheel_row(
+        ui,
+        "Gamma",
+        &mut grade.wheels.gamma,
+        COLOR_WHEEL_GAMMA_MIN..=COLOR_WHEEL_GAMMA_MAX,
+        0.01,
+    );
+    render_color_wheel_row(
+        ui,
+        "Gain",
+        &mut grade.wheels.gain,
+        COLOR_WHEEL_GAIN_MIN..=COLOR_WHEEL_GAIN_MAX,
+        0.01,
+    );
+    ui.label("HSL");
+    ui.add(
+        egui::Slider::new(&mut grade.hsl.hue_shift_deg, HSL_HUE_MIN_DEG..=HSL_HUE_MAX_DEG)
+            .suffix("°")
+            .text("Hue shift")
+            .clamping(egui::SliderClamping::Always),
+    );
+    ui.add(
+        egui::Slider::new(&mut grade.hsl.saturation, HSL_SATURATION_MIN..=HSL_SATURATION_MAX)
+            .text("Saturation")
+            .clamping(egui::SliderClamping::Always),
+    );
+    ui.add(
+        egui::Slider::new(&mut grade.hsl.lightness, HSL_LIGHTNESS_MIN..=HSL_LIGHTNESS_MAX)
+            .text("Lightness")
+            .clamping(egui::SliderClamping::Always),
+    );
+    ui.label("Curves");
+    ui.label(format!("Curves: {} points", grade.curves_points.len()));
+    ui.label(CURVE_POINT_EDITING_LABEL);
+    if ui.button("Reset curves").clicked() {
+        grade.curves_points = CURVE_IDENTITY_POINTS.to_vec();
+    }
+    if ui.button("Reset color grade").clicked() {
+        grade.reset();
+    }
+    grade.sanitize();
 }
 
 #[cfg(test)]
@@ -3039,6 +3781,87 @@ mod tests {
         assert_eq!(effects, EffectState::default());
     }
 
+    // --- combined scopes section -------------------------------------------
+
+    #[test]
+    fn scopes_section_render_smoke_with_synthetic_rgba() {
+        // The flat-pixel invariance the flat section relies on: the
+        // same 2x2 buffer as a 4x1 row counts identically, for both
+        // scopes (neither computation has per-row logic).
+        let rgba = hist_2x2_rgba();
+        assert_eq!(
+            histogram_from_rgba(&rgba, 4, 1),
+            histogram_from_rgba(&rgba, 2, 2)
+        );
+        assert_eq!(
+            vectorscope_from_rgba(&rgba, 4, 1, SCOPES_VECTORSCOPE_GRID),
+            vectorscope_from_rgba(&rgba, 2, 2, SCOPES_VECTORSCOPE_GRID)
+        );
+
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_scopes_section(ui, &rgba);
+                render_scopes_section_with_dimensions(ui, Some(&rgba), 2, 2);
+            });
+        });
+    }
+
+    #[test]
+    fn scopes_section_none_empty_and_short_buffers_render_placeholder() {
+        let ctx = egui::Context::default();
+        let mut effects = EffectState::default();
+        let mut wb = ColorPanelState::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                // Every unusable input takes the placeholder path
+                // (painting nothing stale) and must not panic.
+                render_scopes_section(ui, &[]);
+                render_scopes_section(ui, &[1, 2, 3]);
+                render_scopes_section_with_dimensions(ui, None, 0, 0);
+                render_scopes_section_with_dimensions(ui, Some(&[]), 2, 2);
+                render_scopes_section_with_dimensions(ui, Some(&[1, 2, 3]), 2, 2);
+                render_color_panel_with_scopes(ui, &mut effects, &mut wb, None);
+                render_color_panel_with_scopes_and_dimensions(
+                    ui, &mut effects, &mut wb, None, 0, 0,
+                );
+            });
+        });
+        // Placeholder rendering alone mutates no panel state.
+        assert_eq!(effects, EffectState::default());
+        assert_eq!(wb, ColorPanelState::default());
+        assert_eq!(SCOPES_VECTORSCOPE_GRID, 64);
+        assert_eq!(SCOPES_UNAVAILABLE_LABEL, "Scopes available during preview");
+    }
+
+    #[test]
+    fn scopes_wrappers_render_smoke_with_frame_leaves_state_unchanged() {
+        let ctx = egui::Context::default();
+        let rgba = hist_2x2_rgba();
+        let mut effects = EffectState::default();
+        let mut wb = ColorPanelState::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_color_panel_with_scopes(
+                    ui,
+                    &mut effects,
+                    &mut wb,
+                    Some(&rgba),
+                );
+                render_color_panel_with_scopes_and_dimensions(
+                    ui,
+                    &mut effects,
+                    &mut wb,
+                    Some(&rgba),
+                    2,
+                    2,
+                );
+            });
+        });
+        assert_eq!(effects, EffectState::default());
+        assert_eq!(wb, ColorPanelState::default());
+    }
+
     // --- 3D LUT ------------------------------------------------------------
 
     /// Hand-built pink-tint size-2 LUT (red fastest): red is lifted by
@@ -3669,5 +4492,339 @@ LUT_3D_SIZE 2
                 assert_eq!(frame, source, "identity case {kelvin}/{tint} must be a no-op");
             }
         }
+    }
+
+    // --- partial colour grade: wheels / HSL / curves (T1668) -------------
+
+    #[test]
+    fn color_wheels_default_is_identity_and_sanitizes() {
+        let wheels = ColorWheels::default();
+        assert_eq!(wheels.lift, [0.0, 0.0, 0.0]);
+        assert_eq!(wheels.gamma, [1.0, 1.0, 1.0]);
+        assert_eq!(wheels.gain, [1.0, 1.0, 1.0]);
+        assert_eq!(ColorWheels::new(), wheels);
+        assert!(wheels.is_identity());
+
+        let mut wild = ColorWheels {
+            lift: [5.0, -5.0, f32::NAN],
+            gamma: [100.0, 0.0, f32::INFINITY],
+            gain: [5.0, -1.0, f32::NAN],
+        };
+        wild.sanitize();
+        assert_eq!(wild.lift, [1.0, -1.0, 0.0]);
+        assert_eq!(wild.gamma, [4.0, 0.25, 1.0]);
+        assert_eq!(wild.gain, [2.0, 0.0, 1.0]);
+        assert!(!wild.is_identity());
+    }
+
+    #[test]
+    fn wheels_filter_chain_identity_is_none() {
+        assert_eq!(wheels_filter_chain(&ColorWheels::default()), None);
+        // Non-finite fields sanitize to neutral, so still identity.
+        let non_finite = ColorWheels {
+            lift: [f32::NAN, f32::INFINITY, f32::NEG_INFINITY],
+            gamma: [f32::NAN, f32::NAN, f32::NAN],
+            gain: [f32::INFINITY, f32::NAN, f32::NEG_INFINITY],
+        };
+        assert_eq!(wheels_filter_chain(&non_finite), None);
+        // -0.0 lift is neutral too.
+        let negative_zero = ColorWheels { lift: [-0.0, 0.0, -0.0], ..ColorWheels::default() };
+        assert_eq!(wheels_filter_chain(&negative_zero), None);
+    }
+
+    #[test]
+    fn wheels_filter_chain_exact_hand_cases() {
+        // Lift only: shadows rs/gs/bs.
+        let lift_only = ColorWheels { lift: [0.1, 0.0, -0.2], ..ColorWheels::default() };
+        assert_eq!(
+            wheels_filter_chain(&lift_only).as_deref(),
+            Some("colorbalance=rs=0.1:bs=-0.2")
+        );
+        // Gain only: highlights offset gain - 1.
+        let gain_only = ColorWheels { gain: [1.5, 1.0, 0.5], ..ColorWheels::default() };
+        assert_eq!(
+            wheels_filter_chain(&gain_only).as_deref(),
+            Some("colorbalance=rh=0.5:bh=-0.5")
+        );
+        // Gamma only: mids offset 0.5^gamma - 0.5 (2 -> -0.25, 1 -> 0,
+        // 0.5 -> 0.2071).
+        let gamma_only = ColorWheels { gamma: [2.0, 1.0, 0.5], ..ColorWheels::default() };
+        assert_eq!(
+            wheels_filter_chain(&gamma_only).as_deref(),
+            Some("colorbalance=rm=-0.25:bm=0.2071")
+        );
+        // Combined: shadows, then mids, then highlights.
+        let combined = ColorWheels {
+            lift: [0.1, 0.0, -0.2],
+            gamma: [2.0, 1.0, 0.5],
+            gain: [1.5, 1.0, 0.5],
+        };
+        assert_eq!(
+            wheels_filter_chain(&combined).as_deref(),
+            Some("colorbalance=rs=0.1:bs=-0.2:rm=-0.25:bm=0.2071:rh=0.5:bh=-0.5")
+        );
+    }
+
+    #[test]
+    fn wheels_filter_chain_sanitizes_out_of_range_values() {
+        // Lift clamps to +-1, gamma clamps to 4 (mids 0.5^4 - 0.5 =
+        // -0.4375), gain clamps to 2 (highlight offset 1).
+        let wild = ColorWheels {
+            lift: [5.0, -5.0, 0.0],
+            gamma: [100.0, 1.0, 1.0],
+            gain: [5.0, 1.0, 1.0],
+        };
+        assert_eq!(
+            wheels_filter_chain(&wild).as_deref(),
+            Some("colorbalance=rs=1:gs=-1:rm=-0.4375:rh=1")
+        );
+        // The builder does not mutate its input.
+        assert_eq!(wild.lift, [5.0, -5.0, 0.0]);
+        assert_eq!(wild.gamma, [100.0, 1.0, 1.0]);
+        assert_eq!(wild.gain, [5.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn hsl_adjustment_default_is_identity_and_sanitizes() {
+        let adjustment = HslAdjustment::default();
+        assert_eq!(adjustment.hue_shift_deg, 0.0);
+        assert_eq!(adjustment.saturation, 0.0);
+        assert_eq!(adjustment.lightness, 0.0);
+        assert_eq!(HslAdjustment::new(), adjustment);
+        assert!(adjustment.is_identity());
+
+        let mut wild = HslAdjustment {
+            hue_shift_deg: 400.0,
+            saturation: 5.0,
+            lightness: -5.0,
+        };
+        wild.sanitize();
+        assert_eq!(wild.hue_shift_deg, 180.0);
+        assert_eq!(wild.saturation, 1.0);
+        assert_eq!(wild.lightness, -1.0);
+        assert!(!wild.is_identity());
+
+        let mut non_finite = HslAdjustment {
+            hue_shift_deg: f64::NAN,
+            saturation: f64::INFINITY,
+            lightness: f64::NEG_INFINITY,
+        };
+        non_finite.sanitize();
+        assert_eq!(non_finite, HslAdjustment::default());
+    }
+
+    #[test]
+    fn hsl_filter_chain_identity_is_none() {
+        assert_eq!(hsl_filter_chain(&HslAdjustment::default()), None);
+        let non_finite = HslAdjustment {
+            hue_shift_deg: f64::NAN,
+            saturation: f64::INFINITY,
+            lightness: f64::NAN,
+        };
+        assert_eq!(hsl_filter_chain(&non_finite), None);
+    }
+
+    #[test]
+    fn hsl_filter_chain_exact_hand_cases() {
+        // Hue only.
+        let hue_only = HslAdjustment { hue_shift_deg: 30.0, ..HslAdjustment::default() };
+        assert_eq!(hsl_filter_chain(&hue_only).as_deref(), Some("hue=h=30"));
+        // Saturation only: eq multiplier 1 + 0.25.
+        let saturation_only =
+            HslAdjustment { saturation: 0.25, ..HslAdjustment::default() };
+        assert_eq!(
+            hsl_filter_chain(&saturation_only).as_deref(),
+            Some("eq=saturation=1.25")
+        );
+        // Lightness only: eq brightness offset.
+        let lightness_only =
+            HslAdjustment { lightness: -0.1, ..HslAdjustment::default() };
+        assert_eq!(
+            hsl_filter_chain(&lightness_only).as_deref(),
+            Some("eq=brightness=-0.1")
+        );
+        // Combined ordering: hue first, then eq brightness, then
+        // eq saturation.
+        let combined = HslAdjustment {
+            hue_shift_deg: -45.0,
+            saturation: 0.5,
+            lightness: 0.1,
+        };
+        assert_eq!(
+            hsl_filter_chain(&combined).as_deref(),
+            Some("hue=h=-45,eq=brightness=0.1:saturation=1.5")
+        );
+        // Greyscale saturation offset -1 -> eq saturation 0.
+        let greyscale = HslAdjustment { saturation: -1.0, ..HslAdjustment::default() };
+        assert_eq!(
+            hsl_filter_chain(&greyscale).as_deref(),
+            Some("eq=saturation=0")
+        );
+    }
+
+    #[test]
+    fn hsl_filter_chain_sanitizes_out_of_range_values() {
+        let wild = HslAdjustment {
+            hue_shift_deg: 400.0,
+            saturation: 5.0,
+            lightness: -5.0,
+        };
+        assert_eq!(
+            hsl_filter_chain(&wild).as_deref(),
+            Some("hue=h=180,eq=brightness=-1:saturation=2")
+        );
+        // The builder does not mutate its input.
+        assert_eq!(wild.hue_shift_deg, 400.0);
+        assert_eq!(wild.saturation, 5.0);
+        assert_eq!(wild.lightness, -5.0);
+    }
+
+    #[test]
+    fn curves_filter_chain_identity_and_short_lists_are_none() {
+        assert_eq!(curves_filter_chain(&[]), None);
+        assert_eq!(curves_filter_chain(&[(0.5, 0.25)]), None);
+        assert_eq!(curves_filter_chain(&[(0.0, 0.0), (1.0, 1.0)]), None);
+        assert_eq!(
+            curves_filter_chain(&[(0.0, 0.0), (0.5, 0.5), (1.0, 1.0)]),
+            None
+        );
+        // Unsorted diagonal with forced endpoints is still identity.
+        assert_eq!(
+            curves_filter_chain(&[(1.0, 1.0), (0.25, 0.25), (0.0, 0.0)]),
+            None
+        );
+        // Two identical diagonal interior points: endpoints forced,
+        // still the identity line.
+        assert_eq!(curves_filter_chain(&[(0.2, 0.2), (0.8, 0.8)]), None);
+    }
+
+    #[test]
+    fn curves_filter_chain_exact_hand_case() {
+        assert_eq!(
+            curves_filter_chain(&[(0.0, 0.0), (0.5, 0.25), (1.0, 1.0)]).as_deref(),
+            Some("curves=r='0/0 0.5/0.25 1/1'")
+        );
+        assert_eq!(
+            curves_filter_chain(&[(0.0, 0.0), (0.25, 0.5), (0.5, 0.5), (1.0, 1.0)])
+                .as_deref(),
+            Some("curves=r='0/0 0.25/0.5 0.5/0.5 1/1'")
+        );
+    }
+
+    #[test]
+    fn curves_sanitize_sorts_clamps_forces_endpoints_and_dedupes() {
+        // Unsorted, out-of-range coordinates clamp; supplied
+        // endpoints (0, 0.9) / (1, 0.1) are replaced by (0, 0) /
+        // (1, 1).
+        let points = [(0.75, 1.5), (0.25, -0.5), (0.0, 0.9), (1.0, 0.1)];
+        assert_eq!(
+            sanitize_curve_points(&points),
+            vec![(0.0, 0.0), (0.25, 0.0), (0.75, 1.0), (1.0, 1.0)]
+        );
+        assert_eq!(
+            curves_filter_chain(&points).as_deref(),
+            Some("curves=r='0/0 0.25/0 0.75/1 1/1'")
+        );
+        // Missing endpoints are inserted.
+        assert_eq!(
+            sanitize_curve_points(&[(0.5, 0.25), (0.25, 0.5)]),
+            vec![(0.0, 0.0), (0.25, 0.5), (0.5, 0.25), (1.0, 1.0)]
+        );
+        // Duplicate x keeps the lowest y (sort by x then y).
+        assert_eq!(
+            curves_filter_chain(&[(0.0, 0.0), (0.5, 0.75), (0.5, 0.25), (1.0, 1.0)])
+                .as_deref(),
+            Some("curves=r='0/0 0.5/0.25 1/1'")
+        );
+        // Non-finite coordinates fall back to 0.
+        assert_eq!(
+            sanitize_curve_points(&[(f64::NAN, 0.5), (0.5, f64::INFINITY)]),
+            vec![(0.0, 0.0), (0.5, 0.0), (1.0, 1.0)]
+        );
+        // Fewer than two points: clamped/sorted, no forced endpoints.
+        assert_eq!(sanitize_curve_points(&[(2.0, -1.0)]), vec![(1.0, 0.0)]);
+        assert_eq!(sanitize_curve_points(&[]), Vec::<(f64, f64)>::new());
+        // The builder does not mutate its input slice.
+        assert_eq!(points, [(0.75, 1.5), (0.25, -0.5), (0.0, 0.9), (1.0, 0.1)]);
+    }
+
+    #[test]
+    fn color_grade_state_default_sanitize_reset_and_identity() {
+        let mut grade = ColorGradeState::default();
+        assert_eq!(grade.wheels, ColorWheels::default());
+        assert_eq!(grade.hsl, HslAdjustment::default());
+        assert_eq!(grade.curves_points, vec![(0.0, 0.0), (1.0, 1.0)]);
+        assert_eq!(ColorGradeState::new(), grade);
+        assert!(grade.is_identity());
+        assert_eq!(color_grade_filter_chain(&grade), None);
+
+        grade.wheels.lift = [5.0, 0.0, 0.0];
+        grade.hsl.hue_shift_deg = 400.0;
+        grade.curves_points = vec![(0.75, 1.5), (0.25, -0.5)];
+        grade.sanitize();
+        assert_eq!(grade.wheels.lift, [1.0, 0.0, 0.0]);
+        assert_eq!(grade.hsl.hue_shift_deg, 180.0);
+        assert_eq!(
+            grade.curves_points,
+            vec![(0.0, 0.0), (0.25, 0.0), (0.75, 1.0), (1.0, 1.0)]
+        );
+        assert!(!grade.is_identity());
+
+        grade.reset();
+        assert_eq!(grade, ColorGradeState::default());
+        assert!(grade.is_identity());
+    }
+
+    #[test]
+    fn color_grade_filter_chain_joins_wheels_hsl_curves_in_order() {
+        let grade = ColorGradeState {
+            wheels: ColorWheels { lift: [0.1, 0.0, 0.0], ..ColorWheels::default() },
+            hsl: HslAdjustment { hue_shift_deg: 30.0, ..HslAdjustment::default() },
+            curves_points: vec![(0.0, 0.0), (0.5, 0.25), (1.0, 1.0)],
+        };
+        assert_eq!(
+            color_grade_filter_chain(&grade).as_deref(),
+            Some("colorbalance=rs=0.1,hue=h=30,curves=r='0/0 0.5/0.25 1/1'")
+        );
+        // A grade with only a curves change emits only the curves part.
+        let curves_only = ColorGradeState {
+            curves_points: vec![(0.0, 0.0), (0.5, 0.25), (1.0, 1.0)],
+            ..ColorGradeState::default()
+        };
+        assert_eq!(
+            color_grade_filter_chain(&curves_only).as_deref(),
+            Some("curves=r='0/0 0.5/0.25 1/1'")
+        );
+        assert!(!curves_only.is_identity());
+    }
+
+    #[test]
+    fn color_grade_section_render_smoke_leaves_in_range_state_unchanged() {
+        let ctx = egui::Context::default();
+        let mut grade = ColorGradeState::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_color_grade_section(ui, &mut grade);
+            });
+        });
+        assert_eq!(grade, ColorGradeState::default());
+
+        // In-range custom state: rendering alone (no input events)
+        // leaves the wheels/HSL untouched and only sanitizes the
+        // curves list into canonical (sorted, forced-endpoint) form.
+        let mut custom = ColorGradeState {
+            wheels: ColorWheels { lift: [0.1, 0.0, 0.0], ..ColorWheels::default() },
+            hsl: HslAdjustment { hue_shift_deg: 10.0, ..HslAdjustment::default() },
+            curves_points: vec![(1.0, 1.0), (0.5, 0.25), (0.0, 0.0)],
+        };
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_color_grade_section(ui, &mut custom);
+            });
+        });
+        assert_eq!(custom.wheels.lift, [0.1, 0.0, 0.0]);
+        assert_eq!(custom.hsl.hue_shift_deg, 10.0);
+        assert_eq!(custom.curves_points, vec![(0.0, 0.0), (0.5, 0.25), (1.0, 1.0)]);
+        assert_eq!(CURVE_POINT_EDITING_LABEL, "Curve point editing coming soon");
     }
 }

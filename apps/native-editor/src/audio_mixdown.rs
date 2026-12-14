@@ -32,7 +32,12 @@
 //! [`mixdown_clips_from_project_with_master_override`] substitutes a
 //! caller-supplied master gain (preview: unity, applied live instead),
 //! and [`mixdown_plan_hash`] fingerprints an extracted plan for
-//! preview render dedupe.
+//! preview render dedupe. Per-track stem extraction
+//! ([`mixdown_clips_for_track`] / [`stem_clips_by_track`], Migration
+//! 3.10.6 PARTIAL) isolates one timeline track at a time, and the
+//! Broadcast Wave helpers ([`bwf_bext_chunk`] /
+//! [`insert_bext_into_wav`]) build and splice the EBU `bext` chunk
+//! into a finished WAV.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -988,6 +993,90 @@ pub fn mixdown_clips_from_project(
     mixdown_clips_from_project_with_skipped(project, media_paths).0
 }
 
+// --- Per-track stem extraction (Migration 3.10.6, PARTIAL) -------------------
+//
+// `mixdown_clips_from_project_with_skipped` flattens every audible
+// track into one clip list, losing which track each clip came from.
+// A stem is one track's own mixdown, so the helpers below recover the
+// track identity by re-running the same extractor on a project clone
+// filtered to a single track. Both delegate to the shared extractor
+// impl with master override `None` (the baked master gain), exactly
+// like `mixdown_clips_from_project_with_skipped`.
+
+/// Extract [`MixdownClip`]s for the single timeline track at
+/// `track_index`, returning the clips and the skipped count with the
+/// same semantics as [`mixdown_clips_from_project_with_skipped`]
+/// (resolver misses / unusable durations on that track).
+///
+/// The extraction runs on a clone of `project` whose timeline holds
+/// only that track, delegated to the shared extractor impl with
+/// master override `None`. Consequences of the single-track clone,
+/// deliberate for stem isolation (cf. web `isolateTrackStem`):
+///
+/// - Hidden/muted tracks still yield no clips (and no skips): a
+///   single hidden/muted track is still hidden/muted.
+/// - Another track's `solo` no longer suppresses this track: with
+///   only this track present, `any_solo` cannot suppress it. A stem
+///   therefore renders the track's own audible clips even where the
+///   full mix would solo it out.
+/// - Gain/pan/fade/speed/source mapping, capability, and the
+///   skipped-count rules are otherwise identical to the flat
+///   extractor, baked master gain included (`None` override).
+///
+/// An out-of-range `track_index` yields `(vec![], 0)`. Pure: clones
+/// the project in memory, calls the resolver, touches no I/O.
+pub fn mixdown_clips_for_track(
+    project: &model::Project,
+    track_index: usize,
+    media_paths: &dyn Fn(&str) -> Option<PathBuf>,
+) -> (Vec<MixdownClip>, usize) {
+    let Some(track) = project.timeline.tracks.get(track_index) else {
+        return (Vec::new(), 0);
+    };
+    let mut filtered = project.clone();
+    filtered.timeline.tracks = vec![track.clone()];
+    mixdown_clips_from_project_with_skipped_impl(&filtered, media_paths, None)
+}
+
+/// Group extracted clips by track for stem mixdowns: one
+/// `(track_id, clips)` entry per timeline track that yields at
+/// least one clip, in timeline order, where `track_id` is the
+/// track's `id` verbatim and `clips` is that track's stem (see
+/// [`mixdown_clips_for_track`] for the single-track semantics,
+/// including solo isolation). Feed each entry's clips to
+/// [`build_timeline_mixdown_args`] to render that stem.
+///
+/// Tracks yielding no clips are omitted: empty tracks, hidden or
+/// muted tracks, tracks whose clips are all incapable, and tracks
+/// whose candidate clips were all skipped (resolver miss / unusable
+/// duration). Every returned stem therefore has at least one clip
+/// (the builder still validates the clip fields). The skipped count
+/// is not reported here; use [`mixdown_clips_for_track`] per track
+/// index when it is needed. Pure: clones the project in memory,
+/// calls the resolver, touches no I/O.
+pub fn stem_clips_by_track(
+    project: &model::Project,
+    media_paths: &dyn Fn(&str) -> Option<PathBuf>,
+) -> Vec<(String, Vec<MixdownClip>)> {
+    // Same single-track filtered-clone delegation as
+    // `mixdown_clips_for_track`, reusing one clone buffer instead of
+    // cloning the whole project per track.
+    let mut filtered = project.clone();
+    let mut stems: Vec<(String, Vec<MixdownClip>)> = Vec::new();
+    for track in &project.timeline.tracks {
+        filtered.timeline.tracks = vec![track.clone()];
+        let (clips, _skipped) = mixdown_clips_from_project_with_skipped_impl(
+            &filtered,
+            media_paths,
+            None,
+        );
+        if !clips.is_empty() {
+            stems.push((track.id.clone(), clips));
+        }
+    }
+    stems
+}
+
 /// FNV-1a 64 offset basis (fixed forever, so hashes are stable).
 const FNV1A64_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
 /// FNV-1a 64 prime (fixed forever, so hashes are stable).
@@ -1071,6 +1160,248 @@ pub fn mixdown_plan_hash(clips: &[MixdownClip]) -> u64 {
         hash = fnv1a64_update(hash, &clip.fade_out_sec.to_bits().to_le_bytes());
     }
     hash
+}
+
+// --- Broadcast Wave (BWF) `bext` chunk (Migration 3.10.6, PARTIAL) -----------
+//
+// EBU Tech 3285 `bext` payload layout (the fixed Broadcast Extension
+// chunk; the RIFF chunk header `bext` + u32 size + pad byte is added
+// by [`insert_bext_into_wav`], not by [`bwf_bext_chunk`]):
+//
+// | offset | size | field |
+// |-------:|-----:|-------|
+// |      0 |  256 | Description (text) |
+// |    256 |   32 | Originator (text) |
+// |    288 |   32 | OriginatorReference (text; zero here, no parameter) |
+// |    320 |   10 | OriginationDate (text, `yyyy-mm-dd`) |
+// |    330 |    8 | OriginationTime (text; zero here, no parameter) |
+// |    338 |    8 | TimeReference (u64 little-endian) |
+// |    346 |    2 | Version (u16 little-endian, `2`) |
+// |    348 |   64 | UMID (zero) |
+// |    412 |   10 | EBU R128 loudness area (zero; begins with the |
+// |            |    | i32 LoudnessValue at 412) |
+// |    422 |  180 | Reserved (zero) |
+// |    602 |    * | CodingHistory (empty here: no trailing bytes) |
+//
+// Total fixed size is therefore 602 bytes. Version `2` marks the
+// R128 loudness fields that follow the UMID. Text fields are
+// NUL-padded to their width; see [`bwf_bext_chunk`].
+
+/// Fixed payload size of a `bext` chunk with empty CodingHistory.
+const BWF_BEXT_FIXED_SIZE: usize = 602;
+/// Byte offset of the `bext` Description field.
+const BEXT_DESCRIPTION_OFFSET: usize = 0;
+/// Byte offset of the `bext` Originator field.
+const BEXT_ORIGINATOR_OFFSET: usize = 256;
+/// Byte offset of the `bext` OriginationDate field.
+const BEXT_ORIGINATION_DATE_OFFSET: usize = 320;
+/// Byte offset of the `bext` TimeReference field.
+const BEXT_TIME_REFERENCE_OFFSET: usize = 338;
+/// Byte offset of the `bext` Version field.
+const BEXT_VERSION_OFFSET: usize = 346;
+
+/// Copy `text` into the fixed-width `bext` field at `offset`,
+/// NUL-padded to `width`: the field in `chunk` is already zeroed, so
+/// only the text bytes are written. Copying stops at the first NUL
+/// character (an embedded NUL would terminate the field for
+/// readers) and at the last whole character that fits `width`
+/// (a multi-byte UTF-8 character is never split).
+fn bwf_copy_text_field(chunk: &mut [u8], offset: usize, width: usize, text: &str) {
+    let field = &mut chunk[offset..offset + width];
+    let mut written = 0usize;
+    for ch in text.chars() {
+        if ch == '\0' {
+            break;
+        }
+        let mut encoded = [0u8; 4];
+        let bytes = ch.encode_utf8(&mut encoded).as_bytes();
+        if written + bytes.len() > width {
+            break;
+        }
+        field[written..written + bytes.len()].copy_from_slice(bytes);
+        written += bytes.len();
+    }
+}
+
+/// Build a Broadcast Wave `bext` chunk *payload* (602 bytes, no RIFF
+/// chunk header or pad byte; [`insert_bext_into_wav`] adds those)
+/// per the EBU Tech 3285 layout table at the top of this section,
+/// with an empty CodingHistory.
+///
+/// - `description` → Description at offset 0 (256 bytes),
+///   `originator` → Originator at 256 (32 bytes), and
+///   `origination_date` → OriginationDate at 320 (10 bytes; the
+///   caller supplies `yyyy-mm-dd` — the format is not validated).
+///   There is no OriginationTime or OriginatorReference parameter:
+///   those fields (330..338 and 288..320) stay NUL-filled.
+/// - `time_reference` → TimeReference at 338 as `u64` little-endian
+///   (the sample count since midnight, as a single 64-bit value —
+///   byte-identical to the low/high `u32` pair readers split it into).
+/// - Version at 346 is the `u16` little-endian value `2`; the UMID
+///   (348..412), the R128 loudness area (412..422, beginning with the
+///   i32 LoudnessValue) and the Reserved field (422..602) are zero.
+///
+/// Text is sanitized per [`bwf_copy_text_field`]: truncated to the
+/// field width on a character boundary, stopped at an embedded NUL,
+/// and NUL-padded. Pure and total: never fails and always returns
+/// exactly [`BWF_BEXT_FIXED_SIZE`] bytes.
+pub fn bwf_bext_chunk(
+    description: &str,
+    originator: &str,
+    origination_date: &str,
+    time_reference: u64,
+) -> Vec<u8> {
+    let mut chunk = vec![0u8; BWF_BEXT_FIXED_SIZE];
+    bwf_copy_text_field(&mut chunk, BEXT_DESCRIPTION_OFFSET, 256, description);
+    bwf_copy_text_field(&mut chunk, BEXT_ORIGINATOR_OFFSET, 32, originator);
+    // OriginatorReference (288..320) and OriginationTime (330..338)
+    // have no parameters in this PARTIAL shape and stay zero.
+    bwf_copy_text_field(&mut chunk, BEXT_ORIGINATION_DATE_OFFSET, 10, origination_date);
+    chunk[BEXT_TIME_REFERENCE_OFFSET..BEXT_TIME_REFERENCE_OFFSET + 8]
+        .copy_from_slice(&time_reference.to_le_bytes());
+    chunk[BEXT_VERSION_OFFSET..BEXT_VERSION_OFFSET + 2].copy_from_slice(&2u16.to_le_bytes());
+    // UMID (348..412), R128 loudness area (412..422) and Reserved
+    // (422..602) stay zero; CodingHistory is empty, so nothing
+    // follows the fixed 602 bytes.
+    chunk
+}
+
+/// Splice `bext` (a chunk payload, e.g. from [`bwf_bext_chunk`]) into
+/// a complete WAV held in memory, returning the new file bytes: the
+/// `bext` chunk (id + u32 length + payload + pad byte if the payload
+/// length is odd) is inserted immediately before the `data` chunk,
+/// every other byte is preserved verbatim, and the RIFF size field
+/// is increased by the inserted chunk's total length.
+///
+/// Parsing is a bounds-checked RIFF chunk walk over the standard
+/// layout this PARTIAL migration targets:
+///
+/// - The header must be `RIFF`/`WAVE` (RF64 is rejected) and the
+///   RIFF size must equal the file length minus 8, i.e. `wav_bytes`
+///   must be one complete file, not a prefix or a stream placeholder.
+/// - Every chunk header and declared payload (plus its pad byte)
+///   must fit inside the file; a truncated final chunk is malformed.
+/// - Exactly one `fmt ` chunk (payload at least 16 bytes) must
+///   precede exactly one `data` chunk, and no `bext` chunk may
+///   already be present (inserting a second one would leave readers
+///   with an ambiguous first match). Other well-formed chunks are
+///   preserved in place; `bext` still lands immediately before
+///   `data`, after `fmt ` in the standard layout.
+/// - If the grown RIFF size would exceed `u32::MAX` the result is
+///   rejected (that file needs RF64, out of scope here).
+///
+/// On any violation returns `Err("malformed WAV: …")` naming the
+/// problem; no partial output is produced. Pure: copies bytes only.
+pub fn insert_bext_into_wav(wav_bytes: &[u8], bext: &[u8]) -> Result<Vec<u8>, String> {
+    if wav_bytes.len() < 12 {
+        return Err("malformed WAV: shorter than the 12 byte RIFF header".to_string());
+    }
+    if &wav_bytes[0..4] != b"RIFF" {
+        return Err("malformed WAV: missing RIFF magic (RF64 is unsupported)".to_string());
+    }
+    if &wav_bytes[8..12] != b"WAVE" {
+        return Err("malformed WAV: missing WAVE magic".to_string());
+    }
+    let riff_size = u32::from_le_bytes([wav_bytes[4], wav_bytes[5], wav_bytes[6], wav_bytes[7]]);
+    let riff_size_usize = usize::try_from(riff_size)
+        .map_err(|_| "malformed WAV: RIFF size overflows usize".to_string())?;
+    if riff_size_usize.checked_add(8) != Some(wav_bytes.len()) {
+        return Err(format!(
+            "malformed WAV: RIFF size {riff_size} does not match {} byte file",
+            wav_bytes.len()
+        ));
+    }
+    if bext.len() > u32::MAX as usize {
+        return Err("malformed WAV: bext payload exceeds the u32 chunk size limit".to_string());
+    }
+    let inserted_len = bext
+        .len()
+        .checked_add(8)
+        .and_then(|len| len.checked_add(bext.len() % 2))
+        .ok_or_else(|| "malformed WAV: bext chunk length overflows usize".to_string())?;
+    let new_riff_size = u64::from(riff_size) + inserted_len as u64;
+    if new_riff_size > u64::from(u32::MAX) {
+        return Err(
+            "malformed WAV: inserting bext would exceed the 32 bit RIFF size (RF64 required)"
+                .to_string(),
+        );
+    }
+
+    let mut fmt_seen = false;
+    let mut data_offset: Option<usize> = None;
+    let mut offset = 12usize;
+    while offset < wav_bytes.len() {
+        if offset + 8 > wav_bytes.len() {
+            return Err(format!(
+                "malformed WAV: truncated chunk header at byte {offset}"
+            ));
+        }
+        let mut chunk_id = [0u8; 4];
+        chunk_id.copy_from_slice(&wav_bytes[offset..offset + 4]);
+        let chunk_size = u32::from_le_bytes([
+            wav_bytes[offset + 4],
+            wav_bytes[offset + 5],
+            wav_bytes[offset + 6],
+            wav_bytes[offset + 7],
+        ]);
+        let chunk_size_usize = usize::try_from(chunk_size)
+            .map_err(|_| "malformed WAV: chunk size overflows usize".to_string())?;
+        let payload_end = (offset + 8)
+            .checked_add(chunk_size_usize)
+            .ok_or_else(|| "malformed WAV: chunk size overflows usize".to_string())?;
+        if payload_end > wav_bytes.len() {
+            return Err(format!(
+                "malformed WAV: chunk '{}' at byte {offset} declares {chunk_size} payload \
+                 bytes beyond the {} byte file",
+                String::from_utf8_lossy(&chunk_id),
+                wav_bytes.len()
+            ));
+        }
+        if chunk_id == *b"fmt " {
+            if fmt_seen {
+                return Err("malformed WAV: duplicate fmt chunk".to_string());
+            }
+            if chunk_size_usize < 16 {
+                return Err(format!(
+                    "malformed WAV: fmt chunk payload is {chunk_size} bytes, expected at least 16"
+                ));
+            }
+            fmt_seen = true;
+        } else if chunk_id == *b"data" {
+            if data_offset.is_some() {
+                return Err("malformed WAV: duplicate data chunk".to_string());
+            }
+            if !fmt_seen {
+                return Err("malformed WAV: data chunk before fmt chunk".to_string());
+            }
+            data_offset = Some(offset);
+        } else if chunk_id == *b"bext" {
+            return Err("malformed WAV: already contains a bext chunk".to_string());
+        }
+        // Advance past the payload and its pad byte. A final
+        // odd-sized chunk whose pad byte is the last RIFF byte is
+        // still well-formed: `offset` then lands one past the end
+        // and the loop simply ends. (The RIFF size check above has
+        // already pinned the file length, so a missing pad byte
+        // inside the file cannot occur here.)
+        offset = payload_end + (chunk_size_usize % 2);
+    }
+    if !fmt_seen {
+        return Err("malformed WAV: missing fmt chunk".to_string());
+    }
+    let data_offset = data_offset.ok_or_else(|| "malformed WAV: missing data chunk".to_string())?;
+
+    let mut out = Vec::with_capacity(wav_bytes.len() + inserted_len);
+    out.extend_from_slice(&wav_bytes[..data_offset]);
+    out.extend_from_slice(b"bext");
+    out.extend_from_slice(&(bext.len() as u32).to_le_bytes());
+    out.extend_from_slice(bext);
+    if bext.len() % 2 == 1 {
+        out.push(0);
+    }
+    out.extend_from_slice(&wav_bytes[data_offset..]);
+    out[4..8].copy_from_slice(&(new_riff_size as u32).to_le_bytes());
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -2360,6 +2691,307 @@ mod tests {
         .expect_err("pre-set cancellation must be rejected before spawn");
         assert_eq!(err, crate::export::STAGE_CANCELLED_ERROR);
         assert!(!output_wav.exists(), "cancelled stage must not create output");
+    }
+
+    // --- per-track stems (Migration 3.10.6, PARTIAL) -------------------------
+
+    #[test]
+    fn stem_clips_by_track_groups_counts_and_omits_empty_tracks() {
+        // t1: two resolvable clips; t-missing: one resolver miss;
+        // t-empty: no clips; t-muted: muted; t5: one clip.
+        let mut muted = fx_one_clip_track("t-muted");
+        muted["muted"] = serde_json::json!(true);
+        let project = fx_project(
+            vec![
+                fx_track(
+                    "t1",
+                    vec![fx_clip("c1", "m-a", "t1"), fx_clip("c2", "m-b", "t1")],
+                ),
+                fx_track("t-missing", vec![fx_clip("cm", "missing", "t-missing")]),
+                fx_track("t-empty", vec![]),
+                muted,
+                fx_one_clip_track("t5"),
+            ],
+            vec![],
+            None,
+        );
+        let resolver = |media_id: &str| {
+            if media_id == "missing" {
+                None
+            } else {
+                Some(PathBuf::from(format!("media/{media_id}.wav")))
+            }
+        };
+
+        // Per-track extraction: clips and skipped counts per index.
+        let (clips, skipped) = mixdown_clips_for_track(&project, 0, &resolver);
+        assert_eq!(skipped, 0);
+        assert_eq!(
+            fx_sources(&clips),
+            [PathBuf::from("media/m-a.wav"), PathBuf::from("media/m-b.wav")]
+        );
+        let (clips, skipped) = mixdown_clips_for_track(&project, 1, &resolver);
+        assert!(clips.is_empty());
+        assert_eq!(skipped, 1, "resolver miss on an audible track is skipped");
+        for index in [2usize, 3] {
+            let (clips, skipped) = mixdown_clips_for_track(&project, index, &resolver);
+            assert!(clips.is_empty(), "track index {index}");
+            assert_eq!(skipped, 0, "track index {index}: excluded, not skipped");
+        }
+        let (clips, skipped) = mixdown_clips_for_track(&project, 4, &resolver);
+        assert_eq!((clips.len(), skipped), (1, 0));
+        assert_eq!(
+            mixdown_clips_for_track(&project, 99, &resolver),
+            (Vec::new(), 0),
+            "out-of-range track index"
+        );
+
+        // Stem grouping: only tracks with clips, in timeline order,
+        // keyed by track id; every stem builds as a mixdown.
+        let stems = stem_clips_by_track(&project, &resolver);
+        let ids: Vec<&str> = stems.iter().map(|(id, _clips)| id.as_str()).collect();
+        assert_eq!(ids, ["t1", "t5"]);
+        let counts: Vec<usize> = stems.iter().map(|(_id, clips)| clips.len()).collect();
+        assert_eq!(counts, [2, 1]);
+        assert_eq!(
+            fx_sources(&stems[0].1),
+            [PathBuf::from("media/m-a.wav"), PathBuf::from("media/m-b.wav")]
+        );
+        assert_eq!(fx_sources(&stems[1].1), [PathBuf::from("media/m-t5.wav")]);
+        for (id, clips) in &stems {
+            assert!(
+                build_timeline_mixdown_args(clips, Path::new("stem.wav")).is_ok(),
+                "stem {id} must build"
+            );
+        }
+
+        // No tracks at all: no stems.
+        let empty = fx_project(vec![], vec![], None);
+        assert!(stem_clips_by_track(&empty, &resolver).is_empty());
+        assert_eq!(mixdown_clips_for_track(&empty, 0, &resolver), (Vec::new(), 0));
+    }
+
+    #[test]
+    fn stem_extraction_isolates_track_from_other_tracks_solo() {
+        let mut soloed = fx_one_clip_track("t-solo");
+        soloed["solo"] = serde_json::json!(true);
+        let project = fx_project(vec![soloed, fx_one_clip_track("t-plain")], vec![], None);
+        let resolver = |media_id: &str| Some(PathBuf::from(format!("media/{media_id}.wav")));
+
+        // The full mix solos the plain track out...
+        let (full, _) = mixdown_clips_from_project_with_skipped(&project, &resolver);
+        assert_eq!(fx_sources(&full), [PathBuf::from("media/m-t-solo.wav")]);
+        // ...but stem isolation renders each track on its own.
+        let stems = stem_clips_by_track(&project, &resolver);
+        let ids: Vec<&str> = stems.iter().map(|(id, _clips)| id.as_str()).collect();
+        assert_eq!(ids, ["t-solo", "t-plain"]);
+        assert!(stems.iter().all(|(_id, clips)| clips.len() == 1));
+        assert_eq!(mixdown_clips_for_track(&project, 1, &resolver).0.len(), 1);
+    }
+
+    // --- BWF bext chunk + insertion (Migration 3.10.6, PARTIAL)--------------
+
+    #[test]
+    fn bwf_bext_chunk_exact_layout_golden() {
+        let bext = bwf_bext_chunk("Test desc", "OpenReel", "2026-12-14", 0x0102_0304_0506_0708);
+        assert_eq!(bext.len(), 602);
+        // Independently built expected bytes at the EBU offsets:
+        // every byte outside the copied fields must be zero.
+        let mut expected = vec![0u8; 602];
+        expected[0..9].copy_from_slice(b"Test desc");
+        expected[256..264].copy_from_slice(b"OpenReel");
+        expected[320..330].copy_from_slice(b"2026-12-14");
+        expected[338..346].copy_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes());
+        expected[346..348].copy_from_slice(&2u16.to_le_bytes());
+        assert_eq!(bext, expected);
+        // Named zero regions (already covered by the equality):
+        // OriginatorReference, OriginationTime, UMID, R128 loudness
+        // area and Reserved.
+        for (start, end) in [(288, 320), (330, 338), (348, 412), (412, 422), (422, 602)] {
+            assert!(
+                bext[start..end].iter().all(|byte| *byte == 0),
+                "bytes {start}..{end} must be zero"
+            );
+        }
+        assert_eq!(
+            bext[338..346].to_vec(),
+            0x0102_0304_0506_0708u64.to_le_bytes().to_vec()
+        );
+        assert_eq!(bext[346..348].to_vec(), 2u16.to_le_bytes().to_vec());
+    }
+
+    #[test]
+    fn bwf_bext_chunk_truncates_pads_and_stops_at_nul() {
+        let bext = bwf_bext_chunk(&"d".repeat(300), &"o".repeat(40), "2026-12-14T99:99", 7);
+        assert_eq!(bext.len(), 602);
+        assert_eq!(bext[0..256].to_vec(), vec![b'd'; 256]);
+        assert_eq!(bext[256..288].to_vec(), vec![b'o'; 32]);
+        assert_eq!(&bext[320..330], &b"2026-12-14"[..]);
+        assert_eq!(bext[338..346].to_vec(), 7u64.to_le_bytes().to_vec());
+
+        // Short strings are NUL-padded to the field width.
+        let short = bwf_bext_chunk("hi", "me", "2026-01-02", 0);
+        assert_eq!(short[2], 0);
+        assert_eq!(short[256 + 2], 0);
+        assert_eq!(short[320 + 10], 0);
+
+        // An embedded NUL terminates the copied text.
+        let with_nul = format!("ab{}cd", 0u8 as char);
+        let bext = bwf_bext_chunk(&with_nul, "", "", 0);
+        assert_eq!(&bext[0..2], b"ab");
+        assert_eq!(bext[2], 0);
+        assert_eq!(bext[3], 0, "text after the NUL must not be copied");
+    }
+
+    fn fx_riff_chunk(id: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut chunk: Vec<u8> = Vec::new();
+        chunk.extend_from_slice(id);
+        chunk.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        chunk.extend_from_slice(payload);
+        if payload.len() % 2 == 1 {
+            chunk.push(0);
+        }
+        chunk
+    }
+
+    fn fx_wav(chunks: &[Vec<u8>]) -> Vec<u8> {
+        let body_len: usize = chunks.iter().map(Vec::len).sum();
+        let mut wav: Vec<u8> = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&((body_len + 4) as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        for chunk in chunks {
+            wav.extend_from_slice(chunk);
+        }
+        wav
+    }
+
+    fn fx_fmt_payload() -> Vec<u8> {
+        let mut payload = vec![0u8; 16];
+        payload[0..2].copy_from_slice(&1u16.to_le_bytes());
+        payload[2..4].copy_from_slice(&2u16.to_le_bytes());
+        payload[4..8].copy_from_slice(&48_000u32.to_le_bytes());
+        payload[8..12].copy_from_slice(&(48_000u32 * 4).to_le_bytes());
+        payload[12..14].copy_from_slice(&4u16.to_le_bytes());
+        payload[14..16].copy_from_slice(&16u16.to_le_bytes());
+        payload
+    }
+
+    /// `(id, chunk offset, declared payload size)` per top-level chunk.
+    fn fx_wav_chunks(wav: &[u8]) -> Vec<([u8; 4], usize, usize)> {
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        let mut chunks = Vec::new();
+        let mut offset = 12usize;
+        while offset + 8 <= wav.len() {
+            let mut id = [0u8; 4];
+            id.copy_from_slice(&wav[offset..offset + 4]);
+            let size = u32::from_le_bytes([
+                wav[offset + 4],
+                wav[offset + 5],
+                wav[offset + 6],
+                wav[offset + 7],
+            ]) as usize;
+            chunks.push((id, offset, size));
+            offset += 8 + size + (size % 2);
+        }
+        chunks
+    }
+
+    fn fx_riff_size(wav: &[u8]) -> u32 {
+        u32::from_le_bytes([wav[4], wav[5], wav[6], wav[7]])
+    }
+
+    #[test]
+    fn insert_bext_into_wav_roundtrip_places_bext_before_data() {
+        let fmt_payload = fx_fmt_payload();
+        let data_payload = vec![1u8, 2, 3, 4];
+        let wav = fx_wav(&[
+            fx_riff_chunk(b"fmt ", &fmt_payload),
+            fx_riff_chunk(b"data", &data_payload),
+        ]);
+        assert_eq!(
+            fx_wav_chunks(&wav),
+            vec![(*b"fmt ", 12, 16), (*b"data", 36, 4)]
+        );
+        let original_riff_size = fx_riff_size(&wav);
+
+        // The real 602 byte bext payload lands right before data;
+        // fmt/data payloads and the RIFF size stay consistent.
+        let bext = bwf_bext_chunk("Test desc", "OpenReel", "2026-12-14", 12_345);
+        let out = insert_bext_into_wav(&wav, &bext).expect("insert bext");
+        assert_eq!(
+            fx_wav_chunks(&out),
+            vec![(*b"fmt ", 12, 16), (*b"bext", 36, 602), (*b"data", 646, 4)]
+        );
+        assert_eq!(fx_riff_size(&out), original_riff_size + 610);
+        assert_eq!(fx_riff_size(&out) as usize + 8, out.len());
+        assert_eq!(out[20..36].to_vec(), fmt_payload);
+        assert_eq!(out[44..44 + 602].to_vec(), bext);
+        assert_eq!(out[654..658].to_vec(), data_payload);
+
+        // An odd-length payload gets a pad byte and the following
+        // data chunk shifts by header + payload + pad.
+        let out = insert_bext_into_wav(&wav, b"abc").expect("insert odd bext");
+        assert_eq!(
+            fx_wav_chunks(&out),
+            vec![(*b"fmt ", 12, 16), (*b"bext", 36, 3), (*b"data", 48, 4)]
+        );
+        assert_eq!(fx_riff_size(&out), original_riff_size + 12);
+        assert_eq!(out.len(), wav.len() + 12);
+        assert_eq!(out[47], 0, "pad byte after odd bext payload");
+        assert_eq!(out[56..60].to_vec(), data_payload);
+    }
+
+    #[test]
+    fn insert_bext_into_wav_rejects_malformed_wavs() {
+        let fmt = fx_riff_chunk(b"fmt ", &fx_fmt_payload());
+        let data = fx_riff_chunk(b"data", &[1u8, 2, 3, 4]);
+        let valid = fx_wav(&[fmt.clone(), data.clone()]);
+        let bext = bwf_bext_chunk("d", "o", "2026-01-01", 0);
+
+        let mut bad_riff = valid.clone();
+        bad_riff[0] = b'X';
+        let mut bad_wave = valid.clone();
+        bad_wave[8] = b'X';
+        let mut bad_riff_size = valid.clone();
+        let mut riff_size = fx_riff_size(&bad_riff_size);
+        riff_size += 2;
+        bad_riff_size[4..8].copy_from_slice(&riff_size.to_le_bytes());
+        let mut truncated_data = data.clone();
+        truncated_data.truncate(truncated_data.len() - 2);
+        let with_bext = insert_bext_into_wav(&valid, &bext).expect("valid insert");
+
+        let cases: Vec<(&str, Vec<u8>, &str)> = vec![
+            ("empty", Vec::new(), "shorter"),
+            ("short header", b"RIFF".to_vec(), "shorter"),
+            ("bad RIFF magic", bad_riff, "RIFF"),
+            ("bad WAVE magic", bad_wave, "WAVE"),
+            ("riff size mismatch", bad_riff_size, "RIFF size"),
+            ("missing data", fx_wav(&[fmt.clone()]), "missing data"),
+            (
+                "data before fmt",
+                fx_wav(&[data.clone(), fmt.clone()]),
+                "before fmt",
+            ),
+            (
+                "short fmt",
+                fx_wav(&[fx_riff_chunk(b"fmt ", &[1u8, 0, 2, 0]), data.clone()]),
+                "fmt",
+            ),
+            (
+                "truncated data",
+                fx_wav(&[fmt.clone(), truncated_data]),
+                "beyond",
+            ),
+            ("existing bext", with_bext, "bext"),
+        ];
+        for (name, wav, needle) in cases {
+            let err = insert_bext_into_wav(&wav, &bext)
+                .expect_err(&format!("case {name} must be rejected"));
+            assert!(err.starts_with("malformed WAV:"), "case {name}: {err}");
+            assert!(err.contains(needle), "case {name}: {err}");
+        }
     }
 
     #[test]

@@ -59,6 +59,17 @@
 //! fields cross this boundary: `id`/`duration`/`comment`/… are neither
 //! emitted nor read here (imported views get `id = ""`), even though a
 //! fresh-marker [`MarkerView::to_model`] preserves `id`.
+//!
+//! Beat markers (migration 3.4.12 partial): the cadence list operated on
+//! below is the persistence type [`model::TimelineBeatMarker`] (aliased
+//! as [`BeatMarker`]; `Timeline.beat_markers` is
+//! `Option<Vec<TimelineBeatMarker>>`). That type has
+//! `time`/`strength`/`index`/`is_downbeat` — no `id` and no `label` —
+//! so beat operations mint no fresh id (there is no id field to mint
+//! one into; `crate::project_io::fresh_id` is not used for beats) and
+//! `index` carries the generated sequence identity instead. See
+//! [`add_beat_at`], [`remove_beat_at`], [`sort_beats`],
+//! [`beats_from_times`], and [`render_beat_markers_section`].
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -775,6 +786,238 @@ pub fn markers_between(markers: &[MarkerView], start_sec: f64, end_sec: f64) -> 
 }
 
 // ---------------------------------------------------------------------------
+// Beat markers: cadence list operations on `model::TimelineBeatMarker`
+// ---------------------------------------------------------------------------
+//
+// `Timeline.beat_markers` is `Option<Vec<TimelineBeatMarker>>`; these
+// operations work on a plain `Vec<BeatMarker>` and leave the `Option`
+// wrapping to the caller/integrator (which owns the project). The model
+// type (`model.rs`, `TimelineBeatMarker`) has no `id`/`label` fields —
+// only `time`/`strength`/`index`/`is_downbeat` (+ flattened `extra`) —
+// so no fresh id is minted for beats and the generated sequence
+// identity is `index` (see [`beats_from_times`] / [`add_beat_marker`]).
+
+/// Persistence-model beat marker: alias of [`model::TimelineBeatMarker`]
+/// (`time`/`strength`/`index`/`is_downbeat`, no `id`, no `label`). The
+/// alias exists so beat signatures read naturally next to the marker
+/// APIs; it is the exact model type, not a distinct view type.
+pub type BeatMarker = model::TimelineBeatMarker;
+
+/// Beat dedupe/remove tolerance in seconds: a proposed beat within this
+/// distance of an existing beat is the same beat (see [`add_beat_at`]),
+/// and [`remove_beat_at`] only removes a beat this close to its target.
+pub const BEAT_DEDUPE_EPSILON_SEC: f64 = 1e-3;
+
+/// Alias of [`BEAT_DEDUPE_EPSILON_SEC`] for the remove-by-time operation
+/// (same tolerance: dedupe and nearest-remove agree on "same beat").
+pub const BEAT_REMOVE_EPSILON_SEC: f64 = BEAT_DEDUPE_EPSILON_SEC;
+
+/// `strength` given to a manually added / builder-created beat with no
+/// analysis strength of its own. (Analysis-derived beats keep whatever
+/// strength the analysis produced; only new beats created here use it.)
+pub const DEFAULT_BEAT_STRENGTH: f64 = 1.0;
+
+/// Build one beat marker as stored by the beat operations: `extra` empty,
+/// non-finite `strength` falls back to [`DEFAULT_BEAT_STRENGTH`]. The
+/// caller is responsible for `time_sec` validation (see
+/// `valid_time_sec`) — this helper stores the time as given.
+fn beat_marker_with(
+    time_sec: f64,
+    strength: f64,
+    index: i64,
+    is_downbeat: bool,
+) -> BeatMarker {
+    BeatMarker {
+        time: time_sec,
+        strength: if strength.is_finite() {
+            strength
+        } else {
+            DEFAULT_BEAT_STRENGTH
+        },
+        index,
+        is_downbeat,
+        extra: BTreeMap::new(),
+    }
+}
+
+/// Next `index` for a manually added beat: one past the largest existing
+/// `index` (`0` for an empty list). Manual adds therefore never renumber
+/// existing beats — `index` is a creation ordinal here, not a sorted
+/// position (cf. [`beats_from_times`], whose fresh grid uses sorted
+/// positions). Saturates at `i64::MAX` rather than wrapping.
+fn next_beat_index(markers: &[BeatMarker]) -> i64 {
+    markers
+        .iter()
+        .map(|beat| beat.index)
+        .max()
+        .map(|max| max.saturating_add(1))
+        .unwrap_or(0)
+}
+
+/// Whether any beat is within `epsilon_sec` of `time_sec` (inclusive).
+/// Beats with a non-finite stored time never match.
+fn beat_within_eps(markers: &[BeatMarker], time_sec: f64, epsilon_sec: f64) -> bool {
+    markers
+        .iter()
+        .any(|beat| (beat.time - time_sec).abs() <= epsilon_sec)
+}
+
+/// Add a beat at `time_sec` with the given analysis fields, keeping the
+/// list sorted by time, and return `true`; return `false` (list
+/// completely unchanged — not even re-sorted) when the add is rejected:
+///
+/// - `time_sec` must pass `valid_time_sec` (finite, `>= 0.0`; `-0.0` is
+///   normalized to `0.0`), or
+/// - a beat already exists within [`BEAT_DEDUPE_EPSILON_SEC`] (1e-3 s):
+///   the duplicate is a **no-op**, not a replace — the existing beat's
+///   `time`/`strength`/`index`/`is_downbeat`/`extra` are preserved
+///   verbatim, so an add can never destroy analysis metadata.
+///
+/// On a successful add the new beat gets `index` = `next_beat_index`
+/// (max existing + 1, or `0` when empty; existing beats are never
+/// renumbered), the given `is_downbeat`, empty `extra`, and `strength`
+/// as given except that a non-finite strength falls back to
+/// [`DEFAULT_BEAT_STRENGTH`]. The list is sorted first (see
+/// [`sort_beats`]), so the result is sorted even if the input was not.
+///
+/// There is no `id` field on [`BeatMarker`] to mint (unlike markers);
+/// `index` is the generated identity. This is the full-field form of
+/// [`add_beat_at`].
+pub fn add_beat_marker(
+    markers: &mut Vec<BeatMarker>,
+    time_sec: f64,
+    strength: f64,
+    is_downbeat: bool,
+) -> bool {
+    let Some(time_sec) = valid_time_sec(time_sec) else {
+        return false;
+    };
+    if beat_within_eps(markers, time_sec, BEAT_DEDUPE_EPSILON_SEC) {
+        return false;
+    }
+    let marker = beat_marker_with(
+        time_sec,
+        strength,
+        next_beat_index(markers),
+        is_downbeat,
+    );
+    sort_beats(markers);
+    let index = markers
+        .iter()
+        .position(|existing| existing.time > time_sec)
+        .unwrap_or(markers.len());
+    markers.insert(index, marker);
+    true
+}
+
+/// Add a manual beat at `time_sec` (see [`add_beat_marker`] for the full
+/// validation/dedupe contract): strength [`DEFAULT_BEAT_STRENGTH`],
+/// not a downbeat (a manual tap carries no bar-position information).
+/// Returns `true` iff a beat was actually inserted.
+pub fn add_beat_at(markers: &mut Vec<BeatMarker>, time_sec: f64) -> bool {
+    add_beat_marker(markers, time_sec, DEFAULT_BEAT_STRENGTH, false)
+}
+
+/// Remove the beat nearest to `time_sec`, returning `true` iff one was
+/// removed. Only a beat within [`BEAT_REMOVE_EPSILON_SEC`] (1e-3 s,
+/// inclusive) of the target is eligible — this is a by-time removal, not
+/// a nearest-beat snap (cf. the web `getNearestBeat`, which returns the
+/// nearest beat at any distance). Ties go to the earliest beat in slice
+/// order. `time_sec` must pass `valid_time_sec`; invalid input, an
+/// empty list, or no beat within epsilon returns `false` with the list
+/// unchanged. Beats with non-finite stored times are never nearest.
+/// Remaining beats are not re-sorted or renumbered.
+pub fn remove_beat_at(markers: &mut Vec<BeatMarker>, time_sec: f64) -> bool {
+    let Some(time_sec) = valid_time_sec(time_sec) else {
+        return false;
+    };
+    let mut best: Option<(usize, f64)> = None;
+    for (idx, beat) in markers.iter().enumerate() {
+        let distance = (beat.time - time_sec).abs();
+        if distance.is_finite() && distance <= BEAT_REMOVE_EPSILON_SEC {
+            let improves = best.map_or(true, |(_, best_distance)| distance < best_distance);
+            if improves {
+                best = Some((idx, distance));
+            }
+        }
+    }
+    match best {
+        Some((idx, _)) => {
+            markers.remove(idx);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Remove the beat at `index`, returning `true` iff it was in bounds.
+/// This is the exact-removal form used by the panel's per-row Delete
+/// buttons (no epsilon ambiguity when two stored beats are close);
+/// remaining beats keep their order and `index` values.
+pub fn remove_beat_at_index(markers: &mut Vec<BeatMarker>, index: usize) -> bool {
+    if index < markers.len() {
+        markers.remove(index);
+        true
+    } else {
+        false
+    }
+}
+
+/// Sort beats by `time` ascending (stable for equal times; non-finite
+/// times compare equal and keep their relative order — the same rule as
+/// [`sort_markers`]). Only ordering changes: no beat's
+/// `strength`/`index`/`is_downbeat`/`extra` is touched.
+pub fn sort_beats(markers: &mut [BeatMarker]) {
+    markers.sort_by(|a, b| {
+        a.time.partial_cmp(&b.time).unwrap_or(Ordering::Equal)
+    });
+}
+
+/// Build a beat grid from raw detected/manual times: keep the times that
+/// pass `valid_time_sec` (finite, `>= 0.0`; `-0.0` normalized to `0.0`),
+/// sort ascending, and drop any time within [`BEAT_DEDUPE_EPSILON_SEC`]
+/// of the last kept time (earliest wins). Kept beats are then numbered
+/// `index` = `0, 1, 2, …` in sorted order with
+/// `is_downbeat = index % 4 == 0` (the web interval-grid convention:
+/// `generateBeatMarkersAtInterval` in `beat-sync-bridge.ts` marks every
+/// fourth beat a downbeat), strength [`DEFAULT_BEAT_STRENGTH`], and
+/// empty `extra`.
+///
+/// There is no `id` field on [`BeatMarker`] to mint into (verified
+/// against `model::TimelineBeatMarker`), so — unlike markers, which
+/// mint via `crate::project_io::fresh_id("marker")` at the persistence
+/// boundary — no id is generated here; `index` is the generated
+/// identity. Empty or all-invalid input yields an empty vec.
+pub fn beats_from_times(times: &[f64]) -> Vec<BeatMarker> {
+    let mut valid: Vec<f64> = times
+        .iter()
+        .filter_map(|&time_sec| valid_time_sec(time_sec))
+        .collect();
+    valid.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+    let mut kept: Vec<f64> = Vec::with_capacity(valid.len());
+    for time_sec in valid {
+        let duplicate = kept
+            .last()
+            .map_or(false, |&last| (time_sec - last).abs() <= BEAT_DEDUPE_EPSILON_SEC);
+        if !duplicate {
+            kept.push(time_sec);
+        }
+    }
+    kept.iter()
+        .enumerate()
+        .map(|(position, &time_sec)| {
+            let index = i64::try_from(position).unwrap_or(i64::MAX);
+            beat_marker_with(
+                time_sec,
+                DEFAULT_BEAT_STRENGTH,
+                index,
+                index % 4 == 0,
+            )
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
 // Panel state
 // ---------------------------------------------------------------------------
 
@@ -1109,6 +1352,72 @@ pub fn render_markers_panel(
     }
 
     seek_target
+}
+
+/// Render the beat-markers section (migration 3.4.12 partial): an
+/// "Add beat at playhead" button, then the sorted beat list (timecode +
+/// strength, with a `downbeat` suffix for downbeats) where each row has
+/// a "Delete" button removing that beat. Mirrors the
+/// [`render_markers_panel`] styling/structure.
+///
+/// The list is always shown (and kept) sorted by time via [`sort_beats`]
+/// (existing beats are never renumbered). The add button calls
+/// [`add_beat_at`] with `playhead_sec` as-is — there is no duration
+/// parameter here, so unlike the markers panel's add (clamped via
+/// [`clamp_time_sec`]) a negative/non-finite playhead or a playhead
+/// within [`BEAT_DEDUPE_EPSILON_SEC`] of an existing beat is a no-op.
+/// Row deletes remove by position ([`remove_beat_at_index`]) and stop
+/// the row iteration for that frame, as in [`render_markers_panel`].
+/// Returns nothing: rows are display-only (no seek target), so applying
+/// any playhead change is the caller's job. The integrator owns
+/// transport between this section and `Timeline.beat_markers` (the
+/// `Option<Vec<..>>` wrapping is theirs).
+pub fn render_beat_markers_section(
+    ui: &mut Ui,
+    markers: &mut Vec<BeatMarker>,
+    playhead_sec: f64,
+) {
+    // The list is always shown (and kept) sorted by time.
+    sort_beats(markers);
+
+    ui.heading("Beat markers");
+
+    if ui.button("Add beat at playhead").clicked() {
+        add_beat_at(markers, playhead_sec);
+    }
+
+    egui::ScrollArea::vertical()
+        .max_height(180.0)
+        .show(ui, |ui| {
+            if markers.is_empty() {
+                ui.label("No beat markers");
+            }
+            for idx in 0..markers.len() {
+                let text = {
+                    let beat = &markers[idx];
+                    let downbeat_suffix = if beat.is_downbeat { "  downbeat" } else { "" };
+                    format!(
+                        "{}  strength {:.2}{}",
+                        crate::preview::format_timecode(beat.time),
+                        beat.strength,
+                        downbeat_suffix
+                    )
+                };
+                let mut row_delete = false;
+                ui.horizontal(|ui| {
+                    ui.label(text);
+                    row_delete = ui
+                        .small_button("Delete")
+                        .on_hover_text("Delete this beat")
+                        .clicked();
+                });
+                if row_delete {
+                    // Indices after this row shift; stop iterating this frame.
+                    remove_beat_at_index(markers, idx);
+                    break;
+                }
+            }
+        });
 }
 
 #[cfg(test)]
@@ -2181,5 +2490,199 @@ mod tests {
             markers_from_json_with_report(r#"{"markers": []}"#),
             Ok((Vec::new(), 0))
         );
+    }
+
+    // -- beat markers (migration 3.4.12 partial) -----------------------------
+
+    fn beat(time: f64, strength: f64, index: i64, is_downbeat: bool) -> BeatMarker {
+        BeatMarker {
+            time,
+            strength,
+            index,
+            is_downbeat,
+            extra: Map::new(),
+        }
+    }
+
+    #[test]
+    fn beats_from_times_sorts_dedupes_numbers_and_marks_downbeats() {
+        let beats = beats_from_times(&[
+            2.0,
+            -0.0,
+            0.5,
+            f64::NAN,
+            -3.0,
+            1.0,
+            1.0005, // within 1e-3 of 1.0: deduped, earliest kept
+            0.5,    // exact duplicate
+            f64::INFINITY,
+            4.0,
+            8.0,
+            12.0,
+        ]);
+        let times: Vec<f64> = beats.iter().map(|b| b.time).collect();
+        assert_eq!(times, vec![0.0, 0.5, 1.0, 2.0, 4.0, 8.0, 12.0]);
+        assert!(!beats[0].time.is_sign_negative(), "-0.0 normalized");
+        let indices: Vec<i64> = beats.iter().map(|b| b.index).collect();
+        assert_eq!(indices, vec![0, 1, 2, 3, 4, 5, 6], "0-based sorted positions");
+        let downbeats: Vec<bool> = beats.iter().map(|b| b.is_downbeat).collect();
+        assert_eq!(
+            downbeats,
+            vec![true, false, false, false, true, false, false],
+            "web grid convention: index % 4 == 0"
+        );
+        assert!(
+            beats.iter().all(|b| b.strength == DEFAULT_BEAT_STRENGTH && b.extra.is_empty())
+        );
+
+        assert!(beats_from_times(&[]).is_empty());
+        assert!(beats_from_times(&[f64::NAN, -1.0, f64::INFINITY]).is_empty());
+    }
+
+    #[test]
+    fn add_beat_at_dedupes_within_eps_sorts_and_assigns_next_index() {
+        // Deliberately unsorted, with non-positional analysis indices.
+        let mut beats = vec![
+            beat(10.0, 0.5, 7, true),
+            beat(2.0, 0.75, 3, false),
+        ];
+        assert!(add_beat_at(&mut beats, 5.0));
+        let times: Vec<f64> = beats.iter().map(|b| b.time).collect();
+        assert_eq!(times, vec![2.0, 5.0, 10.0], "inserted keeping sorted order");
+        let added = &beats[1];
+        assert_eq!(added.index, 8, "max existing index (7) + 1; no renumbering");
+        assert_eq!(added.strength, DEFAULT_BEAT_STRENGTH);
+        assert!(!added.is_downbeat, "a manual tap is not a downbeat");
+        assert!(added.extra.is_empty());
+        assert_eq!(beats[0].index, 3, "existing indices untouched");
+        assert_eq!(beats[2].index, 7);
+
+        // Within 1e-3 of an existing beat: no-op false, existing beat
+        // (including its strength/index) preserved verbatim.
+        assert!(!add_beat_at(&mut beats, 5.0005), "0.0005 < eps: duplicate");
+        assert!(!add_beat_at(&mut beats, 2.0), "exact time: duplicate");
+        assert_eq!(beats.len(), 3);
+        assert_eq!(beats[1].time, 5.0);
+        assert_eq!(beats[1].index, 8);
+        assert_eq!(beats[1].strength, DEFAULT_BEAT_STRENGTH);
+
+        // Outside epsilon from every beat: inserted.
+        assert!(add_beat_at(&mut beats, 5.002), "0.002 > eps from 5.0");
+        assert_eq!(beats.len(), 4);
+        assert_eq!(beats[2].time, 5.002);
+        assert_eq!(beats[2].index, 9, "next index after the previous add");
+
+        // Invalid times are rejected unchanged.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+            assert!(!add_beat_at(&mut beats, bad), "{bad}");
+        }
+        assert_eq!(beats.len(), 4);
+
+        // Full-field form preserves caller strength/downbeat; a
+        // non-finite strength falls back to the default.
+        assert!(add_beat_marker(&mut beats, 20.0, 0.25, true));
+        let custom = beats.iter().find(|b| b.time == 20.0).expect("custom beat");
+        assert_eq!((custom.strength, custom.is_downbeat), (0.25, true));
+        assert!(add_beat_marker(&mut beats, 30.0, f64::NAN, false));
+        let fallback = beats.iter().find(|b| b.time == 30.0).expect("fallback beat");
+        assert_eq!(fallback.strength, DEFAULT_BEAT_STRENGTH);
+
+        // Empty list: first beat gets index 0; -0.0 normalizes to 0.0.
+        let mut fresh: Vec<BeatMarker> = Vec::new();
+        assert!(add_beat_at(&mut fresh, -0.0));
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].index, 0);
+        assert_eq!(fresh[0].time, 0.0);
+        assert!(!fresh[0].time.is_sign_negative());
+    }
+
+    #[test]
+    fn remove_beat_at_nearest_within_eps_ties_first_and_rejects_far() {
+        // Within epsilon: the beat at 2.0 is removed by a 2.0005 target.
+        let mut beats = vec![
+            beat(1.0, 1.0, 0, true),
+            beat(2.0, 1.0, 1, false),
+            beat(4.0, 1.0, 2, false),
+        ];
+        assert!(remove_beat_at(&mut beats, 2.0005));
+        let times: Vec<f64> = beats.iter().map(|b| b.time).collect();
+        assert_eq!(times, vec![1.0, 4.0]);
+
+        // Beyond epsilon from every beat: nothing removed.
+        assert!(!remove_beat_at(&mut beats, 2.5));
+        assert!(!remove_beat_at(&mut beats, 1.0011), "0.0011 > eps from 1.0");
+        assert_eq!(beats.len(), 2);
+
+        // Nearest wins when two beats are both within epsilon.
+        let mut beats = vec![beat(1.0, 1.0, 0, false), beat(1.0008, 1.0, 1, false)];
+        assert!(remove_beat_at(&mut beats, 1.0003));
+        assert_eq!(beats.len(), 1);
+        assert_eq!(beats[0].time, 1.0008, "1.0 was nearer (0.0003 < 0.0005)");
+
+        // Exact tie (binary-exact distances): earliest in slice order wins.
+        let mut beats = vec![
+            beat(0.0, 1.0, 0, true),
+            beat(1.0 / 1024.0, 1.0, 1, false),
+        ];
+        assert!(remove_beat_at(&mut beats, 1.0 / 2048.0));
+        assert_eq!(beats.len(), 1);
+        assert_eq!(beats[0].time, 1.0 / 1024.0, "tie removes the first beat");
+
+        // Invalid targets and empty lists never remove anything.
+        let mut beats = vec![beat(1.0, 1.0, 0, false)];
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+            assert!(!remove_beat_at(&mut beats, bad), "{bad}");
+        }
+        assert_eq!(beats.len(), 1);
+        let mut empty: Vec<BeatMarker> = Vec::new();
+        assert!(!remove_beat_at(&mut empty, 1.0));
+
+        // Index form: exact positional removal, bounds-checked.
+        assert!(remove_beat_at_index(&mut beats, 0));
+        assert!(beats.is_empty());
+        assert!(!remove_beat_at_index(&mut beats, 0), "empty: out of bounds");
+        let mut beats = vec![beat(1.0, 1.0, 0, false)];
+        assert!(!remove_beat_at_index(&mut beats, 1), "index == len");
+        assert_eq!(beats.len(), 1);
+    }
+
+    #[test]
+    fn sort_beats_orders_by_time_stably_without_touching_fields() {
+        let mut beats = vec![
+            beat(2.0, 0.1, 10, false),
+            beat(0.0, 0.2, 11, true),
+            beat(2.0, 0.9, 12, false),
+            beat(1.0, 0.4, 13, false),
+        ];
+        sort_beats(&mut beats);
+        let indices: Vec<i64> = beats.iter().map(|b| b.index).collect();
+        assert_eq!(indices, vec![11, 13, 10, 12], "stable for the two beats at 2.0");
+        assert_eq!(beats[2].strength, 0.1, "fields travel with their beat");
+        assert_eq!(beats[3].strength, 0.9);
+    }
+
+    #[test]
+    fn render_beat_markers_section_smoke_headless_empty_and_sorted() {
+        // Headless egui harness (same pattern as
+        // `timeline_ops::render_history_panel_smoke_headless_*`):
+        // rendering the empty state and an unsorted populated list must
+        // not panic; with no pointer input nothing is added or deleted,
+        // but the render keeps the populated list sorted by time.
+        let mut empty: Vec<BeatMarker> = Vec::new();
+        let mut beats = vec![
+            beat(2.0, 1.0, 0, false),
+            beat(0.5, 0.5, 1, true),
+        ];
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_beat_markers_section(ui, &mut empty, 1.0);
+                render_beat_markers_section(ui, &mut beats, 1.0);
+            });
+        });
+        assert!(empty.is_empty(), "no clicks in a headless pass");
+        assert_eq!(beats.len(), 2, "no clicks in a headless pass");
+        let times: Vec<f64> = beats.iter().map(|b| b.time).collect();
+        assert_eq!(times, vec![0.5, 2.0], "render sorts beats by time");
     }
 }

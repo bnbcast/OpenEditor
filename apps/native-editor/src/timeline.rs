@@ -21,6 +21,10 @@
 //! [`keyboard_selection_cycle_target_temporal`],
 //! [`snap_toggle_requested`], [`nudged_start_sec`],
 //! [`nudge_selected_by_keyboard`],
+//! [`TimelineTool`]/[`blade_split_time_at`]/
+//! [`blade_split_time_at_with_epsilon`]/[`blade_edge_epsilon_sec`]/
+//! [`blade_toggle_requested`]/[`tool_after_blade_key`]/
+//! [`tool_after_escape_key`] (blade tool, MIGRATION 3.4.3),
 //! [`find_clips`]/[`FindState`],
 //! [`format_timecode`], [`choose_tick_step_sec`], [`visible_time_range`],
 //! [`intersects_viewport`], [`clip_interaction_needed`],
@@ -148,8 +152,17 @@
 //!   Plain `N` toggles [`TimelineState::snap_enabled`] (see
 //!   [`snap_toggle_requested`]); `Shift+N`/`Alt+N`/`Ctrl`/`Cmd+N` are
 //!   no-ops (exact modifiers — `Shift+N` is reserved for the deferred
-//!   roll tool mode). Tool modes (`R`/`Y`/`U` …) are the stateful
-//!   mode system of Phase 3 and are intentionally not bound here. A
+//!   roll tool mode). Blade tool (MIGRATION 3.4.3 PARTIAL): plain `B`
+//!   toggles [`TimelineState::tool`] between [`TimelineTool::Select`]
+//!   and [`TimelineTool::Blade`] and plain `Esc` returns to `Select`
+//!   (exact modifiers, mirroring the selection-cycling rows above;
+//!   `Ctrl`/`Cmd+B` split-at-playhead is unchanged and disjoint), and
+//!   in `Blade` mode a primary click on a clip splits that clip at the
+//!   click time instead of starting a move/trim drag (see
+//!   [`blade_split_time_at`]; clicks within the snap epsilon of an
+//!   edge are a no-op). Other tool modes (`R`/`Y`/`U` …) are the
+//!   stateful mode system of Phase 3 and are intentionally not bound
+//!   here. A
 //!   nudge is discrete (no drag), so
 //!   it reports the same [`ClipMove`] as both `preview_move` and
 //!   `moved_clip` in one frame: the slice/`Vec` variants apply it once
@@ -245,6 +258,12 @@ pub const TRACK_HEIGHT: f32 = 36.0;
 pub const TRACK_GAP: f32 = 4.0;
 /// Drag-snapping threshold, in pixels (converted to seconds per zoom).
 pub const SNAP_THRESHOLD_PX: f32 = 8.0;
+/// Default blade edge epsilon in seconds (MIGRATION 3.4.3): the snap
+/// threshold ([`SNAP_THRESHOLD_PX`]) worth of seconds at the default
+/// zoom ([`DEFAULT_PX_PER_SEC`]), i.e. `0.1`s. [`blade_split_time_at`]
+/// rejects clicks within this distance of either clip edge; the widget
+/// recomputes it per zoom via [`blade_edge_epsilon_sec`].
+pub const BLADE_EDGE_EPSILON_SEC: f64 = (SNAP_THRESHOLD_PX / DEFAULT_PX_PER_SEC) as f64;
 /// Width of the left/right trim grab zones at a clip's edges, in points.
 pub const TRIM_EDGE_PX: f32 = 6.0;
 /// Shortest duration a trim can produce, in seconds. Clips already
@@ -860,6 +879,52 @@ struct ClipDrag {
     mode: DragMode,
 }
 
+/// Active timeline tool (MIGRATION 3.4.3 PARTIAL, blade/split):
+/// [`Self::Select`] (the default — click selects, drag moves/trims)
+/// or [`Self::Blade`] (a primary clip click splits the clicked clip
+/// at the click time; see [`blade_split_time_at`]). Plain `B` toggles
+/// between the two and plain `Esc` returns to `Select` in the widget
+/// (see [`tool_after_blade_key`] / [`tool_after_escape_key`]).
+///
+/// No toolbar button is painted here: the panel header is owned by
+/// `app.rs`. Integrator snippet for that header (inside the timeline
+/// panel chrome, where `state` is the `TimelineState`):
+/// `ui.selectable_label(state.tool == TimelineTool::Select, "Select")`
+/// / `ui.selectable_label(state.tool.is_blade(), "Blade")` clicked
+/// handlers assigning `state.tool = TimelineTool::Select` /
+/// `state.tool.toggled()` respectively.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TimelineTool {
+    /// Selection/move/trim tool (default).
+    #[default]
+    Select,
+    /// Blade tool: clip clicks split at the click time.
+    Blade,
+}
+
+impl TimelineTool {
+    /// Whether this is the blade tool.
+    pub fn is_blade(self) -> bool {
+        matches!(self, TimelineTool::Blade)
+    }
+
+    /// The other tool: `Select` <-> `Blade`. Pure.
+    pub fn toggled(self) -> Self {
+        match self {
+            TimelineTool::Select => TimelineTool::Blade,
+            TimelineTool::Blade => TimelineTool::Select,
+        }
+    }
+
+    /// Short painted label for toolbar buttons (`"Select"`/`"Blade"`).
+    pub fn label(self) -> &'static str {
+        match self {
+            TimelineTool::Select => "Select",
+            TimelineTool::Blade => "Blade",
+        }
+    }
+}
+
 /// View-local timeline state, owned by the caller and passed to every
 /// [`timeline_ui`] call. This is distinct from the T498 placeholder
 /// `app::TimelineState` (see module docs).
@@ -898,6 +963,13 @@ pub struct TimelineState {
     pub markers: Vec<crate::markers::MarkerView>,
     /// Selected clip as an index into the clips slice, if any.
     pub selected: Option<usize>,
+    /// Active tool (MIGRATION 3.4.3): [`TimelineTool::Select`] (the
+    /// default) or [`TimelineTool::Blade`]. The caller may set it
+    /// directly (e.g. from its own panel-chrome toolbar button — see
+    /// [`TimelineTool`]); in the widget, plain `B` toggles it and
+    /// plain `Esc` returns to `Select` (see [`tool_after_blade_key`] /
+    /// [`tool_after_escape_key`]).
+    pub tool: TimelineTool,
     /// Linked selection (T615): when `true` (the default), selecting a
     /// clip also selects every clip sharing its non-empty
     /// [`TimelineClip::group_id`] (see [`TimelineState::linked_indices`]
@@ -939,6 +1011,7 @@ impl Default for TimelineState {
             snap_enabled: true,
             markers: Vec::new(),
             selected: None,
+            tool: TimelineTool::Select,
             linked_selection: true,
             track_mixer: Vec::new(),
             track_locked: BTreeMap::new(),
@@ -1164,6 +1237,21 @@ pub struct ClipTrim {
     pub duration_sec: f32,
 }
 
+/// A blade-tool click asking for the clicked clip to be split at the
+/// click time (MIGRATION 3.4.3): `clip_index` is the clicked clip and
+/// `at_sec` the split time in seconds (from [`blade_split_time_at`],
+/// already edge-checked). Reported by [`timeline_ui_readonly`] /
+/// [`timeline_ui`] as [`TimelineOutcome::blade_split_requested`];
+/// [`timeline_ui_vec`] applies it via [`split_clip_at_time`] and
+/// reports the first piece as [`TimelineOutcome::split_clip`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BladeSplitRequest {
+    /// Index of the clicked clip to split.
+    pub clip_index: usize,
+    /// Split time on the timeline, in seconds.
+    pub at_sec: f32,
+}
+
 /// What happened during one [`timeline_ui`] frame.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct TimelineOutcome {
@@ -1209,6 +1297,15 @@ pub struct TimelineOutcome {
     /// required). Applied by [`timeline_ui_vec`] via
     /// [`split_at_playhead`] (see `split_clip`).
     pub split_requested: bool,
+    /// A blade-tool (`B`, see [`TimelineTool::Blade`]) clip click this
+    /// frame asked to split the clicked clip at the click time
+    /// (`Some` only when the click was strictly inside the clip,
+    /// outside the edge epsilon — see [`blade_split_time_at`]).
+    /// [`timeline_ui_vec`] has already applied it via
+    /// [`split_clip_at_time`] (see `split_clip`); slice/readonly
+    /// callers apply it themselves. Disjoint from `split_requested`
+    /// (`Ctrl`/`Cmd+B` split at the playhead).
+    pub blade_split_requested: Option<BladeSplitRequest>,
     /// Index removed by an applied delete (plain or ripple) this frame
     /// ([`timeline_ui_vec`] only; `None` for slice/readonly variants).
     pub deleted_clip: Option<usize>,
@@ -1218,7 +1315,9 @@ pub struct TimelineOutcome {
     /// Index of the first piece produced by an applied split this
     /// frame ([`timeline_ui_vec`] only; the second piece is at
     /// `split_clip + 1`). `None` also when the playhead was not
-    /// strictly inside any clip and the split was a no-op.
+    /// strictly inside any clip and the split was a no-op. A blade
+    /// split (see `blade_split_requested`) reports the clicked
+    /// clip's index here the same way.
     pub split_clip: Option<usize>,
     /// A clip context-menu `Freeze` item was chosen (T617). Like
     /// `delete_requested`/`duplicate_requested` it acts on the selected
@@ -1684,6 +1783,66 @@ pub fn snap_toggle_requested(n_pressed: bool, shift: bool, alt: bool, cmd: bool)
     n_pressed && !shift && !alt && !cmd
 }
 
+/// Pure exact-modifier predicate for the blade-toggle key (MIGRATION
+/// 3.4.3): `true` only for a plain `B` press (no
+/// `Shift`/`Alt`/`Ctrl`/`Cmd`-collapsed `cmd`), which the widget
+/// applies by toggling [`TimelineState::tool`] via
+/// [`TimelineTool::toggled`]. `Ctrl`/`Cmd+B` is *not* a toggle — it is
+/// the existing split-at-playhead chord (see
+/// `apply_timeline_editing_key_presses`) — and `Shift+B`/`Alt+B` are
+/// no-ops, so the two `B` bindings never answer the same press.
+/// Mirrors [`snap_toggle_requested`] / the T1067 exact-modifier
+/// pattern. Pure.
+pub fn blade_toggle_requested(b_pressed: bool, shift: bool, alt: bool, cmd: bool) -> bool {
+    b_pressed && !shift && !alt && !cmd
+}
+
+/// Pure exact-modifier predicate for the select-tool key (MIGRATION
+/// 3.4.3): `true` only for a plain `Esc` press (no
+/// `Shift`/`Alt`/`Ctrl`/`Cmd`-collapsed `cmd`), which the widget
+/// applies by returning [`TimelineState::tool`] to
+/// [`TimelineTool::Select`]. Modified `Esc` chords are no-ops. Pure.
+pub fn select_tool_requested(escape_pressed: bool, shift: bool, alt: bool, cmd: bool) -> bool {
+    escape_pressed && !shift && !alt && !cmd
+}
+
+/// Tool after one frame's blade-toggle key (MIGRATION 3.4.3): plain
+/// `B` (see [`blade_toggle_requested`]) toggles `Select` <-> `Blade`;
+/// any other press/modifiers leave `tool` unchanged. Pure.
+pub fn tool_after_blade_key(
+    tool: TimelineTool,
+    b_pressed: bool,
+    shift: bool,
+    alt: bool,
+    cmd: bool,
+) -> TimelineTool {
+    if blade_toggle_requested(b_pressed, shift, alt, cmd) {
+        tool.toggled()
+    } else {
+        tool
+    }
+}
+
+/// Tool after one frame's select-tool key (MIGRATION 3.4.3): plain
+/// `Esc` (see [`select_tool_requested`]) returns `tool` to
+/// [`TimelineTool::Select`]; any other press/modifiers leave it
+/// unchanged. Pure. The widget applies this after
+/// [`tool_after_blade_key`], so if plain `B` and plain `Esc` land in
+/// the same frame, `Esc` wins (cancel takes precedence).
+pub fn tool_after_escape_key(
+    tool: TimelineTool,
+    escape_pressed: bool,
+    shift: bool,
+    alt: bool,
+    cmd: bool,
+) -> TimelineTool {
+    if select_tool_requested(escape_pressed, shift, alt, cmd) {
+        TimelineTool::Select
+    } else {
+        tool
+    }
+}
+
 /// New start after nudging `start_sec` by `delta_sec`, mirroring
 /// `crate::timeline_ops::nudge_clip` exactly: the stored start is
 /// sanitized (non-finite/negative counts as `0.0`), the sum is
@@ -2132,19 +2291,65 @@ fn keyframe_secs_from(keyframe_secs: &[f32], cut_local_sec: f32) -> Vec<f32> {
         .collect()
 }
 
+/// Blade edge epsilon in seconds at zoom `px_per_sec` (MIGRATION
+/// 3.4.3): [`SNAP_THRESHOLD_PX`] worth of seconds — the same pixel
+/// distance as drag snapping, so a click aimed at a clip's trim edge
+/// is never read as a blade cut. An invalid zoom falls back to
+/// [`BLADE_EDGE_EPSILON_SEC`] (the default-zoom value). Pure.
+pub fn blade_edge_epsilon_sec(px_per_sec: f32) -> f64 {
+    if px_per_sec_is_valid(px_per_sec) {
+        (SNAP_THRESHOLD_PX / px_per_sec) as f64
+    } else {
+        BLADE_EDGE_EPSILON_SEC
+    }
+}
+
+/// Split time for a blade click on `clip` at `click_sec` (MIGRATION
+/// 3.4.3): `Some(click_sec)` when the click is strictly inside the
+/// clip and more than [`BLADE_EDGE_EPSILON_SEC`] away from both edges,
+/// else `None` (a no-op cut). Times are `f64` seconds at this
+/// boundary (the widget converts its `f32` pointer time in and the
+/// result back out); the clip's sanitized span `[start, end]` is used,
+/// as in [`split_clip_at_time`]. Pure; see
+/// [`blade_split_time_at_with_epsilon`] for the per-zoom variant the
+/// widget uses.
+pub fn blade_split_time_at(click_sec: f64, clip: &TimelineClip) -> Option<f64> {
+    blade_split_time_at_with_epsilon(click_sec, clip, BLADE_EDGE_EPSILON_SEC)
+}
+
+/// [`blade_split_time_at`] with an explicit edge epsilon in seconds:
+/// `Some(click_sec)` only when
+/// `start + epsilon < click_sec < end - epsilon` (edges *within* the
+/// epsilon, inclusive of its boundary, are rejected, so a click
+/// exactly at `start + epsilon` or `end - epsilon` is a no-op). A
+/// non-finite or negative epsilon reads as `0.0` (strictly-inside
+/// only, as in [`split_at_playhead`]); a non-finite `click_sec` never
+/// splits. A clip narrower than `2 * epsilon` can never be cut. Pure.
+pub fn blade_split_time_at_with_epsilon(
+    click_sec: f64,
+    clip: &TimelineClip,
+    edge_epsilon_sec: f64,
+) -> Option<f64> {
+    if !click_sec.is_finite() {
+        return None;
+    }
+    let start_sec = sanitize_non_negative(clip.start_sec) as f64;
+    let end_sec = sanitize_non_negative(clip.end_sec()) as f64;
+    let epsilon_sec = if edge_epsilon_sec.is_finite() && edge_epsilon_sec > 0.0 {
+        edge_epsilon_sec
+    } else {
+        0.0
+    };
+    if click_sec <= start_sec + epsilon_sec || click_sec >= end_sec - epsilon_sec {
+        None
+    } else {
+        Some(click_sec)
+    }
+}
+
 /// Split the first clip that strictly contains `playhead_sec` into two
-/// same-track clips at the playhead: the original keeps its index,
-/// start, track, colour, label and peaks with a shortened duration, and
-/// a new clip (derived label, see `derived_split_label`) is inserted
-/// right after it covering `[playhead_sec, original_end)`. Both pieces
-/// keep a copy of the original peaks and group_id (the
-/// whole-clip-stretched
-/// approximation of [`peaks_for_clip_range`]; neither piece is
-/// re-bucketed). Keyframes split at the cut instead: times before
-/// it stay (clip-local) on the left piece, times at/after it move
-/// to the right piece rebased by the cut (see
-/// `keyframe_secs_before`/`keyframe_secs_from`). Returns `true` if
-/// a split happened.
+/// same-track clips at the playhead (see [`split_clip_at_time`] for
+/// the shared split mechanics — this helper only locates the clip).
 ///
 /// No-ops (return `false`, slice unchanged) when the playhead is
 /// non-finite, exactly on a clip edge/boundary between neighbours, or
@@ -2156,10 +2361,43 @@ pub fn split_at_playhead(clips: &mut Vec<TimelineClip>, playhead_sec: f32) -> bo
     let Some(index) = index_strictly_containing(clips, playhead_sec) else {
         return false;
     };
-    let playhead = sanitize_non_negative(playhead_sec);
-    let original = clips[index].clone();
+    split_clip_at_time(clips, index, playhead_sec)
+}
+
+/// Split `clips[clip_index]` at timeline time `at_sec` into two
+/// same-track clips: the original keeps its index, start, track,
+/// colour, label and peaks with a shortened duration, and a new clip
+/// (derived label, see `derived_split_label`) is inserted right after
+/// it covering `[at_sec, original_end)`. Both pieces keep a copy of
+/// the original peaks and group_id (the whole-clip-stretched
+/// approximation of [`peaks_for_clip_range`]; neither piece is
+/// re-bucketed). Keyframes split at the cut instead: times before
+/// it stay (clip-local) on the left piece, times at/after it move
+/// to the right piece rebased by the cut (see
+/// `keyframe_secs_before`/`keyframe_secs_from`). Returns `true` if
+/// a split happened. This is the targeted form of
+/// [`split_at_playhead`] (which locates the clip itself), and the op
+/// the blade tool applies to the clicked clip.
+///
+/// No-ops (return `false`, slice unchanged) when `clip_index` is out
+/// of range, `at_sec` is non-finite, or `at_sec` is not strictly
+/// inside the clip's sanitized span (on either edge, or outside).
+/// There is no state/selection parameter: an existing selection
+/// index still points at the first piece.
+pub fn split_clip_at_time(clips: &mut Vec<TimelineClip>, clip_index: usize, at_sec: f32) -> bool {
+    if !at_sec.is_finite() {
+        return false;
+    }
+    let Some(original) = clips.get(clip_index).cloned() else {
+        return false;
+    };
     let start_sec = sanitize_non_negative(original.start_sec);
     let end_sec = sanitize_non_negative(original.end_sec());
+    let playhead = sanitize_non_negative(at_sec);
+    if playhead <= start_sec || playhead >= end_sec {
+        return false;
+    }
+    let index = clip_index;
     let mut right_piece = TimelineClip::new(
         original.track,
         playhead,
@@ -3905,7 +4143,10 @@ pub fn timeline_ui(
 /// duplicate (`Ctrl`/`Cmd+D`) or split at the playhead
 /// (`Ctrl`/`Cmd+B`, no selection required) via [`delete_selected`] /
 /// [`ripple_delete_selected`] / [`duplicate_selected`] /
-/// [`split_at_playhead`], plus a context-menu
+/// [`split_at_playhead`], plus a blade-tool click
+/// (`blade_split_requested`, MIGRATION 3.4.3) via
+/// [`split_clip_at_time`] on the clicked clip at the click time, plus
+/// a context-menu
 /// freeze (`freeze_requested`) via [`freeze_frame_at`] at the playhead
 /// clamped into the selected clip. The applied index (if
 /// any) is reported as `deleted_clip` / `duplicated_clip` / `split_clip` / `frozen_clip`
@@ -3948,6 +4189,16 @@ pub fn timeline_ui_vec(
             outcome.split_clip = split_index;
         }
     }
+    if let Some(request) = outcome.blade_split_requested {
+        // Blade tool (MIGRATION 3.4.3): split the *clicked* clip at
+        // the click time (not the first clip containing the
+        // playhead). `split_clip_at_time` re-validates strictly
+        // inside, so a stale/shifted index is a no-op; the first
+        // piece keeps the clicked index, as for a playhead split.
+        if split_clip_at_time(clips, request.clip_index, request.at_sec) {
+            outcome.split_clip = Some(request.clip_index);
+        }
+    }
     if outcome.freeze_requested {
         // Context-menu Freeze (T617): freeze the selected clip at the
         // playhead clamped into it, holding for
@@ -3981,7 +4232,8 @@ pub fn timeline_ui_vec(
 /// [`TimelineOutcome::preview_move`] / [`TimelineOutcome::moved_clip`]
 /// and [`TimelineOutcome::preview_trim`] / [`TimelineOutcome::trimmed_clip`]
 /// for the caller to apply. Split/delete/ripple-delete/duplicate keys
-/// are likewise only reported (`*_requested` flags) — see
+/// are likewise only reported (`*_requested` flags), as is a blade-tool
+/// click (`blade_split_requested`) — see
 /// [`timeline_ui_vec`] for a `Vec`-based variant that applies them.
 pub fn timeline_ui_readonly(
     ui: &mut Ui,
@@ -4227,10 +4479,17 @@ pub fn timeline_ui_readonly(
             } else {
                 None
             };
-            if active_trim || hovered_edge.is_some() {
+            // Blade tool (MIGRATION 3.4.3): in `Blade` mode the trim
+            // resize cursor is supplanted by the crosshair below and
+            // a clip click cuts instead of starting a drag.
+            let blade_mode = state.tool.is_blade();
+            if !blade_mode && (active_trim || hovered_edge.is_some()) {
                 ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
             }
             let response = ui.interact(clip_rect, clip_id, Sense::click_and_drag());
+            if blade_mode && response.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+            }
             if response.has_focus() {
                 any_timeline_widget_focused = true;
             }
@@ -4240,8 +4499,32 @@ pub fn timeline_ui_readonly(
             // expands it to the linked group for painting/callers).
             if response.clicked() {
                 state.select_clip(clips, index);
+                if blade_mode {
+                    // Split the clicked clip at the click time. The
+                    // edge epsilon is the snap distance in pixels at
+                    // this zoom ([`blade_edge_epsilon_sec`]), so a
+                    // click within it of either edge (or outside the
+                    // clip) reports nothing. This readonly variant
+                    // only reports the cut; `timeline_ui_vec` applies
+                    // it via `split_clip_at_time`.
+                    if let Some(click_sec) = pointer_sec(ui) {
+                        let epsilon_sec = blade_edge_epsilon_sec(px_per_sec);
+                        if let Some(at_sec) = blade_split_time_at_with_epsilon(
+                            click_sec as f64,
+                            clip,
+                            epsilon_sec,
+                        ) {
+                            outcome.blade_split_requested = Some(BladeSplitRequest {
+                                clip_index: index,
+                                at_sec: at_sec as f32,
+                            });
+                        }
+                    }
+                }
             }
-            if response.drag_started() {
+            // In blade mode a press never starts a move/trim drag: the
+            // click on release above is the cut.
+            if response.drag_started() && !blade_mode {
                 state.select_clip(clips, index);
                 if state.drag.is_none() {
                     // Anchor with the pointer position on the *original*
@@ -4483,8 +4766,13 @@ pub fn timeline_ui_readonly(
         // outcome mirror, as `app.rs` already reads `outcome.selected`).
         // Plain `N` flips `state.snap_enabled` (see
         // `snap_toggle_requested`); both are state-only, with no
-        // undo/dirty. Tool modes (`R`/`Shift+N`/`U`/`Y`) are Phase 3
-        // and deliberately unbound here.
+        // undo/dirty. Blade tool (MIGRATION 3.4.3): plain `B` toggles
+        // `state.tool` Select <-> Blade and plain `Esc` returns it to
+        // Select (see `tool_after_blade_key` / `tool_after_escape_key`,
+        // exact modifiers like the cycling rows; `Ctrl`/`Cmd+B`
+        // above remains split-at-playhead and never toggles). Other
+        // tool modes (`R`/`Shift+N`/`U`/`Y`) are Phase 3 and
+        // deliberately unbound here.
         let timeline_keys_active = timeline_keys_allowed(
             canvas_response.hovered(),
             any_timeline_widget_focused,
@@ -4500,6 +4788,7 @@ pub fn timeline_ui_readonly(
                 bracket_left_pressed,
                 bracket_right_pressed,
                 n_pressed,
+                escape_pressed,
                 cmd,
                 alt,
                 shift,
@@ -4516,6 +4805,7 @@ pub fn timeline_ui_readonly(
                     input.key_pressed(Key::OpenBracket),
                     input.key_pressed(Key::CloseBracket),
                     input.key_pressed(Key::N),
+                    input.key_pressed(Key::Escape),
                     modifiers.ctrl || modifiers.command || modifiers.mac_cmd,
                     modifiers.alt,
                     modifiers.shift,
@@ -4583,8 +4873,9 @@ pub fn timeline_ui_readonly(
                 } else {
                     // No nudge landed this frame (no arrow chord, a
                     // rejected chord, or nothing selected to nudge):
-                    // selection cycling, then the snap toggle. Both
-                    // are state-only and run under the same
+                    // selection cycling, then the snap toggle and the
+                    // blade-tool keys. All are state-only and run
+                    // under the same
                     // drag/editing-request guard as the nudge above.
                     // Cycling writes `state.selected` via `select_clip`,
                     // exactly like the click-select in the clip loop;
@@ -4607,6 +4898,16 @@ pub fn timeline_ui_readonly(
                     if snap_toggle_requested(n_pressed, shift, alt, cmd) {
                         state.snap_enabled = !state.snap_enabled;
                     }
+                    // Blade toggle (MIGRATION 3.4.3): plain `B`
+                    // toggles Select <-> Blade, then plain `Esc`
+                    // returns to Select (cancel wins if both land in
+                    // one frame). State-only, like the snap toggle
+                    // above; `Ctrl`/`Cmd+B` never reaches here as a
+                    // toggle (it sets `split_requested`, excluded by
+                    // this guard, and the helpers reject `cmd`).
+                    state.tool = tool_after_blade_key(state.tool, b_pressed, shift, alt, cmd);
+                    state.tool =
+                        tool_after_escape_key(state.tool, escape_pressed, shift, alt, cmd);
                 }
             }
         }

@@ -22,6 +22,19 @@
 //! `clip.stabilization` untouched, so an integrator who wants persistence
 //! must call the bridge explicitly (see [`StabilizationState`]).
 //!
+//! Speed-ramp summary + canvas alignment (T1665, migration 3.5.10 /
+//! 3.5.3 partial): [`speed_keyframes_from_model`] /
+//! [`apply_speed_keyframes_to_model`] map a model clip's
+//! `speed_keyframes` onto `crate::speed::SpeedKey`s (and back), and
+//! [`render_speed_ramp_section`] /
+//! [`render_speed_ramp_section_with_keys`] render a summary preset
+//! row + curve preview over a `crate::speed::SpeedState` — ramp
+//! *editing* stays in the speed panel; this section only previews a
+//! ramp and applies base-speed presets. [`align_position`] /
+//! [`render_alignment_row`] plus [`AlignOp`] move a clip's canvas
+//! position to the conventional `0.0` / `0.5` / `1.0` stops (distinct
+//! from the text `align` string).
+//!
 //! Wire-up in the app crate: declare `mod inspector;` and, in the update
 //! closure, call [`render_inspector_panel`]:
 //!
@@ -127,6 +140,32 @@ pub const PAN_MUTE_VIEW_ONLY_NOTE: &str =
 /// model-backed and written back like any other scale edit.
 pub const LOCK_ASPECT_VIEW_ONLY_NOTE: &str =
     "Aspect lock is view-only — the lock itself is not saved to the clip model yet";
+/// Canvas-position stop for the left/top alignment ops ([`AlignOp::Left`] /
+/// [`AlignOp::Top`]): `position_x` / `position_y` are set to `0.0`.
+///
+/// Semantics note (T1665): in this file `position_x` / `position_y` are
+/// copied verbatim from `model::Transform::position` by
+/// `from_model_clip*` and have no range clamp — `sanitize` only resets
+/// non-finite values to `0.0`. These three constants are therefore the
+/// conventional alignment *stops* that [`align_position`] writes (left /
+/// center / right and top / middle / bottom on a normalized `0..=1`
+/// canvas); on a raw-coordinate canvas they are simply the sentinel
+/// positions `0.0` / `0.5` / `1.0`.
+pub const ALIGN_POSITION_MIN: f32 = 0.0;
+/// Canvas-position stop for the center/middle alignment ops
+/// ([`AlignOp::Center`] / [`AlignOp::Middle`]): `0.5`. See
+/// [`ALIGN_POSITION_MIN`] for the stops' semantics.
+pub const ALIGN_POSITION_CENTER: f32 = 0.5;
+/// Canvas-position stop for the right/bottom alignment ops
+/// ([`AlignOp::Right`] / [`AlignOp::Bottom`]): `1.0`. See
+/// [`ALIGN_POSITION_MIN`] for the stops' semantics.
+pub const ALIGN_POSITION_MAX: f32 = 1.0;
+/// Honest scope note shown in the speed-ramp summary section (T1665):
+/// this inspector section previews a ramp and applies base-speed
+/// presets only — ramp *editing* lives in the speed panel
+/// (`crate::speed::render_speed_panel`).
+pub const SPEED_RAMP_SUMMARY_NOTE: &str =
+    "Ramp preview only — edit speed ramps in the Speed panel; presets set the base speed";
 
 /// Clamp a scale percentage into `10..=400`.
 ///
@@ -1435,6 +1474,309 @@ pub fn refreshed_from_model(view: &mut ClipPropsView, clip: &model::Clip) -> boo
     true
 }
 
+/// Canvas alignment operation for [`align_position`] (T1665, migration
+/// 3.5.3 partial): move a clip's horizontal or vertical canvas position
+/// to a conventional stop. Distinct from the text-alignment string
+/// ([`ClipPropsView::align`], sanitized by [`sanitize_align`]), which
+/// controls how text inside the clip is laid out and is not touched here.
+///
+/// Each op moves exactly one axis and leaves the other untouched:
+///
+/// - [`AlignOp::Left`] / [`AlignOp::Center`] / [`AlignOp::Right`] set
+///   `position_x` to `0.0` / `0.5` / `1.0` ([`ALIGN_POSITION_MIN`] /
+///   [`ALIGN_POSITION_CENTER`] / [`ALIGN_POSITION_MAX`]);
+/// - [`AlignOp::Top`] / [`AlignOp::Middle`] / [`AlignOp::Bottom`] set
+///   `position_y` to the same three stops.
+///
+/// `Center` is the horizontal-center op (button `C`) and `Middle` is the
+/// vertical-center op (button `M`); neither centers both axes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlignOp {
+    /// Left edge: `position_x = 0.0` (button `L`).
+    Left,
+    /// Horizontal center: `position_x = 0.5` (button `C`).
+    Center,
+    /// Right edge: `position_x = 1.0` (button `R`).
+    Right,
+    /// Top edge: `position_y = 0.0` (button `T`).
+    Top,
+    /// Vertical middle: `position_y = 0.5` (button `M`).
+    Middle,
+    /// Bottom edge: `position_y = 1.0` (button `B`).
+    Bottom,
+}
+
+/// Align a clip's canvas position along one axis (T1665): set
+/// `position_x` (for [`AlignOp::Left`] / [`AlignOp::Center`] /
+/// [`AlignOp::Right`]) or `position_y` (for [`AlignOp::Top`] /
+/// [`AlignOp::Middle`] / [`AlignOp::Bottom`]) to the op's stop —
+/// `0.0` / `0.5` / `1.0` ([`ALIGN_POSITION_MIN`] /
+/// [`ALIGN_POSITION_CENTER`] / [`ALIGN_POSITION_MAX`]). The other axis
+/// is left untouched, as is every other field (including the text
+/// `align` string).
+///
+/// Position semantics: `position_x` / `position_y` are the raw canvas
+/// positions this file copies verbatim from / writes back to
+/// `model::Transform::position` (see `from_model_clip*` /
+/// [`ClipPropsView::apply_to_model_clip`]); they carry no range clamp,
+/// so on a normalized `0..=1` canvas the stops above are exactly
+/// left/center/right and top/middle/bottom, while on a raw-coordinate
+/// canvas they are the sentinel positions `0.0` / `0.5` / `1.0` (see
+/// [`ALIGN_POSITION_MIN`]).
+///
+/// This fn writes one finite constant and deliberately does not
+/// sanitize the whole view; [`ClipPropsView::sanitize`] keeps the stops
+/// (finite positions pass through) and repairs any unrelated
+/// non-finite field. The aligned position reaches the model clip
+/// through the usual [`ClipPropsView::apply_to_model_clip`] write-back.
+pub fn align_position(view: &mut ClipPropsView, align: AlignOp) {
+    match align {
+        AlignOp::Left => view.position_x = ALIGN_POSITION_MIN,
+        AlignOp::Center => view.position_x = ALIGN_POSITION_CENTER,
+        AlignOp::Right => view.position_x = ALIGN_POSITION_MAX,
+        AlignOp::Top => view.position_y = ALIGN_POSITION_MIN,
+        AlignOp::Middle => view.position_y = ALIGN_POSITION_CENTER,
+        AlignOp::Bottom => view.position_y = ALIGN_POSITION_MAX,
+    }
+}
+
+/// Map a model clip's speed-ramp keyframes onto [`crate::speed::SpeedKey`]s
+/// (T1665, migration 3.5.10 partial; pure, read-only).
+///
+/// Mapping per keyframe: `time_sec = kf.time`, `rate = kf.speed` (the
+/// mapping `crate::speed` documents for model keyframes). The model's
+/// `id`, `easing` string, and per-keyframe `extra` have no counterpart
+/// on `SpeedKey` and are dropped — `crate::speed` defines ramp
+/// interpolation as linear, so the easing carries no behaviour here
+/// (write-back re-mints / positionally preserves it, see
+/// [`apply_speed_keyframes_to_model`]).
+///
+/// The mapped keys are sanitized with
+/// [`crate::speed::sanitize_speed_keys`], exactly like every other
+/// public ramp consumer in `crate::speed`: keys with a negative or
+/// non-finite time are dropped, rates are clamped to `0.1..=4.0`
+/// (non-finite -> `1.0`), the ramp is sorted ascending by time, and
+/// duplicate times keep the first key. `clip.speed_keyframes == None`
+/// (no ramp — the clip's base `speed` applies uniformly) yields an
+/// empty `Vec`. The clip is never mutated; ramp keys live on the model
+/// clip, not on [`ClipPropsView`], which is why this free helper exists
+/// alongside the view adapters.
+pub fn speed_keyframes_from_model(clip: &model::Clip) -> Vec<crate::speed::SpeedKey> {
+    let raw: Vec<crate::speed::SpeedKey> = clip
+        .speed_keyframes
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .map(|kf| crate::speed::SpeedKey {
+            time_sec: kf.time,
+            rate: kf.speed,
+        })
+        .collect();
+    crate::speed::sanitize_speed_keys(&raw)
+}
+
+/// Write speed-ramp keys back onto a model clip's `speed_keyframes`
+/// field (T1665; inverse of [`speed_keyframes_from_model`]).
+///
+/// Only `clip.speed_keyframes` is written — every other field,
+/// including the clip-level `extra` map, the base `speed`, and the
+/// transform, is left untouched. The input is sanitized first with
+/// [`crate::speed::sanitize_speed_keys`] (invalid times dropped,
+/// rates clamped to `0.1..=4.0`, sorted ascending, duplicate times
+/// keep the first key); an empty sanitized ramp writes `None` (the
+/// model's no-ramp spelling, base speed applies), otherwise
+/// `Some(vec)` in sanitized order with `time = key.time_sec` and
+/// `speed = key.rate`.
+///
+/// Ids / easing / per-keyframe `extra` are preserved **by index
+/// match**: the key at sanitized index `i` inherits the `id`, `easing`,
+/// and `extra` of the clip's current `speed_keyframes[i]` when one
+/// exists (a non-empty inherited `id` / `easing` is kept verbatim).
+/// This is positional, not identity tracking — `SpeedKey` carries no
+/// identity, so reordering keys reassigns those fields positionally.
+/// When there is no prior key at index `i` (or its `id` / `easing` is
+/// empty), deterministic fallbacks are minted: `id = "speed-{i}"` and
+/// `easing = "linear"` (the linear interpolation `crate::speed`
+/// defines), with an empty `extra`. A model -> keys -> model round
+/// trip on an already-sanitized ramp therefore preserves times, rates,
+/// ids, easings, and extras exactly.
+pub fn apply_speed_keyframes_to_model(
+    clip: &mut model::Clip,
+    keys: &[crate::speed::SpeedKey],
+) {
+    let sanitized = crate::speed::sanitize_speed_keys(keys);
+    if sanitized.is_empty() {
+        clip.speed_keyframes = None;
+        return;
+    }
+    // Cloned up front so positional inheritance never borrows `clip`
+    // across the final assignment.
+    let prior: Vec<model::SpeedKeyframe> = clip.speed_keyframes.clone().unwrap_or_default();
+    let mut model_keys = Vec::with_capacity(sanitized.len());
+    for (i, key) in sanitized.iter().enumerate() {
+        let inherited = prior.get(i);
+        let id = match inherited {
+            Some(kf) if !kf.id.is_empty() => kf.id.clone(),
+            _ => format!("speed-{i}"),
+        };
+        let easing = match inherited {
+            Some(kf) if !kf.easing.is_empty() => kf.easing.clone(),
+            _ => "linear".to_string(),
+        };
+        let extra = inherited.map(|kf| kf.extra.clone()).unwrap_or_default();
+        model_keys.push(model::SpeedKeyframe {
+            id,
+            time: key.time_sec,
+            speed: key.rate,
+            easing,
+            extra,
+        });
+    }
+    clip.speed_keyframes = Some(model_keys);
+}
+
+/// Render the canvas-alignment button row (T1665): `L` / `C` / `R` /
+/// `T` / `M` / `B` text buttons (hover text spells the full op name)
+/// applying [`align_position`] with [`AlignOp::Left`] / `Center` /
+/// `Right` / `Top` / `Middle` / `Bottom` respectively — i.e. setting
+/// `position_x` / `position_y` to `0.0` / `0.5` / `1.0` on one axis
+/// (see [`align_position`] for the stops' semantics on this file's raw
+/// canvas positions). No button is shown selected: the ops are
+/// momentary snaps, not a toggled state, and the current position may
+/// sit on no stop at all. The text-alignment segmented buttons in the
+/// Text section are a separate control and are not touched here.
+///
+/// Used by the Transform section of [`render_inspector`]; also callable
+/// standalone by integrators rendering their own transform UI.
+pub fn render_alignment_row(ui: &mut egui::Ui, view: &mut ClipPropsView) {
+    ui.horizontal(|ui| {
+        ui.label("Align position");
+        for (op, short, name) in [
+            (AlignOp::Left, "L", "Left"),
+            (AlignOp::Center, "C", "Center"),
+            (AlignOp::Right, "R", "Right"),
+            (AlignOp::Top, "T", "Top"),
+            (AlignOp::Middle, "M", "Middle"),
+            (AlignOp::Bottom, "B", "Bottom"),
+        ] {
+            if ui.button(short).on_hover_text(name).clicked() {
+                align_position(view, op);
+            }
+        }
+    });
+}
+
+/// Render the speed-ramp summary section into an existing `ui` (T1665,
+/// migration 3.5.10 partial): a preset row over a single-rate
+/// [`crate::speed::SpeedState`] plus a curve preview of `keys`.
+///
+/// Honest scope: ramp *editing* UI lives in the speed panel
+/// ([`crate::speed::render_speed_panel`]) and ramp keys live on the
+/// model clip (see [`speed_keyframes_from_model`]) — this section is a
+/// summary only. It shows one button per entry of
+/// [`crate::speed::SPEED_PRESETS`] (label shown, highlighted while its
+/// rate is active via [`crate::speed::preset_for_rate`]); clicking a
+/// preset writes the **base speed** (`state.rate`, via
+/// [`crate::speed::SpeedState::set_rate`]) and leaves any ramp keys
+/// untouched — the caller persists `state.rate` to `model::Clip::speed`
+/// and the keys via [`apply_speed_keyframes_to_model`] as it sees fit.
+/// When the sanitized `keys` are non-empty the ramp is drawn with
+/// [`crate::speed::paint_speed_curve`] over `[0, duration_sec]` at
+/// [`crate::speed::SPEED_CURVE_PREVIEW_HEIGHT`]; when they are empty
+/// (no ramp) the current base rate is shown as a label instead (e.g.
+/// `"1.50×"`, the speed panel's slider format). [`SPEED_RAMP_SUMMARY_NOTE`]
+/// is always shown. `state` is sanitized before and after the widgets
+/// run, like the speed panel.
+pub fn render_speed_ramp_section_with_keys(
+    ui: &mut egui::Ui,
+    state: &mut crate::speed::SpeedState,
+    duration_sec: f64,
+    keys: &[crate::speed::SpeedKey],
+) {
+    state.sanitize();
+    let sanitized_keys = crate::speed::sanitize_speed_keys(keys);
+
+    let _ = egui::CollapsingHeader::new("Speed")
+        .default_open(true)
+        .show(ui, |ui| {
+            // Preset row: same deferred-click pattern as
+            // `crate::speed::render_speed_panel` (resolve the active
+            // preset before the row, apply after it).
+            ui.label("Presets");
+            let active_label: Option<&'static str> =
+                crate::speed::preset_for_rate(state.rate).map(|preset| preset.label);
+            let mut clicked: Option<&'static crate::speed::SpeedPreset> = None;
+            ui.horizontal_wrapped(|ui| {
+                for preset in crate::speed::SPEED_PRESETS {
+                    if ui
+                        .selectable_label(active_label == Some(preset.label), preset.label)
+                        .clicked()
+                        && clicked.is_none()
+                    {
+                        clicked = Some(preset);
+                    }
+                }
+            });
+            if let Some(preset) = clicked {
+                state.set_rate(preset.rate);
+            }
+
+            if sanitized_keys.is_empty() {
+                ui.label(format!("{:.2}×", state.rate));
+            } else {
+                crate::speed::paint_speed_curve(
+                    ui,
+                    &sanitized_keys,
+                    duration_sec,
+                    egui::vec2(
+                        ui.available_width(),
+                        crate::speed::SPEED_CURVE_PREVIEW_HEIGHT,
+                    ),
+                );
+            }
+            ui.label(egui::RichText::new(SPEED_RAMP_SUMMARY_NOTE).small().weak());
+        });
+
+    state.sanitize();
+}
+
+/// Render the speed-ramp summary section for a single-rate
+/// [`crate::speed::SpeedState`] (T1665): the
+/// [`render_speed_ramp_section_with_keys`] preset row + preview, with
+/// the preview keys derived from `state`.
+///
+/// `SpeedState` holds one constant rate and no ramp keys or clip
+/// duration (ramp keys live on the model clip — see
+/// [`speed_keyframes_from_model`]), so this form previews the current
+/// rate as a one-key constant ramp at `time_sec = 0`, exactly like
+/// [`crate::speed::render_speed_panel`]'s own curve preview; the
+/// derived key is always sanitized non-empty, so the preview curve is
+/// always painted (over `[0, duration_sec]`, passed through to
+/// [`crate::speed::paint_speed_curve`] as given). For a real ramp,
+/// integrators hold the model clip, derive its keys with
+/// [`speed_keyframes_from_model`], and call
+/// [`render_speed_ramp_section_with_keys`] instead:
+///
+/// ```ignore
+/// let keys = inspector::speed_keyframes_from_model(&clip);
+/// inspector::render_speed_ramp_section_with_keys(ui, &mut state, clip.duration, &keys);
+/// ```
+///
+/// As with the `_with_keys` form, preset clicks write only the base
+/// speed (`state.rate`); ramp editing stays in the speed panel.
+pub fn render_speed_ramp_section(
+    ui: &mut egui::Ui,
+    state: &mut crate::speed::SpeedState,
+    duration_sec: f64,
+) {
+    state.sanitize();
+    let preview_keys = [crate::speed::SpeedKey {
+        time_sec: 0.0,
+        rate: state.rate,
+    }];
+    render_speed_ramp_section_with_keys(ui, state, duration_sec, &preview_keys);
+}
+
 /// Serialize the transform + timing subset of a [`ClipPropsView`] as
 /// pretty JSON.
 ///
@@ -1881,6 +2223,9 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
                                 );
                                 ui.end_row();
                             });
+                        // Canvas alignment snaps (T1665): L/C/R/T/M/B set
+                        // one position axis to 0.0 / 0.5 / 1.0.
+                        render_alignment_row(ui, clip);
                         if clip.lock_aspect {
                             ui.label(LOCK_ASPECT_VIEW_ONLY_NOTE);
                         }
@@ -4119,5 +4464,240 @@ mod tests {
         let before = view.clone();
         assert!(refreshed_from_model(&mut view, &clip));
         assert_eq!(view, before);
+    }
+
+    // --- speed-ramp key mapping + alignment (T1665) ---
+
+    fn sample_speed_keyframe(
+        id: &str,
+        time: f64,
+        speed: f64,
+        easing: &str,
+    ) -> crate::model::SpeedKeyframe {
+        crate::model::SpeedKeyframe {
+            id: id.to_string(),
+            time,
+            speed,
+            easing: easing.to_string(),
+            extra: Default::default(),
+        }
+    }
+
+    #[test]
+    fn speed_keyframes_from_model_maps_sanitizes_and_handles_none() {
+        // No ramp on the model clip: empty key list.
+        let mut clip = sample_model_clip();
+        assert_eq!(
+            speed_keyframes_from_model(&clip),
+            Vec::<crate::speed::SpeedKey>::new()
+        );
+
+        clip.speed_keyframes = Some(vec![
+            sample_speed_keyframe("b", 2.0, 2.0, "linear"),
+            sample_speed_keyframe("a", 0.0, 0.5, "ease-in"),
+            sample_speed_keyframe("bad", -1.0, 1.0, "linear"),
+            sample_speed_keyframe("hot", 3.0, 99.0, "linear"),
+            sample_speed_keyframe("dup", 2.0, 0.25, "linear"),
+        ]);
+        // Sorted ascending, invalid time dropped, rate clamped to the
+        // 4.0 maximum, duplicate time 2.0 keeps the first key (2.0x).
+        // Ids/easings do not survive onto SpeedKey.
+        assert_eq!(
+            speed_keyframes_from_model(&clip),
+            vec![
+                crate::speed::SpeedKey {
+                    time_sec: 0.0,
+                    rate: 0.5
+                },
+                crate::speed::SpeedKey {
+                    time_sec: 2.0,
+                    rate: 2.0
+                },
+                crate::speed::SpeedKey {
+                    time_sec: 3.0,
+                    rate: 4.0
+                },
+            ]
+        );
+        // Read-only: the model clip is untouched.
+        assert_eq!(clip.speed_keyframes.as_ref().expect("ramp kept").len(), 5);
+    }
+
+    #[test]
+    fn speed_keyframes_roundtrip_preserves_clip_fields_and_ids_by_index() {
+        let mut clip = sample_model_clip();
+        clip.extra
+            .insert("sentinel".to_string(), serde_json::json!({"keep": 42}));
+        clip.speed_keyframes = Some(vec![
+            sample_speed_keyframe("keep-a", 0.0, 0.5, "ease-in"),
+            sample_speed_keyframe("keep-b", 2.0, 2.0, "linear"),
+        ]);
+        let before_extra = clip.extra.clone();
+
+        let keys = speed_keyframes_from_model(&clip);
+        apply_speed_keyframes_to_model(&mut clip, &keys);
+
+        let model_keys = clip.speed_keyframes.as_ref().expect("ramp written back");
+        assert_eq!(model_keys.len(), 2);
+        // Times/rates round-trip; ids/easings preserved by index match.
+        assert_eq!(model_keys[0].id, "keep-a");
+        assert_eq!(model_keys[0].time, 0.0);
+        assert_eq!(model_keys[0].speed, 0.5);
+        assert_eq!(model_keys[0].easing, "ease-in");
+        assert_eq!(model_keys[1].id, "keep-b");
+        assert_eq!(model_keys[1].time, 2.0);
+        assert_eq!(model_keys[1].speed, 2.0);
+        assert_eq!(model_keys[1].easing, "linear");
+        // Apply overwrites only `speed_keyframes`: the sentinel clip
+        // `extra`, identity, base speed, and transform are untouched.
+        assert_eq!(clip.extra, before_extra);
+        assert_eq!(clip.extra["sentinel"], serde_json::json!({"keep": 42}));
+        assert_eq!(clip.id, "clip-1");
+        assert_eq!(clip.volume, 0.6);
+        assert_eq!(clip.transform.position.x, 12.5);
+        assert_eq!(clip.transform.position.y, -7.25);
+        assert_eq!(clip.speed, None);
+    }
+
+    #[test]
+    fn apply_speed_keyframes_mints_ids_sanitizes_and_clears_on_empty() {
+        let mut clip = sample_model_clip(); // speed_keyframes: None
+
+        apply_speed_keyframes_to_model(
+            &mut clip,
+            &[
+                crate::speed::SpeedKey {
+                    time_sec: 1.0,
+                    rate: 99.0,
+                },
+                crate::speed::SpeedKey {
+                    time_sec: -2.0,
+                    rate: 1.0,
+                },
+                crate::speed::SpeedKey {
+                    time_sec: 0.0,
+                    rate: 0.5,
+                },
+            ],
+        );
+        let model_keys = clip.speed_keyframes.as_ref().expect("ramp written");
+        // Sorted, invalid dropped, rate clamped; with no prior keys the
+        // ids are minted deterministically as "speed-{i}" and the
+        // easing as "linear".
+        assert_eq!(model_keys.len(), 2);
+        assert_eq!(
+            (
+                model_keys[0].id.as_str(),
+                model_keys[0].time,
+                model_keys[0].speed,
+                model_keys[0].easing.as_str()
+            ),
+            ("speed-0", 0.0, 0.5, "linear")
+        );
+        assert_eq!(
+            (
+                model_keys[1].id.as_str(),
+                model_keys[1].time,
+                model_keys[1].speed,
+                model_keys[1].easing.as_str()
+            ),
+            ("speed-1", 1.0, 4.0, "linear")
+        );
+
+        // Empty (or all-invalid) input clears the ramp to None.
+        apply_speed_keyframes_to_model(&mut clip, &[]);
+        assert!(clip.speed_keyframes.is_none());
+        apply_speed_keyframes_to_model(
+            &mut clip,
+            &[crate::speed::SpeedKey {
+                time_sec: f64::NAN,
+                rate: 2.0,
+            }],
+        );
+        assert!(clip.speed_keyframes.is_none());
+    }
+
+    #[test]
+    fn align_position_sets_one_axis_and_survives_sanitize() {
+        assert_eq!(
+            (
+                ALIGN_POSITION_MIN,
+                ALIGN_POSITION_CENTER,
+                ALIGN_POSITION_MAX
+            ),
+            (0.0, 0.5, 1.0)
+        );
+
+        let mut view = ClipPropsView::new(ClipKind::Video, "clip");
+        view.position_x = 12.5;
+        view.position_y = -7.25;
+
+        align_position(&mut view, AlignOp::Left);
+        assert_eq!((view.position_x, view.position_y), (0.0, -7.25));
+        align_position(&mut view, AlignOp::Center);
+        assert_eq!((view.position_x, view.position_y), (0.5, -7.25));
+        align_position(&mut view, AlignOp::Right);
+        assert_eq!((view.position_x, view.position_y), (1.0, -7.25));
+        align_position(&mut view, AlignOp::Top);
+        assert_eq!((view.position_x, view.position_y), (1.0, 0.0));
+        align_position(&mut view, AlignOp::Middle);
+        assert_eq!((view.position_x, view.position_y), (1.0, 0.5));
+        align_position(&mut view, AlignOp::Bottom);
+        assert_eq!((view.position_x, view.position_y), (1.0, 1.0));
+
+        // The stops are finite positions: sanitize keeps them verbatim.
+        view.sanitize();
+        assert_eq!((view.position_x, view.position_y), (1.0, 1.0));
+
+        // A non-finite untouched axis is repaired by sanitize to 0.0
+        // while the aligned axis stands.
+        view.position_y = f32::NAN;
+        align_position(&mut view, AlignOp::Right);
+        view.sanitize();
+        assert_eq!((view.position_x, view.position_y), (1.0, 0.0));
+    }
+
+    #[test]
+    fn align_position_applies_to_model_clip_through_view() {
+        let mut clip = sample_model_clip();
+        let mut view = ClipPropsView::from_model_clip(&clip);
+        align_position(&mut view, AlignOp::Center);
+        align_position(&mut view, AlignOp::Bottom);
+        view.apply_to_model_clip(&mut clip);
+        assert_eq!(clip.transform.position.x, 0.5);
+        assert_eq!(clip.transform.position.y, 1.0);
+    }
+
+    #[test]
+    fn speed_ramp_and_alignment_rows_render_headless() {
+        let ctx = egui::Context::default();
+        let mut state = crate::speed::SpeedState::default();
+        state.rate = f64::NAN;
+        let keys = [
+            crate::speed::SpeedKey {
+                time_sec: 0.0,
+                rate: 0.5,
+            },
+            crate::speed::SpeedKey {
+                time_sec: 2.0,
+                rate: 2.0,
+            },
+        ];
+        let mut view = ClipPropsView::new(ClipKind::Video, "clip");
+        view.position_x = 12.5;
+        view.position_y = -7.25;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_speed_ramp_section(ui, &mut state, 4.0);
+                render_speed_ramp_section_with_keys(ui, &mut state, 4.0, &keys);
+                // Empty-keys branch (rate label) + degenerate duration.
+                render_speed_ramp_section_with_keys(ui, &mut state, f64::NAN, &[]);
+                render_alignment_row(ui, &mut view);
+            });
+        });
+        // Sanitized on render; no clicks in a headless pass, so the
+        // preset row and alignment buttons leave state/positions alone.
+        assert_eq!(state.rate, 1.0);
+        assert_eq!((view.position_x, view.position_y), (12.5, -7.25));
     }
 }

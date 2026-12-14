@@ -62,10 +62,20 @@
 //!   on edit (T1261 / T1211 bridges); transcription runs on a worker
 //!   thread from the selected clip's source (T1293).
 //!   The MCP drain (T731) applies queued `Seek` actions per frame.
-//! - Fonts (T730): [`crate::fonts::try_load_fonts`] registers a system
-//!   CJK font on `cc.egui_ctx` in [`NativeEditorApp::new`] as the last
-//!   `Proportional` fallback (built-ins stay primary); missing fonts
-//!   are non-fatal. [`Self::blank`] / headless tests bypass this.
+//! - Fonts (T730/T1651, MIGRATION 3.17.5):
+//!   [`NativeEditorApp::new`] spawns
+//!   [`crate::fonts::spawn_font_loader`] into `font_rx` instead of
+//!   reading a system CJK font (~19 MB `msyh.ttc` on Windows)
+//!   synchronously at startup, and `Self::poll_font` in `update()`
+//!   registers the arriving bytes via
+//!   [`crate::fonts::register_font`] as the last `Proportional`
+//!   fallback (built-ins stay primary; egui applies the swap on the
+//!   next pass, so no sync font is needed for the first frames).
+//!   `None` / disconnected arrivals record a failure via
+//!   [`crate::fonts::record_font_load_failed`]; missing fonts are
+//!   non-fatal. [`Self::blank`] / headless tests bypass this
+//!   (`font_rx == None`). The synchronous
+//!   [`crate::fonts::try_load_fonts`] API is kept for other callers.
 //! - Unsaved changes (T619): the `dirty` flag is set by timeline /
 //!   inspector edits (move / trim / delete outcomes, inspector sync-back
 //!   changes, add clip, undo / redo) and cleared by a successful save or
@@ -240,10 +250,12 @@ pub(crate) fn whisper_decode_budget(duration_opt: Option<f64>) -> Duration {
 /// One transcription job, run entirely off the UI thread (T1293
 /// §7.2): model preflight (the sidecar's exact `ModelMissing` texts,
 /// before any decode/spawn), source → 16 kHz mono temp WAV decode
-/// (editor-core's `decode_whisper_wav` runner with the resolved
-/// `export::ffmpeg_program()`; a bare program name resolved via PATH
-/// goes through the spec's `assembled_command` spawn instead, since
-/// the runner's exists-check only accepts real paths), the existing
+/// (editor-core's timed `decode_whisper_wav_timed` runner with the
+/// resolved `export::ffmpeg_program()` and the shared §5 budget from
+/// [`whisper_decode_budget`]; a bare program name resolved via PATH
+/// goes through `editor_core::ffmpeg::run_command_timed` directly
+/// instead (RUNNER-TIMEOUT-POLICY §8 P0-2 branch #10), since the
+/// runner's exists-check only accepts real paths), the existing
 /// `WhisperSidecarBackend::transcribe`, then clamp to the used span
 /// and shift source times onto the timeline (T1390 pure helpers).
 /// The temp WAV is deleted on EVERY path before the result returns.
@@ -273,11 +285,28 @@ fn run_transcribe_job(
         let _ = std::fs::remove_file(&temp_wav);
         let program = crate::export::ffmpeg_program();
         let ffmpeg_path = PathBuf::from(program.clone());
+        // One shared §5 budget for both decode branches (T1643):
+        // clip-span duration from the snapshot, env override applied.
+        // A timeout surfaces through the existing `decode.map_err`
+        // below as `TranscribeError::Failed` (spec §6), and the temp
+        // WAV is removed on every path outside this closure.
+        let decode_timeout = whisper_decode_budget(transcribe_span_duration_opt(&source));
         let decode: Result<(), String> = if ffmpeg_path.is_file() {
-            editor_core::decode_args::decode_whisper_wav(&ffmpeg_path, &source.path, &temp_wav)
+            editor_core::decode_args::decode_whisper_wav_timed(
+                &ffmpeg_path,
+                &source.path,
+                &temp_wav,
+                decode_timeout,
+            )
         } else {
             // Bare program name (PATH lookup) or a configured path that
-            // is not a file: spawn exactly as T1293 §7.2 prescribes.
+            // is not a file: the timed runner's exists-check rejects
+            // bare names, so this branch spawns through the §4 helper
+            // directly (RUNNER-TIMEOUT-POLICY §8 P0-2, branch #10) with
+            // the same budget, keeping the fallback's own string
+            // shapes (NotFound / spawn / nonzero / output-check). The
+            // helper nulls stdin, discards stdout, captures the stderr
+            // tail, and applies CREATE_NO_WINDOW on Windows itself.
             match (source.path.to_str(), temp_wav.to_str()) {
                 (Some(input), Some(output)) => {
                     let args: Vec<std::ffi::OsString> =
@@ -285,21 +314,44 @@ fn run_transcribe_job(
                             .into_iter()
                             .map(std::ffi::OsString::from)
                             .collect();
-                    let mut cmd = crate::export::assembled_command(&program, &args);
-                    cmd.stdin(std::process::Stdio::null());
-                    #[cfg(windows)]
-                    {
-                        use std::os::windows::process::CommandExt;
-                        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-                    }
-                    match cmd.output() {
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let opts = editor_core::ffmpeg::TimedRunOpts::new(decode_timeout)
+                        .with_sinks(
+                            editor_core::ffmpeg::CaptureSink::Null,
+                            editor_core::ffmpeg::CaptureSink::Capture,
+                        )
+                        .with_no_window(true);
+                    match editor_core::ffmpeg::run_command_timed(
+                        program.as_os_str(),
+                        &args,
+                        &opts,
+                    ) {
+                        Err(editor_core::ffmpeg::TimedRunError::SpawnFailed(msg))
+                            if msg.contains("(os error 2)") =>
+                        {
+                            // The helper carries only the io error's
+                            // Display text; NotFound surfaces as
+                            // "(os error 2)" (ENOENT /
+                            // ERROR_FILE_NOT_FOUND) on both platforms,
+                            // preserving the pre-timed NotFound shape.
                             Err("ffmpeg not found; set OPENREEL_FFMPEG".to_string())
                         }
-                        Err(e) => Err(format!(
-                            "failed to run ffmpeg {}: {e}",
-                            ffmpeg_path.display()
-                        )),
+                        Err(editor_core::ffmpeg::TimedRunError::Timeout(elapsed)) => {
+                            // §6: the fallback branch keeps its own
+                            // prefix shape, swapping the verb phrase.
+                            Err(format!("ffmpeg timed out after {elapsed:?}: {input}"))
+                        }
+                        Err(editor_core::ffmpeg::TimedRunError::SpawnFailed(msg))
+                        | Err(editor_core::ffmpeg::TimedRunError::WaitFailed(msg)) => {
+                            Err(format!(
+                                "failed to run ffmpeg {}: {msg}",
+                                ffmpeg_path.display()
+                            ))
+                        }
+                        // Unreachable: no cancel flag is passed
+                        // (tokenless in v1, spec §7).
+                        Err(editor_core::ffmpeg::TimedRunError::Cancelled) => {
+                            Err("ffmpeg cancelled".to_string())
+                        }
                         Ok(out) if !out.status.success() => {
                             let code = out
                                 .status
@@ -307,7 +359,7 @@ fn run_transcribe_job(
                                 .map(|c| c.to_string())
                                 .unwrap_or_else(|| "unknown".to_string());
                             let tail = editor_core::ffmpeg::stderr_tail(
-                                &String::from_utf8_lossy(&out.stderr),
+                                &String::from_utf8_lossy(&out.stderr_tail),
                                 1600,
                             );
                             Err(if tail.is_empty() {
@@ -1243,6 +1295,13 @@ pub struct NativeEditorApp {
     waveform_peaks: Vec<f32>,
     waveform_rx: Option<std::sync::mpsc::Receiver<Vec<f32>>>,
     waveform_for: Option<PathBuf>,
+    /// Async system-font loader receiver (T1651, MIGRATION 3.17.5):
+    /// `Some` from [`Self::new`] until [`Self::poll_font`] consumes
+    /// the single arrival in `update()` — registration, `None`, and
+    /// disconnect all clear it, while a still-pending read (`Empty`)
+    /// keeps it and schedules a repaint. `None` in [`Self::blank`]
+    /// (headless tests and the preview spike spawn no loader).
+    font_rx: Option<std::sync::mpsc::Receiver<Option<(PathBuf, Vec<u8>)>>>,
     /// Preview-audio sink (T1435 P0): lazy cpal handle slaved to the
     /// canonical transport by `sync_preview_audio`. `Default` spawns
     /// nothing (no device probe at startup); the engine starts on
@@ -1445,9 +1504,19 @@ impl NativeEditorApp {
         // struct literal below.
         let whisper_model_path = settings.whisper_model_path.clone();
         let whisper_language = settings.whisper_language.clone();
+        // Seed the welcome pins from Settings (T1652/T1694) before
+        // `settings` is moved into the struct literal below; `pin()`
+        // de-duplicates and caps, preserving persisted pin order.
+        let pinned_recent_projects = settings.pinned_recent_projects.clone();
         Self {
             screen: welcome::AppScreen::default(),
-            welcome: welcome::WelcomeState::new(),
+            welcome: {
+                let mut welcome = welcome::WelcomeState::new();
+                for pinned in &pinned_recent_projects {
+                    welcome.pin(pinned);
+                }
+                welcome
+            },
             welcome_default: None,
             project: None,
             project_file: None,
@@ -1485,6 +1554,7 @@ impl NativeEditorApp {
             waveform_peaks: Vec::new(),
             waveform_rx: None,
             waveform_for: None,
+            font_rx: None,
             audio_preview: crate::audio_preview::AudioPreviewHandle::default(),
             audio_snapshot: None,
             audio_source_key: None,
@@ -1564,28 +1634,21 @@ impl NativeEditorApp {
         }
     }
 
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        // T730 (from T701): register a system CJK font as the last
-        // `Proportional` fallback so CJK text does not render as tofu.
-        // `fonts::try_load_fonts` appends it after egui's built-in
-        // families (which stay primary) and leaves `cc.egui_ctx`
-        // untouched when no candidate font exists / can be read, so a
-        // missing font (e.g. non-Windows/macOS/Linux hosts without the
-        // env override) is non-fatal: built-in fonts remain in effect.
-        match crate::fonts::try_load_fonts(&cc.egui_ctx) {
-            Some(path) => {
-                eprintln!(
-                    "openeditor-native: loaded system font {} as CJK fallback",
-                    path.display()
-                );
-            }
-            None => {
-                eprintln!(
-                    "openeditor-native: no system CJK font found; using egui built-in fonts"
-                );
-            }
-        }
+    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
         let mut app = Self::blank(settings::Settings::load());
+        // T730/T1651 (MIGRATION 3.17.5): spawn the async font loader
+        // instead of the synchronous `fonts::try_load_fonts` read, so
+        // startup no longer blocks on reading the ~19 MB system CJK
+        // font (e.g. `msyh.ttc`) on the UI thread. No sync fallback on
+        // the creation context is needed for correct first-frame
+        // layout: egui handles a mid-run font swap gracefully — early
+        // frames use the built-in fonts, `poll_font` registers the
+        // arriving bytes once in `update()`, the new definitions take
+        // effect on the next pass, and layout/text metrics recalculate
+        // from there. A missing font remains non-fatal (built-ins stay
+        // in effect, as before). `try_load_fonts` stays public for
+        // other callers; this app no longer calls it.
+        app.font_rx = Some(crate::fonts::spawn_font_loader());
         // T1300 startup: sync the key-presence flags from the OS
         // keychain (presence bool only — the key string is never
         // cached in the app) and re-assert worker send mode.
@@ -2837,6 +2900,19 @@ impl NativeEditorApp {
             })
             .unwrap_or(0)
             .saturating_sub(1);
+        // T1371/T1694: label the panel with the current track before
+        // rendering. Prefer the typed track's real name when a
+        // project is open (the same `tracks.get(clip.track)` lookup
+        // used for text clips), else `timeline::default_track_name`.
+        let track_name = track.map(|track_idx| {
+            self.project_file
+                .as_ref()
+                .and_then(|f| f.project.timeline.tracks.get(track_idx))
+                .map(|typed_track| typed_track.name.clone())
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| timeline::default_track_name(track_idx))
+        });
+        self.transitions_state.track_name = track_name;
         let mut open = self.transitions_open;
         egui::Window::new(self.i18n.t("Transitions", &[]))
             .id(egui::Id::new("openeditor.transitions"))
@@ -2869,10 +2945,15 @@ impl NativeEditorApp {
         self.effects_open = open;
     }
 
-    /// Color panel (T757 + T1280): toggled window hosting
-    /// `render_color_panel_with_white_balance` over the shared
-    /// `effect_state` plus the `color_wb` white-balance state; preset
-    /// clicks apply to that state in place.
+    /// Color panel (T757 + T1280 + T1658): toggled window hosting
+    /// `render_color_panel_with_scopes_and_dimensions` over the
+    /// shared `effect_state` plus the `color_wb` white-balance
+    /// state; preset clicks apply to that state in place. The
+    /// combined scopes section (rendered inside the wrapper, after
+    /// the white-balance controls) is fed from the preview pane's
+    /// retained frame (`PreviewPane::frame_rgba`, T1653); with no
+    /// retained frame the window passes `(None, 0, 0)` so the panel
+    /// renders the scopes placeholder.
     ///
     /// Limitation (honest label below): the preview pane has no
     /// white-balance seam yet — preview frames go through the ffmpeg
@@ -2889,10 +2970,22 @@ impl NativeEditorApp {
             .id(egui::Id::new("openeditor.color"))
             .open(&mut open)
             .show(ctx, |ui| {
-                crate::color::render_color_panel_with_white_balance(
+                // Bind the retained preview frame first (immutable
+                // borrow of `self.preview`, no copy of the
+                // full-size buffer) so the disjoint mutable borrows
+                // of `effect_state`/`color_wb` below are accepted;
+                // `None` maps to the scopes placeholder path.
+                let (rgba, width, height) = match self.preview.frame_rgba() {
+                    Some((bytes, width, height)) => (Some(bytes), width, height),
+                    None => (None, 0, 0),
+                };
+                crate::color::render_color_panel_with_scopes_and_dimensions(
                     ui,
                     &mut self.effect_state,
                     &mut self.color_wb,
+                    rgba,
+                    width,
+                    height,
                 );
                 ui.label(
                     egui::RichText::new(
@@ -4643,6 +4736,16 @@ impl NativeEditorApp {
     }
 
     fn handle_welcome_action(&mut self, action: welcome::WelcomeAction) {
+        // T1652/T1694: the welcome render already toggled
+        // `welcome.pinned` for a PinToggle (it is notification-only,
+        // see `welcome::WelcomeAction::PinToggle`) — persist it
+        // verbatim; never re-toggle here, and never enter the editor.
+        if matches!(action, welcome::WelcomeAction::PinToggle(_)) {
+            self.settings
+                .set_pinned_recent_projects(self.welcome.pinned.clone());
+            let _ = self.settings.save();
+            return;
+        }
         let was_welcome = self.screen.is_welcome();
         let hook =
             welcome::apply_welcome_action(&mut self.screen, &mut self.welcome_default, action);
@@ -5856,6 +5959,63 @@ impl NativeEditorApp {
         }
     }
 
+    /// Drain the async font loader (T1651, MIGRATION 3.17.5),
+    /// following the `poll_waveform` pattern: take the receiver out
+    /// of `font_rx`, `try_recv` once, and restore it only while the
+    /// background read is still pending. Called from `update()`
+    /// beside `poll_waveform` (before the screen match) so the swap
+    /// lands on the welcome screen too, not just in the editor.
+    ///
+    /// Terminal outcomes clear `font_rx` (the taken receiver is not
+    /// restored): successful bytes register via
+    /// [`crate::fonts::register_font`] — which records the outcome,
+    /// including its empty-bytes failure — and request a repaint so
+    /// the swap is applied promptly (`set_fonts` itself requests
+    /// none); a `None` arrival (no candidate could be read) and a
+    /// disconnected channel record the same failure status via
+    /// [`crate::fonts::record_font_load_failed`]. `Empty` keeps the
+    /// receiver and schedules a repaint in 100 ms: polling happens
+    /// every frame anyway, but the timer guarantees the welcome
+    /// screen wakes to swap fonts as soon as the read lands instead
+    /// of sitting on stale frames.
+    fn poll_font(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.font_rx.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Some((path, bytes))) => {
+                if crate::fonts::register_font(ctx, &path, bytes) {
+                    eprintln!(
+                        "openeditor-native: loaded system font {} as CJK fallback",
+                        path.display()
+                    );
+                    ctx.request_repaint();
+                } else {
+                    eprintln!(
+                        "openeditor-native: system font {} was empty; using egui built-in fonts",
+                        path.display()
+                    );
+                }
+            }
+            Ok(None) => {
+                crate::fonts::record_font_load_failed("no readable system CJK font candidate");
+                eprintln!(
+                    "openeditor-native: no system CJK font found; using egui built-in fonts"
+                );
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                crate::fonts::record_font_load_failed("font loader disconnected before sending");
+                eprintln!(
+                    "openeditor-native: system font loader disconnected; using egui built-in fonts"
+                );
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.font_rx = Some(rx);
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+        }
+    }
+
     /// OS file drag-and-drop (T618): egui 0.29 reports native drops as
     /// `RawInput::dropped_files` (there is no `Event::CopyFiles` /
     /// `Event::DroppedFiles` variant in 0.29), so poll them at the top
@@ -6894,6 +7054,10 @@ impl eframe::App for NativeEditorApp {
             settings::apply_theme(ctx, self.settings.theme_dark);
             self.last_theme_applied = Some(self.settings.theme_dark);
         }
+        // T1651: async font arrival registers here (before the
+        // screen match below) so the welcome screen gets the CJK
+        // fallback too; a no-op once `font_rx` is consumed.
+        self.poll_font(ctx);
         self.poll_waveform(ctx);
         // T1293: transcription results poll here (not inside
         // `transcript_window`) so they land while that window is
@@ -7516,6 +7680,8 @@ mod tests {
             crate::templates::TemplatesState::default()
         );
         assert!(app.shape_overlay_clips.is_empty());
+        // T1651: `blank()` spawns no font loader (only `new` does).
+        assert!(app.font_rx.is_none());
     }
 
     #[test]
@@ -7614,6 +7780,27 @@ mod tests {
         assert!(app.show_onboarding);
         app.settings.onboarding_state.set_skip_on_startup(true);
         assert!(app.show_onboarding, "gate is frozen at blank()");
+    }
+
+    #[test]
+    fn blank_seeds_welcome_pins_from_settings() {
+        // T1694/T1652: `blank()` seeds `welcome.pinned` from
+        // `settings.pinned_recent_projects` via `pin()`.
+        let mut settings = settings::Settings::default();
+        settings.pinned_recent_projects = vec![
+            PathBuf::from("pinned.oreel"),
+            PathBuf::from("also-pinned.oreel"),
+        ];
+        let app = NativeEditorApp::blank(settings);
+        assert!(app.welcome.is_pinned(&PathBuf::from("pinned.oreel")));
+        assert!(app.welcome.is_pinned(&PathBuf::from("also-pinned.oreel")));
+        assert_eq!(
+            app.welcome.pinned,
+            vec![
+                PathBuf::from("pinned.oreel"),
+                PathBuf::from("also-pinned.oreel")
+            ]
+        );
     }
 
     #[test]
@@ -7839,6 +8026,89 @@ mod tests {
     }
 
     #[test]
+    fn whisper_decode_budget_scaled_table_and_override_replacement() {
+        // T1643 (§5, no override): 3 h -> 30 + 360 = 390 s; 1 h ->
+        // 30 + 120 = 150 s; 7.5 s clip -> 30.25 s (binary-exact
+        // fractions keep the short-clip assertion exact).
+        assert_eq!(
+            whisper_decode_budget_with(Some(10800.0), None),
+            Duration::from_secs(390)
+        );
+        assert_eq!(
+            whisper_decode_budget_with(Some(3600.0), None),
+            Duration::from_secs(150)
+        );
+        assert_eq!(
+            whisper_decode_budget_with(Some(7.5), None),
+            Duration::from_secs(30) + Duration::from_millis(250)
+        );
+        // Unknown / non-finite / non-positive durations yield the cap
+        // (§3.2).
+        for unknown in [
+            None,
+            Some(0.0),
+            Some(-1.0),
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            Some(1.0e18),
+        ] {
+            assert_eq!(
+                whisper_decode_budget_with(unknown, None),
+                Duration::from_secs(1800),
+                "media={unknown:?}"
+            );
+        }
+        // §3.4 override replaces the computed budget outright, in both
+        // directions, and over the unknown-duration cap too.
+        assert_eq!(
+            whisper_decode_budget_with(Some(3600.0), Some(Duration::from_secs(3600))),
+            Duration::from_secs(3600)
+        );
+        assert_eq!(
+            whisper_decode_budget_with(Some(3600.0), Some(Duration::from_secs(5))),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            whisper_decode_budget_with(None, Some(Duration::from_secs(5))),
+            Duration::from_secs(5)
+        );
+        // House constants (§4.3), pinned through the app-local core.
+        assert_eq!(
+            editor_core::ffmpeg::DECODE_BASE_TIMEOUT,
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            editor_core::ffmpeg::DECODE_PER_MEDIA_MINUTE,
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            editor_core::ffmpeg::DECODE_TIMEOUT_CAP,
+            Duration::from_secs(1800)
+        );
+    }
+
+    #[test]
+    fn transcribe_span_duration_opt_derives_clip_span() {
+        let source = TranscribeSource {
+            path: PathBuf::from("clip.mov"),
+            in_point_sec: 10.0,
+            source_out_sec: 70.0,
+            timeline_start_sec: 5.0,
+        };
+        assert_eq!(transcribe_span_duration_opt(&source), Some(60.0));
+        let degenerate = TranscribeSource {
+            source_out_sec: 10.0,
+            ..source.clone()
+        };
+        assert_eq!(transcribe_span_duration_opt(&degenerate), None);
+        let nan = TranscribeSource {
+            source_out_sec: f64::NAN,
+            ..source
+        };
+        assert_eq!(transcribe_span_duration_opt(&nan), None);
+    }
+
+    #[test]
     fn transcribe_source_without_selection_is_audio_missing() {
         let app = NativeEditorApp::blank(settings::Settings::default());
         let err = app.transcribe_source().unwrap_err();
@@ -7932,6 +8202,59 @@ mod tests {
             "error: {:?}",
             app.transcript_panel.transcribe_error
         );
+    }
+
+    #[test]
+    fn poll_font_pending_none_disconnected_and_empty_bytes_clear_rx_and_record_failure() {
+        // T1651 (MIGRATION 3.17.5): drive `poll_font` with a fake
+        // channel (same-module tests may assign `font_rx` directly).
+        // Holds the fonts module's status-test lock for the whole
+        // body: every terminal branch below writes the process-wide
+        // `LAST_FONT_LOAD` snapshot, so no parallel status test may
+        // interleave between a poll and its status assertions.
+        let _status_guard = crate::fonts::lock_status_test();
+        let assert_recorded_failure = || {
+            let status = crate::fonts::last_font_load_status();
+            assert!(status.attempted);
+            assert!(!status.registered);
+            assert_eq!(status.loaded_path, None);
+        };
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        assert!(app.font_rx.is_none());
+        let ctx = egui::Context::default();
+        type FontMsg = Option<(PathBuf, Vec<u8>)>;
+
+        // Still pending (`Empty`): receiver is kept for the next poll.
+        let (tx, rx) = std::sync::mpsc::channel::<FontMsg>();
+        app.font_rx = Some(rx);
+        app.poll_font(&ctx);
+        assert!(app.font_rx.is_some(), "pending read must keep receiver");
+
+        // `Ok(None)`: no candidate could be read — failure recorded,
+        // receiver cleared.
+        tx.send(None).expect("send font result");
+        drop(tx);
+        app.poll_font(&ctx);
+        assert!(app.font_rx.is_none());
+        assert_recorded_failure();
+
+        // `Disconnected`: loader died before sending — same outcome.
+        let (tx, rx) = std::sync::mpsc::channel::<FontMsg>();
+        drop(tx);
+        app.font_rx = Some(rx);
+        app.poll_font(&ctx);
+        assert!(app.font_rx.is_none());
+        assert_recorded_failure();
+
+        // `Ok(Some((path, empty bytes)))`: `register_font` rejects
+        // the bytes and records the failure itself; receiver cleared.
+        let (tx, rx) = std::sync::mpsc::channel::<FontMsg>();
+        tx.send(Some((PathBuf::from("fake.ttc"), Vec::new())))
+            .expect("send font result");
+        app.font_rx = Some(rx);
+        app.poll_font(&ctx);
+        assert!(app.font_rx.is_none());
+        assert_recorded_failure();
     }
 
     #[test]
@@ -8107,6 +8430,45 @@ mod tests {
         assert_eq!(app.audio_programme_generation, 0);
         assert!(app.audio_programme_pending.is_none());
         assert!(!app.audio_programme_awaiting_load);
+    }
+
+    #[test]
+    fn color_window_without_retained_frame_renders_placeholder() {
+        // T1658: `blank()`'s preview retains no frame, so
+        // `color_window` must take the `(None, 0, 0)` placeholder
+        // path into `render_color_panel_with_scopes_and_dimensions`
+        // and render without panicking. No retained-frame test
+        // seam is reachable from `app.rs` (`last_frame_rgba` /
+        // `retain_frame_rgba` are private to `preview.rs`), so the
+        // retained-frame half stays covered by preview.rs's own
+        // `frame_rgba` tests; this pins the placeholder half.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        assert_eq!(
+            app.preview.frame_rgba(),
+            None,
+            "setup: blank preview retains no frame"
+        );
+        app.color_open = true;
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.color_window(ctx),
+        );
+        assert!(app.color_open, "headless render must not close the window");
+        assert_eq!(
+            app.preview.frame_rgba(),
+            None,
+            "render must not fabricate a retained frame"
+        );
+        // Placeholder rendering alone mutates no panel state.
+        assert_eq!(app.effect_state, crate::effects::EffectState::default());
+        assert_eq!(app.color_wb, crate::color::ColorPanelState::default());
     }
 
     #[test]

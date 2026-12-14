@@ -6,7 +6,7 @@
 //! deliberately **no converters** to the project model yet (this is
 //! editor-panel state, like `effects::EffectState`). When the
 //! preview/export wiring lands, the integrator can map the fields onto
-//! `crate::model::Clip`'s `speed` / `reversed` / `pitch_correction` and
+//! `crate::model::Clip`'s `speed` / `reversed` / `pitch_correctionion` and
 //! use [`SpeedState::effective_duration`] to resize the clip:
 //! `effective = source_duration / rate` (so `rate > 1` shortens the
 //! clip, `rate < 1` lengthens it). Reversing changes only playback
@@ -43,6 +43,19 @@
 //! `atempo` factors within `0.5..=2.0`, rejecting rather than
 //! clamping invalid rates) and [`segment_boundaries`] (the sorted
 //! interior ramp-key times at which an export splits a clip).
+//!
+//! Pitch-correction toggle (T1666, migration 3.4.10 partial) adds
+//! [`pitch_correction_filter`] — the canonical (only) name for the
+//! pitch-aware chain builder: preserving pitch delegates to
+//! [`atempo_filter_chain`], while not preserving it emits an
+//! `asetrate`/`aresample` varispeed chain so pitch follows the rate.
+//! The toggle state is [`SpeedState::pitch_correction`] (default
+//! `true`), named for the model field `crate::model::Clip`'s
+//! `pitch_correction` (`Option<bool>`, beside `Clip::speed`).
+//! Reading that model field in the mixdown/export extractor is an
+//! `audio_mixdown` follow-up outside this module; until it lands,
+//! this helper only builds the chain, and the panel state only
+//! records the choice.
 //!
 //! Wire-up in the app crate: hold a [`SpeedState`] field and, inside any
 //! panel/window, call [`render_speed_panel`]:
@@ -829,6 +842,66 @@ pub fn atempo_filter_chain(rate: f64) -> Result<String, String> {
         .join(","))
 }
 
+/// ffmpeg filter chain applying `rate` with the pitch-correction
+/// toggle honoured (T1666, migration 3.4.10 partial).
+///
+/// `pitch_correction_filter` is the canonical name — deliberately
+/// the only one exported (no `pitch_shift_filter_chain` alias), so
+/// callers have a single spelling to use:
+///
+/// * `preserve_pitch == true`: delegates verbatim to
+///   [`atempo_filter_chain`] — pitch is preserved by time-stretch,
+///   including its decomposition into `0.5..=2.0` factors and the
+///   `1.0 -> "anull"` passthrough.
+/// * `preserve_pitch == false`: a varispeed resample chain
+///   `"asetrate=<48000 * rate>,aresample=48000"`, the shifted rate
+///   formatted with `{:?}` exactly like the `atempo` factors (so
+///   `2.0 -> "asetrate=96000.0,aresample=48000"`). Interpreting the
+///   samples at `48000 * rate` Hz and resampling back to 48000 Hz
+///   plays the audio `rate` times faster and shifts pitch by the
+///   same factor (`2.0` is an octave up, `0.5` an octave down) —
+///   the direction is multiplication by `rate`, *not* `sr / rate`,
+///   which would invert the speed change. At `rate == 1.0` this
+///   branch still emits the uniform chain
+///   `"asetrate=48000.0,aresample=48000"` (a no-op resample) rather
+///   than the preserved branch's `"anull"`. The fixed 48000 Hz
+///   base/output rate matches the sample rate the mixdown builder
+///   pins.
+///
+/// Invalid rates are an `Err`, never silently clamped — the same
+/// rejection as [`atempo_decompose`], with the error naming this
+/// function: a non-finite (`NaN`, `±inf`) or non-positive (`<= 0.0`,
+/// including `-0.0`) `rate` yields
+/// `"pitch_correction rate must be finite and positive, got …"` on
+/// either branch, as does a (finite, positive) rate so large that
+/// `48000.0 * rate` overflows to a non-finite sample rate. Callers
+/// wanting the panel semantics pass a sanitized/clamped rate
+/// themselves (see [`clamp_rate`], [`SpeedState::sanitize`]).
+///
+/// Integration note: callers pass `preserve_pitch` from
+/// [`SpeedState::pitch_correction`] (or the model `Clip`'s
+/// `pitch_correction` field). The mixdown/export extractor does
+/// not yet read `pitch_correction == Some(false)` — wiring this
+/// chain into that extraction is an `audio_mixdown` follow-up
+/// outside this module.
+pub fn pitch_correction_filter(rate: f64, preserve_pitch: bool) -> Result<String, String> {
+    if !rate.is_finite() || rate <= 0.0 {
+        return Err(format!(
+            "pitch_correction rate must be finite and positive, got {rate}"
+        ));
+    }
+    if preserve_pitch {
+        return atempo_filter_chain(rate);
+    }
+    let shifted_sample_rate = 48000.0 * rate;
+    if !shifted_sample_rate.is_finite() {
+        return Err(format!(
+            "pitch_correction rate must be finite and positive, got {rate}"
+        ));
+    }
+    Ok(format!("asetrate={shifted_sample_rate:?},aresample=48000"))
+}
+
 /// Sorted, unique interior ramp-key times at which an export
 /// splits a clip (T1217): the `time_sec`s of the sanitized keys
 /// (see [`sanitize_speed_keys`]) that lie strictly inside
@@ -876,7 +949,11 @@ pub struct SpeedState {
     pub reverse: bool,
     /// Keep audio pitch natural when the rate differs from `1.0×`
     /// (time-stretch instead of resample). Defaults to `true`.
-    pub pitch_correct: bool,
+    /// Named for the model `Clip.pitch_correction` field: `true`
+    /// selects the pitch-preserving `atempo` chain and `false` the
+    /// pitch-shifting `asetrate`/`aresample` chain in
+    /// [`pitch_correction_filter`].
+    pub pitch_correction: bool,
 }
 
 impl Default for SpeedState {
@@ -884,7 +961,7 @@ impl Default for SpeedState {
         Self {
             rate: DEFAULT_RATE,
             reverse: false,
-            pitch_correct: true,
+            pitch_correction: true,
         }
     }
 }
@@ -893,11 +970,11 @@ impl SpeedState {
     /// Create a state, clamping `rate` into `0.1..=4.0` (non-finite
     /// falls back to [`DEFAULT_RATE`]); the toggles are taken as given.
     /// For the neutral state use [`Self::default`].
-    pub fn new(rate: f64, reverse: bool, pitch_correct: bool) -> Self {
+    pub fn new(rate: f64, reverse: bool, pitch_correction: bool) -> Self {
         Self {
             rate: clamp_rate(rate),
             reverse,
-            pitch_correct,
+            pitch_correction,
         }
     }
 
@@ -908,7 +985,7 @@ impl SpeedState {
     }
 
     /// Clamp `rate` into `0.1..=4.0` in place (non-finite -> `1.0`);
-    /// `reverse`/`pitch_correct` are left untouched.
+    /// `reverse`/`pitch_correction` are left untouched.
     pub fn sanitize(&mut self) {
         self.rate = clamp_rate(self.rate);
     }
@@ -942,7 +1019,7 @@ impl SpeedState {
     ///
     /// Pure: `self` is not mutated (the rate is clamped on the fly, so
     /// an unsanitised `rate` of `100.0` behaves as `4.0×`).
-    /// `reverse` and `pitch_correct` do not affect the result.
+    /// `reverse` and `pitch_correction` do not affect the result.
     pub fn effective_duration(&self, source_duration_sec: f64) -> f64 {
         effective_duration(source_duration_sec, self.rate)
     }
@@ -952,7 +1029,7 @@ impl SpeedState {
 /// (`0.1..=4.0`, value shown), one button per entry of
 /// [`SPEED_PRESETS`] (its `label` shown, highlighted while its rate
 /// is active, applied after the preset row on click), a speed-curve
-/// preview of the current constant rate, Reverse and Pitch correct
+/// preview of the current constant rate, Reverse and Pitch correction
 /// checkboxes, and a Reset button restoring the defaults.
 ///
 /// Mutates `state` in place (state only, no side effects); the rate is
@@ -1013,7 +1090,7 @@ pub fn render_speed_panel(ui: &mut Ui, state: &mut SpeedState) {
     );
 
     ui.checkbox(&mut state.reverse, "Reverse");
-    ui.checkbox(&mut state.pitch_correct, "Pitch correct");
+    ui.checkbox(&mut state.pitch_correction, "Pitch correction");
 
     ui.add_space(4.0);
     if ui.button("Reset").clicked() {
@@ -1027,11 +1104,11 @@ pub fn render_speed_panel(ui: &mut Ui, state: &mut SpeedState) {
 mod tests {
     use super::*;
 
-    fn state(rate: f64, reverse: bool, pitch_correct: bool) -> SpeedState {
+    fn state(rate: f64, reverse: bool, pitch_correction: bool) -> SpeedState {
         SpeedState {
             rate,
             reverse,
-            pitch_correct,
+            pitch_correction,
         }
     }
 
@@ -1045,12 +1122,12 @@ mod tests {
     // --- state: defaults / sanitize / reset ------------------------------
 
     #[test]
-    fn defaults_are_normal_speed_forward_and_pitch_correct() {
+    fn defaults_are_normal_speed_forward_and_pitch_correction() {
         let s = SpeedState::default();
         assert_eq!(s.rate, 1.0);
         assert_eq!(s.rate, DEFAULT_RATE);
         assert!(!s.reverse);
-        assert!(s.pitch_correct);
+        assert!(s.pitch_correction);
         const { assert!(MIN_RATE < DEFAULT_RATE && DEFAULT_RATE < MAX_RATE) };
         assert_eq!(s.selected_preset(), Some(1.0));
     }
@@ -1113,7 +1190,7 @@ mod tests {
             assert_eq!(s.rate, 1.0, "rate {bad}");
             // toggles untouched
             assert!(s.reverse, "reverse {bad}");
-            assert!(!s.pitch_correct, "pitch_correct {bad}");
+            assert!(!s.pitch_correction, "pitch_correction {bad}");
             assert_eq!(clamp_rate(bad), DEFAULT_RATE, "clamp {bad}");
         }
     }
@@ -1142,15 +1219,47 @@ mod tests {
         assert_eq!(s.rate, MIN_RATE);
         s.set_rate(f64::NAN);
         assert_eq!(s.rate, DEFAULT_RATE);
-        assert!(!s.reverse && s.pitch_correct, "toggles untouched");
+        assert!(!s.reverse && s.pitch_correction, "toggles untouched");
     }
 
     #[test]
-    fn reset_restores_defaults_including_pitch_correct() {
+    fn reset_restores_defaults_including_pitch_correction() {
         let mut s = state(0.25, true, false);
         s.reset();
         assert_eq!(s, SpeedState::default());
-        assert!(s.pitch_correct);
+        assert!(s.pitch_correction);
+    }
+
+    #[test]
+    fn pitch_correction_defaults_true_and_toggles_survive_sanitize() {
+        // Default constructors are pitch-corrected; `new` keeps an
+        // explicit opt-out.
+        assert!(SpeedState::default().pitch_correction);
+        assert!(SpeedState::with_rate(2.0).pitch_correction);
+        assert!(!SpeedState::new(2.0, false, false).pitch_correction);
+
+        // The panel checkbox writes the field directly; sanitize
+        // (before/after the widgets) must preserve either value.
+        let mut s = SpeedState::with_rate(2.0);
+        s.pitch_correction = false;
+        s.sanitize();
+        assert!(!s.pitch_correction);
+        s.pitch_correction = true;
+        s.sanitize();
+        assert!(s.pitch_correction);
+        assert_eq!(s.rate, 2.0);
+
+        // The field selects the chain branch for the state's rate.
+        s.pitch_correction = false;
+        assert_eq!(
+            pitch_correction_filter(s.rate, s.pitch_correction),
+            Ok("asetrate=96000.0,aresample=48000".to_string())
+        );
+        s.pitch_correction = true;
+        assert_eq!(
+            pitch_correction_filter(s.rate, s.pitch_correction),
+            Ok("atempo=2.0".to_string())
+        );
     }
 
     // --- presets ----------------------------------------------------------
@@ -1355,7 +1464,7 @@ mod tests {
     }
 
     #[test]
-    fn effective_duration_ignores_reverse_and_pitch_correct() {
+    fn effective_duration_ignores_reverse_and_pitch_correction() {
         let forward = state(2.0, false, true);
         let reversed = state(2.0, true, true);
         let uncorrected = state(2.0, false, false);
@@ -2029,6 +2138,97 @@ mod tests {
             }
             assert_eq!(product, rate, "chain {chain:?} reproduces rate {rate}");
         }
+    }
+
+    // --- export helpers: pitch-correction chain (T1666) -------------------
+
+    #[test]
+    fn pitch_correction_filter_preserve_true_delegates_to_atempo_chain() {
+        // Exact chains, including the unity passthrough.
+        assert_eq!(pitch_correction_filter(0.5, true), Ok("atempo=0.5".to_string()));
+        assert_eq!(pitch_correction_filter(1.0, true), Ok("anull".to_string()));
+        assert_eq!(pitch_correction_filter(2.0, true), Ok("atempo=2.0".to_string()));
+        assert_eq!(
+            pitch_correction_filter(3.0, true),
+            Ok("atempo=2.0,atempo=1.5".to_string())
+        );
+        assert_eq!(
+            pitch_correction_filter(0.25, true),
+            Ok("atempo=0.5,atempo=0.5".to_string())
+        );
+        // Verbatim delegation for arbitrary rates too.
+        for rate in [0.75, 1.5, 4.0, 100.0] {
+            assert_eq!(
+                pitch_correction_filter(rate, true),
+                atempo_filter_chain(rate),
+                "rate {rate}"
+            );
+        }
+    }
+
+    #[test]
+    fn pitch_correction_filter_no_preserve_is_asetrate_varispeed_chain() {
+        // Shifted rate is 48000 * rate (multiplication, so pitch
+        // follows speed): 0.5x halves pitch, 2x doubles it.
+        assert_eq!(
+            pitch_correction_filter(0.5, false),
+            Ok("asetrate=24000.0,aresample=48000".to_string())
+        );
+        assert_eq!(
+            pitch_correction_filter(1.0, false),
+            Ok("asetrate=48000.0,aresample=48000".to_string())
+        );
+        assert_eq!(
+            pitch_correction_filter(2.0, false),
+            Ok("asetrate=96000.0,aresample=48000".to_string())
+        );
+        assert_eq!(
+            pitch_correction_filter(1.5, false),
+            Ok("asetrate=72000.0,aresample=48000".to_string())
+        );
+        assert_eq!(
+            pitch_correction_filter(0.25, false),
+            Ok("asetrate=12000.0,aresample=48000".to_string())
+        );
+        // Round-trip: shifted / 48000 reproduces the requested rate.
+        for rate in [0.25, 0.5, 1.0, 1.5, 2.0, 4.0] {
+            let chain = pitch_correction_filter(rate, false).expect("positive finite rate");
+            let (asetrate, aresample) = chain.split_once(',').expect("two-entry chain");
+            assert_eq!(aresample, "aresample=48000", "rate {rate}");
+            let shifted: f64 = asetrate
+                .strip_prefix("asetrate=")
+                .expect("asetrate entry")
+                .parse()
+                .expect("shifted rate parses as f64");
+            assert_eq!(shifted / 48000.0, rate, "rate {rate}: chain {chain:?}");
+        }
+    }
+
+    #[test]
+    fn pitch_correction_filter_rejects_non_finite_and_non_positive_on_both_branches() {
+        for bad in [0.0, -0.0, -1.0, -100.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for preserve_pitch in [true, false] {
+                let err = pitch_correction_filter(bad, preserve_pitch)
+                    .expect_err("invalid rate must be rejected, never clamped");
+                assert!(
+                    err.contains("finite") && err.contains("positive"),
+                    "rate {bad} preserve {preserve_pitch}: error {err:?}"
+                );
+            }
+        }
+        // Exact error naming (following `atempo_decompose`'s wording).
+        assert_eq!(
+            pitch_correction_filter(0.0, false),
+            Err("pitch_correction rate must be finite and positive, got 0".to_string())
+        );
+        assert_eq!(
+            pitch_correction_filter(f64::NAN, true),
+            Err("pitch_correction rate must be finite and positive, got NaN".to_string())
+        );
+        // A finite rate whose shifted sample rate would overflow is
+        // rejected on the pitch-shift branch rather than emitting
+        // an `inf` sample rate.
+        assert!(pitch_correction_filter(1e308, false).is_err());
     }
 
     // --- export helpers: segment boundaries (T1217) -----------------------

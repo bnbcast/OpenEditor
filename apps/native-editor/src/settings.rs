@@ -31,7 +31,9 @@
 //! (`"Export"`, `"Export quality"`, `"Export format"`, ...) and the
 //! T1389 Whisper keys (`"Whisper"`, `"Whisper model"`,
 //! `"Whisper language"`, plus the T1439 `"Whisper CLI"`; the edit
-//! hints stay raw literals, like other panels). Keys not yet in
+//! hints stay raw literals, like other panels), plus the T1655
+//! render-cache keys (`"Render cache"`, `"Enable render cache"`,
+//! `"Render cache directory"`, `"Render cache max size"`). Keys not yet in
 //! `en.json` fall back to the source string itself
 //! (`I18n::t` lookup ends at the key), so the window renders the
 //! English labels until the integrator adds the new entries.
@@ -191,6 +193,55 @@ pub const MIN_WINDOW_HEIGHT: f32 = 480.0;
 /// the tallest real display height (see [`MAX_WINDOW_WIDTH`]).
 pub const MAX_WINDOW_HEIGHT: f32 = 4320.0;
 
+/// Maximum number of pinned recent projects persisted in
+/// [`Settings::pinned_recent_projects`]. Mirrors
+/// `welcome::MAX_PINNED_RECENT_PROJECTS` (duplicated here so this
+/// module stays independent of the welcome module, as with
+/// [`MAX_VOICEOVER_COUNTDOWN_SEC`]); the sanitizer keeps the first
+/// this-many entries after trimming/de-duplication.
+pub const MAX_PINNED_RECENT_PROJECTS: usize = 20;
+
+/// Minimum persisted render-cache size limit, bytes (512 MiB).
+/// Mirrors `render_cache_panel::MIN_LIMIT_BYTES` (alias
+/// `MIN_CAP_BYTES`); duplicated here so this module stays
+/// independent of the panel module (as with
+/// [`MAX_VOICEOVER_COUNTDOWN_SEC`]), with a test pinning the
+/// equality so the copy cannot drift. The lower bound is what
+/// the panel's `clamp_limit_bytes` / `set_limit_bytes` enforce,
+/// so a stored/programmatic `0` clamps *up* to this minimum —
+/// `0` does **not** mean "unlimited" here or in the panel: the
+/// eviction planner (`render_cache_panel::plan_eviction`) uses
+/// its limit verbatim, so persisting `0` as unlimited and
+/// handing it to the planner would evict everything instead of
+/// nothing. Disabling the cache is
+/// [`Settings::render_cache_enabled`] `false`, not a `0` limit.
+pub const MIN_RENDER_CACHE_MAX_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Default persisted render-cache size limit, bytes (20 GiB),
+/// used when the field is missing from older settings JSON.
+/// Mirrors `render_cache_panel::DEFAULT_LIMIT_BYTES` (alias
+/// `DEFAULT_CAP_BYTES`; see [`MIN_RENDER_CACHE_MAX_BYTES`]).
+pub const DEFAULT_RENDER_CACHE_MAX_BYTES: u64 = 20 * 1024 * 1024 * 1024;
+
+/// Maximum persisted render-cache size limit, bytes (2 TiB).
+/// Mirrors `render_cache_panel::MAX_LIMIT_BYTES` (alias
+/// `MAX_CAP_BYTES`; see [`MIN_RENDER_CACHE_MAX_BYTES`]). This
+/// deliberately follows the panel/shared-desktop cap rather
+/// than a 1 TB settings-local bound, so a value persisted here
+/// and handed to the panel state needs no further clamping.
+pub const MAX_RENDER_CACHE_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024 * 1024;
+
+/// Bytes in one decimal gigabyte (`10^9`), the display unit of
+/// the settings window's render-cache max-size DragValue (see
+/// [`render_cache_max_gb`] / [`set_render_cache_max_gb`]). This
+/// is only the window's display conversion: the stored
+/// [`Settings::render_cache_max_bytes`] is authoritative, and
+/// the panel itself works in gibibytes
+/// (`render_cache_panel::GIB_BYTES` = `1024^3`); the integrator
+/// wiring settings to the panel passes the stored bytes, not
+/// this display value.
+pub const RENDER_CACHE_BYTES_PER_GB: f64 = 1_000_000_000.0;
+
 /// First-run default language, reached only via absence points (the
 /// serde missing-field default on `Settings::language` and
 /// `Settings::default()`): delegates to `crate::i18n::default_language()`
@@ -225,6 +276,10 @@ fn default_window_width() -> f32 {
 
 fn default_window_height() -> f32 {
     DEFAULT_WINDOW_HEIGHT
+}
+
+fn default_render_cache_max_bytes() -> u64 {
+    DEFAULT_RENDER_CACHE_MAX_BYTES
 }
 
 /// User preferences persisted between sessions.
@@ -358,6 +413,58 @@ pub struct Settings {
     /// `whisper_model_path`.
     #[serde(default)]
     pub whisper_cli_path: Option<String>,
+    /// Pinned recent project paths, in pin order (oldest pin first):
+    /// the welcome screen renders pinned recents ahead of the rest
+    /// (see `welcome::WelcomeState::ordered_recents`). Missing from
+    /// older settings JSON -> empty (no pins). Sanitized by
+    /// [`Settings::sanitize_all`] /
+    /// [`Settings::set_pinned_recent_projects`] via
+    /// [`sanitize_pinned_recent_projects`]: each path is trimmed
+    /// (`to_string_lossy().trim()`, like `trimmed_option` for the
+    /// directory preferences), blank paths are dropped, duplicates
+    /// are removed keeping the first occurrence, and the list is
+    /// capped at [`MAX_PINNED_RECENT_PROJECTS`]. Persisting is the
+    /// app shell's job: seed `WelcomeState.pinned` from this field
+    /// at startup and write it back on a pin toggle.
+    #[serde(default)]
+    pub pinned_recent_projects: Vec<PathBuf>,
+    /// Render-cache directory override (T1655); `None` = no
+    /// user-supplied directory, so the panel's default
+    /// resolution (`render_cache_panel::render_cache_dir`:
+    /// `$OPENREEL_RENDER_CACHE_DIR`, then the per-user cache
+    /// roots) applies. Trimmed by
+    /// [`Settings::sanitize_all`] /
+    /// [`Settings::set_render_cache_dir`] (blank -> `None`),
+    /// like `whisper_model_path`. Persisted preference only:
+    /// the settings window edits it, but the integrator must
+    /// copy it into the panel state (see the render-cache
+    /// group in the settings window) for it to take effect.
+    #[serde(default)]
+    pub render_cache_dir: Option<String>,
+    /// Render-cache size limit, bytes, clamped
+    /// [`MIN_RENDER_CACHE_MAX_BYTES`]..=[`MAX_RENDER_CACHE_MAX_BYTES`]
+    /// (missing -> [`DEFAULT_RENDER_CACHE_MAX_BYTES`], 20 GiB,
+    /// mirroring the panel's default cap). `0` is **not**
+    /// "unlimited" — it clamps up to the minimum, mirroring
+    /// `render_cache_panel::clamp_limit_bytes` (see
+    /// [`MIN_RENDER_CACHE_MAX_BYTES`]). Parsed via `f64` on
+    /// load so an out-of-range JSON number (e.g. `1e30`, `-5`)
+    /// clamps instead of failing the whole file as corrupt;
+    /// see [`Settings::set_render_cache_max_bytes`]. Persisted
+    /// preference only, like `render_cache_dir`.
+    #[serde(
+        default = "default_render_cache_max_bytes",
+        deserialize_with = "deserialize_render_cache_max_bytes"
+    )]
+    pub render_cache_max_bytes: u64,
+    /// Whether the render cache is enabled. Default `true`.
+    /// Persisted preference only, like the other render-cache
+    /// fields: when `false`, the integrator wiring this into
+    /// the panel skips cache use / eviction rather than
+    /// treating a `0` size limit as "off" (see
+    /// [`MIN_RENDER_CACHE_MAX_BYTES`]).
+    #[serde(default = "default_true")]
+    pub render_cache_enabled: bool,
 }
 
 impl Default for Settings {
@@ -385,6 +492,10 @@ impl Default for Settings {
             whisper_model_path: None,
             whisper_language: None,
             whisper_cli_path: None,
+            pinned_recent_projects: Vec::new(),
+            render_cache_dir: None,
+            render_cache_max_bytes: DEFAULT_RENDER_CACHE_MAX_BYTES,
+            render_cache_enabled: true,
         }
     }
 }
@@ -537,16 +648,27 @@ impl Settings {
 
     /// Clean every field in place: normalize `language`, trim
     /// `last_export_dir` / `voiceover_device` / `last_open_dir` /
-    /// `whisper_model_path` / `whisper_language` / `whisper_cli_path`
+    /// `whisper_model_path` / `whisper_language` / `whisper_cli_path` /
+    /// `render_cache_dir`
     /// (blank -> `None`; the Whisper values are trimmed as-is, case
-    /// preserved — see the field docs), clamp `export_quality` to `0..=100`,
+    /// preserved — see the field docs), clamp
+    /// `render_cache_max_bytes` to
+    /// [`MIN_RENDER_CACHE_MAX_BYTES`]..=[`MAX_RENDER_CACHE_MAX_BYTES`]
+    /// (`0` clamps up to the minimum, not "unlimited" — see
+    /// [`MIN_RENDER_CACHE_MAX_BYTES`]), clamp `export_quality` to `0..=100`,
     /// validate `export_format` against [`EXPORT_FORMATS`] (else
     /// `"mp4"`), clamp `voiceover_countdown_sec` to `0.0..=5.0` with
     /// non-finite -> `0.0` ([`clamp_voiceover_countdown_sec`]), and
     /// clamp `window_width` / `window_height` to
     /// `640..=7680` / `480..=4320` with non-finite -> the defaults
-    /// ([`clamp_window_width`] / [`clamp_window_height`]).
-    /// `voiceover_muted_while_recording` and `window_maximized` are
+    /// ([`clamp_window_width`] / [`clamp_window_height`]), and
+    /// sanitize `pinned_recent_projects` (trimmed via
+    /// `to_string_lossy().trim()`, blank paths dropped, de-duplicated
+    /// keeping first-occurrence order, capped at
+    /// [`MAX_PINNED_RECENT_PROJECTS`]; see
+    /// [`sanitize_pinned_recent_projects`]).
+    /// `voiceover_muted_while_recording`, `window_maximized`, and
+    /// `render_cache_enabled` are
     /// plain `bool`s and need no sanitizing. `onboarding_state` is
     /// re-sanitized via `OnboardingState::sanitized()` (drop `Done`,
     /// dedupe `completed` keeping first-occurrence order; no other
@@ -564,6 +686,9 @@ impl Settings {
         let whisper_model_path = trimmed_option(self.whisper_model_path.as_deref());
         let whisper_language = trimmed_option(self.whisper_language.as_deref());
         let whisper_cli_path = trimmed_option(self.whisper_cli_path.as_deref());
+        let render_cache_dir = trimmed_option(self.render_cache_dir.as_deref());
+        let pinned_recent_projects =
+            sanitize_pinned_recent_projects(std::mem::take(&mut self.pinned_recent_projects));
         self.language = normalize_language(&self.language).to_string();
         self.last_export_dir = last_export_dir;
         self.export_quality = clamp_export_quality(i64::from(self.export_quality));
@@ -578,6 +703,10 @@ impl Settings {
         self.whisper_model_path = whisper_model_path;
         self.whisper_language = whisper_language;
         self.whisper_cli_path = whisper_cli_path;
+        self.pinned_recent_projects = pinned_recent_projects;
+        self.render_cache_dir = render_cache_dir;
+        self.render_cache_max_bytes =
+            clamp_render_cache_max_bytes(self.render_cache_max_bytes);
     }
 
     /// Set the last export directory: trimmed, blank/`None` -> `None`.
@@ -659,6 +788,45 @@ impl Settings {
     pub fn set_whisper_cli_path(&mut self, path: Option<String>) {
         self.whisper_cli_path = trimmed_option(path.as_deref());
     }
+
+    /// Set the pinned recent project paths, sanitized like
+    /// [`Settings::sanitize_all`]: each path trimmed
+    /// (`to_string_lossy().trim()`, the `trimmed_option` rule
+    /// adapted from `Option<String>` to `PathBuf`), blank paths
+    /// dropped, duplicates removed keeping first-occurrence (pin)
+    /// order, capped at [`MAX_PINNED_RECENT_PROJECTS`] (see
+    /// [`sanitize_pinned_recent_projects`]).
+    pub fn set_pinned_recent_projects(&mut self, pinned: Vec<PathBuf>) {
+        self.pinned_recent_projects = sanitize_pinned_recent_projects(pinned);
+    }
+
+    /// Set the render-cache directory override: trimmed,
+    /// blank/`None` -> `None` (no user-supplied directory; the
+    /// panel's default resolution in
+    /// `render_cache_panel::render_cache_dir` applies). Takes
+    /// `Option<String>` like the Whisper setters, so callers can
+    /// hand the value over verbatim.
+    pub fn set_render_cache_dir(&mut self, dir: Option<String>) {
+        self.render_cache_dir = trimmed_option(dir.as_deref());
+    }
+
+    /// Set the render-cache size limit in bytes, clamped
+    /// [`MIN_RENDER_CACHE_MAX_BYTES`]..=[`MAX_RENDER_CACHE_MAX_BYTES`]
+    /// (see [`clamp_render_cache_max_bytes`]); `0` clamps up to
+    /// the minimum, mirroring `render_cache_panel::clamp_limit_bytes`
+    /// — it does not mean "unlimited" (see
+    /// [`MIN_RENDER_CACHE_MAX_BYTES`]). For the settings
+    /// window's GB display conversion see
+    /// [`set_render_cache_max_gb`].
+    pub fn set_render_cache_max_bytes(&mut self, bytes: u64) {
+        self.render_cache_max_bytes = clamp_render_cache_max_bytes(bytes);
+    }
+
+    /// Set whether the render cache is enabled (persisted only;
+    /// the integrator wiring settings to the panel applies it).
+    pub fn set_render_cache_enabled(&mut self, enabled: bool) {
+        self.render_cache_enabled = enabled;
+    }
 }
 
 /// Trim an optional string preference: `None` or blank/whitespace-only
@@ -672,6 +840,37 @@ fn trimmed_option(value: Option<&str>) -> Option<String> {
             Some(trimmed.to_string())
         }
     })
+}
+
+/// Sanitize a pinned-recent-projects list (the `Vec<PathBuf>` twin
+/// of `trimmed_option`): each path is converted lossily and
+/// trimmed, blank/whitespace-only paths are dropped, duplicates are
+/// removed keeping the first occurrence (pin order preserved), and
+/// the result is capped at [`MAX_PINNED_RECENT_PROJECTS`] entries.
+/// Applied by [`Settings::sanitize_all`] and
+/// [`Settings::set_pinned_recent_projects`]. De-duplication uses
+/// plain [`PathBuf`] equality on the trimmed paths — no
+/// canonicalisation or case-folding. The lossy conversion means a
+/// non-UTF-8 path is stored with replacement characters; pinned
+/// paths round-trip through JSON strings, so they are UTF-8 in
+/// practice.
+pub fn sanitize_pinned_recent_projects(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut sanitized: Vec<PathBuf> = Vec::new();
+    for path in paths {
+        let trimmed = path.to_string_lossy().trim().to_string();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let trimmed = PathBuf::from(trimmed);
+        if sanitized.contains(&trimmed) {
+            continue;
+        }
+        sanitized.push(trimmed);
+        if sanitized.len() >= MAX_PINNED_RECENT_PROJECTS {
+            break;
+        }
+    }
+    sanitized
 }
 
 /// Clamp an export quality percent to `0..=` [`MAX_EXPORT_QUALITY`].
@@ -758,6 +957,77 @@ fn clamp_window_height_f64(value: f64) -> f32 {
     } else {
         DEFAULT_WINDOW_HEIGHT
     }
+}
+
+/// Clamp a render-cache size limit to
+/// [`MIN_RENDER_CACHE_MAX_BYTES`]..=[`MAX_RENDER_CACHE_MAX_BYTES`].
+/// Mirrors `render_cache_panel::clamp_limit_bytes` exactly: the
+/// panel range is 512 MiB..=2 TiB (default 20 GiB), so `0` and
+/// any sub-minimum value clamp *up* to the minimum rather than
+/// meaning "unlimited" — the panel's eviction planner uses its
+/// limit verbatim (see [`MIN_RENDER_CACHE_MAX_BYTES`]).
+pub fn clamp_render_cache_max_bytes(bytes: u64) -> u64 {
+    bytes.clamp(
+        MIN_RENDER_CACHE_MAX_BYTES,
+        MAX_RENDER_CACHE_MAX_BYTES,
+    )
+}
+
+/// `f64` twin of [`clamp_render_cache_max_bytes`] for
+/// deserialization (the [`clamp_window_width_f64`] pattern):
+/// clamping in the wider type first means a huge-or-negative
+/// JSON number (e.g. `1e30`, `-5`) clamps to the bounds instead
+/// of failing the whole file or overflowing a `u64` cast.
+/// Fractional JSON values truncate via the `as u64` cast.
+/// Non-finite (reachable only programmatically — strict JSON
+/// has no NaN/Infinity literals) -> [`DEFAULT_RENDER_CACHE_MAX_BYTES`].
+fn clamp_render_cache_max_bytes_f64(value: f64) -> u64 {
+    if value.is_finite() {
+        value.clamp(
+            MIN_RENDER_CACHE_MAX_BYTES as f64,
+            MAX_RENDER_CACHE_MAX_BYTES as f64,
+        ) as u64
+    } else {
+        DEFAULT_RENDER_CACHE_MAX_BYTES
+    }
+}
+
+/// The stored render-cache size limit in decimal gigabytes
+/// (`10^9` bytes, see [`RENDER_CACHE_BYTES_PER_GB`]) for the
+/// settings window's DragValue: a pure display conversion of
+/// [`Settings::render_cache_max_bytes`] (`bytes / 1e9`), with no
+/// clamping — the stored value is clamped by
+/// [`Settings::set_render_cache_max_bytes`] /
+/// [`Settings::sanitize_all`], and this helper only mirrors
+/// whatever is currently stored (so a programmatically assigned
+/// out-of-range value reads back out-of-range until sanitized).
+pub fn render_cache_max_gb(settings: &Settings) -> f64 {
+    settings.render_cache_max_bytes as f64 / RENDER_CACHE_BYTES_PER_GB
+}
+
+/// Set the stored render-cache size limit from a decimal-GB
+/// display value (the inverse of [`render_cache_max_gb`]):
+/// clamped to the GB equivalents of
+/// [`MIN_RENDER_CACHE_MAX_BYTES`]..=[`MAX_RENDER_CACHE_MAX_BYTES`],
+/// converted with rounding (`gb * 1e9`, rounded to the nearest
+/// byte so half-GB steps round-trip), then clamped again via
+/// [`clamp_render_cache_max_bytes`] as belt-and-braces. A
+/// finite `0`/negative value therefore lands on the minimum
+/// (512 MiB), **not** on "unlimited" (see
+/// [`MIN_RENDER_CACHE_MAX_BYTES`]), matching the panel's
+/// `set_limit_gib(0)` -> minimum behavior. Non-finite (NaN /
+/// ±Infinity, unreachable from the DragValue itself) ->
+/// [`DEFAULT_RENDER_CACHE_MAX_BYTES`], the window-size
+/// fall-back pattern (see [`clamp_window_width`]).
+pub fn set_render_cache_max_gb(settings: &mut Settings, gb: f64) {
+    if !gb.is_finite() {
+        settings.render_cache_max_bytes = DEFAULT_RENDER_CACHE_MAX_BYTES;
+        return;
+    }
+    let min_gb = MIN_RENDER_CACHE_MAX_BYTES as f64 / RENDER_CACHE_BYTES_PER_GB;
+    let max_gb = MAX_RENDER_CACHE_MAX_BYTES as f64 / RENDER_CACHE_BYTES_PER_GB;
+    let bytes = (gb.clamp(min_gb, max_gb) * RENDER_CACHE_BYTES_PER_GB).round() as u64;
+    settings.render_cache_max_bytes = clamp_render_cache_max_bytes(bytes);
 }
 
 /// Whole-pixel initial width for [`initial_window_size`] (see its
@@ -888,6 +1158,21 @@ where
 {
     let raw = f64::deserialize(deserializer)?;
     Ok(clamp_window_height_f64(raw))
+}
+
+/// Serde `deserialize_with` for `render_cache_max_bytes`: parse
+/// as `f64` and clamp in that wider type, so JSON `0`/`-5` ->
+/// [`MIN_RENDER_CACHE_MAX_BYTES`] and `1e30` ->
+/// [`MAX_RENDER_CACHE_MAX_BYTES`] instead of failing the whole
+/// file as corrupt or storing an out-of-range `u64` (the
+/// `export_quality`/`window_width` widening pattern). Missing
+/// field is handled by the `default` attribute, not here.
+fn deserialize_render_cache_max_bytes<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = f64::deserialize(deserializer)?;
+    Ok(clamp_render_cache_max_bytes_f64(raw))
 }
 
 /// Normalize a user/system locale string to a supported code:
@@ -1258,6 +1543,75 @@ fn show_settings_window(
             }
         });
 
+        // --- Render cache (T1655) ---
+        ui.separator();
+        ui.label(translate("Render cache"));
+
+        ui.checkbox(
+            &mut settings.render_cache_enabled,
+            translate("Enable render cache"),
+        );
+
+        // `render_cache_dir` is an `Option<String>`, so it gets
+        // the Whisper rows' local-seed treatment: a local
+        // `String` seeded from the field (`None` -> empty, shown
+        // as the hint), pushed back through its setter only when
+        // the edit changed this frame — the setter trims
+        // (blank -> `None`), and the clone-compare `changed`
+        // below makes the app.rs wrapper persist via `save()`.
+        let mut render_cache_dir_text =
+            settings.render_cache_dir.clone().unwrap_or_default();
+        ui.horizontal(|ui| {
+            ui.label(translate("Render cache directory"));
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut render_cache_dir_text)
+                    .hint_text("system default (optional)"),
+            );
+            if response.changed() {
+                settings.set_render_cache_dir(Some(render_cache_dir_text.clone()));
+            }
+        });
+
+        // Max size: the stored field is bytes, but the widget
+        // edits decimal GB via the pure conversion helpers
+        // (`render_cache_max_gb` seeds the local, `speed(0.5)`
+        // gives half-GB drag steps, `set_render_cache_max_gb`
+        // converts back and clamps to the panel-mirrored byte
+        // range). Gated on `response.changed()` like the
+        // Whisper rows, so a no-input frame never rewrites the
+        // stored bytes through the lossy-ish GB round-trip.
+        let render_cache_min_gb =
+            MIN_RENDER_CACHE_MAX_BYTES as f64 / RENDER_CACHE_BYTES_PER_GB;
+        let render_cache_max_gb_limit =
+            MAX_RENDER_CACHE_MAX_BYTES as f64 / RENDER_CACHE_BYTES_PER_GB;
+        let mut render_cache_max_gb_local = render_cache_max_gb(settings);
+        ui.horizontal(|ui| {
+            ui.label(translate("Render cache max size"));
+            let response = ui.add(
+                egui::DragValue::new(&mut render_cache_max_gb_local)
+                    .range(render_cache_min_gb..=render_cache_max_gb_limit)
+                    .speed(0.5)
+                    .suffix(" GB"),
+            );
+            if response.changed() {
+                set_render_cache_max_gb(settings, render_cache_max_gb_local);
+            }
+        });
+
+        // Sync note (integrator work, app.rs): like the
+        // voiceover/whisper groups, these controls write the
+        // Settings fields directly and persist via the existing
+        // changed -> save() path. The render-cache panel's own
+        // state (`RenderCachePanelState { dir, limit_bytes }`
+        // in render_cache_panel.rs) is separate and is NOT
+        // synced by this window: wiring Settings ->
+        // panel (seed `dir`/`limit_bytes` from
+        // `render_cache_dir`/`render_cache_max_bytes`, honor
+        // `render_cache_enabled`, and write panel edits back)
+        // is integrator work in app.rs, mirroring the mixer
+        // pattern. Until then these are persisted preferences
+        // only (see the field docs).
+
         // --- Window (T1202): display-only ---
         ui.separator();
         ui.label(translate("Window"));
@@ -1353,6 +1707,15 @@ mod tests {
         assert_eq!(settings.whisper_model_path, None);
         assert_eq!(settings.whisper_language, None);
         assert_eq!(settings.whisper_cli_path, None);
+        // Render-cache defaults (T1655): system-default dir,
+        // panel-mirrored 20 GiB limit, enabled.
+        assert_eq!(settings.render_cache_dir, None);
+        assert_eq!(
+            settings.render_cache_max_bytes,
+            DEFAULT_RENDER_CACHE_MAX_BYTES
+        );
+        assert_eq!(settings.render_cache_max_bytes, 20 * 1024 * 1024 * 1024);
+        assert!(settings.render_cache_enabled);
     }
 
     #[test]
@@ -1376,6 +1739,9 @@ mod tests {
             whisper_model_path: Some("/tmp/ggml-tiny.bin".to_string()),
             whisper_language: Some("de".to_string()),
             whisper_cli_path: Some("/tmp/whisper-cli".to_string()),
+            render_cache_dir: Some("/tmp/render-cache".to_string()),
+            render_cache_max_bytes: 10 * 1024 * 1024 * 1024,
+            render_cache_enabled: false,
             // `onboarding_state` (T908) added after this literal was
             // written: `..Default` keeps it compiling and pins the
             // expected value to the fresh onboarding default.
@@ -1418,6 +1784,15 @@ mod tests {
             text.contains("\"whisper_cli_path\": \"/tmp/whisper-cli\""),
             "json: {text}"
         );
+        assert!(
+            text.contains("\"render_cache_dir\": \"/tmp/render-cache\""),
+            "json: {text}"
+        );
+        assert!(
+            text.contains("\"render_cache_max_bytes\": 10737418240"),
+            "json: {text}"
+        );
+        assert!(text.contains("\"render_cache_enabled\": false"), "json: {text}");
 
         let loaded = Settings::load_from_path(&path);
         assert_eq!(loaded, expected);
@@ -1775,6 +2150,12 @@ mod tests {
         assert!(text.contains("\"whisper_model_path\": null"), "json: {text}");
         assert!(text.contains("\"whisper_language\": null"), "json: {text}");
         assert!(text.contains("\"whisper_cli_path\": null"), "json: {text}");
+        assert!(text.contains("\"render_cache_dir\": null"), "json: {text}");
+        assert!(
+            text.contains("\"render_cache_max_bytes\": 21474836480"),
+            "json: {text}"
+        );
+        assert!(text.contains("\"render_cache_enabled\": true"), "json: {text}");
         let parsed: Settings =
             serde_json::from_str(&text).expect("default JSON parses back");
         assert_eq!(parsed, Settings::default());
@@ -1814,6 +2195,14 @@ mod tests {
         assert_eq!(loaded.whisper_model_path, None);
         assert_eq!(loaded.whisper_language, None);
         assert_eq!(loaded.whisper_cli_path, None);
+        // Pre-T1655 shape: no render-cache keys at all ->
+        // `None`/panel-default-limit/`true`.
+        assert_eq!(loaded.render_cache_dir, None);
+        assert_eq!(
+            loaded.render_cache_max_bytes,
+            DEFAULT_RENDER_CACHE_MAX_BYTES
+        );
+        assert!(loaded.render_cache_enabled);
 
         // Empty object is the extreme legacy case: all defaults.
         std::fs::write(&path, "{}").expect("write empty file");
@@ -2151,6 +2540,124 @@ mod tests {
     }
 
     #[test]
+    fn pinned_recent_projects_setter_sanitizes_dedupe_cap_and_blank() {
+        let mut settings = Settings::default();
+        assert!(
+            settings.pinned_recent_projects.is_empty(),
+            "default carries no pinned recents"
+        );
+        assert_eq!(MAX_PINNED_RECENT_PROJECTS, 20);
+
+        // Setter: trim each path, drop blanks, dedupe keeping the
+        // first occurrence (pin order preserved).
+        settings.set_pinned_recent_projects(vec![
+            PathBuf::from("  /tmp/a.oreel  "),
+            PathBuf::from(""),
+            PathBuf::from("   "),
+            PathBuf::from("/tmp/a.oreel"),
+            PathBuf::from("/tmp/b.oreel"),
+            PathBuf::from(" /tmp/b.oreel "),
+        ]);
+        assert_eq!(
+            settings.pinned_recent_projects,
+            vec![PathBuf::from("/tmp/a.oreel"), PathBuf::from("/tmp/b.oreel")]
+        );
+
+        // Cap: only the first MAX_PINNED_RECENT_PROJECTS survive.
+        settings.set_pinned_recent_projects(
+            (0..25)
+                .map(|i| PathBuf::from(format!("/tmp/p{i:02}.oreel")))
+                .collect(),
+        );
+        assert_eq!(settings.pinned_recent_projects.len(), MAX_PINNED_RECENT_PROJECTS);
+        assert_eq!(
+            settings.pinned_recent_projects[0],
+            PathBuf::from("/tmp/p00.oreel")
+        );
+        assert_eq!(
+            settings.pinned_recent_projects[MAX_PINNED_RECENT_PROJECTS - 1],
+            PathBuf::from("/tmp/p19.oreel")
+        );
+
+        // Direct assignment bypasses the setter; sanitize_all applies
+        // the same rules (trim, drop blank, dedupe, cap) and is
+        // idempotent.
+        settings.pinned_recent_projects = vec![
+            PathBuf::from("  /tmp/x.oreel "),
+            PathBuf::from(""),
+            PathBuf::from("/tmp/x.oreel"),
+            PathBuf::from("/tmp/y.oreel"),
+        ];
+        settings.sanitize_all();
+        assert_eq!(
+            settings.pinned_recent_projects,
+            vec![PathBuf::from("/tmp/x.oreel"), PathBuf::from("/tmp/y.oreel")]
+        );
+        let once = settings.clone();
+        settings.sanitize_all();
+        assert_eq!(settings, once);
+    }
+
+    #[test]
+    fn pinned_recent_projects_serde_roundtrip_legacy_and_loaded_json() {
+        // Serde roundtrip with pinned paths set (via the setter, so
+        // already sanitized for the equality check).
+        let mut expected = Settings::default();
+        expected.set_pinned_recent_projects(vec![
+            PathBuf::from("/tmp/a.oreel"),
+            PathBuf::from("/tmp/b.oreel"),
+        ]);
+        let text =
+            serde_json::to_string_pretty(&expected).expect("pinned settings serialize");
+        assert!(
+            text.contains("\"pinned_recent_projects\""),
+            "json: {text}"
+        );
+        assert!(text.contains("\"/tmp/a.oreel\""), "json: {text}");
+        assert!(text.contains("\"/tmp/b.oreel\""), "json: {text}");
+        let parsed: Settings =
+            serde_json::from_str(&text).expect("pinned settings JSON parses back");
+        assert_eq!(parsed, expected);
+
+        // Legacy JSON without the field (and the empty object) ->
+        // empty pinned list, by raw parse and by file load alike.
+        let legacy: Settings =
+            serde_json::from_str(r#"{"language": "fr"}"#).expect("legacy JSON parses");
+        assert!(legacy.pinned_recent_projects.is_empty());
+        let empty: Settings =
+            serde_json::from_str("{}").expect("empty JSON parses with defaults");
+        assert!(empty.pinned_recent_projects.is_empty());
+
+        let dir = temp_dir("pinned-recents");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join(SETTINGS_FILE_NAME);
+
+        std::fs::write(
+            &path,
+            r#"{"language": "fr", "theme_dark": false}"#,
+        )
+        .expect("write legacy pinned-less file");
+        let loaded = Settings::load_from_path(&path);
+        assert_eq!(loaded.language, "fr");
+        assert!(loaded.pinned_recent_projects.is_empty());
+
+        // Loaded JSON runs sanitize_all: padding trims, blanks drop,
+        // duplicates collapse to the first occurrence.
+        std::fs::write(
+            &path,
+            r#"{"pinned_recent_projects": ["  /tmp/a.oreel  ", "", "/tmp/a.oreel", "/tmp/b.oreel"]}"#,
+        )
+        .expect("write dirty pinned file");
+        let loaded = Settings::load_from_path(&path);
+        assert_eq!(
+            loaded.pinned_recent_projects,
+            vec![PathBuf::from("/tmp/a.oreel"), PathBuf::from("/tmp/b.oreel")]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn voiceover_muted_while_recording_setter() {
         let mut settings = Settings::default();
         assert!(settings.voiceover_muted_while_recording);
@@ -2456,6 +2963,7 @@ mod tests {
                 ],
                 skip_on_startup: true,
                 skipped: false,
+                seen_coach_marks: Vec::new(),
             },
             ..Default::default()
         };
@@ -2477,14 +2985,17 @@ mod tests {
     fn settings_window_smoke_renders_new_groups_without_input() {
         // T1202 logical smoke (existing egui harness pattern, cf.
         // about.rs/crop.rs): one headless frame with no input must
-        // render every group (Export/Voiceover/Whisper/Window,
+        // render every group (Export/Voiceover/Whisper/Render
+        // cache/Window,
         // including the DragValues, the format combo, the checkbox,
-        // the Whisper text edits, and the display-only labels) and
+        // the Whisper text edits, the render-cache text edit +
+        // GB DragValue, and the display-only labels) and
         // leave settings untouched — changed == false, so app.rs's
-        // wrapper would not save. The Whisper locals are seeded from
-        // the stored values and only pushed back on
+        // wrapper would not save. The Whisper/render-cache locals
+        // are seeded from the stored values and only pushed back on
         // `response.changed()`, so no-input rendering must not
-        // re-trim or clear them.
+        // re-trim or clear them (and must not rewrite the stored
+        // render-cache bytes through the GB round-trip).
         // Includes a stored "mov" export_format, which the combo
         // displays as the current selection even though it is not
         // an offered option (export_format_options is mp4/mkv only).
@@ -2497,6 +3008,9 @@ mod tests {
             whisper_model_path: Some("/tmp/ggml-tiny.bin".to_string()),
             whisper_language: Some("de".to_string()),
             whisper_cli_path: Some("/opt/whisper-cli".to_string()),
+            render_cache_dir: Some("/tmp/render-cache".to_string()),
+            render_cache_max_bytes: 10 * 1024 * 1024 * 1024,
+            render_cache_enabled: false,
             ..Settings::default()
         };
         let before = settings.clone();
@@ -2520,5 +3034,292 @@ mod tests {
             settings.whisper_cli_path.as_deref(),
             Some("/opt/whisper-cli")
         );
+        assert_eq!(
+            settings.render_cache_dir.as_deref(),
+            Some("/tmp/render-cache")
+        );
+        assert_eq!(settings.render_cache_max_bytes, 10 * 1024 * 1024 * 1024);
+        assert!(!settings.render_cache_enabled);
+    }
+
+    #[test]
+    fn render_cache_bounds_mirror_panel_consts_and_defaults() {
+        // T1655: the settings bounds/default are deliberately
+        // duplicated literals (module independence, like the
+        // voiceover/window mirrors), so pin them against the
+        // panel's own consts — both the LIMIT names and the
+        // shared-settings CAP aliases — to catch drift. The
+        // panel is the authority: 512 MiB..=2 TiB, default
+        // 20 GiB (not a settings-local 0..=1 TB range).
+        assert_eq!(
+            MIN_RENDER_CACHE_MAX_BYTES,
+            crate::render_cache_panel::MIN_LIMIT_BYTES
+        );
+        assert_eq!(
+            MIN_RENDER_CACHE_MAX_BYTES,
+            crate::render_cache_panel::MIN_CAP_BYTES
+        );
+        assert_eq!(MIN_RENDER_CACHE_MAX_BYTES, 512 * 1024 * 1024);
+        assert_eq!(
+            DEFAULT_RENDER_CACHE_MAX_BYTES,
+            crate::render_cache_panel::DEFAULT_LIMIT_BYTES
+        );
+        assert_eq!(
+            DEFAULT_RENDER_CACHE_MAX_BYTES,
+            crate::render_cache_panel::DEFAULT_CAP_BYTES
+        );
+        assert_eq!(DEFAULT_RENDER_CACHE_MAX_BYTES, 20 * 1024 * 1024 * 1024);
+        assert_eq!(
+            MAX_RENDER_CACHE_MAX_BYTES,
+            crate::render_cache_panel::MAX_LIMIT_BYTES
+        );
+        assert_eq!(
+            MAX_RENDER_CACHE_MAX_BYTES,
+            crate::render_cache_panel::MAX_CAP_BYTES
+        );
+        assert_eq!(
+            MAX_RENDER_CACHE_MAX_BYTES,
+            2 * 1024 * 1024 * 1024 * 1024
+        );
+        assert_eq!(RENDER_CACHE_BYTES_PER_GB, 1_000_000_000.0);
+        // Fresh panel state and fresh settings agree on the
+        // default limit (logical panel smoke: constructing a
+        // panel state is lazy/no-walk, so this touches no disk).
+        let panel = crate::render_cache_panel::RenderCachePanelState::new(
+            PathBuf::from("/tmp/render-cache"),
+        );
+        assert_eq!(panel.limit_bytes, Settings::default().render_cache_max_bytes);
+    }
+
+    #[test]
+    fn render_cache_setters_trim_clamp_and_sanitize_all() {
+        let mut settings = Settings::default();
+        // Dir setter: trim, blank/`None` -> `None` (whisper
+        // setter pattern via `trimmed_option`).
+        settings.set_render_cache_dir(Some("  /tmp/render-cache  ".to_string()));
+        assert_eq!(
+            settings.render_cache_dir.as_deref(),
+            Some("/tmp/render-cache")
+        );
+        settings.set_render_cache_dir(Some("   ".to_string()));
+        assert_eq!(settings.render_cache_dir, None);
+        settings.set_render_cache_dir(Some("".to_string()));
+        assert_eq!(settings.render_cache_dir, None);
+        settings.set_render_cache_dir(None);
+        assert_eq!(settings.render_cache_dir, None);
+
+        // Max-bytes setter: panel clamp, so `0` is NOT
+        // unlimited — it clamps up to the 512 MiB minimum
+        // (mirrors `render_cache_panel::clamp_limit_bytes(0)`),
+        // and huge values clamp down to 2 TiB.
+        assert_eq!(
+            clamp_render_cache_max_bytes(0),
+            MIN_RENDER_CACHE_MAX_BYTES
+        );
+        assert_eq!(
+            clamp_render_cache_max_bytes(1),
+            MIN_RENDER_CACHE_MAX_BYTES
+        );
+        assert_eq!(
+            clamp_render_cache_max_bytes(u64::MAX),
+            MAX_RENDER_CACHE_MAX_BYTES
+        );
+        assert_eq!(
+            clamp_render_cache_max_bytes(DEFAULT_RENDER_CACHE_MAX_BYTES),
+            DEFAULT_RENDER_CACHE_MAX_BYTES
+        );
+        settings.set_render_cache_max_bytes(0);
+        assert_eq!(
+            settings.render_cache_max_bytes,
+            MIN_RENDER_CACHE_MAX_BYTES
+        );
+        settings.set_render_cache_max_bytes(u64::MAX);
+        assert_eq!(
+            settings.render_cache_max_bytes,
+            MAX_RENDER_CACHE_MAX_BYTES
+        );
+        settings.set_render_cache_max_bytes(600_000_000);
+        assert_eq!(settings.render_cache_max_bytes, 600_000_000);
+
+        // Enabled setter (plain bool, like the muted toggle).
+        assert!(settings.render_cache_enabled);
+        settings.set_render_cache_enabled(false);
+        assert!(!settings.render_cache_enabled);
+        settings.set_render_cache_enabled(true);
+        assert!(settings.render_cache_enabled);
+
+        // Direct assignment bypasses the setters; sanitize_all
+        // trims the dir and clamps the limit the same way.
+        settings.render_cache_dir = Some("  /tmp/rc ".to_string());
+        settings.render_cache_max_bytes = 0;
+        settings.sanitize_all();
+        assert_eq!(settings.render_cache_dir.as_deref(), Some("/tmp/rc"));
+        assert_eq!(
+            settings.render_cache_max_bytes,
+            MIN_RENDER_CACHE_MAX_BYTES
+        );
+        settings.render_cache_dir = Some("  ".to_string());
+        settings.render_cache_max_bytes = u64::MAX;
+        settings.sanitize_all();
+        assert_eq!(settings.render_cache_dir, None);
+        assert_eq!(
+            settings.render_cache_max_bytes,
+            MAX_RENDER_CACHE_MAX_BYTES
+        );
+
+        // Loaded JSON: out-of-range numbers clamp on parse
+        // (f64 widening) instead of failing the whole file.
+        let dir = temp_dir("render-cache-clamp");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join(SETTINGS_FILE_NAME);
+        for (json, expected) in [
+            ("0", MIN_RENDER_CACHE_MAX_BYTES),
+            ("-5", MIN_RENDER_CACHE_MAX_BYTES),
+            ("600000000", 600_000_000u64),
+            ("1e30", MAX_RENDER_CACHE_MAX_BYTES),
+        ] {
+            std::fs::write(
+                &path,
+                format!(r#"{{"render_cache_max_bytes": {json}}}"#),
+            )
+            .expect("write clamp file");
+            assert_eq!(
+                Settings::load_from_path(&path).render_cache_max_bytes,
+                expected,
+                "json value: {json}"
+            );
+        }
+        // Padded/blank dir in JSON sanitizes on load too.
+        std::fs::write(
+            &path,
+            r#"{"render_cache_dir": "  /tmp/rc  ", "render_cache_enabled": false}"#,
+        )
+        .expect("write padded render-cache file");
+        let loaded = Settings::load_from_path(&path);
+        assert_eq!(loaded.render_cache_dir.as_deref(), Some("/tmp/rc"));
+        assert!(!loaded.render_cache_enabled);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_cache_gb_helpers_convert_clamp_and_default_non_finite() {
+        // Pure display conversion: bytes / 1e9, unclamped.
+        let mut settings = Settings::default();
+        let default_gb = render_cache_max_gb(&settings);
+        assert!(
+            (default_gb - 21.47483648).abs() < 1e-9,
+            "default GB: {default_gb}"
+        );
+        settings.render_cache_max_bytes = 21_500_000_000;
+        assert!((render_cache_max_gb(&settings) - 21.5).abs() < 1e-12);
+
+        // Half-GB step round-trips exactly (round-to-nearest in
+        // the setter): 21.5 GB -> 21_500_000_000 bytes -> 21.5.
+        set_render_cache_max_gb(&mut settings, 21.5);
+        assert_eq!(settings.render_cache_max_bytes, 21_500_000_000);
+        assert!((render_cache_max_gb(&settings) - 21.5).abs() < 1e-12);
+        set_render_cache_max_gb(&mut settings, 0.5);
+        assert_eq!(
+            settings.render_cache_max_bytes,
+            MIN_RENDER_CACHE_MAX_BYTES
+        );
+
+        // Finite out-of-range clamps to the byte bounds: `0` and
+        // negatives land on the minimum (NOT unlimited, matching
+        // the panel's `set_limit_gib(0)` -> minimum), huge on max.
+        set_render_cache_max_gb(&mut settings, 0.0);
+        assert_eq!(
+            settings.render_cache_max_bytes,
+            MIN_RENDER_CACHE_MAX_BYTES
+        );
+        set_render_cache_max_gb(&mut settings, -3.0);
+        assert_eq!(
+            settings.render_cache_max_bytes,
+            MIN_RENDER_CACHE_MAX_BYTES
+        );
+        set_render_cache_max_gb(&mut settings, 1e30);
+        assert_eq!(
+            settings.render_cache_max_bytes,
+            MAX_RENDER_CACHE_MAX_BYTES
+        );
+
+        // Non-finite -> the 20 GiB default (window-size pattern),
+        // never a clamp bound.
+        for gb in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            set_render_cache_max_gb(&mut settings, gb);
+            assert_eq!(
+                settings.render_cache_max_bytes,
+                DEFAULT_RENDER_CACHE_MAX_BYTES,
+                "gb: {gb}"
+            );
+        }
+    }
+
+    #[test]
+    fn render_cache_serde_roundtrip_legacy_and_explicit_null_dir() {
+        // Roundtrip with all three fields set via the setters
+        // (already sanitized for the equality check).
+        let mut expected = Settings::default();
+        expected.set_render_cache_dir(Some("/tmp/render-cache".to_string()));
+        expected.set_render_cache_max_bytes(5 * 1024 * 1024 * 1024);
+        expected.set_render_cache_enabled(false);
+        let text =
+            serde_json::to_string_pretty(&expected).expect("render-cache settings serialize");
+        assert!(
+            text.contains("\"render_cache_dir\": \"/tmp/render-cache\""),
+            "json: {text}"
+        );
+        assert!(
+            text.contains("\"render_cache_max_bytes\": 5368709120"),
+            "json: {text}"
+        );
+        assert!(text.contains("\"render_cache_enabled\": false"), "json: {text}");
+        let parsed: Settings =
+            serde_json::from_str(&text).expect("render-cache settings JSON parses back");
+        assert_eq!(parsed, expected);
+
+        // Explicit JSON null dir parses to `None`; the other
+        // fields still take the explicit values.
+        let explicit: Settings = serde_json::from_str(
+            r#"{"render_cache_dir": null, "render_cache_max_bytes": 1073741824, "render_cache_enabled": false}"#,
+        )
+        .expect("explicit render-cache JSON parses");
+        assert_eq!(explicit.render_cache_dir, None);
+        assert_eq!(explicit.render_cache_max_bytes, 1_073_741_824);
+        assert!(!explicit.render_cache_enabled);
+
+        let dir = temp_dir("render-cache-fields");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join(SETTINGS_FILE_NAME);
+
+        // Legacy shape (pre-T1655): keys absent entirely ->
+        // `None`/default/`true`, by raw parse and file load.
+        let legacy: Settings =
+            serde_json::from_str(r#"{"language": "fr"}"#).expect("legacy JSON parses");
+        assert_eq!(legacy.render_cache_dir, None);
+        assert_eq!(
+            legacy.render_cache_max_bytes,
+            DEFAULT_RENDER_CACHE_MAX_BYTES
+        );
+        assert!(legacy.render_cache_enabled);
+        std::fs::write(
+            &path,
+            r#"{"language": "fr", "theme_dark": false, "autosave": false}"#,
+        )
+        .expect("write legacy render-cache-less file");
+        let loaded = Settings::load_from_path(&path);
+        assert_eq!(loaded.render_cache_dir, None);
+        assert_eq!(
+            loaded.render_cache_max_bytes,
+            DEFAULT_RENDER_CACHE_MAX_BYTES
+        );
+        assert!(loaded.render_cache_enabled);
+
+        // Empty object is the extreme legacy case: all defaults.
+        std::fs::write(&path, "{}").expect("write empty file");
+        assert_eq!(Settings::load_from_path(&path), Settings::default());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

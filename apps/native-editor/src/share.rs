@@ -49,6 +49,19 @@
 //! history; [`ShareState::reset`] clears it along with everything
 //! else (back to the default state).
 //!
+//! Expiry display polish (T1689; native side of migration 3.12.3 --
+//! the web share landing page itself is the web app, out of scope
+//! here): [`expiry_label`] renders relative remaining time via
+//! [`format_expiry_remaining`] (`"Expires in 3h 12m"` /
+//! `"Expires today"` / `"Expired"` / `"No expiry"`) instead of the
+//! T784 calendar-date form; [`ShareState::show_panel_with`] shows it
+//! next to the generated link (only when a link is present) and
+//! keeps an expired link visible rather than auto-clearing it.
+//! [`is_expired`] is the free-function alias of [`is_expired_link`];
+//! [`clear_expired_link`] (free function and method) is the explicit
+//! opt-in way to drop an expired link -- the panel never calls it
+//! automatically.
+//!
 //! Cloud upload worker (T1130, P0 per `SHARE-CLOUD-DESIGN.md` §5/§6):
 //! [`spawn_share_upload`] runs a std-only HTTP/1.1 `POST /shares`
 //! multipart upload (`file`, plus optional `expiresAt` in ms) on a
@@ -705,15 +718,103 @@ pub fn is_expired_link(state: &ShareState, now_unix: i64) -> bool {
     }
 }
 
-/// Panel label for `state`'s expiry at `now_unix` (T784): `"Never
-/// expires"` when unset, `"Expired"` when [`is_expired_link`] holds,
-/// otherwise `"Expires YYYY-MM-DD"` via [`format_unix_date`].
-pub fn expiry_label(state: &ShareState, now_unix: i64) -> String {
-    match state.expires_at_unix {
-        None => "Never expires".to_string(),
-        Some(expires_at) if now_unix >= expires_at => "Expired".to_string(),
-        Some(expires_at) => format!("Expires {}", format_unix_date(expires_at)),
+/// Whether the link described by `state` is expired at `now_unix`
+/// (T1689): the free-function form asked for by the 3.12.3 share
+/// landing polish, delegating to [`is_expired_link`] so both names
+/// share its exact boundary (`now_unix >= expires_at_unix`, never
+/// when unset). [`ShareState::is_expired`] is the method form.
+pub fn is_expired(state: &ShareState, now_unix: i64) -> bool {
+    is_expired_link(state, now_unix)
+}
+
+/// Clear the stored link when it is expired at `now_unix` (T1689):
+/// explicit opt-in only -- the panel deliberately does *not* call
+/// this automatically (an expired link stays visible next to its
+/// `"Expired"` label; see [`ShareState::show_panel_with`]). When
+/// [`is_expired_link`] holds, the current link, [`ShareState::copied`]
+/// flag, and generated-for project id are cleared (the same fields
+/// `poll_upload` clears on a server-expired upload error) and
+/// `true` is returned. The expiry itself is kept, so
+/// [`expiry_label`] still reports `"Expired"` afterwards; role,
+/// history, and upload state are untouched. When the link is not
+/// expired (including `expires_at_unix == None`) nothing changes
+/// and `false` is returned. [`ShareState::clear_expired_link`] is
+/// the method form.
+pub fn clear_expired_link(state: &mut ShareState, now_unix: i64) -> bool {
+    if !is_expired_link(state, now_unix) {
+        return false;
     }
+    state.link = None;
+    state.copied = false;
+    state.generated_for_project_id = None;
+    true
+}
+
+/// Format a remaining lifetime in seconds as a short duration (T1689,
+/// pure): `"Expired"` for `secs <= 0`, otherwise the largest unit
+/// with whole-unit flooring:
+///
+/// * `< 60` seconds: `"{secs}s"` (e.g. `"45s"`);
+/// * `< 3600`: `"{minutes}m"` (e.g. `"10m"`, leftover seconds dropped);
+/// * `< 86400`: `"{hours}h"` or `"{hours}h {minutes}m"` when the
+///   minute remainder is non-zero (e.g. `"3h 12m"`, `"1h"`);
+/// * `>= 86400`: `"{days}d"` or `"{days}d {hours}h"` when the hour
+///   remainder is non-zero (minute/second remainders dropped).
+///
+/// There are deliberately no weeks/months/years: the day count simply
+/// grows. See [`expiry_label`] for the panel-facing label built on
+/// this.
+pub fn format_expiry_remaining(secs: i64) -> String {
+    if secs <= 0 {
+        return "Expired".to_string();
+    }
+    if secs < 60 {
+        return format!("{secs}s");
+    }
+    if secs < 3_600 {
+        return format!("{}m", secs / 60);
+    }
+    if secs < 86_400 {
+        let hours = secs / 3_600;
+        let minutes = (secs % 3_600) / 60;
+        return if minutes == 0 {
+            format!("{hours}h")
+        } else {
+            format!("{hours}h {minutes}m")
+        };
+    }
+    let days = secs / 86_400;
+    let hours = (secs % 86_400) / 3_600;
+    if hours == 0 {
+        format!("{days}d")
+    } else {
+        format!("{days}d {hours}h")
+    }
+}
+
+/// Panel label for `state`'s expiry at `now_unix` (T1689 semantics,
+/// replacing the T784 calendar-date form): `"No expiry"` when unset,
+/// `"Expired"` when [`is_expired_link`] holds (`now_unix >= expiry`),
+/// `"Expires today"` when the expiry falls on the same UTC calendar
+/// day as `now_unix` (day numbers via Euclidean division, matching
+/// [`format_unix_date`]'s flooring for negative timestamps), and
+/// otherwise `"Expires in {remaining}"` via
+/// [`format_expiry_remaining`] -- e.g. `"Expires in 3h 12m"` for an
+/// expiry less than a day away but past UTC midnight, or
+/// `"Expires in 1d 1h"` further out. The subtraction is checked, so
+/// extreme `i64` spans saturate instead of overflowing.
+pub fn expiry_label(state: &ShareState, now_unix: i64) -> String {
+    let Some(expires_at) = state.expires_at_unix else {
+        return "No expiry".to_string();
+    };
+    if now_unix >= expires_at {
+        return "Expired".to_string();
+    }
+    if expires_at.div_euclid(86_400) == now_unix.div_euclid(86_400) {
+        return "Expires today".to_string();
+    }
+    let remaining = expires_at.checked_sub(now_unix).unwrap_or(i64::MAX);
+    format!("Expires in {}", format_expiry_remaining(remaining))
 }
 
 /// Format Unix epoch seconds as a UTC `YYYY-MM-DD` calendar date
@@ -1759,6 +1860,16 @@ impl ShareState {
         is_expired_link(self, now_unix)
     }
 
+    /// Clear the stored link when it is expired at `now_unix`;
+    /// see the free [`clear_expired_link`] (T1689). Explicit opt-in
+    /// only: the panel never calls this automatically, so an
+    /// expired link stays visible under its `"Expired"` label
+    /// until a caller clears it here (or regenerates/resets).
+    /// Returns whether the link was expired (and thus cleared).
+    pub fn clear_expired_link(&mut self, now_unix: i64) -> bool {
+        clear_expired_link(self, now_unix)
+    }
+
     /// Expiry label for the panel; see [`expiry_label`].
     pub fn expiry_label(&self, now_unix: i64) -> String {
         expiry_label(self, now_unix)
@@ -2079,11 +2190,15 @@ impl ShareState {
     /// project's link is never shown under "Share this project".
     ///
     /// T784: a Viewer/Editor role selector (via [`Self::set_role`], so
-    /// changing it drops a stale link) and an [`expiry_label`] line
-    /// (computed against the current system time at render) are shown
-    /// above the Generate button. Picking Editor makes the next
+    /// changing it drops a stale link) is shown above the Generate
+    /// button. Picking Editor makes the next
     /// generated link carry `role=editor`; Viewer keeps the bare
-    /// legacy link. Expiry itself is set programmatically
+    /// legacy link. T1689: the [`expiry_label`] (computed against the
+    /// current system time at render) is shown next to the generated
+    /// link -- in the Copy row -- only when a link is present, and an
+    /// expired link is *kept* visible under its `"Expired"` label
+    /// (never auto-cleared; see [`Self::clear_expired_link`] for the
+    /// explicit opt-in clear). Expiry itself is set programmatically
     /// ([`Self::set_expires_at_unix`]/[`Self::set_expires_at_str`]);
     /// the panel only displays it, and its Generate button still
     /// uses plain [`Self::generate_with`] (expiry encoding remains
@@ -2128,9 +2243,6 @@ impl ShareState {
         });
         self.set_role(role);
 
-        // Expiry display (T784): pure label logic, current time here.
-        ui.label(self.expiry_label(system_now_unix()));
-
         let can_generate = can_generate_link(project_id);
         if ui
             .add_enabled(can_generate, Button::new("Generate link"))
@@ -2166,6 +2278,12 @@ impl ShareState {
                     if self.copied {
                         ui.label("Copied to clipboard");
                     }
+                    // T1689: expiry label next to the link (only
+                    // rendered in this link-present branch). An
+                    // expired link stays visible here under its
+                    // "Expired" label -- the panel never
+                    // auto-clears it (clear_expired_link is opt-in).
+                    ui.label(self.expiry_label(system_now_unix()));
                 });
             }
             _ => {
@@ -2826,19 +2944,127 @@ mod tests {
         assert!(is_expired_link(&state, 1_700_000_000), "now == expires_at");
         assert!(is_expired_link(&state, 1_700_000_001), "one second after");
         assert!(state.is_expired(1_700_000_000));
+        // T1689: the free `is_expired` alias shares the boundary.
+        assert!(!is_expired(&state, 1_699_999_999));
+        assert!(is_expired(&state, 1_700_000_000), "free alias: now == expires_at");
+        assert!(is_expired(&state, 1_700_000_001));
+        assert_eq!(
+            is_expired(&state, 1_699_999_999),
+            state.is_expired(1_699_999_999)
+        );
     }
 
     #[test]
     fn expiry_label_states() {
+        // T1689 semantics: "No expiry" / "Expires today" (same UTC
+        // day) / "Expires in ..." (relative) / "Expired".
         let mut state = ShareState::default();
-        assert_eq!(expiry_label(&state, 1_700_000_000), "Never expires");
-        assert_eq!(state.expiry_label(1_700_000_000), "Never expires");
+        assert_eq!(expiry_label(&state, 1_700_000_000), "No expiry");
+        assert_eq!(state.expiry_label(1_700_000_000), "No expiry");
+        assert_eq!(expiry_label(&state, i64::MIN), "No expiry");
 
-        state.set_expires_at_unix(Some(1_700_000_000)); // 2023-11-14
-        assert_eq!(expiry_label(&state, 1_699_999_999), "Expires 2023-11-14");
+        // 1_700_000_000 == 2023-11-14 22:13:20 UTC.
+        state.set_expires_at_unix(Some(1_700_000_000));
+        // One second before, same UTC day -> "Expires today".
+        assert_eq!(expiry_label(&state, 1_699_999_999), "Expires today");
+        // Boundary: expired AT the expiry instant, and after.
         assert_eq!(expiry_label(&state, 1_700_000_000), "Expired");
         assert_eq!(expiry_label(&state, 1_700_000_001), "Expired");
-        assert_eq!(state.expiry_label(0), "Expires 2023-11-14");
+        assert_eq!(state.expiry_label(1_700_000_000), "Expired");
+
+        // 3h 12m later crosses UTC midnight (2023-11-15 01:25:20),
+        // so the relative form wins over "Expires today".
+        state.set_expires_at_unix(Some(1_700_000_000 + 3 * 3_600 + 12 * 60));
+        assert_eq!(
+            expiry_label(&state, 1_700_000_000),
+            "Expires in 3h 12m"
+        );
+        assert_eq!(state.expiry_label(1_700_000_000), "Expires in 3h 12m");
+
+        // Same-day expiry hours away still reads "Expires today",
+        // and a far-future expiry uses the day form.
+        state.set_expires_at_unix(Some(1_700_000_000 + 3_600)); // 23:13:20 same day
+        assert_eq!(expiry_label(&state, 1_700_000_000), "Expires today");
+        state.set_expires_at_unix(Some(90_000)); // 1970-01-02 01:00 UTC
+        assert_eq!(expiry_label(&state, 0), "Expires in 1d 1h");
+
+        // Extreme span saturates instead of overflowing.
+        state.set_expires_at_unix(Some(i64::MAX));
+        assert!(expiry_label(&state, i64::MIN).starts_with("Expires in "));
+    }
+
+    #[test]
+    fn format_expiry_remaining_table() {
+        // T1689 table: non-positive is "Expired"; whole-unit flooring
+        // in s/m/h+m/d[+h] ranges (see the fn docs).
+        let cases: &[(i64, &str)] = &[
+            (-3_600, "Expired"),
+            (-1, "Expired"),
+            (0, "Expired"),
+            (1, "1s"),
+            (45, "45s"),
+            (59, "59s"),
+            (60, "1m"),
+            (90, "1m"),
+            (600, "10m"),
+            (3_599, "59m"),
+            (3_600, "1h"),
+            (3_660, "1h 1m"),
+            (3 * 3_600 + 12 * 60, "3h 12m"),
+            (86_399, "23h 59m"),
+            (86_400, "1d"),
+            (90_000, "1d 1h"),
+            (2 * 86_400, "2d"),
+            (2 * 86_400 + 3 * 3_600 + 59 * 60, "2d 3h"),
+            (30 * 86_400, "30d"),
+        ];
+        for &(secs, expected) in cases {
+            assert_eq!(format_expiry_remaining(secs), expected, "secs={secs}");
+        }
+    }
+
+    #[test]
+    fn clear_expired_link_only_clears_when_expired() {
+        // T1689: explicit opt-in clear; expiry/history/role survive.
+        let mut state = ShareState::default();
+        state.set_role(ShareRole::Editor);
+        state.set_expires_at_unix(Some(1_700_000_000));
+        state.generate("proj1");
+        state.copied = true;
+        let history_before = state.history.clone();
+        assert!(state.has_link());
+
+        // Not yet expired (one second before): nothing changes.
+        let before = state.clone();
+        assert!(!state.clear_expired_link(1_699_999_999));
+        assert_eq!(state, before);
+        assert!(!clear_expired_link(&mut state, 1_699_999_999));
+        assert_eq!(state, before);
+
+        // Expired AT the instant: link/copied/provenance cleared,
+        // expiry kept (label still "Expired"), history kept.
+        assert!(state.clear_expired_link(1_700_000_000));
+        assert_eq!(state.link, None);
+        assert!(!state.copied);
+        assert_eq!(state.generated_for_project_id, None);
+        assert_eq!(state.expires_at_unix, Some(1_700_000_000));
+        assert_eq!(expiry_label(&state, 1_700_000_000), "Expired");
+        assert_eq!(state.history, history_before);
+        assert_eq!(state.role, ShareRole::Editor);
+
+        // Free form agrees, and re-clearing an expired (linkless)
+        // state still reports expired without side effects.
+        state.link = Some("https://example.test/p/proj1".to_string());
+        assert!(clear_expired_link(&mut state, 1_700_000_001));
+        assert_eq!(state.link, None);
+        assert!(clear_expired_link(&mut state, 1_700_000_001));
+
+        // No expiry set: never expired, never cleared.
+        let mut no_expiry = ShareState::default();
+        no_expiry.generate("proj1");
+        let before = no_expiry.clone();
+        assert!(!no_expiry.clear_expired_link(i64::MAX));
+        assert_eq!(no_expiry, before);
     }
 
     #[test]
@@ -3998,6 +4224,31 @@ mod tests {
         });
         assert_eq!(state.link.as_deref(), Some("https://example.test/p/proj1"));
         assert!(!state.copied);
+    }
+
+    #[test]
+    fn panel_keeps_expired_link_visible() {
+        // T1689: rendering an expired link shows its "Expired"
+        // label next to the link but must NOT auto-clear it
+        // (clear_expired_link remains explicit opt-in). Expiry at
+        // the epoch is expired at any system-now (>= 0), so this is
+        // clock-independent. Rendering without clicks must not
+        // mutate state at all (existing headless-smoke pattern).
+        let ctx = Context::default();
+        let mut state = ShareState::default();
+        state.link = Some("https://example.test/p/proj1".to_string());
+        state.set_expires_at_unix(Some(0));
+        assert_eq!(expiry_label(&state, 0), "Expired");
+        assert!(state.is_expired(system_now_unix()));
+        let before = state.clone();
+
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                show_share_panel(ui, &mut state, "proj1");
+            });
+        });
+        assert_eq!(state, before, "panel render must keep the expired link");
+        assert_eq!(state.link.as_deref(), Some("https://example.test/p/proj1"));
     }
 
     #[test]

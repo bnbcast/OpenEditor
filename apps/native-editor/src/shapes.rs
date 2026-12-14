@@ -75,6 +75,16 @@
 //! or appends it — never deleting model clips — preserving the
 //! model-only fields of a matched clip.
 //!
+//! SVG path import (T1669, migration 3.5.15 partial): [`parse_svg_path`]
+//! parses the SVG `d` subset M/L/H/V/C/S/Q/T/A/Z (absolute and
+//! relative, implicit repeats, arcs converted to cubics) into
+//! [`ShapePointCommand`]s (all coordinates absolute), [`svg_path_bounds`]
+//! returns the control-point hull of a command list, and
+//! [`shape_overlay_from_svg_path`] builds a `path` [`ShapeOverlayClip`]
+//! from `d`. The overlay type has no `points`/`path_data` field, so
+//! that last step is documented-lossy: only kind/id/placement survive
+//! (see its docs) — the original `d` is not stored there.
+//!
 //! ```ignore
 //! // Next to the text overlay call in `app.rs`, over the same
 //! // resolved picture rect:
@@ -1721,6 +1731,727 @@ pub fn render_shape_overlay(
     }
 }
 
+// ---------------------------------------------------------------------------
+// SVG path import (T1669): parse_svg_path / svg_path_bounds /
+// shape_overlay_from_svg_path
+// ---------------------------------------------------------------------------
+//
+// Pure subset of the SVG path grammar (`d` attribute): commands
+// M/m L/l H/h V/v C/c S/s Q/q T/t A/a Z/z, absolute and relative.
+// Every emitted coordinate is absolute (relative commands are
+// resolved against the current point). Arcs are converted to cubic
+// segments by the standard endpoint-to-centre conversion (see
+// `svg_arc_to_curve_segments`), so the output vocabulary stays
+// MoveTo/LineTo/QuadTo/CurveTo/Close. No rendering happens here.
+
+/// One segment of a parsed SVG path, with all coordinates absolute
+/// (relative source commands are resolved by [`parse_svg_path`]).
+///
+/// Field order for curves: `QuadTo(control_x, control_y, end_x,
+/// end_y)` and `CurveTo(control1_x, control1_y, control2_x,
+/// control2_y, end_x, end_y)`. `S`/`T` smooth commands are already
+/// resolved to `CurveTo`/`QuadTo` (reflected control point filled
+/// in), and `A` arcs are already converted to one or more `CurveTo`
+/// segments (or a `LineTo` for a zero radius; see
+/// [`parse_svg_path`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ShapePointCommand {
+    /// Start a new subpath at `(x, y)`.
+    MoveTo(f32, f32),
+    /// Straight segment to `(x, y)`.
+    LineTo(f32, f32),
+    /// Quadratic Bézier: control `(f32, f32)`, then end `(f32, f32)`.
+    QuadTo(f32, f32, f32, f32),
+    /// Cubic Bézier: control 1, control 2, then end (all `f32` pairs).
+    CurveTo(f32, f32, f32, f32, f32, f32),
+    /// Close the current subpath (line back to its `MoveTo` point).
+    Close,
+}
+
+/// Byte-cursor tokenizer/parser state for [`parse_svg_path`]. Offsets
+/// in errors are byte offsets into the input string.
+struct SvgPathParser<'a> {
+    input: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+    /// A comma separator is only legal immediately after a number or
+    /// an arc flag (SVG `comma-wsp` sits between parameters) — this
+    /// rejects leading commas and commas after a command letter.
+    can_comma: bool,
+}
+
+impl SvgPathParser<'_> {
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn skip_wsp(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r' | b'\x0C')) {
+            self.pos += 1;
+        }
+    }
+
+    /// Skip whitespace and at most one comma. Errors on a leading
+    /// comma (before any number), a doubled comma, or a comma with
+    /// nothing after it (trailing comma at end of input).
+    fn skip_separators(&mut self) -> Result<(), String> {
+        self.skip_wsp();
+        if self.peek() == Some(b',') {
+            let comma_offset = self.pos;
+            if !self.can_comma {
+                return Err(format!("unexpected ',' at offset {comma_offset}"));
+            }
+            self.pos += 1;
+            self.skip_wsp();
+            match self.peek() {
+                None => return Err(format!("trailing ',' at offset {comma_offset}")),
+                Some(b',') => {
+                    return Err(format!("unexpected ',' at offset {}", self.pos));
+                }
+                Some(_) => {}
+            }
+            self.can_comma = false;
+        }
+        Ok(())
+    }
+
+    /// Parse one SVG number: optional sign, digits with an optional
+    /// decimal point (or a leading `.` followed by digits), and an
+    /// optional exponent (`e`/`E`, optional sign, digits). Packed
+    /// forms the grammar allows fall out of stopping at the first
+    /// character that cannot continue *this* number: `10-20`,
+    /// `.5.5` and `1e2-5` each lex as two numbers. Non-finite
+    /// results (overflow such as `1e999`) are errors.
+    fn parse_number(&mut self) -> Result<f32, String> {
+        self.skip_separators()?;
+        let start = self.pos;
+        if matches!(self.peek(), Some(b'+' | b'-')) {
+            self.pos += 1;
+        }
+        let mut digits = 0usize;
+        while matches!(self.peek(), Some(b'0'..=b'9')) {
+            self.pos += 1;
+            digits += 1;
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+                digits += 1;
+            }
+        }
+        if digits == 0 {
+            return Err(format!("expected number at offset {start}"));
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            let mut exp_digits = 0usize;
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+                exp_digits += 1;
+            }
+            if exp_digits == 0 {
+                return Err(format!(
+                    "invalid number (exponent has no digits) at offset {start}"
+                ));
+            }
+        }
+        let text = &self.input[start..self.pos];
+        let value: f64 = text
+            .parse()
+            .map_err(|_| format!("invalid number '{text}' at offset {start}"))?;
+        let value = value as f32;
+        if !value.is_finite() {
+            return Err(format!(
+                "number out of range '{text}' at offset {start}"
+            ));
+        }
+        self.can_comma = true;
+        Ok(value)
+    }
+
+    /// Parse one arc flag: exactly one `0` or `1` character, so packed
+    /// forms such as `… 0 0110 10` (rotation 0, flags 0+1, x=10) lex
+    /// correctly instead of reading `0110` as one number.
+    fn parse_flag(&mut self) -> Result<bool, String> {
+        self.skip_separators()?;
+        match self.peek() {
+            Some(b'0') => {
+                self.pos += 1;
+                self.can_comma = true;
+                Ok(false)
+            }
+            Some(b'1') => {
+                self.pos += 1;
+                self.can_comma = true;
+                Ok(true)
+            }
+            _ => Err(format!(
+                "expected arc flag (0 or 1) at offset {}",
+                self.pos
+            )),
+        }
+    }
+}
+
+/// Whether every coordinate of `command` is finite (parser-emitted
+/// commands always are; this guards overflow from relative sums/curve
+/// reflection/arc scaling composed of individually finite inputs).
+fn svg_command_is_finite(command: &ShapePointCommand) -> bool {
+    match *command {
+        ShapePointCommand::MoveTo(x, y) | ShapePointCommand::LineTo(x, y) => {
+            x.is_finite() && y.is_finite()
+        }
+        ShapePointCommand::QuadTo(a, b, c, d) => {
+            a.is_finite() && b.is_finite() && c.is_finite() && d.is_finite()
+        }
+        ShapePointCommand::CurveTo(a, b, c, d, e, f) => {
+            a.is_finite()
+                && b.is_finite()
+                && c.is_finite()
+                && d.is_finite()
+                && e.is_finite()
+                && f.is_finite()
+        }
+        ShapePointCommand::Close => true,
+    }
+}
+
+/// Signed angle from vector `u` to vector `v` (SVG F.6.5 form):
+/// `acos` of the normalised dot product, negated when the cross
+/// product `u x v` is negative.
+fn svg_vector_angle(ux: f64, uy: f64, vx: f64, vy: f64) -> f64 {
+    let dot = ux * vx + uy * vy;
+    let cross = ux * vy - uy * vx;
+    let lengths = ((ux * ux + uy * uy) * (vx * vx + vy * vy)).sqrt();
+    let angle = (dot / lengths).clamp(-1.0, 1.0).acos();
+    if cross < 0.0 {
+        -angle
+    } else {
+        angle
+    }
+}
+
+/// Convert one elliptical arc (endpoint parameterisation) to cubic
+/// Bézier segments — the standard SVG endpoint→centre conversion
+/// (SVG 1.1 F.6.5), then one cubic per at-most-90° slice using
+/// `alpha = sin(delta) * (sqrt(4 + 3*tan(delta/2)^2) - 1) / 3`.
+///
+/// Degenerate cases follow the spec: identical endpoints emit
+/// nothing, and a zero radius on either axis emits a single straight
+/// `LineTo` to the endpoint. Radii are taken absolute and scaled up
+/// when too small to reach both endpoints. The final segment's end
+/// point is the arc endpoint verbatim, so endpoints stay exact.
+fn svg_arc_to_curve_segments(
+    start: (f64, f64),
+    end: (f64, f64),
+    mut rx: f64,
+    mut ry: f64,
+    rotation_deg: f64,
+    large_arc: bool,
+    sweep: bool,
+) -> Vec<ShapePointCommand> {
+    if start == end {
+        return Vec::new();
+    }
+    if rx == 0.0 || ry == 0.0 {
+        return vec![ShapePointCommand::LineTo(end.0 as f32, end.1 as f32)];
+    }
+    rx = rx.abs();
+    ry = ry.abs();
+    let phi = rotation_deg.to_radians();
+    let (sin_phi, cos_phi) = phi.sin_cos();
+
+    // Step 1: (x1', y1') in the rotated ellipse frame.
+    let dx = (start.0 - end.0) / 2.0;
+    let dy = (start.1 - end.1) / 2.0;
+    let x1p = cos_phi * dx + sin_phi * dy;
+    let y1p = -sin_phi * dx + cos_phi * dy;
+
+    // Step 2: scale radii up when they cannot reach both endpoints.
+    let lambda = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry);
+    if lambda > 1.0 {
+        let scale = lambda.sqrt();
+        rx *= scale;
+        ry *= scale;
+    }
+
+    // Step 3: centre (cx', cy') in the rotated frame. The sign picks
+    // the centre: positive when large-arc != sweep, negative when
+    // they are equal.
+    let (rx2, ry2) = (rx * rx, ry * ry);
+    let numerator = rx2 * ry2 - rx2 * y1p * y1p - ry2 * x1p * x1p;
+    let denominator = rx2 * y1p * y1p + ry2 * x1p * x1p;
+    let co = (numerator.max(0.0) / denominator).sqrt();
+    let sign = if large_arc != sweep { 1.0 } else { -1.0 };
+    let cxp = sign * co * (rx * y1p / ry);
+    let cyp = sign * co * (-ry * x1p / rx);
+
+    // Step 4: centre in the original frame, start angle, sweep angle.
+    let cx = cos_phi * cxp - sin_phi * cyp + (start.0 + end.0) / 2.0;
+    let cy = sin_phi * cxp + cos_phi * cyp + (start.1 + end.1) / 2.0;
+    let theta1 = svg_vector_angle(1.0, 0.0, (x1p - cxp) / rx, (y1p - cyp) / ry);
+    let mut dtheta = svg_vector_angle(
+        (x1p - cxp) / rx,
+        (y1p - cyp) / ry,
+        (-x1p - cxp) / rx,
+        (-y1p - cyp) / ry,
+    );
+    if sweep && dtheta < 0.0 {
+        dtheta += std::f64::consts::TAU;
+    } else if !sweep && dtheta > 0.0 {
+        dtheta -= std::f64::consts::TAU;
+    }
+
+    // One cubic per at-most-90° slice; each control point sits
+    // `alpha` along the ellipse tangent (derivative wrt theta).
+    let segments = ((dtheta.abs() / std::f64::consts::FRAC_PI_2).ceil() as usize).max(1);
+    let delta = dtheta / segments as f64;
+    let alpha = delta.sin() * ((4.0 + 3.0 * (delta / 2.0).tan().powi(2)).sqrt() - 1.0) / 3.0;
+    let ellipse_point = |theta: f64| {
+        let (sin_t, cos_t) = theta.sin_cos();
+        let (ex, ey) = (rx * cos_t, ry * sin_t);
+        (cx + cos_phi * ex - sin_phi * ey, cy + sin_phi * ex + cos_phi * ey)
+    };
+    let ellipse_tangent = |theta: f64| {
+        let (sin_t, cos_t) = theta.sin_cos();
+        let (dx, dy) = (-rx * sin_t, ry * cos_t);
+        (cos_phi * dx - sin_phi * dy, sin_phi * dx + cos_phi * dy)
+    };
+    let mut out = Vec::with_capacity(segments);
+    for index in 0..segments {
+        let theta_a = theta1 + delta * index as f64;
+        let theta_b = theta_a + delta;
+        let point_a = ellipse_point(theta_a);
+        let point_b = if index + 1 == segments {
+            end
+        } else {
+            ellipse_point(theta_b)
+        };
+        let tangent_a = ellipse_tangent(theta_a);
+        let tangent_b = ellipse_tangent(theta_b);
+        out.push(ShapePointCommand::CurveTo(
+            (point_a.0 + alpha * tangent_a.0) as f32,
+            (point_a.1 + alpha * tangent_a.1) as f32,
+            (point_b.0 - alpha * tangent_b.0) as f32,
+            (point_b.1 - alpha * tangent_b.1) as f32,
+            point_b.0 as f32,
+            point_b.1 as f32,
+        ));
+    }
+    out
+}
+
+/// Parse an SVG path data string (`d`) into absolute
+/// [`ShapePointCommand`]s. Pure.
+///
+/// Supported subset: `M/m L/l H/h V/v C/c S/s Q/q T/t A/a Z/z`.
+/// `S`/`T` reflections are resolved (reflect the previous segment's
+/// second/cubic or quadratic control point about the current point;
+/// the current point itself when the previous command was not of the
+/// matching kind), and `A` arcs are converted to `CurveTo` segments
+/// (see `svg_arc_to_curve_segments`) — there is no arc variant in
+/// the output. All coordinates in the output are absolute.
+///
+/// Lexing: whitespace and/or a single comma separates numbers; signs
+/// and decimal points also separate packed numbers (`10-20`,
+/// `.5.5`), exponents are supported (`1e2`, `2E-1`), command letters
+/// need no separator (`M0 0L10 10Z`), parameter groups repeat
+/// implicitly (after `M`/`m` the implicit command is `L`/`l`), and
+/// arc flags are single `0`/`1` characters so they may pack against
+/// neighbouring numbers. The first command must be a moveto.
+///
+/// Errors are `String`s naming the problem and the byte offset where
+/// it was detected (or where the offending number starts): empty
+/// input, a non-moveto first command, an unknown command letter, a
+/// missing/invalid/non-finite number, a doubled or trailing comma,
+/// a bad arc flag, or a coordinate that overflowed to non-finite
+/// while resolving relative/reflected/arc values. A number directly
+/// after `Z`/`z` (no new command) is an error, as in the grammar.
+pub fn parse_svg_path(d: &str) -> Result<Vec<ShapePointCommand>, String> {
+    let mut parser = SvgPathParser {
+        input: d,
+        bytes: d.as_bytes(),
+        pos: 0,
+        can_comma: false,
+    };
+    let mut commands: Vec<ShapePointCommand> = Vec::new();
+    let mut current = (0.0f32, 0.0f32);
+    let mut subpath_start = (0.0f32, 0.0f32);
+    let mut seen_moveto = false;
+    // Previous segment's control point for S/T reflection, in
+    // absolute coordinates. Cleared by any command that is not the
+    // matching curve kind (including A, whose emitted CurveTo
+    // segments do not count: the *source* command was an arc).
+    let mut prev_cubic_control2: Option<(f32, f32)> = None;
+    let mut prev_quad_control: Option<(f32, f32)> = None;
+    let mut active_command: Option<u8> = None;
+
+    // Resolve a possibly-relative (x, y) argument pair against the
+    // current point (a plain fn, not a closure, so `current` stays
+    // assignable between segments).
+    fn resolve(current: (f32, f32), relative: bool, x: f32, y: f32) -> (f32, f32) {
+        if relative {
+            (current.0 + x, current.1 + y)
+        } else {
+            (x, y)
+        }
+    }
+
+    loop {
+        parser.skip_separators()?;
+        let Some(byte) = parser.peek() else {
+            break;
+        };
+        let (command_byte, explicit_command) = if byte.is_ascii_alphabetic() {
+            let offset = parser.pos;
+            parser.pos += 1;
+            parser.can_comma = false;
+            if !matches!(
+                byte,
+                b'M' | b'm'
+                    | b'L'
+                    | b'l'
+                    | b'H'
+                    | b'h'
+                    | b'V'
+                    | b'v'
+                    | b'C'
+                    | b'c'
+                    | b'S'
+                    | b's'
+                    | b'Q'
+                    | b'q'
+                    | b'T'
+                    | b't'
+                    | b'A'
+                    | b'a'
+                    | b'Z'
+                    | b'z'
+            ) {
+                return Err(format!(
+                    "unsupported SVG path command '{}' at offset {offset}",
+                    byte as char
+                ));
+            }
+            if !seen_moveto && !matches!(byte, b'M' | b'm') {
+                return Err(format!(
+                    "expected moveto 'M'/'m' at offset {offset}, found '{}'",
+                    byte as char
+                ));
+            }
+            active_command = Some(byte);
+            (byte, true)
+        } else if matches!(byte, b'0'..=b'9' | b'+' | b'-' | b'.') {
+            let Some(active) = active_command else {
+                return Err(format!(
+                    "expected moveto 'M'/'m' at offset {}",
+                    parser.pos
+                ));
+            };
+            if matches!(active, b'Z' | b'z') {
+                return Err(format!(
+                    "expected a command after 'Z'/'z' at offset {}",
+                    parser.pos
+                ));
+            }
+            (active, false)
+        } else {
+            let shown = if byte.is_ascii_graphic() {
+                format!("'{}'", byte as char)
+            } else {
+                format!("byte {:#04x}", byte)
+            };
+            return Err(format!(
+                "unexpected character {shown} at offset {}",
+                parser.pos
+            ));
+        };
+
+        let relative = command_byte.is_ascii_lowercase();
+        let mut pending: Vec<ShapePointCommand> = Vec::new();
+        match command_byte {
+            b'M' | b'm' => {
+                let x = parser.parse_number()?;
+                let y = parser.parse_number()?;
+                let point = resolve(current, relative, x, y);
+                if explicit_command {
+                    subpath_start = point;
+                    seen_moveto = true;
+                    pending.push(ShapePointCommand::MoveTo(point.0, point.1));
+                } else {
+                    // Implicit repeats of moveto are lineto (SVG).
+                    pending.push(ShapePointCommand::LineTo(point.0, point.1));
+                }
+                current = point;
+                prev_cubic_control2 = None;
+                prev_quad_control = None;
+            }
+            b'L' | b'l' => {
+                let x = parser.parse_number()?;
+                let y = parser.parse_number()?;
+                let point = resolve(current, relative, x, y);
+                pending.push(ShapePointCommand::LineTo(point.0, point.1));
+                current = point;
+                prev_cubic_control2 = None;
+                prev_quad_control = None;
+            }
+            b'H' | b'h' => {
+                let x = parser.parse_number()?;
+                let point = if relative {
+                    (current.0 + x, current.1)
+                } else {
+                    (x, current.1)
+                };
+                pending.push(ShapePointCommand::LineTo(point.0, point.1));
+                current = point;
+                prev_cubic_control2 = None;
+                prev_quad_control = None;
+            }
+            b'V' | b'v' => {
+                let y = parser.parse_number()?;
+                let point = if relative {
+                    (current.0, current.1 + y)
+                } else {
+                    (current.0, y)
+                };
+                pending.push(ShapePointCommand::LineTo(point.0, point.1));
+                current = point;
+                prev_cubic_control2 = None;
+                prev_quad_control = None;
+            }
+            b'C' | b'c' => {
+                let x1 = parser.parse_number()?;
+                let y1 = parser.parse_number()?;
+                let x2 = parser.parse_number()?;
+                let y2 = parser.parse_number()?;
+                let x = parser.parse_number()?;
+                let y = parser.parse_number()?;
+                let control1 = resolve(current, relative, x1, y1);
+                let control2 = resolve(current, relative, x2, y2);
+                let point = resolve(current, relative, x, y);
+                pending.push(ShapePointCommand::CurveTo(
+                    control1.0,
+                    control1.1,
+                    control2.0,
+                    control2.1,
+                    point.0,
+                    point.1,
+                ));
+                prev_cubic_control2 = Some(control2);
+                prev_quad_control = None;
+                current = point;
+            }
+            b'S' | b's' => {
+                let x2 = parser.parse_number()?;
+                let y2 = parser.parse_number()?;
+                let x = parser.parse_number()?;
+                let y = parser.parse_number()?;
+                let control1 = match prev_cubic_control2 {
+                    Some((px, py)) => (2.0 * current.0 - px, 2.0 * current.1 - py),
+                    None => current,
+                };
+                let control2 = resolve(current, relative, x2, y2);
+                let point = resolve(current, relative, x, y);
+                pending.push(ShapePointCommand::CurveTo(
+                    control1.0,
+                    control1.1,
+                    control2.0,
+                    control2.1,
+                    point.0,
+                    point.1,
+                ));
+                prev_cubic_control2 = Some(control2);
+                prev_quad_control = None;
+                current = point;
+            }
+            b'Q' | b'q' => {
+                let x1 = parser.parse_number()?;
+                let y1 = parser.parse_number()?;
+                let x = parser.parse_number()?;
+                let y = parser.parse_number()?;
+                let control = resolve(current, relative, x1, y1);
+                let point = resolve(current, relative, x, y);
+                pending.push(ShapePointCommand::QuadTo(
+                    control.0,
+                    control.1,
+                    point.0,
+                    point.1,
+                ));
+                prev_quad_control = Some(control);
+                prev_cubic_control2 = None;
+                current = point;
+            }
+            b'T' | b't' => {
+                let x = parser.parse_number()?;
+                let y = parser.parse_number()?;
+                let control = match prev_quad_control {
+                    Some((px, py)) => (2.0 * current.0 - px, 2.0 * current.1 - py),
+                    None => current,
+                };
+                let point = resolve(current, relative, x, y);
+                pending.push(ShapePointCommand::QuadTo(
+                    control.0,
+                    control.1,
+                    point.0,
+                    point.1,
+                ));
+                prev_quad_control = Some(control);
+                prev_cubic_control2 = None;
+                current = point;
+            }
+            b'A' | b'a' => {
+                let rx = parser.parse_number()?;
+                let ry = parser.parse_number()?;
+                let rotation = parser.parse_number()?;
+                let large_arc = parser.parse_flag()?;
+                let sweep = parser.parse_flag()?;
+                let x = parser.parse_number()?;
+                let y = parser.parse_number()?;
+                let point = resolve(current, relative, x, y);
+                pending = svg_arc_to_curve_segments(
+                    (f64::from(current.0), f64::from(current.1)),
+                    (f64::from(point.0), f64::from(point.1)),
+                    f64::from(rx),
+                    f64::from(ry),
+                    f64::from(rotation),
+                    large_arc,
+                    sweep,
+                );
+                prev_cubic_control2 = None;
+                prev_quad_control = None;
+                current = point;
+            }
+            b'Z' | b'z' => {
+                pending.push(ShapePointCommand::Close);
+                current = subpath_start;
+                prev_cubic_control2 = None;
+                prev_quad_control = None;
+            }
+            _ => unreachable!("command letter validated above"),
+        }
+
+        for command in pending {
+            if !svg_command_is_finite(&command) {
+                return Err(format!(
+                    "coordinate out of range at offset {}",
+                    parser.pos
+                ));
+            }
+            commands.push(command);
+        }
+    }
+
+    if commands.is_empty() {
+        return Err(
+            "empty SVG path at offset 0: expected moveto 'M'/'m'".to_string(),
+        );
+    }
+    Ok(commands)
+}
+
+/// Bounds `(min_x, min_y, max_x, max_y)` of a parsed SVG path as the
+/// axis-aligned hull of *every* coordinate pair in `commands` —
+/// endpoints and Bézier control points alike. This is a
+/// conservative hull: a curve can bulge outside its endpoints but
+/// never outside the hull of its control points, so the result
+/// contains the rendered path (possibly with slack). `Close`
+/// contributes no point (its subpath start was already a `MoveTo`).
+///
+/// `None` when no finite point exists: an empty slice, only
+/// `Close`s, or every coordinate non-finite. Points with a
+/// non-finite component (only constructible by hand — the parser
+/// rejects them) are skipped. Pure.
+pub fn svg_path_bounds(
+    commands: &[ShapePointCommand],
+) -> Option<(f32, f32, f32, f32)> {
+    let mut bounds: Option<(f32, f32, f32, f32)> = None;
+    let mut include = |x: f32, y: f32| {
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        bounds = Some(match bounds {
+            None => (x, y, x, y),
+            Some((min_x, min_y, max_x, max_y)) => (
+                min_x.min(x),
+                min_y.min(y),
+                max_x.max(x),
+                max_y.max(y),
+            ),
+        });
+    };
+    for command in commands {
+        match *command {
+            ShapePointCommand::MoveTo(x, y) | ShapePointCommand::LineTo(x, y) => {
+                include(x, y)
+            }
+            ShapePointCommand::QuadTo(cx, cy, x, y) => {
+                include(cx, cy);
+                include(x, y);
+            }
+            ShapePointCommand::CurveTo(c1x, c1y, c2x, c2y, x, y) => {
+                include(c1x, c1y);
+                include(c2x, c2y);
+                include(x, y);
+            }
+            ShapePointCommand::Close => {}
+        }
+    }
+    bounds
+}
+
+/// Build a `path`-kind preview [`ShapeOverlayClip`] from SVG path
+/// data `d` under clip id `id`, at the default placement (start 0,
+/// [`DEFAULT_DURATION_SEC`], core default fill/stroke — override the
+/// fields afterwards if needed). Pure; see [`parse_svg_path`] for
+/// the accepted subset and error strings (propagated verbatim),
+/// plus an `Err` when the parsed path contains no point at all.
+///
+/// Placement (`rect_frac`, picture fractions): when the parsed
+/// control-point hull ([`svg_path_bounds`]) already lies inside the
+/// unit square — normalised path coordinates, as core `path` clips
+/// carry — the rect is that hull (degenerate zero sizes fall back
+/// per-component through the bridge sanitiser). Otherwise the hull
+/// is in raw SVG user units with no viewBox to map them against, so
+/// the overlay keeps its default centred half-frame rect.
+///
+/// Documented lossiness: [`ShapeOverlayClip`] has no `points` or
+/// `path_data` field (those live on `model::ShapeClip`), so the
+/// geometry itself is *not* carried by the returned clip — curves,
+/// subpaths and closure are validated and dropped, and converting
+/// the overlay back with [`overlay_clip_to_model`] regenerates the
+/// default two-point `path` geometry rather than the SVG shape.
+/// Callers that need fidelity must keep the original `d` and write
+/// it to `model::ShapeClip.path_data` themselves; this helper is
+/// the validated import/placement step, not a geometry store.
+pub fn shape_overlay_from_svg_path(
+    d: &str,
+    id: &str,
+) -> Result<ShapeOverlayClip, String> {
+    let commands = parse_svg_path(d)?;
+    let (min_x, min_y, max_x, max_y) = svg_path_bounds(&commands)
+        .ok_or_else(|| "SVG path has no points: expected moveto 'M'/'m'".to_string())?;
+    let rect_frac = if min_x >= 0.0 && min_y >= 0.0 && max_x <= 1.0 && max_y <= 1.0 {
+        sanitize_rect_frac([min_x, min_y, max_x - min_x, max_y - min_y])
+    } else {
+        default_overlay_rect_frac()
+    };
+    let defaults = ShapeOverlayClip::default();
+    Ok(ShapeOverlayClip::new(
+        id,
+        0.0,
+        DEFAULT_DURATION_SEC,
+        ShapeKind::Path,
+        rect_frac,
+        defaults.fill_rgba,
+        defaults.stroke_rgba,
+        defaults.stroke_width_px,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3230,5 +3961,351 @@ mod tests {
         let before = project.shape_clips.clone();
         assert_eq!(apply_shapes_to_project(&mut project, &[], "track-gfx"), 0);
         assert_eq!(project.shape_clips, before);
+    }
+
+    // --- SVG path import (T1669) ---------------------------------------------
+
+    #[test]
+    fn svg_path_absolute_moveto_lineto_hv_close_golden() {
+        use ShapePointCommand::*;
+        assert_eq!(
+            parse_svg_path("M10 10 L20 10 H30 V40 Z").unwrap(),
+            vec![
+                MoveTo(10.0, 10.0),
+                LineTo(20.0, 10.0),
+                LineTo(30.0, 10.0),
+                LineTo(30.0, 40.0),
+                Close,
+            ]
+        );
+        // H/V groups repeat implicitly like every other command.
+        assert_eq!(
+            parse_svg_path("M0 0H10 20V30 40").unwrap(),
+            vec![
+                MoveTo(0.0, 0.0),
+                LineTo(10.0, 0.0),
+                LineTo(20.0, 0.0),
+                LineTo(20.0, 30.0),
+                LineTo(20.0, 40.0),
+            ]
+        );
+        // A new subpath after Z starts cleanly at its moveto.
+        assert_eq!(
+            parse_svg_path("M0 0L1 0L1 1ZM5 5L6 6").unwrap(),
+            vec![
+                MoveTo(0.0, 0.0),
+                LineTo(1.0, 0.0),
+                LineTo(1.0, 1.0),
+                Close,
+                MoveTo(5.0, 5.0),
+                LineTo(6.0, 6.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn svg_path_relative_commands_resolve_to_absolute() {
+        use ShapePointCommand::*;
+        // Leading relative moveto is relative to (0, 0).
+        assert_eq!(
+            parse_svg_path("m10 10 l5 0 h5 v5 z").unwrap(),
+            vec![
+                MoveTo(10.0, 10.0),
+                LineTo(15.0, 10.0),
+                LineTo(20.0, 10.0),
+                LineTo(20.0, 15.0),
+                Close,
+            ]
+        );
+        // Relative curves: every pair offsets from the current point.
+        assert_eq!(
+            parse_svg_path("m1 1c1 0 1 2 3 2q1 1 2 0t4 0").unwrap(),
+            vec![
+                MoveTo(1.0, 1.0),
+                CurveTo(2.0, 1.0, 2.0, 3.0, 4.0, 3.0),
+                QuadTo(5.0, 4.0, 6.0, 3.0),
+                // T reflects the Q control (5,4) about (6,3) -> (7,2).
+                QuadTo(7.0, 2.0, 10.0, 3.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn svg_path_implicit_lineto_after_moveto_and_packed_numbers() {
+        use ShapePointCommand::*;
+        // Groups after the first moveto pair are implicit lineto.
+        assert_eq!(
+            parse_svg_path("M0 0 10 0 10 10").unwrap(),
+            vec![MoveTo(0.0, 0.0), LineTo(10.0, 0.0), LineTo(10.0, 10.0)]
+        );
+        // Relative moveto: implicit groups are relative lineto.
+        assert_eq!(
+            parse_svg_path("m10 10 5 0 0 5").unwrap(),
+            vec![MoveTo(10.0, 10.0), LineTo(15.0, 10.0), LineTo(15.0, 15.0)]
+        );
+        // Signs/dots separate packed numbers; exponents included.
+        assert_eq!(
+            parse_svg_path("M1e1-2L.5.5").unwrap(),
+            vec![MoveTo(10.0, -2.0), LineTo(0.5, 0.5)]
+        );
+        assert_eq!(
+            parse_svg_path("M10-20L2E1+3.5").unwrap(),
+            vec![MoveTo(10.0, -20.0), LineTo(20.0, 3.5)]
+        );
+        // Comma and/or whitespace separators, letters need none.
+        assert_eq!(
+            parse_svg_path("M0,0 L10,10").unwrap(),
+            vec![MoveTo(0.0, 0.0), LineTo(10.0, 10.0)]
+        );
+        assert_eq!(
+            parse_svg_path("M0 , 0 , L10 , 10Z").unwrap(),
+            vec![MoveTo(0.0, 0.0), LineTo(10.0, 10.0), Close]
+        );
+        // Implicit repeats for L itself.
+        assert_eq!(
+            parse_svg_path("M0 0L10 0 10 10").unwrap(),
+            vec![MoveTo(0.0, 0.0), LineTo(10.0, 0.0), LineTo(10.0, 10.0)]
+        );
+    }
+
+    #[test]
+    fn svg_path_curves_and_smooth_reflections() {
+        use ShapePointCommand::*;
+        assert_eq!(
+            parse_svg_path("M0 0C10 0 10 10 20 10S30 20 40 10").unwrap(),
+            vec![
+                MoveTo(0.0, 0.0),
+                CurveTo(10.0, 0.0, 10.0, 10.0, 20.0, 10.0),
+                // S ctrl1 = reflect C's ctrl2 (10,10) about (20,10).
+                CurveTo(30.0, 10.0, 30.0, 20.0, 40.0, 10.0),
+            ]
+        );
+        // S with no preceding cubic: ctrl1 is the current point.
+        assert_eq!(
+            parse_svg_path("M0 0S10 10 20 0").unwrap(),
+            vec![MoveTo(0.0, 0.0), CurveTo(0.0, 0.0, 10.0, 10.0, 20.0, 0.0)]
+        );
+        // S after Q does not reflect (previous command was not cubic).
+        assert_eq!(
+            parse_svg_path("M0 0Q10 10 20 0S30 0 40 0").unwrap(),
+            vec![
+                MoveTo(0.0, 0.0),
+                QuadTo(10.0, 10.0, 20.0, 0.0),
+                CurveTo(20.0, 0.0, 30.0, 0.0, 40.0, 0.0),
+            ]
+        );
+        assert_eq!(
+            parse_svg_path("M0 0Q10 10 20 0T40 0").unwrap(),
+            vec![
+                MoveTo(0.0, 0.0),
+                QuadTo(10.0, 10.0, 20.0, 0.0),
+                // T control = reflect (10,10) about (20,0).
+                QuadTo(30.0, -10.0, 40.0, 0.0),
+            ]
+        );
+        // T with no preceding quad: control is the current point.
+        assert_eq!(
+            parse_svg_path("M0 0T10 10").unwrap(),
+            vec![MoveTo(0.0, 0.0), QuadTo(0.0, 0.0, 10.0, 10.0)]
+        );
+        // Relative c/s: s reflects the relative c's absolute ctrl2.
+        assert_eq!(
+            parse_svg_path("m0 0c10 0 10 10 20 10s10 10 20 0").unwrap(),
+            vec![
+                MoveTo(0.0, 0.0),
+                CurveTo(10.0, 0.0, 10.0, 10.0, 20.0, 10.0),
+                CurveTo(30.0, 10.0, 30.0, 20.0, 40.0, 10.0),
+            ]
+        );
+    }
+
+    /// Assert `command` is a CurveTo within `tol` of `expected`.
+    fn assert_curve_approx(
+        command: &ShapePointCommand,
+        expected: [f32; 6],
+        tol: f32,
+    ) {
+        let ShapePointCommand::CurveTo(a, b, c, d, e, f) = *command else {
+            panic!("expected CurveTo, got {command:?}");
+        };
+        for (got, want) in [a, b, c, d, e, f].iter().zip(expected.iter()) {
+            assert!(
+                (got - want).abs() <= tol,
+                "{command:?} vs expected {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn svg_path_arc_converts_to_cubic_segments() {
+        use ShapePointCommand::*;
+        // Semicircle r=10 from (0,0) to (20,0), sweep=1 (bulges to
+        // y=-10): two 90-degree cubics. With the spec alpha for a
+        // 90-degree slice, (sqrt(7)-1)/3 * 10 ~= 5.4858.
+        let commands = parse_svg_path("M0 0 A10 10 0 0 1 20 0").unwrap();
+        assert_eq!(commands.len(), 3, "{commands:?}");
+        assert_eq!(commands[0], MoveTo(0.0, 0.0));
+        assert_curve_approx(&commands[1], [0.0, -5.4858, 4.5142, -10.0, 10.0, -10.0], 0.01);
+        assert_curve_approx(&commands[2], [15.4858, -10.0, 20.0, -5.4858, 20.0, 0.0], 0.01);
+
+        // sweep=0 bulges the other way.
+        let commands = parse_svg_path("M0 0 A10 10 0 0 0 20 0").unwrap();
+        assert_eq!(commands.len(), 3, "{commands:?}");
+        assert_curve_approx(&commands[1], [0.0, 5.4858, 4.5142, 10.0, 10.0, 10.0], 0.01);
+
+        // Quarter arc: one cubic, exact endpoint.
+        let commands = parse_svg_path("M0 0 A10 10 0 0 1 10 10").unwrap();
+        assert_eq!(commands.len(), 2, "{commands:?}");
+        assert_curve_approx(&commands[1], [5.4858, 0.0, 10.0, 4.5142, 10.0, 10.0], 0.01);
+
+        // Packed flags: "0110" lexes as flag 0, flag 1, x=10.
+        assert_eq!(
+            parse_svg_path("M0 0 A10 10 0 0110 10").unwrap(),
+            parse_svg_path("M0 0 A10 10 0 0 1 10 10").unwrap()
+        );
+
+        // Too-small radii scale up to reach: same semicircle as r=10.
+        let commands = parse_svg_path("M0 0 A5 5 0 0 1 20 0").unwrap();
+        assert_eq!(commands.len(), 3, "{commands:?}");
+        assert_curve_approx(&commands[1], [0.0, -5.4858, 4.5142, -10.0, 10.0, -10.0], 0.01);
+
+        // Relative arc resolves its endpoint the same way.
+        assert_eq!(
+            parse_svg_path("m0 0a10 10 0 0 1 20 0").unwrap(),
+            parse_svg_path("M0 0 A10 10 0 0 1 20 0").unwrap()
+        );
+
+        // Rotated ellipse: still cubics ending exactly at the target.
+        let commands = parse_svg_path("M0 0 A20 10 45 0 1 20 0").unwrap();
+        assert!(
+            commands
+                .iter()
+                .all(|c| matches!(c, MoveTo(..) | CurveTo(..)) && svg_command_is_finite(c)),
+            "{commands:?}"
+        );
+        match commands.last() {
+            Some(CurveTo(_, _, _, _, x, y)) => assert_eq!((*x, *y), (20.0, 0.0)),
+            other => panic!("expected final CurveTo at (20, 0), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn svg_path_arc_degenerate_cases_follow_spec() {
+        use ShapePointCommand::*;
+        // Zero radius on an axis: straight line to the endpoint.
+        assert_eq!(
+            parse_svg_path("M0 0 A0 5 0 0 1 10 10").unwrap(),
+            vec![MoveTo(0.0, 0.0), LineTo(10.0, 10.0)]
+        );
+        // Identical endpoints: segment omitted entirely.
+        assert_eq!(
+            parse_svg_path("M5 5A10 10 0 0 1 5 5L10 10").unwrap(),
+            vec![MoveTo(5.0, 5.0), LineTo(10.0, 10.0)]
+        );
+    }
+
+    #[test]
+    fn svg_path_malformed_inputs_error_with_offsets() {
+        // Empty / whitespace-only.
+        for empty in ["", "  \n\t "] {
+            let err = parse_svg_path(empty).unwrap_err();
+            assert!(err.contains("empty") && err.contains("offset 0"), "{empty:?}: {err}");
+        }
+        // First command must be moveto (letter and bare numbers).
+        assert!(parse_svg_path("L10 10").unwrap_err().contains("moveto"));
+        assert!(parse_svg_path("10 10").unwrap_err().contains("moveto"));
+        // Missing coordinate(s).
+        assert!(parse_svg_path("M0").is_err());
+        assert!(parse_svg_path("M0 0 L10").is_err());
+        assert!(parse_svg_path("M0 0 C1 2 3").is_err());
+        // Unknown command letter, with its offset.
+        let err = parse_svg_path("M0 0 X10 10").unwrap_err();
+        assert!(err.contains("'X'") && err.contains("offset 5"), "{err}");
+        // Non-numeric junk where a number belongs.
+        assert!(parse_svg_path("Ma b").unwrap_err().contains("expected number"));
+        assert!(parse_svg_path("M. 0").unwrap_err().contains("offset 1"));
+        // Exponent without digits: offset is the number start.
+        let err = parse_svg_path("M0 0 L1e 5").unwrap_err();
+        assert!(err.contains("exponent") && err.contains("offset 6"), "{err}");
+        // Overflow to non-finite.
+        let err = parse_svg_path("M1e999 0").unwrap_err();
+        assert!(err.contains("out of range") && err.contains("offset 1"), "{err}");
+        // Commas: leading, doubled, trailing.
+        assert!(parse_svg_path(",M0 0").unwrap_err().contains("offset 0"));
+        assert!(parse_svg_path("M0,,0").unwrap_err().contains("offset 3"));
+        let err = parse_svg_path("M0 0,").unwrap_err();
+        assert!(err.contains("trailing") && err.contains("offset 4"), "{err}");
+        // Stray punctuation.
+        let err = parse_svg_path("M0 0 @").unwrap_err();
+        assert!(err.contains("unexpected") && err.contains("offset 5"), "{err}");
+        // Arc flag must be a single 0/1.
+        let err = parse_svg_path("M0 0 A10 10 0 2 1 10 10").unwrap_err();
+        assert!(err.contains("flag") && err.contains("offset 14"), "{err}");
+        // Bare numbers after Z need a new command letter.
+        assert!(parse_svg_path("M0 0 Z 10 10").is_err());
+    }
+
+    #[test]
+    fn svg_path_bounds_is_control_point_hull() {
+        use ShapePointCommand::*;
+        assert_eq!(svg_path_bounds(&[]), None);
+        assert_eq!(svg_path_bounds(&[Close]), None);
+        assert_eq!(
+            svg_path_bounds(&[MoveTo(3.0, 4.0)]),
+            Some((3.0, 4.0, 3.0, 4.0))
+        );
+        // Control points count: (0,20), (30,5) and (25,30) extend
+        // past every endpoint, and the hull includes them.
+        let commands =
+            parse_svg_path("M10 10 C0 20 30 5 15 15 Q25 30 5 5").unwrap();
+        assert_eq!(svg_path_bounds(&commands), Some((0.0, 5.0, 30.0, 30.0)));
+        // Close contributes nothing beyond the moveto already counted.
+        let commands = parse_svg_path("M2 3L8 3Z").unwrap();
+        assert_eq!(svg_path_bounds(&commands), Some((2.0, 3.0, 8.0, 3.0)));
+        // Hand-built non-finite points are skipped (parser rejects
+        // them upstream, so this only pins the pure fn's contract).
+        assert_eq!(
+            svg_path_bounds(&[MoveTo(f32::NAN, 0.0), LineTo(5.0, 5.0)]),
+            Some((5.0, 5.0, 5.0, 5.0))
+        );
+        assert_eq!(svg_path_bounds(&[MoveTo(f32::INFINITY, 0.0)]), None);
+    }
+
+    #[test]
+    fn shape_overlay_from_svg_path_maps_kind_id_and_placement() {
+        // Normalised (0..1) hull becomes the rect verbatim.
+        let clip = shape_overlay_from_svg_path("M0 0L1 1Z", "svg-1").unwrap();
+        assert_eq!(clip.id, "svg-1");
+        assert_eq!(clip.kind, ShapeKind::Path);
+        assert_eq!(clip.rect_frac, [0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(clip.start_sec, 0.0);
+        assert_eq!(clip.duration_sec, DEFAULT_DURATION_SEC);
+        let defaults = ShapeOverlayClip::default();
+        assert_eq!(clip.fill_rgba, defaults.fill_rgba);
+        assert_eq!(clip.stroke_rgba, defaults.stroke_rgba);
+        assert_eq!(clip.stroke_width_px, defaults.stroke_width_px);
+        // Model bridge sees a plain "path" clip (geometry is not
+        // carried by the overlay — documented lossiness).
+        assert_eq!(clip.to_model("track-gfx").shape_type, "path");
+
+        // Raw SVG user units (outside 0..1): default placement.
+        let clip = shape_overlay_from_svg_path("M10 10L110 60", "svg-2").unwrap();
+        assert_eq!(clip.kind, ShapeKind::Path);
+        assert_eq!(clip.rect_frac, [0.25, 0.25, 0.5, 0.5]);
+
+        // Degenerate normalised hull: zero size falls back to the
+        // default size components, origin kept.
+        let clip = shape_overlay_from_svg_path("M0.5 0.5L0.5 0.5", "svg-3").unwrap();
+        assert_eq!(clip.rect_frac, [0.5, 0.5, 0.5, 0.5]);
+
+        // Arcs accept and validate through the same path.
+        let clip = shape_overlay_from_svg_path("M0 0A10 10 0 0 1 20 0", "svg-4").unwrap();
+        assert_eq!(clip.kind, ShapeKind::Path);
+
+        // Parser errors propagate.
+        assert!(shape_overlay_from_svg_path("L1 1", "x")
+            .unwrap_err()
+            .contains("moveto"));
+        assert!(shape_overlay_from_svg_path("", "x").is_err());
     }
 }

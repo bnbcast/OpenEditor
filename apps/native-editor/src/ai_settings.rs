@@ -1,5 +1,5 @@
 //! AI connection settings (T610): provider/model/base-URL fields, a
-//! password-masked API-key field, and a connection-test stub.
+//! password-masked API-key field, and a wired connection test (T1674).
 //!
 //! The security invariant of this module: [`AiSettings`] has **no raw
 //! API-key field** — only [`AiSettings::api_key_set`], whether a key is
@@ -46,10 +46,23 @@
 //! `api_key_set` unchanged; it never falls back to plaintext). The
 //! raw key must never be written to settings JSON.
 //!
-//! The connection test is a stub: this crate has no HTTP client, so
-//! [`AiSettings::test_connection`] never claims a provider was
-//! reached. With no key it explains that nothing was sent; with a key
-//! it returns the honest not-wired message. No network I/O anywhere.
+//! The panel's connection test is wired (T1674) to
+//! `crate::ai_http::HttpAiBackend`: clicking it spawns a detached
+//! thread named `openreel-ai-test` that loads the key from the OS
+//! keychain (`crate::ai_keychain::load_ai_key`) and sends one `ping`
+//! probe through the blocking `AiBackend::stream_reply`, so the egui
+//! thread never waits on the network. The result arrives over a
+//! channel polled each frame in
+//! [`AiSettingsPanelState::poll_connection_test`] and lands in
+//! [`AiSettingsPanelState::test_result`] (`Connected: …` on success,
+//! `Failed: …` on error). HTTPS limitation, inherited from
+//! `HttpAiBackend`: its std-only transport is `http://`-only, so an
+//! `https://` base URL fails honestly with a transport error
+//! (`https requires TLS backend …`) shown as the `Failed:` result;
+//! local `http://` endpoints such as Ollama
+//! (`http://localhost:11434/v1`) work. The retained pure helper
+//! [`AiSettings::test_connection`] still performs no I/O and never
+//! claims a provider was reached — the panel button does not use it.
 //!
 //! Wire-up (integrator owns [`AiSettingsPanelState`] next to the
 //! settings it edits):
@@ -72,8 +85,12 @@
 //! );
 //! ```
 
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+
 use egui::{Context, RichText, Ui};
 
+use crate::ai_chat::{AiBackend, AiChunk, ChatMsg};
+use crate::ai_http::HttpAiBackend;
 use crate::ai_keychain::{KeychainStore, OsAiKeychain};
 
 /// Default provider id, mirroring the web AI connection store
@@ -105,15 +122,29 @@ pub const API_KEY_SAVED_IN_KEYCHAIN_STATUS: &str = "API key saved in keychain";
 /// key is saved in the OS keychain. Fixed text.
 pub const NO_API_KEY_SAVED_STATUS: &str = "No API key saved";
 
-/// Connection-test message when no API key is set: honest about both
-/// the missing key and the not-wired stub; nothing is sent.
-pub const NO_API_KEY_MESSAGE: &str = "No API key is set, so nothing was sent. \
-     Connection test is not wired yet in the native editor.";
+/// Offline-helper message when no API key is set (see
+/// [`AiSettings::test_connection`]): the pure helper sends nothing;
+/// keyless providers (such as a local Ollama server) can still be
+/// probed with the panel's wired Test connection button.
+pub const NO_API_KEY_MESSAGE: &str = "No API key is set. This offline \
+     helper sent nothing; keyless providers can still be probed with \
+     the panel's Test connection button.";
 
-/// Connection-test message when a key *is* set: the stub is not wired
-/// to any HTTP client, so it must never claim the provider answered.
-pub const NOT_WIRED_MESSAGE: &str = "Connection test not wired yet: \
-     the native editor has no AI HTTP client, so nothing was sent.";
+/// Offline-helper message when a key *is* set (name retained for
+/// compatibility): the pure helper performs no I/O, so it must never
+/// claim the provider answered — only the panel's async test can.
+pub const NOT_WIRED_MESSAGE: &str = "This offline helper sent nothing. \
+     Use the panel's Test connection button to probe the provider.";
+
+/// Maximum length (in chars) of a stored connection-test result:
+/// successful `Connected: …` results are truncated to this length.
+pub const TEST_RESULT_MAX_CHARS: usize = 120;
+
+/// Connection-test result when the worker thread vanished without
+/// sending (its sender was dropped): surfaced as `Failed: …` by
+/// [`AiSettingsPanelState::poll_connection_test`].
+pub const TEST_WORKER_DISCONNECTED_MESSAGE: &str =
+    "Connection test worker exited without reporting a result";
 
 // ---------------------------------------------------------------------------
 // Settings (no raw key, by design)
@@ -174,10 +205,12 @@ impl AiSettings {
         self.api_key_display()
     }
 
-    /// Connection-test stub. Pure and offline: without a key it
-    /// returns [`NO_API_KEY_MESSAGE`]; with a key it returns
-    /// [`NOT_WIRED_MESSAGE`] — the native editor has no AI HTTP
-    /// client yet, so the test must never report a live connection.
+    /// Pure offline preflight message, retained for compatibility:
+    /// without a key it returns [`NO_API_KEY_MESSAGE`]; with a key it
+    /// returns [`NOT_WIRED_MESSAGE`]. It performs no network or
+    /// keychain I/O and never reports a live connection — the panel's
+    /// wired test is
+    /// [`AiSettingsPanelState::start_connection_test`]/[`AiSettingsPanelState::poll_connection_test`].
     pub fn test_connection(&self) -> String {
         if self.api_key_set {
             NOT_WIRED_MESSAGE.to_string()
@@ -687,6 +720,92 @@ pub fn apply_clear_key_result(
     }
 }
 
+/// Apply one finished connection-test outcome to `state` (T1674):
+/// clears the in-flight receiver ([`AiSettingsPanelState::test_rx`])
+/// and stores the display string in
+/// [`AiSettingsPanelState::test_result`] — `Ok(short)` becomes
+/// `Connected: {short}` truncated to [`TEST_RESULT_MAX_CHARS`] chars,
+/// `Err(error)` becomes `Failed: {error}` verbatim (backend/keychain
+/// messages are already bounded and value-free). Pure mapping: no
+/// I/O, so it is testable without rendering or a live worker; the
+/// worker path reaches it only via
+/// [`AiSettingsPanelState::poll_connection_test`].
+pub fn apply_test_result(
+    state: &mut AiSettingsPanelState,
+    result: Result<String, String>,
+) {
+    state.test_rx = None;
+    state.test_result = Some(match result {
+        Ok(short) => truncate_chars(
+            &format!("Connected: {short}"),
+            TEST_RESULT_MAX_CHARS,
+        ),
+        Err(error) => format!("Failed: {error}"),
+    });
+}
+
+/// Truncate `text` to at most `max_chars` chars (char-boundary safe).
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    text.chars().take(max_chars).collect()
+}
+
+/// Send one `ping` probe through a freshly built
+/// [`HttpAiBackend`] for `settings` and collect the reply text.
+/// Runs on the `openreel-ai-test` worker thread: `stream_reply` is
+/// blocking network I/O and must never run on the egui thread.
+/// `Ok` carries the (trimmed) reply text, or the backend's display
+/// name when the provider answered with no text; `Err` carries the
+/// backend error's display string (including the honest transport
+/// error for `https://` bases — see the module docs).
+fn probe_connection(
+    settings: &AiSettings,
+    api_key: Option<String>,
+) -> Result<String, String> {
+    let backend = HttpAiBackend::from_settings(settings, api_key);
+    let mut reply = String::new();
+    let mut chunk_error: Option<String> = None;
+    let result = backend.stream_reply(&[ChatMsg::user("ping")], &mut |chunk| {
+        match chunk {
+            AiChunk::Text(text) => reply.push_str(&text),
+            AiChunk::Error(message) => chunk_error = Some(message),
+            AiChunk::Done => {}
+        }
+    });
+    if let Some(message) = chunk_error {
+        return Err(message);
+    }
+    result.map_err(|error| error.to_string())?;
+    let trimmed = reply.trim();
+    Ok(if trimmed.is_empty() {
+        backend.name().to_string()
+    } else {
+        trimmed.to_string()
+    })
+}
+
+/// Spawn the connection-test worker: a detached thread named
+/// `openreel-ai-test` running `work` once and sending its result
+/// over the returned channel. The `JoinHandle` is dropped (the
+/// channel is the completion signal; dropping the receiver makes
+/// the send fail silently). Returns `None` only when the OS refuses
+/// the spawn.
+fn spawn_connection_test_worker<F>(
+    work: F,
+) -> Option<Receiver<Result<String, String>>>
+where
+    F: FnOnce() -> Result<String, String> + Send + 'static,
+{
+    let (tx, rx) = mpsc::channel::<Result<String, String>>();
+    match std::thread::Builder::new()
+        .name("openreel-ai-test".to_string())
+        .spawn(move || {
+            let _ = tx.send(work());
+        }) {
+        Ok(_handle) => Some(rx),
+        Err(_spawn_error) => None,
+    }
+}
+
 /// Ephemeral state for the AI settings panel.
 ///
 /// `api_key_buffer` is the password field's typing buffer. It is the
@@ -702,7 +821,16 @@ pub fn apply_clear_key_result(
 /// Per the `crate::ai_keychain::KeychainStore` contract these
 /// messages are value-free — formatted from the underlying store
 /// error, never interpolating key material.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+///
+/// `test_result`/`test_rx` carry the wired connection test (T1674):
+/// starting a test installs `test_rx` and clears `test_result`;
+/// [`Self::poll_connection_test`] drains the receiver into
+/// `test_result` via [`apply_test_result`]. Because an mpsc
+/// `Receiver` is neither `Clone` nor `PartialEq`, those impls are
+/// manual (the `share.rs` T1130 pattern): a clone starts idle
+/// (`test_rx: None`, so it can never steal the original's pending
+/// result) and equality compares only the logical fields.
+#[derive(Debug, Default)]
 pub struct AiSettingsPanelState {
     /// Transient password-field contents; cleared on submit/forget,
     /// whatever the keychain outcome.
@@ -710,9 +838,42 @@ pub struct AiSettingsPanelState {
     /// Last keychain failure message to show the user, if any.
     /// Cleared on the next successful set/forget.
     pub keychain_error: Option<String>,
-    /// Last connection-test stub message, if the test was run.
+    /// Last connection-test result (`Connected: …` / `Failed: …`),
+    /// if a test finished.
     pub test_result: Option<String>,
+    /// Receiver of the in-flight connection test (T1674): `Some`
+    /// while the `openreel-ai-test` worker is running, drained by
+    /// [`Self::poll_connection_test`], dropped by forgetting the key.
+    /// Excluded from `Clone` (a clone starts idle) and from
+    /// `PartialEq` (see the type docs).
+    pub test_rx: Option<Receiver<Result<String, String>>>,
 }
+
+impl Clone for AiSettingsPanelState {
+    /// Clone every logical field; `test_rx` clones as `None` (a
+    /// receiver cannot be cloned, and a cloned panel must not steal
+    /// the original's pending result).
+    fn clone(&self) -> Self {
+        Self {
+            api_key_buffer: self.api_key_buffer.clone(),
+            keychain_error: self.keychain_error.clone(),
+            test_result: self.test_result.clone(),
+            test_rx: None,
+        }
+    }
+}
+
+impl PartialEq for AiSettingsPanelState {
+    /// Logical-state equality: every field except `test_rx` (see the
+    /// type docs).
+    fn eq(&self, other: &Self) -> bool {
+        self.api_key_buffer == other.api_key_buffer
+            && self.keychain_error == other.keychain_error
+            && self.test_result == other.test_result
+    }
+}
+
+impl Eq for AiSettingsPanelState {}
 
 impl AiSettingsPanelState {
     /// Empty transient state: no typed key, no keychain error, no
@@ -756,7 +917,9 @@ impl AiSettingsPanelState {
     }
 
     /// Forget the saved key (T1362): any typed-but-unsubmitted
-    /// buffer and any stale connection-test result are cleared,
+    /// buffer and any stale connection-test result (including an
+    /// in-flight test, whose receiver is dropped so its late result
+    /// can never resurrect) are cleared,
     /// then `crate::ai_keychain::clear_ai_key(store)` runs. On `Ok`
     /// [`apply_clear_key_result`] refreshes `settings.api_key_set`
     /// from the store (now `false`) and `keychain_error` is cleared.
@@ -771,16 +934,129 @@ impl AiSettingsPanelState {
     ) -> bool {
         self.api_key_buffer.clear();
         self.test_result = None;
+        self.test_rx = None;
         let res = crate::ai_keychain::clear_ai_key(store);
         self.keychain_error = apply_clear_key_result(settings, res, store);
         self.keychain_error.is_none()
     }
 
-    /// Run the connection-test stub for `settings`, store its message
-    /// in [`Self::test_result`], and return it. Never touches the
-    /// network (see [`AiSettings::test_connection`]).
+    /// Whether a connection test is currently in flight (its result
+    /// has not been drained by [`Self::poll_connection_test`] yet).
+    pub fn is_connection_test_pending(&self) -> bool {
+        self.test_rx.is_some()
+    }
+
+    /// Install `rx` as the in-flight test receiver. On spawn failure
+    /// (`None`) the failure is applied synchronously as a `Failed: …`
+    /// result. Returns whether a worker is now pending.
+    fn install_test_rx(
+        &mut self,
+        rx: Option<Receiver<Result<String, String>>>,
+    ) -> bool {
+        match rx {
+            Some(rx) => {
+                self.test_rx = Some(rx);
+                true
+            }
+            None => {
+                apply_test_result(
+                    self,
+                    Err("Failed to start connection test".to_string()),
+                );
+                false
+            }
+        }
+    }
+
+    /// Start the wired connection test for a snapshot of `settings`
+    /// (T1674): spawns the `openreel-ai-test` thread, which loads the
+    /// key via `crate::ai_keychain::load_ai_key` on an
+    /// [`OsAiKeychain`] and probes the provider with
+    /// [`probe_connection`]. The egui thread never blocks on the
+    /// network or the keychain. Clears any previous `test_result`.
+    /// Returns `false` without spawning when a test is already
+    /// pending, and `false` (with a `Failed: …` result) when the
+    /// thread spawn itself fails.
+    pub fn start_connection_test(&mut self, settings: &AiSettings) -> bool {
+        if self.test_rx.is_some() {
+            return false;
+        }
+        self.test_result = None;
+        let snapshot = settings.clone();
+        let rx = spawn_connection_test_worker(move || {
+            let store = OsAiKeychain::default();
+            match crate::ai_keychain::load_ai_key(&store) {
+                Ok(api_key) => probe_connection(&snapshot, api_key),
+                Err(message) => Err(message),
+            }
+        });
+        self.install_test_rx(rx)
+    }
+
+    /// Start a connection test with an already-fetched key (T1674
+    /// test seam / embedder hand-off): identical to
+    /// [`Self::start_connection_test`] except the worker probes with
+    /// `api_key` instead of loading one from the OS keychain (the
+    /// caller loads it, e.g. via
+    /// `crate::ai_keychain::load_ai_key` on any store, before
+    /// calling). Returns `false` without spawning when a test is
+    /// already pending, and `false` (with a `Failed: …` result) when
+    /// the thread spawn itself fails.
+    pub(crate) fn start_connection_test_with_key(
+        &mut self,
+        settings: &AiSettings,
+        api_key: Option<String>,
+    ) -> bool {
+        if self.test_rx.is_some() {
+            return false;
+        }
+        self.test_result = None;
+        let snapshot = settings.clone();
+        let rx =
+            spawn_connection_test_worker(move || probe_connection(&snapshot, api_key));
+        self.install_test_rx(rx)
+    }
+
+    /// Drain a finished connection test, non-blocking (T1674):
+    /// `try_recv` on [`Self::test_rx`]. Returns `true` when a result
+    /// was applied this call (the receiver is cleared and
+    /// [`apply_test_result`] stores the `Connected: …`/`Failed: …`
+    /// string in [`Self::test_result`]); `false` when no test is
+    /// running or the worker has not reported yet, leaving state
+    /// unchanged. A worker that vanished without sending
+    /// (disconnected) applies
+    /// [`TEST_WORKER_DISCONNECTED_MESSAGE`] as the error.
+    pub fn poll_connection_test(&mut self) -> bool {
+        let received = {
+            let rx = match self.test_rx.as_ref() {
+                Some(rx) => rx,
+                None => return false,
+            };
+            rx.try_recv()
+        };
+        match received {
+            Ok(result) => {
+                apply_test_result(self, result);
+                true
+            }
+            Err(TryRecvError::Empty) => false,
+            Err(TryRecvError::Disconnected) => {
+                apply_test_result(
+                    self,
+                    Err(TEST_WORKER_DISCONNECTED_MESSAGE.to_string()),
+                );
+                true
+            }
+        }
+    }
+
+    /// Start a connection test for `settings` (async, T1674; the
+    /// retained pre-T1674 entry point). Returns the current
+    /// [`Self::test_result`] — `""` while the worker is pending.
+    /// Prefer [`Self::start_connection_test`] +
+    /// [`Self::poll_connection_test`] in new code.
     pub fn run_connection_test(&mut self, settings: &AiSettings) -> &str {
-        self.test_result = Some(settings.test_connection());
+        self.start_connection_test(settings);
         self.test_result.as_deref().unwrap_or_default()
     }
 }
@@ -798,7 +1074,7 @@ impl AiSettingsPanelState {
 /// `settings`, while "Forget API key" deletes it there — either
 /// outcome's keychain failure is shown in light red from
 /// `state.keychain_error`), a "Remember on this device" checkbox,
-/// and the connection-test button with its (stub) result.
+/// and the wired connection-test button with its async result.
 ///
 /// Under the connection fields (provider/model/base URL), the live
 /// validation from [`validate_settings`] / [`settings_warnings`] is
@@ -822,6 +1098,10 @@ pub fn show_ai_settings(
     let mut set_requested = false;
     let mut clear_requested = false;
     let mut test_requested = false;
+
+    // Drain a finished connection test before rendering (T1674):
+    // non-blocking, so the egui thread never waits on the worker.
+    let _ = state.poll_connection_test();
 
     let field_width = (ui.available_width() - 76.0).max(120.0);
 
@@ -914,13 +1194,22 @@ pub fn show_ai_settings(
     );
 
     ui.separator();
-    // Honest stub labelling (same "not wired" wording as
-    // `NOT_WIRED_MESSAGE`/`NO_API_KEY_MESSAGE` below): the button
-    // stays enabled so its stub message can explain that nothing
-    // was sent, but it must never look like a live connection test.
-    // Any blocking problems with the fields above are already shown
-    // by the validation labels under the connection fields.
-    if ui.button("Test connection (not wired)").clicked() {
+    // Wired connection test (T1674): the probe runs on the
+    // `openreel-ai-test` thread (see `start_connection_test`), never
+    // on this thread. While a test is pending the button is disabled
+    // with a `Testing…` label and frames keep being requested so
+    // `poll_connection_test` drains the result promptly. Any
+    // blocking problems with the fields above are already shown by
+    // the validation labels under the connection fields.
+    let test_pending = state.is_connection_test_pending();
+    if test_pending {
+        ui.ctx().request_repaint();
+    }
+    let test_label = if test_pending { "Testing…" } else { "Test connection" };
+    if ui
+        .add_enabled(!test_pending, egui::Button::new(test_label))
+        .clicked()
+    {
         test_requested = true;
     }
     if let Some(result) = &state.test_result {
@@ -942,7 +1231,7 @@ pub fn show_ai_settings(
         state.clear_api_key(settings, &store);
     }
     if test_requested {
-        state.run_connection_test(settings);
+        state.start_connection_test(settings);
     }
 
     *settings != before

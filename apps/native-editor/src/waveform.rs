@@ -23,7 +23,10 @@
 //! 48 kHz WAV (see [`build_peaks_decode_args`]), reads it back with
 //! `hound` through [`peaks_from_stereo`], and returns a `Result` instead
 //! of empty-on-error; the temp WAV is deleted on every path after the
-//! decode step.
+//! decode step. [`peaks_from_audio_file_with_timeout`] is its timed
+//! counterpart (RUNNER-TIMEOUT-POLICY §8 P1-2): same exists-check,
+//! argv, temp-WAV cleanup, and read-back, but only the decode spawn
+//! is bounded by the caller's `timeout`.
 //! [`render_waveform`] paints one centered bar per bucket, coloring bars
 //! before the playhead (`progress01`) differently from those after it.
 //! [`level_at_time`] is the pure bucket lookup behind the live level
@@ -35,6 +38,11 @@
 //! and [`paint_waveform_overview_in_rect`] paints the same into a
 //! caller-supplied rect. [`overview_peaks_from_spans`] merges per-span
 //! peaks into overview buckets over a total duration (see its docs).
+//! [`waveform_scope_from_rgba`] builds the video waveform scope
+//! ([`WaveformScopeData`]: per-channel counts binned by horizontal
+//! position and Rec.709 luma, MIGRATION 3.3.8) and
+//! [`paint_waveform_scope`] paints it as a log-scaled RGB overlay
+//! (see their docs for geometry and normalization).
 //!
 //! Computed peaks can be cached in a JSON sidecar next to the media
 //! file ([`peaks_cache_path`], [`PeaksCache`]) so a later session can
@@ -784,6 +792,277 @@ pub fn paint_waveform_overview_in_rect(
 ) {
     let painter = ui.painter().with_clip_rect(rect);
     paint_waveform_overview_painter(&painter, rect, peaks, view_start01, view_end01);
+}
+
+// --- video waveform scope (MIGRATION 3.3.8) --------------------------------
+
+/// Largest scope width or height (in bins, per axis) accepted by
+/// [`waveform_scope_from_rgba`]: larger nonzero scope dimensions are
+/// clamped down to this cap, bounding the bin grid at
+/// `WAVEFORM_SCOPE_MAX_DIM * WAVEFORM_SCOPE_MAX_DIM` cells.
+pub const WAVEFORM_SCOPE_MAX_DIM: u32 = 512;
+
+/// Background painted behind the waveform-scope bins in
+/// [`paint_waveform_scope`] (the same dark track as the histogram and
+/// vectorscope scopes in `crate::color`).
+pub const WAVEFORM_SCOPE_BACKGROUND_COLOR: egui::Color32 =
+    egui::Color32::from_rgb(0x33, 0x3a, 0x45);
+/// Paint color of the red channel counts in [`paint_waveform_scope`]
+/// (the same pure red as the histogram's red curve; the per-bin alpha
+/// carries the intensity, so overlapping channels blend additively-ish).
+pub const WAVEFORM_SCOPE_RED_COLOR: egui::Color32 = egui::Color32::from_rgb(0xff, 0x00, 0x00);
+/// Paint color of the green channel counts in [`paint_waveform_scope`]
+/// (see [`WAVEFORM_SCOPE_RED_COLOR`]).
+pub const WAVEFORM_SCOPE_GREEN_COLOR: egui::Color32 = egui::Color32::from_rgb(0x00, 0xff, 0x00);
+/// Paint color of the blue channel counts in [`paint_waveform_scope`]
+/// (see [`WAVEFORM_SCOPE_RED_COLOR`]).
+pub const WAVEFORM_SCOPE_BLUE_COLOR: egui::Color32 = egui::Color32::from_rgb(0x00, 0x00, 0xff);
+
+/// Video waveform-scope data (MIGRATION 3.3.8): per-channel pixel counts
+/// binned by horizontal position and Rec.709 luma, as produced by
+/// [`waveform_scope_from_rgba`] and painted by [`paint_waveform_scope`].
+///
+/// Layout: `width` is the number of horizontal (x) buckets and `height`
+/// the number of vertical luma buckets, so a well-formed value has
+/// `bins.len() == width * height` with the bin for x bucket `x` and
+/// luma row `row` at `bin_index` — `row * width + x` — where luma row
+/// `0` is black (the bottom of the scope when painted) and row
+/// `height - 1` is white (the top). Each bin's `[u32; 3]` holds the
+/// red, green, and blue counts of the pixels that landed in it: every
+/// counted pixel contributes one count to each channel at its
+/// `(x bucket, luma bucket)` position, so the three channels of a bin
+/// built by [`waveform_scope_from_rgba`] are equal — the channels are
+/// distinguished at paint time by their colors and by the per-channel
+/// normalization (see [`paint_waveform_scope`]), and a hand-built value
+/// may carry differing per-channel counts. This is a plain data
+/// struct: a hand-constructed value is not validated until painted.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WaveformScopeData {
+    /// Per-bin RGB pixel counts (`width * height` entries for
+    /// [`waveform_scope_from_rgba`] results, indexed by `bin_index`;
+    /// see the struct docs).
+    pub bins: Vec<[u32; 3]>,
+    /// Number of horizontal (x) buckets (the clamped scope width of
+    /// [`waveform_scope_from_rgba`]; `0` for a default/empty value).
+    pub width: u32,
+    /// Number of vertical luma buckets (the clamped scope height of
+    /// [`waveform_scope_from_rgba`]; `0` for a default/empty value).
+    pub height: u32,
+}
+
+/// Rec.709 luma of one pixel as a float in `0.0..=255.0`:
+/// `0.2126*R + 0.7152*G + 0.0722*B` with `R`/`G`/`B` the byte values as
+/// floats (the same coefficients as `crate::color`'s histogram luma).
+/// The coefficients sum to `1.0`, so black yields `0.0`, white yields
+/// `255.0` (up to floating-point rounding), and any grey (`R == G ==
+/// B`) yields that grey value. Unrounded — callers bucketize the float
+/// directly (see [`waveform_scope_from_rgba`]).
+pub(crate) fn luma709(r: u8, g: u8, b: u8) -> f32 {
+    0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b)
+}
+
+/// Index into [`WaveformScopeData::bins`] of x bucket `x_bucket` at
+/// luma row `luma_row`: `luma_row * scope_width + x_bucket` (row-major
+/// over the scope grid, luma row `0` = black/bottom first — see
+/// [`WaveformScopeData`]). Assumes the in-range precondition
+/// `x_bucket < scope_width` (and `luma_row` below the scope height);
+/// the saturating arithmetic only guards against absurd out-of-range
+/// inputs overflowing, never triggered for in-range buckets.
+pub(crate) fn bin_index(x_bucket: u32, luma_row: u32, scope_width: u32) -> usize {
+    (luma_row as usize)
+        .saturating_mul(scope_width as usize)
+        .saturating_add(x_bucket as usize)
+}
+
+/// X bucket (`0..scope_width`) of image column `x` of a `width`-column
+/// frame: the floor partition `x * scope_width / width` (u64
+/// intermediates), clamped to the last bucket. Assumes `width > 0` and
+/// `scope_width > 0`, as checked by [`waveform_scope_from_rgba`].
+fn waveform_scope_x_bucket(x: u32, width: u32, scope_width: u32) -> u32 {
+    let bucket = (u64::from(x) * u64::from(scope_width) / u64::from(width)) as u32;
+    bucket.min(scope_width - 1)
+}
+
+/// Luma row (`0..scope_height`, `0` = black/bottom) of a Rec.709 luma
+/// value in `0.0..=255.0`: the value is scaled linearly onto
+/// `0..=scope_height - 1` (`0 -> 0`, `255 -> scope_height - 1`, so the
+/// endpoints are exact at every scope height), rounded to the nearest
+/// row, and clamped into range (`NaN` counts as `0.0` via `clamp01`).
+/// Assumes `scope_height > 0`, as checked by
+/// [`waveform_scope_from_rgba`].
+fn waveform_scope_luma_row(luma: f32, scope_height: u32) -> u32 {
+    if scope_height <= 1 {
+        return 0;
+    }
+    let scaled = clamp01(luma / 255.0) * (scope_height - 1) as f32;
+    (scaled.round() as u32).min(scope_height - 1)
+}
+
+/// Log-scaled intensity (`0.0..=1.0`) of a bin count behind
+/// [`paint_waveform_scope`]: `ln(1 + count) / ln(1 + max)`, so the
+/// densest bin is `1.0` and sparse bins stay visible next to it (a
+/// single count against a max of 100 still reads at ~0.15 rather than
+/// the linear 0.01). `count == 0` or `max == 0` yields `0.0`; counts
+/// above `max` saturate at `1.0`.
+pub(crate) fn waveform_scope_intensity(count: u32, max: u32) -> f32 {
+    if count == 0 || max == 0 {
+        return 0.0;
+    }
+    let intensity = (1.0 + count as f32).ln() / (1.0 + max as f32).ln();
+    clamp01(intensity)
+}
+
+/// Builds the [`WaveformScopeData`] of the `width` x `height` packed
+/// RGBA frame in `rgba` (stride 4, byte order R, G, B, A; alpha
+/// ignored), binned into a `scope_width` x `scope_height` scope grid:
+///
+/// - the horizontal bucket of a pixel is its image column floor-scaled
+///   into `scope_width` buckets (`x * scope_width / width`, clamped to
+///   the last bucket — see `waveform_scope_x_bucket`), so a frame wider
+///   than the scope folds several columns per bucket;
+/// - the vertical bucket is the pixel's Rec.709 luma row (`0` = black
+///   at the bottom, `scope_height - 1` = white at the top — see
+///   `waveform_scope_luma_row`), from `luma709`'s
+///   `0.2126*R + 0.7152*G + 0.0722*B` (unrounded float, `0.0..=255.0`);
+/// - each pixel adds one count to each of the bin's three channel
+///   slots (`[red, green, blue]`, see [`WaveformScopeData`]) at
+///   `bin_index``(x_bucket, luma_row, scope_width)`, so every
+///   channel's bins sum to `width * height`.
+///
+/// Sanitizing: returns `None` when `width`, `height`, `scope_width`,
+/// or `scope_height` is `0`, when `width * height * 4` overflows
+/// (checked arithmetic), or when `rgba` holds fewer than
+/// `width * height * 4` bytes — the same buffer checks as
+/// `crate::color`'s histogram/vectorscope builders. Nonzero scope
+/// dimensions above [`WAVEFORM_SCOPE_MAX_DIM`] (512) are clamped down
+/// to the cap and the clamped values are stored in the result (a
+/// `1000`-wide scope request yields `width == 512`). Bytes beyond the
+/// first `width * height` pixels — including a trailing incomplete
+/// pixel — are ignored.
+pub fn waveform_scope_from_rgba(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    scope_width: u32,
+    scope_height: u32,
+) -> Option<WaveformScopeData> {
+    if width == 0 || height == 0 || scope_width == 0 || scope_height == 0 {
+        return None;
+    }
+    let pixel_count = (width as usize).checked_mul(height as usize)?;
+    let byte_len = pixel_count.checked_mul(4)?;
+    if rgba.len() < byte_len {
+        return None;
+    }
+    let scope_width = scope_width.min(WAVEFORM_SCOPE_MAX_DIM);
+    let scope_height = scope_height.min(WAVEFORM_SCOPE_MAX_DIM);
+    // Both scope dimensions are `<= 512` here, so the product cannot
+    // overflow.
+    let bin_count = scope_width as usize * scope_height as usize;
+    let mut data = WaveformScopeData {
+        bins: vec![[0; 3]; bin_count],
+        width: scope_width,
+        height: scope_height,
+    };
+    for y in 0..height {
+        for x in 0..width {
+            let offset = (y as usize * width as usize + x as usize) * 4;
+            let pixel = &rgba[offset..offset + 4];
+            let (red, green, blue) = (pixel[0], pixel[1], pixel[2]);
+            let x_bucket = waveform_scope_x_bucket(x, width, scope_width);
+            let luma_row = waveform_scope_luma_row(luma709(red, green, blue), scope_height);
+            let bin = &mut data.bins[bin_index(x_bucket, luma_row, scope_width)];
+            bin[0] += 1;
+            bin[1] += 1;
+            bin[2] += 1;
+        }
+    }
+    Some(data)
+}
+
+/// Paints the bins of `data` as filled cells over a
+/// [`WAVEFORM_SCOPE_BACKGROUND_COLOR`] track in an exact-size `size`
+/// rect allocated with `ui.allocate_exact_size(size, egui::Sense::hover())`.
+///
+/// Geometry: the scope grid maps onto the rect column-by-column (x
+/// bucket `0` at the left) and row-by-row with luma flipped to screen
+/// space — luma row `0` (black) at the bottom, row `height - 1`
+/// (white) at the top (the data's ascending luma axis, cf.
+/// `crate::color::paint_vectorscope`'s Cr flip). Each bin is one cell
+/// of `rect.width() / width` by `rect.height() / height` points.
+///
+/// Intensity: each channel's count is normalized by that channel's own
+/// largest bin count — independently per channel, so a quiet channel's
+/// trace stretches to full intensity even beside a dominant channel —
+/// and mapped through a log scale (`waveform_scope_intensity`,
+/// `ln(1 + count) / ln(1 + channel_max)`) to an alpha of `1..=255`
+/// over the pure [`WAVEFORM_SCOPE_RED_COLOR`] /
+/// [`WAVEFORM_SCOPE_GREEN_COLOR`] / [`WAVEFORM_SCOPE_BLUE_COLOR`]
+/// bases. The three channel rects of a bin are drawn in R, G, B order
+/// into the same cell, so egui's alpha blending layers them
+/// additively-ish (mixed hues where several channels are dense).
+/// Zero counts draw nothing.
+///
+/// A non-finite or non-positive `size` paints nothing and allocates
+/// nothing. An inconsistent `data` (zero width/height, or
+/// `bins.len() != width * height`) and an all-zero grid paint only the
+/// background track.
+pub fn paint_waveform_scope(ui: &mut egui::Ui, data: &WaveformScopeData, size: egui::Vec2) {
+    if !size.x.is_finite() || !size.y.is_finite() || size.x <= 0.0 || size.y <= 0.0 {
+        return;
+    }
+    let (rect, _response) = ui.allocate_exact_size(size, egui::Sense::hover());
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
+    let painter = ui.painter().with_clip_rect(rect);
+    painter.rect_filled(rect, egui::Rounding::ZERO, WAVEFORM_SCOPE_BACKGROUND_COLOR);
+    let expected_bins = (data.width as usize).checked_mul(data.height as usize);
+    if data.width == 0 || data.height == 0 || expected_bins != Some(data.bins.len()) {
+        return;
+    }
+    // Per-channel normalisers, computed independently (see doc).
+    let mut channel_max = [0_u32; 3];
+    for bin in &data.bins {
+        for channel in 0..3 {
+            channel_max[channel] = channel_max[channel].max(bin[channel]);
+        }
+    }
+    if channel_max == [0; 3] {
+        return;
+    }
+    let channel_colors = [
+        WAVEFORM_SCOPE_RED_COLOR,
+        WAVEFORM_SCOPE_GREEN_COLOR,
+        WAVEFORM_SCOPE_BLUE_COLOR,
+    ];
+    let cell_width = rect.width() / data.width as f32;
+    let cell_height = rect.height() / data.height as f32;
+    for luma_row in 0..data.height {
+        // Screen rows run top-to-bottom; data luma rows run
+        // black-first, so the top edge is below the bottom by
+        // `luma_row + 1` cells.
+        let top = rect.bottom() - (luma_row + 1) as f32 * cell_height;
+        for x_bucket in 0..data.width {
+            let bin = data.bins[bin_index(x_bucket, luma_row, data.width)];
+            let left = rect.left() + x_bucket as f32 * cell_width;
+            let cell_rect = egui::Rect::from_min_size(
+                egui::pos2(left, top),
+                egui::vec2(cell_width, cell_height),
+            );
+            for channel in 0..3 {
+                let intensity = waveform_scope_intensity(bin[channel], channel_max[channel]);
+                if intensity <= 0.0 {
+                    continue;
+                }
+                let alpha = ((intensity * 255.0).round() as i32).clamp(1, 255) as u8;
+                let base = channel_colors[channel];
+                let color =
+                    egui::Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), alpha);
+                painter.rect_filled(cell_rect, egui::Rounding::ZERO, color);
+            }
+        }
+    }
 }
 
 /// Current on-disk version of a [`PeaksCache`] sidecar: format v2,
@@ -2291,6 +2570,118 @@ fn peaks_from_audio_file_with_temp(
     peaks_from_decoded_wav(output, buckets)
 }
 
+/// Timed counterpart of [`peaks_from_audio_file`]
+/// (RUNNER-TIMEOUT-POLICY §8 P1-2): identical exists-check, argv (see
+/// [`build_peaks_decode_args`]), temp-WAV cleanup, spawn/non-zero
+/// error shapes, and `hound` read-back (through
+/// `peaks_from_decoded_wav`), but the decode spawn runs on
+/// `editor_core::ffmpeg::run_command_timed` and is killed at
+/// `timeout`. Only the decode is bounded — the read-back after a
+/// successful decode is not timed. Sinks follow the §4.4 row for
+/// this runner: stdout `Null` (the decoded WAV is the argv output
+/// file) and stderr `Capture` (the trailing tail feeding
+/// `peaks_stderr_tail`), with Windows `CREATE_NO_WINDOW` set as in
+/// the untimed spawn. Production callers compute `timeout`
+/// themselves (§5 decode budget: 30 s + 2 s per media-minute,
+/// capped at 1800 s, with the §3.4 env override consulted at the
+/// call site); this function takes the budget as given.
+///
+/// Order: `ffmpeg.exists()` first (`"ffmpeg not found: …"` verbatim,
+/// even for a zero timeout), then the helper's pre-spawn zero-timeout
+/// check — a zero `timeout` therefore yields the timeout error
+/// below before any spawn (a directory program proves it in the
+/// tests: it exists but could not spawn, yet reports timeout, not
+/// spawn failure).
+///
+/// # Errors
+///
+/// Same shapes as [`peaks_from_audio_file`], plus timeout: `Err` —
+/// never a panic — when `ffmpeg` does not exist, fails to spawn (or
+/// the timed wait fails), exits non-zero (the error carries the
+/// last ~500 bytes of its stderr, via `peaks_stderr_tail`), or
+/// produces output that is not a readable 16-bit PCM WAV (see
+/// `peaks_from_decoded_wav`). A timeout (expiry, or zero before
+/// spawn) yields
+/// `Err("ffmpeg peaks decode timed out after {timeout:?}: {input}")`
+/// (§6 normative string); the child is killed and reaped by the
+/// helper and no partial WAV is read back. The temp WAV is deleted
+/// on every path after the decode step, exactly as untimed.
+pub fn peaks_from_audio_file_with_timeout(
+    ffmpeg: &Path,
+    input: &Path,
+    buckets: usize,
+    timeout: Duration,
+) -> Result<Vec<f32>, String> {
+    if !ffmpeg.exists() {
+        return Err(format!("ffmpeg not found: {}", ffmpeg.display()));
+    }
+    let temp_wav = peaks_temp_wav_path();
+    let result =
+        peaks_from_audio_file_with_temp_timed(ffmpeg, input, &temp_wav, buckets, timeout);
+    // Deleted on ALL paths after the decode step (success and every
+    // error above alike); a missing file (spawn failure, timeout
+    // before spawn, or ffmpeg exiting before creating output) is
+    // not an error here.
+    let _ = std::fs::remove_file(&temp_wav);
+    result
+}
+
+/// Decode-then-read core of [`peaks_from_audio_file_with_timeout`]
+/// against an already-chosen temp `output` path (the caller owns
+/// that path's deletion — see the wrapper). The spawn/non-zero
+/// handling mirrors [`peaks_from_audio_file_with_temp`]'s shapes,
+/// with the decode bounded by `timeout` via
+/// `editor_core::ffmpeg::run_command_timed`; the read-back tail is
+/// the shared `peaks_from_decoded_wav`.
+fn peaks_from_audio_file_with_temp_timed(
+    ffmpeg: &Path,
+    input: &Path,
+    output: &Path,
+    buckets: usize,
+    timeout: Duration,
+) -> Result<Vec<f32>, String> {
+    let argv = build_peaks_decode_args(input, output);
+    // §4.4 sink row for this runner: stdout discarded (the WAV goes
+    // to the argv output file), stderr captured to its trailing
+    // 64 KiB tail for `peaks_stderr_tail`; `no_window` preserves
+    // the untimed spawn's Windows CREATE_NO_WINDOW (§4.1).
+    let opts = editor_core::ffmpeg::TimedRunOpts::new(timeout)
+        .with_sinks(
+            editor_core::ffmpeg::CaptureSink::Null,
+            editor_core::ffmpeg::CaptureSink::Capture,
+        )
+        .with_no_window(true);
+    let waited =
+        editor_core::ffmpeg::run_command_timed(ffmpeg.as_os_str(), &argv, &opts).map_err(
+            |failure| match failure {
+                editor_core::ffmpeg::TimedRunError::Timeout(_) => format!(
+                    "ffmpeg peaks decode timed out after {timeout:?}: {}",
+                    input.display()
+                ),
+                editor_core::ffmpeg::TimedRunError::SpawnFailed(msg)
+                | editor_core::ffmpeg::TimedRunError::WaitFailed(msg) => {
+                    format!("failed to run ffmpeg at {}: {msg}", ffmpeg.display())
+                }
+                // Unreachable: no cancel flag is ever passed here.
+                editor_core::ffmpeg::TimedRunError::Cancelled => {
+                    "ffmpeg peaks decode cancelled".to_string()
+                }
+            },
+        )?;
+    if !waited.status.success() {
+        let tail = peaks_stderr_tail(&waited.stderr_tail);
+        return Err(if tail.is_empty() {
+            format!("ffmpeg peaks decode failed with {}", waited.status)
+        } else {
+            format!(
+                "ffmpeg peaks decode failed with {}: {tail}",
+                waited.status
+            )
+        });
+    }
+    peaks_from_decoded_wav(output, buckets)
+}
+
 /// Paints one vertically centered bar per peak across the available
 /// width, in a rect `height` points tall spanning the remaining width.
 ///
@@ -3199,6 +3590,221 @@ mod tests {
         });
     }
 
+    // --- video waveform scope (MIGRATION 3.3.8) ----------------------------
+
+    #[test]
+    fn luma709_rec709_coefficients() {
+        // 0.2126*R + 0.7152*G + 0.0722*B (coefficients sum to 1.0):
+        // black and white are the endpoints, grey passes through, and
+        // each pure channel lands on its coefficient times 255.
+        let cases: [((u8, u8, u8), f32); 6] = [
+            ((0, 0, 0), 0.0),
+            ((255, 255, 255), 255.0),
+            ((128, 128, 128), 128.0),
+            ((255, 0, 0), 54.213),
+            ((0, 255, 0), 182.376),
+            ((0, 0, 255), 18.411),
+        ];
+        for ((r, g, b), expected) in cases {
+            let actual = luma709(r, g, b);
+            assert!(
+                (actual - expected).abs() < 0.01,
+                "luma709({r}, {g}, {b}) = {actual}, expected {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn waveform_scope_bin_index_row_major() {
+        // Row-major over the scope grid: luma row 0 (black) first,
+        // x advancing within a row.
+        assert_eq!(bin_index(0, 0, 4), 0);
+        assert_eq!(bin_index(3, 0, 4), 3);
+        assert_eq!(bin_index(0, 1, 4), 4);
+        assert_eq!(bin_index(3, 3, 4), 15);
+        assert_eq!(bin_index(1, 2, 7), 15);
+        assert_eq!(bin_index(0, 511, 512), 511 * 512);
+    }
+
+    #[test]
+    fn waveform_scope_intensity_is_log_scaled() {
+        assert_eq!(waveform_scope_intensity(0, 100), 0.0);
+        assert_eq!(waveform_scope_intensity(0, 0), 0.0);
+        assert_eq!(waveform_scope_intensity(5, 0), 0.0);
+        assert_close(waveform_scope_intensity(100, 100), 1.0);
+        // Saturation above the max, never above 1.0.
+        assert_close(waveform_scope_intensity(1000, 100), 1.0);
+        // Log scale: one count against a max of 100 reads well above
+        // the linear 0.01 (ln(2)/ln(101) ~= 0.15) and rises monotonically.
+        let faint = waveform_scope_intensity(1, 100);
+        assert!(faint > 0.1 && faint < 0.2, "faint={faint}");
+        let mut previous = 0.0_f32;
+        for count in [1_u32, 2, 5, 10, 50, 99, 100] {
+            let intensity = waveform_scope_intensity(count, 100);
+            assert!(intensity > previous, "count={count} must rise");
+            previous = intensity;
+        }
+    }
+
+    #[test]
+    fn waveform_scope_white_pixel_top_black_pixel_bottom() {
+        // White: luma 255 -> the top luma row, every channel counted.
+        let white = waveform_scope_from_rgba(&[255, 255, 255, 255], 1, 1, 4, 4)
+            .expect("1x1 white frame");
+        assert_eq!(white.width, 4);
+        assert_eq!(white.height, 4);
+        assert_eq!(white.bins.len(), 16);
+        assert_eq!(white.bins[bin_index(0, 3, 4)], [1, 1, 1]);
+        // ...and nowhere else: all channels sum to the one pixel.
+        let totals = white.bins.iter().fold([0_u32; 3], |acc, bin| {
+            [acc[0] + bin[0], acc[1] + bin[1], acc[2] + bin[2]]
+        });
+        assert_eq!(totals, [1, 1, 1]);
+
+        // Black: luma 0 -> the bottom luma row, every channel counted.
+        let black = waveform_scope_from_rgba(&[0, 0, 0, 255], 1, 1, 4, 4)
+            .expect("1x1 black frame");
+        assert_eq!(black.bins[bin_index(0, 0, 4)], [1, 1, 1]);
+
+        // Alpha is ignored: a fully transparent white pixel still counts.
+        let transparent_white = waveform_scope_from_rgba(&[255, 255, 255, 0], 1, 1, 4, 4)
+            .expect("1x1 transparent white frame");
+        assert_eq!(transparent_white, white);
+    }
+
+    #[test]
+    fn waveform_scope_bins_by_x_bucket_and_luma() {
+        // 2x1 frame [black, white] into a 2x4 scope: the black pixel
+        // owns the bottom-left bin, the white pixel the top-right.
+        let rgba = [0, 0, 0, 255, 255, 255, 255, 255];
+        let scope = waveform_scope_from_rgba(&rgba, 2, 1, 2, 4).expect("2x1 frame");
+        assert_eq!(scope.bins[bin_index(0, 0, 2)], [1, 1, 1]);
+        assert_eq!(scope.bins[bin_index(1, 3, 2)], [1, 1, 1]);
+
+        // 4x1 all-white into a 2-wide scope folds columns pairwise:
+        // two pixels per x bucket at the top row.
+        let rgba = [255_u8; 16];
+        let scope = waveform_scope_from_rgba(&rgba, 4, 1, 2, 4).expect("4x1 white frame");
+        assert_eq!(scope.bins[bin_index(0, 3, 2)], [2, 2, 2]);
+        assert_eq!(scope.bins[bin_index(1, 3, 2)], [2, 2, 2]);
+
+        // Pure red has Rec.709 luma 54.213, so at scope height 256 it
+        // lands on luma row 54 (in every channel at once — the y axis
+        // is the shared luma, not the per-channel value).
+        let scope = waveform_scope_from_rgba(&[255, 0, 0, 255], 1, 1, 1, 256)
+            .expect("1x1 red frame");
+        assert_eq!(scope.bins[bin_index(0, 54, 1)], [1, 1, 1]);
+
+        // Mid grey (128): luma 128 scales to row 2 of 4
+        // (round(128/255 * 3) = round(1.505) = 2).
+        let scope = waveform_scope_from_rgba(&[128, 128, 128, 255], 1, 1, 1, 4)
+            .expect("1x1 grey frame");
+        assert_eq!(scope.bins[bin_index(0, 2, 1)], [1, 1, 1]);
+
+        // Bytes beyond the first width*height pixels (including a
+        // trailing incomplete pixel) are ignored.
+        let mut padded = vec![255_u8; 16];
+        padded.extend_from_slice(&[1, 2, 3]);
+        let scope = waveform_scope_from_rgba(&padded, 4, 1, 2, 4).expect("padded frame");
+        assert_eq!(scope.bins[bin_index(0, 3, 2)], [2, 2, 2]);
+        assert_eq!(scope.bins[bin_index(1, 3, 2)], [2, 2, 2]);
+    }
+
+    #[test]
+    fn waveform_scope_dims_sanitize_and_cap() {
+        let pixel = [255_u8, 255, 255, 255];
+        // Any zero dimension — frame or scope — is None.
+        assert_eq!(waveform_scope_from_rgba(&pixel, 0, 1, 4, 4), None);
+        assert_eq!(waveform_scope_from_rgba(&pixel, 1, 0, 4, 4), None);
+        assert_eq!(waveform_scope_from_rgba(&pixel, 1, 1, 0, 4), None);
+        assert_eq!(waveform_scope_from_rgba(&pixel, 1, 1, 4, 0), None);
+        assert_eq!(waveform_scope_from_rgba(&[], 0, 0, 0, 0), None);
+
+        // Short buffers are None (a 2x2 frame needs 16 bytes), as is
+        // an overflowing frame size.
+        assert_eq!(waveform_scope_from_rgba(&pixel, 2, 2, 4, 4), None);
+        assert_eq!(waveform_scope_from_rgba(&[0_u8; 15], 2, 2, 4, 4), None);
+        assert_eq!(waveform_scope_from_rgba(&[], 1, 1, 4, 4), None);
+        assert_eq!(waveform_scope_from_rgba(&pixel, u32::MAX, u32::MAX, 4, 4), None);
+
+        // Scope dimensions cap at 512 per axis (stored clamped), and
+        // exactly 512 is kept as-is.
+        let capped = waveform_scope_from_rgba(&pixel, 1, 1, 1000, 999).expect("capped scope");
+        assert_eq!(capped.width, WAVEFORM_SCOPE_MAX_DIM);
+        assert_eq!(capped.height, WAVEFORM_SCOPE_MAX_DIM);
+        assert_eq!(capped.bins.len(), 512 * 512);
+        // The white pixel still lands in the very top-left bin.
+        assert_eq!(capped.bins[bin_index(0, 511, 512)], [1, 1, 1]);
+        let exact = waveform_scope_from_rgba(&pixel, 1, 1, 512, 513).expect("513 clamps");
+        assert_eq!(exact.width, 512);
+        assert_eq!(exact.height, 512);
+    }
+
+    #[test]
+    fn paint_waveform_scope_smoke_headless() {
+        // Headless egui harness (same pattern as the overview smoke
+        // tests): painting must not panic for any data or size input.
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                // Built data: one white and one black pixel.
+                let built = waveform_scope_from_rgba(
+                    &[0, 0, 0, 255, 255, 255, 255, 255],
+                    2,
+                    1,
+                    2,
+                    4,
+                )
+                .expect("2x1 frame");
+                paint_waveform_scope(ui, &built, egui::vec2(200.0, 120.0));
+                // Hand-built data with differing per-channel counts
+                // (per-channel normalization) and zero channels.
+                let hand_built = WaveformScopeData {
+                    bins: vec![[100, 1, 0], [3, 50, 25], [0, 0, 0], [7, 7, 7]],
+                    width: 2,
+                    height: 2,
+                };
+                paint_waveform_scope(ui, &hand_built, egui::vec2(200.0, 120.0));
+                // Default/empty data and an all-zero grid: background only.
+                paint_waveform_scope(ui, &WaveformScopeData::default(), egui::vec2(200.0, 120.0));
+                let zeroed = WaveformScopeData {
+                    bins: vec![[0; 3]; 16],
+                    width: 4,
+                    height: 4,
+                };
+                paint_waveform_scope(ui, &zeroed, egui::vec2(200.0, 120.0));
+                // Inconsistent data (bins do not cover width*height):
+                // background only, never a panic or out-of-bounds read.
+                let inconsistent = WaveformScopeData {
+                    bins: vec![[1, 1, 1]],
+                    width: 4,
+                    height: 4,
+                };
+                paint_waveform_scope(ui, &inconsistent, egui::vec2(200.0, 120.0));
+                let surplus = WaveformScopeData {
+                    bins: vec![[1, 1, 1]; 4],
+                    width: 1,
+                    height: 1,
+                };
+                paint_waveform_scope(ui, &surplus, egui::vec2(200.0, 120.0));
+                // Degenerate sizes paint nothing and never panic.
+                paint_waveform_scope(ui, &built, egui::vec2(0.0, 0.0));
+                paint_waveform_scope(ui, &built, egui::vec2(-10.0, 120.0));
+                paint_waveform_scope(ui, &built, egui::vec2(200.0, -1.0));
+                paint_waveform_scope(
+                    ui,
+                    &built,
+                    egui::vec2(f32::NAN, f32::INFINITY),
+                );
+                paint_waveform_scope(
+                    ui,
+                    &built,
+                    egui::vec2(200.0, f32::NEG_INFINITY),
+                );
+            });
+        });
+    }
+
     #[test]
     fn f32le_conversion_drops_trailing_partial_sample() {
         let mut bytes = 0.5_f32.to_le_bytes().to_vec();
@@ -3469,6 +4075,67 @@ mod tests {
             err.contains("failed to run ffmpeg"),
             "error was: {err}"
         );
+    }
+
+    #[test]
+    fn peaks_from_audio_file_with_timeout_zero_timeout_is_err_before_spawn() {
+        // Discrimination: "." exists, so it passes the exists()
+        // pre-check, but a directory cannot be spawned as a program
+        // on any platform. A zero timeout must therefore report the
+        // §6 timeout shape — never the spawn shape — proving the
+        // zero check fires before spawn (the helper's pre-spawn
+        // check), with no real ffmpeg or media file needed.
+        let input = Path::new("definitely-missing-input-t1649.wav");
+        let err = peaks_from_audio_file_with_timeout(Path::new("."), input, 8, Duration::ZERO)
+            .expect_err("zero timeout must fail before spawn");
+        assert_eq!(
+            err,
+            format!(
+                "ffmpeg peaks decode timed out after {:?}: {}",
+                Duration::ZERO,
+                input.display()
+            )
+        );
+    }
+
+    #[test]
+    fn peaks_from_audio_file_with_timeout_missing_ffmpeg_is_err() {
+        // Parity with the untimed runner: the exists() pre-check is
+        // first and its string is verbatim — even with a zero
+        // timeout, a missing binary reports not-found, not timeout.
+        let missing = Path::new("definitely-missing-ffmpeg-t1649");
+        let err = peaks_from_audio_file_with_timeout(
+            missing,
+            Path::new("in.mov"),
+            8,
+            Duration::from_secs(30),
+        )
+        .expect_err("missing ffmpeg must fail");
+        assert_eq!(err, format!("ffmpeg not found: {}", missing.display()));
+        let err_zero =
+            peaks_from_audio_file_with_timeout(missing, Path::new("in.mov"), 8, Duration::ZERO)
+                .expect_err("missing ffmpeg must fail even with a zero timeout");
+        assert_eq!(err_zero, err);
+    }
+
+    #[test]
+    fn peaks_from_audio_file_with_timeout_unspawnable_ffmpeg_is_err() {
+        // "." exists and the budget is generous, so the timed spawn
+        // itself is reached and fails: spawn shape (as untimed),
+        // never the timeout or not-found shapes, and never a panic.
+        let err = peaks_from_audio_file_with_timeout(
+            Path::new("."),
+            Path::new("definitely-missing-input-t1649.wav"),
+            8,
+            Duration::from_secs(30),
+        )
+        .expect_err("unspawnable ffmpeg must fail");
+        assert!(
+            err.contains("failed to run ffmpeg"),
+            "error was: {err}"
+        );
+        assert!(!err.contains("timed out"), "error was: {err}");
+        assert!(!err.contains("not found"), "error was: {err}");
     }
 
     #[test]

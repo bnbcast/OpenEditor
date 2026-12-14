@@ -22,7 +22,8 @@
 //! `ctx` is T21's `TauriFfmpegArgsContext` as sent by the frontend:
 //! `{ settings, project, outputPath, jobId, width, height, frameRate,
 //!    totalFrames, audioWavPath?, captionSidecarPath?, captionLanguage?,
-//!    captionBurnIn?, videoFilter?, loudnorm?, loudnormMeasured? }`.
+//!    captionBurnIn?, videoFilter?, loudnorm?, loudnormMeasured?,
+//!    colorPrimaries?, colorTransfer?, colorSpace? }`.
 //! `project`/`jobId`/`totalFrames` are
 //! accepted and unused (the pipe keys jobs by id, ffmpeg counts frames, and
 //! `TauriFFmpegBackend::start` rejects colour-managed/HDR before spawn;
@@ -144,6 +145,35 @@
 //! `audio_probe::build_loudnorm_apply_args`, so the filter string is
 //! byte-identical to that builder's for the same measured stats.
 //!
+//! PARTIAL HDR COLOUR METADATA (MIGRATION 3.10.7): opt-in strict
+//! `ctx.colorPrimaries` / `ctx.colorTransfer` / `ctx.colorSpace`
+//! (absent/null per key = that key off; all three absent/null is the
+//! byte-identical baseline argv). Present, a key must be a string in
+//! the allowed ffmpeg enum subset below (trimmed and lowercased
+//! first, mirroring the `settings.format` normalization; any other
+//! value or type is an `Err` naming `ctx.<key>` and the supplied
+//! value): primaries (`-color_primaries`): `bt709`/`bt2020`/
+//! `smpte170m`; transfer (`-color_trc`): `bt709`/`bt2020_10`/
+//! `bt2020_12`/`arib-std-b67`/`smpte2084`/`linear`; space
+//! (`-colorspace`): `bt709`/`bt2020nc`/`bt2020c`/`smpte170m`.
+//! Emission is whole-file only (mp4 or mkv): in the whole-file
+//! branch, after the shared video codec args (`-c:v` ...
+//! `-pix_fmt yuv420p`, plus `-tag:v hvc1` when present) and before
+//! the audio args / container tail, the builder emits
+//! `-color_primaries <v>` / `-color_trc <v>` / `-colorspace <v>` for
+//! each supplied key (in that order). The baseline `bt709` pair for
+//! a supplied key is suppressed at the early SDR tag site (after
+//! `-vf`), so each flag appears exactly once and ffmpeg sees the
+//! supplied value rather than a duplicate. This is metadata tagging
+//! only: it does not lift the SDR 8-bit gates above (`settings.hdr`
+//! pq/hlg and `colorDepth` != 8 are still rejected, and the encode
+//! stays `yuv420p`). Segment mode rejects any supplied key
+//! (`unsupported ctx.<key> in segment mode yet`, whole-file only),
+//! mirroring loudnorm: segments are video-only MPEG-TS pieces whose
+//! mp4/mov final is a stream-copy join performed outside this
+//! builder (with no join argv here to reassert the metadata), so
+//! per-segment tagging could be lost silently at join.
+//!
 //! VIDEO FILTER (T763): opt-in `ctx.videoFilter` (camelCase, like
 //! `audioWavPath`/`captionSidecarPath` here and the
 //! `editor_core_ctx_for_settings` keys `outputPath`/`totalFrames` in
@@ -250,6 +280,7 @@
 //! | `audioCodecFor` mp4/mkv -> aac; `audioBitrateKbps` clamped 32..512 | `-c:a aac` (+ `-b:a Nk` when `audioSettings.bitrate` set), with an audio input only |
 //! | `loudnorm` (opt-in strict bool; no Electron equivalent) | when `true` and no `loudnormMeasured` (whole-file mp4 or mkv, WAV required; segment mode rejected): `-af loudnorm=I=-16:TP=-1.5:LRA=11:linear=true` immediately before `-c:a aac` -- single-pass dynamic approximation; measuring remains runner-level (T1230) |
 //! | `loudnormMeasured` (opt-in measured object `{inputI,inputTp,inputLra,inputThresh,targetOffset}`; mutually exclusive with `loudnorm=true`) | when present with all five finite numbers (whole-file mp4 or mkv, WAV required; segment mode rejected): `-af loudnorm=I=-16:TP=-1.5:LRA=11:measured_I=<inputI>:measured_TP=<inputTp>:measured_LRA=<inputLra>:measured_thresh=<inputThresh>:offset=<targetOffset>:linear=true` immediately before `-c:a aac`, numbers via `audio_probe::fmt_f64` |
+//! | `colorPrimaries`/`colorTransfer`/`colorSpace` (opt-in strict strings, each absent/null = baseline `bt709` tag; MIGRATION 3.10.7 partial HDR) | when present (whole-file mp4 or mkv only; segment mode rejected): `-color_primaries X` / `-color_trc Y` / `-colorspace Z` after the video codec args and before the audio args / container tail, replacing the baseline `bt709` pair for that key (see PARTIAL HDR COLOUR METADATA above) |
 //! | mp4 -> `-movflags +faststart`, no `-f` (`explicitMuxerArgs`); mkv -> `-f matroska`, no `-movflags` | mp4 verbatim (muxer inferred from the .mp4 output path); mkv explicit muxer before `outputPath` (mirrors native `export.rs`), output extension not consulted |
 //! | `-progress pipe:2` (`ExportJob` parses stderr) | `-progress pipe:2 -nostats` (`-nostats` is the Tauri addition: keeps stats chatter out of the progress stream) |
 //! | `outputPath` last | verbatim, last |
@@ -717,6 +748,75 @@ fn parse_loudnorm_measured(ctx: &Value) -> Result<Option<LoudnormMeasured>, Stri
     }))
 }
 
+/// Partial HDR colour metadata choices (MIGRATION 3.10.7; see the
+/// module header's PARTIAL HDR COLOUR METADATA section): the three
+/// validated `ctx.color*` values, each `None` when absent/null (the
+/// baseline `bt709` tag for that key is then kept).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HdrColorMetadata {
+    /// `ctx.colorPrimaries`, normalized to lowercase.
+    primaries: Option<String>,
+    /// `ctx.colorTransfer`, normalized to lowercase.
+    transfer: Option<String>,
+    /// `ctx.colorSpace`, normalized to lowercase.
+    space: Option<String>,
+}
+
+/// Allowed `ctx.colorPrimaries` values (`-color_primaries`).
+const COLOR_PRIMARIES_ALLOWED: &[&str] = &["bt709", "bt2020", "smpte170m"];
+/// Allowed `ctx.colorTransfer` values (`-color_trc`).
+const COLOR_TRANSFER_ALLOWED: &[&str] = &[
+    "bt709",
+    "bt2020_10",
+    "bt2020_12",
+    "arib-std-b67",
+    "smpte2084",
+    "linear",
+];
+/// Allowed `ctx.colorSpace` values (`-colorspace`).
+const COLOR_SPACE_ALLOWED: &[&str] = &["bt709", "bt2020nc", "bt2020c", "smpte170m"];
+
+/// One strict `ctx.color*` choice: absent/null yields `None`
+/// (baseline); present it must be a string in `allowed` after
+/// trimming and lowercasing (mirroring the `settings.format`
+/// normalization), otherwise an `Err` naming `ctx.<key>` and the
+/// supplied value.
+fn parse_hdr_color_choice(
+    ctx: &Value,
+    key: &str,
+    allowed: &[&str],
+) -> Result<Option<String>, String> {
+    match field(ctx, key) {
+        None => Ok(None),
+        Some(Value::String(s)) => {
+            let normalized = s.trim().to_ascii_lowercase();
+            if allowed.contains(&normalized.as_str()) {
+                Ok(Some(normalized))
+            } else {
+                Err(format!(
+                    "ctx.{key} {s:?} is unsupported: expected one of {}",
+                    allowed.join(", ")
+                ))
+            }
+        }
+        Some(other) => Err(format!(
+            "ctx.{key} {other} is unsupported: expected a string one of {}",
+            allowed.join(", ")
+        )),
+    }
+}
+
+/// Strictly validate and extract the three opt-in partial-HDR keys
+/// (MIGRATION 3.10.7). The caller checks the interaction with
+/// segment mode (rejected there; see the module header).
+fn parse_hdr_color_metadata(ctx: &Value) -> Result<HdrColorMetadata, String> {
+    Ok(HdrColorMetadata {
+        primaries: parse_hdr_color_choice(ctx, "colorPrimaries", COLOR_PRIMARIES_ALLOWED)?,
+        transfer: parse_hdr_color_choice(ctx, "colorTransfer", COLOR_TRANSFER_ALLOWED)?,
+        space: parse_hdr_color_choice(ctx, "colorSpace", COLOR_SPACE_ALLOWED)?,
+    })
+}
+
 /// `subtitles='<escaped-path>'` filter fragment for caption burn-in
 /// (design §5.2): the sidecar path with `\` -> `/`, then `:` -> `\:`,
 /// wrapped in single quotes -- the shape probed against the bundled
@@ -1109,6 +1209,38 @@ pub fn build_args(ctx: &Value) -> Result<Vec<String>, String> {
     } else {
         None
     };
+    // Partial HDR colour metadata (`ctx.colorPrimaries` /
+    // `ctx.colorTransfer` / `ctx.colorSpace`, MIGRATION 3.10.7; see the
+    // module header): strictly parsed per key (absent/null = baseline
+    // `bt709` tag), then rejected in segment mode like loudnorm --
+    // segments are video-only MPEG-TS pieces stream-copy joined into
+    // mp4/mov finals outside this builder, and no join argv here
+    // reasserts the metadata, so per-segment tagging could be lost
+    // silently at join rather than reaching the final file.
+    let hdr_color = parse_hdr_color_metadata(ctx)?;
+    if segment.is_some() {
+        let mut present_keys: Vec<String> = Vec::new();
+        if hdr_color.primaries.is_some() {
+            present_keys.push("ctx.colorPrimaries".to_string());
+        }
+        if hdr_color.transfer.is_some() {
+            present_keys.push("ctx.colorTransfer".to_string());
+        }
+        if hdr_color.space.is_some() {
+            present_keys.push("ctx.colorSpace".to_string());
+        }
+        if !present_keys.is_empty() {
+            return Err(format!(
+                "unsupported {} in segment mode yet: export_build_args builds \
+                 video-only MPEG-TS segments that are stream-copy joined into \
+                 mp4/mov finals outside this builder (no join argv here \
+                 reasserts the colour metadata, so per-segment tagging \
+                 could be lost silently); HDR colour metadata is \
+                 whole-file only",
+                present_keys.join(", ")
+            ));
+        }
+    }
     if segment.is_some() && caption_sidecar_path.is_some() {
         return Err(
             "unsupported captionSidecarPath in segment mode yet: export_build_args builds \
@@ -1270,12 +1402,24 @@ pub fn build_args(ctx: &Value) -> Result<Vec<String>, String> {
         vf_value.push_str(subtitles);
     }
     args.push(vf_value);
-    args.push("-colorspace".to_string());
-    args.push("bt709".to_string());
-    args.push("-color_primaries".to_string());
-    args.push("bt709".to_string());
-    args.push("-color_trc".to_string());
-    args.push("bt709".to_string());
+    // Baseline SDR tags, in the golden order (colorspace, primaries,
+    // trc, range). A supplied partial-HDR key suppresses its baseline
+    // `bt709` pair here; the whole-file branch below emits the
+    // supplied value after the codec args instead, so each flag
+    // appears exactly once (segment mode was rejected above when any
+    // key is supplied, so segment argv keeps every baseline pair).
+    if hdr_color.space.is_none() {
+        args.push("-colorspace".to_string());
+        args.push("bt709".to_string());
+    }
+    if hdr_color.primaries.is_none() {
+        args.push("-color_primaries".to_string());
+        args.push("bt709".to_string());
+    }
+    if hdr_color.transfer.is_none() {
+        args.push("-color_trc".to_string());
+        args.push("bt709".to_string());
+    }
     args.push("-color_range".to_string());
     args.push("tv".to_string());
     // Software constant-quality encode (`videoEncodeArgs`).
@@ -1324,6 +1468,26 @@ pub fn build_args(ctx: &Value) -> Result<Vec<String>, String> {
         args.push("-output_ts_offset".to_string());
         args.push(segment_ts_offset(seg.start_frame, frame_rate));
     } else {
+        // Partial HDR colour metadata (MIGRATION 3.10.7): whole-file
+        // only (segment mode was rejected above when any key is
+        // supplied). Emitted here -- after the shared video codec
+        // args (`-c:v` ... `-pix_fmt yuv420p`, `-tag:v hvc1` when
+        // present) and before the audio args / container tail -- for
+        // each supplied key in primaries/transfer/space order; the
+        // matching baseline pair was suppressed at the early tag site
+        // above, so no flag is duplicated.
+        if let Some(primaries) = &hdr_color.primaries {
+            args.push("-color_primaries".to_string());
+            args.push(primaries.clone());
+        }
+        if let Some(transfer) = &hdr_color.transfer {
+            args.push("-color_trc".to_string());
+            args.push(transfer.clone());
+        }
+        if let Some(space) = &hdr_color.space {
+            args.push("-colorspace".to_string());
+            args.push(space.clone());
+        }
         // Audio (only with an audio input; `-c:a` with no audio stream would
         // be a no-op for ffmpeg, but emitting it only here keeps video-only
         // argv honest).
@@ -2765,6 +2929,308 @@ mod tests {
         let err = build_args(&ctx).expect_err("measured without WAV key must be rejected");
         assert!(err.contains("ctx.loudnormMeasured"), "{err}");
         assert!(err.contains("ctx.audioWavPath"), "{err}");
+    }
+
+    #[test]
+    fn hdr_color_absent_and_null_are_byte_identical_to_baseline() {
+        // Absent is the baseline itself (`base_ctx` carries none of the
+        // three keys, pinned by `valid_whole_file_argv_is_unchanged_golden`);
+        // null per key (alone or all together) must reproduce it exactly.
+        let baseline = build_args(&base_ctx()).expect("default ctx builds");
+        for key in ["colorPrimaries", "colorTransfer", "colorSpace"] {
+            let mut ctx = base_ctx();
+            ctx[key] = Value::Null;
+            assert_eq!(
+                build_args(&ctx).expect("null hdr colour builds"),
+                baseline,
+                "{key} null must keep the baseline argv"
+            );
+        }
+        let mut ctx = base_ctx();
+        ctx["colorPrimaries"] = Value::Null;
+        ctx["colorTransfer"] = Value::Null;
+        ctx["colorSpace"] = Value::Null;
+        assert_eq!(
+            build_args(&ctx).expect("all-null hdr colour builds"),
+            baseline
+        );
+    }
+
+    #[test]
+    fn hdr_color_all_three_exact_argv_after_codec_before_container() {
+        // Exact golden: the whole-file baseline argv with the three
+        // baseline bt709 tag pairs (after `-vf`) suppressed and the
+        // supplied pairs emitted after the codec args (`-pix_fmt
+        // yuv420p`) and before `-c:a` / the container tail, in
+        // primaries/transfer/space order. Distinct values per key
+        // (bt2020 / smpte2084 / bt2020nc) pin the flag mapping.
+        let mut ctx = base_ctx();
+        ctx["colorPrimaries"] = json!("bt2020");
+        ctx["colorTransfer"] = json!("smpte2084");
+        ctx["colorSpace"] = json!("bt2020nc");
+        let args = build_args(&ctx).expect("hdr colour ctx builds");
+        let expected: Vec<String> = [
+            "-y",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "-s",
+            "1920x1080",
+            "-r",
+            "30",
+            "-thread_queue_size",
+            "64",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-i",
+            "pipe:0",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-i",
+            "/tmp/audio.wav",
+            "-vf",
+            "scale=out_color_matrix=bt709:out_range=tv",
+            "-color_range",
+            "tv",
+            "-c:v",
+            "libx264",
+            "-threads",
+            "0",
+            "-crf",
+            "22",
+            "-preset",
+            "fast",
+            "-g",
+            "60",
+            "-pix_fmt",
+            "yuv420p",
+            "-color_primaries",
+            "bt2020",
+            "-color_trc",
+            "smpte2084",
+            "-colorspace",
+            "bt2020nc",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-movflags",
+            "+faststart",
+            "-progress",
+            "pipe:2",
+            "-nostats",
+            "/tmp/out.mp4",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(args, expected);
+        for flag in ["-color_primaries", "-color_trc", "-colorspace"] {
+            assert_eq!(
+                args.iter().filter(|a| *a == flag).count(),
+                1,
+                "{flag}: {}",
+                args.join(" ")
+            );
+        }
+    }
+
+    #[test]
+    fn hdr_color_each_key_alone_emits_once_after_codec() {
+        // Per key: the supplied pair lands immediately after the codec
+        // args (before `-c:a` here), exactly once, while the other two
+        // baseline bt709 pairs stay at the early tag site.
+        let mut ctx = base_ctx();
+        ctx["colorPrimaries"] = json!("bt2020");
+        let args = build_args(&ctx).expect("primaries-only ctx builds");
+        assert!(pair(&args, "-color_primaries", "bt2020"), "{}", args.join(" "));
+        assert_eq!(
+            args.iter().filter(|a| *a == "-color_primaries").count(),
+            1,
+            "{}",
+            args.join(" ")
+        );
+        assert!(
+            args.join(" ")
+                .contains("-pix_fmt yuv420p -color_primaries bt2020 -c:a aac"),
+            "{}",
+            args.join(" ")
+        );
+        assert!(pair(&args, "-colorspace", "bt709"), "{}", args.join(" "));
+        assert!(pair(&args, "-color_trc", "bt709"), "{}", args.join(" "));
+        assert_eq!(args.last().map(String::as_str), Some("/tmp/out.mp4"));
+
+        let mut ctx = base_ctx();
+        ctx["colorTransfer"] = json!("smpte2084");
+        let args = build_args(&ctx).expect("transfer-only ctx builds");
+        assert!(pair(&args, "-color_trc", "smpte2084"), "{}", args.join(" "));
+        assert_eq!(
+            args.iter().filter(|a| *a == "-color_trc").count(),
+            1,
+            "{}",
+            args.join(" ")
+        );
+        assert!(
+            args.join(" ")
+                .contains("-pix_fmt yuv420p -color_trc smpte2084 -c:a aac"),
+            "{}",
+            args.join(" ")
+        );
+        assert!(pair(&args, "-colorspace", "bt709"), "{}", args.join(" "));
+        assert!(pair(&args, "-color_primaries", "bt709"), "{}", args.join(" "));
+
+        let mut ctx = base_ctx();
+        ctx["colorSpace"] = json!("bt2020nc");
+        let args = build_args(&ctx).expect("space-only ctx builds");
+        assert!(pair(&args, "-colorspace", "bt2020nc"), "{}", args.join(" "));
+        assert_eq!(
+            args.iter().filter(|a| *a == "-colorspace").count(),
+            1,
+            "{}",
+            args.join(" ")
+        );
+        assert!(
+            args.join(" ")
+                .contains("-pix_fmt yuv420p -colorspace bt2020nc -c:a aac"),
+            "{}",
+            args.join(" ")
+        );
+        assert!(pair(&args, "-color_primaries", "bt709"), "{}", args.join(" "));
+        assert!(pair(&args, "-color_trc", "bt709"), "{}", args.join(" "));
+    }
+
+    #[test]
+    fn hdr_color_all_allowed_values_are_accepted() {
+        // The full allowed subset per key (MIGRATION 3.10.7 enums):
+        // every value builds and emits its pair exactly once.
+        for value in ["bt709", "bt2020", "smpte170m"] {
+            let mut ctx = base_ctx();
+            ctx["colorPrimaries"] = json!(value);
+            let args = build_args(&ctx).expect("allowed primaries builds");
+            assert!(pair(&args, "-color_primaries", value), "{value}: {}", args.join(" "));
+            assert_eq!(args.iter().filter(|a| *a == "-color_primaries").count(), 1);
+        }
+        for value in ["bt709", "bt2020_10", "bt2020_12", "arib-std-b67", "smpte2084", "linear"] {
+            let mut ctx = base_ctx();
+            ctx["colorTransfer"] = json!(value);
+            let args = build_args(&ctx).expect("allowed transfer builds");
+            assert!(pair(&args, "-color_trc", value), "{value}: {}", args.join(" "));
+            assert_eq!(args.iter().filter(|a| *a == "-color_trc").count(), 1);
+        }
+        for value in ["bt709", "bt2020nc", "bt2020c", "smpte170m"] {
+            let mut ctx = base_ctx();
+            ctx["colorSpace"] = json!(value);
+            let args = build_args(&ctx).expect("allowed space builds");
+            assert!(pair(&args, "-colorspace", value), "{value}: {}", args.join(" "));
+            assert_eq!(args.iter().filter(|a| *a == "-colorspace").count(), 1);
+        }
+    }
+
+    #[test]
+    fn hdr_color_values_normalize_case_insensitively_to_lowercase() {
+        let mut ctx = base_ctx();
+        ctx["colorPrimaries"] = json!("BT2020");
+        ctx["colorTransfer"] = json!("SMPTE2084");
+        ctx["colorSpace"] = json!("Bt2020NC");
+        let args = build_args(&ctx).expect("mixed-case hdr colour builds");
+        assert!(pair(&args, "-color_primaries", "bt2020"), "{}", args.join(" "));
+        assert!(pair(&args, "-color_trc", "smpte2084"), "{}", args.join(" "));
+        assert!(pair(&args, "-colorspace", "bt2020nc"), "{}", args.join(" "));
+        for supplied in ["BT2020", "SMPTE2084", "Bt2020NC"] {
+            assert!(!args.iter().any(|a| a == supplied), "{}", args.join(" "));
+        }
+    }
+
+    #[test]
+    fn hdr_color_invalid_values_are_rejected_naming_key_and_value() {
+        // Outside the allowed subset (even values ffmpeg itself knows,
+        // e.g. `rgb` / `bt601`), blank, and wrong-typed values are Errs
+        // naming both `ctx.<key>` and the supplied value.
+        for (key, value) in [
+            ("colorPrimaries", json!("bt601")),
+            ("colorPrimaries", json!("BT601")),
+            ("colorPrimaries", json!("")),
+            ("colorPrimaries", json!(42)),
+            ("colorTransfer", json!("iec61966-2-1")),
+            ("colorTransfer", json!("   ")),
+            ("colorTransfer", json!(true)),
+            ("colorSpace", json!("rgb")),
+            ("colorSpace", json!("bt601")),
+            ("colorSpace", json!([])),
+        ] {
+            let mut ctx = base_ctx();
+            ctx[key] = value.clone();
+            let err = build_args(&ctx).expect_err("invalid hdr colour must be rejected");
+            assert!(
+                err.contains(&format!("ctx.{key}")),
+                "{key}={value}: {err}"
+            );
+            assert!(
+                err.contains(&value.to_string()),
+                "{key}={value}: {err}"
+            );
+        }
+        // Validation precedes the segment gate: an invalid value in a
+        // segment ctx still gets the key+value error.
+        let mut ctx = segment_ctx();
+        ctx["colorPrimaries"] = json!("bt601");
+        let err = build_args(&ctx).expect_err("invalid segment hdr colour rejected");
+        assert!(err.contains("ctx.colorPrimaries"), "{err}");
+        assert!(err.contains("bt601"), "{err}");
+    }
+
+    #[test]
+    fn hdr_color_in_segment_mode_is_rejected_not_dropped() {
+        // Pinned decision (see the module header): segment pieces are
+        // stream-copy joined into mp4/mov finals outside this builder
+        // with no join argv reasserting the metadata, so any supplied
+        // key is rejected in segment mode like loudnorm rather than
+        // silently dropped -- per key, and naming all keys together.
+        for (key, value) in [
+            ("colorPrimaries", "bt2020"),
+            ("colorTransfer", "smpte2084"),
+            ("colorSpace", "bt2020nc"),
+        ] {
+            let mut ctx = segment_ctx();
+            ctx[key] = json!(value);
+            let err = build_args(&ctx).expect_err("segment + hdr colour must be rejected");
+            assert!(err.contains(&format!("ctx.{key}")), "{key}: {err}");
+            assert!(err.contains("segment mode yet"), "{key}: {err}");
+            assert!(err.contains("whole-file only"), "{key}: {err}");
+        }
+        let mut ctx = segment_ctx();
+        ctx["colorPrimaries"] = json!("bt2020");
+        ctx["colorTransfer"] = json!("smpte2084");
+        ctx["colorSpace"] = json!("bt2020nc");
+        let err = build_args(&ctx).expect_err("segment + all hdr colour rejected");
+        assert!(err.contains("ctx.colorPrimaries"), "{err}");
+        assert!(err.contains("ctx.colorTransfer"), "{err}");
+        assert!(err.contains("ctx.colorSpace"), "{err}");
+        assert!(err.contains("whole-file only"), "{err}");
+    }
+
+    #[test]
+    fn hdr_color_mkv_whole_file_is_allowed_before_container_tail() {
+        // Colour tags are container-agnostic (like loudnorm's `-af`):
+        // mkv emission lands after the codec args, before `-f matroska`.
+        let mut ctx = mkv_ctx();
+        ctx["colorPrimaries"] = json!("bt2020");
+        let args = build_args(&ctx).expect("mkv + hdr colour builds");
+        assert!(pair(&args, "-color_primaries", "bt2020"), "{}", args.join(" "));
+        assert_eq!(
+            args.iter().filter(|a| *a == "-color_primaries").count(),
+            1,
+            "{}",
+            args.join(" ")
+        );
+        assert!(pair(&args, "-f", "matroska"), "{}", args.join(" "));
+        assert!(
+            args.join(" ").contains("-pix_fmt yuv420p -color_primaries bt2020 -c:a aac"),
+            "{}",
+            args.join(" ")
+        );
+        assert_eq!(args.last().map(String::as_str), Some("/tmp/out.mkv"));
     }
 
     #[test]

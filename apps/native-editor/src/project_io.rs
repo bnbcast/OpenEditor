@@ -36,6 +36,10 @@
 //!   refreshes, and takeover-able once its heartbeat is over
 //!   [`PROJECT_LOCK_STALE_S`] old. It is a cooperating-instance
 //!   convention only, not an OS-level mandatory lock.
+//!   [`ProjectLockGuard::acquire`] wraps that core with a heartbeat
+//!   thread ([`PROJECT_LOCK_HEARTBEAT_INTERVAL`]) refreshing the lock,
+//!   flagging [`ProjectLockGuard::lost`] if a successor takes over, and
+//!   releasing the lock on release/drop.
 //! * Non-mutating validation ([`validate_project_file`] /
 //!   [`validate_project_path`]) reporting structural problems as
 //!   errors and recoverable oddities as warnings in a
@@ -88,7 +92,9 @@ use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -1048,6 +1054,12 @@ pub fn autosave_path_for(project_path: &Path) -> PathBuf {
 /// §3.1: heartbeat every 30 s, so this is 4 missed beats).
 pub const PROJECT_LOCK_STALE_S: i64 = 120;
 
+/// Default interval between project-lock heartbeat beats spawned by
+/// [`ProjectLockGuard::acquire`] (design §3.1: every 30 s, so the
+/// 120 s stale threshold in [`PROJECT_LOCK_STALE_S`] tolerates 4
+/// missed beats).
+pub const PROJECT_LOCK_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+
 /// On-disk body and in-memory identity of a project-lock holder: who
 /// holds the lock beside a project file, since when, and when it last
 /// beat. Serialized as JSON with the field names below (the brief's
@@ -1175,7 +1187,8 @@ pub fn read_project_lock(lock_path: &Path) -> Option<ProjectLockInfo> {
 /// holder described by `info`, returning the lock path written
 /// ([`lock_path_for`]). Advisory only: cooperating OpenReel instances
 /// honour it, other tools ignore it. This core spawns no heartbeat
-/// thread — the caller beats via [`refresh_project_lock`].
+/// thread — [`ProjectLockGuard::acquire`] wraps it with one, and
+/// stateless callers beat via [`refresh_project_lock`] themselves.
 ///
 /// `now_unix` is injected (production: current Unix seconds) so
 /// staleness decisions are deterministically testable; it is compared
@@ -1336,6 +1349,243 @@ pub fn release_project_lock(lock_path: &Path, pid: u32, started_at_unix: i64) ->
         return false;
     }
     fs::remove_file(lock_path).is_ok()
+}
+
+/// Current Unix time in seconds (negative if the system clock is
+/// before the epoch), saturating at the `i64` extremes (via the
+/// `unix_secs_from_system_time` helper). Production clock for lock
+/// acquisition/heartbeat beats; [`try_acquire_project_lock`] still
+/// takes its `now_unix` injected for deterministic staleness tests.
+pub(crate) fn now_unix() -> i64 {
+    unix_secs_from_system_time(SystemTime::now())
+}
+
+/// Host name for a new lock holder, from the standard environment only
+/// (`COMPUTERNAME`, then `HOSTNAME`), falling back to `"unknown"` when
+/// neither is set to a non-empty value. Display only — staleness is
+/// heartbeat-based, never host-based (see [`ProjectLockInfo::hostname`]).
+fn lock_hostname() -> String {
+    ["COMPUTERNAME", "HOSTNAME"]
+        .iter()
+        .find_map(|key| {
+            let value = std::env::var(key).ok()?;
+            let trimmed = value.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        })
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+/// Owned project lock: the acquired lock file plus the heartbeat thread
+/// keeping it fresh, released on [`release`](ProjectLockGuard::release)
+/// or on drop.
+///
+/// Obtained via [`ProjectLockGuard::acquire`], which builds the
+/// [`ProjectLockInfo`] from this process (`pid`, hostname from the
+/// environment, `started_at_unix` and `heartbeat_unix` both the acquire
+/// time) and acquires through [`try_acquire_project_lock`]. A thread
+/// named `"openreel-project-lock"` then beats every
+/// [`PROJECT_LOCK_HEARTBEAT_INTERVAL`] via [`refresh_project_lock`] with
+/// `heartbeat_unix` updated to the beat time (identity fields
+/// unchanged; the thread owns its own copy of the info).
+/// `refresh_project_lock` only rewrites when the on-disk
+/// `(pid, started_at_unix)` pair still matches, so a beat that finds a
+/// missing/replaced lock sets the lost flag (see
+/// [`lost`](ProjectLockGuard::lost)) and the thread exits instead of
+/// fighting a successor.
+///
+/// The thread sleeps in `recv_timeout` on a stop channel, so
+/// [`release`](ProjectLockGuard::release)/drop wake it immediately
+/// rather than waiting out the beat interval. `release` stops and
+/// joins the thread, then deletes the lock file through
+/// [`release_project_lock`], returning whether that delete happened
+/// (`false` when the lock was already lost). Dropping without
+/// releasing does the same best-effort (stop + join + guarded delete)
+/// and never panics.
+pub struct ProjectLockGuard {
+    lock_path: PathBuf,
+    info: ProjectLockInfo,
+    stop: Arc<AtomicBool>,
+    lost: Arc<AtomicBool>,
+    stop_tx: Option<mpsc::Sender<()>>,
+    handle: Option<JoinHandle<()>>,
+    released: bool,
+}
+
+/// Handles from [`spawn_heartbeat`]: the stop flag/channel and join
+/// handle for the heartbeat thread, plus its lost-lock flag. Crate
+/// internal: [`ProjectLockGuard`] is the public owner of these.
+pub(crate) struct ProjectLockHeartbeat {
+    pub(crate) stop: Arc<AtomicBool>,
+    pub(crate) lost: Arc<AtomicBool>,
+    pub(crate) stop_tx: mpsc::Sender<()>,
+    pub(crate) handle: JoinHandle<()>,
+}
+
+/// Spawn the `"openreel-project-lock"` heartbeat thread for an already
+/// acquired lock at `lock_path` held by `info`, beating every
+/// `interval` (see [`ProjectLockGuard`] for beat/lost/stop semantics).
+/// The thread owns its copy of `info`, updating only `heartbeat_unix`
+/// per beat. Stopping is via the returned flag/channel: dropping
+/// `stop_tx` (or sending on it) wakes the thread from its
+/// `recv_timeout(interval)` sleep immediately, and it then exits
+/// without beating again. A failed [`refresh_project_lock`] (lock file
+/// missing, corrupt, or replaced by a successor) sets `lost` and exits.
+///
+/// `pub(crate)` with `interval` factored out so tests can beat at
+/// millisecond scale instead of the production
+/// [`PROJECT_LOCK_HEARTBEAT_INTERVAL`]; [`ProjectLockGuard::acquire`]
+/// uses that constant.
+pub(crate) fn spawn_heartbeat(
+    lock_path: PathBuf,
+    info: ProjectLockInfo,
+    interval: Duration,
+) -> io::Result<ProjectLockHeartbeat> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let lost = Arc::new(AtomicBool::new(false));
+    let (stop_tx, stop_rx) = mpsc::channel::<()>();
+    let thread_stop = Arc::clone(&stop);
+    let thread_lost = Arc::clone(&lost);
+    let handle = std::thread::Builder::new()
+        .name("openreel-project-lock".to_string())
+        .spawn(move || {
+            let mut current = info;
+            loop {
+                if thread_stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                match stop_rx.recv_timeout(interval) {
+                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if thread_stop.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        current.heartbeat_unix = now_unix();
+                        if !refresh_project_lock(&lock_path, &current) {
+                            thread_lost.store(true, Ordering::SeqCst);
+                            break;
+                        }
+                    }
+                }
+            }
+        })?;
+    Ok(ProjectLockHeartbeat {
+        stop,
+        lost,
+        stop_tx,
+        handle,
+    })
+}
+
+impl ProjectLockGuard {
+    /// Acquire the project lock for `project_path` for this process and
+    /// spawn its heartbeat thread (see the struct docs). The holder
+    /// info is built here: `pid` is this process's id, `hostname` comes
+    /// from `COMPUTERNAME`/`HOSTNAME` (else `"unknown"`),
+    /// `started_at_unix`/`heartbeat_unix` are both the current Unix
+    /// time (`now_unix`), and `app_version` is the caller's string.
+    ///
+    /// Errors are exactly [`try_acquire_project_lock`]'s: a fresh
+    /// existing lock is `Err(`[`LockAcquireError::HeldBy`]`)` carrying
+    /// its holder, other failures are [`LockAcquireError::Io`] (the
+    /// project path's parent must already exist). If the heartbeat
+    /// thread cannot be spawned, the just-acquired lock file is
+    /// removed again and the failure is reported as
+    /// [`LockAcquireError::Io`], so an `Ok` guard always has a beating
+    /// (or cleanly stopped) thread. Never panics on I/O failure.
+    pub fn acquire(
+        project_path: &Path,
+        app_version: &str,
+    ) -> std::result::Result<ProjectLockGuard, LockAcquireError> {
+        let now = now_unix();
+        let info = ProjectLockInfo {
+            pid: std::process::id(),
+            hostname: lock_hostname(),
+            started_at_unix: now,
+            app_version: app_version.to_string(),
+            heartbeat_unix: now,
+        };
+        let lock_path = try_acquire_project_lock(project_path, &info, now)?;
+        let heartbeat =
+            spawn_heartbeat(lock_path.clone(), info.clone(), PROJECT_LOCK_HEARTBEAT_INTERVAL);
+        match heartbeat {
+            Ok(heartbeat) => Ok(ProjectLockGuard {
+                lock_path,
+                info,
+                stop: heartbeat.stop,
+                lost: heartbeat.lost,
+                stop_tx: Some(heartbeat.stop_tx),
+                handle: Some(heartbeat.handle),
+                released: false,
+            }),
+            Err(err) => {
+                // No heartbeat thread: do not leave an unbeaten lock.
+                let _ = release_project_lock(&lock_path, info.pid, info.started_at_unix);
+                Err(LockAcquireError::Io(format!(
+                    "failed to spawn project lock heartbeat thread: {err}"
+                )))
+            }
+        }
+    }
+
+    /// The holder identity written to the lock file at acquire time
+    /// (`heartbeat_unix` is the acquire time; later beats update only
+    /// the on-disk copy in the heartbeat thread).
+    pub fn info(&self) -> &ProjectLockInfo {
+        &self.info
+    }
+
+    /// Path of the owned lock file ([`lock_path_for`] of the project).
+    pub fn lock_path(&self) -> &Path {
+        &self.lock_path
+    }
+
+    /// Whether the heartbeat thread has lost the lock: a beat found
+    /// the lock file missing/corrupt or replaced by a successor (see
+    /// [`refresh_project_lock`]), set the lost flag, and exited. Once
+    /// `true` it stays `true`; `false` while the thread is beating or
+    /// after a clean stop via release/drop.
+    pub fn lost(&self) -> bool {
+        self.lost.load(Ordering::SeqCst)
+    }
+
+    /// Stop the heartbeat thread (waking it immediately), join it, and
+    /// release the lock file. Returns whether the lock file was
+    /// deleted by this call (`false` if it was already lost to a
+    /// successor/gone, in which case nothing is deleted). Consumes the
+    /// guard; the subsequent drop is a no-op.
+    pub fn release(mut self) -> bool {
+        self.stop_and_join();
+        let released =
+            release_project_lock(&self.lock_path, self.info.pid, self.info.started_at_unix);
+        self.released = true;
+        released
+    }
+
+    /// Signal the heartbeat thread to stop and join it, waking its
+    /// `recv_timeout` sleep by dropping the stop sender. Idempotent
+    /// and never panics (a panicked thread's `join` error is ignored).
+    fn stop_and_join(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        drop(self.stop_tx.take());
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for ProjectLockGuard {
+    /// Best-effort release when dropped without
+    /// [`release`](ProjectLockGuard::release) being called: stop +
+    /// join the heartbeat thread and delete the lock only if the
+    /// on-disk `(pid, started_at_unix)` pair is still ours. Never
+    /// panics.
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        self.stop_and_join();
+        let _ = release_project_lock(&self.lock_path, self.info.pid, self.info.started_at_unix);
+    }
 }
 
 /// Create `lock_path` exclusively (`create_new`) and write `text` in
@@ -3092,6 +3342,151 @@ mod tests {
             Err(LockAcquireError::Io(_))
         ));
         assert!(!lock_path_for(&missing_project).exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // --- ProjectLockGuard heartbeat thread (T1676) ---
+
+    #[test]
+    fn lock_guard_acquire_writes_lock_and_release_removes_it() {
+        let dir = temp_test_dir("t1676-lock-guard-acquire");
+        let project = dir.join("movie.oreel");
+
+        let guard = ProjectLockGuard::acquire(&project, "1.2.3-test").unwrap();
+        let lock_path = lock_path_for(&project);
+        assert_eq!(guard.lock_path(), lock_path.as_path());
+        assert!(lock_path.is_file());
+        assert!(!guard.lost());
+        let info = guard.info().clone();
+        assert_eq!(info.pid, std::process::id());
+        assert!(
+            !info.hostname.is_empty(),
+            "hostname must resolve to a non-empty value (env or fallback)"
+        );
+        assert_eq!(info.app_version, "1.2.3-test");
+        assert_eq!(info.started_at_unix, info.heartbeat_unix);
+        assert_eq!(read_project_lock(&lock_path), Some(info));
+
+        // Release wakes the heartbeat thread out of its 30 s sleep and
+        // joins it (bounded far below one beat), then removes the lock.
+        let started_at = std::time::Instant::now();
+        assert!(guard.release());
+        assert!(
+            started_at.elapsed() < Duration::from_secs(5),
+            "release must wake the heartbeat thread immediately, took {:?}",
+            started_at.elapsed()
+        );
+        assert!(!lock_path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lock_guard_held_by_other_reports_existing_holder() {
+        let dir = temp_test_dir("t1676-lock-guard-held");
+        let project = dir.join("movie.oreel");
+        let now = now_unix();
+        let holder = lock_test_info(111_222, now, now);
+        let lock_path = try_acquire_project_lock(&project, &holder, now).unwrap();
+
+        // A fresh lock pre-acquired by another holder: the guard's
+        // acquire must report HeldBy with that exact holder info (this
+        // match avoids requiring `ProjectLockGuard: Debug`).
+        match ProjectLockGuard::acquire(&project, "1.2.3-test") {
+            Err(LockAcquireError::HeldBy(existing)) => assert_eq!(existing, holder),
+            Err(other) => panic!("fresh held lock must be HeldBy(holder), got: {other:?}"),
+            Ok(_) => panic!("fresh held lock must be HeldBy(holder), got: Ok(guard)"),
+        }
+        assert_eq!(read_project_lock(&lock_path), Some(holder.clone()));
+        assert!(release_project_lock(
+            &lock_path,
+            holder.pid,
+            holder.started_at_unix
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lock_guard_drop_releases_lock_and_joins_thread() {
+        let dir = temp_test_dir("t1676-lock-guard-drop");
+        let project = dir.join("movie.oreel");
+        let lock_path = lock_path_for(&project);
+
+        let started_at = std::time::Instant::now();
+        {
+            let guard = ProjectLockGuard::acquire(&project, "1.2.3-test").unwrap();
+            assert!(lock_path.is_file());
+            assert!(!guard.lost());
+        } // Drop: stop + join the thread, then the guarded delete.
+        assert!(
+            started_at.elapsed() < Duration::from_secs(5),
+            "drop must wake and join the heartbeat thread immediately, took {:?}",
+            started_at.elapsed()
+        );
+        assert!(!lock_path.exists(), "drop must remove the lock file");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lock_guard_lost_flag_after_external_release_and_reacquire() {
+        let dir = temp_test_dir("t1676-lock-guard-lost");
+        let project = dir.join("movie.oreel");
+        let now = now_unix();
+        let info = lock_test_info(std::process::id(), now, now);
+        let lock_path = try_acquire_project_lock(&project, &info, now).unwrap();
+
+        // Production `acquire` beats every
+        // `PROJECT_LOCK_HEARTBEAT_INTERVAL`; factor the interval
+        // through `spawn_heartbeat` so this test observes `lost`
+        // within one beat instead of waiting 30 s.
+        let heartbeat = spawn_heartbeat(
+            lock_path.clone(),
+            info.clone(),
+            Duration::from_millis(20),
+        )
+        .unwrap();
+        let guard = ProjectLockGuard {
+            lock_path: lock_path.clone(),
+            info: info.clone(),
+            stop: heartbeat.stop,
+            lost: heartbeat.lost,
+            stop_tx: Some(heartbeat.stop_tx),
+            handle: Some(heartbeat.handle),
+            released: false,
+        };
+        assert!(!guard.lost());
+
+        // External release + reacquire by a successor: our next beat's
+        // refresh sees a (pid, started) mismatch, sets `lost`, exits.
+        assert!(release_project_lock(
+            &lock_path,
+            info.pid,
+            info.started_at_unix
+        ));
+        let successor = lock_test_info(std::process::id().wrapping_add(1), now, now_unix());
+        try_acquire_project_lock(&project, &successor, now_unix()).unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !guard.lost() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            guard.lost(),
+            "heartbeat must flag the lock lost within one beat"
+        );
+
+        // Releasing a lost guard deletes nothing: the successor's lock
+        // survives (ownership-pair mismatch) and release reports false.
+        assert!(!guard.release());
+        assert_eq!(read_project_lock(&lock_path), Some(successor.clone()));
+        assert!(release_project_lock(
+            &lock_path,
+            successor.pid,
+            successor.started_at_unix
+        ));
 
         let _ = fs::remove_dir_all(&dir);
     }

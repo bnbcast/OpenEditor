@@ -101,6 +101,32 @@
 //! (the input is never mutated), so non-finite values serialize as
 //! neutral `0` rather than failing.
 //!
+//! Clip entry/exit animation builders (T1667, migration 3.6.2
+//! partial): pure [`ClipAnimation`] / [`animation_progress`] /
+//! [`sample_animation`] / [`animation_filter_chain`] helpers for the
+//! web entry-animation presets `fade`, `slide-left`, `slide-right`,
+//! `zoom-in`, `zoom-out` (canonical names: `CLIP_ANIMATION_PRESETS`
+//! in `apps/web/src/services/clip-entry-exit-animation.ts`; other web
+//! presets — `slide-up`/`slide-down`, `rotate`, `blur`, `iris-*` —
+//! are outside this partial subset and map to no
+//! [`ClipAnimationKind`]). Entry sampling mirrors the web
+//! `generateKeyframes` entry semantics (fade opacity `0 -> base`,
+//! slides from one frame-width off-position, `zoom-in` scale
+//! `0.3 -> 1`, `zoom-out` scale `1.8 -> 1`, zooms also fading
+//! opacity). The export builder is an honest subset: only entry
+//! `Fade` emits ffmpeg (`fade=t=in:st=0:d=…`); slide/zoom kinds
+//! return `None` (a faithful ffmpeg form would need per-clip
+//! overlay/crop/zoompan time expressions) and an exit fade cannot
+//! be timed from [`ClipAnimation`] alone (it carries no clip
+//! duration or side), so neither is faked. Model mapping
+//! deliberately does not exist: `model::Clip` has an
+//! `emphasis_animation` field but its `EmphasisAnimation` shape
+//! (kinds `pulse`/`shake`/… with speed/intensity/loop) is a
+//! different domain from the entry kinds, and `model::Clip` has
+//! no `entry_animation`/`exit_animation` fields (those exist only
+//! on `model::SVGClip` as unported `GraphicAnimation` values);
+//! mapping either would coerce kinds.
+//!
 //! Export wiring gap (honest status): no export builder accepts this
 //! chain today. `editor-core`'s `build_args` hardcodes
 //! `-vf scale=out_color_matrix=bt709:out_range=tv` and reads no
@@ -1099,6 +1125,320 @@ pub fn model_effects_from_state(states: &[EffectState]) -> Vec<crate::model::Eff
         }
     }
     effects
+}
+
+// --- Clip entry animation builders (T1667, migration 3.6.2 partial) -----
+
+/// One clip entry-animation kind in the partial T1667 subset.
+///
+/// The variant names mirror the web canonical preset strings in
+/// `CLIP_ANIMATION_PRESETS`
+/// (`apps/web/src/services/clip-entry-exit-animation.ts`): `fade`,
+/// `slide-left`, `slide-right`, `zoom-in`, `zoom-out` (see
+/// [`Self::as_str`] / [`Self::from_web_name`]). The remaining web
+/// presets (`none`, `slide-up`, `slide-down`, `rotate`, `blur`,
+/// `iris-circle`/`iris-rectangle`/`iris-diamond`/`iris-star`) are
+/// deliberately not in this subset: they map to no variant here
+/// and [`Self::from_web_name`] returns `None` for them, never a
+/// coerced near-equivalent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ClipAnimationKind {
+    /// Web `"fade"`: opacity `0 -> base` over the duration (entry).
+    Fade,
+    /// Web `"slide-left"`: enters from one frame-width left of its
+    /// final position (web entry starts at `position.x - offsets.left`).
+    SlideLeft,
+    /// Web `"slide-right"`: enters from one frame-width right of its
+    /// final position (web entry starts at `position.x + offsets.right`).
+    SlideRight,
+    /// Web `"zoom-in"`: scale `0.3 -> 1` of base, with opacity `0 -> base`.
+    ZoomIn,
+    /// Web `"zoom-out"`: scale `1.8 -> 1` of base, with opacity `0 -> base`.
+    ZoomOut,
+}
+
+impl ClipAnimationKind {
+    /// The canonical web preset string for this kind
+    /// (`"fade"`, `"slide-left"`, `"slide-right"`, `"zoom-in"`,
+    /// `"zoom-out"`).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ClipAnimationKind::Fade => "fade",
+            ClipAnimationKind::SlideLeft => "slide-left",
+            ClipAnimationKind::SlideRight => "slide-right",
+            ClipAnimationKind::ZoomIn => "zoom-in",
+            ClipAnimationKind::ZoomOut => "zoom-out",
+        }
+    }
+
+    /// The kind named by a web preset string, if it is in this
+    /// partial subset. Matching is exact (no trimming or case
+    /// folding, no aliases), mirroring the model-effect mapping
+    /// above: every other web preset (`"none"`, `"slide-up"`,
+    /// `"rotate"`, `"blur"`, `"iris-*"`…) and any unknown spelling
+    /// returns `None`.
+    pub fn from_web_name(name: &str) -> Option<Self> {
+        match name {
+            "fade" => Some(ClipAnimationKind::Fade),
+            "slide-left" => Some(ClipAnimationKind::SlideLeft),
+            "slide-right" => Some(ClipAnimationKind::SlideRight),
+            "zoom-in" => Some(ClipAnimationKind::ZoomIn),
+            "zoom-out" => Some(ClipAnimationKind::ZoomOut),
+            _ => None,
+        }
+    }
+}
+
+/// Easing curve for a [`ClipAnimation`], applied to raw linear
+/// progress by [`animation_progress`].
+///
+/// Cubic polynomial easings (not CSS cubic-beziers): `EaseIn` is
+/// `t³`, `EaseOut` is `1 - (1 - t)³`, `EaseInOut` is the cubic
+/// `4t³` / `1 - (-2t + 2)³ / 2` split at `t = 0.5`. The web names
+/// (`"linear"`, `"ease-in"`, `"ease-out"`, `"ease-in-out"` — the
+/// `EasingType` strings used by the web entry/exit service, e.g.
+/// entry default `"ease-out"`, exit default `"ease-in"`) are
+/// mirrored by [`Self::as_str`] / [`Self::from_web_name`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AnimationEase {
+    /// `t`.
+    Linear,
+    /// `t³` (slow start).
+    EaseIn,
+    /// `1 - (1 - t)³` (slow end).
+    EaseOut,
+    /// Cubic ease-in-out split at `t = 0.5`.
+    EaseInOut,
+}
+
+impl AnimationEase {
+    /// The canonical web easing string for this curve.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AnimationEase::Linear => "linear",
+            AnimationEase::EaseIn => "ease-in",
+            AnimationEase::EaseOut => "ease-out",
+            AnimationEase::EaseInOut => "ease-in-out",
+        }
+    }
+
+    /// The curve named by a web easing string, if supported.
+    /// Matching is exact; unsupported web spellings (e.g. `"ease"`,
+    /// `"hold"`, camelCase legacy names) return `None`.
+    pub fn from_web_name(name: &str) -> Option<Self> {
+        match name {
+            "linear" => Some(AnimationEase::Linear),
+            "ease-in" => Some(AnimationEase::EaseIn),
+            "ease-out" => Some(AnimationEase::EaseOut),
+            "ease-in-out" => Some(AnimationEase::EaseInOut),
+            _ => None,
+        }
+    }
+}
+
+/// Apply `ease` to raw progress `t` (clamped to `0..=1` first).
+fn apply_animation_ease(ease: AnimationEase, t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    let eased = match ease {
+        AnimationEase::Linear => t,
+        AnimationEase::EaseIn => t * t * t,
+        AnimationEase::EaseOut => {
+            let u = 1.0 - t;
+            1.0 - u * u * u
+        }
+        AnimationEase::EaseInOut => {
+            if t < 0.5 {
+                4.0 * t * t * t
+            } else {
+                let u = -2.0 * t + 2.0;
+                1.0 - (u * u * u) / 2.0
+            }
+        }
+    };
+    eased.clamp(0.0, 1.0)
+}
+
+/// One entry animation: a [`ClipAnimationKind`], its duration in
+/// seconds, and its [`AnimationEase`].
+///
+/// Mirrors the web entry-service `TransitionConfig {preset,
+/// duration, easing}` shape for the five-kind subset (see
+/// [`ClipAnimationKind`]). `duration_sec` is stored verbatim;
+/// degenerate values are handled at use time, not rejected here:
+/// [`animation_progress`] treats a non-positive or non-finite
+/// duration as instantly complete for `local_time_sec >= 0`, and
+/// [`animation_filter_chain`] emits no segment for one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClipAnimation {
+    /// Which entry animation plays.
+    pub kind: ClipAnimationKind,
+    /// Animation duration in seconds (entry-local timeline).
+    pub duration_sec: f64,
+    /// Easing applied to linear progress.
+    pub ease: AnimationEase,
+}
+
+impl ClipAnimation {
+    /// Build an animation from its kind, duration (seconds) and ease.
+    pub fn new(kind: ClipAnimationKind, duration_sec: f64, ease: AnimationEase) -> Self {
+        Self {
+            kind,
+            duration_sec,
+            ease,
+        }
+    }
+}
+
+/// Eased entry-animation progress at entry-local time
+/// `local_time_sec`, clamped to `0..=1`.
+///
+/// Raw progress is `local_time_sec / duration_sec` clamped to
+/// `0..=1`, then [`AnimationEase`] is applied (via the private
+/// `apply_animation_ease` helper). Edge cases, all clamped rather
+/// than failing:
+///
+/// - `local_time_sec < 0` (including `-inf`) -> `0`;
+///   `local_time_sec > duration_sec` (including `+inf`) -> `1`;
+///   `NaN` time -> `0`.
+/// - a non-positive or non-finite `duration_sec` completes
+///   instantly: `1` for any `local_time_sec >= 0`, else `0`.
+pub fn animation_progress(anim: &ClipAnimation, local_time_sec: f64) -> f32 {
+    if local_time_sec.is_nan() {
+        return 0.0;
+    }
+    let raw: f32 = if !anim.duration_sec.is_finite() || anim.duration_sec <= 0.0 {
+        if local_time_sec >= 0.0 {
+            1.0
+        } else {
+            0.0
+        }
+    } else {
+        (local_time_sec / anim.duration_sec).clamp(0.0, 1.0) as f32
+    };
+    apply_animation_ease(anim.ease, raw)
+}
+
+/// The visual state of one [`ClipAnimation`] at an entry-local time.
+///
+/// `alpha` is an opacity multiplier (`0..=1` in practice for the
+/// entry kinds; the caller multiplies it by the clip's own base
+/// opacity), `scale` is a multiplier on the clip's base scale
+/// (`1.0` = natural size), and `offset_x_px` / `offset_y_px` are
+/// displacements from the clip's final position expressed in
+/// *frame-fraction units* despite the `_px` suffix (kept per the
+/// T1667 field spec): `-1.0`/`1.0` is one full frame width/height
+/// of displacement, so multiply by the frame width/height in px
+/// to get a pixel offset. Sign follows canvas convention: negative
+/// `offset_x_px` is displaced left of the final position.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AnimationSample {
+    /// Opacity multiplier for this instant.
+    pub alpha: f32,
+    /// X displacement from the final position, in frame fractions
+    /// (multiply by frame width px for pixels); see the type docs.
+    pub offset_x_px: f32,
+    /// Y displacement from the final position, in frame fractions
+    /// (multiply by frame height px for pixels); see the type docs.
+    pub offset_y_px: f32,
+    /// Scale multiplier on the clip's base scale (`1.0` natural).
+    pub scale: f32,
+}
+
+/// Sample `anim` at entry-local `local_time_sec` (entry semantics,
+/// mirroring the web `generateKeyframes` entry keyframes), with
+/// `p = animation_progress(anim, local_time_sec)`:
+///
+/// | kind | `alpha` | `offset_x_px` | `offset_y_px` | `scale` |
+/// |------|---------|--------------|--------------|---------|
+/// | `Fade` | `p` | `0` | `0` | `1` |
+/// | `SlideLeft` | `1` | `-(1 - p)` | `0` | `1` |
+/// | `SlideRight` | `1` | `1 - p` | `0` | `1` |
+/// | `ZoomIn` | `p` | `0` | `0` | `0.3 + 0.7p` |
+/// | `ZoomOut` | `p` | `0` | `0` | `1.8 - 0.8p` |
+///
+/// The zoom scale endpoints (`0.3` / `1.8`, offsets are one full
+/// frame fraction) are the web entry keyframe constants. At
+/// `local_time_sec >= duration_sec` every kind settles on its
+/// final position (`alpha` `1`, offsets `0`, `scale` `1`); at
+/// `0` each kind is at its entry
+/// start. Pure math: no ffmpeg or egui involvement, so slide/zoom
+/// sampling works even though [`animation_filter_chain`] does not
+/// emit ffmpeg for those kinds yet.
+pub fn sample_animation(anim: &ClipAnimation, local_time_sec: f64) -> AnimationSample {
+    let p = animation_progress(anim, local_time_sec);
+    match anim.kind {
+        ClipAnimationKind::Fade => AnimationSample {
+            alpha: p,
+            offset_x_px: 0.0,
+            offset_y_px: 0.0,
+            scale: 1.0,
+        },
+        ClipAnimationKind::SlideLeft => AnimationSample {
+            alpha: 1.0,
+            offset_x_px: -(1.0 - p),
+            offset_y_px: 0.0,
+            scale: 1.0,
+        },
+        ClipAnimationKind::SlideRight => AnimationSample {
+            alpha: 1.0,
+            offset_x_px: 1.0 - p,
+            offset_y_px: 0.0,
+            scale: 1.0,
+        },
+        ClipAnimationKind::ZoomIn => AnimationSample {
+            alpha: p,
+            offset_x_px: 0.0,
+            offset_y_px: 0.0,
+            scale: 0.3 + 0.7 * p,
+        },
+        ClipAnimationKind::ZoomOut => AnimationSample {
+            alpha: p,
+            offset_x_px: 0.0,
+            offset_y_px: 0.0,
+            scale: 1.8 - 0.8 * p,
+        },
+    }
+}
+
+/// Build the ffmpeg `-vf` fragment for one entry animation at
+/// frame size `width` x `height`.
+///
+/// Honest subset (T1667 partial): only `Fade` is supported,
+/// emitting the entry fade-in segment
+/// `fade=t=in:st=0:d=<duration_sec>` (numbers via the file's
+/// `format_ffmpeg_number` helper; `st=0` is entry-local, so on a
+/// whole-timeline chain the integrator must offset `st=` by the
+/// clip's start). `Fade` with a non-positive or non-finite
+/// duration emits nothing (`None` — a zero-length fade is a
+/// no-op). Every other kind returns `None`: a faithful slide
+/// needs per-clip overlay/crop expressions and a faithful zoom
+/// needs scale/crop (or zoompan) driven by entry-local time,
+/// neither of which this builder fabricates — sampling those
+/// kinds is available purely via [`sample_animation`]. An exit
+/// fade (`fade=t=out`) is likewise not emitted: [`ClipAnimation`]
+/// carries no clip duration or entry/exit side, so its start
+/// time cannot be computed from this struct alone.
+///
+/// `width`/`height` are part of the builder signature for parity
+/// with the future slide/zoom ffmpeg forms; the fade filter is
+/// resolution-independent, so they do not affect the output today.
+pub fn animation_filter_chain(
+    anim: &ClipAnimation,
+    _width: u32,
+    _height: u32,
+) -> Option<String> {
+    match anim.kind {
+        ClipAnimationKind::Fade => {
+            if !anim.duration_sec.is_finite() || anim.duration_sec <= 0.0 {
+                return None;
+            }
+            Some(format!(
+                "fade=t=in:st=0:d={}",
+                format_ffmpeg_number(anim.duration_sec as f32)
+            ))
+        }
+        _ => None,
+    }
 }
 
 /// Render the effects controls into an existing `ui`: an enable
@@ -2622,6 +2962,233 @@ mod tests {
                 key,
             );
             assert_eq!(effect_state_from_model(&back[0]), Some(roundtrip_state));
+        }
+    }
+
+    // --- clip entry animation builders (T1667, migration 3.6.2 partial) --
+
+    fn anim(kind: ClipAnimationKind, duration_sec: f64, ease: AnimationEase) -> ClipAnimation {
+        ClipAnimation::new(kind, duration_sec, ease)
+    }
+
+    fn sample_approx(actual: AnimationSample, expected: AnimationSample, what: &str) {
+        assert_approx(actual.alpha, expected.alpha, &format!("{what} alpha"));
+        assert_approx(
+            actual.offset_x_px,
+            expected.offset_x_px,
+            &format!("{what} offset_x_px"),
+        );
+        assert_approx(
+            actual.offset_y_px,
+            expected.offset_y_px,
+            &format!("{what} offset_y_px"),
+        );
+        assert_approx(actual.scale, expected.scale, &format!("{what} scale"));
+    }
+
+    #[test]
+    fn animation_progress_easing_table() {
+        // Duration 2s; times 0 / 0.5 / 1.0 / 1.5 / 2.0 -> raw
+        // 0 / 0.25 / 0.5 / 0.75 / 1. Cubic expectations:
+        // EaseIn t^3, EaseOut 1-(1-t)^3, EaseInOut 4t^3 below 0.5
+        // and 1-(-2t+2)^3/2 at/above it.
+        let times = [0.0, 0.5, 1.0, 1.5, 2.0];
+        let table: [(AnimationEase, [f32; 5]); 4] = [
+            (AnimationEase::Linear, [0.0, 0.25, 0.5, 0.75, 1.0]),
+            (AnimationEase::EaseIn, [0.0, 0.015625, 0.125, 0.421875, 1.0]),
+            (AnimationEase::EaseOut, [0.0, 0.578125, 0.875, 0.984375, 1.0]),
+            (AnimationEase::EaseInOut, [0.0, 0.0625, 0.5, 0.9375, 1.0]),
+        ];
+        for (ease, expected) in table {
+            let a = anim(ClipAnimationKind::Fade, 2.0, ease);
+            for (t, want) in times.iter().zip(expected.iter()) {
+                assert_approx(
+                    animation_progress(&a, *t),
+                    *want,
+                    &format!("{ease:?} at {t}s"),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn animation_progress_clamps_and_degenerate_inputs() {
+        // Out-of-range times clamp to the ends for every ease.
+        for ease in [
+            AnimationEase::Linear,
+            AnimationEase::EaseIn,
+            AnimationEase::EaseOut,
+            AnimationEase::EaseInOut,
+        ] {
+            let a = anim(ClipAnimationKind::Fade, 2.0, ease);
+            assert_approx(animation_progress(&a, -1.0), 0.0, "negative time");
+            assert_approx(animation_progress(&a, f64::NEG_INFINITY), 0.0, "-inf time");
+            assert_approx(animation_progress(&a, 99.0), 1.0, "past end");
+            assert_approx(animation_progress(&a, f64::INFINITY), 1.0, "+inf time");
+            assert_approx(animation_progress(&a, f64::NAN), 0.0, "NaN time");
+        }
+        // Degenerate durations complete instantly for t >= 0, and
+        // stay at 0 before the entry.
+        for bad_duration in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let a = anim(ClipAnimationKind::Fade, bad_duration, AnimationEase::Linear);
+            assert_approx(animation_progress(&a, 0.0), 1.0, "degenerate at 0");
+            assert_approx(animation_progress(&a, 5.0), 1.0, "degenerate later");
+            assert_approx(animation_progress(&a, -0.5), 0.0, "degenerate before");
+        }
+    }
+
+    #[test]
+    fn sample_animation_endpoints_and_midpoints_per_kind() {
+        // alpha / offset_x_px / offset_y_px / scale at t=0, t=duration/2
+        // (Linear, so p=0.5), and t=duration (settled) per kind.
+        let cases: [(ClipAnimationKind, AnimationSample, AnimationSample, AnimationSample); 5] = [
+            (
+                ClipAnimationKind::Fade,
+                AnimationSample { alpha: 0.0, offset_x_px: 0.0, offset_y_px: 0.0, scale: 1.0 },
+                AnimationSample { alpha: 0.5, offset_x_px: 0.0, offset_y_px: 0.0, scale: 1.0 },
+                AnimationSample { alpha: 1.0, offset_x_px: 0.0, offset_y_px: 0.0, scale: 1.0 },
+            ),
+            (
+                ClipAnimationKind::SlideLeft,
+                AnimationSample { alpha: 1.0, offset_x_px: -1.0, offset_y_px: 0.0, scale: 1.0 },
+                AnimationSample { alpha: 1.0, offset_x_px: -0.5, offset_y_px: 0.0, scale: 1.0 },
+                AnimationSample { alpha: 1.0, offset_x_px: 0.0, offset_y_px: 0.0, scale: 1.0 },
+            ),
+            (
+                ClipAnimationKind::SlideRight,
+                AnimationSample { alpha: 1.0, offset_x_px: 1.0, offset_y_px: 0.0, scale: 1.0 },
+                AnimationSample { alpha: 1.0, offset_x_px: 0.5, offset_y_px: 0.0, scale: 1.0 },
+                AnimationSample { alpha: 1.0, offset_x_px: 0.0, offset_y_px: 0.0, scale: 1.0 },
+            ),
+            (
+                ClipAnimationKind::ZoomIn,
+                AnimationSample { alpha: 0.0, offset_x_px: 0.0, offset_y_px: 0.0, scale: 0.3 },
+                AnimationSample { alpha: 0.5, offset_x_px: 0.0, offset_y_px: 0.0, scale: 0.65 },
+                AnimationSample { alpha: 1.0, offset_x_px: 0.0, offset_y_px: 0.0, scale: 1.0 },
+            ),
+            (
+                ClipAnimationKind::ZoomOut,
+                AnimationSample { alpha: 0.0, offset_x_px: 0.0, offset_y_px: 0.0, scale: 1.8 },
+                AnimationSample { alpha: 0.5, offset_x_px: 0.0, offset_y_px: 0.0, scale: 1.4 },
+                AnimationSample { alpha: 1.0, offset_x_px: 0.0, offset_y_px: 0.0, scale: 1.0 },
+            ),
+        ];
+        for (kind, at_zero, at_half, at_end) in cases {
+            let a = anim(kind, 2.0, AnimationEase::Linear);
+            sample_approx(sample_animation(&a, 0.0), at_zero, &format!("{kind:?} t=0"));
+            sample_approx(sample_animation(&a, 1.0), at_half, &format!("{kind:?} t=1"));
+            sample_approx(sample_animation(&a, 2.0), at_end, &format!("{kind:?} t=2"));
+            // Settled state holds past the end; before the entry the
+            // start state holds.
+            sample_approx(sample_animation(&a, 99.0), at_end, &format!("{kind:?} t=99"));
+            sample_approx(sample_animation(&a, -3.0), at_zero, &format!("{kind:?} t=-3"));
+        }
+        // Easing flows through sampling: EaseIn at raw 0.5 -> p=0.125.
+        let eased = anim(ClipAnimationKind::ZoomIn, 2.0, AnimationEase::EaseIn);
+        sample_approx(
+            sample_animation(&eased, 1.0),
+            AnimationSample { alpha: 0.125, offset_x_px: 0.0, offset_y_px: 0.0, scale: 0.3875 },
+            "ZoomIn EaseIn midpoint",
+        );
+    }
+
+    #[test]
+    fn animation_kind_and_ease_web_names_roundtrip_exactly() {
+        let kinds: [(ClipAnimationKind, &str); 5] = [
+            (ClipAnimationKind::Fade, "fade"),
+            (ClipAnimationKind::SlideLeft, "slide-left"),
+            (ClipAnimationKind::SlideRight, "slide-right"),
+            (ClipAnimationKind::ZoomIn, "zoom-in"),
+            (ClipAnimationKind::ZoomOut, "zoom-out"),
+        ];
+        for (kind, name) in kinds {
+            assert_eq!(kind.as_str(), name);
+            assert_eq!(ClipAnimationKind::from_web_name(name), Some(kind));
+        }
+        // Other canonical web presets are outside this partial
+        // subset, not coerced; matching is exact.
+        for name in [
+            "none",
+            "slide-up",
+            "slide-down",
+            "rotate",
+            "blur",
+            "iris-circle",
+            "iris-rectangle",
+            "iris-diamond",
+            "iris-star",
+            "",
+            "Fade",
+            " fade",
+            "fade ",
+            "zoom",
+        ] {
+            assert_eq!(ClipAnimationKind::from_web_name(name), None, "{name:?}");
+        }
+
+        let eases: [(AnimationEase, &str); 4] = [
+            (AnimationEase::Linear, "linear"),
+            (AnimationEase::EaseIn, "ease-in"),
+            (AnimationEase::EaseOut, "ease-out"),
+            (AnimationEase::EaseInOut, "ease-in-out"),
+        ];
+        for (ease, name) in eases {
+            assert_eq!(ease.as_str(), name);
+            assert_eq!(AnimationEase::from_web_name(name), Some(ease));
+        }
+        for name in ["ease", "hold", "easeInCubic", "LINEAR", "", " linear"] {
+            assert_eq!(AnimationEase::from_web_name(name), None, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn animation_fade_filter_exact_strings() {
+        // Entry fade-in only; numbers use the file's trimmed
+        // %.4f formatting. Frame size does not affect the output.
+        for (duration, expected) in [
+            (0.5, "fade=t=in:st=0:d=0.5"),
+            (2.0, "fade=t=in:st=0:d=2"),
+            (0.25, "fade=t=in:st=0:d=0.25"),
+            (1.25, "fade=t=in:st=0:d=1.25"),
+        ] {
+            for ease in [AnimationEase::Linear, AnimationEase::EaseInOut] {
+                let a = anim(ClipAnimationKind::Fade, duration, ease);
+                assert_eq!(
+                    animation_filter_chain(&a, 1920, 1080).as_deref(),
+                    Some(expected),
+                    "{duration}s {ease:?}"
+                );
+                assert_eq!(
+                    animation_filter_chain(&a, 640, 480).as_deref(),
+                    Some(expected),
+                    "{duration}s {ease:?} small frame"
+                );
+            }
+        }
+        // Degenerate durations emit no segment.
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let a = anim(ClipAnimationKind::Fade, bad, AnimationEase::Linear);
+            assert_eq!(animation_filter_chain(&a, 1920, 1080), None, "duration {bad}");
+        }
+    }
+
+    #[test]
+    fn animation_filter_unsupported_kinds_are_none_never_faked() {
+        // Slide/zoom sample purely (see the endpoints test) but
+        // have no faithful ffmpeg form in this partial builder:
+        // always None, at any size/ease/duration, and never a
+        // fabricated zoompan/crop/scale token.
+        for kind in [
+            ClipAnimationKind::SlideLeft,
+            ClipAnimationKind::SlideRight,
+            ClipAnimationKind::ZoomIn,
+            ClipAnimationKind::ZoomOut,
+        ] {
+            for ease in [AnimationEase::Linear, AnimationEase::EaseOut] {
+                let a = anim(kind, 0.5, ease);
+                assert_eq!(animation_filter_chain(&a, 1920, 1080), None, "{kind:?}");
+                assert_eq!(animation_filter_chain(&a, 0, 0), None, "{kind:?} zero frame");
+            }
         }
     }
 }

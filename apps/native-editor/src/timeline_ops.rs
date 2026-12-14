@@ -979,9 +979,432 @@ pub fn move_selected_group(
     }
 }
 
+// ---------------------------------------------------------------------------
+// T1657 (MIGRATION 3.4.15 partial): undo/redo history panel rendering
+// ---------------------------------------------------------------------------
+//
+// Web reference (`HistoryPanel.tsx`, read-only): the panel lists the
+// project's actions oldest-to-newest with the current action
+// highlighted (its rows are *not* clickable there — only the header
+// undo/redo buttons act — and there are no timestamps on the native
+// side to show). This native panel follows that list+highlight shape
+// but, per the T1657 brief, rows are clickable to jump: clicking a
+// row reports its `HistoryEntry::index` through `on_jump`, which the
+// caller feeds to `CommandStack::jump_to_history_index`. Mounting the
+// panel (and the versions side of 3.4.15) is a follow-up wave; this
+// fn only renders rows into a caller-provided `Ui` (no heading/window
+// chrome — the caller owns that, as with the other `render_*_panel`
+// helpers' call sites embedding them in panels/windows).
+//
+// Note: this module previously held only pure clip ops (no egui
+// rendering), so the row style follows the crate's other panels
+// (`speed::render_speed_panel`, `effects::render_effects_panel`):
+// `selectable_label` rows, deferred/out-param reporting instead of
+// acting inline.
+
+use crate::undo::HistoryEntry;
+
+/// Whether the entry at slice `position` in `entries` is in the
+/// redoable future relative to the current entry: strictly after the
+/// (first) `is_current` entry, or every entry when none is current —
+/// which, for entries from `CommandStack::history_entries`, means the
+/// cursor sits before the first entry (`undo_len == 0`). Pure helper
+/// behind [`render_history_panel`]'s dimming, unit-tested directly.
+fn history_entry_is_redo(entries: &[HistoryEntry], position: usize) -> bool {
+    match entries.iter().position(|entry| entry.is_current) {
+        Some(current) => position > current,
+        None => true,
+    }
+}
+
+/// Render the undo/redo history list into `ui` (T1657): one
+/// `selectable_label` row per entry in `entries` order, which the
+/// caller obtains from `CommandStack::history_entries` (applied
+/// oldest-to-newest, then redoable in re-apply order; at most one
+/// `is_current`).
+///
+/// - Empty `entries`: a single plain `"No undo history"` label (the
+///   web panel's empty text is "No actions yet"; this brief's text is
+///   used verbatim) and `*on_jump` is left untouched.
+/// - Current entry: a selected, **strong** (bold) label, disabled via
+///   `add_enabled(false, …)` so it cannot be clicked — clicking it
+///   would be a jump no-op anyway (`CommandStack::jump_to_history_index`
+///   to the current entry).
+/// - Redoable-future entries (after the current one, or all of them
+///   when none is current — see `history_entry_is_redo`): **weak**
+///   (dimmed) labels, but still clickable.
+/// - Every other (applied, non-current) entry: a plain label.
+///
+/// A click on any non-current row sets `*on_jump = Some(entry.index)`
+/// (overwriting any previous value; at most one row can be clicked
+/// per frame). This fn never touches the stack or the clips itself —
+/// the caller applies the jump, e.g.
+/// `if let Some(index) = on_jump { stack.jump_to_history_index(index); }`.
+/// Entry `label`s are shown verbatim (no i18n lookup, matching the
+/// other native panels).
+pub fn render_history_panel(
+    ui: &mut egui::Ui,
+    entries: &[HistoryEntry],
+    on_jump: &mut Option<usize>,
+) {
+    if entries.is_empty() {
+        ui.label("No undo history");
+        return;
+    }
+    for (position, entry) in entries.iter().enumerate() {
+        let text = if entry.is_current {
+            egui::RichText::new(&entry.label).strong()
+        } else if history_entry_is_redo(entries, position) {
+            egui::RichText::new(&entry.label).weak()
+        } else {
+            egui::RichText::new(&entry.label)
+        };
+        let response = if entry.is_current {
+            ui.add_enabled(false, egui::SelectableLabel::new(true, text))
+        } else {
+            ui.selectable_label(false, text)
+        };
+        if !entry.is_current && response.clicked() {
+            *on_jump = Some(entry.index);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// T1692 (MIGRATION 3.4.14 PARTIAL): insert / overwrite edits
+// ---------------------------------------------------------------------------
+//
+// Web reference (`planInsert` / `planOverwrite` in
+// `packages/core/src/editing/premiere-edits.ts`, read directly): insert
+// splits the destination tracks at `at` and shifts everything after it
+// later by the placed length; overwrite splits at both edges of
+// `[at, at + duration)`, removes what lies inside, and places the
+// source there. The native adaptation follows the brief's definitions
+// on the flat `Vec<TimelineClip>` this module operates on (there is no
+// per-track `Vec` type: a clip's `track` field is its track, and a
+// `Vec` — not the `&mut [TimelineClip]` of the kernels above — is
+// required because an edit may add or remove clips, as with
+// `ripple_delete_at_index_ops`):
+//
+// - The track is `source_clip.track` and its sanitized `duration_sec`
+//   is the placed length; the source's own `start_sec` is ignored and
+//   replaced by `at_time_sec`. Every other source field (label, colour,
+//   peaks, thumb, keyframes, group id, speed rate) is carried verbatim.
+// - **Insert, ripple:** same-track clips starting at or after `at`
+//   shift later by the source duration (the inverse of
+//   `crate::timeline::ripple_delete_at`); a same-track clip strictly
+//   straddling `at` is split there (left piece stays, right piece
+//   shifts with the followers), as the web split-at-then-shift does.
+// - **Insert, non-ripple:** no shifting; the edit is rejected
+//   (`false`, vec untouched) when `[at, at + duration)` overlaps a
+//   same-track clip by a positive length (touching edges is fine).
+// - **Overwrite:** replaces `[at, at + duration)` on the source track:
+//   same-track clips fully inside are removed, a clip crossing the
+//   left edge keeps its left remnant `[start, at)`, a clip crossing
+//   the right edge keeps its right remnant `[at + duration, end)`, and
+//   a clip straddling the whole range keeps both remnants; the source
+//   is then placed at `at`. Returns the inserted duration in seconds
+//   (`0.0` means the edit was rejected, vec untouched).
+//
+// Linked groups follow the existing structural ops, which are
+// track-local: `timeline::delete_selected` / `ripple_delete_at` act on
+// the single addressed clip (shifting only same-track followers) and
+// `timeline::split_at_playhead` splits only the clip it cuts, never
+// its `group_id` partners — in `timeline.rs` linked selection only
+// expands the *selection* (drags/trims and the delete/duplicate keys
+// still act on the single primary clip), and this module's group-aware
+// move is the separate [`move_group_by`]. Insert/overwrite therefore
+// touch only `source_clip.track`: a linked partner on another track is
+// neither shifted (ripple) nor replaced (overwrite), even when the
+// source carries the same group id (the inserted clip keeps that id
+// verbatim, like a split/duplicate piece, so a caller wanting the pair
+// edited loops one call per track).
+//
+// Why the geometry is implemented here rather than delegating to
+// `timeline::split_at_playhead` / `timeline::trim_left_start_sec` /
+// `timeline::trim_right_end_sec`: the split helper cuts the *first*
+// clip strictly containing the time on *any* track, and the trim
+// helpers are drag clamps (bounded by the inner same-track neighbours
+// and the `MIN_CLIP_DURATION_SEC` floor, which wins in a sub-minimum
+// neighbour gap) — both wrong for a range replacement on one named
+// track. The remnant construction instead mirrors
+// `split_at_playhead` piece-for-piece (left piece keeps its label and
+// pre-cut keyframes; right piece gets the derived `"(2)"` label, the
+// original peaks/thumb/group, and keyframes at/after the cut rebased
+// to its own start) applied to every same-track clip the edit
+// overlaps. No minimum-duration floor is applied to remnants (as in
+// `split_at_playhead`, unlike the drag trims): a remnant is kept iff
+// its length is positive. Captions, markers, transitions and
+// sync-locked tracks are not modelled on `TimelineClip` and are not
+// touched, matching the other ops here.
+//
+// Sanitizing mirrors the ops above: a non-finite `at_time_sec`, or a
+// source duration that sanitizes to `0.0` (zero, negative or
+// non-finite stored), rejects the edit untouched; a negative finite
+// `at_time_sec` clamps to `0.0`; stored starts/durations of existing
+// clips are sanitized (non-finite/negative counts as `0.0`) for the
+// geometry, unaffected clips are carried verbatim, and all math is
+// in `f64` capped at `f32::MAX` on store. Overlap always means a
+// positive-length intersection, so touching edges never count and a
+// zero-duration clip inside an overwrite range is left in place (but
+// shifted by a ripple insert when it starts at/after `at`, as
+// `ripple_delete_at` shifts followers located by start alone).
+//
+// Survivor order: existing clips keep their relative slice order; the
+// placed source takes the slice position of the first same-track clip
+// the edit affects (between that clip's left and right remnants when
+// it is split), or is appended at the end when no same-track clip is
+// affected (non-ripple inserts always append). Slice order is not
+// temporal order (as throughout this module); all matching above is
+// by sanitized start/end, never by index.
+
+/// Sanitized `[start, end)` span of `clip` in `f64` seconds (see the
+/// T1692 section docs).
+fn edit_clip_span_sec(clip: &TimelineClip) -> (f64, f64) {
+    let start_sec = sanitize_non_negative(clip.start_sec) as f64;
+    (
+        start_sec,
+        start_sec + sanitize_non_negative(clip.duration_sec) as f64,
+    )
+}
+
+/// The source clip being placed, with its start replaced by the edit
+/// time and its duration by the already-sanitized placed duration;
+/// every other field is carried verbatim (see the section docs).
+fn placed_insert_source(
+    mut source_clip: TimelineClip,
+    at_sec: f64,
+    duration_sec: f32,
+) -> TimelineClip {
+    source_clip.start_sec = clamp_non_negative_to_f32(at_sec);
+    source_clip.duration_sec = duration_sec;
+    source_clip
+}
+
+/// Label for a right-hand remnant piece, mirroring
+/// `timeline::split_at_playhead`: `"Intro"` becomes `"Intro (2)"`, an
+/// empty label stays empty.
+fn right_piece_label(label: &str) -> String {
+    if label.is_empty() {
+        String::new()
+    } else {
+        format!("{label} (2)")
+    }
+}
+
+/// Left remnant of `clip` cut at `end_sec`: keeps the (sanitized)
+/// start, label and every other field, with the duration shortened to
+/// `end_sec - start` and only the keyframes before that clip-local cut
+/// (mirrors the left piece of `timeline::split_at_playhead`).
+fn left_remnant_to(clip: &TimelineClip, end_sec: f64) -> TimelineClip {
+    let start_sec = sanitize_non_negative(clip.start_sec) as f64;
+    let mut piece = clip.clone();
+    piece.start_sec = clamp_non_negative_to_f32(start_sec);
+    piece.duration_sec = clamp_non_negative_to_f32(end_sec - start_sec);
+    piece.keyframe_secs = keyframes_before_cut(&clip.keyframe_secs, end_sec - start_sec);
+    piece
+}
+
+/// Right remnant of `clip` after a cut `cut_local_sec` (clip-local
+/// seconds from its sanitized start): the piece placed at
+/// `start_sec` with the given duration, the derived `"(2)"` label,
+/// and keyframes at/after the cut rebased to the cut (mirrors the
+/// right piece of `timeline::split_at_playhead`).
+fn right_remnant_at(
+    clip: &TimelineClip,
+    start_sec: f64,
+    duration_sec: f64,
+    cut_local_sec: f64,
+) -> TimelineClip {
+    let mut piece = clip.clone();
+    piece.start_sec = clamp_non_negative_to_f32(start_sec);
+    piece.duration_sec = clamp_non_negative_to_f32(duration_sec);
+    piece.label = right_piece_label(&clip.label);
+    piece.keyframe_secs = keyframes_from_cut(&clip.keyframe_secs, cut_local_sec);
+    piece
+}
+
+/// Keyframe times (clip-local seconds) strictly before `cut_local_sec`,
+/// in stored order; non-finite and negative times are dropped, as in
+/// `timeline::split_at_playhead`'s private helper of the same shape.
+fn keyframes_before_cut(keyframe_secs: &[f32], cut_local_sec: f64) -> Vec<f32> {
+    keyframe_secs
+        .iter()
+        .copied()
+        .filter(|sec| sec.is_finite() && *sec >= 0.0 && (*sec as f64) < cut_local_sec)
+        .collect()
+}
+
+/// Keyframe times (clip-local seconds) at or after `cut_local_sec`,
+/// rebased by subtracting the cut; non-finite and negative times are
+/// dropped, as in `timeline::split_at_playhead`'s private helper.
+fn keyframes_from_cut(keyframe_secs: &[f32], cut_local_sec: f64) -> Vec<f32> {
+    keyframe_secs
+        .iter()
+        .copied()
+        .filter(|sec| sec.is_finite() && *sec >= 0.0 && (*sec as f64) >= cut_local_sec)
+        .map(|sec| clamp_non_negative_to_f32(sec as f64 - cut_local_sec))
+        .collect()
+}
+
+/// Insert `source_clip` on its own track at `at_time_sec` (its stored
+/// `start_sec` is ignored; see the T1692 section docs for the full
+/// semantics, linked-group limitation and sanitizing).
+///
+/// With `ripple`, every same-track clip starting at or after
+/// `at_time_sec` shifts later by the source's sanitized duration and
+/// a same-track clip strictly straddling `at_time_sec` is split there
+/// (left piece stays put, right piece shifts with the followers), so
+/// nothing on the track overlaps the inserted clip afterwards. Without
+/// `ripple` nothing moves and the insert is rejected when
+/// `[at_time_sec, at_time_sec + duration)` overlaps a same-track clip
+/// by a positive length (touching an edge is not an overlap).
+///
+/// Returns `true` when the source was placed. Returns `false`, leaving
+/// `clips` completely untouched, when `at_time_sec` is non-finite
+/// (`NaN`/±∞), when the source duration sanitizes to `0.0` (zero,
+/// negative or non-finite stored), or — non-ripple only — on overlap.
+pub fn insert_clip_at(
+    clips: &mut Vec<TimelineClip>,
+    source_clip: TimelineClip,
+    at_time_sec: f32,
+    ripple: bool,
+) -> bool {
+    if !at_time_sec.is_finite() {
+        return false;
+    }
+    let duration_sec = sanitize_non_negative(source_clip.duration_sec);
+    if duration_sec <= 0.0 {
+        return false;
+    }
+    let at_sec = sanitize_non_negative(at_time_sec) as f64;
+    let duration_f64 = duration_sec as f64;
+    let track = source_clip.track;
+    if !ripple {
+        let end_sec = at_sec + duration_f64;
+        for clip in clips.iter() {
+            if clip.track != track {
+                continue;
+            }
+            let (start_sec, clip_end_sec) = edit_clip_span_sec(clip);
+            if start_sec.max(at_sec) < clip_end_sec.min(end_sec) {
+                return false;
+            }
+        }
+        clips.push(placed_insert_source(source_clip, at_sec, duration_sec));
+        return true;
+    }
+    let mut placed = Some(placed_insert_source(source_clip, at_sec, duration_sec));
+    let mut rebuilt: Vec<TimelineClip> = Vec::with_capacity(clips.len() + 1);
+    for clip in clips.iter() {
+        if clip.track != track {
+            rebuilt.push(clip.clone());
+            continue;
+        }
+        let (start_sec, end_sec) = edit_clip_span_sec(clip);
+        if start_sec < at_sec && at_sec < end_sec {
+            // Straddling clip: split at the insert point, left piece
+            // stays, right piece shifts with the followers.
+            rebuilt.push(left_remnant_to(clip, at_sec));
+            if let Some(source) = placed.take() {
+                rebuilt.push(source);
+            }
+            rebuilt.push(right_remnant_at(
+                clip,
+                at_sec + duration_f64,
+                end_sec - at_sec,
+                at_sec - start_sec,
+            ));
+        } else if start_sec >= at_sec {
+            if let Some(source) = placed.take() {
+                rebuilt.push(source);
+            }
+            let mut shifted = clip.clone();
+            shifted.start_sec = clamp_non_negative_to_f32(start_sec + duration_f64);
+            rebuilt.push(shifted);
+        } else {
+            rebuilt.push(clip.clone());
+        }
+    }
+    if let Some(source) = placed.take() {
+        rebuilt.push(source);
+    }
+    *clips = rebuilt;
+    true
+}
+
+/// Overwrite the range `[at_time_sec, at_time_sec + duration)` on
+/// `source_clip`'s track with `source_clip` (its stored `start_sec` is
+/// ignored; see the T1692 section docs for the full semantics,
+/// linked-group limitation and sanitizing): same-track clips fully
+/// inside the range are removed, a clip crossing the left edge keeps
+/// its left remnant ending at `at_time_sec`, a clip crossing the right
+/// edge keeps its right remnant starting at
+/// `at_time_sec + duration`, and a clip straddling the whole range
+/// keeps both remnants. Clips on other tracks (including linked
+/// partners) and same-track clips merely touching the range edges are
+/// untouched; nothing shifts.
+///
+/// Returns the inserted duration in seconds — the source's sanitized
+/// `duration_sec`, which is also the width of the replaced range.
+/// Returns `0.0`, leaving `clips` completely untouched, when
+/// `at_time_sec` is non-finite or the source duration sanitizes to
+/// `0.0` (zero, negative or non-finite stored).
+pub fn overwrite_clip_at(
+    clips: &mut Vec<TimelineClip>,
+    source_clip: TimelineClip,
+    at_time_sec: f32,
+) -> f32 {
+    if !at_time_sec.is_finite() {
+        return 0.0;
+    }
+    let duration_sec = sanitize_non_negative(source_clip.duration_sec);
+    if duration_sec <= 0.0 {
+        return 0.0;
+    }
+    let at_sec = sanitize_non_negative(at_time_sec) as f64;
+    let range_end_sec = at_sec + duration_sec as f64;
+    let track = source_clip.track;
+    let mut placed = Some(placed_insert_source(source_clip, at_sec, duration_sec));
+    let mut rebuilt: Vec<TimelineClip> = Vec::with_capacity(clips.len() + 1);
+    for clip in clips.iter() {
+        if clip.track != track {
+            rebuilt.push(clip.clone());
+            continue;
+        }
+        let (start_sec, end_sec) = edit_clip_span_sec(clip);
+        if start_sec.max(at_sec) >= end_sec.min(range_end_sec) {
+            // No positive-length overlap (disjoint, merely touching an
+            // edge, or zero-duration): carried verbatim.
+            rebuilt.push(clip.clone());
+            continue;
+        }
+        if start_sec < at_sec {
+            rebuilt.push(left_remnant_to(clip, at_sec));
+        }
+        if let Some(source) = placed.take() {
+            rebuilt.push(source);
+        }
+        if end_sec > range_end_sec {
+            rebuilt.push(right_remnant_at(
+                clip,
+                range_end_sec,
+                end_sec - range_end_sec,
+                range_end_sec - start_sec,
+            ));
+        }
+    }
+    if let Some(source) = placed.take() {
+        rebuilt.push(source);
+    }
+    *clips = rebuilt;
+    duration_sec
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::undo::HistoryEntry;
     use egui::Color32;
 
     fn clip(start_sec: f32, duration_sec: f32, speed_rate: f32) -> TimelineClip {
@@ -2384,5 +2807,74 @@ mod tests {
         assert_eq!(move_selected_group(&mut lone, Some(0), -5.0), 1);
         assert_eq!(lone[0].start_sec, 0.0);
         approx(lone[1].start_sec, 5.0);
+    }
+
+    // --- T1657: history panel ------------------------------------------------
+
+    fn history_entry(label: &str, is_current: bool, index: usize) -> HistoryEntry {
+        HistoryEntry {
+            label: label.to_owned(),
+            is_current,
+            index,
+        }
+    }
+
+    #[test]
+    fn history_entry_is_redo_after_current_and_all_when_none_current() {
+        // Current in the middle: entries after it are the future.
+        let entries = vec![
+            history_entry("a", false, 0),
+            history_entry("b", true, 1),
+            history_entry("c", false, 2),
+            history_entry("d", false, 3),
+        ];
+        assert_eq!(
+            (0..entries.len())
+                .map(|pos| history_entry_is_redo(&entries, pos))
+                .collect::<Vec<_>>(),
+            [false, false, true, true]
+        );
+        // Current last (nothing redoable): nothing is future.
+        let entries = vec![history_entry("a", false, 0), history_entry("b", true, 1)];
+        assert_eq!(
+            (0..entries.len())
+                .map(|pos| history_entry_is_redo(&entries, pos))
+                .collect::<Vec<_>>(),
+            [false, false]
+        );
+        // No current (cursor before the first entry): all future.
+        let entries = vec![history_entry("a", false, 0), history_entry("b", false, 1)];
+        assert_eq!(
+            (0..entries.len())
+                .map(|pos| history_entry_is_redo(&entries, pos))
+                .collect::<Vec<_>>(),
+            [true, true]
+        );
+    }
+
+    #[test]
+    fn render_history_panel_smoke_headless_empty_and_entries() {
+        // Headless egui harness (same pattern as
+        // `speed::paint_speed_curve_and_panel_preview_smoke_headless`):
+        // rendering the empty state and a mixed applied/current/redo
+        // list must not panic, and with no pointer input nothing is
+        // jumped to.
+        let entries = vec![
+            history_entry("Move clip c1", false, 0),
+            history_entry("Trim clip", true, 1),
+            history_entry("Move clip c2", false, 2),
+        ];
+        let mut on_jump: Option<usize> = None;
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_history_panel(ui, &[], &mut on_jump);
+                render_history_panel(ui, &entries, &mut on_jump);
+                // Also the no-current (all-redoable) shape.
+                let all_future = [history_entry("Only future", false, 0)];
+                render_history_panel(ui, &all_future, &mut on_jump);
+            });
+        });
+        assert_eq!(on_jump, None, "no clicks in default headless input");
     }
 }

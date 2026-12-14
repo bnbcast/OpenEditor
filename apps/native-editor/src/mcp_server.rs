@@ -147,10 +147,27 @@
 //!   `2025-11-25`, exactly like desktop-tauri (Electron negotiates down).
 //! - `instructions` is a short string, not the full Electron
 //!   `MCP_INSTRUCTIONS` text (desktop-tauri does the same).
-//! - No client tracking, confirmation policy, path guard, or watch-folder
-//!   origin bypass; chunked `Transfer-Encoding` requests are rejected
+//! - No client tracking, confirmation policy, or watch-folder origin
+//!   bypass; chunked `Transfer-Encoding` requests are rejected
 //!   (400), clients must send `Content-Length` — all as in desktop-tauri.
 //! - Body cap mirrors Electron/desktop-tauri: 4 MiB.
+//! - Path-guard policy is partial (MIGRATION 3.13.1): [`McpPathGuard`]
+//!   plus [`resolve_guarded_path`] are a pure lexical policy layer, and
+//!   [`NativeMcpState::guard_path`] is the entry point future
+//!   path-taking tools must call before any filesystem access. No
+//!   current tool takes a filesystem-path argument (`seek` takes a
+//!   numeric `time_sec`, `select_clip` a `label`, `get_clip` an
+//!   `index`), so nothing in `call_tool` is guarded yet — the guard is
+//!   API + tests only at this stage. The default guard is deny-all
+//!   (empty `allowed_roots` fails closed); callers opt in by assigning
+//!   [`NativeMcpState::path_guard`] directly (e.g. under the app lock)
+//!   or, before wrapping the state in `Arc<Mutex<_>>`, via the
+//!   [`NativeMcpState::with_allowed_roots`] builder. The check is
+//!   lexical only (P0): `.`/`..` are normalized without touching the
+//!   filesystem and containment is a component-prefix match, so a
+//!   symlink planted inside an allowed root and pointing outside it is
+//!   NOT detected — a future real resolver must canonicalize against
+//!   the filesystem (or open safely) before use.
 
 use std::collections::{hash_map::RandomState, HashMap, VecDeque};
 use std::env;
@@ -158,7 +175,7 @@ use std::fs;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -509,6 +526,151 @@ pub struct McpClipInfo {
     pub duration_sec: f64,
 }
 
+/// Path-guard policy for future path-taking MCP tools (MIGRATION
+/// 3.13.1, partial): the set of filesystem roots a tool-supplied path
+/// may live under. The policy layer is pure and lexical — see
+/// [`resolve_guarded_path`] — and no current tool consumes it yet (no
+/// tool takes a filesystem-path argument; see the module docs), so this
+/// is API + tests only until a path-taking tool arrives, at which point
+/// it MUST route its path argument through
+/// [`NativeMcpState::guard_path`] (or [`Self::resolve`]) before any
+/// filesystem access.
+///
+/// Fail-closed default: `allowed_roots` empty (the `Default`) denies
+/// every path. Roots are compared after lexical normalization of both
+/// sides; a relative (or empty) root never matches an absolute
+/// candidate and is effectively ignored rather than resolved against
+/// the process cwd — configure absolute roots. A root of `/` admits
+/// every absolute path, by construction.
+///
+/// Symlink caveat (P0, lexical only): normalization never touches the
+/// filesystem, so a symlink inside an allowed root pointing outside it
+/// is not detected. Do not treat a successful resolve as proof the
+/// on-disk target is inside the root until a future resolver
+/// canonicalizes against the filesystem (or opens safely).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct McpPathGuard {
+    /// Absolute roots a guarded path must be within (component-prefix
+    /// match after lexical normalization). Empty = deny all.
+    pub allowed_roots: Vec<PathBuf>,
+}
+
+impl McpPathGuard {
+    /// Guard allowing exactly `allowed_roots` (stored as given;
+    /// normalized per-resolve in [`resolve_guarded_path`]).
+    pub fn new(allowed_roots: Vec<PathBuf>) -> Self {
+        Self { allowed_roots }
+    }
+
+    /// Resolve `candidate` against this guard; see
+    /// [`resolve_guarded_path`] for the full policy.
+    pub fn resolve(&self, candidate: &Path) -> Result<PathBuf, String> {
+        resolve_guarded_path(self, candidate)
+    }
+}
+
+/// Whether `path` is lexically absolute: it carries a rootDir component
+/// (after an optional prefix, e.g. a Windows drive or UNC share). This
+/// deliberately rejects drive-relative forms like `C:foo` (prefix but
+/// no rootDir), which name a path relative to a per-drive cwd, and all
+/// plain relative paths. Pure component inspection, no filesystem.
+fn is_lexically_absolute(path: &Path) -> bool {
+    let mut components = path.components();
+    match components.next() {
+        Some(Component::Prefix(_)) => matches!(components.next(), Some(Component::RootDir)),
+        Some(Component::RootDir) => true,
+        _ => false,
+    }
+}
+
+/// Lexically normalize `path`: drop `.` components, resolve `..` by
+/// popping the previous normal component, and preserve any prefix/root
+/// (and, for relative paths, leading `..` components that would escape
+/// the start of the path). A `..` at the root of an absolute path is
+/// dropped (it stays at the root). Pure: no filesystem access and no
+/// cwd resolution, so relative stays relative.
+pub fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => {
+                normalized.push(component.as_os_str());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let last_is_normal = matches!(
+                    normalized.components().next_back(),
+                    Some(Component::Normal(_))
+                );
+                if last_is_normal {
+                    normalized.pop();
+                } else if normalized
+                    .components()
+                    .any(|c| matches!(c, Component::RootDir))
+                {
+                    // At (or above) the root of an absolute path: stay.
+                } else {
+                    normalized.push("..");
+                }
+            }
+            Component::Normal(name) => normalized.push(name),
+        }
+    }
+    normalized
+}
+
+/// Resolve `candidate` against `guard`, returning the lexically
+/// normalized candidate path iff it is absolute and within at least one
+/// allowed root. Policy (fail-closed throughout):
+///
+/// - relative candidates (including empty and, on Windows,
+///   drive-relative `C:foo`) are rejected — no cwd guessing;
+/// - an empty `guard.allowed_roots` denies everything;
+/// - candidate and roots are normalized with
+///   [`normalize_lexical_path`] first, so a `..` escape
+///   (`<root>/../secret`) normalizes outside the root and is rejected;
+/// - containment is a component-prefix match
+///   ([`Path::starts_with`] on the normalized forms), never a string
+///   prefix: root `/tmp/foo` admits `/tmp/foo/clip` and `/tmp/foo`
+///   itself, but not `/tmp/foobar/clip`;
+/// - relative roots never match and are skipped.
+///
+/// Lexical only (P0): symlinks are not resolved (there is no
+/// filesystem access), so this does not prove the on-disk target stays
+/// inside the root — see [`McpPathGuard`]. Errors are human-readable
+/// strings for a future tool layer to map onto its error shape.
+pub fn resolve_guarded_path(
+    guard: &McpPathGuard,
+    candidate: &Path,
+) -> Result<PathBuf, String> {
+    if !is_lexically_absolute(candidate) {
+        return Err(format!(
+            "path must be absolute: {}",
+            candidate.display()
+        ));
+    }
+    if guard.allowed_roots.is_empty() {
+        return Err(format!(
+            "path guard has no allowed roots (deny-all): {}",
+            candidate.display()
+        ));
+    }
+    let normalized = normalize_lexical_path(candidate);
+    for root in &guard.allowed_roots {
+        let normalized_root = normalize_lexical_path(root);
+        if !is_lexically_absolute(&normalized_root) {
+            continue;
+        }
+        if normalized.starts_with(&normalized_root) {
+            return Ok(normalized);
+        }
+    }
+    Err(format!(
+        "path is outside all allowed roots: {}",
+        normalized.display()
+    ))
+}
+
 /// Snapshot of app state the MCP host reads (per request, under the lock)
 /// and the app writes (under the same lock) as it runs. All fields are
 /// public so the app can assign them directly.
@@ -539,6 +701,13 @@ pub struct NativeMcpState {
     /// Registry served by `tools/list` (`name` + `description` +
     /// `annotations` per tool).
     pub tools: Vec<NativeToolInfo>,
+    /// Path-guard policy for future path-taking tools (see
+    /// [`McpPathGuard`]); deny-all (empty roots) by default in both
+    /// [`Self::new`] and `Default`. No current tool takes a filesystem
+    /// path, so nothing consumes it yet — it is wired here, plus
+    /// [`Self::guard_path`] / [`Self::with_allowed_roots`], for the
+    /// first path-taking tool to enforce.
+    pub path_guard: McpPathGuard,
 }
 
 impl NativeMcpState {
@@ -553,7 +722,34 @@ impl NativeMcpState {
             clips: Vec::new(),
             pending: VecDeque::new(),
             tools: default_tools(),
+            path_guard: McpPathGuard::default(),
         }
+    }
+
+    /// Builder: replace the path guard's allowed roots with
+    /// `allowed_roots` (stored as given; normalized per-resolve) and
+    /// return the state, for chaining at construction time, e.g.
+    /// `NativeMcpState::default().with_allowed_roots(vec![root])`
+    /// before wrapping in `Arc<Mutex<_>>`. Replaces rather than
+    /// appends; after construction the same thing is available by
+    /// assigning [`Self::path_guard`] directly under the lock. The
+    /// default (no call) stays deny-all.
+    pub fn with_allowed_roots(
+        mut self,
+        allowed_roots: impl IntoIterator<Item = PathBuf>,
+    ) -> Self {
+        self.path_guard = McpPathGuard::new(allowed_roots.into_iter().collect());
+        self
+    }
+
+    /// Resolve `path` through this state's [`Self::path_guard`] (see
+    /// [`resolve_guarded_path`] for the policy). This is the entry
+    /// point future path-taking tools must call — and use only the
+    /// returned normalized path — before any filesystem access. No
+    /// current tool takes a filesystem-path argument, so `call_tool`
+    /// does not call this yet (guard API only at this stage).
+    pub fn guard_path(&self, path: &Path) -> Result<PathBuf, String> {
+        resolve_guarded_path(&self.path_guard, path)
     }
 
     /// Register (or update the description of) a tool in the `tools/list`
@@ -648,6 +844,7 @@ impl Default for NativeMcpState {
             clips: Vec::new(),
             pending: VecDeque::new(),
             tools: default_tools(),
+            path_guard: McpPathGuard::default(),
         }
     }
 }
@@ -1765,7 +1962,13 @@ fn make_tool_error(code: &str, message: &str, hint: &str) -> Value {
 /// reports `queued: false`. `get_clip` index failures never reach
 /// this function over RPC (the `tools/call` arm in
 /// [`handle_rpc_message`] answers them `-32602` invalid params first);
-/// the arm's tool-error fallback below covers direct dispatch. Other
+/// the arm's tool-error fallback below covers direct dispatch. No tool
+/// here takes a filesystem-path argument (checked: `seek` numeric
+/// `time_sec`, `select_clip` `label`, `get_clip` `index`), so the
+/// [`McpPathGuard`] is not applied in dispatch yet; a future
+/// path-taking tool must route its path argument through
+/// [`NativeMcpState::guard_path`] before touching the filesystem.
+/// Other
 /// registered names are `UNSUPPORTED`, unregistered names `NOT_FOUND`
 /// — both as MCP tool results (`isError`), never JSON-RPC protocol
 /// errors, matching the desktop bridge convention.
@@ -1924,6 +2127,7 @@ mod tests {
                 },
             ],
             pending: VecDeque::new(),
+            path_guard: McpPathGuard::default(),
             tools: vec![
                 // Annotations addition: the fixture's read-only getter
                 // declares READ_ONLY, like `default_tools()`; the
@@ -3505,6 +3709,176 @@ mod tests {
         });
         let reply = handle_rpc_message(&missing_name, &state, None).expect("tools/call replies");
         assert_eq!(reply["error"]["code"], json!(-32602));
+    }
+
+    #[test]
+    fn normalize_lexical_path_collapses_dot_segments_without_fs_access() {
+        // Absolute: `.` dropped, `..` pops a normal component, `..` at
+        // the root stays at the root — all without filesystem access.
+        assert_eq!(
+            normalize_lexical_path(Path::new("/tmp/foo/./bar/../baz")),
+            PathBuf::from("/tmp/foo/baz")
+        );
+        assert_eq!(
+            normalize_lexical_path(Path::new("/tmp/foo/../../etc/passwd")),
+            PathBuf::from("/etc/passwd")
+        );
+        assert_eq!(
+            normalize_lexical_path(Path::new("/a/b/../../../c")),
+            PathBuf::from("/c")
+        );
+        assert_eq!(normalize_lexical_path(Path::new("/")), PathBuf::from("/"));
+        // Relative stays relative (no cwd resolution): leading `..`
+        // components that would escape the start are preserved.
+        assert_eq!(
+            normalize_lexical_path(Path::new("a/./b/../c")),
+            PathBuf::from("a/c")
+        );
+        assert_eq!(
+            normalize_lexical_path(Path::new("./a")),
+            PathBuf::from("a")
+        );
+        assert_eq!(
+            normalize_lexical_path(Path::new("../a")),
+            PathBuf::from("../a")
+        );
+        assert_eq!(
+            normalize_lexical_path(Path::new("a/../../b")),
+            PathBuf::from("../b")
+        );
+        assert_eq!(normalize_lexical_path(Path::new("")), PathBuf::new());
+    }
+
+    #[test]
+    fn path_guard_allows_paths_inside_an_allowed_root() {
+        // Two roots; the second also proves roots are normalized
+        // before matching (`/./` and `..` inside the root itself).
+        let guard = McpPathGuard {
+            allowed_roots: vec![
+                PathBuf::from("/tmp/foo"),
+                PathBuf::from("/srv/./media/../media"),
+            ],
+        };
+        // The root itself and paths under it are within the root.
+        assert_eq!(
+            resolve_guarded_path(&guard, Path::new("/tmp/foo")),
+            Ok(PathBuf::from("/tmp/foo"))
+        );
+        // Internal `.`/`..` that stays inside resolves to the
+        // normalized path.
+        assert_eq!(
+            resolve_guarded_path(&guard, Path::new("/tmp/foo/sub/../clip.mp4")),
+            Ok(PathBuf::from("/tmp/foo/clip.mp4"))
+        );
+        assert_eq!(
+            resolve_guarded_path(&guard, Path::new("/tmp/foo/./clip.mp4")),
+            Ok(PathBuf::from("/tmp/foo/clip.mp4"))
+        );
+        // Second root matches too, via the `McpPathGuard::resolve`
+        // delegation.
+        assert_eq!(
+            guard.resolve(Path::new("/srv/media/clips/clip.mp4")),
+            Ok(PathBuf::from("/srv/media/clips/clip.mp4"))
+        );
+    }
+
+    #[test]
+    fn path_guard_rejects_outside_escape_relative_and_string_prefix() {
+        let guard = McpPathGuard::new(vec![PathBuf::from("/tmp/foo")]);
+
+        // Outside the root, a `..` escape out of it, and the
+        // prefix-not-substring cases (`/tmp/foo` root vs `/tmp/foobar`
+        // / `/tmp/foo2` candidates, which share a string prefix but no
+        // component prefix) are all denied as outside.
+        for candidate in [
+            "/tmp/other/clip.mp4",
+            "/tmp/foo/../../etc/passwd",
+            "/tmp/foo/../secret",
+            "/tmp/foobar/clip.mp4",
+            "/tmp/foo2",
+            "/etc/passwd",
+            "/",
+        ] {
+            let error = resolve_guarded_path(&guard, Path::new(candidate))
+                .expect_err(candidate);
+            assert!(
+                error.contains("outside all allowed roots"),
+                "{candidate}: {error}"
+            );
+        }
+
+        // Relative candidates are rejected outright (no cwd guessing),
+        // including empty.
+        for candidate in [
+            "tmp/foo/clip.mp4",
+            "./clip.mp4",
+            "clip.mp4",
+            "../foo/clip.mp4",
+            "",
+        ] {
+            let error = resolve_guarded_path(&guard, Path::new(candidate))
+                .expect_err(candidate);
+            assert!(error.contains("must be absolute"), "{candidate}: {error}");
+        }
+    }
+
+    #[test]
+    fn path_guard_empty_roots_denies_all_and_relative_roots_never_match() {
+        // Fail-closed default in every construction form, including a
+        // default/`new` state wired with the deny-all guard.
+        for guard in [
+            McpPathGuard::default(),
+            McpPathGuard { allowed_roots: vec![] },
+            McpPathGuard::new(vec![]),
+        ] {
+            let error = resolve_guarded_path(&guard, Path::new("/tmp/foo/clip.mp4"))
+                .expect_err("empty roots must deny even an absolute path");
+            assert!(error.contains("no allowed roots"), "{error}");
+        }
+        assert!(NativeMcpState::default()
+            .guard_path(Path::new("/tmp/foo/clip.mp4"))
+            .is_err());
+        assert!(sample_state()
+            .guard_path(Path::new("/tmp/foo/clip.mp4"))
+            .is_err());
+
+        // A relative root is never resolved against the cwd, so it
+        // cannot admit anything (fail-closed skip).
+        let relative_root = McpPathGuard::new(vec![PathBuf::from("tmp/foo")]);
+        assert!(relative_root
+            .resolve(Path::new("/tmp/foo/clip.mp4"))
+            .is_err());
+    }
+
+    #[test]
+    fn native_mcp_state_with_allowed_roots_builder_and_guard_path() {
+        // Builder form: chaining off `Default` before any `Arc` wrap.
+        // The T1348 default tool set is untouched (the guard adds no
+        // tool and removes none).
+        let mut state =
+            NativeMcpState::default().with_allowed_roots([PathBuf::from("/tmp/foo")]);
+        assert_eq!(state.tools.len(), 10);
+        assert_eq!(
+            state.path_guard,
+            McpPathGuard::new(vec![PathBuf::from("/tmp/foo")])
+        );
+        assert_eq!(
+            state.guard_path(Path::new("/tmp/foo/./clip.mp4")),
+            Ok(PathBuf::from("/tmp/foo/clip.mp4"))
+        );
+        assert!(state.guard_path(Path::new("/tmp/secret")).is_err());
+        assert!(state.guard_path(Path::new("clip.mp4")).is_err());
+
+        // The builder replaces the roots rather than appending.
+        state = state.with_allowed_roots(vec![PathBuf::from("/tmp/bar")]);
+        assert!(state.guard_path(Path::new("/tmp/foo/clip.mp4")).is_err());
+        assert!(state.guard_path(Path::new("/tmp/bar/clip.mp4")).is_ok());
+
+        // Direct assignment to the pub field (the app-side form, under
+        // the lock) works the same.
+        state.path_guard.allowed_roots = vec![PathBuf::from("/tmp/baz")];
+        assert!(state.guard_path(Path::new("/tmp/baz/clip.mp4")).is_ok());
+        assert!(state.guard_path(Path::new("/tmp/bar/clip.mp4")).is_err());
     }
 
     #[test]

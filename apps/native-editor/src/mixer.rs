@@ -46,8 +46,10 @@
 //! downstream to gate its `alimiter` stage; no audio path in this
 //! module consumes it yet. This is unrelated to
 //! `timeline.rs`'s `TimelineState.track_mixer` vec, which is not
-//! read or written here. `solo_safe`, automation, rack effects/
-//! `extra`, and per-clip volumes are otherwise left untouched.
+//! read or written here. `solo_safe`, model automation, rack effects/
+//! `extra`, and per-clip volumes are otherwise left untouched (the
+//! mixer-side automation lanes above are state-only and not bridged
+//! to the model yet).
 //!
 //! Effective-gain rule (mirrors the web engine's
 //! `packages/core/src/audio/track-audibility.ts`, minus solo-safe,
@@ -78,6 +80,37 @@
 //! [`track_level_at`] is the single-track selector over a
 //! per-track peaks slice.
 //!
+//! Track gain-automation lanes (MIGRATION 3.4.12 PARTIAL): mixer-side
+//! [`AutomationPoint`]s (`time_sec`, `value_db` — a dB *offset* from
+//! the track fader) grouped per mixer row in [`TrackAutomation`] /
+//! [`MixerState::automation`], sampled with [`sample_automation`]
+//! (linear interpolation, ends held, empty lane = `0` dB rest) and
+//! folded into a base gain by [`effective_gain_db_at`] (base +
+//! sample, clamped to `-60..=12` via [`clamp_gain_db`]).
+//! [`add_automation_point`] / [`remove_automation_point`] maintain
+//! the sorted lane (points within [`AUTOMATION_POINT_EPS_SEC`]
+//! replace / match), and [`render_automation_lane`] is the list
+//! editor for one lane.
+//!
+//! Model mapping gap (verified against `model.rs` and web
+//! `types/timeline.ts` / `audio/track-automation.ts`): the project
+//! model *does* have track-level lanes —
+//! `Track.automation: Option<TrackAutomation>` with `volume` / `pan`
+//! lanes of `AutomationPoint { time, value }` (plus
+//! `Track.automation_mode`), and per-clip equivalents
+//! (`Clip.automation`) — but there `volume` is an absolute *linear*
+//! gain `0..4` (rest `1.0`) that **replaces** the rack fader while
+//! playing, not a dB offset added to it. The mixer types above are
+//! distinct from `model::AutomationPoint` /
+//! `model::TrackAutomation`, use dB offsets (rest `0` dB), and are
+//! **not** bridged yet: `mixer_state_*_from_tracks` leaves
+//! `MixerState::automation` empty and `apply_*` never reads or
+//! writes `Track.automation` (state-only for now, like the master
+//! limiter). A follow-up bridge must convert units *and* semantics
+//! (absolute-linear-replaces vs offset-adds) and translate
+//! [`TrackAutomation::track_index`] — a mixer row index here —
+//! through [`TrackMixerBinding`]s to project track indices.
+//!
 //! Wire-up in the app crate: hold a [`MixerState`] field and, inside
 //! any panel/window, call [`render_mixer_panel`]:
 //!
@@ -89,7 +122,7 @@
 
 use std::collections::BTreeMap;
 
-use egui::{Slider, Ui};
+use egui::{DragValue, Slider, Ui};
 
 use crate::model;
 
@@ -113,6 +146,14 @@ pub const SILENCE_DB: f32 = f32::NEG_INFINITY;
 /// rather than by a fixed linear amount per second. See
 /// [`TrackMixerState::tick_meter`].
 pub const METER_DECAY_TAU_SEC: f32 = 0.25;
+/// Smallest time gap kept between neighbouring automation points, in
+/// seconds (MIGRATION 3.4.12): adding a point within this distance of
+/// an existing one replaces it, removing at a time within this
+/// distance of the nearest point deletes that point, and sanitizing
+/// collapses points this close together (last one wins). Mirrors the
+/// web lanes' `LANE_POINT_GAP`
+/// (`packages/core/src/audio/track-automation.ts`).
+pub const AUTOMATION_POINT_EPS_SEC: f64 = 1e-3;
 
 /// Clamp a gain in dB into `-60..=12`.
 ///
@@ -479,6 +520,262 @@ pub fn display_name_for_track(track_names: &[String], index: usize) -> String {
     format!("Track {}", index + 1)
 }
 
+// --- Track gain automation lanes (MIGRATION 3.4.12 PARTIAL) ----------
+
+/// One point of a mixer-side gain automation lane: at `time_sec`
+/// (timeline seconds) the lane contributes the dB *offset*
+/// `value_db` relative to the track fader (folded in by
+/// [`effective_gain_db_at`]; `0` dB = no change).
+///
+/// Well-formed points have a finite `time_sec >= 0.0` and a finite
+/// `value_db` within `-60..=12` ([`MIN_GAIN_DB`]..=[`MAX_GAIN_DB`],
+/// like the fader). The sampling/editing helpers tolerate dirty
+/// points (unsorted, negative/non-finite times or values) by
+/// sanitizing copies / in place — see [`sample_automation`] and
+/// [`add_automation_point`]. Distinct type from
+/// `model::AutomationPoint` (`{time, value}`, absolute linear
+/// gain): see the module docs for the mapping gap.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AutomationPoint {
+    /// Timeline position in seconds (expected finite and `>= 0.0`).
+    pub time_sec: f64,
+    /// Gain offset in dB relative to the track fader (expected
+    /// finite, within `-60..=12`; clamped via [`clamp_gain_db`] by
+    /// the helpers).
+    pub value_db: f32,
+}
+
+/// Mixer-side gain automation lane for one mixer row: the points
+/// sampled by [`sample_automation`] / [`effective_gain_db_at`].
+///
+/// `track_index` is a **mixer row index** — the position in
+/// [`MixerState::tracks`] (audio-only order) — *not* an index into
+/// the project-model track slice; translating to/from model tracks
+/// requires the [`TrackMixerBinding`]s (see the module docs).
+/// Distinct type from `model::TrackAutomation` (`{volume, pan}`
+/// absolute-linear lanes), and this carries the volume lane only:
+/// pan automation is not modelled here.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrackAutomation {
+    /// Mixer row this lane belongs to (see the type docs).
+    pub track_index: usize,
+    /// Lane points. Well-formed lanes are sorted by `time_sec`
+    /// with no two points within [`AUTOMATION_POINT_EPS_SEC`];
+    /// constructors and [`Self::sanitize`] establish that.
+    pub points: Vec<AutomationPoint>,
+}
+
+impl TrackAutomation {
+    /// An empty lane for mixer row `track_index`.
+    pub fn new(track_index: usize) -> Self {
+        Self {
+            track_index,
+            points: Vec::new(),
+        }
+    }
+
+    /// A lane for `track_index` from `points`, sanitized in place
+    /// (invalid points dropped, values clamped via
+    /// [`clamp_gain_db`], sorted by time, points within
+    /// [`AUTOMATION_POINT_EPS_SEC`] collapsed keeping the last).
+    pub fn with_points(track_index: usize, mut points: Vec<AutomationPoint>) -> Self {
+        sanitize_automation_points(&mut points);
+        Self {
+            track_index,
+            points,
+        }
+    }
+
+    /// Sanitize `points` in place (see [`Self::with_points`] for
+    /// the rules); `track_index` is untouched.
+    pub fn sanitize(&mut self) {
+        sanitize_automation_points(&mut self.points);
+    }
+}
+
+/// Sanitize a lane's points in place: drop points with a
+/// non-finite or negative `time_sec` or a non-finite `value_db`,
+/// normalize `-0.0` times to `0.0`, clamp finite values via
+/// [`clamp_gain_db`], sort ascending by time, then collapse
+/// points within [`AUTOMATION_POINT_EPS_SEC`] of the previous
+/// kept point keeping the *last* of each close group (so the
+/// surviving points are strictly more than the epsilon apart).
+/// A well-formed lane (see [`AutomationPoint`]) is unchanged.
+fn sanitize_automation_points(points: &mut Vec<AutomationPoint>) {
+    points.retain(|point| {
+        point.time_sec.is_finite() && point.time_sec >= 0.0 && point.value_db.is_finite()
+    });
+    for point in points.iter_mut() {
+        if point.time_sec == 0.0 {
+            point.time_sec = 0.0;
+        }
+        point.value_db = clamp_gain_db(point.value_db);
+    }
+    points.sort_by(|left, right| left.time_sec.total_cmp(&right.time_sec));
+    let mut kept: Vec<AutomationPoint> = Vec::with_capacity(points.len());
+    for point in points.iter() {
+        match kept.last_mut() {
+            Some(last) if point.time_sec - last.time_sec <= AUTOMATION_POINT_EPS_SEC => {
+                *last = *point;
+            }
+            _ => kept.push(*point),
+        }
+    }
+    *points = kept;
+}
+
+/// A sanitized copy of `points` (see
+/// [`sanitize_automation_points`]), for the pure sampler, which
+/// must not mutate its input. Lanes are small, so the copy is
+/// cheap relative to per-frame rendering.
+fn sanitized_automation_points(points: &[AutomationPoint]) -> Vec<AutomationPoint> {
+    let mut copy = points.to_vec();
+    sanitize_automation_points(&mut copy);
+    copy
+}
+
+/// Sample a mixer automation lane at `time_sec`: linear
+/// interpolation between neighbouring points, the first/last
+/// point's value held outside the lane's time range (ends
+/// clamped), and `0.0` dB (the rest offset) for an empty lane.
+///
+/// Pure and non-mutating: the input slice may be dirty
+/// (unsorted, invalid or out-of-range points) — it is sanitized
+/// on a copy exactly as in [`sanitize_automation_points`]
+/// (non-finite/negative times and non-finite values dropped,
+/// finite values clamped to `-60..=12`, sorted, points within
+/// [`AUTOMATION_POINT_EPS_SEC`] collapsed keeping the last),
+/// so unsorted input samples the same as sorted input and the
+/// caller's slice is never rewritten. The query time is likewise
+/// sanitized: a non-finite `time_sec` reads the rest value
+/// (`0.0` dB) and a finite negative time clamps to the timeline
+/// start (`0.0` s, i.e. the first point's held value). The
+/// result is always finite and within `-60..=12`.
+pub fn sample_automation(points: &[AutomationPoint], time_sec: f64) -> f32 {
+    if !time_sec.is_finite() {
+        return 0.0;
+    }
+    let time_sec = time_sec.max(0.0);
+    let points = sanitized_automation_points(points);
+    let first = match points.first() {
+        Some(first) => first,
+        None => return 0.0,
+    };
+    if time_sec <= first.time_sec {
+        return clamp_gain_db(first.value_db);
+    }
+    let last = points.last().expect("non-empty checked above");
+    if time_sec >= last.time_sec {
+        return clamp_gain_db(last.value_db);
+    }
+    // First point at or after the query; the guards above put it
+    // in `1..points.len()`, so `upper - 1` is the previous point.
+    let upper = points.partition_point(|point| point.time_sec < time_sec);
+    let after = &points[upper];
+    let before = &points[upper - 1];
+    if time_sec == after.time_sec {
+        return clamp_gain_db(after.value_db);
+    }
+    let span = after.time_sec - before.time_sec;
+    if span <= 0.0 {
+        // Unreachable for sanitized points (strictly increasing),
+        // kept so a future dedupe change cannot divide by zero.
+        return clamp_gain_db(after.value_db);
+    }
+    let progress = (time_sec - before.time_sec) / span;
+    let value = f64::from(before.value_db)
+        + (f64::from(after.value_db) - f64::from(before.value_db)) * progress;
+    clamp_gain_db(value as f32)
+}
+
+/// Insert `point` into a lane, keeping it sorted by time, and
+/// return whether the point was accepted.
+///
+/// Rejected (`false`, lane left completely untouched — not even
+/// sanitized) when `point.time_sec` is non-finite or negative,
+/// or `point.value_db` is non-finite. An accepted point's value
+/// is clamped via [`clamp_gain_db`] and a `-0.0` time normalized
+/// to `0.0`. Any existing point within
+/// [`AUTOMATION_POINT_EPS_SEC`] of the new time is replaced by it
+/// (all such points are removed first, so the result again has
+/// no two points within the epsilon). Before inserting, the
+/// existing lane is sanitized in place (see
+/// [`sanitize_automation_points`]), so on a `true` return the
+/// lane is well-formed: sorted, finite, clamped, and epsilon-
+/// separated — handy for cleaning up a hand-built dirty lane by
+/// adding to it.
+pub fn add_automation_point(points: &mut Vec<AutomationPoint>, point: AutomationPoint) -> bool {
+    if !point.time_sec.is_finite() || point.time_sec < 0.0 || !point.value_db.is_finite() {
+        return false;
+    }
+    let point = AutomationPoint {
+        time_sec: if point.time_sec == 0.0 {
+            0.0
+        } else {
+            point.time_sec
+        },
+        value_db: clamp_gain_db(point.value_db),
+    };
+    sanitize_automation_points(points);
+    points.retain(|existing| (existing.time_sec - point.time_sec).abs() > AUTOMATION_POINT_EPS_SEC);
+    let index = points.partition_point(|existing| existing.time_sec < point.time_sec);
+    points.insert(index, point);
+    true
+}
+
+/// Remove the point nearest `time_sec` from a lane, if it is
+/// within [`AUTOMATION_POINT_EPS_SEC`], and return whether a
+/// point was removed.
+///
+/// The lane is sanitized in place first (see
+/// [`sanitize_automation_points`]), so a dirty (unsorted /
+/// invalid) lane is cleaned up even on a miss, and the nearest
+/// search runs over sorted times. Ties resolve to the later
+/// point. A non-finite `time_sec` query is rejected (`false`,
+/// lane untouched — validation happens before sanitizing); a
+/// finite negative query clamps to `0.0` s, matching
+/// [`sample_automation`]. On a miss (`false` after the sanitize)
+/// no point is removed.
+pub fn remove_automation_point(points: &mut Vec<AutomationPoint>, time_sec: f64) -> bool {
+    if !time_sec.is_finite() {
+        return false;
+    }
+    let time_sec = time_sec.max(0.0);
+    sanitize_automation_points(points);
+    let nearest = points
+        .iter()
+        .enumerate()
+        .min_by(|left, right| {
+            (left.1.time_sec - time_sec)
+                .abs()
+                .total_cmp(&(right.1.time_sec - time_sec).abs())
+        });
+    match nearest {
+        Some((index, point)) if (point.time_sec - time_sec).abs() <= AUTOMATION_POINT_EPS_SEC => {
+            points.remove(index);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Effective fader gain in dB at `time_sec`: the base fader gain
+/// plus the lane's sampled offset ([`sample_automation`]),
+/// clamped to `-60..=12` via [`clamp_gain_db`].
+///
+/// Both inputs are sanitized on the fly: `base_db` via
+/// [`clamp_gain_db`] (non-finite -> `0.0`), the lane via the
+/// sampler's copy-sanitize, and the sum is clamped again — so
+/// e.g. `effective_gain_db_at(12.0, &[(0 s, +12 dB)], 0.0)` is
+/// `12.0`, not `24.0`, and the result is always finite. An empty
+/// lane (or a non-finite query time) reduces to the clamped base
+/// gain. This is the *offset* semantics of the mixer lanes; the
+/// project model's volume lane instead *replaces* the fader with
+/// an absolute linear gain (see the module docs).
+pub fn effective_gain_db_at(base_db: f32, automation: &[AutomationPoint], time_sec: f64) -> f32 {
+    clamp_gain_db(clamp_gain_db(base_db) + sample_automation(automation, time_sec))
+}
+
 /// Whole-mixer state: one [`TrackMixerState`] per track plus the
 /// master (mix-bus) gain applied after every track.
 #[derive(Clone, Debug, PartialEq)]
@@ -524,6 +821,23 @@ pub struct MixerState {
     /// [`MixerState::sanitize`] preserves it (a `bool` needs no
     /// clamping); [`MixerState::reset`] restores it to `true`.
     pub master_limiter_enabled: bool,
+    /// Per-row gain automation lanes (MIGRATION 3.4.12), each keyed
+    /// by [`TrackAutomation::track_index`] = mixer row index
+    /// (audio-only order, parallel in intent to `tracks` — *not* a
+    /// project-model track index; see [`TrackAutomation`]).
+    ///
+    /// Starts empty in every constructor; entries are created on
+    /// demand by [`MixerState::automation_for_mut`] and read via
+    /// [`MixerState::automation_for`] (a missing row / entry reads
+    /// as an empty lane, i.e. rest `0` dB). If duplicate entries
+    /// for one row are hand-built, the *first* entry wins in both
+    /// accessors. [`MixerState::sanitize`] sanitizes each lane's
+    /// points in place. State-only for now: no constructor reads
+    /// `model::Track::automation` into this vec and no write-back
+    /// path reads it (see the module docs for the mapping gap —
+    /// model volume lanes are absolute linear gains replacing the
+    /// fader, these are dB offsets added to it).
+    pub automation: Vec<TrackAutomation>,
 }
 
 impl Default for MixerState {
@@ -537,6 +851,7 @@ impl Default for MixerState {
             track_names: Vec::new(),
             master_gain_db: 0.0,
             master_limiter_enabled: true,
+            automation: Vec::new(),
         }
     }
 }
@@ -556,6 +871,7 @@ impl MixerState {
             track_names,
             master_gain_db: 0.0,
             master_limiter_enabled: true,
+            automation: Vec::new(),
         };
         state.sanitize();
         state
@@ -564,10 +880,17 @@ impl MixerState {
     /// Clamp every track gain and the master gain into `-60..=12` in
     /// place (non-finite -> `0.0`); mute/solo toggles and
     /// `master_limiter_enabled` are untouched (a `bool` needs no
-    /// clamping, so either value is preserved exactly).
+    /// clamping, so either value is preserved exactly). Automation
+    /// lanes are likewise sanitized in place (see
+    /// [`TrackAutomation::sanitize`]): invalid points dropped,
+    /// values clamped, times sorted — lane entries themselves
+    /// (including empty lanes) are preserved.
     pub fn sanitize(&mut self) {
         for track in &mut self.tracks {
             track.sanitize();
+        }
+        for lane in &mut self.automation {
+            lane.sanitize();
         }
         self.master_gain_db = clamp_gain_db(self.master_gain_db);
     }
@@ -864,6 +1187,66 @@ impl TrackMixerBinding {
 /// here.
 fn is_audio_model_track(track: &model::Track) -> bool {
     track.track_type == model::TrackType::Audio
+}
+
+/// Whether any track counts as soloed for the metadata-only
+/// audibility rule (see [`track_audible_metadata`]): any *non-hidden*
+/// track with `solo` set.
+///
+/// A muted-but-soloed track still counts (it is what silences the
+/// others), matching the web engine and the `audio_mixdown`
+/// extractor; a hidden solo track neither plays nor suppresses
+/// others, and `solo_safe` alone never counts as a solo. This is a
+/// display approximation of the extractor's `any_solo`: it cannot
+/// apply the extractor's extra "at least one audio-capable clip"
+/// condition (that needs the media library), so a soloed track with
+/// no audio-capable clip counts here but not in the mixdown. Pure.
+pub fn any_solo_active(tracks: &[model::Track]) -> bool {
+    tracks.iter().any(|track| !track.hidden && track.solo)
+}
+
+/// Metadata-only web-rule audibility of `tracks[index]` — the
+/// display mirror of the rule the `audio_mixdown` extractor applies
+/// in full:
+///
+/// ```text
+/// audible = !hidden && !muted && (!any_solo || solo || solo_safe == Some(true))
+/// ```
+///
+/// where `any_solo` is [`any_solo_active`] over the whole slice and
+/// `index` is into the original (unfiltered) track slice, not a
+/// mixer row. Only an explicit `solo_safe == Some(true)` exempts a
+/// track from another track's solo: `None` (absent, e.g. older
+/// projects) and `Some(false)` both read as off, matching the web
+/// `soloSafe === true` check. Mute and hidden always win, including
+/// over solo and solo-safe.
+///
+/// Display approximation: unlike the extractor (see
+/// `audio_mixdown::mixdown_clips_from_project_with_skipped`), which
+/// additionally requires a soloed track to hold at least one
+/// audio-capable clip before it suppresses others, this helper has
+/// no media library and so counts any non-hidden soloed track of
+/// any type. Use it for panel/display state, not for deciding what
+/// the mixdown renders. An out-of-bounds `index` is inaudible
+/// (`false`), never a panic. Pure.
+pub fn track_audible_metadata(tracks: &[model::Track], index: usize) -> bool {
+    match tracks.get(index) {
+        Some(track) => {
+            !track.hidden
+                && !track.muted
+                && (!any_solo_active(tracks) || track.solo || track.solo_safe == Some(true))
+        }
+        None => false,
+    }
+}
+
+/// Web-rule audibility of `tracks[index]` under the track's own
+/// name; exactly [`track_audible_metadata`] (see it for the rule
+/// and its documented divergence from the `audio_mixdown`
+/// extractor's audio-capable-clip condition). Kept as the short
+/// name for display callers. Pure; out-of-bounds `index` -> `false`.
+pub fn track_audible(tracks: &[model::Track], index: usize) -> bool {
+    track_audible_metadata(tracks, index)
 }
 
 /// Linear rack volume -> fader dB, sanitized.
@@ -1188,9 +1571,12 @@ pub fn render_track_mixer_row(ui: &mut Ui, label: &str, track: &mut TrackMixerSt
 /// trimmed stored name when present and non-blank, else the
 /// auto-label `Track 1`, `Track 2`, … — so a shorter/longer
 /// `track_names` vec (see the field docs) renders safely, and the
-/// stored names themselves are never rewritten. An empty mixer
-/// shows a `No audio tracks` placeholder row but still renders the
-/// master slider and limiter checkbox.
+/// stored names themselves are never rewritten. A row that is
+/// inaudible under the panel mute/solo rule (muted, or silenced by
+/// another row's solo — see [`TrackMixerState::is_audible`]) gets a
+/// ` (muted)` suffix on its label. An empty mixer shows a
+/// `No audio tracks` placeholder row but still renders the master
+/// slider and limiter checkbox.
 ///
 /// Mutates `state` in place (state only, no side effects); all gains
 /// and track pans are sanitized before and after the widgets run.

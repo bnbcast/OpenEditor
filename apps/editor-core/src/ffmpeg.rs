@@ -41,6 +41,11 @@
 //! plus the pure §4.3 budget helpers ([`scaled_timeout`],
 //! [`runner_timeout_override_with`], [`effective_timeout`]).
 //!
+//! [`ffmpeg_version`] / [`parse_ffmpeg_version_line`] (T1715) are
+//! the diagnostics helpers for `ffmpeg -hide_banner -version`: a
+//! bounded (10 s) timed runner over [`run_command_timed`] returning
+//! the parsed version token, plus its pure first-line parser.
+//!
 //! Pure text/env-getter logic here, plus the `-filters` runners and
 //! the timed spawn helper: no I/O beyond the caller's injected env
 //! getter ([`find_program_from_env`] wraps `std::env::var`), the
@@ -697,27 +702,68 @@ const STDERR_CAPTURE_KEEP_BYTES: usize = 64 * 1024;
 /// `TEMP_COUNTER` pattern).
 static TIMED_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Create a new temp file exclusively (`create_new` -- never
+/// following a planted symlink/hardlink, never truncating stale
+/// residue), retrying with the next candidate path from `path_fn`
+/// on `AlreadyExists`, up to 16 attempts
+/// (TIMED-TEMP-CLEANUP-AUDIT P-1/L-2). `path_fn` is called once per
+/// attempt, so a caller's counter `fetch_add` inside it keeps
+/// incrementing across retries. On ultimate failure the last
+/// attempted path and its io error are returned so callers format
+/// their existing temp-create error string unchanged.
+pub(crate) fn create_unique_temp<F>(
+    mut path_fn: F,
+) -> Result<(PathBuf, std::fs::File), (PathBuf, std::io::Error)>
+where
+    F: FnMut() -> PathBuf,
+{
+    let mut last_collision: Option<(PathBuf, std::io::Error)> = None;
+    for _ in 0..16 {
+        let path = path_fn();
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_collision = Some((path, e));
+            }
+            Err(e) => return Err((path, e)),
+        }
+    }
+    // Unreachable in practice (the loop's last iteration either
+    // returns or records a collision); the fallback only satisfies
+    // the return type without panicking.
+    Err(last_collision.unwrap_or_else(|| {
+        (
+            path_fn(),
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "timed temp file: name space exhausted",
+            ),
+        )
+    }))
+}
+
 /// `temp_dir()` joined with `openreel-timed-{pid}-{counter}-{suffix}`
-/// for one `TempFile` channel (§4.2.6).
+/// for one `TempFile` channel (§4.2.6), created exclusively with
+/// counter retry ([`create_unique_temp`]).
 fn timed_temp_file(suffix: &str) -> Result<(PathBuf, std::fs::File), TimedRunError> {
-    let counter = TIMED_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!(
-        "openreel-timed-{}-{}-{suffix}",
-        std::process::id(),
-        counter
-    ));
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(&path)
-        .map_err(|e| {
-            TimedRunError::WaitFailed(format!(
-                "failed to create timed temp file {}: {e}",
-                path.display()
-            ))
-        })?;
-    Ok((path, file))
+    create_unique_temp(|| {
+        let counter = TIMED_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "openreel-timed-{}-{}-{suffix}",
+            std::process::id(),
+            counter
+        ))
+    })
+    .map_err(|(path, e)| {
+        TimedRunError::WaitFailed(format!(
+            "failed to create timed temp file {}: {e}",
+            path.display()
+        ))
+    })
 }
 
 fn remove_timed_temp(path: &Path) {
@@ -1088,6 +1134,92 @@ pub fn filter_available_with_timeout(
     timeout: Duration,
 ) -> Result<bool, String> {
     Ok(has_filter(&probe_filter_names_with_timeout(ffmpeg, timeout)?, name))
+}
+
+/// Parse the version token from one `ffmpeg -version` output line
+/// (T1715): the pure parser behind the [`ffmpeg_version`]
+/// diagnostics helper.
+///
+/// Real output's first line is
+/// `"ffmpeg version 6.1.1-essentials_build-www.gyan.dev Copyright
+/// (c) 2000-2023 the FFmpeg developers"`: the token after `version`
+/// (`"6.1.1-essentials_build-www.gyan.dev"`) is returned verbatim.
+/// The line must start with the tokens `ffmpeg` then `version`
+/// (leading/trailing whitespace is irrelevant -- fields are split
+/// on `split_whitespace()`), and a third token must follow; anything
+/// else -- empty/whitespace-only lines, `"ffmpeg"`, `"ffmpeg
+/// version"` with no token after it, a missing `ffmpeg`/`version`
+/// token, or unrelated junk -- yields `None`.
+pub fn parse_ffmpeg_version_line(line: &str) -> Option<String> {
+    let mut fields = line.split_whitespace();
+    if fields.next()? != "ffmpeg" {
+        return None;
+    }
+    if fields.next()? != "version" {
+        return None;
+    }
+    fields.next().map(|token| token.to_string())
+}
+
+/// Run `ffmpeg -hide_banner -version` and return the parsed version
+/// token (T1715): the diagnostics counterpart of
+/// [`probe_filter_names_with_timeout`], for reporting which ffmpeg
+/// build is in use.
+///
+/// `program` is checked with `program.exists()` before spawning, so
+/// a missing binary deterministically yields
+/// `Err("ffmpeg not found: {path}")` (the runner convention; a bare
+/// `"ffmpeg"` resolved only via `PATH` therefore fails this check).
+/// The child runs on [`run_command_timed`] with a fixed 10 s budget
+/// and both channels captured (stdout carries the version line); a
+/// timeout yields
+/// `Err("ffmpeg -version timed out after {timeout:?}: {path}")` and
+/// a spawn/wait failure maps to
+/// `Err("failed to run ffmpeg at {path}: {e}")`, mirroring
+/// [`probe_filter_names_with_timeout`]. A nonzero exit maps like
+/// that runner's, carrying the last 500 bytes of stderr via
+/// [`stderr_tail`]; a successful exit whose first stdout line does
+/// not parse via [`parse_ffmpeg_version_line`] yields a
+/// `could not parse ffmpeg version ...` error naming the line. No
+/// path through this function panics.
+pub fn ffmpeg_version(program: &Path) -> Result<String, String> {
+    if !program.exists() {
+        return Err(format!("ffmpeg not found: {}", program.display()));
+    }
+    let timeout = Duration::from_secs(10);
+    let args: Vec<OsString> = vec![
+        OsString::from("-hide_banner"),
+        OsString::from("-version"),
+    ];
+    let opts = TimedRunOpts::new(timeout)
+        .with_sinks(CaptureSink::Capture, CaptureSink::Capture);
+    let output = run_command_timed(program.as_os_str(), &args, &opts).map_err(|e| match e {
+        TimedRunError::Timeout(d) => {
+            format!("ffmpeg -version timed out after {d:?}: {}", program.display())
+        }
+        TimedRunError::SpawnFailed(msg) | TimedRunError::WaitFailed(msg) => {
+            format!("failed to run ffmpeg at {}: {msg}", program.display())
+        }
+        // Unreachable: no cancel flag is ever passed here.
+        TimedRunError::Cancelled => "ffmpeg -version cancelled".to_string(),
+    })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr_tail).into_owned();
+        let tail = stderr_tail(&stderr, 500);
+        return Err(if tail.is_empty() {
+            format!("ffmpeg -version failed with {}", output.status)
+        } else {
+            format!("ffmpeg -version failed with {}: {tail}", output.status)
+        });
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let first_line = stdout.lines().next().unwrap_or("");
+    parse_ffmpeg_version_line(first_line).ok_or_else(|| {
+        format!(
+            "could not parse ffmpeg version from {}: {first_line:?}",
+            program.display()
+        )
+    })
 }
 
 #[cfg(test)]
@@ -1896,6 +2028,74 @@ mod tests {
     }
 
     #[test]
+    fn create_unique_temp_retries_past_collisions_and_caps_attempts() {
+        // TIMED-TEMP-CLEANUP-AUDIT P-1/L-2: exclusive create must
+        // skip pre-planted/colliding names (never truncate them),
+        // calling the path generator once per attempt, and must
+        // give up with the last path + `AlreadyExists` after 16
+        // attempts. The injected generator (instead of the global
+        // `TIMED_TEMP_COUNTER`) makes the candidate sequence
+        // deterministic.
+        let counter = TIMED_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "openreel-timed-retry-test-{}-{counter}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in 0..2 {
+            std::fs::write(dir.join(format!("candidate-{n}")), b"planted").unwrap();
+        }
+        std::fs::write(dir.join("candidate-blocked"), b"planted").unwrap();
+
+        // Retry case: candidates 0 and 1 collide, candidate 2 is free.
+        let attempts = std::cell::Cell::new(0usize);
+        let created = {
+            let mut next = 0usize;
+            match create_unique_temp(|| {
+                let path = dir.join(format!("candidate-{next}"));
+                next += 1;
+                attempts.set(attempts.get() + 1);
+                path
+            }) {
+                Ok((path, file)) => {
+                    drop(file);
+                    Some(path)
+                }
+                Err(_) => None,
+            }
+        };
+        let created_len = created
+            .as_ref()
+            .and_then(|path| std::fs::read(path).ok())
+            .map(|bytes| bytes.len());
+        let planted: Vec<Vec<u8>> = (0..2)
+            .map(|n| std::fs::read(dir.join(format!("candidate-{n}"))).unwrap_or_default())
+            .collect();
+        let retry_attempts = attempts.get();
+
+        // Exhaustion case: the generator always yields the planted path.
+        let blocked_attempts = std::cell::Cell::new(0usize);
+        let exhausted = create_unique_temp(|| {
+            blocked_attempts.set(blocked_attempts.get() + 1);
+            dir.join("candidate-blocked")
+        })
+        .err();
+        let exhausted_attempts = blocked_attempts.get();
+
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(retry_attempts, 3);
+        assert_eq!(created, Some(dir.join("candidate-2")));
+        assert_eq!(created_len, Some(0));
+        assert_eq!(planted, vec![b"planted".to_vec(), b"planted".to_vec()]);
+        assert_eq!(exhausted_attempts, 16);
+        let (exhausted_path, exhausted_err) =
+            exhausted.expect("always-colliding generator must exhaust");
+        assert_eq!(exhausted_path, dir.join("candidate-blocked"));
+        assert_eq!(exhausted_err.kind(), std::io::ErrorKind::AlreadyExists);
+    }
+
+    #[test]
     fn timed_run_pre_spawn_and_spawn_errors_leave_no_tempfiles() {
         // §4.2.1/§4.2.6: temp files are created only after the
         // pre-spawn cancel/zero-timeout checks (so neither of those
@@ -2444,6 +2644,106 @@ mod tests {
                 );
             }
             Err(e) => assert!(e.contains("failed"), "error was: {e}"),
+        }
+    }
+
+    #[test]
+    fn parse_ffmpeg_version_line_table() {
+        // Real CI line (gyan essentials build): the token after
+        // `version` is returned verbatim, suffix included.
+        assert_eq!(
+            parse_ffmpeg_version_line(
+                "ffmpeg version 6.1.1-essentials_build-www.gyan.dev \
+                 Copyright (c) 2000-2023 the FFmpeg developers"
+            ),
+            Some("6.1.1-essentials_build-www.gyan.dev".to_string())
+        );
+        assert_eq!(
+            parse_ffmpeg_version_line(
+                "ffmpeg version 7.0.1-static https://johnvansickle.com/ffmpeg/ \
+                 Copyright (c) 2000-2024 the FFmpeg developers"
+            ),
+            Some("7.0.1-static".to_string())
+        );
+        // The version token need not be followed by anything, and
+        // surrounding / separating whitespace is irrelevant.
+        assert_eq!(
+            parse_ffmpeg_version_line("ffmpeg version 4.4.2"),
+            Some("4.4.2".to_string())
+        );
+        assert_eq!(
+            parse_ffmpeg_version_line("  ffmpeg version 5.1.2  "),
+            Some("5.1.2".to_string())
+        );
+        assert_eq!(
+            parse_ffmpeg_version_line("ffmpeg\tversion\t6.0"),
+            Some("6.0".to_string())
+        );
+        // Malformed / junk / missing-token lines yield None.
+        for junk in [
+            "",
+            "   ",
+            "ffmpeg",
+            "ffmpeg version",
+            "ffmpeg version   ",
+            "ffmpeg 6.1.1",
+            "version 6.1.1",
+            "ffprobe version 6.1.1",
+            "hello world",
+            "6.1.1",
+        ] {
+            assert_eq!(parse_ffmpeg_version_line(junk), None, "line={junk:?}");
+        }
+    }
+
+    #[test]
+    fn ffmpeg_version_missing_program_is_not_found() {
+        // Exists-check precedence (mirrors the other runners):
+        // a missing binary reports not-found without spawning.
+        let missing = std::path::Path::new("definitely-missing-ffmpeg-t1715");
+        assert_eq!(
+            ffmpeg_version(missing),
+            Err(format!("ffmpeg not found: {}", missing.display()))
+        );
+    }
+
+    #[test]
+    fn ffmpeg_version_directory_spawn_fails() {
+        // "." exists, so it passes the pre-check and reaches spawn,
+        // which fails like the timed `-filters` runner's.
+        let err = ffmpeg_version(std::path::Path::new("."))
+            .expect_err("directory ffmpeg must fail to spawn");
+        assert!(
+            err.contains("failed to run ffmpeg at ."),
+            "error was: {err}"
+        );
+        assert!(!err.contains("timed out"), "error was: {err}");
+        assert!(!err.contains("not found"), "error was: {err}");
+    }
+
+    #[test]
+    fn ffmpeg_version_bounded_when_ffmpeg_located() {
+        // Bounded host-dependent success path (the parser itself is
+        // pinned by the table above): when no ffmpeg file can be
+        // located on this host there is nothing to assert -- the
+        // missing-binary shape is covered deterministically above.
+        // When one is located, `-version` must yield a single
+        // whitespace-free version token.
+        let Some(ffmpeg) = located_ffmpeg() else {
+            return;
+        };
+        match ffmpeg_version(&ffmpeg) {
+            Ok(version) => {
+                assert!(!version.is_empty(), "version token must not be empty");
+                assert!(
+                    version.chars().all(|c| !c.is_whitespace()),
+                    "version token must be one token: {version:?}"
+                );
+            }
+            Err(e) => assert!(
+                e.contains("failed") || e.contains("timed out") || e.contains("could not parse"),
+                "error was: {e}"
+            ),
         }
     }
 

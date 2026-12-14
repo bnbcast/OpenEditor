@@ -101,15 +101,22 @@ async function waitForPoster(page: Page, ariaLabel: string, atTime?: number, def
   // imported LUT, a click that leaves the pointer on a card), which is common on a slow runner where playback
   // starts before the read. Park the pointer and only accept a resting poster.
   await page.mouse.move(5, 5);
+  // Fallback projects drain the idle-gated, one-at-a-time poster queue through a software/Canvas2D path, so on a
+  // loaded CI runner the renders queued ahead of this card can outlast the gpu budget (run 49288583441 shard 3:
+  // 45 s exceeded here while the same wait passed in the sister projects). Only the allowance grows, not the bar.
+  const timeout = test.info().project.name.includes("fallback") ? 90_000 : 45_000;
   await expect
     .poll(
       async () => {
+        // Keep the card in view on every poll: its poster is only requested while it intersects the viewport,
+        // and scrolling out aborts that request, leaving the card stuck in "loading" (as the polls below note).
+        await canvas.scrollIntoViewIfNeeded();
         const read = await readCard(page, ariaLabel);
         if (read.state !== "poster") return false;
         if (defEndsWith !== undefined && !read.def?.endsWith(defEndsWith)) return false;
         return atTime === undefined || (read.time !== undefined && Math.abs(read.time - atTime) < 0.15);
       },
-      { timeout: 45_000, message: `poster for ${ariaLabel}${atTime === undefined ? "" : ` at ${atTime}s`}` },
+      { timeout, message: `poster for ${ariaLabel}${atTime === undefined ? "" : ` at ${atTime}s`}` },
     )
     .toBe(true);
   return readCard(page, ariaLabel);

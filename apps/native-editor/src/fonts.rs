@@ -28,6 +28,17 @@
 //!      locations (`opentype/noto`, `noto-cjk`, `truetype/noto`), then
 //!      `NotoSerifCJK-Regular.ttc`, then WenQuanYi Micro Hei/Zen Hei.
 //!    - Other platforms: no guesses (the env override still applies).
+//! 3. User-installed fonts from [`user_fonts_dir`] (see
+//!    [`user_font_paths`]): `.ttf`/`.otf`/`.ttc` files there, sorted
+//!    by path. They rank *after* the system CJK guesses — system fonts
+//!    win, because only one font is ever loaded (see Loading) and the
+//!    system guesses are known CJK coverage whereas an installed file
+//!    may cover no CJK at all — with one exception: on Windows they
+//!    rank ahead of the final `seguiemj.ttf` emoji-only last resort,
+//!    which has no CJK glyphs to protect. On other platforms they are
+//!    simply appended after the system guesses. Duplicates (against
+//!    the override, the system guesses, or each other) collapse to
+//!    their first occurrence.
 //!
 //! # Loading
 //!
@@ -79,16 +90,47 @@
 //! registration time (success for non-empty bytes, failure for empty
 //! bytes), which is the registration point of the async path.
 //!
-//! Async note (T934): the read half ([`load_font_bytes_from_candidates`]
-//! / [`spawn_font_loader`]) records nothing — neither when the
-//! background read starts nor per candidate read. Recording happens
-//! at registration time, exactly once per logical attempt: by
-//! [`register_font`] once bytes are handed to `Context::set_fonts`
-//! (or rejected as empty), and by [`try_load_fonts`] for its
-//! no-candidate failure outcome. An async arrival with no font at
-//! all (`None` / disconnected channel) performs no registration and
-//! is not recorded by these helpers; recording that outcome is left
-//! to the consumer wiring it.
+//! Async note (T934/T1651): the read half
+//! ([`load_font_bytes_from_candidates`] / [`spawn_font_loader`])
+//! records nothing — neither when the background read starts nor per
+//! candidate read. Recording happens at registration time, exactly
+//! once per logical attempt: by [`register_font`] once bytes are
+//! handed to `Context::set_fonts` (or rejected as empty), and by
+//! [`try_load_fonts`] for its no-candidate failure outcome. An async
+//! arrival with no font at all (`None` / disconnected channel)
+//! performs no registration; the consumer wiring it records that
+//! outcome via [`record_font_load_failed`], which snapshots exactly
+//! the same failure status as [`try_load_fonts`]' no-candidate path.
+//!
+//! # Install / user fonts (MIGRATION 3.17.5, partial)
+//!
+//! [`install_font_file`] copies a user-supplied `.ttf`/`.otf`/`.ttc`
+//! file (extension checked case-insensitively, source must be a
+//! regular file of at most [`MAX_INSTALLED_FONT_BYTES`] bytes) into
+//! the per-user fonts directory ([`user_fonts_dir`]: Windows
+//! `%LOCALAPPDATA%\Microsoft\Windows\Fonts`, macOS `~/Library/Fonts`,
+//! Linux/other `$XDG_DATA_HOME/fonts` or `~/.local/share/fonts`;
+//! resolved with `std::env` only). If a file with the same name is
+//! already installed the install fails with `already installed: …` —
+//! it never overwrites and never invents a suffixed name, so an
+//! existing install cannot be silently replaced. No font parsing or
+//! content validation happens (fake/non-font bytes install fine and
+//! would only fail later, at load), and installing touches no
+//! [`egui::Context`]: a caller that wants the new font active must
+//! re-run the load path ([`try_load_fonts`] /
+//! [`load_font_bytes_from_candidates`] + [`register_font`]). There is
+//! no filesystem watcher yet (the "watch" half of 3.17.5 is future
+//! work), so a running editor does not notice installs on its own.
+//!
+//! Installed files are picked up automatically by the listing/loading
+//! surface — [`candidate_font_paths`] (hence
+//! [`available_system_fonts`], [`describe_font_candidates`],
+//! [`first_available_font`], and the loaders built on the candidate
+//! list) includes them via [`user_font_paths`] in the priority
+//! described above. (No `enumerate_fonts` exists in this module; the
+//! candidate-based listing above is the enumeration surface.)
+//! [`is_installed_font`] is a lexical namesake check, documented on
+//! the function.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
@@ -137,23 +179,60 @@ const SYSTEM_FONT_PATHS: &[&str] = &[
 #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 const SYSTEM_FONT_PATHS: &[&str] = &[];
 
+/// Font-file extensions [`install_font_file`] accepts and
+/// [`user_font_paths`] lists, matched case-insensitively.
+const INSTALLABLE_FONT_EXTENSIONS: &[&str] = &["ttf", "otf", "ttc"];
+
+/// Maximum size, in bytes, of a font file [`install_font_file`]
+/// will install (64 MiB). Larger sources are rejected by name in
+/// the error (see [`install_font_file_into`]).
+pub const MAX_INSTALLED_FONT_BYTES: u64 = 64 * 1024 * 1024;
+
+/// File name (compared case-insensitively) of the compiled-in
+/// emoji-only Windows last resort (see `SYSTEM_FONT_PATHS` on
+/// Windows). User-installed fonts rank ahead of this one entry —
+/// and only this entry — because it supplies no CJK glyphs.
+const LAST_RESORT_FONT_NAME: &str = "seguiemj.ttf";
+
 /// Font files tried, in order: `$OPENREEL_FONT_PATH` first (when set and
-/// non-blank), then the platform guesses from `SYSTEM_FONT_PATHS`.
-/// Duplicates are removed, keeping the first occurrence.
+/// non-blank), then the platform guesses from `SYSTEM_FONT_PATHS`, then
+/// the user-installed fonts from [`user_font_paths`] — except that the
+/// Windows emoji-only last resort (`seguiemj.ttf`, when it is the final
+/// system guess) stays behind the user-installed fonts. See the module
+/// docs ("Candidate order") for the rationale. Duplicates are removed,
+/// keeping the first occurrence.
 pub fn candidate_font_paths() -> Vec<PathBuf> {
-    candidate_font_paths_with(
+    candidate_font_paths_with_user(
         std::env::var(FONT_PATH_ENV).ok().as_deref(),
         &system_font_paths(),
+        &user_font_paths(),
     )
 }
 
 /// Pure core of [`candidate_font_paths`] over already-read inputs, so
 /// the ordering rules are testable without mutating process
 /// environment: a non-blank override comes first (deduplicated against
-/// the system guesses), followed by `system_paths` in order.
+/// the system guesses), followed by `system_paths` in order. This is
+/// [`candidate_font_paths_with_user`] with no user-installed fonts,
+/// kept as the original two-input core.
 fn candidate_font_paths_with(
     override_path: Option<&str>,
     system_paths: &[PathBuf],
+) -> Vec<PathBuf> {
+    candidate_font_paths_with_user(override_path, system_paths, &[])
+}
+
+/// Pure core of [`candidate_font_paths`] including user-installed
+/// fonts: non-blank override first, then `system_paths` in order, then
+/// `user_paths` in order — unless the final system entry is the
+/// emoji-only last resort ([`LAST_RESORT_FONT_NAME`]), in which case
+/// `user_paths` are inserted just *before* it (still after every
+/// system CJK guess). Duplicates collapse to their first occurrence
+/// across all three groups.
+fn candidate_font_paths_with_user(
+    override_path: Option<&str>,
+    system_paths: &[PathBuf],
+    user_paths: &[PathBuf],
 ) -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = Vec::new();
     let mut push = |path: PathBuf| {
@@ -165,10 +244,36 @@ fn candidate_font_paths_with(
     if let Some(override_path) = override_path.map(str::trim).filter(|v| !v.is_empty()) {
         push(PathBuf::from(override_path));
     }
-    for path in system_paths {
+    let (main_paths, last_resort_paths) = split_last_resort(system_paths);
+    for path in main_paths {
+        push(path.clone());
+    }
+    for path in user_paths {
+        push(path.clone());
+    }
+    for path in last_resort_paths {
         push(path.clone());
     }
     paths
+}
+
+/// Split off a trailing emoji-only last-resort entry
+/// ([`LAST_RESORT_FONT_NAME`], case-insensitive file-name match) from
+/// the system guesses, returning `(main, last_resort)`. Any other
+/// list — including an empty one — yields `(all, empty)`.
+fn split_last_resort(system_paths: &[PathBuf]) -> (&[PathBuf], &[PathBuf]) {
+    match system_paths.last() {
+        Some(last)
+            if last
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case(LAST_RESORT_FONT_NAME)) =>
+        {
+            let (main, last_resort) = system_paths.split_at(system_paths.len() - 1);
+            (main, last_resort)
+        }
+        _ => (system_paths, &[]),
+    }
 }
 
 /// The compiled-for-this-OS guesses, without the env override.
@@ -177,6 +282,258 @@ fn system_font_paths() -> Vec<PathBuf> {
         .iter()
         .map(|path| PathBuf::from(*path))
         .collect()
+}
+
+/// `std::env` value `name` as a path, treating unset, empty, and
+/// whitespace-only values as absent. Non-UTF-8 values are kept as-is.
+fn env_path(name: &str) -> Option<PathBuf> {
+    let value = std::env::var_os(name)?;
+    let path = PathBuf::from(value);
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    if let Some(text) = path.to_str() {
+        if text.trim().is_empty() {
+            return None;
+        }
+    }
+    Some(path)
+}
+
+/// Home directory from the environment only: `USERPROFILE` then
+/// `HOME` on Windows, `HOME` then `USERPROFILE` elsewhere. `None`
+/// when neither is set and non-blank.
+fn home_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        env_path("USERPROFILE").or_else(|| env_path("HOME"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        env_path("HOME").or_else(|| env_path("USERPROFILE"))
+    }
+}
+
+/// Per-user fonts directory fonts installed by [`install_font_file`]
+/// live in (and [`user_font_paths`] lists):
+///
+/// - Windows: `%LOCALAPPDATA%\Microsoft\Windows\Fonts`, falling back
+///   to `<home>\AppData\Local\Microsoft\Windows\Fonts` when
+///   `LOCALAPPDATA` is unset/blank.
+/// - macOS: `~/Library/Fonts`.
+/// - Linux and other platforms: `$XDG_DATA_HOME/fonts` when
+///   `XDG_DATA_HOME` is set and non-blank, else
+///   `~/.local/share/fonts`.
+///
+/// Resolved with `std::env` only (no platform/user crates). The
+/// result is never empty: with no usable environment variables it
+/// falls back to the corresponding relative path. The directory is
+/// not created here — see [`install_font_file_into`].
+pub fn user_fonts_dir() -> PathBuf {
+    user_fonts_dir_with(
+        env_path("LOCALAPPDATA").as_deref(),
+        home_dir().as_deref(),
+        env_path("XDG_DATA_HOME").as_deref(),
+    )
+}
+
+/// Pure core of [`user_fonts_dir`] over already-read environment
+/// values, so the platform shapes are testable without mutating
+/// process environment (mirroring `candidate_font_paths_with`).
+fn user_fonts_dir_with(
+    local_app_data: Option<&Path>,
+    home: Option<&Path>,
+    xdg_data_home: Option<&Path>,
+) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = xdg_data_home;
+        if let Some(local) = local_app_data {
+            return local
+                .join("Microsoft")
+                .join("Windows")
+                .join("Fonts");
+        }
+        if let Some(home) = home {
+            return home
+                .join("AppData")
+                .join("Local")
+                .join("Microsoft")
+                .join("Windows")
+                .join("Fonts");
+        }
+        PathBuf::from(r"Microsoft\Windows\Fonts")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (local_app_data, xdg_data_home);
+        match home {
+            Some(home) => home.join("Library").join("Fonts"),
+            None => PathBuf::from("Library").join("Fonts"),
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = local_app_data;
+        if let Some(xdg) = xdg_data_home {
+            return xdg.join("fonts");
+        }
+        match home {
+            Some(home) => home.join(".local").join("share").join("fonts"),
+            None => PathBuf::from(".local").join("share").join("fonts"),
+        }
+    }
+}
+
+/// Whether `path`'s extension is one of
+/// [`INSTALLABLE_FONT_EXTENSIONS`], matched case-insensitively.
+/// Paths with no extension, a trailing-dot extension, or a
+/// non-UTF-8 extension do not match.
+fn has_supported_font_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            INSTALLABLE_FONT_EXTENSIONS
+                .iter()
+                .any(|supported| extension.eq_ignore_ascii_case(supported))
+        })
+}
+
+/// Font files currently in [`user_fonts_dir`]: regular files with a
+/// `.ttf`/`.otf`/`.ttc` extension (case-insensitive), sorted ascending
+/// by path (read order is OS-dependent; the sort makes candidate
+/// order deterministic). A missing or unreadable directory yields an
+/// empty list. These are included in [`candidate_font_paths`] after
+/// the system guesses (ahead of the Windows emoji last resort; see
+/// the module docs), so they surface in that listing and in
+/// [`available_system_fonts`] automatically.
+pub fn user_font_paths() -> Vec<PathBuf> {
+    user_font_paths_in(&user_fonts_dir())
+}
+
+/// Core of [`user_font_paths`] over an injected directory, for tests.
+fn user_font_paths_in(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file() && has_supported_font_extension(path))
+        .collect();
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+/// Install the font file at `source` into [`user_fonts_dir`] (see
+/// [`install_font_file_into`] for the validation rules and the
+/// collision policy) and return the installed destination path.
+pub fn install_font_file(source: &Path) -> Result<PathBuf, String> {
+    install_font_file_into(source, &user_fonts_dir())
+}
+
+/// Copy `source` into `dir` under its own file name and return the
+/// destination path. Used by [`install_font_file`] with
+/// [`user_fonts_dir`]; the injected directory keeps tests off the
+/// real per-user directory.
+///
+/// Validation, in order (every failure is an `Err` naming the
+/// problem; nothing is created or copied on the validation or
+/// collision failures):
+///
+/// 1. Extension: `source` must end in `.ttf`, `.otf`, or `.ttc`
+///    (case-insensitive), else `unsupported font extension …`
+///    naming the accepted extensions.
+/// 2. Source kind: `source` must be an existing regular file, else
+///    an error naming it (`is_file`, via `fs::metadata`).
+/// 3. Size: at most [`MAX_INSTALLED_FONT_BYTES`] bytes, else a
+///    `font file too large` error naming the size and the limit.
+/// 4. Collision: if `dir/<file_name>` already exists, the error is
+///    exactly `already installed: {dest}` — the existing file is
+///    never overwritten and no suffixed name is invented (rename
+///    the source if a second copy is really wanted). This also
+///    covers installing a file that already lives in `dir`.
+///
+/// Only then is `dir` created (`fs::create_dir_all`) and the file
+/// copied (`fs::copy`); a failed copy removes any partial
+/// destination. There is no font-content parsing: non-font bytes
+/// with a font extension install happily. The check-then-copy
+/// sequence is not atomic against a racing installer.
+pub(crate) fn install_font_file_into(source: &Path, dir: &Path) -> Result<PathBuf, String> {
+    if !has_supported_font_extension(source) {
+        return Err(format!(
+            "unsupported font extension for {source}: expected one of {}",
+            INSTALLABLE_FONT_EXTENSIONS.join(", ")
+        ));
+    }
+    let metadata = std::fs::metadata(source).map_err(|error| {
+        format!(
+            "font source is not a file or cannot be read: {}: {error}",
+            source.display()
+        )
+    })?;
+    if !metadata.is_file() {
+        return Err(format!(
+            "font source is not a file: {}",
+            source.display()
+        ));
+    }
+    if metadata.len() > MAX_INSTALLED_FONT_BYTES {
+        return Err(format!(
+            "font file too large: {} is {} bytes, exceeding the {} byte (64 MiB) installed-font limit",
+            source.display(),
+            metadata.len(),
+            MAX_INSTALLED_FONT_BYTES
+        ));
+    }
+    let file_name = source.file_name().ok_or_else(|| {
+        format!("font source has no file name: {}", source.display())
+    })?;
+    let dest = dir.join(file_name);
+    if dest.exists() {
+        return Err(format!("already installed: {}", dest.display()));
+    }
+    std::fs::create_dir_all(dir).map_err(|error| {
+        format!(
+            "cannot create user fonts directory {}: {error}",
+            dir.display()
+        )
+    })?;
+    std::fs::copy(source, &dest).map_err(|error| {
+        let _ = std::fs::remove_file(&dest);
+        format!(
+            "cannot install font {} to {}: {error}",
+            source.display(),
+            dest.display()
+        )
+    })?;
+    Ok(dest)
+}
+
+/// Whether a font with `path`'s file name is installed in
+/// [`user_fonts_dir`]: lexicographically, `user_fonts_dir()` joined
+/// with `path`'s file name is a regular file (`is_file`).
+///
+/// This is deliberately *not* a canonicalized comparison — no
+/// symlink/`..`/case resolution (case handling is whatever the
+/// filesystem does when the joined path is stat'ed) — and it is a
+/// namesake check, not an identity check: a same-named file already
+/// in the user fonts directory counts even when `path` points
+/// elsewhere (that is exactly the situation in which
+/// [`install_font_file`] would refuse with `already installed`),
+/// while file contents/sizes are never compared. Paths without a
+/// file name are never installed.
+pub fn is_installed_font(path: &Path) -> bool {
+    is_installed_font_in(path, &user_fonts_dir())
+}
+
+/// Core of [`is_installed_font`] over an injected directory, for tests.
+fn is_installed_font_in(path: &Path, dir: &Path) -> bool {
+    match path.file_name() {
+        Some(file_name) => dir.join(file_name).is_file(),
+        None => false,
+    }
 }
 
 /// Every [`candidate_font_paths`] entry that currently exists as a
@@ -310,7 +667,8 @@ fn font_definitions_with(font_bytes: Vec<u8>) -> egui::FontDefinitions {
 }
 
 /// Outcome of the most recent font-load attempt — [`try_load_fonts`],
-/// or a direct [`register_font`] call (see [`last_font_load_status`]).
+/// a direct [`register_font`] call, or [`record_font_load_failed`]
+/// (see [`last_font_load_status`]).
 ///
 /// Before any attempt this is the default: `loaded_path == None`,
 /// `registered == false`, `attempted == false`. After an attempt,
@@ -364,11 +722,30 @@ fn record_font_load(status: FontLoadStatus) {
 /// Per-candidate read failures are not recorded; only the final
 /// outcome of each attempt is, at registration time. [`load_fonts`]
 /// delegates to [`try_load_fonts`], so it updates this snapshot too,
-/// as does the read half's absence from recording: neither
-/// [`load_font_bytes_from_candidates`] nor [`spawn_font_loader`]
-/// ever writes this snapshot.
+/// as does [`record_font_load_failed`] for async arrivals that never
+/// reach registration. The read half never writes this snapshot:
+/// neither [`load_font_bytes_from_candidates`] nor
+/// [`spawn_font_loader`] ever writes it.
 pub fn last_font_load_status() -> FontLoadStatus {
     lock_last_font_load().clone()
+}
+
+/// Record a failed font-load attempt that never reaches registration
+/// (MIGRATION 3.17.5): the async loader returning `None` (no
+/// candidate could be read) or a disconnected loader channel. This
+/// snapshots exactly the same failure status as [`try_load_fonts`]'s
+/// no-candidate path — `attempted == true`, `registered == false`,
+/// `loaded_path == None` — and touches no [`egui::Context`].
+///
+/// `reason` is a diagnostic label for the caller's own logging;
+/// [`FontLoadStatus`] has no reason field, so it is not stored.
+pub fn record_font_load_failed(reason: &str) {
+    let _ = reason;
+    record_font_load(FontLoadStatus {
+        loaded_path: None,
+        registered: false,
+        attempted: true,
+    });
 }
 
 /// Read (but do not register) the first readable candidate font:
@@ -427,11 +804,7 @@ pub(crate) fn load_font_bytes_from_candidates_with(
 /// swap promptly.
 pub fn register_font(ctx: &egui::Context, path: &Path, bytes: Vec<u8>) -> bool {
     if bytes.is_empty() {
-        record_font_load(FontLoadStatus {
-            loaded_path: None,
-            registered: false,
-            attempted: true,
-        });
+        record_font_load_failed("empty font bytes");
         return false;
     }
     ctx.set_fonts(font_definitions_with(bytes));
@@ -467,8 +840,9 @@ pub fn register_font(ctx: &egui::Context, path: &Path, bytes: Vec<u8>) -> bool {
 ///
 /// Neither this spawner nor the read it runs records
 /// [`FontLoadStatus`]; completion is recorded by [`register_font`]
-/// on registration (or by [`try_load_fonts`] when it has no
-/// candidate), never at read start.
+/// on registration (or, when the arrival never registers — `None` /
+/// disconnected — by the consumer via [`record_font_load_failed`]),
+/// never at read start.
 pub fn spawn_font_loader() -> Receiver<Option<(PathBuf, Vec<u8>)>> {
     let (tx, rx) = mpsc::channel();
     let thread_tx = tx.clone();
@@ -507,11 +881,7 @@ pub fn spawn_font_loader() -> Receiver<Option<(PathBuf, Vec<u8>)>> {
 /// ([`load_font_bytes_from_candidates`]) records nothing.
 pub fn try_load_fonts(ctx: &egui::Context) -> Option<PathBuf> {
     let Some((path, bytes)) = load_font_bytes_from_candidates() else {
-        record_font_load(FontLoadStatus {
-            loaded_path: None,
-            registered: false,
-            attempted: true,
-        });
+        record_font_load_failed("no readable system CJK font candidate");
         return None;
     };
     // `bytes` is non-empty by the loader's guarantee, so registration
@@ -532,6 +902,25 @@ pub fn load_fonts(ctx: &egui::Context) -> bool {
     try_load_fonts(ctx).is_some()
 }
 
+/// Serializes the tests that write the process-wide
+/// `LAST_FONT_LOAD` snapshot (`try_load_fonts`/`load_fonts`,
+/// `register_font`, `record_font_load_failed`, and the app's
+/// `poll_font` test, which drives all three), so a parallel test
+/// cannot overwrite the snapshot between a call and its status
+/// assertions. Tests that only read files or only spawn the loader
+/// never record and need no lock. Poison is recovered from, matching
+/// the production lock pattern. Test-only and `pub(crate)` so the
+/// app module's tests can share the same lock.
+#[cfg(test)]
+static STATUS_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn lock_status_test() -> MutexGuard<'static, ()> {
+    STATUS_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -541,20 +930,8 @@ mod tests {
         names.iter().map(|name| PathBuf::from(*name)).collect()
     }
 
-    /// Serializes the tests that write the process-wide
-    /// `LAST_FONT_LOAD` snapshot (`try_load_fonts`/`load_fonts` and
-    /// `register_font`, which now records at registration time too),
-    /// so a parallel test cannot overwrite the snapshot between a
-    /// call and its status assertions. Tests that only read files or
-    /// only spawn the loader never record and need no lock. Poison is
-    /// recovered from, matching the production lock pattern.
-    static STATUS_TEST_LOCK: Mutex<()> = Mutex::new(());
-
-    fn lock_status_test() -> MutexGuard<'static, ()> {
-        STATUS_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
+    // The status-test lock (`lock_status_test`, shared with the app
+    // module's `poll_font` test) lives on the parent module above.
 
     #[test]
     fn env_override_wins_and_comes_first() {
@@ -842,8 +1219,9 @@ mod tests {
         // so this test must tolerate prior state instead of asserting
         // the pre-load default on the global. It holds
         // `STATUS_TEST_LOCK` for its whole body (shared with the
-        // `register_font` recording test, the only other test that
-        // writes the snapshot) so no parallel test overwrites the
+        // other snapshot-writing tests: `register_font`,
+        // `record_font_load_failed`, and the app's `poll_font`
+        // test) so no parallel test overwrites the
         // snapshot between the calls and reads below, and it does not
         // mutate `FONT_PATH_ENV`. Which outcome occurs is
         // machine-dependent (a system CJK font on a dev machine vs
@@ -952,6 +1330,38 @@ mod tests {
     }
 
     #[test]
+    fn record_font_load_failed_records_attempted_unregistered_failure() {
+        // Holds the same lock as the other snapshot-writing tests.
+        let _status_guard = lock_status_test();
+
+        // Seed a success first, so the failure overwrite below is
+        // observable (registering fake bytes only stores pending
+        // definitions — safe headless, as in the test above).
+        let ctx = egui::Context::default();
+        assert!(register_font(&ctx, Path::new("fake.ttc"), vec![1, 2, 3]));
+        let status = last_font_load_status();
+        assert!(status.attempted);
+        assert!(status.registered);
+        assert_eq!(status.loaded_path, Some(PathBuf::from("fake.ttc")));
+
+        // Async `None` arrival: no candidate could be read. The
+        // recorded outcome is exactly `try_load_fonts`' no-candidate
+        // failure snapshot.
+        record_font_load_failed("no readable system CJK font candidate");
+        let status = last_font_load_status();
+        assert!(status.attempted);
+        assert!(!status.registered);
+        assert_eq!(status.loaded_path, None);
+
+        // Disconnected arrival: same snapshot, whatever the reason.
+        record_font_load_failed("font loader disconnected before sending");
+        let status = last_font_load_status();
+        assert!(status.attempted);
+        assert!(!status.registered);
+        assert_eq!(status.loaded_path, None);
+    }
+
+    #[test]
     fn spawn_font_loader_sends_once_then_disconnects() {
         // Host-dependent payload (a dev machine may have a system CJK
         // font, a CI runner may not): assert only the shape — one
@@ -970,5 +1380,301 @@ mod tests {
             rx.recv_timeout(std::time::Duration::from_secs(5)),
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
         ));
+    }
+
+    /// Unique-per-test temp root for the install tests (tests run in
+    /// parallel in one process, so each test passes its own tag).
+    /// Cleared up front; callers remove it again at the end.
+    fn temp_install_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "openreel-fonts-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        root
+    }
+
+    #[test]
+    fn user_fonts_dir_is_nonempty_with_platform_shape() {
+        let dir = user_fonts_dir();
+        assert!(!dir.as_os_str().is_empty());
+        #[cfg(target_os = "windows")]
+        assert!(
+            dir.ends_with(Path::new(r"Microsoft\Windows\Fonts")),
+            "{dir:?}"
+        );
+        #[cfg(target_os = "macos")]
+        assert!(dir.ends_with(Path::new("Library").join("Fonts")), "{dir:?}");
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        assert!(dir.ends_with("fonts"), "{dir:?}");
+    }
+
+    #[test]
+    fn user_fonts_dir_with_platform_fallbacks() {
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(
+                user_fonts_dir_with(Some(Path::new(r"C:\Users\u\AppData\Local")), None, None),
+                PathBuf::from(r"C:\Users\u\AppData\Local\Microsoft\Windows\Fonts")
+            );
+            assert_eq!(
+                user_fonts_dir_with(None, Some(Path::new(r"C:\Users\u")), None),
+                PathBuf::from(r"C:\Users\u\AppData\Local\Microsoft\Windows\Fonts")
+            );
+            let bare = user_fonts_dir_with(None, None, None);
+            assert!(!bare.as_os_str().is_empty());
+            assert_eq!(bare.file_name().and_then(|n| n.to_str()), Some("Fonts"));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // XDG/LOCALAPPDATA are ignored on macOS.
+            assert_eq!(
+                user_fonts_dir_with(
+                    Some(Path::new("/localappdata")),
+                    Some(Path::new("/Users/u")),
+                    Some(Path::new("/xdg-data"))
+                ),
+                PathBuf::from("/Users/u/Library/Fonts")
+            );
+            let bare = user_fonts_dir_with(None, None, None);
+            assert!(!bare.as_os_str().is_empty());
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            assert_eq!(
+                user_fonts_dir_with(None, Some(Path::new("/home/u")), Some(Path::new("/xdg-data"))),
+                PathBuf::from("/xdg-data/fonts")
+            );
+            assert_eq!(
+                user_fonts_dir_with(None, Some(Path::new("/home/u")), None),
+                PathBuf::from("/home/u/.local/share/fonts")
+            );
+            let bare = user_fonts_dir_with(None, None, None);
+            assert!(!bare.as_os_str().is_empty());
+            assert!(bare.ends_with("fonts"), "{bare:?}");
+        }
+    }
+
+    #[test]
+    fn install_font_file_into_copies_into_created_dir() {
+        let root = temp_install_root("installcopy");
+        let src_dir = root.join("src");
+        let dest_dir = root.join("userfonts");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        // Upper-case extension: accepted (case-insensitive).
+        let source = src_dir.join("MyFont.TTF");
+        std::fs::write(&source, [1, 2, 3, 4]).unwrap();
+
+        let dest = install_font_file_into(&source, &dest_dir).unwrap();
+        assert_eq!(dest, dest_dir.join("MyFont.TTF"));
+        assert_eq!(std::fs::read(&dest).unwrap(), vec![1, 2, 3, 4]);
+        // Source is copied, not moved.
+        assert_eq!(std::fs::read(&source).unwrap(), vec![1, 2, 3, 4]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn install_font_file_into_rejects_extension_missing_and_directory() {
+        let root = temp_install_root("installbad");
+        let src_dir = root.join("src");
+        let dest_dir = root.join("userfonts");
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        for name in ["Wrong.woff", "noext", "Font.ttf.txt"] {
+            let source = src_dir.join(name);
+            std::fs::write(&source, [1]).unwrap();
+            let error = install_font_file_into(&source, &dest_dir).unwrap_err();
+            assert!(error.contains("unsupported font extension"), "{error}");
+            assert!(error.contains("ttf"), "{error}");
+        }
+
+        let missing = src_dir.join("Missing.ttf");
+        let error = install_font_file_into(&missing, &dest_dir).unwrap_err();
+        assert!(error.contains("not a file"), "{error}");
+
+        // A directory whose name ends in .ttf is not a regular file.
+        let dir_source = src_dir.join("DirFont.ttf");
+        std::fs::create_dir_all(&dir_source).unwrap();
+        let error = install_font_file_into(&dir_source, &dest_dir).unwrap_err();
+        assert!(error.contains("not a file"), "{error}");
+
+        // Validation failures create nothing.
+        assert!(!dest_dir.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn install_font_file_into_collision_errs_and_never_overwrites() {
+        let root = temp_install_root("installcollision");
+        let src_one = root.join("one");
+        let src_two = root.join("two");
+        let dest_dir = root.join("userfonts");
+        std::fs::create_dir_all(&src_one).unwrap();
+        std::fs::create_dir_all(&src_two).unwrap();
+        let first_source = src_one.join("Same.ttf");
+        let second_source = src_two.join("Same.ttf");
+        std::fs::write(&first_source, [1]).unwrap();
+        std::fs::write(&second_source, [2, 2]).unwrap();
+
+        let dest = install_font_file_into(&first_source, &dest_dir).unwrap();
+        let expected = format!("already installed: {}", dest.display());
+
+        // Same-named source from elsewhere: refused, bytes untouched.
+        assert_eq!(
+            install_font_file_into(&second_source, &dest_dir).unwrap_err(),
+            expected
+        );
+        // Re-installing the installed file itself: same refusal.
+        assert_eq!(
+            install_font_file_into(&dest, &dest_dir).unwrap_err(),
+            expected
+        );
+        assert_eq!(std::fs::read(&dest).unwrap(), vec![1]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn install_font_file_into_size_cap_err_names_limit() {
+        let root = temp_install_root("installcap");
+        let src_dir = root.join("src");
+        let dest_dir = root.join("userfonts");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let source = src_dir.join("Huge.ttf");
+        // Sparse-ish oversized file: metadata length drives the cap,
+        // so no 64 MiB of real bytes are needed.
+        let file = std::fs::File::create(&source).unwrap();
+        file.set_len(MAX_INSTALLED_FONT_BYTES + 1).unwrap();
+        drop(file);
+
+        let error = install_font_file_into(&source, &dest_dir).unwrap_err();
+        assert!(error.contains("too large"), "{error}");
+        assert!(error.contains("64 MiB"), "{error}");
+        assert!(
+            error.contains(&MAX_INSTALLED_FONT_BYTES.to_string()),
+            "{error}"
+        );
+        assert!(!dest_dir.join("Huge.ttf").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn install_into_dest_dir_is_detected_by_is_installed_font_in() {
+        let root = temp_install_root("installedcheck");
+        let src_dir = root.join("src");
+        let dest_dir = root.join("userfonts");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let source = src_dir.join("Check.ttf");
+        std::fs::write(&source, [7]).unwrap();
+        let dest = install_font_file_into(&source, &dest_dir).unwrap();
+
+        // The installed path itself, and any same-named source
+        // (documented namesake semantics), count as installed.
+        assert!(is_installed_font_in(&dest, &dest_dir));
+        let namesake_dir = root.join("elsewhere");
+        std::fs::create_dir_all(&namesake_dir).unwrap();
+        let namesake = namesake_dir.join("Check.ttf");
+        std::fs::write(&namesake, [8]).unwrap();
+        assert!(is_installed_font_in(&namesake, &dest_dir));
+
+        // A name with nothing installed behind it does not, and
+        // neither does a same-named directory in the fonts dir.
+        assert!(!is_installed_font_in(&namesake_dir.join("Absent.ttf"), &dest_dir));
+        std::fs::create_dir_all(dest_dir.join("Dir.ttf")).unwrap();
+        assert!(!is_installed_font_in(&dest_dir.join("Dir.ttf"), &dest_dir));
+        assert!(!is_installed_font_in(Path::new(".."), &dest_dir));
+
+        // Public wrapper: path with no file name is never installed.
+        assert!(!is_installed_font(Path::new("/")));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn user_font_paths_in_filters_sorts_and_feeds_available() {
+        let root = temp_install_root("listfonts");
+        let fonts_dir = root.join("userfonts");
+        std::fs::create_dir_all(&fonts_dir).unwrap();
+        for name in ["b.OTF", "a.ttf", "d.ttc", "c.txt", "noext"] {
+            std::fs::write(fonts_dir.join(name), [1]).unwrap();
+        }
+        // Directory named like a font, and a nested font: both out.
+        std::fs::create_dir_all(fonts_dir.join("e.ttf")).unwrap();
+        std::fs::create_dir_all(fonts_dir.join("sub")).unwrap();
+        std::fs::write(fonts_dir.join("sub").join("inner.ttf"), [1]).unwrap();
+
+        let listed = user_font_paths_in(&fonts_dir);
+        assert_eq!(
+            listed,
+            vec![
+                fonts_dir.join("a.ttf"),
+                fonts_dir.join("b.OTF"),
+                fonts_dir.join("d.ttc"),
+            ]
+        );
+        assert_eq!(user_font_paths_in(&root.join("missing")), Vec::<PathBuf>::new());
+
+        // Listing flows into the candidate surface: with the system
+        // guesses absent on disk, the installed files are exactly
+        // the available ones, in listed order.
+        let system = paths(&["/fonts/sys.ttc", "/fonts/seguiemj.ttf"]);
+        let candidates = candidate_font_paths_with_user(None, &system, &listed);
+        assert_eq!(available_system_fonts_with(&candidates, is_nonempty_file), listed);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn candidate_user_fonts_rank_after_system_cjk_before_last_resort() {
+        // Windows shape: system CJK guesses, then user fonts, then
+        // the emoji-only seguiemj last resort.
+        let system = paths(&["/fonts/msyh.ttc", "/fonts/seguiemj.ttf"]);
+        let user = paths(&["/user/u1.ttf", "/user/u2.otf"]);
+        assert_eq!(
+            candidate_font_paths_with_user(Some("/custom/o.ttc"), &system, &user),
+            paths(&[
+                "/custom/o.ttc",
+                "/fonts/msyh.ttc",
+                "/user/u1.ttf",
+                "/user/u2.otf",
+                "/fonts/seguiemj.ttf",
+            ])
+        );
+        // The last-resort match is case-insensitive.
+        let system = paths(&["/fonts/msyh.ttc", "/fonts/SeguiEmj.TTF"]);
+        assert_eq!(
+            candidate_font_paths_with_user(None, &system, &user),
+            paths(&[
+                "/fonts/msyh.ttc",
+                "/user/u1.ttf",
+                "/user/u2.otf",
+                "/fonts/SeguiEmj.TTF",
+            ])
+        );
+        // Without a seguiemj tail (macOS/Linux shapes), user fonts
+        // are appended after all system guesses.
+        let system = paths(&["/fonts/a.ttc", "/fonts/b.ttc"]);
+        assert_eq!(
+            candidate_font_paths_with_user(None, &system, &user),
+            paths(&["/fonts/a.ttc", "/fonts/b.ttc", "/user/u1.ttf", "/user/u2.otf"])
+        );
+        // Duplicates across override/system/user collapse to the
+        // first occurrence; empty system list leaves just the user
+        // fonts (after any override).
+        assert_eq!(
+            candidate_font_paths_with_user(
+                Some("/fonts/a.ttc"),
+                &system,
+                &paths(&["/fonts/b.ttc", "/user/u1.ttf", "/fonts/a.ttc"]),
+            ),
+            paths(&["/fonts/a.ttc", "/fonts/b.ttc", "/user/u1.ttf"])
+        );
+        assert_eq!(
+            candidate_font_paths_with_user(None, &[], &user),
+            user
+        );
     }
 }

@@ -110,13 +110,27 @@
 //! clipboard (`ui.ctx().copy_text`, as in the captions panel); the
 //! export functions themselves perform no I/O.
 //!
+//! Tool-call cards (additive, partial): a [`ChatMsg`] may carry an
+//! optional [`ToolCallCard`] in its `tool_card` field (`None` for
+//! ordinary turns — every existing constructor leaves it `None`, and
+//! [`ChatMsg::with_tool_card`] attaches one). [`record_tool_call`]
+//! attaches/replaces the card on the message at a given index, so a
+//! status update (pending → running → done/failed) re-records at the
+//! same index. Because cards live on the messages, truncation ops
+//! drop them with their messages and `new_chat` clears them all. In
+//! the panel a card-bearing message renders a card row (tool name
+//! bold, args summary small, status as a coloured label) instead of
+//! its plain text bubble; role, text, export, and provider history
+//! are unchanged. No tool execution lives here and no backend emits
+//! cards yet — a host/backend records them via `record_tool_call`.
+//!
 //! This module depends only on `eframe::egui` (plus `std`) and avoids
 //! version-specific APIs (the crate targets egui 0.29; see
 //! `Cargo.toml`).
 
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
-use egui::{Context, RichText, Ui};
+use egui::{Color32, Context, RichText, Ui};
 
 use crate::ai_http::HttpAiBackend;
 
@@ -234,6 +248,12 @@ impl ChatRole {
 pub struct ChatMsg {
     pub role: ChatRole,
     pub text: String,
+    /// Optional tool-call card attached to this message (partial
+    /// 3.13.5): `None` for ordinary turns — every constructor below
+    /// leaves it `None`. Attach/replace one with
+    /// [`ChatMsg::with_tool_card`] or [`record_tool_call`]; the panel
+    /// renders a card row instead of the plain text bubble when set.
+    pub tool_card: Option<ToolCallCard>,
 }
 
 impl ChatMsg {
@@ -241,7 +261,15 @@ impl ChatMsg {
         Self {
             role,
             text: text.into(),
+            tool_card: None,
         }
+    }
+
+    /// Attach (or replace) a [`ToolCallCard`] on this message,
+    /// builder-style. Role and text are unchanged.
+    pub fn with_tool_card(mut self, card: ToolCallCard) -> Self {
+        self.tool_card = Some(card);
+        self
     }
 
     pub fn user(text: impl Into<String>) -> Self {
@@ -266,6 +294,122 @@ impl ChatMsg {
 
     pub fn is_error(&self) -> bool {
         self.role.is_error()
+    }
+
+    /// Whether this message carries a [`ToolCallCard`].
+    pub fn is_tool_call(&self) -> bool {
+        self.tool_card.is_some()
+    }
+}
+
+/// Lifecycle status of one tool call shown on a [`ToolCallCard`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ToolCallStatus {
+    /// Recorded, not started yet (the default).
+    #[default]
+    Pending,
+    /// Currently executing.
+    Running,
+    /// Finished successfully.
+    Done,
+    /// Finished with a failure.
+    Failed,
+}
+
+impl ToolCallStatus {
+    /// Stable machine label: `"pending"`, `"running"`, `"done"`, or
+    /// `"failed"`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Running => "running",
+            Self::Done => "done",
+            Self::Failed => "failed",
+        }
+    }
+
+    /// Human label shown on the card: `"Pending"`, `"Running"`,
+    /// `"Done"`, or `"Failed"`.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pending => "Pending",
+            Self::Running => "Running",
+            Self::Done => "Done",
+            Self::Failed => "Failed",
+        }
+    }
+
+    /// Colour of the status label on the rendered card row.
+    pub fn color(self) -> Color32 {
+        match self {
+            Self::Pending => Color32::from_rgb(140, 140, 140),
+            Self::Running => Color32::from_rgb(80, 140, 220),
+            Self::Done => Color32::from_rgb(62, 160, 84),
+            Self::Failed => Color32::RED,
+        }
+    }
+}
+
+/// Display card for one tool call (partial 3.13.5): the tool `name`,
+/// a short `args_summary` (never raw/secret arguments), and the
+/// call's current `status`. Pure display data — recording one via
+/// [`record_tool_call`] does not execute anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCallCard {
+    /// Tool name, e.g. `"apply_vertical_crop"` (shown bold).
+    pub name: String,
+    /// Short summary of the call arguments (shown small); may be
+    /// empty when there is nothing useful to summarise.
+    pub args_summary: String,
+    /// Current lifecycle status (shown as a coloured label).
+    pub status: ToolCallStatus,
+}
+
+impl ToolCallCard {
+    pub fn new(
+        name: impl Into<String>,
+        args_summary: impl Into<String>,
+        status: ToolCallStatus,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            args_summary: args_summary.into(),
+            status,
+        }
+    }
+
+    /// Same card with a new `status` (builder-style, for the
+    /// pending → running → done/failed progression at one index).
+    pub fn with_status(mut self, status: ToolCallStatus) -> Self {
+        self.status = status;
+        self
+    }
+}
+
+/// The [`ToolCallCard`] attached to `msg`, if any.
+pub fn tool_card_for_message(msg: &ChatMsg) -> Option<&ToolCallCard> {
+    msg.tool_card.as_ref()
+}
+
+/// Attach (or replace) the [`ToolCallCard`] on
+/// `state.messages[msg_index]`: re-recording at the same index is
+/// how a status progression is applied. Returns `false` — changing
+/// nothing — when `msg_index` is out of range. Pure state
+/// transition: executes no tool and touches no other message.
+/// Cards live on the messages, so truncation ops
+/// ([`edit_last_user_message`]/[`regenerate_last_reply`]) drop a
+/// card together with its message.
+pub fn record_tool_call(
+    state: &mut ChatState,
+    msg_index: usize,
+    card: ToolCallCard,
+) -> bool {
+    match state.messages.get_mut(msg_index) {
+        Some(message) => {
+            message.tool_card = Some(card);
+            true
+        }
+        None => false,
     }
 }
 
@@ -526,6 +670,12 @@ impl ChatState {
     /// Method form of [`apply_reply`] (see it for the surfacing rules).
     pub fn apply_reply(&mut self, reply: BackendReply) {
         apply_reply(self, reply);
+    }
+
+    /// Method form of [`record_tool_call`] (see it for the
+    /// attach/replace and out-of-range semantics).
+    pub fn record_tool_call(&mut self, msg_index: usize, card: ToolCallCard) -> bool {
+        record_tool_call(self, msg_index, card)
     }
 
     /// Fill the draft with chip `index` from [`CHAT_STARTER_PROMPTS`]
@@ -1543,7 +1693,28 @@ pub fn show_ai_chat(ui: &mut Ui, state: &mut ChatState) {
                         regenerate_requested = true;
                     }
                 });
-                ui.label(message.text.as_str());
+                if let Some(card) = tool_card_for_message(message) {
+                    // Tool-call card row (partial 3.13.5) instead of
+                    // the plain text bubble: bold tool name, coloured
+                    // status label, and the args summary small below.
+                    // The message text/role stay in the model (and in
+                    // exports/history); only this bubble is replaced.
+                    ui.group(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(card.name.as_str()).strong());
+                            ui.label(
+                                RichText::new(card.status.label())
+                                    .strong()
+                                    .color(card.status.color()),
+                            );
+                        });
+                        if !card.args_summary.is_empty() {
+                            ui.label(RichText::new(card.args_summary.as_str()).small());
+                        }
+                    });
+                } else {
+                    ui.label(message.text.as_str());
+                }
                 ui.add_space(6.0);
             }
         });
@@ -1949,6 +2120,117 @@ mod tests {
         assert!(ChatMsg::user("u").is_user());
         assert!(ChatMsg::assistant("a").is_assistant());
         assert!(ChatMsg::error("e").is_error());
+    }
+
+    // -- tool-call cards (partial 3.13.5) ------------------------------------
+
+    #[test]
+    fn tool_call_status_label_and_color_mapping_table() {
+        use egui::Color32;
+        let cases: [(ToolCallStatus, &str, &str, Color32); 4] = [
+            (
+                ToolCallStatus::Pending,
+                "pending",
+                "Pending",
+                Color32::from_rgb(140, 140, 140),
+            ),
+            (
+                ToolCallStatus::Running,
+                "running",
+                "Running",
+                Color32::from_rgb(80, 140, 220),
+            ),
+            (
+                ToolCallStatus::Done,
+                "done",
+                "Done",
+                Color32::from_rgb(62, 160, 84),
+            ),
+            (ToolCallStatus::Failed, "failed", "Failed", Color32::RED),
+        ];
+        let mut colors = Vec::new();
+        for (status, machine, label, color) in cases {
+            assert_eq!(status.as_str(), machine);
+            assert_eq!(status.label(), label);
+            assert_eq!(status.color(), color, "status {label}");
+            colors.push(status.color());
+        }
+        colors.dedup();
+        assert_eq!(colors.len(), 4, "every status colour is distinct");
+        assert_eq!(ToolCallStatus::default(), ToolCallStatus::Pending);
+    }
+
+    #[test]
+    fn record_tool_call_attaches_replaces_and_renders_card_message() {
+        // Every pre-existing constructor defaults to no card, so
+        // ordinary turns (and their equality) are unchanged.
+        for message in [
+            ChatMsg::new(ChatRole::User, "x".to_string()),
+            ChatMsg::user("x"),
+            ChatMsg::assistant("x"),
+            ChatMsg::error("x"),
+        ] {
+            assert_eq!(message.tool_card, None);
+            assert!(!message.is_tool_call());
+            assert_eq!(tool_card_for_message(&message), None);
+        }
+
+        let card = ToolCallCard::new(
+            "apply_vertical_crop",
+            "9:16, title card",
+            ToolCallStatus::Pending,
+        );
+        // Builder form attaches without touching role/text.
+        let built = ChatMsg::assistant("").with_tool_card(card.clone());
+        assert_eq!(tool_card_for_message(&built), Some(&card));
+        assert!(built.is_tool_call());
+        assert!(built.is_assistant());
+
+        let mut state = configured();
+        state.messages = vec![
+            ChatMsg::user("make it vertical"),
+            ChatMsg::assistant(""),
+        ];
+        assert_eq!(tool_card_for_message(&state.messages[1]), None);
+
+        // Out-of-range index: refused, nothing changes.
+        assert!(!record_tool_call(&mut state, 99, card.clone()));
+        assert_eq!(tool_card_for_message(&state.messages[1]), None);
+
+        // Attach at the assistant index via the free fn.
+        assert!(record_tool_call(&mut state, 1, card.clone()));
+        assert_eq!(tool_card_for_message(&state.messages[1]), Some(&card));
+        assert_eq!(
+            tool_card_for_message(&state.messages[0]),
+            None,
+            "only the targeted message gains a card"
+        );
+
+        // Status progression replaces the card in place (method form).
+        let done = card.clone().with_status(ToolCallStatus::Done);
+        assert!(state.record_tool_call(1, done.clone()));
+        assert_eq!(tool_card_for_message(&state.messages[1]), Some(&done));
+        assert_eq!(state.messages.len(), 2, "re-recording appends no message");
+
+        // Render smoke: the card-bearing conversation renders through
+        // the panel entry point and a clickless render mutates nothing.
+        let ctx = Context::default();
+        let before = state.clone();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            show_ai_chat_panel(ctx, &mut state);
+        });
+        assert_eq!(state, before, "card render must be pure without clicks");
+
+        // Cards live on messages: truncating the tail (edit op)
+        // drops the card with its message…
+        assert!(edit_last_user_message(&mut state, "revised ask"));
+        assert_eq!(state.messages, vec![ChatMsg::user("revised ask")]);
+        assert_eq!(tool_card_for_message(&state.messages[0]), None);
+
+        // …and new_chat clears any remaining card with the messages.
+        assert!(state.record_tool_call(0, card));
+        state.new_chat();
+        assert!(state.messages.is_empty());
     }
 
     // -- panel rendering ------------------------------------------------------

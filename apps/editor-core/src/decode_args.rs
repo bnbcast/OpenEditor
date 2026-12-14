@@ -286,6 +286,161 @@ fn build_whisper_wav_args_inner(
     args
 }
 
+// --- Channel remix / downmix builders (MIGRATION 3.5.11 channels) ----
+// The remix is expressed with the `-ac <n> -channel_layout <layout>`
+// output options rather than `-af channelmap=...`: `channelmap` needs
+// an explicit per-channel mapping, which depends on the source channel
+// order, whereas `-ac`/`-channel_layout` let ffmpeg's auto-inserted
+// resampler remix the probed source layout to the target layout with
+// its default downmix/upmix coefficients. `from_layout` is therefore
+// validated (and drives the identical-layout rejection) but never
+// emitted: ffmpeg acts on the layout it probes from `input`, not on
+// this asserted expectation.
+
+/// Channel count for an allowed channel-remix layout name, or `None`
+/// for any other string:
+///
+/// | layout | channels |
+/// |--------|----------|
+/// | `"mono"` | 1 |
+/// | `"stereo"` | 2 |
+/// | `"3.0"` | 3 |
+/// | `"4.0"` | 4 |
+/// | `"5.0"` | 5 |
+/// | `"5.1"` | 6 |
+/// | `"7.1"` | 8 |
+///
+/// Names are ffmpeg's standard channel-layout names, matched exactly
+/// (case-sensitive, no trimming): `"5.1(side)"`, `"2.1"`, `"quad"`,
+/// `"3 channels"` and `"Stereo"` are all `None` here, even though
+/// `crate::audio_probe::channel_count` (the ffprobe-text heuristic)
+/// maps some of them to a count. This helper is the exact allowed
+/// table for [`build_channel_remix_args`], nothing more.
+pub fn channel_count(layout: &str) -> Option<u32> {
+    match layout {
+        "mono" => Some(1),
+        "stereo" => Some(2),
+        "3.0" => Some(3),
+        "4.0" => Some(4),
+        "5.0" => Some(5),
+        "5.1" => Some(6),
+        "7.1" => Some(8),
+        _ => None,
+    }
+}
+
+/// ffmpeg argv remixing `input`'s audio from `from_layout` to
+/// `to_layout`, writing 16-bit PCM WAV to `output`:
+///
+/// `-hide_banner -protocol_whitelist file -i <input> -vn
+/// -ac <channels of to_layout> -channel_layout <to_layout>
+/// -c:a pcm_s16le -f wav <output>`
+///
+/// Exact order, mirroring [`build_audio_wav_args`]: only
+/// `-hide_banner` heads the argv, and `-protocol_whitelist file`
+/// immediately precedes `-i`, narrowed to local files. `-vn` drops
+/// video, `-ac <n> -channel_layout <to_layout>` (output options) sets
+/// the target channel count/layout and lets ffmpeg auto
+/// downmix/upmix to it (see the section note on why not
+/// `channelmap`), and `-c:a pcm_s16le -f wav` emits 16-bit PCM WAV.
+/// No `-ar`: the source sample rate is preserved. `output` is the
+/// final argv element. Pure argv construction: no spawn and no `-y`
+/// (the caller owns any existing-file handling).
+///
+/// Allowed layouts are exactly [`channel_count`]'s table: `"mono"`,
+/// `"stereo"`, `"3.0"`, `"4.0"`, `"5.0"`, `"5.1"`, `"7.1"`, matched
+/// exactly. `from_layout` is validated but not emitted (see the
+/// section note).
+///
+/// # Errors
+/// Checked in this order, first failure wins, no argv produced:
+/// 1. `from_layout` unknown:
+///    `Err("unknown channel layout: {from_layout}")`.
+/// 2. `to_layout` unknown:
+///    `Err("unknown channel layout: {to_layout}")`.
+/// 3. `from_layout == to_layout`:
+///    `Err("source and target layouts identical")`.
+///
+/// Identical layouts are an error rather than a passthrough copy:
+/// remixing a stream to its own layout is a no-op decode+encode, so
+/// reaching this case means the caller mislabelled the source or
+/// target layout, and failing loudly beats silently re-encoding.
+pub fn build_channel_remix_args(
+    input: &str,
+    output: &str,
+    from_layout: &str,
+    to_layout: &str,
+) -> Result<Vec<String>, String> {
+    build_channel_remix_args_inner(input, output, Some(from_layout), to_layout)
+}
+
+/// Stereo downmix shorthand: remix `input`'s audio from any source
+/// layout to stereo, writing 16-bit PCM WAV to `output`:
+///
+/// `-hide_banner -protocol_whitelist file -i <input> -vn
+/// -ac 2 -channel_layout stereo -c:a pcm_s16le -f wav <output>`
+///
+/// Defined as the remix builder's `from_layout == "any"` case
+/// (`build_channel_remix_args(input, output, "any", "stereo")`), with
+/// `"any"` realised as the shared core's `None` sentinel: the public
+/// remix builder rejects `"any"` as an unknown layout, so the
+/// special case is reachable only through this function. No source
+/// layout is assumed (in particular not `"5.1"`): ffmpeg remixes
+/// whatever layout it probes from `input` down to stereo. Argv
+/// order, the whitelist placement and the no-spawn/no-`-y` contract
+/// are [`build_channel_remix_args`]'s.
+///
+/// Returns `Result` like [`build_channel_remix_args`] for symmetry;
+/// with the target fixed at `"stereo"` no validation can currently
+/// fail.
+pub fn build_downmix_args(input: &str, output: &str) -> Result<Vec<String>, String> {
+    build_channel_remix_args_inner(input, output, None, "stereo")
+}
+
+/// Shared core of [`build_channel_remix_args`] (with `Some(from)`)
+/// and [`build_downmix_args`] (with `None`, the `"any"` sentinel,
+/// which skips source validation and the identical-layout check).
+/// Validation order: source (when present), then target, then
+/// identical source/target.
+fn build_channel_remix_args_inner(
+    input: &str,
+    output: &str,
+    from_layout: Option<&str>,
+    to_layout: &str,
+) -> Result<Vec<String>, String> {
+    if let Some(from_layout) = from_layout {
+        if channel_count(from_layout).is_none() {
+            return Err(format!("unknown channel layout: {from_layout}"));
+        }
+    }
+    let to_channels = match channel_count(to_layout) {
+        Some(count) => count,
+        None => return Err(format!("unknown channel layout: {to_layout}")),
+    };
+    if from_layout == Some(to_layout) {
+        return Err("source and target layouts identical".to_string());
+    }
+    let mut args: Vec<String> = ["-hide_banner", "-protocol_whitelist", "file"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    args.extend([
+        "-i".to_string(),
+        input.to_string(),
+        "-vn".to_string(),
+        "-ac".to_string(),
+        to_channels.to_string(),
+        "-channel_layout".to_string(),
+        to_layout.to_string(),
+        "-c:a".to_string(),
+        "pcm_s16le".to_string(),
+        "-f".to_string(),
+        "wav".to_string(),
+        output.to_string(),
+    ]);
+    Ok(args)
+}
+
 /// Whole-input whisper WAV extraction, run as a subprocess: decode
 /// `input` to the 16 kHz mono WAV at `output` using `ffmpeg`.
 ///

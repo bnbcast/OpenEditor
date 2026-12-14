@@ -394,6 +394,146 @@ pub fn nearest_preset(
         .find(|preset| preset.width == width && preset.height == height)
 }
 
+/// Suggest an export resolution from source dimensions (MIGRATION
+/// 3.10.1 PARTIAL source-match, pure helper for the export dialog):
+/// the dominant (mode) dimensions among `sources`.
+///
+/// Only valid pairs -- both dimensions `> 0` -- are counted; pairs
+/// with a zero width or height are ignored entirely. Returns `None`
+/// when `sources` is empty or every pair is invalid. Tie-breaking,
+/// in order:
+///
+/// 1. the pair with the highest frequency (count) wins;
+/// 2. on an equal count, the pair with the largest area
+///    (`width * height`, computed in `u64` so it cannot overflow)
+///    wins;
+/// 3. on an equal count and area, the pair whose first occurrence
+///    in `sources` is earliest wins.
+///
+/// This only suggests: it never mutates [`ExportSettings`]. A caller
+/// (the dialog, see [`resolution_hint_label`]) may offer/apply the
+/// suggestion, and [`smart_render_eligible`] separately decides
+/// whether the current settings need no scaling at all.
+pub fn suggest_export_resolution(sources: &[(u32, u32)]) -> Option<(u32, u32)> {
+    // Candidates in first-appearance order, so the final tie-break
+    // (earliest first occurrence) falls out of only replacing the
+    // incumbent on a strictly better (count, area).
+    let mut candidates: Vec<((u32, u32), usize)> = Vec::new();
+    for &(width, height) in sources {
+        if width == 0 || height == 0 {
+            continue;
+        }
+        if let Some(entry) = candidates
+            .iter_mut()
+            .find(|(dims, _count)| *dims == (width, height))
+        {
+            entry.1 += 1;
+        } else {
+            candidates.push(((width, height), 1));
+        }
+    }
+    fn area(dims: (u32, u32)) -> u64 {
+        dims.0 as u64 * dims.1 as u64
+    }
+    let mut best: Option<((u32, u32), usize)> = None;
+    for candidate in candidates {
+        let replace = match best {
+            None => true,
+            Some((best_dims, best_count)) if candidate.1 != best_count => {
+                candidate.1 > best_count
+            }
+            Some((best_dims, _)) => area(candidate.0) > area(best_dims),
+        };
+        if replace {
+            best = Some(candidate);
+        }
+    }
+    best.map(|(dims, _count)| dims)
+}
+
+/// Label for the source-resolution hint in the export dialog
+/// (MIGRATION 3.10.1 PARTIAL source-match, pure helper):
+/// `"Source resolution: {w}x{h}"` when a (valid) suggestion exists,
+/// else `None` -- the caller hides the hint row on `None`.
+///
+/// Defined rule: existence, not difference, decides. A `Some`
+/// suggested pair with both dimensions `> 0` always yields the
+/// label, even when it equals `current` (the label then confirms
+/// the current size is the source size; a caller that wants to
+/// suppress it in that case compares before calling). `current` is
+/// therefore deliberately unused here; it is kept in the signature
+/// so the dialog call site passes its current size explicitly and
+/// the suppression rule can change without an API break. A
+/// `Some` pair with a zero dimension is not a usable suggestion
+/// and yields `None`, exactly like `suggested == None`.
+///
+/// Dialog wiring follow-up (not in this module): when rendering
+/// the resolution row in `export_dialog.rs`, compute
+/// `suggest_export_resolution(&source_dims)` and show this label
+/// when it returns `Some` (see `smart_render_hint` for the
+/// source-matched companion hint).
+pub fn resolution_hint_label(
+    current: (u32, u32),
+    suggested: Option<(u32, u32)>,
+) -> Option<String> {
+    // Deliberately unused under the existence rule documented
+    // above; referenced so the call-site contract is explicit.
+    let _ = current;
+    let (width, height) = suggested?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some(format!("Source resolution: {width}x{height}"))
+}
+
+/// Whether an export from `sources` at `settings` dimensions is
+/// eligible for smart render under the narrow MIGRATION 3.10.1
+/// PARTIAL rule (pure helper for the export dialog): smart render
+/// = no scaling needed.
+///
+/// Eligible iff `settings` width/height are both `> 0`, `sources`
+/// is non-empty, and *every* source pair equals
+/// `(settings.width, settings.height)` exactly -- i.e. all sources
+/// share the single dimension the settings already carry. This is
+/// deliberately narrower than [`suggest_export_resolution`]'s mode:
+/// a dominant source matching the settings is not enough when any
+/// other source differs, because that source would still need
+/// scaling. Zero settings dimensions are never eligible (even
+/// against a zero source pair), and an empty `sources` is never
+/// eligible (no vacuous `all()` match). Codec/GOP/effects-level
+/// smart-render eligibility is separate, existing engine logic;
+/// this predicate is only the dimension/no-scaling hint.
+pub fn smart_render_eligible(settings: &ExportSettings, sources: &[(u32, u32)]) -> bool {
+    if settings.width == 0 || settings.height == 0 || sources.is_empty() {
+        return false;
+    }
+    sources
+        .iter()
+        .all(|&(width, height)| width == settings.width && height == settings.height)
+}
+
+/// Hint label paired with [`smart_render_eligible`] (MIGRATION
+/// 3.10.1 PARTIAL, pure helper for the export dialog): exactly
+/// `"Source-matched (no scaling)"` when
+/// [`smart_render_eligible`] returns `true`, else `None` (the
+/// caller hides the hint row).
+///
+/// Dialog wiring follow-up (not in this module): in the
+/// resolution row of `export_dialog.rs`, show
+/// `resolution_hint_label((settings.width, settings.height),
+/// suggest_export_resolution(&source_dims))` and this hint
+/// side by side when each returns `Some`.
+pub fn smart_render_hint(
+    settings: &ExportSettings,
+    sources: &[(u32, u32)],
+) -> Option<String> {
+    if smart_render_eligible(settings, sources) {
+        Some("Source-matched (no scaling)".to_string())
+    } else {
+        None
+    }
+}
+
 /// Where the video frames come from.
 ///
 /// - [`VideoInputSpec::Pipe`]: raw RGBA frames on ffmpeg's stdin

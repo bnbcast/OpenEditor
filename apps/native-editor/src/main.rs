@@ -604,12 +604,12 @@ fn main() -> eframe::Result<()> {
 ///
 /// NOTE: exact symbol/ABI form must be confirmed against
 /// android-activity 0.6.1 at first CI (source unverified locally);
-/// `#[no_mangle]` shown as in android-activity examples. The crash hook
-/// is installed here too, mirroring desktop `fn main` — Android never
-/// reaches the argv `main`, so without this call crashes on Android
-/// would go unlogged.
+/// `#[unsafe(no_mangle)]` shown as in android-activity examples. The
+/// crash hook is installed here too, mirroring desktop `fn main` —
+/// Android never reaches the argv `main`, so without this call
+/// crashes on Android would go unlogged.
 #[cfg(target_os = "android")]
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub fn android_main(app: winit::platform::android::activity::AndroidApp) {
     main::crash::install_crash_hook();
     let _ = main::app::run_native_android(app);

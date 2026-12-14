@@ -106,8 +106,20 @@
 //! media clips/items and its text clips, all with reminted ids — see
 //! its docs for the exact field mapping and how it differs from the
 //! replace-style [`apply_template`] above.
+//!
+//! Preview/customization (Migration 2.6 partial): hold a
+//! [`TemplatePreviewState`], call [`show_template_preview`] (inside a
+//! panel) or [`render_template_preview_modal`] (top level) each frame
+//! while `state.open` is set; it renders a centred modal (window id
+//! `"openeditor.template-preview"`) with the spec's name, description,
+//! category/tags, dimensions, duration and clip count
+//! ([`template_clip_count`]), plus a text field per text slot. On the
+//! frame the user clicks "Use template" it returns
+//! `Some(customized_spec)` — built once by
+//! [`apply_placeholder_values`] — and closes; apply that spec with
+//! [`apply_template`] / [`apply_template_to_project`] as usual.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use egui::{Align2, Color32, CursorIcon, FontId, Painter, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2};
 
@@ -2122,6 +2134,331 @@ pub fn show_templates_gallery_panel_with_search(
     action
 }
 
+// ---------------------------------------------------------------------------
+// Template preview modal + placeholder customization (Migration 2.6 partial)
+// ---------------------------------------------------------------------------
+
+/// A copy of `spec` with its text slots' copy replaced from `values`,
+/// keyed by [`TemplateTextSlot::placeholder_id`]: a slot whose id is
+/// present in `values` takes that value as its `default_text` (a
+/// present-but-empty value therefore blanks the slot, which the
+/// appliers then skip), a slot whose id is absent keeps its authored
+/// default, and ids in `values` matching no slot are ignored. Every
+/// other field — identity, category, tags, timing, positions and the
+/// slots' labels — is carried over unchanged, and `spec` itself is
+/// never mutated, so the result feeds [`apply_template`] /
+/// [`apply_template_to_project`] exactly like an uncustomized spec.
+///
+/// *No-effective-change fast path:* when `values` is empty, matches no
+/// slot, or only restates authored defaults, `spec` is returned as-is
+/// (same `text_slots` slice).
+///
+/// # Allocation note (why this can leak)
+///
+/// [`TemplateSpec`] / [`TemplateTextSlot`] store `&'static str` /
+/// `&'static [_]`, so owned replacement text and slot list cannot be
+/// returned by value without becoming `'static`: on an effective
+/// change the replacement strings and the new slot slice are
+/// `Box::leak`ed (the precedent already used for custom specs in this
+/// module's tests). The leak is bounded by the customized copy of a
+/// handful of short strings and happens only on an effective change —
+/// call this once per customization (e.g. on the Use click, as
+/// [`show_template_preview`] does), not per frame. Making
+/// `TemplateSpec` owned instead would be a breaking type change for
+/// every existing caller, which is out of scope here.
+pub fn apply_placeholder_values(
+    spec: &TemplateSpec,
+    values: &HashMap<String, String>,
+) -> TemplateSpec {
+    if spec.text_slots.is_empty() || values.is_empty() {
+        return *spec;
+    }
+    let has_change = spec
+        .text_slots
+        .iter()
+        .any(|slot| {
+            values
+                .get(slot.placeholder_id)
+                .is_some_and(|value| value != slot.default_text)
+        });
+    if !has_change {
+        return *spec;
+    }
+    let slots: Vec<TemplateTextSlot> = spec
+        .text_slots
+        .iter()
+        .map(|slot| {
+            let mut slot = *slot;
+            if let Some(value) = values.get(slot.placeholder_id) {
+                if value != slot.default_text {
+                    slot.default_text = if value.is_empty() {
+                        ""
+                    } else {
+                        Box::leak(value.clone().into_boxed_str())
+                    };
+                }
+            }
+            slot
+        })
+        .collect();
+    let mut customized = *spec;
+    customized.text_slots = Box::leak(slots.into_boxed_slice());
+    customized
+}
+
+/// Held state for the template preview modal: whether it is open,
+/// which template it is showing, and the editable placeholder text.
+///
+/// Mirrors [`TemplatesGalleryState`] (the app-held bundled state for
+/// the gallery): construct with [`Self::new`] / [`Default`] (closed,
+/// no template, no edits), open it for a template with
+/// [`Self::open_for`] (which always resets the edits to that
+/// template's `default_text`s), and pass it to
+/// [`show_template_preview`] / [`render_template_preview_modal`] each
+/// frame. Setting `open = true` directly also works: the first render
+/// adopts the spec's id and fills any missing slot defaults while
+/// preserving values preset by the caller (see [`Self::prepare_for`]).
+/// Switching to a different template id resets the edits; switching
+/// back via `open_for` likewise starts from the authored defaults.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TemplatePreviewState {
+    /// Whether the preview modal is shown. The window's close box,
+    /// the Close button and a Use click all clear it.
+    pub open: bool,
+    /// Id of the template the current edits belong to (`None` until
+    /// the state is prepared for a spec).
+    pub template_id: Option<String>,
+    /// Editable placeholder text, keyed by
+    /// [`TemplateTextSlot::placeholder_id`]. Seeded from the slots'
+    /// `default_text`; unknown ids are ignored by
+    /// [`apply_placeholder_values`].
+    pub placeholder_values: HashMap<String, String>,
+}
+
+impl TemplatePreviewState {
+    /// Closed preview with no template and no edits.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// Open the preview for `spec`, resetting every placeholder edit
+    /// to the spec's authored `default_text` (even when reopening the
+    /// same template).
+    pub fn open_for(&mut self, spec: &TemplateSpec) {
+        self.open = true;
+        self.template_id = None;
+        self.placeholder_values.clear();
+        self.prepare_for(spec);
+    }
+
+    /// Close the preview without choosing a template. Edits are kept
+    /// until the next [`Self::open_for`] / template switch resets them.
+    pub fn close(&mut self) {
+        self.open = false;
+    }
+
+    /// Adopt `spec` as the previewed template if needed: when the
+    /// held template id is a *different* template, edits are reset to
+    /// `spec`'s defaults; when it is `spec`'s id (or unset), existing
+    /// edits are preserved and any missing slot is filled with its
+    /// `default_text`. Called by the render functions every frame, so
+    /// callers may also set `open`/`placeholder_values` directly.
+    pub fn prepare_for(&mut self, spec: &TemplateSpec) {
+        let needs_reset = self
+            .template_id
+            .as_deref()
+            .is_some_and(|id| id != spec.id);
+        if needs_reset {
+            self.placeholder_values.clear();
+        }
+        self.template_id = Some(spec.id.to_string());
+        for slot in spec.text_slots {
+            self.placeholder_values
+                .entry(slot.placeholder_id.to_string())
+                .or_insert_with(|| slot.default_text.to_string());
+        }
+    }
+
+    /// `spec` customized with the current edits; see
+    /// [`apply_placeholder_values`]. Builds (and leaks, per that fn's
+    /// docs) only when called — the render functions call it solely
+    /// on the Use-click frame.
+    pub fn customized_spec(&self, spec: &TemplateSpec) -> TemplateSpec {
+        apply_placeholder_values(spec, &self.placeholder_values)
+    }
+
+    /// Render the preview modal into `ui`'s context; method form of
+    /// [`show_template_preview`].
+    pub fn show(&mut self, ui: &mut Ui, spec: &TemplateSpec) -> Option<TemplateSpec> {
+        show_template_preview(ui, spec, self)
+    }
+}
+
+/// Modal body shared by [`show_template_preview`] and
+/// [`render_template_preview_modal`]: details lines, tag chips, one
+/// labelled text field per text slot (bound into
+/// `state.placeholder_values`), and the button row. Returns
+/// `(use_clicked, close_clicked)` for this frame.
+fn render_template_preview_content(
+    ui: &mut Ui,
+    spec: &TemplateSpec,
+    state: &mut TemplatePreviewState,
+) -> (bool, bool) {
+    let mut use_clicked = false;
+    let mut close_clicked = false;
+
+    ui.label(egui::RichText::new(spec.name).strong());
+    if !spec.description.trim().is_empty() {
+        ui.label(spec.description);
+    }
+    ui.add_space(4.0);
+    let (width, height) = spec.dimensions();
+    ui.label(format!("Category: {}", spec.category_label()));
+    ui.label(format!(
+        "Dimensions: {}x{} ({})",
+        width,
+        height,
+        spec.aspect_label()
+    ));
+    ui.label(format!("Duration: {}", spec.duration_label()));
+    ui.label(format!(
+        "Clips: {} ({} media placeholders, {} text slots)",
+        template_clip_count(spec),
+        spec.media_placeholder_count(),
+        spec.text_slots.len()
+    ));
+    if !spec.tags.is_empty() {
+        ui.add_space(2.0);
+        ui.horizontal_wrapped(|ui| {
+            for tag in spec.tags {
+                ui.label(
+                    egui::RichText::new(format!("#{tag}"))
+                        .small()
+                        .color(Color32::from_gray(160)),
+                );
+            }
+        });
+    }
+
+    ui.separator();
+    ui.label(egui::RichText::new("Customize placeholders").strong());
+    if spec.text_slots.is_empty() {
+        ui.label("No text placeholders to customize.");
+    } else {
+        for slot in spec.text_slots {
+            let value = state
+                .placeholder_values
+                .entry(slot.placeholder_id.to_string())
+                .or_insert_with(|| slot.default_text.to_string());
+            ui.horizontal(|ui| {
+                ui.label(slot.label);
+                ui.add(
+                    egui::TextEdit::singleline(value)
+                        .hint_text(slot.default_text)
+                        .desired_width(220.0),
+                );
+            });
+        }
+    }
+
+    ui.separator();
+    ui.horizontal(|ui| {
+        if ui.button("Use template").clicked() {
+            use_clicked = true;
+        }
+        if ui.button("Close").clicked() {
+            close_clicked = true;
+        }
+    });
+
+    (use_clicked, close_clicked)
+}
+
+/// Shared centred-window shell behind [`show_template_preview`] and
+/// [`render_template_preview_modal`]: a no-op while `state.open` is
+/// false, otherwise the pinned, screen-centred preview window.
+/// Returns the customized spec only on the Use-click frame (and
+/// closes the preview then); the close box and Close button simply
+/// close. The window's `open` flag is a local mirrored back into
+/// `state.open` after `show`, mirroring `render_about_window`, so the
+/// body closure can keep mutating `state`.
+fn show_template_preview_window(
+    ctx: &egui::Context,
+    spec: &TemplateSpec,
+    state: &mut TemplatePreviewState,
+) -> Option<TemplateSpec> {
+    if !state.open {
+        return None;
+    }
+    state.prepare_for(spec);
+
+    let mut open = state.open;
+    let mut use_clicked = false;
+    let mut close_clicked = false;
+    egui::Window::new(format!("Template: {}", spec.name))
+        .id(egui::Id::new("openeditor.template-preview"))
+        .open(&mut open)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .default_width(420.0)
+        .collapsible(false)
+        .show(ctx, |ui| {
+            let (use_requested, close_requested) =
+                render_template_preview_content(ui, spec, state);
+            use_clicked = use_requested;
+            close_clicked = close_requested;
+        });
+
+    state.open = open && !close_clicked;
+    if use_clicked {
+        state.open = false;
+        return Some(state.customized_spec(spec));
+    }
+    None
+}
+
+/// Render the template preview modal for `spec` (see
+/// [`TemplatePreviewState`] for holding/arming `state`): a centred
+/// [`egui::Window`] (id `"openeditor.template-preview"`, title
+/// `"Template: {name}"`) with the spec's name, description, category,
+/// tag chips, dimensions, duration and clip count
+/// ([`template_clip_count`]), a labelled text field per text slot
+/// bound to `state.placeholder_values`, and Close / Use template
+/// buttons.
+///
+/// Returns `Some(customized_spec)` only on the frame "Use template"
+/// is clicked — the spec with the current placeholder edits applied
+/// via [`apply_placeholder_values`], ready for [`apply_template`] /
+/// [`apply_template_to_project`] — and closes the preview. Every
+/// other frame (including while closed, and on close-box/Close) it
+/// returns `None`. Call it each frame while `state.open` is set;
+/// `ui` is only used for its context, so the window is centred on
+/// screen regardless of the panel it is called from. For top-level
+/// use, [`render_template_preview_modal`] takes the `&Context`
+/// directly.
+pub fn show_template_preview(
+    ui: &mut Ui,
+    spec: &TemplateSpec,
+    state: &mut TemplatePreviewState,
+) -> Option<TemplateSpec> {
+    let ctx = ui.ctx().clone();
+    show_template_preview_window(&ctx, spec, state)
+}
+
+/// [`show_template_preview`] for top-level (per-frame, outside any
+/// panel) callers: the same centred preview modal, shown directly on
+/// `ctx` — cf. `render_about_window`'s `&mut bool` window pattern.
+pub fn render_template_preview_modal(
+    ctx: &egui::Context,
+    spec: &TemplateSpec,
+    state: &mut TemplatePreviewState,
+) -> Option<TemplateSpec> {
+    show_template_preview_window(ctx, spec, state)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3748,5 +4085,187 @@ mod tests {
         // Past the slideshow's count nothing matches.
         assert!(templates_matching_media_count(6).is_empty());
         assert!(templates_matching_media_count(usize::MAX).is_empty());
+    }
+
+    // -- template preview modal + placeholder customization (2.6 partial) ----
+
+    #[test]
+    fn apply_placeholder_values_replaces_known_slots_and_ignores_unknown_ids() {
+        let spec = spec("builtin-lower-third");
+        let values: HashMap<String, String> = HashMap::from([
+            ("name".to_string(), "Ada Lovelace".to_string()),
+            ("unknown-id".to_string(), "ignored".to_string()),
+        ]);
+
+        let customized = apply_placeholder_values(spec, &values);
+
+        assert_eq!(customized.text_slots.len(), 2);
+        assert_eq!(customized.text_slots[0].placeholder_id, "name");
+        assert_eq!(customized.text_slots[0].default_text, "Ada Lovelace");
+        // A slot with no entry keeps its authored default.
+        assert_eq!(customized.text_slots[1].default_text, "CEO, Company Inc.");
+        // Everything else about the slot and the spec is preserved.
+        assert_eq!(customized.text_slots[0].label, spec.text_slots[0].label);
+        assert_eq!(
+            customized.text_slots[0].start_time,
+            spec.text_slots[0].start_time
+        );
+        assert_eq!(
+            customized.text_slots[0].duration,
+            spec.text_slots[0].duration
+        );
+        assert_eq!(
+            customized.text_slots[0].position,
+            spec.text_slots[0].position
+        );
+        assert_eq!(customized.id, spec.id);
+        assert_eq!(customized.name, spec.name);
+        assert_eq!(customized.duration_secs, spec.duration_secs);
+        assert_eq!(customized.placeholder_count, spec.placeholder_count);
+        assert_eq!(customized.tags, spec.tags);
+        // The input spec is untouched, and the appliers see the new copy.
+        assert_eq!(spec.text_slots[0].default_text, "John Smith");
+        let texts: Vec<String> = template_text_clips(&customized, "track-video-1")
+            .into_iter()
+            .map(|clip| clip.text)
+            .collect();
+        assert_eq!(texts, ["Ada Lovelace", "CEO, Company Inc."]);
+        assert_eq!(template_clip_count(&customized), 2);
+    }
+
+    #[test]
+    fn apply_placeholder_values_missing_unknown_and_same_values_keep_original_slots() {
+        let spec = spec("builtin-lower-third");
+        // Empty map, unknown ids only, and restating the authored
+        // default are all no-effective-change: the original static
+        // slot slice is returned untouched.
+        for values in [
+            HashMap::new(),
+            HashMap::from([("nope".to_string(), "ignored".to_string())]),
+            HashMap::from([("name".to_string(), "John Smith".to_string())]),
+        ] {
+            let customized = apply_placeholder_values(spec, &values);
+            assert!(std::ptr::eq(customized.text_slots, spec.text_slots));
+            assert_eq!(customized, *spec);
+        }
+
+        // A present-but-empty value does replace (and blanks the slot,
+        // dropping it from the clip count like any blank copy slot).
+        let values = HashMap::from([("name".to_string(), String::new())]);
+        let customized = apply_placeholder_values(spec, &values);
+        assert_eq!(customized.text_slots[0].default_text, "");
+        assert_eq!(customized.text_slots[1].default_text, "CEO, Company Inc.");
+        assert_eq!(template_clip_count(&customized), 1);
+    }
+
+    #[test]
+    fn template_preview_state_open_for_resets_placeholder_values_per_template() {
+        let mut state = TemplatePreviewState::default();
+        assert!(!state.open);
+        assert!(!state.is_open());
+        assert_eq!(state.template_id, None);
+        assert!(state.placeholder_values.is_empty());
+        assert_eq!(TemplatePreviewState::new(), state);
+
+        state.open_for(spec("builtin-lower-third"));
+        assert!(state.is_open());
+        assert_eq!(state.template_id.as_deref(), Some("builtin-lower-third"));
+        assert_eq!(
+            state.placeholder_values,
+            HashMap::from([
+                ("name".to_string(), "John Smith".to_string()),
+                ("title".to_string(), "CEO, Company Inc.".to_string()),
+            ])
+        );
+
+        state
+            .placeholder_values
+            .insert("name".to_string(), "Ada Lovelace".to_string());
+        assert_eq!(
+            state
+                .customized_spec(spec("builtin-lower-third"))
+                .text_slots[0]
+                .default_text,
+            "Ada Lovelace"
+        );
+
+        state.close();
+        assert!(!state.is_open());
+
+        // Opening a different template resets the edits to its defaults.
+        state.open_for(spec("builtin-slideshow"));
+        assert!(state.is_open());
+        assert_eq!(state.template_id.as_deref(), Some("builtin-slideshow"));
+        assert_eq!(
+            state.placeholder_values,
+            HashMap::from([(
+                "caption".to_string(),
+                "My Photo Album".to_string()
+            )])
+        );
+    }
+
+    #[test]
+    fn template_preview_render_smoke_preserves_edits_until_use_click() {
+        // Headless smoke (the `ctx.run` pattern used by the gallery
+        // tests): no input events, so no button is clicked, the
+        // outcome must stay `None`, and preset edits must survive.
+        let ctx = egui::Context::default();
+        let template = spec("builtin-lower-third");
+        let mut state = TemplatePreviewState::new();
+        state.open_for(template);
+        state
+            .placeholder_values
+            .insert("name".to_string(), "Ada Lovelace".to_string());
+
+        // Sentinel proves the frame actually assigned the outcome.
+        let mut outcome = Some(*spec("builtin-quote-card"));
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                outcome = show_template_preview(ui, template, &mut state);
+            });
+        });
+        assert!(outcome.is_none());
+        assert!(state.is_open(), "no click may close the preview");
+        assert_eq!(
+            state.placeholder_values.get("name").map(String::as_str),
+            Some("Ada Lovelace")
+        );
+        assert_eq!(
+            state.placeholder_values.get("title").map(String::as_str),
+            Some("CEO, Company Inc.")
+        );
+
+        // Closed state is a no-op frame: nothing renders or changes.
+        state.close();
+        let mut outcome = Some(*spec("builtin-quote-card"));
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                outcome = show_template_preview(ui, template, &mut state);
+            });
+        });
+        assert!(outcome.is_none());
+        assert!(!state.is_open());
+        assert_eq!(
+            state.placeholder_values.get("name").map(String::as_str),
+            Some("Ada Lovelace")
+        );
+
+        // The `&Context` entry point renders the same modal top-level.
+        let mut modal_state = TemplatePreviewState::new();
+        modal_state.open_for(template);
+        let mut modal_outcome = Some(*spec("builtin-quote-card"));
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            modal_outcome = render_template_preview_modal(ctx, template, &mut modal_state);
+        });
+        assert!(modal_outcome.is_none());
+        assert!(modal_state.is_open());
+        assert_eq!(
+            modal_state
+                .placeholder_values
+                .get("name")
+                .map(String::as_str),
+            Some("John Smith")
+        );
     }
 }

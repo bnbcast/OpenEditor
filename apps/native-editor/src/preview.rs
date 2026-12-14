@@ -93,6 +93,16 @@
 //! app status display / manual verification in the PUMP-MIRROR-SPEC
 //! V-steps (the `app.rs` wiring is a follow-up; see that method's docs).
 //!
+//! Retained frame RGBA (T1653): besides the texture, the pane keeps the
+//! latest successfully applied frame's raw RGBA buffer (see
+//! [`PreviewPane::frame_rgba`]) for consumers such as colour scopes,
+//! which need sample access the texture handle cannot give back. The
+//! grab path retains every applied still (the paused/grading case
+//! scopes are used in); the pump path retains at most every
+//! [`FRAME_RGBA_PUMP_RETAIN_INTERVAL`] so a 4K frame is not cloned on
+//! every playback frame. Exactly one frame is kept, at full size and
+//! as-is (no downscale): ~33MB at 4K, cleared on source load/clear.
+//!
 //! ffmpeg lookup: delegated to [`crate::export::ffmpeg_program`]
 //! (T1574, mirroring T1510) — `OPENREEL_FFMPEG`, then
 //! `OPENREEL_FFMPEG_PATH` / `OPENEDITOR_FFMPEG_PATH`, then a `PATH`
@@ -111,7 +121,7 @@ use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::crop::CropRect;
+use crate::crop::{CropRect, MIN_VISIBLE_FRACTION};
 use crate::playback::{
     FramePump, FramePumpConfig, PumpedFrame, MAX_DIMENSION as PUMP_MAX_DIMENSION,
     MAX_FRAME_BYTES as PUMP_MAX_FRAME_BYTES,
@@ -526,6 +536,177 @@ pub fn crop_uv_rect(crop: Option<&CropRect>) -> Rect {
     )
 }
 
+// ---------------------------------------------------------------------------
+// Crop source-pixel geometry (T1693; MIGRATION 3.3.3 partial)
+//
+// The canonical crop type is [`crate::crop::CropRect`] (per-edge insets,
+// reused here, not duplicated): [`CropRect::sanitize`] /
+// [`CropRect::sanitized`] clamp each inset to `0.0..=0.9` (non-finite
+// -> `0.0`) and scale an over-full opposite pair back to `0.99`, so the
+// visible range `left .. 1-right` x `top .. 1-bottom` always has
+// positive size -- at least [`MIN_VISIBLE_FRACTION`] (0.01) per axis --
+// which is the inset spelling of the `x1 < x2` / `y1 < y2` invariant
+// for an `x/y/w/h` rect (`sanitized` is the by-value `self -> Self`
+// form of that clamp; `CropRect` is `Copy`). The inherent impl below
+// adds the preview/export geometry that type did not have: source-pixel
+// mapping, an even-aligned variant for `yuv420` crop filters, the
+// concrete `crop=w:h:x:y` filter string, normalised point/area
+// queries, plus the free width-only [`clamp_crop_to_aspect`]. All pure.
+// ---------------------------------------------------------------------------
+
+/// `(x, y, x2, y2)` source-pixel edges of `crop` on a `src_w`x`src_h`
+/// source: each sanitised fraction edge rounded to nearest (halves
+/// away from zero, via `f64::round`). `None` for a zero source
+/// dimension or when rounding collapses the rect to zero width/height
+/// (possible for the minimum-visible sliver on a tiny source). Edges
+/// are rounded (rather than `left` and the width independently), so
+/// `x + w <= src_w` and `y + h <= src_h` stay invariant.
+fn crop_source_px_edges(
+    crop: &CropRect,
+    src_w: u32,
+    src_h: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    if src_w == 0 || src_h == 0 {
+        return None;
+    }
+    let clean = crop.sanitized();
+    let round_edge = |frac: f64, dim: u32| -> u32 {
+        (frac * dim as f64).round().clamp(0.0, dim as f64) as u32
+    };
+    let x = round_edge(clean.left as f64, src_w);
+    let y = round_edge(clean.top as f64, src_h);
+    let x2 = round_edge(1.0 - clean.right as f64, src_w);
+    let y2 = round_edge(1.0 - clean.bottom as f64, src_h);
+    if x2 <= x || y2 <= y {
+        return None;
+    }
+    Some((x, y, x2, y2))
+}
+
+impl CropRect {
+    /// Map this crop onto a `src_w`x`src_h` source in pixels, as
+    /// `(x, y, w, h)`: each edge of the sanitised visible rect rounded
+    /// to the nearest pixel (halves away from zero) -- see
+    /// `crop_source_px_edges`. `None` for a zero source dimension or
+    /// when the rounded rect collapses to zero width/height. Pure.
+    pub fn apply_to_source_px(&self, src_w: u32, src_h: u32) -> Option<(u32, u32, u32, u32)> {
+        let (x, y, x2, y2) = crop_source_px_edges(self, src_w, src_h)?;
+        Some((x, y, x2 - x, y2 - y))
+    }
+
+    /// Like [`apply_to_source_px`](Self::apply_to_source_px), but with
+    /// both edges of each axis floored to an even pixel, so `x`, `y`,
+    /// `w` and `h` are all even -- the alignment ffmpeg's `crop`
+    /// filter needs on subsampled (`yuv420p`) input, where odd origins
+    /// or sizes are rejected or shifted. Flooring the edges (rather
+    /// than the origin and size separately) keeps the largest
+    /// even-aligned rect inside the rounded one, so `x + w <= src_w`
+    /// still holds. `None` for a zero source dimension or when the
+    /// even-aligned rect collapses to zero width/height (below the
+    /// smallest representable `2`px even size). Pure.
+    pub fn aligned_even(&self, src_w: u32, src_h: u32) -> Option<(u32, u32, u32, u32)> {
+        let (x, y, x2, y2) = crop_source_px_edges(self, src_w, src_h)?;
+        let (x, y, x2, y2) = (x & !1, y & !1, x2 & !1, y2 & !1);
+        if x2 <= x || y2 <= y {
+            return None;
+        }
+        Some((x, y, x2 - x, y2 - y))
+    }
+
+    /// Alias of [`aligned_even`](Self::aligned_even) under the
+    /// `apply_to_source_px` spelling. Pure.
+    pub fn apply_to_source_px_aligned_even(
+        &self,
+        src_w: u32,
+        src_h: u32,
+    ) -> Option<(u32, u32, u32, u32)> {
+        self.aligned_even(src_w, src_h)
+    }
+
+    /// Concrete ffmpeg `crop=w:h:x:y` filter for this crop on a
+    /// `src_w`x`src_h` source, in exactly that field order. Uses the
+    /// [`aligned_even`](Self::aligned_even) mapping, so the string is
+    /// safe for `yuv420p` filter chains. `None` when there is nothing
+    /// to crop -- the identity rect after sanitising, matching
+    /// [`crop_filter_string`] -- or when the even-aligned rect does not
+    /// exist (zero source, or a sliver that collapses below `2`px).
+    /// Contrast [`crop_filter_string`], the resolution-independent
+    /// `iw`/`ih` expression form for callers that do not know the
+    /// decoded size; this form is for callers that do. Pure.
+    pub fn ffmpeg_crop_filter(&self, src_w: u32, src_h: u32) -> Option<String> {
+        if self.sanitized() == CropRect::default() {
+            return None;
+        }
+        let (x, y, w, h) = self.aligned_even(src_w, src_h)?;
+        Some(format!("crop={w}:{h}:{x}:{y}"))
+    }
+
+    /// Whether the normalised texture point (`x`, `y`) lies in this
+    /// crop's visible rect (`left ..= 1-right` by `top ..= 1-bottom`
+    /// of the sanitised rect; edges inclusive). A non-finite point is
+    /// never contained. Pure.
+    pub fn contains_point(&self, x: f32, y: f32) -> bool {
+        if !x.is_finite() || !y.is_finite() {
+            return false;
+        }
+        let clean = self.sanitized();
+        x >= clean.left
+            && x <= 1.0 - clean.right
+            && y >= clean.top
+            && y <= 1.0 - clean.bottom
+    }
+
+    /// Visible area as a fraction of the whole frame:
+    /// `width_fraction * height_fraction` of the sanitised rect, in
+    /// `MIN_VISIBLE_FRACTION^2..=1` (`1.0` for the identity). Pure.
+    pub fn area_fraction(&self) -> f32 {
+        self.width_fraction() * self.height_fraction()
+    }
+}
+
+/// Adjust `crop`'s visible **width only**, around its horizontal
+/// centre, so the visible width/height ratio reaches `aspect`; `top`
+/// and `bottom` are unchanged and the result is sanitised (see
+/// [`CropRect::sanitized`]).
+///
+/// `aspect` is the target ratio of visible width fraction to visible
+/// height fraction (`width_fraction / height_fraction`, both in
+/// `0..1` texture fractions) -- normalised, so it needs no source
+/// size (for a pixel aspect on a `src_w`x`src_h` source, pass
+/// `pixel_aspect * src_h / src_w`). The new width fraction is
+/// `height_fraction * aspect`, clamped to
+/// [`MIN_VISIBLE_FRACTION`]..=`1` and to the widest rect that fits
+/// around the current centre inside the frame; it may grow or shrink
+/// the width. The aspect is exact when the clamped width and the
+/// resulting insets survive the `0.9` per-edge sanitize cap, and the
+/// sanitised compromise otherwise (e.g. a tall crop already slivered
+/// against an edge). A non-finite or non-positive `aspect` is a no-op
+/// returning the sanitised crop, so a bad UI value never wipes an
+/// existing crop. Pure.
+pub fn clamp_crop_to_aspect(crop: CropRect, aspect: f64) -> CropRect {
+    let clean = crop.sanitized();
+    if !aspect.is_finite() || aspect <= 0.0 {
+        return clean;
+    }
+    let min_width = MIN_VISIBLE_FRACTION as f64;
+    let center = clean.center_x() as f64;
+    // Widest rect around this centre that still fits in `0..1`;
+    // `<= 1.0` since the centre itself is inside the frame.
+    let max_width = (2.0 * center.min(1.0 - center)).max(min_width);
+    let width = (clean.height_fraction() as f64 * aspect)
+        .min(max_width)
+        .max(min_width);
+    let left = center - width * 0.5;
+    let mut out = CropRect {
+        left: left as f32,
+        top: clean.top,
+        right: (1.0 - (left + width)) as f32,
+        bottom: clean.bottom,
+    };
+    out.sanitize();
+    out
+}
+
 /// Largest size with `src`'s aspect ratio that fits inside `avail`
 /// (letterboxed; upscaling allowed). Zero for invalid inputs: any
 /// component non-finite (NaN/Inf — note `NaN <= 0.0` is false, so a
@@ -561,6 +742,47 @@ pub fn format_timecode(sec: f64) -> String {
     let minutes = total_tenths / 600;
     let rem_tenths = total_tenths % 600;
     format!("{minutes:02}:{:02}.{}", rem_tenths / 10, rem_tenths % 10)
+}
+
+/// `HH:MM:SS:FF` program-monitor timecode for a time in seconds at
+/// `fps`: the frame-accurate companion to [`format_timecode`]'s
+/// `mm:ss.s` transport label.
+///
+/// Non-drop-frame only: no frame numbers are skipped at minute
+/// boundaries for NTSC rates. The frame field is
+/// `floor(frac * fps)` clamped to `ceil(fps) - 1` (so a fractional
+/// rate such as 29.97 labels frames `00..=29`), taken against
+/// wall-clock seconds — it labels the current instant rather than
+/// counting elapsed frames (cf. [`frame_index`]).
+///
+/// Sanitization: negative/non-finite `sec` becomes 0 (via
+/// `sanitize_sec`); non-finite or `<= 0` `fps` falls back to the
+/// 30 fps default used across this module. Hours are unbounded
+/// (minimum two digits, widening past 99); minutes, seconds, and
+/// frames are zero-padded to two digits.
+pub fn format_program_timecode(sec: f64, fps: f64) -> String {
+    let sec = sanitize_sec(sec);
+    let fps = if fps.is_finite() && fps > 0.0 {
+        fps
+    } else {
+        30.0
+    };
+    let whole_sec = sec.floor();
+    let hours = (whole_sec / 3600.0).floor();
+    let minutes = (whole_sec / 60.0) % 60.0;
+    let seconds = whole_sec % 60.0;
+    let frac = sec - whole_sec;
+    let max_frame = (fps.ceil() - 1.0).max(0.0);
+    let frames_f = (frac * fps).floor();
+    let frames_f = if frames_f.is_finite() && frames_f <= max_frame {
+        frames_f
+    } else {
+        max_frame
+    };
+    format!(
+        "{:02}:{:02}:{:02}:{:02}",
+        hours as u64, minutes as u64, seconds as u64, frames_f as u64
+    )
 }
 
 /// Index of the frame containing `playhead_sec` at `fps`:
@@ -714,6 +936,33 @@ pub const PUMP_FPS_WINDOW: Duration = Duration::from_secs(2);
 /// count as active (T1403): age `<` this bound (the same 2s as
 /// [`PUMP_FPS_WINDOW`]).
 pub const PUMP_FRAME_FRESH: Duration = Duration::from_secs(2);
+
+/// Minimum wall-clock interval between retaining pumped frames' RGBA
+/// for [`PreviewPane::frame_rgba`] (T1653): a pumped frame is retained
+/// only when at least this long has elapsed since the last pumped
+/// retain, so continuous playback clones a (potentially 4K, ~33MB)
+/// buffer at most ~4 times a second instead of once per applied
+/// frame. Grab-path stills are retained unconditionally (they arrive
+/// one grab at a time, while paused/stepping — exactly when scopes
+/// are read). The retained pumped frame therefore lags the texture
+/// by at most this interval while playing, and is exact once paused
+/// on a grab still.
+pub const FRAME_RGBA_PUMP_RETAIN_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Whether an applied pumped frame should now be retained as the
+/// [`PreviewPane::frame_rgba`] buffer (T1653): yes when nothing has
+/// been retained from the pump yet (`last_retain == None` — first
+/// frame of a pump stream, after a pause/restart reset the stamp) or
+/// when at least [`FRAME_RGBA_PUMP_RETAIN_INTERVAL`] has elapsed
+/// since `last_retain` (boundary inclusive). A `last_retain` in the
+/// future relative to `now` never retains. Pure; `now` is injected
+/// so tests can drive exact tables without sleeping.
+pub(crate) fn should_retain_pumped_frame(last_retain: Option<Instant>, now: Instant) -> bool {
+    match last_retain {
+        None => true,
+        Some(last) => last <= now && now.duration_since(last) >= FRAME_RGBA_PUMP_RETAIN_INTERVAL,
+    }
+}
 
 /// Frames-per-second estimate from applied-frame wall-clock stamps
 /// (T1403). Pure; `now` is injected so tests can drive exact tables
@@ -894,6 +1143,318 @@ fn input_time_dt(prev: Option<f64>, now_sec: f64) -> f64 {
         }
         _ => 0.0,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Corner pin (MIGRATION 3.3.3 partial: transform/crop core geometry)
+// ---------------------------------------------------------------------------
+
+/// Corner-pin quad for a perspective (homography) warp of the preview
+/// frame: four points in TL, TR, BR, BL order, normalized to the frame
+/// (`0.0..=1.0` by convention; the follow-up overlay UI clamps handles
+/// into that range). Pure data only — no handles UI lives here yet.
+///
+/// Stored as plain `(f32, f32)` tuples so the model stays egui-free and
+/// serializable; [`quad_from_corners`] converts a valid pin to an egui
+/// `[Pos2; 4]` for painting. Because the fields are public (pins may be
+/// built straight from project data), every consumer re-validates via
+/// [`is_convex_quad`] / [`quad_from_corners`]: non-finite coordinates,
+/// duplicate or collinear points, and concave/bow-tie quads are invalid
+/// pins. Finite points outside `0.0..=1.0` are *not* rejected by these
+/// geometry helpers (a handle dragged slightly off-frame still warps
+/// sanely); range clamping is the overlay UI's job.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CornerPin {
+    /// TL, TR, BR, BL corners, normalized to the frame.
+    pub points: [(f32, f32); 4],
+}
+
+impl CornerPin {
+    /// Full-frame pin: the unit square, i.e. no warp.
+    pub const IDENTITY: Self = Self {
+        points: [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
+    };
+
+    /// A pin from raw points, or `None` unless they form a finite,
+    /// strictly convex quad (see [`is_convex_quad`]).
+    pub fn new(points: [(f32, f32); 4]) -> Option<Self> {
+        quad_from_corners(points)?;
+        Some(Self { points })
+    }
+
+    /// egui quad for painting the handles/outline, or `None` when this
+    /// pin is invalid (see [`quad_from_corners`]).
+    pub fn quad(&self) -> Option<[Pos2; 4]> {
+        quad_from_corners(self.points)
+    }
+
+    /// Whether the points form a finite, strictly convex quad.
+    pub fn is_convex(&self) -> bool {
+        is_convex_quad(self.points)
+    }
+
+    /// Homography from the unit square onto this pin (see
+    /// [`perspective_matrix`]), or `None` when invalid/singular.
+    pub fn perspective_matrix(&self) -> Option<[f64; 8]> {
+        perspective_matrix(self.points)
+    }
+
+    /// Whether `p` (normalized like the points) lies inside this pin,
+    /// boundary included (see [`quad_contains_point`]).
+    pub fn contains_point(&self, p: (f32, f32)) -> bool {
+        quad_contains_point(self.points, p)
+    }
+}
+
+impl Default for CornerPin {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+/// Cross-product magnitude at/below which a corner counts as collinear
+/// (hence degenerate) rather than convex. Coordinates are normalized
+/// to ~`1.0`, so genuine pin crosses are many orders larger.
+const QUAD_CONVEX_EPS: f64 = 1e-12;
+/// Pivot magnitude at/below which `solve_8x8` calls its matrix singular.
+const SOLVE_8X8_PIVOT_EPS: f64 = 1e-12;
+/// Homogeneous `w` magnitude at/below which a mapped point is treated
+/// as at infinity by [`map_point_checked`].
+const PERSPECTIVE_W_EPS: f64 = 1e-12;
+
+fn corners_finite(corners: [(f32, f32); 4]) -> bool {
+    corners.iter().all(|&(x, y)| x.is_finite() && y.is_finite())
+}
+
+/// Whether `corners` (TL, TR, BR, BL) form a finite, strictly convex
+/// quad: every turn's cross product `(b-a) x (c-b)` (computed in `f64`
+/// from the exact `f32` inputs) is nonzero and all four share one sign.
+/// Either winding passes. Non-finite coordinates, zero-area turns
+/// (duplicate/collinear points), concave quads, and bow-ties fail.
+pub fn is_convex_quad(corners: [(f32, f32); 4]) -> bool {
+    if !corners_finite(corners) {
+        return false;
+    }
+    let turns = [
+        (corners[3], corners[0], corners[1]),
+        (corners[0], corners[1], corners[2]),
+        (corners[1], corners[2], corners[3]),
+        (corners[2], corners[3], corners[0]),
+    ];
+    let mut positive = false;
+    let mut negative = false;
+    for (a, b, c) in turns {
+        let cross = (b.0 as f64 - a.0 as f64) * (c.1 as f64 - b.1 as f64)
+            - (b.1 as f64 - a.1 as f64) * (c.0 as f64 - b.0 as f64);
+        if cross.abs() <= QUAD_CONVEX_EPS {
+            return false;
+        }
+        if cross > 0.0 {
+            positive = true;
+        } else {
+            negative = true;
+        }
+        if positive && negative {
+            return false;
+        }
+    }
+    true
+}
+
+/// Validated egui quad for `corners` (TL, TR, BR, BL): `Some` only for a
+/// finite, strictly convex quad (see [`is_convex_quad`]), otherwise
+/// `None`.
+pub fn quad_from_corners(corners: [(f32, f32); 4]) -> Option<[Pos2; 4]> {
+    if !is_convex_quad(corners) {
+        return None;
+    }
+    Some(corners.map(|(x, y)| Pos2::new(x, y)))
+}
+
+/// Solve the `8x8` linear system `coeffs * x == rhs` by Gauss-Jordan
+/// elimination with partial pivoting. `None` when any input is
+/// non-finite or a pivot column's best candidate is at/below
+/// [`SOLVE_8X8_PIVOT_EPS`] (singular). Pure; exists solely for
+/// [`perspective_matrix`]'s eight-unknown homography solve.
+fn solve_8x8(coeffs: &[[f64; 8]; 8], rhs: &[f64; 8]) -> Option<[f64; 8]> {
+    let mut a = [[0.0_f64; 9]; 8];
+    for (a_row, coeff_row) in a.iter_mut().zip(coeffs.iter()) {
+        for (a_value, coeff) in a_row.iter_mut().zip(coeff_row.iter()) {
+            if !coeff.is_finite() {
+                return None;
+            }
+            *a_value = *coeff;
+        }
+    }
+    for (a_row, value) in a.iter_mut().zip(rhs.iter()) {
+        if !value.is_finite() {
+            return None;
+        }
+        a_row[8] = *value;
+    }
+    for col in 0..8 {
+        let mut pivot = col;
+        let mut best = a[col][col].abs();
+        for (row, values) in a.iter().enumerate().skip(col + 1) {
+            let candidate = values[col].abs();
+            if candidate > best {
+                best = candidate;
+                pivot = row;
+            }
+        }
+        if best <= SOLVE_8X8_PIVOT_EPS {
+            return None;
+        }
+        if pivot != col {
+            a.swap(pivot, col);
+        }
+        let divisor = a[col][col];
+        for value in &mut a[col] {
+            *value /= divisor;
+        }
+        let pivot_row = a[col];
+        for (row, values) in a.iter_mut().enumerate() {
+            if row == col {
+                continue;
+            }
+            let factor = values[col];
+            if factor != 0.0 {
+                for (target, pivot_value) in values.iter_mut().zip(pivot_row.iter()) {
+                    *target -= factor * pivot_value;
+                }
+            }
+        }
+    }
+    let mut x = [0.0_f64; 8];
+    for (solution, row) in x.iter_mut().zip(a.iter()) {
+        if !row[8].is_finite() {
+            return None;
+        }
+        *solution = row[8];
+    }
+    Some(x)
+}
+
+/// Homography taking the unit square `(0,0), (1,0), (1,1), (0,1)`
+/// (TL, TR, BR, BL) onto `corners`, as `[a, b, c, d, e, f, g, h]` with
+/// `X = (a*x + b*y + c) / (g*x + h*y + 1)` and
+/// `Y = (d*x + e*y + f) / (g*x + h*y + 1)`. The eight coefficients come
+/// from the eight rearranged corner equations, solved by `solve_8x8`.
+/// Pure.
+///
+/// `None` unless `corners` is a finite, strictly convex quad (see
+/// [`is_convex_quad`]), the system is nonsingular, and every source
+/// corner round-trips onto its destination corner. The convexity gate
+/// matters beyond tidiness: three collinear destination corners can
+/// satisfy the linear system with `w == 0` at the fourth source corner
+/// (a singular "homography"), which only the gate / round-trip rejects.
+pub fn perspective_matrix(corners: [(f32, f32); 4]) -> Option<[f64; 8]> {
+    if !is_convex_quad(corners) {
+        return None;
+    }
+    const SOURCE: [(f32, f32); 4] = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+    let mut coeffs = [[0.0_f64; 8]; 8];
+    let mut rhs = [0.0_f64; 8];
+    for (i, (&(x, y), &(u, v))) in SOURCE.iter().zip(corners.iter()).enumerate() {
+        let (x, y) = (x as f64, y as f64);
+        let (u, v) = (u as f64, v as f64);
+        coeffs[2 * i] = [x, y, 1.0, 0.0, 0.0, 0.0, -x * u, -y * u];
+        rhs[2 * i] = u;
+        coeffs[2 * i + 1] = [0.0, 0.0, 0.0, x, y, 1.0, -x * v, -y * v];
+        rhs[2 * i + 1] = v;
+    }
+    let m = solve_8x8(&coeffs, &rhs)?;
+    let scale = corners
+        .iter()
+        .flat_map(|&(x, y)| [(x as f64).abs(), (y as f64).abs()])
+        .fold(1.0_f64, f64::max);
+    let tol = 1e-6 * scale;
+    for (&source, &dest) in SOURCE.iter().zip(corners.iter()) {
+        let (mx, my) = map_point_checked(&m, source)?;
+        if (mx as f64 - dest.0 as f64).abs() > tol
+            || (my as f64 - dest.1 as f64).abs() > tol
+        {
+            return None;
+        }
+    }
+    Some(m)
+}
+
+/// Map `p` through the homography `m` (see [`perspective_matrix`]),
+/// with projective divide in `f64`. `None` when `m` or `p` is
+/// non-finite, when `w = g*x + h*y + 1` is non-finite or at/below
+/// [`PERSPECTIVE_W_EPS`] in magnitude (point at infinity), or when the
+/// result is not a finite `f32`.
+pub fn map_point_checked(m: &[f64; 8], p: (f32, f32)) -> Option<(f32, f32)> {
+    if !p.0.is_finite()
+        || !p.1.is_finite()
+        || m.iter().any(|value| !value.is_finite())
+    {
+        return None;
+    }
+    let (x, y) = (p.0 as f64, p.1 as f64);
+    let w = m[6] * x + m[7] * y + 1.0;
+    if !w.is_finite() || w.abs() <= PERSPECTIVE_W_EPS {
+        return None;
+    }
+    let u = (m[0] * x + m[1] * y + m[2]) / w;
+    let v = (m[3] * x + m[4] * y + m[5]) / w;
+    if !u.is_finite() || !v.is_finite() {
+        return None;
+    }
+    let (u, v) = (u as f32, v as f32);
+    if !u.is_finite() || !v.is_finite() {
+        return None;
+    }
+    Some((u, v))
+}
+
+/// Infallible convenience wrapper over [`map_point_checked`]: the mapped
+/// point, or `(NaN, NaN)` exactly where the checked form returns `None`.
+/// Prefer the checked form in new code.
+pub fn map_point(m: &[f64; 8], p: (f32, f32)) -> (f32, f32) {
+    map_point_checked(m, p).unwrap_or((f32::NAN, f32::NAN))
+}
+
+fn point_on_segment(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> bool {
+    let cross = (b.0 - a.0) * (p.1 - a.1) - (b.1 - a.1) * (p.0 - a.0);
+    if cross.abs() > 1e-9 {
+        return false;
+    }
+    p.0 >= a.0.min(b.0) - 1e-9
+        && p.0 <= a.0.max(b.0) + 1e-9
+        && p.1 >= a.1.min(b.1) - 1e-9
+        && p.1 <= a.1.max(b.1) + 1e-9
+}
+
+/// Whether `p` lies inside the convex quad `corners` (TL, TR, BR, BL),
+/// boundary included. Even-odd ray casting along `+x`, preceded by an
+/// explicit on-edge check (ray casting alone is ambiguous for points
+/// exactly on corners/edges). Non-finite inputs and invalid
+/// (non-convex) quads are `false`. Pure.
+pub fn quad_contains_point(corners: [(f32, f32); 4], p: (f32, f32)) -> bool {
+    if !p.0.is_finite() || !p.1.is_finite() || !is_convex_quad(corners) {
+        return false;
+    }
+    let point = (p.0 as f64, p.1 as f64);
+    let pts = corners.map(|(x, y)| (x as f64, y as f64));
+    let edges = [(pts[0], pts[1]), (pts[1], pts[2]), (pts[2], pts[3]), (pts[3], pts[0])];
+    if edges
+        .iter()
+        .any(|&(a, b)| point_on_segment(point, a, b))
+    {
+        return true;
+    }
+    let mut inside = false;
+    for &(a, b) in &edges {
+        if (a.1 > point.1) != (b.1 > point.1) {
+            let x_cross = a.0 + (point.1 - a.1) * (b.0 - a.0) / (b.1 - a.1);
+            if x_cross > point.0 {
+                inside = !inside;
+            }
+        }
+    }
+    inside
 }
 
 // ---------------------------------------------------------------------------
@@ -1192,6 +1753,13 @@ pub fn grab_frame_with_crop(
 struct FrameMessage {
     seq: u64,
     result: Result<ColorImage, String>,
+    /// The grabbed frame's raw RGBA buffer (T1653), exactly
+    /// `width * height * 4` bytes, carried alongside its
+    /// [`ColorImage`] so `poll` can retain it for
+    /// [`PreviewPane::frame_rgba`] (colour scopes) instead of
+    /// dropping it after conversion. `Some` only on a successful
+    /// grab + conversion; `None` on every error path.
+    rgba: Option<Vec<u8>>,
 }
 
 /// Dedupe key for "the frame at the current playhead was already
@@ -1351,6 +1919,29 @@ pub struct PreviewPane {
     source: Option<PreviewSource>,
     texture: Option<TextureHandle>,
     texture_size: [u32; 2],
+    /// Raw RGBA of the latest successfully applied (uploaded) frame
+    /// — `(buffer, width, height)`, buffer exactly `width*height*4`
+    /// bytes — retained for [`Self::frame_rgba`] consumers (colour
+    /// scopes) that need sample access the texture cannot give back
+    /// (T1653; see the module docs). Grab-path stills retain
+    /// unconditionally on application; pumped frames retain at most
+    /// every [`FRAME_RGBA_PUMP_RETAIN_INTERVAL`] (see
+    /// `last_pump_retain`). Exactly one frame is ever held, at full
+    /// size as-is (no downscale): ~33MB at 4K, accepted/deliberate —
+    /// scopes consume the flat buffer at any size. Kept across a
+    /// pause-stop like the texture (so scopes stay live on the
+    /// paused frame); cleared wherever the texture is cleared:
+    /// source load/clear, a failed grab, a disconnected grab worker,
+    /// an oversized-frame rejection, and a grab-thread spawn failure.
+    last_frame_rgba: Option<(Vec<u8>, u32, u32)>,
+    /// Wall-clock stamp of the last *pump-path* retain (T1653; the
+    /// throttle clock for [`should_retain_pumped_frame`]). `None`
+    /// until a pumped frame is retained; reset with the pacing state
+    /// on every pump stop/restart (see `clear_pump_pacing_state`)
+    /// and on a fresh `start_pump`, so the first pumped frame of a
+    /// stream retains immediately. Grab-path retains do not touch
+    /// it (the paths are mutually exclusive per frame anyway).
+    last_pump_retain: Option<Instant>,
     rx: Option<Receiver<FrameMessage>>,
     in_flight: bool,
     pending_seq: Option<u64>,
@@ -1538,10 +2129,14 @@ impl PreviewPane {
     }
 
     /// Clear the T760 pacing state (held frame + pump start tracking +
-    /// T1403 throughput stamps).
+    /// T1403 throughput stamps + the T1653 pump-retain throttle stamp).
     /// Called on every pump stop and at the pause/seek lifecycle points
     /// in `sync_pump`, so a held frame can never be uploaded against a
     /// different transport position or source than it was paced for.
+    /// The retained frame buffer itself (`last_frame_rgba`) is *not*
+    /// cleared here: like the texture, it survives a pause-stop so the
+    /// paused frame (and scopes on it) stays on screen; it is cleared
+    /// only with the texture on source load/clear and frame failures.
     fn clear_pump_pacing_state(&mut self) {
         self.pending_pumped_frame = None;
         self.pump_start_playhead_sec = None;
@@ -1550,6 +2145,10 @@ impl PreviewPane {
         // them (T1403): a stopped/restarted pump starts its rate (and
         // freshness) from zero rather than inheriting the old stream's.
         self.pump_frame_times.clear();
+        // Likewise the T1653 retain throttle (a fresh stream's first
+        // pumped frame retains immediately instead of waiting out the
+        // previous stream's interval).
+        self.last_pump_retain = None;
     }
 
     /// Stop (kill ffmpeg + join its threads) and drop the pump, if any.
@@ -1644,6 +2243,10 @@ impl PreviewPane {
         self.source = Some(source);
         self.texture = None;
         self.texture_size = [0, 0];
+        // The previous source's retained RGBA must not outlive it
+        // (T1653, mirroring the texture clear above).
+        self.last_frame_rgba = None;
+        self.last_pump_retain = None;
         // Stop any pump for the previous source (kills its ffmpeg);
         // its frames must not land on the new source.
         self.stop_pump();
@@ -1665,6 +2268,9 @@ impl PreviewPane {
         self.source = None;
         self.texture = None;
         self.texture_size = [0, 0];
+        // Retained RGBA mirrors the texture clear (T1653).
+        self.last_frame_rgba = None;
+        self.last_pump_retain = None;
         self.stop_pump();
         self.pump_suppress_until_sec = None;
         self.last_seen_playhead = None;
@@ -1808,6 +2414,27 @@ impl PreviewPane {
         Vec2::new(self.texture_size[0] as f32, self.texture_size[1] as f32)
     }
 
+    /// Raw RGBA of the latest successfully applied frame, for
+    /// consumers that need pixel samples — colour scopes above all
+    /// (T1653): `Some((pixels, width, height))` with
+    /// `pixels.len() == width * height * 4` (8-bit RGBA, as grabbed/
+    /// pumped, full size, no downscale), or `None` when no frame has
+    /// been applied yet, after a source load/clear, or after the
+    /// current texture was cleared by a failed/oversized frame (the
+    /// retained buffer always describes the frame the texture is
+    /// showing). Grab-path stills update it on every application;
+    /// while the pump is playing it updates at most every
+    /// [`FRAME_RGBA_PUMP_RETAIN_INTERVAL`] (see
+    /// [`should_retain_pumped_frame`]), so it can lag the texture
+    /// slightly during playback and is exact again on the next
+    /// paused grab still. Exactly one frame is retained (~33MB at
+    /// 4K); the slice is only valid until the next retained frame.
+    pub fn frame_rgba(&self) -> Option<(&[u8], u32, u32)> {
+        self.last_frame_rgba
+            .as_ref()
+            .map(|(rgba, width, height)| (rgba.as_slice(), *width, *height))
+    }
+
     pub fn last_error(&self) -> Option<&str> {
         self.last_error.as_deref()
     }
@@ -1820,6 +2447,46 @@ impl PreviewPane {
     /// field docs; cleared by a source load/clear or a forced retry).
     pub fn last_grabbed_frame(&self) -> Option<i64> {
         self.last_grabbed_frame
+    }
+
+    /// Retain `rgba` (at `width`x`height`) as the
+    /// [`Self::frame_rgba`] buffer (T1653): clones exactly the first
+    /// `width*height*4` bytes (extra trailing bytes, which
+    /// [`rgba_to_color_image`] truncates, are dropped so the flat
+    /// buffer always matches its dims for scopes). Callers invoke
+    /// this only after the frame was successfully applied (grab
+    /// `poll` upload / pumped `poll_pump` upload), so the retained
+    /// buffer never describes a frame that is not on screen; a
+    /// buffer too short for the dims (unreachable after a successful
+    /// conversion, which already validated it) leaves the previous
+    /// retain untouched.
+    fn retain_frame_rgba(&mut self, rgba: &[u8], width: u32, height: u32) {
+        if let Some(expected) = expected_rgba_bytes(width, height) {
+            if rgba.len() >= expected {
+                self.last_frame_rgba = Some((rgba[..expected].to_vec(), width, height));
+            }
+        }
+    }
+
+    /// Pump-path retain, throttled (T1653): retain `rgba` and stamp
+    /// `last_pump_retain` only when
+    /// [`should_retain_pumped_frame`] says the
+    /// [`FRAME_RGBA_PUMP_RETAIN_INTERVAL`] has elapsed — cloning a
+    /// potentially ~33MB 4K buffer on every applied playback frame
+    /// would be pure waste for a scopes readout. `now` is injected
+    /// (the same stamp `poll_pump` records for throughput) so tests
+    /// can drive the throttle without sleeping.
+    fn retain_pumped_frame_rgba_at(
+        &mut self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        now: Instant,
+    ) {
+        if should_retain_pumped_frame(self.last_pump_retain, now) {
+            self.retain_frame_rgba(rgba, width, height);
+            self.last_pump_retain = Some(now);
+        }
     }
 
     /// Upload `image` as the current frame texture: the shared
@@ -1837,6 +2504,10 @@ impl PreviewPane {
         if let Some(err) = oversized_frame_error(image.size[0], image.size[1], max_side) {
             self.texture = None;
             self.texture_size = [0, 0];
+            // Retained RGBA mirrors the texture clear (T1653): a
+            // rejected frame was never applied, and the previously
+            // retained frame is no longer on screen either.
+            self.last_frame_rgba = None;
             self.last_error = Some(err);
             return false;
         }
@@ -1874,23 +2545,53 @@ impl PreviewPane {
                     keep_rx = false;
                     self.in_flight = false;
                     self.grab_cancel = None;
+                    let FrameMessage { seq, result, rgba } = msg;
                     let expected = self.pending_seq.take();
-                    if expected == Some(msg.seq) {
-                        match msg.result {
+                    if expected == Some(seq) {
+                        match result {
                             Ok(image) => {
                                 // Oversize guard + handle reuse live in
                                 // `upload_color_image` (shared with the
                                 // pump path); its return is already
                                 // reflected in texture/error state.
-                                let _ = self.upload_color_image(ctx, image);
+                                let (width, height) =
+                                    (image.size[0] as u32, image.size[1] as u32);
+                                let applied = self.upload_color_image(ctx, image);
+                                // Grab-path retain (T1653): every
+                                // successfully applied still's RGBA is
+                                // kept for `frame_rgba`/scopes — the
+                                // paused case scopes are read in. One
+                                // clone per grab is acceptable (grabs
+                                // are one-off ffmpeg spawns, not a
+                                // per-frame playback clone); a rejected
+                                // (oversized) upload retains nothing
+                                // and `upload_color_image` already
+                                // cleared any previous retain.
+                                if applied {
+                                    match rgba {
+                                        Some(rgba) => {
+                                            self.retain_frame_rgba(&rgba, width, height)
+                                        }
+                                        // A buffer-less application (only
+                                        // possible for a hand-built
+                                        // message; the worker always
+                                        // sends one) cannot be retained
+                                        // faithfully, so drop the stale
+                                        // retain rather than mismatch it
+                                        // against the new texture.
+                                        None => self.last_frame_rgba = None,
+                                    }
+                                }
                             }
                             Err(e) => {
                                 // Clear the previous texture so a stale frame
                                 // is not shown as if it were the frame at the
                                 // current (failed) playhead; the placeholder
                                 // ("Frame unavailable") takes its place.
+                                // The retained RGBA mirrors the clear (T1653).
                                 self.texture = None;
                                 self.texture_size = [0, 0];
+                                self.last_frame_rgba = None;
                                 self.last_error = Some(e);
                             }
                         }
@@ -1912,6 +2613,8 @@ impl PreviewPane {
                     if self.pending_seq.take().is_some() {
                         self.texture = None;
                         self.texture_size = [0, 0];
+                        // Retained RGBA mirrors the texture clear (T1653).
+                        self.last_frame_rgba = None;
                         self.last_error = Some(
                             "preview frame grab thread ended without a result".to_string(),
                         );
@@ -1977,6 +2680,9 @@ impl PreviewPane {
                 self.pending_pumped_frame = None;
                 // Fresh stream, fresh throughput samples (T1403).
                 self.pump_frame_times.clear();
+                // Fresh stream, fresh retain throttle (T1653): the
+                // first pumped frame retains immediately.
+                self.last_pump_retain = None;
                 self.pump_suppress_until_sec = None;
                 true
             }
@@ -2128,7 +2834,16 @@ impl PreviewPane {
                 // Throughput bookkeeping (T1403): stamp the frame at
                 // upload time — held/dropped frames never reach here,
                 // and a held frame stamps when it is finally applied.
-                self.record_pump_frame_applied_at(Instant::now());
+                let now = Instant::now();
+                self.record_pump_frame_applied_at(now);
+                // Pump-path retain (T1653), throttled: cloning the
+                // frame's RGBA (potentially ~33MB at 4K) for
+                // `frame_rgba`/scopes on *every* applied playback
+                // frame would hurt the playback hot path, while
+                // scopes only need a recent frame — so retain at
+                // most every `FRAME_RGBA_PUMP_RETAIN_INTERVAL`
+                // (the grab path retains the exact paused still).
+                self.retain_pumped_frame_rgba_at(&frame.rgba, width, height, now);
                 self.align_grab_trackers_to_current(pump_vf_fingerprint);
             }
         }
@@ -2521,7 +3236,7 @@ impl PreviewPane {
         let spawn_result = std::thread::Builder::new()
             .name("openreel-preview-grab".to_string())
             .spawn(move || {
-                let result = if grab_effects.is_empty() {
+                let grabbed = if grab_effects.is_empty() {
                     grab_frame_rgba_with_crop_timed(
                         &ffmpeg_path(),
                         &path,
@@ -2545,8 +3260,21 @@ impl PreviewPane {
                         Some(&cancel),
                     )
                 }
-                .and_then(|rgba| rgba_to_color_image(&rgba, width, height));
-                let _ = tx.send(FrameMessage { seq, result });
+                // Keep the raw RGBA buffer alongside the converted
+                // image (T1653): this is the grab path's one seam
+                // where the buffer exists, and `poll` retains it for
+                // `frame_rgba`/scopes on successful application
+                // instead of it being dropped here after conversion.
+                // The buffer is *moved* through the channel (no extra
+                // copy on this thread); `poll`'s retain clones it
+                // once, one-off per grab.
+                .map(|rgba| (rgba_to_color_image(&rgba, width, height), Some(rgba)));
+                let (result, rgba) = match grabbed {
+                    Ok((Ok(image), rgba)) => (Ok(image), rgba),
+                    Ok((Err(e), _)) => (Err(e), None),
+                    Err(e) => (Err(e), None),
+                };
+                let _ = tx.send(FrameMessage { seq, result, rgba });
             });
         match spawn_result {
             Ok(_) => ctx.request_repaint(),
@@ -2557,6 +3285,8 @@ impl PreviewPane {
                 self.grab_cancel = None;
                 self.texture = None;
                 self.texture_size = [0, 0];
+                // Retained RGBA mirrors the texture clear (T1653).
+                self.last_frame_rgba = None;
                 self.last_error =
                     Some(format!("could not spawn preview frame grab thread: {e}"));
             }
@@ -2881,6 +3611,220 @@ mod tests {
             crop_filter_string(Some(&clamped)).as_deref(),
             Some("crop=iw*(1-0.9-0):ih*(1-0-0):iw*0.9:ih*0")
         );
+    }
+
+    // --- crop source-pixel geometry (T1693) --------------------------------
+
+    #[test]
+    fn crop_sanitize_tables_via_sanitized_copy() {
+        // The existing `sanitized()` is the by-value (`self -> Self`)
+        // sanitize: in-range rects pass through unchanged ...
+        let rect = CropRect {
+            left: 0.1,
+            top: 0.2,
+            right: 0.3,
+            bottom: 0.05,
+        };
+        assert_eq!(rect.sanitized(), rect);
+        // ... each dirty edge clamps (`<0` -> 0, `>0.9` -> 0.9,
+        // non-finite -> 0) and the copy does not mutate the input.
+        let dirty = CropRect {
+            left: -0.5,
+            top: 2.0,
+            right: f32::NAN,
+            bottom: f32::INFINITY,
+        };
+        assert_eq!(
+            dirty.sanitized(),
+            CropRect {
+                left: 0.0,
+                top: 0.9,
+                right: 0.0,
+                bottom: 0.0
+            }
+        );
+        assert_eq!(dirty.left, -0.5, "sanitized() must not mutate");
+        // ... and an over-full opposite pair scales proportionally so
+        // exactly the minimum visible fraction (0.01) survives the
+        // `left < 1 - right` invariant, keeping the pair's ratio.
+        let pair = CropRect {
+            left: 0.8,
+            top: 0.9,
+            right: 0.8,
+            bottom: 0.3,
+        }
+        .sanitized();
+        assert!((pair.left - 0.495).abs() < 1e-6, "{pair:?}");
+        assert!((pair.right - 0.495).abs() < 1e-6, "{pair:?}");
+        assert!((pair.top - 0.7425).abs() < 1e-5, "{pair:?}");
+        assert!((pair.bottom - 0.2475).abs() < 1e-5, "{pair:?}");
+        assert!(
+            (pair.width_fraction() - crate::crop::MIN_VISIBLE_FRACTION).abs() < 1e-5,
+            "{pair:?}"
+        );
+        assert!(pair.left < 1.0 - pair.right && pair.top < 1.0 - pair.bottom);
+    }
+
+    #[test]
+    fn crop_apply_to_source_px_rounds_each_edge() {
+        let crop = CropRect::new(0.1, 0.2, 0.3, 0.05);
+        // x=100, y=100, x2=700, y2=475 on 1000x500.
+        assert_eq!(crop.apply_to_source_px(1000, 500), Some((100, 100, 600, 375)));
+        assert_eq!(
+            CropRect::default().apply_to_source_px(1920, 1080),
+            Some((0, 0, 1920, 1080))
+        );
+        // Halves round away from zero per edge (binary-exact quarters):
+        // 2.5 -> 3 and 7.5 -> 8, so the width is 5, not 6.
+        let quarters = CropRect::new(0.25, 0.25, 0.25, 0.25);
+        assert_eq!(quarters.apply_to_source_px(10, 10), Some((3, 3, 5, 5)));
+        // A dirty rect is sanitised first (NaN -> 0, 2.0 -> 0.9).
+        let dirty = CropRect {
+            left: f32::NAN,
+            top: 2.0,
+            right: 0.0,
+            bottom: 0.0,
+        };
+        assert_eq!(dirty.apply_to_source_px(100, 100), Some((0, 90, 100, 10)));
+    }
+
+    #[test]
+    fn crop_apply_to_source_px_none_for_zero_or_collapsed() {
+        let crop = CropRect::new(0.1, 0.2, 0.3, 0.05);
+        assert_eq!(crop.apply_to_source_px(0, 500), None);
+        assert_eq!(crop.apply_to_source_px(1000, 0), None);
+        // Minimum-visible sliver (0.01 wide) on a 4px source: both
+        // rounded edges land on pixel 2, so the width collapses to 0.
+        let sliver = CropRect::new(0.495, 0.0, 0.495, 0.0);
+        assert_eq!(sliver.apply_to_source_px(4, 4), None);
+        assert_eq!(sliver.aligned_even(4, 4), None);
+    }
+
+    #[test]
+    fn crop_aligned_even_floors_both_edges() {
+        let crop = CropRect::new(0.1, 0.2, 0.3, 0.05);
+        // Plain mapping is (100, 100, 600, 375); the odd bottom edge
+        // (475) floors to 474, giving an even height of 374.
+        assert_eq!(crop.aligned_even(1000, 500), Some((100, 100, 600, 374)));
+        assert_eq!(
+            crop.apply_to_source_px_aligned_even(1000, 500),
+            crop.aligned_even(1000, 500)
+        );
+        // An odd origin floors down too: edges 101/900 -> 100/900.
+        let odd = CropRect::new(0.101, 0.101, 0.1, 0.1);
+        assert_eq!(odd.apply_to_source_px(1000, 1000), Some((101, 101, 799, 799)));
+        assert_eq!(odd.aligned_even(1000, 1000), Some((100, 100, 800, 800)));
+        for v in [crop.aligned_even(1000, 500), odd.aligned_even(1000, 1000)] {
+            let (x, y, w, h) = v.expect("even-aligned rect");
+            assert_eq!((x % 2, y % 2, w % 2, h % 2), (0, 0, 0, 0));
+            assert!(x + w <= 1000 && y + h <= 1000);
+        }
+        assert_eq!(crop.aligned_even(0, 500), None);
+    }
+
+    #[test]
+    fn crop_ffmpeg_crop_filter_exact_string_and_none_cases() {
+        let crop = CropRect::new(0.1, 0.2, 0.3, 0.05);
+        // Exact `crop=w:h:x:y` order, even-aligned (375 -> 374).
+        assert_eq!(
+            crop.ffmpeg_crop_filter(1000, 500).as_deref(),
+            Some("crop=600:374:100:100")
+        );
+        // Identity, zero source and collapsed slivers yield no filter.
+        assert_eq!(CropRect::default().ffmpeg_crop_filter(1920, 1080), None);
+        assert_eq!(crop.ffmpeg_crop_filter(0, 500), None);
+        let sliver = CropRect::new(0.495, 0.0, 0.495, 0.0);
+        assert_eq!(sliver.ffmpeg_crop_filter(4, 4), None);
+        // Dirty edges sanitise before mapping (NaN -> 0, 2.0 -> 0.9).
+        let dirty = CropRect {
+            left: f32::NAN,
+            top: 2.0,
+            right: 0.0,
+            bottom: 0.0,
+        };
+        assert_eq!(
+            dirty.ffmpeg_crop_filter(100, 100).as_deref(),
+            Some("crop=100:10:0:90")
+        );
+    }
+
+    #[test]
+    fn crop_contains_point_and_area_fraction() {
+        let crop = CropRect::new(0.1, 0.2, 0.3, 0.05); // visible .1..~.7 x .2..~.95
+        assert!(crop.contains_point(0.1, 0.2), "min corner inclusive");
+        assert!(crop.contains_point(0.69, 0.94));
+        assert!(crop.contains_point(0.4, 0.5));
+        assert!(!crop.contains_point(0.09, 0.5));
+        assert!(!crop.contains_point(0.4, 0.19));
+        assert!(!crop.contains_point(f32::NAN, 0.5));
+        assert!(!crop.contains_point(0.4, f32::INFINITY));
+        // Inclusive far corner, with binary-exact quarters.
+        let quarters = CropRect::new(0.25, 0.25, 0.25, 0.25);
+        assert!(quarters.contains_point(0.25, 0.25));
+        assert!(quarters.contains_point(0.75, 0.75));
+        assert!(!quarters.contains_point(0.76, 0.5));
+        assert!(CropRect::default().contains_point(0.0, 0.0));
+        assert!(CropRect::default().contains_point(1.0, 1.0));
+        assert!(!CropRect::default().contains_point(1.01, 0.5));
+
+        assert!((crop.area_fraction() - 0.45).abs() < 1e-6, "{}", crop.area_fraction());
+        assert_eq!(CropRect::default().area_fraction(), 1.0);
+        assert_eq!(quarters.area_fraction(), 0.25);
+    }
+
+    #[test]
+    fn clamp_crop_to_aspect_adjusts_width_around_centre() {
+        // Identity at aspect 1 is unchanged; at 0.5 the width halves
+        // around centre 0.5.
+        assert_eq!(clamp_crop_to_aspect(CropRect::default(), 1.0), CropRect::default());
+        assert_eq!(
+            clamp_crop_to_aspect(CropRect::default(), 0.5),
+            CropRect {
+                left: 0.25,
+                top: 0.0,
+                right: 0.25,
+                bottom: 0.0
+            }
+        );
+        // Width 0.6 x height 0.75 (centre x 0.4): aspect 1 grows the
+        // width to 0.75 around the same centre; top/bottom untouched.
+        let crop = CropRect::new(0.1, 0.2, 0.3, 0.05);
+        let squared = clamp_crop_to_aspect(crop, 1.0);
+        assert_eq!((squared.top, squared.bottom), (crop.top, crop.bottom));
+        assert!((squared.center_x() - crop.center_x()).abs() < 1e-5, "{squared:?}");
+        assert!((squared.left - 0.025).abs() < 1e-5, "{squared:?}");
+        assert!((squared.right - 0.225).abs() < 1e-5, "{squared:?}");
+        let ratio = squared.width_fraction() / squared.height_fraction();
+        assert!((ratio - 1.0).abs() < 1e-5, "ratio {ratio}");
+        // Aspect 0.4 shrinks the width to 0.3 around the same centre.
+        let shrunk = clamp_crop_to_aspect(crop, 0.4);
+        assert!((shrunk.width_fraction() - 0.3).abs() < 1e-5, "{shrunk:?}");
+        assert!((shrunk.left - 0.25).abs() < 1e-5, "{shrunk:?}");
+        assert!((shrunk.right - 0.45).abs() < 1e-5, "{shrunk:?}");
+        assert_eq!((shrunk.top, shrunk.bottom), (crop.top, crop.bottom));
+    }
+
+    #[test]
+    fn clamp_crop_to_aspect_clamps_and_ignores_invalid_aspect() {
+        // Tiny aspect stops at the minimum visible width fraction.
+        let tiny = clamp_crop_to_aspect(CropRect::default(), 0.001);
+        assert!((tiny.width_fraction() - crate::crop::MIN_VISIBLE_FRACTION).abs() < 1e-5, "{tiny:?}");
+        assert!((tiny.left - 0.495).abs() < 1e-5, "{tiny:?}");
+        assert!((tiny.right - 0.495).abs() < 1e-5, "{tiny:?}");
+        // An unattainable wide aspect clamps to the full frame around
+        // the centre rather than overflowing the edges.
+        assert_eq!(clamp_crop_to_aspect(CropRect::default(), 2.0), CropRect::default());
+        assert_eq!(clamp_crop_to_aspect(CropRect::default(), f64::MAX), CropRect::default());
+        // Invalid aspects are a no-op on the sanitised crop.
+        let dirty = CropRect {
+            left: -1.0,
+            top: 2.0,
+            right: 0.0,
+            bottom: 0.0,
+        };
+        for aspect in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(clamp_crop_to_aspect(dirty, aspect), dirty.sanitized(), "{aspect}");
+        }
     }
 
     #[test]
@@ -3539,6 +4483,36 @@ mod tests {
     }
 
     #[test]
+    fn program_timecode_format() {
+        assert_eq!(format_program_timecode(0.0, 30.0), "00:00:00:00");
+        // floor(0.999 * 30) = 29: the frame field never reaches `fps`.
+        assert_eq!(format_program_timecode(59.999, 30.0), "00:00:59:29");
+        assert_eq!(format_program_timecode(61.999999, 30.0), "00:01:01:29");
+        // floor(0.5 * 29.97) = floor(14.985) = 14.
+        assert_eq!(format_program_timecode(3661.5, 29.97), "01:01:01:14");
+        // Fractional rates label frames up to ceil(fps) - 1 (= 29 at 29.97).
+        assert_eq!(format_program_timecode(0.999, 29.97), "00:00:00:29");
+        // Hours are unbounded past two digits.
+        assert_eq!(format_program_timecode(360_000.0, 30.0), "100:00:00:00");
+        // Invalid fps falls back to 30: floor(0.5 * 30) = 15.
+        for bad_fps in [0.0, -24.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                format_program_timecode(1.5, bad_fps),
+                "00:00:01:15",
+                "fps={bad_fps}"
+            );
+        }
+        // Negative/non-finite sec sanitizes to zero.
+        for bad_sec in [-5.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                format_program_timecode(bad_sec, 30.0),
+                "00:00:00:00",
+                "sec={bad_sec}"
+            );
+        }
+    }
+
+    #[test]
     fn timecode_rounding_never_renders_60_seconds_or_negative() {
         // Rounding boundaries carry into the minutes instead of ":60.0".
         assert_eq!(format_timecode(59.99), "01:00.0");
@@ -3897,14 +4871,44 @@ mod tests {
 
     /// Queue one frame message as the worker would (fresh channel, matching
     /// pending seq, in-flight set), ready for [`PreviewPane::poll`].
+    /// Carries no retained RGBA (`rgba: None`), as a bare
+    /// `ColorImage`-only message would.
     fn queue_frame_message(
         pane: &mut PreviewPane,
         seq: u64,
         result: Result<ColorImage, String>,
     ) {
         let (tx, rx) = channel();
-        tx.send(FrameMessage { seq, result })
-            .expect("test channel send");
+        tx.send(FrameMessage {
+            seq,
+            result,
+            rgba: None,
+        })
+        .expect("test channel send");
+        pane.rx = Some(rx);
+        pane.pending_seq = Some(seq);
+        pane.in_flight = true;
+    }
+
+    /// Queue one *successful grab* message exactly as the `spawn_grab`
+    /// worker sends it (T1653): the `ColorImage` converted from `rgba`
+    /// plus the raw buffer itself alongside, ready for
+    /// [`PreviewPane::poll`] to apply and retain.
+    fn queue_frame_message_with_rgba(
+        pane: &mut PreviewPane,
+        seq: u64,
+        rgba: Vec<u8>,
+        width: u32,
+        height: u32,
+    ) {
+        let image = rgba_to_color_image(&rgba, width, height).expect("test frame converts");
+        let (tx, rx) = channel();
+        tx.send(FrameMessage {
+            seq,
+            result: Ok(image),
+            rgba: Some(rgba),
+        })
+        .expect("test channel send");
         pane.rx = Some(rx);
         pane.pending_seq = Some(seq);
         pane.in_flight = true;
@@ -3971,6 +4975,138 @@ mod tests {
         let second_id = pane.texture().expect("texture retained").id();
         assert_eq!(first_id, second_id, "handle.set reuses the managed texture");
         assert_eq!(pane.texture_size(), Vec2::new(4.0, 1.0));
+    }
+
+    // --- retained frame RGBA (T1653) -----------------------------------------
+
+    #[test]
+    fn frame_rgba_none_initially_and_retained_after_applied_grab() {
+        let ctx = Context::default();
+        let mut pane = PreviewPane::default();
+        assert_eq!(pane.frame_rgba(), None, "nothing retained before a frame applies");
+
+        // Drive the real grab seam: worker-shaped message -> poll.
+        let rgba_2x2: Vec<u8> = (0..16).collect();
+        queue_frame_message_with_rgba(&mut pane, 1, rgba_2x2.clone(), 2, 2);
+        pane.poll(&ctx);
+        assert!(pane.texture().is_some(), "grab applied");
+        assert_eq!(
+            pane.frame_rgba(),
+            Some((rgba_2x2.as_slice(), 2, 2)),
+            "applied grab's RGBA retained verbatim at its dims"
+        );
+
+        // A later applied grab replaces the retain (latest frame wins).
+        let rgba_1x1 = vec![9u8, 8, 7, 255];
+        queue_frame_message_with_rgba(&mut pane, 2, rgba_1x1.clone(), 1, 1);
+        pane.poll(&ctx);
+        assert_eq!(pane.frame_rgba(), Some((rgba_1x1.as_slice(), 1, 1)));
+    }
+
+    #[test]
+    fn frame_rgba_cleared_on_unload_grab_error_and_oversize_reject() {
+        let ctx = Context::default();
+        let max_side = ctx.input(|i| i.max_texture_side);
+        let mut pane = PreviewPane::default();
+        let retain_small = |pane: &mut PreviewPane, seq: u64| {
+            queue_frame_message_with_rgba(pane, seq, vec![1, 2, 3, 255], 1, 1);
+            pane.poll(&ctx);
+            assert!(pane.frame_rgba().is_some(), "setup: frame retained");
+        };
+
+        // Source load clears it (mirrors the texture clear).
+        retain_small(&mut pane, 1);
+        pane.load_source(PreviewSource {
+            path: PathBuf::from("clip.mov"),
+            width: 640,
+            height: 360,
+            duration_sec: 12.0,
+            frame_rate: 24.0,
+        });
+        assert_eq!(pane.frame_rgba(), None, "load_source clears retained RGBA");
+
+        // Source clear clears it.
+        retain_small(&mut pane, 2);
+        pane.clear_source();
+        assert_eq!(pane.frame_rgba(), None, "clear_source clears retained RGBA");
+
+        // A failed grab clears it with the texture (no stale scopes).
+        retain_small(&mut pane, 3);
+        queue_frame_message(&mut pane, 4, Err("boom".to_string()));
+        pane.poll(&ctx);
+        assert!(pane.texture().is_none());
+        assert_eq!(pane.frame_rgba(), None, "grab error clears retained RGBA");
+
+        // An oversized (rejected) grab retains nothing and clears
+        // the previous retain with the dropped texture.
+        retain_small(&mut pane, 5);
+        let wide = (max_side + 1) as u32;
+        let oversized_rgba = vec![7u8; (wide * 2 * 4) as usize];
+        queue_frame_message_with_rgba(&mut pane, 6, oversized_rgba, wide, 2);
+        pane.poll(&ctx);
+        assert!(pane.texture().is_none(), "oversized frame must not upload");
+        assert_eq!(
+            pane.frame_rgba(),
+            None,
+            "oversize rejection retains nothing (and clears the old retain)"
+        );
+    }
+
+    #[test]
+    fn pumped_frame_retain_throttled_to_interval() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        assert_eq!(
+            FRAME_RGBA_PUMP_RETAIN_INTERVAL,
+            Duration::from_millis(250),
+            "pump retain interval is 250ms"
+        );
+        // Pure decision table.
+        assert!(should_retain_pumped_frame(None, t0), "first frame retains");
+        assert!(!should_retain_pumped_frame(Some(t0), t0));
+        assert!(!should_retain_pumped_frame(Some(t0), at(249)));
+        assert!(
+            should_retain_pumped_frame(Some(t0), at(250)),
+            "boundary inclusive: 250ms elapsed retains"
+        );
+        assert!(should_retain_pumped_frame(Some(t0), at(1_000)));
+        assert!(
+            !should_retain_pumped_frame(Some(at(1_000)), t0),
+            "a future stamp never retains"
+        );
+
+        // Behaviour through the pump-path retain seam poll_pump uses.
+        let mut pane = PreviewPane::default();
+        let a = vec![1u8, 2, 3, 255];
+        let b = vec![9u8, 9, 9, 255];
+        pane.retain_pumped_frame_rgba_at(&a, 1, 1, t0);
+        assert_eq!(pane.frame_rgba(), Some((a.as_slice(), 1, 1)));
+        assert_eq!(pane.last_pump_retain, Some(t0));
+
+        pane.retain_pumped_frame_rgba_at(&b, 1, 1, at(100));
+        assert_eq!(
+            pane.frame_rgba(),
+            Some((a.as_slice(), 1, 1)),
+            "inside the interval the earlier retain stands (no 33MB clone)"
+        );
+        assert_eq!(pane.last_pump_retain, Some(t0), "throttled call does not re-stamp");
+
+        pane.retain_pumped_frame_rgba_at(&b, 1, 1, at(250));
+        assert_eq!(pane.frame_rgba(), Some((b.as_slice(), 1, 1)), "interval elapsed: retains");
+        assert_eq!(pane.last_pump_retain, Some(at(250)));
+
+        // A pacing reset (pause/stop/restart) re-arms the throttle:
+        // the next pumped frame retains immediately, while the
+        // retained buffer itself survives the reset.
+        pane.clear_pump_pacing_state();
+        assert_eq!(pane.last_pump_retain, None);
+        assert_eq!(
+            pane.frame_rgba(),
+            Some((b.as_slice(), 1, 1)),
+            "pacing reset does not drop the retained frame (kept across pause)"
+        );
+        pane.retain_pumped_frame_rgba_at(&a, 1, 1, at(260));
+        assert_eq!(pane.frame_rgba(), Some((a.as_slice(), 1, 1)));
     }
 
     #[test]
@@ -4767,5 +5903,205 @@ mod tests {
             frame_rate: 24.0,
         });
         assert!(pane.pump_frame_times.is_empty(), "source load clears stamps");
+    }
+
+    // --- corner pin (MIGRATION 3.3.3 partial) --------------------------------
+
+    #[test]
+    fn corner_pin_identity_quad_and_matrix() {
+        let pin = CornerPin::IDENTITY;
+        assert_eq!(pin, CornerPin::default());
+        assert_eq!(
+            pin.points,
+            [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+        );
+        assert!(pin.is_convex());
+        assert_eq!(CornerPin::new(pin.points), Some(pin));
+
+        let quad = quad_from_corners(pin.points).expect("unit square is a valid quad");
+        assert_eq!(
+            quad,
+            [
+                Pos2::new(0.0, 0.0),
+                Pos2::new(1.0, 0.0),
+                Pos2::new(1.0, 1.0),
+                Pos2::new(0.0, 1.0),
+            ]
+        );
+        assert_eq!(pin.quad(), Some(quad));
+
+        let m = perspective_matrix(pin.points).expect("identity homography");
+        let identity = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0];
+        for (got, want) in m.iter().zip(identity) {
+            assert!((got - want).abs() < 1e-9, "matrix {m:?}");
+        }
+        let pin_m = pin.perspective_matrix().expect("pin homography");
+        for (got, want) in pin_m.iter().zip(m) {
+            assert!((got - want).abs() < 1e-12, "pin matrix {pin_m:?}");
+        }
+
+        let mapped = map_point_checked(&m, (0.25, 0.75)).expect("identity maps");
+        assert!((mapped.0 - 0.25).abs() < 1e-6, "{mapped:?}");
+        assert!((mapped.1 - 0.75).abs() < 1e-6, "{mapped:?}");
+        let plain = map_point(&m, (0.25, 0.75));
+        assert!((plain.0 - 0.25).abs() < 1e-6, "{plain:?}");
+        assert!((plain.1 - 0.75).abs() < 1e-6, "{plain:?}");
+    }
+
+    #[test]
+    fn corner_pin_trapezoid_matrix_maps_unit_square_to_quad() {
+        // Narrow-bottom trapezoid whose homography is exact:
+        // X = (x + 0.5y) / (y + 1), Y = 2y / (y + 1).
+        let corners = [(0.0, 0.0), (1.0, 0.0), (0.75, 1.0), (0.25, 1.0)];
+        assert!(is_convex_quad(corners));
+        let m = perspective_matrix(corners).expect("valid trapezoid");
+        let want = [1.0, 0.5, 0.0, 0.0, 2.0, 0.0, 0.0, 1.0];
+        for (got, want) in m.iter().zip(want) {
+            assert!((got - want).abs() < 1e-9, "matrix {m:?}");
+        }
+
+        let source = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+        for (src, dst) in source.iter().zip(corners.iter()) {
+            let mapped = map_point_checked(&m, *src).expect("corner maps");
+            assert!(
+                (mapped.0 - dst.0).abs() < 1e-6 && (mapped.1 - dst.1).abs() < 1e-6,
+                "{src:?} -> {mapped:?}, want {dst:?}"
+            );
+        }
+        // Center: ((0.5 + 0.25) / 1.5, 1 / 1.5) = (0.5, 2/3).
+        let center = map_point_checked(&m, (0.5, 0.5)).expect("center maps");
+        assert!((center.0 - 0.5).abs() < 1e-6, "{center:?}");
+        assert!((center.1 - (2.0 / 3.0)).abs() < 1e-6, "{center:?}");
+
+        let pin = CornerPin::new(corners).expect("valid pin");
+        let pin_m = pin.perspective_matrix().expect("pin matrix");
+        for (got, want) in pin_m.iter().zip(m) {
+            assert!((got - want).abs() < 1e-12, "pin matrix {pin_m:?}");
+        }
+        assert_eq!(
+            pin.quad(),
+            Some([
+                Pos2::new(0.0, 0.0),
+                Pos2::new(1.0, 0.0),
+                Pos2::new(0.75, 1.0),
+                Pos2::new(0.25, 1.0),
+            ])
+        );
+    }
+
+    #[test]
+    fn solve_8x8_recovers_known_solution_and_rejects_singular() {
+        // Row-scaled reversed permutation: forces pivot row swaps, and
+        // the solution is known by construction (rhs = coeffs * x).
+        let mut coeffs = [[0.0_f64; 8]; 8];
+        for (i, row) in coeffs.iter_mut().enumerate() {
+            row[7 - i] = i as f64 + 1.0;
+        }
+        let x = [1.0, -2.0, 3.0, -4.0, 5.0, -6.0, 7.0, -8.0];
+        let mut rhs = [0.0_f64; 8];
+        for (i, value) in rhs.iter_mut().enumerate() {
+            *value = (0..8).map(|j| coeffs[i][j] * x[j]).sum();
+        }
+        let got = solve_8x8(&coeffs, &rhs).expect("permutation system solves");
+        for (got, want) in got.iter().zip(x) {
+            assert!((got - want).abs() < 1e-9, "solution {got:?}");
+        }
+
+        assert_eq!(solve_8x8(&[[0.0; 8]; 8], &[1.0; 8]), None, "zero matrix");
+        let mut dup = [[0.0_f64; 8]; 8];
+        for (i, row) in dup.iter_mut().enumerate() {
+            row[i] = 1.0;
+        }
+        dup[7] = dup[0];
+        assert_eq!(solve_8x8(&dup, &[1.0; 8]), None, "duplicated rows");
+
+        let mut bad_coeffs = coeffs;
+        bad_coeffs[0][0] = f64::NAN;
+        assert_eq!(solve_8x8(&bad_coeffs, &rhs), None, "non-finite coeffs");
+        let mut bad_rhs = rhs;
+        bad_rhs[3] = f64::INFINITY;
+        assert_eq!(solve_8x8(&coeffs, &bad_rhs), None, "non-finite rhs");
+    }
+
+    #[test]
+    fn corner_pin_rejects_collinear_concave_bowtie_and_nonfinite() {
+        for corners in [
+            // Three collinear corners (degenerate triangle).
+            [(0.0, 0.0), (0.5, 0.0), (1.0, 0.0), (0.0, 1.0)],
+            // All four collinear.
+            [(0.0, 0.0), (0.33, 0.0), (0.66, 0.0), (1.0, 0.0)],
+            // Duplicate corner.
+            [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (1.0, 1.0)],
+            // Concave (dented BR).
+            [(0.0, 0.0), (1.0, 0.0), (0.5, 0.25), (0.0, 1.0)],
+            // Bow-tie (crossed TL-BR edges).
+            [(0.0, 0.0), (1.0, 1.0), (1.0, 0.0), (0.0, 1.0)],
+        ] {
+            assert!(!is_convex_quad(corners), "{corners:?}");
+            assert_eq!(quad_from_corners(corners), None, "{corners:?}");
+            assert_eq!(perspective_matrix(corners), None, "{corners:?}");
+            assert_eq!(CornerPin::new(corners), None, "{corners:?}");
+            assert!(!quad_contains_point(corners, (0.5, 0.5)), "{corners:?}");
+        }
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let corners = [(0.0, 0.0), (1.0, 0.0), (1.0, bad), (0.0, 1.0)];
+            assert!(!is_convex_quad(corners), "{corners:?}");
+            assert_eq!(quad_from_corners(corners), None, "{corners:?}");
+            assert_eq!(perspective_matrix(corners), None, "{corners:?}");
+        }
+        assert!(!quad_contains_point(
+            CornerPin::IDENTITY.points,
+            (f32::NAN, 0.5)
+        ));
+        assert!(!quad_contains_point(
+            CornerPin::IDENTITY.points,
+            (0.5, f32::INFINITY)
+        ));
+    }
+
+    #[test]
+    fn corner_pin_contains_center_corner_edge_and_outside() {
+        let trap = [(0.0, 0.0), (1.0, 0.0), (0.75, 1.0), (0.25, 1.0)];
+        for p in [
+            (0.0, 0.0),
+            (0.5, 0.0),
+            (1.0, 0.0),
+            (0.75, 1.0),
+            (0.25, 1.0),
+            (0.5, 0.5),
+            (0.5, 0.9),
+        ] {
+            assert!(quad_contains_point(trap, p), "{p:?} inside");
+        }
+        for p in [
+            (0.1, 0.9),
+            (0.9, 0.9),
+            (-0.1, 0.5),
+            (1.1, 0.5),
+            (0.5, -0.1),
+            (0.5, 1.1),
+        ] {
+            assert!(!quad_contains_point(trap, p), "{p:?} outside");
+        }
+
+        let square = CornerPin::IDENTITY;
+        assert!(square.contains_point((0.5, 0.5)));
+        assert!(square.contains_point((1.0, 1.0)), "corner counts as inside");
+        assert!(!square.contains_point((1.5, 0.5)));
+    }
+
+    #[test]
+    fn map_point_checked_rejects_vanishing_w_and_nonfinite() {
+        // w = 1 - x: vanishes at x == 1.
+        let m = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, -1.0, 0.0];
+        assert_eq!(map_point_checked(&m, (1.0, 0.5)), None);
+        assert_eq!(map_point_checked(&m, (0.0, 0.5)), Some((0.0, 0.5)));
+        let fallen = map_point(&m, (1.0, 0.5));
+        assert!(fallen.0.is_nan() && fallen.1.is_nan(), "{fallen:?}");
+
+        assert_eq!(map_point_checked(&m, (f32::NAN, 0.0)), None);
+        let mut bad = m;
+        bad[0] = f64::INFINITY;
+        assert_eq!(map_point_checked(&bad, (0.0, 0.0)), None);
     }
 }

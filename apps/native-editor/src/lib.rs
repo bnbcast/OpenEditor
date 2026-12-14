@@ -5,7 +5,7 @@
 //! wave; this is the reconciled module list — every .rs file in src/ is
 //! declared exactly once. Keep it that way when adding modules.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub mod about;
 pub mod ai_chat;
@@ -71,10 +71,14 @@ pub use project_io::{
 /// carries a mirror of this entrypoint) is not linked into
 /// `libmain.so`. NOTE: exact symbol/ABI form must be confirmed against
 /// android-activity 0.6.1 at first CI (source unverified locally);
-/// `#[no_mangle]` shown as in android-activity examples. The crash hook
-/// is installed here too, mirroring desktop `fn main`.
+/// `#[unsafe(no_mangle)]` shown as in android-activity examples, with
+/// an item-scoped `#[allow(unsafe_code)]`: a crate-level `forbid`
+/// cannot be overridden, so the crate root uses `deny` (still an
+/// error everywhere else) and only this entrypoint opts in. The
+/// crash hook is installed here too, mirroring desktop `fn main`.
 #[cfg(target_os = "android")]
-#[no_mangle]
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
 pub fn android_main(app: winit::platform::android::activity::AndroidApp) {
     crate::crash::install_crash_hook();
     let _ = crate::app::run_native_android(app);

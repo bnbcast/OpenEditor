@@ -1145,6 +1145,59 @@ pub(crate) const WS_SILENCE_TIMEOUT: Duration = Duration::from_secs(75);
 pub(crate) const WS_SILENCE_ERROR_MESSAGE: &str =
     "collaboration connection lost: no frames received";
 
+/// Reconnect backoff policy (T922 P2 partial, design §7): an
+/// initial connect plus up to [`WS_RECONNECT_MAX_RECONNECTS`]
+/// reconnects, with the delay before a reconnect given by
+/// [`reconnect_backoff_delay`] -- `min(15s, base * 2^attempt)`
+/// (base 1s by default: 1s, 2s, 4s, 8s, 15s, 15s; no jitter,
+/// web parity). The attempt counter resets only on `welcome`
+/// (design §7's documented deviation from web's reset-on-open),
+/// so a server that accepts then drops before `welcome` exhausts
+/// the budget instead of looping forever.
+pub const WS_RECONNECT_BASE_DELAY: Duration = Duration::from_secs(1);
+
+/// Cap for [`reconnect_backoff_delay`] (design §7:
+/// `min(15_000, 1000 * 2^attempt)` ms).
+pub const WS_RECONNECT_MAX_DELAY: Duration = Duration::from_secs(15);
+
+/// Maximum reconnect attempts after the initial connect (design
+/// §7/§13.8: initial + 6 reconnects = 7 sockets total), then the
+/// worker emits one terminal `Error` via `ws_fail`.
+pub const WS_RECONNECT_MAX_RECONNECTS: u32 = 6;
+
+/// Slice granularity for checking the command channel during a
+/// reconnect backoff wait (see `ws_wait_reconnect_backoff`): a
+/// queued disconnect aborts the wait within one slice instead of
+/// after the full delay.
+const WS_RECONNECT_CMD_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Reconnect delay before reconnect attempt `attempt` (0-based:
+/// `0` is the first reconnect, waited out after the initial
+/// failure/drop), using the default base
+/// [`WS_RECONNECT_BASE_DELAY`]. Pure: `min(15s, 1s * 2^attempt)`,
+/// saturating at the cap for arbitrarily large attempts.
+pub fn reconnect_backoff_delay(attempt: u32) -> Duration {
+    reconnect_backoff_delay_with_base(attempt, WS_RECONNECT_BASE_DELAY)
+}
+
+/// [`reconnect_backoff_delay`] with an explicit `base` (the
+/// transport's configured `reconnect_base`). Saturating: overflow
+/// or a huge shift yields [`WS_RECONNECT_MAX_DELAY`]; a zero base
+/// yields a zero delay (attempts are still bounded by
+/// [`WS_RECONNECT_MAX_RECONNECTS`]).
+fn reconnect_backoff_delay_with_base(attempt: u32, base: Duration) -> Duration {
+    if base.is_zero() {
+        return Duration::ZERO;
+    }
+    match 1u32
+        .checked_shl(attempt)
+        .and_then(|factor| base.checked_mul(factor))
+    {
+        Some(delay) => delay.min(WS_RECONNECT_MAX_DELAY),
+        None => WS_RECONNECT_MAX_DELAY,
+    }
+}
+
 /// Command channel (UI thread -> worker thread) for
 /// [`WebSocketTransport`].
 enum WsCmd {

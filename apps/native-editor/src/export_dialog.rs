@@ -507,8 +507,8 @@ pub fn settings_from_json_value(value: &Value) -> Result<ExportSettings, String>
 /// stored dialog state -- because the caller owns the queue (in
 /// `app.rs`, an `Arc<Mutex<ExportQueue>>`) and should own the snapshot
 /// location too; [`ExportDialogState`] deliberately stays exactly the
-/// settings, dialog-only burn-in/loudnorm toggles, and run-result fields
-/// documented on it.
+/// settings, dialog-only burn-in/loudnorm toggles and range fields,
+/// and run-result fields documented on it.
 pub fn save_queue_snapshot(queue: &ExportQueue, path: &Path) -> Result<(), String> {
     save_queue_to_path(queue, path)
 }
@@ -719,8 +719,9 @@ where
 // ---------------------------------------------------------------------------
 
 /// State for the export dialog window: the settings being edited, the
-/// dialog-only caption burn-in and loudness-normalize toggles, plus the
-/// progress/result of the last (or in-flight) export.
+/// dialog-only caption burn-in and loudness-normalize toggles and the
+/// dialog-only export-range fields, plus the progress/result of the
+/// last (or in-flight) export.
 ///
 /// Exactly these fields, by design: the caller owns the worker thread
 /// and relays its output back in with [`Self::note_progress`] /
@@ -761,6 +762,32 @@ pub struct ExportDialogState {
     /// queued runner via [`ExportRunner::with_loudnorm`] (T1455), which
     /// sets the strict-bool `loudnorm` ctx key (T1374) when on.
     pub loudnorm: bool,
+    /// Export-range start in seconds on the timeline (default `None` =
+    /// the timeline start; [`Self::reset`] clears it).
+    ///
+    /// Dialog-state only, by design (the `burn_in_captions`/`loudnorm`
+    /// T1322 precedent): this is deliberately *not* a field of
+    /// [`ExportSettings`] -- an audit of that struct shows exactly
+    /// `output_path`, `width`, `height`, `fps`, `video_bitrate_kbps`,
+    /// `audio_bitrate_kbps`, and `format`, with no timeline-range
+    /// fields (the `in_sec`/`out_sec` in `export.rs` are per-clip
+    /// *source* trims on `ExportClipSpec`, not a timeline range) --
+    /// and is *not* written by [`Self::snapshot_settings_json`] (see
+    /// [`settings_to_json_value`]), so persisted settings/queue
+    /// snapshots are unchanged. Runner threading is a follow-up:
+    /// `export_specs_from_project` takes no range and maps every clip
+    /// on the chosen track, and [`ExportRunner`] has no range field,
+    /// so a stored range does not trim a native export yet (the UI
+    /// labels this honestly). The effective bounds (unset/non-finite
+    /// handling, clamping to a known duration) are
+    /// [`Self::effective_range`]; the pair is edited only when the
+    /// dialog can derive the timeline duration (see [`Self::ui`]).
+    pub range_in_sec: Option<f64>,
+    /// Export-range end in seconds on the timeline (default `None` =
+    /// the timeline end; [`Self::reset`] clears it). Dialog-state
+    /// only, with the same snapshot/runner follow-up status as
+    /// [`Self::range_in_sec`].
+    pub range_out_sec: Option<f64>,
     /// `true` once Export has been clicked / [`Self::run`] started, until
     /// [`Self::reset`]. While `started && result.is_none()` an export is
     /// considered in flight (the Export button is disabled).
@@ -779,6 +806,8 @@ impl ExportDialogState {
             settings,
             burn_in_captions: false,
             loudnorm: false,
+            range_in_sec: None,
+            range_out_sec: None,
             started: false,
             progress: None,
             result: None,
@@ -797,7 +826,11 @@ impl ExportDialogState {
     /// follow-up (see the field doc). `loudnorm` is likewise
     /// deliberately *not* included, for the same reason; confirm
     /// instead threads the in-memory toggle into the runner via
-    /// [`ExportRunner::with_loudnorm`].
+    /// [`ExportRunner::with_loudnorm`]. The dialog-only range fields
+    /// (`range_in_sec`/`range_out_sec`) are likewise deliberately
+    /// *not* included: they are not [`ExportSettings`] fields (see
+    /// the field docs), and the runner-threaded follow-up that would
+    /// trim by them has not landed yet.
     pub fn snapshot_settings_json(&self) -> Value {
         settings_to_json_value(&self.settings)
     }
@@ -805,9 +838,11 @@ impl ExportDialogState {
     /// Restore settings previously produced by
     /// [`Self::snapshot_settings_json`] (see [`settings_from_json_value`]
     /// for the accepted shape, defaults, and sanitization). Only
-    /// `self.settings` is replaced: `burn_in_captions`, `loudnorm`, and
+    /// `self.settings` is replaced: `burn_in_captions`, `loudnorm`,
+    /// `range_in_sec`/`range_out_sec`, and
     /// `started`/`progress`/`result` are left untouched (restoring
-    /// neither starts nor clears an export, nor toggles burn-in/loudnorm), and
+    /// neither starts nor clears an export, nor toggles burn-in/loudnorm,
+    /// nor touches the export range), and
     /// on error this state is unchanged, since the value is fully
     /// parsed before anything is assigned.
     pub fn restore_settings_json(&mut self, value: &Value) -> Result<(), String> {
@@ -821,7 +856,8 @@ impl ExportDialogState {
     ///
     /// There is deliberately no stored `queue_path` field to consult:
     /// [`ExportDialogState`] is exactly the settings, dialog-only
-    /// burn-in/loudnorm toggles, and run-state fields documented above, the
+    /// burn-in/loudnorm toggles and range fields, and run-state fields
+    /// documented above, the
     /// caller owns the queue, and the snapshot
     /// location should be the caller's explicit choice. Callers with a
     /// settings-driven path should call
@@ -845,15 +881,58 @@ impl ExportDialogState {
         self.result = Some(result);
     }
 
-    /// Clear `started`/`progress`/`result` and the dialog-only
-    /// `burn_in_captions`/`loudnorm` toggles, back to a pristine dialog.
-    /// Settings are kept (the toggles are not settings, so they are not kept).
+    /// Clear `started`/`progress`/`result`, the dialog-only
+    /// `burn_in_captions`/`loudnorm` toggles, and the dialog-only
+    /// range fields (`range_in_sec`/`range_out_sec` back to `None`),
+    /// back to a pristine dialog. Settings are kept (the toggles and
+    /// range are not settings, so they are not kept).
     pub fn reset(&mut self) {
         self.started = false;
         self.progress = None;
         self.result = None;
         self.burn_in_captions = false;
         self.loudnorm = false;
+        self.range_in_sec = None;
+        self.range_out_sec = None;
+    }
+
+    /// Effective export range `(start_sec, end_sec)` for a timeline of
+    /// `total_duration` seconds: the stored dialog-only range fields
+    /// (`range_in_sec`/`range_out_sec`) clamped to
+    /// `0.0..=total_duration`, with `None` (and `NaN`) bounds falling
+    /// back to the timeline start/end respectively. Pure.
+    ///
+    /// An invalid duration (non-finite or `<= 0.0`) yields `(0.0, 0.0)`.
+    /// Stored `+inf` clamps to `total_duration` and `-inf` to `0.0`,
+    /// like any other out-of-range bound. An inverted stored range
+    /// (`start > end` after clamping) collapses to `(end, end)` --
+    /// the end is authoritative -- so the result is always an
+    /// ordered, in-bounds pair a future runner can trim by.
+    ///
+    /// Dialog-state only for now: [`ExportSettings`] has no range
+    /// fields to thread this into, and the native extractor
+    /// (`export_specs_from_project`) takes no range and maps every
+    /// clip, so nothing consumes this yet (runner follow-up; see
+    /// [`Self::range_in_sec`]).
+    pub fn effective_range(&self, total_duration: f64) -> (f64, f64) {
+        if !total_duration.is_finite() || total_duration <= 0.0 {
+            return (0.0, 0.0);
+        }
+        let clamp_bound = |value: Option<f64>, fallback: f64| match value {
+            None => fallback,
+            Some(value) if value.is_nan() => fallback,
+            Some(value) if value.is_infinite() => {
+                if value > 0.0 {
+                    total_duration
+                } else {
+                    0.0
+                }
+            }
+            Some(value) => value.clamp(0.0, total_duration),
+        };
+        let start = clamp_bound(self.range_in_sec, 0.0);
+        let end = clamp_bound(self.range_out_sec, total_duration);
+        (start.min(end), end)
     }
 
     /// Enqueue this dialog's settings on the shared queue and return the
@@ -890,7 +969,12 @@ impl ExportDialogState {
     /// `frame_provider`. Caption burn-in is probe-gated only: confirm
     /// receives no cues/sidecar and [`ExportRunner`] has no burn-in
     /// field, so no `captionBurnIn` ctx keys are set yet (see
-    /// [`Self::burn_in_captions`]). Returns the runner and
+    /// [`Self::burn_in_captions`]). Likewise the dialog-only export
+    /// range (`range_in_sec`/`range_out_sec`, see
+    /// [`Self::effective_range`]) is *not* threaded: [`ExportSettings`]
+    /// has no range fields and the runner/extractor take no range
+    /// (the extractor maps every clip), so confirm enqueues the full
+    /// timeline until that runner wiring lands. Returns the runner and
     /// the worker handle: keep the runner `Arc` to cancel
     /// (`export_queue::cancel_export` with the job id from
     /// [`Self::enqueue_to_queue`]-style bookkeeping -- note the handle's
@@ -1210,14 +1294,78 @@ impl ExportDialogState {
                 ui.end_row();
             });
 
-        // Estimated output size (T1295): `ExportDialogState` holds no
+        // Estimated output size (T1295) and the export-range row
+        // (MIGRATION 3.10.1, partial): `ExportDialogState` holds no
         // duration/timeline-length field, so derive the duration from
         // the `total_frames` the caller already passes for progress
-        // (`total_frames / fps`); with the frame count unknown (0) the
-        // label is omitted. Integrators that know the timeline
-        // duration directly can call `estimate_output_bytes` instead.
-        if total_frames > 0 && self.settings.fps.is_finite() && self.settings.fps > 0.0 {
+        // (`total_frames / fps`); with the frame count unknown (0) both
+        // are omitted. Integrators that know the timeline duration
+        // directly can call `estimate_output_bytes` /
+        // `effective_range` instead.
+        let known_duration_sec =
+            if total_frames > 0 && self.settings.fps.is_finite() && self.settings.fps > 0.0 {
+                let duration_sec = total_frames as f64 / self.settings.fps;
+                duration_sec.is_finite() && duration_sec > 0.0
+            } else {
+                false
+            };
+        if known_duration_sec {
             let duration_sec = total_frames as f64 / self.settings.fps;
+
+            // Export range (partial): dialog-state only -- the stored
+            // range is not threaded into the export yet (see the
+            // `range_in_sec` field doc), so the weak label below says
+            // so honestly. The drags edit locals initialized from
+            // `effective_range` and write back only on `changed()`
+            // (the inspector `DragValue` pattern), clamped to
+            // `0.0..=duration_sec` exactly like the width/height drags
+            // above -- a headless/no-click render therefore leaves
+            // even a partial range untouched. "Full timeline" is
+            // checked iff both fields are `None`: checking it clears
+            // both, and unchecking it materializes the effective
+            // `(0, duration)` pair so the box stays unchecked.
+            let was_full_timeline =
+                self.range_in_sec.is_none() && self.range_out_sec.is_none();
+            let mut full_timeline = was_full_timeline;
+            let (mut range_in_sec, mut range_out_sec) =
+                self.effective_range(duration_sec);
+            let mut range_in_changed = false;
+            let mut range_out_changed = false;
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut full_timeline, "Full timeline");
+                if !full_timeline {
+                    ui.label("From (s)");
+                    range_in_changed = ui
+                        .add(DragValue::new(&mut range_in_sec).speed(0.1))
+                        .changed();
+                    range_in_sec = range_in_sec.clamp(0.0, duration_sec);
+                    ui.label("To (s)");
+                    range_out_changed = ui
+                        .add(DragValue::new(&mut range_out_sec).speed(0.1))
+                        .changed();
+                    range_out_sec = range_out_sec.clamp(0.0, duration_sec);
+                }
+            });
+            if full_timeline {
+                self.range_in_sec = None;
+                self.range_out_sec = None;
+            } else if was_full_timeline {
+                self.range_in_sec = Some(range_in_sec);
+                self.range_out_sec = Some(range_out_sec);
+            } else {
+                if range_in_changed {
+                    self.range_in_sec = Some(range_in_sec);
+                }
+                if range_out_changed {
+                    self.range_out_sec = Some(range_out_sec);
+                }
+            }
+            ui.label(
+                egui::RichText::new("Range (native export follow-up)")
+                    .small()
+                    .weak(),
+            );
+
             let estimated_bytes = estimate_output_bytes(&self.settings, duration_sec);
             ui.label(format!(
                 "Estimated size: ~{}",
@@ -1891,26 +2039,39 @@ mod tests {
             started: true,
             burn_in_captions: true,
             loudnorm: true,
+            range_in_sec: Some(1.5),
+            range_out_sec: Some(4.5),
             ..Default::default()
         };
         state.finish(Ok("renders/final.mp4".to_string()));
 
         let snapshot = state.snapshot_settings_json();
         assert_eq!(snapshot, settings_to_json_value(&state.settings));
-        // Run state and the dialog-only burn-in/loudnorm toggles are not
-        // persisted: exactly the seven settings fields.
+        // Run state and the dialog-only burn-in/loudnorm toggles and
+        // range fields are not persisted: exactly the seven settings
+        // fields.
         let object = snapshot.as_object().expect("snapshot is an object");
         assert_eq!(object.len(), 7);
-        for run_field in ["started", "progress", "result", "burn_in_captions", "loudnorm"] {
+        for run_field in [
+            "started",
+            "progress",
+            "result",
+            "burn_in_captions",
+            "loudnorm",
+            "range_in_sec",
+            "range_out_sec",
+        ] {
             assert!(!object.contains_key(run_field), "{run_field} leaked");
         }
 
-        // Restoring replaces only the settings; run state and the
-        // burn-in/loudnorm toggles are untouched.
+        // Restoring replaces only the settings; run state, the
+        // burn-in/loudnorm toggles, and the range fields are untouched.
         let mut restored = ExportDialogState {
             started: true,
             burn_in_captions: true,
             loudnorm: true,
+            range_in_sec: Some(0.5),
+            range_out_sec: Some(9.0),
             result: Some(Err("keep me".to_string())),
             ..Default::default()
         };
@@ -1926,6 +2087,16 @@ mod tests {
         assert!(
             restored.loudnorm,
             "restore must not touch the dialog-only loudnorm toggle"
+        );
+        assert_eq!(
+            restored.range_in_sec,
+            Some(0.5),
+            "restore must not touch the dialog-only range start"
+        );
+        assert_eq!(
+            restored.range_out_sec,
+            Some(9.0),
+            "restore must not touch the dialog-only range end"
         );
         assert_eq!(restored.result, Some(Err("keep me".to_string())));
 
@@ -1945,6 +2116,8 @@ mod tests {
         assert_eq!(state.settings.format, ExportFormat::Mp4);
         assert!(!state.burn_in_captions);
         assert!(!state.loudnorm);
+        assert_eq!(state.range_in_sec, None);
+        assert_eq!(state.range_out_sec, None);
         assert!(!state.started);
         assert_eq!(state.progress, None);
         assert_eq!(state.result, None);
@@ -1952,6 +2125,8 @@ mod tests {
         state.started = true;
         state.burn_in_captions = true;
         state.loudnorm = true;
+        state.range_in_sec = Some(1.0);
+        state.range_out_sec = Some(2.0);
         state.note_progress(ExportProgress {
             frame: Some(7),
             fps: Some(30.0),
@@ -1968,9 +2143,12 @@ mod tests {
         assert!(!state.started);
         assert_eq!(state.progress, None);
         assert_eq!(state.result, None);
-        // Reset clears the dialog-only burn-in/loudnorm toggles...
+        // Reset clears the dialog-only burn-in/loudnorm toggles and
+        // the dialog-only range fields...
         assert!(!state.burn_in_captions);
         assert!(!state.loudnorm);
+        assert_eq!(state.range_in_sec, None);
+        assert_eq!(state.range_out_sec, None);
         // ...but keeps the edited settings.
         assert_eq!(state.settings.width, 1920);
     }
@@ -1982,8 +2160,104 @@ mod tests {
         assert_eq!(state.settings, settings);
         assert!(!state.burn_in_captions);
         assert!(!state.loudnorm);
+        assert_eq!(state.range_in_sec, None);
+        assert_eq!(state.range_out_sec, None);
         assert!(!state.started);
         assert_eq!(state.result, None);
+    }
+
+    #[test]
+    fn export_range_effective_range_clamps_to_duration() {
+        let mut state = ExportDialogState::default();
+        // Unset bounds fall back to the full timeline.
+        assert_eq!(state.effective_range(10.0), (0.0, 10.0));
+        state.range_in_sec = Some(2.0);
+        assert_eq!(state.effective_range(10.0), (2.0, 10.0));
+        state.range_in_sec = None;
+        state.range_out_sec = Some(5.0);
+        assert_eq!(state.effective_range(10.0), (0.0, 5.0));
+        state.range_in_sec = Some(2.0);
+        assert_eq!(state.effective_range(10.0), (2.0, 5.0));
+        // Out-of-bounds bounds clamp to `0.0..=duration`.
+        state.range_in_sec = Some(-3.0);
+        state.range_out_sec = Some(99.0);
+        assert_eq!(state.effective_range(10.0), (0.0, 10.0));
+        // An inverted range collapses to `(end, end)`: the end is
+        // authoritative, so the pair is always ordered.
+        state.range_in_sec = Some(8.0);
+        state.range_out_sec = Some(3.0);
+        assert_eq!(state.effective_range(10.0), (3.0, 3.0));
+        // `NaN` behaves as unset; infinities clamp like any other
+        // out-of-range bound.
+        state.range_in_sec = Some(f64::NAN);
+        state.range_out_sec = Some(f64::NAN);
+        assert_eq!(state.effective_range(10.0), (0.0, 10.0));
+        state.range_in_sec = Some(f64::NEG_INFINITY);
+        state.range_out_sec = Some(f64::INFINITY);
+        assert_eq!(state.effective_range(10.0), (0.0, 10.0));
+        // An invalid duration yields the empty range regardless of
+        // what is stored.
+        state.range_in_sec = Some(2.0);
+        state.range_out_sec = Some(5.0);
+        for duration in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                state.effective_range(duration),
+                (0.0, 0.0),
+                "duration={duration}"
+            );
+        }
+    }
+
+    #[test]
+    fn export_range_reset_clears_to_none_and_keeps_settings() {
+        let mut state = ExportDialogState::default();
+        state.settings.width = 1280;
+        state.range_in_sec = Some(1.0);
+        state.range_out_sec = Some(2.0);
+        state.reset();
+        assert_eq!(state.range_in_sec, None);
+        assert_eq!(state.range_out_sec, None);
+        // Settings are kept: only the dialog-only range is cleared.
+        assert_eq!(state.settings.width, 1280);
+        assert_eq!(
+            state.effective_range(10.0),
+            (0.0, 10.0),
+            "a cleared range is the full timeline again"
+        );
+    }
+
+    #[test]
+    fn dialog_ui_headless_render_with_partial_export_range_leaves_state_unchanged() {
+        // Partial range (start set, end unset) with a known duration
+        // (`90` frames at the default 30 fps = 3 s): the range row
+        // renders its From/To drags, but a no-click headless pass
+        // neither materializes the unset end nor moves the start.
+        let ctx = Context::default();
+        let mut state = ExportDialogState {
+            range_in_sec: Some(1.0),
+            ..Default::default()
+        };
+        let before = state.clone();
+        let mut clicked = false;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                clicked = state.ui(ui, 90);
+            });
+        });
+        assert!(!clicked, "no click in a headless pass");
+        assert_eq!(state, before);
+        assert_eq!(state.range_in_sec, Some(1.0));
+        assert_eq!(state.range_out_sec, None);
+
+        // With the duration unknown the row is omitted entirely and
+        // the stored range is likewise untouched.
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                clicked = state.ui(ui, 0);
+            });
+        });
+        assert!(!clicked, "no click in a headless pass");
+        assert_eq!(state, before);
     }
 
     #[test]

@@ -62,6 +62,7 @@
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Vec2};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::sync::Arc;
 
 use crate::model;
@@ -600,6 +601,14 @@ pub struct TextClip {
     pub duration: f64,
     #[serde(default)]
     pub style: TextClipStyle,
+    /// Rich-text runs (T1670; see the "Rich-text runs" section after the
+    /// persistence bridge). Empty means the implicit single run over
+    /// `style.text` (web `runsForText` migration); when non-empty, the
+    /// run texts concatenate to `style.text` — the pure run ops maintain
+    /// that sync. Serde: absent/empty on legacy JSON, and skipped on
+    /// serialize while empty, so pre-runs clips round-trip unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runs: Vec<TextRun>,
 }
 
 /// Editor-state name for a native text clip (T529): an alias, not a second
@@ -612,6 +621,8 @@ impl TextClip {
     /// Construct with sanitized placement: start clamped to `>= 0`
     /// (non-finite -> 0), duration falling back to
     /// [`DEFAULT_DURATION_SEC`] when non-finite or non-positive.
+    /// `runs` starts empty (the implicit single run over `style.text`);
+    /// populate it via the rich-text run ops or a struct literal.
     pub fn new(
         id: impl Into<String>,
         start_time: f64,
@@ -627,6 +638,7 @@ impl TextClip {
                 DEFAULT_DURATION_SEC
             },
             style,
+            runs: Vec::new(),
         }
     }
 
@@ -758,6 +770,7 @@ pub fn create_text_clip_at_playhead_with_style(
         start_time: start,
         duration: DEFAULT_DURATION_SEC,
         style,
+        runs: Vec::new(),
     }
 }
 
@@ -1618,6 +1631,425 @@ pub fn apply_text_clips_to_project(
     written
 }
 
+// ---------------------------------------------------------------------------
+// Rich-text runs (pure ops, T1670; MIGRATION 3.5.14 PARTIAL)
+// ---------------------------------------------------------------------------
+//
+// Representation note (verified against this tree, correcting the task
+// premise): `model::TextClip::runs` is `Option<serde_json::Value>`
+// ("`TextRun[]` rich-text runs; not yet ported", `model.rs`) — there is
+// no typed `TextRun` struct in Rust to mirror. The typed shape is the
+// web one: `TextRun { text, style }` / `TextRunStyle` in
+// `packages/core/src/text/types.ts`. The native types below mirror that
+// shape field-for-field (serde camelCase; an absent field inherits the
+// clip style), using `model.rs` conventions for the shared fields
+// (`font_weight`/`fill` opaque `Value`, `font_size: f64`, `color` a hex
+// `String`). There are no separate `bold`/`italic` booleans in the
+// model: bold is a `font_weight` (`"bold"` or a number) and italic is
+// `font_style: "italic"`.
+//
+// Runs live on the native [`TextClip`] (`runs`, added above): empty is
+// the implicit single run over `style.text` (web `runsForText` lazy
+// migration); when non-empty the run texts concatenate to
+// `style.text`. The T1346 bridge above is intentionally untouched —
+// `text_clip_to_model` still writes fresh `runs: None` and a matched
+// apply still preserves model runs iff the text is unchanged — so
+// wiring these native runs into the model `Value` (and into the
+// painter, which still paints `style.text` as one style) is follow-up
+// work. The ops here keep `style.text` in sync with the concatenated
+// run texts whenever `runs` is non-empty, which is what makes that
+// bridge rule drop stale model runs after a text edit. All offsets in
+// this section are *char* offsets (Unicode scalar values), never byte
+// offsets.
+
+/// Per-run style overrides of one rich-text run, mirroring web
+/// `TextRunStyle` (`packages/core/src/text/types.ts`) field-for-field.
+/// Every field is optional: `None` inherits from the clip's
+/// [`TextClipStyle`]. Serde uses the web camelCase names and omits
+/// absent fields, so a run serializes exactly as the web `runs` entries
+/// do (modulo the still-unwired model bridge; see the section docs).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TextRunStyle {
+    /// `fontFamily`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_family: Option<String>,
+    /// `fontWeight`: `100..=900 | "normal" | "bold"` — number or string,
+    /// kept opaque like `model::TextStyle::font_weight`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_weight: Option<serde_json::Value>,
+    /// `fontStyle`: `"normal" | "italic"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_style: Option<String>,
+    /// `fontSize` (px in web/model units).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_size: Option<f64>,
+    /// `color`: hex colour string (web/model convention, unlike the
+    /// native clip style's `[f32; 4]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    /// `fill`: solid/gradient paint, kept opaque like
+    /// `model::TextStyle::fill` (`TextFill` is not yet ported).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill: Option<serde_json::Value>,
+    /// `letterSpacing` (px).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub letter_spacing: Option<f64>,
+    /// `baselineShift` (px; positive raises the run).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_shift: Option<f64>,
+    /// `underline`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub underline: Option<bool>,
+    /// `smallCaps`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub small_caps: Option<bool>,
+    /// `ligatures` (standard ligatures; web default on).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ligatures: Option<bool>,
+    /// `tabularFigures`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tabular_figures: Option<bool>,
+}
+
+/// One rich-text run (`TextRun` on the web): a contiguous piece of the
+/// clip text plus its style overrides. When a clip's `runs` is
+/// non-empty, the run texts concatenate (in order) to the clip's plain
+/// text. Pure data; painting rich runs is follow-up work (see the
+/// section docs).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TextRun {
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub style: TextRunStyle,
+}
+
+impl TextRun {
+    pub fn new(text: impl Into<String>, style: TextRunStyle) -> Self {
+        Self {
+            text: text.into(),
+            style,
+        }
+    }
+}
+
+/// Style patch for [`set_run_style`], mirroring the [`TextRunStyle`]
+/// fields with one extra level of `Option` so all three web
+/// `applyRunStyle` actions are expressible: outer `None` leaves the
+/// field unchanged, `Some(None)` clears the override (the text goes
+/// back to inheriting the clip style), and `Some(Some(value))` sets
+/// it. `Default::default()` is the empty patch (changes nothing).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct RunStylePatch {
+    pub font_family: Option<Option<String>>,
+    pub font_weight: Option<Option<serde_json::Value>>,
+    pub font_style: Option<Option<String>>,
+    pub font_size: Option<Option<f64>>,
+    pub color: Option<Option<String>>,
+    pub fill: Option<Option<serde_json::Value>>,
+    pub letter_spacing: Option<Option<f64>>,
+    pub baseline_shift: Option<Option<f64>>,
+    pub underline: Option<Option<bool>>,
+    pub small_caps: Option<Option<bool>>,
+    pub ligatures: Option<Option<bool>>,
+    pub tabular_figures: Option<Option<bool>>,
+}
+
+/// Byte offset of the char at `char_offset` in `text` (`char_indices`
+/// nth), or `text.len()` when `char_offset` is exactly the char count;
+/// `None` when `char_offset` is out of range. This is the only
+/// char-to-byte conversion the run ops use, so a multi-byte scalar is
+/// never split.
+fn byte_offset_for_char(text: &str, char_offset: usize) -> Option<usize> {
+    text.char_indices()
+        .nth(char_offset)
+        .map(|(byte, _)| byte)
+        .or_else(|| (char_offset == text.chars().count()).then_some(text.len()))
+}
+
+/// The substring of `text` spanning chars `[from_char, to_char)`.
+/// Callers pass in-range offsets; out-of-range ends degrade to
+/// `text.len()` via [`byte_offset_for_char`] and an empty span yields
+/// `""`, so this never panics on a char boundary.
+fn slice_run_text(text: &str, from_char: usize, to_char: usize) -> String {
+    let start = byte_offset_for_char(text, from_char).unwrap_or(text.len());
+    let end = byte_offset_for_char(text, to_char).unwrap_or(text.len());
+    if start >= end {
+        String::new()
+    } else {
+        text[start..end].to_string()
+    }
+}
+
+/// The runs a clip effectively has: its explicit `runs`, or the single
+/// implicit run over `style.text` (default style) when `runs` is empty
+/// and the text is non-empty; empty when both are empty. Pure helper —
+/// materializes nothing on the clip itself.
+fn effective_runs(clip: &TextClip) -> Vec<TextRun> {
+    if !clip.runs.is_empty() {
+        return clip.runs.clone();
+    }
+    if clip.style.text.is_empty() {
+        Vec::new()
+    } else {
+        vec![TextRun {
+            text: clip.style.text.clone(),
+            style: TextRunStyle::default(),
+        }]
+    }
+}
+
+/// Keep `style.text` equal to the concatenated run texts. Only called
+/// after an op that left `runs` non-empty; with empty `runs`,
+/// `style.text` itself is the authoritative plain text.
+fn sync_style_text_from_runs(clip: &mut TextClip) {
+    if !clip.runs.is_empty() {
+        clip.style.text = clip.runs.iter().map(|run| run.text.as_str()).collect();
+    }
+}
+
+fn patch_is_empty(patch: &RunStylePatch) -> bool {
+    patch.font_family.is_none()
+        && patch.font_weight.is_none()
+        && patch.font_style.is_none()
+        && patch.font_size.is_none()
+        && patch.color.is_none()
+        && patch.fill.is_none()
+        && patch.letter_spacing.is_none()
+        && patch.baseline_shift.is_none()
+        && patch.underline.is_none()
+        && patch.small_caps.is_none()
+        && patch.ligatures.is_none()
+        && patch.tabular_figures.is_none()
+}
+
+/// Apply one patch to one style in place (see [`RunStylePatch`] for the
+/// three-way field semantics).
+fn apply_patch(style: &mut TextRunStyle, patch: &RunStylePatch) {
+    if let Some(value) = &patch.font_family {
+        style.font_family = value.clone();
+    }
+    if let Some(value) = &patch.font_weight {
+        style.font_weight = value.clone();
+    }
+    if let Some(value) = &patch.font_style {
+        style.font_style = value.clone();
+    }
+    if let Some(value) = &patch.font_size {
+        style.font_size = *value;
+    }
+    if let Some(value) = &patch.color {
+        style.color = value.clone();
+    }
+    if let Some(value) = &patch.fill {
+        style.fill = value.clone();
+    }
+    if let Some(value) = &patch.letter_spacing {
+        style.letter_spacing = *value;
+    }
+    if let Some(value) = &patch.baseline_shift {
+        style.baseline_shift = *value;
+    }
+    if let Some(value) = &patch.underline {
+        style.underline = *value;
+    }
+    if let Some(value) = &patch.small_caps {
+        style.small_caps = *value;
+    }
+    if let Some(value) = &patch.ligatures {
+        style.ligatures = *value;
+    }
+    if let Some(value) = &patch.tabular_figures {
+        style.tabular_figures = *value;
+    }
+}
+
+/// Web `normalizeRuns` parity: drop empty runs and merge adjacent runs
+/// whose styles are equal (concatenating their texts).
+fn normalize_merged_runs(runs: Vec<TextRun>) -> Vec<TextRun> {
+    let mut out: Vec<TextRun> = Vec::new();
+    for run in runs {
+        if run.text.is_empty() {
+            continue;
+        }
+        match out.last_mut() {
+            Some(last) if last.style == run.style => last.text.push_str(&run.text),
+            _ => out.push(run),
+        }
+    }
+    out
+}
+
+/// Split `clip.runs[run_index]` (the implicit single run when `runs` is
+/// empty) at `char_offset` chars into its text: the first half keeps
+/// the run's place and style, the second half inherits a clone of the
+/// same style, so the two halves are adjacent equal-style runs until a
+/// later [`set_run_style`] differentiates them. The split point is a
+/// char boundary via [`byte_offset_for_char`] (`char_indices` nth), so
+/// multi-byte scalars are never cut. Returns `true` iff a split
+/// happened.
+///
+/// Only strictly interior offsets split: `char_offset == 0`, `==` the
+/// run's char length (the end), beyond it, an out-of-range
+/// `run_index`, or an empty run/clip all return `false` with **no
+/// mutation** (in particular, a failed split of an implicit-run clip
+/// does not materialize `runs`). On success `style.text` is re-synced
+/// to the (unchanged) concatenated text. Pure.
+pub fn split_run_at(clip: &mut TextClip, run_index: usize, char_offset: usize) -> bool {
+    let effective = effective_runs(clip);
+    let Some(run) = effective.get(run_index) else {
+        return false;
+    };
+    let char_len = run.text.chars().count();
+    if char_offset == 0 || char_offset >= char_len {
+        return false;
+    }
+    let Some(byte) = byte_offset_for_char(&run.text, char_offset) else {
+        return false;
+    };
+    let first = TextRun {
+        text: run.text[..byte].to_string(),
+        style: run.style.clone(),
+    };
+    let second = TextRun {
+        text: run.text[byte..].to_string(),
+        style: run.style.clone(),
+    };
+    let mut runs = effective;
+    runs.remove(run_index);
+    runs.insert(run_index, second);
+    runs.insert(run_index, first);
+    clip.runs = runs;
+    sync_style_text_from_runs(clip);
+    true
+}
+
+/// Apply `style_patch` to the intersection of `range` (char offsets
+/// over the concatenated run texts) with the clip's runs, splitting
+/// runs at the range boundaries first (the shared char-boundary
+/// slicing behind [`split_run_at`]) so no run is ever partially
+/// styled. Returns the number of run *segments* — after that
+/// boundary splitting, before the final merge of adjacent equal-style
+/// runs — that received the patch. Afterwards adjacent equal-style
+/// runs are merged and empty runs dropped (web `normalizeRuns`
+/// parity), and `style.text` is re-synced (the text itself never
+/// changes).
+///
+/// `range` is clamped to the total char count: an end past the text
+/// styles through the last char. An empty range (including a reversed
+/// one), a range starting at/after the end, or an empty patch
+/// (`RunStylePatch::default()`) returns `0` with no mutation — not
+/// even implicit-run materialization. On an implicit-run clip
+/// (`runs` empty) a successful call materializes the run(s) over
+/// `style.text`. Field semantics: see [`RunStylePatch`] (outer `None`
+/// = leave, `Some(None)` = clear the override, `Some(Some(v))` = set).
+/// Pure.
+pub fn set_run_style(
+    clip: &mut TextClip,
+    range: Range<usize>,
+    style_patch: RunStylePatch,
+) -> usize {
+    if range.is_empty() || patch_is_empty(&style_patch) {
+        return 0;
+    }
+    let effective = effective_runs(clip);
+    let total: usize = effective.iter().map(|run| run.text.chars().count()).sum();
+    let start = range.start.min(total);
+    let end = range.end.min(total);
+    if start >= end {
+        return 0;
+    }
+
+    let mut out: Vec<TextRun> = Vec::new();
+    let mut patched = 0_usize;
+    let mut cursor = 0_usize;
+    for run in effective {
+        let run_len = run.text.chars().count();
+        let run_start = cursor;
+        let run_end = cursor + run_len;
+        cursor = run_end;
+        if run_len == 0 {
+            continue;
+        }
+        // Segment before the range (whole run when it ends at/before
+        // `start`): unchanged style.
+        let before_end = start.min(run_end);
+        if run_start < before_end {
+            out.push(TextRun {
+                text: slice_run_text(&run.text, 0, before_end - run_start),
+                style: run.style.clone(),
+            });
+        }
+        // Segment inside the range: patched style.
+        let mid_start = start.max(run_start);
+        let mid_end = end.min(run_end);
+        if mid_start < mid_end {
+            let mut style = run.style.clone();
+            apply_patch(&mut style, &style_patch);
+            out.push(TextRun {
+                text: slice_run_text(
+                    &run.text,
+                    mid_start - run_start,
+                    mid_end - run_start,
+                ),
+                style,
+            });
+            patched += 1;
+        }
+        // Segment after the range (whole run when it starts at/after
+        // `end`): unchanged style.
+        let after_start = end.max(run_start);
+        if after_start < run_end {
+            out.push(TextRun {
+                text: slice_run_text(&run.text, after_start - run_start, run_len),
+                style: run.style.clone(),
+            });
+        }
+    }
+
+    clip.runs = normalize_merged_runs(out);
+    sync_style_text_from_runs(clip);
+    patched
+}
+
+/// The clip's plain text: the concatenated run texts when `runs` is
+/// non-empty (runs are authoritative), otherwise `style.text` (the
+/// implicit-run case). Pure.
+pub fn plain_text(clip: &TextClip) -> String {
+    if clip.runs.is_empty() {
+        clip.style.text.clone()
+    } else {
+        clip.runs.iter().map(|run| run.text.as_str()).collect()
+    }
+}
+
+/// Replace the clip's runs with a single run holding `text`, styled like
+/// the current first run (or the default all-inherit
+/// [`TextRunStyle`] when there is no explicit run to inherit from), and
+/// set `style.text` to `text`. This is the plain-text edit path: the
+/// editor edits one text field, rich segmentation collapses to a
+/// single run, and the first run's overrides survive the edit.
+/// Empty `text` clears `runs` back to the implicit form (plain text
+/// `""`). Other clip fields are untouched. Pure.
+pub fn set_plain_text_preserving_first_run_style(clip: &mut TextClip, text: &str) {
+    let first_style = clip
+        .runs
+        .first()
+        .map(|run| run.style.clone())
+        .unwrap_or_default();
+    if text.is_empty() {
+        clip.runs.clear();
+    } else {
+        clip.runs = vec![TextRun {
+            text: text.to_string(),
+            style: first_style,
+        }];
+    }
+    clip.style.text = text.to_string();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2011,6 +2443,7 @@ mod tests {
             start_time: 0.0,
             duration: 0.0,
             style: TextClipStyle::default(),
+            runs: Vec::new(),
         };
         assert!(!raw.is_visible_at(0.0));
     }
@@ -2024,6 +2457,7 @@ mod tests {
             start_time: -2.0,
             duration: 5.0,
             style: TextClipStyle::default(),
+            runs: Vec::new(),
         };
         assert!(!raw.is_visible_at(-0.001));
         assert!(raw.is_visible_at(0.0));
@@ -2081,6 +2515,7 @@ mod tests {
             start_time: 0.0,
             duration: 0.0,
             style: TextClipStyle::default(),
+            runs: Vec::new(),
         }];
         assert!(visible_text_clips(&raw, 0.0).is_empty());
     }
@@ -2195,6 +2630,7 @@ mod tests {
             start_time: 1e308,
             duration: 1e308,
             style: TextClipStyle::default(),
+            runs: Vec::new(),
         }];
         assert!(!existing[0].end_time().is_finite());
         assert_eq!(
@@ -2499,6 +2935,7 @@ mod tests {
             start_time: 0.0,
             duration: f64::NAN,
             style: TextClipStyle::default(),
+            runs: Vec::new(),
         };
         assert_eq!(
             opacity_at(&bad_duration, TextAnimation::FadeOut, 0.0, 1.0),
@@ -3281,5 +3718,371 @@ mod tests {
             project.text_clips.as_ref().expect("present")[0].style.text_align,
             "center"
         );
+    }
+
+    // -- rich-text runs (T1670) ----------------------------------------------
+
+    fn styled_run(text: &str, style: TextRunStyle) -> TextRun {
+        TextRun::new(text, style)
+    }
+
+    fn runs_clip(text: &str, runs: Vec<TextRun>) -> TextClip {
+        let mut c = TextClip::new(
+            "t",
+            0.0,
+            5.0,
+            TextClipStyle {
+                text: text.to_string(),
+                ..TextClipStyle::default()
+            },
+        );
+        c.runs = runs;
+        c
+    }
+
+    fn run_texts(clip: &TextClip) -> Vec<&str> {
+        clip.runs.iter().map(|run| run.text.as_str()).collect()
+    }
+
+    fn red_run_style() -> TextRunStyle {
+        TextRunStyle {
+            color: Some("#ff0000".to_string()),
+            ..TextRunStyle::default()
+        }
+    }
+
+    #[test]
+    fn split_run_at_mid_splits_and_second_half_inherits_style() {
+        let mut c = runs_clip(
+            "Hello World",
+            vec![
+                styled_run("Hello", red_run_style()),
+                styled_run(" World", TextRunStyle::default()),
+            ],
+        );
+        assert!(split_run_at(&mut c, 0, 2));
+        // Two adjacent red runs stay split (split is not normalized away).
+        assert_eq!(run_texts(&c), ["He", "llo", " World"]);
+        assert_eq!(c.runs.len(), 3);
+        assert_eq!(c.runs[0].style, red_run_style());
+        assert_eq!(c.runs[1].style, red_run_style(), "second half inherits a style clone");
+        assert_eq!(c.runs[2].style, TextRunStyle::default());
+        assert_eq!(plain_text(&c), "Hello World");
+        assert_eq!(c.style.text, "Hello World", "plain text kept in sync");
+    }
+
+    #[test]
+    fn split_run_at_zero_end_and_oob_are_noops_without_mutation() {
+        let mut c = runs_clip(
+            "Hello World",
+            vec![
+                styled_run("Hello", red_run_style()),
+                styled_run(" World", TextRunStyle::default()),
+            ],
+        );
+        let before = c.clone();
+        for (index, offset) in [
+            (0_usize, 0_usize), // start of run
+            (0, 5),             // end of run 0 (== char len, not interior)
+            (0, 6),             // past end of run 0
+            (1, 6),             // end of run 1 (" World" is 6 chars)
+            (1, 99),            // far past end
+            (2, 0),             // index == len
+            (99, 1),            // index OOB
+        ] {
+            assert!(!split_run_at(&mut c, index, offset), "index {index} offset {offset}");
+            assert_eq!(c, before, "no mutation for index {index} offset {offset}");
+        }
+
+        // Empty-runs clip (implicit run): failures must not materialize runs.
+        let mut implicit = TextClip::new(
+            "imp",
+            0.0,
+            5.0,
+            TextClipStyle {
+                text: "Hello".to_string(),
+                ..TextClipStyle::default()
+            },
+        );
+        assert!(!split_run_at(&mut implicit, 0, 0));
+        assert!(!split_run_at(&mut implicit, 0, 5));
+        assert!(!split_run_at(&mut implicit, 0, 6));
+        assert!(!split_run_at(&mut implicit, 1, 1));
+        assert!(implicit.runs.is_empty(), "failed splits leave the implicit form alone");
+        assert_eq!(implicit.style.text, "Hello");
+
+        // A valid interior split materializes the implicit run, both halves
+        // with the default (all-inherit) style.
+        assert!(split_run_at(&mut implicit, 0, 2));
+        assert_eq!(run_texts(&implicit), ["He", "llo"]);
+        assert_eq!(implicit.runs[0].style, TextRunStyle::default());
+        assert_eq!(implicit.runs[1].style, TextRunStyle::default());
+        assert_eq!(plain_text(&implicit), "Hello");
+    }
+
+    #[test]
+    fn split_run_at_uses_char_boundaries_not_bytes() {
+        // "aé🚀b": 4 chars, 8 bytes (é = 2 bytes, 🚀 = 4 bytes).
+        assert_eq!("aé🚀b".chars().count(), 4);
+        assert_eq!("aé🚀b".len(), 8);
+        let mut c = runs_clip("aé🚀b", vec![styled_run("aé🚀b", red_run_style())]);
+        // Char offset 2 is the rocket's first char (byte 3), not byte 2
+        // (which would be inside é and panic on slicing).
+        assert!(split_run_at(&mut c, 0, 2));
+        assert_eq!(run_texts(&c), ["aé", "🚀b"]);
+        // Splitting run 1 at char 1 separates the rocket from "b".
+        assert!(split_run_at(&mut c, 1, 1));
+        assert_eq!(run_texts(&c), ["aé", "🚀", "b"]);
+        assert!(c.runs.iter().all(|run| run.style == red_run_style()));
+        assert_eq!(plain_text(&c), "aé🚀b");
+        assert_eq!(c.style.text, "aé🚀b");
+    }
+
+    #[test]
+    fn set_run_style_across_runs_splits_at_boundaries_and_applies() {
+        let mut c = runs_clip(
+            "Hello World",
+            vec![
+                styled_run("Hello", TextRunStyle::default()),
+                styled_run(" World", TextRunStyle::default()),
+            ],
+        );
+        // Chars [3, 8) = "lo Wo": tail of run 0 plus head of run 1.
+        let patched = set_run_style(
+            &mut c,
+            3..8,
+            RunStylePatch {
+                color: Some(Some("#ff0000".to_string())),
+                font_size: Some(Some(24.0)),
+                ..Default::default()
+            },
+        );
+        assert_eq!(patched, 2, "two boundary-split segments received the patch");
+        // Adjacent equal-style patched segments merge (normalizeRuns parity).
+        assert_eq!(run_texts(&c), ["Hel", "lo Wo", "rld"]);
+        let expected = TextRunStyle {
+            color: Some("#ff0000".to_string()),
+            font_size: Some(24.0),
+            ..TextRunStyle::default()
+        };
+        assert_eq!(c.runs[0].style, TextRunStyle::default());
+        assert_eq!(c.runs[1].style, expected);
+        assert_eq!(c.runs[2].style, TextRunStyle::default());
+        assert_eq!(plain_text(&c), "Hello World", "styling never changes the text");
+        assert_eq!(c.style.text, "Hello World");
+    }
+
+    #[test]
+    fn set_run_style_clamps_clears_and_noops() {
+        let base = TextRunStyle {
+            font_size: Some(24.0),
+            underline: Some(true),
+            ..TextRunStyle::default()
+        };
+        let mut c = runs_clip("Hello", vec![styled_run("Hello", base.clone())]);
+
+        // Empty patch, empty range and reversed range: 0, no mutation.
+        let before = c.clone();
+        assert_eq!(
+            set_run_style(
+                &mut c,
+                0..5,
+                RunStylePatch::default(),
+            ),
+            0,
+            "empty patch"
+        );
+        assert_eq!(
+            set_run_style(
+                &mut c,
+                2..2,
+                RunStylePatch {
+                    font_size: Some(Some(10.0)),
+                    ..Default::default()
+                },
+            ),
+            0,
+            "empty range"
+        );
+        assert_eq!(
+            set_run_style(
+                &mut c,
+                4..1,
+                RunStylePatch {
+                    font_size: Some(Some(10.0)),
+                    ..Default::default()
+                },
+            ),
+            0,
+            "reversed range"
+        );
+        assert_eq!(c, before);
+
+        // End clamps to the text length; Some(None) clears font_size back to
+        // inheriting, Some(Some(false)) sets underline explicitly.
+        let patched = set_run_style(
+            &mut c,
+            3..999,
+            RunStylePatch {
+                font_size: Some(None),
+                underline: Some(Some(false)),
+                ..Default::default()
+            },
+        );
+        assert_eq!(patched, 1);
+        assert_eq!(run_texts(&c), ["Hel", "lo"]);
+        assert_eq!(c.runs[0].style, base, "before segment untouched");
+        assert_eq!(c.runs[1].style.font_size, None, "Some(None) clears the override");
+        assert_eq!(c.runs[1].style.underline, Some(false));
+
+        // Start at/past the end (after clamping) is a no-op.
+        let before = c.clone();
+        assert_eq!(
+            set_run_style(
+                &mut c,
+                99..100,
+                RunStylePatch {
+                    color: Some(Some("#00ff00".to_string())),
+                    ..Default::default()
+                },
+            ),
+            0
+        );
+        assert_eq!(c, before);
+    }
+
+    #[test]
+    fn set_run_style_on_implicit_run_materializes_and_splits() {
+        let mut c = TextClip::new(
+            "imp",
+            0.0,
+            5.0,
+            TextClipStyle {
+                text: "Hello".to_string(),
+                ..TextClipStyle::default()
+            },
+        );
+        let patched = set_run_style(
+            &mut c,
+            1..3,
+            RunStylePatch {
+                underline: Some(Some(true)),
+                ..Default::default()
+            },
+        );
+        assert_eq!(patched, 1);
+        assert_eq!(run_texts(&c), ["H", "el", "lo"]);
+        assert_eq!(c.runs[0].style.underline, None);
+        assert_eq!(c.runs[1].style.underline, Some(true));
+        assert_eq!(c.runs[2].style.underline, None);
+        assert_eq!(plain_text(&c), "Hello");
+        assert_eq!(c.style.text, "Hello");
+
+        // Empty clip: nothing to style, nothing materialized.
+        let mut empty = TextClip::new(
+            "empty",
+            0.0,
+            5.0,
+            TextClipStyle {
+                text: String::new(),
+                ..TextClipStyle::default()
+            },
+        );
+        assert_eq!(
+            set_run_style(
+                &mut empty,
+                0..1,
+                RunStylePatch {
+                    underline: Some(Some(true)),
+                    ..Default::default()
+                },
+            ),
+            0
+        );
+        assert!(empty.runs.is_empty());
+        assert!(!split_run_at(&mut empty, 0, 0));
+    }
+
+    #[test]
+    fn plain_text_and_set_plain_text_roundtrip_preserves_first_run_style() {
+        let first = TextRunStyle {
+            color: Some("#00ff00".to_string()),
+            font_size: Some(20.0),
+            ..TextRunStyle::default()
+        };
+        let mut c = runs_clip(
+            "Hello World",
+            vec![
+                styled_run("Hello", first.clone()),
+                styled_run(" World", red_run_style()),
+            ],
+        );
+        assert_eq!(plain_text(&c), "Hello World");
+
+        // Plain-text edit path: collapse to one run, first style survives.
+        set_plain_text_preserving_first_run_style(&mut c, "New");
+        assert_eq!(plain_text(&c), "New");
+        assert_eq!(c.style.text, "New");
+        assert_eq!(c.runs.len(), 1);
+        assert_eq!(c.runs[0].text, "New");
+        assert_eq!(c.runs[0].style, first);
+
+        // Clearing the text returns to the implicit (empty-runs) form.
+        set_plain_text_preserving_first_run_style(&mut c, "");
+        assert!(c.runs.is_empty());
+        assert_eq!(plain_text(&c), "");
+        assert_eq!(c.style.text, "");
+
+        // Implicit clip: plain text is style.text; editing it materializes a
+        // single default-styled run.
+        let mut implicit = TextClip::new(
+            "imp",
+            0.0,
+            5.0,
+            TextClipStyle {
+                text: "ABC".to_string(),
+                ..TextClipStyle::default()
+            },
+        );
+        assert_eq!(plain_text(&implicit), "ABC");
+        set_plain_text_preserving_first_run_style(&mut implicit, "XY");
+        assert_eq!(implicit.runs.len(), 1);
+        assert_eq!(implicit.runs[0].text, "XY");
+        assert_eq!(implicit.runs[0].style, TextRunStyle::default());
+        assert_eq!(plain_text(&implicit), "XY");
+        assert_eq!(implicit.style.text, "XY");
+    }
+
+    #[test]
+    fn runs_serde_uses_web_camel_case_and_clip_roundtrips() {
+        let mut c = runs_clip(
+            "Hello",
+            vec![
+                styled_run(
+                    "Hel",
+                    TextRunStyle {
+                        font_family: Some("Lora".to_string()),
+                        font_size: Some(24.0),
+                        ..TextRunStyle::default()
+                    },
+                ),
+                styled_run("lo", TextRunStyle::default()),
+            ],
+        );
+        let json = serde_json::to_string(&c).expect("serialize clip with runs");
+        assert!(json.contains("\"runs\":[{\"text\":\"Hel\""), "{json}");
+        assert!(json.contains("\"fontFamily\":\"Lora\""), "{json}");
+        assert!(json.contains("\"fontSize\":24.0"), "{json}");
+        let back: TextClip = serde_json::from_str(&json).expect("deserialize clip with runs");
+        assert_eq!(back, c);
+
+        // Empty runs are skipped on serialize and default back to empty, so
+        // pre-runs clips keep their exact legacy JSON shape.
+        let plain = clip("p", 0.0, 5.0);
+        let plain_json = serde_json::to_string(&plain).expect("serialize plain clip");
+        assert!(!plain_json.contains("\"runs\""), "{plain_json}");
+        c.runs.clear();
+        let back: TextClip = serde_json::from_str(&plain_json).expect("deserialize plain clip");
+        assert_eq!(back, plain);
     }
 }

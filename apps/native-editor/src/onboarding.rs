@@ -96,6 +96,35 @@
 //! see [`sanitize_loaded_state`]. Idempotent (see
 //! [`OnboardingState::sanitized`]).
 //!
+//! # Coach marks (T1680, data layer only — no UI)
+//!
+//! [`COACH_MARKS`] is a pure catalog of first-run lessons (media
+//! pool, timeline, preview, inspector, export). Each
+//! [`CoachMark::target`] is a real native UI label/string verified
+//! in `app.rs` (plus the owning module where `app.rs` only hosts
+//! the panel): `"Timeline"` heading (`app.rs:6590`), `"Export"`
+//! window title (`app.rs:4469`) and `"Export MP4..."` File-menu
+//! item (`app.rs:2046`), `"Templates"` (`app.rs:2144,3391`),
+//! `"Keyboard Shortcuts"` (`app.rs:2152,4674`), `"Media Pool"`
+//! heading (`media_pool.rs:2446`; panel id `"media_pool_panel"`
+//! `app.rs:6521`) and `"Inspector"` heading (`inspector.rs:1709`;
+//! panel id `"inspector_panel"`, `app.rs:6552`). The preview pane
+//! has **no heading** in `app.rs` (bare `CentralPanel`,
+//! `app.rs:6907`), so its lesson anchors on the transport `"Play"`
+//! button (`preview.rs:2866`) instead of an invented
+//! "Program monitor" label. [`coach_marks_for_step`] maps each
+//! wizard step to its marks (every real step has at least one;
+//! terminal `Done` has none); [`coach_mark_by_id`] looks a mark up
+//! by id. Seen ids persist on [`OnboardingState::seen_coach_marks`]
+//! (`#[serde(default)]`, so JSON written before this field loads
+//! with an empty list — additive and backward compatible, incl.
+//! through the `settings.rs` embedding; note the exhaustive
+//! `OnboardingState { ... }` literal in `settings.rs` tests needs
+//! the new field from its owner). `reset()` also clears seen
+//! marks (it rebuilds via `new()`); [`OnboardingState::reset_coach_marks`]
+//! clears only the marks. Unknown non-empty ids are recorded as
+//! seen (forward compatibility if the catalog changes).
+//!
 //! `app.rs` owns load/save and rendering (T1120 froze the startup
 //! gate in `blank()`); per frame while shown:
 //!
@@ -226,6 +255,15 @@ pub struct OnboardingState {
     /// `status: "skipped"` vs `"done"`).
     #[serde(default)]
     pub skipped: bool,
+    /// Coach-mark ids already shown (see [`COACH_MARKS`]), in
+    /// first-shown order, without duplicates. `#[serde(default)]`
+    /// keeps pre-coach-mark JSON loading as an empty list
+    /// (additive/backward compatible, incl. the `settings.rs`
+    /// embedding). Deserialization trims each id, drops empty /
+    /// whitespace-only entries, and dedupes (first occurrence).
+    /// Non-catalog ids are kept (see [`mark_seen`](Self::mark_seen)).
+    #[serde(default, deserialize_with = "deserialize_seen_coach_marks")]
+    pub seen_coach_marks: Vec<String>,
 }
 
 impl Default for OnboardingState {
@@ -243,6 +281,7 @@ impl OnboardingState {
             completed: Vec::new(),
             skip_on_startup: false,
             skipped: false,
+            seen_coach_marks: Vec::new(),
         }
     }
 
@@ -327,10 +366,31 @@ impl OnboardingState {
         self.current = OnboardingStep::Done;
     }
 
+    /// Record coach mark `id` as seen (deduped). The id is trimmed;
+    /// empty / whitespace-only ids are ignored. Any other non-empty
+    /// id is recorded — including ids not in [`COACH_MARKS`] — so a
+    /// future/renamed catalog entry stays "seen" across versions.
+    pub fn mark_seen(&mut self, id: &str) {
+        mark_seen_in(&mut self.seen_coach_marks, id);
+    }
+
+    /// Whether coach mark `id` (trimmed) has been recorded seen.
+    /// Empty / whitespace-only ids are never seen.
+    pub fn has_seen(&self, id: &str) -> bool {
+        has_seen_in(&self.seen_coach_marks, id)
+    }
+
+    /// Forget every seen coach mark (they will show again). Wizard
+    /// progress and preferences are untouched.
+    pub fn reset_coach_marks(&mut self) {
+        self.seen_coach_marks.clear();
+    }
+
     /// Forget progress: back to `Welcome` with nothing completed and
     /// not skipped. Preserves the `skip_on_startup` preference (web
     /// `reset()` does not touch the ui-preferences flag); call
-    /// `set_skip_on_startup(false)` for a full reset.
+    /// `set_skip_on_startup(false)` for a full reset. Also clears
+    /// seen coach marks (rebuilt via [`new`](Self::new)).
     pub fn reset(&mut self) {
         let skip_on_startup = self.skip_on_startup;
         *self = Self::new();
@@ -339,19 +399,230 @@ impl OnboardingState {
 
     /// Return this state with the `completed` invariants restored
     /// (the same rules as deserialization / the JSON helpers):
-    /// drop `Done` and dedupe, keeping first-occurrence order. No
-    /// other field is touched, and no other clamping is done
-    /// (unknown step names cannot occur in a typed value; steps
-    /// ahead of `current` are preserved). Idempotent: a valid
-    /// state is returned unchanged, so a second call is a no-op.
+    /// drop `Done` and dedupe, keeping first-occurrence order. Also
+    /// restores the `seen_coach_marks` invariants (trim, drop
+    /// empty, dedupe). No other field is touched, and no other
+    /// clamping is done (unknown step names cannot occur in a
+    /// typed value; steps ahead of `current` are preserved).
+    /// Idempotent: a valid state is returned unchanged, so a
+    /// second call is a no-op.
     ///
     /// This covers values that bypassed serde (direct field
     /// assignment, a programmatically built `Settings`); callers
     /// that hold such a value can store `state.sanitized()`.
     pub fn sanitized(mut self) -> Self {
         sanitize_completed(&mut self);
+        self.seen_coach_marks = sanitize_seen_coach_marks(std::mem::take(&mut self.seen_coach_marks));
         self
     }
+}
+
+// -- Coach marks (T1680): pure data layer, no UI ---------------------
+//
+// Lesson copy targets real native UI labels (verified by grep in
+// `app.rs` + the owning panel module; see module docs). `target`
+// is the anchor string a future overlay will position against:
+// normally the displayed label itself. The preview pane has no
+// heading in `app.rs` (bare `CentralPanel`, `app.rs:6907`), so
+// `preview_intro` anchors on the transport `"Play"` button
+// (`preview.rs:2866`; `app.rs:6894` comment) — there is no
+// "Program monitor" label in the native UI.
+
+/// One first-run coach-mark lesson (pure data; an overlay UI is a
+/// future integrator).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoachMark {
+    /// Stable lesson id (`"timeline_intro"`, ...), recorded in
+    /// [`OnboardingState::seen_coach_marks`] once shown.
+    pub id: &'static str,
+    /// Short lesson heading.
+    pub title: &'static str,
+    /// One- or two-sentence lesson body, naming real UI labels.
+    pub body: &'static str,
+    /// UI anchor name for future overlay positioning: a real
+    /// displayed label (or, for the preview, its `"Play"` button)
+    /// in the native UI — see the section docs above.
+    pub target: &'static str,
+}
+
+/// All coach-mark lessons, in tour order.
+pub const COACH_MARKS: &[CoachMark] = &[
+    CoachMark {
+        id: "media_pool_intro",
+        title: "Media Pool",
+        body: "The left panel is the Media Pool. Use Import media to add files, \
+               then Add to timeline on an item to place it on the Timeline.",
+        target: "Media Pool",
+    },
+    CoachMark {
+        id: "timeline_intro",
+        title: "Timeline",
+        body: "The Timeline panel at the bottom holds your clips in order. \
+               Select a clip to edit it; the px/s slider zooms the timeline.",
+        target: "Timeline",
+    },
+    CoachMark {
+        id: "preview_intro",
+        title: "Preview",
+        body: "The centre pane previews your edit. Use Play or Pause under \
+               the picture to watch playback; the status line shows Playing \
+               or Paused with the time and rate.",
+        target: "Play",
+    },
+    CoachMark {
+        id: "inspector_intro",
+        title: "Inspector",
+        body: "The right-hand Inspector panel edits the selected clip (such \
+               as its name, start and duration). Select a clip on the \
+               Timeline first: with nothing selected it shows No clip selected.",
+        target: "Inspector",
+    },
+    CoachMark {
+        id: "export_intro",
+        title: "Export MP4...",
+        body: "Use File > Export MP4... (Ctrl+E) to open the Export window \
+               and render the finished edit.",
+        target: "Export MP4...",
+    },
+    CoachMark {
+        id: "export_cuts_only",
+        title: "Export limits",
+        body: "Export currently handles a cuts-only timeline: one video \
+               track with contiguous clips. Transitions, effects, overlays \
+               and text clips are not supported yet and will be reported, \
+               not dropped.",
+        target: "Export",
+    },
+    CoachMark {
+        id: "templates_intro",
+        title: "Templates",
+        body: "View > Templates opens a gallery of ready-made layouts to \
+               start from, or stay with a blank project.",
+        target: "Templates",
+    },
+    CoachMark {
+        id: "keyboard_shortcuts_intro",
+        title: "Keyboard Shortcuts",
+        body: "Help > Keyboard Shortcuts lists the keymap. Press ? at any \
+               time to open it again.",
+        target: "Keyboard Shortcuts",
+    },
+];
+
+const fn mark_at(index: usize) -> CoachMark {
+    COACH_MARKS[index]
+}
+
+/// Lessons for the `Welcome` step: the editor-layout tour (media
+/// pool, timeline, preview, inspector, export) shown at landing.
+pub const COACH_MARKS_FOR_WELCOME: &[CoachMark] = &[
+    mark_at(0),
+    mark_at(1),
+    mark_at(2),
+    mark_at(3),
+    mark_at(4),
+    mark_at(5),
+];
+/// Lessons for the `Format` step: the timeline and its preview,
+/// whose size/frame rate the format sets.
+pub const COACH_MARKS_FOR_FORMAT: &[CoachMark] = &[mark_at(1), mark_at(2)];
+/// Lessons for the `Templates` step.
+pub const COACH_MARKS_FOR_TEMPLATES: &[CoachMark] = &[mark_at(6)];
+/// Lessons for the `Shortcuts` step.
+pub const COACH_MARKS_FOR_SHORTCUTS: &[CoachMark] = &[mark_at(7)];
+
+/// Coach marks to offer at `step`. Every real step
+/// (`Welcome..=Shortcuts`) has at least one mark; the terminal
+/// `Done` step has none. Marks may recur across steps (timeline /
+/// preview appear at both `Welcome` and `Format`); filter with
+/// [`OnboardingState::has_seen`] before showing.
+pub const fn coach_marks_for_step(step: OnboardingStep) -> &'static [CoachMark] {
+    match step {
+        OnboardingStep::Welcome => COACH_MARKS_FOR_WELCOME,
+        OnboardingStep::Format => COACH_MARKS_FOR_FORMAT,
+        OnboardingStep::Templates => COACH_MARKS_FOR_TEMPLATES,
+        OnboardingStep::Shortcuts => COACH_MARKS_FOR_SHORTCUTS,
+        OnboardingStep::Done => &[],
+    }
+}
+
+/// Look a coach mark up by id in [`COACH_MARKS`]; `None` for
+/// unknown (or empty) ids.
+pub fn coach_mark_by_id(id: &str) -> Option<&'static CoachMark> {
+    COACH_MARKS.iter().find(|mark| mark.id == id)
+}
+
+/// Standalone seen-coach-marks tracker (same semantics as the
+/// [`OnboardingState::seen_coach_marks`] field, which is the
+/// persisted form via `settings.rs`): trim ids, ignore empty /
+/// whitespace-only ones, dedupe, and record unknown non-empty ids.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoachMarksSeen {
+    /// Seen coach-mark ids, first-seen order, no duplicates.
+    #[serde(default, deserialize_with = "deserialize_seen_coach_marks")]
+    pub seen: Vec<String>,
+}
+
+impl CoachMarksSeen {
+    /// Empty tracker.
+    pub fn new() -> Self {
+        Self { seen: Vec::new() }
+    }
+
+    /// Record `id` as seen (trimmed, deduped; empty ignored;
+    /// unknown non-empty ids recorded — see
+    /// [`OnboardingState::mark_seen`]).
+    pub fn mark_seen(&mut self, id: &str) {
+        mark_seen_in(&mut self.seen, id);
+    }
+
+    /// Whether `id` (trimmed) has been recorded seen.
+    pub fn has_seen(&self, id: &str) -> bool {
+        has_seen_in(&self.seen, id)
+    }
+
+    /// Forget every seen mark.
+    pub fn reset_coach_marks(&mut self) {
+        self.seen.clear();
+    }
+}
+
+fn mark_seen_in(seen: &mut Vec<String>, id: &str) {
+    let id = id.trim();
+    if !id.is_empty() && !seen.iter().any(|s| s == id) {
+        seen.push(id.to_string());
+    }
+}
+
+fn has_seen_in(seen: &[String], id: &str) -> bool {
+    let id = id.trim();
+    !id.is_empty() && seen.iter().any(|s| s == id)
+}
+
+/// `seen_coach_marks` sanitizing rules: trim each id, drop empty /
+/// whitespace-only entries, dedupe keeping first-occurrence order.
+/// Non-catalog ids are kept.
+fn sanitize_seen_coach_marks(seen: Vec<String>) -> Vec<String> {
+    let mut sanitized: Vec<String> = Vec::new();
+    for id in seen {
+        let id = id.trim();
+        if !id.is_empty() && !sanitized.iter().any(|s| s == id) {
+            sanitized.push(id.to_string());
+        }
+    }
+    sanitized
+}
+
+/// `serde(deserialize_with)` for seen-coach-mark lists: parse,
+/// then apply [`sanitize_seen_coach_marks`], so every
+/// deserialization path (including the `settings.rs` embedding)
+/// is sanitized. Wire shape unchanged.
+fn deserialize_seen_coach_marks<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let seen = Vec::<String>::deserialize(deserializer)?;
+    Ok(sanitize_seen_coach_marks(seen))
 }
 
 // -- Wizard UI helpers (T1332) ---------------------------------------
@@ -467,7 +738,7 @@ pub fn sanitize_loaded_state(state: &OnboardingState) -> OnboardingState {
 /// Serialize `state` as pretty-printed JSON.
 ///
 /// Infallible in practice — [`OnboardingState`] is plain enums,
-/// bools, and a `Vec` of enums with derived `Serialize` — so a
+/// bools, and `Vec`s of enums/strings with derived `Serialize` — so a
 /// serialization error (which cannot happen for these types) is
 /// treated as a programming error via `expect`.
 pub fn state_to_json(state: &OnboardingState) -> String {
@@ -549,6 +820,7 @@ mod tests {
         assert!(state.completed.is_empty());
         assert!(!state.skip_on_startup);
         assert!(!state.skipped);
+        assert!(state.seen_coach_marks.is_empty());
         assert!(!state.is_complete());
         assert!(!state.is_skipped());
         assert!(state.should_show_on_startup());
@@ -942,6 +1214,7 @@ mod tests {
             completed: vec![Welcome, Done, Welcome, Format, Done],
             skip_on_startup: true,
             skipped: false,
+            seen_coach_marks: Vec::new(),
         };
         let once = dirty.sanitized();
         assert_eq!(once.completed, vec![Welcome, Format]);
@@ -974,6 +1247,7 @@ mod tests {
             completed: vec![Welcome, Welcome, Done],
             skip_on_startup: false,
             skipped: false,
+            seen_coach_marks: Vec::new(),
         };
         let cleaned = sanitize_loaded_state(&dirty);
         assert_eq!(cleaned.completed, vec![Welcome]);
@@ -1082,6 +1356,7 @@ mod tests {
             completed: vec![Welcome, Welcome, Format, Format, Done],
             skip_on_startup: false,
             skipped: false,
+            seen_coach_marks: Vec::new(),
         };
         assert_eq!(progress_fraction(&dirty), 0.5);
 
@@ -1092,6 +1367,7 @@ mod tests {
             ],
             skip_on_startup: false,
             skipped: false,
+            seen_coach_marks: Vec::new(),
         };
         assert_eq!(progress_fraction(&overfull), 1.0);
     }
@@ -1145,5 +1421,239 @@ mod tests {
         assert!(load_state_from_path(&missing).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t1680_coach_mark_catalog_ids_unique_and_lookup() {
+        assert_eq!(COACH_MARKS.len(), 8);
+        let mut ids: Vec<&str> = Vec::new();
+        for mark in COACH_MARKS {
+            assert!(!mark.id.is_empty());
+            assert!(!mark.title.is_empty(), "{}", mark.id);
+            assert!(!mark.body.is_empty(), "{}", mark.id);
+            assert!(!mark.target.is_empty(), "{}", mark.id);
+            assert!(!ids.contains(&mark.id), "duplicate id {}", mark.id);
+            ids.push(mark.id);
+            // Round-trip through the by-id lookup.
+            assert_eq!(coach_mark_by_id(mark.id), Some(mark));
+        }
+        assert_eq!(coach_mark_by_id("timeline_intro").map(|m| m.title), Some("Timeline"));
+        assert_eq!(coach_mark_by_id("export_cuts_only").map(|m| m.target), Some("Export"));
+        assert_eq!(coach_mark_by_id("no_such_mark"), None);
+        assert_eq!(coach_mark_by_id(""), None);
+    }
+
+    #[test]
+    fn t1680_coach_mark_targets_are_real_native_ui_labels() {
+        // Every target is a string verified present in `app.rs`
+        // (or, for panels `app.rs` only hosts, the owning module):
+        // "Media Pool" heading media_pool.rs:2446 (panel id
+        // "media_pool_panel" app.rs:6521), "Timeline" app.rs:6590,
+        // "Play" transport button preview.rs:2866 (preview pane has
+        // no heading in app.rs), "Inspector" inspector.rs:1709,
+        // "Export MP4..." app.rs:2046, "Export" app.rs:4469,
+        // "Templates" app.rs:2144, "Keyboard Shortcuts" app.rs:2152.
+        let targets: Vec<&str> = COACH_MARKS.iter().map(|m| m.target).collect();
+        assert_eq!(
+            targets,
+            vec![
+                "Media Pool",
+                "Timeline",
+                "Play",
+                "Inspector",
+                "Export MP4...",
+                "Export",
+                "Templates",
+                "Keyboard Shortcuts",
+            ]
+        );
+        // No invented labels.
+        assert!(!targets.contains(&"Program monitor"));
+        assert!(!targets.contains(&"Preview"));
+        for mark in COACH_MARKS {
+            assert!(!mark.body.contains("Program monitor"), "{}", mark.id);
+        }
+        assert!(coach_mark_by_id("timeline_intro")
+            .expect("exists")
+            .body
+            .contains("Timeline"));
+        assert!(coach_mark_by_id("export_intro")
+            .expect("exists")
+            .body
+            .contains("Export MP4..."));
+    }
+
+    #[test]
+    fn t1680_coach_marks_for_step_coverage_and_exact_mapping() {
+        // Every real step has >= 1 mark; terminal Done has none.
+        for step in ONBOARDING_STEPS[..ONBOARDING_STEPS.len() - 1].iter() {
+            assert!(
+                !coach_marks_for_step(*step).is_empty(),
+                "step {} must have >= 1 coach mark",
+                step.id()
+            );
+        }
+        assert!(coach_marks_for_step(Done).is_empty());
+
+        let ids_for = |step: OnboardingStep| -> Vec<&str> {
+            coach_marks_for_step(step).iter().map(|m| m.id).collect()
+        };
+        assert_eq!(
+            ids_for(Welcome),
+            vec![
+                "media_pool_intro",
+                "timeline_intro",
+                "preview_intro",
+                "inspector_intro",
+                "export_intro",
+                "export_cuts_only",
+            ]
+        );
+        assert_eq!(ids_for(Format), vec!["timeline_intro", "preview_intro"]);
+        assert_eq!(ids_for(Templates), vec!["templates_intro"]);
+        assert_eq!(ids_for(Shortcuts), vec!["keyboard_shortcuts_intro"]);
+        assert!(ids_for(Done).is_empty());
+
+        // Every catalog mark is reachable from some step, and step
+        // slices only reference catalog entries.
+        for mark in COACH_MARKS {
+            assert!(
+                ONBOARDING_STEPS
+                    .iter()
+                    .any(|step| coach_marks_for_step(*step).contains(mark)),
+                "{} unreachable from any step",
+                mark.id
+            );
+        }
+        for step in ONBOARDING_STEPS.iter() {
+            for mark in coach_marks_for_step(*step) {
+                assert!(COACH_MARKS.contains(mark));
+            }
+        }
+    }
+
+    #[test]
+    fn t1680_mark_seen_has_seen_and_reset_coach_marks_on_state() {
+        let mut state = OnboardingState::new();
+        assert!(!state.has_seen("timeline_intro"));
+        assert!(!state.has_seen(""));
+        assert!(!state.has_seen("   "));
+
+        state.mark_seen("timeline_intro");
+        assert!(state.has_seen("timeline_intro"));
+        assert!(state.has_seen(" timeline_intro "), "lookup trims");
+        assert_eq!(state.seen_coach_marks, vec!["timeline_intro".to_string()]);
+
+        // Dedupe (also after trimming).
+        state.mark_seen("timeline_intro");
+        state.mark_seen("  timeline_intro  ");
+        assert_eq!(state.seen_coach_marks.len(), 1);
+
+        // Unknown non-empty ids are still recorded (forward compat).
+        state.mark_seen("future_renamed_mark");
+        assert!(state.has_seen("future_renamed_mark"));
+
+        // Empty / whitespace-only ids are ignored.
+        state.mark_seen("");
+        state.mark_seen("   ");
+        assert_eq!(state.seen_coach_marks.len(), 2);
+        assert!(!state.has_seen(""));
+
+        // reset_coach_marks clears only the marks.
+        state.advance();
+        state.reset_coach_marks();
+        assert!(state.seen_coach_marks.is_empty());
+        assert!(!state.has_seen("timeline_intro"));
+        assert_eq!(state.current(), Format);
+        assert_eq!(state.completed, vec![Welcome]);
+
+        // Full reset() also clears seen marks.
+        state.mark_seen("timeline_intro");
+        state.reset();
+        assert!(state.seen_coach_marks.is_empty());
+        assert_eq!(state.current(), Welcome);
+    }
+
+    #[test]
+    fn t1680_seen_coach_marks_serde_roundtrip_and_legacy_json() {
+        // Round-trip preserves seen marks.
+        let mut state = OnboardingState::new();
+        state.mark_seen("timeline_intro");
+        state.mark_seen("export_intro");
+        let json = state_to_json(&state);
+        assert!(json.contains("\"seen_coach_marks\""), "json: {json}");
+        assert_eq!(state_from_json(&json).expect("round-trips"), state);
+
+        // Legacy JSON without the field (pre-T1680) loads empty —
+        // additive #[serde(default)], settings.rs embedding included.
+        let legacy = state_from_json(r#"{"current":"Templates","completed":["Welcome"]}"#)
+            .expect("legacy parses");
+        assert_eq!(legacy.current(), Templates);
+        assert!(legacy.seen_coach_marks.is_empty());
+        assert_eq!(
+            state_from_json("{}").expect("empty parses"),
+            OnboardingState::new()
+        );
+
+        // Loaded lists are sanitized on the way in: trimmed,
+        // empties dropped, deduped (first occurrence); unknown ids kept.
+        let loaded = state_from_json(
+            r#"{"seen_coach_marks":[" timeline_intro ","","timeline_intro","  ","future_mark","export_intro"]}"#,
+        )
+        .expect("parses");
+        assert_eq!(
+            loaded.seen_coach_marks,
+            vec![
+                "timeline_intro".to_string(),
+                "future_mark".to_string(),
+                "export_intro".to_string(),
+            ]
+        );
+
+        // Direct serde (settings.rs path) sanitizes identically.
+        let direct: OnboardingState =
+            serde_json::from_str(r#"{"seen_coach_marks":["a","a"," b ",""]}"#)
+                .expect("parses");
+        assert_eq!(
+            direct.seen_coach_marks,
+            vec!["a".to_string(), "b".to_string()]
+        );
+
+        // sanitized() covers programmatic assignment; valid unchanged.
+        let mut dirty = OnboardingState::new();
+        dirty.seen_coach_marks = vec![" x ".to_string(), String::new(), "x".to_string()];
+        let cleaned = dirty.clone().sanitized();
+        assert_eq!(cleaned.seen_coach_marks, vec!["x".to_string()]);
+        assert_eq!(cleaned.clone().sanitized(), cleaned);
+        assert_eq!(state.clone().sanitized(), state);
+    }
+
+    #[test]
+    fn t1680_coach_marks_seen_standalone_tracker() {
+        let mut seen = CoachMarksSeen::new();
+        assert_eq!(seen, CoachMarksSeen::default());
+        assert!(!seen.has_seen("timeline_intro"));
+
+        seen.mark_seen("timeline_intro");
+        seen.mark_seen("timeline_intro");
+        seen.mark_seen(" unknown_future ");
+        seen.mark_seen("");
+        assert!(seen.has_seen("timeline_intro"));
+        assert!(seen.has_seen("unknown_future"));
+        assert_eq!(seen.seen.len(), 2);
+
+        // Serde: legacy {} loads empty; dirty lists sanitize.
+        let legacy: CoachMarksSeen = serde_json::from_str("{}").expect("parses");
+        assert_eq!(legacy, CoachMarksSeen::new());
+        let dirty: CoachMarksSeen =
+            serde_json::from_str(r#"{"seen":[" a ","a",""]}"#).expect("parses");
+        assert_eq!(dirty.seen, vec!["a".to_string()]);
+        let json = serde_json::to_string(&seen).expect("serializes");
+        let back: CoachMarksSeen = serde_json::from_str(&json).expect("parses back");
+        assert_eq!(back, seen);
+
+        seen.reset_coach_marks();
+        assert!(seen.seen.is_empty());
+        assert!(!seen.has_seen("timeline_intro"));
     }
 }

@@ -13,6 +13,12 @@
 //! `system` field — extracted from a system message on the web —
 //! is vacuous in Phase 1 and never emitted.
 //!
+//! Pure SSE streaming helpers ([`build_openai_request_streaming`],
+//! [`SseParser`], [`parse_sse_openai_events`] /
+//! [`parse_sse_events`]) are provided for a future streaming
+//! transport; they are not wired into `stream_reply`, which still
+//! sends the non-streaming request and parses one whole response.
+//!
 //! Transport limits (v1, honest by construction):
 //!
 //! - **Plain `http://` only.** This module adds no dependency (no
@@ -203,6 +209,34 @@ pub fn build_openai_request(
     messages: &[ChatMsg],
     key: Option<&str>,
 ) -> HttpRequestParts {
+    build_openai_request_shared(base, model, messages, key, false)
+}
+
+/// Streaming variant of [`build_openai_request`]: identical URL,
+/// headers, messages, and token cap, plus `"stream": true` in the
+/// body, so the endpoint answers with SSE
+/// `chat.completion.chunk` events (see [`SseParser`]) instead of
+/// one whole JSON response.
+pub fn build_openai_request_streaming(
+    base: &str,
+    model: &str,
+    messages: &[ChatMsg],
+    key: Option<&str>,
+) -> HttpRequestParts {
+    build_openai_request_shared(base, model, messages, key, true)
+}
+
+/// Shared OpenAI-wire request core for [`build_openai_request`] and
+/// [`build_openai_request_streaming`]. With `stream == false` the
+/// body is built exactly as before (no `stream` field), so the
+/// non-streaming request bytes are unchanged.
+fn build_openai_request_shared(
+    base: &str,
+    model: &str,
+    messages: &[ChatMsg],
+    key: Option<&str>,
+    stream: bool,
+) -> HttpRequestParts {
     let mut headers = vec![("Content-Type".to_string(), "application/json".to_string())];
     if let Some(key) = usable_key(key) {
         headers.push(("Authorization".to_string(), format!("Bearer {key}")));
@@ -210,12 +244,17 @@ pub fn build_openai_request(
     let wire: Vec<_> = wire_messages(messages)
         .map(|m| serde_json::json!({"role": m.role.as_str(), "content": m.text}))
         .collect();
-    let body = serde_json::json!({
+    let mut body_value = serde_json::json!({
         "model": model,
         "messages": wire,
         "max_completion_tokens": MAX_TOKENS,
-    })
-    .to_string();
+    });
+    if stream {
+        if let Some(object) = body_value.as_object_mut() {
+            object.insert("stream".to_string(), serde_json::Value::Bool(true));
+        }
+    }
+    let body = body_value.to_string();
     HttpRequestParts {
         url: endpoint_url(base, "/chat/completions"),
         headers,
@@ -301,6 +340,37 @@ fn provider_error_message(value: &serde_json::Value) -> Option<String> {
     None
 }
 
+/// Shared OpenAI content extraction used by both the whole-response
+/// parser ([`parse_openai_response`], `message.content`) and the SSE
+/// parser (`choices[0].delta.content`): a string as-is, or an array
+/// of parts joined in order (each part contributes its `text`
+/// string, its `text.value`, or — when it has no `text` field — its
+/// `content` string). `None` for any other JSON shape.
+fn content_value_to_text(content: &serde_json::Value) -> Option<String> {
+    match content {
+        serde_json::Value::String(text) => Some(text.clone()),
+        serde_json::Value::Array(parts) => {
+            let mut out = String::new();
+            for part in parts {
+                if let Some(text) = part.get("text") {
+                    match text {
+                        serde_json::Value::String(s) => out.push_str(s),
+                        _ => {
+                            if let Some(value) = text.get("value").and_then(|v| v.as_str()) {
+                                out.push_str(value);
+                            }
+                        }
+                    }
+                } else if let Some(text) = part.get("content").and_then(|v| v.as_str()) {
+                    out.push_str(text);
+                }
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
 /// Parse an OpenAI-wire response body and extract
 /// `choices[0].message.content`: a string as-is, or an array of
 /// parts joined in order (each part contributes its `text` string,
@@ -325,30 +395,11 @@ pub fn parse_openai_response(json: &str) -> Result<String, AiError> {
                 "unsupported response: missing choices[0].message.content".to_string(),
             )
         })?;
-    match content {
-        serde_json::Value::String(text) => Ok(text.clone()),
-        serde_json::Value::Array(parts) => {
-            let mut out = String::new();
-            for part in parts {
-                if let Some(text) = part.get("text") {
-                    match text {
-                        serde_json::Value::String(s) => out.push_str(s),
-                        _ => {
-                            if let Some(value) = text.get("value").and_then(|v| v.as_str()) {
-                                out.push_str(value);
-                            }
-                        }
-                    }
-                } else if let Some(text) = part.get("content").and_then(|v| v.as_str()) {
-                    out.push_str(text);
-                }
-            }
-            Ok(out)
-        }
-        _ => Err(AiError::Transport(
+    content_value_to_text(content).ok_or_else(|| {
+        AiError::Transport(
             "unsupported response: missing choices[0].message.content".to_string(),
-        )),
-    }
+        )
+    })
 }
 
 /// Parse an Anthropic response body: a string `content` as-is, or
@@ -387,6 +438,299 @@ pub fn parse_anthropic_response(json: &str) -> Result<String, AiError> {
             "unsupported response: missing content".to_string(),
         )),
     }
+}
+
+// ---------------------------------------------------------------------------
+// SSE streaming (pure parser + one-shot convenience)
+// ---------------------------------------------------------------------------
+
+/// Which provider's SSE wire shape an [`SseParser`] (or
+/// [`parse_sse_events`]) decodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SseProvider {
+    /// OpenAI-compatible `chat.completion.chunk` events:
+    /// `data: {"choices":[{"delta":{"content": …}}]}` lines,
+    /// terminated by `data: [DONE]`.
+    OpenAi,
+    /// Anthropic Messages streaming events: `data:` lines whose
+    /// JSON `type` is `content_block_delta`, carrying
+    /// `delta.text` (with `event:` lines naming the same types).
+    Anthropic,
+}
+
+impl Default for SseProvider {
+    fn default() -> Self {
+        Self::OpenAi
+    }
+}
+
+impl SseProvider {
+    /// The `ai_settings` provider vocabulary string for this shape.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenAi => "openai",
+            Self::Anthropic => "anthropic",
+        }
+    }
+}
+
+/// Incremental, pure SSE parser: feed arbitrary text chunks with
+/// [`SseParser::feed`] and collect the delta text pieces they
+/// complete; call [`SseParser::finish`] at end-of-stream to flush
+/// a final unterminated line. No I/O is performed.
+///
+/// Line and event handling:
+///
+/// - Lines terminate on `\n` (an immediately preceding `\r` is
+///   stripped, so `\r\n` and `\n` providers both work). A partial
+///   line — split anywhere, including inside the `data:` prefix,
+///   inside the JSON, or between `\r` and `\n` — stays in
+///   [`SseParser::buffer`] until its `\n` arrives or `finish`
+///   flushes it, so feeding byte-by-byte yields exactly the pieces
+///   one-shot parsing of the whole text yields.
+/// - Only `data:` lines carry payloads. Comment/keepalive lines
+///   (`: …`), blank lines, and other fields (`event:`, `id:`,
+///   `retry:`, …) are ignored. Dispatch is per `data:` line
+///   rather than per blank-line-terminated event block: both
+///   providers send one JSON object per `data:` line, so that
+///   assumption is documented here rather than joining
+///   multi-`data:` events.
+/// - OpenAI: `choices[0].delta.content` is extracted with the
+///   shared [`content_value_to_text`] helper (string as-is, array
+///   parts joined, exactly like `message.content` in
+///   [`parse_openai_response`]). Chunks with no content (role-only
+///   first chunk, finish-reason chunk) and empty-string content
+///   yield no piece. `data: [DONE]` is terminal: everything after
+///   it — in the same chunk and in later feeds — is ignored, and
+///   [`SseParser::is_done`] reports it.
+/// - Anthropic: only `type == "content_block_delta"` events with
+///   a `text_delta` (or type-less) `delta.text` yield a piece;
+///   `message_start`, `ping`, `thinking_delta`, tool-input
+///   deltas, `message_delta`/`message_stop`, etc. yield nothing.
+///
+/// Error handling (streaming robustness):
+///
+/// - A **malformed** `data:` payload (not valid JSON, or JSON
+///   with no delta text) is silently skipped and records no
+///   error: one garbled intermediate line must not kill the
+///   whole stream, and providers may emit payloads this text-only
+///   parser does not model.
+/// - A well-formed provider **error-shaped** payload
+///   (`{error:{message}}`, via the shared
+///   `provider_error_message` helper) is instead recorded —
+///   truncated to [`ERROR_MESSAGE_MAX_CHARS`] chars, first one
+///   wins — and retrieved once with
+///   [`SseParser::take_error`]. Recording an error does not stop
+///   later pieces from being returned; the caller decides policy
+///   and should treat a taken error as fatal. The one-shot
+///   helpers surface a recorded error as `Err`.
+#[derive(Debug, Clone)]
+pub struct SseParser {
+    /// Unterminated partial line not yet processed (everything up
+    /// to the last `\n` seen has already been dispatched).
+    pub buffer: String,
+    /// Which provider wire shape `process_payload` decodes.
+    pub provider: SseProvider,
+    /// First recorded provider error, awaiting `take_error`.
+    error: Option<String>,
+    /// Set once `data: [DONE]` has been processed (terminal).
+    done: bool,
+}
+
+impl Default for SseParser {
+    /// Equivalent to `SseParser::new(SseProvider::OpenAi)`.
+    fn default() -> Self {
+        Self::new(SseProvider::OpenAi)
+    }
+}
+
+impl SseParser {
+    /// Create a parser for `provider` with an empty buffer.
+    pub fn new(provider: SseProvider) -> Self {
+        Self {
+            buffer: String::new(),
+            provider,
+            error: None,
+            done: false,
+        }
+    }
+
+    /// Whether `data: [DONE]` has ended the stream; after that,
+    /// [`SseParser::feed`] and [`SseParser::finish`] return no
+    /// pieces and ignore further input.
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+
+    /// Take the recorded provider error, if any (truncated to
+    /// [`ERROR_MESSAGE_MAX_CHARS`] chars). The first error payload
+    /// wins while one is stored; after it is taken, a later error
+    /// payload may be recorded again. `None` when no error-shaped
+    /// payload has been seen — malformed `data:` lines are skipped
+    /// and never recorded here.
+    pub fn take_error(&mut self) -> Option<String> {
+        self.error.take()
+    }
+
+    /// Feed one arbitrary text chunk and return the delta text
+    /// pieces completed by it, in order. Partial lines are
+    /// buffered in [`SseParser::buffer`]. After `[DONE]`, returns
+    /// an empty vec and discards the chunk.
+    pub fn feed(&mut self, chunk: &str) -> Vec<String> {
+        if self.done {
+            return Vec::new();
+        }
+        self.buffer.push_str(chunk);
+        let mut pieces = Vec::new();
+        while let Some(index) = self.buffer.find('\n') {
+            let mut line: String = self.buffer.drain(..=index).collect();
+            line.pop(); // the '\n'
+            if line.ends_with('\r') {
+                line.pop();
+            }
+            self.process_line(&line, &mut pieces);
+            if self.done {
+                self.buffer.clear();
+                break;
+            }
+        }
+        pieces
+    }
+
+    /// Flush any unterminated final line in [`SseParser::buffer`]
+    /// (a trailing `\r` is stripped) and return its piece, if any.
+    /// Safe to call on an empty buffer, repeatedly, and after
+    /// `[DONE]`; all yield no pieces.
+    pub fn finish(&mut self) -> Vec<String> {
+        if self.done {
+            self.buffer.clear();
+            return Vec::new();
+        }
+        if self.buffer.is_empty() {
+            return Vec::new();
+        }
+        let mut line = std::mem::take(&mut self.buffer);
+        if line.ends_with('\r') {
+            line.pop();
+        }
+        let mut pieces = Vec::new();
+        self.process_line(&line, &mut pieces);
+        pieces
+    }
+
+    /// Dispatch one complete line: only `data:` lines carry
+    /// payloads; comments, blank lines, and other SSE fields are
+    /// ignored.
+    fn process_line(&mut self, line: &str, pieces: &mut Vec<String>) {
+        if self.done || line.is_empty() || line.starts_with(':') {
+            return;
+        }
+        let Some(payload) = line.strip_prefix("data:") else {
+            return;
+        };
+        // SSE removes at most one leading space after the colon;
+        // the JSON parser and the `[DONE]` check below tolerate
+        // any further padding.
+        let payload = payload.strip_prefix(' ').unwrap_or(payload);
+        self.process_payload(payload, pieces);
+    }
+
+    /// Dispatch one `data:` payload: `[DONE]` terminates, error
+    /// shapes are recorded, malformed JSON is skipped, and delta
+    /// text is extracted per [`SseParser::provider`].
+    fn process_payload(&mut self, payload: &str, pieces: &mut Vec<String>) {
+        let payload = payload.trim();
+        if payload.is_empty() {
+            return;
+        }
+        if payload == "[DONE]" {
+            self.done = true;
+            return;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) else {
+            // Malformed data line: skipped by design (see the
+            // struct docs) — not recorded as an error.
+            return;
+        };
+        if let Some(message) = provider_error_message(&value) {
+            self.record_error(message);
+            return;
+        }
+        match self.provider {
+            SseProvider::OpenAi => {
+                let content = value
+                    .get("choices")
+                    .and_then(|c| c.as_array())
+                    .and_then(|choices| choices.first())
+                    .and_then(|choice| choice.get("delta"))
+                    .and_then(|delta| delta.get("content"));
+                if let Some(text) = content.and_then(content_value_to_text) {
+                    if !text.is_empty() {
+                        pieces.push(text);
+                    }
+                }
+            }
+            SseProvider::Anthropic => {
+                if value.get("type").and_then(|t| t.as_str()) != Some("content_block_delta") {
+                    return;
+                }
+                let Some(delta) = value.get("delta") else {
+                    return;
+                };
+                // text-only phase: thinking/tool-input deltas
+                // carry no `text` piece for the reply.
+                if let Some(delta_type) = delta.get("type").and_then(|t| t.as_str()) {
+                    if delta_type != "text_delta" {
+                        return;
+                    }
+                }
+                if let Some(text) = delta.get("text").and_then(|t| t.as_str()) {
+                    if !text.is_empty() {
+                        pieces.push(text.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Record the first provider error (until taken), truncated
+    /// to [`ERROR_MESSAGE_MAX_CHARS`] chars like the
+    /// whole-response parsers.
+    fn record_error(&mut self, message: String) {
+        if self.error.is_none() {
+            self.error = Some(truncate_error(&message));
+        }
+    }
+}
+
+/// One-shot SSE parse for `provider`: feed the whole `text` through
+/// an [`SseParser`], flush with `finish`, and return every delta
+/// text piece in order. A recorded provider error shape
+/// (`{error:{message}}`) maps to `Err(message truncated to 200
+/// chars)`, discarding the pieces, mirroring
+/// [`parse_openai_response`]/[`parse_anthropic_response`];
+/// malformed `data:` lines are skipped (see [`SseParser`]).
+pub fn parse_sse_events(text: &str, provider: SseProvider) -> Result<Vec<String>, String> {
+    let mut parser = SseParser::new(provider);
+    let mut pieces = parser.feed(text);
+    pieces.extend(parser.finish());
+    if let Some(message) = parser.take_error() {
+        return Err(message);
+    }
+    Ok(pieces)
+}
+
+/// One-shot OpenAI SSE parse: [`parse_sse_events`] with
+/// [`SseProvider::OpenAi`] (`chat.completion.chunk` deltas,
+/// `[DONE]`-terminated).
+pub fn parse_sse_openai_events(text: &str) -> Result<Vec<String>, String> {
+    parse_sse_events(text, SseProvider::OpenAi)
+}
+
+/// One-shot Anthropic SSE parse: [`parse_sse_events`] with
+/// [`SseProvider::Anthropic`] (`content_block_delta` text).
+pub fn parse_sse_anthropic_events(text: &str) -> Result<Vec<String>, String> {
+    parse_sse_events(text, SseProvider::Anthropic)
 }
 
 // ---------------------------------------------------------------------------
@@ -1311,6 +1655,308 @@ mod tests {
                 other => panic!("expected Transport for {raw:?}, got {other:?}"),
             }
         }
+    }
+
+    // -- SSE streaming (pure parser + streaming builder) -------------------------
+
+    fn openai_sse_fixture() -> &'static str {
+        r#": keepalive
+
+id: 1
+data: {"choices":[{"delta":{"role":"assistant","content":""}}]}
+
+data: {"choices":[{"delta":{"content":"Hel"}}]}
+
+data: {"choices":[{"delta":{"content":[{"type":"text","text":"l"},{"type":"output_text","text":{"value":"o"}}]}}]}
+
+data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
+
+data: [DONE]
+data: {"choices":[{"delta":{"content":"ignored"}}]}
+"#
+    }
+
+    fn anthropic_sse_fixture() -> &'static str {
+        r#"event: message_start
+data: {"type":"message_start","message":{"id":"msg_1","content":[]}}
+
+event: ping
+data: {"type":"ping"}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hel"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"skip"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"lo"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: message_stop
+data: {"type":"message_stop"}
+"#
+    }
+
+    fn feed_sse_char_by_char(text: &str, provider: SseProvider) -> Vec<String> {
+        let mut parser = SseParser::new(provider);
+        let mut pieces = Vec::new();
+        for (index, ch) in text.char_indices() {
+            pieces.extend(parser.feed(&text[index..index + ch.len_utf8()]));
+        }
+        pieces.extend(parser.finish());
+        assert_eq!(parser.take_error(), None);
+        pieces
+    }
+
+    fn feed_sse_split_at(text: &str, provider: SseProvider, split: usize) -> Vec<String> {
+        let mut parser = SseParser::new(provider);
+        let mut pieces = parser.feed(&text[..split]);
+        pieces.extend(parser.feed(&text[split..]));
+        pieces.extend(parser.finish());
+        pieces
+    }
+
+    #[test]
+    fn openai_streaming_request_only_adds_stream_true() {
+        let plain = build_openai_request(
+            "http://localhost:11434/v1/",
+            "gpt-4o",
+            &sample_history(),
+            Some("sk-test"),
+        );
+        let streaming = build_openai_request_streaming(
+            "http://localhost:11434/v1/",
+            "gpt-4o",
+            &sample_history(),
+            Some("sk-test"),
+        );
+        assert_eq!(streaming.url, plain.url);
+        assert_eq!(streaming.headers, plain.headers);
+        assert!(
+            !plain.body.contains("\"stream\":true"),
+            "non-streaming body unchanged: {}",
+            plain.body
+        );
+        assert!(
+            streaming.body.contains("\"stream\":true"),
+            "streaming body: {}",
+            streaming.body
+        );
+        let plain_body: serde_json::Value =
+            serde_json::from_str(&plain.body).expect("plain body json");
+        assert_eq!(
+            plain_body,
+            json!({
+                "model": "gpt-4o",
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": "hello"},
+                ],
+                "max_completion_tokens": 4096,
+            })
+        );
+        let streaming_body: serde_json::Value =
+            serde_json::from_str(&streaming.body).expect("streaming body json");
+        assert_eq!(
+            streaming_body,
+            json!({
+                "model": "gpt-4o",
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": "hello"},
+                ],
+                "max_completion_tokens": 4096,
+                "stream": true,
+            })
+        );
+    }
+
+    #[test]
+    fn sse_openai_deltas_done_array_parts_and_keepalives() {
+        let text = openai_sse_fixture();
+        let expected = vec!["Hel".to_string(), "lo".to_string()];
+        // Role-only chunk (empty content) and finish chunk yield
+        // nothing; array-part delta content joins ("l" + "o");
+        // everything after [DONE] is ignored.
+        assert_eq!(parse_sse_openai_events(text), Ok(expected.clone()));
+        assert_eq!(
+            parse_sse_events(text, SseProvider::OpenAi),
+            Ok(expected.clone())
+        );
+        assert_eq!(
+            feed_sse_char_by_char(text, SseProvider::OpenAi),
+            expected
+        );
+        let defaulted = SseParser::default();
+        assert_eq!(defaulted.provider, SseProvider::OpenAi);
+        assert!(defaulted.buffer.is_empty());
+        assert!(!defaulted.is_done());
+    }
+
+    #[test]
+    fn sse_anthropic_content_block_deltas_only() {
+        let text = anthropic_sse_fixture();
+        let expected = vec!["Hel".to_string(), "lo".to_string()];
+        assert_eq!(
+            parse_sse_events(text, SseProvider::Anthropic),
+            Ok(expected.clone())
+        );
+        assert_eq!(parse_sse_anthropic_events(text), Ok(expected.clone()));
+        assert_eq!(
+            feed_sse_char_by_char(text, SseProvider::Anthropic),
+            expected
+        );
+        // The OpenAI shape finds no deltas in an Anthropic stream.
+        assert_eq!(
+            parse_sse_openai_events(text),
+            Ok(Vec::<String>::new())
+        );
+    }
+
+    #[test]
+    fn sse_split_feed_equivalence_vs_one_shot() {
+        // CRLF framing, and no trailing newline: the last delta
+        // arrives only via `finish`.
+        let text = "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\r\ndata: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}";
+        let expected = vec!["Hello".to_string(), " world".to_string()];
+        assert_eq!(parse_sse_openai_events(text), Ok(expected.clone()));
+        assert_eq!(
+            feed_sse_char_by_char(text, SseProvider::OpenAi),
+            expected
+        );
+        // Every two-part split (inside `data:`, inside the JSON,
+        // and between `\r` and `\n`) matches the one-shot result.
+        for split in 0..=text.len() {
+            if text.is_char_boundary(split) {
+                assert_eq!(
+                    feed_sse_split_at(text, SseProvider::OpenAi, split),
+                    expected,
+                    "split at {split}"
+                );
+            }
+        }
+        // Same equivalence over the Anthropic fixture, char by char
+        // and at every split point of its first event.
+        let anthropic = anthropic_sse_fixture();
+        let anthropic_expected = vec!["Hel".to_string(), "lo".to_string()];
+        assert_eq!(
+            feed_sse_char_by_char(anthropic, SseProvider::Anthropic),
+            anthropic_expected
+        );
+        for split in 0..=anthropic.len() {
+            if anthropic.is_char_boundary(split) {
+                assert_eq!(
+                    feed_sse_split_at(anthropic, SseProvider::Anthropic, split),
+                    anthropic_expected,
+                    "anthropic split at {split}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sse_malformed_lines_skipped_error_payloads_recorded_once() {
+        let mut parser = SseParser::new(SseProvider::OpenAi);
+        assert_eq!(parser.take_error(), None);
+        let pieces = parser.feed(
+            "data: {not json}\ndata: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n",
+        );
+        assert_eq!(pieces, vec!["ok".to_string()]);
+        assert_eq!(
+            parser.take_error(),
+            None,
+            "malformed JSON is skipped, never recorded"
+        );
+
+        // Error-shaped payload: recorded once (first wins while
+        // stored), truncated to 200 chars like the other parsers.
+        let long = "x".repeat(300);
+        parser.feed(&format!(
+            "data: {}\n",
+            json!({"error": {"message": long}})
+        ));
+        parser.feed("data: {\"error\":{\"message\":\"second\"}}\n");
+        let recorded = parser.take_error().expect("error recorded");
+        assert_eq!(recorded.chars().count(), 200);
+        assert!(recorded.chars().all(|c| c == 'x'));
+        assert_eq!(parser.take_error(), None, "error is taken exactly once");
+
+        // Documented choice: recording does not stop later pieces;
+        // the caller treats a taken error as fatal.
+        let after = parser.feed("data: {\"choices\":[{\"delta\":{\"content\":\"after\"}}]}\n");
+        assert_eq!(after, vec!["after".to_string()]);
+
+        // One-shot: malformed lines are Ok, error shapes are Err.
+        assert_eq!(
+            parse_sse_openai_events(
+                "data: {not json}\ndata: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n"
+            ),
+            Ok(vec!["ok".to_string()])
+        );
+        assert_eq!(
+            parse_sse_openai_events("data: {\"error\":{\"message\":\"boom\"}}\n"),
+            Err("boom".to_string())
+        );
+        let error_text = format!(
+            "data: {}\ndata: {}\n",
+            json!({"choices": [{"delta": {"content": "x"}}]}),
+            json!({"error": {"message": long}})
+        );
+        match parse_sse_openai_events(&error_text) {
+            Err(message) => {
+                assert_eq!(message.chars().count(), 200);
+                assert!(message.chars().all(|c| c == 'x'));
+            }
+            other => panic!("expected truncated Err, got {other:?}"),
+        }
+        // Anthropic error shape surfaces through its provider too.
+        assert_eq!(
+            parse_sse_events(
+                "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n",
+                SseProvider::Anthropic
+            ),
+            Err("Overloaded".to_string())
+        );
+    }
+
+    #[test]
+    fn sse_done_is_terminal_and_finish_flushes_partial_line() {
+        // A line split across feeds (even inside `data:`) yields
+        // nothing until terminated; `finish` flushes it.
+        let mut parser = SseParser::new(SseProvider::OpenAi);
+        assert!(parser.feed("da").is_empty());
+        assert!(parser
+            .feed("ta: {\"choices\":[{\"delta\":{\"content\":\"tail\"}}]}")
+            .is_empty());
+        assert!(!parser.is_done());
+        assert_eq!(parser.finish(), vec!["tail".to_string()]);
+        assert!(parser.finish().is_empty(), "buffer was cleared");
+
+        // [DONE] with no trailing newline is processed by finish,
+        // then the parser is terminal.
+        let mut parser = SseParser::new(SseProvider::OpenAi);
+        assert!(parser.feed("data: [DONE]").is_empty());
+        assert!(!parser.is_done(), "unterminated line not yet processed");
+        assert!(parser.finish().is_empty());
+        assert!(parser.is_done());
+        assert!(parser
+            .feed("data: {\"choices\":[{\"delta\":{\"content\":\"late\"}}]}\n")
+            .is_empty());
+        assert!(parser.finish().is_empty());
+
+        // [DONE] mid-chunk discards the rest of that chunk too.
+        let mut parser = SseParser::new(SseProvider::OpenAi);
+        let pieces = parser.feed(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\ndata: [DONE]\ndata: {\"choices\":[{\"delta\":{\"content\":\"b\"}}]}\n",
+        );
+        assert_eq!(pieces, vec!["a".to_string()]);
+        assert!(parser.is_done());
     }
 
     // -- chunked transfer coding (pure decoder) --------------------------------

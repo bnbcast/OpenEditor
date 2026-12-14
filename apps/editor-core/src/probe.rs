@@ -7,7 +7,10 @@
 //! T1448, and its timeout variant `run_ffprobe_json_with_timeout`,
 //! T1514) at the end of the file: no `AppHandle`, and no I/O beyond
 //! those runners' single subprocess (plus, for the timed runner, its
-//! temporary stdout file -- see its pipe-deadlock note).
+//! temporary stdout file -- see its pipe-deadlock note). The loudness
+//! runners (`probe_with_loudness` / `probe_with_loudness_strict`,
+//! T1695) additionally spawn the `loudnorm` measuring pass via
+//! `crate::audio_probe::measure_loudnorm_timed`.
 //! The desktop-tauri copy in `media.rs` is intentionally untouched this wave
 //! (wiring deferred); this duplication is tracked in NATIVE-CORE-SHARING.md
 //! and should be collapsed when desktop-tauri delegates to this crate.
@@ -111,6 +114,53 @@ pub struct MediaProbe {
     pub has_video: bool,
     pub has_audio: bool,
     pub audio_streams: Vec<AudioStreamProbe>,
+    /// Integrated loudness from the first `loudnorm` measuring pass
+    /// (T1695, MIGRATION 3.17.4 PARTIAL), attached only by
+    /// [`probe_with_loudness`] / [`probe_with_loudness_strict`]; stays
+    /// `None` for the pure parsers (`parse_ffmpeg_probe` /
+    /// `parse_ffprobe_json`) and whenever loudness was not measured.
+    /// Omitted from JSON when `None`; `Default` (derived) yields
+    /// `None`, so existing `..Default::default()` constructions are
+    /// unaffected. The `serialize_with` shim exists because
+    /// `crate::audio_probe::LoudnormStats` does not itself derive
+    /// `Serialize` -- see `serialize_loudness_option` below.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_loudness_option"
+    )]
+    pub loudness: Option<crate::audio_probe::LoudnormStats>,
+}
+
+/// `Serialize` shim for [`MediaProbe::loudness`] (T1695): emits the
+/// five `LoudnormStats` fields verbatim (snake_case, the `loudnorm`
+/// JSON summary's own key spellings) so the derived `Serialize` on
+/// `MediaProbe` composes without `LoudnormStats` deriving `Serialize`
+/// in `audio_probe.rs` (verified: it derives only `Debug`/`Clone`/
+/// `Copy`/`PartialEq`). Confined to this file by the T1695 scope;
+/// integrator note: once `audio_probe.rs` adds
+/// `#[derive(Serialize)]` to `LoudnormStats`, drop this shim and the
+/// `serialize_with` attribute.
+fn serialize_loudness_option<S>(
+    loudness: &Option<crate::audio_probe::LoudnormStats>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match loudness {
+        None => serializer.serialize_none(),
+        Some(stats) => {
+            use serde::ser::SerializeStruct;
+            let mut state = serializer.serialize_struct("LoudnormStats", 5)?;
+            state.serialize_field("input_i", &stats.input_i)?;
+            state.serialize_field("input_tp", &stats.input_tp)?;
+            state.serialize_field("input_lra", &stats.input_lra)?;
+            state.serialize_field("input_thresh", &stats.input_thresh)?;
+            state.serialize_field("target_offset", &stats.target_offset)?;
+            state.end()
+        }
+    }
 }
 
 fn parse_leading_u64(s: &str) -> Option<u64> {
@@ -1222,22 +1272,21 @@ pub fn run_ffprobe_json_with_timeout(
     }
 
     static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-    let temp_path = std::env::temp_dir().join(format!(
-        "ffprobe-json-t1514-{}-{}.json",
-        std::process::id(),
-        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    let stdout_file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(&temp_path)
-        .map_err(|e| {
-            format!(
-                "failed to create temporary ffprobe output file {}: {e}",
-                temp_path.display()
-            )
-        })?;
+    // Exclusive create with counter retry (TIMED-TEMP-CLEANUP-AUDIT
+    // P-1/L-2): the closure's `fetch_add` runs once per attempt.
+    let (temp_path, stdout_file) = crate::ffmpeg::create_unique_temp(|| {
+        std::env::temp_dir().join(format!(
+            "ffprobe-json-t1514-{}-{}.json",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ))
+    })
+    .map_err(|(path, e)| {
+        format!(
+            "failed to create temporary ffprobe output file {}: {e}",
+            path.display()
+        )
+    })?;
 
     let mut child = match Command::new(ffprobe)
         .args(ffprobe_json_args(input_str))
@@ -1354,6 +1403,140 @@ pub fn sibling_ffprobe_path(ffmpeg: &Path) -> PathBuf {
         None => {}
     }
     ffmpeg.with_file_name(&file_name)
+}
+
+// --- ffmpeg -i probe + loudnorm runners (T1695, MIGRATION 3.17.4 PARTIAL) ----
+// The spawn counterpart of the pure `parse_ffmpeg_probe` above: this file
+// previously had no `ffmpeg -i` spawn (the stderr leg lived in native
+// `media_pool::probe_with_program`), so this adds one here, mirroring
+// that leg's argv/exit-status handling and the exists-check/error-tail
+// conventions of `run_ffprobe_json` above and
+// `crate::audio_probe::measure_loudnorm`. The `loudness` field itself is
+// populated by a second spawn through
+// `crate::audio_probe::measure_loudnorm_timed`.
+
+/// Probe leg of [`probe_with_loudness`] / [`probe_with_loudness_strict`]
+/// (T1695): spawn `ffmpeg -hide_banner -protocol_whitelist file -i
+/// <input>` (captured with `Command::output`, the whitelist narrowed to
+/// `file` for a local path as in `run_ffprobe_json`) and parse stderr
+/// with [`parse_ffmpeg_probe`]. `input` is passed as an `OsStr`
+/// argument, so a non-UTF-8 path probes fine here (the loudnorm leg
+/// below is the one that rejects non-UTF-8 -- see the strict runner).
+///
+/// `ffmpeg` is checked with `ffmpeg.exists()` before spawning, so a
+/// missing binary deterministically yields
+/// `Err("ffmpeg not found: {path}")` instead of a platform spawn-error
+/// string; a bare `"ffmpeg"` found only via `PATH` therefore fails this
+/// check -- resolve first with
+/// `crate::audio_probe::resolve_ffmpeg_program` and pass its `PathBuf`
+/// (the same exists-check semantics as `measure_loudnorm`). A spawn
+/// failure maps to `Err("failed to run ffmpeg at {path}: {e}")`. The
+/// exit status is deliberately ignored: `ffmpeg -i <file>` with no
+/// output file exits nonzero by design while still printing the probe
+/// summary to stderr (the native stderr-leg convention), so the parsed
+/// probe is returned whatever the status -- unparsable stderr yields
+/// the parser's default `MediaProbe`, exactly as
+/// `parse_ffmpeg_probe` does standalone.
+fn run_ffmpeg_i_probe(ffmpeg: &Path, input: &Path) -> Result<MediaProbe, String> {
+    if !ffmpeg.exists() {
+        return Err(format!("ffmpeg not found: {}", ffmpeg.display()));
+    }
+    let output = Command::new(ffmpeg)
+        .args(["-hide_banner", "-protocol_whitelist", "file", "-i"])
+        .arg(input)
+        .output()
+        .map_err(|e| format!("failed to run ffmpeg at {}: {e}", ffmpeg.display()))?;
+    Ok(parse_ffmpeg_probe(&String::from_utf8_lossy(&output.stderr)))
+}
+
+/// Shared core of [`probe_with_loudness`] / [`probe_with_loudness_strict`]
+/// (T1695): run the probe leg ([`run_ffmpeg_i_probe`], whose errors
+/// propagate so both runners report probe-leg failure identically),
+/// then measure loudnorm over the same program/input with the timed
+/// runner. The loudnorm budget is computed only after the probe leg
+/// has parsed, from `probe.duration` (unknown before probing): the §5
+/// formula via `crate::ffmpeg::scaled_timeout`
+/// (`LOUDNORM_BASE_TIMEOUT` + `LOUDNORM_PER_MEDIA_MINUTE` per
+/// media-minute, clamped to `LOUDNORM_TIMEOUT_CAP`; a `None` /
+/// non-finite / `<= 0` duration yields the cap), widened by the
+/// production `OPENREEL_RUNNER_TIMEOUT_SECS` override via
+/// `crate::ffmpeg::effective_timeout` / `runner_timeout_override`
+/// when that env var is set. Returns the probe plus the loudnorm
+/// measurement's own verdict untouched, so callers choose whether a
+/// loudnorm failure discards the probe (strict) or merely leaves
+/// `MediaProbe::loudness` as `None` (plain).
+fn probe_with_loudness_inner(
+    ffmpeg: &Path,
+    input: &Path,
+) -> Result<(MediaProbe, Result<crate::audio_probe::LoudnormStats, String>), String> {
+    let probe = run_ffmpeg_i_probe(ffmpeg, input)?;
+    let timeout = crate::ffmpeg::effective_timeout(
+        crate::ffmpeg::scaled_timeout(
+            crate::ffmpeg::LOUDNORM_BASE_TIMEOUT,
+            crate::ffmpeg::LOUDNORM_PER_MEDIA_MINUTE,
+            probe.duration,
+            crate::ffmpeg::LOUDNORM_TIMEOUT_CAP,
+        ),
+        crate::ffmpeg::runner_timeout_override(),
+    );
+    let loudness = crate::audio_probe::measure_loudnorm_timed(ffmpeg, input, timeout);
+    Ok((probe, loudness))
+}
+
+/// Probe `input` with `ffmpeg -i` and attach its measured loudnorm
+/// loudness (T1695, MIGRATION 3.17.4 PARTIAL): the strict runner.
+///
+/// Runs the probe leg ([`run_ffmpeg_i_probe`]), then measures loudnorm
+/// with [`crate::audio_probe::measure_loudnorm_timed`] under a budget
+/// scaled from the probed duration (see `probe_with_loudness_inner`),
+/// and stores the result in [`MediaProbe::loudness`]. As there,
+/// `ffmpeg` must be a path that exists (a bare `"ffmpeg"` fails the
+/// `exists()` pre-check) -- resolve it first via
+/// `crate::audio_probe::resolve_ffmpeg_program`.
+///
+/// Errors: a probe-leg failure (missing binary, spawn failure) is
+/// `Err` exactly as in [`probe_with_loudness`]. A loudnorm-leg failure
+/// -- missing/non-UTF-8 input path (the argv is passed here as
+/// `OsStr`, but the loudnorm builders take `&str`), spawn failure,
+/// timeout at the scaled budget, nonzero exit, or no parseable
+/// loudnorm summary, e.g. media with no audio stream -- propagates
+/// verbatim as `Err` and the probe is discarded. Callers who must not
+/// lose the probe basics to a loudness failure should use
+/// [`probe_with_loudness`] instead. No path through this function
+/// panics.
+pub fn probe_with_loudness_strict(
+    ffmpeg: &Path,
+    input: &Path,
+) -> Result<MediaProbe, String> {
+    let (mut probe, loudness) = probe_with_loudness_inner(ffmpeg, input)?;
+    probe.loudness = Some(loudness?);
+    Ok(probe)
+}
+
+/// Probe `input` with `ffmpeg -i` and attach its measured loudnorm
+/// loudness when measurable (T1695, MIGRATION 3.17.4 PARTIAL): the
+/// lenient runner.
+///
+/// Identical to [`probe_with_loudness_strict`] -- same probe leg, same
+/// duration-scaled loudnorm budget, same `ffmpeg.exists()` semantics
+/// (resolve a bare `ffmpeg` first via
+/// `crate::audio_probe::resolve_ffmpeg_program`) -- except for the
+/// loudnorm verdict: a loudnorm-leg failure yields
+/// `Ok(probe)` with [`MediaProbe::loudness`] left `None` rather than
+/// discarding the probe basics. That trade is deliberate (a loudness
+/// failure, e.g. no audio stream or a measure timeout, should not
+/// lose the duration/dims/stream probe), but it is lossy: `None` then
+/// conflates "not measured / measure failed" with any genuinely
+/// unmeasurable input, and nothing in the result records why. Use
+/// [`probe_with_loudness_strict`] when that distinction matters.
+///
+/// Probe-leg failures are NOT softened: a missing binary or a spawn
+/// failure is the same `Err` as the strict runner. No path through
+/// this function panics.
+pub fn probe_with_loudness(ffmpeg: &Path, input: &Path) -> Result<MediaProbe, String> {
+    let (mut probe, loudness) = probe_with_loudness_inner(ffmpeg, input)?;
+    probe.loudness = loudness.ok();
+    Ok(probe)
 }
 
 #[cfg(test)]

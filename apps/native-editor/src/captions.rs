@@ -60,7 +60,23 @@
 //! (`H:MM:SS.cc`, see [`ass_timecode`]) documents; saving the returned
 //! string to a file is the caller's job. ASS output is parameterized by
 //! [`AssStyle`] (whose `Default` is the former fixed T722 style, so
-//! [`build_ass`] is byte-identical to before).
+//! [`build_ass`] is byte-identical to before). [`to_srt`] / [`to_vtt`]
+//! are the import/export pair names for the SRT/WebVTT builders and
+//! delegate to [`build_srt`] / [`build_vtt`] unchanged.
+//!
+//! Pure import parsers ([`parse_srt`] / [`parse_vtt`]) invert the SRT /
+//! WebVTT builders: they take file text and return cues (or a `String`
+//! error naming the offending block), touch no panel state (in
+//! particular not the T1247 `changed` flag — an integrator that loads
+//! parsed cues into a [`CaptionsPanelState`] owns the flag itself),
+//! and write no files. Speaker handling is asymmetric, matching the
+//! formats: SRT is plain text, so [`parse_srt`] always yields
+//! `speaker: None` (the `Speaker: ` prefix [`to_srt`] emits is parsed
+//! back as ordinary text — documented loss), while WebVTT
+//! `<v Name>…</v>` voice tags round-trip through [`to_vtt`] /
+//! [`parse_vtt`]. Degenerate imported cues (sanitized end at/before
+//! start, or blank text) are dropped, mirroring `exportable_cues`, and
+//! file order is preserved (no sorting).
 //!
 //! Pure cue-timing ops ([`shift_cues`] / [`trim_cues_to_range`] /
 //! [`nudge_cue_times`]) retime cues in place without touching text or
@@ -1240,6 +1256,370 @@ pub fn build_vtt(cues: &[CaptionCueView]) -> String {
     } else {
         format!("WEBVTT\n\n{}\n", blocks.join("\n\n"))
     }
+}
+
+// ---------------------------------------------------------------------------
+// Import/export: pure SRT / WebVTT parsers (+ `to_srt` / `to_vtt` aliases)
+// ---------------------------------------------------------------------------
+
+/// Serialize `cues` as an SRT document. This is the import/export pair
+/// name for [`build_srt`] and delegates to it unchanged (same cue
+/// selection, sorting, timestamps, and `Speaker: ` text prefixes).
+///
+/// Speaker round-trip note: that prefix is plain SRT text, so
+/// [`parse_srt`] does **not** recover it as `speaker` (documented
+/// loss; cues with `speaker: None` round-trip exactly). Pure; writes
+/// no files.
+pub fn to_srt(cues: &[CaptionCueView]) -> String {
+    build_srt(cues)
+}
+
+/// Serialize `cues` as a WebVTT document. This is the import/export
+/// pair name for [`build_vtt`] and delegates to it unchanged (same cue
+/// selection, sorting, timestamps, and `<v Speaker>` voice-tag
+/// wrapping for a non-blank speaker).
+///
+/// Speaker round-trip note: unlike SRT, the voice tag carries the
+/// speaker structurally, so [`parse_vtt`] recovers it (trimmed and
+/// entity-unescaped). Pure; writes no files.
+pub fn to_vtt(cues: &[CaptionCueView]) -> String {
+    build_vtt(cues)
+}
+
+/// Parse one numeric component of an import timestamp (see
+/// [`parse_import_timestamp`]), naming the whole token on failure.
+fn parse_timestamp_component(
+    value: &str,
+    token: &str,
+    name: &str,
+) -> Result<u64, String> {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(format!(
+            "timestamp {token:?} has an invalid {name} part {value:?}"
+        ));
+    }
+    value
+        .parse::<u64>()
+        .map_err(|_| format!("timestamp {token:?} {name} part {value:?} is out of range"))
+}
+
+/// Parse one SRT (`HH:MM:SS,mmm`) or WebVTT (`HH:MM:SS.mmm`) timestamp
+/// token into seconds. The millisecond separator is format-specific
+/// (`,` for SRT, `.` for WebVTT) and must be followed by exactly three
+/// digits. Hours may have any number of digits; an `MM:SS.mmm` /
+/// `MM:SS,mmm` token without hours is also accepted (hours = 0).
+/// Minutes and seconds must be two digits and below 60. Pure.
+fn parse_import_timestamp(token: &str, millis_sep: char) -> Result<f64, String> {
+    let token = token.trim();
+    let (main, millis) = token.split_once(millis_sep).ok_or_else(|| {
+        format!("timestamp {token:?} is missing the {millis_sep:?} millisecond separator")
+    })?;
+    if millis.contains(millis_sep)
+        || millis.len() != 3
+        || !millis.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Err(format!(
+            "timestamp {token:?} millisecond part {millis:?} must be exactly three digits"
+        ));
+    }
+    let millis_part = millis.parse::<u64>().map_err(|_| {
+        format!("timestamp {token:?} millisecond part {millis:?} is out of range")
+    })?;
+    let parts: Vec<&str> = main.split(':').collect();
+    let (hours_part, minutes_part, seconds_part) = match parts.len() {
+        3 => (parts[0], parts[1], parts[2]),
+        2 => ("0", parts[0], parts[1]),
+        _ => {
+            return Err(format!(
+                "timestamp {token:?} must be HH:MM:SS{millis_sep}mmm or MM:SS{millis_sep}mmm"
+            ));
+        }
+    };
+    let hours = parse_timestamp_component(hours_part, token, "hours")?;
+    let minutes = parse_timestamp_component(minutes_part, token, "minutes")?;
+    let seconds = parse_timestamp_component(seconds_part, token, "seconds")?;
+    if minutes_part.len() != 2 || seconds_part.len() != 2 {
+        return Err(format!(
+            "timestamp {token:?} minutes and seconds parts must be two digits"
+        ));
+    }
+    if minutes >= 60 || seconds >= 60 {
+        return Err(format!(
+            "timestamp {token:?} minutes and seconds must be below 60"
+        ));
+    }
+    Ok(hours as f64 * 3600.0
+        + minutes as f64 * 60.0
+        + seconds as f64
+        + millis_part as f64 / 1000.0)
+}
+
+/// Parse a `<start> --> <end>` timing line whose timestamps use
+/// `millis_sep` (`,` for SRT, `.` for WebVTT). Any tokens after the
+/// end timestamp (WebVTT cue settings, SRT positioning) are ignored.
+/// Returned times are sanitized via `sanitize_sec`. Pure.
+fn parse_timing_line(line: &str, millis_sep: char) -> Result<(f64, f64), String> {
+    let (start_raw, end_raw) = line
+        .split_once("-->")
+        .ok_or_else(|| format!("timestamp line {line:?} is missing '-->'"))?;
+    let start_sec = parse_import_timestamp(start_raw, millis_sep)?;
+    let end_token = end_raw
+        .split_whitespace()
+        .next()
+        .ok_or_else(|| format!("timestamp line {line:?} is missing an end timestamp"))?;
+    let end_sec = parse_import_timestamp(end_token, millis_sep)?;
+    Ok((sanitize_sec(start_sec), sanitize_sec(end_sec)))
+}
+
+/// Split import text into blocks separated by blank lines. CRLF, CR,
+/// and LF line endings all normalize to LF, a leading byte-order mark
+/// is dropped, and leading/trailing/repeated blank lines (including
+/// whitespace-only lines) yield no blocks. Text lines are otherwise
+/// kept verbatim. Every returned block is non-empty. Pure.
+fn import_blocks(text: &str) -> Vec<Vec<String>> {
+    let normalized = text
+        .trim_start_matches('\u{feff}')
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    let mut blocks: Vec<Vec<String>> = Vec::new();
+    let mut current: Vec<String> = Vec::new();
+    for line in normalized.lines() {
+        if line.trim().is_empty() {
+            if !current.is_empty() {
+                blocks.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(line.to_string());
+        }
+    }
+    if !current.is_empty() {
+        blocks.push(current);
+    }
+    blocks
+}
+
+/// Build an imported cue, or `None` when it must be dropped: blank
+/// (whitespace-only) text, or a sanitized end not strictly after the
+/// sanitized start — the same selection rule as `exportable_cues`,
+/// applied on parse so a loaded file never yields a degenerate cue.
+/// Pure.
+fn imported_cue(
+    start_sec: f64,
+    end_sec: f64,
+    text: String,
+    speaker: Option<String>,
+) -> Option<CaptionCueView> {
+    let start_sec = sanitize_sec(start_sec);
+    let end_sec = sanitize_sec(end_sec);
+    if end_sec <= start_sec || text.trim().is_empty() {
+        return None;
+    }
+    Some(CaptionCueView {
+        start_sec,
+        end_sec,
+        text,
+        speaker,
+    })
+}
+
+/// Undo [`escape_vtt_text`]: `&lt;`/`&gt;` decode before `&amp;`, so
+/// an escaped literal such as `&amp;lt;` decodes once to `&lt;`
+/// rather than double-decoding to `<`. Pure.
+fn unescape_vtt_text(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+/// Locate the first `<v …>` voice opening tag in `text`, returning
+/// `(start, past_gt)`: the byte index of `<` and the index just past
+/// the closing `>`. `<v` only counts when followed by whitespace or
+/// `>` (so e.g. `<video>` is not a voice tag); an opening `<v` with
+/// no later `>` is not a tag. Pure.
+fn find_vtt_voice_open(text: &str) -> Option<(usize, usize)> {
+    let mut search_from = 0usize;
+    while search_from < text.len() {
+        let rel = text[search_from..].find("<v")?;
+        let start = search_from + rel;
+        let after_v = start + 2;
+        match text[after_v..].chars().next() {
+            Some(c) if c.is_whitespace() || c == '>' => {
+                let gt_rel = text[after_v..].find('>')?;
+                return Some((start, after_v + gt_rel + 1));
+            }
+            _ => search_from = after_v,
+        }
+    }
+    None
+}
+
+/// Extract the speaker from a WebVTT cue payload's `<v Name>…</v>`
+/// voice tags, returning `(speaker, plain_text)`. Every voice opening
+/// tag and its corresponding `</v>` closing tag are removed (text
+/// around/between them is concatenated); the first non-blank voice
+/// name (trimmed, entity-unescaped) becomes the single `speaker`,
+/// since `CaptionCueView` carries only one. An unclosed opening tag
+/// still yields its speaker and the remaining text. Other markup
+/// tags are left in the text untouched. The returned text is
+/// entity-unescaped via [`unescape_vtt_text`]. Pure.
+fn extract_vtt_voice(payload: &str) -> (Option<String>, String) {
+    let mut speaker: Option<String> = None;
+    let mut text = String::with_capacity(payload.len());
+    let mut rest = payload;
+    while let Some((start, open_end)) = find_vtt_voice_open(rest) {
+        text.push_str(&rest[..start]);
+        if speaker.is_none() {
+            let name = unescape_vtt_text(rest[start + 2..open_end - 1].trim());
+            if !name.is_empty() {
+                speaker = Some(name);
+            }
+        }
+        rest = &rest[open_end..];
+        match rest.find("</v>") {
+            Some(close) => {
+                text.push_str(&rest[..close]);
+                rest = &rest[close + "</v>".len()..];
+            }
+            None => {
+                text.push_str(rest);
+                rest = "";
+            }
+        }
+    }
+    text.push_str(rest);
+    (speaker, unescape_vtt_text(&text))
+}
+
+/// Parse an SRT document into cues. Pure: reads no files and touches
+/// no panel state (see the module docs on `changed`).
+///
+/// * Blocks are separated by blank lines; CRLF/CR/LF endings, a
+///   leading byte-order mark, and leading/trailing/repeated blank
+///   lines are tolerated. Each block is an optional all-digits index
+///   line (its value is ignored — numbering need not be sequential),
+///   a `HH:MM:SS,mmm --> HH:MM:SS,mmm` timing line (extra tokens
+///   after the end time are ignored), then one or more text lines
+///   joined with `\n` verbatim.
+/// * A missing/malformed timing line is an `Err` naming the block
+///   (1-based position among blocks, plus the declared SRT index
+///   when present) and the offending line.
+/// * Cues whose sanitized end is at/before their start, or whose
+///   text is blank, are dropped (the `exportable_cues` rule). File
+///   order is preserved; no sorting is done.
+/// * Speaker is always `None`: SRT is plain text with no speaker
+///   field, so a `Speaker: ` prefix emitted by [`to_srt`] parses back
+///   as ordinary text (documented loss).
+/// * Empty/whitespace-only input yields an empty vec.
+pub fn parse_srt(text: &str) -> Result<Vec<CaptionCueView>, String> {
+    let blocks = import_blocks(text);
+    let mut cues: Vec<CaptionCueView> = Vec::new();
+    for (index, block) in blocks.iter().enumerate() {
+        let block_no = index + 1;
+        let mut lines = block.iter().map(String::as_str);
+        let mut timing_line = lines.next().unwrap_or("");
+        let mut declared_index: Option<&str> = None;
+        let first = timing_line.trim();
+        if !first.is_empty() && first.bytes().all(|byte| byte.is_ascii_digit()) {
+            declared_index = Some(first);
+            timing_line = lines.next().unwrap_or("");
+        }
+        let (start_sec, end_sec) =
+            parse_timing_line(timing_line, ',').map_err(|error| match declared_index {
+                Some(declared) => {
+                    format!("SRT block {block_no} (index {declared}): {error}")
+                }
+                None => format!("SRT block {block_no}: {error}"),
+            })?;
+        let body = lines.collect::<Vec<_>>().join("\n");
+        if let Some(cue) = imported_cue(start_sec, end_sec, body, None) {
+            cues.push(cue);
+        }
+    }
+    Ok(cues)
+}
+
+/// Parse a WebVTT document into cues. Pure: reads no files and
+/// touches no panel state (see the module docs on `changed`).
+///
+/// * The `WEBVTT` header is required: the first non-blank line must
+///   be `WEBVTT` optionally followed by a space/tab and a comment
+///   (a leading byte-order mark is tolerated). Anything else —
+///   including empty input — is an `Err` reporting the missing
+///   header.
+/// * `NOTE` blocks (first line `NOTE` or `NOTE` followed by a
+///   space/tab) are skipped, as are the non-cue `REGION` and `STYLE`
+///   blocks (first line exactly that keyword). An optional
+///   cue-identifier line may precede the timing line. Cue settings after the end timestamp
+///   are ignored. Timestamps are `HH:MM:SS.mmm` (or `MM:SS.mmm`).
+///   CRLF/CR/LF endings and repeated blank lines are tolerated.
+/// * `<v Name>…</v>` voice tags yield `speaker` (see
+///   [`extract_vtt_voice`]); `&lt;`/`&gt;`/`&amp;` entities in the
+///   name and text are unescaped. Multiline payloads join with `\n`.
+/// * A missing/malformed timing line is an `Err` naming the cue
+///   block (1-based among non-`NOTE` blocks) and the offending line.
+/// * Cues whose sanitized end is at/before their start, or whose
+///   text is blank, are dropped (the `exportable_cues` rule). File
+///   order is preserved; no sorting is done. A header-only document
+///   yields an empty vec.
+pub fn parse_vtt(text: &str) -> Result<Vec<CaptionCueView>, String> {
+    let normalized = text
+        .trim_start_matches('\u{feff}')
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    let mut lines = normalized.lines();
+    let Some(header) = lines.find(|line| !line.trim().is_empty()) else {
+        return Err(
+            "VTT: missing WEBVTT header (input is empty or all blank)".to_string(),
+        );
+    };
+    let header = header.trim();
+    let header_ok = header == "WEBVTT"
+        || header
+            .strip_prefix("WEBVTT")
+            .map_or(false, |rest| rest.starts_with(' ') || rest.starts_with('\t'));
+    if !header_ok {
+        return Err(format!(
+            "VTT: missing WEBVTT header (first line is {header:?})"
+        ));
+    }
+    let rest = lines.collect::<Vec<_>>().join("\n");
+    let blocks = import_blocks(&rest);
+    let mut cues: Vec<CaptionCueView> = Vec::new();
+    let mut cue_block_no = 0usize;
+    for block in &blocks {
+        // `import_blocks` only yields non-empty blocks.
+        let first_line = block[0].trim();
+        if first_line == "NOTE"
+            || first_line.starts_with("NOTE ")
+            || first_line.starts_with("NOTE\t")
+        {
+            continue;
+        }
+        cue_block_no += 1;
+        let timing_index = if block[0].contains("-->") {
+            0
+        } else if block
+            .get(1)
+            .map_or(false, |line| line.contains("-->"))
+        {
+            1
+        } else {
+            return Err(format!(
+                "VTT block {cue_block_no}: malformed timestamp line {:?}",
+                block[0]
+            ));
+        };
+        let (start_sec, end_sec) =
+            parse_timing_line(&block[timing_index], '.').map_err(|error| {
+                format!("VTT block {cue_block_no}: {error}")
+            })?;
+        let payload = block[timing_index + 1..].join("\n");
+        let (speaker, payload) = extract_vtt_voice(&payload);
+        if let Some(cue) = imported_cue(start_sec, end_sec, payload, speaker) {
+            cues.push(cue);
+        }
+    }
+    Ok(cues)
 }
 
 /// ASS `PlayResX`: the horizontal resolution all style coordinates
@@ -2856,6 +3236,198 @@ mod tests {
         ];
         assert_eq!(build_srt(&cues), "");
         assert_eq!(build_vtt(&cues), "WEBVTT\n\n");
+    }
+
+    // -- SRT / VTT import: parse_srt / parse_vtt / to_srt / to_vtt ----------
+
+    #[test]
+    fn parse_srt_golden_roundtrip_multiline() {
+        let input = concat!(
+            "1\n00:00:00,500 --> 00:00:01,500\nFirst line\nsecond line\n\n",
+            "2\n00:01:05,250 --> 01:01:01,250\nLater\n",
+        );
+        let parsed = parse_srt(input).expect("golden SRT parses");
+        assert_eq!(
+            parsed,
+            vec![
+                cue(0.5, 1.5, "First line\nsecond line"),
+                cue(65.25, 3661.25, "Later"),
+            ]
+        );
+        // Serializing the parsed cues reproduces the golden document.
+        assert_eq!(to_srt(&parsed), input);
+        // `to_srt` sorts like `build_srt`, so reversed input is the same.
+        let reversed: Vec<CaptionCueView> = parsed.iter().rev().cloned().collect();
+        assert_eq!(to_srt(&reversed), input);
+    }
+
+    #[test]
+    fn parse_srt_tolerates_bom_crlf_extra_blank_lines_and_missing_index() {
+        let input = concat!(
+            "\u{feff}\r\n\r\n",
+            "1\r\n00:00:00,000 --> 00:00:01,000\r\nHello\r\n",
+            "\r\n\r\n\r\n",
+            "00:00:02,000 --> 00:00:03,500\r\nNo index",
+        );
+        assert_eq!(
+            parse_srt(input).expect("CRLF SRT parses"),
+            vec![cue(0.0, 1.0, "Hello"), cue(2.0, 3.5, "No index")]
+        );
+    }
+
+    #[test]
+    fn parse_srt_malformed_timestamp_names_block() {
+        // Single-dash arrow in the second block.
+        let err = parse_srt(
+            "1\n00:00:00,000 --> 00:00:01,000\nok\n\n\
+             2\n00:00:02,000 -> 00:00:03,000\nbad arrow\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("block 2"), "{err:?}");
+        assert!(err.contains("00:00:02,000 ->"), "{err:?}");
+
+        // Garbage start timestamp in the first block.
+        let err = parse_srt("1\nzero --> 00:00:01,000\nx\n").unwrap_err();
+        assert!(err.contains("block 1"), "{err:?}");
+
+        // Index line with no timing line after it.
+        let err = parse_srt("7\n").unwrap_err();
+        assert!(err.contains("block 1"), "{err:?}");
+        assert!(err.contains("index 7"), "{err:?}");
+    }
+
+    #[test]
+    fn parse_srt_drops_degenerate_and_blank_and_loses_speaker() {
+        let input = concat!(
+            // Kept, out of chronological order: file order is preserved
+            // and the SRT `Speaker: ` prefix stays plain text.
+            "1\n00:00:05,000 --> 00:00:06,000\nAda: later\n\n",
+            "2\n00:00:03,000 --> 00:00:02,000\nbackwards\n\n",
+            "3\n00:00:04,000 --> 00:00:04,000\nzero length\n\n",
+            "4\n00:00:07,000 --> 00:00:08,000\n   \n\n",
+            "5\n00:00:00,000 --> 00:00:01,000\nearly\n",
+        );
+        let parsed = parse_srt(input).expect("degenerate SRT parses");
+        assert_eq!(
+            parsed,
+            vec![cue(5.0, 6.0, "Ada: later"), cue(0.0, 1.0, "early")]
+        );
+        assert_eq!(parsed[0].speaker, None);
+    }
+
+    #[test]
+    fn to_srt_and_to_vtt_match_builders_and_empty_documents() {
+        let cues = vec![
+            CaptionCueView::new(1.5, 2.5, "hi", Some("Ada".to_string())),
+            cue(0.0, 1.0, "hello"),
+        ];
+        assert_eq!(to_srt(&cues), build_srt(&cues));
+        assert_eq!(to_vtt(&cues), build_vtt(&cues));
+        assert_eq!(to_srt(&[]), "");
+        assert_eq!(to_vtt(&[]), "WEBVTT\n\n");
+
+        // Documented SRT speaker loss: the prefix is not recovered.
+        let reparsed = parse_srt(&to_srt(&cues[..1])).expect("own SRT parses");
+        assert_eq!(reparsed, vec![cue(1.5, 2.5, "Ada: hi")]);
+    }
+
+    #[test]
+    fn parse_vtt_golden_roundtrip_voice_tags_and_entities() {
+        let input = concat!(
+            "WEBVTT\n\n",
+            "1\n00:00:00.000 --> 00:00:01.500\n<v Ada Lovelace>Hello &amp; welcome</v>\n\n",
+            "2\n00:00:02.000 --> 00:00:03.250\nFish &amp; Chips &lt;3 &amp;lt; literally\n\n",
+            "3\n00:00:04.000 --> 00:00:05.500\n<v Bob>first\nsecond</v>\n",
+        );
+        let parsed = parse_vtt(input).expect("golden VTT parses");
+        assert_eq!(
+            parsed,
+            vec![
+                CaptionCueView::new(
+                    0.0,
+                    1.5,
+                    "Hello & welcome",
+                    Some("Ada Lovelace".to_string()),
+                ),
+                // `&amp;lt;` decodes once, to `&lt;`, not to `<`.
+                cue(2.0, 3.25, "Fish & Chips <3 &lt; literally"),
+                CaptionCueView::new(4.0, 5.5, "first\nsecond", Some("Bob".to_string())),
+            ]
+        );
+        // Voice tags and entities survive the serialize round trip.
+        assert_eq!(to_vtt(&parsed), input);
+    }
+
+    #[test]
+    fn parse_vtt_skips_notes_ignores_cue_settings_and_tolerates_crlf() {
+        let input = concat!(
+            "WEBVTT - a title follows the header\r\n\r\n",
+            "NOTE this block is skipped\r\nstill skipped\r\n\r\n",
+            "NOTE\r\na multiline note\r\n\r\n",
+            "cue-1\r\n00:00:01.000 --> 00:00:02.500 align:start position:0%\r\nStyled\r\n\r\n",
+            "00:03.000 --> 00:04.500\r\nsecond cue without identifier",
+        );
+        assert_eq!(
+            parse_vtt(input).expect("CRLF VTT parses"),
+            vec![cue(1.0, 2.5, "Styled"), cue(3.0, 4.5, "second cue without identifier")]
+        );
+    }
+
+    #[test]
+    fn parse_vtt_requires_header_and_malformed_timestamp_names_block() {
+        for missing in [
+            "",
+            "   \n\n",
+            "00:00:01.000 --> 00:00:02.000\nno header\n",
+            "WEBVTTX\n\n00:00:01.000 --> 00:00:02.000\nx\n",
+        ] {
+            let err = parse_vtt(missing).unwrap_err();
+            assert!(err.contains("missing WEBVTT header"), "{missing:?}: {err:?}");
+        }
+        // Header-only documents (with BOM) are valid and empty.
+        assert_eq!(parse_vtt("WEBVTT\n\n").unwrap(), vec![]);
+        assert_eq!(
+            parse_vtt("\u{feff}WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nHi\n").unwrap(),
+            vec![cue(0.0, 1.0, "Hi")]
+        );
+
+        // Comma millis are malformed in WebVTT: the second cue block.
+        let err = parse_vtt(
+            "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nok\n\n\
+             cue-2\n00:00:03,000 --> 00:00:04,000\nbad millis\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("block 2"), "{err:?}");
+    }
+
+    #[test]
+    fn parse_vtt_drops_degenerate_and_blank_and_handles_partial_voice() {
+        let input = concat!(
+            "WEBVTT\n\n",
+            "00:00:02.000 --> 00:00:01.000\nbackwards\n\n",
+            "00:00:03.000 --> 00:00:03.000\nzero length\n\n",
+            "00:00:04.000 --> 00:00:05.000\n\n\n",
+            "00:00:07.000 --> 00:00:08.000\nSay <v Ada>hello</v> now\n\n",
+            "00:00:09.000 --> 00:00:10.000\n<v >anon</v>\n",
+        );
+        assert_eq!(
+            parse_vtt(input).expect("degenerate VTT parses"),
+            vec![
+                CaptionCueView::new(
+                    7.0,
+                    8.0,
+                    "Say hello now",
+                    Some("Ada".to_string()),
+                ),
+                cue(9.0, 10.0, "anon"),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_srt_empty_input_is_empty_cues() {
+        assert_eq!(parse_srt("").unwrap(), vec![]);
+        assert_eq!(parse_srt("\n \n\r\n").unwrap(), vec![]);
     }
 
     // -- ASS export -----------------------------------------------------------

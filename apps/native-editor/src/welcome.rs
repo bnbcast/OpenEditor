@@ -54,9 +54,8 @@
 //! dismissible banner for an offer; its Recover button calls
 //! [`WelcomeState::accept_recovery`] and stashes the autosave path
 //! in the pending slot drained by
-//! [`WelcomeState::take_recovery_accept`]. `WelcomeAction` is
-//! deliberately unchanged (its application match in
-//! [`apply_welcome_action`] is exhaustive), so the app shell polls
+//! [`WelcomeState::take_recovery_accept`]. Recovery deliberately
+//! does not go through `WelcomeAction`, so the app shell polls
 //! `take_recovery_accept` after each `show_welcome_panel` call and
 //! owns loading the autosave; see
 //! [`WelcomeState::take_recovery_accept`].
@@ -94,14 +93,25 @@
 //!
 //! Recents management ([`remove_recent_project`] /
 //! [`touch_recent_project`]) operates on the in-memory list owned by
-//! [`WelcomeState`]: there is no persisted recents store (the
-//! settings struct carries no recents field), so removal only hides
-//! a row for this session — it never deletes the project file, and
-//! a rescan ([`WelcomeState::refresh`]) lists the file again while
-//! it remains on disk. Persisting dismissals or ordering across
-//! sessions is left to the caller. Removal never grows the list;
-//! touching an entry moves it to the front and truncates the list
-//! back to [`MAX_RECENT_PROJECTS`], dropping any tail beyond the cap.
+//! [`WelcomeState`]: removal only hides a row for this session — it
+//! never deletes the project file, and a rescan
+//! ([`WelcomeState::refresh`]) lists the file again while it remains
+//! on disk. Persisting dismissals across sessions is left to the
+//! caller. Removal never grows the list; touching an entry moves it
+//! to the front and truncates the list back to
+//! [`MAX_RECENT_PROJECTS`], dropping any tail beyond the cap.
+//!
+//! Pinned recents (T1652) are the persisted exception: paths in
+//! [`WelcomeState::pinned`] (pin order, capped at
+//! [`MAX_PINNED_RECENT_PROJECTS`]) render ahead of the unpinned
+//! scan order via [`WelcomeState::ordered_recents`] — a pinned path
+//! missing from the scan (deleted/removed file) is skipped there —
+//! and the panel's Pin/Unpin button toggles them through the same
+//! deferred in-render mutation as Remove, emitting
+//! [`WelcomeAction::PinToggle`] as a notification. Persistence
+//! lives in `crate::settings::Settings::pinned_recent_projects`:
+//! the app shell seeds `pinned` from settings at construction and
+//! writes it back (and saves) on a PinToggle action.
 //!
 //! Recents filtering (T875) is view-only state on [`WelcomeState`]:
 //! the search field bound to [`WelcomeState::recents_query`] renders
@@ -166,6 +176,14 @@ pub const PROJECT_EXTENSION: &str = "oreel";
 /// [`touch_recent_project`] truncates back to it after moving an
 /// entry to the front.
 pub const MAX_RECENT_PROJECTS: usize = 10;
+
+/// Maximum number of pinned recent projects kept in
+/// [`WelcomeState::pinned`]. Mirrors
+/// `settings::MAX_PINNED_RECENT_PROJECTS` (the persisted twin;
+/// duplicated here so this module stays independent of the settings
+/// module, as elsewhere). [`WelcomeState::pin`] at the cap is a
+/// no-op returning `false` — it never evicts an existing pin.
+pub const MAX_PINNED_RECENT_PROJECTS: usize = 20;
 
 /// Suffix appended to a project path to form its thumbnail sidecar:
 /// `foo.oreel` -> `foo.oreel.thumb.png`, next to the `.oreel` file.
@@ -568,6 +586,16 @@ pub enum WelcomeAction {
     /// the built-in template with this id (see
     /// [`new_project_spec_for_template_id`]).
     UseTemplate(String),
+    /// A recent row's Pin/Unpin button was clicked for this path.
+    /// Notification only (T1652): the welcome render has already
+    /// toggled [`WelcomeState::pinned`] itself (the deferred
+    /// in-render mutation the Remove button uses), so the app shell
+    /// should persist `welcome.pinned` to
+    /// `settings.pinned_recent_projects` and save — the path is
+    /// carried for identification/diagnostics. It never enters the
+    /// editor and leaves the screen/project slots untouched (see
+    /// [`apply_welcome_action`]).
+    PinToggle(PathBuf),
     /// Nothing was chosen; stay on the welcome screen.
     #[default]
     None,
@@ -579,8 +607,13 @@ impl WelcomeAction {
     }
 
     /// Whether this action should move the app to the editor.
+    /// [`Self::PinToggle`] is a within-welcome state change, so —
+    /// like [`Self::None`] — it stays on the welcome screen.
     pub fn enters_editor(&self) -> bool {
-        !self.is_none()
+        matches!(
+            self,
+            Self::NewProject(_) | Self::OpenProject(_) | Self::UseTemplate(_)
+        )
     }
 }
 
@@ -645,6 +678,12 @@ pub fn new_project_spec_for_template_id(id: &str) -> Option<NewProjectSpec> {
 ///   to the editor. An unknown id changes nothing — no project is
 ///   created and the screen stays put: the gallery only emits
 ///   built-in ids, so this only fires for hand-built actions.
+/// * `PinToggle(path)` changes nothing here and returns `None`:
+///   a notification that the welcome render already toggled
+///   [`WelcomeState::pinned`] for `path` (this fn has no
+///   `WelcomeState` slot to toggle). The screen stays on welcome
+///   and `project` is untouched; persisting the pin is the app
+///   shell's job on receipt (see [`WelcomeAction::PinToggle`]).
 /// * `None` changes nothing and returns `None`.
 pub fn apply_welcome_action(
     screen: &mut AppScreen,
@@ -668,6 +707,7 @@ pub fn apply_welcome_action(
             }
             None
         }
+        WelcomeAction::PinToggle(_) => None,
         WelcomeAction::None => None,
     }
 }
@@ -1311,6 +1351,7 @@ pub fn recovery_prompt_for_decision(
 }
 
 /// State owned by the welcome screen: the scanned recent projects,
+/// the pinned recent paths (see [`WelcomeState::ordered_recents`]),
 /// the recents search query filtering them (see
 /// [`WelcomeState::visible_recents`]), the directory they were
 /// scanned from, the selected row, the templates gallery's filter
@@ -1327,10 +1368,24 @@ pub struct WelcomeState {
     /// list wholesale. Settle the scan first ([`Self::is_scanned`])
     /// before hand-assigning fixtures.
     pub recent: Vec<RecentProject>,
+    /// Pinned recent project paths, in pin order (oldest pin first),
+    /// capped at [`MAX_PINNED_RECENT_PROJECTS`] by
+    /// [`Self::pin`]. Pinned rows render ahead of the unpinned scan
+    /// order (see [`Self::ordered_recents`]); a pinned path with no
+    /// entry in `recent` (file deleted, or removed this session) is
+    /// skipped by that ordering but kept here. Empty by default
+    /// ([`Self::with_dir`]); the app shell seeds it from
+    /// `settings.pinned_recent_projects` at construction and writes
+    /// it back on a [`WelcomeAction::PinToggle`] (persisting is the
+    /// shell's job — this state carries no settings dependency).
+    /// Matching is plain [`Path`] equality, as everywhere in this
+    /// module: no canonicalisation or case-folding.
+    pub pinned: Vec<PathBuf>,
     /// Recents search query (T875): the welcome panel's search field
     /// is bound to this string, and the rendered rows are the
-    /// [`Self::visible_recents`] subset of `recent` (see
-    /// [`filter_recents`] for the match rules). View-only: changing
+    /// [`Self::visible_ordered_recent_indices`] subset of `recent`
+    /// (pinned-first; see [`filter_recents`] for the match rules).
+    /// View-only: changing
     /// it never mutates `recent` or [`Self::selected`], which keeps
     /// indexing the full list — so the selection may point at a row
     /// the current query hides, and the panel's Open button still
@@ -1393,6 +1448,7 @@ impl std::fmt::Debug for WelcomeState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WelcomeState")
             .field("recent", &self.recent)
+            .field("pinned", &self.pinned)
             .field("recents_query", &self.recents_query)
             .field("projects_dir", &self.projects_dir)
             .field("selected", &self.selected)
@@ -1457,6 +1513,7 @@ impl WelcomeState {
     pub fn with_dir(dir: impl Into<PathBuf>) -> Self {
         let mut state = Self {
             recent: Vec::new(),
+            pinned: Vec::new(),
             recents_query: String::new(),
             projects_dir: dir.into(),
             selected: None,
@@ -1635,18 +1692,25 @@ impl WelcomeState {
 
     /// The recent projects matching [`Self::recents_query`] (cloned,
     /// in list order; see [`filter_recents`]). The full list stays in
-    /// [`Self::recent`] — this is the view the welcome panel renders.
+    /// [`Self::recent`]. This is the scan-order filtered view; the
+    /// welcome panel renders the pinned-first twin
+    /// ([`Self::visible_ordered_recent_indices`] over
+    /// [`Self::ordered_recents`]), which coincides with this view
+    /// whenever nothing is pinned.
     pub fn visible_recents(&self) -> Vec<RecentProject> {
         filter_recents(&self.recent, &self.recents_query)
     }
 
     /// Indices into [`Self::recent`] of the [`Self::visible_recents`]
-    /// rows (see [`filtered_recent_indices`]). The panel iterates
-    /// these so each rendered row's click/Open/Remove acts on its
-    /// original full-list index: [`Self::selected`] (and therefore
-    /// [`Self::selected_project`] and the bottom Open button) keeps
-    /// indexing the full list with the query active, and a row's
-    /// position within the filtered view is never used as an index.
+    /// rows (see [`filtered_recent_indices`]), in scan order. The
+    /// panel iterates the pinned-first twin
+    /// ([`Self::visible_ordered_recent_indices`]) for the same
+    /// reason these exist: each rendered row's
+    /// click/Open/Remove/Pin acts on its original full-list index —
+    /// [`Self::selected`] (and therefore [`Self::selected_project`]
+    /// and the bottom Open button) keeps indexing the full list with
+    /// the query active, and a row's position within the filtered
+    /// view is never used as an index.
     pub fn visible_recent_indices(&self) -> Vec<usize> {
         filtered_recent_indices(&self.recent, &self.recents_query)
     }
@@ -1691,6 +1755,126 @@ impl WelcomeState {
         touch_recent_project(&mut self.recent, entry);
         self.selected = selected_path
             .and_then(|path| self.recent.iter().position(|project| project.path == path));
+    }
+
+    /// Whether `path` is pinned (see [`Self::pinned`]). Matching is
+    /// plain [`Path`] equality against the stored paths exactly as
+    /// pinned — no canonicalisation, no case-folding — so a
+    /// differently-spelled equivalent (relative vs. absolute, `.` /
+    /// `..` segments, differing case) does not match; pass the path
+    /// exactly as scanned (e.g. [`RecentProject::path`]).
+    pub fn is_pinned(&self, path: &Path) -> bool {
+        self.pinned.iter().any(|pinned| pinned.as_path() == path)
+    }
+
+    /// Pin `path`: append it to [`Self::pinned`] (pin order is
+    /// append order, oldest pin first) and return `true`. Returns
+    /// `false` and leaves `pinned` untouched when `path` is empty,
+    /// already pinned (de-duplication: a pin never repeats), or the
+    /// list is already at [`MAX_PINNED_RECENT_PROJECTS`] (the cap
+    /// never evicts an existing pin — unpin something first). The
+    /// path need not be in [`Self::recent`]: pinning shields a
+    /// project from falling out of the displayed head of the list,
+    /// and a pinned path missing from the scan is simply skipped by
+    /// [`Self::ordered_recents`] until it reappears. Persisting the
+    /// new pin list is the app shell's job (see
+    /// [`WelcomeAction::PinToggle`]).
+    pub fn pin(&mut self, path: &Path) -> bool {
+        if path.as_os_str().is_empty() || self.is_pinned(path) {
+            return false;
+        }
+        if self.pinned.len() >= MAX_PINNED_RECENT_PROJECTS {
+            return false;
+        }
+        self.pinned.push(path.to_path_buf());
+        true
+    }
+
+    /// Unpin `path`: remove every [`Self::pinned`] entry equal to it
+    /// (plain [`Path`] equality, as [`Self::is_pinned`]) and return
+    /// `true` when anything was removed; a miss returns `false` and
+    /// changes nothing. The project itself is untouched — it simply
+    /// falls back to its scan position in
+    /// [`Self::ordered_recents`]. Persisting is the app shell's job
+    /// (see [`WelcomeAction::PinToggle`]).
+    pub fn unpin(&mut self, path: &Path) -> bool {
+        let before = self.pinned.len();
+        self.pinned.retain(|pinned| pinned.as_path() != path);
+        self.pinned.len() != before
+    }
+
+    /// `recent` in display order (T1652): pinned projects first, in
+    /// pin order (the order of [`Self::pinned`]), then the remaining
+    /// projects in their scan order. The [`RecentProject`] data
+    /// (name/mtime/thumbnail state) always comes from the scan
+    /// entry — a pin contributes only the ordering. A pinned path
+    /// with no entry in `recent` (the file was deleted, or the row
+    /// was removed this session via
+    /// [`Self::remove_recent_project`]) is skipped here but kept in
+    /// `pinned`, so it reappears at the top on the next scan that
+    /// lists it again. Paths are de-duplicated (first occurrence
+    /// wins, as in [`dedupe_recent_projects`]), so a hand-built
+    /// `recent`/`pinned` with repeats still yields each project
+    /// once. Pure view: neither `recent`, `pinned`, nor
+    /// [`Self::selected`] is mutated — selection keeps indexing the
+    /// full `recent` list (see [`Self::visible_recents`]); the panel
+    /// renders through [`Self::visible_ordered_recent_indices`] so
+    /// row clicks still select full-list indices.
+    pub fn ordered_recents(&self) -> Vec<RecentProject> {
+        let mut ordered: Vec<RecentProject> = Vec::with_capacity(self.recent.len());
+        let mut emitted: HashSet<PathBuf> = HashSet::new();
+        for pinned_path in &self.pinned {
+            if let Some(project) = self
+                .recent
+                .iter()
+                .find(|project| &project.path == pinned_path)
+            {
+                if emitted.insert(project.path.clone()) {
+                    ordered.push(project.clone());
+                }
+            }
+        }
+        for project in &self.recent {
+            if emitted.insert(project.path.clone()) {
+                ordered.push(project.clone());
+            }
+        }
+        ordered
+    }
+
+    /// Indices into [`Self::recent`] in display order (see
+    /// [`Self::ordered_recents`]): the pinned-first ordering
+    /// expressed as full-list indices, so the panel can render rows
+    /// pinned-first while [`Self::selected`], the thumb-texture
+    /// lookup, and the row Open/Remove/Pin actions keep their
+    /// full-list-index / path meaning exactly as under
+    /// [`Self::visible_recent_indices`].
+    pub fn ordered_recent_indices(&self) -> Vec<usize> {
+        self.ordered_recents()
+            .iter()
+            .filter_map(|project| {
+                self.recent
+                    .iter()
+                    .position(|recent| recent.path == project.path)
+            })
+            .collect()
+    }
+
+    /// [`Self::ordered_recent_indices`] filtered by
+    /// [`Self::recents_query`] (see [`filter_recents`] for the match
+    /// rules): the rows the welcome panel renders, pinned-first,
+    /// as indices into the full [`Self::recent`] list. A blank query
+    /// yields exactly [`Self::ordered_recent_indices`].
+    pub fn visible_ordered_recent_indices(&self) -> Vec<usize> {
+        let ordered = self.ordered_recents();
+        filtered_recent_indices(&ordered, &self.recents_query)
+            .into_iter()
+            .filter_map(|position| {
+                self.recent
+                    .iter()
+                    .position(|recent| recent.path == ordered[position].path)
+            })
+            .collect()
     }
 
     /// (Re)check whether `project_path` has a recoverable autosave
@@ -1937,7 +2121,17 @@ pub fn show_welcome(ui: &mut egui::Ui, state: &mut WelcomeState) -> WelcomeActio
 /// that row from `state.recent` for this session (via
 /// [`WelcomeState::remove_recent_project`], applied after the
 /// layout closure like the other deferred state changes); the
-/// project file itself is not deleted. When
+/// project file itself is not deleted. Each row also has a
+/// Pin/Unpin button (labelled by [`WelcomeState::is_pinned`]):
+/// clicking it toggles that row's path in `state.pinned` through
+/// the same deferred mechanism (`pin` / `unpin` after the layout
+/// closure) and emits [`WelcomeAction::PinToggle`] as a
+/// notification for the app shell to persist; the rows render
+/// pinned-first in pin order via
+/// [`WelcomeState::ordered_recents`] (through
+/// [`WelcomeState::visible_ordered_recent_indices`], so selection
+/// and the row actions keep their full-list-index meaning), while
+/// a pinned path missing from the scan is skipped. When
 /// [`WelcomeState::recovery`] holds a [`RecoveryPrompt::Offer`], a
 /// banner ([`RECOVERY_BANNER_TEXT`], the autosave path, and
 /// Recover / Dismiss buttons) is rendered at the top of the panel:
@@ -1945,12 +2139,13 @@ pub fn show_welcome(ui: &mut egui::Ui, state: &mut WelcomeState) -> WelcomeActio
 /// layout closure, and Recover calls
 /// [`WelcomeState::accept_recovery`], stashing the returned path
 /// for [`WelcomeState::take_recovery_accept`] (the banner never
-/// loads a file itself; [`WelcomeAction`] is unchanged). The
+/// loads a file itself and does not go through [`WelcomeAction`]). The
 /// recent-projects header carries a search field bound to
 /// [`WelcomeState::recents_query`] (T875): only rows matching the
 /// query (see [`filter_recents`]) are rendered, iterated through
-/// [`WelcomeState::visible_recent_indices`] so selection and the
-/// row Open/Remove buttons keep acting on full-list indices, and a
+/// [`WelcomeState::visible_ordered_recent_indices`] (pinned-first
+/// order, full-list indices) so selection and the row
+/// Open/Remove/Pin buttons keep acting on full-list indices, and a
 /// non-empty list with no matches shows
 /// [`NO_MATCHING_RECENT_TEXT`] instead of the rows. Keyboard
 /// navigation (T989) runs alongside the mouse flags: while no
@@ -2005,6 +2200,7 @@ pub fn show_welcome_with_thumb_loader(
     let mut open_path: Option<PathBuf> = None;
     let mut refresh_requested = false;
     let mut remove_path: Option<PathBuf> = None;
+    let mut pin_toggle_path: Option<PathBuf> = None;
     let mut recovery_accept_requested = false;
     let mut recovery_dismiss_requested = false;
     let mut keyboard_nav_delta: i32 = 0;
@@ -2127,12 +2323,14 @@ pub fn show_welcome_with_thumb_loader(
         });
         ui.add_space(8.0);
 
-        // Render through full-list indices (see
-        // `WelcomeState::visible_recent_indices`), so `clicked_row`,
-        // the row Open/Remove buttons and the thumb-texture lookup
-        // (resolved over the full list above) all keep their
-        // original-index meaning under an active filter.
-        let visible_indices = state.visible_recent_indices();
+        // Render through full-list indices in pinned-first display
+        // order (see `WelcomeState::visible_ordered_recent_indices`,
+        // built on [`WelcomeState::ordered_recents`]), so
+        // `clicked_row`, the row Open/Remove/Pin buttons and the
+        // thumb-texture lookup (resolved over the full list above)
+        // all keep their original-index meaning under an active
+        // filter and a non-empty pin list.
+        let visible_indices = state.visible_ordered_recent_indices();
         if state.is_scan_pending() && state.recent.is_empty() {
             // First async scan still in flight (T1132): loading
             // placeholder, not the empty text. A pending refresh
@@ -2146,6 +2344,10 @@ pub fn show_welcome_with_thumb_loader(
             let selected_index = state.selected;
             for index in visible_indices {
                 let project = &state.recent[index];
+                // Read before the row closure (like `selected_index`
+                // above), so the nested closure only captures the
+                // `bool`, never `state` itself.
+                let project_is_pinned = state.is_pinned(&project.path);
                 ui.horizontal(|ui| {
                     let texture = thumb_textures
                         .get(index)
@@ -2170,6 +2372,20 @@ pub fn show_welcome_with_thumb_loader(
                     {
                         remove_path = Some(project.path.clone());
                     }
+                    // Pin/Unpin toggle (labelled from the current
+                    // pin state): deferred like Remove — the click
+                    // only records the path here; `pin` / `unpin`
+                    // (and the `PinToggle` action) are applied
+                    // after the layout closure.
+                    let pin_label = if project_is_pinned { "Unpin" } else { "Pin" };
+                    let pin_hover = if project_is_pinned {
+                        "Unpin from the top of the recent list"
+                    } else {
+                        "Pin to the top of the recent list"
+                    };
+                    if ui.button(pin_label).on_hover_text(pin_hover).clicked() {
+                        pin_toggle_path = Some(project.path.clone());
+                    }
                 });
             }
         }
@@ -2192,8 +2408,9 @@ pub fn show_welcome_with_thumb_loader(
     // Recovery banner (T842): dismiss clears the offer; accept
     // clears it through `accept_recovery` and stashes the returned
     // autosave path in the pending slot for the app shell to drain
-    // via `take_recovery_accept` (`WelcomeAction` is unchanged, so
-    // the returned action stays `None` for a Recover click).
+    // via `take_recovery_accept` (recovery does not go through
+    // `WelcomeAction`, so the returned action stays `None` for a
+    // Recover click).
     if recovery_dismiss_requested {
         state.dismiss_recovery();
     }
@@ -2210,6 +2427,24 @@ pub fn show_welcome_with_thumb_loader(
     // even when a refresh above rebuilt the list in the same frame.
     if let Some(path) = &remove_path {
         state.remove_recent_project(path);
+    }
+    // Pin/Unpin toggle (T1652), deferred exactly like removal
+    // above: path-based, so a refresh/remove in the same frame does
+    // not skew it. The state change happens here; the returned
+    // `PinToggle` is only the notification for the app shell to
+    // persist `state.pinned` (it never enters the editor). A toggle
+    // that changes nothing (pin at the cap) emits no action. An
+    // `OpenProject` resolved below (mouse Open / Enter) still takes
+    // precedence over this notification.
+    if let Some(path) = &pin_toggle_path {
+        let changed = if state.is_pinned(path) {
+            state.unpin(path)
+        } else {
+            state.pin(path)
+        };
+        if changed {
+            action = WelcomeAction::PinToggle(path.clone());
+        }
     }
     if let Some(index) = clicked_row {
         state.select(index);
@@ -2746,6 +2981,198 @@ mod tests {
         assert!(state.remove_recent_project(Path::new("b.oreel")));
         assert_eq!(state.selected, None);
         assert!(state.recent.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -- pinned recents (T1652) ----------------------------------------
+    //
+    // Pins are path-only ordering state on `WelcomeState`: `pin` /
+    // `unpin` / `is_pinned` use plain `Path` equality exactly as
+    // stored, `ordered_recents` puts pinned scan entries first in
+    // pin order (skipping pins missing from the scan), and the
+    // panel renders through `visible_ordered_recent_indices` so
+    // `selected` keeps indexing the full `recent` list.
+
+    #[test]
+    fn pin_unpin_dedupe_is_pinned_and_raw_path_equality() {
+        let dir = temp_fixture_dir("pin-state");
+        let mut state = WelcomeState::with_dir(&dir);
+        assert!(state.pinned.is_empty(), "constructors start unpinned");
+        state.recent = vec![
+            recent("a.oreel", Some(at(30))),
+            recent("b.oreel", Some(at(20))),
+            recent("c.oreel", Some(at(10))),
+        ];
+
+        assert!(!state.is_pinned(Path::new("a.oreel")));
+        assert!(state.pin(Path::new("a.oreel")));
+        assert!(state.is_pinned(Path::new("a.oreel")));
+        // Raw `Path` equality as stored: a differently-spelled
+        // equivalent does not match (no canonicalisation).
+        assert!(!state.is_pinned(Path::new("./a.oreel")));
+        // Dedupe: re-pinning a pinned path changes nothing.
+        assert!(!state.pin(Path::new("a.oreel")));
+        assert_eq!(state.pinned, vec![PathBuf::from("a.oreel")]);
+        // Empty paths never pin.
+        assert!(!state.pin(Path::new("")));
+        assert_eq!(state.pinned.len(), 1);
+
+        assert!(state.pin(Path::new("c.oreel")));
+        assert_eq!(
+            state.pinned,
+            vec![PathBuf::from("a.oreel"), PathBuf::from("c.oreel")],
+            "pin order is append order"
+        );
+
+        assert!(state.unpin(Path::new("a.oreel")));
+        assert!(!state.is_pinned(Path::new("a.oreel")));
+        assert!(!state.unpin(Path::new("a.oreel")), "second unpin is a miss");
+        assert!(!state.unpin(Path::new("nope.oreel")));
+        assert_eq!(state.pinned, vec![PathBuf::from("c.oreel")]);
+        // Pinning/unpinning never touches the scanned list.
+        assert_eq!(state.recent.len(), 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pin_at_cap_returns_false_and_leaves_pins_untouched() {
+        let dir = temp_fixture_dir("pin-cap");
+        let mut state = WelcomeState::with_dir(&dir);
+        assert_eq!(MAX_PINNED_RECENT_PROJECTS, 20);
+        for i in 0..MAX_PINNED_RECENT_PROJECTS {
+            let path = format!("p{i:02}.oreel");
+            assert!(state.pin(Path::new(&path)), "pin {path} under the cap");
+        }
+        assert_eq!(state.pinned.len(), MAX_PINNED_RECENT_PROJECTS);
+
+        // At the cap: a new pin is refused untouched (no eviction),
+        // while unpinning frees a slot that pin can then take.
+        assert!(!state.pin(Path::new("overflow.oreel")));
+        assert_eq!(state.pinned.len(), MAX_PINNED_RECENT_PROJECTS);
+        assert!(!state.is_pinned(Path::new("overflow.oreel")));
+        assert!(state.is_pinned(Path::new("p00.oreel")), "oldest pin kept");
+        assert!(state.unpin(Path::new("p00.oreel")));
+        assert!(state.pin(Path::new("overflow.oreel")));
+        assert_eq!(
+            state.pinned.last().map(|path| path.as_path()),
+            Some(Path::new("overflow.oreel"))
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ordered_recents_pinned_first_in_pin_order_and_missing_pinned_skipped() {
+        let dir = temp_fixture_dir("pin-ordered");
+        let mut state = WelcomeState::with_dir(&dir);
+        state.recent = vec![
+            recent("a.oreel", Some(at(30))),
+            recent("b.oreel", Some(at(20))),
+            recent("c.oreel", Some(at(10))),
+        ];
+        let names = |state: &WelcomeState| {
+            state
+                .ordered_recents()
+                .iter()
+                .map(|project| project.name.as_str())
+                .collect::<Vec<_>>()
+        };
+
+        // No pins: plain scan order, as `recent` itself.
+        assert_eq!(names(&state), ["a.oreel", "b.oreel", "c.oreel"]);
+        assert_eq!(state.ordered_recent_indices(), [0, 1, 2]);
+
+        // Pinned first, in pin order (c pinned before a), with the
+        // scan data (name/mtime) carried through.
+        assert!(state.pin(Path::new("c.oreel")));
+        assert!(state.pin(Path::new("a.oreel")));
+        assert_eq!(names(&state), ["c.oreel", "a.oreel", "b.oreel"]);
+        assert_eq!(state.ordered_recents()[0], recent("c.oreel", Some(at(10))));
+        // Display order expressed as full-list indices, and the
+        // scan-order views are unchanged.
+        assert_eq!(state.ordered_recent_indices(), [2, 0, 1]);
+        assert_eq!(state.visible_recent_indices(), [0, 1, 2]);
+        assert_eq!(state.visible_ordered_recent_indices(), [2, 0, 1]);
+
+        // A pinned path missing from the scan (deleted file) is
+        // skipped in the ordering but kept in `pinned`.
+        state.pinned.push(PathBuf::from("gone.oreel"));
+        assert!(state.is_pinned(Path::new("gone.oreel")));
+        assert_eq!(names(&state), ["c.oreel", "a.oreel", "b.oreel"]);
+
+        // Unpinning c restores a to the head; b keeps its scan slot.
+        assert!(state.unpin(Path::new("c.oreel")));
+        assert_eq!(names(&state), ["a.oreel", "b.oreel", "c.oreel"]);
+
+        // Filtering composes with the ordering: the visible
+        // ordered indices are full-list indices of the matches.
+        state.recents_query = "b.oreel".to_string();
+        assert_eq!(state.visible_ordered_recent_indices(), [1]);
+        state.recents_query = "no-such-project".to_string();
+        assert!(state.visible_ordered_recent_indices().is_empty());
+
+        // Ordering is a pure view: neither list changed.
+        assert_eq!(state.recent.len(), 3);
+        assert_eq!(
+            state.pinned,
+            vec![PathBuf::from("a.oreel"), PathBuf::from("gone.oreel")]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pin_toggle_action_stays_on_welcome_and_touches_no_project() {
+        let action = WelcomeAction::PinToggle(PathBuf::from("a.oreel"));
+        assert!(!action.is_none());
+        assert!(!action.enters_editor(), "a pin toggle stays on welcome");
+
+        let mut screen = AppScreen::Welcome;
+        assert!(!screen.apply_action(&action));
+        assert!(screen.is_welcome());
+
+        let mut project = Some(DefaultProjectState::new(NewProjectSpec::vertical()));
+        let before = project.clone();
+        let hook = apply_welcome_action(&mut screen, &mut project, action);
+        assert_eq!(hook, None);
+        assert!(screen.is_welcome());
+        assert_eq!(project, before, "PinToggle leaves the project slot alone");
+    }
+
+    #[test]
+    fn render_smoke_pinned_recents_render_without_clicks() {
+        let dir = temp_fixture_dir("pin-render");
+        let mut state = WelcomeState::with_dir(&dir);
+        // T1132: settle the async scan before hand-assigning (see
+        // the filter render smoke).
+        poll_until_scanned(&mut state);
+        state.recent = vec![
+            recent("a.oreel", Some(at(30))),
+            recent("b.oreel", Some(at(20))),
+            recent("c.oreel", Some(at(10))),
+        ];
+        assert!(state.pin(Path::new("c.oreel")));
+        state.selected = Some(0);
+        assert_eq!(state.visible_ordered_recent_indices(), [2, 0, 1]);
+
+        let ctx = egui::Context::default();
+        let mut action = WelcomeAction::NewProject(NewProjectSpec::VERTICAL);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            action = show_welcome_panel(ctx, &mut state);
+        });
+        // No clicks: nothing toggles, opens, or moves; the pinned
+        // ordering and the full-list selection survive the render.
+        assert_eq!(action, WelcomeAction::None);
+        assert_eq!(state.pinned, vec![PathBuf::from("c.oreel")]);
+        assert_eq!(state.recent.len(), 3);
+        assert_eq!(state.selected, Some(0));
+        assert_eq!(
+            state.selected_project().map(|project| project.name.as_str()),
+            Some("a.oreel"),
+            "selection still indexes the full scan list, not the display order"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
