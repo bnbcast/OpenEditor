@@ -2298,12 +2298,12 @@ mod tests {
         assert_eq!(sanitized, s, "in-range state is unchanged");
         assert_eq!(build_eq_filter(&sanitized), build_eq_filter(&s));
         assert_eq!(
-            ffmpeg_filter_chain(&[sanitized]).as_deref(),
+            ffmpeg_filter_chain(std::slice::from_ref(&sanitized)).as_deref(),
             Some("eq=brightness=0.25:contrast=1.2:saturation=0.7,gblur=sigma=4")
         );
         assert_eq!(
-            ffmpeg_filter_chain(&[sanitized]),
-            ffmpeg_filter_chain(&[s])
+            ffmpeg_filter_chain(std::slice::from_ref(&sanitized)),
+            ffmpeg_filter_chain(std::slice::from_ref(&s))
         );
     }
 

@@ -119,6 +119,16 @@
 //! counter field to stamp with a frame number (see that function's
 //! docs).
 //!
+//! Frame LUT (T1971): [`apply_lut_picker_to_frame`] clones raw RGBA
+//! and grades the clone through
+//! [`crate::color::apply_lut_with_intensity`] when the
+//! [`crate::color::LutPickerState`] is active
+//! ([`crate::color::LutPickerState::is_active`]);
+//! [`preview_frame_with_lut`] is the same over the retained frame
+//! from [`PreviewPane::frame_rgba`]. Both return `None` when the
+//! picker is inactive (and the latter also when no frame is
+//! retained).
+//!
 //! Colour scopes panel (T1738; MIGRATION 3.3.8 mount): [`paint_scopes`]
 //! (alias [`render_scopes_panel`]) builds the histogram, waveform, and
 //! vectorscope data from that retained frame via the landed builders in
@@ -2245,6 +2255,41 @@ pub fn preview_frame_label(pane: &PreviewPane) -> String {
         Some((_, width, height)) => format!("{width}x{height}"),
         None => "No frame".to_string(),
     }
+}
+
+/// Clone `rgba` graded by the LUT picker's loaded LUT (T1971):
+/// `Some(graded_clone)` when `state` is active
+/// ([`crate::color::LutPickerState::is_active`] — a LUT is loaded
+/// and its sanitized intensity is above `0.0`), and `None` when it
+/// is not. The input slice is never mutated; grading is delegated
+/// verbatim to [`crate::color::apply_lut_with_intensity`], so the
+/// sanitized-intensity blend, untouched alpha and untouched
+/// trailing incomplete pixel documented there apply unchanged.
+pub fn apply_lut_picker_to_frame(
+    rgba: &[u8],
+    state: &crate::color::LutPickerState,
+) -> Option<Vec<u8>> {
+    if !state.is_active() {
+        return None;
+    }
+    let mut cloned = rgba.to_vec();
+    crate::color::apply_lut_with_intensity(state, &mut cloned);
+    Some(cloned)
+}
+
+/// The pane's retained frame ([`PreviewPane::frame_rgba`]) graded by
+/// the LUT picker (T1971), via [`apply_lut_picker_to_frame`].
+/// Returns `None` when no frame is retained — and also when the
+/// picker is inactive; the two cases are deliberately
+/// indistinguishable in this `Option<Vec<u8>>` shape (callers that
+/// need to tell them apart can check `pane.frame_rgba().is_some()`
+/// and `state.is_active()` themselves).
+pub fn preview_frame_with_lut(
+    pane: &PreviewPane,
+    state: &crate::color::LutPickerState,
+) -> Option<Vec<u8>> {
+    let (rgba, _, _) = pane.frame_rgba()?;
+    apply_lut_picker_to_frame(rgba, state)
 }
 
 impl PreviewPane {
@@ -5871,6 +5916,157 @@ mod tests {
         queue_frame_message_with_rgba(&mut pane, 2, rgba_1x1.clone(), 1, 1);
         pane.poll(&ctx);
         assert_eq!(preview_frame_label(&pane), "1x1");
+    }
+
+    // --- frame LUT (T1971) -----------------------------------------------------
+
+    /// Pink-tint size-2 LUT mirrored from `crate::color`'s test-only
+    /// `lut3d_pink()` (not pub) through the pub
+    /// [`crate::color::Lut3d::new`] constructor: black and yellow
+    /// grade to the hand-computed bytes asserted below.
+    fn lut3d_pink() -> crate::color::Lut3d {
+        crate::color::Lut3d::new(
+            2,
+            vec![
+                32, 0, 32, // (0,0,0)
+                255, 0, 32, // (1,0,0)
+                32, 128, 32, // (0,1,0)
+                255, 128, 32, // (1,1,0)
+                32, 0, 255, // (0,0,1)
+                255, 0, 255, // (1,0,1)
+                32, 128, 255, // (0,1,1)
+                255, 128, 255, // (1,1,1)
+            ],
+        )
+        .expect("valid pink LUT")
+    }
+
+    #[test]
+    fn apply_lut_picker_to_frame_inactive_none_active_grades_clone() {
+        let source: Vec<u8> = vec![
+            0, 0, 0, 255, // black
+            255, 255, 0, 200, // yellow, alpha 200
+            10, 20, 30, // trailing incomplete pixel
+        ];
+
+        // Inactive: no LUT loaded (default), and LUT loaded at
+        // intensity 0.0 — both are `!is_active()`, so both are None.
+        let inactive = crate::color::LutPickerState::default();
+        assert!(!inactive.is_active(), "setup: default picker is inactive");
+        assert_eq!(apply_lut_picker_to_frame(&source, &inactive), None);
+        let zero = crate::color::LutPickerState {
+            lut: Some(lut3d_pink()),
+            intensity: 0.0,
+            ..crate::color::LutPickerState::default()
+        };
+        assert!(!zero.is_active(), "setup: intensity 0.0 is inactive");
+        assert_eq!(apply_lut_picker_to_frame(&source, &zero), None);
+
+        // Active at full strength: the pink expectations from
+        // `crate::color`'s `lut_picker_apply_intensity_*` test
+        // (alpha and the trailing incomplete pixel untouched).
+        let full_state = crate::color::LutPickerState {
+            lut: Some(lut3d_pink()),
+            intensity: 1.0,
+            ..crate::color::LutPickerState::default()
+        };
+        assert!(full_state.is_active(), "setup: loaded LUT at 1.0 is active");
+        assert_eq!(
+            apply_lut_picker_to_frame(&source, &full_state),
+            Some(vec![32, 0, 32, 255, 255, 128, 32, 200, 10, 20, 30])
+        );
+        // Half strength blends per channel: black -> (16, 0, 16);
+        // yellow green (255 + 128) / 2 = 191.5 -> 192.
+        let half_state = crate::color::LutPickerState {
+            lut: Some(lut3d_pink()),
+            intensity: 0.5,
+            ..crate::color::LutPickerState::default()
+        };
+        assert_eq!(
+            apply_lut_picker_to_frame(&source, &half_state),
+            Some(vec![16, 0, 16, 255, 255, 192, 16, 200, 10, 20, 30])
+        );
+        // An identity LUT at positive intensity is still active
+        // (`is_active` reports the selection), grading to the input.
+        let identity_state = crate::color::LutPickerState {
+            lut: Some(crate::color::Lut3d::identity(2)),
+            intensity: 1.0,
+            ..crate::color::LutPickerState::default()
+        };
+        assert_eq!(
+            apply_lut_picker_to_frame(&source, &identity_state),
+            Some(source.clone())
+        );
+        // Active over an empty slice grades the (empty) clone.
+        assert_eq!(
+            apply_lut_picker_to_frame(&[], &full_state),
+            Some(Vec::<u8>::new())
+        );
+        assert_eq!(
+            source,
+            vec![0, 0, 0, 255, 255, 255, 0, 200, 10, 20, 30],
+            "input slice is never mutated (grading happens on the clone)"
+        );
+    }
+
+    #[test]
+    fn preview_frame_with_lut_none_without_frame_or_inactive_grades_retained() {
+        let ctx = Context::default();
+        let mut pane = PreviewPane::default();
+        let active = crate::color::LutPickerState {
+            lut: Some(lut3d_pink()),
+            intensity: 1.0,
+            ..crate::color::LutPickerState::default()
+        };
+        let inactive = crate::color::LutPickerState::default();
+
+        // No retained frame: None whether or not the picker is
+        // active (the documented ambiguity).
+        assert_eq!(pane.frame_rgba(), None, "setup: nothing retained");
+        assert_eq!(preview_frame_with_lut(&pane, &active), None);
+        assert_eq!(preview_frame_with_lut(&pane, &inactive), None);
+
+        // Retain a tiny 2x1 frame through the applied-grab seam
+        // the T1917 test above uses.
+        let rgba: Vec<u8> = vec![0, 0, 0, 255, 255, 255, 0, 200];
+        queue_frame_message_with_rgba(&mut pane, 1, rgba.clone(), 2, 1);
+        pane.poll(&ctx);
+        assert_eq!(
+            pane.frame_rgba(),
+            Some((rgba.as_slice(), 2, 1)),
+            "setup: tiny frame retained"
+        );
+
+        // Inactive pickers (default, and loaded at intensity 0.0)
+        // grade nothing even with a frame retained.
+        assert_eq!(preview_frame_with_lut(&pane, &inactive), None);
+        let zero = crate::color::LutPickerState {
+            lut: Some(lut3d_pink()),
+            intensity: 0.0,
+            ..crate::color::LutPickerState::default()
+        };
+        assert_eq!(preview_frame_with_lut(&pane, &zero), None);
+
+        // Active: the retained frame graded on a clone — full
+        // strength pink, then the half-strength blend — while the
+        // retained original stays byte-identical.
+        assert_eq!(
+            preview_frame_with_lut(&pane, &active),
+            Some(vec![32, 0, 32, 255, 255, 128, 32, 200])
+        );
+        let half = crate::color::LutPickerState {
+            intensity: 0.5,
+            ..active
+        };
+        assert_eq!(
+            preview_frame_with_lut(&pane, &half),
+            Some(vec![16, 0, 16, 255, 255, 192, 16, 200])
+        );
+        assert_eq!(
+            pane.frame_rgba(),
+            Some((rgba.as_slice(), 2, 1)),
+            "retained frame is cloned, not graded in place"
+        );
     }
 
     // --- retained frame RGBA (T1653) -----------------------------------------

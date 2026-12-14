@@ -1084,6 +1084,8 @@ pub struct Rgb {
     pub r: f64,
     pub g: f64,
     pub b: f64,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
 }
 
 /// `SpeedKeyframe` from `types/timeline.ts`.
@@ -2025,13 +2027,15 @@ pub struct StickerClip {
 }
 
 /// `ViewBox` from `graphics/types.ts`.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ViewBox {
     pub min_x: f64,
     pub min_y: f64,
     pub width: f64,
     pub height: f64,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
 }
 
 /// `{width, height}` authored size from `ShapeClip.extent`.
@@ -2889,14 +2893,14 @@ mod tests {
         // Audit R7: absent `fontWeight` must become the legal
         // `FontWeight` `"bold"` (`text/types.ts:282`), never `null`.
         let style: TextStyle = serde_json::from_str(
-            r#"{"fontFamily":"Inter","fontSize":48,"fontStyle":"normal","color":"#ffffff","textAlign":"center","verticalAlign":"middle","lineHeight":1.2,"letterSpacing":0}"#,
+            r##"{"fontFamily":"Inter","fontSize":48,"fontStyle":"normal","color":"#ffffff","textAlign":"center","verticalAlign":"middle","lineHeight":1.2,"letterSpacing":0}"##,
         )
         .expect("text style without fontWeight must parse");
         assert_eq!(style.font_weight, Value::String("bold".to_string()));
 
         // A present numeric weight is preserved verbatim.
         let weighted: TextStyle = serde_json::from_str(
-            r#"{"fontFamily":"Inter","fontSize":48,"fontWeight":700,"fontStyle":"normal","color":"#ffffff","textAlign":"center","verticalAlign":"middle","lineHeight":1.2,"letterSpacing":0}"#,
+            r##"{"fontFamily":"Inter","fontSize":48,"fontWeight":700,"fontStyle":"normal","color":"#ffffff","textAlign":"center","verticalAlign":"middle","lineHeight":1.2,"letterSpacing":0}"##,
         )
         .expect("text style with numeric fontWeight must parse");
         assert_eq!(weighted.font_weight, serde_json::json!(700));
@@ -2946,5 +2950,63 @@ mod tests {
         let reparsed: Project =
             serde_json::from_str(&json).expect("re-parse serialized project");
         assert_eq!(reparsed, project);
+    }
+
+    #[test]
+    fn rgb_unknown_key_round_trips() {
+        // `Rgb` is a leaf struct: unknown keys must land in `extra`
+        // rather than being dropped on re-serialize.
+        let rgb: Rgb = serde_json::from_str(r#"{"r":0.1,"g":0.2,"b":0.3,"futureAlpha":0.5}"#)
+            .expect("rgb with unknown key must parse");
+        assert_eq!(rgb.extra.get("futureAlpha"), Some(&serde_json::json!(0.5)));
+
+        let json = serde_json::to_string(&rgb).expect("serialize rgb");
+        assert!(json.contains("futureAlpha"), "serialized Rgb dropped unknown key: {json}");
+        let reparsed: Rgb = serde_json::from_str(&json).expect("re-parse rgb");
+        assert_eq!(reparsed, rgb);
+
+        // Known-only input (existing fixtures) still parses with an
+        // empty `extra` and re-serializes without extra keys.
+        let plain: Rgb =
+            serde_json::from_str(r#"{"r":1,"g":0,"b":0}"#).expect("plain rgb must parse");
+        assert!(plain.extra.is_empty());
+        assert_eq!(
+            serde_json::to_value(&plain).expect("plain rgb to value"),
+            serde_json::json!({"r": 1.0, "g": 0.0, "b": 0.0})
+        );
+    }
+
+    #[test]
+    fn view_box_unknown_key_round_trips() {
+        // `ViewBox` is a leaf struct: unknown keys must land in
+        // `extra` rather than being dropped on re-serialize.
+        let view_box: ViewBox = serde_json::from_str(
+            r#"{"minX":0,"minY":0,"width":100,"height":50,"futureViewField":{"x":1}}"#,
+        )
+        .expect("view box with unknown key must parse");
+        assert_eq!(
+            view_box.extra.get("futureViewField"),
+            Some(&serde_json::json!({"x": 1}))
+        );
+
+        let json = serde_json::to_string(&view_box).expect("serialize view box");
+        assert!(
+            json.contains("futureViewField"),
+            "serialized ViewBox dropped unknown key: {json}"
+        );
+        let reparsed: ViewBox = serde_json::from_str(&json).expect("re-parse view box");
+        assert_eq!(reparsed, view_box);
+
+        // Known-only input (existing fixtures) still parses with an
+        // empty `extra` and re-serializes without extra keys.
+        let plain: ViewBox = serde_json::from_str(
+            r#"{"minX":0,"minY":0,"width":100,"height":50}"#,
+        )
+        .expect("plain view box must parse");
+        assert!(plain.extra.is_empty());
+        assert_eq!(
+            serde_json::to_value(&plain).expect("plain view box to value"),
+            serde_json::json!({"minX": 0.0, "minY": 0.0, "width": 100.0, "height": 50.0})
+        );
     }
 }

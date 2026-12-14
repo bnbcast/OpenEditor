@@ -3845,8 +3845,8 @@ mod tests {
             recent("c.oreel", Some(at(20))),
             recent("d.oreel", Some(at(10))),
         ];
-        let names = |state: &WelcomeState| -> Vec<&str> {
-            state.recent.iter().map(|p| p.name.as_str()).collect()
+        let names = |state: &WelcomeState| -> Vec<String> {
+            state.recent.iter().map(|p| p.name.clone()).collect()
         };
 
         // Down, moved row selected: the selection follows it to `to`.
@@ -3999,8 +3999,8 @@ mod tests {
         assert!(state.pin(Path::new("c.oreel")));
         assert!(state.pin(Path::new("a.oreel")));
         let before_pinned = state.pinned.clone();
-        let names = |state: &WelcomeState| -> Vec<&str> {
-            state.recent.iter().map(|p| p.name.as_str()).collect()
+        let names = |state: &WelcomeState| -> Vec<String> {
+            state.recent.iter().map(|p| p.name.clone()).collect()
         };
 
         // Unknown path: `false`, state untouched.
@@ -4039,8 +4039,8 @@ mod tests {
         );
         // Display order is still pinned-first in pin order, then
         // the (new) scan order of the unpinned rows.
-        let ordered_names: Vec<&str> = state
-            .ordered_recents()
+        let ordered = state.ordered_recents();
+        let ordered_names: Vec<&str> = ordered
             .iter()
             .map(|p| p.name.as_str())
             .collect();

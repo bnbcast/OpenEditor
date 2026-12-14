@@ -1308,6 +1308,36 @@ struct ProgrammeRenderPending {
     edited_since_spawn: bool,
 }
 
+/// Pure coach-tour index advance (T1968): `Next` moves to the next
+/// mark, `Finish`/`Dismiss` end the tour, and `None` (no click this
+/// frame) leaves the index unchanged. A missing or out-of-range
+/// index (`active >= total`) yields `None`, as does `Next` on the
+/// last mark. Kept `Ui`-free so the tour state machine is
+/// table-testable without ticking a full headless `update()`.
+pub(crate) fn coach_action_advance(
+    active: Option<usize>,
+    total: usize,
+    action: crate::onboarding::CoachOverlayAction,
+) -> Option<usize> {
+    let active = active?;
+    if active >= total {
+        return None;
+    }
+    match action {
+        crate::onboarding::CoachOverlayAction::None => Some(active),
+        crate::onboarding::CoachOverlayAction::Next => {
+            let next = active + 1;
+            if next < total {
+                Some(next)
+            } else {
+                None
+            }
+        }
+        crate::onboarding::CoachOverlayAction::Finish
+        | crate::onboarding::CoachOverlayAction::Dismiss => None,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // App state
 // ---------------------------------------------------------------------------
@@ -1328,6 +1358,12 @@ pub struct NativeEditorApp {
     /// [`model::ProjectFile`].
     pub project_file: Option<model::ProjectFile>,
     pub preview: PreviewPane,
+    /// Colour scopes panel state (T1968 mount of T1738): which of
+    /// the histogram / waveform / vectorscope paints in
+    /// `central_preview_ui`, fed by the checkbox row there and shut
+    /// by default (`ScopesPanelState::default()` is all-off, so a
+    /// blank app allocates no scopes layout).
+    pub scopes_state: crate::preview::ScopesPanelState,
     pub timeline: timeline::TimelineState,
     /// Mirror clips painted by `timeline::timeline_ui`.
     pub timeline_clips: Vec<timeline::TimelineClip>,
@@ -1346,6 +1382,16 @@ pub struct NativeEditorApp {
     /// per frame, and cleared locally when the flow reaches `Done`
     /// so the normal welcome panel shows same-session.
     show_onboarding: bool,
+    /// Active coach-mark tour index (T1968 mount of T1746): index
+    /// into the per-frame `unseen_coach_marks(..., Welcome)`
+    /// snapshot rendered by `coach_overlay_ui`; `None` when no tour
+    /// is showing. The single source of tour position (no separate
+    /// index/dismissed mirrors to keep in sync).
+    pub active_coach: Option<usize>,
+    /// One-shot tour trigger latch (T1968): set the first frame the
+    /// onboarding flow is observed complete, so the tour starts at
+    /// most once per app session however it ends (finish/dismiss).
+    pub coach_started: bool,
     pub i18n: i18n::I18n,
     /// Timeline index of the selected clip (`timeline.selected` mirrors it).
     pub selected_clip: Option<usize>,
@@ -1686,6 +1732,7 @@ impl NativeEditorApp {
             project: None,
             project_file: None,
             preview: PreviewPane::default(),
+            scopes_state: crate::preview::ScopesPanelState::default(),
             timeline: timeline::TimelineState::default(),
             timeline_clips: Vec::new(),
             clip_media: Vec::new(),
@@ -1694,6 +1741,8 @@ impl NativeEditorApp {
             media_pool: media_pool::MediaPool::new(),
             settings,
             show_onboarding,
+            active_coach: None,
+            coach_started: false,
             i18n,
             selected_clip: None,
             inspector_props: None,
@@ -5401,6 +5450,58 @@ impl NativeEditorApp {
         }
     }
 
+    /// First-run coach-mark tour (T1968 mount of the T1680 data
+    /// layer + T1746 overlay): starts once per app session when the
+    /// onboarding flow is complete (`coach_started` latch, so a
+    /// finish/dismiss is never re-triggered same-session), then
+    /// renders one unseen `Welcome`-step mark at a time from
+    /// `update()` after the welcome/editor dispatch. `Next` only
+    /// advances the index via [`coach_action_advance`] — recording
+    /// seen on `Next` would shrink the recomputed unseen list under
+    /// the index — while `Finish`/`Dismiss` record the current mark
+    /// seen ([`crate::onboarding::OnboardingState::mark_seen`]) and
+    /// end the tour. The anchor is `None` (centred per T1746)
+    /// because panel rects are untracked app-side; resolving
+    /// `CoachMark::target` labels to anchor rects is a documented
+    /// follow-up limitation.
+    fn coach_overlay_ui(&mut self, ctx: &egui::Context) {
+        if !self.coach_started && self.settings.onboarding_state.is_complete() {
+            self.coach_started = true;
+            if self.active_coach.is_none()
+                && crate::onboarding::next_unseen_coach_mark(
+                    &self.settings.onboarding_state,
+                    crate::onboarding::OnboardingStep::Welcome,
+                )
+                .is_some()
+            {
+                self.active_coach = Some(0);
+            }
+        }
+        let Some(active) = self.active_coach else {
+            return;
+        };
+        let marks = crate::onboarding::unseen_coach_marks(
+            &self.settings.onboarding_state,
+            crate::onboarding::OnboardingStep::Welcome,
+        );
+        if active >= marks.len() {
+            self.active_coach = None;
+            return;
+        }
+        let mark_id = marks[active].id;
+        let total = marks.len();
+        let action =
+            crate::onboarding::show_coach_mark(ctx, marks[active], None, (active + 1, total));
+        if matches!(
+            action,
+            crate::onboarding::CoachOverlayAction::Finish
+                | crate::onboarding::CoachOverlayAction::Dismiss
+        ) {
+            self.settings.onboarding_state.mark_seen(mark_id);
+        }
+        self.active_coach = coach_action_advance(Some(active), total, action);
+    }
+
     fn handle_welcome_action(&mut self, action: welcome::WelcomeAction) {
         // T1652/T1694: the welcome render already toggled
         // `welcome.pinned` for a PinToggle (it is notification-only,
@@ -7943,7 +8044,27 @@ impl NativeEditorApp {
             } else {
                 64.0
             };
-            let preview_h = (avail.y - reserve).max(60.0);
+            // T1968 scopes mount: reserve for the toggle row painted
+            // below the pane plus, when an enabled scope will
+            // actually paint (a retained frame exists to feed it),
+            // each enabled scope's label (~20pt incl. spacing) and
+            // graph height — so enabling scopes shrinks the picture
+            // instead of pushing the waveform strip / status line
+            // out of the panel. All-off reserves only the toggle row;
+            // the scopes themselves paint (and allocate) nothing.
+            let mut scopes_reserve = 28.0;
+            if self.preview.frame_rgba().is_some() {
+                if self.scopes_state.show_histogram {
+                    scopes_reserve += 20.0 + crate::color::HISTOGRAM_HEIGHT;
+                }
+                if self.scopes_state.show_waveform {
+                    scopes_reserve += 20.0 + crate::preview::SCOPES_WAVEFORM_HEIGHT;
+                }
+                if self.scopes_state.show_vectorscope {
+                    scopes_reserve += 20.0 + crate::color::VECTORSCOPE_HEIGHT;
+                }
+            }
+            let preview_h = (avail.y - reserve - scopes_reserve).max(60.0);
             // Rect the pane's `vertical` inherits (its first widget is the
             // picture), captured before `preview.ui` runs: PreviewPane has
             // no picture-rect accessor (`ui` returns `()`), so the overlay
@@ -7954,6 +8075,28 @@ impl NativeEditorApp {
                 preview_pane_rect = ui.available_rect_before_wrap();
                 self.preview.ui(ui);
             });
+
+            // Colour scopes (T1968 mount of T1738): a small toggle
+            // row above the scopes paint — checkbox labels are the
+            // exact strings `preview::paint_scopes` labels its
+            // scopes with — then, when any scope is enabled and the
+            // pane retains a frame, the scopes themselves. The
+            // retained frame is borrowed immutably from the pane
+            // while `ui` and `self.scopes_state` are borrowed
+            // separately (disjoint fields, sequential): no conflict.
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.scopes_state.show_histogram, "Histogram");
+                ui.checkbox(&mut self.scopes_state.show_waveform, "Waveform");
+                ui.checkbox(&mut self.scopes_state.show_vectorscope, "Vectorscope");
+            });
+            if self.scopes_state.show_histogram
+                || self.scopes_state.show_waveform
+                || self.scopes_state.show_vectorscope
+            {
+                if let Some((rgba, width, height)) = self.preview.frame_rgba() {
+                    crate::preview::paint_scopes(ui, rgba, width, height, &self.scopes_state);
+                }
+            }
 
             if !self.waveform_peaks.is_empty() {
                 let progress = if self.transport.duration_sec > 0.0 {
@@ -8134,6 +8277,10 @@ impl eframe::App for NativeEditorApp {
                 self.editor_ui(ctx);
             }
         }
+
+        // T1968: coach-mark tour overlay, after the welcome/editor
+        // dispatch above (it self-gates on onboarding completion).
+        self.coach_overlay_ui(ctx);
 
         // T709: export window + per-frame job polling on both screens
         // (the File menu is shown on both; polling also runs while
@@ -11832,5 +11979,141 @@ mod tests {
         app.project_lock = None;
         assert!(!lock_path.exists(), "dropping the guard releases the lock");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blank_scopes_and_coach_fields_start_idle() {
+        // T1968: `blank()` (the sole constructor) seeds the scopes
+        // panel all-off and the coach tour idle/not-started.
+        let app = NativeEditorApp::blank(settings::Settings::default());
+        assert_eq!(
+            app.scopes_state,
+            crate::preview::ScopesPanelState::default()
+        );
+        assert!(!app.scopes_state.show_histogram);
+        assert!(!app.scopes_state.show_waveform);
+        assert!(!app.scopes_state.show_vectorscope);
+        assert_eq!(app.active_coach, None);
+        assert!(!app.coach_started);
+    }
+
+    #[test]
+    fn scopes_toggles_flip_and_central_preview_renders() {
+        // T1968: direct field sets and the `ScopesPanelState`
+        // pure flips drive the mount; a headless central-preview
+        // frame (the shortcuts-help render-smoke pattern) renders
+        // the toggle row without clicks changing the flags. No
+        // retained frame can be installed from app tests (the
+        // retain path is private to `preview.rs`), so the paint
+        // gate takes its `None` branch here; pixel painting itself
+        // is covered by `preview.rs`'s own `paint_scopes` tests.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.scopes_state.show_histogram = true;
+        app.scopes_state.toggle_waveform();
+        app.scopes_state.toggle_vectorscope();
+        assert!(app.scopes_state.show_histogram);
+        assert!(app.scopes_state.show_waveform);
+        assert!(app.scopes_state.show_vectorscope);
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.central_preview_ui(ctx),
+        );
+        assert!(app.scopes_state.show_histogram, "no click, no change");
+        assert!(app.scopes_state.show_waveform, "no click, no change");
+        assert!(app.scopes_state.show_vectorscope, "no click, no change");
+    }
+
+    #[test]
+    fn coach_action_advance_table() {
+        // T1968 pure tour state machine: Next mid-tour advances, Next
+        // on the last mark ends the tour, Finish/Dismiss always end
+        // it, None (no click) is unchanged, and any out-of-range or
+        // missing index collapses to None.
+        use crate::onboarding::CoachOverlayAction as A;
+        assert_eq!(coach_action_advance(Some(0), 3, A::Next), Some(1));
+        assert_eq!(coach_action_advance(Some(1), 3, A::Next), Some(2));
+        assert_eq!(coach_action_advance(Some(2), 3, A::Next), None);
+        assert_eq!(coach_action_advance(Some(0), 3, A::Finish), None);
+        assert_eq!(coach_action_advance(Some(2), 3, A::Finish), None);
+        assert_eq!(coach_action_advance(Some(0), 3, A::Dismiss), None);
+        assert_eq!(coach_action_advance(Some(1), 3, A::Dismiss), None);
+        assert_eq!(coach_action_advance(Some(0), 3, A::None), Some(0));
+        assert_eq!(coach_action_advance(Some(1), 3, A::None), Some(1));
+        assert_eq!(coach_action_advance(Some(3), 3, A::Next), None);
+        assert_eq!(coach_action_advance(Some(5), 3, A::None), None);
+        assert_eq!(coach_action_advance(Some(0), 0, A::Next), None);
+        assert_eq!(coach_action_advance(None, 3, A::Next), None);
+        assert_eq!(coach_action_advance(None, 3, A::None), None);
+    }
+
+    #[test]
+    fn coach_tour_starts_once_after_onboarding_complete() {
+        // T1968 trigger: a fixture whose onboarding flow is already
+        // Done starts the tour on the first `coach_overlay_ui`
+        // frame (the one-shot latch fires there, not in `blank()`),
+        // and a click-free second frame leaves mark 0 showing and
+        // nothing recorded seen. A full `update()` tick is avoided
+        // headlessly; the overlay mount point in `update()` is a
+        // direct call after the screen dispatch.
+        let mut settings = settings::Settings::default();
+        settings.onboarding_state.skip();
+        assert!(settings.onboarding_state.is_complete());
+        let mut app = NativeEditorApp::blank(settings);
+        assert_eq!(app.active_coach, None);
+        assert!(!app.coach_started, "trigger is deferred to update");
+        let frame = |app: &mut NativeEditorApp| {
+            let ctx = egui::Context::default();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 600.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| app.coach_overlay_ui(ctx),
+            );
+        };
+        frame(&mut app);
+        assert!(app.coach_started);
+        assert_eq!(app.active_coach, Some(0));
+        assert!(!app.settings.onboarding_state.has_seen("media_pool_intro"));
+        frame(&mut app);
+        assert!(app.coach_started, "latch stays set");
+        assert_eq!(app.active_coach, Some(0), "no click: tour holds at mark 0");
+    }
+
+    #[test]
+    fn coach_tour_idle_when_welcome_marks_all_seen() {
+        // T1968: onboarding complete but every Welcome mark already
+        // seen -> the latch fires and no tour starts.
+        let mut settings = settings::Settings::default();
+        settings.onboarding_state.skip();
+        for mark in
+            crate::onboarding::coach_marks_for_step(crate::onboarding::OnboardingStep::Welcome)
+        {
+            settings.onboarding_state.mark_seen(mark.id);
+        }
+        let mut app = NativeEditorApp::blank(settings);
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.coach_overlay_ui(ctx),
+        );
+        assert!(app.coach_started);
+        assert_eq!(app.active_coach, None);
     }
 }

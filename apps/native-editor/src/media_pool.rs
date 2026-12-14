@@ -60,7 +60,13 @@
 //! through the probe channel ([`ProbeResult::probe`]), then mapped
 //! onto the item by [`apply_media_probe`] (duration, dimensions,
 //! stream flags, pixel/sample aspect ratio, frame rate, video codec,
-//! colour tags, and loudness when the probe carries it). editor-core
+//! colour tags, and loudness when the probe carries it). On a
+//! successful background probe the worker also measures loudness
+//! onto that probe before sending it (see [`attach_loudness`],
+//! T1970: a duration-scaled `measure_loudnorm_timed` pass on the
+//! resolved ffmpeg program, plain semantics -- a loudness failure
+//! leaves `loudness` as `None` and never fails the probe).
+//! editor-core
 //! owns the JSON spawn runner (T1448) and both parsers; spawning the
 //! stderr-leg program stays here
 //! ([`probe_with_program`] / [`probe_with_program_timed`]), and the
@@ -68,8 +74,10 @@
 //! ([`parse_duration_secs`]) remains as the fallback when the
 //! stderr parser yields no duration. The synchronous blocking
 //! helpers ([`probe_with_program`], [`probe_blocking`]) remain
-//! stderr-only and unbounded; only the background thread is
-//! ffprobe-JSON-first.
+//! stderr-only and unbounded (no loudness leg); only the
+//! background thread is ffprobe-JSON-first and loudness-measuring
+//! (its loudness pass is bounded by the duration-scaled budget in
+//! [`attach_loudness`]).
 //! Both production background legs are bounded: the ffprobe JSON
 //! leg by [`FFPROBE_TIMEOUT`] (the timed runner kills the child on
 //! expiry; its timeout error classifies as `NoSignal` -- the
@@ -476,12 +484,15 @@ pub struct MediaItem {
     /// Measured integrated loudness (`MediaProbe::loudness`, T1695;
     /// `LoudnormStats` is `Copy`, so the `Option` copies on apply).
     /// `None` until a probe that actually measured loudness is
-    /// applied: the import probe legs (ffprobe-JSON and stderr
-    /// parsers) never measure it, and `probe_with_loudness` is not
-    /// called by the import spawn path, so this stays `None` at
-    /// import until the app shell measures loudness (via
-    /// `editor_core::probe::probe_with_loudness`) and re-applies that
-    /// probe. Overwritten (including with `None`) on every
+    /// applied. The background import probe now measures it on the
+    /// probe worker after a successful probe (see
+    /// [`attach_loudness`], T1970: plain semantics -- a loudness
+    /// failure such as no audio stream, a missing ffmpeg, or a
+    /// measure timeout leaves it `None` while the rest of the
+    /// probe still applies); the parsers themselves never measure
+    /// it, and the app shell may still measure loudness itself
+    /// (via `editor_core::probe::probe_with_loudness`) and re-apply
+    /// such a probe. Overwritten (including with `None`) on every
     /// [`apply_media_probe`], exactly like the other carried fields.
     pub loudness: Option<LoudnormStats>,
     pub thumb: Option<egui::TextureHandle>,
@@ -1241,11 +1252,13 @@ fn sanitized_dimension(dimension: Option<u64>) -> Option<u32> {
 /// `Option<String>`s are cloned, the `f64`s and the `Copy`
 /// `LoudnormStats` are copied). Non-probe fields (`path`, `name`,
 /// `kind`, `tags`, `peaks`, `thumb`, `proxy_path`) are untouched.
-/// `loudness` is carried through only: `probe_with_loudness` is not
-/// called by the import probe path, so import probes carry `None`
-/// here until the app shell measures loudness and re-applies such a
-/// probe (this fn deliberately does not change the probe spawn
-/// path). Applying a probe is a successful probe, so it also clears any
+/// `loudness` is carried through verbatim: this fn does not
+/// measure it, but the background import probe attaches a measured
+/// value to successful probes before sending them (see
+/// [`attach_loudness`], T1970), so an applied import probe may
+/// carry `Some(..)`; a probe from a parser-only or blocking path
+/// carries `None`, and the app shell may still measure loudness
+/// itself and re-apply such a probe. Applying a probe is a successful probe, so it also clears any
 /// earlier [`MediaItem::probe_error`]. Pure and never panics.
 pub fn apply_media_probe(item: &mut MediaItem, probe: &MediaProbe) {
     item.probe_error = None;
@@ -1817,6 +1830,10 @@ fn probe_ffprobe_json_real(ffprobe: &Path, path: &Path) -> Result<MediaProbe, St
 /// `probe_with_program_timed_production`); tests inject fakes, which replace
 /// the real attempt wholesale -- including its `is_file` gate -- so
 /// ordering/gating/fallback are pinned without a host ffprobe.
+/// This fn itself does not measure loudness (injected fakes
+/// therefore never spawn ffmpeg for it); [`spawn_probe_thread`]
+/// attaches loudness to a successful probe afterwards (see
+/// [`attach_loudness`], T1970).
 ///
 /// Returns `(probe, error)`: `error` is `None` iff `probe` is
 /// `Some`. On total failure the error text is exactly today's: the
@@ -1937,6 +1954,138 @@ struct ProbeEnvelope {
     result: ProbeResult,
 }
 
+/// Measure loudness onto an already-parsed probe (T1970 carry-
+/// through of T1964's `MediaProbe::loudness` / [`MediaItem::loudness`]
+/// field): run editor-core's timed loudnorm pass
+/// (`editor_core::audio_probe::measure_loudnorm_timed`) on
+/// `program`/`path` and store the result in `probe.loudness`.
+///
+/// This crate keeps the probe it already spawned and parsed (the
+/// ffprobe-JSON leg / its own timed stderr leg via
+/// [`probe_one_with`]) rather than calling
+/// `editor_core::probe::probe_with_loudness`, which would spawn a
+/// second `ffmpeg -i` and replace this probe with its own re-parse;
+/// only the loudnorm pass is added here, mirroring that runner's
+/// plain (non-strict) variant.
+///
+/// Budget: computed only after the probe has parsed, from
+/// `probe.duration` (unknown before probing), exactly as
+/// editor-core's `probe_with_loudness_inner` does -- those
+/// `editor_core::ffmpeg` helpers/constants are `pub`, so the
+/// mirror is verbatim: `effective_timeout(scaled_timeout(
+/// LOUDNORM_BASE_TIMEOUT, LOUDNORM_PER_MEDIA_MINUTE, probe.duration,
+/// LOUDNORM_TIMEOUT_CAP), runner_timeout_override())` (30 s +
+/// 6 s/media-minute clamped to the 1800 s cap; a `None` /
+/// non-finite / `<= 0` duration yields the cap; the
+/// `OPENREEL_RUNNER_TIMEOUT_SECS` override replaces the computed
+/// budget when set).
+///
+/// Plain semantics (deliberate, as in `probe_with_loudness`): any
+/// loudnorm failure -- `program` failing the runner's `exists()`
+/// pre-check (a missing program, or a bare `"ffmpeg"` that only
+/// `PATH` could find; callers pass a resolved path, see
+/// [`loudness_ffmpeg_program`]), a non-UTF-8 `path`, a spawn
+/// failure, a timeout at the scaled budget, a nonzero exit, or no
+/// parseable summary (e.g. media with no audio stream) -- leaves
+/// `probe.loudness` untouched (`None` for a fresh parser probe)
+/// and never fails or discards the probe, so an import probe
+/// cannot fail on the loudness leg. Never panics. Blocking; call
+/// only from the probe worker thread ([`spawn_probe_thread`]) --
+/// the synchronous blocking helpers deliberately keep no loudness
+/// leg.
+pub(crate) fn attach_loudness(probe: &mut MediaProbe, program: &Path, path: &Path) {
+    let timeout = editor_core::ffmpeg::effective_timeout(
+        editor_core::ffmpeg::scaled_timeout(
+            editor_core::ffmpeg::LOUDNORM_BASE_TIMEOUT,
+            editor_core::ffmpeg::LOUDNORM_PER_MEDIA_MINUTE,
+            probe.duration,
+            editor_core::ffmpeg::LOUDNORM_TIMEOUT_CAP,
+        ),
+        editor_core::ffmpeg::runner_timeout_override(),
+    );
+    if let Ok(stats) =
+        editor_core::audio_probe::measure_loudnorm_timed(program, path, timeout)
+    {
+        probe.loudness = Some(stats);
+    }
+}
+
+/// The ffmpeg sibling of an ffprobe path, mirroring
+/// `editor_core::probe::sibling_ffprobe_path` reciprocally: the
+/// file name is replaced with `ffmpeg` plus the input's last
+/// extension verbatim (`foo/ffprobe.EXE` yields `foo/ffmpeg.EXE`,
+/// `foo/ffprobe.tar.gz` yields `foo/ffmpeg.gz`), else the platform
+/// executable suffix (`.exe` on Windows, nothing elsewhere, so
+/// `foo/ffprobe` yields `foo/ffmpeg.exe` on Windows and
+/// `foo/ffmpeg` elsewhere). Pure path arithmetic; no existence
+/// check (the caller gates on `is_file`).
+fn sibling_ffmpeg_path(ffprobe: &Path) -> PathBuf {
+    let mut file_name = OsString::from("ffmpeg");
+    match ffprobe.extension() {
+        Some(extension) => {
+            file_name.push(".");
+            file_name.push(extension);
+        }
+        None if cfg!(windows) => file_name.push(".exe"),
+        None => {}
+    }
+    ffprobe.with_file_name(&file_name)
+}
+
+/// Resolve the ffmpeg program to measure loudness with for one
+/// background probe over `programs` (the [`duration_probe_programs`]
+/// list), or `None` when no ffmpeg can be resolved (the caller
+/// then skips the loudness leg and the probe keeps
+/// `loudness: None`):
+///
+/// - Scanning `programs` in order: an ffmpeg-stem program
+///   (ASCII-case-insensitive, so `FFMPEG.EXE` counts) that is an
+///   existing file wins directly; an ffprobe-stem program with a
+///   non-empty directory component nominates its sibling ffmpeg
+///   ([`sibling_ffmpeg_path`]) when that sibling is a file (the
+///   usual pairing behind a successful ffprobe-JSON probe). Bare
+///   names nominate nothing in this scan -- a bare `"ffprobe"`
+///   would resolve its sibling relative to the current directory
+///   rather than via `PATH` (the same parent rule as
+///   [`ffprobe_candidate_for_program`]), and a bare `"ffmpeg"` is
+///   not an existing file relative to the current directory --
+///   so both fall through to the resolver below. Any other stem
+///   nominates nothing.
+/// - Fallback: `editor_core::audio_probe::resolve_ffmpeg_program(None)`
+///   -- the ffmpeg env chain (`OPENREEL_FFMPEG`,
+///   `OPENREEL_FFMPEG_PATH`, `OPENEDITOR_FFMPEG_PATH`, held to the
+///   existing-file rule), then a `PATH` search for `ffmpeg`.
+///   Configured-but-missing env values are an `Err` inside the
+///   resolver (no fall-through), mapped here to `None`.
+///
+/// Pure path arithmetic plus filesystem/resolver existence checks;
+/// never panics.
+fn loudness_ffmpeg_program(programs: &[String]) -> Option<PathBuf> {
+    for program in programs {
+        let program_path = Path::new(program);
+        let stem = match program_path.file_stem().and_then(|stem| stem.to_str()) {
+            Some(stem) => stem,
+            None => continue,
+        };
+        if stem.eq_ignore_ascii_case("ffmpeg") && program_path.is_file() {
+            return Some(program_path.to_path_buf());
+        }
+        if stem.eq_ignore_ascii_case("ffprobe") {
+            let has_parent = match program_path.parent() {
+                Some(parent) => !parent.as_os_str().is_empty(),
+                None => false,
+            };
+            if has_parent {
+                let sibling = sibling_ffmpeg_path(program_path);
+                if sibling.is_file() {
+                    return Some(sibling);
+                }
+            }
+        }
+    }
+    editor_core::audio_probe::resolve_ffmpeg_program(None).ok()
+}
+
 /// Spawn a named background thread that probes `programs` in order for
 /// `id`/`path` and reports exactly one [`ProbeResult`] on `tx`. The
 /// worker is `probe_one_with` over the production runners: per
@@ -1948,7 +2097,15 @@ struct ProbeEnvelope {
 /// via `probe_with_program_timed_production` -- see the module
 /// doc), falling
 /// through to the existing stderr leg with the same program on any
-/// JSON-leg failure. On failure the result carries a reason in
+/// JSON-leg failure. On success (T1970) the worker then attaches
+/// loudness to the probe before sending it: the ffmpeg program is
+/// resolved by [`loudness_ffmpeg_program`] from the same
+/// `programs` list and [`attach_loudness`] runs the plain
+/// duration-scaled `measure_loudnorm_timed` pass on it -- a
+/// loudness failure (or no resolvable ffmpeg) leaves
+/// `loudness: None` and the probe is still reported as success;
+/// the envelope is simply delayed by that one bounded pass.
+/// On failure the result carries a reason in
 /// [`ProbeResult::error`] instead of a bare `probe: None`: a program
 /// that ran but produced no usable data (`"no probe data from
 /// {program}"`) is reported in preference to a spawn failure
@@ -1965,9 +2122,10 @@ struct ProbeEnvelope {
 /// disconnected channel is simply dropped, as before). Every report
 /// is wrapped in a [`ProbeEnvelope`] tagged with `generation` (the
 /// pool generation captured at request time), so the poll can drop
-/// it if the generation has since advanced; both probe legs run
-/// inside this one worker before the single send, so exactly one
-/// envelope is reported per item.
+/// it if the generation has since advanced; both probe legs (and,
+/// on success, the loudness attach) run inside this one worker
+/// before the single send, so exactly one envelope is reported
+/// per item.
 fn spawn_probe_thread(
     tx: Sender<ProbeEnvelope>,
     generation: GenerationToken,
@@ -1980,12 +2138,23 @@ fn spawn_probe_thread(
     let spawned = std::thread::Builder::new()
         .name("media-pool-probe".to_string())
         .spawn(move || {
-            let (probe, error) = probe_one_with(
+            let (mut probe, error) = probe_one_with(
                 &programs,
                 &thread_path,
                 probe_ffprobe_json_real,
                 probe_with_program_timed_production,
             );
+            // T1970 loudness leg (plain semantics, see
+            // `attach_loudness`): measure onto the successful probe
+            // here, at the spawn site, before the envelope is sent,
+            // so `apply_media_probe` carries the value through
+            // (T1964). No resolvable ffmpeg, or any measure failure,
+            // leaves `loudness` as `None` and the success intact.
+            if let Some(probe) = probe.as_mut() {
+                if let Some(program) = loudness_ffmpeg_program(&programs) {
+                    attach_loudness(probe, &program, &thread_path);
+                }
+            }
             let _ = thread_tx.send(ProbeEnvelope {
                 generation,
                 result: ProbeResult {
@@ -5484,6 +5653,76 @@ mod tests {
         assert!(
             error.starts_with("could not run /nonexistent-tool-dir/ffmpeg.exe"),
             "today's stderr text must survive the JSON leg: {error}"
+        );
+    }
+
+    #[test]
+    fn attach_loudness_missing_program_keeps_none_and_probe_intact() {
+        // T1970 error path only (a real measure needs a host
+        // ffmpeg and is untestable headless): a missing program
+        // fails the timed runner's `exists()` pre-check before any
+        // spawn, so a fresh probe keeps `loudness: None`, is
+        // otherwise untouched, and no panic escapes -- the plain
+        // semantics that keep a loudness failure from failing the
+        // import probe. Carrying a measured value onto the item
+        // stays pinned by
+        // `apply_media_probe_carries_par_fps_codec_hdr_and_loudness`
+        // (T1964).
+        let missing = Path::new("/nonexistent-tool-dir/ffmpeg.exe");
+        let mut probe = MediaProbe {
+            duration: Some(12.5),
+            has_video: true,
+            has_audio: true,
+            ..Default::default()
+        };
+        attach_loudness(&mut probe, missing, Path::new("/media/clip.mp4"));
+        assert_eq!(probe.loudness, None);
+        assert_eq!(probe.duration, Some(12.5));
+        assert!(probe.has_video);
+        assert!(probe.has_audio);
+    }
+
+    #[test]
+    fn attach_loudness_failed_measure_preserves_existing_loudness() {
+        // Same missing-program error path, pinned for a probe that
+        // already carries a measurement: the failed attach leaves
+        // it untouched rather than clearing it (fresh parser
+        // probes carry `None`, so they simply stay `None`).
+        let loudness = LoudnormStats {
+            input_i: -23.5,
+            input_tp: -1.2,
+            input_lra: 7.0,
+            input_thresh: -34.0,
+            target_offset: 0.4,
+        };
+        let mut probe = MediaProbe {
+            loudness: Some(loudness),
+            ..Default::default()
+        };
+        attach_loudness(
+            &mut probe,
+            Path::new("/nonexistent-tool-dir/ffmpeg.exe"),
+            Path::new("/media/clip.mp4"),
+        );
+        assert_eq!(probe.loudness, Some(loudness));
+    }
+
+    #[test]
+    fn sibling_ffmpeg_path_preserves_extension() {
+        // Pure path arithmetic (mirrors `sibling_ffprobe_path`):
+        // the input's last extension is kept verbatim, whatever
+        // the stem was.
+        assert_eq!(
+            sibling_ffmpeg_path(Path::new("foo/ffprobe.exe")),
+            PathBuf::from("foo/ffmpeg.exe")
+        );
+        assert_eq!(
+            sibling_ffmpeg_path(Path::new("foo/ffprobe.EXE")),
+            PathBuf::from("foo/ffmpeg.EXE")
+        );
+        assert_eq!(
+            sibling_ffmpeg_path(Path::new("foo/ffprobe.tar.gz")),
+            PathBuf::from("foo/ffmpeg.gz")
         );
     }
 

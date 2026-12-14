@@ -4806,8 +4806,8 @@ mod tests {
         let kf = |id: &str, time: f64| {
             model_keyframe(id, time, "position.x", serde_json::json!(0.0), "linear")
         };
-        let id_at = |keyframes: &[model::Keyframe], query: f64| {
-            keyframe_at_time(keyframes, query).map(|keyframe| keyframe.id.as_str())
+        let id_at = |keyframes: &[model::Keyframe], query: f64| -> Option<String> {
+            keyframe_at_time(keyframes, query).map(|keyframe| keyframe.id.clone())
         };
         assert_eq!(KEYFRAME_TIME_EPSILON_SEC, 1e-9);
 
@@ -4896,8 +4896,8 @@ mod tests {
         let kf = |id: &str, time: f64| {
             model_keyframe(id, time, "position.x", serde_json::json!(0.0), "linear")
         };
-        let id_at = |keyframes: &[model::Keyframe], query: f64| {
-            keyframe_at_time(keyframes, query).map(|keyframe| keyframe.id.as_str())
+        let id_at = |keyframes: &[model::Keyframe], query: f64| -> Option<String> {
+            keyframe_at_time(keyframes, query).map(|keyframe| keyframe.id.clone())
         };
         let keyframes = vec![kf("a", 0.0), kf("b", 5.0)];
         for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, -1e-12] {
@@ -4964,7 +4964,7 @@ mod tests {
 
         sort_model_keyframes_by_time(&mut keyframes);
 
-        let ids: Vec<&str> = keyframes.iter().map(|keyframe| keyframe.id.as_str()).collect();
+        let ids: Vec<String> = keyframes.iter().map(|keyframe| keyframe.id.clone()).collect();
         assert_eq!(
             ids,
             vec![
@@ -4990,8 +4990,8 @@ mod tests {
 
         // Idempotent: a second sort of the sorted vec changes nothing.
         sort_model_keyframes_by_time(&mut keyframes);
-        let ids_again: Vec<&str> =
-            keyframes.iter().map(|keyframe| keyframe.id.as_str()).collect();
+        let ids_again: Vec<String> =
+            keyframes.iter().map(|keyframe| keyframe.id.clone()).collect();
         assert_eq!(ids_again, ids);
     }
 
