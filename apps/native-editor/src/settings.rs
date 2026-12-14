@@ -2314,28 +2314,58 @@ fn show_settings_window(
             ))
             .on_hover_text(translate("Chosen in the Voiceover panel"));
 
-            // Audio output (T1755): display-only, mirroring the
-            // voiceover device label above — the playback device is
-            // chosen in the preview/audio panel, not edited here;
-            // `None` means the system default output (see the field
-            // docs). The second label is the read-only enumerated
-            // summary (`audio_preview::output_device_summary` over
-            // `enumerate_output_devices`): enumeration runs per frame
-            // while this window is open — a settings-window-only cost
-            // (it never panics; no host/devices yields
-            // "No output devices") — and mutates nothing.
-            ui.label(format!(
-                "{}: {}",
-                translate("Audio output device"),
-                match settings.audio_output_device.as_deref() {
-                    Some(device) => device.to_string(),
-                    None => translate("System default"),
-                }
-            ))
-            .on_hover_text(translate("Chosen in the preview/audio panel"));
-            ui.label(crate::audio_preview::output_device_summary(
-                &crate::audio_preview::enumerate_output_devices(),
-            ));
+            // Audio output (T1755 display row; T2303 MIGRATION
+            // 3.9.5 picker): combo over
+            // `audio_preview::enumerate_output_devices()` plus the
+            // `None` system-default entry, mirroring the channels
+            // combo below. The draft is a local copy pushed back
+            // through `set_audio_output_device` only on change
+            // (setter trims blank -> `None`), so a no-input frame
+            // leaves the stored value untouched — including a
+            // remembered device that is currently unplugged (not
+            // enumerated): it still shows as the current selection
+            // and is kept verbatim until the user picks another.
+            // Persisting needs no work here: the window's
+            // snapshot-compare reports the mutation as changed and
+            // the app saves (the `render_settings_window` contract);
+            // the app threads the stored device into every
+            // preview-audio load (`audio_device_for_settings`), so
+            // the choice applies from the next load. Enumeration
+            // runs once per frame while this tab is open — a
+            // settings-window-only cost shared with the summary
+            // label below (it never panics; no host/devices yields
+            // an empty list and "No output devices").
+            let output_devices = crate::audio_preview::enumerate_output_devices();
+            let selected_device = match settings.audio_output_device.as_deref() {
+                None => translate("System default"),
+                Some(device) => device.to_string(),
+            };
+            let mut device_draft = settings.audio_output_device.clone();
+            egui::ComboBox::from_label(translate("Audio output device"))
+                .selected_text(selected_device)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        &mut device_draft,
+                        None,
+                        translate("System default"),
+                    );
+                    for device in &output_devices {
+                        let label = if device.is_default {
+                            format!("{} ({})", device.name, translate("System default"))
+                        } else {
+                            device.name.clone()
+                        };
+                        ui.selectable_value(
+                            &mut device_draft,
+                            Some(device.name.clone()),
+                            label,
+                        );
+                    }
+                });
+            if device_draft != settings.audio_output_device {
+                settings.set_audio_output_device(device_draft);
+            }
+            ui.label(crate::audio_preview::output_device_summary(&output_devices));
 
             // Default audio channels (T1755): combo over
             // AUDIO_CHANNEL_PRESETS plus the `None` system-default
@@ -4212,7 +4242,7 @@ mod tests {
         );
         assert_eq!(settings.export_format, "mov");
         // T1755 rows render without input: the interval DragValue,
-        // the output-device labels (incl. the enumerated summary)
+        // the output-device picker combo + enumerated summary
         // and the channels combo leave their fields untouched.
         assert_eq!(settings.autosave_interval_sec, 600);
         assert_eq!(
@@ -4387,6 +4417,43 @@ mod tests {
         reset_settings_current_tab(&ctx);
         assert_eq!(settings_current_tab(&ctx), 0);
         assert_eq!(settings_current_tab_title(&ctx), "General");
+    }
+
+    #[test]
+    #[ignore = "needs audio device: manual only (cpal output enumeration crashes device-less CI runners; see TEST-CRASH-HUNT); manual run: cargo test -p openreel-native-editor -- --ignored settings_window_smoke_audio_tab_picker_preserves_stored_device"]
+    fn settings_window_smoke_audio_tab_picker_preserves_stored_device() {
+        // T2303 (MIGRATION 3.9.5): the Audio-tab output-device
+        // picker renders over `enumerate_output_devices()` and a
+        // no-input frame must leave settings untouched — in
+        // particular a remembered device name that enumeration does
+        // not currently offer (unplugged) is kept verbatim (the
+        // draft only reaches `set_audio_output_device` on an actual
+        // pick), so `changed == false` and the app does not save.
+        // Quarantined like the other enumeration-reaching smokes:
+        // cpal enumeration crashes device-less CI runners.
+        let ctx = egui::Context::default();
+        set_settings_current_tab(&ctx, 1);
+        assert_eq!(SETTINGS_TABS[settings_current_tab(&ctx)], "Audio");
+        let mut settings = Settings {
+            audio_output_device: Some("USB Headphones".to_string()),
+            ..Settings::default()
+        };
+        let before = settings.clone();
+        let mut open = true;
+        let mut changed = false;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            changed = render_settings_window(ctx, &mut settings, &mut open, |key: &str| {
+                key.to_owned()
+            });
+        });
+        assert!(open, "rendering without a close click keeps window open");
+        assert!(!changed, "no input events must not change settings");
+        assert_eq!(settings, before);
+        assert_eq!(
+            settings.audio_output_device.as_deref(),
+            Some("USB Headphones")
+        );
+        assert_eq!(settings_current_tab(&ctx), 1);
     }
 
     #[test]
