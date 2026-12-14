@@ -422,7 +422,7 @@ type LiveSessions = Arc<Mutex<HashMap<String, Arc<LiveSession>>>>;
 /// Long-lived live-insert helper sessions, keyed by session id.
 #[derive(Default)]
 pub struct PlughostLiveState {
-    pub sessions: LiveSessions,
+    sessions: LiveSessions,
 }
 
 impl LiveSession {
@@ -1135,6 +1135,7 @@ fn remove_session(sessions: &LiveSessions, session: &Arc<LiveSession>) {
 /// Opens one live-insert session in a fresh `serve` helper (see module docs).
 /// `invoke('plughost_live_open', { sessionId, pluginPath?, pluginId?, ... })`.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // flat IPC payload plus injected AppHandle/State; forwards 1:1 to open_blocking (already allowed)
 pub async fn plughost_live_open(
     app: tauri::AppHandle,
     sessions: tauri::State<'_, PlughostLiveState>,

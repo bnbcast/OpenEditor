@@ -41,7 +41,7 @@
 //!                }
 //!                api.prevent_close(); // async guard cannot run inside this sync closure
 //!                if let Some(webview) = window.app_handle().get_webview_window(&label) {
-//!                    let _ = tauri::async_runtime::spawn(async move {
+//!                    let _detached = tauri::async_runtime::spawn(async move {
 //!                        commands::window::handle_close_requested(webview).await;
 //!                    });
 //!                }
@@ -72,7 +72,7 @@
 //!            match app_handle.get_webview_window("main") {
 //!                Some(main) if !commands::window::is_force_close("main") => {
 //!                    api.prevent_exit();
-//!                    let _ = tauri::async_runtime::spawn(async move {
+//!                    let _detached = tauri::async_runtime::spawn(async move {
 //!                        commands::window::handle_close_requested(main).await;
 //!                    });
 //!                }
@@ -448,7 +448,11 @@ pub fn install_close_guard(app: &AppHandle) {
                 }
                 api.prevent_close();
                 let target = listener_window.clone();
-                let _ = tauri::async_runtime::spawn(async move {
+                // Detached by design: this sync listener cannot await the
+                // guard (renderer query + dialog), and dropping the
+                // JoinHandle detaches rather than cancels the task. The
+                // guard returns () and handles/logs its own failures.
+                let _detached = tauri::async_runtime::spawn(async move {
                     handle_close_requested(target).await;
                 });
             }

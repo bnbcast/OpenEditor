@@ -879,8 +879,16 @@ fn resolve_redirect(base: &str, location: &str) -> String {
     ) + location
 }
 
-/// Returns `(code, reason, headers, body)`; headers are lower-cased names.
-fn http_get_once(url: &str) -> Result<(u16, String, Vec<(String, String)>, Vec<u8>), String> {
+/// One-shot HTTP response; headers are lower-cased names.
+struct HttpResponse {
+    code: u16,
+    reason: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+/// Returns an `HttpResponse`; headers are lower-cased names.
+fn http_get_once(url: &str) -> Result<HttpResponse, String> {
     let parsed = parse_http_url(url)?;
     let mut stream = TcpStream::connect((parsed.host.as_str(), parsed.port))
         .map_err(|e| format!("Could not download model ({e})"))?;
@@ -936,7 +944,12 @@ fn http_get_once(url: &str) -> Result<(u16, String, Vec<(String, String)>, Vec<u
         name == "transfer-encoding" && value.to_ascii_lowercase().contains("chunked")
     });
     let body = if chunked { dechunk(body) } else { body.to_vec() };
-    Ok((code, reason, headers, body))
+    Ok(HttpResponse {
+        code,
+        reason,
+        headers,
+        body,
+    })
 }
 
 fn download_model(url: &str) -> Result<Vec<u8>, String> {
@@ -945,7 +958,12 @@ fn download_model(url: &str) -> Result<Vec<u8>, String> {
         if has_scheme_ci(&current, "https://") {
             return Err(https_download_unsupported());
         }
-        let (code, reason, headers, body) = http_get_once(&current)?;
+        let HttpResponse {
+            code,
+            reason,
+            headers,
+            body,
+        } = http_get_once(&current)?;
         if [301, 302, 303, 307, 308].contains(&code) {
             if let Some((_, location)) = headers.iter().find(|(name, _)| name == "location") {
                 current = resolve_redirect(&current, location);

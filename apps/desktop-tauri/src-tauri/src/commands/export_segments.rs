@@ -1238,6 +1238,7 @@ fn clear_joining(state: &ExportSegmentsState, session_id: &str) {
 /// workers }` payload; a bare `{ settings }` (draft contract) works
 /// too, deriving the plan from settings fields.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // flat shim payload plus injected AppHandle/State; grouping would break invoke keys
 pub async fn export_segments_start(
     app: AppHandle,
     state: State<'_, ExportSegmentsState>,
@@ -1559,10 +1560,17 @@ pub async fn export_segments_audio_chunk(
     let wav_path = session.audio_wav_path.clone();
     if session.audio_writer.is_none() {
         session.audio_writer = Some(
+            // truncate(true) matches Electron's unconditional "w+" on the
+            // first chunk (segment-export.ts): the writer opens once per
+            // session in its fresh session dir, and later chunks (incl. the
+            // offset-0 header rewrite at close) are positioned writes
+            // through this same handle -- so truncation can only discard a
+            // stale pre-existing file, never this session's earlier chunks.
             std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
                 .create(true)
+                .truncate(true)
                 .open(&wav_path)
                 .map_err(|e| format!("failed to open audio WAV {}: {e}", wav_path.display()))?,
         );
@@ -1968,12 +1976,14 @@ fn join_chapters_metadata(start: &Value, format: Option<&str>) -> Option<String>
             return None;
         }
     }
-    let text = json_string(start, "chaptersMetadata")?;
+    // Raw text, not `json_string` (which trims): Electron validates the
+    // string as-is and writes it verbatim, trailing newline included.
+    let text = start.get("chaptersMetadata")?.as_str()?;
     // Electron `isChaptersMetadata`: <= 256 KiB, starts with ";FFMETADATA1\n".
     if text.len() > 262_144 || !text.starts_with(";FFMETADATA1\n") {
         return None;
     }
-    Some(text)
+    Some(text.to_string())
 }
 
 struct JoinSnapshot {

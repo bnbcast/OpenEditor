@@ -361,7 +361,7 @@ fn default_job_kind() -> String {
 #[serde(tag = "type")]
 enum ProxyQueueEvent {
     #[serde(rename = "update")]
-    Update { job: ProxyJob },
+    Update { job: Box<ProxyJob> },
     #[serde(rename = "removed")]
     Removed {
         id: String,
@@ -1869,7 +1869,7 @@ struct ProxyJobInput {
 }
 
 enum PendingEvent {
-    Update(ProxyJob),
+    Update(Box<ProxyJob>),
     Removed(String, String),
 }
 
@@ -1924,7 +1924,12 @@ fn drive(app: &AppHandle, starts: Vec<StartJob>) {
 }
 
 fn emit_update(app: &AppHandle, job: &ProxyJob) {
-    let _ = app.emit(PROXY_EVENT_BRIDGE, ProxyQueueEvent::Update { job: job.clone() });
+    let _ = app.emit(
+        PROXY_EVENT_BRIDGE,
+        ProxyQueueEvent::Update {
+            job: Box::new(job.clone()),
+        },
+    );
     let _ = app.emit(
         &format!("ingest://{}/{}/progress", job.kind, job.id),
         IngestProgressEvent {
@@ -2023,7 +2028,7 @@ fn enqueue_inputs(app: &AppHandle, inputs: &[ProxyJobInput], force: bool) -> Vec
                 } else {
                     state.jobs.push(job.clone());
                 }
-                events.push(PendingEvent::Update(job.clone()));
+                events.push(PendingEvent::Update(Box::new(job.clone())));
                 out.push(job);
             }
         }
@@ -2731,7 +2736,7 @@ pub fn ingest_proxy_retry_failed(app: AppHandle, project_id: String) -> Result<V
             job.error = None;
             job.finished_at = None;
             retried.push(job.clone());
-            events.push(PendingEvent::Update(job.clone()));
+            events.push(PendingEvent::Update(Box::new(job.clone())));
         }
         persist_locked(&state, &app);
         pump_locked(&mut state)
@@ -3550,5 +3555,47 @@ mod tests {
         assert_eq!(names_of(&state), vec!["Clip1.MOV", "Clip1_proxy.mp4"]);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn proxy_queue_event_update_box_serialises_like_plain_job() {
+        let job = ProxyJob {
+            id: "job-1".to_string(),
+            kind: "proxy".to_string(),
+            project_key: "proj-1".to_string(),
+            media_id: "media-1".to_string(),
+            name: None,
+            src_path: "/src/a.mov".to_string(),
+            out_dir: "/out".to_string(),
+            file_name: "a.mov".to_string(),
+            profile: ProxyProfile {
+                codec: "h264".to_string(),
+                size: "half".to_string(),
+                custom_width: None,
+                audio: None,
+                burn_in: None,
+                destination: None,
+            },
+            preview_twin: false,
+            copy: None,
+            status: "queued".to_string(),
+            progress: 0.0,
+            error: None,
+            result: None,
+            copy_result: None,
+            attempts: 0,
+            enqueued_at: None,
+            finished_at: None,
+            generation: 0,
+        };
+        let boxed = ProxyQueueEvent::Update {
+            job: Box::new(job.clone()),
+        };
+        let value = serde_json::to_value(&boxed).unwrap();
+        let expected = serde_json::json!({
+            "type": "update",
+            "job": serde_json::to_value(&job).unwrap(),
+        });
+        assert_eq!(value, expected);
     }
 }

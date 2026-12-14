@@ -12,6 +12,7 @@ describe("VoiceOverMeter", () => {
     half.unmount();
     const idle = render(<VoiceOverMeter level={0.9} active={false} />);
     expect(segments(idle.container).filter(lit)).toHaveLength(0);
+    idle.unmount();
   });
 
   it("turns the top segments red as the level clips, and exposes the level to assistive tech", () => {

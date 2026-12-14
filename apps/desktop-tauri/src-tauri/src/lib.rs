@@ -83,7 +83,11 @@ pub fn run() {
                 }
                 api.prevent_close();
                 if let Some(webview) = window.app_handle().get_webview_window(&label) {
-                    let _ = tauri::async_runtime::spawn(async move {
+                    // Detached by design: this sync callback cannot await
+                    // the guard (renderer query + dialog), and dropping the
+                    // JoinHandle detaches rather than cancels the task. The
+                    // guard returns () and handles/logs its own failures.
+                    let _detached = tauri::async_runtime::spawn(async move {
                         commands::window::handle_close_requested(webview).await;
                     });
                 }
@@ -429,7 +433,11 @@ pub fn run() {
             match app_handle.get_webview_window("main") {
                 Some(main) if !commands::window::is_force_close("main") => {
                     api.prevent_exit();
-                    let _ = tauri::async_runtime::spawn(async move {
+                    // Detached by design: this sync callback cannot await
+                    // the guard (renderer query + dialog), and dropping the
+                    // JoinHandle detaches rather than cancels the task. The
+                    // guard returns () and handles/logs its own failures.
+                    let _detached = tauri::async_runtime::spawn(async move {
                         commands::window::handle_close_requested(main).await;
                     });
                 }

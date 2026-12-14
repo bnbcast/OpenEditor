@@ -397,18 +397,20 @@ fn unregister_job(job_id: &str) {
     lock_children().remove(job_id);
 }
 
+type JobChildren = HashMap<String, Arc<Mutex<Option<Child>>>>;
+
 /// Running ffmpeg children, keyed by job id: one `Mutex<Option<Child>>`
 /// slot per job (the `ingest.rs` `JobControl` pattern, kept separate from
 /// the cancel-flag map so copy mode needs no child). The ffmpeg poll loop
 /// registers its `Child` here and brief-locks it only for `try_wait`;
 /// `project_cancel` brief-locks the same slot to `kill()` it, so neither
 /// side ever waits on the child while holding the lock.
-fn job_children() -> &'static Mutex<HashMap<String, Arc<Mutex<Option<Child>>>>> {
-    static CHILDREN: OnceLock<Mutex<HashMap<String, Arc<Mutex<Option<Child>>>>>> = OnceLock::new();
+fn job_children() -> &'static Mutex<JobChildren> {
+    static CHILDREN: OnceLock<Mutex<JobChildren>> = OnceLock::new();
     CHILDREN.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn lock_children() -> std::sync::MutexGuard<'static, HashMap<String, Arc<Mutex<Option<Child>>>>> {
+fn lock_children() -> std::sync::MutexGuard<'static, JobChildren> {
     job_children().lock().unwrap_or_else(|err| err.into_inner())
 }
 

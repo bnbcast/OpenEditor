@@ -606,6 +606,7 @@ fn missing_key_result(service: CloudService) -> Value {
 /// Transport/validation failures are `Err(String)`; upstream HTTP error
 /// statuses are returned as results, never errors (fetch semantics).
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // flat IPC payload: dual nested/flattened shapes (see doc above); grouping would break invoke keys
 pub async fn cloud_fetch(
     app: tauri::AppHandle,
     service: String,

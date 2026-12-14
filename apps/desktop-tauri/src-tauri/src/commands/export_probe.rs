@@ -116,6 +116,7 @@
 
 use serde::Serialize;
 use serde_json::Value;
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::env;
 use std::fs::{File, OpenOptions};
@@ -666,10 +667,20 @@ pub async fn export_probe_gop_types(
     start_time: f64,
     frames: f64,
 ) -> Result<Option<GopTypesProbe>, String> {
+    // partial_cmp makes the incomparable case explicit: NaN yields None, so
+    // both checks fail and this returns Ok(None) -- preserving Electron's
+    // `!(frames > 0) || !(startTime >= 0)` null cases (probe-source.ts),
+    // where NaN also resolves null. +inf passes the frames check but is
+    // rejected by the is_finite checks, as before.
+    let frames_ok = matches!(frames.partial_cmp(&0.0), Some(Ordering::Greater));
+    let start_ok = matches!(
+        start_time.partial_cmp(&0.0),
+        Some(Ordering::Greater | Ordering::Equal)
+    );
     if !is_local_source_path(&path)
-        || !(frames > 0.0)
+        || !frames_ok
         || !frames.is_finite()
-        || !(start_time >= 0.0)
+        || !start_ok
         || !start_time.is_finite()
     {
         return Ok(None);
@@ -1520,10 +1531,17 @@ pub async fn export_write_audio_chunk(
     }
     if job.writer.is_none() {
         job.writer = Some(
+            // truncate(false) is Electron's "r+" (falling back to "w+" only
+            // on ENOENT): this handle is kept across positioned chunks and
+            // rewrites the WAV header at offset 0 at close, and a chunk must
+            // patch -- not erase -- a file pre-written by
+            // export_write_audio_wav. Append would break the positioned
+            // seeks, so writes stay seek+write on a non-append handle.
             OpenOptions::new()
                 .read(true)
                 .write(true)
                 .create(true)
+                .truncate(false)
                 .open(&job.path)
                 .map_err(|e| format!("failed to open audio WAV {}: {e}", job.path.display()))?,
         );
@@ -1709,6 +1727,7 @@ pub fn export_prepare_audio_copy(
 /// carries. The optional fields are accepted (and ignored) so the
 /// command signature matches the shim's spread run object.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // flat IPC payload mirrors the shim's spread run object; grouping would break invoke keys (deferred stub)
 pub fn export_copy_run(
     job_id: String,
     source_path: Option<String>,

@@ -1373,18 +1373,33 @@ fn remember_last_frame(path: &str, last: u64) {
     }
 }
 
-/// argv for Electron `buildDecodeArgs`, one-shot variant (`-frames:v 1`).
-fn build_decode_args(
-    src_path: &str,
+/// Parameters of [`build_decode_args`], grouped so the adjacent `u64`s
+/// (`width`/`height`) and scalar tail cannot be swapped positionally.
+struct DecodeSpec<'a> {
+    src_path: &'a str,
     start_frame: u64,
     frame_rate: f64,
     width: u64,
     height: u64,
     rotation: i64,
-    quality: &str,
+    quality: &'a str,
     bit_depth: u32,
-    matrix: &str,
-) -> Vec<String> {
+    matrix: &'a str,
+}
+
+/// argv for Electron `buildDecodeArgs`, one-shot variant (`-frames:v 1`).
+fn build_decode_args(spec: &DecodeSpec<'_>) -> Vec<String> {
+    let &DecodeSpec {
+        src_path,
+        start_frame,
+        frame_rate,
+        width,
+        height,
+        rotation,
+        quality,
+        bit_depth,
+        matrix,
+    } = spec;
     let mut args: Vec<String> = [
         "-hide_banner", "-loglevel", "error", "-nostdin", "-noautorotate",
     ]
@@ -1471,18 +1486,30 @@ fn cache_put(state: &mut NativeDecodeState, key: String, frame: NativeFrameOut) 
     }
 }
 
-/// One one-shot decode spawn at `index`; `Some(rgba)` iff a full frame came
-/// back. Counts as a started stream + (on success) a decoded frame.
-fn decode_one_frame(
-    ffmpeg: &Path,
-    src_path: &str,
-    source: &SourceInfo,
+/// Parameters of [`decode_one_frame`] other than `ffmpeg`; built once per
+/// `media_native_frame` call and only `index` mutated between attempts.
+struct OneFrameRequest<'a> {
+    src_path: &'a str,
+    source: &'a SourceInfo,
     index: u64,
     width: u64,
     height: u64,
-    quality: &str,
+    quality: &'a str,
     bit_depth: u32,
-) -> Option<Vec<u8>> {
+}
+
+/// One one-shot decode spawn at `req.index`; `Some(rgba)` iff a full frame
+/// came back. Counts as a started stream + (on success) a decoded frame.
+fn decode_one_frame(ffmpeg: &Path, req: &OneFrameRequest<'_>) -> Option<Vec<u8>> {
+    let &OneFrameRequest {
+        src_path,
+        source,
+        index,
+        width,
+        height,
+        quality,
+        bit_depth,
+    } = req;
     let frame_bytes = (width * height * 4 * u64::from(bit_depth / 8)) as usize;
     if frame_bytes == 0 {
         return None;
@@ -1490,17 +1517,17 @@ fn decode_one_frame(
     if let Ok(mut state) = native_decode_state().lock() {
         state.streams_started += 1;
     }
-    let args = build_decode_args(
+    let args = build_decode_args(&DecodeSpec {
         src_path,
-        index,
-        source.probe.frame_rate,
+        start_frame: index,
+        frame_rate: source.probe.frame_rate,
         width,
         height,
-        source.rotation,
+        rotation: source.rotation,
         quality,
         bit_depth,
-        &source.matrix,
-    );
+        matrix: &source.matrix,
+    });
     let output = run_ffmpeg(ffmpeg, &args).ok()?;
     if output.stdout.len() < frame_bytes {
         return None;
@@ -1601,9 +1628,16 @@ pub async fn media_native_frame(
 
         let ffmpeg = resolve_ffmpeg(&app);
         let frame_rate = probe.frame_rate;
-        let first = decode_one_frame(
-            &ffmpeg, &path_for_task, &source, index, out_width, out_height, &quality, bit_depth,
-        );
+        let mut req = OneFrameRequest {
+            src_path: &path_for_task,
+            source: &source,
+            index,
+            width: out_width,
+            height: out_height,
+            quality: &quality,
+            bit_depth,
+        };
+        let first = decode_one_frame(&ffmpeg, &req);
         let (frame_index, rgba) = match first {
             Some(bytes) => (index, bytes),
             None if index == 0 => return Ok(None),
@@ -1614,9 +1648,8 @@ pub async fn media_native_frame(
                 let mut best: Option<(u64, Vec<u8>)> = None;
                 while high - low > 1 {
                     let mid = (low + high) / 2;
-                    match decode_one_frame(
-                        &ffmpeg, &path_for_task, &source, mid, out_width, out_height, &quality, bit_depth,
-                    ) {
+                    req.index = mid;
+                    match decode_one_frame(&ffmpeg, &req) {
                         Some(bytes) => {
                             best = Some((mid, bytes));
                             low = mid;
@@ -1626,12 +1659,13 @@ pub async fn media_native_frame(
                 }
                 match best {
                     Some(pair) => pair,
-                    None => match decode_one_frame(
-                        &ffmpeg, &path_for_task, &source, low, out_width, out_height, &quality, bit_depth,
-                    ) {
-                        Some(bytes) => (low, bytes),
-                        None => return Ok(None),
-                    },
+                    None => {
+                        req.index = low;
+                        match decode_one_frame(&ffmpeg, &req) {
+                            Some(bytes) => (low, bytes),
+                            None => return Ok(None),
+                        }
+                    }
                 }
             }
         };
@@ -1867,14 +1901,34 @@ mod tests {
 
     #[test]
     fn decode_args_mirror_build_decode_args_one_shot() {
-        let args = build_decode_args("in.mov", 48, 24.0, 1280, 720, 90, "full", 8, "bt709");
+        let args = build_decode_args(&DecodeSpec {
+            src_path: "in.mov",
+            start_frame: 48,
+            frame_rate: 24.0,
+            width: 1280,
+            height: 720,
+            rotation: 90,
+            quality: "full",
+            bit_depth: 8,
+            matrix: "bt709",
+        });
         let j = joined(&args);
         assert!(j.starts_with("-hide_banner -loglevel error -nostdin -noautorotate"), "{j}");
         assert!(j.contains("-ss 1.989583 -i in.mov -map 0:v:0 -an -sn -dn"), "{j}");
         assert!(j.contains("-vf transpose=1,scale=1280:720:flags=bicubic+accurate_rnd+full_chroma_int:in_color_matrix=bt709"), "{j}");
         assert!(j.contains("-pix_fmt rgba -fps_mode passthrough -frames:v 1 -f rawvideo -"), "{j}");
 
-        let first = build_decode_args("in.mov", 0, 24.0, 640, 360, 0, "preview", 16, "bt601");
+        let first = build_decode_args(&DecodeSpec {
+            src_path: "in.mov",
+            start_frame: 0,
+            frame_rate: 24.0,
+            width: 640,
+            height: 360,
+            rotation: 0,
+            quality: "preview",
+            bit_depth: 16,
+            matrix: "bt601",
+        });
         let j = joined(&first);
         assert!(!j.contains("-ss"), "{j}");
         assert!(j.contains("scale=640:360:flags=fast_bilinear:in_color_matrix=bt601"), "{j}");

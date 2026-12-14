@@ -1663,6 +1663,7 @@ fn ui_failure(
 /// frontend/engine as Electron's `plughostUiEvent` broadcasts — so opening
 /// works, but parameter edits in the window are not observed yet.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // flat IPC payload plus injected AppHandle/State; grouping would break invoke keys
 pub fn plughost_ui_spawn(
     app: tauri::AppHandle,
     sessions: tauri::State<'_, PlughostState>,

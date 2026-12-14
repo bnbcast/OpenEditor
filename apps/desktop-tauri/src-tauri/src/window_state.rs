@@ -379,24 +379,17 @@ fn monitor_rects(app: &AppHandle) -> Vec<MonitorRect> {
 /// Positive-area overlap test on `(x, y, width, height)` rects, computed
 /// in `i64` so `x + width` cannot overflow near `i32` extremes. Rects
 /// merely touching at an edge do not count as intersecting.
-fn rects_intersect(
-    a_x: i64,
-    a_y: i64,
-    a_width: u32,
-    a_height: u32,
-    b_x: i64,
-    b_y: i64,
-    b_width: u32,
-    b_height: u32,
-) -> bool {
+fn rects_intersect(a: MonitorRect, b: MonitorRect) -> bool {
+    let (a_x, a_y, a_width, a_height) = a;
+    let (b_x, b_y, b_width, b_height) = b;
     a_width > 0
         && a_height > 0
         && b_width > 0
         && b_height > 0
-        && a_x < b_x + i64::from(b_width)
-        && b_x < a_x + i64::from(a_width)
-        && a_y < b_y + i64::from(b_height)
-        && b_y < a_y + i64::from(a_height)
+        && i64::from(a_x) < i64::from(b_x) + i64::from(b_width)
+        && i64::from(b_x) < i64::from(a_x) + i64::from(a_width)
+        && i64::from(a_y) < i64::from(b_y) + i64::from(b_height)
+        && i64::from(b_y) < i64::from(a_y) + i64::from(a_height)
 }
 
 /// Clamp `value` to `max` when a positive cap is known (`0` = unknown, no
@@ -441,16 +434,10 @@ pub fn initial_bounds(app: &AppHandle) -> (u32, u32, Option<(i32, i32)>) {
     let width = clamp_dimension(bounds.width, max_width);
     let height = clamp_dimension(bounds.height, max_height);
 
-    let intersects = rects.iter().any(|&(mx, my, mw, mh)| {
+    let intersects = rects.iter().any(|&rect| {
         rects_intersect(
-            i64::from(bounds.x),
-            i64::from(bounds.y),
-            bounds.width,
-            bounds.height,
-            i64::from(mx),
-            i64::from(my),
-            mw,
-            mh,
+            (bounds.x, bounds.y, bounds.width, bounds.height),
+            rect,
         )
     });
     if intersects {
@@ -693,17 +680,17 @@ mod tests {
     #[test]
     fn rects_intersect_cases() {
         // Overlap.
-        assert!(rects_intersect(0, 0, 100, 100, 50, 50, 100, 100));
+        assert!(rects_intersect((0, 0, 100, 100), (50, 50, 100, 100)));
         // Disjoint.
-        assert!(!rects_intersect(0, 0, 100, 100, 200, 0, 100, 100));
+        assert!(!rects_intersect((0, 0, 100, 100), (200, 0, 100, 100)));
         // Touching edges only — no visible overlap.
-        assert!(!rects_intersect(0, 0, 100, 100, 100, 0, 100, 100));
-        assert!(!rects_intersect(0, 0, 100, 100, 0, 100, 100, 100));
+        assert!(!rects_intersect((0, 0, 100, 100), (100, 0, 100, 100)));
+        assert!(!rects_intersect((0, 0, 100, 100), (0, 100, 100, 100)));
         // Negative-origin secondary monitor.
-        assert!(rects_intersect(-500, 10, 400, 300, -1920, 0, 1920, 1080));
-        assert!(!rects_intersect(-3000, 0, 400, 300, -1920, 0, 1920, 1080));
+        assert!(rects_intersect((-500, 10, 400, 300), (-1920, 0, 1920, 1080)));
+        assert!(!rects_intersect((-3000, 0, 400, 300), (-1920, 0, 1920, 1080)));
         // Degenerate rect never intersects.
-        assert!(!rects_intersect(0, 0, 0, 100, 0, 0, 100, 100));
+        assert!(!rects_intersect((0, 0, 0, 100), (0, 0, 100, 100)));
     }
 
     #[test]

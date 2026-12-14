@@ -255,6 +255,7 @@ pub fn aurora_render_preview(
 /// Always rejects `AuroraUnavailable`; no session exists to emit on
 /// `openreel:aurora:previewEvent`.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // flat IPC payload mirrors the shim shape; grouping would break invoke keys (stub: always rejects)
 pub fn aurora_start_preview_session(
     scene: Option<Value>,
     assets: Option<Value>,
@@ -293,6 +294,7 @@ pub fn aurora_cancel_preview_session(
 /// `openreel:aurora:sequenceEvent`. Gate native sequence export on
 /// `aurora_probe` (module docs) so the generic export path is used.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // flat IPC payload mirrors the shim shape; grouping would break invoke keys (stub: always rejects)
 pub fn aurora_start_sequence_session(
     scene: Option<Value>,
     assets: Option<Value>,

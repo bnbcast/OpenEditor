@@ -200,6 +200,9 @@ fn ensure_parent_dir(path: &str) {
     }
 }
 
+/// Optional per-chunk stderr callback.
+type StderrChunkHandler = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// Drain a child's stderr into a shared tail, optionally forwarding each
 /// raw chunk to `on_chunk` (used to emit the per-segment stderr events).
 /// Returns the reader handle so waiters can join it after the child exits
@@ -207,7 +210,7 @@ fn ensure_parent_dir(path: &str) {
 fn spawn_stderr_reader(
     stderr: Option<std::process::ChildStderr>,
     tail: Arc<Mutex<String>>,
-    on_chunk: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    on_chunk: Option<StderrChunkHandler>,
 ) -> Option<thread::JoinHandle<()>> {
     let mut stderr = stderr?;
     Some(thread::spawn(move || {
@@ -603,7 +606,7 @@ pub fn segment_spawn(
         let mut guard = lock(&child_arc);
         guard.stderr.take()
     };
-    let on_chunk: Arc<dyn Fn(&str) + Send + Sync> = {
+    let on_chunk: StderrChunkHandler = {
         let app = app.clone();
         let session_id = session_id.clone();
         Arc::new(move |text: &str| {
