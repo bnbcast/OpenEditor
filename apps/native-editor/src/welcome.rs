@@ -44,6 +44,15 @@
 //! (matched case-insensitively, files only), newest modification
 //! first. A missing/unreadable directory scans as empty.
 //!
+//! Recents management ([`remove_recent_project`] /
+//! [`touch_recent_project`]) operates on the in-memory list owned by
+//! [`WelcomeState`]: there is no persisted recents store (the
+//! settings struct carries no recents field), so removal only hides
+//! a row for this session — it never deletes the project file, and
+//! a rescan ([`WelcomeState::refresh`]) lists the file again while
+//! it remains on disk. Persisting dismissals or ordering across
+//! sessions is left to the caller.
+//!
 //! Recent-project thumbnails (T566) use a sidecar convention: for a
 //! project at `<dir>/foo.oreel` the cached thumbnail is
 //! `<dir>/foo.oreel.thumb.png` (see [`thumb_cache_path`]). A sidecar
@@ -667,6 +676,51 @@ pub fn scan_recent_projects_in_dir(dir: &Path) -> Vec<RecentProject> {
     projects
 }
 
+/// Remove every entry in `list` whose path equals `path`, returning
+/// `true` when at least one entry was removed; an empty or
+/// non-matching list returns `false` and is left unchanged.
+///
+/// Matching is plain [`Path`] equality: no canonicalisation and no
+/// case-folding are applied, so pass the path exactly as scanned
+/// (e.g. [`RecentProject::path`]) rather than a differently-spelled
+/// equivalent (relative vs. absolute, `.`/`..` segments, differing
+/// case). All matches are removed (not just the first), so a path
+/// with duplicate entries — which a scan never produces — is
+/// dismissed completely.
+///
+/// This only edits the in-memory list: the project file is never
+/// deleted, and rescanning the projects directory will list it
+/// again while it exists on disk (see the module docs). Persisting
+/// the dismissal, if wanted across sessions, is the caller's job.
+/// Use [`WelcomeState::remove_recent_project`] when the list lives
+/// in a [`WelcomeState`] and the row selection must be kept in
+/// bounds.
+pub fn remove_recent_project(list: &mut Vec<RecentProject>, path: &Path) -> bool {
+    let before = list.len();
+    list.retain(|project| project.path.as_path() != path);
+    list.len() != before
+}
+
+/// Move `entry` to the front of `list` (the most-recent position),
+/// dropping any existing entries with the same path first, so the
+/// touched entry appears exactly once — the copy passed in wins,
+/// e.g. with fresher metadata. The relative order of the other
+/// entries is preserved; touching into an empty list, or with a
+/// path not yet listed, simply inserts at the front. Matching is
+/// by plain [`Path`] equality, as in [`remove_recent_project`].
+///
+/// Like removal, this only reorders the in-memory list; persisting
+/// the new order (e.g. after a project was opened successfully) is
+/// the caller's job. The welcome UI itself does not call this:
+/// opening a project is handed back to the app shell as
+/// [`WelcomeAction::OpenProject`], which owns the load lifecycle.
+/// Use [`WelcomeState::touch_recent_project`] when the list lives
+/// in a [`WelcomeState`] and the row selection must follow.
+pub fn touch_recent_project(list: &mut Vec<RecentProject>, entry: RecentProject) {
+    list.retain(|project| project.path != entry.path);
+    list.insert(0, entry);
+}
+
 /// The projects directory: `$OPENREEL_PROJECTS_DIR` when set and
 /// non-blank, otherwise `<home>/Documents/OpenEditor`.
 pub fn default_projects_dir() -> PathBuf {
@@ -972,6 +1026,45 @@ impl WelcomeState {
             false
         }
     }
+
+    /// Remove the recent project(s) at `path` from [`Self::recent`]
+    /// (see [`remove_recent_project`] for the matching rules and
+    /// session-only semantics), keeping [`Self::selected`] pointing
+    /// at the same project when it survives — following it to its
+    /// shifted index — and clamping to a remaining row (or `None`
+    /// when the list becomes empty) when the selected project
+    /// itself was removed. Returns `true` when anything was removed.
+    pub fn remove_recent_project(&mut self, path: &Path) -> bool {
+        let selected_path = self.selected_project().map(|project| project.path.clone());
+        let selected_index = self.selected;
+        if !remove_recent_project(&mut self.recent, path) {
+            return false;
+        }
+        let followed = selected_path.and_then(|path| {
+            self.recent.iter().position(|project| project.path == path)
+        });
+        self.selected = match (followed, self.recent.len(), selected_index) {
+            (Some(index), _, _) => Some(index),
+            (_, 0, _) => None,
+            // Selected project was removed: clamp onto the row that
+            // took its place, or the last row. (`len > 0` here: the
+            // empty case matched the arm above.)
+            (None, len, Some(index)) => Some(index.min(len - 1)),
+            (None, _, None) => None,
+        };
+        true
+    }
+
+    /// Move `entry` to the front of [`Self::recent`] (see
+    /// [`touch_recent_project`] for the dedupe rules), following the
+    /// selection to its project's new index. A missing selection
+    /// stays missing; select row 0 explicitly if wanted.
+    pub fn touch_recent_project(&mut self, entry: RecentProject) {
+        let selected_path = self.selected_project().map(|project| project.path.clone());
+        touch_recent_project(&mut self.recent, entry);
+        self.selected = selected_path
+            .and_then(|path| self.recent.iter().position(|project| project.path == path));
+    }
 }
 
 impl Default for WelcomeState {
@@ -1040,7 +1133,12 @@ pub fn show_welcome(ui: &mut egui::Ui, state: &mut WelcomeState) -> WelcomeActio
 /// [`ThumbTextureLoader`]). Below the format cards, the templates
 /// gallery ([`templates::show_templates_gallery`], driven by
 /// [`WelcomeState::templates_state`]) returns
-/// [`WelcomeAction::UseTemplate`] when a template is picked.
+/// [`WelcomeAction::UseTemplate`] when a template is picked. Each
+/// recent row also has a small Remove button: clicking it removes
+/// that row from `state.recent` for this session (via
+/// [`WelcomeState::remove_recent_project`], applied after the
+/// layout closure like the other deferred state changes); the
+/// project file itself is not deleted.
 pub fn show_welcome_with_thumb_loader(
     ui: &mut egui::Ui,
     state: &mut WelcomeState,
@@ -1066,6 +1164,7 @@ pub fn show_welcome_with_thumb_loader(
     let mut clicked_row: Option<usize> = None;
     let mut open_path: Option<PathBuf> = None;
     let mut refresh_requested = false;
+    let mut remove_path: Option<PathBuf> = None;
 
     ui.vertical_centered(|ui| {
         ui.add_space(24.0);
@@ -1137,6 +1236,15 @@ pub fn show_welcome_with_thumb_loader(
                     if ui.button("Open").clicked() {
                         open_path = Some(project.path.clone());
                     }
+                    if ui
+                        .button("Remove")
+                        .on_hover_text(
+                            "Remove from the recent list (does not delete the file)",
+                        )
+                        .clicked()
+                    {
+                        remove_path = Some(project.path.clone());
+                    }
                 });
             }
         }
@@ -1158,6 +1266,11 @@ pub fn show_welcome_with_thumb_loader(
 
     if refresh_requested {
         state.refresh();
+    }
+    // Removal is path-based (not index-based), so it stays correct
+    // even when a refresh above rebuilt the list in the same frame.
+    if let Some(path) = &remove_path {
+        state.remove_recent_project(path);
     }
     if let Some(index) = clicked_row {
         state.select(index);
@@ -1369,6 +1482,114 @@ mod tests {
         // a/c tie at t=30 -> name order; undated sorts last (epoch).
         assert_eq!(names, ["a.oreel", "c.oreel", "b.oreel", "z.oreel"]);
         assert_eq!(projects[3].modified_label(), "unknown");
+    }
+
+    // -- recent-project management (T725) ------------------------------
+
+    #[test]
+    fn remove_recent_project_hit_miss_duplicates_and_empty() {
+        let mut list = vec![
+            recent("a.oreel", Some(at(30))),
+            recent("b.oreel", Some(at(20))),
+            recent("c.oreel", Some(at(10))),
+        ];
+
+        // Hit: the matching entry is gone, the rest keep their order.
+        assert!(remove_recent_project(&mut list, Path::new("b.oreel")));
+        assert_eq!(
+            list,
+            vec![recent("a.oreel", Some(at(30))), recent("c.oreel", Some(at(10)))]
+        );
+
+        // Miss: unknown path removes nothing.
+        assert!(!remove_recent_project(&mut list, Path::new("nope.oreel")));
+        assert_eq!(list.len(), 2);
+
+        // Every duplicate of the path is removed, not just the first.
+        list.push(recent("a.oreel", None));
+        assert!(remove_recent_project(&mut list, Path::new("a.oreel")));
+        assert_eq!(list, vec![recent("c.oreel", Some(at(10)))]);
+
+        // Empty list: a miss that stays empty.
+        let mut empty: Vec<RecentProject> = Vec::new();
+        assert!(!remove_recent_project(&mut empty, Path::new("a.oreel")));
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn touch_recent_project_moves_to_front_dedupes_and_inserts() {
+        let mut list = vec![
+            recent("a.oreel", Some(at(30))),
+            recent("b.oreel", Some(at(20))),
+            recent("c.oreel", Some(at(10))),
+        ];
+
+        // Existing entry: moved to the front, others keep their order.
+        touch_recent_project(&mut list, recent("c.oreel", Some(at(40))));
+        let names: Vec<&str> = list.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["c.oreel", "a.oreel", "b.oreel"]);
+        assert_eq!(list.len(), 3);
+
+        // Dedupe by path: a stale duplicate is dropped and the
+        // touched copy (with its fresher metadata) is the survivor.
+        list.push(recent("a.oreel", Some(at(5))));
+        touch_recent_project(&mut list, recent("a.oreel", Some(at(50))));
+        assert_eq!(
+            list.iter().filter(|p| p.path == Path::new("a.oreel")).count(),
+            1
+        );
+        assert_eq!(list[0], recent("a.oreel", Some(at(50))));
+
+        // A path not yet listed inserts at the front; an empty list
+        // becomes a singleton.
+        touch_recent_project(&mut list, recent("d.oreel", None));
+        assert_eq!(list[0].name, "d.oreel");
+        let mut empty: Vec<RecentProject> = Vec::new();
+        touch_recent_project(&mut empty, recent("x.oreel", None));
+        assert_eq!(empty, vec![recent("x.oreel", None)]);
+    }
+
+    #[test]
+    fn welcome_state_remove_and_touch_keep_selection_on_the_project() {
+        let dir = temp_fixture_dir("manage-state");
+        let mut state = WelcomeState::with_dir(&dir);
+        state.recent = vec![
+            recent("a.oreel", Some(at(30))),
+            recent("b.oreel", Some(at(20))),
+            recent("c.oreel", Some(at(10))),
+        ];
+
+        // Removing a row before the selection shifts the selection
+        // along with its project; a miss changes neither.
+        state.selected = Some(2);
+        assert!(state.remove_recent_project(Path::new("a.oreel")));
+        assert_eq!(state.selected, Some(1));
+        assert_eq!(
+            state.selected_project().map(|p| p.name.as_str()),
+            Some("c.oreel")
+        );
+        assert!(!state.remove_recent_project(Path::new("a.oreel")));
+        assert_eq!(state.selected, Some(1));
+
+        // Removing the selected project clamps onto a remaining row.
+        assert!(state.remove_recent_project(Path::new("c.oreel")));
+        assert_eq!(
+            state.selected_project().map(|p| p.name.as_str()),
+            Some("b.oreel")
+        );
+
+        // Touching the selected project moves both it and the
+        // selection to the front.
+        state.touch_recent_project(recent("b.oreel", Some(at(99))));
+        assert_eq!(state.selected, Some(0));
+        assert_eq!(state.recent[0].modified, Some(at(99)));
+
+        // Removing the final entry clears the selection.
+        assert!(state.remove_recent_project(Path::new("b.oreel")));
+        assert_eq!(state.selected, None);
+        assert!(state.recent.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

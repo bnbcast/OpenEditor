@@ -4,6 +4,15 @@
 //! builder ([`build_xfade_args`], T606) for the subset of kinds with a
 //! direct `xfade` equivalent.
 //!
+//! Clip-edge windows (T735): [`transition_window`] /
+//! [`transition_progress_at`] are pure timeline helpers locating a
+//! clip's in-/out-transition span and the eased progress inside it.
+//! Neither project model carries per-clip transition fields
+//! (`model::Clip` and `timeline::TimelineClip` have none) — transitions
+//! live on `Track.transitions` (`model::Transition`, pair or edge) — so
+//! [`transition_for_clip`] reads one clip's in/out transition out of
+//! that list and [`CutTransition::from_model`] converts it to the view.
+//!
 //! Source of truth (web / core):
 //! - `packages/core/src/types/effects.ts` — `TRANSITION_TYPES` (the exact
 //!   wire strings mirrored by [`TransitionKind::as_str`]) and
@@ -440,6 +449,21 @@ impl CutTransition {
         };
         self.to_model(&id, clip_a_id, clip_b_id)
     }
+
+    /// Convert a project-file [`model::Transition`] back to a cut
+    /// transition. Pure.
+    ///
+    /// `None` when `transition_type` is not a known core wire string
+    /// (see [`TransitionKind::from_wire_str`]) — unknown kinds are never
+    /// coerced to a default. The duration is sanitised on the way in
+    /// ([`clamp_duration_sec`]: `0.1..=2.0`, non-finite -> 1s). Lossy in
+    /// the same places [`Self::to_model`] is: clip ids, `edge`, `params`
+    /// and `extra` have no counterpart on [`CutTransition`] and are
+    /// dropped, so use [`transition_for_clip`] when the edge matters.
+    pub fn from_model(transition: &model::Transition) -> Option<Self> {
+        let kind = TransitionKind::from_wire_str(&transition.transition_type)?;
+        Some(Self::new(kind, transition.duration))
+    }
 }
 
 /// Free-function form of [`CutTransition::to_model`]: build a
@@ -452,6 +476,13 @@ pub fn to_model(
     clip_b_id: Option<&str>,
 ) -> model::Transition {
     cut.to_model(id, clip_a_id, clip_b_id)
+}
+
+/// Free-function form of [`CutTransition::from_model`]: convert a
+/// project-file [`model::Transition`] to the view, or `None` for an
+/// unknown kind. Pure.
+pub fn from_model(transition: &model::Transition) -> Option<CutTransition> {
+    CutTransition::from_model(transition)
 }
 
 /// ffmpeg `xfade` transition names for the subset of [`TransitionKind`]s
@@ -542,6 +573,246 @@ pub fn build_xfade_args(
         format_xfade_sec(clean.duration_sec),
         format_xfade_sec(offset_sec)
     )])
+}
+
+// ---------------------------------------------------------------------------
+// Clip-edge windows + progress (T735)
+// ---------------------------------------------------------------------------
+
+/// Which end of a clip a transition sits on: its first span (in) or its
+/// last span (out). Mirrors `model::Transition.edge` (`"in"` / `"out"`):
+/// a pair transition (`clipAId` + `clipBId`, no `edge`) is the out
+/// transition of clip A and the in transition of clip B.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TransitionEdge {
+    /// First `D` seconds of the clip.
+    #[default]
+    In,
+    /// Last `D` seconds of the clip.
+    Out,
+}
+
+impl TransitionEdge {
+    /// The `model::Transition.edge` spelling: `"in"` / `"out"`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::In => "in",
+            Self::Out => "out",
+        }
+    }
+
+    /// Parse a `model::Transition.edge` string (exact, case-sensitive);
+    /// anything else — including a pair transition's absent edge — is
+    /// `None` here (callers derive a pair's edge from the clip side,
+    /// see [`transition_for_clip`]).
+    pub fn from_model_str(edge: &str) -> Option<Self> {
+        match edge {
+            "in" => Some(Self::In),
+            "out" => Some(Self::Out),
+            _ => None,
+        }
+    }
+}
+
+/// Sanitise a timeline-seconds input the way `timeline` does: finite
+/// and positive values pass through, everything else (negative,
+/// `-0.0`, non-finite) reads as `0.0`.
+fn sanitize_non_negative_f64(value: f64) -> f64 {
+    if value.is_finite() && value > 0.0 {
+        value
+    } else {
+        0.0
+    }
+}
+
+/// The transition duration that actually fits on a clip, in seconds:
+/// the panel-clamped duration capped at half the clip.
+///
+/// This module previously had no clip-relative clamp (only the panel's
+/// global `0.1..=2.0` in [`clamp_duration_sec`]), so this defines it:
+/// `D_eff = min(clamp_duration_sec(transition_duration_sec),
+/// clip_duration_sec / 2)`. Capping each side at half the clip means a
+/// clip's in- and out-windows can never overlap — at saturation they
+/// meet exactly at the clip midpoint.
+///
+/// Sanitising: a non-finite or negative `clip_duration_sec` counts as
+/// `0.0` (so `D_eff` is `0.0`); a finite `transition_duration_sec`
+/// `<= 0.0` is an explicit "no transition" (`0.0`, *not* the panel
+/// minimum — callers wanting none should say so), while a non-finite
+/// transition duration falls back like everywhere else here
+/// ([`clamp_duration_sec`] -> 1s, then the half-clip cap). On a clip
+/// shorter than `0.2`s the cap can push `D_eff` below
+/// [`MIN_DURATION_SEC`]; that degenerate window is still well-defined.
+/// Pure.
+pub fn effective_transition_duration_sec(
+    clip_duration_sec: f64,
+    transition_duration_sec: f64,
+) -> f64 {
+    let clip_duration_sec = sanitize_non_negative_f64(clip_duration_sec);
+    if clip_duration_sec == 0.0 {
+        return 0.0;
+    }
+    if transition_duration_sec.is_finite() && transition_duration_sec <= 0.0 {
+        return 0.0;
+    }
+    clamp_duration_sec(transition_duration_sec).min(clip_duration_sec / 2.0)
+}
+
+/// The timeline window `(start_sec, end_sec)` a clip's in- or
+/// out-transition occupies: the first `D` seconds of the clip for
+/// [`TransitionEdge::In`], the last `D` seconds for
+/// [`TransitionEdge::Out`], with `D` from
+/// [`effective_transition_duration_sec`].
+///
+/// `clip_start_sec` and `clip_duration_sec` are sanitised like
+/// `timeline` clips (non-finite/negative -> `0.0`). With no effective
+/// transition (`D == 0.0`, e.g. a zero duration, a zero-length clip, or
+/// a `0.0` transition duration) the window is empty at the clip's edge:
+/// `(start, start)` for in, `(end, end)` for out. Pure.
+pub fn transition_window(
+    clip_start_sec: f64,
+    clip_duration_sec: f64,
+    transition_duration_sec: f64,
+    edge: TransitionEdge,
+) -> (f64, f64) {
+    let start_sec = sanitize_non_negative_f64(clip_start_sec);
+    let clip_duration_sec = sanitize_non_negative_f64(clip_duration_sec);
+    let duration_sec = effective_transition_duration_sec(clip_duration_sec, transition_duration_sec);
+    match edge {
+        TransitionEdge::In => (start_sec, start_sec + duration_sec),
+        TransitionEdge::Out => {
+            let end_sec = start_sec + clip_duration_sec;
+            (end_sec - duration_sec, end_sec)
+        }
+    }
+}
+
+/// [`transition_window`] for a [`CutTransition`]: reads (never mutates)
+/// its kind/duration and windows by `edge`. Pure.
+pub fn transition_window_for_cut(
+    clip_start_sec: f64,
+    clip_duration_sec: f64,
+    cut: &CutTransition,
+    edge: TransitionEdge,
+) -> (f64, f64) {
+    transition_window(clip_start_sec, clip_duration_sec, cut.duration_sec, edge)
+}
+
+/// Ease a raw `0.0..=1.0` transition progress value: the smoothstep
+/// polynomial `t * t * (3 - 2t)`.
+///
+/// This module had no easing function before T735 (the panel/xfade
+/// code never needs one), so this is the one canonical curve
+/// [`transition_progress_at`] applies — there was nothing to reuse.
+/// Input is clamped: `<= 0.0` (and NaN) -> `0.0`, `>= 1.0` -> `1.0`;
+/// `0.0`, `0.5` and `1.0` map to exactly `0.0`, `0.5` and `1.0`, and
+/// the curve is monotonic on `0.0..=1.0`. Pure.
+pub fn ease_transition(t: f32) -> f32 {
+    if !(t > 0.0) {
+        0.0
+    } else if t >= 1.0 {
+        1.0
+    } else {
+        t * t * (3.0 - 2.0 * t)
+    }
+}
+
+/// Eased `0.0..=1.0` progress of `time_sec` through a transition
+/// `window` (as returned by [`transition_window`]): `0.0` at/before
+/// the window start, `1.0` at/after its end, [`ease_transition`]
+/// applied in between.
+///
+/// Degenerate windows are a step: an empty or inverted window reads
+/// `0.0` before its start and `1.0` from its start on (the limit of
+/// the clamped ramp as the width -> 0, and what a `D == 0.0` "no
+/// transition" window should report past the clip edge). Non-finite
+/// window bounds are sanitised (start -> `0.0`, end -> start, i.e. the
+/// step case); a NaN `time_sec` reads `0.0`, `+inf` reads `1.0` and
+/// `-inf` reads `0.0` (for any finite window). Pure.
+pub fn transition_progress_at(time_sec: f64, window: (f64, f64)) -> f32 {
+    let start_sec = if window.0.is_finite() { window.0 } else { 0.0 };
+    let end_sec = if window.1.is_finite() { window.1 } else { start_sec };
+    if !(end_sec > start_sec) {
+        return if time_sec >= start_sec { 1.0 } else { 0.0 };
+    }
+    let raw = ((time_sec - start_sec) / (end_sec - start_sec)).clamp(0.0, 1.0);
+    ease_transition(raw as f32)
+}
+
+/// Whether `transition` is the `edge` transition of clip `clip_id`:
+/// an explicit edge transition on clip A (`edge` `"in"`/`"out"`), or —
+/// for a pair transition with no `edge` — the clip-B (in) / clip-A
+/// (out) side of the pair.
+fn transition_matches_edge(
+    transition: &model::Transition,
+    clip_id: &str,
+    edge: TransitionEdge,
+) -> bool {
+    let edge_str = transition.edge.as_deref();
+    let is_clip_a = transition.clip_a_id == clip_id;
+    match edge {
+        TransitionEdge::In => {
+            (is_clip_a && edge_str == Some("in"))
+                || (edge_str.is_none() && transition.clip_b_id.as_deref() == Some(clip_id))
+        }
+        TransitionEdge::Out => {
+            is_clip_a
+                && (edge_str == Some("out")
+                    || (edge_str.is_none() && transition.clip_b_id.is_some()))
+        }
+    }
+}
+
+/// The in- or out-transition of clip `clip_id` from a track's
+/// `transitions` list (`Track.transitions` — `model::Clip` itself has
+/// no transition fields to read), converted to the panel view. Pure.
+///
+/// The first matching transition (see `transition_matches_edge`) with
+/// a known kind wins; matching transitions with an unknown
+/// `transition_type` is skipped, never coerced. `None` when nothing
+/// matches (or `clip_id` is empty). The returned duration is
+/// panel-sanitised ([`clamp_duration_sec`]) and, when
+/// `clip_duration_sec` is finite and positive, capped at the clip
+/// duration — the storage-level cap; the *window* cap (half the clip
+/// per side) lives in [`effective_transition_duration_sec`], applied
+/// when a window is computed, not here.
+pub fn transition_for_clip(
+    clip_id: &str,
+    transitions: &[model::Transition],
+    edge: TransitionEdge,
+    clip_duration_sec: f64,
+) -> Option<CutTransition> {
+    if clip_id.is_empty() {
+        return None;
+    }
+    let mut cut = transitions
+        .iter()
+        .filter(|transition| transition_matches_edge(transition, clip_id, edge))
+        .find_map(|transition| CutTransition::from_model(transition))?;
+    let clip_duration_sec = sanitize_non_negative_f64(clip_duration_sec);
+    if clip_duration_sec > 0.0 && cut.duration_sec > clip_duration_sec {
+        cut.duration_sec = clip_duration_sec;
+    }
+    Some(cut)
+}
+
+/// [`transition_window`] for the `edge` transition of clip `clip_id`
+/// found in `transitions` (see [`transition_for_clip`]): the clip's
+/// edge window in timeline seconds. When the clip has no such
+/// transition the window is empty at that clip edge (exactly what
+/// [`transition_window`] returns for a `0.0` transition duration).
+/// Pure.
+pub fn transition_window_for_clip(
+    clip_start_sec: f64,
+    clip_duration_sec: f64,
+    clip_id: &str,
+    transitions: &[model::Transition],
+    edge: TransitionEdge,
+) -> (f64, f64) {
+    match transition_for_clip(clip_id, transitions, edge, clip_duration_sec) {
+        Some(cut) => transition_window_for_cut(clip_start_sec, clip_duration_sec, &cut, edge),
+        None => transition_window(clip_start_sec, clip_duration_sec, 0.0, edge),
+    }
 }
 
 /// Per-cut transition state for one track: a transition per cut index
@@ -1319,5 +1590,317 @@ mod tests {
         assert!(!arg.contains('[') && !arg.contains(']'), "{arg}");
         assert!(!arg.contains(|c: char| c.is_whitespace()), "{arg}");
         assert!(!arg.starts_with('-'), "{arg}");
+    }
+
+    // --- clip-edge windows + progress + model read-back (T735)--------------
+
+    fn model_transition(
+        id: &str,
+        clip_a_id: &str,
+        clip_b_id: Option<&str>,
+        edge: Option<&str>,
+        transition_type: &str,
+        duration: f64,
+    ) -> crate::model::Transition {
+        crate::model::Transition {
+            id: id.to_string(),
+            clip_a_id: clip_a_id.to_string(),
+            clip_b_id: clip_b_id.map(str::to_string),
+            edge: edge.map(str::to_string),
+            transition_type: transition_type.to_string(),
+            duration,
+            params: std::collections::BTreeMap::new(),
+            extra: std::collections::BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn effective_duration_clamps_to_panel_range_then_half_the_clip() {
+        // Panel range (`0.1..=2.0`) binds on a long clip.
+        assert_eq!(effective_transition_duration_sec(10.0, 1.0), 1.0);
+        assert_eq!(effective_transition_duration_sec(10.0, 99.0), MAX_DURATION_SEC);
+        assert_eq!(effective_transition_duration_sec(10.0, 0.05), MIN_DURATION_SEC);
+
+        // Half-the-clip cap binds on a short clip (transition longer
+        // than the clip, and longer than half of it).
+        assert_eq!(effective_transition_duration_sec(1.0, 2.0), 0.5);
+        assert_eq!(effective_transition_duration_sec(0.4, 2.0), 0.2);
+        assert_eq!(
+            effective_transition_duration_sec(0.1, 1.0),
+            0.05,
+            "degenerate tiny clip: cap goes below the panel minimum"
+        );
+
+        // Explicit no-transition and degenerate clips.
+        assert_eq!(effective_transition_duration_sec(4.0, 0.0), 0.0);
+        assert_eq!(effective_transition_duration_sec(4.0, -1.0), 0.0);
+        assert_eq!(effective_transition_duration_sec(0.0, 1.0), 0.0);
+        assert_eq!(effective_transition_duration_sec(-5.0, 1.0), 0.0);
+        assert_eq!(effective_transition_duration_sec(f64::NAN, 1.0), 0.0);
+
+        // Non-finite transition duration -> the 1s default, half-capped.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(effective_transition_duration_sec(10.0, bad), 1.0, "{bad}");
+            assert_eq!(effective_transition_duration_sec(1.0, bad), 0.5, "{bad}");
+        }
+    }
+
+    #[test]
+    fn transition_window_in_is_first_d_out_is_last_d() {
+        assert_eq!(
+            transition_window(10.0, 4.0, 1.0, TransitionEdge::In),
+            (10.0, 11.0)
+        );
+        assert_eq!(
+            transition_window(10.0, 4.0, 1.0, TransitionEdge::Out),
+            (13.0, 14.0)
+        );
+
+        // Transition longer than the clip: D clamps to half per side,
+        // so the two windows touch at the midpoint and never overlap.
+        let in_window = transition_window(0.0, 1.0, 2.0, TransitionEdge::In);
+        let out_window = transition_window(0.0, 1.0, 2.0, TransitionEdge::Out);
+        assert_eq!(in_window, (0.0, 0.5));
+        assert_eq!(out_window, (0.5, 1.0));
+        assert_eq!(in_window.1, out_window.0, "windows meet at the midpoint");
+
+        // No transition: empty window at the respective clip edge.
+        assert_eq!(
+            transition_window(10.0, 4.0, 0.0, TransitionEdge::In),
+            (10.0, 10.0)
+        );
+        assert_eq!(
+            transition_window(10.0, 4.0, 0.0, TransitionEdge::Out),
+            (14.0, 14.0)
+        );
+        assert_eq!(
+            transition_window(3.0, 0.0, 1.0, TransitionEdge::In),
+            (3.0, 3.0)
+        );
+        assert_eq!(
+            transition_window(3.0, 0.0, 1.0, TransitionEdge::Out),
+            (3.0, 3.0)
+        );
+
+        // Sanitised start/duration (timeline convention: bad -> 0).
+        assert_eq!(
+            transition_window(-5.0, 4.0, 1.0, TransitionEdge::In),
+            (0.0, 1.0)
+        );
+        assert_eq!(
+            transition_window(f64::NAN, 4.0, 1.0, TransitionEdge::In),
+            (0.0, 1.0)
+        );
+        assert_eq!(
+            transition_window(10.0, f64::NAN, 1.0, TransitionEdge::Out),
+            (10.0, 10.0)
+        );
+
+        // Cut form agrees with the scalar form and does not mutate.
+        let cut = CutTransition::new(TransitionKind::Wipe, 1.0);
+        assert_eq!(
+            transition_window_for_cut(10.0, 4.0, &cut, TransitionEdge::Out),
+            transition_window(10.0, 4.0, 1.0, TransitionEdge::Out)
+        );
+        let raw_zero = CutTransition {
+            kind: TransitionKind::Wipe,
+            duration_sec: 0.0,
+        };
+        assert_eq!(
+            transition_window_for_cut(10.0, 4.0, &raw_zero, TransitionEdge::In),
+            (10.0, 10.0),
+            "a raw 0 duration reads as no transition here"
+        );
+        assert_eq!(raw_zero.duration_sec, 0.0, "pure: input untouched");
+    }
+
+    #[test]
+    fn ease_transition_endpoints_and_monotonicity() {
+        assert_eq!(ease_transition(0.0), 0.0);
+        assert_eq!(ease_transition(0.5), 0.5);
+        assert_eq!(ease_transition(1.0), 1.0);
+        assert_eq!(ease_transition(0.25), 0.15625);
+        assert_eq!(ease_transition(0.75), 0.84375);
+
+        // Clamped outside the unit interval; NaN reads as not started.
+        assert_eq!(ease_transition(-1.0), 0.0);
+        assert_eq!(ease_transition(2.0), 1.0);
+        assert_eq!(ease_transition(f32::NAN), 0.0);
+        assert_eq!(ease_transition(f32::INFINITY), 1.0);
+        assert_eq!(ease_transition(f32::NEG_INFINITY), 0.0);
+
+        let mut previous = 0.0f32;
+        for i in 0..=20 {
+            let eased = ease_transition(i as f32 / 20.0);
+            assert!(eased >= previous, "monotonic at step {i}");
+            assert!((0.0..=1.0).contains(&eased));
+            previous = eased;
+        }
+        assert_eq!(previous, 1.0);
+    }
+
+    #[test]
+    fn transition_progress_at_zero_mid_one_and_outside_the_window() {
+        let window = (10.0, 11.0);
+        assert_eq!(transition_progress_at(9.5, window), 0.0, "before");
+        assert_eq!(transition_progress_at(10.0, window), 0.0, "at start");
+        assert_eq!(transition_progress_at(10.25, window), 0.15625, "eased quarter");
+        assert_eq!(transition_progress_at(10.5, window), 0.5, "mid");
+        assert_eq!(transition_progress_at(11.0, window), 1.0, "at end");
+        assert_eq!(transition_progress_at(99.0, window), 1.0, "after");
+
+        // Clip-local windows work the same (no >= 0 assumption).
+        assert_eq!(transition_progress_at(1.0, (0.0, 2.0)), 0.5);
+
+        // Empty/inverted windows are a step at their start.
+        assert_eq!(transition_progress_at(4.99, (5.0, 5.0)), 0.0);
+        assert_eq!(transition_progress_at(5.0, (5.0, 5.0)), 1.0);
+        assert_eq!(transition_progress_at(6.0, (5.0, 5.0)), 1.0);
+        assert_eq!(transition_progress_at(10.5, (11.0, 10.0)), 0.0);
+        assert_eq!(transition_progress_at(11.0, (11.0, 10.0)), 1.0);
+
+        // Non-finite inputs.
+        assert_eq!(transition_progress_at(f64::NAN, window), 0.0);
+        assert_eq!(transition_progress_at(f64::INFINITY, window), 1.0);
+        assert_eq!(transition_progress_at(f64::NEG_INFINITY, window), 0.0);
+        assert_eq!(transition_progress_at(0.5, (f64::NAN, f64::NAN)), 1.0);
+        assert_eq!(transition_progress_at(-1.0, (f64::NAN, f64::NAN)), 0.0);
+    }
+
+    #[test]
+    fn edge_spellings_match_model_edge_strings() {
+        assert_eq!(TransitionEdge::default(), TransitionEdge::In);
+        assert_eq!(TransitionEdge::In.as_str(), "in");
+        assert_eq!(TransitionEdge::Out.as_str(), "out");
+        assert_eq!(TransitionEdge::from_model_str("in"), Some(TransitionEdge::In));
+        assert_eq!(TransitionEdge::from_model_str("out"), Some(TransitionEdge::Out));
+        for bad in ["IN", "In", "", " in", "side"] {
+            assert_eq!(TransitionEdge::from_model_str(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn from_model_round_trips_and_rejects_unknown_kinds() {
+        let cut = CutTransition::new(TransitionKind::Wipe, 0.75);
+        let model = cut.to_model("t1", "a", Some("b"));
+        assert_eq!(CutTransition::from_model(&model), Some(cut));
+        assert_eq!(from_model(&model), Some(cut));
+
+        // Unknown wire strings are None, never coerced to a default.
+        for bad_type in ["dissolve", "nope", "", "Crossfade"] {
+            let bad = model_transition("t2", "a", Some("b"), None, bad_type, 0.5);
+            assert_eq!(CutTransition::from_model(&bad), None, "{bad_type:?}");
+        }
+
+        // Duration sanitised on the way in, like the panel everywhere.
+        let long = model_transition("t3", "a", Some("b"), None, "zoom", 99.0);
+        assert_eq!(
+            CutTransition::from_model(&long),
+            Some(CutTransition::new(TransitionKind::Zoom, MAX_DURATION_SEC))
+        );
+        let nan = model_transition("t4", "a", Some("b"), None, "zoom", f64::NAN);
+        assert_eq!(
+            CutTransition::from_model(&nan),
+            Some(CutTransition::new(TransitionKind::Zoom, DEFAULT_DURATION_SEC))
+        );
+    }
+
+    #[test]
+    fn transition_for_clip_reads_pair_and_edge_transitions() {
+        let transitions = vec![
+            model_transition("t-pair", "a", Some("b"), None, "wipe", 0.75),
+            model_transition("t-in", "c", None, Some("in"), "zoom", 0.5),
+            model_transition("t-out", "d", None, Some("out"), "dipToBlack", 0.25),
+            model_transition("t-bad", "e", Some("f"), None, "dissolve", 1.0),
+            model_transition("t-good", "e", Some("g"), None, "glitch", 1.25),
+            model_transition("t-long", "h", Some("i"), None, "slide", 99.0),
+        ];
+        let wipe = CutTransition::new(TransitionKind::Wipe, 0.75);
+        // Pair transition: out of clip A, in of clip B.
+        assert_eq!(
+            transition_for_clip("b", &transitions, TransitionEdge::In, 10.0),
+            Some(wipe)
+        );
+        assert_eq!(
+            transition_for_clip("a", &transitions, TransitionEdge::Out, 10.0),
+            Some(wipe)
+        );
+        assert_eq!(transition_for_clip("a", &transitions, TransitionEdge::In, 10.0), None);
+        assert_eq!(transition_for_clip("b", &transitions, TransitionEdge::Out, 10.0), None);
+
+        // Explicit edge transitions.
+        assert_eq!(
+            transition_for_clip("c", &transitions, TransitionEdge::In, 10.0),
+            Some(CutTransition::new(TransitionKind::Zoom, 0.5))
+        );
+        assert_eq!(transition_for_clip("c", &transitions, TransitionEdge::Out, 10.0), None);
+        assert_eq!(
+            transition_for_clip("d", &transitions, TransitionEdge::Out, 10.0),
+            Some(CutTransition::new(TransitionKind::DipToBlack, 0.25))
+        );
+        assert_eq!(transition_for_clip("d", &transitions, TransitionEdge::In, 10.0), None);
+
+        // Unknown-kind matches are skipped for the next known match,
+        // and are None when no known match remains.
+        assert_eq!(
+            transition_for_clip("e", &transitions, TransitionEdge::Out, 10.0),
+            Some(CutTransition::new(TransitionKind::Glitch, 1.25))
+        );
+        assert_eq!(transition_for_clip("f", &transitions, TransitionEdge::In, 10.0), None);
+
+        // Storage cap: panel clamp first, then the clip duration when
+        // it is usable; an unusable clip duration leaves the panel value.
+        assert_eq!(
+            transition_for_clip("h", &transitions, TransitionEdge::Out, 10.0),
+            Some(CutTransition::new(TransitionKind::Slide, MAX_DURATION_SEC))
+        );
+        assert_eq!(
+            transition_for_clip("h", &transitions, TransitionEdge::Out, 0.5),
+            Some(CutTransition {
+                kind: TransitionKind::Slide,
+                duration_sec: 0.5,
+            })
+        );
+        assert_eq!(
+            transition_for_clip("a", &transitions, TransitionEdge::Out, f64::NAN),
+            Some(wipe)
+        );
+
+        assert_eq!(transition_for_clip("", &transitions, TransitionEdge::In, 10.0), None);
+        assert_eq!(transition_for_clip("zzz", &transitions, TransitionEdge::In, 10.0), None);
+        assert_eq!(transition_for_clip("a", &[], TransitionEdge::Out, 10.0), None);
+    }
+
+    #[test]
+    fn transition_window_for_clip_combines_lookup_and_window() {
+        let transitions = vec![model_transition(
+            "t-pair",
+            "a",
+            Some("b"),
+            None,
+            "wipe",
+            0.75,
+        )];
+        assert_eq!(
+            transition_window_for_clip(4.0, 10.0, "b", &transitions, TransitionEdge::In),
+            (4.0, 4.75)
+        );
+        assert_eq!(
+            transition_window_for_clip(0.0, 10.0, "a", &transitions, TransitionEdge::Out),
+            (9.25, 10.0)
+        );
+        // No such transition: empty window pinned to the clip edge.
+        assert_eq!(
+            transition_window_for_clip(0.0, 10.0, "a", &transitions, TransitionEdge::In),
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            transition_window_for_clip(0.0, 10.0, "zzz", &transitions, TransitionEdge::Out),
+            (10.0, 10.0)
+        );
+
+        // End to end: window midpoint progresses to eased 0.5.
+        let window = transition_window_for_clip(4.0, 10.0, "b", &transitions, TransitionEdge::In);
+        assert_eq!(transition_progress_at(4.375, window), 0.5);
     }
 }

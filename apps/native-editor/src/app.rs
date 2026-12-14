@@ -44,6 +44,10 @@
 //!   fn); timeline drags are recorded on release.
 //! - MCP: [`mcp_server::NativeMcpState`] started in [`NativeEditorApp::new`]
 //!   and refreshed each frame (route / project name / playhead).
+//! - Fonts (T730): [`crate::fonts::try_load_fonts`] registers a system
+//!   CJK font on `cc.egui_ctx` in [`NativeEditorApp::new`] as the last
+//!   `Proportional` fallback (built-ins stay primary); missing fonts
+//!   are non-fatal. [`Self::blank`] / headless tests bypass this.
 //! - Unsaved changes (T619): the `dirty` flag is set by timeline /
 //!   inspector edits (move / trim / delete outcomes, inspector sync-back
 //!   changes, add clip, undo / redo) and cleared by a successful save or
@@ -233,6 +237,46 @@ fn apply_timeline_move(clips: &mut Vec<timeline::TimelineClip>, clip_id: &str, s
                 0.0
             };
         }
+    }
+}
+
+/// App-level file/edit chord (T750; SHORTCUTS-AUDIT-T744 P0-2/P0-3),
+/// classified from one key press by [`app_shortcut_for`] and dispatched
+/// by [`NativeEditorApp::handle_app_shortcuts`] to the same fns the
+/// File/Edit menus call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppShortcut {
+    Save,
+    SaveAs,
+    Open,
+    Export,
+    Undo,
+    Redo,
+}
+
+/// Classify a key press as an app-level chord, or `None`.
+///
+/// Exact-modifier rule (T750): a command modifier is required —
+/// `ctrl || command || mac_cmd`, the same composition the timeline
+/// key block uses, so Ctrl on Windows/Linux and Cmd on macOS both
+/// count — and Alt never matches. Shift is required for Save-As and
+/// for the Shift+Z redo form, and is rejected for the plain
+/// Open/Export/Y-redo chords, so e.g. bare `S` (split-adjacent/wash)
+/// and `Ctrl+Alt+S` do nothing here.
+fn app_shortcut_for(key: egui::Key, modifiers: egui::Modifiers) -> Option<AppShortcut> {
+    let command = modifiers.ctrl || modifiers.command || modifiers.mac_cmd;
+    if !command || modifiers.alt {
+        return None;
+    }
+    match key {
+        egui::Key::S if modifiers.shift => Some(AppShortcut::SaveAs),
+        egui::Key::S => Some(AppShortcut::Save),
+        egui::Key::O if !modifiers.shift => Some(AppShortcut::Open),
+        egui::Key::E if !modifiers.shift => Some(AppShortcut::Export),
+        egui::Key::Z if modifiers.shift => Some(AppShortcut::Redo),
+        egui::Key::Z => Some(AppShortcut::Undo),
+        egui::Key::Y if !modifiers.shift => Some(AppShortcut::Redo),
+        _ => None,
     }
 }
 
@@ -704,7 +748,27 @@ impl NativeEditorApp {
         }
     }
 
-    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        // T730 (from T701): register a system CJK font as the last
+        // `Proportional` fallback so CJK text does not render as tofu.
+        // `fonts::try_load_fonts` appends it after egui's built-in
+        // families (which stay primary) and leaves `cc.egui_ctx`
+        // untouched when no candidate font exists / can be read, so a
+        // missing font (e.g. non-Windows/macOS/Linux hosts without the
+        // env override) is non-fatal: built-in fonts remain in effect.
+        match crate::fonts::try_load_fonts(&cc.egui_ctx) {
+            Some(path) => {
+                eprintln!(
+                    "openeditor-native: loaded system font {} as CJK fallback",
+                    path.display()
+                );
+            }
+            None => {
+                eprintln!(
+                    "openeditor-native: no system CJK font found; using egui built-in fonts"
+                );
+            }
+        }
         let mut app = Self::blank(settings::Settings::load());
         app.start_mcp();
         app
@@ -800,16 +864,34 @@ impl NativeEditorApp {
                         self.status_line =
                             "Choose a format or open a recent project.".to_string();
                     }
-                    if ui.button(self.i18n.t("Open...", &[])).clicked() {
+                    // T750: plain `ui.button` items have no shortcut-hint
+                    // field in egui 0.29, so the chord is appended to the
+                    // label text (after translation, so lookup is intact).
+                    if ui
+                        .button(format!("{}  Ctrl+O", self.i18n.t("Open...", &[])))
+                        .clicked()
+                    {
                         if let Some(path) = project_io::open_project_dialog() {
                             self.open_project_path(path);
                         }
                     }
-                    if ui.button(self.i18n.t("Save", &[])).clicked() {
+                    if ui
+                        .button(format!("{}  Ctrl+S", self.i18n.t("Save", &[])))
+                        .clicked()
+                    {
                         self.save_project();
                     }
+                    if ui
+                        .button(format!("{}  Ctrl+Shift+S", self.i18n.t("Save As...", &[])))
+                        .clicked()
+                    {
+                        self.save_project_as_dialog();
+                    }
                     ui.separator();
-                    if ui.button(self.i18n.t("Export MP4...", &[])).clicked() {
+                    if ui
+                        .button(format!("{}  Ctrl+E", self.i18n.t("Export MP4...", &[])))
+                        .clicked()
+                    {
                         self.open_export_dialog();
                     }
                     if ui.button(self.i18n.t("Settings", &[])).clicked() {
@@ -826,7 +908,7 @@ impl NativeEditorApp {
                     if ui
                         .add_enabled(
                             self.undo_stack.can_undo(),
-                            egui::Button::new(self.i18n.t("Undo", &[])),
+                            egui::Button::new(format!("{}  Ctrl+Z", self.i18n.t("Undo", &[]))),
                         )
                         .clicked()
                     {
@@ -835,7 +917,10 @@ impl NativeEditorApp {
                     if ui
                         .add_enabled(
                             self.undo_stack.can_redo(),
-                            egui::Button::new(self.i18n.t("Redo", &[])),
+                            egui::Button::new(format!(
+                                "{}  Ctrl+Shift+Z / Ctrl+Y",
+                                self.i18n.t("Redo", &[])
+                            )),
                         )
                         .clicked()
                     {
@@ -1742,8 +1827,23 @@ impl NativeEditorApp {
 
     /// Save the project; returns whether the write landed on disk
     /// (T619: the close guard's Save path only closes on `true`, and
-    /// only a successful save clears `dirty`).
+    /// only a successful save clears `dirty`). Reuses the known path
+    /// when there is one, otherwise falls back to the save dialog
+    /// (the pre-T750 behaviour, preserved exactly).
     fn save_project(&mut self) -> bool {
+        self.save_project_inner(false)
+    }
+
+    /// Save As (T750): always show the save dialog first, then write
+    /// to the chosen path. Shares [`Self::save_project_inner`] with
+    /// plain Save, so the dirty/status semantics are identical —
+    /// `dirty` clears and the current path updates only on success,
+    /// a cancelled dialog keeps both untouched.
+    fn save_project_as_dialog(&mut self) -> bool {
+        self.save_project_inner(true)
+    }
+
+    fn save_project_inner(&mut self, force_dialog: bool) -> bool {
         if self.project.is_none() && self.project_file.is_none() {
             self.status_line =
                 "No project to save. Use File > Open or create one from the welcome screen."
@@ -1777,19 +1877,34 @@ impl NativeEditorApp {
             .as_ref()
             .map(|f| format!("{}.oreel", f.project.name))
             .unwrap_or_else(|| project_io::DEFAULT_PROJECT_FILE_NAME.to_string());
-        let target = match existing {
-            Some(p) => Some(p),
-            None => project_io::save_project_dialog(&default_name),
+        let target = if force_dialog {
+            // Save As (T750): the known path is deliberately not reused.
+            project_io::save_project_dialog(&default_name)
+        } else {
+            match existing {
+                Some(p) => Some(p),
+                None => project_io::save_project_dialog(&default_name),
+            }
         };
         let Some(path) = target else {
             self.status_line = "Save cancelled".to_string();
             return false;
         };
-        match project_io::save_project(&path, &value) {
-            Ok(()) => {
-                self.project = Some(project_io::ProjectModel::from_value(path.clone(), value));
+        // Typed projects write via `project_io::save_project_as`
+        // (T733), which reaches the same atomic
+        // `save_project`/`save_project_model` write; projects without
+        // a typed mirror keep the raw-value `save_project` path above.
+        let written: Result<PathBuf, String> = match &self.project_file {
+            Some(f) => project_io::save_project_as(f, &path),
+            None => project_io::save_project(&path, &value)
+                .map(|()| path.clone())
+                .map_err(|e| e.to_string()),
+        };
+        match written {
+            Ok(written) => {
+                self.project = Some(project_io::ProjectModel::from_value(written.clone(), value));
                 self.dirty = false;
-                self.status_line = format!("Saved {}", path.display());
+                self.status_line = format!("Saved {}", written.display());
                 true
             }
             Err(e) => {
@@ -2145,6 +2260,82 @@ impl NativeEditorApp {
             self.timeline_clips = self.undo_clips.borrow().clone();
             self.mark_dirty();
             self.status_line = "Redo".to_string();
+        }
+    }
+
+    /// App-level file/edit chords (T750; SHORTCUTS-AUDIT-T744 P0-2/P0-3):
+    /// `Ctrl/Cmd+S` save, `Ctrl/Cmd+Shift+S` save-as, `Ctrl/Cmd+O`
+    /// open, `Ctrl/Cmd+E` export, `Ctrl/Cmd+Z` undo, and
+    /// `Ctrl/Cmd+Shift+Z` / `Ctrl/Cmd+Y` redo. Every chord dispatches
+    /// to the exact fn its menu item calls (Save/Save-As above,
+    /// `open_project_dialog` + [`Self::open_project_path`],
+    /// [`Self::open_export_dialog`], [`Self::do_undo`]/[`Self::do_redo`]),
+    /// so `status_line` and `dirty` behaviour matches the menus.
+    ///
+    /// Focus guard: returns immediately while any text field wants
+    /// keyboard input — with no exceptions — so e.g. egui's in-field
+    /// text undo keeps working; this mirrors
+    /// `transport::handle_shortcuts`. At most one chord fires per
+    /// call (the first matching press in event order), OS key-repeat
+    /// is ignored, and the matched press is consumed from the input
+    /// events (the `transport` consume pattern) so no widget also
+    /// acts on it. Called from `update` (both screens, like the
+    /// menu bar) before the screen match; the transport/timeline
+    /// handlers ignore command combos, so there is no overlap.
+    fn handle_app_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+        let chord = ctx.input_mut(|input| {
+            let mut found: Option<AppShortcut> = None;
+            input.events.retain(|event| {
+                if found.is_some() {
+                    return true;
+                }
+                let shortcut = if let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } = event
+                {
+                    app_shortcut_for(*key, *modifiers)
+                } else {
+                    None
+                };
+                match shortcut {
+                    Some(shortcut) => {
+                        found = Some(shortcut);
+                        false
+                    }
+                    None => true,
+                }
+            });
+            found
+        });
+        match chord {
+            Some(AppShortcut::Save) => {
+                self.save_project();
+            }
+            Some(AppShortcut::SaveAs) => {
+                self.save_project_as_dialog();
+            }
+            Some(AppShortcut::Open) => {
+                if let Some(path) = project_io::open_project_dialog() {
+                    self.open_project_path(path);
+                }
+            }
+            Some(AppShortcut::Export) => {
+                self.open_export_dialog();
+            }
+            Some(AppShortcut::Undo) => {
+                self.do_undo();
+            }
+            Some(AppShortcut::Redo) => {
+                self.do_redo();
+            }
+            None => {}
         }
     }
 
@@ -2581,6 +2772,10 @@ impl eframe::App for NativeEditorApp {
         // T619: intercept an OS close request before anything else draws,
         // so a dirty project is vetoed (`CancelClose`) this very frame.
         self.handle_close_request(ctx);
+        // T750: app-level file/edit chords, before the screen match so
+        // they work wherever the (shared) menu bar does; the focus
+        // guard inside keeps text-field keyboard input untouched.
+        self.handle_app_shortcuts(ctx);
 
         match self.screen {
             welcome::AppScreen::Welcome => {
@@ -2610,22 +2805,63 @@ impl eframe::App for NativeEditorApp {
     }
 }
 
-/// Run the editor with an explicit `renderer` (single attempt).
+/// One launch attempt in [`run_native_with_fallback`]'s chain.
+enum LaunchAttempt {
+    /// wgpu renderer (see [`LaunchAttempt::options`] for the backend set).
+    Wgpu,
+    /// glow renderer (already compiled via eframe's default features).
+    Glow,
+}
+
+impl LaunchAttempt {
+    /// Full window/renderer options for this attempt (built fresh per
+    /// attempt, like the app creator closure in [`launch_native`]).
+    fn options(self) -> eframe::NativeOptions {
+        let renderer = match self {
+            Self::Wgpu => eframe::Renderer::Wgpu,
+            Self::Glow => eframe::Renderer::Glow,
+        };
+        let mut options = eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default().with_inner_size([1440.0, 900.0]),
+            renderer,
+            ..Default::default()
+        };
+        if matches!(self, Self::Wgpu) {
+            // egui-wgpu 0.29.1 has no adapter selector and hardcodes
+            // `force_fallback_adapter: false`, but wgpu-core's
+            // HighPerformance selection order ends
+            // `...or(other).or(virt).or(cpu)`, so a lone software adapter
+            // (DX12 WARP, classified `Cpu`) is still picked when enumerated.
+            // Keep DX12+GL in the backend set explicitly (the default is
+            // already PRIMARY|GL, and PRIMARY contains DX12) so a narrowed
+            // `WGPU_BACKEND` env value cannot drop them, and pin the power
+            // preference whose selection order includes the cpu bucket last
+            // (`None`'s order does not). The DX12 backend itself is compiled
+            // in via the direct `wgpu` dependency's `dx12` feature in
+            // Cargo.toml: eframe/egui-wgpu depend on wgpu with default
+            // features off, which otherwise leaves DX12 (and WARP) out.
+            options.wgpu_options.supported_backends = options.wgpu_options.supported_backends
+                | eframe::wgpu::Backends::DX12
+                | eframe::wgpu::Backends::GL;
+            options.wgpu_options.power_preference =
+                eframe::wgpu::PowerPreference::HighPerformance;
+        }
+        options
+    }
+}
+
+/// Run the editor for one [`LaunchAttempt`] (single attempt).
 ///
 /// Each call builds a fresh `AppCreator` closure: eframe's creator is
 /// a boxed `FnOnce` consumed by `run_native`, so a retry cannot reuse
-/// it. [`NativeEditorApp::new`] takes only `&CreationContext` (and
-/// ignores it), so the closure captures nothing consumed and can be
-/// reconstructed for every attempt.
-fn launch_native(renderer: eframe::Renderer) -> eframe::Result<()> {
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1440.0, 900.0]),
-        renderer,
-        ..Default::default()
-    };
+/// it. [`NativeEditorApp::new`] takes only `&CreationContext` (used
+/// to register the system CJK font fallback on `cc.egui_ctx`), so the
+/// closure captures nothing consumed and can be reconstructed for
+/// every attempt.
+fn launch_native(attempt: LaunchAttempt) -> eframe::Result<()> {
     eframe::run_native(
         "OpenEditor Native",
-        options,
+        attempt.options(),
         Box::new(|cc| {
             let app = NativeEditorApp::new(cc);
             eprintln!("openeditor-native: app created, entering event loop");
@@ -2647,16 +2883,35 @@ fn launch_native(renderer: eframe::Renderer) -> eframe::Result<()> {
 /// change. Stage lines go to stderr so headless logs show how far
 /// launch got. If both attempts fail, the glow attempt's error is
 /// returned (printed by `main`'s `Termination` impl as today).
+///
+/// The wgpu attempt requests PRIMARY|GL backends (incl. DX12) with
+/// `HighPerformance` (see [`LaunchAttempt::options`]): on GPU-less
+/// Windows the DX12 WARP software adapter then enumerates (as `Cpu`)
+/// and is accepted as the last resort. egui-wgpu 0.29.1 offers no
+/// adapter-selector / `force_fallback_adapter` knob to force that, and
+/// its GL backend (always compiled on Windows, via WGL/opengl32) needs
+/// desktop GL 3.3+, which basic-display runners do not provide — hence
+/// DX12-by-feature (Cargo.toml) rather than a GL retry. If both
+/// attempts still fail, the log line names the remaining route
+/// (software Mesa/llvmpipe in CI).
 pub fn run_native_with_fallback() -> eframe::Result<()> {
-    eprintln!("openeditor-native: starting eframe (wgpu renderer)");
-    match launch_native(eframe::Renderer::Wgpu) {
+    eprintln!(
+        "openeditor-native: starting eframe (wgpu renderer; PRIMARY|GL incl. dx12/WARP software adapter as last resort)"
+    );
+    match launch_native(LaunchAttempt::Wgpu) {
         Ok(()) => Ok(()),
         Err(e) => {
             eprintln!(
                 "openeditor-native: wgpu renderer failed ({e:?}); retrying with glow renderer"
             );
             eprintln!("openeditor-native: starting eframe (glow renderer)");
-            launch_native(eframe::Renderer::Glow)
+            let result = launch_native(LaunchAttempt::Glow);
+            if let Err(glow_err) = &result {
+                eprintln!(
+                    "openeditor-native: glow renderer failed ({glow_err:?}); no usable graphics backend on this machine (dx12/WARP was attempted above) — a GPU-less runner needs a software stack such as Mesa/llvmpipe provided by CI"
+                );
+            }
+            result
         }
     }
 }
@@ -3030,5 +3285,156 @@ mod tests {
         assert_eq!(app.export_duration_sec(), 9.0);
         app.transport.set_duration(20.0);
         assert_eq!(app.export_duration_sec(), 20.0);
+    }
+
+    #[test]
+    fn app_shortcut_classifier_requires_command_and_exact_shift_alt() {
+        use egui::Modifiers;
+
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+        let ctrl_shift = Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Modifiers::NONE
+        };
+        let command = Modifiers {
+            command: true,
+            ..Modifiers::NONE
+        };
+        let ctrl_alt = Modifiers {
+            ctrl: true,
+            alt: true,
+            ..Modifiers::NONE
+        };
+
+        assert_eq!(
+            app_shortcut_for(egui::Key::S, ctrl),
+            Some(AppShortcut::Save)
+        );
+        assert_eq!(
+            app_shortcut_for(egui::Key::S, ctrl_shift),
+            Some(AppShortcut::SaveAs)
+        );
+        assert_eq!(
+            app_shortcut_for(egui::Key::O, ctrl),
+            Some(AppShortcut::Open)
+        );
+        assert_eq!(
+            app_shortcut_for(egui::Key::E, command),
+            Some(AppShortcut::Export),
+            "platform command (Cmd on macOS) counts like Ctrl"
+        );
+        assert_eq!(
+            app_shortcut_for(egui::Key::Z, ctrl),
+            Some(AppShortcut::Undo)
+        );
+        assert_eq!(
+            app_shortcut_for(egui::Key::Z, ctrl_shift),
+            Some(AppShortcut::Redo)
+        );
+        assert_eq!(
+            app_shortcut_for(egui::Key::Y, ctrl),
+            Some(AppShortcut::Redo)
+        );
+
+        // Exactness: bare keys and Alt combos never match, and Shift
+        // does not leak into the plain Open/Export/Y chords.
+        assert_eq!(app_shortcut_for(egui::Key::S, Modifiers::NONE), None);
+        assert_eq!(app_shortcut_for(egui::Key::S, ctrl_alt), None);
+        assert_eq!(app_shortcut_for(egui::Key::Z, Modifiers::NONE), None);
+        assert_eq!(app_shortcut_for(egui::Key::O, ctrl_shift), None);
+        assert_eq!(app_shortcut_for(egui::Key::E, ctrl_shift), None);
+        assert_eq!(app_shortcut_for(egui::Key::Y, ctrl_shift), None);
+    }
+
+    #[test]
+    fn app_shortcut_chords_drive_undo_redo_and_export() {
+        // Injection mirrors the `transport` keyboard tests (`ctx.run`
+        // + `RawInput` key events) against the isolated handler fn
+        // on a `blank()` app — no full `update()`. The Save/Open
+        // chords are deliberately not injected here: they open
+        // blocking native dialogs.
+        use egui::{Event, Modifiers, RawInput};
+
+        fn key_event(key: egui::Key, modifiers: Modifiers) -> Event {
+            Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }
+        }
+
+        fn press(ctx: &egui::Context, app: &mut NativeEditorApp, event: Event) {
+            let _ = ctx.run(
+                RawInput {
+                    events: vec![event],
+                    ..Default::default()
+                },
+                |_| {},
+            );
+            app.handle_app_shortcuts(ctx);
+        }
+
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+        let ctrl_shift = Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Modifiers::NONE
+        };
+
+        let ctx = egui::Context::default();
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.timeline_clips.push(timeline::TimelineClip::new(
+            0,
+            0.0,
+            4.0,
+            "clip",
+            egui::Color32::RED,
+        ));
+        app.sync_undo_clips_from_timeline();
+        let shared = app.undo_clips.clone();
+        app.undo_stack.execute(Box::new(
+            undo::MoveClipCommand::<timeline::TimelineClip>::with_apply(
+                shared,
+                "0".to_string(),
+                0.0,
+                2.0,
+                apply_timeline_move,
+            ),
+        ));
+        app.timeline_clips = app.undo_clips.borrow().clone();
+        assert_eq!(app.timeline_clips[0].start_sec, 2.0);
+        assert!(!app.dirty, "direct stack execute does not dirty by itself");
+
+        // Ctrl+Z undoes through `do_undo` (status + dirty, like the menu).
+        press(&ctx, &mut app, key_event(egui::Key::Z, ctrl));
+        assert_eq!(app.timeline_clips[0].start_sec, 0.0);
+        assert_eq!(app.status_line, "Undo");
+        assert!(app.dirty, "undo marks dirty like the menu path");
+
+        // Ctrl+Shift+Z redoes through `do_redo`.
+        press(&ctx, &mut app, key_event(egui::Key::Z, ctrl_shift));
+        assert_eq!(app.timeline_clips[0].start_sec, 2.0);
+        assert_eq!(app.status_line, "Redo");
+
+        // Ctrl+Y is the redo alias.
+        press(&ctx, &mut app, key_event(egui::Key::Z, ctrl));
+        assert_eq!(app.timeline_clips[0].start_sec, 0.0);
+        press(&ctx, &mut app, key_event(egui::Key::Y, ctrl));
+        assert_eq!(app.timeline_clips[0].start_sec, 2.0);
+        assert_eq!(app.status_line, "Redo");
+
+        // Ctrl+E opens the export dialog (state check only).
+        assert!(!app.export_open);
+        press(&ctx, &mut app, key_event(egui::Key::E, ctrl));
+        assert!(app.export_open);
     }
 }

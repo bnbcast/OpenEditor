@@ -22,6 +22,19 @@
 //! the app may use to schedule its next wake-up/repaint, but `due` remains
 //! authoritative — it also reflects `enabled`/`dirty` changes made since
 //! the hint was computed.
+//!
+//! The recovery half below ([`recovery_decision`]) decides, from file
+//! mtimes alone, whether opening a project should offer a newer
+//! autosave instead; [`load_autosave_project`] then loads an accepted
+//! autosave exactly like a project file. Writing autosave snapshots is
+//! the caller's job (e.g. via `project_io::save_project_model` to
+//! [`autosave_path_for_project`]).
+
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+use crate::model;
+use crate::project_io;
 
 /// Default autosave interval in seconds (5 minutes).
 pub const DEFAULT_INTERVAL_SEC: u64 = 300;
@@ -162,6 +175,156 @@ impl Default for AutosaveState {
             interval_sec: DEFAULT_INTERVAL_SEC,
         }
     }
+}
+
+/// What to do about a possible autosave of a project being opened,
+/// decided by comparing file modification times (see
+/// [`recovery_decision`]). Derived from the path-free [`RecoveryKind`]
+/// so the comparison itself stays unit-testable without a filesystem.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecoveryDecision {
+    /// An autosave exists and is newer than the project file (or the
+    /// project file is missing/unreadable): ask the user whether to
+    /// recover it, loading it with [`load_autosave_project`] on a yes.
+    Prompt {
+        /// Path of the autosave file to offer loading.
+        autosave_path: PathBuf,
+        /// Autosave mtime, epoch milliseconds.
+        autosave_mtime: u64,
+        /// Project mtime, epoch milliseconds; `0` when the project file
+        /// was missing or its mtime unreadable (the autosave is then
+        /// the only copy, so it is offered regardless of comparison).
+        project_mtime: u64,
+    },
+    /// An autosave exists but is older than (or exactly as old as) the
+    /// project file: open the project as-is and ignore the autosave.
+    /// Ties favour the project, so equal mtimes — including pairs
+    /// within the filesystem's timestamp granularity — never prompt.
+    UseProject,
+    /// No usable autosave: it is missing, or its metadata could not be
+    /// read. Open the project as-is (best-effort: see
+    /// [`recovery_decision`]).
+    NoAutosave,
+}
+
+/// Path-free outcome of comparing autosave and project mtimes; the pure
+/// core behind [`recovery_decision`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryKind {
+    /// Autosave present and strictly newer than the project.
+    NewerAutosave,
+    /// Autosave present but older than, or exactly as old as, the project.
+    ProjectNewerOrEqual,
+    /// No autosave mtime (`None`): nothing to recover. This dominates
+    /// `NoProject` — with no autosave there is nothing to offer either way.
+    NoAutosave,
+    /// Autosave present but no project mtime (`None`): the project file
+    /// is missing or unreadable, so the autosave is the only copy.
+    NoProject,
+}
+
+/// Decide between an autosave and a project purely from their mtimes
+/// (epoch milliseconds; `None` = missing/unreadable):
+///
+/// - autosave `None` (any project) → [`RecoveryKind::NoAutosave`]
+/// - autosave `Some`, project `None` → [`RecoveryKind::NoProject`]
+/// - both `Some` and autosave strictly newer → [`RecoveryKind::NewerAutosave`]
+/// - both `Some` and autosave older/equal → [`RecoveryKind::ProjectNewerOrEqual`]
+pub fn recovery_decision_from_mtimes(
+    autosave_mtime: Option<u64>,
+    project_mtime: Option<u64>,
+) -> RecoveryKind {
+    match (autosave_mtime, project_mtime) {
+        (None, _) => RecoveryKind::NoAutosave,
+        (Some(_), None) => RecoveryKind::NoProject,
+        (Some(autosave), Some(project)) if autosave > project => RecoveryKind::NewerAutosave,
+        (Some(_), Some(_)) => RecoveryKind::ProjectNewerOrEqual,
+    }
+}
+
+/// The conventional autosave path for `project_path`.
+///
+/// Kept under this name for compatibility, but the canonical
+/// implementation lives in [`project_io::autosave_path_for`] (IO owns
+/// paths): this is a sibling `<stem>.autosave.oreel` with the final
+/// extension replaced wholesale — `movie.oreel` → `movie.autosave.oreel`,
+/// `movie.json` → `movie.autosave.oreel`, `movie` → `movie.autosave.oreel`.
+/// ([`load_autosave_project`] parses it exactly like a project file.)
+/// [`recovery_decision`] takes both paths explicitly, so callers with a
+/// different layout need not use this helper.
+///
+/// Behaviour change vs. the original T729 version of this helper, which
+/// inserted `.autosave` before the final extension and preserved it
+/// (`movie.json` → `movie.autosave.json`, `movie` → `movie.autosave`):
+/// unified on the T733 `project_io` convention so writers and recovery
+/// can never disagree on where an autosave lives; results for `.json`
+/// (and extensionless) projects differ from T729's original — callers
+/// must not assume the old `.autosave.json` / bare `.autosave` names.
+pub fn autosave_path_for_project(project_path: &Path) -> PathBuf {
+    crate::project_io::autosave_path_for(project_path)
+}
+
+/// Epoch-millisecond mtime of `path`, or `None` when the file is
+/// missing, its metadata/`modified()` fails, or the time is before the
+/// epoch (unrepresentable here). Far-future times saturate at `u64::MAX`.
+fn file_mtime_ms(path: &Path) -> Option<u64> {
+    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    let since_epoch = modified.duration_since(UNIX_EPOCH).ok()?;
+    Some(u64::try_from(since_epoch.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// Decide whether opening `project_path` should offer its autosave at
+/// `autosave_path`, by comparing filesystem mtimes via
+/// [`recovery_decision_from_mtimes`]:
+///
+/// - autosave missing/unreadable → [`RecoveryDecision::NoAutosave`]
+/// - autosave present, project missing/unreadable →
+///   [`RecoveryDecision::Prompt`] with `project_mtime: 0` (the autosave
+///   is the only copy left)
+/// - autosave strictly newer than project → `Prompt`
+/// - autosave older/equal → [`RecoveryDecision::UseProject`]
+///
+/// Best-effort: metadata errors never propagate and never panic; they
+/// degrade as above — in particular an unreadable autosave counts as
+/// absent rather than prompting with a file that could not be stat'ed.
+/// Mtimes are truncated to milliseconds, and ties favour the project.
+pub fn recovery_decision(project_path: &Path, autosave_path: &Path) -> RecoveryDecision {
+    let autosave_mtime = file_mtime_ms(autosave_path);
+    let project_mtime = file_mtime_ms(project_path);
+    match recovery_decision_from_mtimes(autosave_mtime, project_mtime) {
+        RecoveryKind::NoAutosave => RecoveryDecision::NoAutosave,
+        RecoveryKind::ProjectNewerOrEqual => RecoveryDecision::UseProject,
+        // NewerAutosave: both mtimes are `Some`. NoProject: project is
+        // `None`, so `unwrap_or(0)` yields the documented `0` sentinel.
+        RecoveryKind::NewerAutosave | RecoveryKind::NoProject => RecoveryDecision::Prompt {
+            autosave_path: autosave_path.to_path_buf(),
+            autosave_mtime: autosave_mtime.unwrap_or(0),
+            project_mtime: project_mtime.unwrap_or(0),
+        },
+    }
+}
+
+/// Whether the autosave at `autosave_path` is stale for `project_path`:
+/// it exists but the project itself is newer (or equally new) — exactly
+/// [`RecoveryDecision::UseProject`], i.e. the
+/// [`RecoveryKind::ProjectNewerOrEqual`] case. `false` when there is no
+/// autosave and when recovery should be offered. Thin wrapper over
+/// [`recovery_decision`] for callers that only need the stale check.
+pub fn is_autosave_stale_for_project(project_path: &Path, autosave_path: &Path) -> bool {
+    matches!(
+        recovery_decision(project_path, autosave_path),
+        RecoveryDecision::UseProject
+    )
+}
+
+/// Load an autosave file as a typed project, exactly like a project
+/// file: delegates to [`project_io::load_project_model`] (envelope or
+/// bare-project documents; see its docs). Errors are the stringified
+/// [`project_io::ProjectIoError`] (I/O failure such as a missing file,
+/// or JSON that is neither shape), so callers need not depend on
+/// `project_io`'s error type.
+pub fn load_autosave_project(path: &Path) -> Result<model::ProjectFile, String> {
+    project_io::load_project_model(path).map_err(|err| err.to_string())
 }
 
 #[cfg(test)]
@@ -404,5 +567,205 @@ mod tests {
         state.mark_saved(900_000);
         assert!(!state.due(900_000));
         assert!(!state.due(1_200_000), "clean until the next edit");
+    }
+
+    /// Unique directory under the OS temp dir for one test, mirroring
+    /// the `render_cache_panel` test helper (pid + nanosecond stamp).
+    fn temp_test_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "openreel-autosave-test-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create test temp dir");
+        dir
+    }
+
+    #[test]
+    fn recovery_kind_mtime_matrix() {
+        use RecoveryKind::*;
+
+        // No autosave dominates, whatever the project side is.
+        assert_eq!(recovery_decision_from_mtimes(None, None), NoAutosave);
+        assert_eq!(recovery_decision_from_mtimes(None, Some(10)), NoAutosave);
+        assert_eq!(recovery_decision_from_mtimes(None, Some(0)), NoAutosave);
+
+        // Autosave present, project missing/unreadable.
+        assert_eq!(recovery_decision_from_mtimes(Some(10), None), NoProject);
+        assert_eq!(recovery_decision_from_mtimes(Some(0), None), NoProject);
+
+        // Both present: strictly newer autosave prompts a comparison;
+        // older or exactly equal favours the project.
+        assert_eq!(
+            recovery_decision_from_mtimes(Some(11), Some(10)),
+            NewerAutosave
+        );
+        assert_eq!(
+            recovery_decision_from_mtimes(Some(u64::MAX), Some(0)),
+            NewerAutosave
+        );
+        assert_eq!(
+            recovery_decision_from_mtimes(Some(10), Some(10)),
+            ProjectNewerOrEqual,
+            "a tie favours the project"
+        );
+        assert_eq!(
+            recovery_decision_from_mtimes(Some(0), Some(0)),
+            ProjectNewerOrEqual
+        );
+        assert_eq!(
+            recovery_decision_from_mtimes(Some(9), Some(10)),
+            ProjectNewerOrEqual
+        );
+    }
+
+    #[test]
+    fn autosave_path_replaces_final_extension_with_autosave_oreel() {
+        // Unification (T756): autosave_path_for_project delegates to the
+        // canonical project_io::autosave_path_for (T733), superseding
+        // T729's insert-before-extension convention — so `.json` and
+        // extensionless inputs now also land on `.autosave.oreel`
+        // (previously `movie.autosave.json` / `movie.autosave`).
+        assert_eq!(
+            autosave_path_for_project(Path::new("movie.oreel")),
+            PathBuf::from("movie.autosave.oreel")
+        );
+        assert_eq!(
+            autosave_path_for_project(Path::new("movie.json")),
+            PathBuf::from("movie.autosave.oreel")
+        );
+        assert_eq!(
+            autosave_path_for_project(Path::new("movie")),
+            PathBuf::from("movie.autosave.oreel")
+        );
+        assert_eq!(
+            autosave_path_for_project(Path::new("archive.tar.oreel")),
+            PathBuf::from("archive.tar.autosave.oreel")
+        );
+        let nested = PathBuf::from("shows").join("movie.oreel");
+        assert_eq!(
+            autosave_path_for_project(&nested),
+            PathBuf::from("shows").join("movie.autosave.oreel")
+        );
+    }
+
+    #[test]
+    fn autosave_path_for_project_matches_project_io_autosave_path_for() {
+        // Cross-module consistency (T756 unification): the autosave-side
+        // helper must agree with the canonical project_io path for every
+        // sample shape, so writing and recovery never diverge.
+        let samples = [
+            PathBuf::from("movie.oreel"),
+            PathBuf::from("movie.json"),
+            PathBuf::from("movie"),
+            PathBuf::from("shows").join("movie.oreel"),
+            PathBuf::from("shows").join("movie.json"),
+            PathBuf::from("shows").join("movie"),
+        ];
+        for sample in &samples {
+            assert_eq!(
+                autosave_path_for_project(sample),
+                crate::project_io::autosave_path_for(sample),
+                "sample path {sample:?} must agree across modules"
+            );
+        }
+    }
+
+    #[test]
+    fn recovery_decision_with_missing_files() {
+        let dir = temp_test_dir("missing");
+        let project = dir.join("movie.oreel");
+        let autosave = autosave_path_for_project(&project);
+
+        // Neither file: nothing to recover, and nothing stale.
+        assert_eq!(recovery_decision(&project, &autosave), RecoveryDecision::NoAutosave);
+        assert!(!is_autosave_stale_for_project(&project, &autosave));
+
+        // Project only: still no autosave to offer.
+        std::fs::write(&project, b"{}").unwrap();
+        assert_eq!(recovery_decision(&project, &autosave), RecoveryDecision::NoAutosave);
+        assert!(!is_autosave_stale_for_project(&project, &autosave));
+
+        // Autosave only: it is the only copy left, so prompt with the
+        // documented `project_mtime: 0` sentinel. (Deterministic
+        // regardless of filesystem timestamp granularity.)
+        let autosave_only = dir.join("gone.oreel");
+        let autosave_path = autosave_path_for_project(&autosave_only);
+        std::fs::write(&autosave_path, b"{}").unwrap();
+        let autosave_mtime = file_mtime_ms(&autosave_path).unwrap();
+        assert!(autosave_mtime > 0);
+        assert_eq!(
+            recovery_decision(&autosave_only, &autosave_path),
+            RecoveryDecision::Prompt {
+                autosave_path: autosave_path.clone(),
+                autosave_mtime,
+                project_mtime: 0,
+            }
+        );
+        assert!(!is_autosave_stale_for_project(&autosave_only, &autosave_path));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovery_decision_both_present_matches_mtime_comparison() {
+        let dir = temp_test_dir("both-present");
+        let project = dir.join("movie.oreel");
+        let autosave = autosave_path_for_project(&project);
+        std::fs::write(&project, b"{}").unwrap();
+        std::fs::write(&autosave, b"{}").unwrap();
+
+        // Derive the expectation from the files' actual mtimes (their
+        // order depends on timestamp granularity), then check the fs
+        // wrapper agrees with the pure core wired to the same values.
+        let autosave_mtime = file_mtime_ms(&autosave).unwrap();
+        let project_mtime = file_mtime_ms(&project).unwrap();
+        let expected = match recovery_decision_from_mtimes(
+            Some(autosave_mtime),
+            Some(project_mtime),
+        ) {
+            RecoveryKind::NewerAutosave => RecoveryDecision::Prompt {
+                autosave_path: autosave.clone(),
+                autosave_mtime,
+                project_mtime,
+            },
+            RecoveryKind::ProjectNewerOrEqual => RecoveryDecision::UseProject,
+            kind => panic!("both files present, unexpected kind: {kind:?}"),
+        };
+        assert_eq!(recovery_decision(&project, &autosave), expected);
+        assert_eq!(
+            is_autosave_stale_for_project(&project, &autosave),
+            expected == RecoveryDecision::UseProject
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_autosave_project_round_trips_and_rejects_bad_files() {
+        let dir = temp_test_dir("load");
+        let project = dir.join("movie.oreel");
+        let autosave = autosave_path_for_project(&project);
+
+        // Written with project_io's typed save, read back through the
+        // autosave loader: the same typed model comes back.
+        let file =
+            crate::project_io::default_project_file(crate::welcome::NewProjectSpec::horizontal());
+        crate::project_io::save_project_model(&autosave, &file).unwrap();
+        assert_eq!(load_autosave_project(&autosave).unwrap(), file);
+
+        // Missing and malformed autosaves are string errors, not panics.
+        let missing = load_autosave_project(&dir.join("missing.autosave.oreel"))
+            .expect_err("missing autosave must fail");
+        assert!(!missing.is_empty());
+        let bad_path = dir.join("bad.autosave.oreel");
+        std::fs::write(&bad_path, b"not json").unwrap();
+        let bad = load_autosave_project(&bad_path).expect_err("invalid JSON must fail");
+        assert!(!bad.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

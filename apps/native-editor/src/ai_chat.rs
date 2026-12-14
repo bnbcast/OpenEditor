@@ -36,8 +36,24 @@
 //! ai_chat::show_ai_chat(ui, &mut self.chat);
 //! ```
 //!
-//! This module depends only on `eframe::egui` and avoids version-specific
-//! APIs (the crate targets egui 0.29; see `Cargo.toml`).
+//! Backend seam (additive): [`run_reply`] streams a reply from any
+//! [`AiBackend`] into the state's messages — text chunks are buffered
+//! and finalized as one assistant message on success; failures are
+//! recorded as a local error message (mid-stream) or in the state's
+//! `ai_error` field (before any text). The panel's Send button and
+//! starter chips are deliberately unchanged and still use
+//! [`ChatState::send`]'s local-error/not-wired-placeholder path until
+//! the integrator wires a real backend into the panel: they must then
+//! append the user turn (without the placeholder) and call `run_reply`
+//! with an `AiBackend` built from the `ai_settings` provider/model/
+//! API-key settings — the HTTP client/crate choice is the integrator's
+//! (this module has none, performs no network I/O itself, and adds no
+//! dependencies). [`NotWiredAiBackend`] is the honest placeholder
+//! backend until then.
+//!
+//! This module depends only on `eframe::egui` (plus `std`) and avoids
+//! version-specific APIs (the crate targets egui 0.29; see
+//! `Cargo.toml`).
 
 use egui::{Context, RichText, Ui};
 
@@ -190,6 +206,11 @@ impl ChatMsg {
     }
 }
 
+/// The backend-seam name for [`ChatState`] (same type, not a wrapper):
+/// [`run_reply`] is specced against `AiChatState`, the panel against
+/// `ChatState`.
+pub type AiChatState = ChatState;
+
 // ---------------------------------------------------------------------------
 // Chat state (pure logic)
 // ---------------------------------------------------------------------------
@@ -200,7 +221,11 @@ impl ChatMsg {
 /// mirror the web store: `"openai"` / `"gpt-4o"`); `api_key_set` is
 /// whether an API key is configured for them. The key itself is never
 /// stored here — only the boolean — and nothing in this module performs
-/// network I/O.
+/// network I/O. `ai_error` holds the last [`run_reply`] failure's
+/// display text when the failure happened before any reply text had
+/// streamed (the panel state's error slot, mirroring transcript's
+/// `transcribe_error`); it is `None` when the last attempt succeeded
+/// or none was made.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatState {
     /// Conversation, oldest first.
@@ -213,6 +238,11 @@ pub struct ChatState {
     pub model: String,
     /// Whether an API key is configured for `provider`/`model`.
     pub api_key_set: bool,
+    /// Last [`run_reply`] failure (display text), when the failure
+    /// happened before any reply text had streamed — mid-stream
+    /// failures are recorded as a [`ChatRole::Error`] message instead.
+    /// `None` when the last attempt succeeded or none was made.
+    pub ai_error: Option<String>,
 }
 
 impl Default for ChatState {
@@ -224,6 +254,7 @@ impl Default for ChatState {
             provider: DEFAULT_PROVIDER.to_string(),
             model: DEFAULT_MODEL.to_string(),
             api_key_set: false,
+            ai_error: None,
         }
     }
 }
@@ -324,11 +355,13 @@ impl ChatState {
         true
     }
 
-    /// Start a new conversation: clears `messages` and `draft`, keeping
-    /// the connection selection (`provider`/`model`/`api_key_set`).
+    /// Start a new conversation: clears `messages`, `draft`, and
+    /// `ai_error`, keeping the connection selection
+    /// (`provider`/`model`/`api_key_set`).
     pub fn new_chat(&mut self) {
         self.messages.clear();
         self.draft.clear();
+        self.ai_error = None;
     }
 
     /// The most recent message, if any.
@@ -339,6 +372,241 @@ impl ChatState {
     /// Render the panel into `ui`; method form of [`show_ai_chat`].
     pub fn show(&mut self, ui: &mut Ui) {
         show_ai_chat(ui, self);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Backend seam (additive; the panel's Send path is unchanged until wired)
+// ---------------------------------------------------------------------------
+
+/// One streamed chunk from an [`AiBackend`]: reply text in arrival
+/// order, an explicit successful end, or a terminal backend error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AiChunk {
+    /// Reply text; successive chunks append in order.
+    Text(String),
+    /// Successful end of this reply.
+    Done,
+    /// Terminal failure reported as a chunk instead of (or before) a
+    /// returned [`AiError`]; [`run_reply`] maps it to
+    /// [`AiError::Transport`].
+    Error(String),
+}
+
+/// Typed AI-backend failure. `code()` gives the stable machine code
+/// for logging/UI branching; the wrapped string is the human-readable
+/// detail (a generic fallback is shown when blank).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AiError {
+    /// No AI backend is wired yet (see [`NotWiredAiBackend`]); the
+    /// message names the missing pieces.
+    NotWired(String),
+    /// The provider request/stream failed (transport, HTTP, decode,
+    /// provider-reported error chunk, ...).
+    Transport(String),
+    /// The reply was cancelled before completing.
+    Cancelled,
+}
+
+impl AiError {
+    /// Stable machine code for logging/UI branching.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::NotWired(_) => "not-wired",
+            Self::Transport(_) => "transport",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    /// The wrapped detail message, as stored (may be blank; `Display`
+    /// substitutes a generic fallback). `Cancelled` has no wrapped
+    /// detail and returns its fixed message.
+    pub fn message(&self) -> &str {
+        match self {
+            Self::NotWired(message) | Self::Transport(message) => message,
+            Self::Cancelled => "AI reply cancelled.",
+        }
+    }
+}
+
+impl std::fmt::Display for AiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotWired(message) => {
+                if message.trim().is_empty() {
+                    write!(f, "{NOT_WIRED_AI_BACKEND_MESSAGE}")
+                } else {
+                    write!(f, "{message}")
+                }
+            }
+            Self::Transport(message) => {
+                if message.trim().is_empty() {
+                    write!(f, "AI transport failed.")
+                } else {
+                    write!(f, "{message}")
+                }
+            }
+            Self::Cancelled => write!(f, "AI reply cancelled."),
+        }
+    }
+}
+
+impl std::error::Error for AiError {}
+
+/// Backend-agnostic streaming seam. Object-safe, so
+/// `Box<dyn AiBackend>` (or `&dyn AiBackend`, as [`run_reply`] takes)
+/// works. An implementation streams its reply text via `on_chunk`
+/// ([`AiChunk::Text`] in order, then [`AiChunk::Done`] on success) and
+/// returns `Ok(())`; on failure it reports the error honestly — either
+/// as a terminal [`AiChunk::Error`], or by returning `Err` (preferred
+/// for structured [`AiError`]s) — and never fabricates a reply.
+///
+/// The integrator's implementation owns the live connection: it is
+/// built from the `ai_settings` provider settings (provider, model,
+/// base URL, API key — the key itself lives behind the settings/
+/// keychain hand-off, never in `AiSettings` or this module) and picks
+/// its own HTTP client/crate; this module adds no dependency for it.
+pub trait AiBackend: Send {
+    /// Short backend name for display/logging, e.g. `"ai (not wired)"`.
+    fn name(&self) -> &str;
+    /// Stream one reply for `history` (oldest first; see [`run_reply`]
+    /// for how the snapshot is built), invoking `on_chunk` with each
+    /// chunk in arrival order.
+    fn stream_reply(
+        &self,
+        history: &[ChatMsg],
+        on_chunk: &mut dyn FnMut(AiChunk),
+    ) -> Result<(), AiError>;
+}
+
+/// Honest placeholder message for the not-wired backend: names the
+/// missing pieces (an HTTP client, and a backend handed the provider
+/// settings from `ai_settings`) so the failure is actionable rather
+/// than a dead end.
+pub const NOT_WIRED_AI_BACKEND_MESSAGE: &str =
+    "Native AI chat is not wired yet: no HTTP client is linked in the \
+     native editor, and the provider settings from ai_settings \
+     (provider, model, API key, base URL) have not been handed to a \
+     backend, so nothing was sent and no api key was used.";
+
+/// Placeholder backend used until a real (HTTP) backend is wired:
+/// every attempt fails honestly with [`AiError::NotWired`] and emits
+/// no chunks. Never pretends a reply was generated.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct NotWiredAiBackend;
+
+impl AiBackend for NotWiredAiBackend {
+    fn name(&self) -> &str {
+        "ai (not wired)"
+    }
+
+    fn stream_reply(
+        &self,
+        _history: &[ChatMsg],
+        _on_chunk: &mut dyn FnMut(AiChunk),
+    ) -> Result<(), AiError> {
+        Err(AiError::NotWired(
+            NOT_WIRED_AI_BACKEND_MESSAGE.to_string(),
+        ))
+    }
+}
+
+/// Stream one assistant reply into `state` through `backend`.
+///
+/// Additive seam: this does **not** append the user turn, consume
+/// `state.draft`, or check `state.api_key_set` — the caller owns those
+/// (see the module docs on wiring). In particular the panel's Send
+/// button does not call this yet and keeps [`ChatState::send`]'s
+/// placeholder/local-error behaviour until the integrator rewires it.
+///
+/// Semantics:
+///
+/// - History: a snapshot is cloned from `state.messages` before
+///   streaming, excluding [`ChatRole::Error`] messages — those are
+///   local-only notices ([`ChatRole`]), never model output, so they
+///   are not fed back to a provider (they stay in `state.messages`;
+///   they are only excluded from the snapshot). User and assistant
+///   messages are included oldest-first; the pending reply is not in
+///   its own history.
+/// - Success: [`AiChunk::Text`] chunks are buffered in arrival order
+///   (the first text chunk conceptually opens the pending assistant
+///   message) and finalized as a single
+///   [`ChatMsg::assistant`] appended once the stream ends
+///   successfully — on [`AiChunk::Done`] followed by `Ok`, or on a
+///   plain `Ok` return. No text (e.g. `Done` alone) appends no
+///   assistant message. Any stale `ai_error` is cleared.
+/// - Failure: a terminal [`AiChunk::Error`] (mapped to
+///   [`AiError::Transport`] when the backend then returns `Ok`) or a
+///   returned `Err` (which takes precedence over any chunk) fails the
+///   reply. If any text had already streamed, a
+///   [`ChatMsg::error`] with the error's display text is appended in
+///   place of the pending assistant message (the partial text is not
+///   kept as an assistant reply) and `ai_error` stays `None`;
+///   otherwise no message is appended and the display text is stored
+///   in `state.ai_error`. Either way the typed error is returned.
+/// - Chunks arriving after the first terminal chunk (`Done` or
+///   `Error`) are ignored.
+pub fn run_reply(state: &mut AiChatState, backend: &dyn AiBackend) -> Result<(), AiError> {
+    // History snapshot (pre-stream; local error notices excluded).
+    let history: Vec<ChatMsg> = state
+        .messages
+        .iter()
+        .filter(|message| !message.is_error())
+        .cloned()
+        .collect();
+
+    // Each attempt reports its own outcome; clear any stale error.
+    state.ai_error = None;
+
+    let mut buffered = String::new();
+    let mut saw_text = false;
+    let mut saw_terminal = false;
+    let mut chunk_error: Option<String> = None;
+    let mut collector = |chunk: AiChunk| {
+        if saw_terminal {
+            return;
+        }
+        match chunk {
+            AiChunk::Text(text) => {
+                saw_text = true;
+                buffered.push_str(&text);
+            }
+            AiChunk::Done => {
+                saw_terminal = true;
+            }
+            AiChunk::Error(message) => {
+                saw_terminal = true;
+                chunk_error = Some(message);
+            }
+        }
+    };
+    let stream_result = backend.stream_reply(&history, &mut collector);
+
+    // A returned Err is authoritative; otherwise a terminal Error
+    // chunk (if any) is the failure.
+    let effective_error = match stream_result {
+        Err(error) => Some(error),
+        Ok(()) => chunk_error.map(AiError::Transport),
+    };
+
+    match effective_error {
+        Some(error) => {
+            let message = error.to_string();
+            if saw_text {
+                // Mark the pending assistant reply as an error.
+                state.messages.push(ChatMsg::error(message));
+            } else {
+                state.ai_error = Some(message);
+            }
+            Err(error)
+        }
+        None => {
+            if saw_text {
+                // Finalize the pending assistant reply.
+                state.messages.push(ChatMsg::assistant(buffered));
+            }
+            Ok(())
+        }
     }
 }
 
@@ -371,6 +639,11 @@ pub fn show_ai_chat(ui: &mut Ui, state: &mut ChatState) {
         ui.label("API key set — native AI execution not wired yet.");
     } else {
         ui.label("No API key set — sending stays local (no network) until one is configured.");
+    }
+    // Read-only surface for the backend seam's stored failure (the
+    // panel's Send path does not set this; see `run_reply`).
+    if let Some(error) = &state.ai_error {
+        ui.label(error.as_str());
     }
     ui.separator();
 
@@ -763,5 +1036,295 @@ mod tests {
             });
         });
         assert_eq!(state, before);
+    }
+
+    // -- backend seam: FakeBackend ------------------------------------------
+
+    use std::cell::RefCell;
+
+    /// Scripted backend for the `run_reply` tests: replays fixed
+    /// chunks (in order), returns a fixed result, and records the
+    /// history snapshot it was handed.
+    struct FakeBackend {
+        chunks: Vec<AiChunk>,
+        result: Result<(), AiError>,
+        seen_history: RefCell<Vec<ChatMsg>>,
+    }
+
+    impl FakeBackend {
+        fn ok(chunks: Vec<AiChunk>) -> Self {
+            Self {
+                chunks,
+                result: Ok(()),
+                seen_history: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn failing(chunks: Vec<AiChunk>, error: AiError) -> Self {
+            Self {
+                chunks,
+                result: Err(error),
+                seen_history: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn seen_history(&self) -> Vec<ChatMsg> {
+            self.seen_history.borrow().clone()
+        }
+    }
+
+    impl AiBackend for FakeBackend {
+        fn name(&self) -> &str {
+            "fake"
+        }
+
+        fn stream_reply(
+            &self,
+            history: &[ChatMsg],
+            on_chunk: &mut dyn FnMut(AiChunk),
+        ) -> Result<(), AiError> {
+            *self.seen_history.borrow_mut() = history.to_vec();
+            for chunk in &self.chunks {
+                on_chunk(chunk.clone());
+            }
+            self.result.clone()
+        }
+    }
+
+    fn state_with(messages: Vec<ChatMsg>) -> ChatState {
+        let mut state = configured();
+        state.messages = messages;
+        state
+    }
+
+    #[test]
+    fn run_reply_appends_text_chunks_in_order_on_done() {
+        let mut state = state_with(vec![ChatMsg::user("hi")]);
+        // A stale error from an earlier attempt is cleared on success.
+        state.ai_error = Some("stale".to_string());
+        let backend = FakeBackend::ok(vec![
+            AiChunk::Text("Hel".to_string()),
+            AiChunk::Text("lo".to_string()),
+            AiChunk::Text(" world".to_string()),
+            AiChunk::Done,
+        ]);
+
+        assert_eq!(backend.name(), "fake");
+        assert_eq!(run_reply(&mut state, &backend), Ok(()));
+
+        assert_eq!(
+            state.messages,
+            vec![
+                ChatMsg::user("hi"),
+                ChatMsg::assistant("Hello world"),
+            ]
+        );
+        assert_eq!(state.ai_error, None);
+        // The snapshot was taken before streaming: no pending reply.
+        assert_eq!(backend.seen_history(), vec![ChatMsg::user("hi")]);
+    }
+
+    #[test]
+    fn run_reply_done_without_text_appends_no_assistant_message() {
+        for chunks in [vec![AiChunk::Done], Vec::new()] {
+            let mut state = state_with(vec![ChatMsg::user("hi")]);
+            let backend = FakeBackend::ok(chunks);
+
+            assert_eq!(run_reply(&mut state, &backend), Ok(()));
+            assert_eq!(state.messages, vec![ChatMsg::user("hi")]);
+            assert_eq!(state.ai_error, None);
+        }
+    }
+
+    #[test]
+    fn run_reply_error_before_any_chunk_stores_ai_error() {
+        let mut state = state_with(vec![ChatMsg::user("hi")]);
+        state.ai_error = Some("stale".to_string());
+        let backend =
+            FakeBackend::failing(vec![], AiError::Transport("connection refused".to_string()));
+
+        let error = run_reply(&mut state, &backend).expect_err("must fail");
+        assert_eq!(error, AiError::Transport("connection refused".to_string()));
+        assert_eq!(error.code(), "transport");
+        // No reply had streamed: no message appended, error in the field.
+        assert_eq!(state.messages, vec![ChatMsg::user("hi")]);
+        assert_eq!(state.ai_error, Some("connection refused".to_string()));
+    }
+
+    #[test]
+    fn run_reply_error_chunk_before_any_text_stores_ai_error() {
+        let mut state = state_with(vec![ChatMsg::user("hi")]);
+        let backend = FakeBackend::ok(vec![AiChunk::Error("provider unavailable".to_string())]);
+
+        let error = run_reply(&mut state, &backend).expect_err("must fail");
+        assert_eq!(
+            error,
+            AiError::Transport("provider unavailable".to_string())
+        );
+        assert_eq!(state.messages, vec![ChatMsg::user("hi")]);
+        assert_eq!(
+            state.ai_error,
+            Some("provider unavailable".to_string())
+        );
+    }
+
+    #[test]
+    fn run_reply_mid_stream_error_marks_pending_reply_as_error() {
+        let mut state = state_with(vec![ChatMsg::user("hi")]);
+        let backend = FakeBackend::failing(
+            vec![
+                AiChunk::Text("partial ".to_string()),
+                AiChunk::Text("reply".to_string()),
+            ],
+            AiError::Transport("stream broke".to_string()),
+        );
+
+        let error = run_reply(&mut state, &backend).expect_err("must fail");
+        assert_eq!(error, AiError::Transport("stream broke".to_string()));
+        // The pending assistant reply becomes a local error message;
+        // the partial text is kept nowhere as an assistant reply.
+        assert_eq!(
+            state.messages,
+            vec![ChatMsg::user("hi"), ChatMsg::error("stream broke")]
+        );
+        let last = state.last_message().expect("error appended");
+        assert!(last.is_error());
+        assert!(state.messages.iter().all(|m| !m.is_assistant()));
+        assert_eq!(state.ai_error, None);
+    }
+
+    #[test]
+    fn run_reply_mid_stream_error_chunk_marks_pending_reply_as_error() {
+        let mut state = state_with(vec![ChatMsg::user("hi")]);
+        let backend = FakeBackend::ok(vec![
+            AiChunk::Text("partial".to_string()),
+            AiChunk::Error("chunk broke".to_string()),
+            // After the terminal chunk: ignored.
+            AiChunk::Text("late".to_string()),
+            AiChunk::Done,
+        ]);
+
+        let error = run_reply(&mut state, &backend).expect_err("must fail");
+        assert_eq!(error, AiError::Transport("chunk broke".to_string()));
+        assert_eq!(
+            state.messages,
+            vec![ChatMsg::user("hi"), ChatMsg::error("chunk broke")]
+        );
+        assert_eq!(state.ai_error, None);
+    }
+
+    #[test]
+    fn run_reply_cancelled_before_any_chunk_stores_ai_error() {
+        let mut state = state_with(vec![ChatMsg::user("hi")]);
+        let backend = FakeBackend::failing(vec![], AiError::Cancelled);
+
+        let error = run_reply(&mut state, &backend).expect_err("must fail");
+        assert_eq!(error, AiError::Cancelled);
+        assert_eq!(error.code(), "cancelled");
+        assert_eq!(state.messages, vec![ChatMsg::user("hi")]);
+        assert_eq!(state.ai_error, Some("AI reply cancelled.".to_string()));
+    }
+
+    #[test]
+    fn run_reply_history_excludes_local_error_messages() {
+        // Error-role messages are local notices (e.g. the missing-key
+        // message from `send`): excluded from the history snapshot,
+        // but left untouched in the conversation itself.
+        let seed = vec![
+            ChatMsg::user("a"),
+            ChatMsg::error(MISSING_API_KEY_MESSAGE),
+            ChatMsg::assistant("b"),
+            ChatMsg::error("local only"),
+            ChatMsg::user("c"),
+        ];
+        let mut state = state_with(seed.clone());
+        let backend = FakeBackend::ok(vec![
+            AiChunk::Text("reply".to_string()),
+            AiChunk::Done,
+        ]);
+
+        assert_eq!(run_reply(&mut state, &backend), Ok(()));
+        assert_eq!(
+            backend.seen_history(),
+            vec![
+                ChatMsg::user("a"),
+                ChatMsg::assistant("b"),
+                ChatMsg::user("c"),
+            ]
+        );
+        let mut expected = seed;
+        expected.push(ChatMsg::assistant("reply"));
+        assert_eq!(state.messages, expected);
+    }
+
+    #[test]
+    fn not_wired_backend_names_the_missing_pieces_and_emits_nothing() {
+        let backend = NotWiredAiBackend;
+        assert_eq!(backend.name(), "ai (not wired)");
+
+        let mut chunk_count = 0;
+        let mut on_chunk = |_: AiChunk| chunk_count += 1;
+        let result = backend.stream_reply(&[ChatMsg::user("hi")], &mut on_chunk);
+        assert_eq!(chunk_count, 0, "not-wired backend must emit no chunks");
+
+        let message = match result {
+            Err(AiError::NotWired(message)) => message,
+            other => panic!("expected NotWired, got {other:?}"),
+        };
+        assert_eq!(message, NOT_WIRED_AI_BACKEND_MESSAGE);
+        for needle in ["HTTP client", "ai_settings", "provider", "model", "API key", "api key"]
+        {
+            assert!(
+                message.contains(needle),
+                "not-wired message must name {needle:?}: {message}"
+            );
+        }
+
+        // Through `run_reply`: no chunk streamed, so the failure
+        // lands in `ai_error` and no message is appended.
+        let mut state = state_with(vec![ChatMsg::user("hi")]);
+        let error = run_reply(&mut state, &backend).expect_err("must fail");
+        assert_eq!(error.code(), "not-wired");
+        assert_eq!(error, AiError::NotWired(message.clone()));
+        assert_eq!(state.messages, vec![ChatMsg::user("hi")]);
+        assert_eq!(state.ai_error, Some(message));
+    }
+
+    #[test]
+    fn ai_error_codes_display_and_error_trait() {
+        assert_eq!(AiError::NotWired("x".to_string()).code(), "not-wired");
+        assert_eq!(AiError::Transport("x".to_string()).code(), "transport");
+        assert_eq!(AiError::Cancelled.code(), "cancelled");
+
+        assert_eq!(AiError::NotWired("custom".to_string()).to_string(), "custom");
+        assert_eq!(
+            AiError::NotWired("  ".to_string()).to_string(),
+            NOT_WIRED_AI_BACKEND_MESSAGE
+        );
+        assert_eq!(AiError::Transport("boom".to_string()).to_string(), "boom");
+        assert_eq!(
+            AiError::Transport(String::new()).to_string(),
+            "AI transport failed."
+        );
+        assert_eq!(AiError::Cancelled.to_string(), "AI reply cancelled.");
+
+        assert_eq!(AiError::Transport("boom".to_string()).message(), "boom");
+        assert_eq!(AiError::Cancelled.message(), "AI reply cancelled.");
+
+        // Usable as a standard error (boxed trait object keeps Display).
+        let boxed: Box<dyn std::error::Error> = Box::new(AiError::Cancelled);
+        assert_eq!(boxed.to_string(), "AI reply cancelled.");
+    }
+
+    #[test]
+    fn ai_error_defaults_to_none_and_new_chat_clears_it() {
+        assert_eq!(ChatState::default().ai_error, None);
+        assert_eq!(configured().ai_error, None);
+
+        let mut state = configured();
+        state.ai_error = Some("boom".to_string());
+        state.new_chat();
+        assert_eq!(state.ai_error, None);
+        assert!(state.messages.is_empty());
     }
 }

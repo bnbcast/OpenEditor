@@ -281,6 +281,16 @@ impl TransportState {
         self.stop();
     }
 
+    /// Toggle full-timeline looping (`loop_enabled`) and return the new
+    /// value; the `Shift+L` action (web `playback.toggleLoop`,
+    /// `keyboard-shortcuts.ts:352`). Gap vs web: the web toggle can loop
+    /// a marked in/out range, but this state carries no range, so native
+    /// looping is full-timeline only (see [`Self::tick`]).
+    pub fn toggle_loop(&mut self) -> bool {
+        self.loop_enabled = !self.loop_enabled;
+        self.loop_enabled
+    }
+
     /// Toggle play/pause (the Space action): pauses when playing in
     /// either direction, otherwise plays forward at normal speed.
     pub fn toggle_playing(&mut self) {
@@ -557,13 +567,18 @@ impl TimelineViewState {
 
 /// Consume one key press from `input`, returning whether it was present.
 ///
-/// Only unmodified presses count (`Ctrl`/`Cmd` combos are left for app
-/// shortcuts; Shift/Alt are tolerated, so Shift+= still zooms). Repeat
-/// events only count when `allow_repeat` (frame stepping and zooming feel
-/// right held down; play/pause and shuttle toggles must not re-fire on
-/// OS key-repeat). This is the minimal `consume_key`-style pattern with
-/// the repeat filter `InputState::key_pressed` cannot express.
-fn take_key_press(input: &mut InputState, key: Key, allow_repeat: bool) -> bool {
+/// Exact-modifier matching (T744 P0-1 / T748): the press must have
+/// `shift == shift` (the caller picks the plain or the Shift chord) and
+/// no `alt`/`ctrl`/`command`/`mac_cmd` at all. Previously Shift/Alt were
+/// tolerated, so e.g. `Shift+Left` collapsed to a frame step and `Alt+L`
+/// to shuttle-forward (T744 §4). `Alt`/`Ctrl`/`Cmd` combos never match
+/// here and are left unconsumed for app-level handlers elsewhere.
+/// Repeat events only count when `allow_repeat` (frame/second stepping
+/// and zooming feel right held down; play/pause, shuttle and loop
+/// toggles must not re-fire on OS key-repeat). This is the minimal
+/// `consume_key`-style pattern with the repeat and modifier filters
+/// `InputState::key_pressed` cannot express.
+fn take_key_press(input: &mut InputState, key: Key, allow_repeat: bool, shift: bool) -> bool {
     let mut found = false;
     input.events.retain(|event| {
         let is_match = matches!(
@@ -576,6 +591,8 @@ fn take_key_press(input: &mut InputState, key: Key, allow_repeat: bool) -> bool 
                 ..
             } if *ev_key == key
                 && (allow_repeat || !*repeat)
+                && modifiers.shift == shift
+                && !modifiers.alt
                 && !modifiers.ctrl
                 && !modifiers.command
                 && !modifiers.mac_cmd
@@ -590,15 +607,26 @@ fn take_key_press(input: &mut InputState, key: Key, allow_repeat: bool) -> bool 
 ///
 /// Call once per frame, before the widgets that should not see these keys:
 ///
-/// | Key          | Action                                   |
-/// |--------------|------------------------------------------|
-/// | `Space`      | play/pause ([`TransportState::toggle_playing`]) |
-/// | `J`          | shuttle reverse ([`TransportState::shuttle_reverse`]) |
-/// | `K`          | shuttle stop ([`TransportState::shuttle_stop`]) |
-/// | `L`          | shuttle forward ([`TransportState::shuttle_forward`]) |
-/// | `←` / `→`    | step one frame back/forward (repeats held) |
-/// | `Home`/`End` | seek to start/end and stop           |
-/// | `=` / `-`    | zoom timeline in/out (repeats held)     |
+/// | Key               | Action                                   |
+/// |-------------------|------------------------------------------|
+/// | `Space`           | play/pause ([`TransportState::toggle_playing`]) |
+/// | `J`               | shuttle reverse ([`TransportState::shuttle_reverse`]) |
+/// | `K`               | shuttle stop ([`TransportState::shuttle_stop`]) |
+/// | `L`               | shuttle forward ([`TransportState::shuttle_forward`]) |
+/// | `Shift+L`         | toggle loop ([`TransportState::toggle_loop`]) |
+/// | `←` / `→`         | step one frame back/forward (repeats held) |
+/// | `Shift+←`/`Shift+→` | seek −1s/+1s and stop (repeats held)   |
+/// | `Home`/`End`      | seek to start/end and stop           |
+/// | `=` / `+` (`Shift+=`) / `-` | zoom timeline in/out (repeats held) |
+///
+/// Exact-modifier dispatch (T748, fixing T744 §4 modifier collapse):
+/// plain chords require no Shift/Alt/Ctrl/Cmd; Shift chords require
+/// Shift and nothing else. Web parity:
+/// `keyboard-shortcuts.ts` plain `space`/`j`/`k`/`l`/`arrowleft`/
+/// `arrowright`/`home`/`end` (L152,162,172,182,192,202,252,262),
+/// `shift+arrowleft`/`shift+arrowright` = ±1s (L212,222),
+/// `shift+l` = toggle loop (L352). `Shift+=` is kept as the documented
+/// `+` zoom alias (the help panel lists `+/=`); `Shift+-` is a no-op.
 ///
 /// Notes:
 /// - Returns `false` without consuming anything while
@@ -606,10 +634,15 @@ fn take_key_press(input: &mut InputState, key: Key, allow_repeat: bool) -> bool 
 /// - Matching presses are consumed from the input, so a focused button
 ///   does not also activate on `Space`.
 /// - At most one action fires per call (priority in the order above):
-///   `Space` beats `K` beats `J`/`L`, which beat stepping, Home/End and
-///   zoom; held arrows/zoom keys simply fire again next frame.
-/// - `Ctrl`/`Cmd` combos are ignored. Callers wanting e.g. `Ctrl+=` zoom
-///   should bind that themselves.
+///   `Space` beats `K` beats `J`/`L` beat loop toggle, which beat
+///   stepping/±1s seeks, Home/End and zoom; held arrows/zoom keys
+///   simply fire again next frame.
+/// - `Alt`+anything, `Ctrl`/`Cmd`+anything, and the unbound Shift
+///   chords (`Shift+Space`, `Shift+J`, `Shift+K`) are no-ops here and
+///   are left unconsumed: Alt/Ctrl/Cmd combos belong to app-level
+///   handlers elsewhere (web's `Alt+J`/`Alt+L` cuts, `Alt+arrows`
+///   nudges and `Shift+K` add-edit have no native transport op yet,
+///   so they must not fall through to the plain shuttle/step actions).
 pub fn handle_shortcuts(
     ctx: &Context,
     transport: &mut TransportState,
@@ -619,21 +652,43 @@ pub fn handle_shortcuts(
         return false;
     }
 
-    let (space, shuttle_back, shuttle_stop, shuttle_forward, left, right, home, end, zoom_in, zoom_out) =
-        ctx.input_mut(|input| {
-            (
-                take_key_press(input, Key::Space, false),
-                take_key_press(input, Key::J, false),
-                take_key_press(input, Key::K, false),
-                take_key_press(input, Key::L, false),
-                take_key_press(input, Key::ArrowLeft, true),
-                take_key_press(input, Key::ArrowRight, true),
-                take_key_press(input, Key::Home, false),
-                take_key_press(input, Key::End, false),
-                take_key_press(input, Key::Equals, true),
-                take_key_press(input, Key::Minus, true),
-            )
-        });
+    // Exact modifiers only (see `take_key_press`): plain = no
+    // Shift/Alt/Ctrl/Cmd, Shift chords = Shift alone. Chords queried
+    // nowhere below (`Shift+Space`/`Shift+J`/`Shift+K`, Alt+anything,
+    // Ctrl/Cmd+anything) stay unconsumed and fire nothing here.
+    let (
+        space,
+        shuttle_back,
+        shuttle_stop,
+        shuttle_forward,
+        loop_toggle,
+        left,
+        right,
+        second_back,
+        second_forward,
+        home,
+        end,
+        zoom_in,
+        zoom_out,
+    ) = ctx.input_mut(|input| {
+        let zoom_in_plain = take_key_press(input, Key::Equals, true, false);
+        let zoom_in_shift = take_key_press(input, Key::Equals, true, true);
+        (
+            take_key_press(input, Key::Space, false, false),
+            take_key_press(input, Key::J, false, false),
+            take_key_press(input, Key::K, false, false),
+            take_key_press(input, Key::L, false, false),
+            take_key_press(input, Key::L, false, true),
+            take_key_press(input, Key::ArrowLeft, true, false),
+            take_key_press(input, Key::ArrowRight, true, false),
+            take_key_press(input, Key::ArrowLeft, true, true),
+            take_key_press(input, Key::ArrowRight, true, true),
+            take_key_press(input, Key::Home, false, false),
+            take_key_press(input, Key::End, false, false),
+            zoom_in_plain | zoom_in_shift,
+            take_key_press(input, Key::Minus, true, false),
+        )
+    });
 
     if space {
         transport.toggle_playing();
@@ -647,11 +702,24 @@ pub fn handle_shortcuts(
     } else if shuttle_forward {
         transport.shuttle_forward();
         true
+    } else if loop_toggle {
+        transport.toggle_loop();
+        true
     } else if left {
         transport.step_frame(-1);
         true
     } else if right {
         transport.step_frame(1);
+        true
+    } else if second_back {
+        // Web `playback.secondBack`: ±1s seek (its `seek` pauses);
+        // `stop()` mirrors the frame-step/Home/End seek keys here.
+        transport.seek_by(-1.0);
+        transport.stop();
+        true
+    } else if second_forward {
+        transport.seek_by(1.0);
+        transport.stop();
         true
     } else if home {
         transport.seek_clamped(0.0);
@@ -1118,5 +1186,237 @@ mod tests {
             |_| {},
         );
         assert!(!handle_shortcuts(&ctx, &mut transport, &mut view));
+    }
+
+    #[test]
+    fn handle_shortcuts_exact_modifiers_shift_alt_ctrl() {
+        use egui::{Event, Modifiers, RawInput};
+
+        fn key_event(key: Key, repeat: bool, modifiers: Modifiers) -> Event {
+            Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat,
+                modifiers,
+            }
+        }
+
+        fn press(
+            ctx: &Context,
+            transport: &mut TransportState,
+            view: &mut TimelineViewState,
+            event: Event,
+        ) -> bool {
+            let _ = ctx.run(
+                RawInput {
+                    events: vec![event],
+                    ..Default::default()
+                },
+                |_| {},
+            );
+            handle_shortcuts(ctx, transport, view)
+        }
+
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::NONE
+        };
+        let alt = Modifiers {
+            alt: true,
+            ..Modifiers::NONE
+        };
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+        let command = Modifiers {
+            command: true,
+            ..Modifiers::NONE
+        };
+
+        let ctx = Context::default();
+        let mut transport = TransportState::new(10.0, 30.0);
+        let mut view = TimelineViewState::new();
+        transport.seek_clamped(5.0);
+
+        // Plain unchanged: ArrowRight still steps exactly one frame.
+        assert!(press(
+            &ctx,
+            &mut transport,
+            &mut view,
+            key_event(Key::ArrowRight, false, Modifiers::NONE)
+        ));
+        approx(transport.playhead_sec, 5.0 + 1.0 / 30.0, 1e-9);
+
+        // Shift+arrows seek ±1s (not a frame step), stop playback like
+        // the other seek keys, allow repeat while held, clamp at ends.
+        transport.seek_clamped(5.0);
+        transport.play();
+        assert!(press(
+            &ctx,
+            &mut transport,
+            &mut view,
+            key_event(Key::ArrowRight, false, shift)
+        ));
+        approx(transport.playhead_sec, 6.0, 1e-9);
+        assert!(!transport.playing, "±1s seek stops playback");
+        assert_eq!(transport.rate, 1.0);
+        assert!(press(
+            &ctx,
+            &mut transport,
+            &mut view,
+            key_event(Key::ArrowRight, true, shift)
+        ));
+        approx(transport.playhead_sec, 7.0, 1e-9);
+        assert!(press(
+            &ctx,
+            &mut transport,
+            &mut view,
+            key_event(Key::ArrowLeft, false, shift)
+        ));
+        approx(transport.playhead_sec, 6.0, 1e-9);
+        transport.seek_clamped(0.5);
+        assert!(press(
+            &ctx,
+            &mut transport,
+            &mut view,
+            key_event(Key::ArrowLeft, false, shift)
+        ));
+        assert_eq!(transport.playhead_sec, 0.0, "clamped at zero");
+
+        // Shift+L toggles loop instead of shuttling forward; repeats
+        // of the toggle chord do not re-fire.
+        assert!(!transport.loop_enabled);
+        assert!(press(
+            &ctx,
+            &mut transport,
+            &mut view,
+            key_event(Key::L, false, shift)
+        ));
+        assert!(transport.loop_enabled);
+        assert!(!transport.playing, "loop toggle must not shuttle");
+        assert_eq!(transport.rate, 1.0);
+        assert!(!press(
+            &ctx,
+            &mut transport,
+            &mut view,
+            key_event(Key::L, true, shift)
+        ));
+        assert!(transport.loop_enabled, "repeat Shift+L must not re-toggle");
+        assert!(press(
+            &ctx,
+            &mut transport,
+            &mut view,
+            key_event(Key::L, false, shift)
+        ));
+        assert!(!transport.loop_enabled);
+
+        // Shift+Space / Shift+J / Shift+K are no-ops here (web has no
+        // shift+space or shift+j default; shift+k is add-edit, for
+        // which transport has no op) and must not hit the plain keys.
+        assert!(!press(
+            &ctx,
+            &mut transport,
+            &mut view,
+            key_event(Key::Space, false, shift)
+        ));
+        assert!(!transport.playing);
+        assert!(!press(
+            &ctx,
+            &mut transport,
+            &mut view,
+            key_event(Key::J, false, shift)
+        ));
+        assert!(!transport.playing);
+        assert_eq!(transport.rate, 1.0);
+        transport.shuttle_reverse();
+        transport.shuttle_reverse();
+        assert_eq!(transport.rate, -2.0);
+        assert!(!press(
+            &ctx,
+            &mut transport,
+            &mut view,
+            key_event(Key::K, false, shift)
+        ));
+        assert!(transport.playing, "Shift+K must not shuttle-stop");
+        assert_eq!(transport.rate, -2.0);
+        transport.shuttle_stop();
+
+        // Alt+anything is a no-op, never falling through to the plain
+        // actions (web Alt+J/L are J/L-cuts, Alt+arrows nudges — no
+        // native ops exist for them yet).
+        transport.seek_clamped(5.0);
+        assert!(!press(
+            &ctx,
+            &mut transport,
+            &mut view,
+            key_event(Key::J, false, alt)
+        ));
+        assert!(!transport.playing, "Alt+J must not shuttle reverse");
+        assert_eq!(transport.rate, 1.0);
+        assert!(!press(
+            &ctx,
+            &mut transport,
+            &mut view,
+            key_event(Key::L, false, alt)
+        ));
+        assert!(!transport.playing, "Alt+L must not shuttle forward");
+        assert_eq!(transport.rate, 1.0);
+        assert!(!press(
+            &ctx,
+            &mut transport,
+            &mut view,
+            key_event(Key::ArrowRight, false, alt)
+        ));
+        approx(transport.playhead_sec, 5.0, 1e-9);
+
+        // Ctrl/Cmd+anything is left to app-level handlers elsewhere.
+        assert!(!press(
+            &ctx,
+            &mut transport,
+            &mut view,
+            key_event(Key::Space, false, ctrl)
+        ));
+        assert!(!transport.playing, "Ctrl+Space must not toggle play");
+        assert!(!press(
+            &ctx,
+            &mut transport,
+            &mut view,
+            key_event(Key::Space, false, command)
+        ));
+        assert!(!transport.playing, "Cmd+Space must not toggle play");
+        assert!(!press(
+            &ctx,
+            &mut transport,
+            &mut view,
+            key_event(Key::ArrowRight, false, ctrl)
+        ));
+        approx(transport.playhead_sec, 5.0, 1e-9);
+
+        // Documented zoom alias: Shift+= (the `+` key) zooms in;
+        // Shift+- and Alt+= do not.
+        let zoom_before = view.px_per_sec;
+        assert!(press(
+            &ctx,
+            &mut transport,
+            &mut view,
+            key_event(Key::Equals, false, shift)
+        ));
+        assert_eq!(view.px_per_sec, zoom_before * ZOOM_FACTOR);
+        assert!(!press(
+            &ctx,
+            &mut transport,
+            &mut view,
+            key_event(Key::Minus, false, shift)
+        ));
+        assert_eq!(view.px_per_sec, zoom_before * ZOOM_FACTOR);
+        assert!(!press(
+            &ctx,
+            &mut transport,
+            &mut view,
+            key_event(Key::Equals, false, alt)
+        ));
+        assert_eq!(view.px_per_sec, zoom_before * ZOOM_FACTOR);
     }
 }

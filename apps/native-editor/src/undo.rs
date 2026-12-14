@@ -38,6 +38,13 @@
 //!   stack.execute(Box::new(MoveClipCommand::new(clips, "c1", 0.0, 10.0)));
 //!   // clip "c1" now starts at 10.0; stack.undo() restores 0.0.
 //!   ```
+//! - Grouping: [`CompoundCommand`] (built directly, via [`compound`], or
+//!   with the [`CommandGroup`] builder) treats several commands as one
+//!   stack entry: `redo` applies children in order, `undo` reverses them
+//!   in reverse order, and `label` is the group's own label. Because
+//!   [`Undoable::redo`] is infallible, a child that can fail midway
+//!   overrides [`Undoable::redo_checked`]; [`CompoundCommand::execute`]
+//!   then rolls back the already-applied prefix and returns the error.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -51,6 +58,20 @@ pub trait Undoable {
     fn undo(&mut self);
     /// Apply (or re-apply) the change.
     fn redo(&mut self);
+
+    /// Fallible form of [`redo`](Self::redo): apply (or re-apply), or
+    /// report why not. The default delegates to `redo` and returns `Ok`,
+    /// so infallible commands need not override it. Override only when
+    /// applying can fail part-way; on `Err` the command must clean up
+    /// any partial application itself (a [`CompoundCommand`] rolls back
+    /// the siblings applied *before* the failing one, not the failing
+    /// one). [`CommandStack`] only ever calls `redo`, so this hook is
+    /// exercised by [`CompoundCommand::execute`]'s checked path.
+    fn redo_checked(&mut self) -> Result<(), String> {
+        self.redo();
+        Ok(())
+    }
+
     /// Short human-readable label, e.g. for an Edit-menu entry.
     fn label(&self) -> &str;
 }
@@ -288,6 +309,190 @@ impl MoveClipCommand<Clip> {
 /// Convenience alias for the common demo-clip instantiation.
 pub type ClipMoveCommand = MoveClipCommand<Clip>;
 
+/// Failure reported by [`CompoundCommand::execute`] when a child signals
+/// an error via [`Undoable::redo_checked`]. The already-applied prefix
+/// has been rolled back (best effort) by the time this is returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompoundError {
+    /// Index of the child whose application failed.
+    pub index: usize,
+    /// [`Undoable::label`] of the failing child.
+    pub label: String,
+    /// Error message returned by the failing child's `redo_checked`. For
+    /// a nested [`CompoundCommand`] this is the child's own
+    /// `CompoundError` rendered with `Display`.
+    pub message: String,
+    /// Number of preceding children undone during rollback.
+    pub rolled_back: usize,
+}
+
+impl std::fmt::Display for CompoundError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "compound child {} ({}) failed: {}; rolled back {} preceding command(s)",
+            self.index, self.label, self.message, self.rolled_back
+        )
+    }
+}
+
+impl std::error::Error for CompoundError {}
+
+/// Several [`Undoable`] commands treated as one stack entry.
+///
+/// Wiring to [`CommandStack`] (which has no `execute` on commands: it
+/// applies via `redo`): `CommandStack::execute` calls
+/// [`redo`](Undoable::redo) -> [`execute`](Self::execute), so children
+/// run in order `0..n`; `CommandStack::undo` calls
+/// [`undo`](Undoable::undo) -> children in reverse order
+/// `n-1..0`; `CommandStack::redo` calls `redo` again -> children forward
+/// once more. [`label`](Undoable::label) returns the group's own
+/// `label`, so `peek_undo_label`/`peek_redo_label` show the group, not
+/// an individual child. An empty compound is a no-op in both directions.
+///
+/// Failure atomicity: [`Undoable`] itself is infallible (`undo`/`redo`
+/// return `()`), so the only error channel is the defaulted
+/// [`Undoable::redo_checked`] hook. [`execute`](Self::execute) uses it:
+/// if child `k` returns `Err`, children `k-1..0` are undone in reverse
+/// order (best effort — `undo` has no error channel to verify success)
+/// and a [`CompoundError`] is returned; the failing child itself is not
+/// undone (cleaning up its own partial work is its responsibility) and
+/// children after `k` are untouched. The trait `redo` used by the stack
+/// runs the same checked path and discards the error after rollback,
+/// because `CommandStack` cannot receive one — callers that need the
+/// `Err` must call `execute` directly and withhold a failed compound
+/// from the stack themselves.
+pub struct CompoundCommand {
+    /// Label shown for the whole group (see [`Undoable::label`]).
+    pub label: String,
+    /// Child commands, applied in order / undone in reverse order.
+    pub commands: Vec<Box<dyn Undoable>>,
+}
+
+impl CompoundCommand {
+    /// Group `commands` under `label`.
+    pub fn new(label: impl Into<String>, commands: Vec<Box<dyn Undoable>>) -> Self {
+        Self {
+            label: label.into(),
+            commands,
+        }
+    }
+
+    /// Number of child commands in the group.
+    pub fn len(&self) -> usize {
+        self.commands.len()
+    }
+
+    /// Whether the group has no children (applying it is a no-op).
+    pub fn is_empty(&self) -> bool {
+        self.commands.is_empty()
+    }
+
+    /// Apply (or re-apply) every child in order, with failure rollback.
+    ///
+    /// This is the checked form of [`Undoable::redo`] and the operation
+    /// `CommandStack::execute`/`redo` ultimately perform. On failure of
+    /// child `k` (via [`Undoable::redo_checked`]) the already-applied
+    /// children `k-1..0` are undone in reverse order and a
+    /// [`CompoundError`] is returned. An empty compound returns `Ok`.
+    pub fn execute(&mut self) -> Result<(), CompoundError> {
+        for index in 0..self.commands.len() {
+            if let Err(message) = self.commands[index].redo_checked() {
+                let label = self.commands[index].label().to_owned();
+                // Best-effort rollback of the applied prefix, reverse order.
+                for previous in self.commands[..index].iter_mut().rev() {
+                    previous.undo();
+                }
+                return Err(CompoundError {
+                    index,
+                    label,
+                    message,
+                    rolled_back: index,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Undoable for CompoundCommand {
+    fn undo(&mut self) {
+        for cmd in self.commands.iter_mut().rev() {
+            cmd.undo();
+        }
+    }
+
+    fn redo(&mut self) {
+        // `CommandStack` path: apply forward via the checked path. A
+        // failure has already been rolled back by `execute`; the error
+        // is discarded because the infallible `redo` signature (and the
+        // stack) have nowhere to report it. See the type docs.
+        let _ = self.execute();
+    }
+
+    fn redo_checked(&mut self) -> Result<(), String> {
+        // Compose with an enclosing compound's rollback: our own prefix
+        // rollback happens inside `execute` before the error propagates.
+        self.execute().map_err(|err| err.to_string())
+    }
+
+    fn label(&self) -> &str {
+        &self.label
+    }
+}
+
+/// Group `commands` under `label` as a single [`CompoundCommand`].
+/// Equivalent to [`CompoundCommand::new`].
+pub fn compound(
+    label: impl Into<String>,
+    commands: Vec<Box<dyn Undoable>>,
+) -> CompoundCommand {
+    CompoundCommand::new(label, commands)
+}
+
+/// Builder for [`CompoundCommand`]: push children one by one, then
+/// [`build`](Self::build) into a single stack entry under `label`.
+#[derive(Default)]
+pub struct CommandGroup {
+    /// Label for the built group (see [`Undoable::label`]). Empty
+    /// when built via `Default`; prefer [`CommandGroup::new`].
+    pub label: String,
+    /// Children pushed so far, in application order.
+    pub commands: Vec<Box<dyn Undoable>>,
+}
+
+impl CommandGroup {
+    /// Start an empty group labelled `label`.
+    pub fn new(label: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            commands: Vec::new(),
+        }
+    }
+
+    /// Append `cmd` (applied after all previously pushed commands).
+    /// Returns `&mut Self` so pushes can be chained.
+    pub fn push(&mut self, cmd: Box<dyn Undoable>) -> &mut Self {
+        self.commands.push(cmd);
+        self
+    }
+
+    /// Number of children pushed so far.
+    pub fn len(&self) -> usize {
+        self.commands.len()
+    }
+
+    /// Whether no children have been pushed yet.
+    pub fn is_empty(&self) -> bool {
+        self.commands.is_empty()
+    }
+
+    /// Consume the builder and produce the grouped [`CompoundCommand`].
+    pub fn build(self) -> CompoundCommand {
+        CompoundCommand::new(self.label, self.commands)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -478,5 +683,230 @@ mod tests {
         assert_eq!(markers.borrow()[0].pos, 3.0);
         assert!(stack.redo());
         assert_eq!(markers.borrow()[0].pos, 42.0);
+    }
+
+    // --- CompoundCommand test doubles -------------------------------------
+
+    type Log = Rc<RefCell<Vec<String>>>;
+
+    fn new_log() -> Log {
+        Rc::new(RefCell::new(Vec::new()))
+    }
+
+    fn entries(log: &Log) -> Vec<String> {
+        log.borrow().clone()
+    }
+
+    /// Records `redo:<name>` / `undo:<name>` into a shared log. The
+    /// `failing` variant instead logs `redo-fail:<name>` and returns
+    /// `Err` from `redo_checked` (its plain `redo` still succeeds, which
+    /// is exactly why the checked hook exists).
+    struct Recording {
+        name: &'static str,
+        log: Log,
+        fail_on_redo: bool,
+    }
+
+    impl Recording {
+        fn new(name: &'static str, log: &Log) -> Self {
+            Self {
+                name,
+                log: log.clone(),
+                fail_on_redo: false,
+            }
+        }
+
+        fn failing(name: &'static str, log: &Log) -> Self {
+            Self {
+                fail_on_redo: true,
+                ..Self::new(name, log)
+            }
+        }
+    }
+
+    impl Undoable for Recording {
+        fn undo(&mut self) {
+            self.log.borrow_mut().push(format!("undo:{}", self.name));
+        }
+
+        fn redo(&mut self) {
+            self.log.borrow_mut().push(format!("redo:{}", self.name));
+        }
+
+        fn redo_checked(&mut self) -> Result<(), String> {
+            if self.fail_on_redo {
+                self.log
+                    .borrow_mut()
+                    .push(format!("redo-fail:{}", self.name));
+                Err(format!("{} failed", self.name))
+            } else {
+                self.redo();
+                Ok(())
+            }
+        }
+
+        fn label(&self) -> &str {
+            self.name
+        }
+    }
+
+    fn recording(name: &'static str, log: &Log) -> Box<dyn Undoable> {
+        Box::new(Recording::new(name, log))
+    }
+
+    fn recording_failing(name: &'static str, log: &Log) -> Box<dyn Undoable> {
+        Box::new(Recording::failing(name, log))
+    }
+
+    #[test]
+    fn compound_group_execute_undo_redo_order_via_stack() {
+        let log = new_log();
+        let mut group = CommandGroup::new("trio");
+        group.push(recording("a", &log));
+        group.push(recording("b", &log));
+        group.push(recording("c", &log));
+        assert_eq!(group.len(), 3);
+        assert!(!group.is_empty());
+
+        // stack.execute applies via redo(): children forward, one entry.
+        let mut stack = CommandStack::new();
+        stack.execute(Box::new(group.build()));
+        assert_eq!(entries(&log), ["redo:a", "redo:b", "redo:c"]);
+        assert_eq!(stack.undo_len(), 1, "group is a single stack entry");
+        assert_eq!(stack.peek_undo_label(), Some("trio"));
+
+        // stack.undo reverses children in reverse order.
+        assert!(stack.undo());
+        assert_eq!(
+            entries(&log),
+            [
+                "redo:a", "redo:b", "redo:c", //
+                "undo:c", "undo:b", "undo:a",
+            ]
+        );
+        assert_eq!(stack.peek_redo_label(), Some("trio"));
+
+        // stack.redo re-applies children forward again.
+        assert!(stack.redo());
+        assert_eq!(
+            entries(&log),
+            [
+                "redo:a", "redo:b", "redo:c", //
+                "undo:c", "undo:b", "undo:a", //
+                "redo:a", "redo:b", "redo:c",
+            ]
+        );
+        assert_eq!(stack.peek_undo_label(), Some("trio"));
+    }
+
+    #[test]
+    fn compound_execute_undo_redo_direct_and_free_fn() {
+        let log = new_log();
+        let mut cmd = compound(
+            "pair",
+            vec![recording("a", &log), recording("b", &log)],
+        );
+        assert_eq!(cmd.label(), "pair");
+        assert_eq!(cmd.len(), 2);
+        assert!(!cmd.is_empty());
+
+        // Direct checked execute: forward order.
+        cmd.execute().unwrap();
+        assert_eq!(entries(&log), ["redo:a", "redo:b"]);
+
+        // Trait undo: reverse order.
+        cmd.undo();
+        assert_eq!(
+            entries(&log),
+            ["redo:a", "redo:b", "undo:b", "undo:a"]
+        );
+
+        // Trait redo (the stack's re-apply path): forward again.
+        cmd.redo();
+        assert_eq!(
+            entries(&log),
+            [
+                "redo:a", "redo:b", //
+                "undo:b", "undo:a", //
+                "redo:a", "redo:b",
+            ]
+        );
+    }
+
+    #[test]
+    fn compound_mid_failure_rolls_back_prefix_and_returns_err() {
+        let log = new_log();
+        let mut cmd = CompoundCommand::new(
+            "doomed",
+            vec![
+                recording("a", &log),
+                recording("b", &log),
+                recording_failing("c", &log),
+                recording("d", &log),
+            ],
+        );
+
+        let err = cmd.execute().unwrap_err();
+        assert_eq!(err.index, 2);
+        assert_eq!(err.label, "c");
+        assert_eq!(err.message, "c failed");
+        assert_eq!(err.rolled_back, 2);
+        // Prefix rolled back in reverse; failing child not undone; "d"
+        // (after the failure) never touched.
+        assert_eq!(
+            entries(&log),
+            ["redo:a", "redo:b", "redo-fail:c", "undo:b", "undo:a"]
+        );
+    }
+
+    #[test]
+    fn compound_nested_failure_rolls_back_both_levels() {
+        let log = new_log();
+        let inner = compound(
+            "inner",
+            vec![recording("b", &log), recording_failing("c", &log)],
+        );
+        let mut outer = compound(
+            "outer",
+            vec![recording("a", &log), Box::new(inner)],
+        );
+
+        let err = outer.execute().unwrap_err();
+        assert_eq!(err.index, 1);
+        assert_eq!(err.label, "inner");
+        assert_eq!(err.rolled_back, 1);
+        assert!(
+            err.message.contains("child 1 (c)"),
+            "nested error propagates in message: {}",
+            err.message
+        );
+        // Inner prefix ("b") rolled back first, then outer prefix ("a").
+        assert_eq!(
+            entries(&log),
+            ["redo:a", "redo:b", "redo-fail:c", "undo:b", "undo:a"]
+        );
+    }
+
+    #[test]
+    fn compound_empty_is_a_noop() {
+        let log = new_log();
+        let mut cmd = compound("empty", vec![]);
+        assert!(cmd.is_empty());
+        assert_eq!(cmd.len(), 0);
+        assert_eq!(cmd.label(), "empty");
+        assert!(cmd.execute().is_ok());
+        cmd.redo();
+        cmd.undo();
+        assert!(entries(&log).is_empty());
+
+        // Via the stack it still counts as one (no-op) entry labelled
+        // "empty", and undo/redo succeed without touching anything.
+        let mut stack = CommandStack::new();
+        stack.execute(Box::new(compound("empty", vec![])));
+        assert_eq!(stack.peek_undo_label(), Some("empty"));
+        assert!(stack.undo());
+        assert_eq!(stack.peek_redo_label(), Some("empty"));
+        assert!(stack.redo());
+        assert!(entries(&log).is_empty());
     }
 }

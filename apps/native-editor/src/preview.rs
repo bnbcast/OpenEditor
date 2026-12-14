@@ -26,8 +26,9 @@
 //! pane's crop ([`PreviewPane::crop`] / [`PreviewPane::set_crop`]) as a
 //! UV sub-rect of the texture (see [`crop_uv_rect`]) (no rotation or
 //! colour-matrix handling), 8-bit `rgba` only (no
-//! `rgba64le`), no frame cache and no past-end bisection. Playback is a
-//! slideshow paced by ffmpeg spawns, not a decode stream.
+//! `rgba64le`), no frame cache and no past-end bisection. Paused/still
+//! display is paced by ffmpeg spawns; continuous playing display uses
+//! the decode pump described below.
 //!
 //! Playback loop (T526): [`PreviewPane::ui`] derives `dt` from the diff of
 //! egui input time (`InputState::time`) between frames (the previous frame's
@@ -38,13 +39,19 @@
 //! only when the playhead crosses into a new frame (see [`should_grab`] /
 //! [`frame_index`]), reusing the one-grab-in-flight machinery.
 //!
-//! Limitation (slideshow vs realtime): each displayed frame is still a
-//! separate ffmpeg spawn + seek, so the achievable display rate is bounded
-//! by grab latency — typically well below the source fps. The playhead
-//! keeps realtime pace from the input clock, intermediate frames are
-//! dropped/coalesced while a grab is in flight, and there is no audio.
-//! True realtime playback would need a persistent decode stream (one
-//! long-lived ffmpeg process feeding frames continuously).
+//! Continuous playback (T716): while playing with a valid file source the
+//! pane instead keeps one long-lived [`crate::playback::FramePump`]
+//! running (started at the playhead; see `sync_pump`/`pump_config_for`)
+//! and uploads its newest frame each frame via `poll_latest`, reusing the
+//! texture handle (`set`) exactly like the grab path. Pausing stops the
+//! pump and keeps the last texture; a seek/step (detected as a playhead
+//! jump beyond the expected tick advance, see [`pump_seek_detected`])
+//! stops and restarts it at the new time; pump start failure/EOF-end
+//! falls back to the one-frame grab path above, which still supplies
+//! every paused/seek still. Pump frames are uploaded as they arrive
+//! without pacing their `pts_sec` against the playhead clock, so a fast
+//! decode can race ahead of realtime (bounded by the pump's channel);
+//! there is still no audio.
 //!
 //! ffmpeg lookup: `OPENREEL_FFMPEG`, then the desktop-tauri spellings
 //! `OPENREEL_FFMPEG_PATH` / `OPENEDITOR_FFMPEG_PATH`, then bare `"ffmpeg"`
@@ -64,6 +71,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::crop::CropRect;
+use crate::playback::{FramePump, FramePumpConfig, MAX_DIMENSION as PUMP_MAX_DIMENSION};
 
 // ---------------------------------------------------------------------------
 // Transport state
@@ -446,6 +454,87 @@ pub fn should_grab(playhead_sec: f64, last_frame: Option<i64>, fps: f64) -> bool
     }
 }
 
+/// Whether continuous playback should take frames from the decode pump
+/// this frame instead of spawning a one-frame grab: only while playing,
+/// with a (valid) source present, and a pump still alive. When the pump
+/// is not alive (not started yet, start failed, or it hit EOF) the
+/// caller falls back to the grab path. Pure.
+pub fn should_use_pump(playing: bool, has_source: bool, pump_alive: bool) -> bool {
+    playing && has_source && pump_alive
+}
+
+/// Whether `playhead_sec` jumped from `prev_playhead_sec` by more than
+/// the expected advance (the `dt` a tick is about to apply, or `0.0` for
+/// a between-frames controls/external change) plus a tolerance of
+/// 0.75 frame durations (capped at 0.25s; invalid `fps` falls back to
+/// 30 via [`effective_fps`]). A jump this large is a seek/step/scrub —
+/// or a transport restart-at-end — never a normal tick (whose advance
+/// is subtracted via `expected_advance_sec`, however large the hitch),
+/// so the pump must restart at the new time. `None` previous playhead
+/// (no frame observed yet) is never a jump. Playheads are sanitised;
+/// a non-finite expected advance counts as `0.0`. Pure.
+pub fn pump_seek_detected(
+    prev_playhead_sec: Option<f64>,
+    playhead_sec: f64,
+    expected_advance_sec: f64,
+    fps: f64,
+) -> bool {
+    let Some(prev) = prev_playhead_sec else {
+        return false;
+    };
+    let tolerance = (0.75 / effective_fps(fps)).min(0.25);
+    let expected = if expected_advance_sec.is_finite() && expected_advance_sec > 0.0 {
+        expected_advance_sec
+    } else {
+        0.0
+    };
+    (sanitize_sec(playhead_sec) - sanitize_sec(prev) - expected).abs() > tolerance
+}
+
+/// Pump-restart-on-seek state logic: a running pump present must be
+/// stopped and restarted at the playhead iff a seek/step jump (see
+/// [`pump_seek_detected`]) was just observed. With no pump present
+/// there is nothing to restart (the caller simply starts one when
+/// playing). Pure.
+pub fn pump_needs_restart(
+    pump_present: bool,
+    prev_playhead_sec: Option<f64>,
+    playhead_sec: f64,
+    expected_advance_sec: f64,
+    fps: f64,
+) -> bool {
+    pump_present
+        && pump_seek_detected(
+            prev_playhead_sec,
+            playhead_sec,
+            expected_advance_sec,
+            fps,
+        )
+}
+
+/// [`FramePumpConfig`] for pumping `source` from `playhead_sec` at
+/// `fps` (the caller passes the transport frame rate): source path as
+/// probed, dimensions capped to the pump's per-side cap
+/// ([`crate::playback::MAX_DIMENSION`]; the pump sanitises `0` up to
+/// `1` internally, and callers gate on non-zero dims before starting),
+/// frame rate through [`effective_fps`] (absurd rates fall back to
+/// 30), and a sanitised (finite, non-negative) start. Pure.
+pub fn pump_config_for(source: &PreviewSource, playhead_sec: f64, fps: f64) -> FramePumpConfig {
+    FramePumpConfig {
+        source: source.path.clone(),
+        width: source.width.min(PUMP_MAX_DIMENSION),
+        height: source.height.min(PUMP_MAX_DIMENSION),
+        fps: effective_fps(fps),
+        start_sec: sanitize_sec(playhead_sec),
+    }
+}
+
+/// Delay (in playhead seconds) before a failed/dead pump is retried at
+/// a later playhead, so a missing ffmpeg/file cannot spawn a pump
+/// attempt every single frame; a seek or a pause/play cycle re-arms it
+/// immediately.
+const PUMP_RETRY_SEC: f64 = 1.0;
+
 /// Delta between successive egui input-clock samples (`InputState.time`
 /// values, in seconds). The first sample, a backwards jump, and
 /// non-finite inputs all yield `0.0` rather than a negative/huge step, so
@@ -702,7 +791,9 @@ fn oversized_frame_error(width: usize, height: usize, max_side: usize) -> Option
 /// Stateful preview pane: current frame texture, transport, and the
 /// worker-thread/channel plumbing. Drive it with [`Self::ui`] each frame;
 /// it polls the frame channel and requests a new frame whenever the
-/// playhead crosses a frame boundary (or the source changes).
+/// playhead crosses a frame boundary (or the source changes), and while
+/// playing with a source it streams frames from a decode pump instead
+/// (see the module docs).
 #[derive(Default)]
 pub struct PreviewPane {
     pub transport: TransportState,
@@ -736,6 +827,19 @@ pub struct PreviewPane {
     /// for deriving the playback `dt` in [`Self::ui`]. Updated every
     /// `ui` call, playing or not; `None` until the first finite sample.
     prev_input_time: Option<f64>,
+    /// Running continuous-decode pump (T716); `Some` only while playing
+    /// with a valid source. Stopped (and dropped) on pause, source
+    /// change, seek-restart, EOF/death, or oversized/bad frames; the
+    /// last uploaded texture is kept across a pause-stop.
+    pump: Option<FramePump>,
+    /// Playhead observed at the last pump synchronisation (`sync_pump`),
+    /// for detecting seek/step jumps between frames. Updated every
+    /// synchronisation, playing or not.
+    last_seen_playhead: Option<f64>,
+    /// Playhead until which a failed/dead pump must not be retried
+    /// (playhead seconds; see `PUMP_RETRY_SEC`). Cleared on pause, on a
+    /// seek jump, and on source load/clear.
+    pump_suppress_until_sec: Option<f64>,
 }
 
 impl PreviewPane {
@@ -764,6 +868,59 @@ impl PreviewPane {
         }
     }
 
+    /// A source the pump/grab paths can actually decode: present,
+    /// non-zero dimensions, non-empty path (the pump rejects an empty
+    /// path before spawning).
+    fn has_valid_source(&self) -> bool {
+        self.source.as_ref().is_some_and(|s| {
+            s.width > 0 && s.height > 0 && !s.path.as_os_str().is_empty()
+        })
+    }
+
+    fn pump_alive(&self) -> bool {
+        self.pump.as_ref().is_some_and(|pump| pump.is_alive())
+    }
+
+    /// Stop (kill ffmpeg + join its threads) and drop the pump, if any.
+    /// The current texture is untouched, so a pause-stop keeps the last
+    /// pumped frame on screen.
+    fn stop_pump(&mut self) {
+        if let Some(mut pump) = self.pump.take() {
+            pump.stop();
+        }
+    }
+
+    /// Suppress pump (re)starts until the playhead advances past
+    /// `PUMP_RETRY_SEC` from now (see the field docs).
+    fn suppress_pump_retry(&mut self) {
+        self.pump_suppress_until_sec =
+            Some(sanitize_sec(self.transport.playhead_sec) + PUMP_RETRY_SEC);
+    }
+
+    fn pump_suppressed(&self) -> bool {
+        self.pump_suppress_until_sec
+            .is_some_and(|until| sanitize_sec(self.transport.playhead_sec) < until)
+    }
+
+    /// Mark the on-screen texture as the frame at the current playhead,
+    /// so the grab dedupe (`should_grab`/`last_attempted_key`) does not
+    /// immediately re-grab (and potentially replace/clear) a frame the
+    /// pump just supplied at this playhead — e.g. the texture kept
+    /// across a pause.
+    fn align_grab_trackers_to_current(&mut self) {
+        if let Some(source) = self.source.clone() {
+            self.last_grabbed_frame = Some(frame_index(
+                self.transport.playhead_sec,
+                self.transport.frame_rate,
+            ));
+            self.last_attempted_key = Some(request_key(
+                &source,
+                self.transport.playhead_sec,
+                self.transport.frame_rate,
+            ));
+        }
+    }
+
     /// Load a media file with caller-probed dimensions (duration/frame-rate
     /// stay at their current transport values — set them via
     /// `pane.transport`, or use [`Self::load_source`]).
@@ -788,6 +945,11 @@ impl PreviewPane {
         self.source = Some(source);
         self.texture = None;
         self.texture_size = [0, 0];
+        // Stop any pump for the previous source (kills its ffmpeg);
+        // its frames must not land on the new source.
+        self.stop_pump();
+        self.pump_suppress_until_sec = None;
+        self.last_seen_playhead = None;
         // Cancelling kills the in-flight worker's ffmpeg promptly, and
         // dropping the receiver makes its (already-cancelled) send fail
         // quietly; its result must not land on the new source.
@@ -804,6 +966,9 @@ impl PreviewPane {
         self.source = None;
         self.texture = None;
         self.texture_size = [0, 0];
+        self.stop_pump();
+        self.pump_suppress_until_sec = None;
+        self.last_seen_playhead = None;
         // Reset transport too: a playing/clock-advancing transport with
         // no source (stale playhead/duration) must not persist.
         self.transport = TransportState::default();
@@ -820,6 +985,22 @@ impl PreviewPane {
         self.source.as_ref()
     }
 
+    /// Path of the loaded source, if any (convenience over [`Self::source`]).
+    pub fn source_path(&self) -> Option<&Path> {
+        self.source.as_ref().map(|s| s.path.as_path())
+    }
+
+    /// Probed `(width, height)` of the loaded source, if any.
+    pub fn source_dimensions(&self) -> Option<(u32, u32)> {
+        self.source.as_ref().map(|s| (s.width, s.height))
+    }
+
+    /// Whether a decode pump is currently running (started, ffmpeg not
+    /// yet exited). Always `false` while paused or with no valid source.
+    pub fn is_pump_running(&self) -> bool {
+        self.pump_alive()
+    }
+
     pub fn texture(&self) -> Option<&TextureHandle> {
         self.texture.as_ref()
     }
@@ -833,13 +1014,47 @@ impl PreviewPane {
     }
 
     pub fn is_decoding(&self) -> bool {
-        self.in_flight
+        self.in_flight || self.pump_alive()
     }
 
     /// Frame index of the most recently spawned grab, if any (see the
     /// field docs; cleared by a source load/clear or a forced retry).
     pub fn last_grabbed_frame(&self) -> Option<i64> {
         self.last_grabbed_frame
+    }
+
+    /// Upload `image` as the current frame texture: the shared
+    /// oversize guard + handle-reuse path used by both the grab worker
+    /// results ([`Self::poll`]) and pumped frames (`poll_pump`), so the
+    /// T665 guards apply identically to either source. Returns `true`
+    /// on success (texture set/reused, error cleared); on an oversized
+    /// frame drops the texture and records the error, returning
+    /// `false`.
+    fn upload_color_image(&mut self, ctx: &Context, image: ColorImage) -> bool {
+        // Real guard (not egui's debug-only assert): never upload a
+        // texture above the backend's per-side limit; surface it as an
+        // error and drop any stale frame instead.
+        let max_side = ctx.input(|i| i.max_texture_side);
+        if let Some(err) = oversized_frame_error(image.size[0], image.size[1], max_side) {
+            self.texture = None;
+            self.texture_size = [0, 0];
+            self.last_error = Some(err);
+            return false;
+        }
+        self.texture_size = [image.size[0] as u32, image.size[1] as u32];
+        // Reuse the managed handle when one exists (`set`) instead of
+        // allocating a new texture id every frame; load only first.
+        if let Some(handle) = self.texture.as_mut() {
+            handle.set(image, TextureOptions::LINEAR);
+        } else {
+            self.texture = Some(ctx.load_texture(
+                "openreel-preview-frame",
+                image,
+                TextureOptions::LINEAR,
+            ));
+        }
+        self.last_error = None;
+        true
     }
 
     /// Drain the frame channel (called internally by [`Self::ui`]; safe to
@@ -864,34 +1079,11 @@ impl PreviewPane {
                     if expected == Some(msg.seq) {
                         match msg.result {
                             Ok(image) => {
-                                // Real guard (not egui's debug-only assert):
-                                // never upload a texture above the backend's
-                                // per-side limit; surface it as a grab error
-                                // and drop any stale frame instead.
-                                let max_side = ctx.input(|i| i.max_texture_side);
-                                if let Some(err) =
-                                    oversized_frame_error(image.size[0], image.size[1], max_side)
-                                {
-                                    self.texture = None;
-                                    self.texture_size = [0, 0];
-                                    self.last_error = Some(err);
-                                } else {
-                                    self.texture_size =
-                                        [image.size[0] as u32, image.size[1] as u32];
-                                    // Reuse the managed handle when one exists
-                                    // (`set`) instead of allocating a new
-                                    // texture id every frame; load only first.
-                                    if let Some(handle) = self.texture.as_mut() {
-                                        handle.set(image, TextureOptions::LINEAR);
-                                    } else {
-                                        self.texture = Some(ctx.load_texture(
-                                            "openreel-preview-frame",
-                                            image,
-                                            TextureOptions::LINEAR,
-                                        ));
-                                    }
-                                    self.last_error = None;
-                                }
+                                // Oversize guard + handle reuse live in
+                                // `upload_color_image` (shared with the
+                                // pump path); its return is already
+                                // reflected in texture/error state.
+                                let _ = self.upload_color_image(ctx, image);
                             }
                             Err(e) => {
                                 // Clear the previous texture so a stale frame
@@ -949,31 +1141,229 @@ impl PreviewPane {
         dt
     }
 
+    /// Start a pump for the current source at the current playhead
+    /// (config from [`pump_config_for`]: source path, pane/source dims
+    /// capped, `fps` = transport frame rate, start at the playhead),
+    /// using [`ffmpeg_path`]. On failure records the error and
+    /// suppresses retries for `PUMP_RETRY_SEC` of playhead time, so the
+    /// caller falls back to the grab path. Returns whether a pump is
+    /// now running.
+    fn start_pump(&mut self) -> bool {
+        let Some(source) = self.source.clone() else {
+            return false;
+        };
+        if source.width == 0 || source.height == 0 || source.path.as_os_str().is_empty() {
+            return false;
+        }
+        let config = pump_config_for(&source, self.transport.playhead_sec, self.transport.frame_rate);
+        let ffmpeg = ffmpeg_path();
+        match FramePump::start(config, ffmpeg.as_os_str()) {
+            Ok(pump) => {
+                self.pump = Some(pump);
+                self.pump_suppress_until_sec = None;
+                true
+            }
+            Err(e) => {
+                self.last_error = Some(format!("playback pump failed to start: {e}"));
+                self.suppress_pump_retry();
+                false
+            }
+        }
+    }
+
+    /// Drain the pump's newest frame (if any) into the texture via
+    /// [`Self::upload_color_image`]. Returns `true` when the pump path
+    /// is in use this frame (pump still alive afterwards — including
+    /// "just started, no frame yet", which suppresses a competing
+    /// grab); `false` when there is no pump or it died/failed this
+    /// poll, in which case the caller falls back to the grab path for
+    /// the still at the current playhead. A delivered frame aligns the
+    /// grab trackers to the current playhead, so a pump that dies
+    /// right after delivering does not trigger a redundant grab that
+    /// could clear its frame. Death (EOF/error) reaps the pump,
+    /// suppresses restarts briefly, and surfaces ffmpeg's stderr tail
+    /// when no frame arrived to show.
+    fn poll_pump(&mut self, ctx: &Context) -> bool {
+        let (frame, alive, width, height) = {
+            let Some(pump) = self.pump.as_mut() else {
+                return false;
+            };
+            let frame = pump.poll_latest();
+            let alive = pump.is_alive();
+            let config = pump.config();
+            (frame, alive, config.width, config.height)
+        };
+        let had_frame = frame.is_some();
+        let mut delivered = false;
+        let mut upload_failed = false;
+        if let Some(frame) = frame {
+            match rgba_to_color_image(&frame.rgba, width, height) {
+                Ok(image) => {
+                    delivered = self.upload_color_image(ctx, image);
+                    upload_failed = !delivered;
+                }
+                Err(e) => {
+                    self.last_error = Some(e);
+                    upload_failed = true;
+                }
+            }
+            if delivered {
+                self.align_grab_trackers_to_current();
+            }
+        }
+        if !alive {
+            // EOF or decode error: reap it so no zombie twice-decides,
+            // suppress an immediate respawn, and (when nothing was
+            // delivered) surface why before the grab fallback runs.
+            let tail = match self.pump.take() {
+                Some(mut pump) => {
+                    pump.stop();
+                    pump.stderr_tail()
+                }
+                None => String::new(),
+            };
+            self.suppress_pump_retry();
+            if !had_frame && !tail.is_empty() {
+                self.last_error = Some(format!("playback pump ended: {tail}"));
+            }
+            return false;
+        }
+        if upload_failed {
+            // A frame the pane can never display (bad size / oversized
+            // for this backend): stop rather than rejecting every
+            // pumped frame, and let the grab path report the still.
+            self.stop_pump();
+            self.suppress_pump_retry();
+            return false;
+        }
+        should_use_pump(
+            self.transport.playing,
+            self.has_valid_source(),
+            self.pump_alive(),
+        )
+    }
+
+    /// Synchronise pump lifecycle with the transport — the single
+    /// decision point used by [`Self::tick`] (with the tick's `dt` as
+    /// `expected_advance_sec`) and by [`Self::ui`] after its transport
+    /// bar (with `0.0`). Returns `true` if the pump path supplies this
+    /// frame (caller must not also spawn a grab); `false` to fall back
+    /// to the grab path.
+    ///
+    /// - Paused / no valid source: stop the pump, keeping the last
+    ///   texture. Unless the playhead jumped (step/scrub while
+    ///   pausing), the grab trackers are aligned to the playhead so
+    ///   the paused still-grab does not replace the kept frame; after
+    ///   a jump they stay stale and the grab fires at the new time.
+    /// - Playing with a pump and a seek/step jump: stop + restart at
+    ///   the new playhead (also re-arms a suppressed/dead pump).
+    /// - Playing without a (live) pump: start one at the playhead,
+    ///   unless retry-suppressed (see `PUMP_RETRY_SEC`).
+    fn sync_pump(&mut self, ctx: &Context, expected_advance_sec: f64) -> bool {
+        let playhead = sanitize_sec(self.transport.playhead_sec);
+        let fps = self.transport.frame_rate;
+        let seek_detected = pump_seek_detected(
+            self.last_seen_playhead,
+            playhead,
+            expected_advance_sec,
+            fps,
+        );
+
+        if !self.transport.playing || !self.has_valid_source() {
+            let had_pump = self.pump.is_some();
+            if had_pump {
+                self.stop_pump();
+                if !seek_detected {
+                    self.align_grab_trackers_to_current();
+                }
+            }
+            self.pump_suppress_until_sec = None;
+            self.last_seen_playhead = Some(playhead);
+            return false;
+        }
+
+        if pump_needs_restart(
+            self.pump.is_some(),
+            self.last_seen_playhead,
+            playhead,
+            expected_advance_sec,
+            fps,
+        ) {
+            self.stop_pump();
+        }
+        if seek_detected {
+            // A fresh position re-arms even a suppressed pump.
+            self.pump_suppress_until_sec = None;
+        }
+
+        if self.pump.is_none() {
+            if self.pump_suppressed() {
+                self.last_seen_playhead = Some(playhead);
+                return false;
+            }
+            if !self.start_pump() {
+                self.last_seen_playhead = Some(playhead);
+                return false;
+            }
+        }
+
+        let used = self.poll_pump(ctx);
+        self.last_seen_playhead = Some(sanitize_sec(self.transport.playhead_sec));
+        used
+    }
+
     /// Advance playback by `dt_sec` (drive this once per frame while
     /// playing; [`Self::ui`] does so from the input-clock diff — see
-    /// `delta_from_input_time`). `ctx` is only threaded through to
-    /// the existing one-in-flight grab machinery (repaint requests).
+    /// `delta_from_input_time`). `ctx` is threaded through to the
+    /// texture-upload path, the one-in-flight grab machinery (repaint
+    /// requests), and pump synchronisation.
     ///
-    /// When paused this is a no-op. When playing it delegates to
+    /// When paused the playhead does not move, but the pump is still
+    /// synchronised (an external pause/step/seek stops it; see
+    /// `sync_pump`). When playing it delegates to
     /// [`TransportState::tick`] (which pauses at the end of a known
-    /// duration), then requests a grab only if the playhead crossed into
-    /// a new frame since the last spawned grab ([`should_grab`]); the
-    /// request itself still respects the one-in-flight limit, so frames
-    /// are coalesced — never queued — while a grab is outstanding. The
-    /// end-of-media playhead remains eligible for a final grab on the
-    /// tick that pauses (subject to that same in-flight limit). While
-    /// still playing (with a valid source) a repaint is requested so the
-    /// loop keeps running in reactive (eframe) mode.
+    /// duration), then synchronises the pump at the new playhead:
+    /// while a pump is alive this frame's display comes from
+    /// `poll_latest` and no grab is spawned; otherwise it requests a
+    /// grab only if the playhead crossed into a new frame since the
+    /// last spawned grab ([`should_grab`], pump fallback), still
+    /// respecting the one-in-flight limit so frames are coalesced —
+    /// never queued — while a grab is outstanding. On the tick that
+    /// pauses at the end the pump is stopped and the end-of-media
+    /// playhead remains eligible for a final grab (subject to that
+    /// same in-flight limit). While still playing (with a valid
+    /// source) a repaint is requested so the loop keeps running in
+    /// reactive (eframe) mode.
     pub fn tick(&mut self, dt_sec: f64, ctx: &Context) {
         if !self.transport.playing {
+            self.sync_pump(ctx, 0.0);
             return;
         }
         self.transport.tick(dt_sec);
-        if should_grab(
-            self.transport.playhead_sec,
-            self.last_grabbed_frame,
-            self.transport.frame_rate,
-        ) {
+        if !self.transport.playing {
+            // End of a known duration reached this tick: stop the
+            // pump (keeping its last texture) and fall back to the
+            // grab path for the exact end still below.
+            self.stop_pump();
+            self.pump_suppress_until_sec = None;
+            self.last_seen_playhead = Some(sanitize_sec(self.transport.playhead_sec));
+            if should_grab(
+                self.transport.playhead_sec,
+                self.last_grabbed_frame,
+                self.transport.frame_rate,
+            ) {
+                self.request_frame_if_needed(ctx);
+            }
+            return;
+        }
+        let pump_used = self.sync_pump(ctx, dt_sec);
+        if !pump_used
+            && should_grab(
+                self.transport.playhead_sec,
+                self.last_grabbed_frame,
+                self.transport.frame_rate,
+            )
+        {
             self.request_frame_if_needed(ctx);
         }
         if self.transport.playing
@@ -992,8 +1382,17 @@ impl PreviewPane {
     /// moves), and this exact frame was not already attempted. (Both checks
     /// are on the *attempted* frame, so a failing ffmpeg is not retried
     /// every frame — cross a frame boundary or call
-    /// [`Self::request_frame_now`] to retry.)
+    /// [`Self::request_frame_now`] to retry.) While the pump path is
+    /// supplying this frame ([`should_use_pump`]) no grab is spawned;
+    /// this is also the fallback used when the pump is absent/dead.
     pub fn request_frame_if_needed(&mut self, ctx: &Context) {
+        if should_use_pump(
+            self.transport.playing,
+            self.has_valid_source(),
+            self.pump_alive(),
+        ) {
+            return;
+        }
         if self.in_flight {
             return;
         }
@@ -1024,10 +1423,16 @@ impl PreviewPane {
     /// clears both the attempted-position key and the grabbed-frame
     /// tracker so neither dedupe blocks the retry. (If a grab is already
     /// in flight the request is dropped by the one-in-flight check, and
-    /// the cleared tracker simply re-grabs once it lands.)
+    /// the cleared tracker simply re-grabs once it lands.) A running
+    /// pump is stopped first (and its restart briefly suppressed) so
+    /// the forced grab is not immediately superseded by pumped frames.
     pub fn request_frame_now(&mut self, ctx: &Context) {
         self.last_attempted_key = None;
         self.last_grabbed_frame = None;
+        if self.pump.is_some() {
+            self.stop_pump();
+            self.suppress_pump_retry();
+        }
         self.request_frame_if_needed(ctx);
     }
 
@@ -1095,7 +1500,7 @@ impl PreviewPane {
             Some(src) if src.width == 0 || src.height == 0 => {
                 "Source dimensions unavailable".to_string()
             }
-            Some(_) if self.in_flight => "Decoding frame...".to_string(),
+            Some(_) if self.is_decoding() => "Decoding frame...".to_string(),
             Some(_) if self.last_error.is_some() => "Frame unavailable".to_string(),
             Some(_) => "No frame decoded yet".to_string(),
         }
@@ -1103,16 +1508,19 @@ impl PreviewPane {
 
     /// Draw the pane (letterboxed frame or placeholder) plus the transport
     /// bar (play/pause, step-back, step-forward, seek slider, timecode).
-    /// Advances playback, polls the frame channel, and requests a new frame
-    /// if the playhead moved. Call once per egui frame.
+    /// Advances playback, polls the frame/pump channels, synchronises
+    /// the decode pump with any transport-bar changes, and requests a
+    /// grab still if the pump is not supplying the frame. Call once
+    /// per egui frame.
     pub fn ui(&mut self, ui: &mut Ui) {
         self.poll(ui.ctx());
         // Playback dt from the egui input clock (`InputState.time`), diffed
         // against the previous frame's sample stored in the pane — not
         // `predicted_dt`, which is an estimate of the *next* frame. The
         // anchor updates every frame (see `delta_from_input_time`), and
-        // `tick` is a no-op while paused, so the Play button below starts
-        // advancing from the next frame with a normal-sized dt.
+        // `tick` does not move the playhead while paused, so the Play
+        // button below starts advancing from the next frame with a
+        // normal-sized dt.
         let now = ui.input(|i| i.time);
         let dt = self.delta_from_input_time(now);
         self.tick(dt, ui.ctx());
@@ -1222,7 +1630,16 @@ impl PreviewPane {
             });
         });
 
-        self.request_frame_if_needed(ui.ctx());
+        // Re-synchronise the pump after the transport bar above may
+        // have toggled play/pause, stepped, or seeked (expected advance
+        // 0: `tick` already updated the observed playhead this frame):
+        // starting/pausing/seek-restarting the pump here primes the
+        // next frame, and the grab fallback below covers every case
+        // the pump is not supplying (paused stills, pump failure/EOF).
+        let pump_used = self.sync_pump(ui.ctx(), 0.0);
+        if !pump_used {
+            self.request_frame_if_needed(ui.ctx());
+        }
     }
 }
 
@@ -1980,5 +2397,121 @@ mod tests {
         assert!(pane.source().is_none());
         assert!(pane.texture().is_none());
         assert!(!pane.is_decoding());
+    }
+
+    // --- pump wiring decision logic (T716) ----------------------------------
+
+    #[test]
+    fn should_use_pump_only_when_playing_with_source_and_alive_pump() {
+        for playing in [false, true] {
+            for has_source in [false, true] {
+                for pump_alive in [false, true] {
+                    assert_eq!(
+                        should_use_pump(playing, has_source, pump_alive),
+                        playing && has_source && pump_alive,
+                        "playing={playing} has_source={has_source} pump_alive={pump_alive}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pump_seek_detected_only_beyond_expected_advance_plus_tolerance() {
+        // 30 fps tolerance is 0.75 frame = 0.025s.
+        assert!(!pump_seek_detected(None, 100.0, 0.0, 30.0), "no previous");
+        assert!(!pump_seek_detected(Some(1.0), 1.0, 0.0, 30.0));
+        assert!(!pump_seek_detected(Some(1.0), 1.01, 0.0, 30.0), "sub-tolerance");
+        // One frame-step at 30 fps (0.0333s) exceeds the tolerance.
+        assert!(pump_seek_detected(Some(1.0), 1.0 + 1.0 / 30.0, 0.0, 30.0), "step +1");
+        assert!(pump_seek_detected(Some(1.0), 1.0 - 1.0 / 30.0, 0.0, 30.0), "step -1");
+        assert!(pump_seek_detected(Some(1.0), 5.0, 0.0, 30.0), "forward seek");
+        assert!(pump_seek_detected(Some(5.0), 1.0, 0.0, 30.0), "backward seek");
+        // The expected tick advance is subtracted: a normal advance,
+        // however large the clock hitch, is not a seek.
+        assert!(!pump_seek_detected(Some(1.0), 1.016, 0.016, 30.0));
+        assert!(!pump_seek_detected(Some(1.0), 1.25, 0.25, 30.0), "hitch");
+        assert!(pump_seek_detected(Some(1.0), 2.0, 0.016, 30.0), "seek + tick");
+        // Bad inputs: expected advance sanitises to 0, playheads to 0,
+        // fps falls back to 30 (tolerance 0.025s).
+        assert!(!pump_seek_detected(Some(1.0), 1.016, f64::NAN, 30.0));
+        assert!(!pump_seek_detected(Some(0.0), f64::NAN, 0.0, 30.0));
+        assert!(pump_seek_detected(Some(0.0), 0.04, 0.0, f64::NAN), "fps fallback");
+    }
+
+    #[test]
+    fn pump_needs_restart_requires_a_present_pump_and_a_seek_jump() {
+        // No pump present: nothing to restart (caller starts one fresh).
+        assert!(!pump_needs_restart(false, Some(0.0), 10.0, 0.0, 30.0));
+        assert!(!pump_needs_restart(false, None, 10.0, 0.0, 30.0));
+        // Pump present, no jump: keep streaming.
+        assert!(!pump_needs_restart(true, Some(1.0), 1.016, 0.016, 30.0));
+        assert!(!pump_needs_restart(true, Some(1.0), 1.01, 0.0, 30.0));
+        // Pump present with a seek/step jump: restart at the new time.
+        assert!(pump_needs_restart(true, Some(1.0), 5.0, 0.0, 30.0));
+        assert!(pump_needs_restart(true, Some(5.0), 1.0, 0.0, 30.0));
+        // Restart-at-end inside a tick: playhead wrapped 2.0 -> 0.25
+        // with expected advance 0.25 still reads as a jump.
+        assert!(pump_needs_restart(true, Some(2.0), 0.25, 0.25, 30.0));
+    }
+
+    #[test]
+    fn pump_config_for_caps_dims_sanitizes_fps_and_start() {
+        let source = PreviewSource {
+            path: PathBuf::from("clip.mov"),
+            width: 10_000,
+            height: 9_000,
+            duration_sec: 12.0,
+            frame_rate: 24.0,
+        };
+        let config = pump_config_for(&source, 2.5, 24.0);
+        assert_eq!(config.source, PathBuf::from("clip.mov"));
+        assert_eq!(config.width, PUMP_MAX_DIMENSION, "width capped");
+        assert_eq!(config.height, PUMP_MAX_DIMENSION, "height capped");
+        assert_eq!(config.fps, 24.0, "transport fps passes through");
+        assert_eq!(config.start_sec, 2.5, "starts at the playhead");
+
+        let small = PreviewSource::new("a.mp4", 640, 360);
+        let config = pump_config_for(&small, -3.0, f64::NAN);
+        assert_eq!((config.width, config.height), (640, 360));
+        assert_eq!(config.fps, 30.0, "invalid fps falls back to 30");
+        assert_eq!(config.start_sec, 0.0, "negative start clamps to 0");
+
+        let config = pump_config_for(&small, f64::INFINITY, 2000.0);
+        assert_eq!(config.start_sec, 0.0, "non-finite start clamps to 0");
+        assert_eq!(config.fps, 30.0, "absurd fps falls back to 30");
+    }
+
+    #[test]
+    fn pane_source_accessors_and_paused_tick_never_start_a_pump() {
+        let ctx = Context::default();
+        let mut pane = PreviewPane::default();
+        assert_eq!(pane.source_path(), None);
+        assert_eq!(pane.source_dimensions(), None);
+        assert!(!pane.is_pump_running());
+
+        pane.load_source(PreviewSource {
+            path: PathBuf::from("clip.mov"),
+            width: 640,
+            height: 360,
+            duration_sec: 12.0,
+            frame_rate: 24.0,
+        });
+        assert_eq!(pane.source_path(), Some(Path::new("clip.mov")));
+        assert_eq!(pane.source_dimensions(), Some((640, 360)));
+        assert!(!pane.is_pump_running());
+
+        // Paused tick: playhead frozen, no pump started, not decoding.
+        pane.transport.play();
+        pane.transport.pause();
+        pane.tick(0.5, &ctx);
+        assert_eq!(pane.transport.playhead_sec, 0.0);
+        assert!(!pane.is_pump_running(), "paused tick starts no pump");
+        assert!(!pane.is_decoding());
+
+        pane.clear_source();
+        assert_eq!(pane.source_path(), None);
+        assert_eq!(pane.source_dimensions(), None);
+        assert!(!pane.is_pump_running());
     }
 }

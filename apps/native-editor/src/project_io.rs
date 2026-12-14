@@ -15,6 +15,13 @@
 //!   [`crate::welcome::NewProjectSpec`]. Loading falls back to wrapping a
 //!   bare `model::Project` document in a fresh envelope when the file has
 //!   no `{version, project}` envelope.
+//! * String-error convenience wrappers for UI callers:
+//!   [`save_project_as`] (atomic save to a chosen destination, returning
+//!   the written path), [`load_project_file`] (typed load),
+//!   [`project_display_name`] (trimmed project name, else `"Untitled"`),
+//!   and [`autosave_path_for`] (the canonical autosave sibling path;
+//!   `autosave.rs` owns only scheduling state and defines no path
+//!   convention, so this module is the single source for it).
 //!
 //! # Threading caveat (blocking dialogs)
 //!
@@ -347,6 +354,86 @@ pub fn load_project_model(path: impl AsRef<Path>) -> Result<model::ProjectFile> 
 pub fn save_project_model(path: impl AsRef<Path>, file: &model::ProjectFile) -> Result<()> {
     let value = serde_json::to_value(file)?;
     save_project(path, &value)
+}
+
+/// Save `file` to `path` ("Save As") and return the path written.
+///
+/// Reuses the exact atomic path of [`save_project_model`] /
+/// [`save_project`] — serialize first, then write + flush + `sync_all`
+/// a unique temp sibling in the destination directory and rename it
+/// over `path` (with the Windows backup-and-restore fallback) — so a
+/// failed Save As never disturbs an existing file at `path` and leaves
+/// no temp/backup litter on success. `path` is used exactly as given
+/// (no extension munging; see [`save_project`]); missing parent
+/// directories are created.
+///
+/// This is the `String`-error convenience form for UI callers that
+/// want to show the failure directly: filesystem/serialization
+/// failures from the typed save are mapped through
+/// [`ProjectIoError`]'s `Display`. Callers that need the structured
+/// error should use [`save_project_model`] instead.
+pub fn save_project_as(
+    file: &model::ProjectFile,
+    path: &Path,
+) -> std::result::Result<PathBuf, String> {
+    save_project_model(path, file).map_err(|err| err.to_string())?;
+    Ok(path.to_path_buf())
+}
+
+/// Load the project file at `path` as a typed [`model::ProjectFile`].
+///
+/// `String`-error convenience wrapper over [`load_project_model`]
+/// (same envelope-or-bare-`Project` acceptance); failures are mapped
+/// through [`ProjectIoError`]'s `Display`. Callers that need the
+/// structured error should use [`load_project_model`] instead.
+pub fn load_project_file(path: &Path) -> std::result::Result<model::ProjectFile, String> {
+    load_project_model(path).map_err(|err| err.to_string())
+}
+
+/// Human-readable display name for `file`: `project.name` trimmed of
+/// surrounding whitespace, or `"Untitled"` when the name is empty or
+/// all whitespace. (A freshly created project from
+/// [`default_project_file`] carries the non-blank name
+/// `"Untitled Project"`, which is returned as-is; the `"Untitled"`
+/// fallback here is for loaded/hand-built files with a blank name.)
+/// File-stem fallbacks, if wanted, are the caller's job — this helper
+/// looks at the project name only.
+pub fn project_display_name(file: &model::ProjectFile) -> String {
+    let trimmed = file.project.name.trim();
+    if trimmed.is_empty() {
+        "Untitled".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Canonical autosave sibling path for `project_path`:
+/// `<parent>/<stem>.autosave.oreel` — e.g. `movie.oreel` autosaves to
+/// `movie.autosave.oreel` beside it, `w5.openreel.json` to
+/// `w5.openreel.autosave.oreel`, and an extensionless `movie` to
+/// `movie.autosave.oreel`. The final extension (if any) is replaced
+/// wholesale; paths with no usable file stem use `project` as the stem.
+///
+/// `crate::autosave` owns only autosave *scheduling* (`AutosaveState`)
+/// and defines no path convention, so this function is the single
+/// source for the autosave location: anything that writes or looks
+/// for an autosave file must derive the path through here so the two
+/// sides always agree.
+pub fn autosave_path_for(project_path: &Path) -> PathBuf {
+    let stem = project_path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .filter(|stem| !stem.is_empty())
+        .unwrap_or("project");
+    let file_name = format!("{stem}.autosave.oreel");
+    if project_path.file_name().is_some() {
+        project_path.with_file_name(file_name)
+    } else {
+        match project_path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(file_name),
+            _ => PathBuf::from(file_name),
+        }
+    }
 }
 
 /// A minimal valid [`model::ProjectFile`] for a new project with the
@@ -743,5 +830,97 @@ mod tests {
         assert_eq!(load_project_model(&roundtrip_path).unwrap(), parsed);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_project_as_round_trips_and_load_project_file_matches_typed_loader() {
+        let dir = temp_test_dir("t733-save-as");
+
+        // Save As into a not-yet-existing nested directory: the
+        // returned path is the destination exactly as given, the
+        // typed loader reads back exactly what was written, and the
+        // atomic save leaves no temp/backup litter behind.
+        let mut file = default_project_file(NewProjectSpec::horizontal());
+        file.project.name = "Save As Sample".to_string();
+        let dest_dir = dir.join("nested");
+        let path = dest_dir.join("movie.oreel");
+        let written = save_project_as(&file, &path).unwrap();
+        assert_eq!(written, path);
+        assert_eq!(fs::read_dir(&dest_dir).unwrap().count(), 1);
+        assert_eq!(load_project_file(&path).unwrap(), file);
+        assert_eq!(load_project_model(&path).unwrap(), file);
+
+        // Saving As over an existing file replaces it atomically
+        // (existing-file rename path), still with no litter.
+        let mut updated = file.clone();
+        updated.project.name = "Save As Sample v2".to_string();
+        assert_eq!(save_project_as(&updated, &path).unwrap(), path);
+        assert_eq!(fs::read_dir(&dest_dir).unwrap().count(), 1);
+        assert_eq!(load_project_file(&path).unwrap(), updated);
+
+        // The String-error wrapper surfaces failures as text (the
+        // ProjectIoError Display prefix) rather than the typed error.
+        let err = load_project_file(&dir.join("missing.oreel")).unwrap_err();
+        assert!(
+            err.contains("project file I/O error"),
+            "unexpected load error: {err}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_display_name_trims_and_falls_back_to_untitled() {
+        let mut file = default_project_file(NewProjectSpec::horizontal());
+
+        // The default project's own name is non-blank and wins as-is.
+        assert_eq!(file.project.name, "Untitled Project");
+        assert_eq!(project_display_name(&file), "Untitled Project");
+
+        file.project.name = "  My Film  ".to_string();
+        assert_eq!(project_display_name(&file), "My Film");
+
+        file.project.name = "Untitled".to_string();
+        assert_eq!(project_display_name(&file), "Untitled");
+
+        for blank in ["", "   ", " \t\n "] {
+            file.project.name = blank.to_string();
+            assert_eq!(
+                project_display_name(&file),
+                "Untitled",
+                "blank name {blank:?} must fall back"
+            );
+        }
+    }
+
+    #[test]
+    fn autosave_path_for_is_the_stem_autosave_oreel_sibling() {
+        // autosave.rs defines no path convention (scheduling only), so
+        // project_io::autosave_path_for is the canonical source:
+        // sibling "<stem>.autosave.oreel", final extension replaced.
+        let dir = Path::new("some").join("dir");
+
+        let project = dir.join("movie.oreel");
+        let autosave = autosave_path_for(&project);
+        assert_eq!(autosave, dir.join("movie.autosave.oreel"));
+        assert_eq!(autosave.parent(), project.parent());
+
+        // Extensionless and double-extension (`.openreel.json`
+        // fixture style) names keep everything before the final
+        // extension as the stem.
+        assert_eq!(
+            autosave_path_for(&dir.join("movie")),
+            dir.join("movie.autosave.oreel")
+        );
+        assert_eq!(
+            autosave_path_for(&dir.join("w5.openreel.json")),
+            dir.join("w5.openreel.autosave.oreel")
+        );
+
+        // Bare relative file names stay bare (no synthetic `./`).
+        assert_eq!(
+            autosave_path_for(Path::new("movie.oreel")),
+            PathBuf::from("movie.autosave.oreel")
+        );
     }
 }

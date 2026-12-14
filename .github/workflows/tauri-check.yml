@@ -96,22 +96,19 @@ jobs:
           test -f apps/web/dist/index.html || { echo "::error::apps/web/dist/index.html missing — frontendDist would point at an empty dir"; exit 1; }
           ls apps/web/dist | head -20
 
-      # Staged even though cargo test/clippy never bundle it: cheap, mirrors
-      # tauri-desktop.yml, and keeps externalBin resolution identical.
+      # The ffmpeg binary is gitignored (.gitignore:
+      # apps/desktop-tauri/src-tauri/binaries/ffmpeg*), so fetch it first
+      # (host slot on windows-latest = win32-x64). The fetcher writes the
+      # Tauri externalBin name directly under src-tauri/binaries/ and
+      # short-circuits when the pinned SHA256 already verifies.
       - name: Stage ffmpeg sidecar
         shell: bash
         run: |
           set -euo pipefail
-          src="apps/desktop/resources/bin/win32-x64/ffmpeg.exe"
+          pnpm --filter @openeditor/desktop-tauri fetch:ffmpeg
           dst="apps/desktop-tauri/src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe"
-          if [ ! -f "$src" ]; then
-            echo "Sidecar source missing (gitignored binary) — fetching via fetch:ffmpeg"
-            pnpm --filter @openreel/desktop fetch:ffmpeg
-          fi
-          test -f "$src" || { echo "::error::ffmpeg sidecar source $src still missing after fetch — cannot stage externalBin"; exit 1; }
-          mkdir -p "$(dirname "$dst")"
-          cp -v "$src" "$dst"
-          test -s "$dst"
+          test -s "$dst" || { echo "::error::ffmpeg sidecar $dst missing after fetch:ffmpeg - cannot stage externalBin"; exit 1; }
+          ls -lh "$dst"
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -141,7 +138,7 @@ jobs:
       # icons/icon.png is committed, so this mirrors tauri-desktop.yml.
       - name: Generate Tauri icons
         working-directory: apps/desktop-tauri
-        run: pnpm exec tauri icon ../desktop/build/icon.png
+        run: pnpm exec tauri icon src-tauri/icons/icon.png
 
       - name: Verify generated icons
         shell: bash
@@ -160,8 +157,8 @@ jobs:
       # tauri.conf.json must exist even though this gate never bundles:
       # a missing dir fails `cargo test` with resource-not-found before
       # any test runs. Empty dirs are tolerated (tauri-build walks them
-      # and copies nothing; same skip-warn path as tauri-desktop.yml's
-      # "Stage vst3host and rigging resources"). Unlike that workflow
+      # and copies nothing; same ensure-dir path as tauri-desktop.yml's
+      # "Stage rigging resources"). Unlike that workflow
       # this check gate does not build/stage the real vst3host helper or
       # Blender rigging payload: compile-only, and the runtime paths in
       # plughost.rs/rigging.rs already handle the unavailable case.

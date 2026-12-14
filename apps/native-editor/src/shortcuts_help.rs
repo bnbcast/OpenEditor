@@ -2,19 +2,34 @@
 //!
 //! [`SHORTCUTS`] mirrors the keys *actually handled* in this crate:
 //!
-//! - `transport::handle_shortcuts` (unmodified keys; ignored while a text
-//!   field wants keyboard input): `Space` play/pause, `J`/`K`/`L`
+//! - `transport::handle_shortcuts` (exact modifiers; ignored while a text
+//!   field wants keyboard input): plain `Space` play/pause, `J`/`K`/`L`
 //!   shuttle reverse/stop/forward, `Left`/`Right` frame step, `Home`/`End`
-//!   seek to start/end, and `=`/`-` timeline zoom.
-//! - The timeline editing keys in `timeline::timeline_ui_readonly`
-//!   (`Delete`, `Ctrl`/`Cmd+D`, `Ctrl`/`Cmd+B`; only while the timeline
-//!   canvas is hovered or focused and no text field wants input).
+//!   seek to start/end, and `=`/`-` timeline zoom (plus the `Shift+=`
+//!   `+` zoom alias); and the Shift-only chords `Shift+L` toggle loop and
+//!   `Shift+Left`/`Shift+Right` seek ∓1s. `Alt`/`Ctrl`/`Cmd` combos never
+//!   match here, so e.g. `Ctrl/Cmd+=` does not zoom.
+//! - The timeline editing keys dispatched by
+//!   `timeline::apply_timeline_editing_key_presses` from
+//!   `timeline::timeline_ui_readonly` (exact modifiers; only while the
+//!   timeline canvas is hovered or focused and no text field wants input):
+//!   plain `Delete` deletes the selected clip, `Shift+Delete` ripple-
+//!   deletes it (following same-track clips shift left by its duration),
+//!   `Ctrl`/`Cmd+D` duplicates it, and `Ctrl`/`Cmd+B` splits at the
+//!   playhead. Delete/ripple-delete/duplicate additionally require a
+//!   selection; split does not. `Ctrl+Shift+D` does nothing (it is not
+//!   duplicate), and `Alt` on these chords is a no-op.
+//! - The app-level chords in `app::NativeEditorApp::handle_app_shortcuts`
+//!   (classified by `app::app_shortcut_for`; ignored while a text field
+//!   wants keyboard input): `Ctrl`/`Cmd+O` open, `Ctrl`/`Cmd+S` save,
+//!   `Ctrl`/`Cmd+Shift+S` save-as, `Ctrl`/`Cmd+E` export, `Ctrl`/`Cmd+Z`
+//!   undo, and `Ctrl`/`Cmd+Shift+Z` / `Ctrl`/`Cmd+Y` redo. `Alt` never
+//!   matches there either.
+//! - Scoped widget-local handlers (listed with their scope): `Escape`
+//!   cancels a voiceover countdown/recording (voiceover panel only) and
+//!   `Enter` sends the AI-chat draft (AI chat panel only).
 //!
-//! No `Ctrl+O`/`Ctrl+S`/`Ctrl+E` (etc.) entries are listed: no such key
-//! bindings are implemented anywhere in `src/` yet (the open/save helpers
-//! in `project_io.rs` are plain functions/dialogs, not shortcuts), so
-//! listing them would document behaviour that does not exist. Add entries
-//! here only together with the handler that implements them.
+//! Add entries here only together with the handler that implements them.
 //!
 //! Rendering follows the `settings.rs` pattern: the raw-English entry
 //! point [`render_shortcuts_help`] delegates to
@@ -28,23 +43,44 @@ use egui::{Context, RichText, Window};
 
 /// `(key, action)` rows shown in the help window, in display order.
 ///
-/// The first ten entries mirror `transport::handle_shortcuts`; the last
-/// three mirror the timeline editing keys. See the module docs for why
-/// unimplemented chords (e.g. `Ctrl+O`) are intentionally absent.
+/// Transport rows mirror `transport::handle_shortcuts`, timeline rows
+/// mirror `timeline::apply_timeline_editing_key_presses`, app-level rows
+/// mirror `app::app_shortcut_for`/`handle_app_shortcuts`, and the last
+/// two are scoped handlers whose labels name their panel. See the module
+/// docs for the modifier-exact and gating rules behind these rows.
 pub static SHORTCUTS: &[(&str, &str)] = &[
     ("Space", "Play / pause"),
     ("J", "Shuttle reverse"),
     ("K", "Shuttle stop"),
     ("L", "Shuttle forward"),
+    ("Shift+L", "Toggle loop"),
     ("Left Arrow", "Step one frame back"),
     ("Right Arrow", "Step one frame forward"),
+    ("Shift+Left Arrow", "Seek back 1 second and stop"),
+    ("Shift+Right Arrow", "Seek forward 1 second and stop"),
     ("Home", "Seek to start and stop"),
     ("End", "Seek to end and stop"),
     ("+ / =", "Zoom timeline in"),
     ("-", "Zoom timeline out"),
     ("Delete", "Delete selected clip"),
+    (
+        "Shift+Delete",
+        "Ripple-delete selected clip (following same-track clips shift left by its duration)",
+    ),
     ("Ctrl/Cmd+D", "Duplicate selected clip"),
     ("Ctrl/Cmd+B", "Split clip at playhead"),
+    ("Ctrl/Cmd+O", "Open project"),
+    ("Ctrl/Cmd+S", "Save project"),
+    ("Ctrl/Cmd+Shift+S", "Save project as..."),
+    ("Ctrl/Cmd+E", "Export MP4"),
+    ("Ctrl/Cmd+Z", "Undo"),
+    ("Ctrl/Cmd+Shift+Z", "Redo"),
+    ("Ctrl/Cmd+Y", "Redo"),
+    (
+        "Escape",
+        "Cancel voiceover countdown/recording (voiceover panel only)",
+    ),
+    ("Enter", "Send AI chat message (AI chat panel only)"),
 ];
 
 /// Show the shortcuts help window with raw English strings.
@@ -88,6 +124,20 @@ pub fn render_shortcuts_help_with(ctx: &Context, open: &mut bool, t: &dyn Fn(&st
                     }
                 });
 
+            ui.add_space(4.0);
+            // Modifier-exact and gating rules (T754): timeline keys need
+            // the canvas hovered/focused (and a selection for
+            // Delete/Duplicate); extra modifiers do not fall through to
+            // the plain actions above.
+            ui.label(t(
+                "Timeline keys only work while the timeline canvas is hovered or focused; Delete, Shift+Delete and Duplicate also need a selected clip (Split does not).",
+            ));
+            ui.label(t(
+                "Modifiers are exact: Ctrl+Shift+D does nothing (not duplicate), Alt combinations are unbound on the timeline and transport, and Ctrl/Cmd+= / Ctrl/Cmd+- do not zoom (use + / = and -).",
+            ));
+            ui.label(t(
+                "Shortcuts are ignored while a text field has keyboard focus.",
+            ));
             ui.separator();
             if ui.button(t("Close")).clicked() {
                 close_requested = true;
@@ -110,6 +160,9 @@ mod tests {
     #[test]
     fn shortcuts_list_is_non_empty_and_well_formed() {
         assert!(!SHORTCUTS.is_empty());
+        // 13 transport (incl. Shift+L / Shift+arrows) + 4 timeline
+        // editing + 7 app-level (incl. both Redo chords) + 2 scoped.
+        assert_eq!(SHORTCUTS.len(), 26);
         for (key, action) in SHORTCUTS {
             assert!(!key.trim().is_empty(), "empty key label");
             assert!(!action.trim().is_empty(), "empty action for key {key:?}");
@@ -144,20 +197,49 @@ mod tests {
 
     #[test]
     fn shortcuts_mirror_implemented_keys_only() {
-        // transport::handle_shortcuts: frame step, Home/End, zoom.
-        for key in ["Left Arrow", "Right Arrow", "Home", "End", "+ / =", "-"] {
+        // transport::handle_shortcuts: frame step, Home/End, zoom, and
+        // the exact-modifier Shift chords (toggle loop, ±1s seek).
+        for key in [
+            "Left Arrow",
+            "Right Arrow",
+            "Shift+Left Arrow",
+            "Shift+Right Arrow",
+            "Shift+L",
+            "Home",
+            "End",
+            "+ / =",
+            "-",
+        ] {
             assert!(has_key(key), "missing transport shortcut {key:?}");
         }
-        // timeline.rs editing keys.
-        for key in ["Delete", "Ctrl/Cmd+D", "Ctrl/Cmd+B"] {
+        // timeline.rs editing keys: plain Delete vs Shift+Delete ripple.
+        for key in ["Delete", "Shift+Delete", "Ctrl/Cmd+D", "Ctrl/Cmd+B"] {
             assert!(has_key(key), "missing timeline shortcut {key:?}");
         }
-        // Chords with no handler anywhere in src/ must not be advertised.
+        // app.rs app-level chords (T750): Open/Save/SaveAs/Export and
+        // Undo/Redo (both Ctrl/Cmd+Shift+Z and Ctrl/Cmd+Y forms).
+        for key in [
+            "Ctrl/Cmd+O",
+            "Ctrl/Cmd+S",
+            "Ctrl/Cmd+Shift+S",
+            "Ctrl/Cmd+E",
+            "Ctrl/Cmd+Z",
+            "Ctrl/Cmd+Shift+Z",
+            "Ctrl/Cmd+Y",
+        ] {
+            assert!(has_key(key), "missing app shortcut {key:?}");
+        }
+        // Scoped handlers, labelled with their panel scope.
+        for key in ["Escape", "Enter"] {
+            assert!(has_key(key), "missing scoped shortcut {key:?}");
+        }
+        // No-op modifier variants must not be advertised as rows; the
+        // window's footnotes explain that they do nothing instead.
         for (key, _) in SHORTCUTS {
-            for chord in ["Ctrl+O", "Ctrl+S", "Ctrl+E"] {
+            for chord in ["Ctrl+Shift+D", "Ctrl/Cmd+Shift+D", "Alt+"] {
                 assert!(
                     !key.contains(chord),
-                    "unimplemented shortcut {chord:?} must not be listed"
+                    "no-op modifier variant {chord:?} must not be listed as a shortcut row"
                 );
             }
         }

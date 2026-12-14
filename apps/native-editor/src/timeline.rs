@@ -66,8 +66,9 @@
 //! [`TimelineState::linked_selection`] is on (the default) — see
 //! [`linked_indices`]. The slice/readonly variants still
 //! detect the editing keys and report them as
-//! `delete_requested`/`duplicate_requested`/`split_requested` for the
-//! caller to apply with [`delete_selected`]/[`duplicate_selected`]/
+//! `delete_requested`/`ripple_delete_requested`/`duplicate_requested`/
+//! `split_requested` for the caller to apply with [`delete_selected`]/
+//! [`ripple_delete_selected`]/[`duplicate_selected`]/
 //! [`split_at_playhead`].
 //!
 //! # Behaviour / limitations (prototype scope)
@@ -88,9 +89,13 @@
 //!   while dragging within [`TRIM_EDGE_PX`] of the left/right edge
 //!   trims that edge (minimum [`MIN_CLIP_DURATION_SEC`], clamped to the
 //!   neighbouring clip on the same track). `Delete` deletes the
-//!   selection, `Ctrl`/`Cmd+D` duplicates it and `Ctrl`/`Cmd+B` splits
-//!   at the playhead, each only while the timeline canvas is hovered or
-//!   focused and no text field wants keyboard input.
+//!   selection, `Shift+Delete` ripple-deletes it (closing the gap),
+//!   `Ctrl`/`Cmd+D` duplicates it and `Ctrl`/`Cmd+B` splits at the
+//!   playhead, each only while the timeline canvas is hovered or
+//!   focused and no text field wants keyboard input. Modifiers are
+//!   exact (T749): `Alt`/`Ctrl`/`Cmd`+`Delete`, and `Shift`/`Alt` on
+//!   the `Ctrl`/`Cmd+D`/`B` chords, are no-ops rather than falling
+//!   through to the plain actions.
 //! - Linked selection (T615): when [`TimelineState::linked_selection`]
 //!   is on (the default), every clip sharing the selected clip's
 //!   non-empty `group_id` (see [`TimelineClip::with_group_id`]) is
@@ -1080,6 +1085,12 @@ pub struct TimelineOutcome {
     /// clip selected. [`timeline_ui_vec`] has already applied it via
     /// [`delete_selected`]; slice/readonly callers apply it themselves.
     pub delete_requested: bool,
+    /// `Shift+Delete` was pressed (same conditions as
+    /// `delete_requested`). [`timeline_ui_vec`] has already applied it
+    /// via [`ripple_delete_selected`] (which delegates to
+    /// [`ripple_delete_at`]) on the selected clip — see `deleted_clip`;
+    /// slice/readonly callers apply it themselves.
+    pub ripple_delete_requested: bool,
     /// `Ctrl`/`Cmd+D` was pressed (same conditions as
     /// `delete_requested`). Applied by [`timeline_ui_vec`] via
     /// [`duplicate_selected`] (see `duplicated_clip`).
@@ -1088,7 +1099,7 @@ pub struct TimelineOutcome {
     /// required). Applied by [`timeline_ui_vec`] via
     /// [`split_at_playhead`] (see `split_clip`).
     pub split_requested: bool,
-    /// Index removed by an applied delete this frame
+    /// Index removed by an applied delete (plain or ripple) this frame
     /// ([`timeline_ui_vec`] only; `None` for slice/readonly variants).
     pub deleted_clip: Option<usize>,
     /// Index of the copy inserted by an applied duplicate this frame
@@ -1204,6 +1215,54 @@ pub fn apply_clip_context_action(
             outcome.properties_requested = true;
             outcome.properties_clip = Some(clip_index);
         }
+    }
+}
+
+/// Pure exact-modifier dispatch for the canvas editing keys (T749,
+/// web parity T744 §P0 rows #27–29/#57): set at most one request flag
+/// on `outcome` from the raw key presses + modifier state.
+///
+/// `cmd` is the caller-collapsed `ctrl || command || mac_cmd`. The
+/// dispatch table is:
+///
+/// | Key | Modifiers | Flag |
+/// |---|---|---|
+/// | `Delete` | none | `delete_requested` |
+/// | `Delete` | `Shift` only | `ripple_delete_requested` |
+/// | `Delete` | `Ctrl`/`Cmd` and/or `Alt` (any `Shift`) | — (no-op) |
+/// | `D` | `Ctrl`/`Cmd` only | `duplicate_requested` |
+/// | `D` | `Ctrl`/`Cmd`+`Shift`/`Alt`, or no `Cmd` | — (no-op) |
+/// | `B` | `Ctrl`/`Cmd` only | `split_requested` |
+/// | `B` | `Ctrl`/`Cmd`+`Shift`/`Alt`, or no `Cmd` | — (no-op) |
+///
+/// In particular `Shift` on `Ctrl`/`Cmd+D`/`B` does *not* fall through
+/// to duplicate/split (web: `Cmd+Shift+D` is apply-default-transition,
+/// not duplicate). Delete/ripple-delete/duplicate additionally require
+/// `has_selection` (`state.selected.is_some()`); split does not.
+/// Priority when several keys land in one frame is unchanged:
+/// delete-or-ripple > duplicate > split. The caller keeps the
+/// hover/focus + `wants_keyboard_input` gate and `key_pressed`
+/// (repeat) semantics; this helper only sees the resulting booleans.
+fn apply_timeline_editing_key_presses(
+    delete_pressed: bool,
+    d_pressed: bool,
+    b_pressed: bool,
+    cmd: bool,
+    alt: bool,
+    shift: bool,
+    has_selection: bool,
+    outcome: &mut TimelineOutcome,
+) {
+    if delete_pressed && !cmd && !alt && has_selection {
+        if shift {
+            outcome.ripple_delete_requested = true;
+        } else {
+            outcome.delete_requested = true;
+        }
+    } else if d_pressed && cmd && !alt && !shift && has_selection {
+        outcome.duplicate_requested = true;
+    } else if b_pressed && cmd && !alt && !shift {
+        outcome.split_requested = true;
     }
 }
 
@@ -3082,8 +3141,9 @@ fn apply_move_and_trim(clips: &mut [TimelineClip], outcome: &TimelineOutcome) {
 /// Show the timeline, mutating `clips` in place: ruler seeks update
 /// `state.playhead_sec`, clicks update `state.selected`, and clip drags
 /// (moves and edge trims) update the slice live (also reported in the
-/// outcome). Split/delete/duplicate cannot change a slice's length, so
-/// this variant only *reports* them (`delete_requested` etc. in the
+/// outcome). Split/delete/ripple-delete/duplicate cannot change a
+/// slice's length, so this variant only *reports* them
+/// (`delete_requested`/`ripple_delete_requested` etc. in the
 /// outcome) — use [`timeline_ui_vec`] to have them applied.
 pub fn timeline_ui(
     ui: &mut Ui,
@@ -3097,9 +3157,11 @@ pub fn timeline_ui(
 
 /// Show the timeline over a `Vec` of clips, applying every edit live:
 /// moves/trims like [`timeline_ui`], plus a requested delete
-/// (`Delete`), duplicate (`Ctrl`/`Cmd+D`) or split at the playhead
+/// (`Delete`), ripple delete (`Shift+Delete`, closing the gap),
+/// duplicate (`Ctrl`/`Cmd+D`) or split at the playhead
 /// (`Ctrl`/`Cmd+B`, no selection required) via [`delete_selected`] /
-/// [`duplicate_selected`] / [`split_at_playhead`], plus a context-menu
+/// [`ripple_delete_selected`] / [`duplicate_selected`] /
+/// [`split_at_playhead`], plus a context-menu
 /// freeze (`freeze_requested`) via [`freeze_frame_at`] at the playhead
 /// clamped into the selected clip. The applied index (if
 /// any) is reported as `deleted_clip` / `duplicated_clip` / `split_clip` / `frozen_clip`
@@ -3118,6 +3180,15 @@ pub fn timeline_ui_vec(
     if outcome.delete_requested {
         let removed_index = state.selected;
         if delete_selected(state, clips) {
+            outcome.deleted_clip = removed_index;
+        }
+    }
+    if outcome.ripple_delete_requested {
+        // `Shift+Delete` (T749): ripple-delete the selected clip via
+        // `ripple_delete_selected` (delegates to `ripple_delete_at`),
+        // shifting same-track followers left by its duration.
+        let removed_index = state.selected;
+        if ripple_delete_selected(state, clips) {
             outcome.deleted_clip = removed_index;
         }
     }
@@ -3165,9 +3236,9 @@ pub fn timeline_ui_vec(
 /// painted at their preview position/range and reported via
 /// [`TimelineOutcome::preview_move`] / [`TimelineOutcome::moved_clip`]
 /// and [`TimelineOutcome::preview_trim`] / [`TimelineOutcome::trimmed_clip`]
-/// for the caller to apply. Split/delete/duplicate keys are likewise
-/// only reported (`*_requested` flags) — see [`timeline_ui_vec`] for a
-/// `Vec`-based variant that applies them.
+/// for the caller to apply. Split/delete/ripple-delete/duplicate keys
+/// are likewise only reported (`*_requested` flags) — see
+/// [`timeline_ui_vec`] for a `Vec`-based variant that applies them.
 pub fn timeline_ui_readonly(
     ui: &mut Ui,
     state: &mut TimelineState,
@@ -3486,30 +3557,40 @@ pub fn timeline_ui_readonly(
             }
         }
 
-        // ---- interaction: editing keys (delete / duplicate / split) ----
+        // ---- interaction: editing keys (delete / ripple-delete /
+        // duplicate / split) ----
         // Only while the canvas is hovered or focused, and never while a
         // text field wants keyboard input (so `Delete` still edits text
         // elsewhere). At most one request fires per frame, in
         // delete > duplicate > split order. This readonly variant only
         // reports them; `timeline_ui_vec` applies them to its `Vec`.
+        // Exact-modifier dispatch (T749): plain `Delete` deletes,
+        // `Shift+Delete` ripple-deletes, and `Shift`/`Alt` on the
+        // `Ctrl`/`Cmd+D`/`B` chords (or `Ctrl`/`Cmd`/`Alt` on `Delete`)
+        // are no-ops — see `apply_timeline_editing_key_presses`.
         let canvas_active = canvas_response.hovered() || canvas_response.has_focus();
         if canvas_active && !ui.ctx().wants_keyboard_input() {
-            let (delete_pressed, duplicate_pressed, split_pressed) = ui.input(|input| {
+            let (delete_pressed, d_pressed, b_pressed, cmd, alt, shift) = ui.input(|input| {
                 let modifiers = &input.modifiers;
-                let cmd = modifiers.ctrl || modifiers.command || modifiers.mac_cmd;
                 (
-                    !cmd && !modifiers.alt && input.key_pressed(Key::Delete),
-                    cmd && !modifiers.alt && input.key_pressed(Key::D),
-                    cmd && !modifiers.alt && input.key_pressed(Key::B),
+                    input.key_pressed(Key::Delete),
+                    input.key_pressed(Key::D),
+                    input.key_pressed(Key::B),
+                    modifiers.ctrl || modifiers.command || modifiers.mac_cmd,
+                    modifiers.alt,
+                    modifiers.shift,
                 )
             });
-            if delete_pressed && state.selected.is_some() {
-                outcome.delete_requested = true;
-            } else if duplicate_pressed && state.selected.is_some() {
-                outcome.duplicate_requested = true;
-            } else if split_pressed {
-                outcome.split_requested = true;
-            }
+            apply_timeline_editing_key_presses(
+                delete_pressed,
+                d_pressed,
+                b_pressed,
+                cmd,
+                alt,
+                shift,
+                state.selected.is_some(),
+                &mut outcome,
+            );
         }
 
         // ---- painting (after interaction, so playhead/selection win) ----
@@ -5932,6 +6013,7 @@ mod tests {
         let mut outcome = TimelineOutcome::default();
         apply_clip_context_action(ClipContextAction::Delete, 3, &mut outcome);
         assert!(outcome.delete_requested);
+        assert!(!outcome.ripple_delete_requested);
         assert!(!outcome.duplicate_requested);
         assert!(!outcome.split_requested);
         assert!(!outcome.freeze_requested);
@@ -5946,6 +6028,144 @@ mod tests {
         apply_clip_context_action(ClipContextAction::Properties, 7, &mut outcome);
         assert!(outcome.properties_requested);
         assert_eq!(outcome.properties_clip, Some(7));
+    }
+
+    // -- editing keys: exact-modifier dispatch (T749) -------------------------
+
+    #[test]
+    fn timeline_editing_keys_exact_modifier_dispatch() {
+        // (delete, d, b, cmd, alt, shift, has_selection)
+        fn dispatch(
+            delete: bool,
+            d: bool,
+            b: bool,
+            cmd: bool,
+            alt: bool,
+            shift: bool,
+            has_selection: bool,
+        ) -> TimelineOutcome {
+            let mut outcome = TimelineOutcome::default();
+            apply_timeline_editing_key_presses(
+                delete, d, b, cmd, alt, shift, has_selection, &mut outcome,
+            );
+            outcome
+        }
+        fn assert_no_request(outcome: &TimelineOutcome) {
+            assert!(!outcome.delete_requested, "plain delete");
+            assert!(!outcome.ripple_delete_requested, "ripple delete");
+            assert!(!outcome.duplicate_requested, "duplicate");
+            assert!(!outcome.split_requested, "split");
+        }
+
+        // Plain paths unchanged.
+        let outcome = dispatch(true, false, false, false, false, false, true);
+        assert!(outcome.delete_requested);
+        assert!(!outcome.ripple_delete_requested);
+        assert!(!outcome.duplicate_requested);
+        assert!(!outcome.split_requested);
+
+        let outcome = dispatch(false, true, false, true, false, false, true);
+        assert!(outcome.duplicate_requested);
+        assert!(!outcome.delete_requested);
+        assert!(!outcome.ripple_delete_requested);
+        assert!(!outcome.split_requested);
+
+        let outcome = dispatch(false, false, true, true, false, false, true);
+        assert!(outcome.split_requested);
+        assert!(!outcome.delete_requested);
+        assert!(!outcome.ripple_delete_requested);
+        assert!(!outcome.duplicate_requested);
+
+        // Shift+Delete is ripple delete (web `editing.rippleDelete`),
+        // not plain delete.
+        let outcome = dispatch(true, false, false, false, false, true, true);
+        assert!(outcome.ripple_delete_requested);
+        assert!(!outcome.delete_requested);
+        assert!(!outcome.duplicate_requested);
+        assert!(!outcome.split_requested);
+
+        // Ctrl/Cmd/Alt+Delete (with or without Shift) is a no-op.
+        for (cmd, alt, shift) in [
+            (true, false, false),
+            (false, true, false),
+            (true, false, true),
+            (false, true, true),
+        ] {
+            assert_no_request(&dispatch(true, false, false, cmd, alt, shift, true));
+        }
+
+        // Ctrl+Shift+D must not fall through to duplicate (web:
+        // apply-default-transition); Ctrl+Alt+D and bare D likewise.
+        assert_no_request(&dispatch(false, true, false, true, false, true, true));
+        assert_no_request(&dispatch(false, true, false, true, true, false, true));
+        assert_no_request(&dispatch(false, true, false, false, false, false, true));
+        assert_no_request(&dispatch(false, true, false, false, false, true, true));
+
+        // Ctrl+Shift+B / Ctrl+Alt+B / bare B are no-ops, not split.
+        assert_no_request(&dispatch(false, false, true, true, false, true, true));
+        assert_no_request(&dispatch(false, false, true, true, true, false, true));
+        assert_no_request(&dispatch(false, false, true, false, false, false, true));
+
+        // Selection gating unchanged: delete/ripple/duplicate need a
+        // selection, split does not.
+        assert_no_request(&dispatch(true, false, false, false, false, false, false));
+        assert_no_request(&dispatch(true, false, false, false, false, true, false));
+        assert_no_request(&dispatch(false, true, false, true, false, false, false));
+        let outcome = dispatch(false, false, true, true, false, false, false);
+        assert!(outcome.split_requested);
+        assert!(!outcome.delete_requested);
+        assert!(!outcome.ripple_delete_requested);
+        assert!(!outcome.duplicate_requested);
+
+        // Priority within a frame: duplicate beats split.
+        let outcome = dispatch(false, true, true, true, false, false, true);
+        assert!(outcome.duplicate_requested);
+        assert!(!outcome.split_requested);
+    }
+
+    #[test]
+    fn shift_delete_dispatch_applied_like_timeline_ui_vec_ripples_followers() {
+        // No egui harness exists for `timeline_ui_vec` in this module,
+        // so drive the dispatch helper, then apply its flag exactly as
+        // the vec variant does (`ripple_delete_selected`).
+        let mut clips = vec![
+            clip(0, 0.0, 2.0),
+            clip(0, 2.0, 2.0),
+            clip(0, 4.0, 2.0),
+            clip(1, 4.0, 2.0),
+        ];
+        let mut state = TimelineState::default();
+        state.selected = Some(1);
+
+        let mut outcome = TimelineOutcome::default();
+        apply_timeline_editing_key_presses(
+            true,
+            false,
+            false,
+            false,
+            false,
+            true,
+            state.selected.is_some(),
+            &mut outcome,
+        );
+        assert!(outcome.ripple_delete_requested);
+        assert!(!outcome.delete_requested);
+
+        // Same application as `timeline_ui_vec`'s ripple branch.
+        let removed_index = state.selected;
+        if outcome.ripple_delete_requested && ripple_delete_selected(&mut state, &mut clips) {
+            outcome.deleted_clip = removed_index;
+        }
+        assert_eq!(outcome.deleted_clip, Some(1));
+        assert_eq!(clips.len(), 3);
+        approx(clips[0].start_sec, 0.0);
+        // Follower shifted left by the removed duration, gap closed.
+        assert_eq!(clips[1].track, 0);
+        approx(clips[1].start_sec, 2.0);
+        // Other track untouched.
+        assert_eq!(clips[2].track, 1);
+        approx(clips[2].start_sec, 4.0);
+        assert_eq!(state.selected, None);
     }
 
     // -- ripple trim ------------------------------------------------------------

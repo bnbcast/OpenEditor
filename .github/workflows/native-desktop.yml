@@ -132,6 +132,66 @@ jobs:
             Write-Warning "GPU probe failed: $($_.Exception.Message)"
           }
 
+      # Software Vulkan for smoke only (diagnostic/enabling, not shipped):
+      # windows-latest exposes only a Hyper-V video device (no Vulkan/OpenGL 2.0
+      # adapter for wgpu/glow). Mesa Lavapipe (lvp) is a CPU Vulkan driver, so
+      # pointing VK_ICD_FILENAMES at its ICD manifest gives wgpu-vulkan an
+      # adapter on the runner. Pinned to pal1000/mesa-dist-win 26.2.8
+      # release-msvc; the archive contains x64/lvp_icd.x86_64.json whose
+      # library_path is the relative .\vulkan_lvp.dll, hence
+      # VK_ICD_FILENAMES must be the absolute path to that json.
+      # Extraction uses 7-Zip (preinstalled on windows-latest images): the
+      # inbox tar/bsdtar build may lack LZMA support for this .7z (verified
+      # locally: "LZMA codec is unsupported"), so tar is only a fallback.
+      # continue-on-error: a Mesa download/extract failure must not gate the
+      # already-built exe; the env vars are only written after the ICD + DLL
+      # are verified, so on failure the smoke step runs exactly as before.
+      - name: Install Mesa software Vulkan (smoke only)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $mesaVersion = '26.2.8'
+          $mesaUrl = "https://github.com/pal1000/mesa-dist-win/releases/download/$mesaVersion/mesa3d-$mesaVersion-release-msvc.7z"
+          $expectedSha256 = 'E4D6DA116961FC5AB94C0B94EC3717A2F1C6FB93571D39F7544A20BB56C13C53'
+          $mesaArchive = Join-Path $env:RUNNER_TEMP "mesa3d-$mesaVersion-release-msvc.7z"
+          $mesaDir = Join-Path $env:RUNNER_TEMP "mesa-$mesaVersion-lvp"
+          New-Item -ItemType Directory -Force -Path $mesaDir | Out-Null
+          Invoke-WebRequest -Uri $mesaUrl -OutFile $mesaArchive
+          $actualSha256 = (Get-FileHash -Path $mesaArchive -Algorithm SHA256).Hash
+          if ($actualSha256 -ne $expectedSha256) {
+            throw "Mesa archive sha256 mismatch: expected $expectedSha256, got $actualSha256 ($mesaUrl)"
+          }
+          Write-Host "Downloaded $mesaArchive ($((Get-Item $mesaArchive).Length) bytes, sha256 verified)"
+          $sevenZip = $null
+          $sevenZipCmd = Get-Command 7z.exe -ErrorAction SilentlyContinue
+          if ($sevenZipCmd) {
+            $sevenZip = $sevenZipCmd.Source
+          } elseif (Test-Path "$env:ProgramFiles\7-Zip\7z.exe") {
+            $sevenZip = "$env:ProgramFiles\7-Zip\7z.exe"
+          }
+          if ($sevenZip) {
+            Write-Host "Extracting Mesa archive with 7-Zip: $sevenZip"
+            & $sevenZip x -y "-o$mesaDir" $mesaArchive
+            if ($LASTEXITCODE -ne 0) { throw "7-Zip extraction failed with exit code $LASTEXITCODE" }
+          } else {
+            Write-Host "7-Zip not found; falling back to tar.exe"
+            tar -xf $mesaArchive -C $mesaDir
+            if ($LASTEXITCODE -ne 0) { throw "tar extraction failed with exit code $LASTEXITCODE" }
+          }
+          $icd = Get-ChildItem -Path $mesaDir -Recurse -Filter 'lvp_icd.x86_64.json' -File | Select-Object -First 1
+          if (-not $icd) { throw "lvp_icd.x86_64.json not found under $mesaDir after extraction" }
+          $dll = Join-Path $icd.DirectoryName 'vulkan_lvp.dll'
+          if (-not (Test-Path $dll)) { throw "vulkan_lvp.dll not found next to ICD manifest: $dll" }
+          Write-Host "Lavapipe ICD manifest: $($icd.FullName)"
+          Get-Content -Path $icd.FullName -TotalCount 20 | ForEach-Object { Write-Host $_ }
+          Write-Host "Lavapipe driver DLL: $dll ($((Get-Item $dll).Length) bytes)"
+          # Absolute path to the ICD json; its relative library_path
+          # (.\vulkan_lvp.dll) resolves against the json's own directory.
+          "VK_ICD_FILENAMES=$($icd.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "WGPU_BACKEND=vulkan" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Set VK_ICD_FILENAMES=$($icd.FullName) and WGPU_BACKEND=vulkan for subsequent steps"
+
       # Smoke launch of the raw built exe. windows-latest only — process/
       # window-title polling only, deliberately no screenshot harness.
       # Adapted from tauri-desktop.yml's smoke block; the differences are

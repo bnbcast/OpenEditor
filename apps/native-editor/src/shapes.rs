@@ -1,6 +1,7 @@
-//! Shapes assets panel (T560): the insertable-shape catalog, a pure
-//! creation helper, and an egui button grid that emits
-//! [`ShapesAction::Add`].
+//! Shapes assets panel (T560) and preview overlay: the
+//! insertable-shape catalog, a pure creation helper, preview-overlay
+//! painting ([`render_shape_overlay`]), and an egui button grid that
+//! emits [`ShapesAction::Add`].
 //!
 //! Kind verification: `crate::model::ShapeClip.shape_type` is a plain
 //! `String` (model.rs keeps the TS union open; its doc comment names
@@ -39,6 +40,22 @@
 //! for `polygon`, and a two-point diagonal for `path` (both point
 //! lists normalised 0..1, as core expects).
 //!
+//! Preview overlay: [`ShapeOverlayClip`] is the native preview clip
+//! (picture-normalized rect, fill/stroke RGBA); [`shape_rect`]
+//! maps/clamps it into a picture `Rect`, and [`render_shape_overlay`]
+//! paints the clips visible at the playhead (half-open, like text
+//! clips) under a picture clip rect, mirroring
+//! `text_clip::render_preview_overlay`. Rect, circle, ellipse,
+//! triangle, horizontal line, arrow, hexagon polygon, diagonal path
+//! and star are painted; `mesh-*` kinds fall back to a filled/stroked
+//! rect placeholder (there is no 2D primitive for them).
+//!
+//! ```ignore
+//! // Next to the text overlay call in `app.rs`, over the same
+//! // resolved picture rect:
+//! shapes::render_shape_overlay(ui.painter(), picture_rect, &shape_overlay_clips, playhead_sec);
+//! ```
+//!
 //! Wire-up in the app crate: hold nothing — call
 //! [`render_shapes_panel`] each frame and act on the returned action:
 //!
@@ -53,11 +70,13 @@
 
 use std::collections::BTreeMap;
 
-use egui::{Grid, Ui};
+use egui::epaint::{EllipseShape, PathShape};
+use egui::{Grid, Painter, Pos2, Rect, Shape, Stroke, Ui, Vec2};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::model;
+use crate::text_clip::color32_from_rgba;
 
 /// Duration (seconds) of a shape inserted from the panel; matches the
 /// web graphics panel (`createShapeClip`'s default and its 5s insert).
@@ -477,6 +496,388 @@ pub fn render_shapes_panel(ui: &mut Ui) -> ShapesAction {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Preview overlay painting
+// ---------------------------------------------------------------------------
+
+fn default_overlay_duration_sec() -> f64 {
+    DEFAULT_DURATION_SEC
+}
+
+fn default_overlay_rect_frac() -> [f32; 4] {
+    [0.25, 0.25, 0.5, 0.5]
+}
+
+/// Core `DEFAULT_SHAPE_STYLE` fill (`#3b82f6`) as linear RGBA.
+fn default_overlay_fill_rgba() -> [f32; 4] {
+    [59.0 / 255.0, 130.0 / 255.0, 246.0 / 255.0, 1.0]
+}
+
+/// Core `DEFAULT_SHAPE_STYLE` stroke (`#1d4ed8`) as linear RGBA.
+fn default_overlay_stroke_rgba() -> [f32; 4] {
+    [29.0 / 255.0, 78.0 / 255.0, 216.0 / 255.0, 1.0]
+}
+
+fn default_overlay_stroke_width_px() -> f32 {
+    DEFAULT_STROKE_WIDTH as f32
+}
+
+/// A shape clip as the preview overlay sees it: placement, kind,
+/// picture-normalized rect, and fill/stroke style. Distinct from
+/// [`ShapeClipView`] (placement before an id exists, no picture rect
+/// or colours) and from `model::ShapeClip` (the project-file mirror);
+/// the integrator maps between them. Colours are RGBA `[f32; 4]` with
+/// linear 0..=1 channels (straight alpha), like `text_clip` styles,
+/// and are converted (clamped) at paint time via
+/// `text_clip::color32_from_rgba`.
+///
+/// Serde: every field has a default (the [`Default`] impl's values —
+/// centred half-size rect, core default fill/stroke), so partial JSON
+/// still loads.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShapeOverlayClip {
+    #[serde(default)]
+    pub id: String,
+    /// Start time in seconds.
+    #[serde(default)]
+    pub start_sec: f64,
+    /// Duration in seconds ([`DEFAULT_DURATION_SEC`] when invalid).
+    #[serde(default = "default_overlay_duration_sec")]
+    pub duration_sec: f64,
+    #[serde(default)]
+    pub kind: ShapeKind,
+    /// `[x, y, w, h]` normalized 0..1 of the picture rect; see
+    /// [`shape_rect`].
+    #[serde(default = "default_overlay_rect_frac")]
+    pub rect_frac: [f32; 4],
+    /// Fill colour, RGBA linear 0..=1.
+    #[serde(default = "default_overlay_fill_rgba")]
+    pub fill_rgba: [f32; 4],
+    /// Stroke colour, RGBA linear 0..=1.
+    #[serde(default = "default_overlay_stroke_rgba")]
+    pub stroke_rgba: [f32; 4],
+    /// Stroke width in px (screen-space, like text font sizes).
+    #[serde(default = "default_overlay_stroke_width_px")]
+    pub stroke_width_px: f32,
+}
+
+impl Default for ShapeOverlayClip {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            start_sec: 0.0,
+            duration_sec: default_overlay_duration_sec(),
+            kind: ShapeKind::default(),
+            rect_frac: default_overlay_rect_frac(),
+            fill_rgba: default_overlay_fill_rgba(),
+            stroke_rgba: default_overlay_stroke_rgba(),
+            stroke_width_px: default_overlay_stroke_width_px(),
+        }
+    }
+}
+
+impl ShapeOverlayClip {
+    /// Construct with sanitized placement: start clamped to `>= 0`
+    /// (non-finite -> 0, same rule as [`ShapeClipView::new`]), duration
+    /// falling back to [`DEFAULT_DURATION_SEC`] when non-finite or
+    /// non-positive. Rect/colours/width are stored raw and sanitized
+    /// at paint/layout time (see [`shape_rect`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        id: impl Into<String>,
+        start_sec: f64,
+        duration_sec: f64,
+        kind: ShapeKind,
+        rect_frac: [f32; 4],
+        fill_rgba: [f32; 4],
+        stroke_rgba: [f32; 4],
+        stroke_width_px: f32,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            start_sec: sanitize_sec(start_sec),
+            duration_sec: if duration_sec.is_finite() && duration_sec > 0.0 {
+                duration_sec
+            } else {
+                DEFAULT_DURATION_SEC
+            },
+            kind,
+            rect_frac,
+            fill_rgba,
+            stroke_rgba,
+            stroke_width_px,
+        }
+    }
+
+    /// Start clamped to `>= 0` (non-finite -> 0), as in
+    /// `text_clip::TextClip::is_visible_at`, so raw struct literals
+    /// behave like constructed ones.
+    fn clamped_start_sec(&self) -> f64 {
+        if self.start_sec.is_finite() {
+            self.start_sec.max(0.0)
+        } else {
+            0.0
+        }
+    }
+
+    pub fn end_sec(&self) -> f64 {
+        self.clamped_start_sec() + self.duration_sec
+    }
+
+    /// Alias for [`Self::end_sec`], matching `ShapeClipView::end_time`
+    /// and `text_clip::TextClip::end_time` naming.
+    pub fn end_time(&self) -> f64 {
+        self.end_sec()
+    }
+
+    /// Half-open visibility: visible at the (clamped) start, gone at
+    /// start + duration. Non-finite times/durations (or a
+    /// non-positive duration) are never visible.
+    pub fn is_visible_at(&self, time_sec: f64) -> bool {
+        if !time_sec.is_finite()
+            || !self.start_sec.is_finite()
+            || !self.duration_sec.is_finite()
+            || self.duration_sec <= 0.0
+        {
+            return false;
+        }
+        let start = self.clamped_start_sec();
+        time_sec >= start && time_sec < start + self.duration_sec
+    }
+}
+
+/// The clips visible at `time_sec`, in slice order. Pure.
+pub fn visible_shape_clips(
+    clips: &[ShapeOverlayClip],
+    time_sec: f64,
+) -> Vec<&ShapeOverlayClip> {
+    clips
+        .iter()
+        .filter(|clip| clip.is_visible_at(time_sec))
+        .collect()
+}
+
+/// Stroke width to paint with: the clip's width when finite and
+/// positive, else core's [`DEFAULT_STROKE_WIDTH`] (so a `line` never
+/// gets a zero/invisible or non-finite stroke from crafted data).
+fn sanitize_stroke_width_px(width_px: f32) -> f32 {
+    if width_px.is_finite() && width_px > 0.0 {
+        width_px
+    } else {
+        DEFAULT_STROKE_WIDTH as f32
+    }
+}
+
+/// A star radius to paint with: finite positive radii verbatim,
+/// anything else (non-finite or non-positive) becomes 0.
+fn sanitize_radius(radius: f32) -> f32 {
+    if radius.is_finite() && radius > 0.0 {
+        radius
+    } else {
+        0.0
+    }
+}
+
+/// Map a clip's normalized `[x, y, w, h]` rect into `picture`,
+/// clamped inside it: a partially off-picture shape is cut at the
+/// picture edge, a fully off-picture one vanishes. Pure.
+///
+/// A non-finite `picture`, a degenerate (zero/negative-area)
+/// `picture`, any non-finite `rect_frac` component, or a
+/// non-positive rect width/height yields the empty rect
+/// (`Rect::ZERO`, not `is_positive()`). Finite-but-huge fractions saturate
+/// through the coordinate clamps instead of overflowing.
+pub fn shape_rect(picture: Rect, clip: &ShapeOverlayClip) -> Rect {
+    if !picture.is_finite() || picture.width() <= 0.0 || picture.height() <= 0.0 {
+        return Rect::ZERO;
+    }
+    let [x, y, w, h] = clip.rect_frac;
+    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0
+    {
+        return Rect::ZERO;
+    }
+    // Clamp bounds are the finite picture edges (min <= max because
+    // the picture passed the positive-size check), so `f32::clamp`
+    // cannot panic; huge finite fractions overflow to ±inf here and
+    // clamp onto the edges.
+    let left = (picture.left() + x * picture.width()).clamp(picture.left(), picture.right());
+    let right = (picture.left() + (x + w) * picture.width()).clamp(picture.left(), picture.right());
+    let top = (picture.top() + y * picture.height()).clamp(picture.top(), picture.bottom());
+    let bottom =
+        (picture.top() + (y + h) * picture.height()).clamp(picture.top(), picture.bottom());
+    if right <= left || bottom <= top {
+        return Rect::ZERO;
+    }
+    Rect::from_min_max(Pos2::new(left, top), Pos2::new(right, bottom))
+}
+
+/// The 10 points of a 5-point star around `center`: outer radius at
+/// even indices, inner radius at odd ones, stepping PI/5 per point
+/// (core `drawStar` in `graphics-engine.ts`). With `rotation == 0`
+/// the first point is straight up (`center.y - r_outer`); `rotation`
+/// is in radians, clockwise on screen (y down). Pure.
+///
+/// Degenerate inputs never panic and stay finite: a non-finite
+/// center becomes `Pos2::ZERO`, non-finite/non-positive radii become
+/// 0 (that point sits on the center), and a non-finite rotation is
+/// treated as 0.
+pub fn star_points(center: Pos2, r_outer: f32, r_inner: f32, rotation: f32) -> [Pos2; 10] {
+    let center = if center.is_finite() { center } else { Pos2::ZERO };
+    let r_outer = sanitize_radius(r_outer);
+    let r_inner = sanitize_radius(r_inner);
+    let rotation = if rotation.is_finite() { rotation } else { 0.0 };
+    let mut points = [Pos2::ZERO; 10];
+    for (index, point) in points.iter_mut().enumerate() {
+        let radius = if index % 2 == 0 { r_outer } else { r_inner };
+        let angle =
+            rotation - std::f32::consts::FRAC_PI_2 + index as f32 * (std::f32::consts::PI / 5.0);
+        *point = Pos2::new(
+            center.x + angle.cos() * radius,
+            center.y + angle.sin() * radius,
+        );
+    }
+    points
+}
+
+/// Draw every clip visible at `time_sec` over the picture `rect`:
+/// the shape for each clip's [`ShapeKind`] filled with `fill_rgba`
+/// and stroked with `stroke_rgba` at `stroke_width_px` (sanitized).
+///
+/// Each clip is re-checked against `time_sec` (half-open
+/// `[start_sec, start_sec + duration_sec)`, like text clips), so
+/// passing the full list is fine. Painting is clipped to `rect`
+/// (`with_clip_rect`, mirroring `text_clip::render_preview_overlay`):
+/// strokes centred on a shape that touches the picture edge cannot
+/// paint outside it. A non-finite or degenerate (zero/negative-area)
+/// `rect` paints nothing.
+///
+/// Kinds: `Rect` (and the `mesh-*` kinds, as a rect placeholder) via
+/// rect filled + stroke, `Circle` via `Painter::circle` (radius =
+/// half the smaller side), `Ellipse` via one `Shape::Ellipse`
+/// (egui 0.29 has no combined ellipse constructor/`Painter::ellipse`
+/// — only `ellipse_filled`/`ellipse_stroke` on `Shape`, combined
+/// here through `EllipseShape`), `Triangle` via
+/// `Shape::convex_polygon`, `Star` via [`star_points`] (centre-fan
+/// triangles plus a closed outline — `convex_polygon`'s fan fill
+/// from the first vertex spills outside a concave star), `Line` as
+/// a thick horizontal midline segment (core's box line), `Arrow` via
+/// `Painter::arrow`, `Polygon` as the regular hexagon of
+/// [`ShapeClipView::to_model`]'s default points, and `Path` as the
+/// default two-point diagonal, both in stroke colour.
+///
+/// Call-site: paint after the frame texture, next to the text
+/// overlay, over the same resolved picture rect; see the module docs.
+pub fn render_shape_overlay(
+    painter: &Painter,
+    picture: Rect,
+    clips: &[ShapeOverlayClip],
+    time_sec: f64,
+) {
+    if !picture.is_finite() || picture.width() <= 0.0 || picture.height() <= 0.0 {
+        return;
+    }
+    for clip in visible_shape_clips(clips, time_sec) {
+        let rect = shape_rect(picture, clip);
+        if !rect.is_positive() {
+            continue;
+        }
+        let fill = color32_from_rgba(clip.fill_rgba);
+        let stroke = Stroke::new(
+            sanitize_stroke_width_px(clip.stroke_width_px),
+            color32_from_rgba(clip.stroke_rgba),
+        );
+        let clipped = painter.with_clip_rect(picture);
+        match clip.kind {
+            // `mesh-*` kinds have no 2D primitive: filled/stroked
+            // rect placeholder so the clip is still visible.
+            ShapeKind::Rect
+            | ShapeKind::MeshCube
+            | ShapeKind::MeshSphere
+            | ShapeKind::MeshTorus
+            | ShapeKind::MeshCone
+            | ShapeKind::MeshCylinder
+            | ShapeKind::MeshIcosahedron => {
+                clipped.rect_filled(rect, 0.0, fill);
+                clipped.rect_stroke(rect, 0.0, stroke);
+            }
+            ShapeKind::Circle => {
+                let radius = rect.width().min(rect.height()) / 2.0;
+                clipped.circle(rect.center(), radius, fill, stroke);
+            }
+            ShapeKind::Ellipse => {
+                clipped.add(Shape::Ellipse(EllipseShape {
+                    center: rect.center(),
+                    radius: Vec2::new(rect.width() / 2.0, rect.height() / 2.0),
+                    fill,
+                    stroke,
+                }));
+            }
+            ShapeKind::Line => {
+                clipped.line_segment(
+                    [
+                        Pos2::new(rect.left(), rect.center().y),
+                        Pos2::new(rect.right(), rect.center().y),
+                    ],
+                    stroke,
+                );
+            }
+            ShapeKind::Triangle => {
+                let points = vec![
+                    Pos2::new(rect.center().x, rect.top()),
+                    Pos2::new(rect.right(), rect.bottom()),
+                    Pos2::new(rect.left(), rect.bottom()),
+                ];
+                clipped.add(Shape::convex_polygon(points, fill, stroke));
+            }
+            ShapeKind::Star => {
+                let center = rect.center();
+                let r_outer = rect.width().min(rect.height()) / 2.0;
+                let points = star_points(center, r_outer, r_outer * 0.5, 0.0);
+                // Centre fan: each (center, p_i, p_i+1) slice is a
+                // convex triangle and the slices tile the concave
+                // star exactly; `convex_polygon` on the 10 points
+                // would fan from p0 and spill outside it.
+                for index in 0..points.len() {
+                    let slice = vec![center, points[index], points[(index + 1) % points.len()]];
+                    clipped.add(Shape::convex_polygon(slice, fill, Stroke::NONE));
+                }
+                clipped.add(Shape::Path(PathShape::closed_line(
+                    points.to_vec(),
+                    stroke,
+                )));
+            }
+            ShapeKind::Arrow => {
+                clipped.arrow(
+                    Pos2::new(rect.left(), rect.center().y),
+                    Vec2::new(rect.width(), 0.0),
+                    stroke,
+                );
+            }
+            ShapeKind::Polygon => {
+                // Regular hexagon inscribed in the rect — the pixel
+                // form of `default_polygon_points` (angle 0 first).
+                let center = rect.center();
+                let mut points = Vec::with_capacity(6);
+                for index in 0..6 {
+                    let angle = index as f32 * (std::f32::consts::TAU / 6.0);
+                    points.push(Pos2::new(
+                        center.x + angle.cos() * rect.width() / 2.0,
+                        center.y + angle.sin() * rect.height() / 2.0,
+                    ));
+                }
+                clipped.add(Shape::convex_polygon(points, fill, stroke));
+            }
+            ShapeKind::Path => {
+                // The default two-point diagonal of
+                // `default_path_points`, in stroke colour.
+                let start = rect.min + Vec2::new(rect.width() * 0.15, rect.height() * 0.85);
+                let end = rect.min + Vec2::new(rect.width() * 0.85, rect.height() * 0.15);
+                clipped.line_segment([start, end], stroke);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -738,5 +1139,264 @@ mod tests {
         // The workflow the panel feeds: Add(kind) at the playhead.
         let view = make_shape_clip(add.kind().expect("kind"), 3.0);
         assert_eq!(view.to_model("shape-9", "track-gfx").shape_type, "arrow");
+    }
+
+    // --- preview overlay -----------------------------------------------------
+
+    fn overlay_clip(kind: ShapeKind, rect_frac: [f32; 4]) -> ShapeOverlayClip {
+        ShapeOverlayClip {
+            id: "s1".to_string(),
+            start_sec: 2.0,
+            duration_sec: 3.0,
+            kind,
+            rect_frac,
+            fill_rgba: [1.0, 0.0, 0.0, 1.0],
+            stroke_rgba: [0.0, 0.0, 1.0, 1.0],
+            stroke_width_px: 2.0,
+        }
+    }
+
+    fn picture() -> Rect {
+        Rect::from_min_size(Pos2::new(100.0, 50.0), Vec2::new(800.0, 400.0))
+    }
+
+    #[test]
+    fn overlay_clip_defaults_match_core_shape_style() {
+        let clip = ShapeOverlayClip::default();
+        assert_eq!(clip.kind, ShapeKind::Rect);
+        assert_eq!(clip.duration_sec, DEFAULT_DURATION_SEC);
+        assert_eq!(clip.rect_frac, [0.25, 0.25, 0.5, 0.5]);
+        // Core DEFAULT_SHAPE_STYLE: #3b82f6 fill, #1d4ed8 stroke/2.
+        assert_eq!(
+            clip.fill_rgba,
+            [59.0 / 255.0, 130.0 / 255.0, 246.0 / 255.0, 1.0]
+        );
+        assert_eq!(
+            clip.stroke_rgba,
+            [29.0 / 255.0, 78.0 / 255.0, 216.0 / 255.0, 1.0]
+        );
+        assert_eq!(clip.stroke_width_px, DEFAULT_STROKE_WIDTH as f32);
+        // Partial JSON loads with the same defaults.
+        let loaded: ShapeOverlayClip = serde_json::from_str("{}").unwrap();
+        assert_eq!(loaded, clip);
+        // Stroke-width sanitizer: positive finite verbatim, else default.
+        assert_eq!(sanitize_stroke_width_px(3.5), 3.5);
+        for bad in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(
+                sanitize_stroke_width_px(bad),
+                DEFAULT_STROKE_WIDTH as f32,
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn overlay_clip_new_sanitizes_times() {
+        let clip = ShapeOverlayClip::new(
+            "x",
+            -3.0,
+            f64::NAN,
+            ShapeKind::Star,
+            [0.0, 0.0, 1.0, 1.0],
+            [1.0, 1.0, 1.0, 1.0],
+            [0.0, 0.0, 0.0, 1.0],
+            0.0,
+        );
+        assert_eq!(clip.start_sec, 0.0);
+        assert_eq!(clip.duration_sec, DEFAULT_DURATION_SEC);
+        assert_eq!(clip.end_sec(), DEFAULT_DURATION_SEC);
+        assert_eq!(clip.end_time(), clip.end_sec());
+    }
+
+    #[test]
+    fn shape_rect_maps_normalized_frac_into_picture() {
+        let clip = overlay_clip(ShapeKind::Rect, [0.25, 0.25, 0.5, 0.5]);
+        assert_eq!(
+            shape_rect(picture(), &clip),
+            Rect::from_min_max(Pos2::new(300.0, 150.0), Pos2::new(700.0, 350.0))
+        );
+        let full = overlay_clip(ShapeKind::Ellipse, [0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(shape_rect(picture(), &full), picture());
+    }
+
+    #[test]
+    fn shape_rect_clamps_inside_picture() {
+        // Partially off the left/bottom edges: cut at the edge.
+        let clip = overlay_clip(ShapeKind::Rect, [-0.25, 0.75, 0.5, 0.5]);
+        let rect = shape_rect(picture(), &clip);
+        assert_eq!(
+            rect,
+            Rect::from_min_max(Pos2::new(100.0, 350.0), Pos2::new(300.0, 450.0))
+        );
+        assert!(picture().contains_rect(rect));
+
+        // Partially off the right edge.
+        let clip = overlay_clip(ShapeKind::Rect, [0.75, 0.0, 0.5, 0.5]);
+        let rect = shape_rect(picture(), &clip);
+        assert_eq!(
+            rect,
+            Rect::from_min_max(Pos2::new(700.0, 50.0), Pos2::new(900.0, 250.0))
+        );
+        assert!(picture().contains_rect(rect));
+
+        // Fully off-picture (either side) vanishes to the empty rect.
+        for frac in [[2.0, 0.0, 0.5, 0.5], [0.25, -1.0, 0.5, 0.5], [-1.0, 0.0, 0.5, 0.5]] {
+            let rect = shape_rect(picture(), &overlay_clip(ShapeKind::Rect, frac));
+            assert_eq!(rect, Rect::ZERO, "frac {frac:?}");
+            assert!(!rect.is_positive(), "frac {frac:?}");
+        }
+    }
+
+    #[test]
+    fn shape_rect_degenerate_inputs_are_empty() {
+        for frac in [
+            [f32::NAN, 0.0, 0.5, 0.5],
+            [0.0, f32::INFINITY, 0.5, 0.5],
+            [0.0, 0.0, 0.0, 0.5],
+            [0.0, 0.0, 0.5, -1.0],
+            [0.0, 0.0, f32::NAN, 0.5],
+        ] {
+            let rect = shape_rect(picture(), &overlay_clip(ShapeKind::Rect, frac));
+            assert_eq!(rect, Rect::ZERO, "frac {frac:?}");
+            assert!(!rect.is_positive() && rect.is_finite(), "frac {frac:?}");
+        }
+        let clip = overlay_clip(ShapeKind::Rect, [0.25, 0.25, 0.5, 0.5]);
+        for bad_picture in [
+            Rect::NAN,
+            Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::ZERO),
+            Rect::from_min_max(Pos2::new(900.0, 450.0), Pos2::new(100.0, 50.0)),
+            Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(f32::INFINITY, 450.0)),
+        ] {
+            let rect = shape_rect(bad_picture, &clip);
+            assert_eq!(rect, Rect::ZERO, "picture {bad_picture:?}");
+            assert!(!rect.is_positive() && rect.is_finite(), "picture {bad_picture:?}");
+        }
+    }
+
+    #[test]
+    fn overlay_visibility_is_half_open_like_text_clips() {
+        let clip = overlay_clip(ShapeKind::Rect, [0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(clip.end_sec(), 5.0);
+        assert!(clip.is_visible_at(2.0), "visible at start");
+        assert!(clip.is_visible_at(4.999));
+        assert!(!clip.is_visible_at(5.0), "gone at end (half-open)");
+        assert!(!clip.is_visible_at(1.999));
+        assert!(!clip.is_visible_at(f64::NAN));
+
+        // Raw negative start clamps to 0, as in text_clip.
+        let mut raw = clip.clone();
+        raw.start_sec = -2.0;
+        raw.duration_sec = 5.0;
+        assert!(raw.is_visible_at(0.0));
+        assert!(raw.is_visible_at(4.999));
+        assert!(!raw.is_visible_at(5.0));
+
+        // Non-positive / non-finite durations and starts never show.
+        let mut bad = clip.clone();
+        bad.duration_sec = 0.0;
+        assert!(!bad.is_visible_at(2.5));
+        bad.duration_sec = 3.0;
+        bad.start_sec = f64::NAN;
+        assert!(!bad.is_visible_at(2.5));
+
+        // Slice filter keeps slice order and only visible clips.
+        let mut future = clip.clone();
+        future.id = "future".to_string();
+        future.start_sec = 10.0;
+        let mut past = clip.clone();
+        past.id = "past".to_string();
+        past.start_sec = 0.0;
+        past.duration_sec = 1.0;
+        let clips = vec![past, clip.clone(), future];
+        let visible = visible_shape_clips(&clips, 2.5);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].id, "s1");
+        assert!(visible_shape_clips(&clips, f64::NAN).is_empty());
+    }
+
+    #[test]
+    fn star_points_first_point_up_and_alternating_radii() {
+        let center = Pos2::new(100.0, 100.0);
+        let points = star_points(center, 50.0, 25.0, 0.0);
+        // First point straight up.
+        assert!((points[0].x - 100.0).abs() < 0.01, "{:?}", points[0]);
+        assert!((points[0].y - 50.0).abs() < 0.01, "{:?}", points[0]);
+        // Second point: inner radius at -54 degrees.
+        assert!((points[1].x - 114.6946).abs() < 0.01, "{:?}", points[1]);
+        assert!((points[1].y - 79.7746).abs() < 0.01, "{:?}", points[1]);
+        // Alternating radii all the way round.
+        for (index, point) in points.iter().enumerate() {
+            let expected = if index % 2 == 0 { 50.0 } else { 25.0 };
+            let distance = (*point - center).length();
+            assert!(
+                (distance - expected).abs() < 0.01,
+                "point {index}: distance {distance}, expected {expected}"
+            );
+        }
+        // Rotating by +90 degrees puts the first point to the right.
+        let rotated = star_points(center, 50.0, 25.0, std::f32::consts::FRAC_PI_2);
+        assert!((rotated[0].x - 150.0).abs() < 0.01, "{:?}", rotated[0]);
+        assert!((rotated[0].y - 100.0).abs() < 0.01, "{:?}", rotated[0]);
+    }
+
+    #[test]
+    fn star_points_degenerate_inputs_are_finite_and_on_center() {
+        // Non-finite center/radii/rotation: zero center, zero radii.
+        for point in star_points(
+            Pos2::new(f32::NAN, f32::INFINITY),
+            f32::NAN,
+            -1.0,
+            f32::NAN,
+        ) {
+            assert!(point.is_finite());
+            assert_eq!(point, Pos2::ZERO);
+        }
+        // Finite center with bad radii: every point sits on it.
+        let center = Pos2::new(30.0, 40.0);
+        for point in star_points(center, -5.0, f32::INFINITY, 0.0) {
+            assert_eq!(point, center);
+        }
+    }
+
+    #[test]
+    fn overlay_paint_smoke_all_kinds_and_degenerate_inputs() {
+        let clips: Vec<ShapeOverlayClip> = SHAPE_KINDS
+            .iter()
+            .enumerate()
+            .map(|(index, kind)| {
+                ShapeOverlayClip::new(
+                    format!("s{index}"),
+                    2.0,
+                    3.0,
+                    *kind,
+                    [0.1, 0.1, 0.5, 0.5],
+                    [1.0, 0.0, 0.0, 1.0],
+                    [0.0, 0.0, 1.0, 1.0],
+                    2.0,
+                )
+            })
+            .collect();
+        // Visible clips with degenerate style/rect data: no panic.
+        let mut degenerate = clips[0].clone();
+        degenerate.id = "degenerate".to_string();
+        degenerate.rect_frac = [f32::NAN, 0.0, 0.5, 0.5];
+        degenerate.fill_rgba = [f32::NAN, 2.0, -1.0, 1.0];
+        degenerate.stroke_width_px = f32::NAN;
+        let mut invisible = clips[0].clone();
+        invisible.id = "invisible".to_string();
+        invisible.start_sec = 10.0;
+        let mixed = vec![degenerate, invisible];
+
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_shape_overlay(ui.painter(), picture(), &clips, 2.5);
+                render_shape_overlay(ui.painter(), picture(), &mixed, 2.5);
+                render_shape_overlay(ui.painter(), picture(), &clips, f64::NAN);
+                render_shape_overlay(ui.painter(), picture(), &[], 2.5);
+                render_shape_overlay(ui.painter(), Rect::NAN, &clips, 2.5);
+                render_shape_overlay(ui.painter(), Rect::ZERO, &clips, 2.5);
+            });
+        });
     }
 }

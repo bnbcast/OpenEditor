@@ -166,84 +166,54 @@ jobs:
           test -f apps/web/dist/index.html || { echo "::error::apps/web/dist/index.html missing — frontendDist would point at an empty dir"; exit 1; }
           ls apps/web/dist | head -20
 
-      # The ffmpeg binary is gitignored (see .gitignore /
-      # apps/desktop/resources/bin/MANIFEST.json), so fetch it first
-      # (host slot on windows-latest = win32-x64) exactly like
-      # release.yml's fetch:ffmpeg step. The Tauri bundler's externalBin
-      # requires the target-triple-suffixed sidecar name, hence the rename.
+      # The ffmpeg binary is gitignored (.gitignore:
+      # apps/desktop-tauri/src-tauri/binaries/ffmpeg*), so fetch it first
+      # (host slot on windows-latest = win32-x64). The fetcher writes the
+      # Tauri externalBin name directly under src-tauri/binaries/ and
+      # short-circuits when the pinned SHA256 already verifies.
       - name: Stage ffmpeg sidecar
         shell: bash
         run: |
           set -euo pipefail
-          src="apps/desktop/resources/bin/win32-x64/ffmpeg.exe"
+          pnpm --filter @openeditor/desktop-tauri fetch:ffmpeg
           dst="apps/desktop-tauri/src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe"
-          if [ ! -f "$src" ]; then
-            echo "Sidecar source missing (gitignored binary) — fetching via fetch:ffmpeg"
-            pnpm --filter @openreel/desktop fetch:ffmpeg
-          fi
-          test -f "$src" || { echo "::error::ffmpeg sidecar source $src still missing after fetch — cannot stage externalBin"; exit 1; }
-          mkdir -p "$(dirname "$dst")"
-          cp -v "$src" "$dst"
-          test -s "$dst"
+          test -s "$dst" || { echo "::error::ffmpeg sidecar $dst missing after fetch:ffmpeg - cannot stage externalBin"; exit 1; }
+          ls -lh "$dst"
 
       # VST3 helper (gitignored build output, like ffmpeg above): build it
       # fail-loud exactly like release.yml's "Build main + preload" step
       # (OPENREEL_REQUIRE_VST3HOST=1 turns a skipped CMake/SDK/build into a
       # failure instead of silently shipping without VST3 hosting). The
-      # script writes apps/desktop/resources/vst3host/win32-x64/
-      # openreel-vst3host.exe on windows-latest, plus MIT licence texts.
+      # script writes apps/desktop-tauri/src-tauri/resources/vst3host/win32-x64/
+      # openreel-vst3host.exe on windows-latest, plus MIT licence texts
+      # alongside under apps/desktop-tauri/src-tauri/resources/vst3host/.
       # No toolchain setup step: windows-latest provides cmake + MSVC,
       # which is what release.yml relies on for the same script.
       - name: Build vst3host helper
-        run: pnpm --filter @openreel/desktop build:vst3host
+        run: pnpm --filter @openeditor/desktop-tauri build:vst3host
         env:
           OPENREEL_REQUIRE_VST3HOST: "1"
 
-      # Stage the helper + rigging resources where tauri.conf.json's
-      # bundle.resources map expects them, relative to src-tauri/. The map
-      # form ("resources/vst3host/": "vst3host") lands the exe at
-      # <resource_dir>/vst3host/win32-x64/openreel-vst3host.exe, which is
-      # the packaged path plughost.rs resolves (likewise rigging.rs ->
-      # <resource_dir>/rigging/...). The list form
-      # ("resources/vst3host/**") would preserve the "resources/" prefix
-      # and land at <resource_dir>/resources/vst3host/... instead.
-      # Rigging mirrors Electron's extraResources (resources/rigging ->
-      # rigging): in a clean checkout only tracked files are present
-      # (blender/<platform>-<arch>/ is gitignored and absent unless
-      # fetched out-of-band), so this tree copy is tracked-only in CI.
-      # The dest dir is created even on the skip-warn path because
-      # tauri-build errors on a missing bundle.resources dir during
-      # cargo build (an existing empty dir is fine).
-      - name: Stage vst3host and rigging resources
+      # Rigging resources are committed under src-tauri/resources/rigging/
+      # (tauri.conf.json's bundle.resources map: "resources/rigging/" ->
+      # "rigging"): in a clean checkout only tracked files are present
+      # (README.md; blender/<platform>-<arch>/ is gitignored and absent
+      # unless fetched out-of-band), so no copy/stage step is needed. The
+      # dest dir is ensured anyway because tauri-build errors on a missing
+      # bundle.resources dir during cargo build (an existing dir is fine).
+      - name: Stage rigging resources
         shell: bash
         run: |
           set -euo pipefail
-          src="apps/desktop/resources/vst3host/win32-x64/openreel-vst3host.exe"
-          dst="apps/desktop-tauri/src-tauri/resources/vst3host/win32-x64/openreel-vst3host.exe"
-          test -s "$src" || { echo "::error::vst3host helper $src missing after build:vst3host - cannot stage Tauri resource"; exit 1; }
-          mkdir -p "$(dirname "$dst")"
-          cp -v "$src" "$dst"
-          test -s "$dst"
-          # MIT licence texts shipped next to the helper slot
-          # (build-vst3host.mjs writes them under resources/vst3host/).
-          for f in apps/desktop/resources/vst3host/LICENSE-vst3sdk.txt apps/desktop/resources/vst3host/NOTICE.txt; do
-            if [ -f "$f" ]; then
-              cp -v "$f" apps/desktop-tauri/src-tauri/resources/vst3host/
-            else
-              echo "::warning::$f missing - staging the helper without its licence text"
-            fi
-          done
-          rig_src="apps/desktop/resources/rigging"
+          # vst3host helper is built in place by build:vst3host (M3):
+          test -s apps/desktop-tauri/src-tauri/resources/vst3host/win32-x64/openreel-vst3host.exe
           rig_dst="apps/desktop-tauri/src-tauri/resources/rigging"
-          if [ -d "$rig_src" ]; then
-            mkdir -p "$rig_dst"
-            cp -rv "$rig_src/." "$rig_dst/"
-          else
-            echo "::warning::Rigging resource source $rig_src not found - skipping rigging resources (bundled Blender unavailable; configured/system Blender fallback still applies)"
-            mkdir -p "$rig_dst"
+          mkdir -p "$rig_dst"
+          test -f "$rig_dst/README.md" || { echo "::error::rigging README $rig_dst/README.md missing - tracked rigging resource not present in checkout"; exit 1; }
+          if [ ! -e "$rig_dst/blender" ]; then
+            echo "::warning::No bundled Blender payload under $rig_dst/blender - bundled Blender unavailable; configured/system Blender fallback still applies"
           fi
           find apps/desktop-tauri/src-tauri/resources -type f | sort
-          test -s "$dst"
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -266,7 +236,7 @@ jobs:
             ${{ runner.os }}-cargo-x86_64-pc-windows-msvc-
 
       # Generates src-tauri/icons/* (incl. icon.ico, required by the
-      # bundler) from the Electron app's 1024x1024 icon. Runs from
+      # bundler) from the committed src-tauri/icons/icon.png source. Runs from
       # apps/desktop-tauri so `pnpm exec` resolves the `tauri` bin from
       # that package's @tauri-apps/cli devDep (the exact workspace package
       # name then doesn't matter). Required step: tauri build fails
@@ -274,7 +244,7 @@ jobs:
       # fails here with the pnpm "command not found" error.
       - name: Generate Tauri icons
         working-directory: apps/desktop-tauri
-        run: pnpm exec tauri icon ../desktop/build/icon.png
+        run: pnpm exec tauri icon src-tauri/icons/icon.png
 
       - name: Verify generated icons
         shell: bash

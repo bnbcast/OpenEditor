@@ -80,6 +80,20 @@
 //!     }
 //! });
 //! ```
+//!
+//! Timeline-clip bridge (T720): [`crate::timeline::TimelineClip`] also
+//! carries bare clip-local `keyframe_secs` (the diamonds painted along
+//! the clip in `timeline.rs`), with no property/value — a different,
+//! thinner source than `model::Clip::keyframes` above. This module does
+//! not import the timeline types; [`keyframe_rows_for_clip`] takes the
+//! plain `(start_sec, duration_sec, keyframe_secs)` triple and returns
+//! sorted [`KeyframeRow`]s, [`KeyframesPanelState::set_from_clip`] stores
+//! them (with a clamped/cleared selected-row index), and
+//! [`render_clip_keyframes_panel`] lists them with per-row delete
+//! buttons that mutate the caller's `&mut Vec<f32>` via
+//! [`delete_keyframe_at`] / [`add_keyframe_at`]. The integrator owns that
+//! vec (e.g. `timeline_clips[i].keyframe_secs`) and applies the returned
+//! seek target (`selected_row_timeline_sec` / row click) itself.
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -109,6 +123,29 @@ fn finite_or(value: f64, fallback: f64) -> f64 {
         value
     } else {
         fallback
+    }
+}
+
+/// `f32` twin of [`sanitize_sec`], mirroring timeline.rs's
+/// `sanitize_non_negative`: non-finite or negative becomes `0.0`
+/// (an exact `0.0`/`-0.0` stays `0.0`, which is the same value).
+fn sanitize_sec_f32(sec: f32) -> f32 {
+    if sec.is_finite() && sec > 0.0 {
+        sec
+    } else {
+        0.0
+    }
+}
+
+/// Clamp a selected-row index into a list of `len` rows: `Some(i)`
+/// becomes `Some(min(i, len - 1))` for a non-empty list and `None` for
+/// an empty one (the captions C2 pattern: never leave a stale
+/// out-of-bounds selection behind).
+fn sanitize_selected_row_index(selected: Option<usize>, len: usize) -> Option<usize> {
+    match selected {
+        None => None,
+        Some(_) if len == 0 => None,
+        Some(idx) => Some(idx.min(len - 1)),
     }
 }
 
@@ -648,6 +685,164 @@ pub fn delete_keyframe(
 }
 
 // ---------------------------------------------------------------------------
+// Timeline clip `keyframe_secs` bridge (T720)
+// ---------------------------------------------------------------------------
+//
+// `crate::timeline::TimelineClip` carries bare clip-local times in
+// `keyframe_secs: Vec<f32>` (painted as diamonds by
+// `timeline::keyframe_diamond_points`: finite times in
+// `0.0..=duration_sec` paint, everything else is skipped, stored order
+// and duplicates kept verbatim). The panel bridge below maps those
+// plain seconds — no timeline type is imported here — to sorted rows
+// and offers add/delete purely on the integrator-owned `Vec<f32>`.
+
+/// Dedupe tolerance (seconds) for [`add_keyframe_at`]: an existing
+/// finite entry within this distance of the new time counts as the
+/// same keyframe.
+pub const KEYFRAME_SECS_EPS: f32 = 1e-4;
+
+/// One timeline-clip keyframe time as shown by the clip-rows panel:
+/// a bare clip-local second (no property/value — see
+/// [`KeyframeView`] for the richer model-keyframe view). Pure value
+/// type built by [`keyframe_rows_for_clip`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KeyframeRow {
+    /// Clip-local seconds (`0.0` is the clip's first instant), copied
+    /// verbatim from the entry in `keyframe_secs`.
+    pub clip_local_sec: f32,
+    /// Timeline seconds: sanitized clip start + [`Self::clip_local_sec`].
+    pub timeline_sec: f32,
+    /// **Original** position of this entry in the `keyframe_secs`
+    /// slice passed to [`keyframe_rows_for_clip`] — pre-filter and
+    /// pre-sort. This is *not* the row's position in the sorted rows
+    /// vec (that position is the panel's `selected_row_index`); it is
+    /// the index to hand [`delete_keyframe_at`] to remove exactly this
+    /// entry from the integrator-owned vec.
+    pub index: usize,
+}
+
+impl KeyframeRow {
+    /// Faithful constructor: fields are stored as given (no
+    /// sanitizing), so a row built by hand converts back unchanged.
+    pub fn new(clip_local_sec: f32, timeline_sec: f32, index: usize) -> Self {
+        Self {
+            clip_local_sec,
+            timeline_sec,
+            index,
+        }
+    }
+
+    /// Timeline timecode of this row ([`crate::preview::format_timecode`]
+    /// of [`Self::timeline_sec`]), e.g. `"00:12.5"`.
+    pub fn timecode(&self) -> String {
+        crate::preview::format_timecode(self.timeline_sec as f64)
+    }
+
+    /// List label: `"00:12.5 · 2.50s local"` (timeline timecode +
+    /// clip-local seconds).
+    pub fn label(&self) -> String {
+        format!("{} · {:.2}s local", self.timecode(), self.clip_local_sec)
+    }
+}
+
+/// Map a timeline clip's bare `keyframe_secs` to sorted panel rows.
+///
+/// Only plain params are taken (no `timeline::TimelineClip` import):
+/// `start_sec`/`duration_sec` are the clip's timeline start and length,
+/// `keyframe_secs` its clip-local times. Sanitizing mirrors the
+/// timeline helpers: a non-finite or negative `start_sec` /
+/// `duration_sec` counts as `0.0` (`sanitize_non_negative` rule), and a
+/// keyframe time is **skipped** (never clamped into range) when it is
+/// non-finite or outside `0.0..=duration_sec` — the exact filter
+/// `keyframe_diamond_points` paints with (a sanitized duration of
+/// `0.0` therefore keeps only a time of exactly `0.0`). A finite sum
+/// that overflows to a non-finite `timeline_sec` is likewise skipped.
+///
+/// Rows are sorted by clip-local time ascending, ties by original
+/// index (stable, deterministic). Duplicates are **kept**, one row
+/// per stored entry, matching the timeline's stored-verbatim rule.
+/// Each row's [`KeyframeRow::index`] is the entry's position in the
+/// input slice. Pure.
+pub fn keyframe_rows_for_clip(
+    start_sec: f32,
+    duration_sec: f32,
+    keyframe_secs: &[f32],
+) -> Vec<KeyframeRow> {
+    let start = sanitize_sec_f32(start_sec);
+    let duration = sanitize_sec_f32(duration_sec);
+    let mut rows: Vec<KeyframeRow> = keyframe_secs
+        .iter()
+        .enumerate()
+        .filter_map(|(index, &sec)| {
+            if !sec.is_finite() || sec < 0.0 || sec > duration {
+                return None;
+            }
+            let timeline_sec = start + sec;
+            if !timeline_sec.is_finite() {
+                return None;
+            }
+            Some(KeyframeRow {
+                clip_local_sec: sec,
+                timeline_sec,
+                index,
+            })
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        a.clip_local_sec
+            .partial_cmp(&b.clip_local_sec)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| a.index.cmp(&b.index))
+    });
+    rows
+}
+
+/// Insert `at_sec` (clip-local seconds) into an integrator-owned
+/// `keyframe_secs` vec, keeping it sorted, and return the inserted
+/// time. `None` (vec unchanged) when `at_sec` is non-finite or
+/// negative, or when an existing finite entry is within
+/// [`KEYFRAME_SECS_EPS`] of it (dedupe). The insert position is the
+/// first stored entry greater than `at_sec` (non-finite stored
+/// entries are skipped over by that scan), which is the sorted
+/// position for the sorted vecs this fn maintains.
+///
+/// There is deliberately **no duration check** — this op cannot know
+/// the clip's length; the caller gates the time to `0.0..=duration`
+/// (the panel UI does, via the playhead-inside-clip test). Pure list
+/// operation on the caller's vec.
+pub fn add_keyframe_at(keyframe_secs: &mut Vec<f32>, at_sec: f32) -> Option<f32> {
+    if !at_sec.is_finite() || at_sec < 0.0 {
+        return None;
+    }
+    if keyframe_secs
+        .iter()
+        .any(|&sec| sec.is_finite() && (sec - at_sec).abs() <= KEYFRAME_SECS_EPS)
+    {
+        return None;
+    }
+    let pos = keyframe_secs
+        .iter()
+        .position(|&sec| sec.is_finite() && sec > at_sec)
+        .unwrap_or(keyframe_secs.len());
+    keyframe_secs.insert(pos, at_sec);
+    Some(at_sec)
+}
+
+/// Remove the entry at `index` from an integrator-owned
+/// `keyframe_secs` vec, returning the removed clip-local time;
+/// `None` (vec unchanged) when `index` is out of bounds. `index` is a
+/// position in the vec **as stored** — for a panel row that is
+/// [`KeyframeRow::index`], not the row's sorted position. The stored
+/// entry is removed verbatim (no sanitizing). Pure list operation.
+pub fn delete_keyframe_at(keyframe_secs: &mut Vec<f32>, index: usize) -> Option<f32> {
+    if index < keyframe_secs.len() {
+        Some(keyframe_secs.remove(index))
+    } else {
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Panel state
 // ---------------------------------------------------------------------------
 
@@ -673,6 +868,28 @@ pub struct KeyframesPanelState {
     /// [`KeyframeView::apply_to_model_with_interpolation`] per existing
     /// keyframe to change a stored easing.
     pub interpolation: Interpolation,
+    /// Timeline-clip bridge rows (T720): sorted bare keyframe times
+    /// for the clip seeded by [`Self::set_from_clip`] (see
+    /// [`keyframe_rows_for_clip`]). Independent of `keyframes` above —
+    /// the two lists come from different sources (`TimelineClip`'s
+    /// `keyframe_secs` vs `model::Clip::keyframes`) and are seeded by
+    /// different calls. Empty until seeded.
+    pub clip_rows: Vec<KeyframeRow>,
+    /// Index into `clip_rows` (sorted row position — **not**
+    /// [`KeyframeRow::index`], the position in the caller's raw secs
+    /// vec) of the selected bridge row, if any. Kept safe by every
+    /// mutating bridge method here: clamped to the last row when it
+    /// falls past the end of a non-empty list after a re-seed, cleared
+    /// when the list is empty.
+    pub selected_row_index: Option<usize>,
+    /// Sanitized clip start stored by the last
+    /// [`Self::set_from_clip`] (non-finite/negative → `0.0`); lets
+    /// [`Self::refresh_clip_rows`] re-derive [`Self::clip_rows`] from a
+    /// mutated secs vec without the caller repeating the clip timing.
+    pub clip_start_sec: f32,
+    /// Sanitized clip duration stored by the last
+    /// [`Self::set_from_clip`]; see [`Self::clip_start_sec`].
+    pub clip_duration_sec: f32,
 }
 
 impl KeyframesPanelState {
@@ -699,7 +916,12 @@ impl KeyframesPanelState {
 
     /// Replace the list with `clip`'s keyframes (e.g. after the selected
     /// clip changed), keeping the chosen property and interpolation.
-    /// The selection is kept only if still in bounds.
+    /// The selection is kept only if still in bounds. The timeline-secs
+    /// bridge rows ([`Self::clip_rows`]) belonged to the previously
+    /// seeded clip, so they are cleared rather than left showing
+    /// another clip's keyframes — re-seed them with
+    /// [`Self::set_from_clip`] / [`render_clip_keyframes_panel`] (call
+    /// it after this when both lists are used).
     pub fn sync_from_clip(&mut self, clip: &model::Clip) {
         self.keyframes = views_from_clip(clip);
         if let Some(idx) = self.selected {
@@ -707,6 +929,8 @@ impl KeyframesPanelState {
                 self.selected = None;
             }
         }
+        self.clip_rows.clear();
+        self.selected_row_index = None;
     }
 
     /// Number of keyframes currently in the panel list.
@@ -748,6 +972,140 @@ impl KeyframesPanelState {
         self.keyframes
             .get(index)
             .map(|view| view.seek_target(clip_start_sec))
+    }
+
+    // -- Timeline clip `keyframe_secs` bridge (T720) --------------------
+
+    /// (Re)seed the bridge rows from a timeline clip's plain timing:
+    /// stores the sanitized `start_sec`/`duration_sec` and
+    /// `keyframe_rows_for_clip(start_sec, duration_sec, keyframe_secs)`.
+    /// The chosen property/interpolation and the model-keyframe list
+    /// are untouched. A previous [`Self::selected_row_index`] is kept
+    /// safe across the re-seed: clamped to the last row of a
+    /// still-non-empty list, cleared when the list is empty (the
+    /// captions C2 pattern — never a stale index, never a panic).
+    pub fn set_from_clip(
+        &mut self,
+        start_sec: f32,
+        duration_sec: f32,
+        keyframe_secs: &[f32],
+    ) {
+        self.clip_start_sec = sanitize_sec_f32(start_sec);
+        self.clip_duration_sec = sanitize_sec_f32(duration_sec);
+        self.clip_rows = keyframe_rows_for_clip(start_sec, duration_sec, keyframe_secs);
+        self.selected_row_index =
+            sanitize_selected_row_index(self.selected_row_index, self.clip_rows.len());
+    }
+
+    /// Re-derive [`Self::clip_rows`] from a mutated secs vec using the
+    /// clip timing stored by the last [`Self::set_from_clip`] (the
+    /// selection is clamped/cleared exactly as there). Call after the
+    /// integrator edits `keyframe_secs` behind the panel's back
+    /// (undo, split, trim, …).
+    pub fn refresh_clip_rows(&mut self, keyframe_secs: &[f32]) {
+        let start = self.clip_start_sec;
+        let duration = self.clip_duration_sec;
+        self.set_from_clip(start, duration, keyframe_secs);
+    }
+
+    /// The selected bridge row, if the selection is in bounds.
+    pub fn selected_row(&self) -> Option<&KeyframeRow> {
+        self.selected_row_index
+            .and_then(|idx| self.clip_rows.get(idx))
+    }
+
+    /// Timeline seconds of the selected bridge row — the seek target
+    /// for the caller to apply to the playhead (`f32`, the timeline's
+    /// native unit; cast to `f64` for the `f64` transport). `None`
+    /// when nothing valid is selected.
+    pub fn selected_row_timeline_sec(&self) -> Option<f32> {
+        self.selected_row().map(|row| row.timeline_sec)
+    }
+
+    /// Clip-local seconds of the selected bridge row; `None` when
+    /// nothing valid is selected.
+    pub fn selected_row_clip_local_sec(&self) -> Option<f32> {
+        self.selected_row().map(|row| row.clip_local_sec)
+    }
+
+    /// Select the bridge row at `row_index` (a position in the sorted
+    /// [`Self::clip_rows`]) and return its timeline seek target;
+    /// an out-of-bounds index clears the selection and returns `None`.
+    /// Pure state update — applying the seek is the caller's job.
+    pub fn click_clip_row(&mut self, row_index: usize) -> Option<f32> {
+        match self.clip_rows.get(row_index) {
+            Some(row) => {
+                let target = row.timeline_sec;
+                self.selected_row_index = Some(row_index);
+                Some(target)
+            }
+            None => {
+                self.selected_row_index = None;
+                None
+            }
+        }
+    }
+
+    /// Timeline seek target for the bridge row at `row_index` without
+    /// changing the selection; `None` when out of bounds.
+    pub fn seek_target_for_clip_row(&self, row_index: usize) -> Option<f32> {
+        self.clip_rows.get(row_index).map(|row| row.timeline_sec)
+    }
+
+    /// Delete the bridge row at `row_index` (a position in the sorted
+    /// [`Self::clip_rows`]) from the integrator-owned `keyframe_secs`
+    /// vec and return the removed clip-local time. The vec entry
+    /// removed is the one the row was built from
+    /// ([`KeyframeRow::index`] — raw storage position), so unsorted /
+    /// invalid-entry-laden vecs delete the right keyframe; rows are
+    /// then re-derived from the mutated vec with the stored clip
+    /// timing. Selection follows the captions pattern: a selection
+    /// after the deleted row shifts down one, a selection on the
+    /// deleted row lands on the row that took its place (clamped to
+    /// the new last row, or cleared when empty), an earlier selection
+    /// is kept. `None` (vec and rows unchanged) when `row_index` is
+    /// out of bounds or the stored rows no longer line up with the
+    /// vec — call [`Self::refresh_clip_rows`] first if the vec was
+    /// edited elsewhere (the panel UI refreshes every frame).
+    pub fn delete_clip_row_at(
+        &mut self,
+        keyframe_secs: &mut Vec<f32>,
+        row_index: usize,
+    ) -> Option<f32> {
+        let raw_index = self.clip_rows.get(row_index)?.index;
+        let removed = delete_keyframe_at(keyframe_secs, raw_index)?;
+        self.selected_row_index = match self.selected_row_index {
+            Some(sel) if sel > row_index => Some(sel - 1),
+            // On the deleted row: take its place; refresh below clamps
+            // to the new last row or clears when the list is empty.
+            Some(sel) if sel == row_index => Some(row_index),
+            other => other,
+        };
+        self.refresh_clip_rows(keyframe_secs);
+        Some(removed)
+    }
+
+    /// Add a clip-local keyframe time to the integrator-owned
+    /// `keyframe_secs` vec via [`add_keyframe_at`] (sorted insert,
+    /// `KEYFRAME_SECS_EPS` dedupe), re-derive the rows, select the
+    /// inserted row, and return the inserted time. `None` (vec and
+    /// selection unchanged) when the time is rejected. Note the rows
+    /// are filtered to the stored clip duration, so an `at_sec`
+    /// outside `0.0..=clip_duration_sec` is inserted into the vec but
+    /// shows no row (and selects nothing) — the panel UI gates the
+    /// playhead inside the clip before calling this.
+    pub fn add_clip_keyframe_at(
+        &mut self,
+        keyframe_secs: &mut Vec<f32>,
+        at_sec: f32,
+    ) -> Option<f32> {
+        let inserted = add_keyframe_at(keyframe_secs, at_sec)?;
+        self.refresh_clip_rows(keyframe_secs);
+        self.selected_row_index = self
+            .clip_rows
+            .iter()
+            .position(|row| (row.clip_local_sec - inserted).abs() <= KEYFRAME_SECS_EPS);
+        Some(inserted)
     }
 
     /// Add a keyframe at the playhead for [`Self::chosen_property`] with
@@ -868,6 +1226,26 @@ impl KeyframesPanelState {
     ) -> Option<f64> {
         render_keyframes_panel(ui, self, clip, playhead_sec)
     }
+
+    /// Render the timeline-clip bridge panel into `ui`; see
+    /// [`render_clip_keyframes_panel`].
+    pub fn ui_clip_rows(
+        &mut self,
+        ui: &mut Ui,
+        clip_start_sec: f32,
+        clip_duration_sec: f32,
+        keyframe_secs: &mut Vec<f32>,
+        playhead_sec: f32,
+    ) -> Option<f32> {
+        render_clip_keyframes_panel(
+            ui,
+            self,
+            clip_start_sec,
+            clip_duration_sec,
+            keyframe_secs,
+            playhead_sec,
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -978,6 +1356,107 @@ pub fn render_keyframes_panel(
             ui.label("Select a keyframe");
         }
     }
+
+    seek_target
+}
+
+/// Render the timeline-clip bridge panel (T720): the sorted
+/// `keyframe_secs` rows for one clip (timeline timecode + clip-local
+/// seconds per row; clicking a row selects it), a per-row Delete
+/// button, and "Add keyframe at playhead" (enabled only while the
+/// playhead is inside the clip and no stored time is within
+/// [`KEYFRAME_SECS_EPS`] of the playhead's clip-local time).
+///
+/// The rows are re-derived from `keyframe_secs` on every call
+/// ([`KeyframesPanelState::set_from_clip`]), so edits made elsewhere
+/// (undo/split/trim) show up immediately and the selected-row index
+/// is clamped/cleared against the fresh list. Add/delete mutate the
+/// **caller's** `keyframe_secs` vec (the integrator-owned
+/// `TimelineClip::keyframe_secs`) via [`KeyframesPanelState::add_clip_keyframe_at`] /
+/// [`KeyframesPanelState::delete_clip_row_at`]; this fn never touches
+/// the model-keyframe list in `state`. Passing the clip timing as
+/// plain `f32`s (rather than a `&TimelineClip`) lets the caller split
+/// the borrow: copy `start_sec`/`duration_sec` out, then pass
+/// `&mut clip.keyframe_secs`.
+///
+/// Returns `Some(timeline_sec)` when a row was clicked this frame:
+/// the seek target the caller should apply to the playhead (cast to
+/// `f64` for the transport). The existing model-based
+/// [`render_keyframes_panel`] is unchanged; there was no app caller
+/// for either panel yet (checked in `app.rs`), so both signatures
+/// coexist.
+pub fn render_clip_keyframes_panel(
+    ui: &mut Ui,
+    state: &mut KeyframesPanelState,
+    clip_start_sec: f32,
+    clip_duration_sec: f32,
+    keyframe_secs: &mut Vec<f32>,
+    playhead_sec: f32,
+) -> Option<f32> {
+    let mut seek_target: Option<f32> = None;
+
+    ui.heading("Clip Keyframes");
+    ui.separator();
+
+    // Re-derive rows from the integrator-owned vec every frame; this
+    // also stores the sanitized clip timing and clamps/clears the
+    // selected-row index against the fresh list.
+    state.set_from_clip(clip_start_sec, clip_duration_sec, keyframe_secs);
+    let duration = state.clip_duration_sec;
+    let local_playhead = if playhead_sec.is_finite() {
+        Some(playhead_sec - state.clip_start_sec)
+    } else {
+        None
+    };
+
+    // Add-at-playhead, gated like the model panel: playhead inside
+    // the clip and no stored time within the dedupe eps of it.
+    let can_add = local_playhead.is_some_and(|local| {
+        local >= 0.0
+            && local <= duration
+            && !keyframe_secs
+                .iter()
+                .any(|&sec| sec.is_finite() && (sec - local).abs() <= KEYFRAME_SECS_EPS)
+    });
+    if ui
+        .add_enabled(can_add, Button::new("Add keyframe at playhead"))
+        .clicked()
+    {
+        if let Some(local) = local_playhead {
+            state.add_clip_keyframe_at(keyframe_secs, local);
+        }
+    }
+
+    // Row list: click selects + seeks; Delete removes that row's
+    // stored entry from the caller's vec.
+    egui::ScrollArea::vertical()
+        .max_height(180.0)
+        .show(ui, |ui| {
+            if state.clip_rows.is_empty() {
+                ui.label("No keyframes");
+            }
+            // Snapshot: add/delete below re-derive state.clip_rows.
+            let rows = state.clip_rows.clone();
+            for (pos, row) in rows.iter().enumerate() {
+                let mut deleted = false;
+                ui.horizontal(|ui| {
+                    if ui
+                        .selectable_label(state.selected_row_index == Some(pos), row.label())
+                        .clicked()
+                    {
+                        seek_target = state.click_clip_row(pos);
+                    }
+                    if ui.button("Delete").clicked() {
+                        state.delete_clip_row_at(keyframe_secs, pos);
+                        deleted = true;
+                    }
+                });
+                if deleted {
+                    // Remaining snapshot rows are stale this frame.
+                    break;
+                }
+            }
+        });
 
     seek_target
 }
@@ -1644,6 +2123,7 @@ mod tests {
             selected: Some(1),
             chosen_property: KeyframeProperty::Volume,
             interpolation: Interpolation::Hold,
+            ..KeyframesPanelState::default()
         };
         state.sync_from_clip(&clip);
         assert_eq!(state.keyframes, vec![view(1.0, "opacity", 0.5)]);
@@ -1687,5 +2167,224 @@ mod tests {
         assert_eq!(views.len(), 1);
         assert_eq!(delete_keyframe(&mut views, 42), None);
         assert_eq!(views.len(), 1, "out-of-bounds delete is a no-op");
+    }
+
+    // -- timeline clip `keyframe_secs` bridge (T720) --------------------------
+
+    #[test]
+    fn keyframe_rows_for_clip_sorts_skips_invalid_and_keeps_original_index() {
+        // Start 10, duration 4: only finite times in 0.0..=4.0 survive
+        // (timeline diamond semantics — skipped, never clamped).
+        let secs = [
+            2.0,          // idx 0
+            f32::NAN,     // idx 1 skipped
+            0.5,          // idx 2
+            -1.0,         // idx 3 skipped
+            1.0,          // idx 4
+            99.0,         // idx 5 skipped (past duration end)
+            f32::INFINITY, // idx 6 skipped
+            4.0,          // idx 7 kept (end endpoint inclusive)
+        ];
+        let rows = keyframe_rows_for_clip(10.0, 4.0, &secs);
+        assert_eq!(
+            rows,
+            vec![
+                KeyframeRow::new(0.5, 10.5, 2),
+                KeyframeRow::new(1.0, 11.0, 4),
+                KeyframeRow::new(2.0, 12.0, 0),
+                KeyframeRow::new(4.0, 14.0, 7),
+            ]
+        );
+        assert!(keyframe_rows_for_clip(10.0, 4.0, &[]).is_empty());
+    }
+
+    #[test]
+    fn keyframe_rows_for_clip_sanitizes_start_and_duration() {
+        // Non-finite/negative start counts as 0.0 (timeline rule).
+        let rows = keyframe_rows_for_clip(f32::NAN, 4.0, &[1.5]);
+        assert_eq!(rows, vec![KeyframeRow::new(1.5, 1.5, 0)]);
+        let rows = keyframe_rows_for_clip(-5.0, 4.0, &[1.5]);
+        assert_eq!(rows, vec![KeyframeRow::new(1.5, 1.5, 0)]);
+
+        // Sanitized duration 0.0: only an exact 0.0 time is in range.
+        let rows = keyframe_rows_for_clip(10.0, f32::NAN, &[0.0, 0.5]);
+        assert_eq!(rows, vec![KeyframeRow::new(0.0, 10.0, 0)]);
+        let rows = keyframe_rows_for_clip(10.0, -2.0, &[0.0, 0.5]);
+        assert_eq!(rows, vec![KeyframeRow::new(0.0, 10.0, 0)]);
+    }
+
+    #[test]
+    fn keyframe_rows_for_clip_keeps_duplicates_in_original_order() {
+        let rows = keyframe_rows_for_clip(0.0, 4.0, &[1.0, 1.0, 0.5]);
+        assert_eq!(
+            rows,
+            vec![
+                KeyframeRow::new(0.5, 0.5, 2),
+                KeyframeRow::new(1.0, 1.0, 0),
+                KeyframeRow::new(1.0, 1.0, 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn keyframe_row_timecode_and_label_use_timeline_sec() {
+        let row = KeyframeRow::new(2.5, 12.5, 3);
+        assert_eq!(row.timecode(), "00:12.5");
+        assert_eq!(row.label(), "00:12.5 · 2.50s local");
+    }
+
+    #[test]
+    fn add_keyframe_at_inserts_sorted_dedupes_eps_and_rejects_invalid() {
+        let mut secs = vec![0.5, 2.0];
+        assert_eq!(add_keyframe_at(&mut secs, 1.0), Some(1.0));
+        assert_eq!(secs, vec![0.5, 1.0, 2.0], "inserted in sorted position");
+
+        // Within 1e-4 of an existing entry: deduped, vec unchanged.
+        assert_eq!(add_keyframe_at(&mut secs, 1.00005), None);
+        assert_eq!(add_keyframe_at(&mut secs, 1.0), None);
+        assert_eq!(secs, vec![0.5, 1.0, 2.0]);
+
+        // Outside the eps: inserted (sorted, before 2.0).
+        assert_eq!(add_keyframe_at(&mut secs, 1.001), Some(1.001));
+        assert_eq!(secs, vec![0.5, 1.0, 1.001, 2.0]);
+
+        // Non-finite / negative times rejected.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.5] {
+            assert_eq!(add_keyframe_at(&mut secs, bad), None, "{bad} rejected");
+        }
+        assert_eq!(secs.len(), 4);
+
+        // Ends and the empty vec.
+        let mut empty: Vec<f32> = Vec::new();
+        assert_eq!(add_keyframe_at(&mut empty, 0.0), Some(0.0));
+        assert_eq!(add_keyframe_at(&mut secs, 3.0), Some(3.0));
+        assert_eq!(*secs.last().unwrap(), 3.0);
+    }
+
+    #[test]
+    fn delete_keyframe_at_removes_by_stored_index_and_bounds_check() {
+        let mut secs = vec![0.5, 1.0, 2.0];
+        assert_eq!(delete_keyframe_at(&mut secs, 1), Some(1.0));
+        assert_eq!(secs, vec![0.5, 2.0]);
+        // Out of bounds: no-op.
+        assert_eq!(delete_keyframe_at(&mut secs, 99), None);
+        assert_eq!(secs, vec![0.5, 2.0]);
+        assert_eq!(delete_keyframe_at(&mut Vec::<f32>::new(), 0), None);
+    }
+
+    #[test]
+    fn set_from_clip_clamps_selection_and_selection_getters_are_safe() {
+        let mut state = KeyframesPanelState::default();
+        // Seed rows (sorted locals 0.5, 1.0, 2.0) with a stale
+        // selection past the end: clamped to the last row, not cleared.
+        state.selected_row_index = Some(5);
+        state.set_from_clip(10.0, 4.0, &[2.0, 0.5, 1.0]);
+        assert_eq!(state.clip_start_sec, 10.0);
+        assert_eq!(state.clip_duration_sec, 4.0);
+        assert_eq!(state.clip_rows.len(), 3);
+        assert_eq!(state.selected_row_index, Some(2));
+        assert_eq!(state.selected_row(), Some(&KeyframeRow::new(2.0, 12.0, 0)));
+        assert_eq!(state.selected_row_timeline_sec(), Some(12.0));
+        assert_eq!(state.selected_row_clip_local_sec(), Some(2.0));
+
+        // Clicking a row selects it and yields its seek target.
+        assert_eq!(state.click_clip_row(0), Some(10.5));
+        assert_eq!(state.selected_row_index, Some(0));
+        assert_eq!(state.seek_target_for_clip_row(1), Some(11.0));
+        assert_eq!(state.selected_row_index, Some(0), "peek does not reselect");
+        // Out-of-bounds click clears the selection.
+        assert_eq!(state.click_clip_row(99), None);
+        assert_eq!(state.selected_row_index, None);
+        assert_eq!(state.selected_row(), None);
+        assert_eq!(state.selected_row_timeline_sec(), None);
+
+        // Empty clip: selection cleared, getters yield None.
+        state.selected_row_index = Some(0);
+        state.set_from_clip(10.0, 4.0, &[]);
+        assert!(state.clip_rows.is_empty());
+        assert_eq!(state.selected_row_index, None);
+        assert_eq!(state.selected_row_timeline_sec(), None);
+        assert_eq!(state.click_clip_row(0), None);
+    }
+
+    #[test]
+    fn delete_clip_row_at_uses_original_index_and_adjusts_selection() {
+        // Raw vec deliberately unsorted: sorted row positions do not
+        // match raw storage positions (row.index does).
+        let mut secs = vec![2.0, 0.5, 1.0];
+        let mut state = KeyframesPanelState::default();
+        state.set_from_clip(10.0, 4.0, &secs);
+        // pos 0 -> raw idx 1 (0.5); pos 1 -> raw idx 2 (1.0);
+        // pos 2 -> raw idx 0 (2.0).
+        assert_eq!(state.click_clip_row(2), Some(12.0));
+
+        // Delete row pos 0 (local 0.5): raw entry idx 1 removed; the
+        // selection (after it) shifts down one sorted position.
+        assert_eq!(state.delete_clip_row_at(&mut secs, 0), Some(0.5));
+        assert_eq!(secs, vec![2.0, 1.0]);
+        assert_eq!(
+            state.clip_rows,
+            vec![KeyframeRow::new(1.0, 11.0, 1), KeyframeRow::new(2.0, 12.0, 0)]
+        );
+        assert_eq!(state.selected_row_index, Some(1));
+        assert_eq!(state.selected_row_timeline_sec(), Some(12.0));
+
+        // Delete the selected last row: selection clamps to new last.
+        assert_eq!(state.delete_clip_row_at(&mut secs, 1), Some(2.0));
+        assert_eq!(secs, vec![1.0]);
+        assert_eq!(state.selected_row_index, Some(0));
+        assert_eq!(state.selected_row_clip_local_sec(), Some(1.0));
+
+        // Out of bounds: nothing removed, selection untouched.
+        assert_eq!(state.delete_clip_row_at(&mut secs, 99), None);
+        assert_eq!(secs, vec![1.0]);
+        assert_eq!(state.selected_row_index, Some(0));
+
+        // Delete the only row: selection clears.
+        assert_eq!(state.delete_clip_row_at(&mut secs, 0), Some(1.0));
+        assert!(secs.is_empty());
+        assert_eq!(state.selected_row_index, None);
+        assert_eq!(state.selected_row_timeline_sec(), None);
+    }
+
+    #[test]
+    fn add_clip_keyframe_at_inserts_selects_and_dedupes() {
+        let mut secs = vec![0.5, 2.0];
+        let mut state = KeyframesPanelState::default();
+        state.set_from_clip(10.0, 4.0, &secs);
+
+        assert_eq!(state.add_clip_keyframe_at(&mut secs, 1.0), Some(1.0));
+        assert_eq!(secs, vec![0.5, 1.0, 2.0]);
+        assert_eq!(state.selected_row_index, Some(1), "inserted row selected");
+        assert_eq!(state.selected_row_timeline_sec(), Some(11.0));
+
+        // Duplicate within eps: rejected, selection unchanged.
+        assert_eq!(state.add_clip_keyframe_at(&mut secs, 1.00005), None);
+        assert_eq!(secs, vec![0.5, 1.0, 2.0]);
+        assert_eq!(state.selected_row_index, Some(1));
+    }
+
+    #[test]
+    fn sync_from_clip_clears_bridge_rows() {
+        let mut state = KeyframesPanelState::default();
+        state.set_from_clip(10.0, 4.0, &[0.5, 1.0]);
+        state.click_clip_row(1);
+        assert_eq!(state.clip_rows.len(), 2);
+        state.sync_from_clip(&sample_clip());
+        assert!(state.clip_rows.is_empty(), "stale bridge rows dropped");
+        assert_eq!(state.selected_row_index, None);
+    }
+
+    #[test]
+    fn refresh_clip_rows_picks_up_external_edits_and_clamps() {
+        let mut secs = vec![0.5, 1.0];
+        let mut state = KeyframesPanelState::default();
+        state.set_from_clip(10.0, 4.0, &secs);
+        state.selected_row_index = Some(1);
+        // External edit (e.g. undo removed the 1.0 keyframe).
+        secs.retain(|&sec| sec != 1.0);
+        state.refresh_clip_rows(&secs);
+        assert_eq!(state.clip_rows, vec![KeyframeRow::new(0.5, 10.5, 0)]);
+        assert_eq!(state.selected_row_index, Some(0), "clamped to last row");
     }
 }

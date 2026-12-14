@@ -245,6 +245,10 @@ pub struct MediaItem {
     /// the kind needs no probe).
     pub duration_sec: Option<f64>,
     pub thumb: Option<egui::TextureHandle>,
+    /// User-assigned tags (trimmed, non-empty, deduped
+    /// ASCII-case-insensitively; see [`sanitize_tags`],
+    /// [`MediaItem::add_tag`]). Empty for newly imported items.
+    pub tags: Vec<String>,
 }
 
 // Manual Debug: `egui::TextureHandle` has no `Debug` impl.
@@ -257,6 +261,7 @@ impl fmt::Debug for MediaItem {
             .field("name", &self.name)
             .field("kind", &self.kind)
             .field("duration_sec", &self.duration_sec)
+            .field("tags", &self.tags)
             .field("thumb_present", &self.thumb.is_some())
             .finish()
     }
@@ -272,6 +277,7 @@ impl PartialEq for MediaItem {
             && self.name == other.name
             && self.kind == other.kind
             && self.duration_sec == other.duration_sec
+            && self.tags == other.tags
             && self.thumb.as_ref().map(|t| t.id()) == other.thumb.as_ref().map(|t| t.id())
     }
 }
@@ -286,6 +292,7 @@ impl Clone for MediaItem {
             kind: self.kind,
             duration_sec: self.duration_sec,
             thumb: self.thumb.clone(),
+            tags: self.tags.clone(),
         }
     }
 }
@@ -307,6 +314,7 @@ impl MediaItem {
             kind: classify_path(&path),
             duration_sec: None,
             thumb: None,
+            tags: Vec::new(),
         }
     }
 
@@ -314,6 +322,79 @@ impl MediaItem {
     pub fn from_path(path: impl AsRef<Path>) -> Self {
         Self::new(path)
     }
+
+    /// Builder form of [`Self::add_tag`]: replace this item's tags
+    /// with `tags`, sanitized via [`sanitize_tags`], and return it.
+    pub fn with_tags<I, S>(mut self, tags: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.tags = sanitize_tags(tags);
+        self
+    }
+
+    /// Add one tag (trimmed; empty or already-present tags — compared
+    /// ASCII-case-insensitively — are rejected). Returns whether the
+    /// tag was added.
+    pub fn add_tag(&mut self, tag: &str) -> bool {
+        let tag = tag.trim();
+        if tag.is_empty()
+            || self
+                .tags
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(tag))
+        {
+            return false;
+        }
+        self.tags.push(tag.to_string());
+        true
+    }
+
+    /// Remove every occurrence of `tag` (trimmed, ASCII-case-insensitive).
+    /// Returns whether anything was removed.
+    pub fn remove_tag(&mut self, tag: &str) -> bool {
+        let tag = tag.trim();
+        if tag.is_empty() {
+            return false;
+        }
+        let before = self.tags.len();
+        self.tags.retain(|existing| !existing.eq_ignore_ascii_case(tag));
+        self.tags.len() != before
+    }
+
+    /// Whether `tag` (trimmed, ASCII-case-insensitive) is present.
+    pub fn has_tag(&self, tag: &str) -> bool {
+        let tag = tag.trim();
+        !tag.is_empty()
+            && self
+                .tags
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(tag))
+    }
+}
+
+/// Normalize a tag list: trim each tag, drop empties, and dedupe
+/// ASCII-case-insensitively, keeping the first occurrence's casing
+/// and position. Pure.
+pub fn sanitize_tags<I, S>(tags: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut sanitized: Vec<String> = Vec::new();
+    for tag in tags {
+        let tag = tag.as_ref().trim();
+        if tag.is_empty()
+            || sanitized
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(tag))
+        {
+            continue;
+        }
+        sanitized.push(tag.to_string());
+    }
+    sanitized
 }
 
 /// Effective source path for `item`: its proxy path when `use_proxy`
@@ -542,6 +623,23 @@ pub struct MediaPool {
     probe_done: HashSet<MediaId>,
 }
 
+/// Sort order for [`MediaPool::sorted_items`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum PoolSort {
+    /// Display name ([`MediaItem::name`]), case-insensitive
+    /// ascending; ties break by [`MediaId`].
+    #[default]
+    Name,
+    /// Time added: insertion order. The pool keeps no timestamps, so
+    /// this is the order items were added in (`add_path`/`add_paths`
+    /// append; re-adding an already pooled path does not move it).
+    TimeAdded,
+    /// Probed duration ([`MediaItem::duration_sec`]) ascending, with
+    /// unknown durations (`None`) last; ties break by display name,
+    /// then [`MediaId`].
+    Duration,
+}
+
 impl MediaPool {
     pub fn new() -> Self {
         Self::default()
@@ -561,6 +659,41 @@ impl MediaPool {
 
     pub fn get(&self, id: MediaId) -> Option<&MediaItem> {
         self.items.iter().find(|item| item.id == id)
+    }
+
+    /// Borrowed view of the pooled items in `sort` order (see
+    /// [`PoolSort`]); the pool's own insertion order is unchanged.
+    pub fn sorted_items(&self, sort: PoolSort) -> Vec<&MediaItem> {
+        let mut sorted: Vec<&MediaItem> = self.items.iter().collect();
+        match sort {
+            PoolSort::Name => {
+                sorted.sort_by(|a, b| {
+                    a.name
+                        .to_lowercase()
+                        .cmp(&b.name.to_lowercase())
+                        .then_with(|| a.id.cmp(&b.id))
+                });
+            }
+            PoolSort::TimeAdded => {
+                // `items` is already in add order (append-only).
+            }
+            PoolSort::Duration => {
+                sorted.sort_by(|a, b| {
+                    let by_duration = match (a.duration_sec, b.duration_sec) {
+                        (Some(left), Some(right)) => {
+                            left.partial_cmp(&right).unwrap_or(std::cmp::Ordering::Equal)
+                        }
+                        (Some(_), None) => std::cmp::Ordering::Less,
+                        (None, Some(_)) => std::cmp::Ordering::Greater,
+                        (None, None) => std::cmp::Ordering::Equal,
+                    };
+                    by_duration
+                        .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                        .then_with(|| a.id.cmp(&b.id))
+                });
+            }
+        }
+        sorted
     }
 
     /// Add one path, returning its id. Re-adding an already pooled path
@@ -623,6 +756,75 @@ impl MediaPool {
         self.probe_pending.remove(&id);
         self.probe_done.remove(&id);
         self.items.len() != before
+    }
+
+    /// Rename the pooled item `id` to `new_name`: sets its display
+    /// `name` (what the panel row and the timeline clip label show).
+    /// The name is trimmed; an empty-after-trim name or an unknown
+    /// `id` is rejected (`false`, nothing changes). `path` and `id`
+    /// are never changed: the id is a hash of the path
+    /// ([`media_id_for_path`]), so a rename must not pretend the
+    /// underlying file moved.
+    pub fn rename_item(&mut self, id: MediaId, new_name: &str) -> bool {
+        let new_name = new_name.trim();
+        if new_name.is_empty() {
+            return false;
+        }
+        let Some(item) = self.items.iter_mut().find(|item| item.id == id) else {
+            return false;
+        };
+        item.name = new_name.to_string();
+        true
+    }
+
+    /// Remove every pooled item whose id is in `ids`, returning how
+    /// many were actually removed (unknown ids count for nothing and
+    /// duplicates in `ids` count once). Probe bookkeeping — the
+    /// `probe_pending`/`probe_done` sets — for the requested ids is
+    /// cleared as well, so a late probe result for a removed item is
+    /// ignored on arrival, like [`Self::remove`]. The pool tracks no
+    /// selection state, so there is no selected item to repair.
+    pub fn remove_items(&mut self, ids: &[MediaId]) -> usize {
+        if ids.is_empty() {
+            return 0;
+        }
+        let to_remove: HashSet<MediaId> = ids.iter().copied().collect();
+        let before = self.items.len();
+        self.items.retain(|item| !to_remove.contains(&item.id));
+        for id in ids {
+            self.probe_pending.remove(id);
+            self.probe_done.remove(id);
+        }
+        before - self.items.len()
+    }
+
+    /// Replace the tags of pooled item `id` with `tags`, sanitized
+    /// via [`sanitize_tags`]. Returns `false` for an unknown `id`.
+    pub fn retag_item(&mut self, id: MediaId, tags: &[String]) -> bool {
+        let Some(item) = self.items.iter_mut().find(|item| item.id == id) else {
+            return false;
+        };
+        item.tags = sanitize_tags(tags.iter().map(|tag| tag.as_str()));
+        true
+    }
+
+    /// Add one tag to pooled item `id` (see [`MediaItem::add_tag`]);
+    /// `false` for an unknown `id`, an empty tag, or a duplicate.
+    pub fn add_tag(&mut self, id: MediaId, tag: &str) -> bool {
+        let Some(item) = self.items.iter_mut().find(|item| item.id == id) else {
+            return false;
+        };
+        item.add_tag(tag)
+    }
+
+    /// Remove one tag from pooled item `id`
+    /// (see [`MediaItem::remove_tag`]); `false` for an unknown `id`,
+    /// an empty tag, or a tag that is not present.
+    pub fn remove_tag(&mut self, id: MediaId, tag: &str) -> bool {
+        let Some(item) = self.items.iter_mut().find(|item| item.id == id) else {
+            return false;
+        };
+        item.remove_tag(tag)
     }
 
     /// Drop all items and probe bookkeeping (a late probe result for a
@@ -1375,5 +1577,202 @@ mod tests {
         // Dropping again imports nothing new (pool dedupe).
         assert!(pool.add_dropped_files(&dropped).is_empty());
         assert_eq!(pool.len(), 2);
+    }
+
+    #[test]
+    fn pool_rename_item_trims_and_never_touches_path_or_id() {
+        let mut pool = MediaPool::new();
+        let id = pool.add_path("/media/clip.mp4");
+        assert!(pool.rename_item(id, "  Premiere Cut.mp4  "));
+        let item = pool.get(id).expect("renamed item still pooled under its id");
+        assert_eq!(item.name, "Premiere Cut.mp4");
+        // Identity is path-derived: path and id are untouched.
+        assert_eq!(item.id, id);
+        assert_eq!(item.id, media_id_for_path(Path::new("/media/clip.mp4")));
+        assert_eq!(item.path, PathBuf::from("/media/clip.mp4"));
+        // The timeline clip label follows the display name.
+        assert_eq!(
+            media_item_to_timeline_clip(item, 0, 0.0).label,
+            "Premiere Cut.mp4"
+        );
+    }
+
+    #[test]
+    fn pool_rename_item_rejects_empty_and_unknown() {
+        let mut pool = MediaPool::new();
+        let id = pool.add_path("/media/clip.mp4");
+        for empty in ["", "   ", "\t\n"] {
+            assert!(!pool.rename_item(id, empty));
+            assert_eq!(
+                pool.get(id).map(|item| item.name.as_str()),
+                Some("clip.mp4")
+            );
+        }
+        assert!(!pool.rename_item(MediaId(999), "anything.mp4"));
+        assert_eq!(pool.len(), 1);
+    }
+
+    #[test]
+    fn pool_remove_items_counts_and_clears_probe_state() {
+        let mut pool = MediaPool::new();
+        let a = pool.add_path("/media/a.mp4");
+        let b = pool.add_path("/media/b.mp3");
+        let c = pool.add_path("/media/c.png");
+        // Pretend probes are in flight / reported for all three.
+        pool.probe_pending.insert(a);
+        pool.probe_pending.insert(b);
+        pool.probe_done.insert(b);
+        pool.probe_done.insert(c);
+
+        // Duplicates and unknown ids do not inflate the count.
+        assert_eq!(pool.remove_items(&[a, b, a, MediaId(999)]), 2);
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool.get(a), None);
+        assert_eq!(pool.get(b), None);
+        assert!(pool.get(c).is_some());
+        // Probe bookkeeping for removed ids is gone; c's is untouched.
+        assert_eq!(pool.probe_pending_count(), 0);
+        assert!(!pool.probe_pending.contains(&a));
+        assert!(!pool.probe_done.contains(&b));
+        assert!(pool.probe_done.contains(&c));
+
+        // Empty and already-removed id lists are no-ops.
+        assert_eq!(pool.remove_items(&[]), 0);
+        assert_eq!(pool.remove_items(&[a]), 0);
+        assert_eq!(pool.len(), 1);
+    }
+
+    #[test]
+    fn pool_sorted_items_by_name_case_insensitive_and_non_mutating() {
+        let mut pool = MediaPool::new();
+        pool.add_paths([
+            PathBuf::from("/media/banana.mp4"),
+            PathBuf::from("/media/Apple.mp4"),
+            PathBuf::from("/media/cherry.mp4"),
+        ]);
+        let sorted = pool.sorted_items(PoolSort::Name);
+        let names: Vec<&str> = sorted
+            .iter()
+            .map(|item| item.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["Apple.mp4", "banana.mp4", "cherry.mp4"]);
+        // Sorting is a view: pool order is still insertion order.
+        let insertion: Vec<&str> = pool
+            .items()
+            .iter()
+            .map(|item| item.name.as_str())
+            .collect();
+        assert_eq!(insertion, vec!["banana.mp4", "Apple.mp4", "cherry.mp4"]);
+        assert!(MediaPool::new().sorted_items(PoolSort::Name).is_empty());
+    }
+
+    #[test]
+    fn pool_sorted_items_time_added_is_insertion_order() {
+        let mut pool = MediaPool::new();
+        let added = pool.add_paths([
+            PathBuf::from("/media/z-first.mp4"),
+            PathBuf::from("/media/a-second.mp4"),
+            PathBuf::from("/media/m-third.mp4"),
+        ]);
+        // Renaming or re-adding does not move an item.
+        assert!(pool.rename_item(added[0], "renamed.mp4"));
+        pool.add_path("/media/z-first.mp4");
+        let ids: Vec<MediaId> = pool
+            .sorted_items(PoolSort::TimeAdded)
+            .iter()
+            .map(|item| item.id)
+            .collect();
+        assert_eq!(ids, added);
+        assert_eq!(
+            pool.sorted_items(PoolSort::TimeAdded)[0].name.as_str(),
+            "renamed.mp4"
+        );
+    }
+
+    #[test]
+    fn pool_sorted_items_by_duration_puts_unknown_last() {
+        let mut pool = MediaPool::new();
+        let d30 = pool.add_path("/media/d30.mp4");
+        let z_none = pool.add_path("/media/z-none.mp4");
+        let d10 = pool.add_path("/media/d10.mp4");
+        let a_none = pool.add_path("/media/a-none.mp4");
+        let d20 = pool.add_path("/media/d20.mp4");
+        for (id, duration) in [(d30, 30.0), (d10, 10.0), (d20, 20.0)] {
+            if let Some(item) = pool.items.iter_mut().find(|item| item.id == id) {
+                item.duration_sec = Some(duration);
+            }
+        }
+        let ids: Vec<MediaId> = pool
+            .sorted_items(PoolSort::Duration)
+            .iter()
+            .map(|item| item.id)
+            .collect();
+        // Known durations ascending; `None` durations last, name-tiebroken.
+        assert_eq!(ids, vec![d10, d20, d30, a_none, z_none]);
+    }
+
+    #[test]
+    fn media_item_tags_sanitize_add_remove() {
+        // New items start untagged.
+        let item = MediaItem::new("/media/clip.mp4");
+        assert!(item.tags.is_empty());
+        assert!(!item.has_tag("b-roll"));
+
+        assert_eq!(
+            sanitize_tags([" a ", "A", "", "b"]),
+            vec!["a".to_string(), "b".to_string()]
+        );
+
+        // Builder sanitizes: trim, drop empties, dedupe
+        // case-insensitively keeping the first casing.
+        let mut item = MediaItem::new("/media/clip.mp4")
+            .with_tags(["  B-roll ", "", "b-roll", "keep", " KEEP "]);
+        assert_eq!(item.tags, vec!["B-roll".to_string(), "keep".to_string()]);
+        assert!(item.has_tag(" b-roll "));
+        assert!(item.has_tag("KEEP"));
+
+        // add_tag: new -> true; duplicate (any case) / empty -> false.
+        assert!(item.add_tag("  Title "));
+        assert_eq!(item.tags.last().map(|tag| tag.as_str()), Some("Title"));
+        assert!(!item.add_tag("title"));
+        assert!(!item.add_tag("   "));
+        assert_eq!(item.tags.len(), 3);
+
+        // remove_tag is trimmed and case-insensitive.
+        assert!(item.remove_tag(" B-ROLL"));
+        assert_eq!(item.tags, vec!["keep".to_string(), "Title".to_string()]);
+        assert!(!item.remove_tag("b-roll"));
+        assert!(!item.remove_tag(""));
+
+        // Tags participate in equality; cloning keeps them equal.
+        let cloned = item.clone();
+        assert_eq!(cloned, item);
+        let untagged = MediaItem::new("/media/clip.mp4");
+        assert_ne!(untagged, item);
+    }
+
+    #[test]
+    fn pool_retag_and_tag_ops() {
+        let mut pool = MediaPool::new();
+        let id = pool.add_path("/media/clip.mp4");
+        assert!(pool.retag_item(
+            id,
+            &["  Fav ".to_string(), "fav".to_string(), "".to_string()],
+        ));
+        assert_eq!(
+            pool.get(id).map(|item| item.tags.clone()),
+            Some(vec!["Fav".to_string()])
+        );
+        assert!(pool.add_tag(id, "b-roll"));
+        assert!(!pool.add_tag(id, "B-Roll"));
+        assert!(pool.remove_tag(id, "FAV"));
+        assert_eq!(
+            pool.get(id).map(|item| item.tags.clone()),
+            Some(vec!["b-roll".to_string()])
+        );
+        // Unknown id: all three ops fail.
+        assert!(!pool.retag_item(MediaId(999), &["x".to_string()]));
+        assert!(!pool.add_tag(MediaId(999), "x"));
+        assert!(!pool.remove_tag(MediaId(999), "x"));
     }
 }

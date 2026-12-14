@@ -40,6 +40,12 @@ pub const MAX_ROTATION_DEGREES: f32 = 180.0;
 pub const MIN_VOLUME: f32 = 0.0;
 /// Maximum clip volume (linear gain).
 pub const MAX_VOLUME: f32 = 1.0;
+/// Minimum clip stereo pan (hard left).
+pub const MIN_PAN: f32 = -1.0;
+/// Maximum clip stereo pan (hard right).
+pub const MAX_PAN: f32 = 1.0;
+/// Default clip stereo pan (center).
+pub const DEFAULT_PAN: f32 = 0.0;
 /// Minimum text font size, in px (matches the web Text section's size
 /// input minimum).
 pub const MIN_FONT_SIZE: f32 = 8.0;
@@ -61,6 +67,12 @@ pub const DEFAULT_SMOOTHNESS: f32 = 0.5;
 /// build has no stabilization analysis yet, so toggling or adjusting the
 /// settings below stores view state only and runs no processing.
 pub const STABILIZATION_UNAVAILABLE_NOTE: &str = "Analysis not available in native build yet";
+/// Honest availability note shown in the audio section: `model::Clip` has
+/// no scalar pan or muted field (see [`ClipPropsView::pan`]), so editing
+/// pan/mute below stores view state only — it is not saved to the clip
+/// model. Clip `volume`, by contrast, is model-backed.
+pub const PAN_MUTE_VIEW_ONLY_NOTE: &str =
+    "Pan/Mute are view-only — not saved to the clip model yet";
 
 /// Clamp a scale percentage into `10..=400`.
 ///
@@ -117,6 +129,37 @@ pub fn clamp_volume(value: f32) -> f32 {
         value.clamp(MIN_VOLUME, MAX_VOLUME)
     } else {
         MAX_VOLUME
+    }
+}
+
+/// Clamp a stereo pan into `-1..=1` (`-1` hard left, `1` hard right).
+///
+/// Non-finite input falls back to center ([`DEFAULT_PAN`], `0.0`).
+pub fn clamp_pan(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(MIN_PAN, MAX_PAN)
+    } else {
+        DEFAULT_PAN
+    }
+}
+
+/// Format a stereo pan for display: `"Center"` at (or rounding to) `0`,
+/// otherwise `"L<percent>"` / `"R<percent>"` — e.g. `pan_label(-0.5)` is
+/// `"L50"`, `pan_label(0.3)` is `"R30"`, `pan_label(0.0)` is `"Center"`.
+///
+/// The input is sanitized first (see [`clamp_pan`]): out-of-range values
+/// saturate at `L100`/`R100` and non-finite input is `"Center"`. The
+/// percent is `abs(pan) * 100` rounded to the nearest integer, so values
+/// within half a percent of center also read `"Center"`.
+pub fn pan_label(pan: f32) -> String {
+    let pan = clamp_pan(pan);
+    let percent = (pan.abs() * 100.0).round() as i64;
+    if percent == 0 {
+        "Center".to_string()
+    } else if pan < 0.0 {
+        format!("L{percent}")
+    } else {
+        format!("R{percent}")
     }
 }
 
@@ -190,9 +233,18 @@ pub enum ClipKind {
 }
 
 impl ClipKind {
-    /// Whether this kind carries audible content (shows the volume slider).
+    /// Whether this kind is an audio clip (kind identity; see
+    /// [`has_audio`](Self::has_audio) for the audio-section gate).
     pub fn is_audio(self) -> bool {
         matches!(self, Self::Audio)
+    }
+
+    /// Whether this kind can carry audible audio (shows the Audio
+    /// section): audio clips, and video clips, whose sound rides on the
+    /// same unified `model::Clip` (its `volume` field). Image and text
+    /// clips carry no audio and do not show the section.
+    pub fn has_audio(self) -> bool {
+        matches!(self, Self::Audio | Self::Video)
     }
 
     /// Whether this kind is motion video (shows the stabilization section).
@@ -302,7 +354,7 @@ impl Default for StabilizationState {
 pub struct ClipPropsView {
     /// Clip display name.
     pub name: String,
-    /// Clip kind; gates the volume and text-content controls.
+    /// Clip kind; gates the audio-section and text-content controls.
     pub kind: ClipKind,
     /// Horizontal position on the canvas.
     pub position_x: f32,
@@ -317,8 +369,31 @@ pub struct ClipPropsView {
     /// [`from_model_clip_with_context`](Self::from_model_clip_with_context)
     /// and [`apply_to_model_clip`](Self::apply_to_model_clip).
     pub opacity: f32,
-    /// Clip volume (linear gain, `0..=1`); only meaningful for audio clips.
+    /// Clip volume (linear gain, `0..=1`); only meaningful for kinds that
+    /// carry audio (see [`ClipKind::has_audio`]). Model-backed
+    /// (`model::Clip::volume`); muting (below) disables this slider in the
+    /// UI but never zeroes the stored value.
     pub volume: f32,
+    /// Clip stereo pan, clamped to `-1..=1` (see [`clamp_pan`]); only
+    /// meaningful for kinds that carry audio.
+    ///
+    /// View-only: `model::Clip` has no scalar pan field — its
+    /// `surround_pan` is an untyped, not-yet-ported `Option<Value>` and
+    /// `automation.pan` is a time-varying lane, not a scalar position —
+    /// so this is neither read from nor written to the model clip (see
+    /// [`from_model_clip_with_context`](Self::from_model_clip_with_context)
+    /// and [`apply_to_model_clip`](Self::apply_to_model_clip)): it resets
+    /// to center when the view is rebuilt and is lost on save.
+    pub pan: f32,
+    /// Whether the clip is muted in the inspector; only meaningful for
+    /// kinds that carry audio.
+    ///
+    /// View-only: `model::Clip` has no muted field (`Track::muted` is
+    /// track-level, not per-clip), so this is neither read from nor
+    /// written to the model clip and is lost on save, exactly like
+    /// [`pan`](Self::pan). While set, the volume slider is disabled but
+    /// the stored `volume` is preserved untouched.
+    pub muted: bool,
     /// Text content; only meaningful for text clips.
     pub text_content: String,
     /// Stabilization settings; only meaningful for video clips. View-only
@@ -358,6 +433,8 @@ impl ClipPropsView {
             rotation_degrees: 0.0,
             opacity: 1.0,
             volume: 1.0,
+            pan: DEFAULT_PAN,
+            muted: false,
             text_content: String::new(),
             stabilization: StabilizationState::default(),
             font_size: DEFAULT_FONT_SIZE,
@@ -381,6 +458,7 @@ impl ClipPropsView {
         self.rotation_degrees = clamp_rotation_degrees(self.rotation_degrees);
         self.opacity = clamp_opacity(self.opacity);
         self.volume = clamp_volume(self.volume);
+        self.pan = clamp_pan(self.pan);
         self.stabilization.sanitize();
         self.font_size = clamp_font_size(self.font_size);
         let align = sanitize_align(&self.align);
@@ -421,9 +499,12 @@ impl ClipPropsView {
     /// `transform.opacity * (blend_opacity / 100)` — `blend_opacity` is
     /// on TS's `0..100` scale, absent/non-finite counts as a factor of
     /// `1.0`, and the factor is clamped to `0..=1` — and `volume` from
-    /// `clip.volume`. `stabilization` starts from its neutral default
-    /// because `model::Clip::stabilization` is not yet ported (see
-    /// [`StabilizationState`]). Bounded fields are clamped by
+    /// `clip.volume`. `pan`/`muted` start from their neutral defaults
+    /// (center, unmuted) because `model::Clip` has no scalar pan or
+    /// muted field to read (see [`pan`](Self::pan) /
+    /// [`muted`](Self::muted)). `stabilization` likewise starts from its
+    /// neutral default because `model::Clip::stabilization` is not yet
+    /// ported (see [`StabilizationState`]). Bounded fields are clamped by
     /// [`sanitize`](Self::sanitize).
     pub fn from_model_clip(clip: &model::Clip) -> Self {
         Self::from_model_clip_with_kind(clip, ClipKind::Video)
@@ -463,6 +544,14 @@ impl ClipPropsView {
             rotation_degrees: clip.transform.rotation as f32,
             opacity: opacity as f32,
             volume: clip.volume as f32,
+            // `model::Clip` has no scalar `pan`/`muted` to read:
+            // `surround_pan` is an untyped, not-yet-ported
+            // `Option<Value>` (preserved untouched on write-back, never
+            // guessed at), `automation.pan` is a time-varying lane, and
+            // `muted` exists only track-level (`Track::muted`). Both
+            // view fields therefore start neutral (center, unmuted).
+            pan: DEFAULT_PAN,
+            muted: false,
             text_content: String::new(),
             // `model::Clip::stabilization` is an untyped `Option<Value>`
             // that is not yet ported, so the view starts from the neutral
@@ -505,6 +594,17 @@ impl ClipPropsView {
     /// unchanged and this slider is effectively inert until the blend
     /// opacity is raised elsewhere.
     ///
+    /// Pan/mute similarly have no model-clip field to write to:
+    /// `model::Clip` has no scalar pan (`surround_pan` is an untyped,
+    /// not-yet-ported `Option<Value>`; `automation.pan` is a lane) and
+    /// no per-clip `muted` (`Track::muted` is track-level), so `pan` and
+    /// `muted` are view-only here — they are not written anywhere, the
+    /// model's `surround_pan`/`automation` are preserved untouched, and
+    /// rebuilding the view from a model clip resets them (they are lost
+    /// on save). Muting never zeroes `clip.volume`: the edited volume
+    /// is written as-is (the UI merely disables the volume slider while
+    /// muted).
+    ///
     /// `name`, `kind`, and the text fields (`text_content`, `font_size`,
     /// `align`, `show_background`, `background_color`) have no
     /// [`model::Clip`] field to write to (name/kind come from the
@@ -530,6 +630,8 @@ impl ClipPropsView {
         let scale = clamp_scale_percent(self.scale_percent) / 100.0;
         let opacity = clamp_opacity(self.opacity);
 
+        // Written even while `muted`: mute is view-only state and must
+        // not destroy the stored volume (the slider is only disabled).
         clip.volume = clamp_volume(self.volume) as f64;
         // `clip.blend_opacity` is deliberately not written: TS applies it
         // (on its 0..100 scale) on top of `transform.opacity`, so only
@@ -687,17 +789,32 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
                 ui.add_space(8.0);
             }
 
-            // Volume (audio clips only).
-            if clip.kind.is_audio() {
+            // Audio (audio and video clips: both can carry sound on the
+            // unified model clip; image/text clips have none).
+            if clip.kind.has_audio() {
                 let _ = egui::CollapsingHeader::new("Audio")
                     .default_open(true)
                     .show(ui, |ui| {
-                        ui.add(
+                        ui.checkbox(&mut clip.muted, "Mute");
+                        // While muted the volume slider is disabled (but
+                        // its stored value is preserved, never zeroed).
+                        ui.add_enabled(
+                            !clip.muted,
                             Slider::new(&mut clip.volume, MIN_VOLUME..=MAX_VOLUME)
                                 .text("Volume")
                                 .clamping(egui::SliderClamping::Always)
                                 .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
                         );
+                        if clip.muted {
+                            ui.label("Volume disabled while muted");
+                        }
+                        ui.add(
+                            Slider::new(&mut clip.pan, MIN_PAN..=MAX_PAN)
+                                .text("Pan")
+                                .clamping(egui::SliderClamping::Always)
+                                .custom_formatter(|v, _| pan_label(v as f32)),
+                        );
+                        ui.label(PAN_MUTE_VIEW_ONLY_NOTE);
                     });
                 ui.add_space(8.0);
             }
@@ -852,6 +969,68 @@ mod tests {
         assert_eq!(clamp_volume(1.5), 1.0);
         assert_eq!(clamp_volume(0.25), 0.25);
         assert_eq!(clamp_volume(f32::NAN), 1.0);
+    }
+
+    #[test]
+    fn pan_clamp_within_minus_one_to_one() {
+        assert_eq!(clamp_pan(-2.0), MIN_PAN);
+        assert_eq!(clamp_pan(-1.0), -1.0);
+        assert_eq!(clamp_pan(-0.5), -0.5);
+        assert_eq!(clamp_pan(0.0), 0.0);
+        assert_eq!(clamp_pan(0.3), 0.3);
+        assert_eq!(clamp_pan(1.0), MAX_PAN);
+        assert_eq!(clamp_pan(2.0), MAX_PAN);
+        assert_eq!(DEFAULT_PAN, 0.0);
+    }
+
+    #[test]
+    fn pan_clamp_non_finite_falls_back_to_center() {
+        assert_eq!(clamp_pan(f32::NAN), DEFAULT_PAN);
+        assert_eq!(clamp_pan(f32::INFINITY), DEFAULT_PAN);
+        assert_eq!(clamp_pan(f32::NEG_INFINITY), DEFAULT_PAN);
+    }
+
+    #[test]
+    fn pan_label_formats_left_center_right() {
+        // (input, expected): percent is abs(pan) * 100, rounded.
+        let cases = [
+            (-1.0, "L100"),
+            (-0.5, "L50"),
+            (-0.3, "L30"),
+            (-0.01, "L1"),
+            (0.0, "Center"),
+            (0.01, "R1"),
+            (0.3, "R30"),
+            (0.456, "R46"),
+            (0.5, "R50"),
+            (1.0, "R100"),
+        ];
+        for (pan, expected) in cases {
+            assert_eq!(pan_label(pan), expected, "pan = {pan}");
+        }
+    }
+
+    #[test]
+    fn pan_label_sanitizes_input() {
+        // Out of range saturates; non-finite and near-center read Center.
+        assert_eq!(pan_label(-2.0), "L100");
+        assert_eq!(pan_label(2.0), "R100");
+        assert_eq!(pan_label(-0.0), "Center");
+        assert_eq!(pan_label(0.004), "Center");
+        assert_eq!(pan_label(-0.004), "Center");
+        assert_eq!(pan_label(f32::NAN), "Center");
+        assert_eq!(pan_label(f32::INFINITY), "Center");
+        assert_eq!(pan_label(f32::NEG_INFINITY), "Center");
+    }
+
+    #[test]
+    fn pan_mute_view_only_note_is_honest() {
+        // Exact wording shown by the audio section: pan/mute are not
+        // claimed to persist when the model clip has no field for them.
+        assert_eq!(
+            PAN_MUTE_VIEW_ONLY_NOTE,
+            "Pan/Mute are view-only — not saved to the clip model yet"
+        );
     }
 
     #[test]
@@ -1082,12 +1261,48 @@ mod tests {
     }
 
     #[test]
+    fn pan_and_mute_are_view_only_and_leave_model_untouched() {
+        let mut clip = sample_model_clip();
+        // An existing (unported) model value must survive a round trip
+        // through the view untouched: the view does not guess a mapping
+        // from it (in particular not into the scalar `pan`).
+        clip.surround_pan =
+            Some(serde_json::json!({"x": 0.25, "y": 1.0, "divergence": 0.0, "lfeSend": 0.0}));
+        let surround_before = clip.surround_pan.clone();
+
+        let mut view = ClipPropsView::from_model_clip_with_kind(&clip, ClipKind::Audio);
+        // Neutral defaults, not read from `surround_pan.x` (0.25).
+        assert_eq!(view.pan, DEFAULT_PAN);
+        assert!(!view.muted);
+
+        view.pan = -0.5;
+        view.muted = true;
+        view.volume = 0.75;
+        view.apply_to_model_clip(&mut clip);
+
+        // Volume is model-backed and written as edited: muting disables
+        // its slider in the UI but never zeroes the stored value.
+        assert_eq!(clip.volume, 0.75);
+        // No scalar pan/muted field exists on the model clip to write:
+        // the unported `surround_pan` is preserved untouched.
+        assert_eq!(clip.surround_pan, surround_before);
+
+        // Model -> view again loses pan/mute (honest non-persistence:
+        // they are native view state only, lost on save/rebuild).
+        let view2 = ClipPropsView::from_model_clip_with_kind(&clip, ClipKind::Audio);
+        assert_eq!(view2.pan, DEFAULT_PAN);
+        assert!(!view2.muted);
+        assert_eq!(view2.volume, 0.75);
+    }
+
+    #[test]
     fn sanitize_clamps_out_of_range_fields() {
         let mut clip = ClipPropsView::new(ClipKind::Video, "clip");
         clip.scale_percent = 999.0;
         clip.opacity = -1.0;
         clip.rotation_degrees = 270.0;
         clip.volume = 2.0;
+        clip.pan = -2.5;
         clip.position_x = f32::NAN;
 
         clip.sanitize();
@@ -1096,7 +1311,12 @@ mod tests {
         assert_eq!(clip.opacity, MIN_OPACITY);
         assert_eq!(clip.rotation_degrees, MAX_ROTATION_DEGREES);
         assert_eq!(clip.volume, MAX_VOLUME);
+        assert_eq!(clip.pan, MIN_PAN);
         assert_eq!(clip.position_x, 0.0);
+
+        clip.pan = f32::NAN;
+        clip.sanitize();
+        assert_eq!(clip.pan, DEFAULT_PAN);
     }
 
     #[test]
@@ -1106,6 +1326,9 @@ mod tests {
         assert_eq!(clip.opacity, 1.0);
         assert_eq!(clip.rotation_degrees, 0.0);
         assert_eq!(clip.volume, 1.0);
+        assert_eq!(clip.pan, DEFAULT_PAN);
+        assert_eq!(clip.pan, 0.0);
+        assert!(!clip.muted);
         assert_eq!(clip.font_size, DEFAULT_FONT_SIZE);
         assert_eq!(clip.align, DEFAULT_ALIGN);
         assert!(!clip.show_background);
@@ -1116,6 +1339,12 @@ mod tests {
     fn kind_gates_match_controls() {
         assert!(ClipKind::Audio.is_audio());
         assert!(!ClipKind::Video.is_audio());
+        // The Audio section (volume/pan/mute) shows for audio and video
+        // clips, which both carry sound in the unified model clip.
+        assert!(ClipKind::Audio.has_audio());
+        assert!(ClipKind::Video.has_audio());
+        assert!(!ClipKind::Image.has_audio());
+        assert!(!ClipKind::Text.has_audio());
         assert!(!ClipKind::Audio.is_visual());
         assert!(ClipKind::Text.is_visual());
         assert!(ClipKind::Text.is_text());
@@ -1201,6 +1430,9 @@ mod tests {
         // Effective opacity: transform.opacity 0.8 * (blend_opacity 50 / 100).
         assert!((view.opacity - 0.4).abs() < 1e-6, "opacity = {}", view.opacity);
         assert_eq!(view.volume, 0.6);
+        // No scalar pan/muted on model::Clip: neutral view defaults.
+        assert_eq!(view.pan, DEFAULT_PAN);
+        assert!(!view.muted);
         assert_eq!(view.text_content, "");
         // model::Clip carries no text style: neutral text defaults.
         assert_eq!(view.font_size, DEFAULT_FONT_SIZE);

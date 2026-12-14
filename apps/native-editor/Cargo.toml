@@ -29,6 +29,13 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 egui = "0.29"
 eframe = { version = "0.29", features = ["wgpu"] }
+# Direct wgpu dep for feature unification only (no code names the crate):
+# eframe/egui-wgpu depend on wgpu 22.1.0 with default features off
+# (eframe: metal+webgpu, egui-wgpu: wgsl), so the DX12 backend — including
+# the WARP software adapter that enumerates on GPU-less Windows — was not
+# compiled in. The "dx12" feature (wgpu 22.1.0 has no "gles" feature; its
+# GLES backend is always enabled on Windows/Linux) adds it to the build.
+wgpu = { version = "22.1.0", default-features = false, features = ["dx12"] }
 editor-core = { path = "../editor-core" }
 
 [dev-dependencies]

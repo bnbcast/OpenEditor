@@ -11,15 +11,29 @@
 //! [`default_color_for_name`] falling back to the `packages/collab`
 //! palette (`colorForId`) hashed from the name.
 //!
-//! The connect toggle is a stub: this module (and crate) has no
-//! collaboration transport, so [`PresenceState::toggle_connect`]
-//! opens no socket and syncs nothing. It is honest about the one
-//! case it can check locally -- with no server URL configured a
-//! connect attempt stays disconnected and records
-//! [`CLOUD_NOT_CONFIGURED`] in [`PresenceState::error`] instead of
-//! claiming a connection that does not exist. With a URL stored it
-//! flips the `connected` flag (the state the future transport will
-//! drive); replace its body when the websocket transport lands.
+//! The panel connect toggle is still a stub:
+//! [`PresenceState::toggle_connect`] opens no socket and syncs
+//! nothing. It is honest about the one case it can check locally --
+//! with no server URL configured a connect attempt stays
+//! disconnected and records [`CLOUD_NOT_CONFIGURED`] in
+//! [`PresenceState::error`] instead of claiming a connection that
+//! does not exist. With a URL stored it flips the `connected` flag.
+//!
+//! The real transport seam (T718) lives beside the stub instead of
+//! inside [`PresenceState`]: [`CollabTransport`] is the trait,
+//! [`LoopbackTransport`] is a working in-process transport (a shared
+//! bus keyed by URL, also exposed as [`loopback_pair`] for tests /
+//! demos), and [`WebSocketTransport`] (alias [`WebSocketStub`]) is
+//! the honest stub for real servers -- its `connect` returns
+//! [`CollabError::NotConfigured`], so the "cloud not configured"
+//! semantics above are preserved for real URLs until a websocket
+//! implementation lands. [`CollabSession`] owns a transport plus a
+//! [`PresenceState`] and keeps them in sync ([`CollabSession::pump`]
+//! applies transport events to the participant list,
+//! [`CollabSession::sync_from_state`] pushes the local participant's
+//! presence). Keeping the transport out of `PresenceState`
+//! preserves its `Clone`/`PartialEq`/`Eq`/`Serialize` derives and
+//! serde layout, so existing panel-only wiring is unaffected.
 //!
 //! Wire-up (integrator owns a [`PresenceState`] in app state):
 //!
@@ -32,12 +46,22 @@
 //! self.presence.set_server_url(Some("https://collab.example.test"));
 //! self.presence.add_participant(collab::Participant::new(
 //!     "Ada Lovelace", collab::default_color_for_name("Ada Lovelace"), true));
+//! // real (in-process) session wiring:
+//! let (a, b) = collab::loopback_pair("loopback://room-1");
+//! let mut session_a = collab::CollabSession::from_transport(a);
+//! session_a.state.add_participant(collab::Participant::with_default_color("Ada Lovelace", true));
+//! let _ = session_a.connect("loopback://room-1"); // Err(NotConfigured) for the websocket stub
+//! session_a.sync_from_state_with_playhead(self.playhead_sec);
+//! let _events = session_a.pump();
 //! ```
 
 use egui::{
     Align2, Color32, Context, FontId, Painter, Pos2, Response, Sense, TextEdit, Ui, Vec2, Window,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fmt;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
 /// Error recorded when connecting with no server URL configured. The
 /// native editor ships with no collaboration server configured, so
@@ -61,6 +85,13 @@ pub const FALLBACK_AVATAR_COLOR_HEX: &str = "#8a94a6";
 pub const PARTICIPANT_COLOR_PALETTE: [&str; 8] = [
     "#e5484d", "#3e63dd", "#30a46c", "#f76b15", "#8e4ec6", "#12a594", "#d6409f", "#978365",
 ];
+
+/// Maximum length (in `char`s) of a sanitized presence name.
+pub const MAX_PRESENCE_NAME_CHARS: usize = 64;
+
+/// Maximum length (in `char`s) of a sanitized transport error
+/// message recorded in [`PresenceState::error`].
+pub const MAX_COLLAB_ERROR_CHARS: usize = 256;
 
 // ---------------------------------------------------------------------------
 // Pure helpers: initials, colours
@@ -338,6 +369,878 @@ impl PresenceState {
     /// Draw the presence panel into `ui`. See [`show_presence_panel`].
     pub fn show_panel(&mut self, ui: &mut Ui) {
         show_presence_panel(ui, self);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Transport seam (T718): presence updates, events, transports, session
+// ---------------------------------------------------------------------------
+//
+// `PresenceState` above is deliberately unchanged (its derives and
+// serde layout are relied on by the panel wiring). The transport
+// lives beside it in [`CollabSession`], which owns a boxed
+// [`CollabTransport`] plus a `PresenceState` and syncs the two.
+
+/// Lock a mutex, recovering from poisoning: collab state is plain
+/// data, so a panicked holder should not wedge every later poll
+/// (mirrors the crate's `panic = "unwind"` recovery stance).
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Sanitize a presence participant name: control characters are
+/// dropped, surrounding whitespace trimmed, the result truncated to
+/// [`MAX_PRESENCE_NAME_CHARS`] chars, and a blank result becomes
+/// `"Unknown"` (the same fallback [`Participant::display_name`]
+/// shows). The name is the identity key for presence updates, so
+/// this canonical form is what transports broadcast and sessions
+/// compare by.
+fn sanitize_presence_name(name: &str) -> String {
+    let cleaned: String = name.chars().filter(|c| !c.is_control()).collect();
+    let truncated: String = cleaned
+        .trim()
+        .chars()
+        .take(MAX_PRESENCE_NAME_CHARS)
+        .collect();
+    let truncated = truncated.trim_end();
+    if truncated.is_empty() {
+        "Unknown".to_string()
+    } else {
+        truncated.to_string()
+    }
+}
+
+/// Sanitize a presence colour: a valid `#rrggbb` value is normalized
+/// to lowercase `#rrggbb`; anything else falls back to the palette
+/// colour for the (already sanitized) `name`, matching
+/// [`Participant::color32`]'s fallback chain.
+fn sanitize_presence_color(name: &str, color: &str) -> String {
+    let trimmed = color.trim();
+    if color32_from_hex(trimmed).is_some() {
+        let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+        format!("#{}", hex.to_ascii_lowercase())
+    } else {
+        default_color_for_name(name).to_string()
+    }
+}
+
+/// Sanitize a playhead position: non-finite or negative values
+/// become `0.0` (the crate's native sanitize convention).
+fn sanitize_playhead_sec(sec: f64) -> f64 {
+    if sec.is_finite() && sec > 0.0 {
+        sec
+    } else {
+        0.0
+    }
+}
+
+/// Sanitize a transport error message for [`PresenceState::error`]:
+/// control characters dropped, trimmed, truncated to
+/// [`MAX_COLLAB_ERROR_CHARS`] chars.
+fn sanitize_error_message(message: &str) -> String {
+    let cleaned: String = message.chars().filter(|c| !c.is_control()).collect();
+    let truncated: String = cleaned
+        .trim()
+        .chars()
+        .take(MAX_COLLAB_ERROR_CHARS)
+        .collect();
+    truncated.trim_end().to_string()
+}
+
+/// One presence heartbeat from a participant: their (sanitized)
+/// display name and avatar colour, plus where their playhead is.
+///
+/// Values are sanitized on construction via [`Self::new`], on copy
+/// via [`Self::sanitized`], and again by transports when sending, so
+/// a struct-literal `PresenceUpdate` with a dirty name/colour or a
+/// non-finite playhead cannot put junk on the wire.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PresenceUpdate {
+    pub name: String,
+    pub color: String,
+    pub playhead_sec: f64,
+}
+
+impl PresenceUpdate {
+    /// Sanitizing constructor: see the type docs for the rules.
+    pub fn new(name: impl Into<String>, color: impl Into<String>, playhead_sec: f64) -> Self {
+        Self {
+            name: name.into(),
+            color: color.into(),
+            playhead_sec,
+        }
+        .sanitized()
+    }
+
+    /// Presence update for `participant` at `playhead_sec` (sanitized).
+    pub fn from_participant(participant: &Participant, playhead_sec: f64) -> Self {
+        Self::new(&participant.name, &participant.color, playhead_sec)
+    }
+
+    /// Clean copy: name/color sanitized (see
+    /// [`sanitize_presence_name`]/[`sanitize_presence_color`]),
+    /// playhead clamped to a finite `>= 0.0` value.
+    pub fn sanitized(&self) -> Self {
+        let name = sanitize_presence_name(&self.name);
+        let color = sanitize_presence_color(&name, &self.color);
+        Self {
+            name,
+            color,
+            playhead_sec: sanitize_playhead_sec(self.playhead_sec),
+        }
+    }
+
+    /// Sanitize in place (see [`Self::sanitized`]).
+    pub fn sanitize(&mut self) {
+        *self = self.sanitized();
+    }
+
+    /// The participant this update describes (sanitized copy), for
+    /// building roster entries from the first presence heartbeat.
+    pub fn to_participant(&self, is_self: bool) -> Participant {
+        let clean = self.sanitized();
+        Participant {
+            name: clean.name,
+            color: clean.color,
+            is_self,
+        }
+    }
+}
+
+impl Default for PresenceUpdate {
+    /// `"Unknown"` with its palette colour at `0.0` seconds.
+    fn default() -> Self {
+        Self::new("Unknown", default_color_for_name("Unknown"), 0.0)
+    }
+}
+
+/// Failure to establish a collaboration connection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CollabError {
+    /// No server is configured / no transport implementation is
+    /// available for the URL. Its message is
+    /// [`CLOUD_NOT_CONFIGURED`].
+    NotConfigured,
+    /// The URL is malformed for the transport in use.
+    InvalidUrl(String),
+    /// An operation needed a connection that does not exist.
+    NotConnected,
+    /// Any other transport failure, with its message.
+    Transport(String),
+}
+
+impl CollabError {
+    /// Human-readable message: [`CLOUD_NOT_CONFIGURED`] for
+    /// [`Self::NotConfigured`], the payload for the others.
+    pub fn message(&self) -> String {
+        self.to_string()
+    }
+}
+
+impl fmt::Display for CollabError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotConfigured => write!(f, "{}", CLOUD_NOT_CONFIGURED),
+            Self::InvalidUrl(url) => write!(f, "invalid collaboration url: {url}"),
+            Self::NotConnected => write!(f, "not connected"),
+            Self::Transport(message) => write!(f, "{message}"),
+        }
+    }
+}
+
+impl std::error::Error for CollabError {}
+
+/// `Result` alias for transport operations.
+pub type CollabResult<T> = Result<T, CollabError>;
+
+/// One event from a [`CollabTransport`], drained by
+/// [`CollabTransport::poll_events`]. Events arrive in the order the
+/// transport produced them; [`CollabSession::pump`] applies them in
+/// that order.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum CollabEvent {
+    /// A participant appeared (or re-announced under a new name).
+    ParticipantJoined(Participant),
+    /// A participant left; the payload is their (sanitized) name,
+    /// the identity key sessions remove by.
+    ParticipantLeft(String),
+    /// A participant's presence changed (colour and/or playhead).
+    PresenceUpdated(PresenceUpdate),
+    /// A transport-level problem worth surfacing to the user.
+    Error(String),
+}
+
+/// The collaboration transport seam: connect/disconnect, poll for
+/// events, and push presence heartbeats. Implementations are
+/// in-process today ([`LoopbackTransport`]); a websocket
+/// implementation can replace it without touching widget or session
+/// code. Object-safe (`Box<dyn CollabTransport>` works).
+pub trait CollabTransport: Send {
+    fn connect(&mut self, url: &str) -> Result<(), CollabError>;
+    fn disconnect(&mut self);
+    fn poll_events(&mut self) -> Vec<CollabEvent>;
+    fn send_presence(&mut self, p: &PresenceUpdate);
+    fn is_connected(&self) -> bool;
+}
+
+// -- LoopbackTransport: a real in-process bus -------------------------
+//
+// std-only: a process-wide registry (`OnceLock` + `Mutex`) maps a
+// URL to a shared `Arc<Mutex<BusState>>`. Every transport that
+// connects to the same URL joins the same bus/room; different URLs
+// are isolated rooms. `loopback_pair` hands out two transports
+// pre-bound to one bus for tests/demos. The registry holds only a
+// `Weak` to each bus, so a room vanishes once its last transport is
+// dropped -- no explicit teardown needed.
+
+/// Per-endpoint bus state: events queued for this endpoint to drain,
+/// and the last sanitized presence it announced (used to synthesize
+/// `ParticipantJoined` for late joiners and `ParticipantLeft` on
+/// disconnect).
+struct BusEndpoint {
+    queue: VecDeque<CollabEvent>,
+    announced: Option<PresenceUpdate>,
+}
+
+/// One shared in-memory room.
+struct BusState {
+    url: String,
+    next_endpoint_id: u64,
+    endpoints: BTreeMap<u64, BusEndpoint>,
+}
+
+impl BusState {
+    fn new(url: String) -> Self {
+        Self {
+            url,
+            next_endpoint_id: 0,
+            endpoints: BTreeMap::new(),
+        }
+    }
+
+    fn alloc_endpoint_id(&mut self) -> u64 {
+        loop {
+            self.next_endpoint_id = self.next_endpoint_id.wrapping_add(1);
+            if self.next_endpoint_id == 0 {
+                self.next_endpoint_id = 1;
+            }
+            if !self.endpoints.contains_key(&self.next_endpoint_id) {
+                return self.next_endpoint_id;
+            }
+        }
+    }
+}
+
+/// Process-wide `url -> bus` registry (weak handles; see above).
+fn loopback_buses() -> &'static Mutex<HashMap<String, Weak<Mutex<BusState>>>> {
+    static BUSES: OnceLock<Mutex<HashMap<String, Weak<Mutex<BusState>>>>> = OnceLock::new();
+    BUSES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The shared bus for `url` (trimmed by the caller), creating and
+/// registering it on first use.
+fn loopback_bus_for_url(url: &str) -> Arc<Mutex<BusState>> {
+    let mut buses = lock_unpoisoned(loopback_buses());
+    if let Some(bus) = buses.get(url).and_then(Weak::upgrade) {
+        return bus;
+    }
+    let bus = Arc::new(Mutex::new(BusState::new(url.to_string())));
+    buses.insert(url.to_string(), Arc::downgrade(&bus));
+    bus
+}
+
+/// In-process [`CollabTransport`]: endpoints that connect to the
+/// same URL share a bus (see [`loopback_pair`]).
+///
+/// Semantics:
+///
+/// * `connect` registers a fresh endpoint id. Connecting again to
+///   the same URL while connected is an idempotent `Ok(())`;
+///   connecting to a different URL first disconnects from the old
+///   room (synthesizing `ParticipantLeft` there). A blank URL is
+///   [`CollabError::NotConfigured`].
+/// * A late joiner starts with a snapshot in its queue: for every
+///   already-announced peer, `ParticipantJoined` followed by
+///   `PresenceUpdated` with that peer's last presence.
+/// * `send_presence` sanitizes the update and broadcasts to every
+///   *other* endpoint (no self-echo). An endpoint's first presence
+///   (or first under a new name) queues `ParticipantJoined` before
+///   `PresenceUpdated`; a rename queues
+///   `ParticipantLeft(old)` first. Later updates queue only
+///   `PresenceUpdated`.
+/// * `disconnect` unregisters the endpoint and queues
+///   `ParticipantLeft(name)` to surviving peers (only if this
+///   endpoint had announced a name). Dropping a connected transport
+///   does the same. The transport keeps its bus/URL binding, so it
+///   can reconnect to the same room.
+pub struct LoopbackTransport {
+    bus: Option<Arc<Mutex<BusState>>>,
+    url: Option<String>,
+    endpoint_id: Option<u64>,
+    local_name: Option<String>,
+}
+
+impl LoopbackTransport {
+    /// A fresh, unbound, disconnected transport. `connect(url)`
+    /// binds it to that URL's room.
+    pub fn new() -> Self {
+        Self {
+            bus: None,
+            url: None,
+            endpoint_id: None,
+            local_name: None,
+        }
+    }
+
+    /// Two transports pre-bound to the shared bus for `url`
+    /// (disconnected until each calls `connect`). See the free
+    /// [`loopback_pair`].
+    pub fn loopback_pair(url: &str) -> (Self, Self) {
+        loopback_pair(url)
+    }
+
+    /// This transport's endpoint id on its bus, once connected.
+    pub fn endpoint_id(&self) -> Option<u64> {
+        self.endpoint_id
+    }
+
+    /// The URL this transport is bound to (connected or via
+    /// [`Self::loopback_pair`]), trimmed.
+    pub fn url(&self) -> Option<&str> {
+        self.url.as_deref()
+    }
+}
+
+impl Default for LoopbackTransport {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for LoopbackTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoopbackTransport")
+            .field("url", &self.url)
+            .field("endpoint_id", &self.endpoint_id)
+            .field("connected", &self.is_connected())
+            .field("local_name", &self.local_name)
+            .finish()
+    }
+}
+
+impl CollabTransport for LoopbackTransport {
+    fn connect(&mut self, url: &str) -> Result<(), CollabError> {
+        let url = url.trim();
+        if url.is_empty() {
+            return Err(CollabError::NotConfigured);
+        }
+        if self.is_connected() && self.url.as_deref() == Some(url) {
+            return Ok(());
+        }
+        if self.is_connected() {
+            // Moving rooms: leave the old one (peers see us leave).
+            self.disconnect();
+        }
+        let bus = match (&self.bus, &self.url) {
+            (Some(bus), Some(bound)) if bound == url => Arc::clone(bus),
+            _ => loopback_bus_for_url(url),
+        };
+        let endpoint_id = {
+            let mut state = lock_unpoisoned(&bus);
+            debug_assert_eq!(state.url, url);
+            let endpoint_id = state.alloc_endpoint_id();
+            // Late-joiner snapshot: announce every already-present
+            // peer (join, then its last presence), in endpoint order.
+            let mut snapshot: VecDeque<CollabEvent> = VecDeque::new();
+            for endpoint in state.endpoints.values() {
+                if let Some(announced) = &endpoint.announced {
+                    snapshot.push_back(CollabEvent::ParticipantJoined(
+                        announced.to_participant(false),
+                    ));
+                    snapshot.push_back(CollabEvent::PresenceUpdated(announced.clone()));
+                }
+            }
+            state.endpoints.insert(
+                endpoint_id,
+                BusEndpoint {
+                    queue: snapshot,
+                    announced: None,
+                },
+            );
+            endpoint_id
+        };
+        self.bus = Some(bus);
+        self.url = Some(url.to_string());
+        self.endpoint_id = Some(endpoint_id);
+        self.local_name = None;
+        Ok(())
+    }
+
+    fn disconnect(&mut self) {
+        let (Some(bus), Some(endpoint_id)) = (self.bus.clone(), self.endpoint_id) else {
+            self.endpoint_id = None;
+            self.local_name = None;
+            return;
+        };
+        {
+            let mut state = lock_unpoisoned(&bus);
+            let announced_name = state
+                .endpoints
+                .remove(&endpoint_id)
+                .and_then(|endpoint| endpoint.announced.map(|update| update.name))
+                .or_else(|| self.local_name.clone());
+            if let Some(name) = announced_name {
+                for endpoint in state.endpoints.values_mut() {
+                    endpoint
+                        .queue
+                        .push_back(CollabEvent::ParticipantLeft(name.clone()));
+                }
+            }
+        }
+        self.endpoint_id = None;
+        self.local_name = None;
+        // Bus/URL binding is kept so reconnecting to the same room
+        // (or `loopback_pair` reuse) lands back on this bus.
+    }
+
+    fn poll_events(&mut self) -> Vec<CollabEvent> {
+        let (Some(bus), Some(endpoint_id)) = (self.bus.clone(), self.endpoint_id) else {
+            return Vec::new();
+        };
+        let mut state = lock_unpoisoned(&bus);
+        match state.endpoints.get_mut(&endpoint_id) {
+            Some(endpoint) => endpoint.queue.drain(..).collect(),
+            None => Vec::new(),
+        }
+    }
+
+    fn send_presence(&mut self, p: &PresenceUpdate) {
+        let (Some(bus), Some(endpoint_id)) = (self.bus.clone(), self.endpoint_id) else {
+            return;
+        };
+        let update = p.sanitized();
+        let mut state = lock_unpoisoned(&bus);
+        let Some(endpoint) = state.endpoints.get_mut(&endpoint_id) else {
+            return;
+        };
+        let previous_name = endpoint.announced.as_ref().map(|announced| announced.name.clone());
+        endpoint.announced = Some(update.clone());
+        self.local_name = Some(update.name.clone());
+
+        let first_or_renamed = previous_name.as_deref() != Some(update.name.as_str());
+        for (other_id, other) in state.endpoints.iter_mut() {
+            if *other_id == endpoint_id {
+                continue; // no self-echo
+            }
+            if first_or_renamed {
+                if let Some(previous) = &previous_name {
+                    other
+                        .queue
+                        .push_back(CollabEvent::ParticipantLeft(previous.clone()));
+                }
+                other.queue.push_back(CollabEvent::ParticipantJoined(
+                    update.to_participant(false),
+                ));
+            }
+            other
+                .queue
+                .push_back(CollabEvent::PresenceUpdated(update.clone()));
+        }
+    }
+
+    fn is_connected(&self) -> bool {
+        self.bus.is_some() && self.endpoint_id.is_some()
+    }
+}
+
+impl Drop for LoopbackTransport {
+    /// A connected transport dropped without `disconnect` still
+    /// unregisters and tells its peers it left.
+    fn drop(&mut self) {
+        self.disconnect();
+    }
+}
+
+/// Two [`LoopbackTransport`]s sharing the bus for `url` (trimmed),
+/// both disconnected until `connect` is called on each. The URL is
+/// just the in-memory room key -- no network is touched. A blank
+/// URL yields two unbound transports.
+pub fn loopback_pair(url: &str) -> (LoopbackTransport, LoopbackTransport) {
+    let url = url.trim();
+    if url.is_empty() {
+        return (LoopbackTransport::new(), LoopbackTransport::new());
+    }
+    let bus = loopback_bus_for_url(url);
+    let make = || LoopbackTransport {
+        bus: Some(Arc::clone(&bus)),
+        url: Some(url.to_string()),
+        endpoint_id: None,
+        local_name: None,
+    };
+    (make(), make())
+}
+
+// -- WebSocketTransport: the honest stub for real servers -----------
+
+/// Stub [`CollabTransport`] for real (network) servers: there is no
+/// websocket implementation in this crate yet, so `connect` always
+/// returns [`CollabError::NotConfigured`] (message
+/// [`CLOUD_NOT_CONFIGURED`]) -- for blank and real URLs alike -- and
+/// the transport never reports connected. This preserves the
+/// pre-T718 stub semantics: the UI must not claim a cloud
+/// connection that does not exist. Replace its `connect` body when
+/// the websocket transport lands.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WebSocketTransport {
+    attempted_url: Option<String>,
+}
+
+impl WebSocketTransport {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The last non-blank URL a `connect` attempt was made with
+    /// (cleared by `disconnect` and by a blank attempt).
+    pub fn attempted_url(&self) -> Option<&str> {
+        self.attempted_url.as_deref()
+    }
+}
+
+/// Alias for [`WebSocketTransport`]: the default stub transport.
+pub type WebSocketStub = WebSocketTransport;
+
+impl CollabTransport for WebSocketTransport {
+    fn connect(&mut self, url: &str) -> Result<(), CollabError> {
+        let url = url.trim();
+        self.attempted_url = if url.is_empty() {
+            None
+        } else {
+            Some(url.to_string())
+        };
+        Err(CollabError::NotConfigured)
+    }
+
+    fn disconnect(&mut self) {
+        self.attempted_url = None;
+    }
+
+    fn poll_events(&mut self) -> Vec<CollabEvent> {
+        Vec::new()
+    }
+
+    fn send_presence(&mut self, _p: &PresenceUpdate) {
+        // Disconnected: presence goes nowhere (and is not queued).
+    }
+
+    fn is_connected(&self) -> bool {
+        false
+    }
+}
+
+// -- CollabSession: transport + PresenceState, kept in sync ---------
+
+/// Owns a [`CollabTransport`] and the [`PresenceState`] the panel
+/// renders, feeding one from the other.
+///
+/// * [`Self::connect`] / [`Self::connect_configured`] connect the
+///   transport and mirror the outcome into the state (`connected`,
+///   `error`, stored URL), then push the local participant's
+///   presence via [`Self::sync_from_state`].
+/// * [`Self::sync_from_state`] pushes the local (`is_self`)
+///   participant from the state with the session's local playhead
+///   (set via [`Self::set_local_playhead_sec`] /
+///   [`Self::sync_from_state_with_playhead`]); with no self
+///   participant (or while disconnected) it is a no-op, so peers
+///   never see a synthesized `"Unknown"` ghost.
+/// * [`Self::pump`] drains the transport and applies each
+///   [`CollabEvent`] to the participant list in order (see
+///   [`Self::apply_event`]), returning the drained events.
+/// * [`Self::disconnect`] disconnects the transport and drops the
+///   remote participants/playheads from the state (the local
+///   participant and server URL are kept, per
+///   [`PresenceState::disconnect`]).
+///
+/// The default session ([`CollabSession::websocket_stub`] /
+/// `CollabSession::default()`) uses [`WebSocketTransport`], so an
+/// unwired session fails honestly with
+/// [`CollabError::NotConfigured`] instead of faking a connection.
+pub struct CollabSession {
+    pub transport: Box<dyn CollabTransport>,
+    pub state: PresenceState,
+    local_playhead_sec: f64,
+    peer_playheads: BTreeMap<String, f64>,
+}
+
+impl CollabSession {
+    /// Session around a boxed transport, with a fresh
+    /// [`PresenceState`].
+    pub fn new(transport: Box<dyn CollabTransport>) -> Self {
+        Self {
+            transport,
+            state: PresenceState::default(),
+            local_playhead_sec: 0.0,
+            peer_playheads: BTreeMap::new(),
+        }
+    }
+
+    /// Session around a concrete transport, with a fresh state.
+    pub fn from_transport<T: CollabTransport + 'static>(transport: T) -> Self {
+        Self::new(Box::new(transport))
+    }
+
+    /// Session around a boxed transport and an existing state
+    /// (e.g. one already seeded with the local participant).
+    pub fn with_state(transport: Box<dyn CollabTransport>, state: PresenceState) -> Self {
+        let mut session = Self::new(transport);
+        session.state = state;
+        session
+    }
+
+    /// In-process session: a [`LoopbackTransport`] plus a state
+    /// whose server URL is preset to `url` (call
+    /// [`Self::connect_configured`], or `connect` with any URL).
+    /// Two such sessions (or a `loopback_pair`) meeting on the same
+    /// URL string join the same room.
+    pub fn loopback(url: &str) -> Self {
+        Self::with_state(
+            Box::new(LoopbackTransport::new()),
+            PresenceState::with_server_url(Some(url)),
+        )
+    }
+
+    /// Session on the [`WebSocketTransport`] stub: every connect
+    /// fails with [`CollabError::NotConfigured`].
+    pub fn websocket_stub() -> Self {
+        Self::from_transport(WebSocketTransport::new())
+    }
+
+    /// Whether the underlying transport is connected.
+    pub fn is_connected(&self) -> bool {
+        self.transport.is_connected()
+    }
+
+    /// Connect the transport to `url` and mirror the result into
+    /// the state. On success the state's URL is stored, it is
+    /// marked connected with no error, and local presence is pushed
+    /// ([`Self::sync_from_state`]). On failure the state is marked
+    /// disconnected with the error message recorded
+    /// (`"cloud not configured"` for [`CollabError::NotConfigured`]);
+    /// a non-blank attempted URL is still stored, mirroring
+    /// [`PresenceState::connect`]. A blank URL fails with
+    /// `NotConfigured` without touching the stored URL.
+    pub fn connect(&mut self, url: &str) -> Result<(), CollabError> {
+        let url = url.trim();
+        if url.is_empty() {
+            self.state.connected = false;
+            self.state.error = Some(CLOUD_NOT_CONFIGURED.to_string());
+            return Err(CollabError::NotConfigured);
+        }
+        match self.transport.connect(url) {
+            Ok(()) => {
+                self.state.set_server_url(Some(url));
+                self.state.connected = self.transport.is_connected();
+                self.state.error = None;
+                self.sync_from_state();
+                Ok(())
+            }
+            Err(error) => {
+                self.state.set_server_url(Some(url));
+                self.state.connected = self.transport.is_connected();
+                self.state.error = Some(error.message());
+                Err(error)
+            }
+        }
+    }
+
+    /// Connect using the URL already stored in the state
+    /// ([`PresenceState::server_url`]); with none stored this is
+    /// [`CollabError::NotConfigured`] and records
+    /// [`CLOUD_NOT_CONFIGURED`].
+    pub fn connect_configured(&mut self) -> Result<(), CollabError> {
+        let Some(url) = self.state.server_url.clone() else {
+            self.state.connected = false;
+            self.state.error = Some(CLOUD_NOT_CONFIGURED.to_string());
+            return Err(CollabError::NotConfigured);
+        };
+        self.connect(&url)
+    }
+
+    /// Disconnect the transport; remote participants and peer
+    /// playheads are dropped from the state, the local participant
+    /// and server URL are kept, and the error is cleared (see
+    /// [`PresenceState::disconnect`]).
+    pub fn disconnect(&mut self) {
+        self.transport.disconnect();
+        self.state.disconnect();
+        self.state.participants.retain(|participant| participant.is_self);
+        self.peer_playheads.clear();
+    }
+
+    /// The local playhead pushed by [`Self::sync_from_state`]
+    /// (sanitized; `0.0` until set).
+    pub fn local_playhead_sec(&self) -> f64 {
+        self.local_playhead_sec
+    }
+
+    /// Set the local playhead pushed by the next
+    /// [`Self::sync_from_state`] (sanitized like a playhead in
+    /// [`PresenceUpdate`]).
+    pub fn set_local_playhead_sec(&mut self, playhead_sec: f64) {
+        self.local_playhead_sec = sanitize_playhead_sec(playhead_sec);
+    }
+
+    /// Push the local participant's presence (sanitized name/colour
+    /// from the state's `is_self` participant, playhead from
+    /// [`Self::local_playhead_sec`]). No-op while disconnected or
+    /// when the state has no self participant.
+    pub fn sync_from_state(&mut self) {
+        if !self.transport.is_connected() {
+            return;
+        }
+        let Some(me) = self.state.self_participant().cloned() else {
+            return;
+        };
+        let update = PresenceUpdate::from_participant(&me, self.local_playhead_sec);
+        self.transport.send_presence(&update);
+    }
+
+    /// [`Self::set_local_playhead_sec`] then [`Self::sync_from_state`]:
+    /// push local presence at `playhead_sec` (the per-frame call for
+    /// an integrator with the timeline playhead in hand).
+    pub fn sync_from_state_with_playhead(&mut self, playhead_sec: f64) {
+        self.set_local_playhead_sec(playhead_sec);
+        self.sync_from_state();
+    }
+
+    /// Push a presence update through the transport as-is (the
+    /// transport sanitizes before broadcasting).
+    pub fn send_presence(&mut self, presence: &PresenceUpdate) {
+        self.transport.send_presence(presence);
+    }
+
+    /// Drain the transport's events, apply them in order (see
+    /// [`Self::apply_event`]), re-sync the state's `connected` flag
+    /// from the transport, and return the drained events.
+    pub fn pump(&mut self) -> Vec<CollabEvent> {
+        let events = self.transport.poll_events();
+        for event in &events {
+            self.apply_event(event);
+        }
+        self.state.connected = self.transport.is_connected();
+        events
+    }
+
+    /// Apply one transport event to the participant list. Identity
+    /// is by (sanitized) name:
+    ///
+    /// * `ParticipantJoined`: add the participant, or -- if the name
+    ///   is already listed -- update its colour in place (an
+    ///   existing `is_self` flag is preserved, so a remote event
+    ///   can never demote the local user).
+    /// * `PresenceUpdated`: update the named participant's colour,
+    ///   adding them as a remote participant if unknown, and record
+    ///   their playhead (see [`Self::peer_playhead_sec`]).
+    /// * `ParticipantLeft`: remove the named remote participant(s)
+    ///   and their playhead. The local (`is_self`) participant is
+    ///   never removed by a remote leave.
+    /// * `Error`: record the (sanitized, non-blank) message in
+    ///   [`PresenceState::error`].
+    pub fn apply_event(&mut self, event: &CollabEvent) {
+        match event {
+            CollabEvent::ParticipantJoined(participant) => {
+                let remote = PresenceUpdate::from_participant(participant, 0.0)
+                    .to_participant(participant.is_self);
+                if let Some(existing) = self
+                    .state
+                    .participants
+                    .iter_mut()
+                    .find(|p| sanitize_presence_name(&p.name) == remote.name)
+                {
+                    existing.name = remote.name;
+                    existing.color = remote.color;
+                } else {
+                    self.state.participants.push(remote);
+                }
+            }
+            CollabEvent::PresenceUpdated(update) => {
+                let update = update.sanitized();
+                let is_self = match self
+                    .state
+                    .participants
+                    .iter_mut()
+                    .find(|p| sanitize_presence_name(&p.name) == update.name)
+                {
+                    Some(existing) => {
+                        let existing_is_self = existing.is_self;
+                        existing.name = update.name.clone();
+                        existing.color = update.color.clone();
+                        existing_is_self
+                    }
+                    None => {
+                        self.state.participants.push(Participant {
+                            name: update.name.clone(),
+                            color: update.color.clone(),
+                            is_self: false,
+                        });
+                        false
+                    }
+                };
+                if !is_self {
+                    self.peer_playheads.insert(update.name, update.playhead_sec);
+                }
+            }
+            CollabEvent::ParticipantLeft(name) => {
+                let key = sanitize_presence_name(name);
+                let self_left = self.state.self_participant().is_some_and(|me| {
+                    sanitize_presence_name(&me.name) == key
+                });
+                self.state
+                    .participants
+                    .retain(|p| p.is_self || sanitize_presence_name(&p.name) != key);
+                if !self_left {
+                    self.peer_playheads.remove(&key);
+                }
+            }
+            CollabEvent::Error(message) => {
+                let message = sanitize_error_message(message);
+                if !message.is_empty() {
+                    self.state.error = Some(message);
+                }
+            }
+        }
+    }
+
+    /// Last playhead (seconds) reported by the named peer, if any.
+    pub fn peer_playhead_sec(&self, name: &str) -> Option<f64> {
+        self.peer_playheads
+            .get(&sanitize_presence_name(name))
+            .copied()
+    }
+
+    /// All recorded peer playheads, keyed by sanitized name.
+    pub fn peer_playheads(&self) -> &BTreeMap<String, f64> {
+        &self.peer_playheads
+    }
+}
+
+impl Default for CollabSession {
+    /// The [`WebSocketTransport`] stub session: connects fail with
+    /// [`CollabError::NotConfigured`] until a real transport is
+    /// wired in.
+    fn default() -> Self {
+        Self::websocket_stub()
+    }
+}
+
+impl fmt::Debug for CollabSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CollabSession")
+            .field("state", &self.state)
+            .field("connected", &self.transport.is_connected())
+            .field("local_playhead_sec", &self.local_playhead_sec)
+            .field("peer_playheads", &self.peer_playheads)
+            .finish()
     }
 }
 
@@ -799,5 +1702,526 @@ mod tests {
         });
         assert!(open, "rendering without a close click keeps the window open");
         assert_eq!(state, PresenceState::default());
+    }
+
+    // -- transport seam (T718) ---------------------------------------------------
+
+    fn presence(name: &str, color: &str, playhead_sec: f64) -> PresenceUpdate {
+        PresenceUpdate::new(name, color, playhead_sec)
+    }
+
+    fn joined(name: &str, color: &str) -> CollabEvent {
+        CollabEvent::ParticipantJoined(Participant::new(name, color, false))
+    }
+
+    #[test]
+    fn presence_update_sanitizer_normalizes_dirty_values() {
+        let blank = PresenceUpdate::new("  \n\t ", "not-a-color", f64::NAN);
+        assert_eq!(blank.name, "Unknown");
+        assert_eq!(blank.color.as_str(), default_color_for_name("Unknown"));
+        assert_eq!(blank.playhead_sec, 0.0);
+
+        // Control characters are dropped, whitespace trimmed, a
+        // valid colour is normalized to lowercase `#rrggbb`, and a
+        // negative playhead clamps to zero.
+        let dirty = PresenceUpdate::new("  Ada\u{0001} Lovelace  ", "#E5484D", -3.0);
+        assert_eq!(dirty.name, "Ada Lovelace");
+        assert_eq!(dirty.color, "#e5484d");
+        assert_eq!(dirty.playhead_sec, 0.0);
+
+        assert_eq!(
+            PresenceUpdate::new("Ada", "#3e63dd", f64::INFINITY).playhead_sec,
+            0.0
+        );
+        assert_eq!(
+            PresenceUpdate::new("Ada", "#3e63dd", 12.25).playhead_sec,
+            12.25
+        );
+        // Short/invalid hex falls back to the name's palette colour.
+        assert_eq!(
+            PresenceUpdate::new("Grace Hopper", "#fff", 1.0).color.as_str(),
+            default_color_for_name("Grace Hopper")
+        );
+        // Over-long names truncate by char count, not bytes.
+        let truncated = PresenceUpdate::new("a".repeat(100), "#000000", 0.0);
+        assert_eq!(truncated.name.chars().count(), MAX_PRESENCE_NAME_CHARS);
+
+        // A dirty struct literal sanitizes the same way, in place
+        // or as a clean copy.
+        let mut literal = PresenceUpdate {
+            name: "  Grace  ".to_string(),
+            color: "junk".to_string(),
+            playhead_sec: -1.0,
+        };
+        assert_eq!(literal.sanitized().name, "Grace");
+        literal.sanitize();
+        assert_eq!(literal.name, "Grace");
+        assert_eq!(literal.color.as_str(), default_color_for_name("Grace"));
+        assert_eq!(literal.playhead_sec, 0.0);
+        assert_eq!(
+            PresenceUpdate::new("Ada Lovelace", "#e5484d", 2.0).to_participant(false),
+            participant("Ada Lovelace", "#e5484d", false)
+        );
+    }
+
+    #[test]
+    fn loopback_pair_join_presence_and_leave() {
+        let url = "loopback://t718-pair-join-leave";
+        let (mut a, mut b) = loopback_pair(url);
+        assert!(!a.is_connected() && !b.is_connected());
+        assert_eq!(a.poll_events(), Vec::<CollabEvent>::new());
+
+        // Sending before connecting goes nowhere.
+        a.send_presence(&presence("Ada Lovelace", "#e5484d", 1.5));
+        assert_eq!(a.connect(url), Ok(()));
+        assert_eq!(b.connect(url), Ok(()));
+        assert!(a.is_connected() && b.is_connected());
+        assert_ne!(a.endpoint_id(), b.endpoint_id());
+        assert_eq!(b.poll_events(), vec![], "pre-connect send was dropped");
+
+        // First presence: ParticipantJoined, then PresenceUpdated
+        // (colour normalized -- `#E5484D` -> `#e5484d`).
+        a.send_presence(&presence("Ada Lovelace", "#E5484D", 1.5));
+        assert_eq!(
+            b.poll_events(),
+            vec![
+                joined("Ada Lovelace", "#e5484d"),
+                CollabEvent::PresenceUpdated(presence("Ada Lovelace", "#e5484d", 1.5)),
+            ]
+        );
+        assert_eq!(b.poll_events(), vec![], "queue drained by poll");
+        assert_eq!(a.poll_events(), vec![], "no self-echo");
+
+        // Later presence: PresenceUpdated only.
+        a.send_presence(&presence("Ada Lovelace", "#30a46c", 2.5));
+        assert_eq!(
+            b.poll_events(),
+            vec![CollabEvent::PresenceUpdated(presence(
+                "Ada Lovelace",
+                "#30a46c",
+                2.5
+            ))]
+        );
+
+        // Rename: Left(old) precedes Joined(new) + PresenceUpdated.
+        a.send_presence(&presence("Ada Byron", "#30a46c", 3.0));
+        assert_eq!(
+            b.poll_events(),
+            vec![
+                CollabEvent::ParticipantLeft("Ada Lovelace".to_string()),
+                joined("Ada Byron", "#30a46c"),
+                CollabEvent::PresenceUpdated(presence("Ada Byron", "#30a46c", 3.0)),
+            ]
+        );
+
+        // Disconnect synthesizes ParticipantLeft to peers.
+        a.disconnect();
+        assert!(!a.is_connected());
+        assert_eq!(
+            b.poll_events(),
+            vec![CollabEvent::ParticipantLeft("Ada Byron".to_string())]
+        );
+        assert_eq!(b.poll_events(), vec![]);
+        b.disconnect();
+    }
+
+    #[test]
+    fn loopback_disconnect_cleanup_and_reconnect() {
+        let url = "loopback://t718-disconnect-cleanup";
+        let (mut a, mut b) = LoopbackTransport::loopback_pair(url);
+        assert_eq!(a.connect(url), Ok(()));
+        assert_eq!(b.connect(url), Ok(()));
+        let first_endpoint = a.endpoint_id();
+        assert!(first_endpoint.is_some());
+
+        a.send_presence(&presence("Ada Lovelace", "#e5484d", 1.0));
+        let _ = b.poll_events();
+
+        a.disconnect();
+        assert_eq!(a.endpoint_id(), None);
+        assert_eq!(
+            b.poll_events(),
+            vec![CollabEvent::ParticipantLeft("Ada Lovelace".to_string())]
+        );
+        // Cleanup is complete: no duplicate leave on a repeated
+        // disconnect/poll.
+        a.disconnect();
+        assert_eq!(b.poll_events(), vec![]);
+
+        // Reconnecting registers a fresh endpoint; peers see a
+        // fresh join on the next presence.
+        assert_eq!(a.connect(url), Ok(()));
+        assert_ne!(a.endpoint_id(), first_endpoint);
+        a.send_presence(&presence("Ada Lovelace", "#e5484d", 2.0));
+        assert_eq!(
+            b.poll_events(),
+            vec![
+                joined("Ada Lovelace", "#e5484d"),
+                CollabEvent::PresenceUpdated(presence("Ada Lovelace", "#e5484d", 2.0)),
+            ]
+        );
+
+        // Re-connecting to the same URL while connected is a no-op.
+        let endpoint = a.endpoint_id();
+        assert_eq!(a.connect(url), Ok(()));
+        assert_eq!(a.endpoint_id(), endpoint);
+        assert_eq!(b.poll_events(), vec![]);
+
+        // A blank URL never connects (and does not disturb a live
+        // connection's registration check above -- a was connected).
+        let (mut c, _peer) = loopback_pair("loopback://t718-blank-url");
+        assert_eq!(c.connect("   "), Err(CollabError::NotConfigured));
+        assert!(!c.is_connected());
+
+        a.disconnect();
+        b.disconnect();
+    }
+
+    #[test]
+    fn loopback_drop_unregisters_and_notifies_peers() {
+        let url = "loopback://t718-drop-cleanup";
+        let (mut survivor, mut ghost) = loopback_pair(url);
+        assert_eq!(survivor.connect(url), Ok(()));
+        assert_eq!(ghost.connect(url), Ok(()));
+        ghost.send_presence(&presence("Ghost Peer", "#8e4ec6", 0.5));
+        let _ = survivor.poll_events(); // survivor now knows the ghost
+
+        drop(ghost);
+        assert_eq!(
+            survivor.poll_events(),
+            vec![CollabEvent::ParticipantLeft("Ghost Peer".to_string())]
+        );
+        survivor.disconnect();
+    }
+
+    #[test]
+    fn loopback_late_joiner_snapshot_and_room_isolation() {
+        let url = "loopback://t718-late-joiner";
+        let (mut early, mut late) = loopback_pair(url);
+        assert_eq!(early.connect(url), Ok(()));
+        // Even a dirty struct literal is sanitized on send.
+        early.send_presence(&PresenceUpdate {
+            name: "  Ada Lovelace  ".to_string(),
+            color: "#E5484D".to_string(),
+            playhead_sec: 4.25,
+        });
+
+        // A late joiner gets the snapshot: Joined + last PresenceUpdated.
+        assert_eq!(late.connect(url), Ok(()));
+        assert_eq!(
+            late.poll_events(),
+            vec![
+                joined("Ada Lovelace", "#e5484d"),
+                CollabEvent::PresenceUpdated(presence("Ada Lovelace", "#e5484d", 4.25)),
+            ]
+        );
+
+        // An independently constructed transport connecting to the
+        // same URL joins the same room via the registry.
+        let mut independent = LoopbackTransport::new();
+        assert_eq!(independent.connect(url), Ok(()));
+        assert_eq!(
+            independent.poll_events(),
+            vec![
+                joined("Ada Lovelace", "#e5484d"),
+                CollabEvent::PresenceUpdated(presence("Ada Lovelace", "#e5484d", 4.25)),
+            ]
+        );
+
+        // A different URL is a different room: no cross-talk.
+        let (mut other_a, mut other_b) = loopback_pair("loopback://t718-other-room");
+        assert_eq!(other_a.connect("loopback://t718-other-room"), Ok(()));
+        assert_eq!(other_b.connect("loopback://t718-other-room"), Ok(()));
+        other_a.send_presence(&presence("Other Room Peer", "#12a594", 1.0));
+        assert_eq!(
+            other_b.poll_events(),
+            vec![
+                joined("Other Room Peer", "#12a594"),
+                CollabEvent::PresenceUpdated(presence("Other Room Peer", "#12a594", 1.0)),
+            ]
+        );
+        assert_eq!(early.poll_events(), vec![], "rooms are isolated");
+        assert_eq!(late.poll_events(), vec![]);
+
+        early.disconnect();
+        late.disconnect();
+        independent.disconnect();
+        other_a.disconnect();
+        other_b.disconnect();
+    }
+
+    #[test]
+    fn websocket_stub_connect_fails_honestly() {
+        let mut ws = WebSocketTransport::new();
+        assert!(!ws.is_connected());
+        assert_eq!(
+            ws.connect("wss://collab.example.test"),
+            Err(CollabError::NotConfigured)
+        );
+        assert!(!ws.is_connected(), "stub must never claim connected");
+        assert_eq!(
+            ws.attempted_url(),
+            Some("wss://collab.example.test"),
+            "the attempt is remembered for diagnostics"
+        );
+        assert_eq!(ws.poll_events(), vec![]);
+        ws.send_presence(&presence("Ada Lovelace", "#e5484d", 1.0));
+        assert_eq!(ws.poll_events(), vec![], "presence goes nowhere");
+        ws.disconnect();
+        assert_eq!(ws.attempted_url(), None);
+        assert_eq!(ws.connect("   "), Err(CollabError::NotConfigured));
+        assert_eq!(
+            CollabError::NotConfigured.message(),
+            CLOUD_NOT_CONFIGURED,
+            "stub error keeps the existing cloud-not-configured text"
+        );
+
+        // The alias constructs the same stub.
+        let mut stub = WebSocketStub::new();
+        assert_eq!(
+            stub.connect("https://collab.example.test"),
+            Err(CollabError::NotConfigured)
+        );
+        assert!(!stub.is_connected());
+    }
+
+    #[test]
+    fn session_websocket_stub_connect_records_cloud_error() {
+        let mut session = CollabSession::websocket_stub();
+        assert_eq!(
+            session.connect("wss://collab.example.test"),
+            Err(CollabError::NotConfigured)
+        );
+        assert!(!session.is_connected());
+        assert!(!session.state.connected);
+        assert_eq!(
+            session.state.error.as_deref(),
+            Some(CLOUD_NOT_CONFIGURED)
+        );
+        // The attempted URL is stored (mirroring PresenceState's
+        // stub connect), but no connection is claimed.
+        assert_eq!(
+            session.state.server_url.as_deref(),
+            Some("wss://collab.example.test")
+        );
+        assert_eq!(session.pump(), vec![]);
+        assert!(!session.state.connected);
+        assert_eq!(
+            session.state.error.as_deref(),
+            Some(CLOUD_NOT_CONFIGURED),
+            "pumping an empty stub queue does not clear the error"
+        );
+
+        // The default session is the same stub, and with no URL
+        // configured it fails the same honest way.
+        let mut default_session = CollabSession::default();
+        assert_eq!(
+            default_session.connect_configured(),
+            Err(CollabError::NotConfigured)
+        );
+        assert_eq!(
+            default_session.state.error.as_deref(),
+            Some(CLOUD_NOT_CONFIGURED)
+        );
+    }
+
+    #[test]
+    fn session_apply_event_ordering_by_name() {
+        let mut session = CollabSession::websocket_stub();
+        session
+            .state
+            .add_participant(Participant::with_default_color("Grace Hopper", true));
+
+        // Join a peer; joining the same name again updates in place.
+        session.apply_event(&joined("Ada Lovelace", "#e5484d"));
+        assert_eq!(session.state.participants.len(), 2);
+        session.apply_event(&joined("Ada Lovelace", "#3e63dd"));
+        assert_eq!(session.state.participants.len(), 2, "no duplicate roster entry");
+        assert_eq!(
+            session
+                .state
+                .participants
+                .iter()
+                .find(|p| p.name == "Ada Lovelace")
+                .map(|p| p.color.as_str()),
+            Some("#3e63dd")
+        );
+
+        // Presence from an unknown name adds them and records the
+        // playhead; presence from a known name updates both.
+        session.apply_event(&CollabEvent::PresenceUpdated(presence(
+            "Alan Turing",
+            "#30a46c",
+            4.0,
+        )));
+        assert_eq!(session.state.participants.len(), 3);
+        assert_eq!(session.peer_playhead_sec("Alan Turing"), Some(4.0));
+        session.apply_event(&CollabEvent::PresenceUpdated(presence(
+            "Ada Lovelace",
+            "#f76b15",
+            7.5,
+        )));
+        assert_eq!(session.state.participants.len(), 3);
+        assert_eq!(session.peer_playhead_sec("Ada Lovelace"), Some(7.5));
+
+        // Presence/join naming the local user updates the self
+        // entry's colour but never demotes or duplicates it, and
+        // records no peer playhead for self.
+        session.apply_event(&CollabEvent::PresenceUpdated(presence(
+            "Grace Hopper",
+            "#12a594",
+            9.0,
+        )));
+        session.apply_event(&joined("Grace Hopper", "#d6409f"));
+        let me = session.state.self_participant().expect("self preserved");
+        assert!(me.is_self);
+        assert_eq!(me.color, "#d6409f");
+        assert_eq!(session.state.participants.len(), 3);
+        assert_eq!(session.peer_playhead_sec("Grace Hopper"), None);
+
+        // Dirty presence is sanitized on apply.
+        session.apply_event(&CollabEvent::PresenceUpdated(PresenceUpdate {
+            name: "  Katherine Johnson  ".to_string(),
+            color: "junk".to_string(),
+            playhead_sec: f64::NAN,
+        }));
+        let katherine = session
+            .state
+            .participants
+            .iter()
+            .find(|p| p.name == "Katherine Johnson")
+            .expect("sanitized peer added");
+        assert_eq!(
+            katherine.color.as_str(),
+            default_color_for_name("Katherine Johnson")
+        );
+        assert_eq!(session.peer_playhead_sec("Katherine Johnson"), Some(0.0));
+
+        // Error events record (sanitized) text; a blank one is ignored.
+        session.apply_event(&CollabEvent::Error("  boom  ".to_string()));
+        assert_eq!(session.state.error.as_deref(), Some("boom"));
+        session.apply_event(&CollabEvent::Error("   ".to_string()));
+        assert_eq!(session.state.error.as_deref(), Some("boom"));
+
+        // Leave removes by name (and its playhead); unknown leaves
+        // are no-ops; a leave naming the local user never evicts self.
+        session.apply_event(&CollabEvent::ParticipantLeft("Ada Lovelace".to_string()));
+        assert_eq!(session.peer_playhead_sec("Ada Lovelace"), None);
+        session.apply_event(&CollabEvent::ParticipantLeft("Nobody Here".to_string()));
+        session.apply_event(&CollabEvent::ParticipantLeft("Grace Hopper".to_string()));
+        let names: Vec<&str> = session
+            .state
+            .participants
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["Grace Hopper", "Alan Turing", "Katherine Johnson"]);
+        assert!(session.state.self_participant().is_some());
+    }
+
+    #[test]
+    fn session_loopback_sync_and_pump_end_to_end() {
+        let url = "loopback://t718-session-e2e";
+        let (a_transport, b_transport) = loopback_pair(url);
+        let mut a = CollabSession::from_transport(a_transport);
+        a.state
+            .add_participant(Participant::with_default_color("Ada Lovelace", true));
+        a.set_local_playhead_sec(7.5);
+        let mut b = CollabSession::from_transport(b_transport);
+        b.state
+            .add_participant(Participant::with_default_color("Grace Hopper", true));
+
+        // A connects first and pushes presence (nobody listening
+        // yet); B's connect snapshot then delivers Ada to B, and
+        // B's own sync-on-connect announces Grace to A.
+        assert_eq!(a.connect(url), Ok(()));
+        assert!(a.state.connected);
+        assert_eq!(b.connect(url), Ok(()));
+        let ada_color = default_color_for_name("Ada Lovelace");
+        let grace_color = default_color_for_name("Grace Hopper");
+        assert_eq!(
+            b.pump(),
+            vec![
+                joined("Ada Lovelace", ada_color),
+                CollabEvent::PresenceUpdated(presence("Ada Lovelace", ada_color, 7.5)),
+            ]
+        );
+        assert_eq!(b.state.participants.len(), 2);
+        assert_eq!(b.peer_playhead_sec("Ada Lovelace"), Some(7.5));
+        assert!(b.state.connected);
+
+        assert_eq!(
+            a.pump(),
+            vec![
+                joined("Grace Hopper", grace_color),
+                CollabEvent::PresenceUpdated(presence("Grace Hopper", grace_color, 0.0)),
+            ]
+        );
+        assert_eq!(a.peer_playhead_sec("Grace Hopper"), Some(0.0));
+
+        // A recolours and moves its playhead; B updates in place.
+        for participant in &mut a.state.participants {
+            if participant.is_self {
+                participant.color = "#e5484d".to_string();
+            }
+        }
+        a.sync_from_state_with_playhead(9.0);
+        assert_eq!(
+            b.pump(),
+            vec![CollabEvent::PresenceUpdated(presence(
+                "Ada Lovelace",
+                "#e5484d",
+                9.0
+            ))]
+        );
+        assert_eq!(b.state.participants.len(), 2, "update, not a duplicate");
+        assert_eq!(
+            b.state
+                .participants
+                .iter()
+                .find(|p| p.name == "Ada Lovelace")
+                .map(|p| p.color.as_str()),
+            Some("#e5484d")
+        );
+        assert_eq!(b.peer_playhead_sec("Ada Lovelace"), Some(9.0));
+
+        // B disconnects: its own roster drops remotes (keeping
+        // self), and A receives the leave and drops Grace.
+        b.disconnect();
+        assert!(!b.state.connected);
+        assert_eq!(b.state.participants.len(), 1);
+        assert!(b.state.participants[0].is_self);
+        assert_eq!(
+            a.pump(),
+            vec![CollabEvent::ParticipantLeft("Grace Hopper".to_string())]
+        );
+        assert_eq!(a.state.participants.len(), 1);
+        assert_eq!(
+            a.state.self_participant().map(|p| p.name.as_str()),
+            Some("Ada Lovelace")
+        );
+        assert_eq!(a.peer_playhead_sec("Grace Hopper"), None);
+        a.disconnect();
+    }
+
+    #[test]
+    fn session_loopback_constructor_connects_to_configured_url() {
+        let mut session = CollabSession::loopback("loopback://t718-session-ctor");
+        session
+            .state
+            .add_participant(Participant::with_default_color("Ada Lovelace", true));
+        assert_eq!(session.connect_configured(), Ok(()));
+        assert!(session.is_connected() && session.state.connected);
+        assert_eq!(
+            session.state.server_url.as_deref(),
+            Some("loopback://t718-session-ctor")
+        );
+        session.disconnect();
+        assert!(!session.state.connected);
+        assert_eq!(
+            session.state.self_participant().map(|p| p.name.as_str()),
+            Some("Ada Lovelace"),
+            "disconnect keeps the local participant"
+        );
     }
 }

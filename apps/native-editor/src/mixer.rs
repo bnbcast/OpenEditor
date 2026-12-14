@@ -2,14 +2,28 @@
 //! state, a master gain, pure effective-gain logic, and dB <-> linear
 //! conversion helpers.
 //!
-//! State only: editing mutates [`MixerState`] / [`TrackMixerState`] in
-//! place — no playback wiring yet. When the preview/export mixdown
-//! lands, feed it [`MixerState::effective_gain_dbs`] (one effective dB
-//! per track, in track order) together with
-//! [`MixerState::master_linear_gain`], or map a track back onto the
-//! project model ([`crate::model::Track`]): `muted`/`soloed` correspond
-//! to `Track.muted`/`Track.solo`, and `gain_db` converts to the linear
-//! `AudioRack.volume` (1.0 = 0 dB) via [`gain_db_to_linear`].
+//! Editing mutates [`MixerState`] / [`TrackMixerState`] in place —
+//! no playback wiring yet. When the preview/export mixdown lands,
+//! feed it [`MixerState::effective_gain_dbs`] (one effective dB per
+//! audio track, in audio-track order) together with
+//! [`MixerState::master_linear_gain`].
+//!
+//! Project-model bridge (audio tracks only): build the panel state
+//! with [`mixer_state_from_tracks`] /
+//! [`mixer_state_and_bindings_from_tracks`] and write edits back with
+//! [`apply_mixer_to_tracks`] / [`apply_mixer_state_to_tracks`]. The
+//! model counterparts are `Track.muted` / `Track.solo` (mixer's
+//! `soloed`) and — there is no `Track.gain_db` / `Track.pan` — the
+//! linear `Track.audio_rack.volume` (1.0 = 0 dB, converted via
+//! [`gain_db_to_linear`] / [`linear_to_gain_db`]) plus
+//! `Track.audio_rack.pan` (`-1..=1`). A missing rack/volume/pan reads
+//! as unity gain / centre pan. Non-audio tracks (`track_type !=
+//! Audio`) are skipped in both directions, preserving their original
+//! index in [`TrackMixerBinding::track_index`]. The master gain has
+//! no track-level counterpart (`Timeline.master_audio_rack` exists
+//! but is deliberately not read or written here), and `solo_safe`,
+//! automation, rack effects/`extra`, and per-clip volumes are left
+//! untouched.
 //!
 //! Effective-gain rule (mirrors the web engine's
 //! `packages/core/src/audio/track-audibility.ts`, minus solo-safe,
@@ -39,13 +53,22 @@
 //! });
 //! ```
 
+use std::collections::BTreeMap;
+
 use egui::{Slider, Ui};
+
+use crate::model;
 
 /// Minimum track/master gain, in dB (fader fully down; treated as
 /// silence by [`gain_db_to_linear`]).
 pub const MIN_GAIN_DB: f32 = -60.0;
 /// Maximum track/master gain, in dB.
 pub const MAX_GAIN_DB: f32 = 12.0;
+/// Leftmost track pan (`-1` = fully left, matching the model's
+/// `AudioRack.pan` range).
+pub const MIN_PAN: f32 = -1.0;
+/// Rightmost track pan (`1` = fully right).
+pub const MAX_PAN: f32 = 1.0;
 /// Effective gain of a silenced (muted or solo-suppressed) track.
 pub const SILENCE_DB: f32 = f32::NEG_INFINITY;
 
@@ -61,6 +84,26 @@ pub const SILENCE_DB: f32 = f32::NEG_INFINITY;
 pub fn clamp_gain_db(value: f32) -> f32 {
     if value.is_finite() {
         let clamped = value.clamp(MIN_GAIN_DB, MAX_GAIN_DB);
+        if clamped == 0.0 {
+            0.0
+        } else {
+            clamped
+        }
+    } else {
+        0.0
+    }
+}
+
+/// Clamp a pan into `-1..=1` (`0` = centre).
+///
+/// Mirrors [`clamp_gain_db`]: non-finite input (`NaN`, `+inf`, `-inf`)
+/// falls back to centre (`0.0`), `-0.0` is normalised to `0.0`, and
+/// finite input outside the range saturates at the nearer bound. The
+/// bounds match the model rack's `pan` range
+/// ([`MIN_PAN`]..=[`MAX_PAN`]).
+pub fn clamp_pan(value: f32) -> f32 {
+    if value.is_finite() {
+        let clamped = value.clamp(MIN_PAN, MAX_PAN);
         if clamped == 0.0 {
             0.0
         } else {
@@ -105,12 +148,15 @@ pub fn linear_to_gain_db(linear: f32) -> f32 {
     }
 }
 
-/// Mixer state for one track: fader gain plus mute/solo toggles.
+/// Mixer state for one track: fader gain, pan, plus mute/solo toggles.
 ///
-/// `gain_db` is expected to stay within `-60..=12`; call
-/// [`Self::sanitize`] after any untrusted edit (the panel does this
-/// before and after its widgets run, and the effective-gain getters
-/// clamp on the fly without mutating).
+/// `gain_db` is expected to stay within `-60..=12` and `pan` within
+/// `-1..=1`; call [`Self::sanitize`] after any untrusted edit (the
+/// panel does this before and after its widgets run, and the
+/// effective-gain getters clamp on the fly without mutating). The
+/// panel widgets do not edit `pan` yet — it is carried so the model
+/// bridge can round-trip `AudioRack.pan` honestly instead of
+/// flattening it to centre.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TrackMixerState {
     /// Fader gain in dB, `-60..=12` (`0` = unity).
@@ -120,6 +166,9 @@ pub struct TrackMixerState {
     /// Solo toggle. When any track is soloed, non-soloed tracks are
     /// silenced.
     pub soloed: bool,
+    /// Stereo pan, `-1..=1` (`0` = centre; `-1` left, `1` right).
+    /// Mirrors the model rack's `pan` range; see [`clamp_pan`].
+    pub pan: f32,
 }
 
 impl Default for TrackMixerState {
@@ -128,28 +177,37 @@ impl Default for TrackMixerState {
             gain_db: 0.0,
             muted: false,
             soloed: false,
+            pan: 0.0,
         }
     }
 }
 
 impl TrackMixerState {
     /// Create a track state, clamping `gain_db` via [`clamp_gain_db`]
-    /// (non-finite -> `0.0`).
+    /// (non-finite -> `0.0`) with centre pan.
     pub fn new(gain_db: f32, muted: bool, soloed: bool) -> Self {
+        Self::new_with_pan(gain_db, muted, soloed, 0.0)
+    }
+
+    /// Create a track state, clamping `gain_db` via [`clamp_gain_db`]
+    /// and `pan` via [`clamp_pan`] (non-finite -> `0.0` in both).
+    pub fn new_with_pan(gain_db: f32, muted: bool, soloed: bool, pan: f32) -> Self {
         Self {
             gain_db: clamp_gain_db(gain_db),
             muted,
             soloed,
+            pan: clamp_pan(pan),
         }
     }
 
-    /// Clamp `gain_db` into `-60..=12` in place (non-finite -> `0.0`);
-    /// `muted`/`soloed` are left untouched.
+    /// Clamp `gain_db` into `-60..=12` and `pan` into `-1..=1` in
+    /// place (non-finite -> `0.0`); `muted`/`soloed` are untouched.
     pub fn sanitize(&mut self) {
         self.gain_db = clamp_gain_db(self.gain_db);
+        self.pan = clamp_pan(self.pan);
     }
 
-    /// Restore unity gain with mute/solo off.
+    /// Restore unity gain, centre pan, with mute/solo off.
     pub fn reset(&mut self) {
         *self = Self::default();
     }
@@ -218,6 +276,24 @@ pub fn effective_gain_db(track: &TrackMixerState, any_solo: bool) -> f32 {
 /// function.
 pub fn is_audible(track: &TrackMixerState, any_solo: bool) -> bool {
     track.is_audible(any_solo)
+}
+
+/// Pure audibility of `track` within `track_states` under the
+/// standard mixer rule:
+///
+/// ```text
+/// audible = !muted && (!any_solo || soloed)
+/// ```
+///
+/// where `any_solo` is derived from `track_states` (see
+/// [`any_soloed`]) and `muted`/`soloed` come from `track`. Intended
+/// use: `track` is an element (or a copy) of `track_states`, so its
+/// own solo flag is already reflected in `any_solo`. Passing a
+/// soloed `track` that is *not* in `track_states` is still
+/// well-defined (it counts as self-soloed), matching
+/// [`TrackMixerState::is_audible`].
+pub fn effective_audible(track_states: &[TrackMixerState], track: &TrackMixerState) -> bool {
+    track.is_audible(any_soloed(track_states))
 }
 
 /// Effective gain in dB for every track in `tracks`, in order, under
@@ -304,6 +380,234 @@ impl MixerState {
     }
 }
 
+// --- Project-model bridge ([`crate::model::Track`]) ----------------------
+//
+// Model reality (verified against `model.rs`): a track carries
+// `muted: bool` and `solo: bool` directly, but there is no
+// `Track.gain_db` / `Track.volume` / `Track.pan`. Gain and pan live
+// in the optional `audio_rack: Option<AudioRack>` as linear
+// `volume: Option<f64>` (0..4, 1.0 = 0 dB) and `pan: Option<f64>`
+// (-1..1). Absent rack/volume/pan therefore reads as unity gain /
+// centre pan on the way in, and is materialised (with an empty
+// effects list) on the way out only for bound audio tracks.
+
+/// Which entry of the project track slice a mixer row belongs to.
+///
+/// The mixer panel only lists *audio* tracks (see
+/// [`mixer_bindings_from_tracks`]), so panel rows no longer line up
+/// 1:1 with project track indices; this binding keeps the original
+/// index so edits can be written back to the right track.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TrackMixerBinding {
+    /// Index into the original `&[model::Track]` slice this state
+    /// was read from / must be written back to.
+    pub track_index: usize,
+    /// Sanitized mixer state for that track.
+    pub state: TrackMixerState,
+}
+
+impl TrackMixerBinding {
+    /// Create a binding, sanitizing `state` (gain via
+    /// [`clamp_gain_db`], pan via [`clamp_pan`]).
+    pub fn new(track_index: usize, state: TrackMixerState) -> Self {
+        let mut state = state;
+        state.sanitize();
+        Self {
+            track_index,
+            state,
+        }
+    }
+}
+
+/// Whether a model track belongs in the mixer: **audio tracks only**
+/// (`track_type == TrackType::Audio`), matching the rest of the
+/// crate's track-kind handling. Video/image/text/graphics tracks
+/// are skipped even though the model carries `muted`/`solo` on every
+/// track and video tracks can hold audible clips — per-clip audio
+/// (`Clip.volume`) is not mixer state and is never read or written
+/// here.
+fn is_audio_model_track(track: &model::Track) -> bool {
+    track.track_type == model::TrackType::Audio
+}
+
+/// Linear rack volume -> fader dB, sanitized.
+///
+/// `None` (absent rack or volume) is unity (`0.0` dB). A finite
+/// non-positive volume is silence, reported as the finite floor
+/// [`MIN_GAIN_DB`] (which [`gain_db_to_linear`] maps back to exactly
+/// `0.0`) rather than [`SILENCE_DB`], so an unmuted-but-silent track
+/// stays distinguishable from a muted one. Non-finite input falls
+/// back to unity, mirroring [`clamp_gain_db`]. The dB conversion and
+/// clamping happen in `f64` first so a dirty huge volume saturates
+/// at [`MAX_GAIN_DB`] instead of overflowing the `f32` cast. (The
+/// model's documented `0..4` volume range tops out at ~+12.04 dB,
+/// just above the fader maximum, so a stored `4.0` round-trips as
+/// ~3.98 — that saturation is the fader range, not data loss beyond
+/// it.)
+fn gain_db_from_model_volume(volume: Option<f64>) -> f32 {
+    match volume {
+        None => 0.0,
+        Some(volume) if !volume.is_finite() => 0.0,
+        Some(volume) if volume <= 0.0 => MIN_GAIN_DB,
+        Some(volume) => {
+            let db = 20.0 * volume.log10();
+            if db >= MAX_GAIN_DB as f64 {
+                MAX_GAIN_DB
+            } else if db <= MIN_GAIN_DB as f64 {
+                MIN_GAIN_DB
+            } else {
+                clamp_gain_db(db as f32)
+            }
+        }
+    }
+}
+
+/// Rack pan -> mixer pan, sanitized: `None` is centre, non-finite
+/// is centre, otherwise clamped into `-1..=1` via [`clamp_pan`]
+/// (clamped in `f64` first, as in [`gain_db_from_model_volume`]).
+fn pan_from_model_pan(pan: Option<f64>) -> f32 {
+    match pan {
+        None => 0.0,
+        Some(pan) if !pan.is_finite() => 0.0,
+        Some(pan) => clamp_pan(pan.clamp(MIN_PAN as f64, MAX_PAN as f64) as f32),
+    }
+}
+
+/// Sanitized mixer state for one (audio) model track.
+fn track_mixer_state_from_model_track(track: &model::Track) -> TrackMixerState {
+    let (volume, pan) = match &track.audio_rack {
+        Some(rack) => (rack.volume, rack.pan),
+        None => (None, None),
+    };
+    let mut state = TrackMixerState {
+        gain_db: gain_db_from_model_volume(volume),
+        muted: track.muted,
+        soloed: track.solo,
+        pan: pan_from_model_pan(pan),
+    };
+    state.sanitize();
+    state
+}
+
+/// Per-track bindings for the audio tracks in `tracks`, in original
+/// order, each carrying its original slice index.
+///
+/// Every returned state is sanitized: gain via [`clamp_gain_db`]
+/// (see [`gain_db_from_model_volume`] for the linear-volume edges)
+/// and pan via [`clamp_pan`]. Non-audio tracks are skipped; an
+/// all-non-audio or empty input yields an empty vec.
+pub fn mixer_bindings_from_tracks(tracks: &[model::Track]) -> Vec<TrackMixerBinding> {
+    tracks
+        .iter()
+        .enumerate()
+        .filter(|(_, track)| is_audio_model_track(track))
+        .map(|(track_index, track)| TrackMixerBinding {
+            track_index,
+            state: track_mixer_state_from_model_track(track),
+        })
+        .collect()
+}
+
+/// Whole-mixer state built from `tracks`: one sanitized
+/// [`TrackMixerState`] per **audio** track, in audio-track order,
+/// with unity master gain (the master is not read from the model —
+/// `Timeline.master_audio_rack` is out of scope for this bridge).
+///
+/// Because non-audio tracks are skipped, `mixer.tracks[i]` is *not*
+/// project track `i` in general. Use
+/// [`mixer_state_and_bindings_from_tracks`] when the mapping back to
+/// project indices is needed (the normal write-back flow), or pair
+/// this with [`mixer_bindings_from_tracks`] — both apply the same
+/// filter in the same order, so their states line up elementwise.
+pub fn mixer_state_from_tracks(tracks: &[model::Track]) -> MixerState {
+    mixer_state_and_bindings_from_tracks(tracks).0
+}
+
+/// [`mixer_state_from_tracks`] plus the [`TrackMixerBinding`]s that
+/// map each mixer row back to its original project track index.
+/// The bindings' states are the rows the [`MixerState`] starts with;
+/// after the panel edits the state, write back with
+/// [`apply_mixer_state_to_tracks`].
+pub fn mixer_state_and_bindings_from_tracks(
+    tracks: &[model::Track],
+) -> (MixerState, Vec<TrackMixerBinding>) {
+    let bindings = mixer_bindings_from_tracks(tracks);
+    let mixer = MixerState {
+        tracks: bindings.iter().map(|binding| binding.state).collect(),
+        master_gain_db: 0.0,
+    };
+    (mixer, bindings)
+}
+
+/// Write one sanitized mixer state onto one model track.
+///
+/// No-op for non-audio tracks (defensive: a stale or hand-built
+/// binding must never mutate a video/text track). Writes only the
+/// fields the model actually has: `muted`, `solo`, and — creating
+/// the rack with an empty effects list when absent, otherwise
+/// preserving its effects and `extra` — linear `volume`
+/// (`gain_db_to_linear` of the clamped fader gain; `-60` dB writes
+/// back as exactly `0.0`) and `pan`. Everything else is left
+/// untouched, notably `solo_safe` (this prototype's audibility rule
+/// deliberately omits solo-safe), track/clip automation, plugin
+/// rack, sends, surround pan and per-clip volumes. Note the static
+/// rack volume/pan is the base value: volume/pan automation, when
+/// present, still overrides it during playback.
+fn apply_track_mixer_state_to_model_track(track: &mut model::Track, state: &TrackMixerState) {
+    if !is_audio_model_track(track) {
+        return;
+    }
+    let mut state = *state;
+    state.sanitize();
+
+    track.muted = state.muted;
+    track.solo = state.soloed;
+
+    let rack = track.audio_rack.get_or_insert_with(|| model::AudioRack {
+        effects: Vec::new(),
+        volume: None,
+        pan: None,
+        extra: BTreeMap::new(),
+    });
+    rack.volume = Some(f64::from(gain_db_to_linear(state.gain_db)));
+    rack.pan = Some(f64::from(state.pan));
+}
+
+/// Write `bindings` back onto `tracks` (see
+/// [`apply_track_mixer_state_to_model_track`] for exactly which
+/// model fields change).
+///
+/// Bindings whose `track_index` is out of bounds, or that point at
+/// a non-audio track, are skipped; if a track is bound more than
+/// once the last binding wins. Neither slice is reordered.
+pub fn apply_mixer_to_tracks(bindings: &[TrackMixerBinding], tracks: &mut [model::Track]) {
+    for binding in bindings {
+        if let Some(track) = tracks.get_mut(binding.track_index) {
+            apply_track_mixer_state_to_model_track(track, &binding.state);
+        }
+    }
+}
+
+/// Write an edited [`MixerState`] back onto `tracks` using
+/// `bindings` (from [`mixer_state_and_bindings_from_tracks`]) for
+/// the index mapping: `bindings[i]` supplies the project index and
+/// `state.tracks[i]` supplies the (re-sanitized) values — the
+/// bindings' own states are ignored, so panel edits made only in
+/// the `MixerState` are not lost. Zips to the shorter of the two
+/// lists; extra rows/bindings are ignored. The master gain is not
+/// written anywhere (see [`mixer_state_from_tracks`]).
+pub fn apply_mixer_state_to_tracks(
+    state: &MixerState,
+    bindings: &[TrackMixerBinding],
+    tracks: &mut [model::Track],
+) {
+    for (binding, track_state) in bindings.iter().zip(state.tracks.iter()) {
+        if let Some(track) = tracks.get_mut(binding.track_index) {
+            apply_track_mixer_state_to_model_track(track, track_state);
+        }
+    }
+}
+
 /// Render one track's mixer row: a label, `M` (mute) and `S` (solo)
 /// toggle buttons (highlighted while active), and a dB fader slider
 /// showing its value. The fader stays editable while muted/soloed —
@@ -385,6 +689,21 @@ mod tests {
             gain_db,
             muted,
             soloed,
+            pan: 0.0,
+        }
+    }
+
+    fn track_with_pan(
+        gain_db: f32,
+        muted: bool,
+        soloed: bool,
+        pan: f32,
+    ) -> TrackMixerState {
+        TrackMixerState {
+            gain_db,
+            muted,
+            soloed,
+            pan,
         }
     }
 
@@ -403,6 +722,7 @@ mod tests {
         assert_eq!(t.gain_db, 0.0);
         assert!(!t.muted);
         assert!(!t.soloed);
+        assert_eq!(t.pan, 0.0);
     }
 
     #[test]
@@ -455,6 +775,37 @@ mod tests {
         assert_eq!(clamp_gain_db(12.0), MAX_GAIN_DB);
         assert_eq!(clamp_gain_db(-0.0), 0.0);
         assert!(clamp_gain_db(-0.0).is_sign_positive());
+    }
+
+    #[test]
+    fn clamp_pan_bounds_non_finite_and_negative_zero() {
+        assert_eq!(clamp_pan(-2.0), MIN_PAN);
+        assert_eq!(clamp_pan(2.0), MAX_PAN);
+        assert_eq!(clamp_pan(MIN_PAN), MIN_PAN);
+        assert_eq!(clamp_pan(MAX_PAN), MAX_PAN);
+        assert_eq!(clamp_pan(-0.25), -0.25);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(clamp_pan(bad), 0.0, "pan {bad}");
+        }
+        assert_eq!(clamp_pan(-0.0), 0.0);
+        assert!(clamp_pan(-0.0).is_sign_positive());
+    }
+
+    #[test]
+    fn new_with_pan_and_sanitize_clamp_pan() {
+        let t = TrackMixerState::new_with_pan(999.0, true, false, -999.0);
+        assert_eq!(t, track_with_pan(MAX_GAIN_DB, true, false, MIN_PAN));
+        let t = TrackMixerState::new_with_pan(f32::NAN, false, true, f32::INFINITY);
+        assert_eq!(t, track_with_pan(0.0, false, true, 0.0));
+        // `new` keeps its historic centre-pan default.
+        assert_eq!(TrackMixerState::new(-3.5, false, false).pan, 0.0);
+
+        let mut dirty = track_with_pan(-999.0, false, false, 999.0);
+        dirty.sanitize();
+        assert_eq!(dirty, track_with_pan(MIN_GAIN_DB, false, false, MAX_PAN));
+        let mut dirty = track_with_pan(0.0, true, true, f32::NAN);
+        dirty.sanitize();
+        assert_eq!(dirty, track_with_pan(0.0, true, true, 0.0));
     }
 
     #[test]
@@ -738,5 +1089,411 @@ mod tests {
         approx(mixer.master_linear_gain(), 1.0);
         mixer.master_gain_db = 999.0;
         assert_eq!(mixer.effective_master_gain_db(), MAX_GAIN_DB);
+    }
+
+    // --- effective_audible (slice-derived solo) --------------------------
+
+    #[test]
+    fn effective_audible_truth_table() {
+        // No solo anywhere: unmuted plays, muted does not.
+        let states = [track(0.0, false, false), track(0.0, true, false)];
+        assert!(effective_audible(&states, &states[0]), "solo-none, unmuted");
+        assert!(!effective_audible(&states, &states[1]), "solo-none, muted");
+
+        // Solo-self: the soloed (unmuted) track plays…
+        let states = [track(0.0, false, true), track(0.0, false, false)];
+        assert!(effective_audible(&states, &states[0]), "solo-self");
+        // …and the other track is solo-suppressed.
+        assert!(!effective_audible(&states, &states[1]), "solo-other");
+
+        // Mute wins over solo-self.
+        let states = [track(0.0, true, true), track(0.0, false, false)];
+        assert!(!effective_audible(&states, &states[0]), "muted solo-self");
+        assert!(!effective_audible(&states, &states[1]), "suppressed by muted solo");
+
+        // Two solos: both unmuted solos play, a muted third does not.
+        let states = [
+            track(0.0, false, true),
+            track(0.0, false, true),
+            track(0.0, true, false),
+        ];
+        assert!(effective_audible(&states, &states[0]));
+        assert!(effective_audible(&states, &states[1]));
+        assert!(!effective_audible(&states, &states[2]));
+
+        // Empty slice has no solo; an unmuted unsoloed track plays.
+        let lone = track(0.0, false, false);
+        assert!(effective_audible(&[], &lone));
+
+        // Agrees with is_audible + any_soloed scan, exhaustively.
+        for muted in [false, true] {
+            for soloed in [false, true] {
+                for other_solo in [false, true] {
+                    let states = [
+                        track_with_pan(-9.0, muted, soloed, 0.25),
+                        track(0.0, false, other_solo),
+                    ];
+                    assert_eq!(
+                        effective_audible(&states, &states[0]),
+                        states[0].is_audible(any_soloed(&states)),
+                        "muted={muted} soloed={soloed} other_solo={other_solo}"
+                    );
+                }
+            }
+        }
+    }
+
+    // --- project-model bridge -------------------------------------------
+    //
+    // Minimal model tracks mirroring `project_io::empty_track` (the
+    // crate's existing constructor helper), plus a rack builder in
+    // the style of `audio_rack`'s test fixtures.
+
+    fn model_track(
+        id: &str,
+        track_type: model::TrackType,
+        muted: bool,
+        solo: bool,
+        audio_rack: Option<model::AudioRack>,
+    ) -> model::Track {
+        model::Track {
+            id: id.to_string(),
+            track_type,
+            mode: Some("standard".to_string()),
+            role: None,
+            name: id.to_string(),
+            clips: Vec::new(),
+            transitions: Vec::new(),
+            locked: false,
+            hidden: false,
+            muted,
+            solo,
+            sync_lock: None,
+            solo_safe: None,
+            group_id: None,
+            audio_rack,
+            plugin_rack: None,
+            output: None,
+            automation: None,
+            automation_mode: None,
+            sends: None,
+            surround_pan: None,
+            extra: BTreeMap::new(),
+        }
+    }
+
+    fn model_rack(volume: Option<f64>, pan: Option<f64>) -> model::AudioRack {
+        model::AudioRack {
+            effects: Vec::new(),
+            volume,
+            pan,
+            extra: BTreeMap::new(),
+        }
+    }
+
+    fn rack_volume(track: &model::Track) -> Option<f64> {
+        track.audio_rack.as_ref().and_then(|rack| rack.volume)
+    }
+
+    fn rack_pan(track: &model::Track) -> Option<f64> {
+        track.audio_rack.as_ref().and_then(|rack| rack.pan)
+    }
+
+    #[test]
+    fn mixer_from_tracks_audio_only_sanitized_with_original_indices() {
+        let tracks = vec![
+            // 0: video — skipped even though the model has muted/solo.
+            model_track(
+                "v0",
+                model::TrackType::Video,
+                true,
+                true,
+                Some(model_rack(Some(0.25), Some(0.75))),
+            ),
+            // 1: audio, half gain, left-ish pan, soloed.
+            model_track(
+                "a1",
+                model::TrackType::Audio,
+                false,
+                true,
+                Some(model_rack(Some(0.5), Some(-0.25))),
+            ),
+            // 2: text — skipped.
+            model_track("t2", model::TrackType::Text, false, false, None),
+            // 3: audio, no rack at all -> unity / centre, muted.
+            model_track("a3", model::TrackType::Audio, true, false, None),
+            // 4: audio, silent volume + out-of-range pan -> floor / clamp.
+            model_track(
+                "a4",
+                model::TrackType::Audio,
+                false,
+                false,
+                Some(model_rack(Some(0.0), Some(2.0))),
+            ),
+            // 5: audio, hot volume + NaN pan -> gain clamp / centre.
+            model_track(
+                "a5",
+                model::TrackType::Audio,
+                false,
+                false,
+                Some(model_rack(Some(999.0), Some(f64::NAN))),
+            ),
+        ];
+
+        let bindings = mixer_bindings_from_tracks(&tracks);
+        let indices: Vec<usize> = bindings.iter().map(|b| b.track_index).collect();
+        assert_eq!(indices, vec![1, 3, 4, 5]);
+
+        let first = bindings[0].state;
+        approx(first.gain_db, -6.020_6);
+        assert!(!first.muted);
+        assert!(first.soloed, "model `solo` maps to mixer `soloed`");
+        assert_eq!(first.pan, -0.25);
+
+        assert_eq!(bindings[1].state, track_with_pan(0.0, true, false, 0.0));
+
+        let silent = bindings[2].state;
+        assert_eq!(silent.gain_db, MIN_GAIN_DB, "volume 0.0 is the finite floor");
+        assert_eq!(silent.pan, MAX_PAN);
+        assert!(!silent.muted && !silent.soloed);
+
+        let hot = bindings[3].state;
+        assert_eq!(hot.gain_db, MAX_GAIN_DB, "volume 999 saturates the fader");
+        assert_eq!(hot.pan, 0.0, "NaN pan falls back to centre");
+
+        // The MixerState view carries the same states, in the same
+        // (audio-only) order, with unity master.
+        let (mixer, via_pair) = mixer_state_and_bindings_from_tracks(&tracks);
+        assert_eq!(via_pair, bindings);
+        assert_eq!(mixer.tracks.len(), bindings.len());
+        for (row, binding) in mixer.tracks.iter().zip(bindings.iter()) {
+            assert_eq!(*row, binding.state);
+        }
+        assert_eq!(mixer.master_gain_db, 0.0);
+        assert_eq!(mixer_state_from_tracks(&tracks), mixer);
+    }
+
+    #[test]
+    fn mixer_from_tracks_volume_and_pan_edges() {
+        let cases: [(Option<f64>, f32); 5] = [
+            (Some(-1.0), MIN_GAIN_DB),
+            (Some(f64::NAN), 0.0),
+            (Some(f64::INFINITY), 0.0),
+            (Some(1.0), 0.0),
+            (Some(2.0), 6.020_6),
+        ];
+        let tracks: Vec<model::Track> = cases
+            .iter()
+            .enumerate()
+            .map(|(i, (volume, _))| {
+                model_track(
+                    &format!("a{i}"),
+                    model::TrackType::Audio,
+                    false,
+                    false,
+                    Some(model_rack(*volume, None)),
+                )
+            })
+            .collect();
+        // A rack with volume present but pan absent reads centre pan.
+        let bindings = mixer_bindings_from_tracks(&tracks);
+        for (binding, (_, expected_db)) in bindings.iter().zip(cases.iter()) {
+            approx(binding.state.gain_db, *expected_db);
+            assert_eq!(binding.state.pan, 0.0);
+        }
+        // Rack present, volume absent -> unity (same as no rack).
+        let tracks = [model_track(
+            "a",
+            model::TrackType::Audio,
+            false,
+            false,
+            Some(model_rack(None, Some(0.5))),
+        )];
+        let bindings = mixer_bindings_from_tracks(&tracks);
+        assert_eq!(bindings[0].state, track_with_pan(0.0, false, false, 0.5));
+    }
+
+    #[test]
+    fn mixer_from_tracks_empty_and_no_audio() {
+        assert!(mixer_bindings_from_tracks(&[]).is_empty());
+        assert_eq!(mixer_state_from_tracks(&[]), MixerState::default());
+        let tracks = [
+            model_track("v", model::TrackType::Video, true, true, None),
+            model_track("i", model::TrackType::Image, false, false, None),
+        ];
+        assert!(mixer_bindings_from_tracks(&tracks).is_empty());
+        assert!(mixer_state_from_tracks(&tracks).tracks.is_empty());
+        let (_, bindings) = mixer_state_and_bindings_from_tracks(&tracks);
+        assert!(bindings.is_empty());
+    }
+
+    #[test]
+    fn apply_mixer_to_tracks_writes_only_bound_audio_tracks() {
+        // Rack for the third track carries an effect + unknown extra
+        // that write-back must preserve; solo_safe/locked likewise.
+        let mut racked = model_track(
+            "a2",
+            model::TrackType::Audio,
+            false,
+            false,
+            Some(model::AudioRack {
+                effects: vec![model::AudioRackEffect {
+                    id: "fx-eq".to_string(),
+                    effect_type: "eq".to_string(),
+                    params: BTreeMap::new(),
+                    bypassed: false,
+                    automation: None,
+                    extra: BTreeMap::new(),
+                }],
+                volume: Some(0.9),
+                pan: Some(0.1),
+                extra: BTreeMap::from([("vendor".to_string(), serde_json::json!("keep"))]),
+            }),
+        );
+        racked.solo_safe = Some(true);
+        racked.locked = true;
+
+        let mut tracks = vec![
+            model_track(
+                "v0",
+                model::TrackType::Video,
+                false,
+                false,
+                Some(model_rack(Some(0.9), Some(0.3))),
+            ),
+            model_track("a1", model::TrackType::Audio, false, false, None),
+            racked,
+            model_track("t3", model::TrackType::Text, true, false, None),
+        ];
+        let untouched_video = tracks[0].clone();
+        let untouched_text = tracks[3].clone();
+
+        let bindings = vec![
+            // Binding at a video track: must be ignored entirely.
+            TrackMixerBinding::new(0, track_with_pan(-6.0, true, true, -1.0)),
+            TrackMixerBinding {
+                track_index: 1,
+                state: track_with_pan(-6.020_6, true, false, 0.5),
+            },
+            // Raw dirty state: write-back sanitizes a copy.
+            TrackMixerBinding {
+                track_index: 2,
+                state: track_with_pan(999.0, false, true, 999.0),
+            },
+            // Out of bounds: skipped without panicking.
+            TrackMixerBinding::new(99, TrackMixerState::default()),
+        ];
+        apply_mixer_to_tracks(&bindings, &mut tracks);
+
+        assert_eq!(tracks[0], untouched_video, "video track untouched");
+        assert_eq!(tracks[3], untouched_text, "text track untouched");
+
+        let created = &tracks[1];
+        assert!(created.muted && !created.solo);
+        approx(rack_volume(created).expect("rack created") as f32, 0.5);
+        assert_eq!(rack_pan(created), Some(0.5));
+        assert!(
+            created.audio_rack.as_ref().expect("rack").effects.is_empty(),
+            "created rack has no effects"
+        );
+
+        let preserved = &tracks[2];
+        assert!(!preserved.muted && preserved.solo);
+        let rack = preserved.audio_rack.as_ref().expect("rack preserved");
+        approx(rack.volume.expect("volume") as f32, 3.981_071_7);
+        assert_eq!(rack.pan, Some(1.0), "dirty pan clamped on write-back");
+        assert_eq!(rack.effects.len(), 1, "rack effects preserved");
+        assert_eq!(rack.effects[0].effect_type, "eq");
+        assert_eq!(
+            rack.extra.get("vendor"),
+            Some(&serde_json::json!("keep")),
+            "rack extra preserved"
+        );
+        assert_eq!(preserved.solo_safe, Some(true), "solo_safe untouched");
+        assert!(preserved.locked, "unrelated track fields untouched");
+    }
+
+    #[test]
+    fn apply_mixer_state_to_tracks_uses_state_rows_and_binding_indices() {
+        let mut tracks = vec![
+            model_track(
+                "a0",
+                model::TrackType::Audio,
+                false,
+                false,
+                Some(model_rack(Some(1.0), Some(-0.5))),
+            ),
+            model_track("v1", model::TrackType::Video, false, false, None),
+            model_track("a2", model::TrackType::Audio, true, false, None),
+        ];
+        let (mut mixer, bindings) = mixer_state_and_bindings_from_tracks(&tracks);
+        assert_eq!(bindings.len(), 2);
+        // Edit only the MixerState (second audio row = project idx 2);
+        // the bindings' own states stay stale on purpose.
+        mixer.tracks[1] = track_with_pan(-12.041_2, false, true, -0.75);
+        mixer.master_gain_db = 6.0; // must not leak into any track
+        apply_mixer_state_to_tracks(&mixer, &bindings, &mut tracks);
+
+        // Untouched audio row round-trips its values.
+        assert!(!tracks[0].muted && !tracks[0].solo);
+        assert_eq!(rack_volume(&tracks[0]), Some(1.0));
+        assert_eq!(rack_pan(&tracks[0]), Some(-0.5));
+
+        let edited = &tracks[2];
+        assert!(!edited.muted && edited.solo);
+        approx(rack_volume(edited).expect("volume") as f32, 0.25);
+        assert_eq!(rack_pan(edited), Some(-0.75));
+
+        // Zips to the shorter list: a truncated state writes only
+        // the rows present.
+        let mut tracks = vec![
+            model_track("a0", model::TrackType::Audio, false, false, None),
+            model_track("a1", model::TrackType::Audio, false, false, None),
+        ];
+        let (mut mixer, bindings) = mixer_state_and_bindings_from_tracks(&tracks);
+        mixer.tracks.truncate(1);
+        mixer.tracks[0].muted = true;
+        apply_mixer_state_to_tracks(&mixer, &bindings, &mut tracks);
+        assert!(tracks[0].muted);
+        assert!(!tracks[1].muted, "no state row -> no write");
+    }
+
+    #[test]
+    fn mixer_bridge_round_trips_audio_tracks() {
+        let tracks = vec![
+            model_track("v0", model::TrackType::Video, false, false, None),
+            model_track(
+                "a1",
+                model::TrackType::Audio,
+                true,
+                true,
+                Some(model_rack(Some(0.25), Some(-0.75))),
+            ),
+            model_track(
+                "a2",
+                model::TrackType::Audio,
+                false,
+                false,
+                Some(model_rack(Some(0.0), Some(0.0))),
+            ),
+        ];
+        let mut round_tripped = tracks.clone();
+        let first = mixer_bindings_from_tracks(&tracks);
+        apply_mixer_to_tracks(&first, &mut round_tripped);
+        let second = mixer_bindings_from_tracks(&round_tripped);
+
+        assert_eq!(second.len(), first.len());
+        for (before, after) in first.iter().zip(second.iter()) {
+            assert_eq!(before.track_index, after.track_index);
+            approx(after.state.gain_db, before.state.gain_db);
+            assert_eq!(after.state.muted, before.state.muted);
+            assert_eq!(after.state.soloed, before.state.soloed);
+            assert_eq!(after.state.pan, before.state.pan);
+        }
+        // The silent track stays at the finite floor, not unity.
+        assert_eq!(second[1].state.gain_db, MIN_GAIN_DB);
+        assert_eq!(rack_volume(&round_tripped[2]), Some(0.0));
+        // Non-audio track is byte-for-byte the same model value.
+        assert_eq!(round_tripped[0], tracks[0]);
     }
 }

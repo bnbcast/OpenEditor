@@ -39,8 +39,9 @@
 //! 3.0s caption default is distinct from the text-clip/title default of
 //! 5.0s (`crate::text_clip::DEFAULT_DURATION_SEC` in `text_clip.rs`).
 //!
-//! Pure export builders ([`build_srt`] / [`build_vtt`]) render a cue slice
-//! as SRT (`HH:MM:SS,mmm`) / WebVTT (`HH:MM:SS.mmm`) documents; saving
+//! Pure export builders ([`build_srt`] / [`build_vtt`] / [`build_ass`])
+//! render a cue slice as SRT (`HH:MM:SS,mmm`), WebVTT (`HH:MM:SS.mmm`), or
+//! SubStation Alpha (`H:MM:SS.cc`, see [`ass_timecode`]) documents; saving
 //! the returned string to a file is the caller's job.
 
 use std::cmp::Ordering;
@@ -345,7 +346,7 @@ pub fn delete_cue(
 }
 
 // ---------------------------------------------------------------------------
-// Export: pure SRT / WebVTT string builders
+// Export: pure SRT / WebVTT / ASS string builders
 // ---------------------------------------------------------------------------
 
 /// Split `sec` into `(hours, minutes, seconds, milliseconds)` from the total
@@ -490,6 +491,166 @@ pub fn build_vtt(cues: &[CaptionCueView]) -> String {
     } else {
         format!("WEBVTT\n\n{}\n", blocks.join("\n\n"))
     }
+}
+
+/// ASS `PlayResX`: the horizontal resolution all style coordinates
+/// (font size, outline width, margins) are authored against. Fixed at
+/// **1920** so the exported style is resolution-independent — players
+/// scale `PlayResX`/`PlayResY` to the actual video size.
+pub const ASS_PLAY_RES_X: u32 = 1920;
+
+/// ASS `PlayResY`: the vertical resolution all style coordinates are
+/// authored against. Fixed at **1080** (see [`ASS_PLAY_RES_X`]); paired
+/// with it, [`ASS_FONT_SIZE`] (48) is ~4.4% of the frame height at the
+/// authored resolution and scales proportionally in the player.
+pub const ASS_PLAY_RES_Y: u32 = 1080;
+
+/// Font size in the default ASS style: fixed **48** at
+/// [`ASS_PLAY_RES_X`]×[`ASS_PLAY_RES_Y`], for the scaling reason above.
+pub const ASS_FONT_SIZE: u32 = 48;
+
+/// Name of the single default style [`build_ass`] emits and references
+/// from every `Dialogue:` line.
+pub const ASS_DEFAULT_STYLE_NAME: &str = "Default";
+
+/// `Outline` (border width, in PlayRes units) of the default ASS style.
+pub const ASS_OUTLINE_WIDTH: u32 = 2;
+
+/// `Alignment` of the default ASS style, in the numpad layout:
+/// **2 = bottom-center**.
+pub const ASS_ALIGNMENT: u32 = 2;
+
+/// ASS timestamp `H:MM:SS.cc` for `sec` (hours unpadded and allowed to
+/// exceed 99, minutes/seconds/centiseconds zero-padded: ASS has
+/// centisecond resolution, unlike the millisecond SRT/VTT formats).
+/// Rounded to the nearest centisecond so carries land in the next unit
+/// (59.999 -> `0:01:00.00`). Non-finite/negative input sanitizes to
+/// zero (`0:00:00.00`), via `sanitize_sec`. Pure.
+pub fn ass_timecode(sec: f64) -> String {
+    let total_cs = (sanitize_sec(sec) * 100.0).round() as u64;
+    let (h, m, s, cs) = (
+        total_cs / 360_000,
+        (total_cs / 6_000) % 60,
+        (total_cs / 100) % 60,
+        total_cs % 100,
+    );
+    format!("{h}:{m:02}:{s:02}.{cs:02}")
+}
+
+/// ASS Dialogue text escaping. Pure.
+///
+/// * `{`/`}` become `(`/`)`: in ASS a `{...}` run in cue text is an
+///   override block (positioning/styling commands), and ASS has no
+///   standard backslash escape for braces. Parentheses keep the
+///   characters readable while making override injection impossible.
+/// * Newlines become the ASS hard line-break `\N` (`\r\n`, `\n`, and a
+///   lone `\r` all count). Unlike SRT/VTT (where a blank line would end
+///   the cue block, hence `collapse_blank_lines`), a Dialogue is a
+///   single physical line, so interior blank lines are preserved as
+///   empty `\N` segments; only leading/trailing blank lines are dropped.
+fn escape_ass_text(text: &str) -> String {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<&str> = normalized.lines().collect();
+    let mut start = 0;
+    while start < lines.len() && lines[start].trim().is_empty() {
+        start += 1;
+    }
+    let mut end = lines.len();
+    while end > start && lines[end - 1].trim().is_empty() {
+        end -= 1;
+    }
+    lines[start..end]
+        .iter()
+        .map(|line| line.replace('{', "(").replace('}', ")"))
+        .collect::<Vec<_>>()
+        .join(r"\N")
+}
+
+/// Speaker prefix for ASS cue text: trim padding, replace CR/LF with a
+/// space each (the same single-line rule as the SRT builder, so a
+/// newline in the name cannot break the one-line Dialogue), and apply
+/// the same brace neutralization as `escape_ass_text`, since the
+/// prefix lands in the Dialogue `Text` field. Pure.
+fn sanitize_ass_speaker(speaker: &str) -> String {
+    speaker
+        .trim()
+        .replace(['\r', '\n'], " ")
+        .replace('{', "(")
+        .replace('}', ")")
+}
+
+/// Build a SubStation Alpha (ASS) document from `cues`, with valid
+/// `[Script Info]` / `[V4+ Styles]` / `[Events]` sections:
+///
+/// * `[Script Info]`: `Title: Captions`, `ScriptType: v4.00+`, and
+///   `PlayResX`/`PlayResY` from [`ASS_PLAY_RES_X`]/[`ASS_PLAY_RES_Y`]
+///   (1920x1080 — coordinates are authored at that resolution and
+///   players scale them to the video).
+/// * `[V4+ Styles]`: a single `Default` style — Arial at fixed
+///   [`ASS_FONT_SIZE`] (48), primary colour `&H00FFFFFF` (opaque
+///   white, in ASS `&HAABBGGRR` order), black outline/back colours,
+///   [`ASS_OUTLINE_WIDTH`] (2), [`ASS_ALIGNMENT`] (2, bottom-center),
+///   10-unit margins. There is deliberately no font-size parameter:
+///   at the fixed PlayRes the size scales with the video in the player.
+/// * `[Events]`: one `Dialogue:` line per selectable cue,
+///   `Dialogue: 0,<start>,<end>,Default,,0,0,0,,<text>`, timestamps via
+///   [`ass_timecode`]. The speaker goes in the `Text` field as a
+///   `Speaker: ` prefix (sanitized via `sanitize_ass_speaker`) rather
+///   than the `Name` field, mirroring SRT; the `Name` field is left
+///   empty. Commas need no escaping anywhere in the body: `Text` is
+///   the tenth Dialogue field, so everything after the ninth comma is
+///   text. Newlines become `\N` and braces are parenthesized — see
+///   `escape_ass_text`.
+///
+/// Cue selection and ordering mirror [`build_srt`] exactly (both go
+/// through `exportable_cues`): blank-text cues and cues whose
+/// sanitized end is not strictly after their sanitized start are
+/// skipped, and the rest are sorted by start, then end. With no
+/// selectable cues the result is the bare document (headers and an
+/// empty `[Events]` section) with a trailing newline. Pure; writes no
+/// files (the caller saves the returned UTF-8 string, e.g. as `.ass`).
+pub fn build_ass(cues: &[CaptionCueView]) -> String {
+    let mut out = String::new();
+    out.push_str("[Script Info]\n");
+    out.push_str("Title: Captions\n");
+    out.push_str("ScriptType: v4.00+\n");
+    out.push_str(&format!("PlayResX: {ASS_PLAY_RES_X}\n"));
+    out.push_str(&format!("PlayResY: {ASS_PLAY_RES_Y}\n"));
+    out.push_str("\n[V4+ Styles]\n");
+    out.push_str(
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, \
+         OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, \
+         ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, \
+         Alignment, MarginL, MarginR, MarginV, Encoding\n",
+    );
+    // Style fields, in Format order: Default, Arial, 48, opaque white
+    // primary (&HAABBGGRR), yellow secondary, black outline/back,
+    // no bold/italic/underline/strikeout, 100% scale, no spacing/angle,
+    // border style 1 (outline + shadow), outline/shadow/alignment from
+    // the constants above, 10-unit margins, encoding 1.
+    out.push_str(&format!(
+        "Style: {ASS_DEFAULT_STYLE_NAME},Arial,{ASS_FONT_SIZE},&H00FFFFFF,&H0000FFFF,\
+         &H00000000,&H00000000,0,0,0,0,100,100,0,0,1,{ASS_OUTLINE_WIDTH},0,{ASS_ALIGNMENT},10,10,10,1\n",
+    ));
+    out.push_str("\n[Events]\n");
+    out.push_str(
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+    );
+    for cue in exportable_cues(cues) {
+        let body = escape_ass_text(&cue.text);
+        let body = match &cue.speaker {
+            Some(speaker) if !speaker.trim().is_empty() => {
+                format!("{}: {body}", sanitize_ass_speaker(speaker))
+            }
+            _ => body,
+        };
+        out.push_str(&format!(
+            "Dialogue: 0,{},{},{ASS_DEFAULT_STYLE_NAME},,0,0,0,,{body}\n",
+            ass_timecode(cue.start_sec),
+            ass_timecode(cue.end_sec),
+        ));
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -672,7 +833,9 @@ impl CaptionsPanelState {
 /// Render the captions panel: style-preset row, draft + "Add caption at
 /// playhead" row, the cue list (timecode range + speaker + text; clicking
 /// a row selects it), and — for the selected cue — a multiline text edit
-/// field plus "Delete cue".
+/// field plus "Delete cue". A final export row copies the current cue
+/// list as SRT, WebVTT, or ASS ("Copy SRT" / "Copy VTT" / "Copy ASS")
+/// to the clipboard via `ui.ctx().copy_text`.
 ///
 /// `playhead_sec` is the current transport playhead, used only by the add
 /// button. Returns `Some(start_sec)` when a cue row was clicked this
@@ -750,6 +913,22 @@ pub fn render_captions_panel(
             ui.label("Select a caption to edit");
         }
     }
+
+    // Copy-to-clipboard export row (SRT/VTT/ASS): each button copies the
+    // corresponding pure builder's output for the current cue list via
+    // the egui context. Saving to a file remains the caller's job.
+    ui.horizontal(|ui| {
+        ui.label("Export:");
+        if ui.button("Copy SRT").clicked() {
+            ui.ctx().copy_text(build_srt(&state.cues));
+        }
+        if ui.button("Copy VTT").clicked() {
+            ui.ctx().copy_text(build_vtt(&state.cues));
+        }
+        if ui.button("Copy ASS").clicked() {
+            ui.ctx().copy_text(build_ass(&state.cues));
+        }
+    });
 
     seek_target
 }
@@ -1194,5 +1373,190 @@ mod tests {
         ];
         assert_eq!(build_srt(&cues), "");
         assert_eq!(build_vtt(&cues), "WEBVTT\n\n");
+    }
+
+    // -- ASS export -----------------------------------------------------------
+
+    #[test]
+    fn ass_timecode_table_rounds_to_centiseconds_and_sanitizes() {
+        assert_eq!(ass_timecode(0.0), "0:00:00.00");
+        assert_eq!(ass_timecode(0.004), "0:00:00.00");
+        assert_eq!(ass_timecode(0.006), "0:00:00.01");
+        assert_eq!(ass_timecode(1.5), "0:00:01.50");
+        assert_eq!(ass_timecode(65.25), "0:01:05.25");
+        // Rounding to the nearest centisecond carries into the next unit.
+        assert_eq!(ass_timecode(59.994), "0:00:59.99");
+        assert_eq!(ass_timecode(59.999), "0:01:00.00");
+        assert_eq!(ass_timecode(3599.999), "1:00:00.00");
+        // Hours are unpadded and may exceed 9 / 99.
+        assert_eq!(ass_timecode(3600.0), "1:00:00.00");
+        assert_eq!(ass_timecode(3661.25), "1:01:01.25");
+        assert_eq!(ass_timecode(7325.5), "2:02:05.50");
+        assert_eq!(ass_timecode(36000.0), "10:00:00.00");
+        // Bad inputs sanitize to zero.
+        assert_eq!(ass_timecode(-1.0), "0:00:00.00");
+        assert_eq!(ass_timecode(f64::NAN), "0:00:00.00");
+        assert_eq!(ass_timecode(f64::INFINITY), "0:00:00.00");
+        assert_eq!(ass_timecode(f64::NEG_INFINITY), "0:00:00.00");
+    }
+
+    #[test]
+    fn build_ass_empty_document_has_all_sections_and_no_dialogue() {
+        let doc = build_ass(&[]);
+        for needle in [
+            "[Script Info]",
+            "Title: Captions",
+            "ScriptType: v4.00+",
+            "PlayResX: 1920",
+            "PlayResY: 1080",
+            "[V4+ Styles]",
+            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, \
+             OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, \
+             ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, \
+             Alignment, MarginL, MarginR, MarginV, Encoding",
+            "[Events]",
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+        ] {
+            assert!(doc.contains(needle), "missing {needle:?} in {doc:?}");
+        }
+        assert_eq!(doc.matches("Dialogue:").count(), 0, "{doc:?}");
+        assert!(doc.ends_with('\n'), "{doc:?}");
+        // Constants and the rendered header agree.
+        assert_eq!(ASS_PLAY_RES_X, 1920);
+        assert_eq!(ASS_PLAY_RES_Y, 1080);
+        assert_eq!(ASS_FONT_SIZE, 48);
+        assert_eq!(ASS_OUTLINE_WIDTH, 2);
+        assert_eq!(ASS_ALIGNMENT, 2);
+    }
+
+    #[test]
+    fn build_ass_default_style_line_fields() {
+        let doc = build_ass(&[]);
+        let style = doc
+            .lines()
+            .find(|line| line.starts_with("Style: "))
+            .expect("one default Style line");
+        assert_eq!(
+            style,
+            "Style: Default,Arial,48,&H00FFFFFF,&H0000FFFF,&H00000000,&H00000000,\
+             0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1"
+        );
+        let fields: Vec<&str> = style.trim_start_matches("Style: ").split(',').collect();
+        assert_eq!(fields.len(), 23, "V4+ Style field count: {fields:?}");
+        assert_eq!(fields[1], "Arial", "font name");
+        assert_eq!(fields[2], "48", "font size at 1920x1080 PlayRes");
+        assert_eq!(fields[3], "&H00FFFFFF", "primary colour (opaque white)");
+        assert_eq!(fields[16], "2", "outline width");
+        assert_eq!(fields[18], "2", "alignment (bottom-center)");
+    }
+
+    #[test]
+    fn build_ass_golden_single_cue_document() {
+        let expected = [
+            "[Script Info]",
+            "Title: Captions",
+            "ScriptType: v4.00+",
+            "PlayResX: 1920",
+            "PlayResY: 1080",
+            "",
+            "[V4+ Styles]",
+            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, \
+             OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, \
+             ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, \
+             Alignment, MarginL, MarginR, MarginV, Encoding",
+            "Style: Default,Arial,48,&H00FFFFFF,&H0000FFFF,&H00000000,&H00000000,\
+             0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1",
+            "",
+            "[Events]",
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+            "Dialogue: 0,0:00:00.00,0:00:01.50,Default,,0,0,0,,Hello",
+        ]
+        .join("\n")
+            + "\n";
+        assert_eq!(build_ass(&[cue(0.0, 1.5, "Hello")]), expected);
+    }
+
+    #[test]
+    fn build_ass_sorts_prefixes_speaker_and_converts_newlines() {
+        let cues = vec![
+            CaptionCueView::new(
+                2.0,
+                4.0,
+                "Second, with\ntwo lines",
+                Some("Ada\nLovelace".to_string()),
+            ),
+            cue(0.5, 1.5, "First"),
+        ];
+        let doc = build_ass(&cues);
+        let dialogues: Vec<&str> = doc
+            .lines()
+            .filter(|line| line.starts_with("Dialogue:"))
+            .collect();
+        assert_eq!(dialogues.len(), 2, "{doc:?}");
+        // Sorted by start (mirroring build_srt), centisecond timestamps,
+        // speaker single-line prefix, comma preserved in the Text field
+        // (it is the tenth field), newline converted to \N.
+        assert_eq!(
+            dialogues[0],
+            "Dialogue: 0,0:00:00.50,0:00:01.50,Default,,0,0,0,,First"
+        );
+        assert_eq!(
+            dialogues[1],
+            "Dialogue: 0,0:00:02.00,0:00:04.00,Default,,0,0,0,,Ada Lovelace: Second, with\\Ntwo lines"
+        );
+        assert!(!doc.contains("Ada\nLovelace"), "{doc:?}");
+    }
+
+    #[test]
+    fn build_ass_neutralizes_braces_in_text_and_speaker() {
+        let cues = vec![CaptionCueView::new(
+            0.0,
+            2.0,
+            "{\\pos(1920,1080)}Boom {now}",
+            Some("  {Ada} Lovelace  ".to_string()),
+        )];
+        let doc = build_ass(&cues);
+        // Braces would open ASS override blocks: both are parenthesized,
+        // in the speaker prefix and in the body alike.
+        assert!(
+            doc.contains("(Ada) Lovelace: (\\pos(1920,1080))Boom (now)"),
+            "{doc:?}"
+        );
+        assert!(!doc.contains('{'), "{doc:?}");
+        assert!(!doc.contains('}'), "{doc:?}");
+    }
+
+    #[test]
+    fn build_ass_preserves_interior_blank_lines_but_trims_the_edges() {
+        let doc = build_ass(&[cue(0.0, 2.0, "\n\na\r\n\r\nb\r\n")]);
+        assert!(doc.contains("a\\N\\Nb"), "{doc:?}");
+        let dialogues: Vec<&str> = doc
+            .lines()
+            .filter(|line| line.starts_with("Dialogue:"))
+            .collect();
+        assert_eq!(dialogues.len(), 1, "still a single physical line: {doc:?}");
+        assert!(dialogues[0].ends_with(",,a\\N\\Nb"), "{:?}", dialogues[0]);
+    }
+
+    #[test]
+    fn build_ass_skips_invalid_and_blank_cues_like_srt() {
+        let cues = vec![
+            cue(0.0, 1.0, "kept"),
+            cue(1.0, 1.0, "zero-length"),
+            cue(3.0, 2.0, "backwards"),
+            cue(4.0, 5.0, "   "),
+            cue(5.0, 6.0, "also kept"),
+        ];
+        let doc = build_ass(&cues);
+        assert_eq!(doc.matches("Dialogue:").count(), 2, "{doc:?}");
+        assert!(doc.contains("kept"), "{doc:?}");
+        assert!(doc.contains("also kept"), "{doc:?}");
+        assert!(!doc.contains("zero-length"), "{doc:?}");
+        assert!(!doc.contains("backwards"), "{doc:?}");
+
+        // Nothing selectable: bare document, zero Dialogue lines.
+        let doc = build_ass(&cues[1..4]);
+        assert!(doc.contains("[Events]"), "{doc:?}");
+        assert_eq!(doc.matches("Dialogue:").count(), 0, "{doc:?}");
     }
 }

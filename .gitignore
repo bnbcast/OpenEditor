@@ -116,7 +116,10 @@ apps/web/playwright-report/
 
 # VST3 host helper (built from native/vst3host by scripts/build-vst3host.mjs); the MIT-licensed SDK is fetched at build time
 apps/desktop/resources/vst3host/
+apps/desktop-tauri/src-tauri/resources/vst3host/
 apps/desktop/.cache/
+# Desktop-Tauri bundled Blender sidecars (large; fetched out-of-band under src-tauri/resources/rigging/blender/, never committed)
+apps/desktop-tauri/src-tauri/resources/rigging/blender/
 
 # Env files (keep the tracked example)
 .env.*

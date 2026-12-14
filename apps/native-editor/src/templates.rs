@@ -49,14 +49,35 @@
 //! }
 //! ```
 //!
-//! Applying a template is currently a pure stub (see [`apply_template`]):
-//! it consumes a base [`model::ProjectFile`], sets the project settings
-//! width/height from the template's aspect (the web template `settings`
-//! dimensions, via the welcome-screen `NewProjectSpec` presets), sets the
-//! timeline duration from the template, and replaces the clips on the
-//! first video track with `placeholder_count` placeholder clips (each
-//! labelled from the template description, backed by a placeholder media
-//! item). Everything else in the base file is preserved.
+//! Applying a template (see [`apply_template`]) consumes a base
+//! [`model::ProjectFile`], sets the project settings width/height from
+//! the template's aspect (the web template `settings` dimensions, via
+//! the welcome-screen `NewProjectSpec` presets), and sets the timeline
+//! duration from the template. Content instantiation then splits by
+//! slot kind, mirroring the web builtins' `placeholders` / timeline
+//! text clips in `template-engine.ts`:
+//!
+//! * **Media slots** stay placeholders: the first video track's clips
+//!   are replaced with one placeholder clip (plus a placeholder media
+//!   item) per media slot, tiling the timeline back to back. The media
+//!   slot count is `placeholder_count - text_slots.len()` (for the
+//!   builtins that is the slideshow's five photos, and zero for the
+//!   all-text templates).
+//! * **Copy slots** become real typed [`model::TextClip`] entries in
+//!   `project.text_clips`, carrying the web placeholder `defaultValue`
+//!   copy at the web clip's authored start time, duration and
+//!   transform position (see [`TemplateTextSlot`]).
+//!
+//! Everything else in the base file is preserved. Still *not*
+//! instantiated: the web timeline's separate per-slot text tracks and
+//! legacy timeline text clips, placeholder media *content* (media
+//! slots remain empty placeholders for the app shell to fill),
+//! effects / transitions / animations (the web `materializeTemplateText`
+//! default fade animation is not set), and any web `projectContent`
+//! (saved styles, shapes/SVGs, ...). The spec's gradient colours are
+//! `TemplateThumb` thumbnail stops only — web template `settings`
+//! carry no colour palette, and [`model::ProjectSettings`] has no
+//! background field to apply one to — so no background colour is set.
 
 use std::collections::BTreeMap;
 
@@ -147,9 +168,65 @@ pub fn gallery_category_for_source(source_category: &str) -> TemplateCategory {
 // Built-in template data
 // ---------------------------------------------------------------------------
 
+/// One text/copy slot of a template, mirroring one `type: "text"`
+/// entry of a web builtin's `placeholders` in `template-engine.ts`
+/// together with the timeline clip that carries it there: the
+/// placeholder default copy, and that clip's authored `startTime`,
+/// `duration` and transform `position` in the web template timeline.
+///
+/// The `f64` fields are seconds / normalised frame fractions. Equality
+/// and hashing compare their bit patterns, so the struct can stay
+/// `Eq` + `Hash` (`NaN` slots would compare equal to themselves; the
+/// built-in slots are all finite).
+#[derive(Debug, Clone, Copy)]
+pub struct TemplateTextSlot {
+    /// Web placeholder id, e.g. `"channel-name"`, `"hook-text"`.
+    pub placeholder_id: &'static str,
+    /// Web placeholder label, e.g. `"Channel Name"`.
+    pub label: &'static str,
+    /// Web placeholder `defaultValue`: the copy the built-in starts
+    /// with, e.g. `"Your Channel"`.
+    pub default_text: &'static str,
+    /// Web timeline clip `startTime`, in seconds.
+    pub start_time: f64,
+    /// Web timeline clip `duration`, in seconds.
+    pub duration: f64,
+    /// Web timeline clip transform position (normalised frame
+    /// fractions, centre-origin `0.5, 0.5`).
+    pub position: model::Point,
+}
+
+impl PartialEq for TemplateTextSlot {
+    fn eq(&self, other: &Self) -> bool {
+        self.placeholder_id == other.placeholder_id
+            && self.label == other.label
+            && self.default_text == other.default_text
+            && self.start_time.to_bits() == other.start_time.to_bits()
+            && self.duration.to_bits() == other.duration.to_bits()
+            && self.position.x.to_bits() == other.position.x.to_bits()
+            && self.position.y.to_bits() == other.position.y.to_bits()
+    }
+}
+
+impl Eq for TemplateTextSlot {}
+
+impl std::hash::Hash for TemplateTextSlot {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        use std::hash::Hash as _;
+        self.placeholder_id.hash(state);
+        self.label.hash(state);
+        self.default_text.hash(state);
+        self.start_time.to_bits().hash(state);
+        self.duration.to_bits().hash(state);
+        self.position.x.to_bits().hash(state);
+        self.position.y.to_bits().hash(state);
+    }
+}
+
 /// One built-in template: the gallery-relevant slice of a web
 /// `BUILTIN_TEMPLATES` entry (identity, duration, editable-placeholder
-/// count, tags) plus the `TemplateThumb` fallback gradient stops.
+/// count, tags) plus the `TemplateThumb` fallback gradient stops and
+/// the web entry's text/copy slots ([`TemplateTextSlot`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TemplateSpec {
     /// Web template id, e.g. `"builtin-youtube-intro"`.
@@ -165,8 +242,16 @@ pub struct TemplateSpec {
     pub source_category: &'static str,
     /// Timeline duration in seconds (`timeline.duration` on the web).
     pub duration_secs: u32,
-    /// Number of placeholders — the web card's "{count} editable" badge.
+    /// Number of placeholders — the web card's "{count} editable" badge:
+    /// media slots plus [`Self::text_slots`]. For the nine built-ins
+    /// `text_slots.len() <= placeholder_count`, and the difference is
+    /// the media-slot count (see [`Self::media_placeholder_count`]).
     pub placeholder_count: usize,
+    /// Text/copy slots of this template, in web timeline order (see
+    /// [`TemplateTextSlot`]). Empty for a spec with no copy slots;
+    /// such specs instantiate placeholders only. [`apply_template`]
+    /// turns each non-blank slot into a real [`model::TextClip`].
+    pub text_slots: &'static [TemplateTextSlot],
     /// Web tags (the card shows the first two, plus a `+n` overflow).
     pub tags: &'static [&'static str],
     /// Gradient start colour `[r, g, b]` (top-left), from the web
@@ -189,6 +274,15 @@ impl TemplateSpec {
     /// even for a count of 1).
     pub fn editable_label(&self) -> String {
         format!("{} editable", self.placeholder_count)
+    }
+
+    /// Number of media (non-copy) placeholder slots:
+    /// `placeholder_count - text_slots.len()`, saturating at 0 for a
+    /// custom spec whose copy slots outnumber its editable count.
+    /// [`apply_template`] creates one placeholder media clip per
+    /// media slot; the nine built-ins have 5 (slideshow photos) or 0.
+    pub fn media_placeholder_count(&self) -> usize {
+        self.placeholder_count.saturating_sub(self.text_slots.len())
     }
 
     /// Category badge label, e.g. `"TikTok"`.
@@ -280,6 +374,15 @@ pub const BUILTIN_TEMPLATES: &[TemplateSpec] = &[
         source_category: "youtube",
         duration_secs: 10,
         placeholder_count: 1,
+        // Web: clip-channel-name on track-text-1, 1s + 8s, centred.
+        text_slots: &[TemplateTextSlot {
+            placeholder_id: "channel-name",
+            label: "Channel Name",
+            default_text: "Your Channel",
+            start_time: 1.0,
+            duration: 8.0,
+            position: model::Point { x: 0.5, y: 0.5 },
+        }],
         tags: &["youtube", "intro", "animated"],
         // hsl(8 68% 44%) -> hsl(113 72% 30%)
         from_color: [188, 56, 36],
@@ -294,6 +397,15 @@ pub const BUILTIN_TEMPLATES: &[TemplateSpec] = &[
         source_category: "tiktok",
         duration_secs: 15,
         placeholder_count: 1,
+        // Web: clip-cta on track-text-1, 10s + 5s, lower third.
+        text_slots: &[TemplateTextSlot {
+            placeholder_id: "cta-text",
+            label: "Call to Action",
+            default_text: "Swipe Up!",
+            start_time: 10.0,
+            duration: 5.0,
+            position: model::Point { x: 0.5, y: 0.85 },
+        }],
         tags: &["tiktok", "vertical", "promo"],
         // hsl(173 68% 44%) -> hsl(233 72% 30%)
         from_color: [36, 188, 171],
@@ -308,6 +420,25 @@ pub const BUILTIN_TEMPLATES: &[TemplateSpec] = &[
         source_category: "lower-third",
         duration_secs: 5,
         placeholder_count: 2,
+        // Web: clip-name 0.5s + 4s and clip-title 0.7s + 3.8s, lower left.
+        text_slots: &[
+            TemplateTextSlot {
+                placeholder_id: "name",
+                label: "Name",
+                default_text: "John Smith",
+                start_time: 0.5,
+                duration: 4.0,
+                position: model::Point { x: 0.15, y: 0.82 },
+            },
+            TemplateTextSlot {
+                placeholder_id: "title",
+                label: "Title/Position",
+                default_text: "CEO, Company Inc.",
+                start_time: 0.7,
+                duration: 3.8,
+                position: model::Point { x: 0.15, y: 0.88 },
+            },
+        ],
         tags: &["lower-third", "name", "title", "interview"],
         // hsl(227 68% 44%) -> hsl(286 72% 30%)
         from_color: [36, 69, 188],
@@ -322,6 +453,16 @@ pub const BUILTIN_TEMPLATES: &[TemplateSpec] = &[
         source_category: "slideshow",
         duration_secs: 30,
         placeholder_count: 6,
+        // Web: clip-caption on track-text-caption, 2s + 26s, bottom.
+        // The other five placeholders are the media image slots.
+        text_slots: &[TemplateTextSlot {
+            placeholder_id: "caption",
+            label: "Caption",
+            default_text: "My Photo Album",
+            start_time: 2.0,
+            duration: 26.0,
+            position: model::Point { x: 0.5, y: 0.9 },
+        }],
         tags: &["slideshow", "photos", "memories"],
         // hsl(24 68% 44%) -> hsl(133 72% 30%)
         from_color: [188, 97, 36],
@@ -336,6 +477,25 @@ pub const BUILTIN_TEMPLATES: &[TemplateSpec] = &[
         source_category: "instagram",
         duration_secs: 30,
         placeholder_count: 2,
+        // Web: clip-hook 0.5s + 4s (top) and clip-cta-reel 25s + 5s.
+        text_slots: &[
+            TemplateTextSlot {
+                placeholder_id: "hook-text",
+                label: "Hook Text",
+                default_text: "Wait for it...",
+                start_time: 0.5,
+                duration: 4.0,
+                position: model::Point { x: 0.5, y: 0.15 },
+            },
+            TemplateTextSlot {
+                placeholder_id: "cta-text",
+                label: "Call to Action",
+                default_text: "Follow for more!",
+                start_time: 25.0,
+                duration: 5.0,
+                position: model::Point { x: 0.5, y: 0.85 },
+            },
+        ],
         tags: &["instagram", "reel", "vertical", "hook"],
         // hsl(280 68% 44%) -> hsl(24 72% 30%)
         from_color: [138, 36, 188],
@@ -350,6 +510,25 @@ pub const BUILTIN_TEMPLATES: &[TemplateSpec] = &[
         source_category: "youtube",
         duration_secs: 60,
         placeholder_count: 2,
+        // Web: clip-title-short 0s + 5s (top) and clip-subscribe 50s + 10s.
+        text_slots: &[
+            TemplateTextSlot {
+                placeholder_id: "title",
+                label: "Video Title",
+                default_text: "Did You Know?",
+                start_time: 0.0,
+                duration: 5.0,
+                position: model::Point { x: 0.5, y: 0.1 },
+            },
+            TemplateTextSlot {
+                placeholder_id: "subscribe-cta",
+                label: "Subscribe CTA",
+                default_text: "Subscribe for more!",
+                start_time: 50.0,
+                duration: 10.0,
+                position: model::Point { x: 0.5, y: 0.9 },
+            },
+        ],
         tags: &["youtube", "shorts", "vertical", "subscribe"],
         // hsl(23 68% 44%) -> hsl(124 72% 30%)
         from_color: [188, 94, 36],
@@ -364,6 +543,25 @@ pub const BUILTIN_TEMPLATES: &[TemplateSpec] = &[
         source_category: "instagram",
         duration_secs: 10,
         placeholder_count: 2,
+        // Web: clip-quote 0.5s + 9s and clip-author 1.5s + 8s.
+        text_slots: &[
+            TemplateTextSlot {
+                placeholder_id: "quote",
+                label: "Quote",
+                default_text: "The only way to do great work is to love what you do.",
+                start_time: 0.5,
+                duration: 9.0,
+                position: model::Point { x: 0.5, y: 0.45 },
+            },
+            TemplateTextSlot {
+                placeholder_id: "author",
+                label: "Author",
+                default_text: "- Steve Jobs",
+                start_time: 1.5,
+                duration: 8.0,
+                position: model::Point { x: 0.5, y: 0.7 },
+            },
+        ],
         tags: &["instagram", "quote", "inspiration", "square"],
         // hsl(272 68% 44%) -> hsl(23 72% 30%)
         from_color: [117, 36, 188],
@@ -378,6 +576,33 @@ pub const BUILTIN_TEMPLATES: &[TemplateSpec] = &[
         source_category: "tiktok",
         duration_secs: 15,
         placeholder_count: 3,
+        // Web: headline 0s + 5s, price 5s + 10s, cta-promo 10s + 5s.
+        text_slots: &[
+            TemplateTextSlot {
+                placeholder_id: "headline",
+                label: "Headline",
+                default_text: "NEW ARRIVAL",
+                start_time: 0.0,
+                duration: 5.0,
+                position: model::Point { x: 0.5, y: 0.12 },
+            },
+            TemplateTextSlot {
+                placeholder_id: "price",
+                label: "Price",
+                default_text: "$29.99",
+                start_time: 5.0,
+                duration: 10.0,
+                position: model::Point { x: 0.5, y: 0.75 },
+            },
+            TemplateTextSlot {
+                placeholder_id: "cta",
+                label: "Call to Action",
+                default_text: "Shop Now - Link in Bio!",
+                start_time: 10.0,
+                duration: 5.0,
+                position: model::Point { x: 0.5, y: 0.88 },
+            },
+        ],
         tags: &["tiktok", "product", "promo", "ecommerce"],
         // hsl(180 68% 44%) -> hsl(282 72% 30%)
         from_color: [36, 188, 188],
@@ -392,6 +617,33 @@ pub const BUILTIN_TEMPLATES: &[TemplateSpec] = &[
         source_category: "instagram",
         duration_secs: 10,
         placeholder_count: 3,
+        // Web: event 0s + 10s, date 1s + 9s, swipe 5s + 5s.
+        text_slots: &[
+            TemplateTextSlot {
+                placeholder_id: "event-name",
+                label: "Event Name",
+                default_text: "LAUNCH DAY",
+                start_time: 0.0,
+                duration: 10.0,
+                position: model::Point { x: 0.5, y: 0.25 },
+            },
+            TemplateTextSlot {
+                placeholder_id: "event-date",
+                label: "Date",
+                default_text: "January 20th",
+                start_time: 1.0,
+                duration: 9.0,
+                position: model::Point { x: 0.5, y: 0.6 },
+            },
+            TemplateTextSlot {
+                placeholder_id: "swipe-cta",
+                label: "Swipe CTA",
+                default_text: "Swipe Up for Details",
+                start_time: 5.0,
+                duration: 5.0,
+                position: model::Point { x: 0.5, y: 0.9 },
+            },
+        ],
         tags: &["instagram", "stories", "countdown", "event"],
         // hsl(288 68% 44%) -> hsl(29 72% 30%)
         from_color: [158, 36, 188],
@@ -478,7 +730,7 @@ pub fn filtered_templates(filter: TemplateCategory) -> Vec<&'static TemplateSpec
 }
 
 // ---------------------------------------------------------------------------
-// Applying a template (pure stub)
+// Applying a template (content instantiation)
 // ---------------------------------------------------------------------------
 
 /// Placeholder label for the `index`-th (0-based) placeholder of
@@ -496,9 +748,16 @@ fn placeholder_name(spec: &TemplateSpec, index: usize) -> String {
 
 /// Identity transform for a placeholder clip (centred, unscaled,
 /// fully opaque), mirroring the app shell's default clip transform.
+#[allow(dead_code)]
 fn placeholder_transform() -> model::Transform {
+    transform_at(model::Point { x: 0.5, y: 0.5 })
+}
+
+/// Identity transform at `position` (unscaled, fully opaque), the
+/// web templates' `DEFAULT_TRANSFORM` with the slot clip's position.
+fn transform_at(position: model::Point) -> model::Transform {
     model::Transform {
-        position: model::Point { x: 0.5, y: 0.5 },
+        position,
         scale: model::Point { x: 1.0, y: 1.0 },
         rotation: 0.0,
         anchor: model::Point { x: 0.5, y: 0.5 },
@@ -513,35 +772,122 @@ fn placeholder_transform() -> model::Transform {
     }
 }
 
+/// Font size for a template text slot, mirroring the web legacy
+/// `materializeTemplateText` rule (`template-project-content.ts`):
+/// a label mentioning a title gets 32, every other label 48.
+fn template_text_font_size(label: &str) -> f64 {
+    if label.to_ascii_lowercase().contains("title") {
+        32.0
+    } else {
+        48.0
+    }
+}
+
+/// Real [`model::TextClip`] entries for `spec`'s copy slots, anchored
+/// to `track_id` (the first video track — the track this application
+/// owns; the web's separate per-slot text tracks are not recreated).
+/// Slot timing/position/copy are used verbatim (slots are authored
+/// for the template's own duration), blank-copy slots are skipped,
+/// and ids are `"{spec.id}-text-{placeholder_id}"` so a re-application
+/// replaces exactly these clips. Style/transform/metadata mirror the
+/// web `materializeTemplateText` defaults (Inter, weight 600, white,
+/// centred, `wrapWidthRatio` 0.84); its default fade *animation* is
+/// deliberately not set (see [`apply_template`]).
+fn template_text_clips(spec: &TemplateSpec, track_id: &str) -> Vec<model::TextClip> {
+    spec.text_slots
+        .iter()
+        .filter(|slot| !slot.default_text.trim().is_empty())
+        .map(|slot| model::TextClip {
+            id: format!("{}-text-{}", spec.id, slot.placeholder_id),
+            track_id: track_id.to_string(),
+            start_time: slot.start_time,
+            duration: slot.duration,
+            text: slot.default_text.to_string(),
+            style: model::TextStyle {
+                font_family: "Inter".to_string(),
+                font_size: template_text_font_size(slot.label),
+                font_weight: serde_json::json!(600),
+                font_style: "normal".to_string(),
+                color: "#ffffff".to_string(),
+                background_color: None,
+                stroke_color: None,
+                stroke_width: None,
+                shadow_color: None,
+                shadow_blur: None,
+                shadow_offset_x: None,
+                shadow_offset_y: None,
+                text_align: "center".to_string(),
+                vertical_align: "middle".to_string(),
+                line_height: 1.2,
+                letter_spacing: 0.0,
+                text_decoration: None,
+                fill: None,
+                strokes: None,
+                background_box: None,
+                shader: None,
+                extra: BTreeMap::new(),
+            },
+            transform: transform_at(slot.position),
+            animation: None,
+            keyframes: Vec::new(),
+            effects: None,
+            blend_mode: None,
+            blend_opacity: None,
+            emphasis_animation: None,
+            behind_subject: None,
+            metadata: Some(serde_json::json!({ "wrapWidthRatio": 0.84 })),
+            text3d: None,
+            scroll: None,
+            runs: None,
+            extra: BTreeMap::new(),
+        })
+        .collect()
+}
+
 /// Apply `spec` to `base_project_file` and return the resulting
-/// project file. This is a stub for real template instantiation: it
-/// performs no I/O, reads no clock and generates no random ids, so
-/// the result is a pure, deterministic function of its inputs (in
-/// particular, applying the same template twice is idempotent).
+/// project file. It performs no I/O, reads no clock and generates no
+/// random ids, so the result is a pure, deterministic function of its
+/// inputs (in particular, applying the same template twice is
+/// idempotent).
 ///
 /// What it does:
 ///
 /// * sets `project.settings.width`/`height` from the template aspect
 ///   (see [`TemplateSpec::dimensions`]); the frame rate, sample rate,
-///   channels and every other setting are preserved from the base;
+///   channels and every other setting are preserved from the base.
+///   [`model::ProjectSettings`] has no background field and the spec's
+///   `from_color`/`to_color` are thumbnail gradient stops (web
+///   template settings carry no colour palette), so no background
+///   colour is applied — `timeline.layout_background_color` is
+///   preserved untouched like everything else not listed here;
 /// * sets `project.timeline.duration` to `spec.duration_secs`;
 /// * replaces the clips on the first video track (creating one,
-///   `"Video 1"`, when the base has none) with `spec.placeholder_count`
-///   placeholder clips that tile the timeline back to back from 0,
-///   each `spec.duration_secs / spec.placeholder_count` long (none
-///   when the count is 0). Each clip is labelled from the template
-///   description (see `placeholder_name`) and references a new
-///   placeholder video media item of the same name in the media
-///   library (`isPlaceholder = true`, sized to the template
-///   dimensions); media items from an earlier application of the same
-///   template are replaced rather than duplicated.
+///   `"Video 1"`, when the base has none) with
+///   [`TemplateSpec::media_placeholder_count`] placeholder clips that
+///   tile the timeline back to back from 0, each
+///   `spec.duration_secs / media_placeholder_count` long (none when
+///   the count is 0 — e.g. the all-text built-ins). Each media clip is
+///   labelled from the template description (see `placeholder_name`)
+///   and references a new placeholder video media item of the same
+///   name in the media library (`isPlaceholder = true`, sized to the
+///   template dimensions); media items from an earlier application of
+///   the same template are replaced rather than duplicated;
+/// * replaces this template's own entries in `project.text_clips`
+///   (creating the array when absent) with real
+///   [`model::TextClip`]s built from `spec.text_slots` (see
+///   `template_text_clips`): the web copy, timing and positions.
+///   A spec with no (non-blank) copy slots leaves `text_clips`
+///   completely untouched, and text clips from other sources —
+///   including an earlier, different template — are preserved.
 ///
 /// Everything else — project identity and timestamps, the media
 /// library's other items, other tracks (and any later video tracks),
 /// subtitles, markers and unknown/extra fields — is preserved
-/// verbatim from the base. Per-sequence settings/timelines and the
-/// web templates' real clips, effects and placeholders are not
-/// touched; the app shell owns filling the placeholders in.
+/// verbatim from the base, as are per-sequence settings/timelines.
+/// Still not instantiated: the web timeline's separate text tracks
+/// and legacy timeline text clips, media-slot *content* (media slots
+/// remain placeholders for the app shell to fill), effects,
+/// transitions and animations, and web `projectContent`.
 pub fn apply_template(
     spec: &TemplateSpec,
     mut base_project_file: model::ProjectFile,
@@ -555,14 +901,18 @@ pub fn apply_template(
 
     let total_duration = f64::from(spec.duration_secs);
     base_project_file.project.timeline.duration = total_duration;
-    let clip_duration = if spec.placeholder_count > 0 {
-        total_duration / (spec.placeholder_count as f64)
+    // Media slots tile the timeline; copy slots are timed by their
+    // own authored slots instead (see `template_text_clips`).
+    let media_count = spec.media_placeholder_count();
+    let clip_duration = if media_count > 0 {
+        total_duration / (media_count as f64)
     } else {
         0.0
     };
 
-    // The first video track carries the placeholders; create an empty
-    // one when the base project has none.
+    // The first video track carries the media placeholders (and
+    // anchors the text clips); create an empty one when the base
+    // project has none.
     let video_index = match base_project_file
         .project
         .timeline
@@ -601,9 +951,9 @@ pub fn apply_template(
     };
     let track_id = base_project_file.project.timeline.tracks[video_index].id.clone();
 
-    let mut clips = Vec::with_capacity(spec.placeholder_count);
-    let mut media_items = Vec::with_capacity(spec.placeholder_count);
-    for index in 0..spec.placeholder_count {
+    let mut clips = Vec::with_capacity(media_count);
+    let mut media_items = Vec::with_capacity(media_count);
+    for index in 0..media_count {
         let number = index + 1;
         let name = placeholder_name(spec, index);
         let media_id = format!("{}-placeholder-media-{number}", spec.id);
@@ -715,6 +1065,18 @@ pub fn apply_template(
         .items
         .retain(|item| !media_items.iter().any(|media| media.id == item.id));
     base_project_file.project.media_library.items.extend(media_items);
+
+    // Real text clips for the copy slots, replacing this template's
+    // own earlier text clips (by deterministic id) and preserving
+    // every other entry. A spec with no non-blank copy slot leaves
+    // `project.text_clips` completely untouched.
+    let text_clips = template_text_clips(spec, &track_id);
+    if !text_clips.is_empty() {
+        let mut existing = base_project_file.project.text_clips.take().unwrap_or_default();
+        existing.retain(|clip| !text_clips.iter().any(|text| text.id == clip.id));
+        existing.extend(text_clips);
+        base_project_file.project.text_clips = Some(existing);
+    }
 
     base_project_file.project.timeline.tracks[video_index].clips = clips;
     base_project_file
@@ -1394,7 +1756,7 @@ mod tests {
         );
     }
 
-    // -- apply_template (pure stub) -------------------------------------------
+    // -- apply_template (content instantiation) -------------------------------
 
     fn track(id: &str, track_type: model::TrackType, name: &str) -> model::Track {
         model::Track {
@@ -1511,6 +1873,13 @@ mod tests {
             .expect("a video track")
     }
 
+    fn text_clips(file: &model::ProjectFile) -> &[model::TextClip] {
+        file.project
+            .text_clips
+            .as_deref()
+            .expect("template text clips")
+    }
+
     #[test]
     fn apply_template_sets_dimensions_from_template_aspect() {
         // (id, width, height, aspect label) from the web templates'
@@ -1573,16 +1942,22 @@ mod tests {
         let video = video_track(&applied);
 
         assert_eq!(video.id, "video-1");
-        assert_eq!(video.clips.len(), template.placeholder_count);
+        // Intentional content change: of the slideshow's 6 editable
+        // slots, 5 are media (photos) and 1 is the caption copy slot,
+        // which is now a real text clip (asserted below) instead of a
+        // sixth video placeholder. The 5 media placeholders match the
+        // web image clips exactly: 6s each from 0, 6, 12, 18, 24.
+        assert_eq!(template.media_placeholder_count(), 5);
+        assert_eq!(video.clips.len(), 5);
         assert_eq!(applied.project.timeline.duration, 30.0);
 
         for (index, clip) in video.clips.iter().enumerate() {
-            // Clips tile the 30s timeline back to back, 5s each.
+            // Clips tile the 30s timeline back to back, 6s each.
             assert_eq!(clip.track_id, video.id, "clip {index}");
-            assert_eq!(clip.start_time, 5.0 * index as f64, "clip {index}");
-            assert_eq!(clip.duration, 5.0, "clip {index}");
+            assert_eq!(clip.start_time, 6.0 * index as f64, "clip {index}");
+            assert_eq!(clip.duration, 6.0, "clip {index}");
             assert_eq!(clip.in_point, 0.0, "clip {index}");
-            assert_eq!(clip.out_point, 5.0, "clip {index}");
+            assert_eq!(clip.out_point, 6.0, "clip {index}");
             // Names come from the template description.
             let expected_label =
                 format!("{} (placeholder {})", template.description, index + 1);
@@ -1600,8 +1975,15 @@ mod tests {
             assert_eq!(media.media_type, model::MediaType::Video);
             assert_eq!(media.is_placeholder, Some(true));
             assert_eq!((media.metadata.width, media.metadata.height), (1920, 1080));
-            assert_eq!(media.metadata.duration, 5.0);
+            assert_eq!(media.metadata.duration, 6.0);
         }
+
+        // The sixth editable slot is the web caption copy slot.
+        let caption = text_clips(&applied);
+        assert_eq!(caption.len(), 1);
+        assert_eq!(caption[0].text, "My Photo Album");
+        assert_eq!((caption[0].start_time, caption[0].duration), (2.0, 26.0));
+        assert_eq!(caption[0].track_id, "video-1");
 
         // No other track gained clips.
         for track in &applied.project.timeline.tracks {
@@ -1616,21 +1998,32 @@ mod tests {
         let template = spec("builtin-lower-third");
         let applied = apply_template(template, base_project_file());
         assert_eq!(applied.project.timeline.duration, 5.0);
-        let clips = &video_track(&applied).clips;
-        assert_eq!(clips.len(), 2);
+        // Intentional content change: both lower-third slots are copy
+        // slots now instantiated as text clips at the web timings
+        // (name 0.5s + 4s, title 0.7s + 3.8s), so the video track gets
+        // no placeholder clips instead of two 2.5s tiles.
+        assert!(video_track(&applied).clips.is_empty());
         assert_eq!(
-            clips
+            text_clips(&applied)
                 .iter()
                 .map(|clip| (clip.start_time, clip.duration))
                 .collect::<Vec<_>>(),
-            [(0.0, 2.5), (2.5, 2.5)]
+            [(0.5, 4.0), (0.7, 3.8)]
         );
 
         let template = spec("builtin-youtube-shorts");
         let applied = apply_template(template, base_project_file());
         assert_eq!(applied.project.timeline.duration, 60.0);
-        assert_eq!(video_track(&applied).clips.len(), 2);
-        assert_eq!(video_track(&applied).clips[0].duration, 30.0);
+        // Likewise all-text: no 30s placeholder tiles; the title and
+        // subscribe copy slots carry the web timings instead.
+        assert!(video_track(&applied).clips.is_empty());
+        assert_eq!(
+            text_clips(&applied)
+                .iter()
+                .map(|clip| (clip.start_time, clip.duration))
+                .collect::<Vec<_>>(),
+            [(0.0, 5.0), (50.0, 10.0)]
+        );
     }
 
     #[test]
@@ -1651,24 +2044,46 @@ mod tests {
         assert_eq!(applied.project.created_at, 111);
         assert_eq!(applied.project.modified_at, 222);
         assert_eq!(applied.project.timeline.tracks[1], audio_before);
+
+        // No background is applied: `ProjectSettings` has no background
+        // field and the spec's colours are thumbnail gradient stops,
+        // so the timeline background colour stays as the base had it.
+        assert_eq!(applied.project.timeline.layout_background_color, None);
     }
 
     #[test]
     fn apply_template_replaces_existing_video_clips() {
         let first = apply_template(spec("builtin-slideshow"), base_project_file());
-        assert_eq!(video_track(&first).clips.len(), 6);
+        // Intentional content change: 5 media placeholders, not 6 —
+        // the sixth slideshow slot is now the caption text clip.
+        assert_eq!(video_track(&first).clips.len(), 5);
 
         let second_template = spec("builtin-countdown");
         let second = apply_template(second_template, first);
+        // Intentional content change: countdown is all-copy (event,
+        // date, swipe), so applying it clears the slideshow's video
+        // placeholders and installs its three text clips instead of
+        // three placeholder video clips.
         let clips = &video_track(&second).clips;
-        assert_eq!(clips.len(), second_template.placeholder_count);
-        for clip in clips {
-            assert!(clip.id.starts_with("builtin-countdown-placeholder-"));
-            assert_eq!(
-                clip.label.as_deref().map(|label| label.contains(second_template.description)),
-                Some(true)
-            );
-        }
+        assert!(clips.is_empty());
+        let countdown_text: Vec<&model::TextClip> = text_clips(&second)
+            .iter()
+            .filter(|clip| clip.id.starts_with("builtin-countdown-text-"))
+            .collect();
+        assert_eq!(countdown_text.len(), second_template.text_slots.len());
+        assert_eq!(
+            countdown_text
+                .iter()
+                .map(|clip| clip.text.as_str())
+                .collect::<Vec<_>>(),
+            ["LAUNCH DAY", "January 20th", "Swipe Up for Details"]
+        );
+        // Preserve contract: the earlier template's caption text clip
+        // is another source's entry and survives (like its orphaned
+        // placeholder media items); only same-template clips replace.
+        assert!(text_clips(&second)
+            .iter()
+            .any(|clip| clip.id == "builtin-slideshow-text-caption"));
         assert_eq!(second.project.timeline.duration, 10.0);
     }
 
@@ -1685,10 +2100,14 @@ mod tests {
         // no-op (same clips, no duplicated placeholder media items).
         let reapplied = apply_template(template, via_fn.clone());
         assert_eq!(reapplied, via_fn);
-        assert_eq!(
-            reapplied.project.media_library.items.len(),
-            template.placeholder_count
-        );
+        // Intentional content change: both reel slots are copy slots,
+        // so there are no placeholder media items any more — the two
+        // editable slots are the hook/CTA text clips, and re-applying
+        // replaces them instead of duplicating them.
+        assert_eq!(template.media_placeholder_count(), 0);
+        assert_eq!(reapplied.project.media_library.items.len(), 0);
+        assert_eq!(text_clips(&reapplied).len(), template.text_slots.len());
+        assert_eq!(text_clips(&via_fn).len(), template.text_slots.len());
 
         // The base file itself was consumed, not mutated in place:
         // it still describes the un-applied project.
@@ -1705,17 +2124,25 @@ mod tests {
         assert_eq!(applied.project.timeline.duration, 10.0);
         assert!(video_track(&applied).clips.is_empty());
         assert!(applied.project.media_library.items.is_empty());
+        // Copy slots are independent of the media placeholder count:
+        // zeroing `placeholder_count` still instantiates countdown's
+        // three text clips at their authored timings.
+        assert_eq!(text_clips(&applied).len(), 3);
 
         let mut zero_duration = *spec("builtin-youtube-intro");
         zero_duration.duration_secs = 0;
         zero_duration.placeholder_count = 2;
         let applied = apply_template(&zero_duration, base_project_file());
         assert_eq!(applied.project.timeline.duration, 0.0);
+        // Intentional content change: of the two editable slots one is
+        // the channel-name copy slot, leaving a single (zero-length)
+        // media placeholder clip.
         let clips = &video_track(&applied).clips;
-        assert_eq!(clips.len(), 2);
+        assert_eq!(clips.len(), 1);
         assert!(clips
             .iter()
             .all(|clip| clip.duration == 0.0 && clip.start_time == 0.0 && clip.out_point == 0.0));
+        assert_eq!(text_clips(&applied)[0].text, "Your Channel");
     }
 
     #[test]
@@ -1735,8 +2162,13 @@ mod tests {
             .filter(|track| track.track_type == model::TrackType::Video)
             .collect();
         assert_eq!(videos.len(), 1);
-        assert_eq!(videos[0].clips.len(), 1);
-        assert_eq!(videos[0].clips[0].track_id, videos[0].id);
+        // Intentional content change: TikTok Promo's only slot is the
+        // CTA copy slot, so the created track carries no video clips;
+        // the text clip is anchored to the created track instead.
+        assert!(videos[0].clips.is_empty());
+        assert_eq!(text_clips(&applied).len(), 1);
+        assert_eq!(text_clips(&applied)[0].track_id, videos[0].id);
+        assert_eq!(text_clips(&applied)[0].text, "Swipe Up!");
         // The audio track is still there.
         assert!(applied
             .project
@@ -1763,8 +2195,127 @@ mod tests {
             .filter(|track| track.track_type == model::TrackType::Video)
             .collect();
         assert_eq!(videos.len(), 2);
-        assert_eq!(videos[0].clips.len(), 1);
-        assert_eq!(videos[0].clips[0].track_id, "video-1");
+        // Intentional content change: YouTube Intro's only slot is the
+        // channel-name copy slot — no video placeholder clips on either
+        // track, and the text clip anchors to the first video track.
+        assert!(videos[0].clips.is_empty());
         assert!(videos[1].clips.is_empty());
+        assert_eq!(text_clips(&applied).len(), 1);
+        assert_eq!(text_clips(&applied)[0].track_id, "video-1");
+    }
+
+    // -- real text-clip instantiation ------------------------------------------
+
+    #[test]
+    fn builtin_text_slots_partition_the_editable_counts() {
+        // Web parity: every builtin's text placeholders are a subset of
+        // its editable placeholders, authored inside its duration, and
+        // only the slideshow has media slots (its five photos).
+        for template in BUILTIN_TEMPLATES {
+            assert!(
+                template.text_slots.len() <= template.placeholder_count,
+                "{}",
+                template.id
+            );
+            for slot in template.text_slots {
+                assert!(!slot.default_text.trim().is_empty(), "{}", template.id);
+                assert!(
+                    slot.start_time + slot.duration <= f64::from(template.duration_secs),
+                    "{} slot {}",
+                    template.id,
+                    slot.placeholder_id
+                );
+            }
+        }
+        assert_eq!(spec("builtin-slideshow").media_placeholder_count(), 5);
+        for template in BUILTIN_TEMPLATES.iter().filter(|t| t.id != "builtin-slideshow") {
+            assert_eq!(template.media_placeholder_count(), 0, "{}", template.id);
+            assert!(!template.text_slots.is_empty(), "{}", template.id);
+        }
+    }
+
+    #[test]
+    fn apply_template_creates_real_text_clips_with_web_copy_timing_and_style() {
+        let applied = apply_template(spec("builtin-lower-third"), base_project_file());
+        let clips = text_clips(&applied);
+        assert_eq!(clips.len(), 2);
+
+        let (name, title) = (&clips[0], &clips[1]);
+        assert_eq!(name.id, "builtin-lower-third-text-name");
+        assert_eq!(name.text, "John Smith");
+        assert_eq!((name.start_time, name.duration), (0.5, 4.0));
+        assert_eq!(name.track_id, "video-1");
+        assert_eq!(name.transform.position, model::Point { x: 0.15, y: 0.82 });
+
+        assert_eq!(title.id, "builtin-lower-third-text-title");
+        assert_eq!(title.text, "CEO, Company Inc.");
+        assert_eq!((title.start_time, title.duration), (0.7, 3.8));
+        assert_eq!(title.track_id, "video-1");
+        assert_eq!(title.transform.position, model::Point { x: 0.15, y: 0.88 });
+
+        // Style mirrors the web `materializeTemplateText` defaults,
+        // including its title-label font-size rule (32 vs 48).
+        for clip in clips {
+            assert_eq!(clip.style.font_family, "Inter");
+            assert_eq!(clip.style.font_weight, serde_json::json!(600));
+            assert_eq!(clip.style.color, "#ffffff");
+            assert_eq!(clip.style.text_align, "center");
+            assert_eq!(
+                clip.metadata,
+                Some(serde_json::json!({ "wrapWidthRatio": 0.84 }))
+            );
+        }
+        assert_eq!(name.style.font_size, 48.0);
+        assert_eq!(title.style.font_size, 32.0);
+    }
+
+    #[test]
+    fn apply_template_no_copy_spec_keeps_placeholders_and_leaves_text_clips_untouched() {
+        let mut no_copy = *spec("builtin-slideshow");
+        no_copy.text_slots = &[];
+        no_copy.placeholder_count = 2;
+
+        // On a fresh base: placeholders only, `textClips` stays absent.
+        let applied = apply_template(&no_copy, base_project_file());
+        assert!(applied.project.text_clips.is_none());
+        let clips = &video_track(&applied).clips;
+        assert_eq!(clips.len(), 2);
+        assert_eq!(
+            clips
+                .iter()
+                .map(|clip| (clip.start_time, clip.duration))
+                .collect::<Vec<_>>(),
+            [(0.0, 15.0), (15.0, 15.0)]
+        );
+        assert_eq!(applied.project.media_library.items.len(), 2);
+
+        // On a base that already has text clips: they are preserved
+        // verbatim while the media placeholders are replaced.
+        let with_text = apply_template(spec("builtin-lower-third"), base_project_file());
+        let text_before = with_text.project.text_clips.clone();
+        let reapplied = apply_template(&no_copy, with_text);
+        assert_eq!(reapplied.project.text_clips, text_before);
+        assert_eq!(video_track(&reapplied).clips.len(), 2);
+    }
+
+    #[test]
+    fn apply_template_reapply_does_not_duplicate_text_clips() {
+        let template = spec("builtin-lower-third");
+        let once = apply_template(template, base_project_file());
+        let twice = apply_template(template, once.clone());
+        let thrice = apply_template(template, twice.clone());
+
+        // Re-application replaces this template's text clips (by id)
+        // instead of appending — the result is a fixed point.
+        assert_eq!(twice, once);
+        assert_eq!(thrice, once);
+        let ids: Vec<&str> = text_clips(&thrice).iter().map(|clip| clip.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "builtin-lower-third-text-name",
+                "builtin-lower-third-text-title"
+            ]
+        );
     }
 }

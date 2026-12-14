@@ -6,7 +6,9 @@
   "scripts": {
     "tauri": "tauri",
     "dev": "tauri dev",
-    "build": "tauri build"
+    "build": "tauri build",
+    "fetch:ffmpeg": "node scripts/fetch-ffmpeg.mjs",
+    "build:vst3host": "node scripts/build-vst3host.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",

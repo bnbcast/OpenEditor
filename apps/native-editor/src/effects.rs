@@ -1,11 +1,17 @@
-//! Effects panel prototype (T530): brightness / contrast / saturation /
-//! blur state, egui sliders, and a pure ffmpeg filter-string builder.
+//! Effects panel (T530): brightness / contrast / saturation / blur
+//! state, egui sliders, and pure ffmpeg filter-string builders.
 //!
-//! State only: editing mutates [`EffectState`] in place — no rendering or
-//! export wiring yet. When the preview/export vf chain lands, feed it
-//! [`build_eq_filter`] (e.g. appended after the preview's
-//! `scale=<w>:<h>` filter) or [`EffectState::to_preview_adjust_params`]
-//! for a shader-style `[brightness, contrast, saturation]` triple.
+//! Editing mutates [`EffectState`] in place. [`build_eq_filter`] builds
+//! one state's filter fragment; [`ffmpeg_filter_chain`] joins a slice
+//! of states (in slice order) into one export-time `-vf` value.
+//! Neither is wired into any argv yet (see "Export wiring gap" below),
+//! and there is no preview-time application: the native preview
+//! uploads raw decoded frames as egui textures with no
+//! shader/colour-correction path, and the adjustments are not fed
+//! into the preview grab filter either — so they are export-only
+//! (v1) and not visible in preview. [`EffectState::to_preview_adjust_params`]
+//! remains available for a future shader-style
+//! `[brightness, contrast, saturation]` triple.
 //!
 //! Mapping to ffmpeg `eq` units (the web editor's normalised units are
 //! brightness `-1..=1`, contrast/saturation `0..=3`; here the neutral
@@ -22,6 +28,30 @@
 //! a `hue=` segment; saturation lives in `eq=saturation=..`. A hue-rotation
 //! slider (ffmpeg `hue=h=<degrees>`) is future work alongside a `hue`
 //! field.
+//!
+//! Export chain ([`ffmpeg_filter_chain`]): each enabled, non-neutral
+//! [`EffectState`] contributes its [`build_eq_filter`] fragment, in
+//! slice order, joined with `,`; disabled/neutral states contribute
+//! nothing, and an empty result is `None`. Blur reuses the existing
+//! `blur_px` -> `gblur=sigma=` mapping (the field is defined 1:1 as
+//! the `gblur` sigma — see the table above), not a divergent
+//! `boxblur=` token. There are no fields/kinds for grayscale, sepia,
+//! invert, vignette, hue, grain or sharpen in [`EffectState`], so
+//! they are unsupported and skipped by construction: the chain never
+//! emits `hue=s=0`, a sepia `colorchannelmixer=` matrix, `negate`, or
+//! `vignette=`. (Greyscale is approximated the existing way:
+//! `saturation = -100` -> `eq` `saturation=0`.) Likewise
+//! [`EffectState`] has no raw/custom filter-string field, so there is
+//! deliberately no passthrough helper for one.
+//!
+//! Export wiring gap (honest status): no export builder accepts this
+//! chain today. `editor-core`'s `build_args` hardcodes
+//! `-vf scale=out_color_matrix=bt709:out_range=tv` and reads no
+//! vf/filter key from its ctx/settings, and the native `export.rs`
+//! argv builder hardcodes the same `-vf`. An integrator must add an
+//! extra-vf option there (e.g. append `,<chain>` after the `scale=`
+//! segment) before export actually applies these effects; passing
+//! the chain through the current ctx would be silently ignored.
 //!
 //! Wire-up in the app crate: hold an `EffectState` field and, inside any
 //! panel/window, call [`render_effects_panel`]:
@@ -221,6 +251,41 @@ pub fn build_eq_filter(state: &EffectState) -> Option<String> {
         ));
     }
 
+    if segments.is_empty() {
+        None
+    } else {
+        Some(segments.join(","))
+    }
+}
+
+/// Build one export-time ffmpeg `-vf` chain from a slice of effect
+/// states, e.g.
+/// `"eq=brightness=0.25:contrast=1.2:saturation=0.7,gblur=sigma=4,eq=saturation=1.5"`.
+///
+/// Deterministic: states contribute in slice order, each via
+/// [`build_eq_filter`] (so the mapping, the slider clamps —
+/// brightness `-100..=100` -> `eq` `-1..=1`, contrast -> `0..=2`,
+/// saturation -> `0..=2`, within ffmpeg `eq`'s `0..=3` saturation
+/// range, blur `0..=100` -> `gblur=sigma=` — and the `%.4f`-trimmed
+/// formatting are exactly the single-state builder's), joined with
+/// `,`. Disabled or fully neutral states contribute nothing (their
+/// values are inert; kinds with no [`EffectState`] field —
+/// grayscale, sepia, invert, vignette, hue, grain, sharpen — are
+/// unsupported and never emitted), and the result is `None` when
+/// nothing remains, including for an empty slice. Pure: the slice
+/// is never mutated.
+///
+/// Export-only v1: no preview-time application exists (see the
+/// module docs), and no export argv builder accepts the chain yet —
+/// `editor-core`'s `build_args` (and the native `export.rs` builder)
+/// hardcode `-vf scale=out_color_matrix=bt709:out_range=tv` with no
+/// vf/filter ctx key, so an integrator must wire the chain in there
+/// (e.g. appended after that `scale=` segment) for it to apply.
+pub fn ffmpeg_filter_chain(effects: &[EffectState]) -> Option<String> {
+    let segments: Vec<String> = effects
+        .iter()
+        .filter_map(|state| build_eq_filter(state))
+        .collect();
     if segments.is_empty() {
         None
     } else {
@@ -476,5 +541,116 @@ mod tests {
         let filter = build_eq_filter(&state(10.0, 10.0, 80.0, 3.0)).expect("non-neutral");
         assert!(filter.contains("saturation="), "{filter}");
         assert!(!filter.contains("hue="), "{filter}");
+    }
+
+    // --- export filter chain (ffmpeg_filter_chain) -------------------------
+
+    #[test]
+    fn chain_empty_slice_is_none() {
+        assert_eq!(ffmpeg_filter_chain(&[]), None);
+    }
+
+    #[test]
+    fn chain_all_skipped_is_none() {
+        // Disabled, neutral and non-finite (sanitized to neutral)
+        // states are unsupported/inert here and contribute nothing.
+        let mut disabled = state(50.0, 20.0, -30.0, 4.0);
+        disabled.enabled = false;
+        let states = [
+            EffectState::default(),
+            disabled,
+            state(f32::NAN, f32::INFINITY, 0.0, 0.0),
+        ];
+        assert_eq!(ffmpeg_filter_chain(&states), None);
+    }
+
+    #[test]
+    fn chain_single_state_exact_string() {
+        let s = state(25.0, 20.0, -30.0, 4.0);
+        assert_eq!(
+            ffmpeg_filter_chain(&[s]).as_deref(),
+            Some("eq=brightness=0.25:contrast=1.2:saturation=0.7,gblur=sigma=4")
+        );
+    }
+
+    #[test]
+    fn chain_clamps_to_ffmpeg_bounds_and_formats_trimmed() {
+        // Sliders clamp first, so eq lands in brightness -1..=1,
+        // contrast 0..=2, saturation 0..=2 (within ffmpeg eq's
+        // 0..=3), blur 999 -> sigma=100; numbers are %.4f-trimmed
+        // ("1"/"0"/"2"/"100", never "1.0000").
+        let s = state(200.0, -200.0, 200.0, 999.0);
+        assert_eq!(
+            ffmpeg_filter_chain(std::slice::from_ref(&s)).as_deref(),
+            Some("eq=brightness=1:contrast=0:saturation=2,gblur=sigma=100")
+        );
+        assert_eq!(s.brightness, 200.0, "input slice untouched");
+        assert_eq!(s.blur_px, 999.0, "input slice untouched");
+        // Fractional values keep only their needed digits.
+        assert_eq!(
+            ffmpeg_filter_chain(&[state(10.0, 0.0, 0.0, 2.5)]).as_deref(),
+            Some("eq=brightness=0.1,gblur=sigma=2.5")
+        );
+    }
+
+    #[test]
+    fn chain_preserves_slice_order() {
+        let bright = state(10.0, 0.0, 0.0, 0.0);
+        let blur = state(0.0, 0.0, 0.0, 3.0);
+        assert_eq!(
+            ffmpeg_filter_chain(&[bright.clone(), blur.clone()]).as_deref(),
+            Some("eq=brightness=0.1,gblur=sigma=3")
+        );
+        assert_eq!(
+            ffmpeg_filter_chain(&[blur, bright]).as_deref(),
+            Some("gblur=sigma=3,eq=brightness=0.1")
+        );
+    }
+
+    #[test]
+    fn chain_skips_disabled_and_neutral_between_states() {
+        let mut disabled = state(0.0, 0.0, 50.0, 9.0);
+        disabled.enabled = false;
+        let states = [
+            state(10.0, 0.0, 0.0, 0.0),
+            disabled,
+            EffectState::default(),
+            state(0.0, 0.0, 50.0, 0.0),
+        ];
+        assert_eq!(
+            ffmpeg_filter_chain(&states).as_deref(),
+            Some("eq=brightness=0.1,eq=saturation=1.5")
+        );
+    }
+
+    #[test]
+    fn chain_combined_exact_string() {
+        let states = [
+            state(25.0, 20.0, -30.0, 4.0),
+            state(0.0, 0.0, 50.0, 0.0),
+            state(0.0, 0.0, 0.0, 2.5),
+        ];
+        assert_eq!(
+            ffmpeg_filter_chain(&states).as_deref(),
+            Some(
+                "eq=brightness=0.25:contrast=1.2:saturation=0.7,gblur=sigma=4,\
+                 eq=saturation=1.5,gblur=sigma=2.5"
+            )
+        );
+    }
+
+    #[test]
+    fn chain_greyscale_via_saturation_zero_and_no_unsupported_tokens() {
+        // No grayscale/sepia/invert/vignette/hue fields exist on
+        // EffectState, so those kinds are skipped by construction;
+        // greyscale is the existing saturation=-100 -> eq
+        // saturation=0 approximation. Blur stays the documented
+        // gblur mapping, never a boxblur token.
+        let chain =
+            ffmpeg_filter_chain(&[state(10.0, 10.0, -100.0, 3.0)]).expect("non-neutral");
+        assert_eq!(chain, "eq=brightness=0.1:contrast=1.1:saturation=0,gblur=sigma=3");
+        for token in ["hue=", "negate", "colorchannelmixer=", "vignette=", "boxblur="] {
+            assert!(!chain.contains(token), "{token} in {chain}");
+        }
     }
 }
