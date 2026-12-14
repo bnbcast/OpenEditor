@@ -1992,7 +1992,10 @@ mod tests {
         let mapped = crop_rect_in_picture(&crop, picture);
         assert_close(mapped.min.x, 180.0, "min.x");
         assert_close(mapped.min.y, 150.0, "min.y");
-        assert_close(mapped.max.x, 660.0, "max.x");
+        // max.x uses (1 - right), not the width fraction from the
+        // picture origin: 100 + (1 - 0.2) * 800 = 740 (width 560 =
+        // (1 - 0.1 - 0.2) * 800, from min.x 180).
+        assert_close(mapped.max.x, 740.0, "max.x");
         assert_close(mapped.max.y, 410.0, "max.y");
         // Identity crop maps to the whole picture.
         assert_eq!(crop_rect_in_picture(&CropRect::default(), picture), picture);
