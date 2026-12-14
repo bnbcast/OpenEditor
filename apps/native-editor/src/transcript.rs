@@ -2485,6 +2485,106 @@ pub fn apply_transcription(
 }
 
 // ---------------------------------------------------------------------------
+// Source-time -> timeline-time mapping (TRANSCRIPT-WAV-SPEC §6, T1390):
+// pure helpers that place source-domain transcription segments onto the
+// timeline. Constant-offset only: valid for speed-1, forward, unfrozen
+// clips — the speed/reverse/freeze guard is the caller's job (spec §6).
+// ---------------------------------------------------------------------------
+
+/// Timeline offset for segments measured in source-media seconds of one
+/// clip: `sanitize_sec(timeline_start_sec) - sanitize_sec(in_point_sec)`,
+/// with each operand sanitized independently (negative/non-finite counts
+/// as `0.0`, via [`sanitize_sec`]). The **result is never sanitized**: it
+/// is legitimately negative when the in-point is later than the timeline
+/// start, and it is always finite (a difference of two sanitized,
+/// non-negative values). Mapping (speed 1):
+/// `t_timeline = t_source + offset`
+/// `= timeline_start + (t_source - in_point)` — e.g. a clip at timeline
+/// `12.5s` with `in_point = 30.0s` gives offset `-17.5`, so source
+/// `[32.0, 34.5]` lands at `[14.5, 17.0]`. Pure.
+pub fn source_to_timeline_offset(timeline_start_sec: f64, in_point_sec: f64) -> f64 {
+    sanitize_sec(timeline_start_sec) - sanitize_sec(in_point_sec)
+}
+
+/// Shift `segments` (source-media times) by `offset_sec` (see
+/// [`source_to_timeline_offset`]) **in place**, preserving order and
+/// length. Each segment is pre-sanitized the way
+/// [`TranscriptSegment::sanitized`] does (times via [`sanitize_sec`],
+/// text trimmed, speaker cleaned), then the offset is added to both ends
+/// and the shifted times are sanitized again — so a start shifted below
+/// `0.0` clamps to `0.0` (a straddler `[1, 6]` at `-5.0` becomes
+/// `[0, 1]`, the same result [`TranscriptSegment::new`] yields).
+///
+/// There is no minimum-duration clamp: following the module convention
+/// (see [`TranscriptSegment::sanitized`] — `end <= start` is dropped,
+/// never clamped, so no duration is invented), a segment that the
+/// equivalent Vec-returning form in the spec would drop (blank text, or
+/// `end <= start` after shifting — e.g. `[1, 2]` at `-5.0` becomes
+/// `[0, 0]`) is left in its slot degenerate/blank; downstream
+/// [`segments_to_cues`] / [`apply_transcription`] drop it via
+/// `sanitized()`. Do not consume the raw fields of shifted segments
+/// without that sanitizing step. A non-finite `offset_sec` shifts by
+/// `0.0` (identity apart from pre-sanitizing); callers pass the finite
+/// result of [`source_to_timeline_offset`] anyway. Pure state update;
+/// sorting happens in [`segments_to_cues`].
+pub fn shift_segments_to_timeline(segments: &mut [TranscriptSegment], offset_sec: f64) {
+    let offset_sec = if offset_sec.is_finite() {
+        offset_sec
+    } else {
+        0.0
+    };
+    for segment in segments.iter_mut() {
+        let start_sec = sanitize_sec(segment.start_sec);
+        let end_sec = sanitize_sec(segment.end_sec);
+        segment.start_sec = sanitize_sec(start_sec + offset_sec);
+        segment.end_sec = sanitize_sec(end_sec + offset_sec);
+        segment.text = segment.text.trim().to_string();
+        segment.speaker = segment
+            .speaker
+            .as_deref()
+            .and_then(sanitized_speaker_name);
+    }
+}
+
+/// Clamp `segments` to the span `[span_start, span_end]` (in whatever
+/// time domain the segments currently carry — the spec §7.2 worker
+/// clamps in *source* times to the used span `[in_point, source_out]`
+/// before shifting via [`shift_segments_to_timeline`]), **in place**.
+///
+/// Span operands are sanitized per-operand via [`sanitize_sec`]
+/// (negative/non-finite counts as `0.0`); a span that is degenerate or
+/// inverted after sanitizing drops every segment. Each segment is
+/// pre-sanitized (see [`TranscriptSegment::sanitized`] — blank/`end <=
+/// start` segments are dropped), overlapping edges are clamped to the
+/// span, segments wholly outside — including ones merely touching a
+/// span edge, which have zero overlap — are dropped, and segments that
+/// become degenerate (`end <= start`) after clamping are dropped rather
+/// than clamped further, via [`TranscriptSegment::new`]. Order is
+/// preserved (no sorting). Pure state update.
+pub fn clamp_segments_to_span(
+    segments: &mut Vec<TranscriptSegment>,
+    span_start: f64,
+    span_end: f64,
+) {
+    let span_start = sanitize_sec(span_start);
+    let span_end = sanitize_sec(span_end);
+    let mut kept = Vec::with_capacity(segments.len());
+    for segment in segments.drain(..) {
+        let Some(clean) = segment.sanitized() else {
+            continue;
+        };
+        let start_sec = clean.start_sec.max(span_start);
+        let end_sec = clean.end_sec.min(span_end);
+        if let Some(clamped) =
+            TranscriptSegment::new(start_sec, end_sec, clean.text, clean.speaker)
+        {
+            kept.push(clamped);
+        }
+    }
+    *segments = kept;
+}
+
+// ---------------------------------------------------------------------------
 // Panel state
 // ---------------------------------------------------------------------------
 
@@ -5052,6 +5152,185 @@ mod tests {
         assert!(
             shown.contains("openreel-nonexistent-ggml-model-t1062.bin"),
             "shown error names the missing model: {shown}"
+        );
+    }
+
+    // -- TRANSCRIPT-WAV-SPEC §6 (T1390): source -> timeline mapping ----------
+
+    #[test]
+    fn source_to_timeline_offset_exact() {
+        // Signature is (timeline_start, in_point): offset =
+        // timeline_start - in_point (may be negative, never sanitized).
+        assert_eq!(source_to_timeline_offset(12.5, 30.0), -17.5);
+        assert_eq!(source_to_timeline_offset(0.0, 0.0), 0.0);
+        assert_eq!(source_to_timeline_offset(0.0, 5.0), -5.0);
+        assert_eq!(source_to_timeline_offset(7.25, 0.0), 7.25);
+    }
+
+    #[test]
+    fn source_to_timeline_offset_sanitizes_per_operand() {
+        // Each operand goes through sanitize_sec (negative/non-finite
+        // counts as 0.0); the result is never sanitized and stays finite.
+        let cases: [((f64, f64), f64); 9] = [
+            ((f64::NAN, 5.0), -5.0),
+            ((5.0, f64::NAN), 5.0),
+            ((f64::INFINITY, 5.0), -5.0),
+            ((5.0, f64::INFINITY), 5.0),
+            ((f64::NEG_INFINITY, 5.0), -5.0),
+            ((5.0, f64::NEG_INFINITY), 5.0),
+            ((-3.0, 5.0), -5.0),
+            ((5.0, -3.0), 5.0),
+            ((f64::NAN, f64::NAN), 0.0),
+        ];
+        for ((timeline_start, in_point), expected) in cases {
+            let offset = source_to_timeline_offset(timeline_start, in_point);
+            assert_eq!(offset, expected, "timeline={timeline_start} in={in_point}");
+            assert!(offset.is_finite());
+        }
+    }
+
+    #[test]
+    fn shift_segments_to_timeline_adds_offset() {
+        let mut segments = vec![segment(32.0, 34.5, " hello ", Some(" Ada "))];
+        shift_segments_to_timeline(&mut segments, -17.5);
+        assert_eq!(segments.len(), 1);
+        assert_eq!((segments[0].start_sec, segments[0].end_sec), (14.5, 17.0));
+        assert_eq!(segments[0].end_sec - segments[0].start_sec, 2.5);
+        // Pre-sanitizing trims text and cleans the speaker, as in
+        // TranscriptSegment::sanitized.
+        assert_eq!(segments[0].text, "hello");
+        assert_eq!(segments[0].speaker, Some("Ada".to_string()));
+        assert!(segments[0].is_valid());
+    }
+
+    #[test]
+    fn shift_segments_negative_offset_clamps_and_tombstones() {
+        let mut segments = vec![
+            segment(1.0, 6.0, "straddler", None),
+            segment(1.0, 2.0, "fully before zero", None),
+            segment(1.0, 2.0, "   ", None),
+        ];
+        shift_segments_to_timeline(&mut segments, -5.0);
+        // Straddler: start clamps to 0.0 via sanitize_sec, end survives
+        // (pins TranscriptSegment::new semantics; no start+MIN clamp).
+        assert_eq!((segments[0].start_sec, segments[0].end_sec), (0.0, 1.0));
+        assert!(segments[0].is_valid());
+        // Fully shifted below 0: both ends sanitize to 0.0. The in-place
+        // form cannot drop the slot (the spec Vec form drops it), so it
+        // is left degenerate for sanitized()/segments_to_cues to drop.
+        assert_eq!((segments[1].start_sec, segments[1].end_sec), (0.0, 0.0));
+        assert_eq!(segments[1].sanitized(), None);
+        // Blank text stays blank/invalid.
+        assert_eq!(segments[2].sanitized(), None);
+        // Downstream mapping drops the tombstones, keeps the straddler.
+        let cues = segments_to_cues(&segments);
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].text, "straddler");
+        assert_eq!((cues[0].start_sec, cues[0].end_sec), (0.0, 1.0));
+    }
+
+    #[test]
+    fn shift_segments_presanitizes_and_nonfinite_offset_is_identity() {
+        // Pre-sanitizing (spec §6): a negative raw start counts as 0.0
+        // before the offset is added; it is not shifted first ([5, 11],
+        // not [4, 11]).
+        let mut segments = vec![segment(-1.0, 6.0, "x", None)];
+        shift_segments_to_timeline(&mut segments, 5.0);
+        assert_eq!((segments[0].start_sec, segments[0].end_sec), (5.0, 11.0));
+
+        // Non-finite offset = identity shift on an already-valid segment.
+        let mut valid = vec![segment(1.0, 6.0, "x", None)];
+        for offset in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            shift_segments_to_timeline(&mut valid, offset);
+            assert_eq!((valid[0].start_sec, valid[0].end_sec), (1.0, 6.0));
+        }
+    }
+
+    #[test]
+    fn shift_then_apply_lands_on_timeline() {
+        let mut state = TranscriptPanelState::new(vec![]);
+        state.transcribe_error = Some("stale".to_string());
+        let mut segments = vec![segment(32.0, 34.5, "hello", None)];
+        let offset = source_to_timeline_offset(12.5, 30.0);
+        assert_eq!(offset, -17.5);
+        shift_segments_to_timeline(&mut segments, offset);
+        assert_eq!(apply_transcription(&mut state, &segments), 1);
+        assert_eq!(state.cues.len(), 1);
+        assert_eq!((state.cues[0].start_sec, state.cues[0].end_sec), (14.5, 17.0));
+        assert_eq!(
+            state.transcribe_message,
+            Some("Added 1 transcribed cue(s).".to_string())
+        );
+        assert_eq!(state.transcribe_error, None);
+    }
+
+    #[test]
+    fn clamp_segments_to_span_drops_outside_and_clamps_edges() {
+        let mut segments = vec![
+            segment(0.0, 5.0, "before", None),
+            segment(5.0, 15.0, "straddle left", None),
+            segment(12.0, 18.0, "inside", None),
+            segment(15.0, 25.0, "straddle right", None),
+            segment(25.0, 30.0, "after", None),
+            segment(5.0, 10.0, "touch start", None),
+            segment(20.0, 25.0, "touch end", None),
+            segment(0.0, 30.0, "covering", None),
+            segment(11.0, 19.0, "  ", None),
+        ];
+        clamp_segments_to_span(&mut segments, 10.0, 20.0);
+        // Wholly-outside, edge-touching (zero overlap), and blank
+        // segments drop; straddlers clamp; order is preserved.
+        let spans: Vec<(f64, f64, &str)> = segments
+            .iter()
+            .map(|existing| (existing.start_sec, existing.end_sec, existing.text.as_str()))
+            .collect();
+        assert_eq!(
+            spans,
+            vec![
+                (10.0, 15.0, "straddle left"),
+                (12.0, 18.0, "inside"),
+                (15.0, 20.0, "straddle right"),
+                (10.0, 20.0, "covering"),
+            ]
+        );
+    }
+
+    #[test]
+    fn clamp_segments_to_span_degenerate_span_drops_all() {
+        // Inverted span: degenerate after sanitizing, drops everything.
+        let mut segments = vec![segment(12.0, 18.0, "inside", None)];
+        clamp_segments_to_span(&mut segments, 20.0, 10.0);
+        assert!(segments.is_empty());
+
+        // Span operands sanitize per-operand: NaN start counts as 0.0.
+        let mut segments = vec![segment(0.0, 30.0, "covering", None)];
+        clamp_segments_to_span(&mut segments, f64::NAN, 20.0);
+        assert_eq!(segments.len(), 1);
+        assert_eq!((segments[0].start_sec, segments[0].end_sec), (0.0, 20.0));
+    }
+
+    #[test]
+    fn clamp_then_shift_matches_spec_worker_pipeline() {
+        // Spec §7.2 order: clamp in source times to the used span
+        // [in_point, source_out], then shift onto the timeline.
+        let mut segments = vec![
+            segment(28.0, 32.0, "early straddler", None),
+            segment(35.0, 50.0, "late straddler", None),
+            segment(0.0, 10.0, "before span", None),
+        ];
+        clamp_segments_to_span(&mut segments, 30.0, 40.0);
+        let offset = source_to_timeline_offset(12.5, 30.0);
+        shift_segments_to_timeline(&mut segments, offset);
+        let spans: Vec<(f64, f64, &str)> = segments
+            .iter()
+            .map(|existing| (existing.start_sec, existing.end_sec, existing.text.as_str()))
+            .collect();
+        assert_eq!(
+            spans,
+            vec![
+                (12.5, 14.5, "early straddler"),
+                (17.5, 22.5, "late straddler"),
+            ]
         );
     }
 

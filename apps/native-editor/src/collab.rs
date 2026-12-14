@@ -3148,6 +3148,7 @@ pub fn show_presence_window(ctx: &Context, open: &mut bool, state: &mut Presence
         return;
     }
     Window::new("Collaboration")
+        .id(egui::Id::new("openeditor.collaboration-presence"))
         .open(open)
         .default_width(320.0)
         .show(ctx, |ui| {

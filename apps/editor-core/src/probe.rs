@@ -9,13 +9,15 @@
 //! and should be collapsed when desktop-tauri delegates to this crate.
 //!
 //! Visibility exception to the verbatim copy: `parse_dims`,
-//! `sanitized_dims` (T1013), `parse_duration_secs` and
-//! `parse_frame_rate`/`format_frame_rate` (T1285) are `pub` here
-//! (private `fn` in media.rs, or new in T1285) so shells and tests
+//! `sanitized_dims` (T1013), `parse_duration_secs`,
+//! `parse_frame_rate`/`format_frame_rate` (T1285) and
+//! `parse_ffprobe_json` (T1414) are `pub` here
+//! (private `fn` in media.rs, or new in T1285/T1414) so shells and tests
 //! can call the named helpers directly; all other helpers keep
 //! their original private visibility and bodies are identical.
 
 use serde::Serialize;
+use serde_json::Value;
 
 /// Per-stream tags from the indented `Metadata:` block following a
 /// stream line in `ffmpeg -i` stderr (T1080). `language` is the metadata

@@ -1332,6 +1332,57 @@ pub fn without_caption_burn_in(ctx: serde_json::Value) -> serde_json::Value {
     ctx
 }
 
+/// Compose the editor-core ctx for one queued job from its runner
+/// prefs (T1393): the no-effects base ctx plus the dialog's caption
+/// burn-in and loudnorm toggles, in that order.
+///
+/// Base: [`editor_core_ctx_for_settings`] -- the no-effects entry,
+/// which itself delegates to
+/// [`editor_core_ctx_for_settings_with_effects`] with an empty slice
+/// -- called with `wav_path = None` and `total_frames = 0`, because
+/// this prefs-only signature carries neither (an integrator holding
+/// a mixdown WAV / frame count sets `audioWavPath` / `totalFrames`
+/// on the returned ctx, or builds via the effects-aware entry
+/// directly). The ctx therefore never carries a `videoFilter` key.
+///
+/// Prefs, applied on top of the base:
+///
+/// - `loudnorm` (T1374): when `true`, insert exactly
+///   `"loudnorm": true` -- the strict-bool key editor-core's builder
+///   reads. When `false`, insert nothing (the key stays absent, not
+///   `false`), matching editor-core's absent/null/`false` = off rule.
+/// - `burn_in_ass`: when `Some(path)`, delegate to
+///   [`with_caption_burn_in`] and propagate its `Err` verbatim (a
+///   blank, non-UTF-8, or unrepresentable sidecar path is rejected
+///   there, naming `ctx.captionSidecarPath`); when `None`, neither
+///   caption key is touched.
+///
+/// `burn_in_ass = None` with `loudnorm = false` returns the base ctx
+/// unchanged (byte-identical `Value`); each toggle alone adds only
+/// its own key(s) and leaves every base key untouched. No
+/// container/segment validation lives here: mkv + loudnorm builds a
+/// ctx (editor-core accepts loudnorm whole-file for mkv), and the
+/// segment-mode loudnorm rejection -- like loudnorm's requirement of
+/// a present `audioWavPath`, which a `None`-WAV base cannot supply --
+/// is a builder-side verdict in
+/// `editor_core::export_args::build_args`, not a ctx-level one.
+pub fn editor_core_ctx_for_job(
+    settings: &ExportSettings,
+    burn_in_ass: Option<&Path>,
+    loudnorm: bool,
+) -> Result<serde_json::Value, String> {
+    let mut ctx = editor_core_ctx_for_settings(settings, None, 0);
+    if loudnorm {
+        if let Some(object) = ctx.as_object_mut() {
+            object.insert("loudnorm".to_string(), serde_json::Value::Bool(true));
+        }
+    }
+    if let Some(sidecar_path) = burn_in_ass {
+        ctx = with_caption_burn_in(ctx, sidecar_path)?;
+    }
+    Ok(ctx)
+}
+
 /// The ffmpeg argv for one queued export, built by
 /// `editor_core::export_args::build_args(ctx: &Value) ->
 /// Result<Vec<String>, String>` from [`editor_core_ctx_for_settings`].
@@ -3069,6 +3120,143 @@ mod tests {
             without_caption_burn_in(serde_json::json!([])),
             serde_json::json!([])
         );
+    }
+
+    #[test]
+    fn editor_core_ctx_for_job_defaults_match_base_ctx() {
+        // T1393: no prefs -> the ctx is byte-identical to the
+        // no-effects base (`editor_core_ctx_for_settings` with
+        // `wav_path = None`, `total_frames = 0`, the only base this
+        // prefs-only signature can build).
+        let s = settings("render/final.mp4");
+        let base = editor_core_ctx_for_settings(&s, None, 0);
+        let ctx = editor_core_ctx_for_job(&s, None, false).expect("default job ctx builds");
+        assert_eq!(ctx, base);
+        assert_eq!(
+            serde_json::to_string(&ctx).expect("ctx serializes"),
+            serde_json::to_string(&base).expect("base serializes"),
+            "default job ctx must be byte-identical to the base ctx"
+        );
+        assert!(ctx.get("loudnorm").is_none(), "no loudnorm key: {ctx}");
+        assert!(ctx.get("captionBurnIn").is_none(), "{ctx}");
+        assert!(ctx.get("captionSidecarPath").is_none(), "{ctx}");
+        assert!(
+            ctx.get("videoFilter").is_none(),
+            "job ctx base is the no-effects entry: {ctx}"
+        );
+    }
+
+    #[test]
+    fn editor_core_ctx_for_job_loudnorm_only_adds_strict_bool_key() {
+        // T1393/T1374: loudnorm alone inserts exactly the strict-bool
+        // `true` key; every base key is unchanged and no caption
+        // keys appear.
+        let s = settings("render/final.mp4");
+        let base = editor_core_ctx_for_settings(&s, None, 0);
+        let ctx =
+            editor_core_ctx_for_job(&s, None, true).expect("loudnorm job ctx builds");
+        assert_eq!(ctx["loudnorm"], serde_json::json!(true));
+        assert_eq!(ctx["loudnorm"].as_bool(), Some(true));
+        let mut expected = base.clone();
+        expected["loudnorm"] = serde_json::json!(true);
+        assert_eq!(ctx, expected);
+        assert!(ctx.get("captionBurnIn").is_none(), "{ctx}");
+        assert!(ctx.get("captionSidecarPath").is_none(), "{ctx}");
+    }
+
+    #[test]
+    fn editor_core_ctx_for_job_burn_in_only_adds_t1314_keys() {
+        // T1393/T1314: burn-in alone adds exactly the two burn-in
+        // keys (asserted the T1314 way); every base key is unchanged
+        // and no loudnorm key appears.
+        let s = settings("render/final.mp4");
+        let base = editor_core_ctx_for_settings(&s, None, 0);
+        let sidecar = Path::new("render/captions.ass");
+        let ctx = editor_core_ctx_for_job(&s, Some(sidecar), false)
+            .expect("burn-in job ctx builds");
+        assert_eq!(ctx["captionBurnIn"], serde_json::json!(true));
+        assert_eq!(
+            ctx["captionSidecarPath"],
+            serde_json::json!(sidecar.display().to_string())
+        );
+        let mut expected = base.clone();
+        expected["captionBurnIn"] = serde_json::json!(true);
+        expected["captionSidecarPath"] = serde_json::json!(sidecar.display().to_string());
+        assert_eq!(ctx, expected);
+        assert!(ctx.get("loudnorm").is_none(), "{ctx}");
+    }
+
+    #[test]
+    fn editor_core_ctx_for_job_both_prefs_compose() {
+        // T1393: both prefs together -- loudnorm key plus the two
+        // T1314 burn-in keys on the untouched base.
+        let s = settings("render/final.mp4");
+        let base = editor_core_ctx_for_settings(&s, None, 0);
+        let sidecar = Path::new("render/captions.ass");
+        let ctx = editor_core_ctx_for_job(&s, Some(sidecar), true)
+            .expect("both-prefs job ctx builds");
+        assert_eq!(ctx["loudnorm"], serde_json::json!(true));
+        assert_eq!(ctx["loudnorm"].as_bool(), Some(true));
+        assert_eq!(ctx["captionBurnIn"], serde_json::json!(true));
+        assert_eq!(
+            ctx["captionSidecarPath"],
+            serde_json::json!(sidecar.display().to_string())
+        );
+        let mut expected = base.clone();
+        expected["loudnorm"] = serde_json::json!(true);
+        expected["captionBurnIn"] = serde_json::json!(true);
+        expected["captionSidecarPath"] = serde_json::json!(sidecar.display().to_string());
+        assert_eq!(ctx, expected);
+    }
+
+    #[test]
+    fn editor_core_ctx_for_job_burn_in_bad_path_propagates_err() {
+        // T1393/T1314: an unrepresentable burn-in path fails the
+        // whole composition with `with_caption_burn_in`'s Err (loudnorm
+        // on or off) -- never a ctx with a mangled/absent sidecar.
+        let s = settings("render/final.mp4");
+        for loudnorm in [false, true] {
+            for path in ["   ", "/tmp/cap'test/captions.ass"] {
+                let err = editor_core_ctx_for_job(&s, Some(Path::new(path)), loudnorm)
+                    .expect_err("bad burn-in path must propagate");
+                assert!(
+                    err.contains("ctx.captionSidecarPath"),
+                    "loudnorm={loudnorm} path={path:?}: {err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn editor_core_ctx_for_job_mkv_loudnorm_builds_at_ctx_level() {
+        // T1393/T1374: mkv + loudnorm is allowed at ctx level -- the
+        // ctx builds with the strict-bool key; loudnorm's segment
+        // rejection (and its mixdown-WAV requirement) are
+        // builder-side verdicts in `build_args`, not ctx-level ones.
+        let mut mkv = settings("render/final.mkv");
+        mkv.format = ExportFormat::Mkv;
+        let ctx = editor_core_ctx_for_job(&mkv, None, true)
+            .expect("mkv + loudnorm must build a ctx");
+        assert_eq!(ctx["settings"]["format"], serde_json::json!("mkv"));
+        assert_eq!(ctx["outputPath"], serde_json::json!("render/final.mkv"));
+        assert_eq!(ctx["loudnorm"], serde_json::json!(true));
+
+        // Downstream proof (with the WAV the builder requires for
+        // loudnorm voiced): editor-core accepts mkv + loudnorm
+        // whole-file and emits the `-af` pair ahead of the mkv tail.
+        let mut builder_ctx = ctx.clone();
+        builder_ctx["audioWavPath"] = serde_json::json!("mix.wav");
+        let args = editor_core::export_args::build_args(&builder_ctx)
+            .expect("editor-core accepts mkv + loudnorm whole-file");
+        let pair = |flag: &str, value: &str| {
+            args.windows(2).any(|w| w[0] == flag && w[1] == value)
+        };
+        assert!(
+            pair("-af", "loudnorm=I=-16:TP=-1.5:LRA=11:linear=true"),
+            "{}",
+            args.join(" ")
+        );
+        assert!(pair("-f", "matroska"), "{}", args.join(" "));
     }
 
     #[test]

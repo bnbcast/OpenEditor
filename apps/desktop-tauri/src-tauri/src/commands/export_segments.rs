@@ -464,7 +464,7 @@ pub struct ExportSegmentsJoinResult {
     pub session_id: String,
     pub job_id: Option<String>,
     pub output_path: String,
-    /// Alias of `output_path` (T15 `SegmentJoinResult.output` shape).
+    /// Alias of `output_path` (join-result `output` spelling).
     pub output: String,
     /// Alias of `output_path` (draft `{ path }` contract).
     pub path: String,
@@ -1732,9 +1732,7 @@ pub async fn export_segments_cancel(
 }
 
 // ---------------------------------------------------------------------------
-// export_segments_join (T76 local join; see module docs for why this does
-// not call `segments::segment_join`, whose helpers are private there and
-// whose join is video-only with no audio input / session-dir ownership)
+// export_segments_join (T76 local join; see module docs)
 // ---------------------------------------------------------------------------
 
 /// Local copy of `segments::resolve_ffmpeg_path`'s resolution order
@@ -2132,12 +2130,13 @@ async fn run_export_segments_join(
     // none. Input 0 is the concat list, 1 the WAV when present, so the
     // ffmetadata input is 2 with audio and 1 without.
     let mut chapters_input_index: Option<usize> = None;
+    let mut chapters_path: Option<PathBuf> = None;
     if let Some(chapters) = &snapshot.chapters_metadata {
-        let chapters_path = snapshot.segment_dir.join("chapters.ffmeta");
-        std::fs::write(&chapters_path, chapters).map_err(|e| {
+        let path = snapshot.segment_dir.join("chapters.ffmeta");
+        std::fs::write(&path, chapters).map_err(|e| {
             format!(
                 "export_segments_join: failed to write chapters file {}: {e}",
-                chapters_path.display()
+                path.display()
             )
         })?;
         chapters_input_index = Some(if has_audio { 2 } else { 1 });
@@ -2145,8 +2144,9 @@ async fn run_export_segments_join(
             "-f".to_string(),
             "ffmetadata".to_string(),
             "-i".to_string(),
-            chapters_path.to_string_lossy().into_owned(),
+            path.to_string_lossy().into_owned(),
         ]);
+        chapters_path = Some(path);
     }
     // Maps come after every `-i` (ffmpeg treats options after an input as
     // that input's; Electron's `buildAssembleArgs` orders them likewise).
@@ -2230,9 +2230,8 @@ async fn run_export_segments_join(
         })
     });
 
-    // Poll like `segments::run_join`, but kill the child when the
-    // session disappears (cancel/fail teardown) instead of relying on
-    // a shared child registry this module does not hold.
+    // Poll the child, killing it when the session disappears
+    // (cancel/fail teardown).
     let mut cancelled = false;
     let status: Option<std::process::ExitStatus> = loop {
         match child.try_wait() {
@@ -2251,6 +2250,14 @@ async fn run_export_segments_join(
         let _ = reader.join();
     }
     let stderr_tail = lock(&tail).clone();
+
+    // ffmpeg has exited (or been killed) and consumed the chapters
+    // input by now; drop the ffmeta scratch file on success and on
+    // every post-wait error path below (cancelled / non-zero / wait
+    // failure), since a failed join leaves the session dir live.
+    if let Some(path) = &chapters_path {
+        let _ = std::fs::remove_file(path);
+    }
 
     if cancelled {
         return Err("Export cancelled".to_string());

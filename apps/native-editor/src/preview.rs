@@ -83,6 +83,16 @@
 //! still advances `transport` only when `transport.playing` (pane-owned
 //! playback), never from the mirror, and the transport bar is unchanged.
 //!
+//! Pump throughput status (T1403): [`PreviewPane::pump_frames_per_second`]
+//! rates the pumped frames `poll_pump` actually applied over a trailing
+//! [`PUMP_FPS_WINDOW`] (see [`fps_from_samples`]), falling back briefly to
+//! the pump's own emitted-frame stats at startup;
+//! [`PreviewPane::pump_is_active`] requires a live pump whose latest
+//! applied frame is fresh, and [`PreviewPane::pump_status_text`] renders
+//! exactly `Pump N.N fps` while active and `Grab` otherwise, for the
+//! app status display / manual verification in the PUMP-MIRROR-SPEC
+//! V-steps (the `app.rs` wiring is a follow-up; see that method's docs).
+//!
 //! ffmpeg lookup: `OPENREEL_FFMPEG`, then the desktop-tauri spellings
 //! `OPENREEL_FFMPEG_PATH` / `OPENEDITOR_FFMPEG_PATH`, then bare `"ffmpeg"`
 //! on PATH.
@@ -675,6 +685,92 @@ pub fn pump_frame_timing(frame_pts_sec: f64, playhead_sec: f64, fps: f64) -> Pum
     } else {
         PumpFrameAction::Upload
     }
+}
+
+/// Trailing wall-clock window over which applied pumped frames are
+/// rated for the throughput status (T1403): samples at least this old
+/// (age `>=` the window) no longer count, so a stalled pump's rate
+/// decays to `0.0` within one window instead of lingering.
+pub const PUMP_FPS_WINDOW: Duration = Duration::from_secs(2);
+
+/// How fresh the latest applied pumped frame must be for the pump to
+/// count as active (T1403): age `<` this bound (the same 2s as
+/// [`PUMP_FPS_WINDOW`]).
+pub const PUMP_FRAME_FRESH: Duration = Duration::from_secs(2);
+
+/// Frames-per-second estimate from applied-frame wall-clock stamps
+/// (T1403). Pure; `now` is injected so tests can drive exact tables
+/// without sleeping, and the stamps need not be sorted.
+///
+/// Only stamps in the trailing [`PUMP_FPS_WINDOW`] before `now`
+/// (age `<` the window, and not in the future) count. With fewer than
+/// two such stamps — or a zero span between the earliest and latest —
+/// the rate is undefined and `0.0` is returned (never a division by
+/// zero). Otherwise the estimate is `(count - 1) / span`, i.e. one
+/// counted interval per stamp after the first, over the span between
+/// the earliest and latest in-window stamps: 25 stamps one 1/24s
+/// interval apart rate exactly 24 fps, and a long-stale burst ages
+/// out whole instead of diluting the fresh rate.
+pub fn fps_from_samples(timestamps: &[Instant], now: Instant) -> f64 {
+    let mut count = 0usize;
+    let mut first: Option<Instant> = None;
+    let mut last: Option<Instant> = None;
+    for &t in timestamps {
+        // Future stamps are ignored; the age check then only runs
+        // with `t <= now`, so `duration_since` cannot panic.
+        if t > now || now.duration_since(t) >= PUMP_FPS_WINDOW {
+            continue;
+        }
+        count += 1;
+        first = Some(first.map_or(t, |f| f.min(t)));
+        last = Some(last.map_or(t, |l| l.max(t)));
+    }
+    let (Some(first), Some(last)) = (first, last) else {
+        return 0.0;
+    };
+    if count < 2 {
+        return 0.0;
+    }
+    let span_sec = last.duration_since(first).as_secs_f64();
+    if span_sec <= 0.0 || !span_sec.is_finite() {
+        return 0.0;
+    }
+    (count - 1) as f64 / span_sec
+}
+
+/// Whether a pump counts as *active* for status display (T1403): a
+/// pump is present *and* its latest applied frame is fresh — at most
+/// `now`, with age `<` [`PUMP_FRAME_FRESH`] (2s). Future-only stamps
+/// never count as fresh. Pure; [`PreviewPane::pump_is_active`] passes
+/// the pane's pump presence, applied-frame stamps, and `Instant::now()`.
+pub(crate) fn pump_active_from_samples(
+    pump_present: bool,
+    timestamps: &[Instant],
+    now: Instant,
+) -> bool {
+    if !pump_present {
+        return false;
+    }
+    let latest = timestamps.iter().copied().filter(|t| *t <= now).max();
+    latest.is_some_and(|last| now.duration_since(last) < PUMP_FRAME_FRESH)
+}
+
+/// Exact status text for the pump throughput readout (T1403):
+/// `Pump N.N fps` (one decimal) while the pump is
+/// [`active`](pump_active_from_samples), otherwise exactly `Grab`
+/// (the pane is showing one-frame grabs / a kept still, not a live
+/// pump — including when paused, when no pump runs). A non-finite or
+/// negative `fps` while active renders as `0.0`. Pure.
+pub(crate) fn pump_status_text_for(active: bool, fps: f64) -> String {
+    if !active {
+        return "Grab".to_string();
+    }
+    let fps = if fps.is_finite() && fps > 0.0 {
+        fps
+    } else {
+        0.0
+    };
+    format!("Pump {fps:.1} fps")
 }
 
 /// [`FramePumpConfig`] for pumping `source` from `playhead_sec` at
@@ -1285,6 +1381,18 @@ pub struct PreviewPane {
     /// compares against the transport playhead, which `tick` advances
     /// from the egui input (wall) clock. Cleared with the pump.
     pump_started_at: Option<Instant>,
+    /// Wall-clock stamps of pumped frames `poll_pump` actually
+    /// *applied* (successfully uploaded), oldest first, pruned to the
+    /// trailing [`PUMP_FPS_WINDOW`] on every record (T1403). Held or
+    /// dropped frames are not stamped — only uploads are — so
+    /// [`Self::pump_frames_per_second`] rates displayed throughput,
+    /// unlike the pump reader's emitted count
+    /// (`FramePump::stats().frames_emitted`, which also counts frames
+    /// `poll_latest` later drains as stale). Cleared with the pacing
+    /// state on every pump stop/restart (see
+    /// `clear_pump_pacing_state`) and on a fresh `start_pump`, so a
+    /// restarted pump's rate never blends samples from the old stream.
+    pump_frame_times: Vec<Instant>,
 }
 
 impl PreviewPane {
@@ -1412,7 +1520,8 @@ impl PreviewPane {
         self.pump.as_ref().is_some_and(|pump| pump.is_alive())
     }
 
-    /// Clear the T760 pacing state (held frame + pump start tracking).
+    /// Clear the T760 pacing state (held frame + pump start tracking +
+    /// T1403 throughput stamps).
     /// Called on every pump stop and at the pause/seek lifecycle points
     /// in `sync_pump`, so a held frame can never be uploaded against a
     /// different transport position or source than it was paced for.
@@ -1420,6 +1529,10 @@ impl PreviewPane {
         self.pending_pumped_frame = None;
         self.pump_start_playhead_sec = None;
         self.pump_started_at = None;
+        // Throughput samples belong to the pump stream that produced
+        // them (T1403): a stopped/restarted pump starts its rate (and
+        // freshness) from zero rather than inheriting the old stream's.
+        self.pump_frame_times.clear();
     }
 
     /// Stop (kill ffmpeg + join its threads) and drop the pump, if any.
@@ -1581,6 +1694,93 @@ impl PreviewPane {
     /// tracking), or `None` when no pump start is being tracked.
     pub fn pump_elapsed(&self) -> Option<Duration> {
         self.pump_started_at.map(|started| started.elapsed())
+    }
+
+    /// Current pump throughput in frames per second, for status
+    /// display / manual verification (T1403, PUMP-MIRROR-SPEC V-steps).
+    ///
+    /// `0.0` when no pump is running (paused, no/invalid source, pump
+    /// start failed or died) — the pane is then on the one-frame grab
+    /// path, see [`Self::pump_status_text`]. While a pump runs, the
+    /// primary metric is the rate of frames `poll_pump` *applied*
+    /// (successfully uploaded) over the trailing [`PUMP_FPS_WINDOW`],
+    /// via [`fps_from_samples`] on the stamps recorded in `poll_pump`:
+    /// that is the throughput the user actually sees, whereas the pump
+    /// reader's own counters ([`crate::playback::PumpStats`], via
+    /// `FramePump::stats()`) count frames *emitted* into the channel —
+    /// including ones `poll_latest` later drains as stale — averaged
+    /// over the pump's whole lifetime. The stats are still consulted
+    /// for one bridge case: in the first [`PUMP_FPS_WINDOW`] after a
+    /// pump starts, before two frames have been applied (so the
+    /// window rate is undefined), the emitted count over the pane's
+    /// monotonic `pump_started_at` elapsed stands in, so the readout
+    /// does not sit at `0.0` while the first frames are held/queued.
+    /// After that window a pump that applies nothing rates `0.0`.
+    pub fn pump_frames_per_second(&self) -> f64 {
+        let Some(pump) = self.pump.as_ref() else {
+            return 0.0;
+        };
+        let sampled = fps_from_samples(&self.pump_frame_times, Instant::now());
+        if sampled > 0.0 {
+            return sampled;
+        }
+        if let Some(elapsed) = self.pump_elapsed() {
+            let elapsed_sec = elapsed.as_secs_f64();
+            if elapsed < PUMP_FPS_WINDOW && elapsed_sec > 0.0 {
+                return pump.stats().frames_emitted as f64 / elapsed_sec;
+            }
+        }
+        0.0
+    }
+
+    /// Whether the pump is *active* for status purposes (T1403): a
+    /// pump is present and its latest *applied* frame is fresh
+    /// (age `<` [`PUMP_FRAME_FRESH`], 2s; see
+    /// [`pump_active_from_samples`]). Distinct from
+    /// [`Self::is_pump_running`], which only reports that a pump
+    /// process is alive: a live pump that has applied no frame yet —
+    /// or none recently (stalled, or every frame still held ahead of
+    /// the playhead) — is running but not active, and the status
+    /// falls back to `Grab`.
+    pub fn pump_is_active(&self) -> bool {
+        pump_active_from_samples(
+            self.pump.is_some(),
+            &self.pump_frame_times,
+            Instant::now(),
+        )
+    }
+
+    /// Status text for the pump readout (T1403): exactly
+    /// `Pump N.N fps` (one decimal, from
+    /// [`Self::pump_frames_per_second`]) while [`Self::pump_is_active`],
+    /// otherwise exactly `Grab` — the grabbed-still mode the pane is
+    /// in whenever no pump is actively supplying frames (paused,
+    /// grab fallback after pump failure/EOF, or no source).
+    ///
+    /// App wiring is a follow-up in `app.rs` (not done here): render
+    /// it as its own label next to the status line, e.g. beside
+    /// `ui.label(self.status_line.as_str())` in the bottom panel,
+    /// `ui.label(self.preview.pump_status_text());` — a separate
+    /// label rather than overwriting `status_line`, which carries
+    /// transient action messages.
+    pub fn pump_status_text(&self) -> String {
+        pump_status_text_for(self.pump_is_active(), self.pump_frames_per_second())
+    }
+
+    /// Stamp one *applied* pumped frame at `now` (T1403) and prune
+    /// stamps that have aged out of [`PUMP_FPS_WINDOW`] relative to
+    /// it, keeping the vector bounded by roughly one window of frames.
+    fn record_pump_frame_applied_at(&mut self, now: Instant) {
+        self.pump_frame_times.push(now);
+        self.prune_pump_frame_times(now);
+    }
+
+    fn prune_pump_frame_times(&mut self, now: Instant) {
+        // Future stamps (none in the real flow, where stamps are
+        // `Instant::now()` at upload) are kept; the age check only
+        // runs for `t <= now`, so `duration_since` cannot panic.
+        self.pump_frame_times
+            .retain(|t| *t > now || now.duration_since(*t) < PUMP_FPS_WINDOW);
     }
 
     pub fn texture(&self) -> Option<&TextureHandle> {
@@ -1758,6 +1958,8 @@ impl PreviewPane {
                 self.pump_start_playhead_sec = Some(pump_start_sec);
                 self.pump_started_at = Some(Instant::now());
                 self.pending_pumped_frame = None;
+                // Fresh stream, fresh throughput samples (T1403).
+                self.pump_frame_times.clear();
                 self.pump_suppress_until_sec = None;
                 true
             }
@@ -1906,6 +2108,10 @@ impl PreviewPane {
                 }
             }
             if delivered {
+                // Throughput bookkeeping (T1403): stamp the frame at
+                // upload time — held/dropped frames never reach here,
+                // and a held frame stamps when it is finally applied.
+                self.record_pump_frame_applied_at(Instant::now());
                 self.align_grab_trackers_to_current(pump_vf_fingerprint);
             }
         }
@@ -4365,5 +4571,136 @@ mod tests {
         assert!(!pane.has_pending_pumped_frame(), "source clear clears held frame");
         assert_eq!(pane.pump_start_playhead_sec, None);
         assert_eq!(pane.pump_started_at, None);
+    }
+
+    #[test]
+    fn fps_from_samples_window_math_table() {
+        let t0 = Instant::now();
+        let at = |sec: f64| t0 + Duration::from_secs_f64(sec);
+        // No stamp / one stamp cannot yield a rate.
+        assert_eq!(fps_from_samples(&[], t0), 0.0);
+        assert_eq!(fps_from_samples(&[t0], t0), 0.0);
+        // Identical stamps: zero span, guarded (never inf/NaN).
+        assert_eq!(fps_from_samples(&[t0, t0], t0), 0.0);
+        // Two stamps half a second apart: one interval -> 2 fps.
+        assert!((fps_from_samples(&[at(0.0), at(0.5)], at(0.5)) - 2.0).abs() < 1e-6);
+        // 25 stamps 1/24s apart: 24 intervals over 1s -> ~24 fps.
+        let samples24: Vec<Instant> = (0..25).map(|i| at(i as f64 / 24.0)).collect();
+        let fps24 = fps_from_samples(&samples24, at(1.0));
+        assert!((fps24 - 24.0).abs() < 0.1, "24 fps table: {fps24}");
+        // 11 stamps 0.1s apart: 10 intervals over 1s -> ~10 fps.
+        let samples10: Vec<Instant> = (0..11).map(|i| at(i as f64 * 0.1)).collect();
+        let fps10 = fps_from_samples(&samples10, at(1.0));
+        assert!((fps10 - 10.0).abs() < 0.1, "10 fps table: {fps10}");
+        // Fully stale (every stamp >2s old) -> 0.0.
+        assert_eq!(fps_from_samples(&samples10, at(4.0)), 0.0);
+        // Boundary: a stamp exactly one window (2s) old is outside
+        // the window, leaving two stamps 0.1s apart -> ~10 fps.
+        let boundary = fps_from_samples(&[at(0.0), at(1.9), at(2.0)], at(2.0));
+        assert!((boundary - 10.0).abs() < 0.1, "boundary table: {boundary}");
+        // A stale outlier does not dilute the fresh burst: stamps at
+        // 0s and 3.0..=4.0s (0.1s steps), now=4s -> ~10 fps.
+        let mut burst = vec![at(0.0)];
+        burst.extend((30..=40).map(|i| at(i as f64 * 0.1)));
+        let burst_fps = fps_from_samples(&burst, at(4.0));
+        assert!((burst_fps - 10.0).abs() < 0.1, "burst table: {burst_fps}");
+        // Future stamps are ignored, not counted.
+        let future = fps_from_samples(&[at(0.0), at(0.1), at(10.0)], at(0.1));
+        assert!((future - 10.0).abs() < 0.1, "future table: {future}");
+    }
+
+    #[test]
+    fn pump_active_from_samples_requires_present_and_fresh() {
+        let t0 = Instant::now();
+        let at = |sec: f64| t0 + Duration::from_secs_f64(sec);
+        // No pump present: fresh stamps alone never activate.
+        assert!(!pump_active_from_samples(false, &[at(0.0)], at(0.0)));
+        // Present but nothing applied yet.
+        assert!(!pump_active_from_samples(true, &[], t0));
+        // Fresh: just applied, and just inside the 2s freshness bound.
+        assert!(pump_active_from_samples(true, &[at(0.0)], t0));
+        assert!(pump_active_from_samples(true, &[at(0.0)], at(1.999)));
+        // Exactly one window old is no longer fresh (< 2s required),
+        // and neither is anything older.
+        assert!(!pump_active_from_samples(true, &[at(0.0)], at(2.0)));
+        assert!(!pump_active_from_samples(
+            true,
+            &[at(0.0), at(0.5)],
+            at(3.0)
+        ));
+        // Future-only stamps are not fresh.
+        assert!(!pump_active_from_samples(true, &[at(10.0)], t0));
+    }
+
+    #[test]
+    fn pump_status_text_for_exact_formats() {
+        assert_eq!(pump_status_text_for(true, 24.0), "Pump 24.0 fps");
+        assert_eq!(pump_status_text_for(true, 23.96), "Pump 24.0 fps");
+        assert_eq!(pump_status_text_for(true, 0.0), "Pump 0.0 fps");
+        assert_eq!(pump_status_text_for(true, f64::NAN), "Pump 0.0 fps");
+        assert_eq!(pump_status_text_for(false, 24.0), "Grab");
+        assert_eq!(pump_status_text_for(false, 0.0), "Grab");
+    }
+
+    #[test]
+    fn pane_without_pump_reports_zero_fps_and_grab_status() {
+        let mut pane = PreviewPane::default();
+        assert_eq!(pane.pump_frames_per_second(), 0.0);
+        assert!(!pane.pump_is_active());
+        assert_eq!(pane.pump_status_text(), "Grab");
+
+        // Even stamps with no live pump behind them (not reachable in
+        // the real flow — stops clear them — but injected here): the
+        // no-pump guard still reports 0.0 / Grab.
+        pane.pump_frame_times = vec![Instant::now(), Instant::now()];
+        assert_eq!(pane.pump_frames_per_second(), 0.0);
+        assert!(!pane.pump_is_active());
+        assert_eq!(pane.pump_status_text(), "Grab");
+
+        // Loading a source alone does not start a pump.
+        pane.load_source(PreviewSource {
+            path: PathBuf::from("clip.mov"),
+            width: 640,
+            height: 360,
+            duration_sec: 12.0,
+            frame_rate: 24.0,
+        });
+        assert_eq!(pane.pump_frames_per_second(), 0.0);
+        assert!(!pane.pump_is_active());
+        assert_eq!(pane.pump_status_text(), "Grab");
+    }
+
+    #[test]
+    fn pump_frame_times_record_prune_and_clear() {
+        let ctx = Context::default();
+        let t0 = Instant::now();
+        let mut pane = PreviewPane::default();
+        pane.record_pump_frame_applied_at(t0);
+        pane.record_pump_frame_applied_at(t0 + Duration::from_millis(100));
+        assert_eq!(pane.pump_frame_times.len(), 2);
+        // Recording 3s later prunes both earlier stamps (window 2s).
+        pane.record_pump_frame_applied_at(t0 + Duration::from_secs(3));
+        assert_eq!(
+            pane.pump_frame_times,
+            vec![t0 + Duration::from_secs(3)],
+            "stamps pruned to the trailing window"
+        );
+
+        // Paused sync_pump clears the stamps with the pacing state.
+        assert!(!pane.sync_pump(&ctx, 0.0), "paused: no pump supplies");
+        assert!(pane.pump_frame_times.is_empty(), "pause clears stamps");
+        assert_eq!(pane.pump_frames_per_second(), 0.0);
+        assert_eq!(pane.pump_status_text(), "Grab");
+
+        // Source load clears them too (via stop_pump -> pacing clear).
+        pane.record_pump_frame_applied_at(Instant::now());
+        pane.load_source(PreviewSource {
+            path: PathBuf::from("other.mov"),
+            width: 640,
+            height: 360,
+            duration_sec: 12.0,
+            frame_rate: 24.0,
+        });
+        assert!(pane.pump_frame_times.is_empty(), "source load clears stamps");
     }
 }

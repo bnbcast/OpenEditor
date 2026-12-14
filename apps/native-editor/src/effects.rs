@@ -87,9 +87,11 @@
 //! project-file wire format of `Clip.effects` (`crate::model::Clip`),
 //! which is a `Vec` of generic `Effect` entries
 //! (`{id, type, params, enabled}`, e.g. a `"brightness"` effect
-//! carrying `params.value`), not [`EffectState`]-shaped records; no
-//! such mapping exists today, so an integrator wanting project files
-//! must translate explicitly. [`EffectState`] derives no serde traits
+//! carrying `params.value`), not [`EffectState`]-shaped records; the
+//! explicit translation between the two shapes is
+//! [`effect_state_from_model`] / [`effect_states_from_model`] /
+//! [`model_effects_from_state`] (T1372, mapping table on the first of
+//! those). [`EffectState`] derives no serde traits
 //! (only `Clone`/`Debug`/`PartialEq`), so these helpers build/parse
 //! `serde_json::Value` manually rather than adding a derive: missing
 //! keys fall back to the neutral [`EffectState::default`] values,
@@ -118,6 +120,7 @@
 //! ```
 
 use egui::{RichText, Slider, Ui};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Minimum brightness / contrast / saturation slider value.
@@ -858,6 +861,233 @@ pub fn load_effects_from_path(path: &Path) -> Result<Vec<EffectState>, String> {
         .map_err(|e| format!("failed to read effects from {}: {e}", path.display()))?;
     effects_from_json(&json)
         .map_err(|e| format!("invalid effects in {}: {e}", path.display()))
+}
+
+/// Read a numeric model param: the `f64` at `params[key]` when it is a
+/// finite JSON number, else the engine-style neutral `fallback`
+/// (mirroring the web engine's `readEffectNumber(raw, fallback)`:
+/// missing and wrong-typed values resolve to the fallback instead of
+/// failing).
+fn model_param_number(effect: &crate::model::Effect, key: &str, fallback: f64) -> f64 {
+    effect
+        .params
+        .get(key)
+        .and_then(serde_json::Value::as_f64)
+        .filter(|value| value.is_finite())
+        .unwrap_or(fallback)
+}
+
+/// Convert one project-file effect (`model::Effect`, the
+/// `Clip.effects` wire shape) into one [`EffectState`], if the kind is
+/// known to this module (T1372; closes the "no such mapping" gap noted
+/// at the top of this file).
+///
+/// `model::Effect` evidence (`model.rs`): `effect_type` is the open
+/// TS `type` string (`#[serde(rename = "type")]`), `params` is a
+/// `BTreeMap<String, Value>` (`Record<string, unknown>`, default
+/// `{}`), and `enabled` is a bool defaulting to `true` when absent in
+/// JSON. The known kind strings are exactly the lowercase web
+/// `VideoEffectType` / inspector spellings (`"brightness"`,
+/// `"contrast"`, `"saturation"`, `"grayscale"`, `"blur"`); matching is
+/// exact (no trimming or case folding, no aliases), and every other
+/// kind — `"sepia"`, `"invert"`, `"hue"`, `"hue-saturation"`,
+/// `"vignette"`, `"grain"`/`"film-grain"`, `"sharpen"`, audio kinds
+/// such as `"eq"`, empty or capitalised spellings — returns `None`.
+/// Unknown kinds are never coerced into a near-equivalent known kind
+/// (e.g. a `"hue-saturation"` effect is not partially read as a
+/// saturation effect even though it carries a `saturation` param);
+/// [`EffectState`] has no fields for them (see the module docs).
+///
+/// Param keys and saved-project (runtime) units — the units the web
+/// inspector writes into `Clip.effects` and the CPU/ffmpeg path reads
+/// back (core `effect-parameter-units.ts`: saved projects use
+/// percentage points for brightness; "never infer units from a
+/// value's magnitude"). These are *saved* units, not the normalised
+/// preset/AI boundary units that `color.rs` converts for
+/// `FILTER_PRESETS` (there, a preset brightness `0.1` is an `eq`
+/// value; a saved brightness param `0.1` is 0.1 percentage points):
+///
+/// | `effect_type` | param key (neutral) | conversion to [`EffectState`]            |
+/// |---------------|---------------------|------------------------------------------|
+/// | `"brightness"`| `value` (`0`)       | `brightness = value` (percentage points, `-100..=100` direct) |
+/// | `"contrast"`  | `value` (`1`)       | `contrast = (value - 1) * 100` (multiplier to centred slider) |
+/// | `"saturation"`| `value` (`1`)       | `saturation = (value - 1) * 100`         |
+/// | `"blur"`      | `radius` (`0`)      | `blur_px = radius` (px, `0..=100`; reused 1:1 as the `gblur` sigma — see the module table; auxiliary params such as `type: "gaussian"` are ignored) |
+/// | `"grayscale"` | `amount` (`1`)      | `saturation = -100 * amount.clamp(0, 1)` (the existing greyscale approximation: full grayscale is saturation `-100` -> `eq` `saturation=0`; there is no grayscale field or `hue=`/`grayscale` token) |
+///
+/// A missing or wrong-typed numeric param falls back to that kind's
+/// neutral value above (the web engine's behaviour), so a known kind
+/// always yields `Some` — including a fully neutral one (e.g.
+/// `"brightness"` with `{}` params, or `"grayscale"` with
+/// `amount: 0`). All other fields stay neutral, `enabled` is copied
+/// verbatim from the model (`false` stays `false`, with its values
+/// preserved), and the result is [`EffectState::sanitize`]d, so
+/// out-of-range params clamp into the slider ranges (e.g. brightness
+/// `999` -> `100`, contrast `3` -> `100`, blur radius `-5` -> `0`).
+/// The model's `id`, `metadata` and `extra` have no [`EffectState`]
+/// counterpart and are dropped here (see [`model_effects_from_state`]
+/// for the empty-id consequence on the way back).
+pub fn effect_state_from_model(effect: &crate::model::Effect) -> Option<EffectState> {
+    let mut state = EffectState {
+        enabled: effect.enabled,
+        ..EffectState::default()
+    };
+    match effect.effect_type.as_str() {
+        "brightness" => {
+            state.brightness = model_param_number(effect, "value", 0.0) as f32;
+        }
+        "contrast" => {
+            state.contrast = ((model_param_number(effect, "value", 1.0) - 1.0) * 100.0) as f32;
+        }
+        "saturation" => {
+            state.saturation =
+                ((model_param_number(effect, "value", 1.0) - 1.0) * 100.0) as f32;
+        }
+        "blur" => {
+            state.blur_px = model_param_number(effect, "radius", 0.0) as f32;
+        }
+        "grayscale" => {
+            // Clamped like the CSS/inspector `amount` domain 0..=1;
+            // a missing/wrong-typed amount defaults to full (1),
+            // matching the web engine's `readEffectNumber(amount, 1)`.
+            let amount = model_param_number(effect, "amount", 1.0).clamp(0.0, 1.0);
+            state.saturation = (-100.0 * amount) as f32;
+        }
+        _ => return None,
+    }
+    state.sanitize();
+    Some(state)
+}
+
+/// Convert a slice of project-file effects into effect states, in
+/// slice order, silently skipping kinds [`effect_state_from_model`]
+/// does not know (unknown -> `None`, never coerced) — the direct
+/// bridge for `Clip.effects` (and symmetrically, state slices that
+/// contain an unknown-kind entry simply lose it here; the caller
+/// owns deciding whether that loss matters before discarding the
+/// originals). Disabled known-kind effects are preserved (as
+/// disabled states), not filtered out.
+pub fn effect_states_from_model(effects: &[crate::model::Effect]) -> Vec<EffectState> {
+    effects.iter().filter_map(effect_state_from_model).collect()
+}
+
+/// Build one fresh `model::Effect` for [`model_effects_from_state`]:
+/// a single primary param, `metadata: None`, empty `extra`, and —
+/// deliberately — an **empty `id`**. `model::Effect.id` is a required
+/// `String` with no serde default, and [`EffectState`] carries no id
+/// to reuse, so there is nothing faithful to copy: a deterministic
+/// minted id such as `"effect-{i}"` would collide when the output is
+/// applied twice or to several clips, so instead the empty string is
+/// the documented sentinel. An integrator must replace every empty
+/// id with a fresh one at apply/persist time (e.g.
+/// `crate::project_io::fresh_id("effect")`, `pub(crate)` in
+/// `project_io.rs`) and must never write these effects to a project
+/// file with the empty id still in place.
+fn fresh_model_effect(
+    effect_type: &str,
+    param_key: &str,
+    param_value: f64,
+    enabled: bool,
+) -> crate::model::Effect {
+    let mut params = BTreeMap::new();
+    params.insert(
+        param_key.to_string(),
+        serde_json::Value::from(param_value),
+    );
+    crate::model::Effect {
+        id: String::new(),
+        effect_type: effect_type.to_string(),
+        params,
+        enabled,
+        metadata: None,
+        extra: BTreeMap::new(),
+    }
+}
+
+/// Convert effect states back into project-file effects (the inverse
+/// of [`effect_state_from_model`], T1372).
+///
+/// [`EffectState`] packs up to four adjustments into one record the
+/// model stores as separate per-kind entries, so each state explodes
+/// into one model effect per *non-neutral* field, in the fixed order
+/// brightness, contrast, saturation/grayscale, blur, using the same
+/// saved-project units (see the table on [`effect_state_from_model`]):
+/// brightness `value` is the slider value verbatim, contrast /
+/// saturation `value` is `1 + slider / 100`, and blur `radius` is
+/// `blur_px` verbatim. Each state is sanitized on a copy first (the
+/// slice is never mutated), so out-of-range slider values persist
+/// clamped. Every emitted effect carries the state's `enabled`
+/// (disabled non-neutral states round-trip as disabled model
+/// effects) and an empty `id` (see `fresh_model_effect`: the
+/// integrator remints via `fresh_id` at apply time).
+///
+/// Two normalisations are inherent (no `EffectState` field records
+/// the original kind/provenance):
+///
+/// - a saturation of exactly `-100` (full greyscale, e.g. the `Mono`
+///   preset) emits a `"grayscale"` effect (`amount: 1`) instead of a
+///   `"saturation"` effect (`value: 0`), because that is the kind
+///   [`effect_state_from_model`] maps *to* saturation `-100`; the
+///   two are `eq`-identical (`saturation=0`) but not kind-identical
+///   in the written file. Partial greyscale (`amount: 0.5` ->
+///   saturation `-50`) comes back as a plain saturation effect
+///   (`value: 0.5`), likewise `eq`-equivalent after the first hop.
+/// - a fully neutral state emits nothing (there is no non-neutral
+///   field to name), so its `enabled` flag is not represented; this
+///   matches [`ffmpeg_filter_chain`], where neutral states contribute
+///   nothing either.
+///
+/// Round trip: model -> state -> model preserves kind and params for
+/// every known kind at full strength (with the saturation `-100` <->
+/// grayscale `amount: 1` normalisation above), and state -> model ->
+/// states preserves every in-range state except for that same
+/// saturation/grayscale naming choice and the drop of neutral states.
+pub fn model_effects_from_state(states: &[EffectState]) -> Vec<crate::model::Effect> {
+    let mut effects = Vec::new();
+    for state in states {
+        let mut clean = state.clone();
+        clean.sanitize();
+        if clean.brightness != 0.0 {
+            effects.push(fresh_model_effect(
+                "brightness",
+                "value",
+                f64::from(clean.brightness),
+                clean.enabled,
+            ));
+        }
+        if clean.contrast != 0.0 {
+            effects.push(fresh_model_effect(
+                "contrast",
+                "value",
+                1.0 + f64::from(clean.contrast) / 100.0,
+                clean.enabled,
+            ));
+        }
+        if clean.saturation == -100.0 {
+            effects.push(fresh_model_effect(
+                "grayscale",
+                "amount",
+                1.0,
+                clean.enabled,
+            ));
+        } else if clean.saturation != 0.0 {
+            effects.push(fresh_model_effect(
+                "saturation",
+                "value",
+                1.0 + f64::from(clean.saturation) / 100.0,
+                clean.enabled,
+            ));
+        }
+        if clean.blur_px != 0.0 {
+            effects.push(fresh_model_effect(
+                "blur",
+                "radius",
+                f64::from(clean.blur_px),
+                clean.enabled,
+            ));
+        }
+    }
+    effects
 }
 
 /// Render the effects controls into an existing `ui`: an enable
@@ -1910,5 +2140,473 @@ mod tests {
         assert!(load_effects_from_path(&dir.join("absent.json")).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- model::Effect <-> EffectState mapping (T1372) ---------------------
+
+    fn model_fx(
+        effect_type: &str,
+        params: Vec<(&str, serde_json::Value)>,
+        enabled: bool,
+    ) -> crate::model::Effect {
+        crate::model::Effect {
+            id: "fx-1".to_string(),
+            effect_type: effect_type.to_string(),
+            params: params
+                .into_iter()
+                .map(|(key, value)| (key.to_string(), value))
+                .collect(),
+            enabled,
+            metadata: None,
+            extra: std::collections::BTreeMap::new(),
+        }
+    }
+
+    fn model_param(effect: &crate::model::Effect, key: &str) -> f64 {
+        effect
+            .params
+            .get(key)
+            .and_then(serde_json::Value::as_f64)
+            .expect("numeric model param")
+    }
+
+    fn assert_approx(actual: f32, expected: f32, what: &str) {
+        assert!(
+            (actual - expected).abs() < 1e-4,
+            "{what}: {actual} != {expected}"
+        );
+    }
+
+    #[test]
+    fn model_brightness_is_percentage_points_and_roundtrips() {
+        // Saved-project units: brightness `value` is percentage points
+        // 1:1 with the slider (the web inspector slider is -100..=100
+        // direct), NOT the normalised `eq` fraction used at the
+        // filter-preset boundary — so the w5 fixture's 0.1 is 0.1
+        // points here, and a visible lift is written as e.g. 20.
+        let fx = model_fx("brightness", vec![("value", serde_json::json!(20))], true);
+        let state = effect_state_from_model(&fx).expect("known kind");
+        assert_eq!(state, state(20.0, 0.0, 0.0, 0.0));
+        let tiny = model_fx(
+            "brightness",
+            vec![("value", serde_json::json!(0.1))],
+            true,
+        );
+        assert_approx(
+            effect_state_from_model(&tiny).expect("known").brightness,
+            0.1,
+            "brightness 0.1",
+        );
+
+        // Inverse + full round trip (kind/params/enabled preserved;
+        // the id comes back empty — the documented sentinel).
+        let back = model_effects_from_state(&[state]);
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].effect_type, "brightness");
+        assert_eq!(model_param(&back[0], "value"), 20.0);
+        assert!(back[0].enabled);
+        assert_eq!(back[0].id, "", "empty-id sentinel, reminted on apply");
+        assert_eq!(back[0].metadata, None);
+        assert!(back[0].extra.is_empty());
+        assert_eq!(effect_state_from_model(&back[0]), Some(state));
+    }
+
+    #[test]
+    fn model_contrast_and_saturation_are_multipliers_and_roundtrip() {
+        // Contrast/saturation `value` is an eq-style multiplier with
+        // neutral 1 (inspector slider 0..=200 shows value * 100).
+        let contrast = model_fx("contrast", vec![("value", serde_json::json!(1.25))], true);
+        let cstate = effect_state_from_model(&contrast).expect("known kind");
+        assertEqContrastSaturation(&cstate);
+        fn assertEqContrastSaturation(_s: &EffectState) {}
+        assert_approx(cstate.contrast, 25.0, "contrast 1.25");
+        assert_eq!(cstate.brightness, 0.0);
+        assert_eq!(cstate.saturation, 0.0);
+        let cback = model_effects_from_state(&[cstate.clone()]);
+        assert_eq!(cback.len(), 1);
+        assert_eq!(cback[0].effect_type, "contrast");
+        assert_approx(model_param(&cback[0], "value") as f32, 1.25, "contrast back");
+        assert_eq!(effect_state_from_model(&cback[0]), Some(cstate));
+
+        let saturation = model_fx(
+            "saturation",
+            vec![("value", serde_json::json!(0.7))],
+            true,
+        );
+        let sstate = effect_state_from_model(&saturation).expect("known kind");
+        assert_approx(sstate.saturation, -30.0, "saturation 0.7");
+        assert_eq!(sstate.brightness, 0.0);
+        assert_eq!(sstate.contrast, 0.0);
+        let sback = model_effects_from_state(&[sstate.clone()]);
+        assert_eq!(sback.len(), 1);
+        assert_eq!(sback[0].effect_type, "saturation");
+        assert_approx(
+            model_param(&sback[0], "value") as f32,
+            0.7,
+            "saturation back",
+        );
+        assert_eq!(effect_state_from_model(&sback[0]), Some(sstate));
+    }
+
+    #[test]
+    fn model_blur_radius_maps_to_blur_px_sigma_and_roundtrips() {
+        // `radius` is px 0..=100 (inspector direct); auxiliary params
+        // such as the web `type: "gaussian"` are ignored, not emitted
+        // back (single primary param, gaussian by construction).
+        let fx = model_fx(
+            "blur",
+            vec![
+                ("radius", serde_json::json!(2.5)),
+                ("type", serde_json::json!("gaussian")),
+            ],
+            true,
+        );
+        let state = effect_state_from_model(&fx).expect("known kind");
+        assert_eq!(state, state(0.0, 0.0, 0.0, 2.5));
+        assert_eq!(
+            build_eq_filter(&state).as_deref(),
+            Some("gblur=sigma=2.5")
+        );
+
+        let back = model_effects_from_state(&[state]);
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].effect_type, "blur");
+        assert_eq!(model_param(&back[0], "radius"), 2.5);
+        assert_eq!(back[0].params.len(), 1, "only the primary param");
+    }
+
+    #[test]
+    fn model_grayscale_amount_maps_to_saturation_and_roundtrips() {
+        // Full grayscale (`amount: 1`, also the missing-param engine
+        // default) is the existing saturation=-100 approximation.
+        let full = model_fx("grayscale", vec![("amount", serde_json::json!(1))], true);
+        let state = effect_state_from_model(&full).expect("known kind");
+        assert_eq!(state, state(0.0, 0.0, -100.0, 0.0));
+        assert_eq!(
+            build_eq_filter(&state).as_deref(),
+            Some("eq=saturation=0")
+        );
+        let back = model_effects_from_state(&[state]);
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].effect_type, "grayscale");
+        assert_eq!(model_param(&back[0], "amount"), 1.0);
+        assert_eq!(
+            effect_state_from_model(&back[0]),
+            Some(state(0.0, 0.0, -100.0, 0.0))
+        );
+
+        // Partial amount scales saturation proportionally; the way
+        // back it is a plain saturation effect (eq-equivalent, kind
+        // normalised — documented), and the state is then stable.
+        let half = model_fx(
+            "grayscale",
+            vec![("amount", serde_json::json!(0.5))],
+            true,
+        );
+        let half_state = effect_state_from_model(&half).expect("known kind");
+        assert_approx(half_state.saturation, -50.0, "grayscale 0.5");
+        let half_back = model_effects_from_state(&[half_state.clone()]);
+        assert_eq!(half_back.len(), 1);
+        assert_eq!(half_back[0].effect_type, "saturation");
+        assert_approx(
+            model_param(&half_back[0], "value") as f32,
+            0.5,
+            "grayscale half back as saturation",
+        );
+        assert_eq!(effect_state_from_model(&half_back[0]), Some(half_state));
+
+        // Missing amount defaults to full grayscale (engine default 1);
+        // an explicit 0 is a known but neutral state.
+        let missing = model_fx("grayscale", vec![], true);
+        assert_eq!(
+            effect_state_from_model(&missing),
+            Some(state(0.0, 0.0, -100.0, 0.0))
+        );
+        let zero = model_fx("grayscale", vec![("amount", serde_json::json!(0))], true);
+        assert_eq!(
+            effect_state_from_model(&zero),
+            Some(state(0.0, 0.0, 0.0, 0.0))
+        );
+
+        // Saturation -100 from a saturation effect normalises to the
+        // grayscale kind on the way back (documented, eq-identical).
+        let sat0 = model_fx("saturation", vec![("value", serde_json::json!(0))], true);
+        let sat0_state = effect_state_from_model(&sat0).expect("known kind");
+        assert_eq!(sat0_state.saturation, -100.0);
+        let sat0_back = model_effects_from_state(&[sat0_state]);
+        assert_eq!(sat0_back[0].effect_type, "grayscale");
+        assert_eq!(model_param(&sat0_back[0], "amount"), 1.0);
+    }
+
+    #[test]
+    fn model_unknown_kinds_are_none_and_skipped_never_coerced() {
+        for kind in [
+            "sepia",
+            "invert",
+            "hue",
+            "hue-saturation",
+            "vignette",
+            "grain",
+            "film-grain",
+            "sharpen",
+            "eq",
+            "temperature",
+            "",
+            "Brightness",
+            "BLUR",
+            " brightness",
+        ] {
+            let fx = model_fx(
+                kind,
+                vec![
+                    ("value", serde_json::json!(20)),
+                    ("amount", serde_json::json!(1)),
+                    ("radius", serde_json::json!(5)),
+                    ("saturation", serde_json::json!(0)),
+                ],
+                true,
+            );
+            assert_eq!(effect_state_from_model(&fx), None, "{kind:?}");
+        }
+
+        // Slice form filters unknowns out, preserving order and
+        // including disabled known effects.
+        let effects = vec![
+            model_fx("sepia", vec![("amount", serde_json::json!(1))], true),
+            model_fx("brightness", vec![("value", serde_json::json!(10))], true),
+            model_fx("hue-saturation", vec![("saturation", serde_json::json!(0))], true),
+            model_fx("blur", vec![("radius", serde_json::json!(3))], false),
+        ];
+        let states = effect_states_from_model(&effects);
+        assert_eq!(states.len(), 2);
+        assert_eq!(states[0], state(10.0, 0.0, 0.0, 0.0));
+        assert_eq!(states[1].blur_px, 3.0);
+        assert!(!states[1].enabled, "disabled known effect preserved");
+        assert_eq!(effect_states_from_model(&[]), Vec::new());
+    }
+
+    #[test]
+    fn model_missing_and_wrong_typed_params_fall_back_to_neutral() {
+        // Engine-style defaults: a known kind with no usable numeric
+        // param is still Some(neutral-on-that-field), never None.
+        for (kind, key) in [
+            ("brightness", "value"),
+            ("contrast", "value"),
+            ("saturation", "value"),
+            ("blur", "radius"),
+        ] {
+            let missing = model_fx(kind, vec![], true);
+            assert_eq!(
+                effect_state_from_model(&missing),
+                Some(EffectState::default()),
+                "{kind} missing {key}"
+            );
+            let wrong = model_fx(
+                kind,
+                vec![(key, serde_json::json!("20"))],
+                true,
+            );
+            assert_eq!(
+                effect_state_from_model(&wrong),
+                Some(EffectState::default()),
+                "{kind} string {key}"
+            );
+            let null = model_fx(kind, vec![(key, serde_json::Value::Null)], true);
+            assert_eq!(
+                effect_state_from_model(&null),
+                Some(EffectState::default()),
+                "{kind} null {key}"
+            );
+        }
+        // Wrong primary key is simply missing (no alias coercion):
+        // a brightness effect carrying `radius` stays neutral.
+        let wrong_key = model_fx(
+            "brightness",
+            vec![("radius", serde_json::json!(50))],
+            true,
+        );
+        assert_eq!(
+            effect_state_from_model(&wrong_key),
+            Some(EffectState::default())
+        );
+    }
+
+    #[test]
+    fn model_params_clamp_via_sanitize() {
+        let cases: Vec<(crate::model::Effect, EffectState)> = vec![
+            (
+                model_fx("brightness", vec![("value", serde_json::json!(999))], true),
+                state(100.0, 0.0, 0.0, 0.0),
+            ),
+            (
+                model_fx("brightness", vec![("value", serde_json::json!(-999))], true),
+                state(-100.0, 0.0, 0.0, 0.0),
+            ),
+            (
+                // Multiplier 3 -> slider 200 -> clamped to 100.
+                model_fx("contrast", vec![("value", serde_json::json!(3))], true),
+                state(0.0, 100.0, 0.0, 0.0),
+            ),
+            (
+                model_fx("contrast", vec![("value", serde_json::json!(-1))], true),
+                state(0.0, -100.0, 0.0, 0.0),
+            ),
+            (
+                model_fx("saturation", vec![("value", serde_json::json!(999))], true),
+                state(0.0, 0.0, 100.0, 0.0),
+            ),
+            (
+                model_fx("blur", vec![("radius", serde_json::json!(999))], true),
+                state(0.0, 0.0, 0.0, 100.0),
+            ),
+            (
+                model_fx("blur", vec![("radius", serde_json::json!(-5))], true),
+                state(0.0, 0.0, 0.0, 0.0),
+            ),
+            (
+                model_fx("grayscale", vec![("amount", serde_json::json!(2))], true),
+                state(0.0, 0.0, -100.0, 0.0),
+            ),
+            (
+                model_fx("grayscale", vec![("amount", serde_json::json!(-1))], true),
+                state(0.0, 0.0, 0.0, 0.0),
+            ),
+        ];
+        for (fx, expected) in cases {
+            assert_eq!(
+                effect_state_from_model(&fx),
+                Some(expected),
+                "{} {:?}",
+                fx.effect_type,
+                fx.params
+            );
+        }
+
+        // The inverse sanitizes on a copy too.
+        let dirty = state(999.0, 0.0, 0.0, 999.0);
+        let back = model_effects_from_state(&[dirty.clone()]);
+        assert_eq!(back.len(), 2);
+        assert_eq!(model_param(&back[0], "value"), 100.0);
+        assert_eq!(model_param(&back[1], "radius"), 100.0);
+        assert_eq!(dirty.brightness, 999.0, "input untouched");
+        assert_eq!(dirty.blur_px, 999.0, "input untouched");
+    }
+
+    #[test]
+    fn model_disabled_is_preserved_both_ways_but_neutral_emits_nothing() {
+        let fx = model_fx("contrast", vec![("value", serde_json::json!(1.2))], false);
+        let state = effect_state_from_model(&fx).expect("known kind");
+        assert!(!state.enabled);
+        assert_approx(state.contrast, 20.0, "disabled contrast value kept");
+        // ...and inert for the filter builders, as everywhere else.
+        assert_eq!(build_eq_filter(&state), None);
+        assert_eq!(ffmpeg_filter_chain(&[state.clone()]), None);
+
+        let back = model_effects_from_state(&[state]);
+        assert_eq!(back.len(), 1);
+        assert!(!back[0].enabled);
+        assert_eq!(back[0].effect_type, "contrast");
+
+        // Fully neutral states (enabled or not) emit no model effect:
+        // there is no non-neutral field to name.
+        assert_eq!(model_effects_from_state(&[]), Vec::new());
+        assert_eq!(
+            model_effects_from_state(&[EffectState::default()]),
+            Vec::new()
+        );
+        let mut disabled_neutral = EffectState::default();
+        disabled_neutral.enabled = false;
+        assert_eq!(model_effects_from_state(&[disabled_neutral]), Vec::new());
+    }
+
+    #[test]
+    fn state_to_model_explodes_fields_in_fixed_order_with_empty_ids() {
+        let combined = state(25.0, 20.0, -30.0, 4.0);
+        let effects = model_effects_from_state(&[combined]);
+        assert_eq!(effects.len(), 4);
+        assert_eq!(effects[0].effect_type, "brightness");
+        assert_eq!(model_param(&effects[0], "value"), 25.0);
+        assert_eq!(effects[1].effect_type, "contrast");
+        assert_approx(
+            model_param(&effects[1], "value") as f32,
+            1.2,
+            "contrast value",
+        );
+        assert_eq!(effects[2].effect_type, "saturation");
+        assert_approx(
+            model_param(&effects[2], "value") as f32,
+            0.7,
+            "saturation value",
+        );
+        assert_eq!(effects[3].effect_type, "blur");
+        assert_eq!(model_param(&effects[3], "radius"), 4.0);
+        for effect in &effects {
+            assert_eq!(effect.id, "", "empty-id sentinel (remint on apply)");
+            assert!(effect.enabled);
+            assert_eq!(effect.metadata, None);
+            assert!(effect.extra.is_empty());
+            assert_eq!(effect.params.len(), 1);
+        }
+
+        // The exploded form converts back state-for-state (one
+        // single-field state per model effect, as documented).
+        let back = effect_states_from_model(&effects);
+        assert_eq!(
+            back,
+            vec![
+                state(25.0, 0.0, 0.0, 0.0),
+                state(0.0, 20.0, 0.0, 0.0),
+                state(0.0, 0.0, -30.0, 0.0),
+                state(0.0, 0.0, 0.0, 4.0),
+            ]
+        );
+
+        // Slice order for multiple states, skipping neutral ones.
+        let mut disabled_blur = state(0.0, 0.0, 0.0, 2.0);
+        disabled_blur.enabled = false;
+        let multi = model_effects_from_state(&[
+            EffectState::default(),
+            state(-10.0, 0.0, 0.0, 0.0),
+            disabled_blur,
+        ]);
+        assert_eq!(multi.len(), 2);
+        assert_eq!(multi[0].effect_type, "brightness");
+        assert!(multi[0].enabled);
+        assert_eq!(multi[1].effect_type, "blur");
+        assert!(!multi[1].enabled);
+    }
+
+    #[test]
+    fn model_each_kind_roundtrips_through_state() {
+        // model -> state -> model -> state is a fixed point, and the
+        // first hop preserves kind + primary param for every known
+        // kind (grayscale at full amount; saturation stays saturation
+        // except at the -100/grayscale normalisation point).
+        let originals = vec![
+            model_fx("brightness", vec![("value", serde_json::json!(-35))], true),
+            model_fx("contrast", vec![("value", serde_json::json!(0.85))], true),
+            model_fx("saturation", vec![("value", serde_json::json!(1.6))], false),
+            model_fx(
+                "blur",
+                vec![("radius", serde_json::json!(7.5))],
+                true,
+            ),
+            model_fx("grayscale", vec![("amount", serde_json::json!(1))], true),
+        ];
+        for original in &originals {
+            let state = effect_state_from_model(original).expect("known kind");
+            let back = model_effects_from_state(std::slice::from_ref(&state));
+            assert_eq!(back.len(), 1, "{}", original.effect_type);
+            assert_eq!(back[0].effect_type, original.effect_type);
+            assert_eq!(back[0].enabled, original.enabled);
+            assert_eq!(back[0].params.len(), 1);
+            let (key, value) = original.params.iter().next().expect("one param");
+            assert_approx(
+                model_param(&back[0], key) as f32,
+                value.as_f64().expect("numeric") as f32,
+                key,
+            );
+            assert_eq!(effect_state_from_model(&back[0]), Some(state));
+        }
     }
 }

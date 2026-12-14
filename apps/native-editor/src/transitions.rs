@@ -1640,8 +1640,8 @@ pub struct TransitionsState {
     /// Cut index the panel is editing.
     pub selected_cut: usize,
     /// Name of the track whose cuts this state edits (T1371), as set
-    /// by the app integrator per selected track (e.g. `"V2"` or a
-    /// `"Track {i}"` fallback for an unnamed/indexed track).
+    /// by the app integrator per selected track (e.g. `"V2"`, or
+    /// `crate::timeline::default_track_name(i)` for an indexed track).
     /// `render_transitions_panel` shows `"Track: {name}"` via
     /// [`track_label`] only when this is a non-blank `Some`; `None`
     /// (the default) renders no track label, exactly as before this
@@ -2137,7 +2137,8 @@ pub fn transition_cuts_from_timeline(
 /// up from):
 ///
 /// ```ignore
-/// self.transitions_state.track_name = track.map(|i| format!("Track {i}"));
+/// self.transitions_state.track_name =
+///     track.map(crate::timeline::default_track_name);
 /// // or, when the track has a real name: Some(track.name.clone())
 /// ```
 pub fn track_label(state: &TransitionsState) -> String {
@@ -2430,6 +2431,49 @@ mod tests {
         assert_eq!(state.selected().kind, TransitionKind::Zoom);
         state.set_selected_duration(99.0);
         assert_eq!(state.selected().duration_sec, MAX_DURATION_SEC);
+    }
+
+    // --- state: track identity label (T1371) --------------------------------
+
+    #[test]
+    fn track_label_is_empty_by_default_so_panel_renders_nothing_extra() {
+        // Logical smoke for the panel's `if !label.is_empty()` guard:
+        // both constructors leave track_name unset, so the label the
+        // panel would (not) show is empty — behaviour unchanged.
+        for state in [TransitionsState::new(), TransitionsState::default()] {
+            assert_eq!(state.track_name, None);
+            assert_eq!(track_label(&state), "", "default state shows no track label");
+        }
+
+        // Syncing/sanitising (what the panel does every frame) must
+        // not invent or drop the identity.
+        let mut state = TransitionsState::new();
+        state.sync_cut_count(2);
+        state.sanitize();
+        assert_eq!(state.track_name, None);
+        assert_eq!(track_label(&state), "");
+    }
+
+    #[test]
+    fn track_label_formats_some_name_and_collapses_blank() {
+        let mut state = TransitionsState::new();
+        state.track_name = Some("V2".to_string());
+        assert_eq!(track_label(&state), "Track: V2");
+
+        // Pure read: formatting inserts nothing into the cuts map.
+        assert!(state.is_empty(), "track_label must not mutate state");
+
+        // Surrounding whitespace is trimmed; a blank name carries no
+        // identity, so it collapses to the same "" as None.
+        state.track_name = Some("  A1  ".to_string());
+        assert_eq!(track_label(&state), "Track: A1");
+        for blank in ["", "   "] {
+            state.track_name = Some(blank.to_string());
+            assert_eq!(track_label(&state), "", "blank {blank:?} shows no label");
+        }
+
+        state.track_name = None;
+        assert_eq!(track_label(&state), "");
     }
 
     #[test]

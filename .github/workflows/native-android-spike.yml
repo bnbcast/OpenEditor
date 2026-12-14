@@ -1,0 +1,387 @@
+name: Native Android Spike (P0)
+
+# SPIKE scaffolding - pins pending parent decisions (NDK version,
+# cargo-ndk version), PR-A/PR-B prerequisites not yet landed, dispatch
+# manually only.
+#
+# Dispatch-only hello-egui spike: Rust cdylib -> debug APK -> emulator
+# install/launch/screenshot. Never publishes, never signs a release,
+# never uploads to Play. No secrets, contents: read.
+#
+# Implements the build + emulator-smoke jobs sketched in
+# ANDROID-P0-PLAN-V2.md section 3 (ci-logs/ANDROID-P0-PLAN-V2.md),
+# with the brief's overrides recorded as deviations in the task report:
+# only the run_emulator input (no application_id input; the current
+# skeleton applicationId video.openeditor.android.alpha is hard-coded),
+# explicit sdkmanager NDK install, warning-gated honest cargo failures,
+# a wrapper-if-present-else-skip Gradle step, and a .so-sizes artifact.
+# Patterns reused read-only: android.yml (Java 21 / setup-android /
+# computed versionCode), native-check.yml (dtolnay Rust toolchain),
+# android-emulator.yml (KVM / script-file / emulator-runner / evidence).
+#
+# Expected state until PR-A (Cargo cdylib + android_main, plan section 2.1)
+# and PR-B (Gradle wrapper 8.14.3, ndkVersion pin, proguard-rules.pro,
+# plan section 2.3) land: cargo check / cargo ndk are EXPECTED TO FAIL
+# (honest, no continue-on-error), the Gradle step skips with a warning
+# while gradlew is absent, and the .so upload warns if no .so exists.
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_emulator:
+        description: "Run emulator install/launch/screenshot smoke"
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: native-android-spike-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  # PIN-DECISION-PENDING: parent must choose one explicit NDK version
+  # (current LTS line; criteria in ANDROID-P0-PLAN-V2.md section 1 step 0.1:
+  # builds android-activity 0.6.1 cc glue, 16 KB page alignment at
+  # targetSdk 36) before the first dispatch can pass SDK setup. The pin
+  # must then agree in three places: this env, Gradle ndkVersion, and
+  # ANDROID_NDK_HOME (asserted fail-closed in the build job).
+  PINNED_NDK_VERSION: "<PINNED_NDK_VERSION>"
+  # PIN-DECISION-PENDING: parent must choose one explicit cargo-ndk
+  # version at implementation time from crates.io (verify the current
+  # >=0.8.x line then; --locked alone still floats to latest, plan
+  # section 1 step 0.2). Do not leave floating-latest beyond P0.
+  CARGO_NDK_VERSION: "<PINNED_CARGO_NDK_VERSION>"
+  # Current skeleton applicationId (apps/native-editor/android/app/
+  # build.gradle:64), NOT the sketch's old shipped-id default; the
+  # Kotlin namespace stays video.openeditor.android, so the launch
+  # component is $APP_ID/video.openeditor.android.MainActivity.
+  APP_ID: "video.openeditor.android.alpha"
+
+jobs:
+  build:
+    name: Build native debug APK (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+          cache-dependency-path: |
+            apps/native-editor/android/build.gradle
+            apps/native-editor/android/app/build.gradle
+            apps/native-editor/android/gradle.properties
+
+      # android-actions/setup-android@v4 matches android.yml:89 and the
+      # section 3 sketch (android-emulator.yml uses no setup-android;
+      # it drives the emulator via reactivecircus/...@v2 instead).
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: "platform-tools platforms;android-36 build-tools;36.0.0"
+
+      # PIN-DECISION-PENDING (see env block): installs
+      # ndk;<PINNED_NDK_VERSION> from the sketch via sdkmanager.
+      - name: Install pinned NDK (sdkmanager)
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "::warning::PIN-DECISION-PENDING: PINNED_NDK_VERSION=$PINNED_NDK_VERSION must be replaced with the parent-chosen NDK pin before this step can succeed - see ANDROID-P0-PLAN-V2.md section 1 step 0.1"
+          SDMANAGER="$(command -v sdkmanager || echo "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager")"
+          "$SDMANAGER" --install "ndk;${PINNED_NDK_VERSION}"
+          test -d "$ANDROID_HOME/ndk/$PINNED_NDK_VERSION"
+
+      # ANDROID_NDK_HOME points at the pinned NDK; fail closed if the
+      # three places (plan section 1 step 0.1) disagree. GITHUB_ENV
+      # applies from the NEXT step.
+      - name: Pin NDK env + assert three-place agreement
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$PINNED_NDK_VERSION" >> "$GITHUB_ENV"
+          test -d "$ANDROID_HOME/ndk/$PINNED_NDK_VERSION"
+          "$ANDROID_HOME/ndk/$PINNED_NDK_VERSION/ndk-build" --version | head -n 1
+          grep -Eq 'ndkVersion[[:space:]]*=[[:space:]]*"'$PINNED_NDK_VERSION'"' apps/native-editor/android/app/build.gradle
+
+      - name: Setup Rust (Android targets)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android, x86_64-linux-android
+
+      - name: Cache Cargo registry, target, cargo-ndk binary
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/bin/cargo-ndk
+            apps/native-editor/target
+          key: ${{ runner.os }}-cargo-android-aarch64-x86_64-${{ hashFiles('apps/native-editor/Cargo.lock', 'apps/native-editor/Cargo.toml', '.github/workflows/native-android-spike.yml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-android-aarch64-x86_64-
+
+      # PIN-DECISION-PENDING (see env block): --version with the
+      # parent-chosen pin, never floating-latest.
+      - name: Install cargo-ndk (pinned, locked)
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "::warning::PIN-DECISION-PENDING: CARGO_NDK_VERSION=$CARGO_NDK_VERSION must be replaced with the parent-chosen cargo-ndk pin before this step can succeed - see ANDROID-P0-PLAN-V2.md section 1 step 0.2"
+          if [ ! -x "$HOME/.cargo/bin/cargo-ndk" ]; then
+            cargo install cargo-ndk --locked --version "$CARGO_NDK_VERSION"
+          fi
+          cargo ndk --version | tee cargo-ndk-version.txt
+          rustc --version --verbose | tee rustc-version.txt
+
+      # Scheme A' (android.yml Resolve-step pattern, plan section 0.1):
+      # version source for the NATIVE app is its Cargo.toml [package]
+      # version, not root package.json. Artifact-only: dispatch builds
+      # are never for Play (android.yml warns the same way). The
+      # computed code - never github.run_number - feeds Gradle below.
+      - name: Resolve version name and code (A')
+        id: version
+        shell: bash
+        env:
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' apps/native-editor/Cargo.toml | head -n 1)"
+          printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "::error::Cargo.toml version $version is not X.Y.Z"; exit 1; }
+          IFS='.' read -r major minor patch <<< "$version"
+          major_n=$((10#$major)); minor_n=$((10#$minor)); patch_n=$((10#$patch))
+          attempt_n=$((10#$RUN_ATTEMPT - 1))
+          [ "$major_n" -ge 1 ] && [ "$attempt_n" -ge 0 ] && [ "$attempt_n" -le 9 ] \
+            && [ "$minor_n" -le 999 ] && [ "$patch_n" -le 99 ] \
+            || { echo "::error::version $version / run_attempt $RUN_ATTEMPT out of A' encodable range"; exit 1; }
+          code=$((major_n * 1000000 + minor_n * 1000 + patch_n * 10 + attempt_n))
+          [ "$code" -ge 1 ] && [ "$code" -le 2100000000 ] || { echo "::error::versionCode $code out of range"; exit 1; }
+          echo "OPENREEL_VERSION_NAME=$version" >> "$GITHUB_ENV"
+          echo "OPENREEL_VERSION_CODE=$code" >> "$GITHUB_ENV"
+          echo "version_code=$code" >> "$GITHUB_OUTPUT"
+          echo "::warning::Spike dispatch artifact only - A' code $code shares the shipped id's version namespace; never upload to Play."
+
+      # Honest failing check: no continue-on-error. This step is
+      # EXPECTED TO FAIL until PR-A lands; the warning comes first so
+      # the failure is attributable in the log (plan section 1 step 4,
+      # triage rung 1).
+      - name: Warn - cargo check gated on PR-A
+        shell: bash
+        run: |
+          echo "::warning::cargo check fails until PR-A (cdylib/android_main) lands - see ANDROID-P0-PLAN-V2 §2"
+
+      # Compile gate (plan section 1 step 1 / section 2.1): catches
+      # rfd/cpal cfg breaks for BOTH ABIs. --lib only (no Android
+      # bin/tests in P0); desktop tests stay native-check's job.
+      - name: Cargo check (Android targets)
+        continue-on-error: false
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo check --locked --lib --manifest-path apps/native-editor/Cargo.toml --target aarch64-linux-android 2>&1 | tee cargo-check-arm64.log
+          cargo check --locked --lib --manifest-path apps/native-editor/Cargo.toml --target x86_64-linux-android 2>&1 | tee cargo-check-x86_64.log
+
+      # Same PR-A gate for the link/stage step (plan triage rung 2).
+      - name: Warn - cargo ndk build gated on PR-A
+        shell: bash
+        run: |
+          echo "::warning::cargo check fails until PR-A (cdylib/android_main) lands - see ANDROID-P0-PLAN-V2 §2"
+
+      # Link + stage libmain.so per ABI into AGP's default jniLibs
+      # location (app/build.gradle abiFilters). Flags per skeleton
+      # sketch, plus --lib (no desktop bin) and -p for the package.
+      - name: Build Rust cdylib per ABI (cargo-ndk)
+        continue-on-error: false
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo ndk -t arm64-v8a -t x86_64 \
+            -o apps/native-editor/android/app/src/main/jniLibs \
+            build --release --locked --lib \
+            --manifest-path apps/native-editor/Cargo.toml -p openreel-native-editor \
+            2>&1 | tee cargo-ndk-build.log
+          test -s apps/native-editor/android/app/src/main/jniLibs/arm64-v8a/libmain.so
+          test -s apps/native-editor/android/app/src/main/jniLibs/x86_64/libmain.so
+
+      # PR-B gate: the wrapper is not committed yet, so warn first,
+      # then the assemble step below skips cleanly when gradlew is
+      # absent instead of improvising a Gradle download (plan
+      # section 1 step 2: the workflow only guards on the wrapper).
+      - name: Warn - Gradle gated on PR-B wrapper
+        shell: bash
+        run: |
+          echo "::warning::gradle assembleDebug skipped unless PR-B wrapper (8.14.3) lands - see ANDROID-P0-PLAN-V2 §2"
+
+      # The ONLY continue-on-error step in this workflow: while PR-B
+      # has not landed there is no wrapper to run, and once it lands a
+      # first-run Gradle config failure (Kotlin/AGP pins, plan triage
+      # rung 3) must not mask the .so evidence collected below.
+      - name: Gradle assembleDebug (native skeleton)
+        continue-on-error: true
+        working-directory: apps/native-editor/android
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "::warning::gradle assembleDebug: PR-B wrapper absent is footprint of the spike scaffold, not a pass - see ANDROID-P0-PLAN-V2 §2"
+          if [ ! -x ./gradlew ]; then
+            echo "::warning::gradlew absent (PR-B not landed) - skipping assembleDebug; no APK will be staged and emulator-smoke will fail honestly at download/install"
+            exit 0
+          fi
+          chmod +x ./gradlew
+          ./gradlew assembleDebug --no-daemon \
+            -POPENREEL_VERSION_CODE="$OPENREEL_VERSION_CODE" \
+            -POPENREEL_VERSION_NAME="$OPENREEL_VERSION_NAME" 2>&1 | tee gradle-build.log
+
+      # Plan section 4 evidence, collected even on earlier failure:
+      # .so sizes per ABI (warn-only when jniLibs is absent, which is
+      # the expected state until PR-A/PR-B land), plus APK size/hash
+      # when the Gradle step actually produced one.
+      - name: Record .so sizes + stage APK if present
+        if: always()
+        shell: bash
+        run: |
+          set -uo pipefail
+          {
+            echo "applicationId=$APP_ID"
+            echo "versionName=${OPENREEL_VERSION_NAME:-unset} versionCode=${OPENREEL_VERSION_CODE:-unset}"
+            if [ -d apps/native-editor/android/app/src/main/jniLibs ]; then
+              find apps/native-editor/android/app/src/main/jniLibs -name "*.so" -ls
+            else
+              echo "::warning::jniLibs absent - no .so staged yet (PR-A cargo-ndk output missing)"
+            fi
+            APK=apps/native-editor/android/app/build/outputs/apk/debug/app-debug.apk
+            if [ -f "$APK" ]; then
+              ls -lh "$APK"
+              sha256sum "$APK"
+            else
+              echo "::warning::no debug APK present (PR-B wrapper / assembleDebug missing)"
+            fi
+          } | tee so-sizes.txt
+          cat cargo-ndk-version.txt rustc-version.txt >> so-sizes.txt 2>/dev/null || true
+          APK=apps/native-editor/android/app/build/outputs/apk/debug/app-debug.apk
+          if [ -f "$APK" ]; then
+            mkdir -p spike-artifacts
+            cp -v "$APK" "spike-artifacts/native-android-spike-${OPENREEL_VERSION_NAME:-unset}-debug.apk"
+            cp -v so-sizes.txt spike-artifacts/
+            (cd spike-artifacts && sha256sum *.apk > SHA256SUMS.txt && ls -lh)
+          fi
+
+      - name: Upload .so sizes artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-android-spike-so-sizes
+          if-no-files-found: warn
+          retention-days: 7
+          path: |
+            so-sizes.txt
+            apps/native-editor/android/app/src/main/jniLibs/**/*.so
+
+      # Feeds emulator-smoke's download-artifact step. warn (not the
+      # sketch's error) because the wrapper-absent skip above is an
+      # expected scaffold state; emulator-smoke then fails honestly.
+      - name: Upload spike APK artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-android-spike-debug
+          if-no-files-found: warn
+          retention-days: 7
+          path: spike-artifacts/
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-android-spike-logs
+          if-no-files-found: warn
+          retention-days: 7
+          path: |
+            cargo-check-*.log
+            cargo-ndk-build.log
+            cargo-ndk-version.txt
+            rustc-version.txt
+            so-sizes.txt
+            apps/native-editor/android/gradle-build.log
+
+  emulator-smoke:
+    name: Install + launch spike APK in emulator
+    needs: build
+    if: ${{ inputs.run_emulator }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Download spike artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: native-android-spike-debug
+          path: apk
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      # Script-file pattern (android-emulator.yml: the runner executes
+      # script: line-by-line in separate shells, so state lives in one
+      # bash process). Deliberately NO dump_tool.py/uiautomator asserts:
+      # egui has no view hierarchy - pid + screencap + logcat are the
+      # evidence (plan section 3). Alpha id: disposable emulator only,
+      # uninstall first, never install over a real app.
+      - name: Write emulator test script
+        shell: bash
+        run: |
+          cat > emulator-test.sh <<'EOS'
+          set -euo pipefail
+          APP_ID="video.openeditor.android.alpha"
+          ACTIVITY="video.openeditor.android.MainActivity"
+          COMPONENT="video.openeditor.android.alpha/video.openeditor.android.MainActivity"
+          APK=$(find apk -name "*.apk" | head -n 1)
+          test -n "$APK"
+          ls -lhR apk
+          if [ -f apk/SHA256SUMS.txt ]; then
+            (cd apk && sha256sum -c SHA256SUMS.txt)
+          fi
+          adb uninstall video.openeditor.android.alpha || true
+          echo "Installing $APK as $APP_ID"
+          adb install -r "$APK"
+          adb shell pm list packages | grep -F "$APP_ID"
+          adb shell am start -W -n "$COMPONENT"
+          sleep 20
+          PID=$(adb shell pidof "$APP_ID" || true); echo "app pid: ${PID:-none}"; test -n "$PID"
+          adb shell dumpsys window windows | grep -i -m 2 -E "mCurrentFocus|mFocusedApp" || true
+          adb exec-out screencap -p > launch.png; test -s launch.png
+          adb logcat -d -t 500 > logcat.txt || true
+          grep -E "FATAL|AndroidRuntime|panic|with_android_app|NoSuitableAdapter" logcat.txt || true
+          ls -lh *.png logcat.txt
+          EOS
+
+      - name: Install and launch in emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 36
+          target: google_apis
+          arch: x86_64
+          profile: pixel_7
+          script: bash emulator-test.sh
+
+      - name: Upload verification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-android-spike-emulator-evidence
+          if-no-files-found: ignore
+          retention-days: 7
+          path: |
+            *.png
+            logcat.txt

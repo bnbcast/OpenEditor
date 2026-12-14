@@ -785,13 +785,14 @@ impl ExportDialogState {
     }
 
     /// Clear `started`/`progress`/`result` and the dialog-only
-    /// `burn_in_captions` toggle, back to a pristine dialog. Settings
-    /// are kept (burn-in is not a setting, so it is not kept).
+    /// `burn_in_captions`/`loudnorm` toggles, back to a pristine dialog.
+    /// Settings are kept (the toggles are not settings, so they are not kept).
     pub fn reset(&mut self) {
         self.started = false;
         self.progress = None;
         self.result = None;
         self.burn_in_captions = false;
+        self.loudnorm = false;
     }
 
     /// Enqueue this dialog's settings on the shared queue and return the
@@ -949,6 +950,7 @@ impl ExportDialogState {
     pub fn window(&mut self, ctx: &Context, open: &mut bool, total_frames: u64) -> bool {
         let mut export_clicked = false;
         let _response = egui::Window::new("Export")
+            .id(egui::Id::new("openeditor.export-dialog"))
             .open(open)
             .default_width(420.0)
             .show(ctx, |ui| {
@@ -972,6 +974,7 @@ impl ExportDialogState {
         // format untouched.
         let mut format = self.settings.format;
         let mut burn_in_captions = self.burn_in_captions;
+        let mut loudnorm = self.loudnorm;
         ui.horizontal(|ui| {
             ui.label("Format:");
             for candidate in [ExportFormat::Mp4, ExportFormat::Mkv] {
@@ -987,11 +990,22 @@ impl ExportDialogState {
             // the field doc on `burn_in_captions`): a headless/no-click
             // render leaves the choice untouched.
             ui.checkbox(&mut burn_in_captions, "Burn in captions");
+            // Loudness-normalize toggle next to burn-in, editing a
+            // local copy exactly like the toggles above (see the field
+            // doc on `loudnorm`): a headless/no-click render leaves
+            // the choice untouched.
+            ui.checkbox(&mut loudnorm, "Loudness normalize (single-pass)");
         });
         self.settings.format = format;
         self.burn_in_captions = burn_in_captions;
+        self.loudnorm = loudnorm;
         if self.burn_in_captions {
             ui.label("Requires ASS sidecar + libass (checked at export)");
+        }
+        if self.loudnorm {
+            ui.label(
+                "Single-pass loudnorm I=-16 TP=-1.5 (whole-file MP4/MKV; two-pass measured is a follow-up)",
+            );
         }
 
         // Output path: text field plus the native save dialog. The text
@@ -1650,23 +1664,25 @@ mod tests {
         state.settings.width = 1280;
         state.started = true;
         state.burn_in_captions = true;
+        state.loudnorm = true;
         state.finish(Ok("renders/final.mp4".to_string()));
 
         let snapshot = state.snapshot_settings_json();
         assert_eq!(snapshot, settings_to_json_value(&state.settings));
-        // Run state and the dialog-only burn-in toggle are not
+        // Run state and the dialog-only burn-in/loudnorm toggles are not
         // persisted: exactly the seven settings fields.
         let object = snapshot.as_object().expect("snapshot is an object");
         assert_eq!(object.len(), 7);
-        for run_field in ["started", "progress", "result", "burn_in_captions"] {
+        for run_field in ["started", "progress", "result", "burn_in_captions", "loudnorm"] {
             assert!(!object.contains_key(run_field), "{run_field} leaked");
         }
 
         // Restoring replaces only the settings; run state and the
-        // burn-in toggle are untouched.
+        // burn-in/loudnorm toggles are untouched.
         let mut restored = ExportDialogState::default();
         restored.started = true;
         restored.burn_in_captions = true;
+        restored.loudnorm = true;
         restored.result = Some(Err("keep me".to_string()));
         restored
             .restore_settings_json(&snapshot)
@@ -1676,6 +1692,10 @@ mod tests {
         assert!(
             restored.burn_in_captions,
             "restore must not touch the dialog-only burn-in toggle"
+        );
+        assert!(
+            restored.loudnorm,
+            "restore must not touch the dialog-only loudnorm toggle"
         );
         assert_eq!(restored.result, Some(Err("keep me".to_string())));
 
@@ -1694,12 +1714,14 @@ mod tests {
         assert_eq!(state.settings.width, 1920);
         assert_eq!(state.settings.format, ExportFormat::Mp4);
         assert!(!state.burn_in_captions);
+        assert!(!state.loudnorm);
         assert!(!state.started);
         assert_eq!(state.progress, None);
         assert_eq!(state.result, None);
 
         state.started = true;
         state.burn_in_captions = true;
+        state.loudnorm = true;
         state.note_progress(ExportProgress {
             frame: Some(7),
             fps: Some(30.0),
@@ -1716,8 +1738,9 @@ mod tests {
         assert!(!state.started);
         assert_eq!(state.progress, None);
         assert_eq!(state.result, None);
-        // Reset clears the dialog-only burn-in toggle...
+        // Reset clears the dialog-only burn-in/loudnorm toggles...
         assert!(!state.burn_in_captions);
+        assert!(!state.loudnorm);
         // ...but keeps the edited settings.
         assert_eq!(state.settings.width, 1920);
     }
@@ -1728,6 +1751,7 @@ mod tests {
         let state = ExportDialogState::new(settings.clone());
         assert_eq!(state.settings, settings);
         assert!(!state.burn_in_captions);
+        assert!(!state.loudnorm);
         assert!(!state.started);
         assert_eq!(state.result, None);
     }
@@ -1742,15 +1766,17 @@ mod tests {
         // it back to MP4.
         state.settings.format = ExportFormat::Mkv;
         state.burn_in_captions = true;
+        state.loudnorm = true;
         state.started = true;
         state.finish(Ok("out.mkv".to_string()));
         state.reset();
         assert!(!state.started);
         assert_eq!(state.progress, None);
         assert_eq!(state.result, None);
-        // The dialog-only burn-in toggle is not a setting, so reset
-        // clears it even though the MKV format selection is kept.
+        // The dialog-only burn-in/loudnorm toggles are not settings, so
+        // reset clears them even though the MKV format selection is kept.
         assert!(!state.burn_in_captions);
+        assert!(!state.loudnorm);
         assert_eq!(state.settings.format, ExportFormat::Mkv);
     }
 
@@ -2125,6 +2151,26 @@ mod tests {
     }
 
     #[test]
+    fn dialog_ui_headless_render_with_loudnorm_leaves_state_unchanged() {
+        // Loudnorm on (checkbox ticked, hint label shown next to the
+        // burn-in checkbox): a no-click headless pass neither clicks
+        // Export nor toggles the checkbox.
+        let ctx = Context::default();
+        let mut state = ExportDialogState::default();
+        state.loudnorm = true;
+        let before = state.clone();
+        let mut clicked = false;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                clicked = state.ui(ui, 90);
+            });
+        });
+        assert!(!clicked, "no click in a headless pass");
+        assert_eq!(state, before);
+        assert!(state.loudnorm);
+    }
+
+    #[test]
     fn dialog_ui_headless_smoke_render_running_progress_leaves_state_unchanged() {
         let ctx = Context::default();
 
@@ -2296,4 +2342,6 @@ mod tests {
             EXPORT_QUEUE_SNAPSHOT_ENV_VAR,
             "OPENREEL_EXPORT_QUEUE_PATH",
             "public default reads this variable on every call"
-        )
+        );
+    }
+}

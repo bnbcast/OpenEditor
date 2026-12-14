@@ -16,6 +16,7 @@
 //! // `state.route = "editor".into(); state.playhead_sec = 12.5;`
 //! // `state.duration_sec = 60.0;`
 //! // `state.selected_clip_label = Some("Intro".into());`
+//! // `state.clips = /* project timeline_clips to McpClipInfo rows */ vec![];`
 //! // Applying queued MCP mutations is deferred app wiring (integrator:
 //! // change `update_mcp` from `&self` to `&mut self`, then drain there
 //! // before the existing mirror lines above):
@@ -72,13 +73,17 @@
 //! are handled sequentially, as in
 //! desktop-tauri. `tools/call` is served in-process from the
 //! [`NativeMcpState`] snapshot: `get_app_state`, `get_timeline_state`,
-//! `get_selected_clip`, `get_project_info`, `get_playback_state` and
-//! `list_pending_actions` are read-only reports (`list_pending_actions`
-//! peeks at the snapshot's queued actions without draining them;
-//! draining remains the app-side [`NativeMcpState::take_pending_actions`]
-//! consumption point). `seek` validates and
+//! `get_selected_clip`, `get_project_info`, `get_playback_state`,
+//! `list_pending_actions`, `list_clips` and `get_clip` are read-only
+//! reports (`list_pending_actions` peeks at the snapshot's queued
+//! actions without draining them; draining remains the app-side
+//! [`NativeMcpState::take_pending_actions`] consumption point;
+//! `list_clips` / `get_clip` read the [`NativeMcpState::clips`] mirror,
+//! empty until app wiring fills it). `seek` validates and
 //! clamps its target, then queues a [`PendingAction::Seek`] into the
-//! live state (connection threads re-take the shared `Mutex` briefly
+//! live state, and `select_clip` likewise queues a
+//! [`PendingAction::SelectClip`] for a non-empty trimmed label
+//! (connection threads re-take the shared `Mutex` briefly
 //! for this; snapshot clones are read views and are never mutated).
 //! The queue lives inside [`NativeMcpState::pending`] under that same
 //! lock, is capped at [`MAX_PENDING_ACTIONS`] (oldest evicted), and is
@@ -1746,19 +1751,24 @@ fn make_tool_error(code: &str, message: &str, hint: &str) -> Value {
 
 /// In-process `tools/call` dispatch over the state snapshot. The read
 /// tools (`get_app_state`, `get_timeline_state`, `get_selected_clip`,
-/// `get_project_info`, `get_playback_state`, `list_pending_actions`)
-/// report snapshot fields only; `list_pending_actions` peeks at the
-/// snapshot's pending copy and never drains it (draining remains the
-/// app-side consumption point). `seek` validates and clamps its
-/// `positionSec` argument and, when `pending_sink` is wired (the
-/// production path), queues a `PendingAction::Seek` into the live
-/// state — still `applied: false` (the playhead has not moved; the app
-/// applies it on drain, see the module docs) but `queued: true`.
+/// `get_project_info`, `get_playback_state`, `list_pending_actions`,
+/// `list_clips`, `get_clip`) report snapshot fields only;
+/// `list_pending_actions` peeks at the snapshot's pending copy and
+/// never drains it (draining remains the app-side consumption point).
+/// `seek` validates and clamps its `time_sec` argument (`positionSec`
+/// alias accepted) and `select_clip` validates its non-empty trimmed
+/// `label` argument; both, when `pending_sink` is wired (the
+/// production path), queue a `PendingAction` into the live state —
+/// still `applied: false` (nothing has moved/been selected yet; the
+/// app applies it on drain, see the module docs) but `queued: true`.
 /// Snapshot-only dispatch (`pending_sink: None`) queues nothing and
-/// reports `queued: false`. Other registered names are `UNSUPPORTED`,
-/// unregistered names `NOT_FOUND` — both as MCP tool results
-/// (`isError`), never JSON-RPC protocol errors, matching the desktop
-/// bridge convention.
+/// reports `queued: false`. `get_clip` index failures never reach
+/// this function over RPC (the `tools/call` arm in
+/// [`handle_rpc_message`] answers them `-32602` invalid params first);
+/// the arm's tool-error fallback below covers direct dispatch. Other
+/// registered names are `UNSUPPORTED`, unregistered names `NOT_FOUND`
+/// — both as MCP tool results (`isError`), never JSON-RPC protocol
+/// errors, matching the desktop bridge convention.
 fn call_tool(
     state: &NativeMcpState,
     name: &str,
@@ -1775,6 +1785,59 @@ fn call_tool(
         // production handler snapshots per request, so it already
         // includes queued actions); never takes/drains the live queue.
         "list_pending_actions" => make_tool_ok(pending_actions_snapshot(state)),
+        "list_clips" => make_tool_ok(clips_snapshot(state)),
+        "get_clip" => match clip_index_arg(arguments)
+            .and_then(|index| clip_snapshot(state, index).map(|clip| (index, clip)))
+        {
+            Some((_index, clip)) => make_tool_ok(clip),
+            None => match clip_index_arg(arguments) {
+                Some(index) => make_tool_error(
+                    "INVALID_ARGUMENT",
+                    &format!("Invalid params: unknown clip index: {index}"),
+                    "Call list_clips to see the mirrored clips and their indexes, then retry.",
+                ),
+                None => make_tool_error(
+                    "INVALID_ARGUMENT",
+                    "Tool `get_clip` requires a non-negative integer index argument",
+                    "Pass {\"index\": <zero-based clip index>}; see list_clips for the mirrored clips.",
+                ),
+            },
+        },
+        "select_clip" => {
+            let trimmed_label = arguments
+                .get("label")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|label| !label.is_empty());
+            match trimmed_label {
+                Some(label) => {
+                    // Mirror the `seek` arm: queue into the live state
+                    // on the production sink path, report honestly
+                    // `queued: false` without one; `applied` stays
+                    // false until the app drains the queue and selects
+                    // the first timeline clip with this label.
+                    let (queued, pending_actions) = match pending_sink {
+                        Some(sink) => {
+                            let mut guard = lock(sink);
+                            let queued = guard.queue_select_clip(label);
+                            (queued, guard.pending_action_count())
+                        }
+                        None => (false, state.pending_action_count()),
+                    };
+                    make_tool_ok(json!({
+                        "label": label,
+                        "applied": false,
+                        "queued": queued,
+                        "pendingActions": pending_actions,
+                    }))
+                }
+                None => make_tool_error(
+                    "INVALID_ARGUMENT",
+                    "Tool `select_clip` requires a non-empty string label argument",
+                    "Pass {\"label\": \"<clip label>\"}; see list_clips for the mirrored clip labels.",
+                ),
+            }
+        }
         "seek" => match seek_requested_sec(arguments) {
             Some(requested_sec) => {
                 // Queue into the live state when a sink is wired (the
@@ -1817,14 +1880,14 @@ fn call_tool(
             }
             None => make_tool_error(
                 "INVALID_ARGUMENT",
-                "Tool `seek` requires a numeric positionSec argument (seconds)",
-                "Pass {\"positionSec\": <seconds>} clamped to [0, durationSec]; see get_timeline_state for the current playhead/duration.",
+                "Tool `seek` requires a numeric time_sec argument (seconds)",
+                "Pass {\"time_sec\": <seconds>} (positionSec also accepted) clamped to [0, durationSec]; see get_timeline_state for the current playhead/duration.",
             ),
         },
         _ if state.tools.iter().any(|tool| tool.name == name) => make_tool_error(
             "UNSUPPORTED",
             &format!("Tool `{name}` is registered but not implemented in the minimal native host yet"),
-            "This minimal native MCP host implements get_app_state, get_timeline_state, get_selected_clip, seek, get_project_info, get_playback_state and list_pending_actions only; the full tool registry arrives in later waves.",
+            "This minimal native MCP host implements get_app_state, get_timeline_state, get_selected_clip, seek, get_project_info, get_playback_state, list_pending_actions, select_clip, list_clips and get_clip only; the full tool registry arrives in later waves.",
         ),
         _ => make_tool_error(
             "NOT_FOUND",
@@ -1846,6 +1909,20 @@ mod tests {
             playhead_sec: 12.5,
             duration_sec: 30.0,
             selected_clip_label: Some("Intro clip".to_string()),
+            clips: vec![
+                McpClipInfo {
+                    label: "Intro clip".to_string(),
+                    index: 0,
+                    start_sec: 0.0,
+                    duration_sec: 5.0,
+                },
+                McpClipInfo {
+                    label: "Outro clip".to_string(),
+                    index: 1,
+                    start_sec: 5.0,
+                    duration_sec: 25.0,
+                },
+            ],
             pending: VecDeque::new(),
             tools: vec![
                 // Annotations addition: the fixture's read-only getter
@@ -2166,6 +2243,7 @@ mod tests {
         assert_eq!(first["name"], json!("get_app_state"));
         assert_eq!(first["description"], json!("Report app state"));
         assert_eq!(first["inputSchema"]["type"], json!("object"));
+        assert_eq!(first["inputSchema"]["properties"], json!({}));
         assert_eq!(first["inputSchema"]["additionalProperties"], json!(true));
         // Annotations addition (additive only): name/description/
         // inputSchema above are byte-identical to before; the fixture's
@@ -2189,17 +2267,22 @@ mod tests {
     #[test]
     fn default_tools_carry_mcp_annotations() {
         // Annotations addition: every default tool carries the four MCP
-        // 2025-11-25 hints; `seek` is the only non-read-only one.
+        // 2025-11-25 hints; `seek` and `select_clip` are the only
+        // non-read-only ones.
         // Field spellings mirror `packages/agent/src/mcp-tools.ts`
         // (`McpToolAnnotations`); desktop-tauri `mcp.rs` has none to mirror.
         let tools = default_tools();
-        assert_eq!(tools.len(), 7);
+        assert_eq!(tools.len(), 10);
 
         // Struct level, looping over `default_tools()`: every read-only
-        // tool has `readOnlyHint` true; `seek` does not.
+        // tool has `readOnlyHint` true; `seek`/`select_clip` do not.
         for tool in &tools {
-            if tool.name == "seek" {
-                assert!(!tool.annotations.read_only_hint, "seek must not be read-only");
+            if tool.name == "seek" || tool.name == "select_clip" {
+                assert!(
+                    !tool.annotations.read_only_hint,
+                    "{} must not be read-only",
+                    tool.name
+                );
             } else {
                 assert!(tool.annotations.read_only_hint, "{} must be read-only", tool.name);
             }
@@ -2220,7 +2303,7 @@ mod tests {
         // with name/inputSchema unchanged (tool count unaffected).
         let listed = tools_list_value(&tools);
         let array = listed.as_array().expect("tools/list result is an array");
-        assert_eq!(array.len(), 7);
+        assert_eq!(array.len(), 10);
         let read_only = json!({
             "readOnlyHint": true,
             "destructiveHint": false,
@@ -2237,11 +2320,12 @@ mod tests {
             assert_eq!(listed_tool["name"], json!(tool.name));
             assert_eq!(listed_tool["description"], json!(tool.description));
             assert_eq!(listed_tool["inputSchema"]["type"], json!("object"));
+            assert_eq!(listed_tool["inputSchema"], json!(tool.input_schema));
             assert_eq!(
                 listed_tool["inputSchema"]["additionalProperties"],
                 json!(true)
             );
-            let expected = if tool.name == "seek" {
+            let expected = if tool.name == "seek" || tool.name == "select_clip" {
                 &seek_annotations
             } else {
                 &read_only
@@ -2274,7 +2358,10 @@ mod tests {
                 "seek",
                 "get_project_info",
                 "get_playback_state",
-                "list_pending_actions"
+                "list_pending_actions",
+                "select_clip",
+                "list_clips",
+                "get_clip"
             ]
         );
         assert_eq!(state.route, "welcome");
@@ -2282,6 +2369,7 @@ mod tests {
         assert_eq!(state.playhead_sec, 0.0);
         assert_eq!(state.duration_sec, 0.0);
         assert_eq!(state.selected_clip_label, None);
+        assert!(state.clips.is_empty());
         assert!(state.pending.is_empty());
         assert_eq!(state.pending_action_count(), 0);
     }
@@ -2290,11 +2378,11 @@ mod tests {
     fn register_tool_upserts_by_name() {
         let mut state = NativeMcpState::default();
         state.register_tool("get_app_state", "updated");
-        assert_eq!(state.tools.len(), 7);
+        assert_eq!(state.tools.len(), 10);
         assert_eq!(state.tools[0].description, "updated");
         state.register_tool("other_tool", "other");
-        assert_eq!(state.tools.len(), 8);
-        assert_eq!(state.tools[7].name, "other_tool");
+        assert_eq!(state.tools.len(), 11);
+        assert_eq!(state.tools[10].name, "other_tool");
     }
 
     #[test]
@@ -2372,10 +2460,15 @@ mod tests {
                 "seek",
                 "get_project_info",
                 "get_playback_state",
-                "list_pending_actions"
+                "list_pending_actions",
+                "select_clip",
+                "list_clips",
+                "get_clip"
             ]
         );
-        // Every listed tool keeps the permissive generic inputSchema.
+        // Every listed tool carries a per-tool inputSchema (specific
+        // for seek/select_clip/get_clip, permissive for the rest); all
+        // are objects allowing additional properties, as before.
         for tool in tools {
             assert_eq!(tool["inputSchema"]["type"], json!("object"));
             assert_eq!(tool["inputSchema"]["additionalProperties"], json!(true));
@@ -2906,9 +2999,11 @@ mod tests {
         assert_eq!(reply["result"]["structuredContent"]["targetSec"], json!(0.0));
         assert_eq!(reply["result"]["structuredContent"]["clamped"], json!(true));
 
-        // Aliases are accepted too.
+        // Aliases are accepted too (incl. the schema-declared time_sec).
         let reply = call(json!({"timeSec": 3.5}));
         assert_eq!(reply["result"]["structuredContent"]["targetSec"], json!(3.5));
+        let reply = call(json!({"time_sec": 4.5}));
+        assert_eq!(reply["result"]["structuredContent"]["targetSec"], json!(4.5));
 
         // The live queue holds exactly the clamped values, in order.
         let drained = lock(&live).take_pending_actions();
@@ -2919,6 +3014,7 @@ mod tests {
                 PendingAction::Seek { position_sec: 30.0 },
                 PendingAction::Seek { position_sec: 0.0 },
                 PendingAction::Seek { position_sec: 3.5 },
+                PendingAction::Seek { position_sec: 4.5 },
             ]
         );
         assert!(lock(&live).pending.is_empty());
@@ -2970,6 +3066,267 @@ mod tests {
         assert_eq!(guard.queue_seek(f64::INFINITY), None);
         assert_eq!(guard.queue_seek(f64::NEG_INFINITY), None);
         assert!(guard.pending.is_empty());
+    }
+
+    #[test]
+    fn per_tool_input_schemas_are_present_and_distinct() {
+        // Per-tool inputSchema: every default tool carries its own
+        // schema in tools/list; seek/select_clip/get_clip declare
+        // their required argument, the rest keep the permissive
+        // {type: object, properties: {}} shape.
+        let tools = default_tools();
+        let listed = tools_list_value(&tools);
+        let array = listed.as_array().expect("tools/list result is an array");
+        let by_name = |name: &str| {
+            array
+                .iter()
+                .find(|tool| tool["name"] == json!(name))
+                .unwrap_or_else(|| panic!("{name} listed"))
+        };
+
+        for tool in array {
+            assert!(tool.get("inputSchema").is_some(), "inputSchema present: {tool}");
+            assert_eq!(tool["inputSchema"]["type"], json!("object"));
+        }
+
+        let seek = &by_name("seek")["inputSchema"];
+        assert_eq!(seek["properties"]["time_sec"]["type"], json!("number"));
+        assert_eq!(seek["required"], json!(["time_sec"]));
+
+        let select_clip = &by_name("select_clip")["inputSchema"];
+        assert_eq!(select_clip["properties"]["label"]["type"], json!("string"));
+        assert_eq!(select_clip["required"], json!(["label"]));
+
+        let get_clip = &by_name("get_clip")["inputSchema"];
+        assert_eq!(get_clip["properties"]["index"]["type"], json!("integer"));
+        assert_eq!(get_clip["required"], json!(["index"]));
+
+        // No-parameter tools keep the permissive schema.
+        for name in [
+            "get_app_state",
+            "get_timeline_state",
+            "get_selected_clip",
+            "get_project_info",
+            "get_playback_state",
+            "list_pending_actions",
+            "list_clips",
+        ] {
+            let schema = &by_name(name)["inputSchema"];
+            assert_eq!(schema["properties"], json!({}), "{name} permissive properties");
+            assert_eq!(
+                schema["additionalProperties"],
+                json!(true),
+                "{name} permissive additionalProperties"
+            );
+            assert!(schema.get("required").is_none(), "{name} requires nothing");
+        }
+
+        // The specific schemas are distinct from each other and from
+        // the permissive default (not one generic schema for all).
+        let permissive = permissive_input_schema();
+        assert_ne!(*seek, permissive);
+        assert_ne!(*select_clip, permissive);
+        assert_ne!(*get_clip, permissive);
+        assert_ne!(*seek, *select_clip);
+        assert_ne!(*seek, *get_clip);
+        assert_ne!(*select_clip, *get_clip);
+
+        // Tools built via the plain constructors default to permissive.
+        assert_eq!(
+            NativeToolInfo::new("x", "y").input_schema,
+            permissive_input_schema()
+        );
+        assert_eq!(
+            NativeToolInfo::new_with_annotations(
+                "x",
+                "y",
+                NativeToolAnnotations::READ_ONLY,
+            )
+            .input_schema,
+            permissive_input_schema()
+        );
+    }
+
+    #[test]
+    fn select_clip_tool_call_queues_trimmed_label_without_applying_it() {
+        // Producer for PendingAction::SelectClip, mirroring the seek
+        // live-sink pattern: queue into live state, applied stays
+        // false until the app drains and selects.
+        let live = Mutex::new(sample_state());
+        let snapshot = lock(&live).clone();
+        let call = |arguments: Value| {
+            let message = json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "select_clip", "arguments": arguments},
+            });
+            handle_rpc_message(&message, &snapshot, Some(&live)).expect("tools/call replies")
+        };
+
+        let reply = call(json!({"label": "  Outro clip  "}));
+        let result = &reply["result"];
+        assert_eq!(result["isError"], json!(false));
+        let structured = &result["structuredContent"];
+        assert_eq!(structured["label"], json!("Outro clip"));
+        assert_eq!(structured["applied"], json!(false));
+        assert_eq!(structured["queued"], json!(true));
+        assert_eq!(structured["pendingActions"], json!(1));
+        {
+            let guard = lock(&live);
+            assert_eq!(guard.selected_clip_label.as_deref(), Some("Intro clip"));
+            assert_eq!(
+                guard.pending[0],
+                PendingAction::SelectClip {
+                    label: "Outro clip".to_string(),
+                }
+            );
+        }
+
+        // Missing / empty / whitespace / non-string labels are tool
+        // errors (like seek) and queue nothing.
+        for arguments in [
+            json!({}),
+            json!({"label": ""}),
+            json!({"label": "   "}),
+            json!({"label": 42}),
+        ] {
+            let reply = call(arguments);
+            assert_eq!(reply["result"]["isError"], json!(true));
+            assert_eq!(
+                reply["result"]["structuredContent"]["error"]["code"],
+                json!("INVALID_ARGUMENT")
+            );
+        }
+        assert_eq!(lock(&live).pending_action_count(), 1);
+
+        // Snapshot-only dispatch queues nothing and says so honestly.
+        let state = sample_state();
+        let message = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "select_clip", "arguments": {"label": "Outro clip"}},
+        });
+        let reply = handle_rpc_message(&message, &state, None).expect("tools/call replies");
+        let structured = &reply["result"]["structuredContent"];
+        assert_eq!(structured["label"], json!("Outro clip"));
+        assert_eq!(structured["applied"], json!(false));
+        assert_eq!(structured["queued"], json!(false));
+        assert_eq!(structured["pendingActions"], json!(0));
+        assert!(state.pending.is_empty());
+    }
+
+    #[test]
+    fn list_and_get_clip_roundtrip_with_injected_mirror() {
+        // sample_state() injects a two-clip mirror:
+        //   0: Intro clip @0.0/5.0, 1: Outro clip @5.0/25.0.
+        let state = sample_state();
+
+        let list_message = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "list_clips", "arguments": {}},
+        });
+        let reply = handle_rpc_message(&list_message, &state, None).expect("tools/call replies");
+        let result = &reply["result"];
+        assert_eq!(result["isError"], json!(false));
+        let structured = &result["structuredContent"];
+        assert_eq!(structured["count"], json!(2));
+        assert_eq!(
+            structured["clips"],
+            json!([
+                {"index": 0, "label": "Intro clip", "startSec": 0.0, "durationSec": 5.0},
+                {"index": 1, "label": "Outro clip", "startSec": 5.0, "durationSec": 25.0},
+            ])
+        );
+
+        // get_clip by index returns exactly that clip's listed object.
+        for index in [0usize, 1] {
+            let message = json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "get_clip", "arguments": {"index": index}},
+            });
+            let reply = handle_rpc_message(&message, &state, None).expect("tools/call replies");
+            let result = &reply["result"];
+            assert_eq!(result["isError"], json!(false));
+            assert_eq!(
+                &result["structuredContent"],
+                &structured["clips"][index],
+                "get_clip {index} roundtrips list_clips"
+            );
+        }
+
+        // Unknown index: JSON-RPC -32602 (invalid params), mirroring
+        // resources/read, with the index named in the message.
+        let message = json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {"name": "get_clip", "arguments": {"index": 99}},
+        });
+        let reply = handle_rpc_message(&message, &state, None).expect("tools/call replies");
+        assert_eq!(reply["id"], json!(5));
+        assert_eq!(reply["error"]["code"], json!(-32602));
+        assert!(reply.get("result").is_none(), "reply: {reply}");
+        assert_eq!(
+            reply["error"]["message"],
+            json!("Invalid params: unknown clip index: 99")
+        );
+
+        // Missing / negative / fractional / non-numeric index: same
+        // -32602 invalid-params family.
+        for arguments in [
+            json!({}),
+            json!({"index": -1}),
+            json!({"index": 1.5}),
+            json!({"index": "1"}),
+        ] {
+            let message = json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {"name": "get_clip", "arguments": arguments},
+            });
+            let reply = handle_rpc_message(&message, &state, None).expect("tools/call replies");
+            assert_eq!(reply["error"]["code"], json!(-32602), "reply: {reply}");
+            assert!(reply.get("result").is_none(), "reply: {reply}");
+        }
+
+        // Direct dispatch (bypassing the protocol layer) keeps the
+        // defensive tool-error fallback for the same failures.
+        let direct = call_tool(&state, "get_clip", &json!({"index": 99}), None);
+        assert_eq!(direct["isError"], json!(true));
+        assert_eq!(
+            direct["structuredContent"]["error"]["code"],
+            json!("INVALID_ARGUMENT")
+        );
+
+        // Empty mirror (pre-app-wiring): list is honestly empty and
+        // every get_clip index is unknown.
+        let empty = NativeMcpState {
+            clips: Vec::new(),
+            ..sample_state()
+        };
+        let reply = handle_rpc_message(&list_message, &empty, None).expect("tools/call replies");
+        let structured = &reply["result"]["structuredContent"];
+        assert_eq!(structured["count"], json!(0));
+        assert_eq!(structured["clips"], json!([]));
+        let message = json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {"name": "get_clip", "arguments": {"index": 0}},
+        });
+        let reply = handle_rpc_message(&message, &empty, None).expect("tools/call replies");
+        assert_eq!(reply["error"]["code"], json!(-32602));
+        assert_eq!(
+            reply["error"]["message"],
+            json!("Invalid params: unknown clip index: 0")
+        );
     }
 
     #[test]
@@ -3058,7 +3415,10 @@ mod tests {
                 "seek",
                 "get_project_info",
                 "get_playback_state",
-                "list_pending_actions"
+                "list_pending_actions",
+                "select_clip",
+                "list_clips",
+                "get_clip"
             ]
         );
         for tool in tools {

@@ -14,6 +14,12 @@
 //! streams ffmpeg's stdout in bounded chunks through an incremental
 //! bucketizer (see `decode_peaks_blocking`): retained memory is
 //! O(buckets + chunk), never the whole decoded file.
+//! [`peaks_from_audio_file`] is the synchronous counterpart for callers
+//! holding an explicit ffmpeg path: it decodes to a temporary stereo
+//! 48 kHz WAV (see [`build_peaks_decode_args`]), reads it back with
+//! `hound` through [`peaks_from_stereo`], and returns a `Result` instead
+//! of empty-on-error; the temp WAV is deleted on every path after the
+//! decode step.
 //! [`render_waveform`] paints one centered bar per bucket, coloring bars
 //! before the playhead (`progress01`) differently from those after it.
 //! [`level_at_time`] is the pure bucket lookup behind the live level
@@ -47,6 +53,7 @@ use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 
 use eframe::egui;
@@ -1234,6 +1241,216 @@ fn stream_decoded_samples(path: &Path, sink: &mut dyn FnMut(&[f32])) -> Option<u
     }
 }
 
+/// Per-process counter making [`peaks_from_audio_file`]'s temp WAV names
+/// unique within a run (combined with the pid, mirroring the whisper
+/// sidecar's `TEMP_OUTPUT_COUNTER` pattern in `whisper_sidecar.rs`).
+static WAVEFORM_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Unique temp WAV path for one [`peaks_from_audio_file`] decode:
+/// `openreel-waveform-<pid>-<counter>.wav` under `std::env::temp_dir()`.
+fn peaks_temp_wav_path() -> PathBuf {
+    let counter = WAVEFORM_TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+    std::env::temp_dir().join(format!(
+        "openreel-waveform-{}-{counter}.wav",
+        std::process::id()
+    ))
+}
+
+/// ffmpeg argv decoding `input` to the stereo 48 kHz 16-bit PCM WAV at
+/// `output`:
+///
+/// `-protocol_whitelist file -i <input> -vn -ac 2 -ar 48000 -c:a
+/// pcm_s16le -f wav <output>`
+///
+/// This builder is deliberately local rather than an
+/// `editor_core::decode_args` one: that module's `build_decode_args`
+/// produces a one-frame *video* raw decode (`-an`, `-f rawvideo` to
+/// stdout), and its only audio-to-WAV builder,
+/// `build_whisper_wav_args`, forces mono 16 kHz
+/// (`-ac 1 -ar 16000`, the shape Whisper consumes) — there is no generic
+/// stereo audio decode builder there. This argv therefore mirrors
+/// `build_whisper_wav_args`'s local-file shape (the whitelist pair
+/// immediately before `-i`, narrowed to `file` so a crafted path cannot
+/// make ffmpeg fetch a network URL) with full-rate stereo pinned
+/// instead: `-vn` drops video, `-ac 2` keeps/widens to two channels,
+/// `-ar 48000` resamples to 48 kHz, and `-c:a pcm_s16le -f wav` emits
+/// the 16-bit PCM WAV [`peaks_from_audio_file`] reads back. `output`
+/// is the final argv element and there is no `-y`: the temp output path
+/// is unique per call (see `peaks_temp_wav_path`), and the spawn sets
+/// stdin to null, so ffmpeg can never block on an overwrite prompt.
+/// Pure argv construction: no spawn, paths passed as `OsString`s so
+/// non-UTF-8 paths survive verbatim.
+pub fn build_peaks_decode_args(input: &Path, output: &Path) -> Vec<OsString> {
+    vec![
+        OsString::from("-protocol_whitelist"),
+        OsString::from("file"),
+        OsString::from("-i"),
+        input.as_os_str().to_os_string(),
+        OsString::from("-vn"),
+        OsString::from("-ac"),
+        OsString::from("2"),
+        OsString::from("-ar"),
+        OsString::from("48000"),
+        OsString::from("-c:a"),
+        OsString::from("pcm_s16le"),
+        OsString::from("-f"),
+        OsString::from("wav"),
+        output.as_os_str().to_os_string(),
+    ]
+}
+
+/// Last ~500 bytes of an ffmpeg stderr capture, lossy-decoded and
+/// single-lined for inclusion in an error string: trim, advance past
+/// any multi-byte char the cut lands inside (never panics on a
+/// mid-char cut), then collapse whitespace runs to single spaces.
+fn peaks_stderr_tail(stderr: &[u8]) -> String {
+    const MAX_TAIL_BYTES: usize = 500;
+    let text = String::from_utf8_lossy(stderr);
+    let text = text.trim();
+    let mut start = text.len().saturating_sub(MAX_TAIL_BYTES);
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    text[start..]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Peaks from a decoded 16-bit PCM WAV at `path`: deinterleave the
+/// `i16` samples to `f32` (`/ 32768.0`) channel slices and fold them
+/// through [`peaks_from_stereo`]. Channel 0 becomes `left`, channel 1
+/// `right` (a mono file leaves `right` empty, contributing `0.0` per
+/// bucket); any further channels are stepped over and ignored. This
+/// is the read-back half of [`peaks_from_audio_file`], factored out so
+/// it can be exercised on a hand-written WAV with no ffmpeg present.
+///
+/// # Errors
+///
+/// `Err(String)` — never a panic — when the file cannot be opened or
+/// read as a WAV, has zero channels (which would make the deinterleave
+/// step a division by zero), or is not 16-bit integer PCM (the only
+/// shape [`build_peaks_decode_args`] produces).
+fn peaks_from_decoded_wav(path: &Path, buckets: usize) -> Result<Vec<f32>, String> {
+    let mut reader = hound::WavReader::open(path)
+        .map_err(|err| format!("failed to open decoded wav {}: {err}", path.display()))?;
+    let spec = reader.spec();
+    if spec.channels == 0 {
+        return Err(format!("decoded wav has no channels: {}", path.display()));
+    }
+    if !matches!(spec.sample_format, hound::SampleFormat::Int) || spec.bits_per_sample != 16 {
+        return Err(format!(
+            "decoded wav is not 16-bit int PCM (format={:?} bits_per_sample={}): {}",
+            spec.sample_format,
+            spec.bits_per_sample,
+            path.display()
+        ));
+    }
+    let channels = spec.channels as usize;
+    let mut left: Vec<f32> = Vec::new();
+    let mut right: Vec<f32> = Vec::new();
+    for (index, sample) in reader.samples::<i16>().enumerate() {
+        let sample = sample
+            .map_err(|err| format!("failed to read decoded wav {}: {err}", path.display()))?;
+        let value = f32::from(sample) / 32768.0;
+        match index % channels {
+            0 => left.push(value),
+            1 => right.push(value),
+            _ => {}
+        }
+    }
+    Ok(peaks_from_stereo(&left, &right, buckets))
+}
+
+/// Synchronous peaks from the audio file at `input`: decode it with the
+/// explicit `ffmpeg` binary to a temporary stereo 48 kHz WAV (see
+/// [`build_peaks_decode_args`]), read that WAV back, and return
+/// [`peaks_from_stereo`] over its channels.
+///
+/// This is the `Result`-returning, explicit-path counterpart of the
+/// streaming [`decode_peaks_for_media`] (which resolves bare `ffmpeg`
+/// on `PATH`, decodes mono 8 kHz `f32le` on a worker thread, and sends
+/// an empty vec on any failure): callers that hold a bundled ffmpeg
+/// path and want the failure reason — or full-rate stereo peaks —
+/// use this one instead. It blocks the calling thread for the whole
+/// decode, so call it off the UI thread.
+///
+/// Flow: `ffmpeg.exists()` is pre-checked first (a bare `"ffmpeg"`
+/// resolved only via `PATH` fails it, exactly as in
+/// `editor_core::decode_args::decode_whisper_wav`); the decode runs
+/// with `Command::output` capture (stdin null, no window on Windows)
+/// into a unique temp WAV (`openreel-waveform-<pid>-<counter>.wav`
+/// under `std::env::temp_dir()`, see `peaks_temp_wav_path`). The temp
+/// WAV is removed best-effort on *every* path after the decode step —
+/// success, spawn failure, non-zero exit, and read-back failure alike —
+/// before this function returns.
+///
+/// # Errors
+///
+/// Returns `Err(String)` — and never panics — when `ffmpeg` does not
+/// exist (`"ffmpeg not found: …"`), fails to spawn, exits non-zero
+/// (the error carries the last ~500 bytes of its stderr, via
+/// `peaks_stderr_tail`), or produces output that is not a readable
+/// 16-bit PCM WAV (see `peaks_from_decoded_wav`). `buckets == 0`
+/// yields `Ok(vec![])` via [`peaks_from_stereo`] once the decode and
+/// read-back succeed; an empty-but-valid decode yields `buckets`
+/// zero peaks.
+pub fn peaks_from_audio_file(
+    ffmpeg: &Path,
+    input: &Path,
+    buckets: usize,
+) -> Result<Vec<f32>, String> {
+    if !ffmpeg.exists() {
+        return Err(format!("ffmpeg not found: {}", ffmpeg.display()));
+    }
+    let temp_wav = peaks_temp_wav_path();
+    let result = peaks_from_audio_file_with_temp(ffmpeg, input, &temp_wav, buckets);
+    // Deleted on ALL paths after the decode step (success and every
+    // error above alike); a missing file (spawn failure, or ffmpeg
+    // exiting before creating output) is not an error here.
+    let _ = std::fs::remove_file(&temp_wav);
+    result
+}
+
+/// Decode-then-read core of [`peaks_from_audio_file`] against an
+/// already-chosen temp `output` path (the caller owns that path's
+/// deletion — see the wrapper). Spawn/non-zero handling mirrors
+/// `editor_core::decode_args::decode_whisper_wav`'s runner.
+fn peaks_from_audio_file_with_temp(
+    ffmpeg: &Path,
+    input: &Path,
+    output: &Path,
+    buckets: usize,
+) -> Result<Vec<f32>, String> {
+    let argv = build_peaks_decode_args(input, output);
+    let mut command = Command::new(ffmpeg);
+    command
+        .args(argv.iter().map(|arg| arg.as_os_str()))
+        .stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW, like the rest of the desktop shell's spawns:
+        // a console-less GUI process must not flash a terminal.
+        command.creation_flags(0x0800_0000);
+    }
+    let spawned = command
+        .output()
+        .map_err(|err| format!("failed to run ffmpeg at {}: {err}", ffmpeg.display()))?;
+    if !spawned.status.success() {
+        let tail = peaks_stderr_tail(&spawned.stderr);
+        return Err(if tail.is_empty() {
+            format!("ffmpeg peaks decode failed with {}", spawned.status)
+        } else {
+            format!(
+                "ffmpeg peaks decode failed with {}: {tail}",
+                spawned.status
+            )
+        });
+    }
+    peaks_from_decoded_wav(output, buckets)
+}
+
 /// Paints one vertically centered bar per peak across the available
 /// width, in a rect `height` points tall spanning the remaining width.
 ///
@@ -2078,6 +2295,143 @@ mod tests {
             .expect("protocol whitelist present");
         let i = args.iter().position(|a| a == "-i").expect("-i present");
         assert!(wl < i);
+    }
+
+    #[test]
+    fn build_peaks_decode_args_exact_stereo_argv() {
+        // Local builder (no generic stereo builder in
+        // `editor_core::decode_args`): the whisper-WAV local-file shape
+        // with `-ac 2 -ar 48000` pinned instead of mono 16 kHz.
+        let args = build_peaks_decode_args(Path::new("in.mov"), Path::new("peaks.wav"));
+        let expected: Vec<OsString> = [
+            "-protocol_whitelist",
+            "file",
+            "-i",
+            "in.mov",
+            "-vn",
+            "-ac",
+            "2",
+            "-ar",
+            "48000",
+            "-c:a",
+            "pcm_s16le",
+            "-f",
+            "wav",
+            "peaks.wav",
+        ]
+        .iter()
+        .map(|s| OsString::from(*s))
+        .collect();
+        assert_eq!(args, expected);
+        // Whitelist immediately precedes `-i`; output is last.
+        let i = args.iter().position(|a| a == "-i").expect("-i present");
+        assert_eq!(args[i - 2], OsString::from("-protocol_whitelist"));
+        assert_eq!(args[i - 1], OsString::from("file"));
+        assert_eq!(args.last().expect("output last"), &OsString::from("peaks.wav"));
+    }
+
+    #[test]
+    fn peaks_from_audio_file_missing_ffmpeg_is_err() {
+        // Deterministic offline error path: the exists() pre-check
+        // fires before any spawn, temp file, or decode.
+        let missing = Path::new("definitely-missing-ffmpeg-t1413");
+        let err = peaks_from_audio_file(missing, Path::new("in.mov"), 8)
+            .expect_err("missing ffmpeg must fail");
+        assert!(err.contains("not found"), "error was: {err}");
+        assert!(
+            err.contains("definitely-missing-ffmpeg-t1413"),
+            "error was: {err}"
+        );
+    }
+
+    #[test]
+    fn peaks_from_audio_file_unspawnable_ffmpeg_is_err_for_missing_input() {
+        // "." exists, so it passes the exists() pre-check, but a
+        // directory cannot be spawned as a program on any platform
+        // (the same deterministic stand-in `editor_core`'s whisper
+        // runner tests use): the call must Err — spawn error, temp
+        // WAV cleaned up — never panic, with no real ffmpeg/binary or
+        // media file needed. No success-path ffmpeg test is kept:
+        // runners do not guarantee an ffmpeg binary.
+        let err = peaks_from_audio_file(
+            Path::new("."),
+            Path::new("definitely-missing-input-t1413.wav"),
+            8,
+        )
+        .expect_err("unspawnable ffmpeg must fail");
+        assert!(
+            err.contains("failed to run ffmpeg"),
+            "error was: {err}"
+        );
+    }
+
+    #[test]
+    fn peaks_from_decoded_wav_reads_handwritten_stereo_and_mono_wavs() {
+        // The read-back half needs no ffmpeg: hand-write the exact
+        // 16-bit PCM shape `build_peaks_decode_args` produces and
+        // check the `/32768` conversion + stereo deinterleave through
+        // `peaks_from_stereo`.
+        let dir = peaks_cache_temp_dir("decoded-wav");
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: 48000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let stereo_path = dir.join("stereo.wav");
+        {
+            let mut writer = hound::WavWriter::create(&stereo_path, spec).unwrap();
+            // Frames (L, R): (0.5, 0.0), (-1.0, 0.25) in i16 units.
+            writer.write_sample(16384_i16).unwrap();
+            writer.write_sample(0_i16).unwrap();
+            writer.write_sample(-32768_i16).unwrap();
+            writer.write_sample(8192_i16).unwrap();
+            writer.finalize().unwrap();
+        }
+        assert_eq!(
+            peaks_from_decoded_wav(&stereo_path, 2).unwrap(),
+            vec![0.5, 1.0]
+        );
+
+        // Mono: channel 0 only, `right` stays empty (0.0 per bucket).
+        let mono_path = dir.join("mono.wav");
+        {
+            let mut writer = hound::WavWriter::create(
+                &mono_path,
+                hound::WavSpec {
+                    channels: 1,
+                    sample_rate: 48000,
+                    bits_per_sample: 16,
+                    sample_format: hound::SampleFormat::Int,
+                },
+            )
+            .unwrap();
+            writer.write_sample(-16384_i16).unwrap();
+            writer.finalize().unwrap();
+        }
+        assert_eq!(peaks_from_decoded_wav(&mono_path, 1).unwrap(), vec![0.5]);
+
+        // Missing file: Err, never a panic.
+        assert!(peaks_from_decoded_wav(&dir.join("missing.wav"), 4).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn peaks_stderr_tail_truncates_to_500_bytes_without_splitting_chars() {
+        let long = "x".repeat(600);
+        let tail = peaks_stderr_tail(long.as_bytes());
+        assert_eq!(tail.len(), 500);
+        assert!(tail.ends_with('x'));
+
+        // Multi-byte chars: the cut must land on a char boundary.
+        let wide = "\u{00e9}".repeat(400);
+        let tail = peaks_stderr_tail(wide.as_bytes());
+        assert!(tail.len() <= 500, "tail was {} bytes", tail.len());
+        assert!(tail.ends_with('\u{00e9}'));
+
+        assert_eq!(peaks_stderr_tail(b""), "");
+        assert_eq!(peaks_stderr_tail(b"  short\nerror  "), "short error");
     }
 
     #[test]

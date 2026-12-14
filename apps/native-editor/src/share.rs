@@ -2207,6 +2207,7 @@ pub fn show_share_window_with(
         return;
     }
     Window::new("Share")
+        .id(egui::Id::new("openeditor.share-window"))
         .open(open)
         .default_width(360.0)
         .show(ctx, |ui| {

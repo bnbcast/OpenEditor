@@ -28,7 +28,10 @@
 //! `"Language"`, `"Theme"`, `"Dark"` and
 //! `"Automatically save projects"` (in
 //! `packages/i18n/src/en.json`), plus the T1202 section keys
-//! (`"Export"`, `"Export quality"`, `"Export format"`, ...). Keys
+//! (`"Export"`, `"Export quality"`, `"Export format"`, ...) and the
+//! T1389 Whisper keys (`"Whisper"`, `"Whisper model"`,
+//! `"Whisper language"`; the edit hints stay raw literals, like
+//! other panels). Keys
 //! not yet in `en.json` fall back to the source string itself
 //! (`I18n::t` lookup ends at the key), so the window renders the
 //! English labels until the integrator adds the new entries.
@@ -313,6 +316,26 @@ pub struct Settings {
     /// bypassing serde) — see that method.
     #[serde(default)]
     pub onboarding_state: crate::onboarding::OnboardingState,
+    /// Whisper (whisper.cpp) model file path (T1389,
+    /// `WHISPER-STAGING-DESIGN` §1.3); `None` = no user-supplied
+    /// model, so backend construction falls back to its default
+    /// resolution (env / bundled model). Trimmed by
+    /// [`Settings::sanitize_all`] /
+    /// [`Settings::set_whisper_model_path`] (blank -> `None`), like
+    /// `last_export_dir`.
+    #[serde(default)]
+    pub whisper_model_path: Option<String>,
+    /// Whisper transcription language code for whisper-cli `-l`
+    /// (e.g. `"en"`, `"de"`); `None` = auto-detect (the backend /
+    /// whisper-cli default). Stored trimmed as-is: case is preserved
+    /// verbatim, with no lowercasing, validation against
+    /// [`LANGUAGES`], or locale normalization — Whisper codes are
+    /// wider than the UI locales, and this mirrors the transcript
+    /// panel's `set_whisper_language` sanitize policy. Trimmed by
+    /// [`Settings::sanitize_all`] /
+    /// [`Settings::set_whisper_language`] (blank -> `None`).
+    #[serde(default)]
+    pub whisper_language: Option<String>,
 }
 
 impl Default for Settings {
@@ -337,6 +360,8 @@ impl Default for Settings {
             window_maximized: false,
             last_open_dir: None,
             onboarding_state: crate::onboarding::OnboardingState::new(),
+            whisper_model_path: None,
+            whisper_language: None,
         }
     }
 }
@@ -488,8 +513,10 @@ impl Settings {
     }
 
     /// Clean every field in place: normalize `language`, trim
-    /// `last_export_dir` / `voiceover_device` / `last_open_dir`
-    /// (blank -> `None`), clamp `export_quality` to `0..=100`,
+    /// `last_export_dir` / `voiceover_device` / `last_open_dir` /
+    /// `whisper_model_path` / `whisper_language` (blank -> `None`;
+    /// the Whisper values are trimmed as-is, case preserved — see
+    /// the field docs), clamp `export_quality` to `0..=100`,
     /// validate `export_format` against [`EXPORT_FORMATS`] (else
     /// `"mp4"`), clamp `voiceover_countdown_sec` to `0.0..=5.0` with
     /// non-finite -> `0.0` ([`clamp_voiceover_countdown_sec`]), and
@@ -511,6 +538,8 @@ impl Settings {
         let last_export_dir = trimmed_option(self.last_export_dir.as_deref());
         let voiceover_device = trimmed_option(self.voiceover_device.as_deref());
         let last_open_dir = trimmed_option(self.last_open_dir.as_deref());
+        let whisper_model_path = trimmed_option(self.whisper_model_path.as_deref());
+        let whisper_language = trimmed_option(self.whisper_language.as_deref());
         self.language = normalize_language(&self.language).to_string();
         self.last_export_dir = last_export_dir;
         self.export_quality = clamp_export_quality(i64::from(self.export_quality));
@@ -521,7 +550,9 @@ impl Settings {
         self.window_width = clamp_window_width(self.window_width);
         self.window_height = clamp_window_height(self.window_height);
         self.last_open_dir = last_open_dir;
-        self.onboarding_state = self.onboarding_state.sanitized();
+        self.onboarding_state = self.onboarding_state.clone().sanitized();
+        self.whisper_model_path = whisper_model_path;
+        self.whisper_language = whisper_language;
     }
 
     /// Set the last export directory: trimmed, blank/`None` -> `None`.
@@ -578,6 +609,21 @@ impl Settings {
     /// `None` (like [`Settings::set_last_export_dir`]).
     pub fn set_last_open_dir(&mut self, dir: Option<&str>) {
         self.last_open_dir = trimmed_option(dir);
+    }
+
+    /// Set the Whisper model file path: trimmed, blank/`None` ->
+    /// `None` (no user-supplied model; backend default resolution
+    /// applies). Takes `Option<String>` like the transcript panel's
+    /// twin setter, so callers can hand the value over verbatim.
+    pub fn set_whisper_model_path(&mut self, path: Option<String>) {
+        self.whisper_model_path = trimmed_option(path.as_deref());
+    }
+
+    /// Set the Whisper language code: trimmed as-is (case preserved,
+    /// no validation), blank/`None` -> `None` (auto-detect). Takes
+    /// `Option<String>` like the transcript panel's twin setter.
+    pub fn set_whisper_language(&mut self, language: Option<String>) {
+        self.whisper_language = trimmed_option(language.as_deref());
     }
 }
 
@@ -1038,6 +1084,46 @@ fn show_settings_window(
         // prefs in before render, clone-compare back + save()
         // after, mirroring the mixer pattern).
 
+        // --- Whisper (T1389) ---
+        ui.separator();
+        ui.label(translate("Whisper"));
+
+        // `whisper_model_path` / `whisper_language` are
+        // `Option<String>`s, which egui's TextEdit cannot bind
+        // directly, so each field gets a local `String` seeded from
+        // the field (`None` -> empty, shown as the hint) and pushed
+        // back through its setter only when the edit changed this
+        // frame — the setter trims (blank -> `None`), and the
+        // clone-compare `changed` below makes the app.rs wrapper
+        // persist via `save()`, same as the groups above. Gating on
+        // `response.changed()` (rather than syncing every frame)
+        // keeps a no-input frame from touching settings, including
+        // trimming a programmatically assigned value early.
+        let mut whisper_model_path_text =
+            settings.whisper_model_path.clone().unwrap_or_default();
+        ui.horizontal(|ui| {
+            ui.label(translate("Whisper model"));
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut whisper_model_path_text)
+                    .hint_text("ggml model file (optional)"),
+            );
+            if response.changed() {
+                settings.set_whisper_model_path(Some(whisper_model_path_text.clone()));
+            }
+        });
+
+        let mut whisper_language_text =
+            settings.whisper_language.clone().unwrap_or_default();
+        ui.horizontal(|ui| {
+            ui.label(translate("Whisper language"));
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut whisper_language_text).hint_text("auto"),
+            );
+            if response.changed() {
+                settings.set_whisper_language(Some(whisper_language_text.clone()));
+            }
+        });
+
         // --- Window (T1202): display-only ---
         ui.separator();
         ui.label(translate("Window"));
@@ -1128,6 +1214,9 @@ mod tests {
         assert_eq!(settings.window_height, 900.0);
         assert!(!settings.window_maximized);
         assert_eq!(settings.last_open_dir, None);
+        // Whisper defaults: no user-supplied model, auto language.
+        assert_eq!(settings.whisper_model_path, None);
+        assert_eq!(settings.whisper_language, None);
     }
 
     #[test]
@@ -1148,6 +1237,8 @@ mod tests {
             window_height: 950.25,
             window_maximized: true,
             last_open_dir: Some("/tmp/projects".to_string()),
+            whisper_model_path: Some("/tmp/ggml-tiny.bin".to_string()),
+            whisper_language: Some("de".to_string()),
             // `onboarding_state` (T908) added after this literal was
             // written: `..Default` keeps it compiling and pins the
             // expected value to the fresh onboarding default.
@@ -1176,6 +1267,14 @@ mod tests {
         assert!(text.contains("\"window_maximized\": true"), "json: {text}");
         assert!(
             text.contains("\"last_open_dir\": \"/tmp/projects\""),
+            "json: {text}"
+        );
+        assert!(
+            text.contains("\"whisper_model_path\": \"/tmp/ggml-tiny.bin\""),
+            "json: {text}"
+        );
+        assert!(
+            text.contains("\"whisper_language\": \"de\""),
             "json: {text}"
         );
 
@@ -1530,6 +1629,8 @@ mod tests {
             "json: {text}"
         );
         assert!(text.contains("\"last_open_dir\": null"), "json: {text}");
+        assert!(text.contains("\"whisper_model_path\": null"), "json: {text}");
+        assert!(text.contains("\"whisper_language\": null"), "json: {text}");
         let parsed: Settings =
             serde_json::from_str(&text).expect("default JSON parses back");
         assert_eq!(parsed, Settings::default());
@@ -1564,6 +1665,9 @@ mod tests {
         assert_eq!(loaded.window_height, DEFAULT_WINDOW_HEIGHT);
         assert!(!loaded.window_maximized);
         assert_eq!(loaded.last_open_dir, None);
+        // Pre-T1389 shape: no Whisper keys at all -> `None`/`None`.
+        assert_eq!(loaded.whisper_model_path, None);
+        assert_eq!(loaded.whisper_language, None);
 
         // Empty object is the extreme legacy case: all defaults.
         std::fs::write(&path, "{}").expect("write empty file");
@@ -1735,6 +1839,106 @@ mod tests {
         assert_eq!(loaded.last_export_dir.as_deref(), Some("/tmp/x"));
         assert_eq!(loaded.voiceover_device, None);
         assert_eq!(loaded.last_open_dir.as_deref(), Some("/tmp/open"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn whisper_setters_trim_blank_to_none_and_sanitize_all() {
+        let mut settings = Settings::default();
+        settings.set_whisper_model_path(Some("  /tmp/ggml-tiny.bin  ".to_string()));
+        assert_eq!(
+            settings.whisper_model_path.as_deref(),
+            Some("/tmp/ggml-tiny.bin")
+        );
+        settings.set_whisper_model_path(Some("   ".to_string()));
+        assert_eq!(settings.whisper_model_path, None);
+        settings.set_whisper_model_path(None);
+        assert_eq!(settings.whisper_model_path, None);
+
+        settings.set_whisper_language(Some(" de ".to_string()));
+        assert_eq!(settings.whisper_language.as_deref(), Some("de"));
+        // Stored trimmed as-is: case is preserved, never lowercased
+        // or validated against the UI `LANGUAGES` list.
+        settings.set_whisper_language(Some("DE".to_string()));
+        assert_eq!(settings.whisper_language.as_deref(), Some("DE"));
+        settings.set_whisper_language(Some("".to_string()));
+        assert_eq!(settings.whisper_language, None);
+        settings.set_whisper_language(None);
+        assert_eq!(settings.whisper_language, None);
+
+        // Direct assignment bypasses the setters; sanitize_all trims
+        // both fields and turns blank into `None` (case preserved).
+        settings.whisper_model_path = Some("  /tmp/m.bin ".to_string());
+        settings.whisper_language = Some(" EN ".to_string());
+        settings.sanitize_all();
+        assert_eq!(settings.whisper_model_path.as_deref(), Some("/tmp/m.bin"));
+        assert_eq!(settings.whisper_language.as_deref(), Some("EN"));
+        settings.whisper_model_path = Some("  ".to_string());
+        settings.whisper_language = Some(" ".to_string());
+        settings.sanitize_all();
+        assert_eq!(settings.whisper_model_path, None);
+        assert_eq!(settings.whisper_language, None);
+    }
+
+    #[test]
+    fn whisper_fields_serde_roundtrip_legacy_and_loaded_json() {
+        // Serde roundtrip with both fields set (via the setters, so
+        // the values are already sanitized for the equality check).
+        let mut expected = Settings::default();
+        expected.set_whisper_model_path(Some("/tmp/ggml-tiny.bin".to_string()));
+        expected.set_whisper_language(Some("de".to_string()));
+        let text = serde_json::to_string_pretty(&expected).expect("whisper settings serialize");
+        assert!(
+            text.contains("\"whisper_model_path\": \"/tmp/ggml-tiny.bin\""),
+            "json: {text}"
+        );
+        assert!(text.contains("\"whisper_language\": \"de\""), "json: {text}");
+        let parsed: Settings =
+            serde_json::from_str(&text).expect("whisper settings JSON parses back");
+        assert_eq!(parsed, expected);
+
+        // Explicit JSON nulls parse to `None`/`None`.
+        let nulls: Settings = serde_json::from_str(
+            r#"{"whisper_model_path": null, "whisper_language": null}"#,
+        )
+        .expect("explicit-null whisper JSON parses");
+        assert_eq!(nulls.whisper_model_path, None);
+        assert_eq!(nulls.whisper_language, None);
+
+        let dir = temp_dir("whisper-fields");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join(SETTINGS_FILE_NAME);
+
+        // Legacy shape (pre-T1389): keys absent entirely -> defaults.
+        std::fs::write(
+            &path,
+            r#"{"language": "fr", "theme_dark": false, "autosave": false}"#,
+        )
+        .expect("write legacy whisper-less file");
+        let loaded = Settings::load_from_path(&path);
+        assert_eq!(loaded.whisper_model_path, None);
+        assert_eq!(loaded.whisper_language, None);
+
+        // Loaded JSON runs sanitize_all: padding trims, blank ->
+        // `None`, and language case is preserved as-is.
+        std::fs::write(
+            &path,
+            r#"{"whisper_model_path": "  /tmp/ggml.bin  ", "whisper_language": " DE "}"#,
+        )
+        .expect("write padded whisper file");
+        let loaded = Settings::load_from_path(&path);
+        assert_eq!(loaded.whisper_model_path.as_deref(), Some("/tmp/ggml.bin"));
+        assert_eq!(loaded.whisper_language.as_deref(), Some("DE"));
+
+        std::fs::write(
+            &path,
+            r#"{"whisper_model_path": "   ", "whisper_language": ""}"#,
+        )
+        .expect("write blank whisper file");
+        let loaded = Settings::load_from_path(&path);
+        assert_eq!(loaded.whisper_model_path, None);
+        assert_eq!(loaded.whisper_language, None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1986,10 +2190,14 @@ mod tests {
     fn settings_window_smoke_renders_new_groups_without_input() {
         // T1202 logical smoke (existing egui harness pattern, cf.
         // about.rs/crop.rs): one headless frame with no input must
-        // render every group (Export/Voiceover/Window, including
-        // the DragValues, the format combo, the checkbox, and the
-        // display-only labels) and leave settings untouched —
-        // changed == false, so app.rs's wrapper would not save.
+        // render every group (Export/Voiceover/Whisper/Window,
+        // including the DragValues, the format combo, the checkbox,
+        // the Whisper text edits, and the display-only labels) and
+        // leave settings untouched — changed == false, so app.rs's
+        // wrapper would not save. The Whisper locals are seeded from
+        // the stored values and only pushed back on
+        // `response.changed()`, so no-input rendering must not
+        // re-trim or clear them.
         // Includes a stored "mov" export_format, which the combo
         // displays as the current selection even though it is not
         // an offered option (export_format_options is mp4/mkv only).
@@ -1999,6 +2207,8 @@ mod tests {
             last_export_dir: Some("/tmp/exports".to_string()),
             last_open_dir: Some("/tmp/projects".to_string()),
             voiceover_device: Some("USB Mic".to_string()),
+            whisper_model_path: Some("/tmp/ggml-tiny.bin".to_string()),
+            whisper_language: Some("de".to_string()),
             ..Settings::default()
         };
         let before = settings.clone();
@@ -2013,5 +2223,10 @@ mod tests {
         assert!(!changed, "no input events must not change settings");
         assert_eq!(settings, before);
         assert_eq!(settings.export_format, "mov");
+        assert_eq!(
+            settings.whisper_model_path.as_deref(),
+            Some("/tmp/ggml-tiny.bin")
+        );
+        assert_eq!(settings.whisper_language.as_deref(), Some("de"));
     }
 }

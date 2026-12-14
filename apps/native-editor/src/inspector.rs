@@ -84,10 +84,24 @@ pub const MIN_SMOOTHNESS: f32 = 0.0;
 pub const MAX_SMOOTHNESS: f32 = 1.0;
 /// Default stabilization smoothness (midpoint of `0..=1`).
 pub const DEFAULT_SMOOTHNESS: f32 = 0.5;
+/// Minimum legacy web stabilization `strength` (`0..100`; see
+/// [`smoothness_from_legacy_strength`]).
+pub const MIN_LEGACY_STRENGTH: f64 = 0.0;
+/// Maximum legacy web stabilization `strength` (`0..100`; see
+/// [`smoothness_from_legacy_strength`]).
+pub const MAX_LEGACY_STRENGTH: f64 = 100.0;
+/// Default legacy web stabilization `strength` (`50`, i.e.
+/// [`DEFAULT_SMOOTHNESS`] × 100).
+pub const DEFAULT_LEGACY_STRENGTH: f64 = 50.0;
 /// Honest availability note shown in the stabilization section: the native
 /// build has no stabilization analysis yet, so toggling or adjusting the
 /// settings below stores view state only and runs no processing.
 pub const STABILIZATION_UNAVAILABLE_NOTE: &str = "Analysis not available in native build yet";
+/// Honest Phase-0 stub notice shown under the stabilization controls
+/// (see [`stabilization_stub_notice`]): the controls are preview/view
+/// state only — nothing is applied, analysed, or saved.
+pub const STABILIZATION_STUB_NOTICE: &str =
+    "Preview only — stabilization is not applied or saved yet";
 /// Honest availability note shown in the audio section: `model::Clip` has
 /// no scalar pan or muted field (see [`ClipPropsView::pan`]), so editing
 /// pan/mute below stores view state only — it is not saved to the clip
@@ -269,6 +283,60 @@ pub fn clamp_smoothness(value: f32) -> f32 {
     }
 }
 
+/// Honest Phase-0 stub notice for the stabilization section (exact
+/// wording: [`STABILIZATION_STUB_NOTICE`]).
+///
+/// Shown as a small muted label under the stabilization controls: the
+/// native controls mutate view state only in Phase 0 — stabilization is
+/// not applied (no analysis or rendering runs) and not saved (see
+/// [`StabilizationState`]).
+pub fn stabilization_stub_notice() -> &'static str {
+    STABILIZATION_STUB_NOTICE
+}
+
+/// Convert a legacy web stabilization `strength` (`0..100`) to native
+/// smoothness (`0..=1`): `smoothness = strength / 100`.
+///
+/// This is the exact mapping specified by `STABILIZATION-AUDIT.md`
+/// §2.4/§6 Phase 0 (`smoothness=strength/100`, legacy `strength` default
+/// `50` ⇔ smoothness default `0.5`) — the legacy `strength` semantic,
+/// *not* web warp `smoothness` (a different, unrelated `0..100` value).
+/// Finite input is clamped to `0..=100` before scaling; non-finite input
+/// falls back to [`DEFAULT_SMOOTHNESS`].
+///
+/// Pure conversion only (Phase 0): this helper is not wired into
+/// `from_model_clip*` / `apply_to_model_clip` and reads or writes no
+/// `model::Clip::stabilization` value — that opaque `Option<Value>` is
+/// preserved untouched (see [`StabilizationState`]).
+pub fn smoothness_from_legacy_strength(strength: f64) -> f64 {
+    if strength.is_finite() {
+        strength.clamp(MIN_LEGACY_STRENGTH, MAX_LEGACY_STRENGTH) / 100.0
+    } else {
+        f64::from(DEFAULT_SMOOTHNESS)
+    }
+}
+
+/// Convert native smoothness (`0..=1`) to a legacy web stabilization
+/// `strength` (`0..100`): `strength = smoothness × 100`.
+///
+/// Inverse of [`smoothness_from_legacy_strength`] (the exact Phase-0
+/// mapping in `STABILIZATION-AUDIT.md` §2.4/§6). Finite input is clamped
+/// to `0..=1` before scaling; non-finite input falls back to
+/// [`DEFAULT_LEGACY_STRENGTH`] (`50`).
+///
+/// Pure conversion only (Phase 0): like its counterpart, this helper is
+/// not wired into `from_model_clip*` / `apply_to_model_clip` and reads
+/// or writes no `model::Clip::stabilization` value — persisting the
+/// legacy `{enabled, strength}` subset to the model is explicitly out
+/// of Phase 0 (see [`StabilizationState`]).
+pub fn strength_from_smoothness(smoothness: f64) -> f64 {
+    if smoothness.is_finite() {
+        smoothness.clamp(f64::from(MIN_SMOOTHNESS), f64::from(MAX_SMOOTHNESS)) * 100.0
+    } else {
+        DEFAULT_LEGACY_STRENGTH
+    }
+}
+
 /// Clamp a text font size into `8..=500` px.
 ///
 /// Non-finite input falls back to [`DEFAULT_FONT_SIZE`] (`48.0`).
@@ -400,12 +468,21 @@ impl From<model::TrackType> for ClipKind {
 /// Stabilization settings for a clip, as shown in the inspector.
 ///
 /// View state only: the native build has no stabilization analysis yet
-/// (see [`STABILIZATION_UNAVAILABLE_NOTE`]), so mutating this struct runs
+/// (see [`STABILIZATION_UNAVAILABLE_NOTE`] and
+/// [`stabilization_stub_notice`]), so mutating this struct runs
 /// no analysis or rendering processing. `model::Clip::stabilization` is
 /// still an untyped `Option<Value>` ("not yet ported" in `model.rs`), so
 /// this state is not read from or written to the model clip — see
 /// [`ClipPropsView::from_model_clip_with_context`] and
 /// [`ClipPropsView::apply_to_model_clip`].
+///
+/// Phase 0 (`STABILIZATION-AUDIT.md` §6) explicitly does *not* persist
+/// this state to the model — not even the legacy `{enabled, strength}`
+/// subset via [`smoothness_from_legacy_strength`] /
+/// [`strength_from_smoothness`]. Those helpers are pure conversions
+/// only and are not wired into the model adapters above; the model's
+/// opaque `Clip.stabilization` value (including any unknown
+/// `warp`/`warpAnalysis`/`profile` keys) is preserved untouched.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StabilizationState {
     /// Whether stabilization is enabled (preference only; no analysis runs).
@@ -1468,9 +1545,13 @@ pub fn load_props_preset(path: impl AsRef<Path>) -> Result<ClipPropsView, String
 /// displayed as a percentage, inert while disabled) bound to
 /// `stabilization`, which is sanitized first. This is honest placeholder
 /// state only: the native build has no stabilization analysis yet, so the
-/// section always shows [`STABILIZATION_UNAVAILABLE_NOTE`] and editing the
-/// controls runs no analysis or processing — there is deliberately no
-/// "Analyse" button, progress, or applied-result affordance here.
+/// section always shows [`STABILIZATION_UNAVAILABLE_NOTE`] and, under the
+/// controls, the small muted [`stabilization_stub_notice`] label, and
+/// editing the controls runs no analysis or processing — there is
+/// deliberately no "Analyse" button, progress, or applied-result
+/// affordance here. Nothing here is read from or written to
+/// `model::Clip::stabilization` (Phase 0 does not persist it; see
+/// [`StabilizationState`]).
 pub fn render_stabilization_section(
     ui: &mut egui::Ui,
     stabilization: &mut StabilizationState,
@@ -1491,6 +1572,7 @@ pub fn render_stabilization_section(
                 .clamping(egui::SliderClamping::Always)
                 .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
             );
+            ui.label(egui::RichText::new(stabilization_stub_notice()).small().weak());
             ui.label(STABILIZATION_UNAVAILABLE_NOTE);
         });
 }
@@ -2118,6 +2200,113 @@ mod tests {
         assert_eq!(
             STABILIZATION_UNAVAILABLE_NOTE,
             "Analysis not available in native build yet"
+        );
+    }
+
+    #[test]
+    fn stabilization_stub_notice_is_honest() {
+        // Exact wording of the small muted label under the stabilization
+        // controls: preview/view state only in Phase 0 — the native
+        // build neither applies nor saves stabilization.
+        assert_eq!(
+            stabilization_stub_notice(),
+            "Preview only — stabilization is not applied or saved yet"
+        );
+        assert_eq!(STABILIZATION_STUB_NOTICE, stabilization_stub_notice());
+    }
+
+    #[test]
+    fn stabilization_panel_smoke_renders_without_moving_state() {
+        // Headless render of the stabilization section (with the stub
+        // notice under the controls) — logic smoke only: no interaction
+        // is simulated, and rendering alone must not move any value.
+        let mut state = StabilizationState {
+            enabled: true,
+            smoothness: 0.75,
+        };
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_stabilization_section(ui, &mut state);
+            });
+        });
+        assert!(state.enabled);
+        assert_eq!(state.smoothness, 0.75);
+
+        // The full inspector renders the same video-only section (with
+        // the T1309 preserve-end Timing rows) without dropping state.
+        let mut view = ClipPropsView::new(ClipKind::Video, "clip");
+        view.stabilization.enabled = true;
+        view.stabilization.smoothness = 0.25;
+        let mut selected = Some(view);
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_inspector(ui, &mut selected);
+            });
+        });
+        let view = selected.expect("selection survives render");
+        assert!(view.stabilization.enabled);
+        assert_eq!(view.stabilization.smoothness, 0.25);
+    }
+
+    #[test]
+    fn legacy_strength_smoothness_mapping_clamps_and_defaults() {
+        // Audit §2.4/§6 Phase 0: legacy `strength 0..100` <=>
+        // `smoothness = strength / 100`, both defaulting to 50 / 0.5.
+        assert_eq!(smoothness_from_legacy_strength(0.0), 0.0);
+        assert_eq!(smoothness_from_legacy_strength(25.0), 0.25);
+        assert_eq!(smoothness_from_legacy_strength(50.0), 0.5);
+        assert_eq!(smoothness_from_legacy_strength(100.0), 1.0);
+        // Out-of-range finite input clamps to the 0..=100 / 0..=1 bounds.
+        assert_eq!(smoothness_from_legacy_strength(-10.0), 0.0);
+        assert_eq!(smoothness_from_legacy_strength(250.0), 1.0);
+
+        assert_eq!(strength_from_smoothness(0.0), 0.0);
+        assert_eq!(strength_from_smoothness(0.25), 25.0);
+        assert_eq!(strength_from_smoothness(0.5), 50.0);
+        assert_eq!(strength_from_smoothness(1.0), 100.0);
+        assert_eq!(strength_from_smoothness(-0.5), 0.0);
+        assert_eq!(strength_from_smoothness(1.5), 100.0);
+
+        // Non-finite input falls back to the shared neutral default.
+        assert_eq!(MIN_LEGACY_STRENGTH, 0.0);
+        assert_eq!(MAX_LEGACY_STRENGTH, 100.0);
+        assert_eq!(DEFAULT_LEGACY_STRENGTH, 50.0);
+        assert_eq!(
+            smoothness_from_legacy_strength(f64::NAN),
+            f64::from(DEFAULT_SMOOTHNESS)
+        );
+        assert_eq!(smoothness_from_legacy_strength(f64::INFINITY), 0.5);
+        assert_eq!(smoothness_from_legacy_strength(f64::NEG_INFINITY), 0.5);
+        assert_eq!(strength_from_smoothness(f64::NAN), DEFAULT_LEGACY_STRENGTH);
+        assert_eq!(strength_from_smoothness(f64::INFINITY), 50.0);
+        assert_eq!(strength_from_smoothness(f64::NEG_INFINITY), 50.0);
+    }
+
+    #[test]
+    fn legacy_strength_smoothness_mapping_roundtrips() {
+        for strength in [0.0, 12.5, 25.0, 50.0, 75.0, 100.0] {
+            assert_eq!(
+                strength_from_smoothness(smoothness_from_legacy_strength(strength)),
+                strength,
+                "strength = {strength}"
+            );
+        }
+        for smoothness in [0.0, 0.125, 0.25, 0.5, 0.75, 1.0] {
+            assert_eq!(
+                smoothness_from_legacy_strength(strength_from_smoothness(smoothness)),
+                smoothness,
+                "smoothness = {smoothness}"
+            );
+        }
+        // Non-exact decimals still round-trip within float noise.
+        let strength = 33.3;
+        let round_tripped =
+            strength_from_smoothness(smoothness_from_legacy_strength(strength));
+        assert!(
+            (round_tripped - strength).abs() < 1e-9,
+            "strength = {strength}, round-tripped = {round_tripped}"
         );
     }
 

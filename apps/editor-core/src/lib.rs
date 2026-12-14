@@ -20,5 +20,8 @@ pub mod export_args;
 /// shared `stderr_tail` helper (T844).
 pub mod ffmpeg;
 
+/// Pure segment concat-join argv builder (`build_concat_join_args`, `ConcatJoinSpec`).
+pub mod join_args;
+
 /// Pure ffmpeg-probe stderr parsers (`parse_ffmpeg_probe` et al.).
 pub mod probe;

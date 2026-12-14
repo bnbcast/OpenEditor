@@ -81,7 +81,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
 use serde_json::Value;
@@ -162,6 +162,65 @@ fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+/// One stable `c-…` clientId per app run (T1263 §A3; web parity
+/// `c-${uuid}`). Not a secret; time^pid entropy, std-only.
+fn collab_client_id() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("c-{nanos:x}-{:x}", std::process::id())
+}
+
+/// Web-parity trailing throttle for presence pushes (T1263 §A7,
+/// CollabDesign §6: 100 ms + dedupe; no 250 ms in tree/designs).
+const COLLAB_PRESENCE_MIN_INTERVAL: Duration = Duration::from_millis(100);
+
+/// P0 dev default share base (T1263 §B3; == web dev `OPENREEL_CLOUD_URL`).
+const SHARE_BASE_URL_ENV: &str = "OPENREEL_SHARE_URL";
+const SHARE_DEFAULT_BASE_URL: &str = "http://localhost:8787";
+
+/// Share base URL read at click time (T1263 §B3): env override trimmed,
+/// blank/unset falls back to the P0 loopback default. `https://` bases
+/// are not pre-rejected here: the worker answers on its channel.
+fn share_base_url() -> String {
+    std::env::var(SHARE_BASE_URL_ENV)
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| SHARE_DEFAULT_BASE_URL.to_string())
+}
+
+/// Panel expiry (absolute unix seconds) → request duration in hours
+/// (T1263 §B5). `None` ⇒ omitted ⇒ server default 24 h; a past expiry
+/// clamps to `Some(0)` (server `invalid_expiry`, surfaced honestly).
+fn share_expires_hours(state: &crate::share::ShareState) -> Option<u64> {
+    let expires_at = state.expires_at_unix?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let secs = (expires_at - now).max(0);
+    u64::try_from(secs / 3600).ok()
+}
+
+/// Original project path for a recovered autosave (T1250 §8.3): inverse
+/// of `project_io::autosave_path_for` — parent + stem with trailing
+/// `.autosave` stripped + `.oreel` (`movie.autosave.oreel` →
+/// `movie.oreel`; `w5.openreel.autosave.oreel` → `w5.openreel.oreel`).
+fn recovered_project_path(autosave_path: &std::path::Path) -> PathBuf {
+    let stem = autosave_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let base = stem.strip_suffix(".autosave").unwrap_or(stem);
+    let file_name = format!("{base}.oreel");
+    match autosave_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(file_name),
+        _ => PathBuf::from(file_name),
+    }
 }
 
 fn track_type_for_kind(kind: inspector::ClipKind) -> model::TrackType {
@@ -707,6 +766,28 @@ pub struct NativeEditorApp {
     /// cleared by a successful save or a fresh project load. Drives the
     /// `*` window-title suffix and the close guard ([`close_guard`]).
     dirty: bool,
+    /// Background autosave worker (T1250 §2B/§3): present only while a
+    /// project with a non-empty path and a typed model is loaded. The
+    /// worker owns its private `AutosaveState`; no mirror is kept here.
+    autosave_worker: Option<crate::autosave::AutosaveWorkerHandle>,
+    /// Latest serialized snapshot (`serde_json::to_string` of the typed
+    /// project), produced on the UI thread in `mark_dirty`. The worker
+    /// closure holds a clone of this `Arc`; a fresh `Arc` is minted per
+    /// spawn so swaps can never cross projects.
+    autosave_snapshot: Option<Arc<Mutex<Option<String>>>>,
+    /// Project path captured at autosave spawn; compared on manual save
+    /// to decide `mark_saved` (same path) vs respawn (Save-As).
+    autosave_path: Option<PathBuf>,
+    /// A snapshot refresh was coalesced (250 ms) and is owed.
+    autosave_snapshot_pending: bool,
+    /// Last snapshot generation time, for the 250 ms coalesce guard.
+    autosave_last_snapshot: Option<Instant>,
+    /// Last `settings.autosave` value pushed to the handle, so the
+    /// per-frame live toggle calls `set_enabled` only on change.
+    autosave_enabled_applied: Option<bool>,
+    /// Project path the welcome recovery offer was last checked for
+    /// (T1250 §8); `None` forces a re-check on next Welcome frame.
+    welcome_recovery_checked_for: Option<PathBuf>,
     /// Whether the Save / Discard / Cancel unsaved-changes dialog (T619)
     /// is currently showing.
     close_prompt_open: bool,
@@ -727,14 +808,19 @@ pub struct NativeEditorApp {
     mixer_open: bool,
     /// Captions / transcript / markers panel states (T757), seeded
     /// from the typed project's subtitles/markers in
-    /// `rebuild_from_project`. Edits stay in this in-memory state
-    /// (not written back on save yet).
+    /// `rebuild_from_project`. Caption/marker edits write back to the
+    /// typed model in their window fns (T1248); transcript stays
+    /// in-memory (no `apply_*` bridge yet).
     captions_panel: crate::captions::CaptionsPanelState,
     captions_open: bool,
     transcript_panel: crate::transcript::TranscriptPanelState,
     transcript_open: bool,
     markers_panel: crate::markers::MarkersPanelState,
     markers_open: bool,
+    /// Last markers vec written back to the typed model (T1248 §2):
+    /// `markers_window` snapshot-compares the panel vec against this
+    /// (markers has no `take_changed`); seeded in `rebuild_from_project`.
+    markers_last_snapshot: Vec<crate::markers::MarkerView>,
     /// Transitions panel state (T757): per-cut transitions for the
     /// selected clip's track, in memory only (not persisted).
     transitions_state: crate::transitions::TransitionsState,
@@ -748,14 +834,28 @@ pub struct NativeEditorApp {
     /// execution is not wired yet.
     ai_chat_state: crate::ai_chat::ChatState,
     ai_chat_open: bool,
-    /// Collaboration presence state (T757): stub connect toggle, no
-    /// transport wired.
-    collab_state: crate::collab::PresenceState,
+    /// Collaboration session (T757 state, T1263 wiring): owns the
+    /// transport (real `WebSocketTransport` once connected) + the
+    /// `PresenceState` the panel renders (`collab_session.state`).
+    /// Spawns nothing until Connect.
+    collab_session: crate::collab::CollabSession,
     collab_open: bool,
+    /// True between a connect attempt and its terminal outcome
+    /// (disconnect / transport error); drives repaint polling while
+    /// the panel is closed. Not derivable from the boxed transport.
+    collab_active: bool,
+    /// Stable hello clientId for this app run (never persisted).
+    collab_client_id: String,
+    /// Last presence push (100 ms trailing throttle gate, T1263 §A7).
+    collab_last_presence_at: Option<Instant>,
+    collab_last_sent_playhead: f64,
     /// Share panel state (T757): last generated link for the current
     /// project id (the panel clears stale-project links itself).
     share_state: crate::share::ShareState,
     share_open: bool,
+    /// Last picked rendered-export file for cloud share (T1263 §B5;
+    /// label only — the worker re-reads bytes via the request).
+    share_upload_path: Option<PathBuf>,
     /// Render-cache panel state (T757), constructed for the module's
     /// default cache directory.
     render_cache_state: crate::render_cache_panel::RenderCachePanelState,

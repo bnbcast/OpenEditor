@@ -116,6 +116,18 @@
 //! lut.apply(&mut frame);
 //! ```
 //!
+//! LUT file loading (T1410): [`load_lut_from_cube_file`] reads a
+//! `.cube` file under a 64 MiB cap ([`MAX_LUT_FILE_BYTES`], via
+//! `crate::project_io::read_capped`), decodes it as strict UTF-8 and
+//! delegates to [`Lut3d::from_cube_text`]; [`lut_file_is_cube`]
+//! reports whether a path's extension is `cube` (case-insensitive),
+//! for dialog/filter use — the loader itself does not gate on
+//! extension. Wiring example:
+//!
+//! ```ignore
+//! let lut = color::load_lut_from_cube_file(&path)?;
+//! ```
+//!
 //! Combined grade pipeline (T1337): [`apply_color_grade`] is the
 //! single preview/export entry point composing white balance and an
 //! optional 3D LUT in WB-first order (LUTs are authored post-WB — see
@@ -126,6 +138,8 @@
 //! ```ignore
 //! color::apply_color_grade(&mut frame, 3200.0, 0.0, Some(&lut));
 //! ```
+
+use std::path::Path;
 
 use egui::epaint::PathShape;
 use egui::{Color32, Grid, Pos2, Rect, Rounding, Shape, Stroke, Ui, Vec2};
@@ -1932,6 +1946,83 @@ impl Lut3d {
     }
 }
 
+// --- 3D LUT file loading (T1410) -------------------------------------------
+
+/// Maximum `.cube` file size accepted by [`load_lut_from_cube_file`]
+/// (64 MiB). A `.cube` text LUT is at most a few MB even at size 64
+/// (64^3 triples of short floats), so this is generous headroom while
+/// keeping a crafted or accidental huge file from being read whole
+/// into memory and parsed on the preview path.
+pub const MAX_LUT_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Whether `path` names a `.cube` LUT file: its extension equals
+/// `"cube"` case-insensitively (`look.cube`, `look.CUBE` and
+/// `archive.tar.cube` are `true`; `look.txt`, `look.cube.txt`, an
+/// extensionless `look`, and a `cube` directory component are
+/// `false`). Intended for open-dialog filters / picker validation;
+/// [`load_lut_from_cube_file`] does not gate on the extension.
+pub fn lut_file_is_cube(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .map_or(false, |extension| extension.eq_ignore_ascii_case("cube"))
+}
+
+/// Loads the `.cube` LUT at `path` from disk: reads the file capped
+/// at [`MAX_LUT_FILE_BYTES`] (64 MiB) via
+/// `crate::project_io::read_capped`, decodes the bytes as strict
+/// UTF-8 (`.cube` is a text format, so invalid UTF-8 is an `Err`,
+/// not lossy-replaced), and delegates parsing to
+/// [`Lut3d::from_cube_text`]. The extension is not checked here —
+/// gate pickers with [`lut_file_is_cube`] if desired.
+///
+/// Errors are strings naming `path`: an over-cap file fails before
+/// parsing with a message naming the cap, other read failures
+/// (missing file, permissions, …) name the underlying I/O error,
+/// invalid UTF-8 is named as such, and parse errors propagate
+/// unchanged from [`Lut3d::from_cube_text`].
+pub fn load_lut_from_cube_file(path: &Path) -> Result<Lut3d, String> {
+    load_lut_from_cube_file_with_cap(path, MAX_LUT_FILE_BYTES)
+}
+
+/// [`load_lut_from_cube_file`] with an explicit byte cap, factored
+/// `pub(crate)` so tests (and internal callers) can exercise the
+/// over-cap path with a small cap instead of a >64 MiB fixture file.
+/// A file of exactly `max_bytes` is accepted; one byte over is not.
+pub(crate) fn load_lut_from_cube_file_with_cap(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<Lut3d, String> {
+    // Metadata pre-check: names this loader's actual cap precisely
+    // (and fails before reading anything). A metadata failure (e.g.
+    // a missing file) is ignored here and surfaces from the capped
+    // read below with its path attached.
+    if let Ok(metadata) = std::fs::metadata(path) {
+        if metadata.len() > max_bytes {
+            return Err(format!(
+                "LUT file {} exceeds the {max_bytes}-byte cap ({} bytes)",
+                path.display(),
+                metadata.len()
+            ));
+        }
+    }
+    // TOCTOU-safe capped read: `read_capped` reads at most
+    // `max_bytes + 1` bytes even if the file grows after the metadata
+    // check above.
+    let bytes = crate::project_io::read_capped(path, max_bytes).map_err(|err| {
+        let message = err.to_string();
+        if message.contains("exceeds") {
+            // `read_capped`'s own over-cap wording hard-codes the
+            // project-file limit, so restate it with this cap.
+            format!("LUT file {} exceeds the {max_bytes}-byte cap", path.display())
+        } else {
+            format!("failed to read LUT file {}: {err}", path.display())
+        }
+    })?;
+    let text = String::from_utf8(bytes)
+        .map_err(|err| format!("LUT file {} is not valid UTF-8: {err}", path.display()))?;
+    Lut3d::from_cube_text(&text)
+}
+
 // --- combined color-grade pipeline (T1337) ---------------------------------
 
 /// The single combined white-balance + LUT grade pipeline for packed
@@ -3223,6 +3314,166 @@ DOMAIN_MAX 1.0 1.0 1.0
         assert!(err.contains("LUT_3D_SIZE 65"), "{err}");
         let err = Lut3d::from_cube_text("LUT_3D_SIZE 2\nLUT_3D_SIZE 2\n").unwrap_err();
         assert!(err.contains("duplicate"), "{err}");
+    }
+
+    // --- 3D LUT file loading (T1410) ---------------------------------------
+
+    /// Unique temp directory for the T1410 file-loader tests (pid +
+    /// wall-clock nanos, so parallel tests never share a path).
+    fn lut_file_temp_dir(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "openreel-color-t1410-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir for LUT file test");
+        dir
+    }
+
+    /// Golden size-2 cube (red fastest) shared by the file-loader
+    /// tests; conversions are `round(v * 255)` exactly as in
+    /// `lut3d_from_cube_text_golden_size2` (`0.5 -> 128`, `0.25 -> 64`).
+    fn lut_file_golden_cube_text() -> &'static str {
+        r#"
+LUT_3D_SIZE 2
+0.0 0.0 0.0
+1.0 0.5 0.0
+0.0 1.0 0.0
+1.0 1.0 0.25
+0.0 0.0 1.0
+1.0 0.0 1.0
+0.0 1.0 1.0
+1.0 1.0 1.0
+"#
+    }
+
+    #[test]
+    fn lut_file_is_cube_extension_table() {
+        for (path, expected) in [
+            ("look.cube", true),
+            ("look.CUBE", true),
+            ("look.Cube", true),
+            ("look.cUbE", true),
+            ("archive.tar.cube", true),
+            ("some/dir/look.cube", true),
+            ("look.txt", false),
+            ("look.cub", false),
+            ("look.cubes", false),
+            ("look.cube.txt", false),
+            ("look", false),
+            ("cube", false),
+            ("some.cube/look", false),
+            ("some.cube/look.txt", false),
+            ("", false),
+        ] {
+            assert_eq!(
+                lut_file_is_cube(std::path::Path::new(path)),
+                expected,
+                "path {path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn load_lut_from_cube_file_golden_size2_roundtrip_sample_exact() {
+        let dir = lut_file_temp_dir("golden");
+        let path = dir.join("golden.cube");
+        let text = lut_file_golden_cube_text();
+        std::fs::write(&path, text).expect("write golden cube");
+
+        let lut = load_lut_from_cube_file(&path).expect("load golden cube from file");
+        // Round-trip: loading the file is parsing the same text.
+        assert_eq!(lut, Lut3d::from_cube_text(text).expect("parse golden text"));
+        assert_eq!(lut.size, 2);
+        assert_eq!(
+            lut.data,
+            vec![
+                0, 0, 0, // (0,0,0)
+                255, 128, 0, // (1,0,0): 0.5 green -> 128
+                0, 255, 0, // (0,1,0)
+                255, 255, 64, // (1,1,0): 0.25 blue -> 64
+                0, 0, 255, // (0,0,1)
+                255, 0, 255, // (1,0,1)
+                0, 255, 255, // (0,1,1)
+                255, 255, 255, // (1,1,1)
+            ]
+        );
+        // Lattice corners sample exactly (red fastest: second entry
+        // answers the red input, third the green, fifth the blue).
+        assert_eq!(lut.sample(0, 0, 0), [0, 0, 0]);
+        assert_eq!(lut.sample(255, 0, 0), [255, 128, 0]);
+        assert_eq!(lut.sample(0, 255, 0), [0, 255, 0]);
+        assert_eq!(lut.sample(255, 255, 0), [255, 255, 64]);
+        assert_eq!(lut.sample(0, 0, 255), [0, 0, 255]);
+        assert_eq!(lut.sample(255, 255, 255), [255, 255, 255]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_lut_from_cube_file_missing_file_is_err() {
+        let dir = lut_file_temp_dir("missing");
+        let path = dir.join("no-such-look.cube");
+        assert!(!path.exists());
+
+        let err = load_lut_from_cube_file(&path).unwrap_err();
+        assert!(err.contains("failed to read LUT file"), "{err}");
+        assert!(err.contains(&path.display().to_string()), "{err}");
+
+        // The factored cap form reports a missing file the same way.
+        let err = load_lut_from_cube_file_with_cap(&path, 1024).unwrap_err();
+        assert!(err.contains("failed to read LUT file"), "{err}");
+        assert!(err.contains(&path.display().to_string()), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_lut_from_cube_file_with_cap_rejects_over_cap_and_accepts_exact_cap() {
+        assert_eq!(MAX_LUT_FILE_BYTES, 64 * 1024 * 1024);
+        let dir = lut_file_temp_dir("oversize");
+        let path = dir.join("golden.cube");
+        let text = lut_file_golden_cube_text();
+        std::fs::write(&path, text).expect("write golden cube");
+        let len = text.len() as u64;
+
+        // One byte over the cap: `Err` before parsing, naming the
+        // actual cap and the path (no >64 MiB fixture needed).
+        let err = load_lut_from_cube_file_with_cap(&path, len - 1).unwrap_err();
+        assert!(err.contains("exceeds"), "{err}");
+        assert!(err.contains(&format!("{}-byte cap", len - 1)), "{err}");
+        assert!(err.contains(&path.display().to_string()), "{err}");
+
+        // Exactly at the cap is accepted, as is the default-capped
+        // public wrapper on the same file.
+        assert_eq!(
+            load_lut_from_cube_file_with_cap(&path, len)
+                .expect("exactly at cap")
+                .size,
+            2
+        );
+        assert_eq!(load_lut_from_cube_file(&path).expect("default cap").size, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_lut_from_cube_file_invalid_utf8_is_err() {
+        // `.cube` is text: invalid UTF-8 is a strict `Err`, never
+        // lossy-replaced and then parsed.
+        let dir = lut_file_temp_dir("invalid-utf8");
+        let path = dir.join("bad.cube");
+        std::fs::write(&path, [0xff_u8, 0xfe, 0x41]).expect("write invalid cube");
+
+        let err = load_lut_from_cube_file(&path).unwrap_err();
+        assert!(err.contains("UTF-8"), "{err}");
+        assert!(err.contains(&path.display().to_string()), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // --- combined color-grade pipeline (T1337) -----------------------------

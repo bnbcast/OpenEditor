@@ -3186,6 +3186,420 @@ mod tests {
         }
     }
 
+    fn vidstab_test_settings() -> VidstabSettings {
+        VidstabSettings::new(0.5)
+    }
+
+    #[test]
+    fn vidstab_settings_sanitize_clamps_and_derived_mapping() {
+        // Defaults: inspector midpoint, ffmpeg-default transform options.
+        let expected_default = VidstabSettings::default();
+        assert_eq!(expected_default.smoothness, 0.5);
+        assert_eq!(expected_default.zoom, 0.0);
+        assert!(expected_default.crop_black);
+        assert_eq!(expected_default.maxshift, -1);
+        assert_eq!(vidstab_test_settings(), expected_default);
+
+        // Audit §5 DIRECT mapping (strength = smoothness * 100), not
+        // the inverse: 0.5 -> shakiness 5 / accuracy 8 / smoothing 15.
+        let mid = VidstabSettings::new(0.5);
+        assert_eq!(mid.shakiness(), 5);
+        assert_eq!(mid.accuracy(), 8);
+        assert_eq!(mid.smoothing(), 15);
+
+        let low = VidstabSettings::new(0.0);
+        assert_eq!(low.shakiness(), 1);
+        assert_eq!(low.accuracy(), 3);
+        assert_eq!(low.smoothing(), 1);
+
+        let high = VidstabSettings::new(1.0);
+        assert_eq!(high.shakiness(), 10);
+        assert_eq!(high.accuracy(), 15);
+        assert_eq!(high.smoothing(), 30);
+
+        // Out-of-range smoothness clamps in `new` (inspector rule).
+        assert_eq!(VidstabSettings::new(-2.0).smoothness, 0.0);
+        assert_eq!(VidstabSettings::new(2.0).smoothness, 1.0);
+        assert_eq!(VidstabSettings::new(-2.0).shakiness(), 1);
+        assert_eq!(VidstabSettings::new(2.0).shakiness(), 10);
+        // Non-finite smoothness falls back to the 0.5 midpoint.
+        for non_finite in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let s = VidstabSettings::new(non_finite);
+            assert_eq!(s.smoothness, 0.5, "smoothness={non_finite}");
+            assert_eq!(s.shakiness(), 5, "smoothness={non_finite}");
+            assert_eq!(s.accuracy(), 8, "smoothness={non_finite}");
+            assert_eq!(s.smoothing(), 15, "smoothness={non_finite}");
+        }
+
+        // `sanitize` clamps a raw literal in place; derived values
+        // follow the sanitized copy even before sanitize is called.
+        let mut raw = VidstabSettings {
+            smoothness: 9.0,
+            zoom: 999.0,
+            crop_black: false,
+            maxshift: 9999,
+        };
+        assert_eq!(raw.shakiness(), 10, "derived from sanitized copy");
+        raw.sanitize();
+        assert_eq!(raw.smoothness, 1.0);
+        assert_eq!(raw.zoom, 100.0);
+        assert_eq!(raw.maxshift, 500);
+        assert!(!raw.crop_black, "sanitize must not touch crop_black");
+
+        let mut raw = VidstabSettings {
+            smoothness: -9.0,
+            zoom: f32::NAN,
+            crop_black: true,
+            maxshift: -99,
+        };
+        raw.sanitize();
+        assert_eq!(raw.smoothness, 0.0);
+        assert_eq!(raw.zoom, 0.0, "non-finite zoom falls back to 0");
+        assert_eq!(raw.maxshift, -1);
+
+        // ffmpeg constraint + mapping ranges hold across the domain.
+        for step in 0..=20 {
+            let s = VidstabSettings::new(f64::from(step) / 20.0);
+            assert!((1..=10).contains(&s.shakiness()), "{s:?}");
+            assert!((3..=15).contains(&s.accuracy()), "{s:?}");
+            assert!(
+                s.accuracy() >= s.shakiness(),
+                "accuracy >= shakiness violated: {s:?}"
+            );
+            assert!((1..=30).contains(&s.smoothing()), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn escape_filter_path_value_pass_and_reject() {
+        // Forward slashes + escaped drive colon, UNQUOTED (the
+        // subtitles wrapper adds the quotes; vidstabdetect's
+        // `result=` value uses this form as-is).
+        let pass: Vec<(&str, &str)> = vec![
+            (
+                r"C:\tmp\my trf\transforms.trf",
+                r"C\:/tmp/my trf/transforms.trf",
+            ),
+            ("C:/tmp/transforms.trf", r"C\:/tmp/transforms.trf"),
+            ("/tmp/transforms.trf", "/tmp/transforms.trf"),
+            ("transforms.trf", "transforms.trf"),
+            (r"relative\dir\transforms.trf", "relative/dir/transforms.trf"),
+        ];
+        for (path, expected) in &pass {
+            assert_eq!(
+                escape_filter_path_value(Path::new(path), "vidstab transforms path")
+                    .expect("path must escape"),
+                *expected,
+                "path={path:?}"
+            );
+        }
+
+        // Apostrophe: no working escape in a filter argument -- reject.
+        let err = escape_filter_path_value(
+            Path::new(r"C:\tmp\it's\transforms.trf"),
+            "vidstab transforms path",
+        )
+        .expect_err("apostrophe path must be rejected");
+        assert!(err.contains("vidstab transforms path"), "{err}");
+        assert!(err.contains("single quote"), "{err}");
+
+        // Control characters (incl. CR/LF/tab/DEL) -- reject.
+        for control in ['\n', '\r', '\t', '\u{1}', '\u{7f}'] {
+            let path = format!("/tmp/cap{control}test/transforms.trf");
+            let err =
+                escape_filter_path_value(Path::new(&path), "vidstab transforms path")
+                    .expect_err("control-char path must be rejected");
+            assert!(err.contains("control"), "{path:?}: {err}");
+        }
+
+        // Remote-protocol shapes -- reject before a filter can open one.
+        for path in [
+            "https://example.com/transforms.trf",
+            "file:///tmp/transforms.trf",
+        ] {
+            let err =
+                escape_filter_path_value(Path::new(path), "vidstab transforms path")
+                    .expect_err("URL path must be rejected");
+            assert!(err.contains("://"), "{path:?}: {err}");
+        }
+
+        let err = escape_filter_path_value(Path::new(""), "vidstab transforms path")
+            .expect_err("empty path must be rejected");
+        assert!(err.contains("empty"), "{err}");
+        assert!(err.contains("vidstab transforms path"), "{err}");
+    }
+
+    #[test]
+    fn build_vidstabdetect_args_exact_golden_windows_drive_path() {
+        let args = build_vidstabdetect_args(
+            Path::new(r"C:\media\my clip.mp4"),
+            Path::new(r"C:\tmp\my trf\transforms.trf"),
+            &vidstab_test_settings(),
+        );
+        let a = str_args(&args);
+        // Golden argv: file whitelist before the single `-i`, audio
+        // dropped, unquoted `result=` with the drive colon escaped
+        // (`C\:`), audit-mapping shakiness/accuracy at smoothness 0.5,
+        // null muxer to `-` last.
+        let expected: Vec<String> = [
+            "-y",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+            r"C:\media\my clip.mp4",
+            "-an",
+            "-vf",
+            r"vidstabdetect=result=C\:/tmp/my trf/transforms.trf:shakiness=5:accuracy=8",
+            "-f",
+            "null",
+            "-",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(a, expected);
+
+        // Bare relative trf name at maximum smoothness.
+        let args = build_vidstabdetect_args(
+            Path::new("input.mp4"),
+            Path::new("transforms.trf"),
+            &VidstabSettings::new(1.0),
+        );
+        let a = str_args(&args);
+        assert!(
+            pair(
+                &a,
+                "-vf",
+                "vidstabdetect=result=transforms.trf:shakiness=10:accuracy=15"
+            ),
+            "{}",
+            a.join(" ")
+        );
+        assert_eq!(a.last().map(String::as_str), Some("-"));
+
+        // Unrepresentable trf / empty input: the documented empty
+        // sentinel (a caller must check and must not spawn it).
+        assert!(build_vidstabdetect_args(
+            Path::new("input.mp4"),
+            Path::new("/tmp/it's/transforms.trf"),
+            &vidstab_test_settings(),
+        )
+        .is_empty());
+        assert!(build_vidstabdetect_args(
+            Path::new("input.mp4"),
+            Path::new("/tmp/cap\ntest/transforms.trf"),
+            &vidstab_test_settings(),
+        )
+        .is_empty());
+        assert!(build_vidstabdetect_args(
+            Path::new(""),
+            Path::new("transforms.trf"),
+            &vidstab_test_settings(),
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn vidstabtransform_filter_exact_goldens() {
+        // Default settings, spaced Windows drive path: quoted input,
+        // colon escaping inside the quotes, pinned Phase-1 params.
+        assert_eq!(
+            vidstabtransform_filter(
+                Path::new(r"C:\tmp\my trf\transforms.trf"),
+                &vidstab_test_settings(),
+            ),
+            r"vidstabtransform=input='C\:/tmp/my trf/transforms.trf':interpol=bicubic:smoothing=15:zoom=0:crop=black:maxshift=-1"
+        );
+        // Bare name at maximum smoothness.
+        assert_eq!(
+            vidstabtransform_filter(
+                Path::new("transforms.trf"),
+                &VidstabSettings::new(1.0),
+            ),
+            "vidstabtransform=input='transforms.trf':interpol=bicubic:smoothing=30:zoom=0:crop=black:maxshift=-1"
+        );
+        // Explicit transform options ride along sanitized.
+        let custom = VidstabSettings {
+            smoothness: 1.0,
+            zoom: -1.0,
+            crop_black: false,
+            maxshift: 42,
+        };
+        assert_eq!(
+            vidstabtransform_filter(Path::new("/tmp/t.trf"), &custom),
+            "vidstabtransform=input='/tmp/t.trf':interpol=bicubic:smoothing=30:zoom=-1:crop=keep:maxshift=42"
+        );
+        // Unsanitized literal: derived/sanitized on a copy, so the
+        // emitted options stay in range (smoothness 9 -> 1).
+        let raw = VidstabSettings {
+            smoothness: 9.0,
+            zoom: 999.0,
+            crop_black: true,
+            maxshift: 9999,
+        };
+        assert_eq!(
+            vidstabtransform_filter(Path::new("/tmp/t.trf"), &raw),
+            "vidstabtransform=input='/tmp/t.trf':interpol=bicubic:smoothing=30:zoom=100:crop=black:maxshift=500"
+        );
+
+        // Unrepresentable trf: the documented empty-string sentinel.
+        assert_eq!(
+            vidstabtransform_filter(
+                Path::new("/tmp/it's/transforms.trf"),
+                &vidstab_test_settings(),
+            ),
+            ""
+        );
+        assert_eq!(
+            vidstabtransform_filter(Path::new(""), &vidstab_test_settings()),
+            ""
+        );
+    }
+
+    #[test]
+    fn build_vidstabtransform_args_exact_golden_mp4() {
+        let args = build_vidstabtransform_args(
+            Path::new("/tmp/input.mp4"),
+            Path::new("/tmp/transforms.trf"),
+            Path::new("/tmp/stabilized.mp4"),
+            &vidstab_test_settings(),
+        );
+        let a = str_args(&args);
+        // Golden argv: `build_ffmpeg_args` defaults (scale segment,
+        // BT.709 tags, libx264/fast/yuv420p at the 5000k/192k
+        // defaults), transform appended inside the single `-vf`,
+        // explicit video map + optional audio map, faststart, and
+        // the output last.
+        let expected: Vec<String> = [
+            "-y",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+            "/tmp/input.mp4",
+            "-vf",
+            "scale=out_color_matrix=bt709:out_range=tv,vidstabtransform=input='/tmp/transforms.trf':interpol=bicubic:smoothing=15:zoom=0:crop=black:maxshift=-1",
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a?",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-color_range",
+            "tv",
+            "-c:v",
+            "libx264",
+            "-threads",
+            "0",
+            "-b:v",
+            "5000k",
+            "-preset",
+            "fast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-movflags",
+            "+faststart",
+            "/tmp/stabilized.mp4",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(a, expected);
+        assert_eq!(a.iter().filter(|arg| arg.as_str() == "-vf").count(), 1);
+        assert_eq!(a.iter().filter(|arg| arg.as_str() == "-i").count(), 1);
+    }
+
+    #[test]
+    fn build_vidstabtransform_args_mkv_and_empty_sentinels() {
+        // `.mkv` output: explicit matroska muxer, no MP4 faststart.
+        for output in ["/tmp/stabilized.mkv", "/tmp/stabilized.MKV"] {
+            let args = build_vidstabtransform_args(
+                Path::new("/tmp/input.mp4"),
+                Path::new("/tmp/transforms.trf"),
+                Path::new(output),
+                &vidstab_test_settings(),
+            );
+            let a = str_args(&args);
+            assert!(pair(&a, "-f", "matroska"), "{output}: {}", a.join(" "));
+            assert!(!a.iter().any(|x| x == "-movflags"), "{output}: {}", a.join(" "));
+            assert_eq!(a.last().map(String::as_str), Some(output));
+        }
+
+        // Empty input/output or unrepresentable trf: empty sentinel.
+        assert!(build_vidstabtransform_args(
+            Path::new(""),
+            Path::new("/tmp/transforms.trf"),
+            Path::new("/tmp/stabilized.mp4"),
+            &vidstab_test_settings(),
+        )
+        .is_empty());
+        assert!(build_vidstabtransform_args(
+            Path::new("/tmp/input.mp4"),
+            Path::new("/tmp/transforms.trf"),
+            Path::new(""),
+            &vidstab_test_settings(),
+        )
+        .is_empty());
+        assert!(build_vidstabtransform_args(
+            Path::new("/tmp/input.mp4"),
+            Path::new("/tmp/cap\ntest/transforms.trf"),
+            Path::new("/tmp/stabilized.mp4"),
+            &vidstab_test_settings(),
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn filters_offer_vidstab_true_only_when_both_filters_present() {
+        // Present: bundled-style `ffmpeg -filters` excerpt carrying
+        // both passes (flags token first, filter name second).
+        let present = "Filters:\n\
+                       \n\
+                       TSC vidstabdetect     V->V       Extract relative transformations, pass 1 of 2 for stabilization.\n\
+                       TSC vidstabtransform  V->V       Transform the frames, pass 2 of 2 for stabilization.\n\
+                       ..C loudnorm          A->A       EBU R128 loudness normalization.\n";
+        assert!(filters_offer_vidstab(present));
+        // All-dot (`...`) flags lines count too (editor-core T1343
+        // parser arm; this wrapper delegates, it does not re-parse).
+        let dot_present = " ... vidstabdetect V->V Extract relative transformations.\n\
+                            ... vidstabtransform V->V Transform the frames.\n";
+        assert!(filters_offer_vidstab(dot_present));
+        // Mixed letter-flags and dot-flags lines.
+        assert!(filters_offer_vidstab(
+            " TSC vidstabdetect V->V x\n ... vidstabtransform V->V y"
+        ));
+
+        // Only one pass listed: the two-pass feature cannot run.
+        assert!(!filters_offer_vidstab(
+            " TSC vidstabdetect V->V Extract relative transformations."
+        ));
+        assert!(!filters_offer_vidstab(
+            " TSC vidstabtransform V->V Transform the frames."
+        ));
+        // Description-only mention must not false-positive.
+        assert!(!filters_offer_vidstab(
+            " TSC deshake V->V Stabilize shaky video (vidstabdetect vidstabtransform inside)."
+        ));
+        // Exact matching: case variants differ.
+        assert!(!filters_offer_vidstab(
+            " TSC Vidstabdetect V->V x\n TSC Vidstabtransform V->V y"
+        ));
+        assert!(!filters_offer_vidstab(
+            " TSC vidstabdetectx V->V x\n TSC vidstabtransform V->V y"
+        ));
+        // Empty / garbage / header-only output.
+        for output in ["", "Filters:\n", "garbage output\nno filters here"] {
+            assert!(!filters_offer_vidstab(output), "{output:?}");
+        }
+    }
+
     #[test]
     fn ffmpeg_progress_parser_extracts_time_and_percent() {
         // Stats line carrying every field at once (duration 10s).

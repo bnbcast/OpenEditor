@@ -5337,7 +5337,9 @@ mod tests {
     #[test]
     fn clip_interaction_needed_skips_offscreen_and_keeps_visible() {
         let view = (10.0, 20.0);
-        let needed = |start, end| clip_interaction_needed(start, end, view, false, false, false, false);
+        let needed = |start: f32, end: f32| {
+            clip_interaction_needed(start, end, view, false, false, false, false)
+        };
         // Visible / edge-touching intervals interact with no exemptions
         // (inclusive bounds, exactly like the paint cull).
         assert!(needed(12.0, 18.0));

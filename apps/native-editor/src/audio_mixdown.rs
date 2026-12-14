@@ -452,6 +452,317 @@ pub fn build_timeline_mixdown_args(
     Ok(args)
 }
 
+// --- Typed-model extraction (Phase 1b extractor) -----------------------------
+//
+// The functions below snapshot a `model::Project` into the flat
+// `MixdownClip` list the builder above consumes. They read the typed
+// model directly — never the mixer panel mirror
+// (`mixer::effective_linear_gain` encodes a rule that omits solo-safe
+// and lists audio tracks only, design discrepancy #2).
+
+/// Clamp one linear gain source into `0.0..=4.0` (the model's rack /
+/// editor volume range): finite values clamp, non-finite values fall
+/// back to unity (`1.0`, the `Clip.volume` / `0` dB default, mirroring
+/// the model load-repair gain sanitizer).
+fn extractor_clamped_gain(value: f64) -> f64 {
+    if value.is_finite() {
+        value.clamp(0.0, 4.0)
+    } else {
+        1.0
+    }
+}
+
+/// One rack's linear volume gain: `AudioRack.volume` clamped via
+/// [`extractor_clamped_gain`], with an absent rack or absent `volume`
+/// reading as unity (`None` = unity, per the model field).
+fn extractor_rack_gain(rack: Option<&model::AudioRack>) -> f64 {
+    rack.and_then(|rack| rack.volume)
+        .map_or(1.0, extractor_clamped_gain)
+}
+
+/// Sanitize a model time/length into a non-negative one: finite
+/// positive values are kept verbatim, everything else (`0`, negative,
+/// `-0.0`, non-finite) becomes `0.0`. Same rule as
+/// the model load-repair time sanitizer.
+fn extractor_non_negative_time(value: f64) -> f64 {
+    if value.is_finite() && value > 0.0 {
+        value
+    } else {
+        0.0
+    }
+}
+
+/// Sanitized clip playback speed. Source: `Clip.speed`
+/// (`Option<f64>`; `None` = `1.0`). Web takes `|speed|` with
+/// non-finite/`0` falling back to `1`
+/// (`audio-engine.ts:538`), so the magnitude is used here too — the
+/// flat [`MixdownClip`] has no reverse field, so a negative speed or
+/// `Clip.reversed` direction is *not* represented (documented Phase-1b
+/// limitation). The magnitude is then clamped into this module's
+/// builder range [`MIN_SPEED`]..=[`MAX_SPEED`] (`0.25..=4.0`, the
+/// [`atempo_chain`] range) so extracted clips validate downstream;
+/// this deliberately differs from `speed::clamp_rate`'s `0.1` floor.
+/// `Clip.speed_keyframes`, when present, are ignored: only this base
+/// speed is used (ramp integration is deferred; see the extractor
+/// docs).
+fn extractor_speed(clip: &model::Clip) -> f64 {
+    let magnitude = match clip.speed {
+        Some(speed) if speed.is_finite() && speed != 0.0 => speed.abs(),
+        _ => 1.0,
+    };
+    magnitude.clamp(MIN_SPEED, MAX_SPEED)
+}
+
+/// The clip's own pan from its effects, porting web
+/// `getPanFromAudioEffects` (`audio-effect-routing.ts:50-65`): the
+/// first *enabled* effect of type `"pan"` whose `params.value` is a
+/// number, clamped to `-1.0..=1.0`; non-finite reads as `0.0` and no
+/// such effect reads as `0.0`. The searched list mirrors web
+/// `createClipRenderInfo` (`audio-engine.ts:543-546`): `audioEffects`
+/// when non-empty, else the legacy `effects` list. The native `Clip`
+/// has no scalar pan field, so this effect is the only per-clip pan
+/// source.
+fn extractor_clip_pan(clip: &model::Clip) -> f32 {
+    let effects: &[model::Effect] = if clip.audio_effects.is_empty() {
+        &clip.effects
+    } else {
+        &clip.audio_effects
+    };
+    for effect in effects {
+        if !effect.enabled || effect.effect_type != "pan" {
+            continue;
+        }
+        if let Some(serde_json::Value::Number(number)) = effect.params.get("value") {
+            if let Some(value) = number.as_f64() {
+                return if value.is_finite() {
+                    value.clamp(-1.0, 1.0) as f32
+                } else {
+                    0.0
+                };
+            }
+        }
+    }
+    0.0
+}
+
+/// The single pan for one extracted clip. Source precedence (Phase-1b
+/// adaptation): the track rack's `AudioRack.pan` (`Option<f64>`,
+/// clamped `-1.0..=1.0`) when present and finite, else the clip pan
+/// effect ([`extractor_clip_pan`]), else `0.0`. Web keeps clip pan
+/// and track-rack pan as two sequential stereo panners; the flat
+/// T1207 [`MixdownClip`] carries one pan, so the track value winning
+/// is a documented lossy fold, not web parity.
+fn extractor_track_pan(track: &model::Track, clip: &model::Clip) -> f32 {
+    if let Some(pan) = track.audio_rack.as_ref().and_then(|rack| rack.pan) {
+        if pan.is_finite() {
+            return pan.clamp(-1.0, 1.0) as f32;
+        }
+    }
+    extractor_clip_pan(clip)
+}
+
+/// Whether a media item can contribute audio, porting web
+/// `mediaHasAudio` (`timeline-items.ts:92-100`) over the native
+/// `MediaItem.metadata`: an explicit `has_audio` wins; an `Audio`
+/// item is capable; a `Video` item is capable iff
+/// `channels > 0 || sample_rate > 0`; anything else (image) is not.
+fn extractor_media_has_audio(item: &model::MediaItem) -> bool {
+    if let Some(has_audio) = item.metadata.has_audio {
+        return has_audio;
+    }
+    match item.media_type {
+        model::MediaType::Audio => true,
+        model::MediaType::Video => item.metadata.channels > 0 || item.metadata.sample_rate > 0,
+        model::MediaType::Image => false,
+    }
+}
+
+/// Whether one clip is audio-capable for audibility purposes. When
+/// the clip's media item is present in `project.media_library` the
+/// web capability rule ([`extractor_media_has_audio`]) decides. When
+/// it is absent there is no library metadata to rule the clip out, so
+/// the clip is treated as capable and the caller's `media_paths`
+/// resolver is the gatekeeper — a documented adaptation of web's
+/// missing-media-is-incapable rule, needed because the resolver is
+/// deliberately independent of the library (minimal/test projects may
+/// carry no library items at all).
+fn extractor_clip_is_audio_capable(project: &model::Project, clip: &model::Clip) -> bool {
+    match project
+        .media_library
+        .items
+        .iter()
+        .find(|item| item.id == clip.media_id)
+    {
+        Some(item) => extractor_media_has_audio(item),
+        None => true,
+    }
+}
+
+/// Extract [`MixdownClip`]s from a typed project, also counting the
+/// candidate clips that were skipped (see below). Tracks are iterated
+/// in timeline order and clips in their stored track order (no
+/// re-sorting by start time); the result feeds
+/// [`build_timeline_mixdown_args`] directly.
+///
+/// Audibility (web rule, design §4.2.2 — *not* the native mixer
+/// mirror, which omits solo-safe and considers audio tracks only):
+/// hidden tracks never contribute and never count toward solo;
+/// `any_solo` is any non-hidden track with `solo` set *and* at least
+/// one audio-capable clip (`audio-engine.ts:375-377` — a soloed track
+/// with no audio silences nothing; a *muted* solo track still counts,
+/// matching web); a track is then audible iff
+/// `!muted && (!any_solo || solo || solo_safe == Some(true))`
+/// (`track-audibility.ts:27-31`). All track types are considered —
+/// capability, not `TrackType`, decides what contributes.
+///
+/// Per-field sources, each adapted to the flat [`MixdownClip`]:
+///
+/// - `gain`: the linear product `clip.volume × track rack volume ×
+///   master rack volume`, cast to `f32`. `Clip.volume` is a linear
+///   `f64` (serde default `1.0`); track gain is
+///   `Track.audio_rack.volume` and master gain is
+///   `Timeline.master_audio_rack.volume` (both `Option<f64>` linear
+///   `0..4`, `None`/absent rack = unity). Every factor is clamped to
+///   `0.0..=4.0` with non-finite → `1.0`
+///   ([`extractor_clamped_gain`]). Web keeps these as separate nodes;
+///   the flat clip folds them into one product.
+/// - `pan`: track rack `pan` when present and finite, else the clip's
+///   `"pan"` effect value, else `0.0` ([`extractor_track_pan`]).
+/// - `fade_in_sec` / `fade_out_sec`: `Clip.fade.fade_in` /
+///   `fade_out` (seconds, timeline domain), sanitized to finite
+///   positive-or-zero via [`extractor_non_negative_time`]; an absent
+///   `Clip.fade` reads as `0` (no fade). `ClipFade.origin` offsets
+///   and track-transition fades are *not* modelled — the builder's
+///   edge `afade`s cannot express them — and over-long fades are left
+///   for the builder to reject by name rather than silently shortened
+///   here.
+/// - `speed`: `Clip.speed` via [`extractor_speed`] (`None` → `1.0`,
+///   magnitude, clamped to `0.25..=4.0`). When `speed_keyframes` are
+///   present only this base speed is used; the ramp is ignored.
+/// - `source_in_sec` / `source_out_sec`: `Clip.in_point` /
+///   `out_point`, with `in_point` sanitized to finite non-negative
+///   (negative/non-finite → `0`, mirroring `model` load repair). A
+///   finite `out_point > in` is used verbatim. Otherwise (`0`,
+///   `<= in`, negative, non-finite) the fallback is
+///   `in + duration * speed`: model `duration` is *timeline*
+///   (post-speed) seconds, so the source span is `duration × speed`
+///   (web `sourceDuration = duration * speed`,
+///   `audio-engine.ts:778`; `compound-audio.test.ts` in/out span =
+///   `duration × speed`) — *not* `duration / speed`, which would be
+///   the timeline span of a source. The fallback uses the sanitized
+///   clamped speed so `(out - in) / speed == duration` holds.
+/// - `timeline_start_sec`: `Clip.start_time`, sanitized to finite
+///   non-negative (negative/non-finite → `0`; the source offset a
+///   negative start would imply in web windowing is not applied, and
+///   no render-window clamp is performed — there is no window in
+///   this signature).
+/// - `source`: `media_paths(clip.media_id)`.
+///
+/// Capability: a clip whose library media item is present and not
+/// audio-capable ([`extractor_media_has_audio`]) contributes nothing.
+///
+/// Skipped count: clips on *audible* tracks that were audio-capable
+/// candidates but not emitted — `media_paths` returned `None` or an
+/// empty path, the clip `duration` is non-finite/`<= 0`, or the
+/// derived source span is non-finite/non-positive (overflow). Clips
+/// excluded by audibility (hidden/muted/solo-suppressed) or by
+/// capability are *not* counted as skipped: they were never
+/// candidates.
+///
+/// Not read in this Phase-1b shape: clip/track automation lanes
+/// (volume/pan lanes are Phase 2), rack/clip effects other than the
+/// pan effect, buses/sends/routing, reversed playback direction, and
+/// fade origins/transitions (see above). Pure: reads the project and
+/// calls the resolver, mutates nothing, touches no I/O.
+pub fn mixdown_clips_from_project_with_skipped(
+    project: &model::Project,
+    media_paths: &dyn Fn(&str) -> Option<PathBuf>,
+) -> (Vec<MixdownClip>, usize) {
+    let timeline = &project.timeline;
+    let master_gain = extractor_rack_gain(timeline.master_audio_rack.as_ref());
+    let any_solo = timeline.tracks.iter().any(|track| {
+        !track.hidden
+            && track.solo
+            && track
+                .clips
+                .iter()
+                .any(|clip| extractor_clip_is_audio_capable(project, clip))
+    });
+
+    let mut clips: Vec<MixdownClip> = Vec::new();
+    let mut skipped: usize = 0;
+    for track in &timeline.tracks {
+        // Web audibility: !muted && (!any_solo || solo || solo_safe),
+        // with hidden tracks excluded outright.
+        if track.hidden
+            || track.muted
+            || (any_solo && !track.solo && track.solo_safe != Some(true))
+        {
+            continue;
+        }
+        let track_gain = extractor_rack_gain(track.audio_rack.as_ref());
+        for clip in &track.clips {
+            if !extractor_clip_is_audio_capable(project, clip) {
+                continue;
+            }
+            if !clip.duration.is_finite() || clip.duration <= 0.0 {
+                skipped += 1;
+                continue;
+            }
+            let speed = extractor_speed(clip);
+            let source_in_sec = extractor_non_negative_time(clip.in_point);
+            let source_out_sec = if clip.out_point.is_finite() && clip.out_point > source_in_sec {
+                clip.out_point
+            } else {
+                source_in_sec + clip.duration * speed
+            };
+            if !source_out_sec.is_finite() || source_out_sec <= source_in_sec {
+                skipped += 1;
+                continue;
+            }
+            let Some(source) = media_paths(&clip.media_id) else {
+                skipped += 1;
+                continue;
+            };
+            if source.as_os_str().is_empty() {
+                skipped += 1;
+                continue;
+            }
+            let gain =
+                (extractor_clamped_gain(clip.volume) * track_gain * master_gain) as f32;
+            let (fade_in_sec, fade_out_sec) = match &clip.fade {
+                Some(fade) => (
+                    extractor_non_negative_time(fade.fade_in),
+                    extractor_non_negative_time(fade.fade_out),
+                ),
+                None => (0.0, 0.0),
+            };
+            clips.push(MixdownClip {
+                source,
+                source_in_sec,
+                source_out_sec,
+                timeline_start_sec: extractor_non_negative_time(clip.start_time),
+                gain,
+                pan: extractor_track_pan(track, clip),
+                fade_in_sec,
+                fade_out_sec,
+                speed,
+            });
+        }
+    }
+    (clips, skipped)
+}
+
+/// Extract [`MixdownClip`]s from a typed project; see
+/// [`mixdown_clips_from_project_with_skipped`] for the resolution
+/// rules and the skipped-clip semantics this wrapper discards.
+pub fn mixdown_clips_from_project(
+    project: &model::Project,
+    media_paths: &dyn Fn(&str) -> Option<PathBuf>,
+) -> Vec<MixdownClip> {
+    mixdown_clips_from_project_with_skipped(project, media_paths).0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -806,5 +1117,592 @@ mod tests {
         let err = build_timeline_mixdown_args(&[base_clip(), bad], Path::new("out.wav")).unwrap_err();
         assert!(err.starts_with("clip 1: "), "{err}");
         assert!(err.contains("pan"), "{err}");
+    }
+
+    // --- extractor: mixdown_clips_from_project[_with_skipped] ----------------
+    //
+    // Fixtures follow the minimal-Project serde pattern in
+    // `shapes.rs::test_project` / `model.rs::test_project`: a full
+    // `model::Project` parsed from JSON, then fields mutated where
+    // JSON cannot spell a value (NaN pan/volume, ...).
+
+    fn fx_clip(id: &str, media_id: &str, track_id: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "mediaId": media_id,
+            "trackId": track_id,
+            "startTime": 0.0,
+            "duration": 4.0,
+            "inPoint": 0.0,
+            "outPoint": 4.0,
+            "effects": [],
+            "audioEffects": [],
+            "transform": {"position": {"x": 0.5, "y": 0.5},
+                          "scale": {"x": 1, "y": 1}, "rotation": 0,
+                          "anchor": {"x": 0.5, "y": 0.5}, "opacity": 1},
+            "volume": 1.0,
+            "keyframes": []
+        })
+    }
+
+    fn fx_track(id: &str, clips: Vec<serde_json::Value>) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "name": id,
+            "type": "audio",
+            "clips": clips,
+            "transitions": [],
+            "locked": false,
+            "hidden": false,
+            "muted": false,
+            "solo": false
+        })
+    }
+
+    /// One-clip track whose clip id/media id derive from the track id.
+    fn fx_one_clip_track(track_id: &str) -> serde_json::Value {
+        fx_track(
+            track_id,
+            vec![fx_clip(
+                &format!("{track_id}-clip"),
+                &format!("m-{track_id}"),
+                track_id,
+            )],
+        )
+    }
+
+    fn fx_media(id: &str, media_type: &str, metadata: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({"id": id, "name": id, "type": media_type, "metadata": metadata})
+    }
+
+    fn fx_project(
+        tracks: Vec<serde_json::Value>,
+        media: Vec<serde_json::Value>,
+        master_volume: Option<f64>,
+    ) -> model::Project {
+        let mut timeline = serde_json::json!({"tracks": tracks});
+        if let Some(volume) = master_volume {
+            timeline["masterAudioRack"] =
+                serde_json::json!({"effects": [], "volume": volume, "pan": 0});
+        }
+        serde_json::from_value(serde_json::json!({
+            "id": "p-mixdown",
+            "name": "Mixdown Project",
+            "createdAt": 0,
+            "modifiedAt": 0,
+            "settings": {"width": 1920, "height": 1080, "frameRate": 30.0,
+                         "sampleRate": 48000, "channels": 2},
+            "mediaLibrary": {"items": media},
+            "timeline": timeline,
+        }))
+        .expect("minimal project JSON must parse")
+    }
+
+    fn fx_extract(project: &model::Project) -> (Vec<MixdownClip>, usize) {
+        mixdown_clips_from_project_with_skipped(project, &|media_id: &str| {
+            if media_id == "missing" {
+                None
+            } else {
+                Some(PathBuf::from(format!("media/{media_id}.wav")))
+            }
+        })
+    }
+
+    fn fx_sources(clips: &[MixdownClip]) -> Vec<PathBuf> {
+        clips.iter().map(|clip| clip.source.clone()).collect()
+    }
+
+    fn fx_pan_effect(id: &str, value: f64, enabled: bool) -> serde_json::Value {
+        serde_json::json!({"id": id, "type": "pan",
+                           "params": {"value": value}, "enabled": enabled})
+    }
+
+    #[test]
+    fn extractor_empty_project_yields_no_clips_and_no_skips() {
+        assert_eq!(fx_extract(&fx_project(vec![], vec![], None)), (Vec::new(), 0));
+        // A track with no clips is likewise empty, not a skip.
+        let project = fx_project(vec![fx_track("t-empty", vec![])], vec![], None);
+        assert_eq!(fx_extract(&project), (Vec::new(), 0));
+        assert!(mixdown_clips_from_project(&project, &|_: &str| {
+            Some(PathBuf::from("x.wav"))
+        })
+        .is_empty());
+    }
+
+    #[test]
+    fn extractor_gain_product_track_master_clip_and_builder_valid() {
+        // Track 0.5 * master 0.5 * clip 0.8 = 0.2 (linear product).
+        let mut clip = fx_clip("c1", "m1", "t1");
+        clip["volume"] = serde_json::json!(0.8);
+        clip["startTime"] = serde_json::json!(2.5);
+        let mut track = fx_track("t1", vec![clip]);
+        track["audioRack"] =
+            serde_json::json!({"effects": [], "volume": 0.5, "pan": 0.0});
+        let project = fx_project(vec![track], vec![], Some(0.5));
+        let (clips, skipped) = fx_extract(&project);
+        assert_eq!(skipped, 0);
+        assert_eq!(clips.len(), 1);
+        assert!((clips[0].gain - 0.2).abs() < 1e-6, "gain {}", clips[0].gain);
+        assert_eq!(clips[0].timeline_start_sec, 2.5);
+        assert_eq!(clips[0].source, PathBuf::from("media/m1.wav"));
+        // Extracted clips validate against the T1207 builder as-is.
+        assert!(build_timeline_mixdown_args(&clips, Path::new("out.wav")).is_ok());
+    }
+
+    #[test]
+    fn extractor_gain_defaults_unity_and_sanitizes_factors() {
+        // No racks anywhere, no clip volume key (serde default 1.0):
+        // every factor is unity.
+        let mut clip = fx_clip("c1", "m1", "t1");
+        clip.as_object_mut().expect("clip object").remove("volume");
+        let project = fx_project(vec![fx_track("t1", vec![clip])], vec![], None);
+        let (clips, skipped) = fx_extract(&project);
+        assert_eq!((clips.len(), skipped), (1, 0));
+        assert_eq!(clips[0].gain, 1.0);
+
+        // Builders for the sanitization cases below.
+        let base = |clip_volume: f64, rack: Option<f64>, master: Option<f64>| {
+            let mut clip = fx_clip("c1", "m1", "t1");
+            clip["volume"] = serde_json::json!(clip_volume);
+            let mut track = fx_track("t1", vec![clip]);
+            if let Some(volume) = rack {
+                track["audioRack"] =
+                    serde_json::json!({"effects": [], "volume": volume, "pan": 0});
+            }
+            fx_project(vec![track], vec![], master)
+        };
+        // Non-finite clip volume -> unity factor (0.5 * 0.5 * 1 = 0.25).
+        let mut project = base(0.8, Some(0.5), Some(0.5));
+        project.timeline.tracks[0].clips[0].volume = f64::NAN;
+        let (clips, _) = fx_extract(&project);
+        assert!((clips[0].gain - 0.25).abs() < 1e-6, "gain {}", clips[0].gain);
+        // Negative rack volume clamps to 0 -> silence product.
+        let (clips, _) = fx_extract(&base(0.8, Some(-2.0), Some(0.5)));
+        assert_eq!(clips[0].gain, 0.0);
+        // Finite factors above the 0..4 range clamp: 4 * 4 * 4 = 64.
+        let (clips, _) = fx_extract(&base(99.0, Some(99.0), Some(99.0)));
+        assert_eq!(clips[0].gain, 64.0);
+        // Non-finite rack volume -> unity (1 * 1 * 0.5 = 0.5).
+        let mut project = base(1.0, Some(0.5), Some(0.5));
+        project.timeline.tracks[0].audio_rack.as_mut().expect("rack").volume =
+            Some(f64::INFINITY);
+        let (clips, _) = fx_extract(&project);
+        assert!((clips[0].gain - 0.5).abs() < 1e-6, "gain {}", clips[0].gain);
+    }
+
+    #[test]
+    fn extractor_mute_solo_web_rule_cases() {
+        // No solo anywhere: muted excluded, plain included.
+        let mut muted = fx_one_clip_track("muted");
+        muted["muted"] = serde_json::json!(true);
+        let project = fx_project(vec![muted, fx_one_clip_track("plain")], vec![], None);
+        let (clips, skipped) = fx_extract(&project);
+        assert_eq!(skipped, 0, "inaudible clips are excluded, not skipped");
+        assert_eq!(fx_sources(&clips), [PathBuf::from("media/m-plain.wav")]);
+
+        // Solo suppresses non-solo tracks except solo-safe (Some(true));
+        // solo_safe=false does not save a track; mute beats solo-safe.
+        let mut soloed = fx_one_clip_track("soloed");
+        soloed["solo"] = serde_json::json!(true);
+        let mut safe = fx_one_clip_track("safe");
+        safe["soloSafe"] = serde_json::json!(true);
+        let mut not_safe = fx_one_clip_track("not-safe");
+        not_safe["soloSafe"] = serde_json::json!(false);
+        let mut muted_safe = fx_one_clip_track("muted-safe");
+        muted_safe["muted"] = serde_json::json!(true);
+        muted_safe["soloSafe"] = serde_json::json!(true);
+        let project = fx_project(
+            vec![
+                fx_one_clip_track("plain"),
+                soloed,
+                safe,
+                not_safe,
+                muted_safe,
+            ],
+            vec![],
+            None,
+        );
+        let (clips, _) = fx_extract(&project);
+        assert_eq!(
+            fx_sources(&clips),
+            [
+                PathBuf::from("media/m-soloed.wav"),
+                PathBuf::from("media/m-safe.wav"),
+            ]
+        );
+
+        // A muted solo track still counts as any_solo (web subtlety):
+        // it is silent itself and suppresses the plain track.
+        let mut muted_solo = fx_one_clip_track("muted-solo");
+        muted_solo["muted"] = serde_json::json!(true);
+        muted_solo["solo"] = serde_json::json!(true);
+        let project = fx_project(vec![muted_solo, fx_one_clip_track("plain")], vec![], None);
+        let (clips, _) = fx_extract(&project);
+        assert!(clips.is_empty(), "muted solo suppresses others: {clips:?}");
+
+        // A hidden solo track neither plays nor suppresses others.
+        let mut hidden_solo = fx_one_clip_track("hidden-solo");
+        hidden_solo["hidden"] = serde_json::json!(true);
+        hidden_solo["solo"] = serde_json::json!(true);
+        let project = fx_project(vec![hidden_solo, fx_one_clip_track("plain")], vec![], None);
+        let (clips, _) = fx_extract(&project);
+        assert_eq!(fx_sources(&clips), [PathBuf::from("media/m-plain.wav")]);
+    }
+
+    #[test]
+    fn extractor_solo_without_audio_clips_suppresses_nothing() {
+        // Web subtlety (audio-engine.ts:375-377): a soloed track whose
+        // only clip is not audio-capable (here an image) does not
+        // silence other tracks.
+        let mut solo_image = fx_one_clip_track("solo-image");
+        solo_image["solo"] = serde_json::json!(true);
+        let media = vec![fx_media("m-solo-image", "image", serde_json::json!({}))];
+        let project = fx_project(
+            vec![solo_image, fx_one_clip_track("plain")],
+            media,
+            None,
+        );
+        let (clips, _) = fx_extract(&project);
+        assert_eq!(fx_sources(&clips), [PathBuf::from("media/m-plain.wav")]);
+    }
+
+    #[test]
+    fn extractor_capability_rules_and_all_track_types() {
+        // One track per case, in order; capability decides inclusion,
+        // not the track's `type` (a video track with audio contributes).
+        let mut cases: Vec<(serde_json::Value, Option<serde_json::Value>)> = Vec::new();
+        let mut add = |track_id: &str, track_type: &str, media: Option<serde_json::Value>| {
+            let mut track = fx_one_clip_track(track_id);
+            track["type"] = serde_json::json!(track_type);
+            cases.push((track, media));
+        };
+        add(
+            "exp-false",
+            "video",
+            Some(fx_media(
+                "m-exp-false",
+                "video",
+                serde_json::json!({"hasAudio": false, "channels": 2, "sampleRate": 48000}),
+            )),
+        );
+        add(
+            "exp-true",
+            "video",
+            Some(fx_media(
+                "m-exp-true",
+                "video",
+                serde_json::json!({"hasAudio": true, "channels": 0, "sampleRate": 0}),
+            )),
+        );
+        add(
+            "audio-type",
+            "audio",
+            Some(fx_media("m-audio-type", "audio", serde_json::json!({}))),
+        );
+        add(
+            "video-channels",
+            "video",
+            Some(fx_media(
+                "m-video-channels",
+                "video",
+                serde_json::json!({"channels": 2, "sampleRate": 0}),
+            )),
+        );
+        add(
+            "video-rate",
+            "video",
+            Some(fx_media(
+                "m-video-rate",
+                "video",
+                serde_json::json!({"channels": 0, "sampleRate": 48000}),
+            )),
+        );
+        add(
+            "video-silent",
+            "video",
+            Some(fx_media(
+                "m-video-silent",
+                "video",
+                serde_json::json!({"channels": 0, "sampleRate": 0}),
+            )),
+        );
+        add(
+            "image",
+            "video",
+            Some(fx_media("m-image", "image", serde_json::json!({}))),
+        );
+        // No library item at all: treated as capable, resolver gates.
+        add("no-library-item", "audio", None);
+        drop(add);
+
+        let tracks: Vec<serde_json::Value> =
+            cases.iter().map(|(track, _)| track.clone()).collect();
+        let media: Vec<serde_json::Value> = cases
+            .iter()
+            .filter_map(|(_, media)| media.clone())
+            .collect();
+        let project = fx_project(tracks, media, None);
+        let (clips, skipped) = fx_extract(&project);
+        assert_eq!(skipped, 0, "incapable clips are excluded, not skipped");
+        assert_eq!(
+            fx_sources(&clips),
+            [
+                PathBuf::from("media/m-exp-true.wav"),
+                PathBuf::from("media/m-audio-type.wav"),
+                PathBuf::from("media/m-video-channels.wav"),
+                PathBuf::from("media/m-video-rate.wav"),
+                PathBuf::from("media/m-no-library-item.wav"),
+            ]
+        );
+    }
+
+    #[test]
+    fn extractor_missing_or_empty_path_skips_and_counts() {
+        let missing_clip = fx_clip("c-missing", "missing", "t1");
+        let mut muted_missing_track =
+            fx_track("t-muted", vec![fx_clip("c-mm", "missing", "t-muted")]);
+        muted_missing_track["muted"] = serde_json::json!(true);
+        let project = fx_project(
+            vec![
+                fx_track(
+                    "t1",
+                    vec![missing_clip, fx_clip("c-good", "m-good", "t1")],
+                ),
+                muted_missing_track,
+            ],
+            vec![],
+            None,
+        );
+        let (clips, skipped) = fx_extract(&project);
+        // Only the audible missing-path clip counts; the muted one is
+        // excluded by audibility before the resolver is consulted.
+        assert_eq!(skipped, 1);
+        assert_eq!(fx_sources(&clips), [PathBuf::from("media/m-good.wav")]);
+        // The Vec-only wrapper returns the same clips.
+        let wrapped = mixdown_clips_from_project(&project, &|media_id: &str| {
+            if media_id == "missing" {
+                None
+            } else {
+                Some(PathBuf::from(format!("media/{media_id}.wav")))
+            }
+        });
+        assert_eq!(wrapped, clips);
+
+        // An empty resolved path is treated as missing.
+        let project = fx_project(
+            vec![fx_track("t1", vec![fx_clip("c1", "empty", "t1")])],
+            vec![],
+            None,
+        );
+        let (clips, skipped) = mixdown_clips_from_project_with_skipped(
+            &project,
+            &|media_id: &str| {
+                if media_id == "empty" {
+                    Some(PathBuf::new())
+                } else {
+                    Some(PathBuf::from(format!("media/{media_id}.wav")))
+                }
+            },
+        );
+        assert_eq!((clips.len(), skipped), (0, 1));
+    }
+
+    #[test]
+    fn extractor_pan_track_rack_wins_else_clip_effect() {
+        // (a) Track rack pan present -> wins over the clip pan effect.
+        let mut clip_a = fx_clip("ca", "ma", "ta");
+        clip_a["audioEffects"] = serde_json::json!([fx_pan_effect("ea", -0.5, true)]);
+        let mut track_a = fx_track("ta", vec![clip_a]);
+        track_a["audioRack"] =
+            serde_json::json!({"effects": [], "volume": 1, "pan": 0.5});
+        // (b) No rack -> clip pan effect (audioEffects).
+        let mut clip_b = fx_clip("cb", "mb", "tb");
+        clip_b["audioEffects"] = serde_json::json!([fx_pan_effect("eb", -0.25, true)]);
+        // (c) audioEffects empty -> legacy effects list is searched.
+        let mut clip_c = fx_clip("cc", "mc", "tc");
+        clip_c["effects"] = serde_json::json!([fx_pan_effect("ec", 0.75, true)]);
+        // (d) audioEffects non-empty with only a disabled pan -> the
+        // effects list is NOT searched (web list precedence) -> 0.
+        let mut clip_d = fx_clip("cd", "md", "td");
+        clip_d["audioEffects"] = serde_json::json!([fx_pan_effect("ed", 0.9, false)]);
+        clip_d["effects"] = serde_json::json!([fx_pan_effect("ed2", 0.9, true)]);
+        // (e) Neither source -> centre.
+        // (f) Rack pan out of range -> clamped to 1.
+        let mut track_f = fx_track("tf", vec![fx_clip("cf", "mf", "tf")]);
+        track_f["audioRack"] =
+            serde_json::json!({"effects": [], "volume": 1, "pan": 2.0});
+
+        let project = fx_project(
+            vec![
+                track_a,
+                fx_track("tb", vec![clip_b]),
+                fx_track("tc", vec![clip_c]),
+                fx_track("td", vec![clip_d]),
+                fx_track("te", vec![fx_clip("ce", "me", "te")]),
+                track_f,
+            ],
+            vec![],
+            None,
+        );
+        let (clips, _) = fx_extract(&project);
+        let pans: Vec<f32> = clips.iter().map(|clip| clip.pan).collect();
+        assert_eq!(pans, [0.5, -0.25, 0.75, 0.0, 0.0, 1.0]);
+
+        // Non-finite rack pan falls back to the clip pan effect.
+        let mut project = fx_project(vec![fx_track("tb", vec![{
+            let mut clip = fx_clip("cb", "mb", "tb");
+            clip["audioEffects"] = serde_json::json!([fx_pan_effect("eb", -0.25, true)]);
+            clip
+        }])], vec![], None);
+        project.timeline.tracks[0].audio_rack = Some(model::AudioRack {
+            effects: Vec::new(),
+            volume: None,
+            pan: Some(f64::NAN),
+            extra: std::collections::BTreeMap::new(),
+        });
+        let (clips, _) = fx_extract(&project);
+        assert_eq!(clips[0].pan, -0.25);
+    }
+
+    #[test]
+    fn extractor_fade_and_speed_mapping() {
+        // 1: fades verbatim, speed 2, explicit in/out verbatim.
+        let mut c1 = fx_clip("c1", "m1", "t1");
+        c1["fade"] = serde_json::json!({"fadeIn": 0.25, "fadeOut": 0.5});
+        c1["speed"] = serde_json::json!(2.0);
+        c1["inPoint"] = serde_json::json!(1.0);
+        c1["outPoint"] = serde_json::json!(5.0);
+        c1["duration"] = serde_json::json!(2.0);
+        // 2: no fade key, no speed key -> 0, 0, 1.0.
+        let c2 = fx_clip("c2", "m2", "t1");
+        // 3: negative speed -> magnitude 2 (direction not represented).
+        let mut c3 = fx_clip("c3", "m3", "t1");
+        c3["speed"] = serde_json::json!(-2.0);
+        // 4: speed keyframes present -> base speed only (2, not the ramp).
+        let mut c4 = fx_clip("c4", "m4", "t1");
+        c4["speed"] = serde_json::json!(2.0);
+        c4["speedKeyframes"] = serde_json::json!([
+            {"id": "k1", "time": 0.0, "speed": 3.0, "easing": "linear"}
+        ]);
+        // 5: speed 0 -> 1.0 (web non-finite/0 fallback).
+        let mut c5 = fx_clip("c5", "m5", "t1");
+        c5["speed"] = serde_json::json!(0.0);
+        // 6/7: builder-range clamps 0.1 -> 0.25 and 99 -> 4.
+        let mut c6 = fx_clip("c6", "m6", "t1");
+        c6["speed"] = serde_json::json!(0.1);
+        let mut c7 = fx_clip("c7", "m7", "t1");
+        c7["speed"] = serde_json::json!(99.0);
+
+        let project = fx_project(
+            vec![fx_track("t1", vec![c1, c2, c3, c4, c5, c6, c7])],
+            vec![],
+            None,
+        );
+        let (clips, skipped) = fx_extract(&project);
+        assert_eq!(skipped, 0);
+        assert_eq!(clips.len(), 7);
+        assert_eq!((clips[0].fade_in_sec, clips[0].fade_out_sec), (0.25, 0.5));
+        assert_eq!((clips[0].source_in_sec, clips[0].source_out_sec), (1.0, 5.0));
+        assert_eq!((clips[1].fade_in_sec, clips[1].fade_out_sec), (0.0, 0.0));
+        let speeds: Vec<f64> = clips.iter().map(|clip| clip.speed).collect();
+        assert_eq!(speeds, [2.0, 1.0, 2.0, 2.0, 1.0, MIN_SPEED, MAX_SPEED]);
+        // Every extracted clip validates against the builder.
+        assert!(build_timeline_mixdown_args(&clips, Path::new("out.wav")).is_ok());
+    }
+
+    #[test]
+    fn extractor_source_out_fallback_is_in_plus_duration_times_speed() {
+        // Model `duration` is timeline (post-speed) seconds, so the
+        // derived source span is duration * speed, not duration / speed.
+        let mut a = fx_clip("ca", "ma", "t1");
+        a["inPoint"] = serde_json::json!(1.5);
+        a["outPoint"] = serde_json::json!(0.0); // absent-equivalent -> fallback
+        a["duration"] = serde_json::json!(2.0);
+        a["speed"] = serde_json::json!(2.0);
+        // Explicit finite out > in wins verbatim over the derived span
+        // (derived would be 1 + 3*2 = 7).
+        let mut b = fx_clip("cb", "mb", "t1");
+        b["inPoint"] = serde_json::json!(1.0);
+        b["outPoint"] = serde_json::json!(5.0);
+        b["duration"] = serde_json::json!(3.0);
+        b["speed"] = serde_json::json!(2.0);
+        // out == in (freeze-shaped) also falls back.
+        let mut c = fx_clip("cc", "mc", "t1");
+        c["inPoint"] = serde_json::json!(2.0);
+        c["outPoint"] = serde_json::json!(2.0);
+        c["duration"] = serde_json::json!(1.0);
+        // Slow speed: fallback shrinks the source span.
+        let mut d = fx_clip("cd", "md", "t1");
+        d["inPoint"] = serde_json::json!(0.0);
+        d["outPoint"] = serde_json::json!(-1.0);
+        d["duration"] = serde_json::json!(4.0);
+        d["speed"] = serde_json::json!(0.5);
+
+        let project = fx_project(vec![fx_track("t1", vec![a, b, c, d])], vec![], None);
+        let (clips, skipped) = fx_extract(&project);
+        assert_eq!(skipped, 0);
+        assert_eq!((clips[0].source_in_sec, clips[0].source_out_sec), (1.5, 5.5));
+        assert_eq!(clips[0].effective_duration_sec(), 2.0);
+        assert_eq!((clips[1].source_in_sec, clips[1].source_out_sec), (1.0, 5.0));
+        assert_eq!((clips[2].source_in_sec, clips[2].source_out_sec), (2.0, 3.0));
+        assert_eq!((clips[3].source_in_sec, clips[3].source_out_sec), (0.0, 2.0));
+    }
+
+    #[test]
+    fn extractor_sanitizes_times_and_skips_unusable_duration() {
+        let mut good = fx_clip("c-good", "m-good", "t1");
+        good["fade"] = serde_json::json!({"fadeIn": 0.25, "fadeOut": 0.5});
+        let mut bad_duration = fx_clip("c-bad", "m-bad", "t1");
+        bad_duration["duration"] = serde_json::json!(4.0);
+        let mut project = fx_project(
+            vec![fx_track("t1", vec![good, bad_duration])],
+            vec![],
+            None,
+        );
+        let clip = &mut project.timeline.tracks[0].clips[0];
+        clip.start_time = f64::NAN; // -> 0.0
+        clip.in_point = -3.0; // -> 0.0 (out 4.0 still usable)
+        clip.fade = Some(model::ClipFade {
+            fade_in: -0.5, // -> 0.0
+            fade_out: f64::NAN, // -> 0.0
+            origin: None,
+            extra: std::collections::BTreeMap::new(),
+        });
+        project.timeline.tracks[0].clips[1].duration = 0.0; // unusable -> skipped
+        let (clips, skipped) = fx_extract(&project);
+        assert_eq!(skipped, 1);
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].timeline_start_sec, 0.0);
+        assert_eq!(clips[0].source_in_sec, 0.0);
+        assert_eq!(clips[0].source_out_sec, 4.0);
+        assert_eq!((clips[0].fade_in_sec, clips[0].fade_out_sec), (0.0, 0.0));
+    }
+
+    #[test]
+    fn extractor_preserves_track_then_clip_order() {
+        // Stored order wins over start times (no re-sorting).
+        let mut late = fx_clip("c-late", "m-late", "t2");
+        late["startTime"] = serde_json::json!(9.0);
+        let mut early = fx_clip("c-early", "m-early", "t2");
+        early["startTime"] = serde_json::json!(1.0);
+        let project = fx_project(
+            vec![
+                fx_track("t1", vec![fx_clip("c1", "m-first", "t1")]),
+                fx_track("t2", vec![late, early]),
+            ],
+            vec![],
+            None,
+        );
+        let (clips, _) = fx_extract(&project);
+        assert_eq!(
+            fx_sources(&clips),
+            [
+                PathBuf::from("media/m-first.wav"),
+                PathBuf::from("media/m-late.wav"),
+                PathBuf::from("media/m-early.wav"),
+            ]
+        );
+        let starts: Vec<f64> = clips.iter().map(|clip| clip.timeline_start_sec).collect();
+        assert_eq!(starts, [0.0, 9.0, 1.0]);
     }
 }
