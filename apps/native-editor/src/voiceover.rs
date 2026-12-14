@@ -133,6 +133,11 @@ pub const DEFAULT_PRE_ROLL_SECONDS: f32 = 3.0;
 /// Shortest In/Out range that counts as a punch range, seconds
 /// (web `MIN_PUNCH_SECONDS`).
 pub const MIN_PUNCH_SECONDS: f64 = 0.05;
+/// Tolerance for [`MIN_PUNCH_SECONDS`] comparisons: decimal-exact
+/// minimum lengths can land just under the threshold in binary
+/// (`2.05 - 2.0 == 0.04999999999999982 < 0.05` in f64), so an exactly
+/// minimum-length punch must still count.
+const MIN_PUNCH_EPSILON_SECONDS: f64 = 1e-9;
 /// Largest input latency compensated when placing a take, seconds
 /// (web `MAX_LATENCY_COMPENSATION_SECONDS`).
 pub const MAX_LATENCY_COMPENSATION_SECONDS: f64 = 0.25;
@@ -309,15 +314,23 @@ pub fn countdown_remaining_sec(remaining_sec: f64) -> u32 {
     }
 }
 
+/// Whether a punch length meets [`MIN_PUNCH_SECONDS`], tolerating
+/// binary float representation error ([`MIN_PUNCH_EPSILON_SECONDS`])
+/// so a decimal-exact minimum length counts.
+fn punch_length_meets_minimum(length_sec: f64) -> bool {
+    length_sec >= MIN_PUNCH_SECONDS - MIN_PUNCH_EPSILON_SECONDS
+}
+
 /// Web `punchRange`: the In/Out marks are a punch range only when
-/// Out - In >= [`MIN_PUNCH_SECONDS`]; start clamped at 0. Returns
+/// Out - In >= [`MIN_PUNCH_SECONDS`] (with the float tolerance of
+/// [`punch_length_meets_minimum`]); start clamped at 0. Returns
 /// `None` for non-finite marks or a too-short/inverted range (the
 /// end-before-clamped-start guard is a native sanity tightening).
 pub fn punch_range(mark_in_sec: f64, mark_out_sec: f64) -> Option<(f64, f64)> {
     if !mark_in_sec.is_finite() || !mark_out_sec.is_finite() {
         return None;
     }
-    if mark_out_sec - mark_in_sec < MIN_PUNCH_SECONDS {
+    if !punch_length_meets_minimum(mark_out_sec - mark_in_sec) {
         return None;
     }
     let start = mark_in_sec.max(0.0);
@@ -420,7 +433,7 @@ pub fn punch_plan(
     let punched = match (punch_in_sec, punch_out_sec) {
         (Some(mark_in), Some(mark_out)) => punch_range(mark_in, mark_out).and_then(|(start, end)| {
             let (start, end) = (clamp(start), clamp(end));
-            if end - start >= MIN_PUNCH_SECONDS {
+            if punch_length_meets_minimum(end - start) {
                 Some((start, end))
             } else {
                 None
@@ -2272,7 +2285,7 @@ mod tests {
 
     #[test]
     fn illegal_transitions_in_new_phases_are_ignored() {
-        // Saved only from Saving; BeginSaving only from Recording.
+        // Saved only from Saving.
         for from in [
             VoiceoverState::Idle,
             VoiceoverState::Monitoring,
@@ -2286,6 +2299,18 @@ mod tests {
                 from,
                 "Saved from {from:?}"
             );
+        }
+        // BeginSaving only from Recording (the stop-and-save entry;
+        // legal case asserted below and in
+        // `new_flow_monitor_countdown_recording_saving_recorded`).
+        for from in [
+            VoiceoverState::Idle,
+            VoiceoverState::Monitoring,
+            countdown(1.0),
+            saving("t.wav", 1.0),
+            recorded("t.wav", 1.0),
+            error("boom"),
+        ] {
             assert_eq!(
                 transition(
                     from.clone(),
@@ -2298,6 +2323,17 @@ mod tests {
                 "BeginSaving from {from:?}"
             );
         }
+        assert_eq!(
+            transition(
+                recording(1.0),
+                VoiceoverEvent::BeginSaving {
+                    path: PathBuf::from("t.wav"),
+                    duration_sec: 1.0,
+                }
+            ),
+            saving("t.wav", 1.0),
+            "BeginSaving from Recording enters Saving"
+        );
         // Monitor toggles only Idle <-> Monitoring (closing a monitor
         // must never kill a recording).
         for from in [recording(1.0), countdown(1.0), saving("t.wav", 1.0)] {
@@ -2563,9 +2599,14 @@ mod tests {
             "range < MIN_PUNCH_SECONDS"
         );
         assert_eq!(
+            punch_plan(10.0, Some(2.0), Some(2.04), 60.0).stop_at_sec,
+            None,
+            "MIN_PUNCH_SECONDS - 0.01 rejected (epsilon must not widen the gate)"
+        );
+        assert_eq!(
             punch_plan(10.0, Some(2.0), Some(2.05), 60.0).stop_at_sec,
             Some(2.05),
-            "exactly MIN_PUNCH_SECONDS counts"
+            "exactly MIN_PUNCH_SECONDS counts (2.05 - 2.0 < 0.05 in f64)"
         );
         // Negatives clamp to 0 (playhead and punch start).
         assert_eq!(punch_plan(-3.0, None, None, 60.0).record_from_sec, 0.0);
@@ -2613,6 +2654,12 @@ mod tests {
         assert_eq!(punch_range(2.0, 5.0), Some((2.0, 5.0)));
         assert_eq!(punch_range(5.0, 4.0), None);
         assert_eq!(punch_range(2.0, 2.01), None);
+        assert_eq!(punch_range(2.0, 2.04), None, "MIN_PUNCH_SECONDS - 0.01");
+        assert_eq!(
+            punch_range(2.0, 2.05),
+            Some((2.0, 2.05)),
+            "exactly MIN_PUNCH_SECONDS counts despite f64 representation"
+        );
         assert_eq!(punch_range(f64::NAN, 5.0), None);
     }
 
