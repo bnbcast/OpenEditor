@@ -2671,7 +2671,7 @@ mod tests {
         // Free factory for one peer, associated factory for the
         // other; the two differently-spelled raw ids sanitize to
         // the same room, so they meet on the same bus.
-        let mut a = loopback_session("T998 Factory Sync!");
+        let mut a = loopback_session("T998 Factory Sync Room!");
         let mut b = CollabSession::loopback_session("t998factorysyncroom");
         let expected_url = "loopback://rooms/t998factorysyncroom";
 

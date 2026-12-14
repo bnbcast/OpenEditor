@@ -3145,7 +3145,12 @@ mod tests {
 
     #[test]
     fn copy_then_paste_round_trip_lands_rebased() {
-        let source = [0.5, 1.0, 1.5, 2.5];
+        // 0.5 is below the range and 2.5 above it, so both are
+        // excluded; 1.0/1.5/2.0 are inside the inclusive range
+        // [1.0, 2.0] and rebase to 0.0/0.5/1.0. (2.0 is the inclusive
+        // end: without that entry there is no 1.0 offset to copy —
+        // 2.5 would rebase to 1.5, and is out of range anyway.)
+        let source = [0.5, 1.0, 1.5, 2.0, 2.5];
         let copied = copy_keyframes_in_range(&source, 1.0, 2.0);
         assert_eq!(copied, vec![0.0, 0.5, 1.0]);
         // Pasting the rebased copy at 2.0 lands the original pattern
@@ -3153,7 +3158,7 @@ mod tests {
         let mut dest = vec![4.0];
         assert_eq!(paste_keyframes_at(&mut dest, &copied, 2.0), 3);
         assert_eq!(dest, vec![2.0, 2.5, 3.0, 4.0]);
-        assert_eq!(source, [0.5, 1.0, 1.5, 2.5], "copy source untouched");
+        assert_eq!(source, [0.5, 1.0, 1.5, 2.0, 2.5], "copy source untouched");
     }
 
     #[test]

@@ -1179,7 +1179,11 @@ mod tests {
             ]
         );
 
-        // Redo likewise walks compounds, one entry at a time.
+        // Redo likewise walks compounds, one entry at a time. The redo
+        // stack is LIFO: the undos above pushed g3 then g2, so redo pops
+        // the most recently undone g2 first, then g3 — i.e. compounds
+        // replay in their original chronological order (c,d before e,f),
+        // with each compound's children forward again.
         assert!(stack.redo());
         assert!(stack.redo());
         assert!(!stack.redo());
@@ -1188,7 +1192,7 @@ mod tests {
             [
                 "redo:a", "redo:b", "redo:c", "redo:d", "redo:e", "redo:f", //
                 "undo:f", "undo:e", "undo:d", "undo:c", //
-                "redo:e", "redo:f", "redo:c", "redo:d",
+                "redo:c", "redo:d", "redo:e", "redo:f",
             ]
         );
     }

@@ -9,7 +9,7 @@
 //!   is atomic: the JSON is fully written (and flushed to disk) to a temp
 //!   sibling in the destination directory, then renamed over the target, so
 //!   a crash or write failure mid-save never corrupts the previous file.
-//!   Before that rename, an existing non-empty target is copied to its
+//!   Before that rename, an existing non-empty target is renamed to its
 //!   rolling backup ([`backup_path_for`], `<path>.bak`, replaced on every
 //!   overwriting save), so a crash mid-save still leaves the previous save
 //!   available via [`load_backup`].
@@ -78,7 +78,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
@@ -351,21 +351,33 @@ pub fn load_backup(path: &Path) -> Result<ProjectModel> {
 /// # Rolling backup
 ///
 /// When the save overwrites an existing non-empty target file, the
-/// current target is first copied to [`backup_path_for`] (`<path>.bak`,
-/// replacing any previous `.bak`) *after* the temp sibling is written
-/// and synced but *before* the rename over `path` — so a crash at any
-/// point in the rename still leaves the previous save in the `.bak`.
-/// This also precedes the Windows rename-replace fallback, which thus
-/// swaps via its own unique backup sibling only after the rolling `.bak`
-/// is already in place. A brand-new save (no existing target, or an
-/// existing but empty target) creates no `.bak`.
+/// current target is first *renamed* to [`backup_path_for`]
+/// (`<path>.bak`, replacing any previous `.bak`) *after* the temp
+/// sibling is written and synced but *before* the temp is renamed over
+/// `path` — a same-directory move, so the previous content is at the
+/// `.bak` atomically and `path` is free for the final rename (no
+/// Windows swap fallback is needed on this path). A crash after the
+/// backup move but before the final rename likewise leaves the
+/// previous save at the `.bak`. The target is moved, not copied:
+/// re-reading it with `fs::copy` immediately before renaming it made
+/// the rename fail with AccessDenied (os error 5) on Windows CI (a
+/// just-touched file briefly held without delete-sharing; see
+/// `rename_with_retry`, which also retries such transient denials).
+/// A brand-new save (no existing target, or an existing but empty
+/// target) creates no `.bak` and goes straight to the rename (with
+/// the Windows swap fallback).
 ///
-/// Failure policy: a backup failure is FATAL — the save aborts with
-/// [`ProjectIoError::Io`], the temp sibling is cleaned up, and the
-/// existing target is left untouched. Deliberately not best-effort: the
-/// `.bak` is the only recovery copy of the file being overwritten, so
-/// silently proceeding without it would lose the safety this save is
-/// supposed to guarantee (see the `backup_existing_target` helper).
+/// Failure policy: a backup-move failure is FATAL — the save aborts
+/// with [`ProjectIoError::Io`], the temp sibling is cleaned up, and
+/// the existing target is left untouched (a failed rename moves
+/// nothing). If the final temp rename then fails, the previous
+/// content is restored from the `.bak` (renamed back, copy as a last
+/// resort) before the error is returned, so the previous save always
+/// survives at the target and/or the `.bak` — never neither.
+/// Deliberately not best-effort before the rename: the `.bak` is the
+/// only recovery copy of the file being overwritten, so silently
+/// proceeding without it would lose the safety this save is supposed
+/// to guarantee.
 ///
 /// The given `path` is used exactly as-is (no extension munging); callers
 /// wanting the dialog behaviour should go through [`save_project_dialog`].
@@ -391,50 +403,92 @@ pub fn save_project(path: impl AsRef<Path>, value: &Value) -> Result<()> {
     // replacing) files that are still open.
     drop(temp_file);
     if let Err(err) = write_result {
-        let _ = fs::remove_file(&temp_path);
+        remove_file_quietly(&temp_path);
         return Err(err.into());
     }
 
-    // Rolling backup, before any rename: copy the current (non-empty)
-    // target over `<path>.bak` now that the new content is safely synced
-    // in the temp sibling, so a crash during the rename below leaves the
-    // previous save recoverable from the `.bak`. Placing this before the
-    // `rename` match means the Windows rename-replace fallback (which
-    // swaps via its own unique backup sibling) is also backup-first. A
-    // backup failure aborts the save with the temp cleaned up and the
-    // target untouched (see the doc comment on this function).
-    if let Err(err) = backup_existing_target(path) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(err);
+    // Rolling backup, before any rename over `path`: rename the
+    // current (non-empty) target to `<path>.bak` now that the new
+    // content is safely synced in the temp sibling, so a crash during
+    // the rename below leaves the previous save recoverable from the
+    // `.bak` (`backup_path_for`/`load_backup` semantics unchanged).
+    // Moving — not `fs::copy`-ing — the target both replaces any
+    // previous `.bak` atomically and avoids re-reading the target
+    // immediately before renaming it, which on Windows made the
+    // replace-rename of the just-read target fail with AccessDenied
+    // (os error 5) in CI; all renames here also retry transient
+    // AccessDenied-class failures briefly (`rename_with_retry`). A
+    // backup-move failure aborts the save with the temp cleaned up
+    // and the target untouched (a failed rename moves nothing; see
+    // the doc comment on this function).
+    let target_has_content = match fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => metadata.len() > 0,
+        Ok(_) => {
+            remove_file_quietly(&temp_path);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("save target is not a regular file: {}", path.display()),
+            )
+            .into());
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+        Err(err) => {
+            remove_file_quietly(&temp_path);
+            return Err(err.into());
+        }
+    };
+    if target_has_content {
+        let backup_path = backup_path_for(path);
+        if let Err(err) = rename_with_retry(path, &backup_path) {
+            remove_file_quietly(&temp_path);
+            return Err(err.into());
+        }
+        sync_parent_dir(&parent);
+        match rename_with_retry(&temp_path, path) {
+            Ok(()) => {
+                sync_parent_dir(&parent);
+                return Ok(());
+            }
+            Err(err) => {
+                // Restore the previous save from the `.bak` (rename
+                // back, copy as a last resort) so it survives at the
+                // target and/or the `.bak` — never neither.
+                if rename_with_retry(&backup_path, path).is_err() {
+                    let _ = fs::copy(&backup_path, path);
+                }
+                remove_file_quietly(&temp_path);
+                return Err(err.into());
+            }
+        }
     }
 
-    match fs::rename(&temp_path, path) {
+    match rename_with_retry(&temp_path, path) {
         Ok(()) => sync_parent_dir(&parent),
         Err(first_err) if !path.exists() => {
-            let _ = fs::remove_file(&temp_path);
+            remove_file_quietly(&temp_path);
             return Err(first_err.into());
         }
         Err(_) => {
             // Windows `rename` will not overwrite an existing destination.
             // Swap via a unique backup sibling instead (distinct from the
-            // rolling `.bak` written above, which is already in place),
-            // restoring the original if the second rename fails. There is a
-            // brief window where the destination does not exist, which is
-            // unavoidable without MoveFileEx(REPLACE_EXISTING); the original
-            // content survives in the backup until the swap completes.
+            // rolling `.bak`), restoring the original if the second
+            // rename fails. There is a brief window where the destination
+            // does not exist, which is unavoidable without
+            // MoveFileEx(REPLACE_EXISTING); the original content survives
+            // in the swap file until the swap completes.
             let swap_path = unique_sibling(path, "bak");
-            if let Err(err) = fs::rename(path, &swap_path) {
-                let _ = fs::remove_file(&temp_path);
+            if let Err(err) = rename_with_retry(path, &swap_path) {
+                remove_file_quietly(&temp_path);
                 return Err(err.into());
             }
-            match fs::rename(&temp_path, path) {
+            match rename_with_retry(&temp_path, path) {
                 Ok(()) => {
-                    let _ = fs::remove_file(&swap_path);
+                    remove_file_quietly(&swap_path);
                     sync_parent_dir(&parent);
                 }
                 Err(err) => {
-                    let _ = fs::rename(&swap_path, path);
-                    let _ = fs::remove_file(&temp_path);
+                    let _ = rename_with_retry(&swap_path, path);
+                    remove_file_quietly(&temp_path);
                     return Err(err.into());
                 }
             }
@@ -1063,37 +1117,69 @@ fn epoch_millis_now() -> i64 {
         .unwrap_or(0)
 }
 
-/// Copy the current target at `path` to its rolling backup
-/// ([`backup_path_for`]), replacing any previous `.bak`.
-///
-/// No-ops (without creating a `.bak`) when `path` does not exist yet or
-/// exists but is empty — an empty file holds no save worth recovering.
-/// Any other failure (unstat-able existing target, copy failure, sync
-/// failure) is returned as [`ProjectIoError::Io`] so the caller aborts
-/// the save before touching the target: proceeding without the backup
-/// would overwrite the only other copy of the previous save.
-/// `fs::copy` truncates/replaces an existing `.bak` destination.
-fn backup_existing_target(path: &Path) -> Result<()> {
-    let metadata = match fs::metadata(path) {
-        Ok(metadata) => metadata,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(err.into()),
-    };
-    if metadata.len() == 0 {
-        return Ok(());
-    }
-    let backup_path = backup_path_for(path);
-    fs::copy(path, &backup_path)?;
-    // Flush the copy to disk (and, best-effort on Unix, its directory
-    // entry) so the `.bak` is there to recover from even if the machine
-    // — not just the process — dies during the rename that follows.
-    fs::File::open(&backup_path)?.sync_all()?;
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            sync_parent_dir(parent);
+/// Retries for [`rename_with_retry`] on transient denials (see
+/// [`is_transient_access_denied`]): up to this many retries with a
+/// linearly growing delay (`RENAME_RETRY_DELAY_MS` * 1, 2, ...),
+/// ~0.9 s worst case.
+const RENAME_MAX_RETRIES: u32 = 8;
+const RENAME_RETRY_DELAY_MS: u64 = 25;
+
+/// Whether a rename/remove failure is a transient Windows denial
+/// worth a brief retry: the file was just touched by this or another
+/// process (e.g. an antivirus/indexer holding it without
+/// delete-sharing), so `MoveFileEx` reports AccessDenied (os error
+/// 5), SharingViolation (32), or LockViolation (33) until that handle
+/// closes. Rust maps os error 5 to `PermissionDenied`; 32/33 arrive
+/// as raw OS errors, hence the explicit codes.
+fn is_transient_access_denied(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::AlreadyExists
+    ) || matches!(err.raw_os_error(), Some(5) | Some(32) | Some(33))
+}
+
+/// `fs::rename` with a short bounded retry on transient
+/// AccessDenied-class failures (see [`is_transient_access_denied`]),
+/// so a briefly-held file does not fail the whole save. Any other
+/// error is returned immediately, and a failed rename leaves both
+/// paths unchanged.
+fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
+    let mut failures = 0u32;
+    loop {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                failures += 1;
+                if failures > RENAME_MAX_RETRIES || !is_transient_access_denied(&err) {
+                    return Err(err);
+                }
+                std::thread::sleep(Duration::from_millis(
+                    RENAME_RETRY_DELAY_MS * u64::from(failures),
+                ));
+            }
         }
     }
-    Ok(())
+}
+
+/// Best-effort `fs::remove_file` with the same brief retry (used for
+/// temp/swap cleanup so transient sharing violations do not leave
+/// litter behind); the final result is ignored, as before.
+fn remove_file_quietly(path: &Path) {
+    let mut failures = 0u32;
+    loop {
+        match fs::remove_file(path) {
+            Ok(()) => return,
+            Err(err) => {
+                failures += 1;
+                if failures > 3 || !is_transient_access_denied(&err) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(
+                    RENAME_RETRY_DELAY_MS * u64::from(failures),
+                ));
+            }
+        }
+    }
 }
 
 /// Write all bytes to `file`, flush, and sync it to disk.

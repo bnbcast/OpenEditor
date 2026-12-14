@@ -663,12 +663,15 @@ mod tests {
 
     // The three `format_entry_*` tests below exercise the old
     // delegating `format_crash_entry`, whose thread name comes from
-    // `current_thread_name()`. libtest runs each test on an unnamed
-    // thread, so the added (T847) `thread:` line reads
-    // `thread: <unnamed>` here; explicit-name coverage lives in the
+    // `current_thread_name()`. libtest names each test thread after
+    // the test (e.g. `crash::tests::format_entry_...` in CI), so the
+    // expected `thread:` line must be composed from
+    // `current_thread_name()` dynamically rather than hardcoded to
+    // `<unnamed>`; explicit-name coverage lives in the
     // `format_with_thread_*` tests that follow.
     #[test]
     fn format_entry_with_location_and_backtrace() {
+        let thread_name = current_thread_name();
         assert_eq!(
             format_crash_entry(
                 "2026-12-14T01:02:03.004Z",
@@ -676,19 +679,24 @@ mod tests {
                 Some("src/app.rs:10:5"),
                 "0: foo\n1: bar",
             ),
-            "--- crash 2026-12-14T01:02:03.004Z ---\n\
-             boom\n\
-             thread: <unnamed>\n\
-             location: src/app.rs:10:5\n\
-             backtrace:\n\
-             0: foo\n\
-             1: bar\n"
+            format!(
+                "--- crash 2026-12-14T01:02:03.004Z ---\n\
+                 boom\n\
+                 thread: {thread_name}\n\
+                 location: src/app.rs:10:5\n\
+                 backtrace:\n\
+                 0: foo\n\
+                 1: bar\n"
+            )
         );
     }
 
     #[test]
     fn format_entry_omits_blank_location_and_backtrace() {
-        let expected = "--- crash 2026-12-14T01:02:03.004Z ---\nboom\nthread: <unnamed>\n";
+        let expected = format!(
+            "--- crash 2026-12-14T01:02:03.004Z ---\nboom\nthread: {}\n",
+            current_thread_name()
+        );
         assert_eq!(
             format_crash_entry("2026-12-14T01:02:03.004Z", "boom", None, ""),
             expected
@@ -701,13 +709,18 @@ mod tests {
 
     #[test]
     fn format_entry_trims_and_fills_blanks() {
+        let thread_name = current_thread_name();
         assert_eq!(
             format_crash_entry("  t  ", "  boom  ", Some("  src/main.rs:1:1  "), "  bt  "),
-            "--- crash t ---\nboom\nthread: <unnamed>\nlocation: src/main.rs:1:1\nbacktrace:\nbt\n"
+            format!(
+                "--- crash t ---\nboom\nthread: {thread_name}\nlocation: src/main.rs:1:1\nbacktrace:\nbt\n"
+            )
         );
         assert_eq!(
             format_crash_entry("", "   ", None, ""),
-            "--- crash unknown-time ---\n(unknown panic message)\nthread: <unnamed>\n"
+            format!(
+                "--- crash unknown-time ---\n(unknown panic message)\nthread: {thread_name}\n"
+            )
         );
     }
 

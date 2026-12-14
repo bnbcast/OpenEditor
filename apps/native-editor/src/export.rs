@@ -240,7 +240,15 @@ pub struct ExportResolutionPreset {
 /// Vertical (9:16), Square (1:1). Every built-in has positive, even
 /// dimensions, so each passes the dimension rule in
 /// [`build_ffmpeg_args`] (`yuv420p` requires even width/height).
-pub const EXPORT_RESOLUTION_PRESETS: &[ExportResolutionPreset] = &[
+///
+/// This is a `static`, not a `const`: every use of a `const` slice is
+/// inlined and may be materialized as a distinct promoted static, so
+/// pointers taken from an iterated `const` copy need not be
+/// `std::ptr::eq` to pointers returned by [`nearest_preset`] /
+/// [`preset_by_name`] (which happens to hold on some toolchains but
+/// not, e.g., in Linux CI). A `static` has one canonical address, so
+/// all lookups return pointers into the same table.
+pub static EXPORT_RESOLUTION_PRESETS: &'static [ExportResolutionPreset] = &[
     ExportResolutionPreset { name: "720p", width: 1280, height: 720 },
     ExportResolutionPreset { name: "1080p", width: 1920, height: 1080 },
     ExportResolutionPreset { name: "1440p", width: 2560, height: 1440 },

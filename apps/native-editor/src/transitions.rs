@@ -2874,7 +2874,17 @@ mod tests {
         assert_eq!(transition_for_pair("a", "", &pair), None);
         assert_eq!(transition_for_pair("", "", &pair), None);
         assert_eq!(transition_for_pair("a", "b", &[]), None);
-        assert_eq!(transition_for_pair("a", "zzz", &pair), None);
+        // Not a no-match: tier 2 (A-out) inherits T735 side matching
+        // (see the `transition_for_pair` docs and the `a->c` case in
+        // `transition_for_pair_edge_fallback_is_a_out_before_b_in`),
+        // so the a->b pair is still A's out-transition when the
+        // queried B differs. A query touching neither side matches
+        // nothing.
+        assert_eq!(
+            transition_for_pair("a", "zzz", &pair),
+            Some(CutTransition::new(TransitionKind::Wipe, 0.75))
+        );
+        assert_eq!(transition_for_pair("zzz", "yyy", &pair), None);
     }
 
     // --- per-kind defaults table (T872) -------------------------------------
