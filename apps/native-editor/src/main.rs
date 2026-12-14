@@ -60,9 +60,22 @@
 //! on settings save cannot reach it; edits take effect on the
 //! next stdio launch. A corrupt settings file recovers to
 //! defaults (deny-all roots) with a note on stderr (stdout
-//! carries only JSON-RPC in this mode). No confirmation-policy
-//! setting exists in `settings.rs` yet, so the stdio state's
-//! confirmation policy stays at its `AllowAll` default.
+//! carries only JSON-RPC in this mode).
+//!
+//! T2333 (follow-up to T2321/T2322): the stdio host likewise
+//! seeds its confirmation policy once at startup from
+//! `settings.mcp_require_confirmation` (mapped by
+//! [`stdio_policy_from_settings`]: `true` ->
+//! `McpConfirmationPolicy::ConfirmMutations`, `false` ->
+//! `McpConfirmationPolicy::AllowAll`) — the same policy the HTTP
+//! host seeds in `start_mcp` (`app.rs`, T2322). Startup-only for
+//! the same reason as the roots: the stdio process is separate
+//! from the GUI process, so a GUI settings toggle (whose live
+//! `apply_mcp_confirmation_policy` re-copy reaches only the
+//! HTTP host's in-process state) cannot reach it; the new
+//! policy takes effect on the next stdio launch. A corrupt
+//! settings file recovers to defaults, i.e. `false` ->
+//! `AllowAll` here (deny-all roots as above).
 //!
 //! With no (valid) preview-spike arguments the full editor starts on
 //! the welcome screen via the wgpu->glow fallback in `app.rs`.
@@ -71,7 +84,7 @@
 use main::app::{
     run_native_with_app, run_native_with_fallback, NativeEditorApp,
 };
-use main::mcp_server::{run_stdio_reader, NativeMcpState};
+use main::mcp_server::{run_stdio_reader, McpConfirmationPolicy, NativeMcpState};
 use main::settings::{settings_path, Settings};
 use std::env;
 use std::ffi::OsString;
@@ -599,6 +612,29 @@ pub fn stdio_roots_from_settings(settings: &Settings) -> Vec<PathBuf> {
         .collect()
 }
 
+/// MCP confirmation policy for the stdio host (T2333):
+/// `settings.mcp_require_confirmation` mapped to
+/// [`McpConfirmationPolicy::ConfirmMutations`] when `true` and
+/// [`McpConfirmationPolicy::AllowAll`] when `false` — the exact
+/// mapping the HTTP host applies in `start_mcp` (`app.rs`,
+/// T2322). `Settings::default()` has the flag `false`, so a
+/// first-run or corrupt-recovered stdio host gets `AllowAll`
+/// (the pre-existing behavior).
+///
+/// Startup-only, like [`stdio_roots_from_settings`]: the stdio
+/// process is separate from the GUI process, so a GUI settings
+/// toggle cannot reach a running stdio host (its live
+/// `apply_mcp_confirmation_policy` re-copy reaches only the
+/// HTTP host's in-process state); the new policy takes effect
+/// on the next stdio launch. Pure: no I/O, no panics.
+pub fn stdio_policy_from_settings(settings: &Settings) -> McpConfirmationPolicy {
+    if settings.mcp_require_confirmation {
+        McpConfirmationPolicy::ConfirmMutations
+    } else {
+        McpConfirmationPolicy::AllowAll
+    }
+}
+
 fn main() -> eframe::Result<()> {
     main::crash::install_crash_hook();
 
@@ -663,9 +699,12 @@ fn main() -> eframe::Result<()> {
         // stderr note, and it falls back to deny-all roots (the
         // report's `settings` are the defaults then). stdout
         // carries only JSON-RPC in this mode, hence `eprintln!`.
-        // No `mcp_confirmation` preference exists in
-        // `settings.rs` yet, so the state's confirmation policy
-        // stays at its `AllowAll` default.
+        // T2333: seed the confirmation policy the same way from
+        // the same report (`mcp_require_confirmation`, T2322) —
+        // also startup-only: a GUI toggle after this launch is
+        // not seen by this separate stdio process until it is
+        // relaunched (same limitation as the roots above). On
+        // corrupt recovery the defaults map to `AllowAll`.
         let mut state = NativeMcpState::default();
         let persisted_path = settings_path();
         let report = Settings::load_from_path_report(&persisted_path);
@@ -686,6 +725,7 @@ fn main() -> eframe::Result<()> {
             }
         }
         state.set_allowed_roots(stdio_roots_from_settings(&report.settings));
+        state.set_confirmation_policy(stdio_policy_from_settings(&report.settings));
         let stdin = std::io::stdin();
         let stdout = std::io::stdout();
         let reader = stdin.lock();
@@ -1922,5 +1962,52 @@ mod tests {
         let mut denied = NativeMcpState::default();
         denied.set_allowed_roots(stdio_roots_from_settings(&Settings::default()));
         assert!(denied.path_guard.allowed_roots.is_empty());
+    }
+
+    // ---- T2333: stdio confirmation policy seeded from settings ----
+
+    #[test]
+    fn stdio_policy_from_settings_table() {
+        // `true` (T2322 opt-in) -> ConfirmMutations; `false`
+        // (the default, and the missing-field value for older
+        // settings JSON) -> AllowAll, the pre-existing behavior.
+        // This is the exact mapping the HTTP host applies in
+        // `start_mcp` (`app.rs`).
+        let cases: &[(bool, McpConfirmationPolicy)] = &[
+            (true, McpConfirmationPolicy::ConfirmMutations),
+            (false, McpConfirmationPolicy::AllowAll),
+        ];
+        for &(require_confirmation, expected) in cases {
+            let mut settings = Settings::default();
+            settings.set_mcp_require_confirmation(require_confirmation);
+            assert_eq!(
+                stdio_policy_from_settings(&settings),
+                expected,
+                "{require_confirmation}"
+            );
+        }
+        // Default settings (first run, or corrupt-recovered
+        // defaults in the `--mcp-stdio` branch) stay AllowAll.
+        assert_eq!(
+            stdio_policy_from_settings(&Settings::default()),
+            McpConfirmationPolicy::AllowAll
+        );
+        // End-to-end pin for the branch in `main`: seeding a
+        // default state with the mapped policy installs exactly
+        // that policy (mirrors the roots pin above).
+        let mut settings = Settings::default();
+        settings.set_mcp_require_confirmation(true);
+        let mut state = NativeMcpState::default();
+        state.set_confirmation_policy(stdio_policy_from_settings(&settings));
+        assert_eq!(
+            state.confirmation_policy,
+            McpConfirmationPolicy::ConfirmMutations
+        );
+        let mut allowed = NativeMcpState::default();
+        allowed.set_confirmation_policy(stdio_policy_from_settings(&Settings::default()));
+        assert_eq!(
+            allowed.confirmation_policy,
+            McpConfirmationPolicy::AllowAll
+        );
     }
 }

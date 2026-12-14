@@ -223,17 +223,18 @@ pub const MAX_VOICEOVER_COUNTDOWN_SEC: f32 = 5.0;
 pub const DEFAULT_VOICEOVER_COUNTDOWN_SEC: f32 = 3.0;
 
 /// Default persisted window width, pixels. Matches the `1440.0`
-/// inner size hardcoded in the `app.rs` viewport builders
-/// (`LaunchAttempt::options`, `run_native_with_app`); T1513's
-/// [`initial_window_size`] exposes it as a `u32` for the integrator
-/// wiring those builders (bundle 3B-2) — the builders still
-/// hardcode the size until then. Kept `f32` to match the persisted
-/// `window_width` field type.
+/// fallback inner size in the `app.rs` desktop viewport builders
+/// (`LaunchAttempt::options`, `run_native_with_app`): both derive
+/// their inner size from the persisted settings via
+/// [`initial_window_size`] (T2343's `window_size_from_settings`
+/// wrapper in `app.rs`), which falls back to this default per
+/// dimension when no usable stored size exists. Kept `f32` to match
+/// the persisted `window_width` field type.
 pub const DEFAULT_WINDOW_WIDTH: f32 = 1440.0;
 
 /// Default persisted window height, pixels. Matches the `900.0`
-/// inner size hardcoded in the `app.rs` viewport builders (see
-/// [`DEFAULT_WINDOW_WIDTH`]).
+/// fallback inner size in the `app.rs` desktop viewport builders
+/// (see [`DEFAULT_WINDOW_WIDTH`]).
 pub const DEFAULT_WINDOW_HEIGHT: f32 = 900.0;
 
 /// Minimum persisted window width, pixels. Below this the editor's
@@ -1586,15 +1587,14 @@ fn initial_window_height_px(value: f32) -> u32 {
 /// also covers values assigned programmatically, bypassing serde
 /// and `sanitize_all`; the input is not mutated.
 ///
-/// Integrator note (bundle 3B-2): the two `app.rs` builders that
-/// hardcode `[1440.0, 900.0]` today — `LaunchAttempt::options` and
-/// `run_native_with_app`, both
-/// `ViewportBuilder::default().with_inner_size([1440.0, 900.0])` —
-/// should call this (and [`initial_window_maximized`]) with the
-/// loaded `Settings` and pass e.g.
-/// `with_inner_size([width as f32, height as f32])`; plumbing the
-/// loaded `Settings` into those builders is the remaining
-/// integrator work.
+/// Both `app.rs` desktop viewport builders — `LaunchAttempt::options`
+/// and `run_native_with_app` — call this (and
+/// [`initial_window_maximized`]) with the loaded `Settings`, via
+/// T2343's `window_size_from_settings` wrapper in `app.rs`, and pass
+/// `with_inner_size([width as f32, height as f32])` /
+/// `with_maximized(...)`. (`LaunchAttempt::options` loads the
+/// settings file itself; `run_native_with_app` uses the app's
+/// already-loaded settings.)
 pub fn initial_window_size(settings: &Settings) -> (u32, u32) {
     (
         initial_window_width_px(settings.window_width),
@@ -2717,15 +2717,14 @@ fn show_settings_window(
             ui.separator();
             ui.label(translate("Window"));
 
-            // No editable controls for these fields (per the T1102
-            // audit): both app.rs viewport builders hardcode 1440x900
-            // today and nothing restores
+            // No editable controls for these fields yet: the app.rs
+            // desktop viewport builders restore
             // `window_width`/`window_height`/`window_maximized` into
-            // NativeOptions, so an editable control here would persist
-            // a value nothing applies (the dead-autosave pattern). Show
-            // the stored values until the builders are wired; then this
-            // group can gain DragValues via `set_window_size` /
-            // `set_window_maximized`.
+            // NativeOptions at startup (T2343, via
+            // `initial_window_size`), but nothing in production calls
+            // `set_window_size` / `set_window_maximized`, so the
+            // stored values are shown read-only until this group
+            // gains DragValues wired to those setters.
             ui.label(format!(
                 "{}: {:.0} x {:.0}",
                 translate("Window size"),

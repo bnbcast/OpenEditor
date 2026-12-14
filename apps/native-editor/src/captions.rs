@@ -374,6 +374,12 @@ impl CaptionCueView {
     pub fn timecode_range(&self) -> String {
         timecode_range(self)
     }
+
+    /// Precise per-row meta label for this cue (speaker prefix when
+    /// present + SRT-format `start → end` times); see [`cue_meta_label`].
+    pub fn meta_label(&self) -> String {
+        cue_meta_label(self)
+    }
 }
 
 impl From<&model::Subtitle> for CaptionCueView {
@@ -489,6 +495,37 @@ pub fn timecode_range(cue: &CaptionCueView) -> String {
         crate::preview::format_timecode(cue.start_sec),
         crate::preview::format_timecode(cue.end_sec)
     )
+}
+
+/// `"{start} → {end}"` label for a cue's time range at millisecond
+/// precision, each bound formatted by [`format_srt_timestamp`]
+/// (`HH:MM:SS,mmm` — the exact formatting SRT export uses via
+/// [`build_srt`], hours included), so panel rows can show precise
+/// timings (unlike [`timecode_range`]'s tenth-second `mm:ss.s`).
+/// Non-finite/negative bounds sanitize to zero via that formatter.
+/// Pure.
+pub fn format_cue_times(start_sec: f64, end_sec: f64) -> String {
+    format!(
+        "{} → {}",
+        format_srt_timestamp(start_sec),
+        format_srt_timestamp(end_sec)
+    )
+}
+
+/// Per-row meta line for `cue`: [`format_cue_times`] prefixed with
+/// `"{speaker}: "` when `speaker` is `Some` and non-blank after
+/// trimming (the speaker is trimmed and CR/LF flattened to spaces,
+/// mirroring [`build_srt`]'s speaker sanitizing), otherwise just the
+/// times. Pure.
+pub fn cue_meta_label(cue: &CaptionCueView) -> String {
+    let times = format_cue_times(cue.start_sec, cue.end_sec);
+    match cue.speaker.as_deref() {
+        Some(speaker) if !speaker.trim().is_empty() => {
+            let speaker = speaker.trim().replace(['\r', '\n'], " ");
+            format!("{speaker}: {times}")
+        }
+        _ => times,
+    }
 }
 
 /// Smallest cue start strictly after the (sanitized) `playhead_sec` among
@@ -4544,8 +4581,10 @@ impl CaptionsPanelState {
 /// whole-word checkboxes, `"{m} matches in {k} captions"` count label,
 /// replacement field and "Replace all" button over
 /// [`CaptionsPanelState::caption_search`] / `replacement`, applying
-/// [`CaptionsPanelState::replace_all_matches`]), the cue list (timecode
-/// range + speaker + text; clicking a row selects it), and — for the
+/// [`CaptionsPanelState::replace_all_matches`]), the cue list (per-cue
+/// vertical block: a small weak meta line with the speaker (when
+/// non-blank) and precise `start → end` times via [`cue_meta_label`],
+/// above the cue text; clicking the text selects it), and — for the
 /// selected cue — a multiline text edit field, Split/Merge/Nudge-left/
 /// Nudge-right buttons, plus "Delete cue" (each cue-list row also carries
 /// a batch-selection checkbox bound to
@@ -4637,35 +4676,44 @@ pub fn render_captions_panel(
                 ui.label("No captions");
             }
             for idx in 0..state.cues.len() {
-                let (label, is_selected) = {
+                let (meta_label, text_label, is_selected) = {
                     let cue = &state.cues[idx];
-                    let speaker_prefix = match &cue.speaker {
-                        Some(speaker) if !speaker.trim().is_empty() => {
-                            format!("{speaker}: ")
-                        }
-                        _ => String::new(),
-                    };
                     let text = if cue.text.trim().is_empty() {
                         "<empty>"
                     } else {
                         cue.text.as_str()
                     };
                     (
-                        format!("{}  {}{}", cue.timecode_range(), speaker_prefix, text),
+                        cue_meta_label(cue),
+                        text.to_string(),
                         state.selected == Some(idx),
                     )
                 };
-                ui.horizontal(|ui| {
-                    // Batch checkbox: the widget flips a local copy, the
-                    // state vec (source of truth) toggles to match.
-                    let mut checked = state.is_batch_selected(idx);
-                    if ui.checkbox(&mut checked, "").changed() {
-                        state.toggle_batch_select(idx);
-                    }
-                    if ui.selectable_label(is_selected, label).clicked() {
-                        seek_target = state.click_cue(idx);
-                    }
+                // Per-row vertical block (T2338): a small weak meta line
+                // (speaker when present + precise `start → end`, see
+                // [`cue_meta_label`]) above the cue text, so timing and
+                // speaker are visible without selecting the cue. The
+                // meta label is non-interactive; selection/seek and
+                // batch-toggle behaviour are unchanged (the selectable
+                // text row still calls `click_cue` on click).
+                let mut row_clicked = false;
+                ui.vertical(|ui| {
+                    ui.label(egui::RichText::new(meta_label).small().weak());
+                    ui.horizontal(|ui| {
+                        // Batch checkbox: the widget flips a local copy, the
+                        // state vec (source of truth) toggles to match.
+                        let mut checked = state.is_batch_selected(idx);
+                        if ui.checkbox(&mut checked, "").changed() {
+                            state.toggle_batch_select(idx);
+                        }
+                        if ui.selectable_label(is_selected, text_label).clicked() {
+                            row_clicked = true;
+                        }
+                    });
                 });
+                if row_clicked {
+                    seek_target = state.click_cue(idx);
+                }
             }
         });
 
@@ -4673,6 +4721,11 @@ pub fn render_captions_panel(
     match state.selected.filter(|idx| *idx < state.cues.len()) {
         Some(idx) => {
             ui.label("Selected caption");
+            // Same precise meta line as the cue-list rows, repeated
+            // above the text edit so the selected cue's timing/speaker
+            // stay visible while editing/nudging (T2338).
+            let selected_meta = cue_meta_label(&state.cues[idx]);
+            ui.label(egui::RichText::new(selected_meta).small().weak());
             // The only direct cue-field edit in this panel (there are
             // no time/speaker widgets here; time edits go through the
             // wrappers above). Snapshot-compare so a re-commit of the
@@ -5628,6 +5681,53 @@ mod tests {
         let c = cue(65.5, 68.0, "hi");
         assert_eq!(c.timecode_range(), "01:05.5 – 01:08.0");
         assert_eq!(timecode_range(&c), c.timecode_range());
+    }
+
+    #[test]
+    fn format_cue_times_mirrors_srt_timestamps() {
+        // Each bound is exactly `format_srt_timestamp` (HH:MM:SS,mmm):
+        // millisecond precision and hours, unlike `timecode_range`.
+        assert_eq!(format_cue_times(0.0, 0.0), "00:00:00,000 → 00:00:00,000");
+        assert_eq!(format_cue_times(1.5, 65.25), "00:00:01,500 → 00:01:05,250");
+        assert_eq!(
+            format_cue_times(3661.25, 3662.5),
+            "01:01:01,250 → 01:01:02,500"
+        );
+        // Rounding carries into the next unit; bad inputs sanitize to 0.
+        assert_eq!(
+            format_cue_times(59.9999, f64::INFINITY),
+            "00:01:00,000 → 00:00:00,000"
+        );
+        assert_eq!(format_cue_times(-2.0, f64::NAN), "00:00:00,000 → 00:00:00,000");
+    }
+
+    #[test]
+    fn cue_meta_label_prefixes_nonblank_speaker_only() {
+        // No speaker: bare times.
+        let no_speaker = cue(0.0, 2.0, "hi");
+        assert_eq!(cue_meta_label(&no_speaker), "00:00:00,000 → 00:00:02,000");
+        assert_eq!(no_speaker.meta_label(), cue_meta_label(&no_speaker));
+
+        // Non-blank speaker: `"{speaker}: {start} → {end}"`, trimmed.
+        let ada = CaptionCueView::new(0.0, 2.0, "hi", Some("Ada".to_string()));
+        assert_eq!(cue_meta_label(&ada), "Ada: 00:00:00,000 → 00:00:02,000");
+        let padded = CaptionCueView::new(0.0, 2.0, "hi", Some("  Ada  ".to_string()));
+        assert_eq!(
+            cue_meta_label(&padded),
+            "Ada: 00:00:00,000 → 00:00:02,000"
+        );
+        // Interior CR/LF flatten to a space (as in `build_srt`).
+        let newline = CaptionCueView::new(0.0, 2.0, "hi", Some("Ada\nLovelace".to_string()));
+        assert_eq!(
+            cue_meta_label(&newline),
+            "Ada Lovelace: 00:00:00,000 → 00:00:02,000"
+        );
+
+        // Blank/empty speakers never prefix.
+        for speaker in [Some(String::new()), Some("   ".to_string())] {
+            let c = CaptionCueView::new(0.0, 2.0, "hi", speaker);
+            assert_eq!(cue_meta_label(&c), "00:00:00,000 → 00:00:02,000");
+        }
     }
 
     // -- SRT / VTT export -----------------------------------------------------
