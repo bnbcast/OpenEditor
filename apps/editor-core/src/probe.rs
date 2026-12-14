@@ -2833,6 +2833,588 @@ mod tests {
         assert_eq!(probe.audio_streams[0].channels, 2);
     }
 
+    // --- parse_ffprobe_json realistic ffprobe goldens (T1812, AUDIT-MEDIA-37) --
+    // Full-shape `ffprobe -show_streams -show_format -of json` output
+    // (stream + format blocks as ffprobe 6/7 prints them, string
+    // numerics included), unlike the minimal synthetic JSON above.
+    // `MediaProbe` has no bit_rate/size fields: those strings ride
+    // along in the fixtures and are parse-and-dropped, never fatal.
+
+    #[test]
+    fn parse_ffprobe_json_golden_4k_hdr10_hevc_parses_color_and_square_sar() {
+        let json = r#"{
+  "streams": [
+    {
+      "index": 0,
+      "codec_name": "hevc",
+      "codec_long_name": "H.265 / HEVC (High Efficiency Video Coding)",
+      "profile": "Main 10",
+      "codec_type": "video",
+      "codec_tag_string": "[0][0][0][0]",
+      "codec_tag": "0x0000",
+      "width": 3840,
+      "height": 2160,
+      "coded_width": 3840,
+      "coded_height": 2160,
+      "closed_captions": 0,
+      "film_grain": 0,
+      "has_b_frames": 2,
+      "sample_aspect_ratio": "1:1",
+      "display_aspect_ratio": "16:9",
+      "pix_fmt": "yuv420p10le",
+      "level": 120,
+      "color_range": "tv",
+      "color_space": "bt2020nc",
+      "color_transfer": "smpte2084",
+      "color_primaries": "bt2020",
+      "chroma_location": "topleft",
+      "field_order": "progressive",
+      "refs": 1,
+      "is_avc": "true",
+      "nal_length_size": "4",
+      "r_frame_rate": "30000/1001",
+      "avg_frame_rate": "30000/1001",
+      "time_base": "1/24000",
+      "start_pts": 0,
+      "start_time": "0.000000",
+      "duration_ts": 2282280,
+      "duration": "95.095000",
+      "bit_rate": "24567890",
+      "nb_frames": "2850",
+      "disposition": {"default": 1, "dub": 0, "original": 0, "comment": 0, "lyrics": 0, "karaoke": 0, "forced": 0, "hearing_impaired": 0, "visual_impaired": 0, "clean_effects": 0, "attached_pic": 0, "timed_thumbnails": 0},
+      "tags": {"language": "eng", "handler_name": "VideoHandler", "vendor_id": "[0][0][0][0]"}
+    },
+    {
+      "index": 1,
+      "codec_name": "aac",
+      "codec_long_name": "AAC (Advanced Audio Coding)",
+      "profile": "LC",
+      "codec_type": "audio",
+      "codec_tag_string": "[0][0][0][0]",
+      "codec_tag": "0x0000",
+      "sample_fmt": "fltp",
+      "sample_rate": "48000",
+      "channels": 6,
+      "channel_layout": "5.1",
+      "bits_per_sample": 0,
+      "id": "0x1",
+      "r_frame_rate": "0/0",
+      "avg_frame_rate": "0/0",
+      "time_base": "1/48000",
+      "start_pts": 0,
+      "start_time": "0.000000",
+      "duration_ts": 4564560,
+      "duration": "95.095000",
+      "bit_rate": "224000",
+      "nb_frames": "4460",
+      "disposition": {"default": 0, "dub": 0, "original": 0, "comment": 0, "lyrics": 0, "karaoke": 0, "forced": 0, "hearing_impaired": 0, "visual_impaired": 0, "clean_effects": 0, "attached_pic": 0, "timed_thumbnails": 0},
+      "tags": {"language": "eng", "title": "English 5.1", "handler_name": "SoundHandler"}
+    }
+  ],
+  "format": {
+    "filename": "movie.mp4",
+    "nb_streams": 2,
+    "nb_programs": 0,
+    "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+    "format_long_name": "QuickTime / MOV",
+    "start_time": "0.000000",
+    "duration": "95.095000",
+    "size": "292145678",
+    "bit_rate": "24590123",
+    "probe_score": 100,
+    "tags": {"major_brand": "isom", "minor_version": "512", "compatible_brands": "isomiso2mp41", "encoder": "Lavf61.3.100"}
+  }
+}"#;
+        let probe = parse_ffprobe_json(json).expect("4K HDR10 HEVC golden");
+        assert_eq!(
+            probe.container.as_deref(),
+            Some("mov,mp4,m4a,3gp,3g2,mj2")
+        );
+        let duration = probe.duration.expect("duration");
+        assert!((duration - 95.095).abs() < 1e-9, "duration was {duration}");
+        assert_eq!(probe.width, Some(3840));
+        assert_eq!(probe.height, Some(2160));
+        assert_eq!(probe.video_codec.as_deref(), Some("hevc"));
+        // `avg_frame_rate` "30000/1001" rational via `parse_frame_rate`.
+        let fps = probe.frame_rate.expect("frame rate");
+        assert!(
+            (fps - 30000.0 / 1001.0).abs() < 1e-9,
+            "frame rate was {fps}"
+        );
+        // T1731 colour fields, direct ffprobe strings.
+        assert_eq!(probe.color_space.as_deref(), Some("bt2020nc"));
+        assert_eq!(probe.color_transfer.as_deref(), Some("smpte2084"));
+        assert_eq!(probe.color_primaries.as_deref(), Some("bt2020"));
+        // Explicit square SAR: raw string kept, `f64` PAR stays `None`.
+        assert_eq!(probe.sample_aspect_ratio.as_deref(), Some("1:1"));
+        assert_eq!(probe.pixel_aspect_ratio, None);
+        // Progressive field order and no rotation/timecode tags.
+        assert_eq!(probe.rotation, None);
+        assert_eq!(probe.interlaced, None);
+        assert_eq!(probe.field_order, None);
+        assert_eq!(probe.start_timecode, None);
+        assert!(probe.has_video);
+        assert!(probe.has_audio);
+        assert_eq!(probe.audio_streams.len(), 1);
+        let audio = &probe.audio_streams[0];
+        assert_eq!(audio.index, 1);
+        assert_eq!(audio.codec, "aac");
+        assert_eq!(audio.channels, 6);
+        assert_eq!(audio.sample_rate, 48000);
+        assert_eq!(audio.language.as_deref(), Some("eng"));
+        assert_eq!(audio.tags.language.as_deref(), Some("eng"));
+        assert_eq!(audio.tags.title.as_deref(), Some("English 5.1"));
+    }
+
+    #[test]
+    fn parse_ffprobe_json_golden_1080p_sdr_h264_anamorphic_sar_4_3() {
+        let json = r#"{
+  "streams": [
+    {
+      "index": 0,
+      "codec_name": "h264",
+      "codec_long_name": "H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10",
+      "profile": "High",
+      "codec_type": "video",
+      "codec_tag_string": "avc1",
+      "codec_tag": "0x31637661",
+      "width": 1920,
+      "height": 1080,
+      "coded_width": 1920,
+      "coded_height": 1080,
+      "closed_captions": 0,
+      "film_grain": 0,
+      "has_b_frames": 2,
+      "sample_aspect_ratio": "4:3",
+      "display_aspect_ratio": "64:27",
+      "pix_fmt": "yuv420p",
+      "level": 40,
+      "color_range": "tv",
+      "color_space": "bt709",
+      "color_transfer": "bt709",
+      "color_primaries": "bt709",
+      "chroma_location": "left",
+      "field_order": "progressive",
+      "refs": 1,
+      "is_avc": "true",
+      "nal_length_size": "4",
+      "r_frame_rate": "25/1",
+      "avg_frame_rate": "25/1",
+      "time_base": "1/12800",
+      "start_pts": 0,
+      "start_time": "0.000000",
+      "duration_ts": 800000,
+      "duration": "62.500000",
+      "bit_rate": "8000000",
+      "nb_frames": "1562",
+      "disposition": {"default": 1, "dub": 0, "original": 0, "comment": 0, "lyrics": 0, "karaoke": 0, "forced": 0, "hearing_impaired": 0, "visual_impaired": 0, "clean_effects": 0, "attached_pic": 0, "timed_thumbnails": 0},
+      "tags": {"language": "und", "handler_name": "VideoHandler"}
+    },
+    {
+      "index": 1,
+      "codec_name": "aac",
+      "codec_long_name": "AAC (Advanced Audio Coding)",
+      "profile": "LC",
+      "codec_type": "audio",
+      "codec_tag_string": "mp4a",
+      "codec_tag": "0x6134706d",
+      "sample_fmt": "fltp",
+      "sample_rate": "48000",
+      "channels": 2,
+      "channel_layout": "stereo",
+      "bits_per_sample": 0,
+      "id": "0x1",
+      "r_frame_rate": "0/0",
+      "avg_frame_rate": "0/0",
+      "time_base": "1/48000",
+      "start_pts": 0,
+      "start_time": "0.000000",
+      "duration_ts": 3000000,
+      "duration": "62.500000",
+      "bit_rate": "128000",
+      "nb_frames": "2930",
+      "disposition": {"default": 1, "dub": 0, "original": 0, "comment": 0, "lyrics": 0, "karaoke": 0, "forced": 0, "hearing_impaired": 0, "visual_impaired": 0, "clean_effects": 0, "attached_pic": 0, "timed_thumbnails": 0},
+      "tags": {"language": "eng", "handler_name": "SoundHandler"}
+    }
+  ],
+  "format": {
+    "filename": "clip.mp4",
+    "nb_streams": 2,
+    "nb_programs": 0,
+    "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+    "format_long_name": "QuickTime / MOV",
+    "start_time": "0.000000",
+    "duration": "62.500000",
+    "size": "62500123",
+    "bit_rate": "8123456",
+    "probe_score": 100,
+    "tags": {"major_brand": "isom", "minor_version": "512", "compatible_brands": "isomiso2avc1mp41", "encoder": "Lavf61.3.100"}
+  }
+}"#;
+        let probe = parse_ffprobe_json(json).expect("1080p SDR anamorphic golden");
+        assert_eq!(probe.width, Some(1920));
+        assert_eq!(probe.height, Some(1080));
+        assert_eq!(probe.video_codec.as_deref(), Some("h264"));
+        assert_eq!(probe.frame_rate, Some(25.0));
+        assert_eq!(probe.color_space.as_deref(), Some("bt709"));
+        assert_eq!(probe.color_transfer.as_deref(), Some("bt709"));
+        assert_eq!(probe.color_primaries.as_deref(), Some("bt709"));
+        // Anamorphic SAR 4:3: raw string kept and PAR is 4/3.
+        assert_eq!(probe.sample_aspect_ratio.as_deref(), Some("4:3"));
+        let par = probe.pixel_aspect_ratio.expect("pixel aspect ratio");
+        assert!((par - 4.0 / 3.0).abs() < 1e-9, "PAR was {par}");
+        assert!(probe.has_video);
+        assert!(probe.has_audio);
+        assert_eq!(probe.audio_streams.len(), 1);
+        assert_eq!(probe.audio_streams[0].codec, "aac");
+        assert_eq!(probe.audio_streams[0].channels, 2);
+        assert_eq!(probe.audio_streams[0].sample_rate, 48000);
+        assert_eq!(probe.audio_streams[0].language.as_deref(), Some("eng"));
+    }
+
+    #[test]
+    fn parse_ffprobe_json_golden_audio_only_has_no_video_fields() {
+        let json = r#"{
+  "streams": [
+    {
+      "index": 0,
+      "codec_name": "aac",
+      "codec_long_name": "AAC (Advanced Audio Coding)",
+      "profile": "LC",
+      "codec_type": "audio",
+      "codec_tag_string": "mp4a",
+      "codec_tag": "0x6134706d",
+      "sample_fmt": "fltp",
+      "sample_rate": "44100",
+      "channels": 2,
+      "channel_layout": "stereo",
+      "bits_per_sample": 0,
+      "id": "0x1",
+      "r_frame_rate": "0/0",
+      "avg_frame_rate": "0/0",
+      "time_base": "1/44100",
+      "start_pts": 0,
+      "start_time": "0.000000",
+      "duration_ts": 8042045,
+      "duration": "182.345000",
+      "bit_rate": "128000",
+      "nb_frames": "7886",
+      "disposition": {"default": 1, "dub": 0, "original": 0, "comment": 0, "lyrics": 0, "karaoke": 0, "forced": 0, "hearing_impaired": 0, "visual_impaired": 0, "clean_effects": 0, "attached_pic": 0, "timed_thumbnails": 0},
+      "tags": {"language": "eng", "title": "English Stereo", "handler_name": "SoundHandler"}
+    },
+    {
+      "index": 1,
+      "codec_name": "aac",
+      "codec_long_name": "AAC (Advanced Audio Coding)",
+      "profile": "LC",
+      "codec_type": "audio",
+      "codec_tag_string": "mp4a",
+      "codec_tag": "0x6134706d",
+      "sample_fmt": "fltp",
+      "sample_rate": "44100",
+      "channels": 2,
+      "channel_layout": "stereo",
+      "bits_per_sample": 0,
+      "id": "0x2",
+      "r_frame_rate": "0/0",
+      "avg_frame_rate": "0/0",
+      "time_base": "1/44100",
+      "start_pts": 1024,
+      "start_time": "0.023220",
+      "duration_ts": 8042045,
+      "duration": "182.345000",
+      "bit_rate": "128000",
+      "nb_frames": "7886",
+      "disposition": {"default": 0, "dub": 0, "original": 0, "comment": 0, "lyrics": 0, "karaoke": 0, "forced": 0, "hearing_impaired": 0, "visual_impaired": 0, "clean_effects": 0, "attached_pic": 0, "timed_thumbnails": 0},
+      "tags": {"language": "spa", "title": "Spanish Stereo", "handler_name": "SoundHandler"}
+    }
+  ],
+  "format": {
+    "filename": "podcast.m4a",
+    "nb_streams": 2,
+    "nb_programs": 0,
+    "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+    "format_long_name": "QuickTime / MOV",
+    "start_time": "0.000000",
+    "duration": "182.345000",
+    "size": "58350123",
+    "bit_rate": "256000",
+    "probe_score": 100,
+    "tags": {"major_brand": "mp42", "compatible_brands": "mp42isom", "encoder": "Lavf61.3.100"}
+  }
+}"#;
+        let probe = parse_ffprobe_json(json).expect("audio-only golden");
+        // No video stream: `Ok` with default video fields -- `None`,
+        // never 0 (see the `parse_ffprobe_json` docs).
+        assert!(!probe.has_video);
+        assert!(probe.has_audio);
+        assert_eq!(probe.width, None);
+        assert_eq!(probe.height, None);
+        assert_eq!(probe.video_codec, None);
+        assert_eq!(probe.frame_rate, None);
+        assert_eq!(probe.pixel_aspect_ratio, None);
+        assert_eq!(probe.sample_aspect_ratio, None);
+        assert_eq!(probe.color_primaries, None);
+        assert_eq!(probe.color_transfer, None);
+        assert_eq!(probe.color_space, None);
+        assert_eq!(probe.rotation, None);
+        assert_eq!(probe.interlaced, None);
+        assert_eq!(probe.field_order, None);
+        let duration = probe.duration.expect("duration");
+        assert!(
+            (duration - 182.345).abs() < 1e-9,
+            "duration was {duration}"
+        );
+        assert_eq!(
+            probe.container.as_deref(),
+            Some("mov,mp4,m4a,3gp,3g2,mj2")
+        );
+        assert_eq!(probe.audio_streams.len(), 2);
+        let eng = &probe.audio_streams[0];
+        assert_eq!(eng.index, 0);
+        assert_eq!(eng.codec, "aac");
+        assert_eq!(eng.channels, 2);
+        assert_eq!(eng.sample_rate, 44100);
+        assert_eq!(eng.language.as_deref(), Some("eng"));
+        assert_eq!(eng.tags.language.as_deref(), Some("eng"));
+        assert_eq!(eng.tags.title.as_deref(), Some("English Stereo"));
+        let spa = &probe.audio_streams[1];
+        assert_eq!(spa.index, 1);
+        assert_eq!(spa.codec, "aac");
+        assert_eq!(spa.channels, 2);
+        assert_eq!(spa.sample_rate, 44100);
+        assert_eq!(spa.language.as_deref(), Some("spa"));
+        assert_eq!(spa.tags.language.as_deref(), Some("spa"));
+        assert_eq!(spa.tags.title.as_deref(), Some("Spanish Stereo"));
+    }
+
+    #[test]
+    fn parse_ffprobe_json_golden_attached_pic_second_does_not_overwrite_first_video() {
+        // Real video first, attached picture (cover art) second,
+        // audio third -- as an MP4 with cover art probes. Mirrors the
+        // stderr parser's guards: the pic is skipped outright and
+        // `has_video` refuses every later video stream, so the first
+        // real stream's flat fields stand.
+        let json = r#"{
+  "streams": [
+    {
+      "index": 0,
+      "codec_name": "h264",
+      "codec_long_name": "H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10",
+      "profile": "High",
+      "codec_type": "video",
+      "codec_tag_string": "avc1",
+      "codec_tag": "0x31637661",
+      "width": 1280,
+      "height": 720,
+      "coded_width": 1280,
+      "coded_height": 720,
+      "closed_captions": 0,
+      "film_grain": 0,
+      "has_b_frames": 2,
+      "sample_aspect_ratio": "1:1",
+      "display_aspect_ratio": "16:9",
+      "pix_fmt": "yuv420p",
+      "level": 31,
+      "color_range": "tv",
+      "color_space": "bt709",
+      "color_transfer": "bt709",
+      "color_primaries": "bt709",
+      "chroma_location": "left",
+      "field_order": "progressive",
+      "refs": 1,
+      "is_avc": "true",
+      "nal_length_size": "4",
+      "r_frame_rate": "25/1",
+      "avg_frame_rate": "25/1",
+      "time_base": "1/12800",
+      "start_pts": 0,
+      "start_time": "0.000000",
+      "duration_ts": 384000,
+      "duration": "30.000000",
+      "bit_rate": "2500000",
+      "nb_frames": "750",
+      "disposition": {"default": 1, "dub": 0, "original": 0, "comment": 0, "lyrics": 0, "karaoke": 0, "forced": 0, "hearing_impaired": 0, "visual_impaired": 0, "clean_effects": 0, "attached_pic": 0, "timed_thumbnails": 0},
+      "tags": {"language": "und", "handler_name": "VideoHandler"}
+    },
+    {
+      "index": 1,
+      "codec_name": "mjpeg",
+      "codec_long_name": "MJPEG (Motion JPEG)",
+      "profile": "Baseline",
+      "codec_type": "video",
+      "codec_tag_string": "[0][0][0][0]",
+      "codec_tag": "0x0000",
+      "width": 600,
+      "height": 600,
+      "coded_width": 600,
+      "coded_height": 600,
+      "closed_captions": 0,
+      "film_grain": 0,
+      "has_b_frames": 0,
+      "sample_aspect_ratio": "1:1",
+      "display_aspect_ratio": "1:1",
+      "pix_fmt": "yuvj420p",
+      "level": 0,
+      "color_range": "pc",
+      "color_space": "bt470bg",
+      "color_transfer": "unknown",
+      "color_primaries": "unknown",
+      "chroma_location": "center",
+      "field_order": "progressive",
+      "refs": 1,
+      "r_frame_rate": "25/1",
+      "avg_frame_rate": "90000/1",
+      "time_base": "1/90000",
+      "start_pts": 0,
+      "start_time": "0.000000",
+      "duration_ts": 2700000,
+      "duration": "30.000000",
+      "bit_rate": "200000",
+      "nb_frames": "1",
+      "disposition": {"default": 0, "dub": 0, "original": 0, "comment": 0, "lyrics": 0, "karaoke": 0, "forced": 0, "hearing_impaired": 0, "visual_impaired": 0, "clean_effects": 0, "attached_pic": 1, "timed_thumbnails": 0},
+      "tags": {"title": "Cover (front)", "comment": "Cover (front)"}
+    },
+    {
+      "index": 2,
+      "codec_name": "aac",
+      "codec_long_name": "AAC (Advanced Audio Coding)",
+      "profile": "LC",
+      "codec_type": "audio",
+      "codec_tag_string": "mp4a",
+      "codec_tag": "0x6134706d",
+      "sample_fmt": "fltp",
+      "sample_rate": "48000",
+      "channels": 2,
+      "channel_layout": "stereo",
+      "bits_per_sample": 0,
+      "id": "0x2",
+      "r_frame_rate": "0/0",
+      "avg_frame_rate": "0/0",
+      "time_base": "1/48000",
+      "start_pts": 0,
+      "start_time": "0.000000",
+      "duration_ts": 1440000,
+      "duration": "30.000000",
+      "bit_rate": "128000",
+      "nb_frames": "1407",
+      "disposition": {"default": 1, "dub": 0, "original": 0, "comment": 0, "lyrics": 0, "karaoke": 0, "forced": 0, "hearing_impaired": 0, "visual_impaired": 0, "clean_effects": 0, "attached_pic": 0, "timed_thumbnails": 0},
+      "tags": {"language": "eng", "handler_name": "SoundHandler"}
+    }
+  ],
+  "format": {
+    "filename": "song.mp4",
+    "nb_streams": 3,
+    "nb_programs": 0,
+    "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+    "format_long_name": "QuickTime / MOV",
+    "start_time": "0.000000",
+    "duration": "30.000000",
+    "size": "98750123",
+    "bit_rate": "2632008",
+    "probe_score": 100,
+    "tags": {"major_brand": "isom", "minor_version": "512", "compatible_brands": "isomiso2avc1mp41", "encoder": "Lavf61.3.100"}
+  }
+}"#;
+        let probe = parse_ffprobe_json(json).expect("attached pic second golden");
+        // First real video wins: nothing from the mjpeg cover stream
+        // (600x600, bt470bg, 90000/1) leaks into the flat fields.
+        assert!(probe.has_video);
+        assert_eq!(probe.video_codec.as_deref(), Some("h264"));
+        assert_eq!(probe.width, Some(1280));
+        assert_eq!(probe.height, Some(720));
+        assert_eq!(probe.frame_rate, Some(25.0));
+        assert_eq!(probe.color_space.as_deref(), Some("bt709"));
+        assert_eq!(probe.color_transfer.as_deref(), Some("bt709"));
+        assert_eq!(probe.color_primaries.as_deref(), Some("bt709"));
+        assert_eq!(probe.sample_aspect_ratio.as_deref(), Some("1:1"));
+        assert_eq!(probe.pixel_aspect_ratio, None);
+        assert_eq!(probe.duration, Some(30.0));
+        assert!(probe.has_audio);
+        assert_eq!(probe.audio_streams.len(), 1);
+        assert_eq!(probe.audio_streams[0].index, 2);
+        assert_eq!(probe.audio_streams[0].codec, "aac");
+        assert_eq!(probe.audio_streams[0].language.as_deref(), Some("eng"));
+    }
+
+    #[test]
+    fn parse_ffprobe_json_golden_missing_optional_fields_default_to_none() {
+        // No `bit_rate` anywhere, no colour/SAR/`field_order`/
+        // `disposition`/`tags` keys, and `avg_frame_rate`/`r_frame_rate`
+        // both the ffprobe unknown marker "0/0": the stream still
+        // counts as video, and every optional field defaults to `None`.
+        let json = r#"{
+  "streams": [
+    {
+      "index": 0,
+      "codec_name": "h264",
+      "codec_long_name": "H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10",
+      "profile": "High",
+      "codec_type": "video",
+      "codec_tag_string": "avc1",
+      "codec_tag": "0x31637661",
+      "width": 1280,
+      "height": 720,
+      "coded_width": 1280,
+      "coded_height": 720,
+      "pix_fmt": "yuv420p",
+      "level": 31,
+      "r_frame_rate": "0/0",
+      "avg_frame_rate": "0/0",
+      "time_base": "1/90000",
+      "start_pts": 0,
+      "start_time": "0.000000",
+      "duration_ts": 900000,
+      "duration": "10.000000",
+      "nb_frames": "250"
+    }
+  ],
+  "format": {
+    "filename": "clip.mp4",
+    "nb_streams": 1,
+    "nb_programs": 0,
+    "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+    "format_long_name": "QuickTime / MOV",
+    "start_time": "0.000000",
+    "duration": "10.000000",
+    "probe_score": 100
+  }
+}"#;
+        let probe = parse_ffprobe_json(json).expect("missing optional fields golden");
+        assert!(probe.has_video);
+        assert!(!probe.has_audio);
+        assert!(probe.audio_streams.is_empty());
+        assert_eq!(probe.width, Some(1280));
+        assert_eq!(probe.height, Some(720));
+        assert_eq!(probe.video_codec.as_deref(), Some("h264"));
+        assert_eq!(probe.duration, Some(10.0));
+        assert_eq!(
+            probe.container.as_deref(),
+            Some("mov,mp4,m4a,3gp,3g2,mj2")
+        );
+        // Defaults: "0/0" is not a frame rate, and absent optional
+        // keys stay `None` rather than failing or zero-filling.
+        assert_eq!(probe.frame_rate, None);
+        assert_eq!(probe.pixel_aspect_ratio, None);
+        assert_eq!(probe.sample_aspect_ratio, None);
+        assert_eq!(probe.color_primaries, None);
+        assert_eq!(probe.color_transfer, None);
+        assert_eq!(probe.color_space, None);
+        assert_eq!(probe.interlaced, None);
+        assert_eq!(probe.field_order, None);
+        assert_eq!(probe.rotation, None);
+        assert_eq!(probe.start_timecode, None);
+
+        // Same defaults when `avg_frame_rate` is absent entirely
+        // (fallback sees only `r_frame_rate` "0/0").
+        let json = r#"{"streams":[{"index":0,"codec_name":"h264","codec_type":"video","width":1280,"height":720,"r_frame_rate":"0/0","duration":"10.000000"}],"format":{"format_name":"mov,mp4","duration":"10.000000"}}"#;
+        let probe = parse_ffprobe_json(json).expect("missing avg_frame_rate");
+        assert!(probe.has_video);
+        assert_eq!(probe.width, Some(1280));
+        assert_eq!(probe.height, Some(720));
+        assert_eq!(probe.frame_rate, None);
+    }
+
     // --- run_ffprobe_json / sibling_ffprobe_path (T1448) --------------------
     // Deterministic shapes only, mirroring the `probe_filter_names`
     // runner tests in `ffmpeg.rs`: the missing-binary error fires on

@@ -441,7 +441,7 @@ pub fn sanitize_output_stem(stem: &str) -> String {
             }
         })
         .collect();
-    let trimmed = replaced.trim_matches(|c| c == '.' || c.is_whitespace());
+    let trimmed = replaced.trim_matches(|c: char| c == '.' || c.is_whitespace());
     if trimmed.is_empty() {
         "export".to_string()
     } else {

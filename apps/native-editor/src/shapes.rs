@@ -92,6 +92,12 @@
 //! that last step is documented-lossy: only kind/id/placement survive
 //! (see its docs) — the original `d` is not stored there.
 //!
+//! SVG export (T1818): [`shape_to_svg_element`] renders a supported
+//! [`ShapeOverlayClip`] (rect/circle/ellipse/triangle/line/star) as a
+//! single self-closing SVG element string in canvas pixels for a
+//! caller-supplied canvas size; unsupported kinds return `None`
+//! (see its docs).
+//!
 //! ```ignore
 //! // Next to the text overlay call in `app.rs`, over the same
 //! // resolved picture rect:
@@ -1939,6 +1945,268 @@ pub fn render_shape_overlay(
                 clipped.line_segment([start, end], stroke);
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SVG export (T1818): shape_to_svg_element
+// ---------------------------------------------------------------------------
+
+/// Format `value` for an SVG attribute: two decimal places
+/// (`{:.2}`), trailing zeros and a trailing decimal point trimmed
+/// (`"200.00"` -> `"200"`, `"0.50"` -> `"0.5"`), with `"-0"` (from a
+/// small negative value rounding to zero at 2dp) normalised to
+/// `"0"`. There is no pre-existing number formatter in this module
+/// to reuse, so this is the exporter's one formatting rule — every
+/// numeric attribute emitted by [`shape_to_svg_element`] goes
+/// through it. Callers are responsible for finiteness (every value
+/// reaching here is finite-checked by the exporter).
+fn svg_number(value: f64) -> String {
+    let formatted = format!("{value:.2}");
+    let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
+    if trimmed.is_empty() || trimmed == "-0" {
+        "0".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Style attributes shared by every exported element, in a fixed
+/// order and each with a leading space: `fill` (only when
+/// `include_fill`), `stroke`, `stroke-width`, then `fill-opacity`
+/// (fill kinds only) and `stroke-opacity` — the opacity attributes
+/// only when the corresponding sanitized alpha (`sanitize_alpha`:
+/// clamped `0..=1`, non-finite -> `1`) is `< 1.0`, so fully opaque
+/// clips export without them. Colours are the clip's
+/// `fill_rgba`/`stroke_rgba` RGB channels quantised to `#rrggbb`
+/// by [`rgba_to_hex_color`] (alpha travels in the opacity
+/// attributes, as in the persistence bridge); the width is
+/// `sanitize_stroke_width_px(clip.stroke_width_px)` (finite
+/// positive verbatim, else [`DEFAULT_STROKE_WIDTH`]). A `line` is
+/// stroke-only (see [`shape_to_svg_element`]), so it passes
+/// `include_fill = false` and gets no `fill`/`fill-opacity`.
+fn svg_style_attrs(clip: &ShapeOverlayClip, include_fill: bool) -> String {
+    let mut attrs = String::new();
+    if include_fill {
+        attrs.push_str(&format!(
+            " fill=\"{}\"",
+            rgba_to_hex_color(clip.fill_rgba)
+        ));
+    }
+    attrs.push_str(&format!(
+        " stroke=\"{}\"",
+        rgba_to_hex_color(clip.stroke_rgba)
+    ));
+    attrs.push_str(&format!(
+        " stroke-width=\"{}\"",
+        svg_number(f64::from(sanitize_stroke_width_px(
+            clip.stroke_width_px
+        )))
+    ));
+    if include_fill {
+        let fill_alpha = sanitize_alpha(clip.fill_rgba[3]);
+        if fill_alpha < 1.0 {
+            attrs.push_str(&format!(" fill-opacity=\"{}\"", svg_number(fill_alpha)));
+        }
+    }
+    let stroke_alpha = sanitize_alpha(clip.stroke_rgba[3]);
+    if stroke_alpha < 1.0 {
+        attrs.push_str(&format!(
+            " stroke-opacity=\"{}\"",
+            svg_number(stroke_alpha)
+        ));
+    }
+    attrs
+}
+
+/// Render `clip` as one self-closed SVG element string in canvas
+/// pixels, for a canvas of `canvas_w` x `canvas_h` (the caller
+/// embeds the result in an `<svg>` with that viewport; no `xmlns`
+/// or `id` is emitted). Pure.
+///
+/// Placement: `clip.rect_frac` is `[x, y, w, h]` in picture
+/// fractions, mapped to the pixel box `X = x * canvas_w`,
+/// `Y = y * canvas_h`, `W = w * canvas_w`, `H = h * canvas_h`
+/// (exactly that mapping, with no clamping to the canvas — unlike
+/// [`shape_rect`], which clamps into a picture rect at paint time;
+/// here an off-canvas part of the box stays off-canvas and the SVG
+/// viewport clips it).
+///
+/// Returns `None` when:
+/// - either canvas dimension is non-finite or `<= 0`;
+/// - any `rect_frac` component is non-finite, or its width/height
+///   is `<= 0` (the degenerate cases [`shape_rect`] vanishes);
+/// - the pixel box (or its right/bottom/centre) overflows to a
+///   non-finite value for huge-but-finite canvas dimensions; or
+/// - the kind is unsupported (below).
+///
+/// Kinds (geometry mirrors [`render_shape_overlay`]'s preview
+/// shapes, style per [`svg_style_attrs`]):
+/// - `Rect` -> `<rect x y width height .../>` over the pixel box.
+/// - `Ellipse` -> `<ellipse cx cy rx ry .../>` with centre
+///   `(X + W/2, Y + H/2)` and radii `(W/2, H/2)`. `Circle` uses the
+///   same element with `rx == ry == min(W, H)/2` (the preview's
+///   inscribed-circle radius), so a circle stays round in a
+///   non-square box instead of stretching into an ellipse.
+/// - `Triangle` -> `<polygon points="..."/>` with the preview's
+///   three vertices: top-centre `(cx, Y)`, bottom-right
+///   `(X + W, Y + H)`, bottom-left `(X, Y + H)`.
+/// - `Line` -> `<line x1 y1 x2 y2 .../>`, the preview's horizontal
+///   midline `(X, cy)` to `(X + W, cy)`, stroke-only: the clip's
+///   fill colour/alpha are ignored (a line has no interior to
+///   fill) and no `fill` attribute is emitted.
+/// - `Star` -> `<polygon points="..."/>` with the 5-point star of
+///   [`star_points`] at rotation 0, computed in `f64` directly in
+///   the pixel box: centre `(cx, cy)`, outer radius
+///   `min(W, H)/2`, inner radius `outer/2`, and point `i`
+///   (`0..10`) at angle `-PI/2 + i * PI/5` (so point 0 is straight
+///   up) with the outer radius on even `i` and the inner radius on
+///   odd `i`, at `(cx + cos(angle) * r_i, cy + sin(angle) * r_i)`
+///   — the same pure math as `star_points`, with the outer points
+///   on the inscribed circle, so every point lies within the box.
+///
+/// Unsupported kinds return `None` rather than a fabricated
+/// shape: `Polygon` and `Path` (the overlay carries no
+/// `points`/`path_data` — that geometry lives on
+/// `model::ShapeClip` and is dropped by
+/// [`model_to_overlay_clip`], see [`shape_overlay_from_svg_path`]'s
+/// documented lossiness — so neither the model's point list nor
+/// its path data can be reproduced faithfully here, and emitting
+/// the preview's default hexagon/diagonal would invent geometry),
+/// `Arrow` (no marker/arrowhead is emitted by this exporter), and
+/// the six `mesh-*` kinds (no 2D primitive exists for them; the
+/// preview's rect placeholder is not exported as if it were the
+/// 3D shape).
+///
+/// All numbers go through [`svg_number`] (`{:.2}`, trimmed).
+pub fn shape_to_svg_element(
+    clip: &ShapeOverlayClip,
+    canvas_w: f64,
+    canvas_h: f64,
+) -> Option<String> {
+    if !canvas_w.is_finite() || !canvas_h.is_finite() || canvas_w <= 0.0 || canvas_h <= 0.0 {
+        return None;
+    }
+    let [frac_x, frac_y, frac_w, frac_h] = clip.rect_frac;
+    if !frac_x.is_finite()
+        || !frac_y.is_finite()
+        || !frac_w.is_finite()
+        || !frac_h.is_finite()
+        || frac_w <= 0.0
+        || frac_h <= 0.0
+    {
+        return None;
+    }
+    let x = f64::from(frac_x) * canvas_w;
+    let y = f64::from(frac_y) * canvas_h;
+    let width = f64::from(frac_w) * canvas_w;
+    let height = f64::from(frac_h) * canvas_h;
+    let right = x + width;
+    let bottom = y + height;
+    let cx = x + width / 2.0;
+    let cy = y + height / 2.0;
+    if !x.is_finite()
+        || !y.is_finite()
+        || !width.is_finite()
+        || !height.is_finite()
+        || !right.is_finite()
+        || !bottom.is_finite()
+        || !cx.is_finite()
+        || !cy.is_finite()
+    {
+        return None;
+    }
+
+    match clip.kind {
+        ShapeKind::Rect => Some(format!(
+            "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\"{} />",
+            svg_number(x),
+            svg_number(y),
+            svg_number(width),
+            svg_number(height),
+            svg_style_attrs(clip, true),
+        )),
+        ShapeKind::Ellipse | ShapeKind::Circle => {
+            let (rx, ry) = if clip.kind == ShapeKind::Circle {
+                let radius = width.min(height) / 2.0;
+                (radius, radius)
+            } else {
+                (width / 2.0, height / 2.0)
+            };
+            Some(format!(
+                "<ellipse cx=\"{}\" cy=\"{}\" rx=\"{}\" ry=\"{}\"{} />",
+                svg_number(cx),
+                svg_number(cy),
+                svg_number(rx),
+                svg_number(ry),
+                svg_style_attrs(clip, true),
+            ))
+        }
+        ShapeKind::Line => Some(format!(
+            "<line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\"{} />",
+            svg_number(x),
+            svg_number(cy),
+            svg_number(right),
+            svg_number(cy),
+            svg_style_attrs(clip, false),
+        )),
+        ShapeKind::Triangle => {
+            let points = format!(
+                "{},{} {},{} {},{}",
+                svg_number(cx),
+                svg_number(y),
+                svg_number(right),
+                svg_number(bottom),
+                svg_number(x),
+                svg_number(bottom),
+            );
+            Some(format!(
+                "<polygon points=\"{}\"{} />",
+                points,
+                svg_style_attrs(clip, true),
+            ))
+        }
+        ShapeKind::Star => {
+            // Pure math (see the fn docs): centre of the box,
+            // outer radius half the smaller side, inner radius
+            // half of that, angles from straight up stepping PI/5.
+            let r_outer = width.min(height) / 2.0;
+            let r_inner = r_outer * 0.5;
+            let mut points = String::new();
+            for index in 0..10usize {
+                let radius = if index % 2 == 0 { r_outer } else { r_inner };
+                let angle =
+                    -std::f64::consts::FRAC_PI_2 + index as f64 * (std::f64::consts::PI / 5.0);
+                let point_x = cx + angle.cos() * radius;
+                let point_y = cy + angle.sin() * radius;
+                if index > 0 {
+                    points.push(' ');
+                }
+                points.push_str(&format!(
+                    "{},{}",
+                    svg_number(point_x),
+                    svg_number(point_y)
+                ));
+            }
+            Some(format!(
+                "<polygon points=\"{}\"{} />",
+                points,
+                svg_style_attrs(clip, true),
+            ))
+        }
+        // No path-data fidelity on the overlay (see the fn docs):
+        // `polygon`/`path` geometry lives on the model clip, the
+        // arrow's head is not emitted, and `mesh-*` kinds have no
+        // 2D primitive.
+        ShapeKind::Polygon
+        | ShapeKind::Path
+        | ShapeKind::Arrow
+        | ShapeKind::MeshCube
+        | ShapeKind::MeshSphere
+        | ShapeKind::MeshTorus
+        | ShapeKind::MeshCone
+        | ShapeKind::MeshCylinder
+        | ShapeKind::MeshIcosahedron => None,
     }
 }
 
@@ -4727,5 +4995,177 @@ mod tests {
         assert_eq!(clips[1].id, first_id);
         assert_eq!(clips[2].kind, ShapeKind::Star);
         assert_ne!(clips[1].id, clips[2].id, "each append mints a fresh id");
+    }
+
+    // --- SVG export (T1818) --------------------------------------------------
+
+    #[test]
+    fn shape_to_svg_rect_exact_string() {
+        // `overlay_clip`: fill #ff0000, stroke #0000ff, width 2.
+        // Box: x = 0.25*800, y = 0.25*400, w = 0.5*800, h = 0.5*400.
+        let clip = overlay_clip(ShapeKind::Rect, [0.25, 0.25, 0.5, 0.5]);
+        assert_eq!(
+            shape_to_svg_element(&clip, 800.0, 400.0),
+            Some(
+                "<rect x=\"200\" y=\"100\" width=\"400\" height=\"200\" \
+                 fill=\"#ff0000\" stroke=\"#0000ff\" stroke-width=\"2\" />"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn shape_to_svg_ellipse_center_and_radii_math() {
+        // Centre (200 + 400/2, 100 + 200/2), radii (400/2, 200/2).
+        let clip = overlay_clip(ShapeKind::Ellipse, [0.25, 0.25, 0.5, 0.5]);
+        assert_eq!(
+            shape_to_svg_element(&clip, 800.0, 400.0),
+            Some(
+                "<ellipse cx=\"400\" cy=\"200\" rx=\"200\" ry=\"100\" \
+                 fill=\"#ff0000\" stroke=\"#0000ff\" stroke-width=\"2\" />"
+                    .to_string()
+            )
+        );
+        // Circle: rx == ry == min(W, H)/2 over the same 800x200 box.
+        let circle = overlay_clip(ShapeKind::Circle, [0.0, 0.0, 1.0, 0.5]);
+        assert_eq!(
+            shape_to_svg_element(&circle, 800.0, 400.0),
+            Some(
+                "<ellipse cx=\"400\" cy=\"100\" rx=\"100\" ry=\"100\" \
+                 fill=\"#ff0000\" stroke=\"#0000ff\" stroke-width=\"2\" />"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn shape_to_svg_triangle_line_and_opacity() {
+        let triangle = overlay_clip(ShapeKind::Triangle, [0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(
+            shape_to_svg_element(&triangle, 100.0, 100.0),
+            Some(
+                "<polygon points=\"50,0 100,100 0,100\" \
+                 fill=\"#ff0000\" stroke=\"#0000ff\" stroke-width=\"2\" />"
+                    .to_string()
+            )
+        );
+        // Line: horizontal midline, stroke-only (no fill attribute).
+        let line = overlay_clip(ShapeKind::Line, [0.25, 0.25, 0.5, 0.5]);
+        assert_eq!(
+            shape_to_svg_element(&line, 800.0, 400.0),
+            Some(
+                "<line x1=\"200\" y1=\"200\" x2=\"600\" y2=\"200\" \
+                 stroke=\"#0000ff\" stroke-width=\"2\" />"
+                    .to_string()
+            )
+        );
+        // Alpha < 1 emits fill/stroke opacity; opaque (above) does not.
+        let mut translucent = overlay_clip(ShapeKind::Rect, [0.25, 0.25, 0.5, 0.5]);
+        translucent.fill_rgba = [1.0, 0.0, 0.0, 0.5];
+        translucent.stroke_rgba = [0.0, 0.0, 1.0, 0.25];
+        let svg = shape_to_svg_element(&translucent, 800.0, 400.0).expect("rect exports");
+        assert!(svg.contains("fill-opacity=\"0.5\""), "{svg}");
+        assert!(svg.contains("stroke-opacity=\"0.25\""), "{svg}");
+        let opaque = shape_to_svg_element(
+            &overlay_clip(ShapeKind::Rect, [0.25, 0.25, 0.5, 0.5]),
+            800.0,
+            400.0,
+        )
+        .expect("rect exports");
+        assert!(!opaque.contains("opacity"), "{opaque}");
+    }
+
+    #[test]
+    fn shape_to_svg_star_points_count_finite_within_box() {
+        // Box (100, 100, 800, 800) on a 1000x1000 canvas: centre
+        // (500, 500), outer radius 400, first point straight up.
+        let clip = overlay_clip(ShapeKind::Star, [0.1, 0.1, 0.8, 0.8]);
+        let svg = shape_to_svg_element(&clip, 1000.0, 1000.0).expect("star exports");
+        assert!(svg.starts_with("<polygon points=\""), "{svg}");
+        let points = svg
+            .split("points=\"")
+            .nth(1)
+            .expect("points attribute")
+            .split('"')
+            .next()
+            .expect("points value");
+        let tokens: Vec<&str> = points.split_whitespace().collect();
+        assert_eq!(tokens.len(), 10, "5-point star: {points}");
+        let mut parsed = Vec::new();
+        for token in &tokens {
+            let (x, y) = token.split_once(',').expect("x,y point");
+            let point = (x.parse::<f64>().expect("finite x"), y.parse::<f64>().expect("finite y"));
+            assert!(point.0.is_finite() && point.1.is_finite(), "{token}");
+            // Within the pixel box (0.01 slack for 2dp rounding).
+            assert!(
+                (100.0 - 0.01..=900.0 + 0.01).contains(&point.0),
+                "x in box: {token}"
+            );
+            assert!(
+                (100.0 - 0.01..=900.0 + 0.01).contains(&point.1),
+                "y in box: {token}"
+            );
+            parsed.push(point);
+        }
+        // First outer point straight up from the centre.
+        assert!((parsed[0].0 - 500.0).abs() < 0.01, "{:?}", parsed[0]);
+        assert!((parsed[0].1 - 100.0).abs() < 0.01, "{:?}", parsed[0]);
+    }
+
+    #[test]
+    fn shape_to_svg_unsupported_kinds_are_none() {
+        for kind in [
+            ShapeKind::Polygon,
+            ShapeKind::Path,
+            ShapeKind::Arrow,
+            ShapeKind::MeshCube,
+            ShapeKind::MeshSphere,
+            ShapeKind::MeshTorus,
+            ShapeKind::MeshCone,
+            ShapeKind::MeshCylinder,
+            ShapeKind::MeshIcosahedron,
+        ] {
+            let clip = overlay_clip(kind, [0.25, 0.25, 0.5, 0.5]);
+            assert_eq!(
+                shape_to_svg_element(&clip, 800.0, 400.0),
+                None,
+                "{kind:?} has no path-data-faithful SVG element"
+            );
+        }
+    }
+
+    #[test]
+    fn shape_to_svg_degenerate_canvas_and_rect_are_none() {
+        let clip = overlay_clip(ShapeKind::Rect, [0.25, 0.25, 0.5, 0.5]);
+        for (canvas_w, canvas_h) in [
+            (0.0, 400.0),
+            (800.0, 0.0),
+            (-800.0, 400.0),
+            (800.0, -400.0),
+            (f64::NAN, 400.0),
+            (800.0, f64::NAN),
+            (f64::INFINITY, 400.0),
+            (800.0, f64::INFINITY),
+        ] {
+            assert_eq!(
+                shape_to_svg_element(&clip, canvas_w, canvas_h),
+                None,
+                "canvas {canvas_w}x{canvas_h}"
+            );
+        }
+        for rect_frac in [
+            [f32::NAN, 0.0, 0.5, 0.5],
+            [0.0, f32::INFINITY, 0.5, 0.5],
+            [0.0, 0.0, 0.0, 0.5],
+            [0.0, 0.0, 0.5, -1.0],
+            [0.0, 0.0, f32::NAN, 0.5],
+        ] {
+            let degenerate = overlay_clip(ShapeKind::Rect, rect_frac);
+            assert_eq!(
+                shape_to_svg_element(&degenerate, 800.0, 400.0),
+                None,
+                "rect_frac {rect_frac:?}"
+            );
+        }
     }
 }

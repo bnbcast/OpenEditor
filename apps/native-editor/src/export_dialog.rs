@@ -96,6 +96,14 @@ const MAX_AUDIO_BITRATE_KBPS: u32 = 512;
 /// pixel measurement.
 const PATH_DISPLAY_MAX_CHARS: usize = 48;
 
+/// Maximum characters kept in `ExportDialogState::preset_status` when
+/// it carries a file error (see the `refresh_presets_from` /
+/// `apply_named_preset_from` / `save_current_preset_to` cores): longer
+/// errors are middle-ellipsized via [`ellipsize_middle`] to exactly
+/// this many characters, keeping both the wording prefix and the
+/// underlying parse/IO tail visible in the dialog's weak status label.
+const PRESET_STATUS_MAX_CHARS: usize = 160;
+
 // ---------------------------------------------------------------------------
 // Pure helpers (unit-tested below)
 // ---------------------------------------------------------------------------
@@ -245,6 +253,14 @@ pub fn ellipsize_middle(path: &str, max_len: usize) -> String {
     out.push('…');
     out.extend(path.chars().skip(char_count - tail_len));
     out
+}
+
+/// Bound a named-preset file error for [`ExportDialogState::preset_status`]
+/// to [`PRESET_STATUS_MAX_CHARS`] characters (middle-ellipsized when
+/// longer, unchanged when shorter -- the common case, so the exact
+/// error string from the `*_named_export_preset` helpers survives).
+fn truncate_preset_status(message: &str) -> String {
+    ellipsize_middle(message, PRESET_STATUS_MAX_CHARS)
 }
 
 /// Append `format`'s extension ([`ExportFormat::extension`]) when
@@ -913,9 +929,9 @@ where
 
 /// State for the export dialog window: the settings being edited, the
 /// dialog-only caption burn-in and loudness-normalize toggles, the
-/// dialog-only export-range fields and caller-supplied source
-/// dimensions, plus the progress/result of the last (or in-flight)
-/// export.
+/// dialog-only export-range fields, caller-supplied source
+/// dimensions and named-preset UI state, plus the progress/result of
+/// the last (or in-flight) export.
 ///
 /// Exactly these fields, by design: the caller owns the worker thread
 /// and relays its output back in with [`Self::note_progress`] /
@@ -1002,6 +1018,41 @@ pub struct ExportDialogState {
     /// all-zero, which the setter drops) hides both hints. App wiring
     /// is a follow-up: see [`Self::set_source_dimensions`].
     pub source_dimensions: Vec<(u32, u32)>,
+    /// Sorted names of the saved named export presets offered by the
+    /// dialog's preset picker (default empty; [`Self::new`] also
+    /// starts empty, and [`Self::reset`] *keeps* the list -- it is
+    /// external file state, refreshed via [`Self::refresh_presets`],
+    /// not a dialog edit to undo).
+    ///
+    /// Dialog-state only, by design (the toggles/range/source-dimension
+    /// precedent): this is *not* persisted by
+    /// [`Self::snapshot_settings_json`] (see [`settings_to_json_value`]),
+    /// so persisted settings/queue snapshots are unchanged and
+    /// [`Self::restore_settings_json`] leaves it untouched. The list is
+    /// populated only by an explicit [`Self::refresh_presets`] call
+    /// (the render path never hits the filesystem per frame); a failed
+    /// refresh clears it and reports the error in [`Self::preset_status`].
+    /// See [`list_named_export_presets`] for the file-side listing.
+    pub preset_names: Vec<String>,
+    /// Text typed into the preset picker's name field (default empty;
+    /// [`Self::new`] also starts empty, and [`Self::reset`] clears it
+    /// back to empty). This is the draft name handed to
+    /// [`Self::save_current_preset`] when the picker section's
+    /// "Save preset" button is clicked. Dialog-state only and not
+    /// persisted/restored (see [`Self::preset_names`]).
+    pub preset_name_draft: String,
+    /// Latest named-preset operation status shown as the picker
+    /// section's weak label (default `None`; [`Self::new`] also
+    /// starts `None`, and [`Self::reset`] clears it back to `None`).
+    ///
+    /// Set exactly by [`Self::apply_named_preset`]
+    /// (`"Loaded preset {name}"` / `"Preset not found: {name}"`),
+    /// [`Self::save_current_preset`] (`"Saved preset {name}"` /
+    /// `"Preset name must not be empty"`), and the `refresh_presets`
+    /// cores (cleared on success, the possibly truncated file error
+    /// on failure; see [`truncate_preset_status`]). Dialog-state only
+    /// and not persisted/restored (see [`Self::preset_names`]).
+    pub preset_status: Option<String>,
     /// `true` once Export has been clicked / [`Self::run`] started, until
     /// [`Self::reset`]. While `started && result.is_none()` an export is
     /// considered in flight (the Export button is disabled).
@@ -1023,6 +1074,9 @@ impl ExportDialogState {
             range_in_sec: None,
             range_out_sec: None,
             source_dimensions: Vec::new(),
+            preset_names: Vec::new(),
+            preset_name_draft: String::new(),
+            preset_status: None,
             started: false,
             progress: None,
             result: None,
@@ -1080,7 +1134,12 @@ impl ExportDialogState {
     /// likewise deliberately *not* included: it is caller-supplied
     /// dialog context (not an [`ExportSettings`] field, see the field
     /// doc), re-supplied via [`Self::set_source_dimensions`] on the
-    /// next open rather than restored from a snapshot.
+    /// next open rather than restored from a snapshot. The
+    /// named-preset UI fields (`preset_names` / `preset_name_draft` /
+    /// `preset_status`) are likewise deliberately *not* included:
+    /// they are picker state over the separate named-presets file
+    /// (see [`Self::preset_names`]), re-populated via
+    /// [`Self::refresh_presets`] on the next open.
     pub fn snapshot_settings_json(&self) -> Value {
         settings_to_json_value(&self.settings)
     }
@@ -1089,10 +1148,13 @@ impl ExportDialogState {
     /// [`Self::snapshot_settings_json`] (see [`settings_from_json_value`]
     /// for the accepted shape, defaults, and sanitization). Only
     /// `self.settings` is replaced: `burn_in_captions`, `loudnorm`,
-    /// `range_in_sec`/`range_out_sec`, `source_dimensions`, and
-    /// `started`/`progress`/`result` are left untouched (restoring
+    /// `range_in_sec`/`range_out_sec`, `source_dimensions`, the
+    /// named-preset fields (`preset_names`/`preset_name_draft`/
+    /// `preset_status`), and `started`/`progress`/`result` are left
+    /// untouched (restoring
     /// neither starts nor clears an export, nor toggles burn-in/loudnorm,
-    /// nor touches the export range or the source dimensions), and
+    /// nor touches the export range, the source dimensions, or the
+    /// named-preset fields), and
     /// on error this state is unchanged, since the value is fully
     /// parsed before anything is assigned.
     pub fn restore_settings_json(&mut self, value: &Value) -> Result<(), String> {
@@ -1101,13 +1163,157 @@ impl ExportDialogState {
         Ok(())
     }
 
+    /// Refresh [`Self::preset_names`] from the default named-presets
+    /// file ([`presets_file_path`]), via [`Self::refresh_presets_from`].
+    ///
+    /// App follow-up (not wired in this module): the app calls this
+    /// once when (re)opening the export dialog, exactly like the
+    /// `set_source_dimensions` pre-open call, e.g.
+    ///
+    /// ```text
+    /// // app.rs, open-export path (follow-up integrator):
+    /// export_dialog.refresh_presets();
+    /// export_dialog.window(ctx, &mut open, total_frames);
+    /// ```
+    ///
+    /// The render path deliberately never calls this itself (that
+    /// would hit the filesystem every frame); see
+    /// [`render_presets_section`].
+    pub fn refresh_presets(&mut self) {
+        self.refresh_presets_from(&presets_file_path());
+    }
+
+    /// Path-param core of [`Self::refresh_presets`] (the
+    /// `*_from`/`*_to` cores exist because [`presets_file_path`] is a
+    /// fixed per-user config location that tests must not touch;
+    /// this file has no `_with_path` method convention -- the
+    /// explicit-path free functions `save_named_export_preset` /
+    /// `load_named_export_preset` / `list_named_export_presets` are
+    /// the precedent).
+    ///
+    /// On `Ok(names)` from [`list_named_export_presets`] (a missing
+    /// file lists empty): `preset_names` is replaced with the sorted
+    /// names and `preset_status` is cleared to `None`, so a stale
+    /// earlier error cannot linger after the file becomes readable
+    /// again. On `Err`: `preset_names` is cleared to empty and
+    /// `preset_status` becomes the error truncated via
+    /// [`truncate_preset_status`] to [`PRESET_STATUS_MAX_CHARS`]
+    /// characters. `settings`, `preset_name_draft`, the dialog-only
+    /// toggles/range/source dimensions and the run state are never
+    /// touched.
+    pub fn refresh_presets_from(&mut self, path: &Path) {
+        match list_named_export_presets(path) {
+            Ok(names) => {
+                self.preset_names = names;
+                self.preset_status = None;
+            }
+            Err(err) => {
+                self.preset_names.clear();
+                self.preset_status = Some(truncate_preset_status(&err));
+            }
+        }
+    }
+
+    /// Apply the named preset `name` from the default named-presets
+    /// file ([`presets_file_path`]), via
+    /// [`Self::apply_named_preset_from`]. Returns `true` iff a preset
+    /// by that (trimmed) name was loaded into [`Self::settings`].
+    pub fn apply_named_preset(&mut self, name: &str) -> bool {
+        self.apply_named_preset_from(&presets_file_path(), name)
+    }
+
+    /// Path-param core of [`Self::apply_named_preset`], over
+    /// [`load_named_export_preset`] at `path` (see
+    /// [`Self::refresh_presets_from`] for why the cores take the path).
+    ///
+    /// `name` is trimmed (the stored key is trimmed, as in
+    /// [`save_named_export_preset`]) and that trimmed name is the one
+    /// interpolated into the status strings below. On `Ok(Some)`:
+    /// only `settings` is replaced and `preset_status` becomes
+    /// exactly `"Loaded preset {name}"`. On `Ok(None)` (missing file
+    /// or missing name -- a blank trimmed name lands here too):
+    /// `preset_status` becomes exactly `"Preset not found: {name}"`.
+    /// On `Err` (malformed file / bad entry): `preset_status` becomes
+    /// the error truncated via [`truncate_preset_status`]. Both
+    /// failure arms return `false` and leave `settings` untouched, as
+    /// do all arms leave `preset_names`/`preset_name_draft`, the
+    /// dialog-only toggles/range/source dimensions and the run state
+    /// untouched.
+    pub fn apply_named_preset_from(&mut self, path: &Path, name: &str) -> bool {
+        let name = name.trim();
+        match load_named_export_preset(path, name) {
+            Ok(Some(settings)) => {
+                self.settings = settings;
+                self.preset_status = Some(format!("Loaded preset {name}"));
+                true
+            }
+            Ok(None) => {
+                self.preset_status = Some(format!("Preset not found: {name}"));
+                false
+            }
+            Err(err) => {
+                self.preset_status = Some(truncate_preset_status(&err));
+                false
+            }
+        }
+    }
+
+    /// Save the current [`Self::settings`] under `name` in the default
+    /// named-presets file ([`presets_file_path`]), via
+    /// [`Self::save_current_preset_to`]. Returns `true` iff the preset
+    /// was written (and the picker list refreshed).
+    pub fn save_current_preset(&mut self, name: &str) -> bool {
+        self.save_current_preset_to(&presets_file_path(), name)
+    }
+
+    /// Path-param core of [`Self::save_current_preset`], over
+    /// [`save_named_export_preset`] at `path` (see
+    /// [`Self::refresh_presets_from`] for why the cores take the path).
+    ///
+    /// `name` is trimmed and the trimmed name is both the stored key
+    /// (handled inside [`save_named_export_preset`]) and the name
+    /// interpolated into the success status. A blank (empty or
+    /// whitespace-only) trimmed name returns `false` with
+    /// `preset_status` exactly `"Preset name must not be empty"`
+    /// (note: distinct from the free function's own blank-name error
+    /// string, which this core intercepts before any file access) and
+    /// writes nothing. On `Err` from the save (e.g. a malformed
+    /// existing presets file, which is never clobbered):
+    /// `preset_status` becomes the error truncated via
+    /// [`truncate_preset_status`], `preset_names` is left untouched,
+    /// and the result is `false`. On `Ok`: [`Self::refresh_presets_from`]
+    /// repopulates `preset_names` from the just-written file, then
+    /// `preset_status` becomes exactly `"Saved preset {name}"` (set
+    /// after the refresh, whose success arm would otherwise clear
+    /// it) and the result is `true`. `settings` and
+    /// `preset_name_draft` are never modified (clearing the draft
+    /// after a save is the caller's/render's choice, not done here).
+    pub fn save_current_preset_to(&mut self, path: &Path, name: &str) -> bool {
+        let name = name.trim();
+        if name.is_empty() {
+            self.preset_status = Some("Preset name must not be empty".to_string());
+            return false;
+        }
+        match save_named_export_preset(path, name, self) {
+            Ok(()) => {
+                self.refresh_presets_from(path);
+                self.preset_status = Some(format!("Saved preset {name}"));
+                true
+            }
+            Err(err) => {
+                self.preset_status = Some(truncate_preset_status(&err));
+                false
+            }
+        }
+    }
+
     /// Persist `queue` to [`default_queue_snapshot_path`] via
     /// [`save_queue_snapshot`], for callers using the seam default.
     ///
     /// There is deliberately no stored `queue_path` field to consult:
     /// [`ExportDialogState`] is exactly the settings, dialog-only
-    /// burn-in/loudnorm toggles, range fields and source dimensions,
-    /// and run-state fields documented above, the
+    /// burn-in/loudnorm toggles, range fields, source dimensions and
+    /// named-preset fields, and run-state fields documented above, the
     /// caller owns the queue, and the snapshot
     /// location should be the caller's explicit choice. Callers with a
     /// settings-driven path should call
@@ -1132,13 +1338,18 @@ impl ExportDialogState {
     }
 
     /// Clear `started`/`progress`/`result`, the dialog-only
-    /// `burn_in_captions`/`loudnorm` toggles, and the dialog-only
+    /// `burn_in_captions`/`loudnorm` toggles, the dialog-only
     /// range fields (`range_in_sec`/`range_out_sec` back to `None`),
-    /// back to a pristine dialog. Settings are kept (the toggles and
-    /// range are not settings, so they are not kept), as are the
-    /// caller-supplied `source_dimensions` (external context the
-    /// caller re-supplies via [`Self::set_source_dimensions`], not a
-    /// dialog edit to undo).
+    /// and the named-preset draft/status (`preset_name_draft` back to
+    /// empty, `preset_status` back to `None`), back to a pristine
+    /// dialog. Settings are kept (the toggles and range are not
+    /// settings, so they are not kept), as are the caller-supplied
+    /// `source_dimensions` (external context the caller re-supplies
+    /// via [`Self::set_source_dimensions`], not a dialog edit to
+    /// undo) and the `preset_names` list (external named-presets-file
+    /// state the caller re-populates via [`Self::refresh_presets`],
+    /// likewise not a dialog edit to undo -- only the in-progress
+    /// draft name and the last operation's status are dialog edits).
     pub fn reset(&mut self) {
         self.started = false;
         self.progress = None;
@@ -1147,6 +1358,8 @@ impl ExportDialogState {
         self.loudnorm = false;
         self.range_in_sec = None;
         self.range_out_sec = None;
+        self.preset_name_draft.clear();
+        self.preset_status = None;
     }
 
     /// Effective export range `(start_sec, end_sec)` for a timeline of
@@ -1385,6 +1598,20 @@ impl ExportDialogState {
     /// field is focused also requests an export, subject to the same
     /// validation / in-flight gating as the Export button.
     pub fn ui(&mut self, ui: &mut Ui, total_frames: u64) -> bool {
+        // Named-presets picker (T1820 wiring of the T1793 file
+        // helpers): the first row of the settings header, above the
+        // format selector. Distinct from the resolution-preset row
+        // further below (which only sets width/height from the
+        // engine table): this combo-box applies a whole saved
+        // settings snapshot by name, and the draft field + button
+        // save the current settings under a new name. It never
+        // touches the filesystem on a no-click render (the caller
+        // refreshes `preset_names` via `refresh_presets` on open;
+        // apply/save only fire on an actual selection/click), so a
+        // headless pass leaves the preset state unchanged exactly
+        // like every other row below.
+        render_presets_section(ui, self);
+
         // Format selector (T972 follow-up): selectable MP4/MKV labels
         // editing `settings.format` in place (MP4 stays the default via
         // `ExportSettings::default`). Labels rather than a ComboBox: no
@@ -1729,6 +1956,68 @@ impl ExportDialogState {
             self.result = None;
         }
         export_clicked
+    }
+}
+
+/// Named-presets picker row (T1820): a `"Preset"` combo-box over
+/// `state.preset_names`, a name draft field with a `"Save preset"`
+/// button, and the weak status label for `state.preset_status` when
+/// set. Free function in the crate's `render_*_section(ui, state)`
+/// convention (cf. `render_color_panel`); [`ExportDialogState::ui`]
+/// calls it at the top of the dialog, and other hosts may embed it
+/// directly.
+///
+/// Behavior: choosing a combo entry applies that preset immediately
+/// via [`ExportDialogState::apply_named_preset`] (default file,
+/// [`presets_file_path`]) -- the combo is a transient action menu
+/// with a fixed `"Select preset"` prompt, since the state carries no
+/// persistent selection field -- and clicking `"Save preset"` saves
+/// the current settings under `state.preset_name_draft` via
+/// [`ExportDialogState::save_current_preset`]; both report through
+/// `preset_status`, rendered below the row as a small weak label.
+/// This function never refreshes the list itself (no per-frame
+/// filesystem access): the caller populates `preset_names` with
+/// [`ExportDialogState::refresh_presets`] on open (see that method's
+/// doc for the app-side snippet), and a no-click/headless render
+/// mutates nothing -- the chosen/saved actions are captured in
+/// locals during the row and only applied afterwards, exactly like
+/// the format/toggle locals in [`ExportDialogState::ui`].
+pub fn render_presets_section(ui: &mut Ui, state: &mut ExportDialogState) {
+    // Snapshot the names for the combo closure (the list is small;
+    // this also keeps the closure's borrow off `state` while the
+    // draft field below mutates it).
+    let preset_options = state.preset_names.clone();
+    let mut chosen_preset: Option<String> = None;
+    let mut save_clicked = false;
+    ui.horizontal(|ui| {
+        egui::ComboBox::from_label("Preset")
+            .selected_text("Select preset")
+            .show_ui(ui, |ui| {
+                for name in &preset_options {
+                    if ui.selectable_label(false, name.as_str()).clicked() {
+                        chosen_preset = Some(name.clone());
+                    }
+                }
+            });
+        ui.add(
+            TextEdit::singleline(&mut state.preset_name_draft).hint_text("Preset name"),
+        );
+        if ui.button("Save preset").clicked() {
+            save_clicked = true;
+        }
+    });
+    if let Some(name) = chosen_preset {
+        state.apply_named_preset(&name);
+    }
+    if save_clicked {
+        // Clone the draft first: `save_current_preset` mutably
+        // borrows the whole state, so it cannot take a reference to
+        // the draft field as its argument in the same call.
+        let draft = state.preset_name_draft.clone();
+        state.save_current_preset(&draft);
+    }
+    if let Some(status) = &state.preset_status {
+        ui.label(egui::RichText::new(status.as_str()).small().weak());
     }
 }
 
@@ -3505,5 +3794,245 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn named_preset_dialog_save_apply_refresh_from_temp_path() {
+        // All flows go through the path-param cores: the no-arg
+        // wrappers would touch the real per-user config file
+        // (`presets_file_path`), which tests must never do.
+        let dir = queue_snapshot_temp_dir("named-presets-dialog-state");
+        let path = dir.join("nested").join("presets.json");
+
+        let mut settings = ExportSettings::new("web.mp4");
+        settings.width = 1280;
+        settings.height = 720;
+        settings.fps = 29.97;
+        settings.video_bitrate_kbps = 8000;
+        settings.audio_bitrate_kbps = 0;
+        let mut state = ExportDialogState::new(settings.clone());
+        assert!(state.preset_names.is_empty(), "new() starts with no names");
+        assert!(state.preset_name_draft.is_empty(), "new() starts empty draft");
+        assert_eq!(state.preset_status, None, "new() starts with no status");
+
+        // Save (name trimmed, as the file helper also trims): status
+        // is the exact Saved string, the list is refreshed, and the
+        // file round-trips the settings.
+        assert!(state.save_current_preset_to(&path, "  web  "));
+        assert_eq!(
+            state.preset_status.as_deref(),
+            Some("Saved preset web"),
+            "save success status uses the trimmed name"
+        );
+        assert_eq!(state.preset_names, vec!["web".to_string()]);
+        assert_eq!(
+            load_named_export_preset(&path, "web").expect("saved preset loads"),
+            Some(settings.clone())
+        );
+
+        // A second save (changed settings) refreshes to the sorted
+        // list from the file.
+        state.settings.width = 640;
+        state.settings.height = 360;
+        assert!(state.save_current_preset_to(&path, "archive"));
+        assert_eq!(
+            state.preset_status.as_deref(),
+            Some("Saved preset archive")
+        );
+        assert_eq!(
+            state.preset_names,
+            vec!["archive".to_string(), "web".to_string()],
+            "the post-save refresh lists both presets sorted"
+        );
+
+        // Apply replaces only the settings (exact Loaded status) and
+        // leaves the draft/names alone.
+        state.preset_name_draft = "keep me".to_string();
+        assert!(state.apply_named_preset_from(&path, "web"));
+        assert_eq!(state.settings, settings, "apply must restore the saved settings");
+        assert_eq!(
+            state.preset_status.as_deref(),
+            Some("Loaded preset web")
+        );
+        assert_eq!(state.preset_name_draft, "keep me");
+        assert_eq!(
+            state.preset_names,
+            vec!["archive".to_string(), "web".to_string()]
+        );
+
+        // Missing name: exact not-found status, settings untouched.
+        let before = state.settings.clone();
+        assert!(!state.apply_named_preset_from(&path, "nope"));
+        assert_eq!(
+            state.preset_status.as_deref(),
+            Some("Preset not found: nope")
+        );
+        assert_eq!(state.settings, before);
+
+        // Blank save names: exact empty-name status, nothing written.
+        for blank in ["", "   ", "\t\n"] {
+            assert!(!state.save_current_preset_to(&path, blank), "{blank:?}");
+            assert_eq!(
+                state.preset_status.as_deref(),
+                Some("Preset name must not be empty"),
+                "{blank:?}",
+            );
+        }
+        assert_eq!(
+            list_named_export_presets(&path).expect("list after blank saves"),
+            vec!["archive".to_string(), "web".to_string()],
+            "blank saves must not add entries"
+        );
+
+        // Refresh over a missing file is Ok(empty): names cleared and
+        // the stale status cleared too.
+        state.refresh_presets_from(&dir.join("missing.json"));
+        assert!(state.preset_names.is_empty());
+        assert_eq!(state.preset_status, None);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn named_preset_dialog_refresh_and_ops_report_malformed_file_truncated() {
+        let dir = queue_snapshot_temp_dir("named-presets-dialog-malformed");
+        // A deliberately long path so the file errors (which embed
+        // the path) exceed PRESET_STATUS_MAX_CHARS and the truncation
+        // arm is exercised, not just the verbatim arm.
+        let long_dir = dir.join("a".repeat(70)).join("b".repeat(70));
+        std::fs::create_dir_all(&long_dir).unwrap();
+        let path = long_dir.join("presets.json");
+        std::fs::write(&path, "{ not json").unwrap();
+
+        let mut state = ExportDialogState::new(ExportSettings::new("keep.mp4"));
+        let settings_before = state.settings.clone();
+        state.preset_names = vec!["web".to_string()];
+
+        // Refresh Err: names cleared, status is the truncated error
+        // (head wording kept, middle-ellipsized to the budget).
+        state.refresh_presets_from(&path);
+        assert!(state.preset_names.is_empty(), "failed refresh clears names");
+        let status = state.preset_status.clone().expect("failed refresh sets status");
+        assert!(
+            status.chars().count() <= PRESET_STATUS_MAX_CHARS,
+            "status must be truncated to the budget: {status:?}"
+        );
+        assert!(status.contains('…'), "long error must be ellipsized: {status:?}");
+        assert!(
+            status.starts_with("invalid named export presets in "),
+            "truncation keeps the error head: {status:?}"
+        );
+        assert_eq!(state.settings, settings_before);
+
+        // Apply over the malformed file: false, truncated status,
+        // settings untouched.
+        assert!(!state.apply_named_preset_from(&path, "web"));
+        assert_eq!(state.settings, settings_before);
+        let status = state.preset_status.clone().expect("failed apply sets status");
+        assert!(
+            status.starts_with("invalid named export presets in "),
+            "apply reports the file error: {status:?}"
+        );
+
+        // Save over the malformed file: false, truncated status, and
+        // the (unrefreshed) name list is left untouched.
+        state.preset_names = vec!["keep".to_string()];
+        assert!(!state.save_current_preset_to(&path, "web"));
+        assert_eq!(state.preset_names, vec!["keep".to_string()]);
+        let status = state.preset_status.clone().expect("failed save sets status");
+        assert!(
+            status.starts_with("invalid named export presets in "),
+            "save reports the file error: {status:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "{ not json",
+            "failed save leaves the corrupt file in place"
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn named_preset_dialog_fields_default_reset_and_snapshot_exclusion() {
+        // Default and `new` both start with empty/None preset fields.
+        for state in [
+            ExportDialogState::default(),
+            ExportDialogState::new(ExportSettings::new("x.mp4")),
+        ] {
+            assert!(state.preset_names.is_empty());
+            assert!(state.preset_name_draft.is_empty());
+            assert_eq!(state.preset_status, None);
+        }
+
+        let mut state = ExportDialogState::default();
+        state.preset_names = vec!["web".to_string()];
+        state.preset_name_draft = "draft".to_string();
+        state.preset_status = Some("Saved preset web".to_string());
+
+        // The preset fields are dialog UI state over the separate
+        // named-presets file: a settings snapshot holds exactly the
+        // seven settings fields and none of them.
+        let snapshot = state.snapshot_settings_json();
+        let object = snapshot.as_object().expect("snapshot is an object");
+        assert_eq!(object.len(), 7);
+        for field in ["preset_names", "preset_name_draft", "preset_status"] {
+            assert!(!object.contains_key(field), "{field} leaked");
+        }
+
+        // Restoring settings leaves the preset fields untouched.
+        state
+            .restore_settings_json(&settings_to_json_value(&ExportSettings::new("other.mp4")))
+            .expect("snapshot must restore");
+        assert_eq!(state.settings.output_path, PathBuf::from("other.mp4"));
+        assert_eq!(state.preset_names, vec!["web".to_string()]);
+        assert_eq!(state.preset_name_draft, "draft");
+        assert_eq!(
+            state.preset_status.as_deref(),
+            Some("Saved preset web")
+        );
+
+        // Reset clears draft + status but keeps the name list (and,
+        // as always, the settings).
+        let settings_before_reset = state.settings.clone();
+        state.reset();
+        assert!(state.preset_name_draft.is_empty());
+        assert_eq!(state.preset_status, None);
+        assert_eq!(
+            state.preset_names,
+            vec!["web".to_string()],
+            "reset keeps preset_names (external file state)"
+        );
+        assert_eq!(state.settings, settings_before_reset);
+    }
+
+    #[test]
+    fn named_presets_section_and_dialog_ui_headless_render_leaves_state_unchanged() {
+        // Combo + draft + button + status rendering, and the full
+        // dialog `ui()` with the section wired in at the top: a
+        // no-click headless pass selects/saves nothing, so the
+        // preset fields (and everything else) are untouched.
+        let ctx = Context::default();
+        let mut state = ExportDialogState::default();
+        state.preset_names = vec!["archive".to_string(), "web".to_string()];
+        state.preset_name_draft = "my-draft".to_string();
+        state.preset_status = Some("Saved preset web".to_string());
+        let before = state.clone();
+
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_presets_section(ui, &mut state);
+            });
+        });
+        assert_eq!(state, before, "section render must not mutate on no-click");
+
+        let mut clicked = false;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                clicked = state.ui(ui, 90);
+            });
+        });
+        assert!(!clicked, "no click in a headless pass");
+        assert_eq!(state, before, "dialog render must not mutate on no-click");
     }
 }

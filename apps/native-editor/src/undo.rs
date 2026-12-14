@@ -610,7 +610,7 @@ impl CommandStack {
     /// //   stack.restore_version(&versions[i], &mirror);
     /// //   timeline_clips = mirror.borrow().clone();
     /// ```
-    pub fn restore_version<C: Clone>(
+    pub fn restore_version<C: Clone + 'static>(
         &mut self,
         version: &HistoryVersion<C>,
         clips: &SharedClips<C>,

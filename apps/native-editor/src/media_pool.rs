@@ -2040,6 +2040,43 @@ pub fn grid_columns(view_width: f32, mode: MediaPoolViewMode) -> usize {
     ((view_width / cell).floor() as usize).max(1)
 }
 
+/// Panel bin filter for [`MediaPool::show_panel`] (T1816, wiring the
+/// T1664 bins backend into the panel): which items the panel shows --
+/// every visible item, only the items of one bin, or only the
+/// unassigned (root) items. One enum rather than two overlapping
+/// states (`Option<String>` plus a separate show-unassigned flag):
+/// the three cases are mutually exclusive by construction.
+///
+/// Plain runtime UI state like the rest of the panel state: the pool
+/// itself is not serializable (it owns an mpsc receiver; see
+/// [`MediaPool`]), so this enum deliberately carries no serde derive
+/// and nothing persists it to project JSON. [`Self::default`] is
+/// [`Self::All`], preserving the pre-existing panel behavior (every
+/// [`MediaPool::visible_items`] entry is shown). [`Self::Bin`] carries
+/// a bin *id* (as returned by [`MediaPool::create_bin`]), never a
+/// display name, so renames do not disturb the filter.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub enum MediaPoolBinFilter {
+    /// Show every visible item ("All media").
+    #[default]
+    All,
+    /// Show only the items assigned to the bin with this id.
+    Bin(String),
+    /// Show only unassigned items (the root / "no bin" view).
+    Unassigned,
+}
+
+impl MediaPoolBinFilter {
+    /// The bin id this filter restricts to, or `None` for
+    /// [`Self::All`] / [`Self::Unassigned`]. Pure.
+    pub fn bin_id(&self) -> Option<&str> {
+        match self {
+            Self::Bin(id) => Some(id.as_str()),
+            Self::All | Self::Unassigned => None,
+        }
+    }
+}
+
 /// The media pool: imported items plus duration-probe plumbing.
 ///
 /// Holds an mpsc receiver fed by per-item probe threads; call
@@ -2120,6 +2157,29 @@ pub struct MediaPool {
     /// field breaks no construction. [`Self::clear`] leaves it
     /// untouched, like `sort`/`filter_query`.
     pub view_mode: MediaPoolViewMode,
+    /// Panel bin filter (T1816): the [`MediaPoolBinFilter`] the
+    /// panel's bin selector writes and [`Self::visible_items_for_filter`]
+    /// applies on top of search/sort. Defaults to
+    /// [`MediaPoolBinFilter::All`] via `Default`, like `view_mode`
+    /// above. Pub for the same reason (panel state is read/written
+    /// directly by callers by field; see also
+    /// [`Self::media_bin_filter`] / [`Self::set_bin_filter`]): pools
+    /// are built via [`Self::new`] / `Default` (no exhaustive
+    /// `MediaPool { .. }` literal exists in this file or the crate --
+    /// re-verified for T1816), so adding the field breaks no
+    /// construction. [`Self::clear`] resets a `Bin(..)` filter to
+    /// `All` (the bins it named are gone; see that method) and
+    /// leaves `All`/`Unassigned` untouched; [`Self::remove_bin`]
+    /// resets it to `All` when the filtered bin is deleted.
+    pub bin_filter: MediaPoolBinFilter,
+    /// Draft text for the panel's "New bin" box (T1816): the text
+    /// edit in the bins row bound to this field, consumed by
+    /// [`Self::create_bin_from_new_bin_name`] on "New bin" click
+    /// (which clears it only after a successful creation). Defaults
+    /// to empty via `Default`; pub like `view_mode`/`bin_filter`
+    /// above (same no-literal construction argument).
+    /// [`Self::clear`] leaves it untouched, like `filter_query`.
+    pub new_bin_name: String,
 }
 
 /// Sort order for [`MediaPool::sorted_items`].
@@ -2431,6 +2491,26 @@ impl MediaPool {
         self.view_mode = mode;
     }
 
+    /// Current panel bin filter (T1816; see [`MediaPoolBinFilter`]).
+    /// [`MediaPoolBinFilter::All`] on a fresh pool. The field itself
+    /// is also directly accessible as `pool.bin_filter`.
+    pub fn media_bin_filter(&self) -> &MediaPoolBinFilter {
+        &self.bin_filter
+    }
+
+    /// Set the panel bin filter applied by
+    /// [`Self::visible_items_for_filter`] (the panel's bin selector
+    /// writes the same field). Only changes which visible items the
+    /// panel shows; items, bins, assignments, sort, and search state
+    /// are untouched. A `Bin(id)` naming an unknown/deleted bin
+    /// shows nothing until the filter changes (see
+    /// [`Self::visible_items_for_filter`]); prefer
+    /// [`Self::remove_bin`] over [`Self::delete_bin`] from panel code
+    /// so an active filter is reset instead of left dangling.
+    pub fn set_bin_filter(&mut self, filter: MediaPoolBinFilter) {
+        self.bin_filter = filter;
+    }
+
     /// Borrowed view of the pooled items the panel should show
     /// (T1360): the pool's items filtered by the `filter_query`
     /// state (see [`filter_media_items`]) and ordered by the `sort`
@@ -2518,6 +2598,21 @@ impl MediaPool {
         }
     }
 
+    /// Create a bin from the panel's draft name
+    /// ([`Self::new_bin_name`], T1816): the "New bin" button's
+    /// action. On success ([`Self::create_bin`] returned an id, so
+    /// `new_bin_name` was non-blank and not a duplicate) the draft
+    /// is cleared and the new bin's id returned; on rejection the
+    /// draft is kept verbatim (so the user can fix it) and `None`
+    /// is returned. The bin is *not* made the active
+    /// [`Self::bin_filter`]: creation leaves the current filter
+    /// exactly as it was.
+    pub fn create_bin_from_new_bin_name(&mut self) -> Option<String> {
+        let id = self.create_bin(&self.new_bin_name.clone())?;
+        self.new_bin_name.clear();
+        Some(id)
+    }
+
     /// Rename bin `id` to `name` (trimmed before storing). Returns
     /// `false` -- changing nothing -- for an unknown `id`, an
     /// empty-after-trim name, or a name duplicating *another* bin's
@@ -2554,6 +2649,25 @@ impl MediaPool {
         };
         self.bins.remove(position);
         self.item_bin.retain(|_, bin| bin != id);
+        true
+    }
+
+    /// Delete bin `id` for panel use (T1816): [`Self::delete_bin`]
+    /// plus the filter reset the panel's per-bin "×" button needs --
+    /// when the deleted bin was the active [`Self::bin_filter`]
+    /// (`Bin(id)`), the filter resets to [`MediaPoolBinFilter::All`]
+    /// instead of naming a bin that no longer exists (which would
+    /// show an empty panel until the user re-selects "All media").
+    /// A filter naming a different bin, `All`, or `Unassigned` is
+    /// untouched. Returns whether the bin existed (an unknown `id`
+    /// changes nothing, filter included).
+    pub fn remove_bin(&mut self, id: &str) -> bool {
+        if !self.delete_bin(id) {
+            return false;
+        }
+        if self.bin_filter.bin_id() == Some(id) {
+            self.bin_filter = MediaPoolBinFilter::All;
+        }
         true
     }
 
@@ -2652,6 +2766,26 @@ impl MediaPool {
                     .filter(|item| self.item_bin.get(&item.id) == Some(&bin_id))
                     .collect()
             }
+        }
+    }
+
+    /// [`Self::visible_items`] restricted by the panel's current
+    /// [`Self::bin_filter`] (T1816): the item source
+    /// [`Self::show_panel`] renders. The mapping is exactly
+    /// [`MediaPoolBinFilter::All`] -> [`Self::visible_items`],
+    /// `Bin(id)` -> `visible_items_in_bin(Some(id))`, and
+    /// `Unassigned` -> `visible_items_in_bin(None)` (the
+    /// unassigned/root view), so search/sort compose identically
+    /// in every case (see [`Self::visible_items_in_bin`]). A
+    /// `Bin(id)` naming no existing bin (e.g. left behind by a
+    /// direct [`Self::delete_bin`] call) yields an empty vec, like
+    /// the backend's unknown-bin rule; panel deletion goes through
+    /// [`Self::remove_bin`], which resets such a filter to `All`.
+    pub fn visible_items_for_filter(&self) -> Vec<&MediaItem> {
+        match &self.bin_filter {
+            MediaPoolBinFilter::All => self.visible_items(),
+            MediaPoolBinFilter::Bin(id) => self.visible_items_in_bin(Some(id.as_str())),
+            MediaPoolBinFilter::Unassigned => self.visible_items_in_bin(None),
         }
     }
 
@@ -2803,7 +2937,11 @@ impl MediaPool {
     /// on arrival; a re-added same-path item starts unassigned). The
     /// bin-id counter is *not* reset, so a post-clear bin never
     /// reuses a pre-clear bin's id within this pool. Sort/filter/view-mode
-    /// panel state is untouched, as before. Also advances the work
+    /// panel state is untouched, as before, with one bin-filter
+    /// exception (T1816): a `Bin(..)` [`Self::bin_filter`] resets to
+    /// [`MediaPoolBinFilter::All`] because the bin it named no
+    /// longer exists (`All`/`Unassigned` and the `new_bin_name`
+    /// draft are untouched). Also advances the work
     /// generation ([`next_generation`], like
     /// [`Self::advance_generation`]): contents replaced after a clear
     /// -- the usual welcome/media-switch path -- must not inherit a
@@ -2816,6 +2954,9 @@ impl MediaPool {
         self.probe_done.clear();
         self.bins.clear();
         self.item_bin.clear();
+        if matches!(self.bin_filter, MediaPoolBinFilter::Bin(_)) {
+            self.bin_filter = MediaPoolBinFilter::All;
+        }
         self.work_generation = next_generation(self.work_generation);
     }
 
@@ -2998,16 +3139,26 @@ impl MediaPool {
     /// (backed by the injected `pick_files` dialog closure), a search
     /// box, a sort selector, and a view-mode toggle (List / Grid /
     /// Large grid; T1768) bound to the pool's `filter_query` /
-    /// `sort` / `view_mode` state (T1360), then one row (list mode) or
+    /// `sort` / `view_mode` state (T1360), a bin filter selector
+    /// ("All media" / each bin / "Unassigned") and bins row (new-bin
+    /// name box + "New bin", per-bin selectable name and "×" delete)
+    /// bound to `bin_filter` / `new_bin_name` (T1816; bin rename has
+    /// no panel UI in this minimal wiring -- [`Self::rename_bin`]
+    /// remains the backend entry point), then one row (list mode) or
     /// grid cell (grid modes) per *visible* item (see
-    /// [`Self::visible_items`]: filtered by the query, ordered by the
-    /// sort, legacy [`PoolSort::Name`] order at the defaults) -- in
-    /// either layout: kind, name, "Proxy" badge when a proxy is
-    /// present, duration/probing state, thumbnail placeholder --
-    /// with an "Add to timeline" button (the same shared button in
-    /// list rows and grid cells). Requests probes for unprobed items
-    /// and polls results before drawing. Returns the actions clicked
-    /// this frame
+    /// [`Self::visible_items_for_filter`]: [`Self::visible_items`]
+    /// filtered by the query, ordered by the sort, legacy
+    /// [`PoolSort::Name`] order at the defaults, then restricted to
+    /// the active bin) -- in either layout: kind, name, "Proxy"
+    /// badge when a proxy is present, duration/probing state,
+    /// thumbnail placeholder -- with an "Add to timeline" button
+    /// (the same shared button in list rows and grid cells). List
+    /// rows additionally carry a per-item bin assignment combo box
+    /// ("Unassigned" / each bin, applied via
+    /// [`Self::assign_to_bin`] after the scroll area); grid cells
+    /// deliberately skip assignment UI. Requests probes for
+    /// unprobed items and polls results before drawing. Returns the
+    /// actions clicked this frame
     /// (usually empty or one [`MediaPoolAction::AddToTimeline`]).
     pub fn show_panel(
         &mut self,
@@ -3055,19 +3206,103 @@ impl MediaPool {
                 ui.selectable_value(&mut self.view_mode, mode, mode.label());
             }
         });
+        // T1816 bin controls, bound directly to the pool's
+        // `bin_filter` / `new_bin_name` state (see
+        // [`MediaPoolBinFilter`], [`Self::visible_items_for_filter`]).
+        // Snapshot the bins (id + name) once for both rows: the
+        // create/delete actions below mutate `self.bins` during this
+        // same frame, and iterating the live slice while doing so
+        // would not compile; the snapshot refreshes next frame (a
+        // just-created bin appears in the selector next frame).
+        let header_bins: Vec<(String, String)> = self
+            .bins
+            .iter()
+            .map(|bin| (bin.id.clone(), bin.name.clone()))
+            .collect();
+        ui.horizontal(|ui| {
+            ui.label("Bin:");
+            ui.selectable_value(&mut self.bin_filter, MediaPoolBinFilter::All, "All media");
+            for (bin_id, bin_name) in &header_bins {
+                ui.selectable_value(
+                    &mut self.bin_filter,
+                    MediaPoolBinFilter::Bin(bin_id.clone()),
+                    bin_name.as_str(),
+                );
+            }
+            ui.selectable_value(
+                &mut self.bin_filter,
+                MediaPoolBinFilter::Unassigned,
+                "Unassigned",
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.label("Bins:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.new_bin_name)
+                    .hint_text("New bin name")
+                    .desired_width(140.0),
+            );
+            if ui.button("New bin").clicked() {
+                // Clears `new_bin_name` only on success (see
+                // [`Self::create_bin_from_new_bin_name`]).
+                self.create_bin_from_new_bin_name();
+            }
+        });
+        for (bin_id, bin_name) in &header_bins {
+            ui.horizontal(|ui| {
+                let is_active_filter = self.bin_filter.bin_id() == Some(bin_id.as_str());
+                if ui
+                    .selectable_label(is_active_filter, bin_name.as_str())
+                    .clicked()
+                {
+                    self.bin_filter = MediaPoolBinFilter::Bin(bin_id.clone());
+                }
+                if ui.button("×").clicked() {
+                    // `remove_bin` (not `delete_bin`) so deleting
+                    // the actively filtered bin resets the filter
+                    // to `All` instead of leaving it dangling.
+                    self.remove_bin(bin_id);
+                }
+            });
+        }
         ui.separator();
         if self.items.is_empty() {
             ui.label("No media imported yet.");
             return actions;
         }
 
-        let visible = self.visible_items();
+        // T1816: the rendered source is the bin-filtered visible
+        // set (search + sort + active bin; see
+        // [`Self::visible_items_for_filter`]), not bare
+        // [`Self::visible_items`] -- identical while the filter is
+        // `All` (the default).
+        let visible = self.visible_items_for_filter();
         if visible.is_empty() {
             // The pool is non-empty (checked above), so the query
-            // filtered everything out.
+            // and/or the bin filter filtered everything out.
             ui.label("No media matches the filter.");
             return actions;
         }
+
+        // T1816 list-row assignment combos (see the List arm below):
+        // snapshot the bins and each visible item's current bin
+        // before the scroll area, so the rows render from owned
+        // data (no `self` borrow inside the scroll closure) and
+        // combo clicks are collected and applied afterwards.
+        let bin_options: Vec<(String, String)> = self
+            .bins
+            .iter()
+            .map(|bin| (bin.id.clone(), bin.name.clone()))
+            .collect();
+        let current_bin_by_id: HashMap<MediaId, Option<String>> = visible
+            .iter()
+            .map(|item| {
+                (
+                    item.id,
+                    self.bin_of(&item.id).map(|bin_id| bin_id.to_string()),
+                )
+            })
+            .collect();
 
         // Precompute rows' probe-status labels (duration / probing… /
         // probe failed / unknown duration) before borrowing items for
@@ -3081,8 +3316,9 @@ impl MediaPool {
         // per-item information and use the shared
         // [`Self::render_add_to_timeline_button`] (and the
         // `"[thumb]"` placeholder pattern, as a label in list rows
-        // and as a painted box in grid cells); `visible_items`
-        // ordering/filtering is identical either way.
+        // and as a painted box in grid cells; the
+        // `visible_items_for_filter` ordering/filtering is
+        // identical either way.
         let mode = self.view_mode;
         let cell = cell_size(mode);
         let columns = grid_columns(ui.available_width(), mode);
@@ -3090,71 +3326,149 @@ impl MediaPool {
             MediaPoolViewMode::GridLarge => "media_pool_grid_large",
             _ => "media_pool_grid_small",
         };
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            match mode {
-                MediaPoolViewMode::List => {
-                    for (item, status_label) in
-                        visible.iter().zip(&status_labels)
-                    {
-                        ui.horizontal(|ui| {
-                            Self::render_thumb_placeholder(ui, *item);
-                            ui.label(format!("[{}]", item.kind.label()));
-                            ui.label(&item.name);
-                            if item.proxy_path.is_some() {
-                                ui.label("Proxy");
-                            }
-                            ui.label(status_label.as_str());
-                            Self::render_add_to_timeline_button(
-                                ui, *item, &mut *actions,
-                            );
-                        });
-                    }
-                }
-                MediaPoolViewMode::GridLarge | MediaPoolViewMode::GridSmall => {
-                    // Collect clicks into a grid-local vec (returned
-                    // from the Grid closure) and extend `actions`
-                    // after it returns, rather than capturing the
-                    // outer `actions` in the nested Grid closure.
-                    let grid_actions = egui::Grid::new(grid_id)
-                        .num_columns(columns)
-                        .spacing([8.0, 8.0])
-                        .show(ui, |ui| {
-                            let mut grid_actions: Vec<MediaPoolAction> =
-                                Vec::new();
-                            for (index, (item, status_label)) in visible
-                                .iter()
-                                .zip(&status_labels)
-                                .enumerate()
+        // The scroll closure returns this frame's pending bin
+        // assignments (list rows only; grid cells skip assignment
+        // UI) so they can be applied via [`Self::assign_to_bin`]
+        // after the borrowed `visible` refs are released -- the
+        // same return-value pattern the grid arm uses for its
+        // clicks. Each entry is `(item, target bin id)` where
+        // `None` means unassign.
+        let pending_bin_assignments: Vec<(MediaId, Option<String>)> =
+            egui::ScrollArea::vertical()
+                .show(ui, |ui| {
+                    match mode {
+                        MediaPoolViewMode::List => {
+                            let mut pending_bin_assignments: Vec<
+                                (MediaId, Option<String>),
+                            > = Vec::new();
+                            for (item, status_label) in
+                                visible.iter().zip(&status_labels)
                             {
-                                ui.vertical(|ui| {
-                                    ui.set_width(cell);
-                                    Self::render_grid_thumb_box(ui, *item, cell);
-                                    ui.label(format!(
-                                        "[{}]",
-                                        item.kind.label()
-                                    ));
+                                let item_id = item.id;
+                                let mut selected_bin: Option<String> =
+                                    current_bin_by_id
+                                        .get(&item_id)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                let selected_text = match &selected_bin {
+                                    None => "Unassigned".to_string(),
+                                    Some(bin_id) => bin_options
+                                        .iter()
+                                        .find(|(option_id, _)| option_id == bin_id)
+                                        .map(|(_, bin_name)| bin_name.clone())
+                                        .unwrap_or_else(|| bin_id.clone()),
+                                };
+                                ui.horizontal(|ui| {
+                                    Self::render_thumb_placeholder(ui, *item);
+                                    ui.label(format!("[{}]", item.kind.label()));
                                     ui.label(&item.name);
                                     if item.proxy_path.is_some() {
                                         ui.label("Proxy");
                                     }
                                     ui.label(status_label.as_str());
+                                    // T1816 per-item bin assignment
+                                    // (list rows only): "Unassigned"
+                                    // plus every bin, preselected to
+                                    // the item's current bin. The
+                                    // salt is the item id, stable per
+                                    // item across frames/reordering.
+                                    egui::ComboBox::from_id_salt(item_id)
+                                        .selected_text(selected_text)
+                                        .show_ui(ui, |ui| {
+                                            if ui
+                                                .selectable_value(
+                                                    &mut selected_bin,
+                                                    None,
+                                                    "Unassigned",
+                                                )
+                                                .clicked()
+                                            {
+                                                pending_bin_assignments
+                                                    .push((item_id, None));
+                                            }
+                                            for (bin_id, bin_name) in
+                                                &bin_options
+                                            {
+                                                if ui
+                                                    .selectable_value(
+                                                        &mut selected_bin,
+                                                        Some(bin_id.clone()),
+                                                        bin_name.as_str(),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    pending_bin_assignments.push((
+                                                        item_id,
+                                                        Some(bin_id.clone()),
+                                                    ));
+                                                }
+                                            }
+                                        });
                                     Self::render_add_to_timeline_button(
-                                        ui,
-                                        *item,
-                                        &mut grid_actions,
+                                        ui, *item, &mut *actions,
                                     );
                                 });
-                                if (index + 1) % columns == 0 {
-                                    ui.end_row();
-                                }
                             }
-                            grid_actions
-                        })
-                        .inner;
-                    actions.extend(grid_actions);
-                }
-            }
-        });
+                            pending_bin_assignments
+                        }
+                        MediaPoolViewMode::GridLarge | MediaPoolViewMode::GridSmall => {
+                            // Collect clicks into a grid-local vec (returned
+                            // from the Grid closure) and extend `actions`
+                            // after it returns, rather than capturing the
+                            // outer `actions` in the nested Grid closure.
+                            // Grid cells deliberately skip the per-item
+                            // bin assignment combo (list rows only), so
+                            // this arm returns no pending assignments.
+                            let grid_actions = egui::Grid::new(grid_id)
+                                .num_columns(columns)
+                                .spacing([8.0, 8.0])
+                                .show(ui, |ui| {
+                                    let mut grid_actions: Vec<MediaPoolAction> =
+                                        Vec::new();
+                                    for (index, (item, status_label)) in visible
+                                        .iter()
+                                        .zip(&status_labels)
+                                        .enumerate()
+                                    {
+                                        ui.vertical(|ui| {
+                                            ui.set_width(cell);
+                                            Self::render_grid_thumb_box(ui, *item, cell);
+                                            ui.label(format!(
+                                                "[{}]",
+                                                item.kind.label()
+                                            ));
+                                            ui.label(&item.name);
+                                            if item.proxy_path.is_some() {
+                                                ui.label("Proxy");
+                                            }
+                                            ui.label(status_label.as_str());
+                                            Self::render_add_to_timeline_button(
+                                                ui,
+                                                *item,
+                                                &mut grid_actions,
+                                            );
+                                        });
+                                        if (index + 1) % columns == 0 {
+                                            ui.end_row();
+                                        }
+                                    }
+                                    grid_actions
+                                })
+                                .inner;
+                            actions.extend(grid_actions);
+                            Vec::new()
+                        }
+                    }
+                })
+                .inner;
+        // Apply list-row assignment clicks now that the scroll
+        // closure (and its borrowed `visible` refs) has returned.
+        // Unknown items/bins are rejected by `assign_to_bin`
+        // itself, so a click racing a deletion this frame is a
+        // no-op rather than a stale assignment.
+        for (media_id, bin_id) in pending_bin_assignments {
+            self.assign_to_bin(&media_id, bin_id.as_deref());
+        }
         actions
     }
 }
@@ -6679,5 +6993,224 @@ mod tests {
         assert!(actions.is_empty());
         assert_eq!(empty.view_mode, MediaPoolViewMode::GridLarge);
         assert!(empty.is_empty());
+    }
+
+    // -- panel bin filter + bins UI wiring (T1816) ----------------------
+
+    #[test]
+    fn bin_filter_defaults_to_all_and_setter_round_trips() {
+        assert_eq!(MediaPoolBinFilter::default(), MediaPoolBinFilter::All);
+        assert_eq!(MediaPoolBinFilter::All.bin_id(), None);
+        let bin_filter = MediaPoolBinFilter::Bin("bin-1".to_string());
+        assert_eq!(bin_filter.bin_id(), Some("bin-1"));
+        assert_eq!(MediaPoolBinFilter::Unassigned.bin_id(), None);
+
+        let mut pool = MediaPool::new();
+        assert_eq!(pool.bin_filter, MediaPoolBinFilter::All);
+        assert_eq!(pool.media_bin_filter(), &MediaPoolBinFilter::All);
+        assert_eq!(MediaPool::default().bin_filter, MediaPoolBinFilter::All);
+        assert_eq!(MediaPool::default().new_bin_name, "");
+
+        // Direct field write and the setter are the same state.
+        pool.bin_filter = MediaPoolBinFilter::Bin("bin-1".to_string());
+        assert_eq!(
+            pool.media_bin_filter(),
+            &MediaPoolBinFilter::Bin("bin-1".to_string())
+        );
+        pool.set_bin_filter(MediaPoolBinFilter::Unassigned);
+        assert_eq!(pool.bin_filter, MediaPoolBinFilter::Unassigned);
+        pool.set_bin_filter(MediaPoolBinFilter::All);
+        assert_eq!(pool.media_bin_filter(), &MediaPoolBinFilter::All);
+
+        // `clear` drops every bin, so a `Bin(..)` filter resets to
+        // `All`; `Unassigned` (and the draft name) survive it.
+        pool.set_bin_filter(MediaPoolBinFilter::Bin("bin-1".to_string()));
+        pool.new_bin_name = "Draft".to_string();
+        pool.clear();
+        assert_eq!(pool.bin_filter, MediaPoolBinFilter::All);
+        assert_eq!(pool.new_bin_name, "Draft");
+        pool.set_bin_filter(MediaPoolBinFilter::Unassigned);
+        pool.clear();
+        assert_eq!(pool.bin_filter, MediaPoolBinFilter::Unassigned);
+    }
+
+    #[test]
+    fn visible_items_for_filter_maps_all_bin_and_unassigned() {
+        let mut pool = MediaPool::new();
+        let a = pool.add_path("/media/a.png");
+        let b = pool.add_path("/media/b.png");
+        pool.add_path("/media/c.png");
+        let selects = pool.create_bin("Selects").expect("bin-1");
+        let rejects = pool.create_bin("Rejects").expect("bin-2");
+        assert!(pool.assign_to_bin(&a, Some(selects.as_str())));
+        assert!(pool.assign_to_bin(&b, Some(selects.as_str())));
+
+        let names = |pool: &MediaPool| -> Vec<&str> {
+            pool.visible_items_for_filter()
+                .into_iter()
+                .map(|item| item.name.as_str())
+                .collect()
+        };
+
+        // Default `All`: exactly the unfiltered visible set.
+        assert_eq!(names(&pool), vec!["a.png", "b.png", "c.png"]);
+        assert_eq!(
+            names(&pool),
+            bin_item_names(pool.visible_items()),
+            "All must equal visible_items()"
+        );
+
+        // `Bin(id)`: only that bin's items, in visible order.
+        pool.set_bin_filter(MediaPoolBinFilter::Bin(selects.clone()));
+        assert_eq!(names(&pool), vec!["a.png", "b.png"]);
+        pool.set_bin_filter(MediaPoolBinFilter::Bin(rejects.clone()));
+        assert!(names(&pool).is_empty(), "an empty bin shows nothing");
+
+        // `Unassigned`: the root view (`visible_items_in_bin(None)`).
+        pool.set_bin_filter(MediaPoolBinFilter::Unassigned);
+        assert_eq!(names(&pool), vec!["c.png"]);
+
+        // Search composes through the filter (the mapping goes via
+        // `visible_items_in_bin`, which applies query + sort first).
+        pool.set_filter_query("a");
+        pool.set_bin_filter(MediaPoolBinFilter::Bin(selects.clone()));
+        assert_eq!(names(&pool), vec!["a.png"]);
+        pool.set_bin_filter(MediaPoolBinFilter::Unassigned);
+        assert!(names(&pool).is_empty(), "c.png does not match \"a\"");
+        pool.set_filter_query("");
+
+        // A `Bin(id)` naming no existing bin shows nothing (the
+        // backend's unknown-bin rule; panel deletion via
+        // `remove_bin` resets such a filter instead).
+        pool.set_bin_filter(MediaPoolBinFilter::Bin("bin-999".to_string()));
+        assert!(names(&pool).is_empty());
+
+        // Filtering never reorders or removes pooled items.
+        assert_eq!(pool.items().len(), 3);
+        assert_eq!(pool.bin_of(&a), Some(selects.as_str()));
+    }
+
+    #[test]
+    fn remove_bin_resets_filter_only_when_the_active_bin_is_deleted() {
+        let mut pool = MediaPool::new();
+        let a = pool.add_path("/media/a.png");
+        let selects = pool.create_bin("Selects").expect("bin-1");
+        let rejects = pool.create_bin("Rejects").expect("bin-2");
+        assert!(pool.assign_to_bin(&a, Some(selects.as_str())));
+
+        pool.set_bin_filter(MediaPoolBinFilter::Bin(selects.clone()));
+        // Unknown id: `false`, filter and bins untouched.
+        assert!(!pool.remove_bin("bin-999"));
+        assert_eq!(pool.bin_filter, MediaPoolBinFilter::Bin(selects.clone()));
+        // Deleting a *different* bin leaves the active filter alone.
+        assert!(pool.remove_bin(&rejects));
+        assert_eq!(pool.bin_filter, MediaPoolBinFilter::Bin(selects.clone()));
+        assert_eq!(pool.bin_of(&a), Some(selects.as_str()));
+
+        // Deleting the active bin resets the filter to `All` and
+        // unassigns (does not delete) its items -- `delete_bin`'s
+        // semantics plus the reset.
+        assert!(pool.remove_bin(&selects));
+        assert_eq!(pool.bin_filter, MediaPoolBinFilter::All);
+        assert_eq!(pool.bin_of(&a), None);
+        assert!(pool.bins().is_empty());
+        assert!(!pool.remove_bin(&selects));
+
+        // `Unassigned` / `All` filters are never touched.
+        let other = pool.create_bin("Other").expect("bin-3");
+        pool.set_bin_filter(MediaPoolBinFilter::Unassigned);
+        assert!(pool.remove_bin(&other));
+        assert_eq!(pool.bin_filter, MediaPoolBinFilter::Unassigned);
+    }
+
+    #[test]
+    fn create_bin_from_new_bin_name_clears_only_on_success() {
+        let mut pool = MediaPool::new();
+        // Blank draft: rejected, draft kept, no id burned.
+        pool.new_bin_name = "   ".to_string();
+        assert_eq!(pool.create_bin_from_new_bin_name(), None);
+        assert_eq!(pool.new_bin_name, "   ");
+        assert!(pool.bins().is_empty());
+
+        // Success: name stored trimmed (via `create_bin`), draft
+        // cleared, and the current filter is *not* hijacked.
+        pool.new_bin_name = "  Selects  ".to_string();
+        assert_eq!(pool.create_bin_from_new_bin_name().as_deref(), Some("bin-1"));
+        assert_eq!(pool.new_bin_name, "");
+        assert_eq!(pool.bins()[0].name, "Selects");
+        assert_eq!(pool.bin_filter, MediaPoolBinFilter::All);
+
+        // Duplicate (case-insensitive): rejected, draft kept for
+        // fixing, no id burned.
+        pool.new_bin_name = "selects".to_string();
+        assert_eq!(pool.create_bin_from_new_bin_name(), None);
+        assert_eq!(pool.new_bin_name, "selects");
+        assert_eq!(pool.bins().len(), 1);
+    }
+
+    #[test]
+    fn show_panel_headless_render_smoke_with_bins_filter_unchanged() {
+        // Headless smoke for the T1816 bins wiring (same
+        // `Context::default` + `ctx.run` pattern as the view-mode
+        // smoke above): image items need no probe, and with no
+        // input events no clicked control may fire -- the bin
+        // filter (incl. the per-item assignment combos in list
+        // rows), the draft new-bin name, bins, and assignments
+        // must all survive rendering untouched in every layout.
+        let mut pool = MediaPool::new();
+        let a = pool.add_path("/media/a.png");
+        pool.add_path("/media/b.png");
+        pool.add_path("/media/c.png");
+        let selects = pool.create_bin("Selects").expect("bin-1");
+        assert!(pool.assign_to_bin(&a, Some(selects.as_str())));
+        pool.set_bin_filter(MediaPoolBinFilter::Bin(selects.clone()));
+        pool.new_bin_name = "Draft".to_string();
+
+        let ctx = egui::Context::default();
+        for mode in [
+            MediaPoolViewMode::List,
+            MediaPoolViewMode::GridSmall,
+            MediaPoolViewMode::GridLarge,
+        ] {
+            pool.set_view_mode(mode);
+            let mut actions: Vec<MediaPoolAction> = Vec::new();
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut pick_files = || Vec::<PathBuf>::new();
+                    actions = pool.show_panel(ui, &mut pick_files);
+                });
+            });
+            assert!(actions.is_empty(), "no click may fire headless ({mode:?})");
+            assert_eq!(
+                pool.bin_filter,
+                MediaPoolBinFilter::Bin(selects.clone()),
+                "rendering must not change the bin filter ({mode:?})"
+            );
+            assert_eq!(pool.new_bin_name, "Draft");
+            assert_eq!(pool.bins().len(), 1);
+            assert_eq!(pool.bin_of(&a), Some(selects.as_str()));
+            assert_eq!(
+                bin_item_names(pool.visible_items_for_filter()),
+                vec!["a.png"],
+                "only the filtered bin is visible ({mode:?})"
+            );
+        }
+
+        // Empty pool with a bin + active filter: the header bins
+        // rows still render (above the empty-pool early return)
+        // and nothing is created, deleted, or re-filtered.
+        let mut empty = MediaPool::new();
+        let bin = empty.create_bin("Selects").expect("bin-1");
+        empty.set_bin_filter(MediaPoolBinFilter::Bin(bin));
+        let mut actions: Vec<MediaPoolAction> = Vec::new();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut pick_files = || Vec::<PathBuf>::new();
+                actions = empty.show_panel(ui, &mut pick_files);
+            });
+        });
+        assert!(actions.is_empty());
+        assert_eq!(empty.bins().len(), 1);
+        assert_eq!(empty.bin_filter, MediaPoolBinFilter::Bin("bin-1".to_string()));
     }
 }

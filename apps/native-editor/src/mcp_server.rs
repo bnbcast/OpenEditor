@@ -150,10 +150,18 @@
 //!   empty until the app fills it in `update_mcp` (deferred app wiring,
 //!   see the wiring note above — an empty mirror lists empty and every
 //!   `get_clip` index is then an unknown-index `-32602` error).
-//! - No token rotation, status query, or stop function (desktop-tauri
-//!   `mcp_rotate_token` / `mcp_get_status` / `stop_mcp_server`): the token
-//!   and listener live for the process; calling `start_native_mcp` twice
-//!   binds a second listener and rewrites the endpoint file (last wins).
+//! - Token rotation, status query, and stop are lib-level functions
+//!   over [`NativeMcpState`] ([`rotate_mcp_token`] /
+//!   [`mcp_server_status`] / [`stop_native_mcp`], the desktop-tauri
+//!   `mcp_rotate_token` / `mcp_get_status` / `stop_mcp_server`
+//!   counterparts): the bearer token lives in the state and is read
+//!   per request, so a rotation rejects the old token immediately and
+//!   rewrites the endpoint file (while running); stop signals the
+//!   shared shutdown flag and wakes the blocking accept loop with a
+//!   dummy loopback connection so its thread exits. Calling
+//!   `start_native_mcp` twice still binds a second listener and
+//!   rewrites the endpoint file (last wins); stop then signals the
+//!   shared flag for every listener and wakes the current port.
 //! - No protocol-version negotiation: `initialize` always answers
 //!   `2025-11-25`, exactly like desktop-tauri (Electron negotiates down).
 //! - `instructions` is a short string, not the full Electron
@@ -188,7 +196,7 @@ use std::io::{BufRead, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::process;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -685,7 +693,21 @@ pub fn resolve_guarded_path(
 /// Snapshot of app state the MCP host reads (per request, under the lock)
 /// and the app writes (under the same lock) as it runs. All fields are
 /// public so the app can assign them directly.
-#[derive(Clone, Debug, PartialEq)]
+///
+/// The lifecycle fields at the end (`token`, `port`, `running`,
+/// `endpoint_path`, `shutdown`, `connections_served`) were added by
+/// the lifecycle API ([`mcp_server_status`] / [`stop_native_mcp`] /
+/// [`rotate_mcp_token`]): `start_native_mcp` fills them in under the
+/// lock, and connection threads read `token` per request. `shutdown`
+/// and `connections_served` are shared `Arc` handles (clones of this
+/// struct share them, and the accept loop clones the shutdown handle
+/// once at entry), so they are only ever mutated through `store` /
+/// `fetch_add` — replacing the `Arc` in the field after the server
+/// has started would detach that listener from
+/// [`stop_native_mcp`]. Equality (manual `PartialEq` below) compares
+/// the snapshot *data* fields only and ignores these runtime
+/// lifecycle fields.
+#[derive(Clone, Debug)]
 pub struct NativeMcpState {
     pub app_version: String,
     pub route: String,
@@ -719,6 +741,57 @@ pub struct NativeMcpState {
     /// [`Self::guard_path`] / [`Self::with_allowed_roots`], for the
     /// first path-taking tool to enforce.
     pub path_guard: McpPathGuard,
+    /// Current bearer token (`""` until [`start_native_mcp`] sets one;
+    /// an empty expected token fails closed in `token_matches`).
+    /// `handle_connection` reads it from the live state on every
+    /// request, so [`rotate_mcp_token`] takes effect immediately.
+    pub token: String,
+    /// Ephemeral loopback port bound by [`start_native_mcp`]
+    /// (`None` until started, and cleared again by
+    /// [`stop_native_mcp`]).
+    pub port: Option<u16>,
+    /// Whether the listener is marked running (set by
+    /// [`start_native_mcp`], cleared by [`stop_native_mcp`];
+    /// [`mcp_server_status`] additionally requires the shutdown flag
+    /// to be clear).
+    pub running: bool,
+    /// Endpoint descriptor path written by [`start_native_mcp`]
+    /// (`None` until started). Stored (rather than re-derived from
+    /// the environment per call) so [`rotate_mcp_token`] rewrites
+    /// exactly the file clients were pointed at.
+    pub endpoint_path: Option<PathBuf>,
+    /// Shared shutdown signal for the accept loop: `false` by
+    /// default and reset to `false` by [`start_native_mcp`]; set to
+    /// `true` by [`stop_native_mcp`], which also wakes the blocking
+    /// `accept()` with a dummy connection. Mutate only via
+    /// `store` — see the struct docs.
+    pub shutdown: Arc<AtomicBool>,
+    /// Authenticated HTTP requests dispatched so far (incremented by
+    /// `handle_connection` once a request has passed auth and been
+    /// parsed, just before JSON-RPC dispatch; unauthenticated or
+    /// malformed requests are not counted). Shared across clones.
+    pub connections_served: Arc<AtomicU64>,
+}
+
+impl PartialEq for NativeMcpState {
+    /// Snapshot-data equality: compares every pre-lifecycle field and
+    /// deliberately ignores the runtime lifecycle fields (`token`,
+    /// `port`, `running`, `endpoint_path`, and the shared
+    /// `shutdown` / `connections_served` handles, which have no
+    /// meaningful value equality). This preserves the meaning
+    /// `PartialEq` had before the lifecycle fields existed.
+    fn eq(&self, other: &Self) -> bool {
+        self.app_version == other.app_version
+            && self.route == other.route
+            && self.project_name == other.project_name
+            && self.playhead_sec == other.playhead_sec
+            && self.duration_sec == other.duration_sec
+            && self.selected_clip_label == other.selected_clip_label
+            && self.clips == other.clips
+            && self.pending == other.pending
+            && self.tools == other.tools
+            && self.path_guard == other.path_guard
+    }
 }
 
 impl NativeMcpState {
@@ -734,6 +807,12 @@ impl NativeMcpState {
             pending: VecDeque::new(),
             tools: default_tools(),
             path_guard: McpPathGuard::default(),
+            token: String::new(),
+            port: None,
+            running: false,
+            endpoint_path: None,
+            shutdown: Arc::new(AtomicBool::new(false)),
+            connections_served: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -856,6 +935,12 @@ impl Default for NativeMcpState {
             pending: VecDeque::new(),
             tools: default_tools(),
             path_guard: McpPathGuard::default(),
+            token: String::new(),
+            port: None,
+            running: false,
+            endpoint_path: None,
+            shutdown: Arc::new(AtomicBool::new(false)),
+            connections_served: Arc::new(AtomicU64::new(0)),
         }
     }
 }
@@ -971,7 +1056,15 @@ pub fn endpoint_url(port: u16) -> String {
 /// old or the new file, never a truncated one. Failures are logged, not
 /// fatal — the server still runs, the shim just cannot discover it.
 fn write_endpoint_file(port: u16, token: &str) {
-    let file = endpoint_file_path();
+    write_endpoint_file_to(&endpoint_file_path(), port, token);
+}
+
+/// [`write_endpoint_file`] to an explicit path: factored out so
+/// [`rotate_mcp_token`] can rewrite exactly the file
+/// [`start_native_mcp`] published (recorded in
+/// [`NativeMcpState::endpoint_path`]) without re-deriving it from
+/// the environment.
+fn write_endpoint_file_to(file: &Path, port: u16, token: &str) {
     if let Some(parent) = file.parent() {
         if let Err(error) = fs::create_dir_all(parent) {
             eprintln!("mcp: cannot create {}: {error}", parent.display());
@@ -1005,6 +1098,115 @@ fn write_endpoint_file(port: u16, token: &str) {
 // Server lifecycle
 // ---------------------------------------------------------------------------
 
+/// Runtime status of the native MCP listener, derived from a
+/// [`NativeMcpState`] by [`mcp_server_status`]. Every field is
+/// read straight from the state (no separate counters are invented
+/// beyond the state's own `connections_served` handle, which
+/// exists precisely so this struct can report it): when `running`
+/// is `false`, `port` and `endpoint_path` are `None` regardless of
+/// any stale values still recorded in the state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpServerStatus {
+    /// Listener marked running and no shutdown signalled.
+    pub running: bool,
+    /// Bound loopback port while running (`None` otherwise).
+    pub port: Option<u16>,
+    /// Endpoint descriptor path while running (`None` otherwise);
+    /// the path `start_native_mcp` wrote (or the env-derived
+    /// default if a hand-built running state has none recorded).
+    pub endpoint_path: Option<PathBuf>,
+    /// Number of tools in the state's `tools/list` registry.
+    pub tool_count: usize,
+    /// Authenticated requests dispatched so far (see
+    /// [`NativeMcpState::connections_served`]).
+    pub connections_served: u64,
+}
+
+/// Report the listener status recorded in `state` (see
+/// [`McpServerStatus`]). Takes the state by reference — call it on
+/// a locked guard or a fresh snapshot clone — and never blocks on
+/// the network.
+pub fn mcp_server_status(state: &NativeMcpState) -> McpServerStatus {
+    let running = state.running && !state.shutdown.load(Ordering::Relaxed);
+    McpServerStatus {
+        running,
+        port: if running { state.port } else { None },
+        endpoint_path: if running {
+            Some(
+                state
+                    .endpoint_path
+                    .clone()
+                    .unwrap_or_else(endpoint_file_path),
+            )
+        } else {
+            None
+        },
+        tool_count: state.tools.len(),
+        connections_served: state.connections_served.load(Ordering::Relaxed),
+    }
+}
+
+/// Stop the listener whose lifecycle is recorded in `state`:
+/// signal the shared shutdown flag the accept loop polls, clear
+/// `running`/`port`/`endpoint_path`, and dial the just-cleared
+/// port once so the loop's blocking `accept()` returns and its
+/// thread exits (dropping the listener). Returns `true` if the
+/// server was marked running and the stop was signalled, `false`
+/// if it was not running (including a second consecutive stop).
+///
+/// In-flight connection threads are not interrupted: each finishes
+/// (or times out) its current request, and the accept thread exits
+/// asynchronously — a `connect` immediately after this returns may
+/// still be queued by the kernel until the loop drops the listener
+/// moments later. The endpoint file is deliberately left in place
+/// (it may by then belong to a newer `start_native_mcp`); clients
+/// discover the stopped server by failing to connect. Starting
+/// again afterwards is just another [`start_native_mcp`] call,
+/// which resets the shutdown flag.
+pub fn stop_native_mcp(state: &mut NativeMcpState) -> bool {
+    if !state.running {
+        return false;
+    }
+    state.shutdown.store(true, Ordering::Relaxed);
+    state.running = false;
+    let port = state.port.take();
+    state.endpoint_path = None;
+    // Wake the blocking accept(): the loop checks the shutdown
+    // flag before admitting anything, so this dummy connection is
+    // accepted, discarded, and the listener dropped.
+    if let Some(port) = port {
+        let _ = TcpStream::connect(("127.0.0.1", port));
+    }
+    true
+}
+
+/// Rotate the bearer token: mint a fresh one with the existing
+/// [`generate_token`] helper, store it in `state`, and — while the
+/// server is running with a known port — atomically rewrite the
+/// endpoint file (the recorded [`NativeMcpState::endpoint_path`],
+/// or the env-derived default) with the new token. Returns the
+/// fresh token.
+///
+/// The old token is rejected from the next request on:
+/// `handle_connection` reads the expected token from the live
+/// state per request (it no longer captures a clone at startup).
+/// When the server is not running, only the state is updated and
+/// no file is written (there is no port to publish; a later
+/// [`start_native_mcp`] mints its own token anyway).
+pub fn rotate_mcp_token(state: &mut NativeMcpState) -> String {
+    let fresh = generate_token();
+    state.token = fresh.clone();
+    if state.running {
+        if let Some(port) = state.port {
+            match state.endpoint_path.clone() {
+                Some(path) => write_endpoint_file_to(&path, port, &fresh),
+                None => write_endpoint_file(port, &fresh),
+            }
+        }
+    }
+    fresh
+}
+
 /// Bind `127.0.0.1:0`, publish the endpoint file, and spawn the accept
 /// thread (bounded thread-per-connection: at most
 /// [`MAX_MCP_CONNECTIONS`] concurrent connection threads, excess
@@ -1013,8 +1215,15 @@ fn write_endpoint_file(port: u16, token: &str) {
 /// lookup fails (after logging via `eprintln!`); callers must continue
 /// without MCP rather than aborting app startup.
 ///
-/// The accept thread is detached and lives for the process; there is no
-/// stop function in this minimal host (see module docs).
+/// On success the lifecycle fields of `state` are filled in under
+/// the lock (fresh token, port, `running`, endpoint path, shutdown
+/// flag reset to `false`) so [`mcp_server_status`] /
+/// [`stop_native_mcp`] / [`rotate_mcp_token`] operate on them; the
+/// accept thread is detached and exits when [`stop_native_mcp`]
+/// signals shutdown and wakes its `accept()`. Calling this twice
+/// without stopping binds a second listener and rewrites the
+/// endpoint file (last wins, as before); both loops share the same
+/// shutdown handle and per-request token from the state.
 pub fn start_native_mcp(state: Arc<Mutex<NativeMcpState>>) -> Option<(u16, String)> {
     let token = generate_token();
     let listener = match TcpListener::bind(("127.0.0.1", 0)) {
@@ -1032,11 +1241,19 @@ pub fn start_native_mcp(state: Arc<Mutex<NativeMcpState>>) -> Option<(u16, Strin
         }
     };
 
-    write_endpoint_file(port, &token);
-    let accept_token = token.clone();
+    let endpoint_path = endpoint_file_path();
+    {
+        let mut guard = lock(&state);
+        guard.shutdown.store(false, Ordering::Relaxed);
+        guard.token = token.clone();
+        guard.port = Some(port);
+        guard.running = true;
+        guard.endpoint_path = Some(endpoint_path.clone());
+    }
+    write_endpoint_file_to(&endpoint_path, port, &token);
     let slots = Arc::new(ConnectionSlots::new());
 
-    thread::spawn(move || accept_loop(listener, state, accept_token, slots));
+    thread::spawn(move || accept_loop(listener, state, slots));
     Some((port, token))
 }
 
@@ -1098,9 +1315,17 @@ impl Drop for SlotGuard {
 fn accept_loop(
     listener: TcpListener,
     state: Arc<Mutex<NativeMcpState>>,
-    token: String,
     slots: Arc<ConnectionSlots>,
 ) {
+    // Shutdown handle cloned once at entry: the very `Arc` stored
+    // in the state, which `stop_native_mcp` signals with `store`
+    // (the field's `Arc` identity is never replaced after
+    // construction — see the `NativeMcpState` docs). The loop is
+    // otherwise a plain blocking `accept()`; stop wakes it with a
+    // dummy connection, and the flag is checked before admitting
+    // anything (and after accept errors), so the wakeup connection
+    // itself is discarded and never reaches `handle_connection`.
+    let shutdown = lock(&state).shutdown.clone();
     // Bounded thread-per-connection (audit F4 remainder): each accepted
     // socket goes through `admit_connection`, which try-acquires a slot
     // before spawning; at the cap the excess connection is answered
@@ -1108,16 +1333,20 @@ fn accept_loop(
     // in `handle_connection` still bounds how long each admitted thread
     // can be pinned by a slow peer.
     loop {
+        if shutdown.load(Ordering::Relaxed) {
+            break;
+        }
         match listener.accept() {
             Ok((stream, _peer)) => {
-                admit_connection(
-                    stream,
-                    Arc::clone(&slots),
-                    Arc::clone(&state),
-                    token.clone(),
-                );
+                if shutdown.load(Ordering::Relaxed) {
+                    break;
+                }
+                admit_connection(stream, Arc::clone(&slots), Arc::clone(&state));
             }
             Err(_) => {
+                if shutdown.load(Ordering::Relaxed) {
+                    break;
+                }
                 // Transient accept error (e.g. EMFILE): do not busy-spin.
                 thread::sleep(Duration::from_millis(10));
             }
@@ -1144,7 +1373,6 @@ fn admit_connection(
     mut stream: TcpStream,
     slots: Arc<ConnectionSlots>,
     state: Arc<Mutex<NativeMcpState>>,
-    token: String,
 ) {
     if !try_acquire_slot(&slots) {
         let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
@@ -1155,7 +1383,7 @@ fn admit_connection(
     let slot_guard = SlotGuard { slots };
     thread::spawn(move || {
         let _slot_guard = slot_guard;
-        handle_connection(stream, state, token);
+        handle_connection(stream, state);
     });
 }
 
@@ -1383,7 +1611,7 @@ fn token_matches(provided: Option<&str>, expected: &str) -> bool {
     }
 }
 
-fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<NativeMcpState>>, token: String) {
+fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<NativeMcpState>>) {
     let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
     let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
     let _ = stream.set_nodelay(true);
@@ -1416,7 +1644,14 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<NativeMcpState>>, t
         return;
     }
 
-    if !token_matches(bearer_token(&headers.headers), &token) {
+    // Expected token read from the live state on every request
+    // (brief lock, cloned out before the compare): this is what
+    // makes `rotate_mcp_token` effective immediately — after a
+    // rotation the previous token no longer matches here. An empty
+    // stored token (server never started) fails closed inside
+    // `token_matches`.
+    let expected_token = lock(&state).token.clone();
+    if !token_matches(bearer_token(&headers.headers), &expected_token) {
         write_json(&mut stream, 401, &json!({"error": "Unauthorized"}));
         return;
     }
@@ -1486,6 +1721,9 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<NativeMcpState>>, t
     // discarded). That lock is only re-taken briefly inside the seek
     // arm to queue; it is never held across JSON-RPC handling.
     let snapshot = lock(&state).clone();
+    // Authenticated and parsed: count this served request (the
+    // snapshot clone shares the live state's counter handle).
+    snapshot.connections_served.fetch_add(1, Ordering::Relaxed);
     match dispatch_payload(&parsed, &snapshot, Some(&state)) {
         None => write_response(&mut stream, 202, ""),
         Some(payload) => write_json(&mut stream, 200, &payload),
@@ -2227,6 +2465,12 @@ mod tests {
             ],
             pending: VecDeque::new(),
             path_guard: McpPathGuard::default(),
+            token: String::new(),
+            port: None,
+            running: false,
+            endpoint_path: None,
+            shutdown: Arc::new(AtomicBool::new(false)),
+            connections_served: Arc::new(AtomicU64::new(0)),
             tools: vec![
                 // Annotations addition: the fixture's read-only getter
                 // declares READ_ONLY, like `default_tools()`; the
@@ -2308,11 +2552,14 @@ mod tests {
     fn exchange_one(request: &str, expected_token: &str) -> String {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind test listener");
         let port = listener.local_addr().expect("listener port").port();
-        let state = Arc::new(Mutex::new(sample_state()));
-        let expected = expected_token.to_string();
+        // The expected bearer token now lives in the state (read
+        // per request by `handle_connection`), so seed it there.
+        let mut initial = sample_state();
+        initial.token = expected_token.to_string();
+        let state = Arc::new(Mutex::new(initial));
         let server = thread::spawn(move || {
             let (stream, _peer) = listener.accept().expect("accept test client");
-            handle_connection(stream, state, expected);
+            handle_connection(stream, state);
         });
         let mut client = TcpStream::connect(("127.0.0.1", port)).expect("connect test client");
         // Bound the failure mode: if the server wrongly waits for a
@@ -2326,6 +2573,29 @@ mod tests {
         let mut response = Vec::new();
         client.read_to_end(&mut response).expect("read response");
         server.join().expect("server thread");
+        String::from_utf8_lossy(&response).into_owned()
+    }
+
+    /// Send one authenticated `ping` POST to a listener already
+    /// being served elsewhere (accept loop / manual handler thread)
+    /// and return the raw response. Read timeout bounds failures
+    /// (~5 s) as in `exchange_one`.
+    fn loopback_ping(port: u16, token: &str) -> String {
+        let body = json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}).to_string();
+        let request = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            token,
+            body.len(),
+            body
+        );
+        let mut client = TcpStream::connect(("127.0.0.1", port)).expect("connect test client");
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("client read timeout");
+        client.write_all(request.as_bytes()).expect("send request");
+        client.flush().expect("flush request");
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).expect("read response");
         String::from_utf8_lossy(&response).into_owned()
     }
 
@@ -2470,7 +2740,7 @@ mod tests {
         let server_slots = Arc::clone(&slots);
         let server = thread::spawn(move || {
             let (stream, _peer) = listener.accept().expect("accept test client");
-            admit_connection(stream, server_slots, state, "a".repeat(64));
+            admit_connection(stream, server_slots, state);
         });
         let mut client = TcpStream::connect(("127.0.0.1", port)).expect("connect test client");
         // Bound the failure mode (as in `exchange_one`): ~5 s, not the
@@ -4152,5 +4422,228 @@ mod tests {
     #[test]
     fn endpoint_url_shape() {
         assert_eq!(endpoint_url(43123), "http://127.0.0.1:43123/mcp");
+    }
+
+    #[test]
+    fn status_defaults_report_not_running() {
+        // Never started: not running, no port/endpoint, tool count
+        // mirrors the registry, nothing served yet.
+        let state = NativeMcpState::default();
+        let status = mcp_server_status(&state);
+        assert!(!status.running);
+        assert_eq!(status.port, None);
+        assert_eq!(status.endpoint_path, None);
+        assert_eq!(status.tool_count, state.tools.len());
+        assert_eq!(status.tool_count, 10);
+        assert_eq!(status.connections_served, 0);
+        assert!(!state.running);
+        assert!(state.token.is_empty());
+        assert!(!state.shutdown.load(Ordering::Relaxed));
+
+        // The count tracks whatever registry the state carries.
+        assert_eq!(mcp_server_status(&sample_state()).tool_count, 2);
+    }
+
+    #[test]
+    fn status_reports_running_port_endpoint_and_shutdown_override() {
+        let mut state = sample_state();
+        state.running = true;
+        state.port = Some(43123);
+        state.endpoint_path =
+            Some(PathBuf::from("mcp-endpoint.json"));
+        let status = mcp_server_status(&state);
+        assert!(status.running);
+        assert_eq!(status.port, Some(43123));
+        assert_eq!(
+            status.endpoint_path,
+            Some(PathBuf::from("mcp-endpoint.json"))
+        );
+        assert_eq!(status.tool_count, 2);
+
+        // A signalled shutdown overrides a still-set `running`
+        // flag, and port/endpoint stop being reported at once.
+        state.shutdown.store(true, Ordering::Relaxed);
+        let stopped = mcp_server_status(&state);
+        assert!(!stopped.running);
+        assert_eq!(stopped.port, None);
+        assert_eq!(stopped.endpoint_path, None);
+    }
+
+    #[test]
+    fn stop_when_not_running_returns_false_and_running_state_stops_once() {
+        let mut state = NativeMcpState::default();
+        assert!(!stop_native_mcp(&mut state));
+        assert!(!state.shutdown.load(Ordering::Relaxed));
+
+        // Running state on a just-released port: the wakeup dial
+        // gets an immediate refusal (nothing listening), which
+        // stop ignores; the state transitions are what is asserted.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind test listener");
+        let port = listener.local_addr().expect("listener port").port();
+        drop(listener);
+        state.running = true;
+        state.port = Some(port);
+        state.endpoint_path = Some(PathBuf::from("mcp-endpoint.json"));
+        assert!(stop_native_mcp(&mut state));
+        assert!(!state.running);
+        assert_eq!(state.port, None);
+        assert_eq!(state.endpoint_path, None);
+        assert!(state.shutdown.load(Ordering::Relaxed));
+        assert!(!mcp_server_status(&state).running);
+        // A second stop is a no-op false.
+        assert!(!stop_native_mcp(&mut state));
+    }
+
+    #[test]
+    fn rotate_changes_token_and_rewrites_endpoint_file_in_temp() {
+        // Stored `endpoint_path` is the injection point: pointing
+        // it at a temp file exercises the rewrite without touching
+        // the real `~/.openreel` endpoint or the env override.
+        let unique = format!(
+            "openreel-mcp-rotate-{}-{}",
+            process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let dir = env::temp_dir().join(unique);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let endpoint = dir.join("mcp-endpoint.json");
+
+        let mut state = sample_state();
+        state.token = "a".repeat(64);
+        state.running = true;
+        state.port = Some(43123);
+        state.endpoint_path = Some(endpoint.clone());
+        write_endpoint_file_to(&endpoint, 43123, &state.token);
+        let old_token = state.token.clone();
+
+        let fresh = rotate_mcp_token(&mut state);
+        assert_ne!(fresh, old_token);
+        assert_eq!(fresh.len(), 64);
+        assert!(
+            fresh
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+            "rotated token must be lowercase hex: {fresh}"
+        );
+        assert_eq!(state.token, fresh);
+
+        let contents = fs::read_to_string(&endpoint).expect("read endpoint file");
+        let parsed: Value = serde_json::from_str(&contents).expect("endpoint is JSON");
+        assert_eq!(parsed["token"], json!(fresh));
+        assert_eq!(parsed["port"], json!(43123));
+        assert_eq!(parsed["url"], json!(endpoint_url(43123)));
+
+        // Not running: rotation updates state only, writes nothing.
+        let absent = dir.join("absent-endpoint.json");
+        let mut idle = sample_state();
+        idle.endpoint_path = Some(absent.clone());
+        let idle_fresh = rotate_mcp_token(&mut idle);
+        assert_eq!(idle.token, idle_fresh);
+        assert!(!absent.exists(), "idle rotation must not write a file");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotated_token_rejects_old_and_accepts_new_over_loopback() {
+        // Real `handle_connection` threads reading the token from
+        // shared state per request: old token works before
+        // rotation, is 401 after it, the fresh token works, and
+        // only the authenticated dispatches count as served.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind test listener");
+        let port = listener.local_addr().expect("listener port").port();
+        let old_token = "a".repeat(64);
+        let mut initial = sample_state();
+        initial.token = old_token.clone();
+        let live = Arc::new(Mutex::new(initial));
+        let server_live = Arc::clone(&live);
+        let server = thread::spawn(move || {
+            for _ in 0..3 {
+                let (stream, _peer) = listener.accept().expect("accept test client");
+                handle_connection(stream, Arc::clone(&server_live));
+            }
+        });
+
+        let before = loopback_ping(port, &old_token);
+        assert!(before.starts_with("HTTP/1.1 200"), "before: {before}");
+
+        let fresh = {
+            let mut guard = lock(&live);
+            rotate_mcp_token(&mut guard)
+        };
+        assert_ne!(fresh, old_token);
+
+        let stale = loopback_ping(port, &old_token);
+        assert!(stale.starts_with("HTTP/1.1 401"), "stale: {stale}");
+        assert!(
+            stale.contains("{\"error\":\"Unauthorized\"}"),
+            "stale: {stale}"
+        );
+
+        let after = loopback_ping(port, &fresh);
+        assert!(after.starts_with("HTTP/1.1 200"), "after: {after}");
+        assert!(after.contains("\"result\":{}"), "after: {after}");
+
+        server.join().expect("server thread");
+        // Two authenticated dispatches (before + after); the 401
+        // in between is not counted.
+        let status = mcp_server_status(&lock(&live));
+        assert_eq!(status.connections_served, 2);
+    }
+
+    #[test]
+    fn stop_signals_accept_loop_to_exit_after_wakeup() {
+        // The real `accept_loop` on a bound listener (no
+        // `start_native_mcp`, so no real endpoint file is written):
+        // a ping is served, `stop_native_mcp` then wakes the
+        // blocking accept with its dummy connection and the loop
+        // thread exits, dropping the listener.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind test listener");
+        let port = listener.local_addr().expect("listener port").port();
+        let token = "a".repeat(64);
+        let mut initial = sample_state();
+        initial.token = token.clone();
+        initial.running = true;
+        initial.port = Some(port);
+        let live = Arc::new(Mutex::new(initial));
+        let server_live = Arc::clone(&live);
+        let server = thread::spawn(move || {
+            accept_loop(
+                listener,
+                server_live,
+                Arc::new(ConnectionSlots::new()),
+            )
+        });
+
+        let response = loopback_ping(port, &token);
+        assert!(response.starts_with("HTTP/1.1 200"), "response: {response}");
+        assert!(mcp_server_status(&lock(&live)).running);
+
+        {
+            let mut guard = lock(&live);
+            assert!(stop_native_mcp(&mut guard));
+        }
+
+        // The wakeup dial is asynchronous: allow up to ~2 s for
+        // the loop to notice the flag and exit, then join.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !server.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            server.is_finished(),
+            "accept loop must exit after stop wakeup"
+        );
+        server.join().expect("accept loop thread");
+
+        let status = mcp_server_status(&lock(&live));
+        assert!(!status.running);
+        assert_eq!(status.port, None);
+        assert_eq!(status.connections_served, 1);
+        // Listener dropped with the loop: new connects are refused.
+        assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
     }
 }

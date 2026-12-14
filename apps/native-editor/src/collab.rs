@@ -75,7 +75,12 @@
 //! default). [`CollabIdentity`] sanitises caller-supplied hello
 //! identity (blank `client_id` -> `"anon"`, blank `key` stays blank so
 //! the server's `forbidden` rejection stays honest, name/colour via
-//! the T718 sanitisers); its `Debug` redacts the key. The P1
+//! the T718 sanitisers); its `Debug` redacts the key. Invite links
+//! (AUDIT-COLLAB-312): [`room_url_with_key`] / [`parse_room_url`] /
+//! [`is_valid_room_key`] carry the key as a `key` query param on a
+//! pasted room URL for app-side round-tripping only -- on the wire
+//! the key still travels solely in the `hello` frame (see their
+//! docs). The P1
 //! [`WebSocketTransport`] consumes this layer unchanged: hello first,
 //! welcome/peers diffed into T718 events, presence flushed once
 //! joined, app ping every 25s, a 75s post-join silence watchdog
@@ -3497,6 +3502,327 @@ pub fn ws_url_for_room(base: &str, room_id: &str) -> Option<String> {
     ))
 }
 
+// -- Invite-link room URLs (AUDIT-COLLAB-312): key query param -------------
+//
+// Wire-format findings this section mirrors (no `room`/`key` query
+// params exist on the wire today):
+//
+// * The room is a *path segment*, never a query param:
+//   [`ws_url_for_room`] builds `{ws-origin}/v1/collab/rooms/{room}/ws`
+//   (room canonicalised by [`sanitize_room_id`]; a supplied room
+//   always wins over any room already in the base -- see that
+//   function's docs), and [`loopback_room_url`] builds
+//   `loopback://rooms/{room}`.
+// * The invite `key` is never a URL component on the wire: it
+//   travels only as the `key` field of the `hello` frame
+//   ([`hello_frame`], via [`CollabIdentity`]), and
+//   `normalize_ws_connect_url` drops any query/fragment from a
+//   connect URL so no key-like token reaches the wire URL.
+//
+// The helpers below therefore exist for the *invite-link* layer the
+// app join flow uses (AUDIT-COLLAB-312: the invite key field is
+// hard-blank in the app and joining requires pasting a full room
+// URL): [`room_url_with_key`] attaches the key to a pasted room URL
+// as `?key=...`, and [`parse_room_url`] recovers it, so follow-up
+// app wiring can split a pasted invite URL into the connect URL and
+// the [`CollabIdentity::key`] to put in `hello`. Callers must not
+// expect [`WebSocketTransport`] to read the key back out of the
+// connect URL itself -- it strips the query (above); they must pass
+// the parsed key through the identity instead.
+
+/// Maximum length (in `char`s, not bytes) of a room invite key
+/// accepted by [`is_valid_room_key`]. Chosen bound for that
+/// validator (mirroring [`MAX_COLLAB_ID_CHARS`]): see its docs for
+/// why this cap is a helper-level choice, not a server rule.
+pub const MAX_ROOM_KEY_CHARS: usize = 128;
+
+/// Percent-encode an invite `key` for a query value: the RFC 3986
+/// unreserved set `[A-Za-z0-9-._~]` is kept verbatim, every other
+/// byte of the key's UTF-8 form becomes `%XX` with UPPERCASE hex
+/// (so space -> `%20`, `+` -> `%2B`, `/` -> `%2F`, `é` -> `%C3%A9`).
+/// In particular a space is never emitted as `+`, and a literal `+`
+/// never survives unencoded -- which is what makes
+/// [`percent_decode_room_key`]'s `+`-means-space rule lossless on
+/// keys this encoder produced.
+fn percent_encode_room_key(key: &str) -> String {
+    let mut encoded = String::with_capacity(key.len());
+    for byte in key.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                encoded.push(byte as char)
+            }
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
+}
+
+/// Percent-decode a query `key` value (the inverse of
+/// [`percent_encode_room_key`], plus one deliberate concession to
+/// hand-pasted `application/x-www-form-urlencoded` links):
+///
+/// * `%XX` with two hex digits (either case) decodes to that byte;
+/// * `+` decodes to a space (form convention; our own encoder never
+///   emits a bare `+` -- see [`percent_encode_room_key`]);
+/// * a malformed `%` (not followed by two hex digits) is left
+///   verbatim, as are the characters after it;
+/// * the decoded bytes are read as UTF-8 lossily, so an invalid
+///   sequence such as `%FF` yields U+FFFD rather than failing.
+fn percent_decode_room_key(value: &str) -> String {
+    fn hex_value(byte: u8) -> Option<u8> {
+        (byte as char).to_digit(16).map(|digit| digit as u8)
+    }
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'+' {
+            decoded.push(b' ');
+            index += 1;
+        } else if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && hex_value(bytes[index + 1]).is_some()
+            && hex_value(bytes[index + 2]).is_some()
+        {
+            let byte = hex_value(bytes[index + 1]).unwrap() * 16 + hex_value(bytes[index + 2]).unwrap();
+            decoded.push(byte);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+/// The name of one `a=b` query segment: the part before the first
+/// `=`, or the whole segment when there is no `=`.
+fn room_key_query_name(segment: &str) -> &str {
+    match segment.split_once('=') {
+        Some((name, _value)) => name,
+        None => segment,
+    }
+}
+
+/// The path part of `path` (query/fragment already split off by the
+/// caller) with the canonical room segment in place:
+///
+/// * If `path` already carries a `/rooms/{segment}` marker (the
+///   [`ws_url_for_room`] `/v1/collab/rooms/...` shape or the
+///   [`loopback_room_url`] `loopback://rooms/...` shape), a
+///   non-blank `room` replaces that segment with
+///   [`sanitize_room_id`]`(room)` -- the supplied room wins, exactly
+///   as in [`ws_url_for_room`]; a blank `room` keeps the existing
+///   segment verbatim; an empty existing segment is filled the
+///   same canonical way.
+/// * Otherwise the canonical URL is built with [`ws_url_for_room`]
+///   when it accepts `path` as a base (origin-only bases, scheme
+///   remapping, the blank-base localhost default); a base it
+///   rejects (non-ws scheme, scheme-less string, ...) is kept
+///   verbatim, so [`room_url_with_key`] stays total.
+fn room_url_path_with_room(path: &str, room: &str) -> String {
+    if path.is_empty() {
+        // Blank base: ws_url_for_room's localhost default. It always
+        // returns Some for a blank base; unwrap_or_default only
+        // keeps this total without a panic path.
+        return ws_url_for_room("", room).unwrap_or_default();
+    }
+    if let Some(marker) = path.find("/rooms/") {
+        let segment_start = marker + "/rooms/".len();
+        let segment_end = path[segment_start..]
+            .find('/')
+            .map(|offset| segment_start + offset)
+            .unwrap_or(path.len());
+        let existing = &path[segment_start..segment_end];
+        if !existing.is_empty() && room.trim().is_empty() {
+            return path.to_string();
+        }
+        let replacement = sanitize_room_id(room);
+        if existing == replacement {
+            return path.to_string();
+        }
+        let mut rebuilt = String::with_capacity(
+            path.len() - (segment_end - segment_start) + replacement.len(),
+        );
+        rebuilt.push_str(&path[..segment_start]);
+        rebuilt.push_str(&replacement);
+        rebuilt.push_str(&path[segment_end..]);
+        return rebuilt;
+    }
+    match ws_url_for_room(path, room) {
+        Some(canonical) => canonical,
+        None => path.to_string(),
+    }
+}
+
+/// Room (invite) URL for `room` on `base_url`, carrying the invite
+/// `key` as the `key` query param: the inverse of
+/// [`parse_room_url`]. This is the invite-link layer only -- see the
+/// section docs above for why the key still reaches the server via
+/// the `hello` frame, never via this URL.
+///
+/// Rules:
+///
+/// * Blank `key` (after trimming): `base_url` trimmed, verbatim --
+///   `room` is ignored and any query already on `base_url` (even an
+///   old `key` param) is kept exactly as pasted.
+/// * Non-blank `key` (trimmed, then percent-encoded -- see
+///   [`percent_encode_room_key`] for the exact set): the room
+///   segment of the result follows the actual wire formats
+///   ([`ws_url_for_room`] / [`loopback_room_url`]) via
+///   `room_url_path_with_room`: an existing `/rooms/{segment}` in
+///   `base_url` is replaced by `sanitize_room_id(room)` when `room`
+///   is non-blank (supplied room wins, as in [`ws_url_for_room`])
+///   and kept verbatim when `room` is blank; a base with no room
+///   segment is canonicalised by [`ws_url_for_room`] when possible
+///   (blank base -> the `ws://localhost:8787` default, `http` ->
+///   `ws` remapping, origin only), else kept verbatim.
+/// * Query handling: other params on `base_url` are preserved
+///   verbatim and in order; an existing `key` param (matched by the
+///   exact, case-sensitive name `key` before the first `=`, with an
+///   `=` optional) is *replaced* at its first position and any
+///   duplicate `key` params are dropped; with no existing `key` the
+///   param is appended last. A `#fragment` stays last, after the
+///   query.
+///
+/// Total: never panics and never rejects -- pair with
+/// [`is_valid_room_key`] at the app layer when a key must be
+/// validated before building a link. Pure.
+pub fn room_url_with_key(base_url: &str, room: &str, key: &str) -> String {
+    let key = key.trim();
+    if key.is_empty() {
+        return base_url.trim().to_string();
+    }
+    let encoded = percent_encode_room_key(key);
+    let base = base_url.trim();
+    let (before_fragment, fragment) = match base.find('#') {
+        Some(index) => (&base[..index], &base[index..]),
+        None => (base, ""),
+    };
+    let (path, query) = match before_fragment.find('?') {
+        Some(index) => (&before_fragment[..index], Some(&before_fragment[index + 1..])),
+        None => (before_fragment, None),
+    };
+    let path = room_url_path_with_room(path, room);
+    let mut params: Vec<String> = Vec::new();
+    let mut inserted = false;
+    if let Some(query) = query {
+        if !query.is_empty() {
+            for segment in query.split('&') {
+                if room_key_query_name(segment) == "key" {
+                    if !inserted {
+                        params.push(format!("key={encoded}"));
+                        inserted = true;
+                    }
+                    // Duplicate key params are dropped.
+                } else {
+                    params.push(segment.to_string());
+                }
+            }
+        }
+    }
+    if !inserted {
+        params.push(format!("key={encoded}"));
+    }
+    format!("{path}?{}{fragment}", params.join("&"))
+}
+
+/// Split a pasted room (invite) URL into `(base_without_key, key)`:
+/// the inverse of [`room_url_with_key`] (see its docs and the
+/// section docs for context). Pure.
+///
+/// Rules:
+///
+/// * The input is trimmed first. `None` when it carries no `://`
+///   (no scheme delimiter -- a bare host/path is not a room URL),
+///   or when the scheme before the first `://` is empty or holds
+///   whitespace/control/`/`?`/`#` chars (mirroring
+///   [`ws_url_for_room`]'s rejection of `://host`).
+/// * The query is the part between the first `?` and any `#`
+///   fragment (a `?` inside the fragment is not a query). The
+///   first param named exactly `key` (case-sensitive, name before
+///   the first `=`, `=` optional) supplies the key, decoded per
+///   [`percent_decode_room_key`] (`+` -> space; malformed `%` left
+///   verbatim; invalid UTF-8 lossy). No trimming/sanitising is
+///   applied to the decoded key -- feed it through
+///   [`CollabIdentity`] as usual.
+/// * `base_without_key` is the trimmed URL with *every* `key` param
+///   removed (other params, their order, and any `#fragment` are
+///   preserved verbatim); when no params survive the `?` is dropped
+///   too. With no `key` param at all the result is
+///   `Some((trimmed_url_verbatim, String::new()))` -- an absent key
+///   is not an error, so a keyless pasted URL round-trips.
+pub fn parse_room_url(url: &str) -> Option<(String, String)> {
+    let url = url.trim();
+    let (scheme, _rest) = url.split_once("://")?;
+    if scheme.is_empty()
+        || scheme
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '?' | '#'))
+    {
+        return None;
+    }
+    let (before_fragment, fragment) = match url.find('#') {
+        Some(index) => (&url[..index], &url[index..]),
+        None => (url, ""),
+    };
+    let (path, query) = match before_fragment.find('?') {
+        Some(index) => (&before_fragment[..index], Some(&before_fragment[index + 1..])),
+        None => (before_fragment, None),
+    };
+    let Some(query) = query else {
+        // No query at all: no key param, so the URL is its own base.
+        return Some((url.to_string(), String::new()));
+    };
+    let mut key: Option<String> = None;
+    for segment in query.split('&') {
+        if room_key_query_name(segment) == "key" && key.is_none() {
+            let value = match segment.split_once('=') {
+                Some((_name, value)) => value,
+                None => "",
+            };
+            key = Some(percent_decode_room_key(value));
+        }
+    }
+    let Some(key) = key else {
+        // Query present but no key param: the URL is its own base.
+        return Some((url.to_string(), String::new()));
+    };
+    let remaining: Vec<&str> = query
+        .split('&')
+        .filter(|segment| room_key_query_name(segment) != "key")
+        .collect();
+    let joined = remaining.join("&");
+    let base_without_key = if joined.is_empty() {
+        format!("{path}{fragment}")
+    } else {
+        format!("{path}?{joined}{fragment}")
+    };
+    Some((base_without_key, key))
+}
+
+/// Whether `key` is a usable room invite key for
+/// [`room_url_with_key`]: after trimming surrounding whitespace it
+/// must be non-empty, at most [`MAX_ROOM_KEY_CHARS`] `char`s (not
+/// bytes), and contain no whitespace or control characters.
+///
+/// Bounds provenance: no server-side length limit is readable in
+/// this crate -- the wire sanitiser [`sanitize_collab_key`] (used
+/// for the `hello` frame) deliberately imposes *no* cap, since keys
+/// are exact capabilities and truncating one would corrupt it. The
+/// 128-char cap above is therefore a chosen, conservative bound
+/// for this helper only (mirroring [`MAX_COLLAB_ID_CHARS`]); a
+/// longer server-issued key would still pass through
+/// [`CollabIdentity`] untouched, so callers must not treat this
+/// validator as the server's rule. Non-ASCII keys are allowed
+/// (percent-encoding handles their UTF-8 bytes). Pure.
+pub fn is_valid_room_key(key: &str) -> bool {
+    let key = key.trim();
+    !key.is_empty()
+        && key.chars().count() <= MAX_ROOM_KEY_CHARS
+        && !key.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
 // ---------------------------------------------------------------------------
 // Avatar painting
 // ---------------------------------------------------------------------------
@@ -6093,5 +6419,276 @@ mod tests {
         assert_eq!(ws_url_for_room("https://x.test:99999", "room-1"), None);
         assert_eq!(ws_url_for_room("//x.test", "room-1"), None);
         assert_eq!(ws_url_for_room("://x.test", "room-1"), None);
+    }
+
+    // -- invite-link room URLs (AUDIT-COLLAB-312) ---------------------------
+
+    #[test]
+    fn room_url_with_key_blank_key_returns_base_verbatim() {
+        // Blank (trimmed) key: base trimmed verbatim, room ignored,
+        // an existing key param stays exactly as pasted.
+        assert_eq!(
+            room_url_with_key(
+                "  wss://collab.example.test/v1/collab/rooms/room-1/ws?key=old  ",
+                "room-1",
+                "   "
+            ),
+            "wss://collab.example.test/v1/collab/rooms/room-1/ws?key=old"
+        );
+        assert_eq!(room_url_with_key("  https://collab.example.test  ", "room-1", ""), "https://collab.example.test");
+        assert_eq!(room_url_with_key("   ", "room-1", ""), "");
+    }
+
+    #[test]
+    fn room_url_with_key_builds_canonical_room_segment() {
+        // Origin-only base: built like ws_url_for_room (path segment
+        // room, scheme remapped, room sanitized), key appended.
+        assert_eq!(
+            room_url_with_key("https://collab.example.test", "room-1", "secret"),
+            "wss://collab.example.test/v1/collab/rooms/room-1/ws?key=secret"
+        );
+        assert_eq!(
+            room_url_with_key("http://localhost:8787/", "My Room", "k"),
+            "ws://localhost:8787/v1/collab/rooms/myroom/ws?key=k"
+        );
+        // Blank base: the ws_url_for_room localhost default.
+        assert_eq!(
+            room_url_with_key("", "room-1", "k"),
+            "ws://localhost:8787/v1/collab/rooms/room-1/ws?key=k"
+        );
+        // Full canonical base: the supplied room wins over the room
+        // already in the path (ws_url_for_room parity).
+        assert_eq!(
+            room_url_with_key("wss://collab.example.test/v1/collab/rooms/old-room/ws", "new-room", "k"),
+            "wss://collab.example.test/v1/collab/rooms/new-room/ws?key=k"
+        );
+        // Full canonical base with a blank room: existing room kept.
+        assert_eq!(
+            room_url_with_key("wss://collab.example.test/v1/collab/rooms/old-room/ws", "  ", "k"),
+            "wss://collab.example.test/v1/collab/rooms/old-room/ws?key=k"
+        );
+        // Loopback shape: same segment replacement, no /ws suffix.
+        assert_eq!(
+            room_url_with_key("loopback://rooms/old-room", "new-room", "k"),
+            "loopback://rooms/new-room?key=k"
+        );
+        assert_eq!(
+            room_url_with_key("loopback://rooms/old-room", "", "k"),
+            "loopback://rooms/old-room?key=k"
+        );
+        // A base ws_url_for_room rejects (non-ws scheme, scheme-less)
+        // is kept verbatim apart from the query param.
+        assert_eq!(room_url_with_key("custom://chat", "room-1", "k"), "custom://chat?key=k");
+        assert_eq!(room_url_with_key("collab.example.test/path", "room-1", "k"), "collab.example.test/path?key=k");
+    }
+
+    #[test]
+    fn room_url_with_key_replaces_existing_key_param() {
+        // Existing key replaced at its first position, duplicates
+        // dropped, other params + fragment preserved verbatim.
+        assert_eq!(
+            room_url_with_key(
+                "wss://h.test/v1/collab/rooms/r/ws?x=1&key=old&y=2&key=older#frag",
+                "r",
+                "new"
+            ),
+            "wss://h.test/v1/collab/rooms/r/ws?x=1&key=new&y=2#frag"
+        );
+        // No existing key: appended after the preserved params.
+        assert_eq!(
+            room_url_with_key("wss://h.test/v1/collab/rooms/r/ws?x=1", "r", "k"),
+            "wss://h.test/v1/collab/rooms/r/ws?x=1&key=k"
+        );
+        // A valueless `key` segment counts as the key param.
+        assert_eq!(
+            room_url_with_key("wss://h.test/v1/collab/rooms/r/ws?key&x=1", "r", "k"),
+            "wss://h.test/v1/collab/rooms/r/ws?key=k&x=1"
+        );
+        // A `key`-prefixed name is a different param, kept verbatim.
+        assert_eq!(
+            room_url_with_key("wss://h.test/v1/collab/rooms/r/ws?keyboard=1", "r", "k"),
+            "wss://h.test/v1/collab/rooms/r/ws?keyboard=1&key=k"
+        );
+    }
+
+    #[test]
+    fn room_url_with_key_percent_encoding_table() {
+        let base = "wss://h.test/v1/collab/rooms/r/ws";
+        let cases: [(&str, &str); 8] = [
+            // Unreserved set [A-Za-z0-9-._~] kept verbatim.
+            ("abcXYZ019-._~", "abcXYZ019-._~"),
+            ("a b", "a%20b"),
+            ("a+b", "a%2Bb"),
+            ("a/b?c#d&e=f%", "a%2Fb%3Fc%23d%26e%3Df%25"),
+            ("é", "%C3%A9"),
+            ("☃", "%E2%98%83"),
+            // The key is trimmed before encoding.
+            ("  padded  ", "padded"),
+            ("!*'();:@&=+$,/?#[]", "%21%2A%27%28%29%3B%3A%40%26%3D%2B%24%2C%2F%3F%23%5B%5D"),
+        ];
+        for (key, encoded) in cases {
+            assert_eq!(
+                room_url_with_key(base, "r", key),
+                format!("wss://h.test/v1/collab/rooms/r/ws?key={encoded}"),
+                "key={key:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn room_url_with_key_and_parse_room_url_roundtrip() {
+        // With a key: parse recovers the canonical base and the
+        // exact trimmed key, even for keys needing encoding (the
+        // encoder emits %20/%2B, so the '+'->space decode is lossless).
+        let url = room_url_with_key("https://collab.example.test", "room-1", "a b+c/d");
+        assert_eq!(
+            parse_room_url(&url),
+            Some((
+                "wss://collab.example.test/v1/collab/rooms/room-1/ws".to_string(),
+                "a b+c/d".to_string()
+            ))
+        );
+        // Without a key: the blank-key verbatim base parses back to
+        // itself with an empty key.
+        let url = room_url_with_key("wss://h.test/v1/collab/rooms/r/ws", "r", "");
+        assert_eq!(
+            parse_room_url(&url),
+            Some(("wss://h.test/v1/collab/rooms/r/ws".to_string(), String::new()))
+        );
+        // Absent key on a hand-pasted URL: Some((url, "")).
+        assert_eq!(
+            parse_room_url("ws://localhost:8787/v1/collab/rooms/r/ws"),
+            Some(("ws://localhost:8787/v1/collab/rooms/r/ws".to_string(), String::new()))
+        );
+        assert_eq!(
+            parse_room_url("wss://h.test/v1/collab/rooms/r/ws?x=1"),
+            Some(("wss://h.test/v1/collab/rooms/r/ws?x=1".to_string(), String::new()))
+        );
+    }
+
+    #[test]
+    fn parse_room_url_extracts_first_key_and_strips_all() {
+        let cases: [(&str, Option<(&str, &str)>); 8] = [
+            (
+                "wss://h.test/v1/collab/rooms/r/ws?x=1&key=k%20v&y=2",
+                Some(("wss://h.test/v1/collab/rooms/r/ws?x=1&y=2", "k v")),
+            ),
+            // First key wins; every key param is removed from the base.
+            (
+                "wss://h.test/v1/collab/rooms/r/ws?key=first&key=second",
+                Some(("wss://h.test/v1/collab/rooms/r/ws", "first")),
+            ),
+            // Fragment preserved after the (possibly emptied) query.
+            (
+                "wss://h.test/v1/collab/rooms/r/ws?key=k#frag",
+                Some(("wss://h.test/v1/collab/rooms/r/ws#frag", "k")),
+            ),
+            // Empty / valueless key params decode to "".
+            (
+                "wss://h.test/v1/collab/rooms/r/ws?key=",
+                Some(("wss://h.test/v1/collab/rooms/r/ws", "")),
+            ),
+            (
+                "wss://h.test/v1/collab/rooms/r/ws?key&x=1",
+                Some(("wss://h.test/v1/collab/rooms/r/ws?x=1", "")),
+            ),
+            // Surrounding whitespace on the whole URL is trimmed.
+            (
+                "  wss://h.test/v1/collab/rooms/r/ws?key=k  ",
+                Some(("wss://h.test/v1/collab/rooms/r/ws", "k")),
+            ),
+            // A '?' inside the fragment is not a query.
+            (
+                "wss://h.test/v1/collab/rooms/r/ws#frag?key=k",
+                Some(("wss://h.test/v1/collab/rooms/r/ws#frag?key=k", "")),
+            ),
+            // Only the exact name `key` is extracted/removed; the
+            // base of an absent key is the URL verbatim.
+            (
+                "wss://h.test/v1/collab/rooms/r/ws?keyboard=1&Key=2",
+                Some(("wss://h.test/v1/collab/rooms/r/ws?keyboard=1&Key=2", "")),
+            ),
+        ];
+        for (url, expected) in cases {
+            let expected = expected.map(|(base, key)| (base.to_string(), key.to_string()));
+            assert_eq!(parse_room_url(url), expected, "url={url:?}");
+        }
+    }
+
+    #[test]
+    fn parse_room_url_decoding_and_malformed_percents() {
+        let base = "wss://h.test/v1/collab/rooms/r/ws";
+        let cases: [(&str, &str); 9] = [
+            // '+' decodes to a space (form convention, documented).
+            ("a+b", "a b"),
+            ("%2B", "+"),
+            ("%20", " "),
+            // Hex digits are case-insensitive.
+            ("%2f%2F", "//"),
+            ("%C3%A9", "é"),
+            // Malformed % sequences are left verbatim.
+            ("%zz", "%zz"),
+            ("%2", "%2"),
+            ("abc%", "abc%"),
+            ("%2G", "%2G"),
+        ];
+        for (encoded, decoded) in cases {
+            assert_eq!(
+                parse_room_url(&format!("{base}?key={encoded}")),
+                Some((base.to_string(), decoded.to_string())),
+                "encoded={encoded:?}"
+            );
+        }
+        // Valid hex but invalid UTF-8: lossy replacement, not failure.
+        assert_eq!(
+            parse_room_url(&format!("{base}?key=%FF")),
+            Some((base.to_string(), "\u{fffd}".to_string()))
+        );
+    }
+
+    #[test]
+    fn parse_room_url_rejects_urls_without_scheme_delimiter() {
+        assert_eq!(parse_room_url("collab.example.test/rooms/r?key=k"), None);
+        assert_eq!(parse_room_url("rooms/r?key=k"), None);
+        assert_eq!(parse_room_url("?key=k"), None);
+        assert_eq!(parse_room_url(""), None);
+        assert_eq!(parse_room_url("   "), None);
+        // Empty scheme before :// is malformed, like ws_url_for_room.
+        assert_eq!(parse_room_url("://h.test/v1/collab/rooms/r/ws?key=k"), None);
+        // Sanity: any scheme with :// parses (loopback included).
+        assert_eq!(
+            parse_room_url("loopback://rooms/r?key=k"),
+            Some(("loopback://rooms/r".to_string(), "k".to_string()))
+        );
+    }
+
+    #[test]
+    fn is_valid_room_key_table() {
+        let valid: Vec<String> = vec![
+            "secret".to_string(),
+            "key-with.dots_and~tilde".to_string(),
+            "a+b/c=é".to_string(),
+            // Surrounding whitespace is trimmed before checking.
+            "  padded  ".to_string(),
+            "a".repeat(MAX_ROOM_KEY_CHARS),
+            // The cap counts chars, not bytes.
+            "é".repeat(MAX_ROOM_KEY_CHARS),
+        ];
+        for key in &valid {
+            assert!(is_valid_room_key(key), "expected valid: {key:?}");
+        }
+        let invalid: Vec<String> = vec![
+            String::new(),
+            "   ".to_string(),
+            "a b".to_string(),
+            "a\tb".to_string(),
+            "a\u{1}b".to_string(),
+            "a\u{7f}b".to_string(),
+            "a".repeat(MAX_ROOM_KEY_CHARS + 1),
+            "é".repeat(MAX_ROOM_KEY_CHARS + 1),
+        ];
+        for key in &invalid {
+            assert!(!is_valid_room_key(key), "expected invalid: {key:?}");
+        }
     }
 }

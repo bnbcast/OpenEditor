@@ -241,7 +241,14 @@
 //! - Horizontal scrolling is the [`egui::ScrollArea`]; there is no
 //!   vertical scrolling and no follow-playhead behaviour. Content width
 //!   is `effective_duration * px_per_sec`, but at least the viewport
-//!   width so a short timeline still fills the panel.
+//!   width so a short timeline still fills the panel. The scroll
+//!   offset is plumbed through [`TimelineState`] (T944):
+//!   [`TimelineState::scroll_x_px`] captures the offset egui ended
+//!   the last frame with, and
+//!   [`TimelineState::request_scroll_x`] queues a pending offset
+//!   (see [`clamp_scroll_x`]) that the widget applies via
+//!   `scroll_offset` on the next frame — the app-side feed that
+//!   drives it (e.g. follow-playhead) is a follow-up.
 //! - One timeline instance per window: egui ids for the ruler/clips are
 //!   fixed strings, which is fine for a single bottom panel.
 
@@ -1053,6 +1060,22 @@ pub struct TimelineState {
     /// Custom per-track header names, keyed by track index. Missing
     /// or empty entries fall back to [`default_track_name`].
     pub track_names: BTreeMap<usize, String>,
+    /// Horizontal scroll offset in px (T944): the offset the timeline
+    /// widget's [`egui::ScrollArea`] ended the last frame with
+    /// (`ScrollAreaOutput.state.offset.x`, positive = scrolled
+    /// right), captured by [`timeline_ui_readonly`] after every
+    /// render and clamped via [`clamp_scroll_x`]. The widget writes
+    /// it; callers should read (not assign) it — assign via
+    /// [`Self::request_scroll_x`] instead.
+    pub scroll_x_px: f64,
+    /// Pending horizontal scroll request in px (T944), set via
+    /// [`Self::request_scroll_x`] (sanitized to finite `>= 0.0`) and
+    /// applied by the widget before its next
+    /// [`egui::ScrollArea::show`] (`scroll_offset`). `None` when no
+    /// request is outstanding; the widget clears it after the apply
+    /// attempt, whether or not egui's own end-of-frame clamp kept
+    /// the requested offset in range.
+    pub pending_scroll_x_px: Option<f64>,
     /// Active clip drag, if the pointer is currently dragging one.
     drag: Option<ClipDrag>,
 }
@@ -1072,6 +1095,8 @@ impl Default for TimelineState {
             track_locked: BTreeMap::new(),
             track_hidden: BTreeMap::new(),
             track_names: BTreeMap::new(),
+            scroll_x_px: 0.0,
+            pending_scroll_x_px: None,
             drag: None,
         }
     }
@@ -1090,6 +1115,35 @@ impl TimelineState {
             target = target.min(self.duration_sec);
         }
         self.playhead_sec = target;
+    }
+
+    /// Request a horizontal scroll to `x` px (T944): records a
+    /// pending offset in [`Self::pending_scroll_x_px`], sanitized to
+    /// finite `>= 0.0` with the same rules as [`clamp_scroll_x`]'s
+    /// value sanitization (negative or non-finite `x` becomes `0.0`,
+    /// i.e. scroll to the start). No upper clamp is applied here —
+    /// the widget does not know the scrollable maximum before egui
+    /// lays the content out; the next [`timeline_ui_readonly`] call
+    /// applies the request via `ScrollArea::scroll_offset`, egui
+    /// clamps its persisted offset to the scrollable range at the
+    /// end of the frame, and the resulting offset is captured into
+    /// [`Self::scroll_x_px`]. Does not itself change `scroll_x_px`;
+    /// a later request overwrites an unconsumed earlier one.
+    pub fn request_scroll_x(&mut self, x: f64) {
+        self.pending_scroll_x_px = Some(sanitize_scroll_x_px(x));
+    }
+
+    /// Take the pending horizontal scroll request (T944), leaving
+    /// [`Self::pending_scroll_x_px`] as `None`. Returns whatever was
+    /// stored verbatim — requests made through
+    /// [`Self::request_scroll_x`] are already sanitized to finite
+    /// `>= 0.0`, but a value assigned directly to the pub field is
+    /// returned as-is (the widget sanitizes again before applying
+    /// it). The widget consumes the request itself every frame via
+    /// this method; callers normally only need it to inspect/cancel
+    /// an outstanding request.
+    pub fn take_pending_scroll_x(&mut self) -> Option<f64> {
+        self.pending_scroll_x_px.take()
     }
 
     /// Whether a clip drag is currently in progress.
@@ -2014,6 +2068,27 @@ fn sanitize_non_negative(value: f32) -> f32 {
     } else {
         0.0
     }
+}
+
+/// `value` if finite and `> 0`, else `0.0` (the `f64` twin of
+/// `sanitize_non_negative`, for the T944 scroll offsets).
+fn sanitize_scroll_x_px(value: f64) -> f64 {
+    if value.is_finite() && value > 0.0 {
+        value
+    } else {
+        0.0
+    }
+}
+
+/// Clamp a horizontal scroll offset in px to `0.0..=max_scroll`
+/// (T944). Both inputs are sanitized with
+/// `sanitize_scroll_x_px` first: a non-finite or negative `x`
+/// reads as `0.0` (so `+INFINITY` scrolls to the start, **not** to
+/// `max_scroll`), and a non-finite or negative `max_scroll` reads
+/// as `0.0` (no scrollable range), so the result is always finite
+/// and `>= 0.0`. Pure.
+pub fn clamp_scroll_x(x: f64, max_scroll: f64) -> f64 {
+    sanitize_scroll_x_px(x).min(sanitize_scroll_x_px(max_scroll))
 }
 
 /// Whether `px_per_sec` is usable for time<->pixel conversion.
@@ -4596,7 +4671,26 @@ pub fn timeline_ui_readonly(
     state.playhead_sec =
         sanitize_non_negative(state.playhead_sec).min(viewport_duration.max(1.0));
 
-    egui::ScrollArea::horizontal().show(ui, |ui| {
+    // T944: consume a pending horizontal scroll request (if any) and
+    // apply it to the builder before `show`. egui 0.29's
+    // `ScrollArea::scroll_offset` copies the given offset into the
+    // persisted scroll `State` when the area begins, and the area
+    // clamps that state to the scrollable range when it ends, so an
+    // out-of-range request lands on the nearest edge instead of
+    // sticking. The y component is `0.0` (this is a horizontal-only
+    // area). The taken request is sanitized again so a value poked
+    // directly into the pub `pending_scroll_x_px` field (bypassing
+    // `request_scroll_x`) cannot inject a non-finite offset.
+    let pending_scroll_x_px = state.take_pending_scroll_x().map(sanitize_scroll_x_px);
+    let mut scroll_area = egui::ScrollArea::horizontal();
+    if let Some(pending) = pending_scroll_x_px {
+        // Clamp to `f32::MAX` before the cast so a huge finite `f64`
+        // request saturates instead of becoming non-finite `f32`
+        // infinity (egui then clamps it to the scrollable range).
+        scroll_area = scroll_area
+            .scroll_offset(Vec2::new(pending.min(f64::from(f32::MAX)) as f32, 0.0));
+    }
+    let scroll_output = scroll_area.show(ui, |ui| {
         let available_width = ui.available_width();
         // The left gutter holds the track headers ([`TRACK_HEADER_WIDTH`]);
         // time zero starts to its right, so the visible timeline width
@@ -5704,6 +5798,19 @@ pub fn timeline_ui_readonly(
         }
     });
 
+    // T944: capture the horizontal offset egui ended the frame with.
+    // `ScrollAreaOutput.state` is the persisted scroll `State`
+    // (`state.offset.x`, positive = scrolled right, in egui 0.29) —
+    // the pre-T944 code discarded the whole output here. Clamp it to
+    // the scrollable range implied by the output (`content_size`
+    // minus the inner (viewport) width, the same range egui clamps
+    // its own state to at the end of `show`) so the stored value is
+    // always finite and in range.
+    let max_scroll_x_px =
+        f64::from(scroll_output.content_size.x - scroll_output.inner_rect.width());
+    state.scroll_x_px =
+        clamp_scroll_x(f64::from(scroll_output.state.offset.x), max_scroll_x_px);
+
     outcome.selected = state.selected;
     outcome.selection_changed = outcome.selected != previous_selection;
     outcome
@@ -5941,6 +6048,111 @@ mod tests {
             SNAP_THRESHOLD_PX / DEFAULT_PX_PER_SEC,
         );
         assert!(TimelineState::new().snap_enabled);
+    }
+
+    // -- horizontal scroll plumbing (T944) --------------------------------
+
+    #[test]
+    fn clamp_scroll_x_table() {
+        // In range and at the bounds.
+        assert_eq!(clamp_scroll_x(40.0, 100.0), 40.0);
+        assert_eq!(clamp_scroll_x(0.0, 100.0), 0.0);
+        assert_eq!(clamp_scroll_x(100.0, 100.0), 100.0);
+        // Out of range clamps to the nearest bound.
+        assert_eq!(clamp_scroll_x(150.0, 100.0), 100.0);
+        assert_eq!(clamp_scroll_x(-5.0, 100.0), 0.0);
+        // Non-finite `x` reads as 0.0 (documented) — notably
+        // `+INFINITY` goes to the start, not to `max_scroll`.
+        assert_eq!(clamp_scroll_x(f64::NAN, 100.0), 0.0);
+        assert_eq!(clamp_scroll_x(f64::INFINITY, 100.0), 0.0);
+        assert_eq!(clamp_scroll_x(f64::NEG_INFINITY, 100.0), 0.0);
+        // A non-finite or non-positive `max_scroll` is "no scrollable
+        // range", so everything clamps to 0.0.
+        assert_eq!(clamp_scroll_x(10.0, 0.0), 0.0);
+        assert_eq!(clamp_scroll_x(10.0, -3.0), 0.0);
+        assert_eq!(clamp_scroll_x(10.0, f64::NAN), 0.0);
+        assert_eq!(clamp_scroll_x(10.0, f64::INFINITY), 0.0);
+        assert_eq!(clamp_scroll_x(0.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn scroll_x_request_take_lifecycle() {
+        let mut state = TimelineState::default();
+        assert_eq!(state.scroll_x_px, 0.0);
+        assert_eq!(state.pending_scroll_x_px, None);
+        assert_eq!(state.take_pending_scroll_x(), None);
+
+        state.request_scroll_x(120.5);
+        assert_eq!(state.pending_scroll_x_px, Some(120.5));
+        // Requesting alone does not move the captured offset.
+        assert_eq!(state.scroll_x_px, 0.0);
+        assert_eq!(state.take_pending_scroll_x(), Some(120.5));
+        assert_eq!(state.pending_scroll_x_px, None);
+        assert_eq!(state.take_pending_scroll_x(), None);
+
+        // Sanitized to finite `>= 0.0`: negative and non-finite
+        // requests become a scroll-to-start (`0.0`), still pending.
+        for bad in [-42.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            state.request_scroll_x(bad);
+            assert_eq!(state.pending_scroll_x_px, Some(0.0), "request {bad}");
+            assert_eq!(state.take_pending_scroll_x(), Some(0.0));
+        }
+
+        // A later request overwrites an unconsumed earlier one.
+        state.request_scroll_x(1.0);
+        state.request_scroll_x(2.0);
+        assert_eq!(state.take_pending_scroll_x(), Some(2.0));
+
+        // `take_pending_scroll_x` returns a directly assigned pub
+        // field verbatim (the sanitizing entry point is
+        // `request_scroll_x`; the widget re-sanitizes on apply).
+        state.pending_scroll_x_px = Some(7.0);
+        assert_eq!(state.take_pending_scroll_x(), Some(7.0));
+        assert_eq!(state.pending_scroll_x_px, None);
+    }
+
+    #[test]
+    fn timeline_widget_consumes_pending_scroll_x_and_captures_offset() {
+        use egui::{Context, RawInput};
+
+        let ctx = Context::default();
+        // A long clip so the content is wider than the panel and a
+        // positive scroll offset is in range.
+        let clips = vec![clip(0, 0.0, 100.0)];
+        let mut state = TimelineState::default();
+        state.request_scroll_x(120.0);
+        assert_eq!(state.pending_scroll_x_px, Some(120.0));
+
+        // Headless render (same `Context::run` + `CentralPanel`
+        // shape as the mixer/app harnesses). The exact captured
+        // offset depends on egui's first-frame scroll-bar/layout
+        // physics, so this asserts the plumbing contract only: the
+        // render does not panic, the pending request is consumed by
+        // the apply attempt, and the captured offset is finite and
+        // `>= 0.0`.
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(400.0, 300.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    timeline_ui_readonly(ui, &mut state, &clips);
+                });
+            },
+        );
+        assert_eq!(
+            state.pending_scroll_x_px, None,
+            "pending request consumed by the widget apply attempt"
+        );
+        assert!(
+            state.scroll_x_px.is_finite() && state.scroll_x_px >= 0.0,
+            "captured scroll_x_px finite and >= 0, got {}",
+            state.scroll_x_px
+        );
     }
 
     // -- ruler formatting / steps -----------------------------------------

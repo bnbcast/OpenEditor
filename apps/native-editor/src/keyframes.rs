@@ -694,7 +694,7 @@ pub fn paint_easing_curve(ui: &mut egui::Ui, curve: &EasingCurve, size: egui::Ve
             )
         })
         .collect();
-    painter.add(egui::Shape::Path(egui::PathShape::line(
+    painter.add(egui::Shape::Path(egui::epaint::PathShape::line(
         points,
         egui::Stroke::new(2.0, EASING_CURVE_COLOR),
     )));

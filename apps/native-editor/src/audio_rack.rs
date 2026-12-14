@@ -737,6 +737,265 @@ impl AudioRackPanelState {
 }
 
 // ---------------------------------------------------------------------------
+// Export filter chain (pure builder — no DSP, no export wiring)
+// ---------------------------------------------------------------------------
+
+/// Format a finite ffmpeg numeric value compactly: up to 4 decimal
+/// places, trailing zeros (and a bare dot) trimmed, `-0` normalised
+/// to `0`. Mirrors `effects::format_ffmpeg_number` / the color grade
+/// builders so every chain builder formats shared values identically.
+/// Callers pass sanitized (finite) values.
+fn format_rack_number(value: f64) -> String {
+    if value == 0.0 {
+        return "0".to_string();
+    }
+    let mut text = format!("{value:.4}");
+    while text.ends_with('0') {
+        text.pop();
+    }
+    if text.ends_with('.') {
+        text.pop();
+    }
+    if text == "-0" {
+        text = "0".to_string();
+    }
+    text
+}
+
+/// Read one numeric rack param with core's sanitize semantics
+/// (`sanitizeRackEffectParams` in `track-audio-rack.ts`): a finite
+/// numeric value clamps into `min..=max`; a missing, non-numeric or
+/// non-finite value falls back to the core spec `default`. The
+/// ranges/defaults passed in are the core `RackParamSpec` /
+/// repair-definition values for that param.
+fn rack_param_f64(
+    params: &BTreeMap<String, Value>,
+    key: &str,
+    default: f64,
+    min: f64,
+    max: f64,
+) -> f64 {
+    match params.get(key).and_then(Value::as_f64) {
+        Some(value) if value.is_finite() => value.clamp(min, max),
+        _ => default,
+    }
+}
+
+/// dB to linear gain, `10^(dB/20)` (core's `dbToLinear`).
+fn rack_db_to_linear(db: f64) -> f64 {
+    10f64.powf(db / 20.0)
+}
+
+/// Build the ffmpeg `-af` segment for one enabled rack effect, or
+/// `None` when the kind has no honest linear-chain ffmpeg equivalent
+/// (see [`audio_fx_filter_chain`] for the mapped subset; everything
+/// else is skipped, never approximated under a guessed filter).
+/// Pure: `effect` is only read; its params are sanitized on the fly
+/// with `rack_param_f64`.
+fn rack_effect_filter_segment(effect: &AudioRackEffectView) -> Option<String> {
+    let kind = effect.known_kind()?;
+    let params = &effect.params;
+    match kind {
+        AudioRackEffectKind::Gain => {
+            // `gainDb` (-24..24 dB, default 0) -> linear `volume=`.
+            let db = rack_param_f64(params, "gainDb", 0.0, -24.0, 24.0);
+            if db == 0.0 {
+                None // neutral: a 0 dB gain stage contributes nothing
+            } else {
+                Some(format!(
+                    "volume={}",
+                    format_rack_number(rack_db_to_linear(db))
+                ))
+            }
+        }
+        AudioRackEffectKind::Eq => {
+            // Core bands (track-audio-rack.ts): lowshelf @120 Hz,
+            // peaking mid (`midFreq` 200..8000 Hz, `midQ` 0.1..10),
+            // highshelf @6 kHz; gains -24..24 dB, default 0. Bands at
+            // 0 dB are omitted; the shelf filters carry no slope
+            // option because core has no shelf-slope param.
+            let low = rack_param_f64(params, "lowGain", 0.0, -24.0, 24.0);
+            let mid_gain = rack_param_f64(params, "midGain", 0.0, -24.0, 24.0);
+            let mid_freq = rack_param_f64(params, "midFreq", 1000.0, 200.0, 8000.0);
+            let mid_q = rack_param_f64(params, "midQ", 1.0, 0.1, 10.0);
+            let high = rack_param_f64(params, "highGain", 0.0, -24.0, 24.0);
+            let mut segments: Vec<String> = Vec::new();
+            if low != 0.0 {
+                segments.push(format!(
+                    "lowshelf=frequency=120:gain={}",
+                    format_rack_number(low)
+                ));
+            }
+            if mid_gain != 0.0 {
+                segments.push(format!(
+                    "equalizer=frequency={}:width_type=q:width={}:gain={}",
+                    format_rack_number(mid_freq),
+                    format_rack_number(mid_q),
+                    format_rack_number(mid_gain)
+                ));
+            }
+            if high != 0.0 {
+                segments.push(format!(
+                    "highshelf=frequency=6000:gain={}",
+                    format_rack_number(high)
+                ));
+            }
+            if segments.is_empty() {
+                None
+            } else {
+                Some(segments.join(","))
+            }
+        }
+        AudioRackEffectKind::Compressor => {
+            // A keyed (sidechain) compressor detects on another
+            // signal in core; a plain linear-chain segment cannot
+            // represent that, so it is skipped rather than silently
+            // becoming an unkeyed compressor.
+            if matches!(params.get("keySource"), Some(Value::String(key)) if !key.is_empty()) {
+                return None;
+            }
+            // `threshold` -60..0 dB (default -24), `ratio` 1..20
+            // (4), `attack`/`release` in seconds -> ffmpeg ms,
+            // `knee` 0..40 dB (30) clamped to ffmpeg's 0..20 range,
+            // `makeupGain` 0..24 dB (0). Release is additionally
+            // capped at 2000 ms in the emitted segment.
+            let threshold = rack_param_f64(params, "threshold", -24.0, -60.0, 0.0);
+            let ratio = rack_param_f64(params, "ratio", 4.0, 1.0, 20.0);
+            let attack_ms = rack_param_f64(params, "attack", 0.003, 0.001, 1.0) * 1000.0;
+            let release_ms =
+                (rack_param_f64(params, "release", 0.25, 0.01, 3.0) * 1000.0).min(2000.0);
+            let knee = rack_param_f64(params, "knee", 30.0, 0.0, 40.0).min(20.0);
+            let makeup = rack_param_f64(params, "makeupGain", 0.0, 0.0, 24.0);
+            Some(format!(
+                "acompressor=threshold={}:ratio={}:attack={}:release={}:knee={}:makeup={}",
+                format_rack_number(threshold),
+                format_rack_number(ratio),
+                format_rack_number(attack_ms),
+                format_rack_number(release_ms),
+                format_rack_number(knee),
+                format_rack_number(makeup)
+            ))
+        }
+        AudioRackEffectKind::Limiter => {
+            // `ceiling` -24..0 dB (default -1) -> linear `alimiter`
+            // limit; `release` seconds (0.01..1, default 0.1) -> ms.
+            // Core has no attack param, so none is emitted (ffmpeg's
+            // own `alimiter` attack default applies).
+            let ceiling = rack_param_f64(params, "ceiling", -1.0, -24.0, 0.0);
+            let release_ms = rack_param_f64(params, "release", 0.1, 0.01, 1.0) * 1000.0;
+            Some(format!(
+                "alimiter=limit={}:release={}",
+                format_rack_number(rack_db_to_linear(ceiling)),
+                format_rack_number(release_ms)
+            ))
+        }
+        AudioRackEffectKind::Gate => {
+            // Repair-definition params: `threshold` -80..0 dB
+            // (default -50), `attack`/`hold`/`release` in seconds ->
+            // ffmpeg ms. The core `range` param (closed-state
+            // attenuation floor, -80..0 dB) has no `agate`
+            // equivalent and is deliberately NOT emitted; `agate`'s
+            // own ratio default applies instead.
+            let threshold = rack_param_f64(params, "threshold", -50.0, -80.0, 0.0);
+            let attack_ms = rack_param_f64(params, "attack", 0.002, 0.0002, 0.2) * 1000.0;
+            let hold_ms = rack_param_f64(params, "hold", 0.05, 0.0, 1.0) * 1000.0;
+            let release_ms = rack_param_f64(params, "release", 0.15, 0.01, 2.0) * 1000.0;
+            Some(format!(
+                "agate=threshold={}:attack={}:hold={}:release={}",
+                format_rack_number(threshold),
+                format_rack_number(attack_ms),
+                format_rack_number(hold_ms),
+                format_rack_number(release_ms)
+            ))
+        }
+        AudioRackEffectKind::LowPass => {
+            // `frequency` 100..20000 Hz (default 12000), `slope`
+            // 12..48 dB/oct (default 12). ffmpeg `lowpass` is a
+            // single 12 dB/oct stage, so the slope is realised by
+            // cascading `slope/12` identical stages (rounded to the
+            // nearest whole stage, 1..=4 for sanitized slopes).
+            let frequency = rack_param_f64(params, "frequency", 12000.0, 100.0, 20000.0);
+            let slope = rack_param_f64(params, "slope", 12.0, 12.0, 48.0);
+            let stages = ((slope / 12.0).round() as usize).clamp(1, 4);
+            let stage = format!("lowpass=frequency={}", format_rack_number(frequency));
+            Some(vec![stage; stages].join(","))
+        }
+        // Every other known kind is skipped (see the doc comment on
+        // `audio_fx_filter_chain` for the reasons per group).
+        _ => None,
+    }
+}
+
+/// Build the ffmpeg `-af` filter chain for a rack, e.g.
+/// `"volume=1.9953,acompressor=threshold=-24:ratio=4:attack=3:release=250:knee=20:makeup=0"`.
+/// Pure: `state` is never mutated, nothing is run and no export or
+/// preview path consumes the result yet — an integrator appends it
+/// to an `-af` graph when the audio export path lands (the builder
+/// produces strings only, like `effects::ffmpeg_filter_chain`).
+/// Returns `None` when no enabled effect contributes a segment.
+///
+/// Enabled effects contribute in rack (signal-chain) order, joined
+/// with `,`. Disabled (bypassed) slots, unknown kinds and the
+/// unmappable kinds below contribute nothing. Per-effect parameter
+/// keys, defaults and clamp ranges are core's (`RackParamSpec` in
+/// `track-audio-rack.ts`, repair params in
+/// `audio/repair/repair-definitions.ts`); a missing/non-numeric/
+/// non-finite param falls back to its core default and numeric
+/// params clamp into their core range (see
+/// `rack_effect_filter_segment` for the per-kind mapping and its
+/// documented limits: seconds become ffmpeg milliseconds, the
+/// compressor knee clamps to ffmpeg's 0..20 range, the gate `range`
+/// floor and the limiter attack are not emitted, `lowPass` slope is
+/// cascaded 12 dB/oct stages, and a sidechain-keyed compressor is
+/// skipped). Neutral stages are omitted (`gain` at 0 dB, `eq` bands
+/// at 0 dB), matching the other chain builders in this crate.
+/// Automation keyframes are not represented: the view carries only
+/// static params, so the chain is a static snapshot.
+///
+/// Mapped kinds (6): `gain` (`volume`), `eq` (`lowshelf` /
+/// `equalizer` / `highshelf`), `compressor` (`acompressor`),
+/// `limiter` (`alimiter`), `gate` (`agate`), `lowPass` (`lowpass`).
+///
+/// Deliberately unmappable in a linear `-af` chain — skipped, never
+/// faked (16 of the 22 known kinds, plus unknown kinds): `reverb`
+/// (core convolution with room/damping/wet/dry has no equivalent
+/// tap filter), `delay` (feedback + wet/dry graph, not `adelay`),
+/// `noiseReduction`, `deReverb` (spectral processes whose
+/// threshold/reduction/focus params mean nothing to
+/// `anlmdn`/`afftdn`), `deHum` (notch stack whose `depth` has no
+/// ffmpeg param), `deClick` / `deClip` (transient/peak
+/// reconstruction worklets), `deEss` (band-split compression needs
+/// a split graph, not a chain segment), `brickwallLimiter`
+/// (lookahead true-peak limiting; `alimiter` is sample-peak only),
+/// `chorus` / `flanger` / `phaser` (core `mix`/`spread`/`stages`
+/// params have no counterparts in ffmpeg's chorus/flanger/phaser
+/// filters), `distortion` (modal waveshaping with drive/tone/mix),
+/// `stereoWidth` (`midGain` has no `stereowidth` counterpart), and
+/// `invertPolarity` / `channelMap` (per-channel operations whose
+/// result depends on a channel layout this builder does not know).
+pub fn audio_fx_filter_chain(state: &AudioRackView) -> Option<String> {
+    let segments: Vec<String> = state
+        .effects
+        .iter()
+        .filter(|effect| effect.enabled)
+        .filter_map(rack_effect_filter_segment)
+        .collect();
+    if segments.is_empty() {
+        None
+    } else {
+        Some(segments.join(","))
+    }
+}
+
+/// [`audio_fx_filter_chain`] for a panel state: builds from its
+/// rack (`state.rack`), so call sites holding an
+/// [`AudioRackPanelState`] (the inspector's `audio_fx` field) need
+/// no conversion. Pure, same mapping and limits.
+pub fn audio_fx_filter_chain_for_panel_state(state: &AudioRackPanelState) -> Option<String> {
+    audio_fx_filter_chain(&state.rack)
+}
+
+// ---------------------------------------------------------------------------
 // Panel rendering (state only — see module docs)
 // ---------------------------------------------------------------------------
 
@@ -1244,5 +1503,294 @@ mod tests {
         let fresh = state.to_model();
         assert!(fresh.extra.is_empty());
         assert!(!fresh.effects[1].bypassed);
+    }
+
+    // --- export filter chain (audio_fx_filter_chain) ----------------------
+
+    use serde_json::json;
+
+    fn chain_effect(kind: &str, enabled: bool, params: &[(&str, Value)]) -> AudioRackEffectView {
+        AudioRackEffectView::new(
+            "fx-chain",
+            kind,
+            enabled,
+            params
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.clone()))
+                .collect(),
+        )
+    }
+
+    fn chain_rack(effects: Vec<AudioRackEffectView>) -> AudioRackView {
+        AudioRackView {
+            effects,
+            volume: None,
+            pan: None,
+        }
+    }
+
+    fn single_chain(kind: &str, params: &[(&str, Value)]) -> Option<String> {
+        audio_fx_filter_chain(&chain_rack(vec![chain_effect(kind, true, params)]))
+    }
+
+    #[test]
+    fn filter_chain_empty_disabled_unmappable_and_neutral_are_none() {
+        // Empty rack / empty panel state.
+        assert_eq!(audio_fx_filter_chain(&AudioRackView::default()), None);
+        assert_eq!(
+            audio_fx_filter_chain_for_panel_state(&AudioRackPanelState::default()),
+            None
+        );
+
+        // Disabled (bypassed) slots never contribute, even mappable ones.
+        let disabled = chain_rack(vec![chain_effect("gain", false, &[("gainDb", json!(6))])]);
+        assert_eq!(audio_fx_filter_chain(&disabled), None);
+
+        // Enabled but unmappable kinds contribute nothing (no faked
+        // equivalents): every documented unmappable kind.
+        for kind in [
+            "reverb",
+            "delay",
+            "noiseReduction",
+            "deHum",
+            "deClick",
+            "deClip",
+            "deEss",
+            "deReverb",
+            "brickwallLimiter",
+            "chorus",
+            "flanger",
+            "phaser",
+            "distortion",
+            "stereoWidth",
+            "invertPolarity",
+            "channelMap",
+        ] {
+            assert_eq!(single_chain(kind, &[]), None, "{kind} must be skipped");
+        }
+
+        // Unknown kinds are preserved in state but never mapped.
+        assert_eq!(single_chain("futureFx", &[]), None);
+
+        // Neutral mappable stages are omitted: gain at (or defaulting
+        // to) 0 dB, and an eq with every band at 0 dB.
+        assert_eq!(single_chain("gain", &[("gainDb", json!(0))]), None);
+        assert_eq!(single_chain("gain", &[]), None);
+        assert_eq!(
+            single_chain(
+                "eq",
+                &[
+                    ("lowGain", json!(0)),
+                    ("midGain", json!(0)),
+                    ("highGain", json!(0)),
+                ]
+            ),
+            None
+        );
+
+        // A sidechain-keyed compressor cannot be represented by a
+        // plain chain segment, so it is skipped, not unkeyed.
+        assert_eq!(
+            single_chain(
+                "compressor",
+                &[("threshold", json!(-20)), ("keySource", json!("track:abc"))]
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn filter_chain_single_kind_exact_strings() {
+        // gain: +6 dB -> 10^(6/20) = 1.995262..., 4dp trimmed.
+        assert_eq!(
+            single_chain("gain", &[("gainDb", json!(6))]).as_deref(),
+            Some("volume=1.9953")
+        );
+
+        // eq: all three bands, in low/mid/high order.
+        assert_eq!(
+            single_chain(
+                "eq",
+                &[
+                    ("lowGain", json!(3)),
+                    ("midGain", json!(-2)),
+                    ("midFreq", json!(800)),
+                    ("midQ", json!(2)),
+                    ("highGain", json!(4)),
+                ]
+            )
+            .as_deref(),
+            Some(
+                "lowshelf=frequency=120:gain=3,\
+                 equalizer=frequency=800:width_type=q:width=2:gain=-2,\
+                 highshelf=frequency=6000:gain=4"
+            )
+        );
+
+        // compressor: seconds become milliseconds.
+        assert_eq!(
+            single_chain(
+                "compressor",
+                &[
+                    ("threshold", json!(-20)),
+                    ("ratio", json!(3)),
+                    ("attack", json!(0.01)),
+                    ("release", json!(0.2)),
+                    ("knee", json!(10)),
+                    ("makeupGain", json!(2)),
+                ]
+            )
+            .as_deref(),
+            Some("acompressor=threshold=-20:ratio=3:attack=10:release=200:knee=10:makeup=2")
+        );
+
+        // compressor with empty params uses the core defaults
+        // (knee 30 clamps to ffmpeg's 20).
+        assert_eq!(
+            single_chain("compressor", &[]).as_deref(),
+            Some("acompressor=threshold=-24:ratio=4:attack=3:release=250:knee=20:makeup=0")
+        );
+
+        // limiter: -2 dB ceiling -> 10^(-2/20) = 0.794328...
+        assert_eq!(
+            single_chain(
+                "limiter",
+                &[("ceiling", json!(-2)), ("release", json!(0.15))]
+            )
+            .as_deref(),
+            Some("alimiter=limit=0.7943:release=150")
+        );
+
+        // gate: `range` is not emitted (no agate equivalent).
+        assert_eq!(
+            single_chain(
+                "gate",
+                &[
+                    ("threshold", json!(-48)),
+                    ("range", json!(-24)),
+                    ("attack", json!(0.002)),
+                    ("hold", json!(0.08)),
+                    ("release", json!(0.2)),
+                ]
+            )
+            .as_deref(),
+            Some("agate=threshold=-48:attack=2:hold=80:release=200")
+        );
+
+        // lowPass: 24 dB/oct is two cascaded 12 dB/oct stages.
+        assert_eq!(
+            single_chain(
+                "lowPass",
+                &[("frequency", json!(3400)), ("slope", json!(24))]
+            )
+            .as_deref(),
+            Some("lowpass=frequency=3400,lowpass=frequency=3400")
+        );
+
+        // lowPass defaults: one stage at the core default cutoff.
+        assert_eq!(
+            single_chain("lowPass", &[]).as_deref(),
+            Some("lowpass=frequency=12000")
+        );
+    }
+
+    #[test]
+    fn filter_chain_joins_enabled_mappable_in_rack_order() {
+        let rack = chain_rack(vec![
+            chain_effect("gain", true, &[("gainDb", json!(-6))]),
+            // Unmappable: skipped without disturbing the order.
+            chain_effect("reverb", true, &[]),
+            chain_effect("eq", true, &[("midGain", json!(5))]),
+            // Disabled: skipped.
+            chain_effect("compressor", false, &[]),
+            chain_effect(
+                "limiter",
+                true,
+                &[("ceiling", json!(-1)), ("release", json!(0.1))],
+            ),
+        ]);
+        let before = rack.clone();
+
+        let expected = "volume=0.5012,\
+            equalizer=frequency=1000:width_type=q:width=1:gain=5,\
+            alimiter=limit=0.8913:release=100";
+        assert_eq!(audio_fx_filter_chain(&rack).as_deref(), Some(expected));
+        // The panel-state wrapper builds from the same rack.
+        assert_eq!(
+            audio_fx_filter_chain_for_panel_state(&AudioRackPanelState::new(rack.clone()))
+                .as_deref(),
+            Some(expected)
+        );
+        // Pure builder: the rack (params included) is untouched.
+        assert_eq!(rack, before);
+    }
+
+    #[test]
+    fn filter_chain_sanitizes_out_of_range_and_non_numeric_params() {
+        // gainDb clamps to the +24 dB core max: 10^(24/20) = 15.8489...
+        assert_eq!(
+            single_chain("gain", &[("gainDb", json!(999))]).as_deref(),
+            Some("volume=15.8489")
+        );
+
+        // Compressor params clamp into their core ranges (knee then
+        // into ffmpeg's 0..20 range).
+        assert_eq!(
+            single_chain(
+                "compressor",
+                &[
+                    ("threshold", json!(-999)),
+                    ("ratio", json!(0)),
+                    ("attack", json!(999)),
+                    ("release", json!(-5)),
+                    ("knee", json!(999)),
+                    ("makeupGain", json!(999)),
+                ]
+            )
+            .as_deref(),
+            Some("acompressor=threshold=-60:ratio=1:attack=1000:release=10:knee=20:makeup=24")
+        );
+
+        // EQ gains/frequency/Q clamp into their core ranges.
+        assert_eq!(
+            single_chain(
+                "eq",
+                &[
+                    ("lowGain", json!(999)),
+                    ("midGain", json!(-999)),
+                    ("midFreq", json!(1)),
+                    ("midQ", json!(999)),
+                    ("highGain", json!(999)),
+                ]
+            )
+            .as_deref(),
+            Some(
+                "lowshelf=frequency=120:gain=24,\
+                 equalizer=frequency=200:width_type=q:width=10:gain=-24,\
+                 highshelf=frequency=6000:gain=24"
+            )
+        );
+
+        // lowPass frequency clamps to 100 Hz and slope to 4 stages.
+        assert_eq!(
+            single_chain(
+                "lowPass",
+                &[("frequency", json!(1)), ("slope", json!(999))]
+            )
+            .as_deref(),
+            Some(
+                "lowpass=frequency=100,lowpass=frequency=100,\
+                 lowpass=frequency=100,lowpass=frequency=100"
+            )
+        );
+
+        // Non-numeric params fall back to core defaults: a string
+        // gainDb behaves as 0 dB (neutral, omitted), and a string
+        // compressor threshold behaves as the -24 dB default.
+        assert_eq!(single_chain("gain", &[("gainDb", json!("6"))]), None);
+        assert_eq!(
+            single_chain("compressor", &[("threshold", json!("loud"))]).as_deref(),
+            Some("acompressor=threshold=-24:ratio=4:attack=3:release=250:knee=20:makeup=0")
+        );
     }
 }

@@ -2046,15 +2046,13 @@ pub fn render_automation_lane(ui: &mut Ui, points: &mut Vec<AutomationPoint>, pl
                 DragValue::new(&mut points[index].time_sec)
                     .speed(0.1)
                     .suffix("s")
-                    .range(0.0..=f64::MAX)
-                    .clamping(egui::SliderClamping::Always),
+                    .range(0.0..=f64::MAX),
             );
             ui.add(
                 DragValue::new(&mut points[index].value_db)
                     .speed(0.1)
                     .suffix(" dB")
-                    .range(MIN_GAIN_DB..=MAX_GAIN_DB)
-                    .clamping(egui::SliderClamping::Always),
+                    .range(MIN_GAIN_DB..=MAX_GAIN_DB),
             );
             if ui.button("Remove").clicked() {
                 remove_index = Some(index);

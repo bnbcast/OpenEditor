@@ -1334,6 +1334,16 @@ pub struct NativeEditorApp {
     pub inspector_props: Option<inspector::ClipProps>,
     /// Selection the current `inspector_props` were built from.
     inspector_synced_to: Option<usize>,
+    /// Identity `(track, mirror_index, id_key)` the current
+    /// `inspector_props` were seeded for (T1817, AUDIT-INSPECTOR-35):
+    /// seeding via `from_model_clip_with_context` happens only when
+    /// this changes (or `inspector_synced_to` does, or on rebuild,
+    /// which clears it), never per frame — so in-progress edits on
+    /// the same clip survive reconcile passes. `id_key` is the
+    /// mirror's `model_clip_id` (else `text_id`); id-less clips fall
+    /// back to a `start_sec`-derived key (see
+    /// `inspector_seed_identity`).
+    inspector_seeded_for: Option<(usize, usize, String)>,
     settings_open: bool,
     about_open: bool,
     shortcuts_open: bool,
@@ -1656,6 +1666,7 @@ impl NativeEditorApp {
             selected_clip: None,
             inspector_props: None,
             inspector_synced_to: None,
+            inspector_seeded_for: None,
             settings_open: false,
             about_open: false,
             shortcuts_open: false,
@@ -5309,6 +5320,7 @@ impl NativeEditorApp {
         self.selected_clip = None;
         self.inspector_props = None;
         self.inspector_synced_to = None;
+        self.inspector_seeded_for = None;
         self.undo_stack.clear();
         // T619: mirrors were just rebuilt from the loaded model, so the
         // project is clean again (callers re-dirty when appropriate,
@@ -6623,26 +6635,81 @@ impl NativeEditorApp {
     /// Keep `inspector_props` bound to the selected mirror clip: rebuild
     /// on selection change, sync edits (name, text content) back into
     /// the mirror clip / native text clip otherwise.
+    ///
+    /// T1817 (AUDIT-INSPECTOR-35) wiring: seeding now starts from
+    /// `ClipPropsView::from_model_clip_with_context` when the mirror
+    /// clip resolves to a typed model clip (kind + mirror label are
+    /// the context the app already has), falling back to the neutral
+    /// `ClipProps::new` seed for text/id-less clips; text style fields
+    /// are then overlaid from the native text clip as before. Seeding
+    /// runs only on selection/identity change — never per frame (see
+    /// `inspector_seeded_for`) — so same-clip edits are not clobbered.
+    /// Model-backed write-back (`apply_to_model_clip`) lives in
+    /// `apply_inspector_to_model_clip`, called after the inspector
+    /// renders; the name/text sync below stays because that adapter
+    /// deliberately does not write `name`/`kind`/text fields (they
+    /// have no `model::Clip` field — see inspector.rs).
     fn reconcile_inspector(&mut self) {
         let Some(idx) = self.selected_clip else {
             self.inspector_props = None;
             self.inspector_synced_to = None;
+            self.inspector_seeded_for = None;
             return;
         };
         if idx >= self.timeline_clips.len() {
             self.selected_clip = None;
             self.inspector_props = None;
             self.inspector_synced_to = None;
+            self.inspector_seeded_for = None;
             return;
         }
-        if self.inspector_synced_to != Some(idx) || self.inspector_props.is_none() {
+        let identity = self.inspector_seed_identity(idx);
+        // `None` seeded_for (manually built props, e.g. headless
+        // tests) adopts the current identity in the sync branch
+        // below instead of reseeding — only a *changed* seeded
+        // identity (or the pre-existing synced_to mismatch) reseeds.
+        let identity_changed =
+            self.inspector_seeded_for.is_some() && self.inspector_seeded_for != identity;
+        if self.inspector_synced_to != Some(idx)
+            || self.inspector_props.is_none()
+            || identity_changed
+        {
             let label = self.timeline_clips[idx].label.clone();
             let meta = self.clip_media.get(idx).cloned();
             let kind = meta
                 .as_ref()
                 .map(|m| m.kind)
                 .unwrap_or(inspector::ClipKind::Video);
-            let mut props = inspector::ClipProps::new(kind, label);
+            // T1817: resolve the typed model clip by the mirror's
+            // model id (same flat_map-by-id lookup as `export_source`)
+            // and seed every model-backed field from it; cloned so no
+            // borrow of `project_file` spans the assignment below.
+            // Text clips resolve to `project.text_clips`, not a track
+            // clip, so they keep the neutral seed + overlay below.
+            let model_clip = meta
+                .as_ref()
+                .and_then(|m| m.model_clip_id.as_deref())
+                .and_then(|cid| {
+                    self.project_file.as_ref().and_then(|f| {
+                        f.project
+                            .timeline
+                            .tracks
+                            .iter()
+                            .flat_map(|t| t.clips.iter())
+                            .find(|c| c.id == cid)
+                            .cloned()
+                    })
+                });
+            let mut props = match &model_clip {
+                Some(model_clip) => {
+                    inspector::ClipPropsView::from_model_clip_with_context(
+                        model_clip,
+                        kind,
+                        label.clone(),
+                    )
+                }
+                None => inspector::ClipProps::new(kind, label.clone()),
+            };
             if kind == inspector::ClipKind::Text {
                 if let Some(tid) = meta.as_ref().and_then(|m| m.text_id.as_deref()) {
                     if let Some(tc) = self.text_clips.iter().find(|c| c.id == tid) {
@@ -6665,7 +6732,11 @@ impl NativeEditorApp {
             }
             self.inspector_props = Some(props);
             self.inspector_synced_to = Some(idx);
+            self.inspector_seeded_for = identity;
             return;
+        }
+        if self.inspector_seeded_for.is_none() {
+            self.inspector_seeded_for = identity;
         }
         let Some(props) = self.inspector_props.clone() else {
             return;
@@ -6741,6 +6812,98 @@ impl NativeEditorApp {
                 }
             }
         }
+    }
+
+    /// Identity key for inspector seeding (T1817): `(mirror track,
+    /// mirror index, id_key)`. `id_key` is the clip's `model_clip_id`,
+    /// else its `text_id`; id-less clips fall back to their mirror
+    /// `start_sec`, documented composite — moving such a clip on the
+    /// timeline reseeds its inspector view (its mirror is the only
+    /// source left, and model-backed edits were already applied
+    /// post-render by `apply_inspector_to_model_clip`). `None` only
+    /// for out-of-range indices (callers bounds-check first).
+    fn inspector_seed_identity(&self, idx: usize) -> Option<(usize, usize, String)> {
+        let mirror = self.timeline_clips.get(idx)?;
+        let id_key = self
+            .clip_media
+            .get(idx)
+            .and_then(|m| m.model_clip_id.clone().or_else(|| m.text_id.clone()))
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| format!("@{:.3}", mirror.start_sec));
+        Some((mirror.track, idx, id_key))
+    }
+
+    /// Write the inspector view back to the typed model clip (T1817,
+    /// AUDIT-INSPECTOR-35): `apply_to_model_clip` on the selected
+    /// clip resolved by mirror `model_clip_id`, then sync the mirror
+    /// fields it owns (label + start/duration — the model-backed
+    /// timing the timeline paints; transform/volume/opacity have no
+    /// mirror field) and `mark_dirty`.
+    ///
+    /// Returns `false` (no-op, no dirty) when: no selection, stale
+    /// index, no view, no mirror/model id, no typed project or model
+    /// clip match (text clips live in `project.text_clips`, so they
+    /// keep the reconcile text path), or the view holds no unsynced
+    /// model-backed change (`inspector::has_unsynced_changes` —
+    /// view-only edits like pan/mute/name do not dirty here; name
+    /// still flows through reconcile). The model write lands BEFORE
+    /// `mark_dirty` (T1248 §0.2, autosave snapshot order). Undo: the
+    /// reconcile name/text path records no undo command and no
+    /// clip-props command type exists in `undo` (only move/trim/
+    /// snapshot), so this mirrors that path — direct apply +
+    /// `mark_dirty`, no undo entry (documented limitation); the undo
+    /// mirror is re-synced so later undo/redo cannot resurrect stale
+    /// mirror timing. Shared model ids (split/duplicate clones)
+    /// resolve to the first matching model clip, the same
+    /// flat_map-by-id precedent as `export_source`. Note the view's
+    /// timing is the model timing captured at seed time: a timeline
+    /// drag (mirror-only until save) made after seeding is not
+    /// reflected until reseeding, so an inspector edit then writes
+    /// the seeded timing back to model + mirror.
+    fn apply_inspector_to_model_clip(&mut self) -> bool {
+        let Some(idx) = self.selected_clip else {
+            return false;
+        };
+        if idx >= self.timeline_clips.len() {
+            return false;
+        }
+        let Some(view) = self.inspector_props.clone() else {
+            return false;
+        };
+        let Some(cid) = self
+            .clip_media
+            .get(idx)
+            .and_then(|m| m.model_clip_id.clone())
+        else {
+            return false;
+        };
+        {
+            let Some(f) = self.project_file.as_mut() else {
+                return false;
+            };
+            let Some(clip) = f
+                .project
+                .timeline
+                .tracks
+                .iter_mut()
+                .flat_map(|t| t.clips.iter_mut())
+                .find(|c| c.id == cid)
+            else {
+                return false;
+            };
+            if !inspector::has_unsynced_changes(&view, clip) {
+                return false;
+            }
+            view.apply_to_model_clip(clip);
+        }
+        if let Some(mirror) = self.timeline_clips.get_mut(idx) {
+            mirror.label = view.name.clone();
+            mirror.start_sec = inspector::clamp_start_sec(view.start_sec) as f32;
+            mirror.duration_sec = inspector::clamp_duration_sec(view.duration_sec) as f32;
+        }
+        self.sync_undo_clips_from_timeline();
+        self.mark_dirty();
+        true
     }
 
     // -- editing actions -----------------------------------------------
@@ -7171,7 +7334,15 @@ impl NativeEditorApp {
         }
 
         // Right: inspector (owns its SidePanel "inspector_panel").
+        // T1817: `render_inspector_panel` returns `()`, so capture the
+        // pre-render view and write model-backed edits back only when
+        // the render actually changed it (name/text still sync via
+        // the next `reconcile_inspector`, idempotently).
+        let inspector_before = self.inspector_props.clone();
         inspector::render_inspector_panel(ctx, &mut self.inspector_props);
+        if inspector_before != self.inspector_props {
+            self.apply_inspector_to_model_clip();
+        }
 
         // Voiceover (T669): toggled window (View menu); synced and
         // rendered by `voiceover_window` before it can draw.
@@ -7262,6 +7433,7 @@ impl NativeEditorApp {
                     self.selected_clip = None;
                     self.inspector_props = None;
                     self.inspector_synced_to = None;
+                    self.inspector_seeded_for = None;
                     self.undo_stack.clear();
                     self.sync_undo_clips_from_timeline();
                     self.mark_dirty();
@@ -8206,6 +8378,195 @@ mod tests {
         assert!(app.dirty, "inspector rename must mark dirty");
         assert_eq!(app.timeline_clips[0].label, "new");
         assert_eq!(close_guard(app.dirty), CloseGuard::Prompt);
+    }
+
+    /// Blank app rebuilt from a typed project with one track clip
+    /// (`clip-insp`, model start 1s / duration 3s) carrying distinctive
+    /// model-backed inspector values (T1817 fixture).
+    fn app_with_inspector_model_clip() -> NativeEditorApp {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state = welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        let mut file = minimal_project_file(&state);
+        let track_id = file.project.timeline.tracks[0].id.clone();
+        let mut clip = model_clip_for_pool(
+            "clip-insp".to_string(),
+            "media-1".to_string(),
+            track_id,
+            "Insp".to_string(),
+            1.0,
+            3.0,
+        );
+        clip.volume = 0.3;
+        clip.transform.opacity = 0.4;
+        clip.transform.scale.x = 1.5;
+        clip.transform.scale.y = 0.5;
+        clip.transform.rotation = 30.0;
+        file.project.timeline.tracks[0].clips.push(clip);
+        app.project_file = Some(file);
+        app.rebuild_from_project();
+        app
+    }
+
+    #[test]
+    fn inspector_seed_from_model_clip_populates_view_on_selection_change() {
+        // T1817: selection-change seeding replaces a stale neutral
+        // view with `from_model_clip_with_context` values (volume /
+        // opacity / scale / rotation / timing are model-backed in
+        // `apply_to_model_clip`), without dirtying.
+        let mut app = app_with_inspector_model_clip();
+        app.selected_clip = Some(0);
+        app.inspector_synced_to = None;
+        app.inspector_props = Some(inspector::ClipProps::new(
+            inspector::ClipKind::Video,
+            "stale".to_string(),
+        ));
+        app.reconcile_inspector();
+        let props = app.inspector_props.as_ref().expect("seeded view");
+        assert_eq!(props.name, "Insp");
+        assert_eq!(props.volume, 0.3);
+        assert_eq!(props.opacity, 0.4);
+        assert_eq!(props.scale_x_percent, 150.0);
+        assert_eq!(props.scale_y_percent, 50.0);
+        assert_eq!(props.rotation_degrees, 30.0);
+        assert_eq!(props.start_sec, 1.0);
+        assert_eq!(props.duration_sec, 3.0);
+        assert_eq!(app.inspector_synced_to, Some(0));
+        assert_eq!(
+            app.inspector_seeded_for,
+            Some((0, 0, "clip-insp".to_string()))
+        );
+        assert!(!app.dirty, "seeding alone must not dirty");
+    }
+
+    #[test]
+    fn inspector_edit_applies_to_model_clip_and_mirror_and_dirties() {
+        // T1817: edited view -> post-render apply pump -> model clip
+        // + mirror timing/label synced, project dirty, second pump a
+        // no-op (view now in sync with the model).
+        let mut app = app_with_inspector_model_clip();
+        app.selected_clip = Some(0);
+        app.reconcile_inspector();
+        {
+            let props = app.inspector_props.as_mut().expect("seeded view");
+            props.volume = 0.8;
+            props.start_sec = 2.0;
+        }
+        assert!(app.apply_inspector_to_model_clip());
+        assert!(app.dirty, "inspector apply must mark dirty");
+        let model_clip = &app
+            .project_file
+            .as_ref()
+            .expect("typed project")
+            .project
+            .timeline
+            .tracks[0].clips[0];
+        assert!(
+            (model_clip.volume - 0.8).abs() < 1e-6,
+            "model volume synced from view: {}",
+            model_clip.volume
+        );
+        assert_eq!(model_clip.start_time, 2.0);
+        assert_eq!(app.timeline_clips[0].start_sec, 2.0);
+        assert_eq!(app.timeline_clips[0].duration_sec, 3.0);
+        assert_eq!(app.timeline_clips[0].label, "Insp");
+        assert!(
+            !app.apply_inspector_to_model_clip(),
+            "in-sync view must not re-apply"
+        );
+    }
+
+    #[test]
+    fn inspector_apply_no_selection_or_stale_index_is_noop() {
+        // T1817 safety: no selection / stale index / missing view all
+        // leave the model clip untouched and the project clean.
+        let mut app = app_with_inspector_model_clip();
+        app.selected_clip = Some(0);
+        app.reconcile_inspector();
+        app.inspector_props
+            .as_mut()
+            .expect("seeded view")
+            .volume = 0.9;
+        app.selected_clip = None;
+        assert!(!app.apply_inspector_to_model_clip());
+        app.selected_clip = Some(99);
+        assert!(!app.apply_inspector_to_model_clip());
+        app.selected_clip = Some(0);
+        app.inspector_props = None;
+        assert!(!app.apply_inspector_to_model_clip());
+        let model_clip = &app
+            .project_file
+            .as_ref()
+            .expect("typed project")
+            .project
+            .timeline
+            .tracks[0].clips[0];
+        assert_eq!(model_clip.volume, 0.3);
+        assert!(!app.dirty);
+    }
+
+    #[test]
+    fn inspector_reseed_same_identity_keeps_edits_new_identity_reseeds() {
+        // T1817: reconcile must not clobber same-clip in-progress
+        // edits (seeded_for unchanged), but a same-index identity
+        // swap reseeds; rebuild clears the seeded identity.
+        let mut app = app_with_inspector_model_clip();
+        app.selected_clip = Some(0);
+        app.reconcile_inspector();
+        app.inspector_props
+            .as_mut()
+            .expect("seeded view")
+            .volume = 0.77;
+        app.reconcile_inspector();
+        assert_eq!(
+            app.inspector_props.as_ref().expect("view").volume,
+            0.77,
+            "same-identity reconcile keeps the edited view"
+        );
+        assert_eq!(
+            app.inspector_seeded_for,
+            Some((0, 0, "clip-insp".to_string()))
+        );
+        // Same mirror index, different model clip id: reseed.
+        let track_id = app
+            .project_file
+            .as_ref()
+            .expect("typed project")
+            .project
+            .timeline
+            .tracks[0]
+            .id
+            .clone();
+        let mut clip2 = model_clip_for_pool(
+            "clip-insp-2".to_string(),
+            "media-1".to_string(),
+            track_id,
+            "Insp2".to_string(),
+            0.0,
+            4.0,
+        );
+        clip2.volume = 0.9;
+        app.project_file
+            .as_mut()
+            .expect("typed project")
+            .project
+            .timeline
+            .tracks[0]
+            .clips
+            .push(clip2);
+        app.clip_media[0].model_clip_id = Some("clip-insp-2".to_string());
+        app.reconcile_inspector();
+        assert_eq!(
+            app.inspector_props.as_ref().expect("reseeded view").volume,
+            0.9
+        );
+        assert_eq!(
+            app.inspector_seeded_for,
+            Some((0, 0, "clip-insp-2".to_string()))
+        );
+        app.rebuild_from_project();
+        assert_eq!(app.inspector_seeded_for, None);
+        assert!(app.inspector_props.is_none());
+        assert_eq!(app.selected_clip, None);
     }
 
     #[test]

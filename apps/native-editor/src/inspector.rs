@@ -62,6 +62,17 @@
 //! the field with `AudioRackPanelState::from_model(track_or_master_rack)`
 //! and persist with `apply_to_model` where that wiring lands.
 //!
+//! Section panic isolation (T1819, AUDIT-INSPECTOR-35):
+//! [`render_inspector_section_isolated`] heads a section exactly as
+//! every section in this file is headed (`CollapsingHeader`,
+//! default-open — see its docs) and runs the section body under
+//! `std::panic::catch_unwind`, so a panicking section renders
+//! `"{title} could not be rendered"` and returns `false` instead of
+//! unwinding the whole frame. [`render_inspector`] wires only the
+//! Stabilization section through it (proof wiring, via the factored
+//! stabilization controls); other sections keep their direct
+//! rendering and can adopt the helper incrementally.
+//!
 //! Wire-up in the app crate: declare `mod inspector;` and, in the update
 //! closure, call [`render_inspector_panel`]:
 //!
@@ -2119,6 +2130,101 @@ pub fn load_props_preset(path: impl AsRef<Path>) -> Result<ClipPropsView, String
     props_from_json(&json).map_err(|e| format!("invalid preset in {}: {e}", path.display()))
 }
 
+/// Panic-message extraction for [`render_inspector_section_isolated`]:
+/// `Some(message)` for the usual `panic!("literal")` (`&str`) and
+/// `panic!("{}", …)` (`String`) payloads; `None` for any other payload
+/// type (callers then fall back to the generic label — see
+/// `inspector_section_failure_label`).
+fn inspector_section_panic_message(
+    payload: &Box<dyn std::any::Any + Send>,
+) -> Option<String> {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        Some((*message).to_string())
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        Some(message.clone())
+    } else {
+        None
+    }
+}
+
+/// Exact fallback label shown when an isolated section body panics:
+/// `"{title} could not be rendered"`, with `": {message}"` appended
+/// only when a non-empty panic message was extracted (see
+/// `inspector_section_panic_message`); otherwise the generic form
+/// stands alone.
+fn inspector_section_failure_label(title: &str, message: Option<&str>) -> String {
+    match message {
+        Some(message) if !message.is_empty() => {
+            format!("{title} could not be rendered: {message}")
+        }
+        _ => format!("{title} could not be rendered"),
+    }
+}
+
+/// Render one inspector section behind a panic boundary (T1819,
+/// AUDIT-INSPECTOR-35): print the section heading, run `body`, and
+/// convert a panic in `body` into a fallback label instead of
+/// unwinding the whole frame.
+///
+/// Heading style: every section in this file — the inline Timing /
+/// Transform / Audio / Text blocks in [`render_inspector`] and the
+/// factored Stabilization / Linked / Nested-sequence / Audio-effects
+/// sections — is headed by `egui::CollapsingHeader::new(title)
+/// .default_open(true)`; there is no `ui.heading`/`ui.label` section
+/// heading to mirror (only the top-level "Inspector" heading). This
+/// helper therefore prints `title` exactly that way, so a wired
+/// section keeps its usual collapsible heading and is not headed
+/// twice; `body` renders only the section's contents (no heading of
+/// its own).
+///
+/// The body runs under
+/// `std::panic::catch_unwind(AssertUnwindSafe(|| body(ui)))` — the
+/// standard pattern for asserting a closure that captures `&mut Ui`
+/// is unwind-safe for this purpose: the closure runs to completion
+/// or unwinds straight back to the `catch_unwind` here, inside the
+/// (already-painted) collapsing header, so egui's own header-widget
+/// bookkeeping still finishes normally. On `Err`, the extracted
+/// panic message (`&str`/`String` payloads) is shown via the
+/// `"{title} could not be rendered"` label (plus `": {message}"`
+/// when a non-empty message was extracted) and the helper returns
+/// `false`; on `Ok` it returns `true`. If the user has collapsed the
+/// section the body does not run at all and the helper returns
+/// `true` (no failure to report).
+///
+/// Caveats: this isolates the *render* path only, not state — a
+/// panicking body may already have mutated whatever it captured
+/// before panicking, and any widgets it emitted before the panic
+/// stand. The `ui` state after a panic is best-effort (egui
+/// tolerates continuing the frame; layout for the remainder of the
+/// section is skipped) — callers must not assume the section
+/// rendered completely. The default panic hook still prints the
+/// panic to stderr; `catch_unwind` only stops the unwind.
+/// [`render_inspector`] wires only the Stabilization section through
+/// this helper for now (proof wiring, T1819); other sections can
+/// adopt it incrementally the same way.
+pub fn render_inspector_section_isolated(
+    ui: &mut egui::Ui,
+    title: &str,
+    body: impl FnOnce(&mut egui::Ui),
+) -> bool {
+    let rendered_ok = std::cell::Cell::new(true);
+    let _ = egui::CollapsingHeader::new(title)
+        .default_open(true)
+        .show(ui, |ui| {
+            if let Err(payload) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(ui)))
+            {
+                rendered_ok.set(false);
+                let message = inspector_section_panic_message(&payload);
+                ui.label(inspector_section_failure_label(
+                    title,
+                    message.as_deref(),
+                ));
+            }
+        });
+    rendered_ok.get()
+}
+
 /// Render the stabilization section into an existing `ui`.
 ///
 /// Shows the `enabled` toggle and the `smoothness` slider (in `0..=1`,
@@ -2133,6 +2239,11 @@ pub fn load_props_preset(path: impl AsRef<Path>) -> Result<ClipPropsView, String
 /// from or written to `model::Clip::stabilization`; the opt-in T1421
 /// bridge fns exist elsewhere but are not called by this section or
 /// by the `ClipPropsView` adapters (see [`StabilizationState`]).
+///
+/// The controls themselves live in `show_stabilization_controls` so
+/// [`render_inspector`] can run them through
+/// [`render_inspector_section_isolated`] (T1819) without a second
+/// "Stabilization" heading; standalone callers keep using this fn.
 pub fn render_stabilization_section(
     ui: &mut egui::Ui,
     stabilization: &mut StabilizationState,
@@ -2142,20 +2253,35 @@ pub fn render_stabilization_section(
     let _ = egui::CollapsingHeader::new("Stabilization")
         .default_open(true)
         .show(ui, |ui| {
-            ui.checkbox(&mut stabilization.enabled, "Enabled");
-            ui.add_enabled(
-                stabilization.enabled,
-                Slider::new(
-                    &mut stabilization.smoothness,
-                    MIN_SMOOTHNESS..=MAX_SMOOTHNESS,
-                )
-                .text("Smoothness")
-                .clamping(egui::SliderClamping::Always)
-                .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
-            );
-            ui.label(egui::RichText::new(stabilization_stub_notice()).small().weak());
-            ui.label(STABILIZATION_UNAVAILABLE_NOTE);
+            show_stabilization_controls(ui, stabilization);
         });
+}
+
+/// Stabilization controls without the section heading (factored out
+/// of [`render_stabilization_section`] for the T1819 isolated wiring
+/// in [`render_inspector`], whose helper supplies the heading):
+/// the `enabled` toggle, the `smoothness` slider, and the stub /
+/// unavailable notes. Sanitizes first (idempotent, so the extra
+/// sanitize in `render_stabilization_section` above is harmless).
+fn show_stabilization_controls(
+    ui: &mut egui::Ui,
+    stabilization: &mut StabilizationState,
+) {
+    stabilization.sanitize();
+
+    ui.checkbox(&mut stabilization.enabled, "Enabled");
+    ui.add_enabled(
+        stabilization.enabled,
+        Slider::new(
+            &mut stabilization.smoothness,
+            MIN_SMOOTHNESS..=MAX_SMOOTHNESS,
+        )
+        .text("Smoothness")
+        .clamping(egui::SliderClamping::Always)
+        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+    );
+    ui.label(egui::RichText::new(stabilization_stub_notice()).small().weak());
+    ui.label(STABILIZATION_UNAVAILABLE_NOTE);
 }
 
 /// Trim an optional display id/name in place: surrounding whitespace
@@ -2591,8 +2717,16 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
 
             // Stabilization (video clips only; placeholder state — no
             // analysis runs in the native build yet, see the section).
+            // Routed through the panic-isolating helper (T1819, proof
+            // wiring): the helper supplies the usual "Stabilization"
+            // collapsing heading, so the body is the heading-less
+            // controls; a panic there renders the fallback label and
+            // returns `false` (already surfaced in the UI) instead of
+            // unwinding the whole frame.
             if clip.kind.is_video() {
-                render_stabilization_section(ui, &mut clip.stabilization);
+                render_inspector_section_isolated(ui, "Stabilization", |ui| {
+                    show_stabilization_controls(ui, &mut clip.stabilization);
+                });
                 ui.add_space(8.0);
             }
 
@@ -5408,5 +5542,99 @@ mod tests {
         });
         let view = selected.expect("selection survives render");
         assert_eq!(view.audio_fx, rack_before);
+    }
+
+    #[test]
+    fn isolated_section_runs_body_and_returns_true() {
+        // T1819: a non-panicking body runs (a warm-up frame first, so
+        // the default-open collapsing section is settled) and the
+        // helper reports success.
+        let ctx = egui::Context::default();
+        let mut ran = false;
+        let mut result = None;
+        for _ in 0..2 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    result = Some(render_inspector_section_isolated(
+                        ui,
+                        "Stabilization",
+                        |ui| {
+                            ran = true;
+                            ui.label("section body");
+                        },
+                    ));
+                });
+            });
+        }
+        assert!(ran);
+        assert_eq!(result, Some(true));
+    }
+
+    #[test]
+    fn isolated_section_catches_panic_and_reports_failure() {
+        // T1819: panic!("boom") must not propagate out of the helper.
+        // The helper returns false (the same branch renders the
+        // fallback label whose exact wording is pinned by
+        // `isolated_section_failure_label_wording` below) and the
+        // rest of the frame still renders after the failed section.
+        let ctx = egui::Context::default();
+        let mut result = None;
+        let mut after_section = false;
+        for _ in 0..2 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    result = Some(render_inspector_section_isolated(
+                        ui,
+                        "Stabilization",
+                        |_| panic!("boom"),
+                    ));
+                    // Sibling content after the failed section: only
+                    // reached in a frame where the panic was caught.
+                    after_section = true;
+                    ui.label("after the failed section");
+                });
+            });
+        }
+        assert_eq!(result, Some(false));
+        assert!(after_section);
+    }
+
+    #[test]
+    fn isolated_section_failure_label_wording() {
+        // Exact generic wording when there is no usable panic
+        // message (absent or empty)...
+        assert_eq!(
+            inspector_section_failure_label("Stabilization", None),
+            "Stabilization could not be rendered"
+        );
+        assert_eq!(
+            inspector_section_failure_label("Stabilization", Some("")),
+            "Stabilization could not be rendered"
+        );
+        assert_eq!(
+            inspector_section_failure_label("Audio effects", None),
+            "Audio effects could not be rendered"
+        );
+        // ... with an extracted message appended after the exact base.
+        assert_eq!(
+            inspector_section_failure_label("Stabilization", Some("boom")),
+            "Stabilization could not be rendered: boom"
+        );
+
+        // Payload extraction mirrors a literal panic (&str payload)
+        // and a formatted panic (String payload)...
+        let literal: Box<dyn std::any::Any + Send> = Box::new("boom");
+        assert_eq!(
+            inspector_section_panic_message(&literal).as_deref(),
+            Some("boom")
+        );
+        let formatted: Box<dyn std::any::Any + Send> = Box::new("boom".to_string());
+        assert_eq!(
+            inspector_section_panic_message(&formatted).as_deref(),
+            Some("boom")
+        );
+        // ...and any other payload type falls back to generic (None).
+        let other: Box<dyn std::any::Any + Send> = Box::new(42_i32);
+        assert_eq!(inspector_section_panic_message(&other), None);
     }
 }

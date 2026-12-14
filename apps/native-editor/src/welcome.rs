@@ -44,10 +44,11 @@
 //! no longer needs to hard-code that string) and a fractional
 //! `fps: f64` (default 30.0, web-parity presets in
 //! [`NEW_PROJECT_FPS_PRESETS`]) instead of an always-30 `u32`. The
-//! format cards still emit the Untitled/30 presets; a name+fps
-//! dialog is an app follow-up — see [`sanitize_spec`] for the
-//! integration snippet and the exact app-side sites this change
-//! touches.
+//! format cards still emit the Untitled/30 presets; the lib-side
+//! name+fps+dimensions form is [`render_new_project_form`] (T1815)
+//! — mounting it in the app welcome flow is the remaining
+//! app-shell follow-up, and [`sanitize_spec`] remains the
+//! creation-boundary trim/clamp for hand-built specs.
 //!
 //! Crash-recovery prompting (T842) is welcome-side state only:
 //! [`WelcomeState::check_recovery`] asks
@@ -406,6 +407,17 @@ impl NewProjectSpec {
     /// Highest frame rate [`sanitize_spec`] clamps to.
     pub const MAX_FPS: f64 = 240.0;
 
+    /// Lowest width/height the new-project form's dimension
+    /// DragValues accept (see [`render_new_project_form`]).
+    /// [`sanitize_spec`] passes dimensions through untouched, so
+    /// this bound is form-side only.
+    pub const MIN_DIMENSION: u32 = 16;
+
+    /// Highest width/height the new-project form's dimension
+    /// DragValues accept (7680 is the 8K UHD width); see
+    /// [`Self::MIN_DIMENSION`].
+    pub const MAX_DIMENSION: u32 = 7680;
+
     /// A spec with the default [`Self::DEFAULT_NAME`] name.
     pub fn new(width: u32, height: u32, fps: f64) -> Self {
         Self {
@@ -513,8 +525,10 @@ impl Default for NewProjectSpec {
 /// dialog that produced them.
 ///
 /// Constructors do *not* sanitize (a hand-built spec is stored
-/// verbatim); the future name+fps dialog (app follow-up, not
-/// rendered here yet) should build the spec like:
+/// verbatim); [`render_new_project_form`] (T1815) renders the
+/// name+fps+dimensions dialog fields and re-sanitizes `fps` on
+/// change, while a caller building a spec by hand should do the
+/// equivalent explicitly, like:
 ///
 /// ```ignore
 /// let mut draft = NewProjectSpec::for_format(format);
@@ -552,6 +566,124 @@ fn gcd(mut a: u32, mut b: u32) -> u32 {
         b = remainder;
     }
     a
+}
+
+// ---------------------------------------------------------------------
+// New-project form (T1815)
+// ---------------------------------------------------------------------
+
+/// `"{fps} fps"` label for a frame rate in
+/// [`render_new_project_form`]: presets render as e.g.
+/// `"29.97 fps"` / `"30 fps"`; a non-preset fps renders verbatim
+/// the same way (the combo's custom-value label).
+fn new_project_fps_label(fps: f64) -> String {
+    format!("{fps} fps")
+}
+
+/// Render the lib-side new-project form into `ui`: a
+/// `"Project name"` text field bound to `spec.name`, a
+/// `"Frame rate"` combo over [`NEW_PROJECT_FPS_PRESETS`] bound to
+/// `spec.fps`, and `"Width"` / `"Height"` drag values bound to
+/// `spec.width` / `spec.height`. Labels are plain literals,
+/// matching the neighbouring welcome UI in this module (no
+/// `translate` indirection here). Returns `true` when any widget
+/// changed `spec` this frame.
+///
+/// Frame-rate selection: the combo's selected text is the current
+/// `spec.fps` via [`new_project_fps_label`], so an exact preset
+/// match (e.g. 29.97) shows that preset's label and highlights it
+/// in the popup, while a non-preset fps shows verbatim as a custom
+/// `"{fps} fps"` value with no preset highlighted — rendering
+/// never snaps fps to a preset or to a whole number. Picking a
+/// preset sets `spec.fps` to that exact `f64`; picking the
+/// already-selected preset is not a change.
+///
+/// Sanitization on change: a frame with no widget change leaves
+/// `spec` untouched bit-for-bit and returns `false` (even for a
+/// hand-built, unsanitized spec — sanitization is change-triggered
+/// only). On any change, width/height are clamped to
+/// [`NewProjectSpec::MIN_DIMENSION`]..=[`NewProjectSpec::MAX_DIMENSION`]
+/// (the DragValue range; [`sanitize_spec`] passes dimensions
+/// through untouched, so the form clamps them itself) and
+/// `spec.fps` is replaced by
+/// `sanitize_spec(spec.clone()).fps` — the `1.0..=240.0` clamp /
+/// non-finite-to-30 fallback, which preserves every preset (all
+/// inside that range) mid-edit. The typed `name` is deliberately
+/// left verbatim while editing: `sanitize_spec`'s trim /
+/// blank-to-`"Untitled"` fallback is a creation-boundary step
+/// (applying it per keystroke would eat trailing spaces mid-word
+/// and refill a just-cleared field), so the caller should pass
+/// `sanitize_spec(spec.clone())` when it turns the draft into
+/// [`WelcomeAction::NewProject`]. Mounting this form in the app
+/// welcome flow is the app-shell follow-up; the format cards in
+/// [`show_welcome_with_thumb_loader`] are unchanged.
+pub fn render_new_project_form(ui: &mut egui::Ui, spec: &mut NewProjectSpec) -> bool {
+    let mut changed = false;
+
+    ui.horizontal(|ui| {
+        ui.label("Project name");
+        changed |= ui
+            .add(egui::TextEdit::singleline(&mut spec.name))
+            .changed();
+    });
+
+    // Frame-rate combo over the presets. The popup's own responses
+    // do not propagate to the closed combo button's response, so
+    // the change is detected by comparing fps bits before/after
+    // (bit comparison also treats NaN -> preset as the change it
+    // is, where `!=` would report NaN != NaN every frame).
+    let fps_before_bits = spec.fps.to_bits();
+    egui::ComboBox::from_label("Frame rate")
+        .selected_text(new_project_fps_label(spec.fps))
+        .show_ui(ui, |ui| {
+            for preset in NEW_PROJECT_FPS_PRESETS {
+                ui.selectable_value(
+                    &mut spec.fps,
+                    *preset,
+                    new_project_fps_label(*preset),
+                );
+            }
+        });
+    changed |= spec.fps.to_bits() != fps_before_bits;
+
+    ui.horizontal(|ui| {
+        ui.label("Width");
+        changed |= ui
+            .add(
+                egui::DragValue::new(&mut spec.width)
+                    .range(NewProjectSpec::MIN_DIMENSION..=NewProjectSpec::MAX_DIMENSION)
+                    .speed(1.0),
+            )
+            .changed();
+    });
+    ui.horizontal(|ui| {
+        ui.label("Height");
+        changed |= ui
+            .add(
+                egui::DragValue::new(&mut spec.height)
+                    .range(NewProjectSpec::MIN_DIMENSION..=NewProjectSpec::MAX_DIMENSION)
+                    .speed(1.0),
+            )
+            .changed();
+    });
+
+    if changed {
+        // Dimension clamp (sanitize_spec passes width/height
+        // through), then the sanitize_spec fps clamp/fallback via
+        // a sanitized clone. `name` stays as typed mid-edit; see
+        // the doc note on creation-boundary sanitization.
+        spec.width = spec.width.clamp(
+            NewProjectSpec::MIN_DIMENSION,
+            NewProjectSpec::MAX_DIMENSION,
+        );
+        spec.height = spec.height.clamp(
+            NewProjectSpec::MIN_DIMENSION,
+            NewProjectSpec::MAX_DIMENSION,
+        );
+        let sanitized = sanitize_spec(spec.clone());
+        spec.fps = sanitized.fps;
+    }
+    changed
 }
 
 // ---------------------------------------------------------------------
@@ -2859,6 +2991,90 @@ mod tests {
         assert!(NEW_PROJECT_FPS_PRESETS
             .iter()
             .all(|fps| fps.is_finite() && (1.0..=240.0).contains(fps)));
+    }
+
+    // -- new-project form (T1815) -------------------------------------
+    //
+    // Headless, no-click renders (the neighbouring smoke tests'
+    // pattern): widget *interaction* — typing, dragging, opening
+    // the combo popup — needs pointer coordinates these test
+    // frames do not provide, so these pin the no-change contract,
+    // the preset count/labels the combo renders, and that
+    // rendering never resets fps.
+
+    /// One no-click frame of [`render_new_project_form`] in a
+    /// central panel. The `true` sentinel proves the run actually
+    /// called the form and overwrote the return value.
+    fn run_new_project_form(ctx: &egui::Context, spec: &mut NewProjectSpec) -> bool {
+        let mut changed = true;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                changed = render_new_project_form(ui, &mut *spec);
+            });
+        });
+        changed
+    }
+
+    #[test]
+    fn render_smoke_new_project_form_without_clicks() {
+        // Sanitize-idempotent spec: a no-click render is inert.
+        let mut spec = NewProjectSpec::horizontal()
+            .with_name("My Film")
+            .with_fps(30.0);
+        let before = spec.clone();
+        let ctx = egui::Context::default();
+        assert!(
+            !run_new_project_form(&ctx, &mut spec),
+            "no clicks: the form reports no change"
+        );
+        assert_eq!(spec, before, "no clicks: spec is unchanged");
+        // A second frame is equally inert.
+        assert!(!run_new_project_form(&ctx, &mut spec));
+        assert_eq!(spec, before);
+
+        // A non-preset (custom) fps also survives a no-click
+        // render verbatim — shown as a custom `"{fps} fps"` label,
+        // never snapped to a preset or a whole number.
+        let mut custom = NewProjectSpec::new(1280, 720, 24.5);
+        assert!(!run_new_project_form(&ctx, &mut custom));
+        assert_eq!(custom.fps, 24.5);
+        assert_eq!((custom.width, custom.height), (1280, 720));
+    }
+
+    #[test]
+    fn new_project_form_fps_presets_count_and_labels_pinned() {
+        // Preset count pin (the exact-values pin above covers the
+        // contents; this guards the form's combo cardinality).
+        assert_eq!(NEW_PROJECT_FPS_PRESETS.len(), 8);
+        assert_eq!(new_project_fps_label(29.97), "29.97 fps");
+        assert_eq!(new_project_fps_label(NewProjectSpec::DEFAULT_FPS), "30 fps");
+        assert_eq!(
+            new_project_fps_label(24.5),
+            "24.5 fps",
+            "custom (non-preset) fps shown verbatim"
+        );
+        // Dimension DragValue range bounds.
+        assert_eq!(NewProjectSpec::MIN_DIMENSION, 16);
+        assert_eq!(NewProjectSpec::MAX_DIMENSION, 7680);
+        assert!(NewProjectSpec::MIN_DIMENSION < NewProjectSpec::MAX_DIMENSION);
+    }
+
+    #[test]
+    fn new_project_form_sanitize_interaction_keeps_29_97_preset() {
+        assert!(NEW_PROJECT_FPS_PRESETS.contains(&29.97));
+        let mut spec = NewProjectSpec::new(1920, 1080, 29.97);
+        let ctx = egui::Context::default();
+        assert!(!run_new_project_form(&ctx, &mut spec));
+        // sanitize_spec clamps fps into 1.0..=240.0 only on change,
+        // and 29.97 is inside that range, so rendering must not
+        // reset it to the 30.0 default (or any other preset): it
+        // remains selectable in the combo afterwards.
+        assert_eq!(spec.fps, 29.97, "29.97 is not reset by a render");
+        assert!(
+            NEW_PROJECT_FPS_PRESETS.contains(&spec.fps),
+            "29.97 remains a selectable preset after render"
+        );
+        assert_eq!(spec, NewProjectSpec::new(1920, 1080, 29.97));
     }
 
     #[test]

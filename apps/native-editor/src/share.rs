@@ -62,6 +62,17 @@
 //! opt-in way to drop an expired link -- the panel never calls it
 //! automatically.
 //!
+//! Expiry preset picker (T1822): [`EXPIRY_PRESET_OPTIONS`] pins the
+//! panel's selectable next-upload lifetimes in hours -- the same
+//! units as the `expires_hours` field of [`ShareUploadRequest`]
+//! (`perform_share_upload` turns `Some(h)` into
+//! `expiresAt = now + h` hours and omits the field for `None`) --
+//! and [`expiry_preset_label`] maps a preset to its option label
+//! (`"Custom"` for a value not in the table). The panel's "Expires"
+//! combo only sets [`ShareState::expiry_preset`]; it has no side
+//! effects on the stored link or [`ShareState::expires_at_unix`]
+//! (consumption by `generate_async` is the T1756 wiring below).
+//!
 //! Cloud upload worker (T1130, P0 per `SHARE-CLOUD-DESIGN.md` §5/§6):
 //! [`spawn_share_upload`] runs a std-only HTTP/1.1 `POST /shares`
 //! multipart upload (`file`, plus optional `expiresAt` in ms) on a
@@ -855,6 +866,47 @@ pub fn format_unix_date(epoch_secs: i64) -> String {
         year += 1;
     }
     format!("{year:04}-{month:02}-{day:02}")
+}
+
+// ---------------------------------------------------------------------------
+// Expiry preset picker (T1822)
+// ---------------------------------------------------------------------------
+
+/// Selectable next-upload expiry presets for the panel's "Expires"
+/// combo (T1822), in panel order.
+///
+/// Values are lifetimes in *hours* -- verified against the upload
+/// worker: [`ShareUploadRequest::expires_hours`] is sent by
+/// `perform_share_upload` as `expiresAt = now_ms + hours * 3_600_000`
+/// (via `expires_at_ms_after_hours`), and `None` omits the field
+/// entirely. So `Some(1)` lives one hour, `Some(24)` one day, and
+/// `Some(168)` seven days (168 = 7 * 24 hours); `None` ("Never")
+/// leaves the request field unset, exactly as the T1756
+/// `expiry_preset` default behaved (the server-side default then
+/// applies). [`ShareState::generate_async`] already consumes the
+/// picked value; this table is only the picker's options.
+pub const EXPIRY_PRESET_OPTIONS: &[(Option<u64>, &str)] = &[
+    (None, "Never"),
+    (Some(1), "1 hour"),
+    (Some(24), "24 hours"),
+    (Some(168), "7 days"),
+];
+
+/// Panel label for an `expiry_preset` value (T1822): the matching
+/// [`EXPIRY_PRESET_OPTIONS`] label (`None` -> `"Never"`, `Some(1)` ->
+/// `"1 hour"`, `Some(24)` -> `"24 hours"`, `Some(168)` -> `"7 days"`).
+///
+/// A value outside the table (e.g. `Some(0)` or `Some(72)` set
+/// programmatically) labels as `"Custom"`: displaying that label
+/// never changes the value -- the combo keeps the custom preset
+/// until the user picks one of the listed options.
+pub fn expiry_preset_label(preset: Option<u64>) -> &'static str {
+    for (value, label) in EXPIRY_PRESET_OPTIONS {
+        if *value == preset {
+            return *label;
+        }
+    }
+    "Custom"
 }
 
 // ---------------------------------------------------------------------------
@@ -1786,8 +1838,8 @@ pub struct ShareState {
     /// field, and after a successful upload `poll_upload` overwrites
     /// [`Self::expires_at_unix`] with the server's authoritative
     /// expiry (this preset is the *request*, not the stored truth).
-    /// Set directly (like `expires_at_unix`, expiry selection is
-    /// programmatic until a picker UI lands); cleared to `None` by
+    /// Set directly or via the panel's "Expires" picker (T1822,
+    /// [`EXPIRY_PRESET_OPTIONS`]); cleared to `None` by
     /// [`Self::reset`]. Precedence in [`Self::generate_async`]: an
     /// explicit `ShareUploadRequest::expires_hours`, then this
     /// preset, then the duration derived from `expires_at_unix`.
@@ -2383,6 +2435,15 @@ impl ShareState {
     /// opt-in via [`Self::generate_with_expiry`] /
     /// [`Self::current_link_with_expiry`], T999).
     ///
+    /// T1822: below the role selector, an "Expires" combo
+    /// ([`EXPIRY_PRESET_OPTIONS`], labelled via
+    /// [`expiry_preset_label`]) picks the next-upload preset in
+    /// hours; picking an option sets only [`Self::expiry_preset`]
+    /// (no link/expiry side effects -- the T1756 `generate_async`
+    /// wiring consumes it). A preset value outside the table (set
+    /// programmatically) displays as `"Custom"` and is kept until
+    /// an option is picked.
+    ///
     /// T1077: below the current link, a "Recent links" list shows
     /// each [`Self::history`] entry (link truncated for display,
     /// role label, generation date via [`format_unix_date`]) with a
@@ -2420,6 +2481,22 @@ impl ShareState {
             }
         });
         self.set_role(role);
+
+        // Expiry preset picker (T1822): an "Expires" combo over
+        // EXPIRY_PRESET_OPTIONS (hours, like the request's
+        // `expires_hours` field). Picking an option sets only
+        // `expiry_preset` -- no side effects on the stored link or
+        // `expires_at_unix` (generate_async consumes the preset,
+        // T1756). A preset outside the table displays as "Custom"
+        // (via expiry_preset_label) and is kept unchanged until an
+        // option is picked.
+        egui::ComboBox::from_label("Expires")
+            .selected_text(expiry_preset_label(self.expiry_preset))
+            .show_ui(ui, |ui| {
+                for (value, label) in EXPIRY_PRESET_OPTIONS {
+                    ui.selectable_value(&mut self.expiry_preset, *value, *label);
+                }
+            });
 
         let can_generate = can_generate_link(project_id);
         if ui
@@ -4433,6 +4510,80 @@ mod tests {
         });
         assert_eq!(state, before, "panel render must keep the expired link");
         assert_eq!(state.link.as_deref(), Some("https://example.test/p/proj1"));
+    }
+
+    // -- expiry preset picker (T1822) ----------------------------------------
+
+    #[test]
+    fn expiry_preset_options_pin_exact_values_and_labels() {
+        // Exact pinned table (hours): None = field omitted ("Never"
+        // leaves the request untouched), then 1h / 24h / 7d (168 h).
+        assert_eq!(EXPIRY_PRESET_OPTIONS.len(), 4);
+        assert_eq!(EXPIRY_PRESET_OPTIONS[0], (None, "Never"));
+        assert_eq!(EXPIRY_PRESET_OPTIONS[1], (Some(1), "1 hour"));
+        assert_eq!(EXPIRY_PRESET_OPTIONS[2], (Some(24), "24 hours"));
+        assert_eq!(EXPIRY_PRESET_OPTIONS[3], (Some(168), "7 days"));
+        // Hours semantics, verified against perform_share_upload's
+        // conversion (expires_at_ms_after_hours): each Some(h) is
+        // now + h hours in ms, so 168 h really is the "7 days" row.
+        for (value, _) in EXPIRY_PRESET_OPTIONS {
+            if let Some(hours) = *value {
+                assert_eq!(
+                    expires_at_ms_after_hours(0, hours),
+                    Some(i64::try_from(hours).expect("hours fit i64") * 3_600_000),
+                    "{hours}h must convert to {hours} hours of milliseconds"
+                );
+            }
+        }
+        assert_eq!(168, 7 * 24, "\"7 days\" is 168 hours");
+    }
+
+    #[test]
+    fn expiry_preset_label_table_and_custom_fallback() {
+        // Listed options label with their table label.
+        for (value, label) in EXPIRY_PRESET_OPTIONS {
+            assert_eq!(expiry_preset_label(*value), *label, "preset {value:?}");
+        }
+        assert_eq!(expiry_preset_label(None), "Never");
+        assert_eq!(expiry_preset_label(Some(1)), "1 hour");
+        assert_eq!(expiry_preset_label(Some(24)), "24 hours");
+        assert_eq!(expiry_preset_label(Some(168)), "7 days");
+        // Any unmatched value (set programmatically, or a future
+        // option) is "Custom" -- a display label only; callers keep
+        // the underlying preset value unchanged.
+        for custom in [Some(0), Some(2), Some(72), Some(u64::MAX)] {
+            assert_eq!(expiry_preset_label(custom), "Custom", "preset {custom:?}");
+        }
+    }
+
+    #[test]
+    fn panel_renders_expiry_preset_picker_without_click_mutating_state() {
+        // T1822 headless smoke: rendering the panel (with the
+        // "Expires" combo) leaves state unchanged when nothing is
+        // clicked -- for the unset default, every listed preset,
+        // and an unmatched custom value (which must be kept, not
+        // reset to an option). A stored `expires_at_unix` rides
+        // along to prove the picker render has no side effects on
+        // it (picking an option likewise only sets `expiry_preset`).
+        let ctx = Context::default();
+        for preset in [None, Some(1), Some(24), Some(168), Some(72)] {
+            let mut state = ShareState::default();
+            state.expiry_preset = preset;
+            state.expires_at_unix = Some(1_700_000_000);
+            let before = state.clone();
+
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    show_share_panel(ui, &mut state, "proj1");
+                });
+            });
+            assert_eq!(
+                state, before,
+                "preset {preset:?}: render without clicks must not mutate state"
+            );
+            assert_eq!(state.expiry_preset, preset, "preset {preset:?} kept verbatim");
+            assert_eq!(state.expires_at_unix, Some(1_700_000_000));
+        }
     }
 
     #[test]
