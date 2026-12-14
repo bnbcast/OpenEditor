@@ -161,6 +161,16 @@
 //! [`PreviewPane::frame_rgba`]) is a documented follow-up on
 //! [`paint_scopes`], so the existing pane layout is unchanged.
 //!
+//! Preview zoom (T2301): [`PreviewPane::zoom_percent`] (default
+//! [`PREVIEW_ZOOM_DEFAULT_PERCENT`] = 100) scales the letterboxed
+//! program texture painted by [`PreviewPane::ui`]: 100 fits exactly
+//! (the pre-zoom behaviour), below 100 shrinks it centred, above 100
+//! magnifies it centred and clipped to the picture rect. Paint-only:
+//! it never re-grabs or restarts the pump, placeholder text stays
+//! unscaled, and source load/clear preserve it. The app header zoom
+//! dropdown is a follow-up feeding
+//! [`PreviewPane::set_zoom_percent`].
+//!
 //! ffmpeg lookup: delegated to [`crate::export::ffmpeg_program`]
 //! (T1574, mirroring T1510) — `OPENREEL_FFMPEG`, then
 //! `OPENREEL_FFMPEG_PATH` / `OPENEDITOR_FFMPEG_PATH`, then a `PATH`
@@ -783,6 +793,58 @@ pub fn fit_size(src: Vec2, avail: Vec2) -> Vec2 {
         return Vec2::ZERO;
     }
     Vec2::new((x as f32).min(avail.x), (y as f32).min(avail.y))
+}
+
+/// Smallest preview zoom percent [`PreviewPane::set_zoom_percent`]
+/// accepts (T2301): the painted picture shrinks to 10% of its
+/// fit-to-area size, still centred.
+pub const PREVIEW_ZOOM_MIN_PERCENT: f32 = 10.0;
+/// Largest preview zoom percent [`PreviewPane::set_zoom_percent`]
+/// accepts (T2301): the painted picture magnifies to 400% of its
+/// fit-to-area size, centred and clipped to the picture rect.
+pub const PREVIEW_ZOOM_MAX_PERCENT: f32 = 400.0;
+/// Default preview zoom percent (T2301): exactly fit-to-area — the
+/// pre-zoom paint behaviour, byte-identical at this value.
+pub const PREVIEW_ZOOM_DEFAULT_PERCENT: f32 = 100.0;
+
+/// Sanitise a preview zoom percent (T2301): finite values clamp to
+/// [`PREVIEW_ZOOM_MIN_PERCENT`]..=[`PREVIEW_ZOOM_MAX_PERCENT`];
+/// non-finite values (NaN/±Inf) fall back to
+/// [`PREVIEW_ZOOM_DEFAULT_PERCENT`] (fit). Pure; applied by
+/// [`PreviewPane::set_zoom_percent`], by [`PreviewPane::zoom_percent`]
+/// on read, and inside [`zoomed_size`], so a direct field write of
+/// garbage still paints sanely.
+pub fn sanitize_zoom_percent(pct: f32) -> f32 {
+    if pct.is_finite() {
+        pct.clamp(PREVIEW_ZOOM_MIN_PERCENT, PREVIEW_ZOOM_MAX_PERCENT)
+    } else {
+        PREVIEW_ZOOM_DEFAULT_PERCENT
+    }
+}
+
+/// `fit` scaled by a preview zoom percent (T2301): `fit` is the
+/// fit-to-area size from [`fit_size`], and the percent is sanitised
+/// first (see [`sanitize_zoom_percent`]), so at 100 — and for any
+/// non-finite percent — the result is `fit` exactly; below 100 the
+/// picture shrinks (centring is the caller's rect), above 100 it
+/// magnifies beyond the fit area (the caller clips). The scale is
+/// computed in `f64` and each axis clamped to `f32::MAX`, mirroring
+/// [`fill_rect`], so extreme-but-finite fits stay finite. An invalid
+/// `fit` (either axis non-finite or negative) yields [`Vec2::ZERO`],
+/// like [`fit_size`]; a zero fit stays zero. Pure.
+pub fn zoomed_size(fit: Vec2, pct: f32) -> Vec2 {
+    if !fit.x.is_finite() || !fit.y.is_finite() || fit.x < 0.0 || fit.y < 0.0 {
+        return Vec2::ZERO;
+    }
+    let pct = sanitize_zoom_percent(pct);
+    if pct == PREVIEW_ZOOM_DEFAULT_PERCENT {
+        return fit;
+    }
+    let scale = pct as f64 / 100.0;
+    Vec2::new(
+        (fit.x as f64 * scale).clamp(0.0, f32::MAX as f64) as f32,
+        (fit.y as f64 * scale).clamp(0.0, f32::MAX as f64) as f32,
+    )
 }
 
 /// Whether `box_rect` can host a fitted/covered content rect: all
@@ -2069,7 +2131,6 @@ fn grab_frame_oversized_error(width: u32, height: u32) -> String {
 /// playhead crosses a frame boundary (or the source changes), and while
 /// playing with a source it streams frames from a decode pump instead
 /// (see the module docs).
-#[derive(Default)]
 pub struct PreviewPane {
     pub transport: TransportState,
     /// Display crop painted as a UV sub-rect of the frame texture in
@@ -2080,6 +2141,19 @@ pub struct PreviewPane {
     /// filters remain available as free functions
     /// ([`grab_frame_with_crop`]).
     pub crop: Option<CropRect>,
+    /// Display zoom percent for the painted program texture (T2301):
+    /// [`PREVIEW_ZOOM_DEFAULT_PERCENT`] (100.0, the default) fits the
+    /// frame to the picture area exactly as before zoom existed;
+    /// below 100 shrinks the centred picture, above 100 magnifies it
+    /// centred, clipped to the picture rect in [`Self::ui`] (see
+    /// [`zoomed_size`]). Paint-only: changing it never re-grabs a
+    /// frame or restarts the pump, and the placeholder branches are
+    /// unscaled. Set it via [`Self::set_zoom_percent`], which clamps
+    /// to [`PREVIEW_ZOOM_MIN_PERCENT`]..=[`PREVIEW_ZOOM_MAX_PERCENT`]
+    /// (non-finite -> 100.0); a direct write bypasses that clamp, but
+    /// `ui` and [`Self::zoom_percent`] sanitise on read. Caller-owned
+    /// like `crop`: `load_source`/`clear_source` do not reset it.
+    pub zoom_percent: f32,
     /// Effects applied to grabbed preview stills and pumped frames
     /// (T1223; pump threading T1301): when
     /// [`crate::effects::ffmpeg_filter_chain`] yields a chain for this
@@ -2206,6 +2280,43 @@ pub struct PreviewPane {
     /// `clear_pump_pacing_state`) and on a fresh `start_pump`, so a
     /// restarted pump's rate never blends samples from the old stream.
     pump_frame_times: Vec<Instant>,
+}
+
+impl Default for PreviewPane {
+    fn default() -> Self {
+        Self {
+            transport: TransportState::default(),
+            crop: None,
+            // Manual (not derived) so the zoom default is fit (100.0),
+            // not f32's 0.0 (T2301); every other field takes its
+            // derived-default value.
+            zoom_percent: PREVIEW_ZOOM_DEFAULT_PERCENT,
+            effects: Vec::new(),
+            external_playing: false,
+            grab_cancel: None,
+            source: None,
+            texture: None,
+            texture_size: [0, 0],
+            thumb_texture: None,
+            last_frame_rgba: None,
+            last_pump_retain: None,
+            rx: None,
+            in_flight: false,
+            pending_seq: None,
+            next_seq: 0,
+            last_attempted_key: None,
+            last_error: None,
+            last_grabbed_frame: None,
+            prev_input_time: None,
+            pump: None,
+            last_seen_playhead: None,
+            pump_suppress_until_sec: None,
+            pending_pumped_frame: None,
+            pump_start_playhead_sec: None,
+            pump_started_at: None,
+            pump_frame_times: Vec::new(),
+        }
+    }
 }
 
 /// Upload a pool thumbnail from raw 8-bit RGBA into `pane`'s separate
@@ -2488,6 +2599,31 @@ impl PreviewPane {
         self.crop = crop
             .map(|c| c.sanitized())
             .filter(|c| *c != CropRect::default());
+    }
+
+    /// Set the display zoom percent painted in [`Self::ui`] (T2301;
+    /// see the [`zoom_percent`](PreviewPane::zoom_percent) field):
+    /// sanitised via [`sanitize_zoom_percent`] — finite values clamp
+    /// to [`PREVIEW_ZOOM_MIN_PERCENT`]..=[`PREVIEW_ZOOM_MAX_PERCENT`]
+    /// (10..=400), non-finite values fall back to
+    /// [`PREVIEW_ZOOM_DEFAULT_PERCENT`] (100 = fit). This setter is
+    /// the seam a follow-up app header zoom dropdown should feed:
+    /// call e.g. `pane.set_zoom_percent(150.0)` on selection and read
+    /// back with [`Self::zoom_percent`] to display the clamped value.
+    /// Paint-only: no re-grab, no pump restart, and
+    /// `load_source`/`clear_source` preserve the value (caller-owned,
+    /// like [`crop`](PreviewPane::crop)).
+    pub fn set_zoom_percent(&mut self, pct: f32) {
+        self.zoom_percent = sanitize_zoom_percent(pct);
+    }
+
+    /// The display zoom percent (T2301): the stored
+    /// [`zoom_percent`](PreviewPane::zoom_percent) field sanitised on
+    /// read (see [`sanitize_zoom_percent`]), so even a direct field
+    /// write of an out-of-range/non-finite value reads back as the
+    /// value `ui` will actually paint with. Default 100.0 (fit).
+    pub fn zoom_percent(&self) -> f32 {
+        sanitize_zoom_percent(self.zoom_percent)
     }
 
     /// Set the effects applied to grabbed preview stills (T1223; see
@@ -3948,13 +4084,28 @@ impl PreviewPane {
                 let tex_size = self.texture_size();
                 let effective = Vec2::new(tex_size.x * uv.width(), tex_size.y * uv.height());
                 let fitted = fit_size(effective, rect.size());
-                if fitted.x > 0.0 && fitted.y > 0.0 {
-                    painter.image(
-                        texture.id(),
-                        Rect::from_center_size(rect.center(), fitted),
-                        uv,
-                        Color32::WHITE,
-                    );
+                // Preview zoom (T2301): scale the fit-to-area size
+                // (identity at 100, so the fit paint below is
+                // byte-identical to the pre-zoom path). Above 100 the
+                // centred target exceeds the picture rect, so clip to
+                // it (mirroring the empty-state clip below); at/below
+                // 100 the target already lies inside, so paint
+                // unclipped exactly as before. Texture only: the
+                // placeholder branches stay centred and unscaled.
+                let zoom_pct = sanitize_zoom_percent(self.zoom_percent);
+                let target = zoomed_size(fitted, zoom_pct);
+                if target.x > 0.0 && target.y > 0.0 {
+                    let paint_rect = Rect::from_center_size(rect.center(), target);
+                    if zoom_pct > PREVIEW_ZOOM_DEFAULT_PERCENT {
+                        painter.with_clip_rect(rect).image(
+                            texture.id(),
+                            paint_rect,
+                            uv,
+                            Color32::WHITE,
+                        );
+                    } else {
+                        painter.image(texture.id(), paint_rect, uv, Color32::WHITE);
+                    }
                     drew_texture = true;
                 }
             }
@@ -5616,6 +5767,89 @@ mod tests {
         let up = fit_size(Vec2::new(1e-30, 1e-30), Vec2::new(80.0, 40.0));
         assert!(up.x.is_finite() && up.y.is_finite(), "{up}");
         assert!(up.x <= 80.0 && up.y <= 40.0, "{up}");
+    }
+
+    #[test]
+    fn zoom_percent_sanitize_table_default_and_setter() {
+        // (input, expected): non-finite falls back to fit (100),
+        // finite clamps to 10..=400, in-range passes through.
+        let cases: [(f32, f32); 13] = [
+            (f32::NAN, 100.0),
+            (f32::INFINITY, 100.0),
+            (f32::NEG_INFINITY, 100.0),
+            (0.0, 10.0),
+            (-50.0, 10.0),
+            (5.0, 10.0),
+            (10.0, 10.0),
+            (50.0, 50.0),
+            (100.0, 100.0),
+            (250.0, 250.0),
+            (400.0, 400.0),
+            (401.0, 400.0),
+            (10_000.0, 400.0),
+        ];
+        let mut pane = PreviewPane::default();
+        assert_eq!(pane.zoom_percent, 100.0, "field defaults to fit");
+        assert_eq!(pane.zoom_percent(), 100.0, "getter defaults to fit");
+        assert_eq!(PreviewPane::new().zoom_percent(), 100.0);
+        for (input, expected) in cases {
+            assert_eq!(
+                sanitize_zoom_percent(input),
+                expected,
+                "sanitize: input={input}"
+            );
+            pane.set_zoom_percent(input);
+            assert_eq!(pane.zoom_percent, expected, "field: input={input}");
+            assert_eq!(pane.zoom_percent(), expected, "getter: input={input}");
+        }
+        // Direct field writes bypass the setter clamp, but the getter
+        // (and therefore `ui`) sanitises on read.
+        pane.zoom_percent = f32::NAN;
+        assert_eq!(pane.zoom_percent(), 100.0, "getter sanitises a raw write");
+        pane.zoom_percent = 999.0;
+        assert_eq!(pane.zoom_percent(), 400.0, "getter clamps a raw write");
+        // Caller-owned like `crop`: source load/clear preserve it.
+        pane.set_zoom_percent(150.0);
+        pane.load_source(PreviewSource::new("clip.mov", 640, 360));
+        assert_eq!(pane.zoom_percent(), 150.0, "load_source preserves zoom");
+        pane.clear_source();
+        assert_eq!(pane.zoom_percent(), 150.0, "clear_source preserves zoom");
+    }
+
+    #[test]
+    fn zoomed_size_identity_at_100_and_scales_otherwise() {
+        let fit = Vec2::new(200.0, 100.0);
+        let assert_size = |actual: Vec2, x: f32, y: f32, pct: f32| {
+            assert!(
+                (actual.x - x).abs() < 1e-4 && (actual.y - y).abs() < 1e-4,
+                "pct={pct}: {actual} != ({x}, {y})"
+            );
+        };
+        // 100 (fit) is exact identity — the pre-zoom paint size.
+        assert_eq!(zoomed_size(fit, 100.0), fit);
+        // Non-finite sanitises to 100, hence also identity.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(zoomed_size(fit, bad), fit, "pct={bad}");
+        }
+        assert_size(zoomed_size(fit, 50.0), 100.0, 50.0, 50.0);
+        assert_size(zoomed_size(fit, 10.0), 20.0, 10.0, 10.0);
+        assert_size(zoomed_size(fit, 200.0), 400.0, 200.0, 200.0);
+        assert_size(zoomed_size(fit, 400.0), 800.0, 400.0, 400.0);
+        // Out-of-range percents sanitise before scaling.
+        assert_size(zoomed_size(fit, 0.0), 20.0, 10.0, 0.0);
+        assert_size(zoomed_size(fit, 999.0), 800.0, 400.0, 999.0);
+        // Zero fit stays zero; an invalid fit (non-finite/negative
+        // axis) is defined as zero, like `fit_size`.
+        assert_eq!(zoomed_size(Vec2::ZERO, 400.0), Vec2::ZERO);
+        for bad_fit in [
+            Vec2::new(f32::NAN, 10.0),
+            Vec2::new(10.0, f32::INFINITY),
+            Vec2::new(-1.0, 10.0),
+            Vec2::new(10.0, -1.0),
+        ] {
+            assert_eq!(zoomed_size(bad_fit, 100.0), Vec2::ZERO, "fit={bad_fit}");
+            assert_eq!(zoomed_size(bad_fit, 200.0), Vec2::ZERO, "fit={bad_fit}");
+        }
     }
 
     #[test]

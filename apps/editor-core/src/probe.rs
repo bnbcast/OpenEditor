@@ -3599,6 +3599,404 @@ mod tests {
         assert_eq!(probe.frame_rate, None);
     }
 
+    // --- parse_ffprobe_json recorded-style goldens (T2307) ------------------
+    // Hand-constructed fixtures (no local ffprobe available when
+    // written; these are NOT live captures): full-shape
+    // `-show_streams -show_format -of json` objects matching the
+    // schema documented on `parse_ffprobe_json` and used by the
+    // T1812 goldens above (string numerics, `disposition`/`tags`
+    // blocks, `format` block). They pin the combos the T1812
+    // goldens do not: HDR10 at exactly 23.976 (`24000/1001`), SDR
+    // rec709 at exactly 30/1 with no loudness metadata anywhere
+    // (the pure parsers never attach loudness -- that leg is
+    // `crate::audio_probe::parse_loudnorm_json` over ffmpeg
+    // `loudnorm` stderr, whose own golden lives in `audio_probe.rs`),
+    // and a portrait 1080x1920 stream carrying SAR `4:3` (DAR `3:4`).
+
+    const FFPROBE_JSON_GOLDEN_HDR10_23976: &str = r#"{
+  "streams": [
+    {
+      "index": 0,
+      "codec_name": "hevc",
+      "codec_long_name": "H.265 / HEVC (High Efficiency Video Coding)",
+      "profile": "Main 10",
+      "codec_type": "video",
+      "codec_tag_string": "[0][0][0][0]",
+      "codec_tag": "0x0000",
+      "width": 3840,
+      "height": 2160,
+      "coded_width": 3840,
+      "coded_height": 2160,
+      "closed_captions": 0,
+      "film_grain": 0,
+      "has_b_frames": 2,
+      "sample_aspect_ratio": "1:1",
+      "display_aspect_ratio": "16:9",
+      "pix_fmt": "yuv420p10le",
+      "level": 153,
+      "color_range": "tv",
+      "color_space": "bt2020nc",
+      "color_transfer": "smpte2084",
+      "color_primaries": "bt2020",
+      "chroma_location": "topleft",
+      "field_order": "progressive",
+      "refs": 1,
+      "is_avc": "true",
+      "nal_length_size": "4",
+      "r_frame_rate": "24000/1001",
+      "avg_frame_rate": "24000/1001",
+      "time_base": "1/24000",
+      "start_pts": 0,
+      "start_time": "0.000000",
+      "duration_ts": 2882880,
+      "duration": "120.120000",
+      "bit_rate": "24567890",
+      "nb_frames": "2880",
+      "side_data_list": [
+        {"side_data_type": "Mastering display metadata", "red_x": "0.6800", "red_y": "0.3200", "green_x": "0.2650", "green_y": "0.6900", "blue_x": "0.1500", "blue_y": "0.0600", "white_point_x": "0.3127", "white_point_y": "0.3290", "min_luminance": "0.0001", "max_luminance": "1000.0000", "has_primaries": 1, "has_luminance": 1},
+        {"side_data_type": "Content light level metadata", "max_content_light_level": 1000, "max_frame_average_light_level": 400}
+      ],
+      "disposition": {"default": 1, "dub": 0, "original": 0, "comment": 0, "lyrics": 0, "karaoke": 0, "forced": 0, "hearing_impaired": 0, "visual_impaired": 0, "clean_effects": 0, "attached_pic": 0, "timed_thumbnails": 0},
+      "tags": {"language": "eng", "handler_name": "VideoHandler", "vendor_id": "[0][0][0][0]"}
+    },
+    {
+      "index": 1,
+      "codec_name": "aac",
+      "codec_long_name": "AAC (Advanced Audio Coding)",
+      "profile": "LC",
+      "codec_type": "audio",
+      "codec_tag_string": "[0][0][0][0]",
+      "codec_tag": "0x0000",
+      "sample_fmt": "fltp",
+      "sample_rate": "48000",
+      "channels": 6,
+      "channel_layout": "5.1",
+      "bits_per_sample": 0,
+      "id": "0x1",
+      "r_frame_rate": "0/0",
+      "avg_frame_rate": "0/0",
+      "time_base": "1/48000",
+      "start_pts": 0,
+      "start_time": "0.000000",
+      "duration_ts": 5765760,
+      "duration": "120.120000",
+      "bit_rate": "224000",
+      "nb_frames": "5629",
+      "disposition": {"default": 0, "dub": 0, "original": 0, "comment": 0, "lyrics": 0, "karaoke": 0, "forced": 0, "hearing_impaired": 0, "visual_impaired": 0, "clean_effects": 0, "attached_pic": 0, "timed_thumbnails": 0},
+      "tags": {"language": "eng", "title": "English 5.1", "handler_name": "SoundHandler"}
+    }
+  ],
+  "format": {
+    "filename": "movie-hdr10.mp4",
+    "nb_streams": 2,
+    "nb_programs": 0,
+    "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+    "format_long_name": "QuickTime / MOV",
+    "start_time": "0.000000",
+    "duration": "120.120000",
+    "size": "369123456",
+    "bit_rate": "24590123",
+    "probe_score": 100,
+    "tags": {"major_brand": "isom", "minor_version": "512", "compatible_brands": "isomiso2mp41", "encoder": "Lavf61.3.100"}
+  }
+}"#;
+
+    const FFPROBE_JSON_GOLDEN_SDR_REC709_30FPS: &str = r#"{
+  "streams": [
+    {
+      "index": 0,
+      "codec_name": "h264",
+      "codec_long_name": "H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10",
+      "profile": "High",
+      "codec_type": "video",
+      "codec_tag_string": "avc1",
+      "codec_tag": "0x31637661",
+      "width": 1920,
+      "height": 1080,
+      "coded_width": 1920,
+      "coded_height": 1080,
+      "closed_captions": 0,
+      "film_grain": 0,
+      "has_b_frames": 2,
+      "sample_aspect_ratio": "1:1",
+      "display_aspect_ratio": "16:9",
+      "pix_fmt": "yuv420p",
+      "level": 40,
+      "color_range": "tv",
+      "color_space": "bt709",
+      "color_transfer": "bt709",
+      "color_primaries": "bt709",
+      "chroma_location": "left",
+      "field_order": "progressive",
+      "refs": 1,
+      "is_avc": "true",
+      "nal_length_size": "4",
+      "r_frame_rate": "30/1",
+      "avg_frame_rate": "30/1",
+      "time_base": "1/15360",
+      "start_pts": 0,
+      "start_time": "0.000000",
+      "duration_ts": 921600,
+      "duration": "60.000000",
+      "bit_rate": "8000000",
+      "nb_frames": "1800",
+      "disposition": {"default": 1, "dub": 0, "original": 0, "comment": 0, "lyrics": 0, "karaoke": 0, "forced": 0, "hearing_impaired": 0, "visual_impaired": 0, "clean_effects": 0, "attached_pic": 0, "timed_thumbnails": 0},
+      "tags": {"language": "und", "handler_name": "VideoHandler"}
+    },
+    {
+      "index": 1,
+      "codec_name": "aac",
+      "codec_long_name": "AAC (Advanced Audio Coding)",
+      "profile": "LC",
+      "codec_type": "audio",
+      "codec_tag_string": "mp4a",
+      "codec_tag": "0x6134706d",
+      "sample_fmt": "fltp",
+      "sample_rate": "48000",
+      "channels": 2,
+      "channel_layout": "stereo",
+      "bits_per_sample": 0,
+      "id": "0x1",
+      "r_frame_rate": "0/0",
+      "avg_frame_rate": "0/0",
+      "time_base": "1/48000",
+      "start_pts": 0,
+      "start_time": "0.000000",
+      "duration_ts": 2880000,
+      "duration": "60.000000",
+      "bit_rate": "128000",
+      "nb_frames": "2812",
+      "disposition": {"default": 1, "dub": 0, "original": 0, "comment": 0, "lyrics": 0, "karaoke": 0, "forced": 0, "hearing_impaired": 0, "visual_impaired": 0, "clean_effects": 0, "attached_pic": 0, "timed_thumbnails": 0},
+      "tags": {"language": "eng", "title": "English Stereo", "handler_name": "SoundHandler"}
+    }
+  ],
+  "format": {
+    "filename": "clip-30fps.mp4",
+    "nb_streams": 2,
+    "nb_programs": 0,
+    "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+    "format_long_name": "QuickTime / MOV",
+    "start_time": "0.000000",
+    "duration": "60.000000",
+    "size": "60123456",
+    "bit_rate": "8012345",
+    "probe_score": 100,
+    "tags": {"major_brand": "isom", "minor_version": "512", "compatible_brands": "isomiso2avc1mp41", "encoder": "Lavf61.3.100"}
+  }
+}"#;
+
+    const FFPROBE_JSON_GOLDEN_PORTRAIT_SAR_4_3: &str = r#"{
+  "streams": [
+    {
+      "index": 0,
+      "codec_name": "h264",
+      "codec_long_name": "H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10",
+      "profile": "High",
+      "codec_type": "video",
+      "codec_tag_string": "avc1",
+      "codec_tag": "0x31637661",
+      "width": 1080,
+      "height": 1920,
+      "coded_width": 1080,
+      "coded_height": 1920,
+      "closed_captions": 0,
+      "film_grain": 0,
+      "has_b_frames": 2,
+      "sample_aspect_ratio": "4:3",
+      "display_aspect_ratio": "3:4",
+      "pix_fmt": "yuv420p",
+      "level": 42,
+      "color_range": "tv",
+      "color_space": "bt709",
+      "color_transfer": "bt709",
+      "color_primaries": "bt709",
+      "chroma_location": "left",
+      "field_order": "progressive",
+      "refs": 1,
+      "is_avc": "true",
+      "nal_length_size": "4",
+      "r_frame_rate": "30/1",
+      "avg_frame_rate": "30/1",
+      "time_base": "1/15360",
+      "start_pts": 0,
+      "start_time": "0.000000",
+      "duration_ts": 691200,
+      "duration": "45.000000",
+      "bit_rate": "4000000",
+      "nb_frames": "1350",
+      "disposition": {"default": 1, "dub": 0, "original": 0, "comment": 0, "lyrics": 0, "karaoke": 0, "forced": 0, "hearing_impaired": 0, "visual_impaired": 0, "clean_effects": 0, "attached_pic": 0, "timed_thumbnails": 0},
+      "tags": {"language": "und", "handler_name": "VideoHandler"}
+    },
+    {
+      "index": 1,
+      "codec_name": "aac",
+      "codec_long_name": "AAC (Advanced Audio Coding)",
+      "profile": "LC",
+      "codec_type": "audio",
+      "codec_tag_string": "mp4a",
+      "codec_tag": "0x6134706d",
+      "sample_fmt": "fltp",
+      "sample_rate": "48000",
+      "channels": 1,
+      "channel_layout": "mono",
+      "bits_per_sample": 0,
+      "id": "0x1",
+      "r_frame_rate": "0/0",
+      "avg_frame_rate": "0/0",
+      "time_base": "1/48000",
+      "start_pts": 0,
+      "start_time": "0.000000",
+      "duration_ts": 2160000,
+      "duration": "45.000000",
+      "bit_rate": "96000",
+      "nb_frames": "2109",
+      "disposition": {"default": 1, "dub": 0, "original": 0, "comment": 0, "lyrics": 0, "karaoke": 0, "forced": 0, "hearing_impaired": 0, "visual_impaired": 0, "clean_effects": 0, "attached_pic": 0, "timed_thumbnails": 0},
+      "tags": {"language": "eng", "handler_name": "SoundHandler"}
+    }
+  ],
+  "format": {
+    "filename": "portrait.mp4",
+    "nb_streams": 2,
+    "nb_programs": 0,
+    "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+    "format_long_name": "QuickTime / MOV",
+    "start_time": "0.000000",
+    "duration": "45.000000",
+    "size": "22500123",
+    "bit_rate": "4000123",
+    "probe_score": 100,
+    "tags": {"major_brand": "isom", "minor_version": "512", "compatible_brands": "isomiso2avc1mp41", "encoder": "Lavf61.3.100"}
+  }
+}"#;
+
+    #[test]
+    fn parse_ffprobe_json_golden_hdr10_23976_bt2020_smpte2084_bt2020nc() {
+        let probe =
+            parse_ffprobe_json(FFPROBE_JSON_GOLDEN_HDR10_23976).expect("HDR10 23.976 golden");
+        assert_eq!(
+            probe.container.as_deref(),
+            Some("mov,mp4,m4a,3gp,3g2,mj2")
+        );
+        let duration = probe.duration.expect("duration");
+        assert!((duration - 120.12).abs() < 1e-9, "duration was {duration}");
+        assert_eq!(probe.width, Some(3840));
+        assert_eq!(probe.height, Some(2160));
+        assert_eq!(probe.video_codec.as_deref(), Some("hevc"));
+        // `avg_frame_rate`/`r_frame_rate` "24000/1001" (23.976).
+        let fps = probe.frame_rate.expect("frame rate");
+        assert!(
+            (fps - 24000.0 / 1001.0).abs() < 1e-9,
+            "frame rate was {fps}"
+        );
+        assert_eq!(format_frame_rate(fps), "23.976");
+        // HDR10 colour tags, direct ffprobe strings.
+        assert_eq!(probe.color_primaries.as_deref(), Some("bt2020"));
+        assert_eq!(probe.color_transfer.as_deref(), Some("smpte2084"));
+        assert_eq!(probe.color_space.as_deref(), Some("bt2020nc"));
+        // Explicit square SAR: raw string kept, `f64` PAR stays `None`.
+        assert_eq!(probe.sample_aspect_ratio.as_deref(), Some("1:1"));
+        assert_eq!(probe.pixel_aspect_ratio, None);
+        // The mastering-display / content-light `side_data_list`
+        // entries are not a `Display Matrix`, so no rotation; the
+        // pure parser never attaches loudness.
+        assert_eq!(probe.rotation, None);
+        assert_eq!(probe.interlaced, None);
+        assert_eq!(probe.field_order, None);
+        assert_eq!(probe.start_timecode, None);
+        assert_eq!(probe.loudness, None);
+        assert!(probe.has_video);
+        assert!(probe.has_audio);
+        assert_eq!(probe.audio_streams.len(), 1);
+        let audio = &probe.audio_streams[0];
+        assert_eq!(audio.index, 1);
+        assert_eq!(audio.codec, "aac");
+        assert_eq!(audio.channels, 6);
+        assert_eq!(audio.sample_rate, 48000);
+        assert_eq!(audio.language.as_deref(), Some("eng"));
+        assert_eq!(audio.tags.language.as_deref(), Some("eng"));
+        assert_eq!(audio.tags.title.as_deref(), Some("English 5.1"));
+    }
+
+    #[test]
+    fn parse_ffprobe_json_golden_sdr_rec709_30fps_defaults() {
+        let probe =
+            parse_ffprobe_json(FFPROBE_JSON_GOLDEN_SDR_REC709_30FPS).expect("SDR 30fps golden");
+        assert_eq!(
+            probe.container.as_deref(),
+            Some("mov,mp4,m4a,3gp,3g2,mj2")
+        );
+        assert_eq!(probe.duration, Some(60.0));
+        assert_eq!(probe.width, Some(1920));
+        assert_eq!(probe.height, Some(1080));
+        assert_eq!(probe.video_codec.as_deref(), Some("h264"));
+        assert_eq!(probe.frame_rate, Some(30.0));
+        // SDR rec709 colour tags on all three slots.
+        assert_eq!(probe.color_primaries.as_deref(), Some("bt709"));
+        assert_eq!(probe.color_transfer.as_deref(), Some("bt709"));
+        assert_eq!(probe.color_space.as_deref(), Some("bt709"));
+        assert_eq!(probe.sample_aspect_ratio.as_deref(), Some("1:1"));
+        assert_eq!(probe.pixel_aspect_ratio, None);
+        assert_eq!(probe.rotation, None);
+        assert_eq!(probe.interlaced, None);
+        assert_eq!(probe.field_order, None);
+        assert_eq!(probe.start_timecode, None);
+        // No loudness metadata in ffprobe JSON and the pure parser
+        // never measures it: `loudness` stays at its `None` default.
+        assert_eq!(probe.loudness, None);
+        assert_eq!(probe_loudness_label(&probe), "loudness unknown");
+        assert!(probe.has_video);
+        assert!(probe.has_audio);
+        assert_eq!(probe.audio_streams.len(), 1);
+        let audio = &probe.audio_streams[0];
+        assert_eq!(audio.index, 1);
+        assert_eq!(audio.codec, "aac");
+        assert_eq!(audio.channels, 2);
+        assert_eq!(audio.sample_rate, 48000);
+        assert_eq!(audio.language.as_deref(), Some("eng"));
+        assert_eq!(audio.tags.title.as_deref(), Some("English Stereo"));
+    }
+
+    #[test]
+    fn parse_ffprobe_json_golden_portrait_sar_4_3_dar_3_4() {
+        let probe =
+            parse_ffprobe_json(FFPROBE_JSON_GOLDEN_PORTRAIT_SAR_4_3).expect("portrait SAR golden");
+        assert_eq!(
+            probe.container.as_deref(),
+            Some("mov,mp4,m4a,3gp,3g2,mj2")
+        );
+        assert_eq!(probe.duration, Some(45.0));
+        // Stored dims are already portrait (width < height).
+        assert_eq!(probe.width, Some(1080));
+        assert_eq!(probe.height, Some(1920));
+        assert_eq!(probe.video_codec.as_deref(), Some("h264"));
+        assert_eq!(probe.frame_rate, Some(30.0));
+        assert_eq!(probe.color_primaries.as_deref(), Some("bt709"));
+        assert_eq!(probe.color_transfer.as_deref(), Some("bt709"));
+        assert_eq!(probe.color_space.as_deref(), Some("bt709"));
+        // Anamorphic portrait SAR: raw string kept, PAR is 4/3, and
+        // the display ratio derived from them is 1440:1920 = 3:4
+        // (the fixture's `display_aspect_ratio`; the parser itself
+        // exposes no DAR field).
+        assert_eq!(probe.sample_aspect_ratio.as_deref(), Some("4:3"));
+        let par = probe.pixel_aspect_ratio.expect("pixel aspect ratio");
+        assert!((par - 4.0 / 3.0).abs() < 1e-9, "PAR was {par}");
+        assert_eq!(display_aspect_ratio(1080, 1920, probe.pixel_aspect_ratio), "3:4");
+        assert_eq!(probe.rotation, None);
+        assert_eq!(probe.interlaced, None);
+        assert_eq!(probe.field_order, None);
+        assert_eq!(probe.loudness, None);
+        assert!(probe.has_video);
+        assert!(probe.has_audio);
+        assert_eq!(probe.audio_streams.len(), 1);
+        let audio = &probe.audio_streams[0];
+        assert_eq!(audio.index, 1);
+        assert_eq!(audio.codec, "aac");
+        assert_eq!(audio.channels, 1);
+        assert_eq!(audio.sample_rate, 48000);
+        assert_eq!(audio.language.as_deref(), Some("eng"));
+        assert_eq!(audio.tags.language.as_deref(), Some("eng"));
+    }
+
     // --- display_aspect_ratio / gcd_u64 (T1863) -----------------------------
     // Appended after the T1812 goldens above (left untouched); the
     // anamorphic case mirrors the golden SAR 4:3 fixture.
