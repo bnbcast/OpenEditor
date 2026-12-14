@@ -3135,6 +3135,65 @@ pub struct NativeEditorApp {
     surface_was_maximized: bool,
 }
 
+/// One floating-window toggle shared by the View and Window menus
+/// (T2440, parity R10). Variants are declared in menu order;
+/// [`window_toggle_defs`] is the single source for the label key,
+/// order, and variant of every item both menus render.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum WindowToggle {
+    Voiceover,
+    Keyframes,
+    Mixer,
+    Captions,
+    Transcript,
+    Markers,
+    Transitions,
+    Effects,
+    Speed,
+    Color,
+    AiChat,
+    Collaboration,
+    Share,
+    RenderCache,
+    Templates,
+    History,
+    Shapes,
+}
+
+/// `(i18n key, toggle)` pairs in the View menu's original order
+/// (T2440): Voiceover first (the View menu grouped it alone between
+/// separators), then the remaining windows. The Collaboration key
+/// is the bare label; its `  Ctrl+J` suffix (T2190) is appended at
+/// render time in `render_window_toggles`.
+const WINDOW_TOGGLE_DEFS: [(&'static str, WindowToggle); 17] = [
+    ("Voiceover", WindowToggle::Voiceover),
+    ("Keyframes", WindowToggle::Keyframes),
+    ("Mixer", WindowToggle::Mixer),
+    ("Captions", WindowToggle::Captions),
+    ("Transcript", WindowToggle::Transcript),
+    ("Markers", WindowToggle::Markers),
+    ("Transitions", WindowToggle::Transitions),
+    ("Effects", WindowToggle::Effects),
+    ("Speed", WindowToggle::Speed),
+    ("Color", WindowToggle::Color),
+    ("AI Chat", WindowToggle::AiChat),
+    ("Collaboration", WindowToggle::Collaboration),
+    ("Share", WindowToggle::Share),
+    ("Render Cache", WindowToggle::RenderCache),
+    ("Templates", WindowToggle::Templates),
+    ("History", WindowToggle::History),
+    ("Shapes", WindowToggle::Shapes),
+];
+
+/// Pure single source for the window-toggle items shared by the
+/// View and Window menus (T2440): both menus render exactly this
+/// list via `render_window_toggles`, so their labels/order/flags
+/// cannot drift apart (the duplication bug T2190 sidestepped by
+/// skipping the Window menu entirely).
+fn window_toggle_defs() -> &'static [(&'static str, WindowToggle)] {
+    &WINDOW_TOGGLE_DEFS
+}
+
 impl NativeEditorApp {
     fn blank(settings: settings::Settings) -> Self {
         let i18n = i18n::I18n::new(&settings.language);
@@ -4179,6 +4238,67 @@ impl NativeEditorApp {
 
     // -- menus ---------------------------------------------------------
 
+    /// Mutable `*_open` flag for one shared window toggle (T2440):
+    /// the exhaustive match is the only place a `WindowToggle`
+    /// variant binds to its app field, so both menus open exactly
+    /// the field the item names.
+    fn window_toggle_flag(&mut self, toggle: WindowToggle) -> &mut bool {
+        match toggle {
+            WindowToggle::Voiceover => &mut self.voiceover_open,
+            WindowToggle::Keyframes => &mut self.keyframes_open,
+            WindowToggle::Mixer => &mut self.mixer_open,
+            WindowToggle::Captions => &mut self.captions_open,
+            WindowToggle::Transcript => &mut self.transcript_open,
+            WindowToggle::Markers => &mut self.markers_open,
+            WindowToggle::Transitions => &mut self.transitions_open,
+            WindowToggle::Effects => &mut self.effects_open,
+            WindowToggle::Speed => &mut self.speed_open,
+            WindowToggle::Color => &mut self.color_open,
+            WindowToggle::AiChat => &mut self.ai_chat_open,
+            WindowToggle::Collaboration => &mut self.collab_open,
+            WindowToggle::Share => &mut self.share_open,
+            WindowToggle::RenderCache => &mut self.render_cache_open,
+            WindowToggle::Templates => &mut self.templates_open,
+            WindowToggle::History => &mut self.history_open,
+            WindowToggle::Shapes => &mut self.shapes_open,
+        }
+    }
+
+    /// Shared window-toggle items for the View and Window menus
+    /// (T2440, parity R10): renders [`window_toggle_defs`] in order,
+    /// applying `flag = true` on click (View semantics, open-only).
+    /// Deliberately NOT toggle semantics: the left rail
+    /// (`selectable_label`s in `editor_ui`) and Ctrl+J
+    /// (`AppShortcut::ToggleCollab`) remain the toggle surfaces —
+    /// e.g. Collaboration's item only opens (`collab_open = true`)
+    /// even though Ctrl+J toggles it (T2190). The separator after
+    /// Voiceover preserves the View menu's existing grouping
+    /// (Voiceover alone between the Zoom separator above and the
+    /// remaining windows); the Window menu keeps the same grouping.
+    /// Items are plain buttons with no tooltips, exactly as the
+    /// View menu rendered them before this factoring.
+    /// No "Reset layout" footer: egui 0.29 stores panel/window
+    /// state per-`Id` inside `ctx.memory` data, so resetting it
+    /// would mean enumerating every panel/window id and clearing
+    /// stored state — not a trivially verified API here, so it is
+    /// skipped rather than guessed (windows keep their close boxes).
+    fn render_window_toggles(&mut self, ui: &mut egui::Ui) {
+        for &(key, toggle) in window_toggle_defs() {
+            let label = if toggle == WindowToggle::Collaboration {
+                // T2190: Ctrl+J toggles (this item only opens).
+                format!("{}  Ctrl+J", self.i18n.t(key, &[]))
+            } else {
+                self.i18n.t(key, &[])
+            };
+            if ui.button(label).clicked() {
+                *self.window_toggle_flag(toggle) = true;
+            }
+            if toggle == WindowToggle::Voiceover {
+                ui.separator();
+            }
+        }
+    }
+
     fn menu_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("menu_bar").show(ctx, |ui| {
             egui::menu::bar(ui, |ui| {
@@ -4375,65 +4495,23 @@ impl NativeEditorApp {
                         self.timeline_view.reset_zoom();
                     }
                     ui.separator();
-                    if ui.button(self.i18n.t("Voiceover", &[])).clicked() {
-                        self.voiceover_open = true;
-                    }
-                    ui.separator();
-                    if ui.button(self.i18n.t("Keyframes", &[])).clicked() {
-                        self.keyframes_open = true;
-                    }
-                    if ui.button(self.i18n.t("Mixer", &[])).clicked() {
-                        self.mixer_open = true;
-                    }
-                    if ui.button(self.i18n.t("Captions", &[])).clicked() {
-                        self.captions_open = true;
-                    }
-                    if ui.button(self.i18n.t("Transcript", &[])).clicked() {
-                        self.transcript_open = true;
-                    }
-                    if ui.button(self.i18n.t("Markers", &[])).clicked() {
-                        self.markers_open = true;
-                    }
-                    if ui.button(self.i18n.t("Transitions", &[])).clicked() {
-                        self.transitions_open = true;
-                    }
-                    if ui.button(self.i18n.t("Effects", &[])).clicked() {
-                        self.effects_open = true;
-                    }
-                    if ui.button(self.i18n.t("Speed", &[])).clicked() {
-                        self.speed_open = true;
-                    }
-                    if ui.button(self.i18n.t("Color", &[])).clicked() {
-                        self.color_open = true;
-                    }
-                    if ui.button(self.i18n.t("AI Chat", &[])).clicked() {
-                        self.ai_chat_open = true;
-                    }
-                    // T2190: Ctrl+J toggles (this item only opens).
-                    if ui
-                        .button(format!(
-                            "{}  Ctrl+J",
-                            self.i18n.t("Collaboration", &[])
-                        ))
-                        .clicked()
-                    {
-                        self.collab_open = true;
-                    }
-                    if ui.button(self.i18n.t("Share", &[])).clicked() {
-                        self.share_open = true;
-                    }
-                    if ui.button(self.i18n.t("Render Cache", &[])).clicked() {
-                        self.render_cache_open = true;
-                    }
-                    if ui.button(self.i18n.t("Templates", &[])).clicked() {
-                        self.templates_open = true;
-                    }
-                    if ui.button(self.i18n.t("History", &[])).clicked() {
-                        self.history_open = true;
-                    }
-                    if ui.button(self.i18n.t("Shapes", &[])).clicked() {
-                        self.shapes_open = true;
-                    }
+                    // T2440: window items are the single-source
+                    // `render_window_toggles` list (same labels,
+                    // order, open-only flags, and Voiceover
+                    // separator as the hand-written items this
+                    // replaces), shared with the Window menu below.
+                    self.render_window_toggles(ui);
+                });
+                // T2440 (parity R10): top-level Window menu, as in
+                // the web app. It renders the same helper as View
+                // (no duplicated item list to drift — the bug T2190
+                // avoided by skipping this menu as duplicative), so
+                // items keep View's open-only semantics; the rail
+                // and Ctrl+J remain the toggle surfaces, and no
+                // "Reset layout" footer is offered (see
+                // `render_window_toggles`).
+                ui.menu_button(self.i18n.t("Window", &[]), |ui| {
+                    self.render_window_toggles(ui);
                 });
                 ui.menu_button(self.i18n.t("Help", &[]), |ui| {
                     if ui.button(self.i18n.t("Keyboard Shortcuts", &[])).clicked() {
@@ -13108,6 +13186,188 @@ impl NativeEditorApp {
         self.status_line = format!("Added {} to timeline at {:.2}s", item.name, start);
     }
 
+    /// Drag-and-drop form of [`Self::add_pool_item`] (T2439, Parity
+    /// R5): add pool item `id` at `start_sec` on `track` — the drop
+    /// position/track from
+    /// `timeline::TimelineOutcome::dropped_pool_item` — instead of
+    /// appending at the timeline end on the kind's track. Mirrors
+    /// `add_pool_item`'s ordering (model media + model clip, mirror
+    /// clip + `clip_media`, selection/inspector/preview/undo/dirty)
+    /// with these drop semantics, decided and documented here:
+    ///
+    /// - The drop track is authoritative for both the mirror clip
+    ///   and the typed model clip (created tracks up to it only
+    ///   after a successful insert, see below) — even when an
+    ///   existing model track's type does not match the item's
+    ///   kind, matching cross-track clip drags where the user
+    ///   chose the row.
+    /// - **No ripple, overlap rejects.** The mirror insert is
+    ///   `timeline_ops::insert_clip_at(.., ripple = false)`: a
+    ///   positive-length overlap with a clip already on `track`
+    ///   (touching an edge is fine) rejects the drop untouched
+    ///   apart from `status_line`. Nothing else moves.
+    /// - A locked target track ([`timeline::TimelineState::can_edit_track`],
+    ///   the same gate the timeline widget paints blocked) and a
+    ///   non-finite `start_sec` likewise reject with a status.
+    /// - Non-ripple `insert_clip_at` pushes at the end of
+    ///   `timeline_clips`, so existing clip indices (move/trim
+    ///   reports, undo records) stay valid and the pushed
+    ///   `clip_media` entry stays index-aligned.
+    ///
+    /// Returns `true` when the clip was added.
+    fn add_pool_item_at(&mut self, id: media_pool::MediaId, start_sec: f32, track: usize) -> bool {
+        let Some(item) = self.media_pool.get(id).cloned() else {
+            self.status_line =
+                "Cannot drop media on timeline: item is no longer in the pool".to_string();
+            return false;
+        };
+        let duration_f64 = item
+            .duration_sec
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .unwrap_or(5.0);
+        let kind = match item.kind {
+            media_pool::MediaKind::Audio => inspector::ClipKind::Audio,
+            media_pool::MediaKind::Image => inspector::ClipKind::Image,
+            media_pool::MediaKind::Video | media_pool::MediaKind::Unknown => {
+                inspector::ClipKind::Video
+            }
+        };
+        if !start_sec.is_finite() {
+            self.status_line = format!(
+                "Cannot drop \"{}\" on {}: invalid drop position",
+                item.name,
+                timeline::default_track_name(track)
+            );
+            return false;
+        }
+        if !self.timeline.can_edit_track(track) {
+            self.status_line = format!(
+                "Cannot drop \"{}\" on {}: track is locked",
+                item.name,
+                timeline::default_track_name(track)
+            );
+            return false;
+        }
+        let duration = duration_f64 as f32;
+        let model_media_id = format!("{id}");
+        // Compute the model clip id before inserting (mirrors
+        // `add_pool_item`'s `len + 1` counter); pure read, so a
+        // rejected insert below still mutates nothing.
+        let mut clip_counter = self.timeline_clips.len() + 1;
+        let model_clip_id = loop {
+            let candidate = format!("clip-{model_media_id}-{clip_counter}");
+            let taken = self.project_file.as_ref().is_some_and(|f| {
+                f.project
+                    .timeline
+                    .tracks
+                    .iter()
+                    .flat_map(|t| t.clips.iter())
+                    .any(|c| c.id == candidate)
+            });
+            if !taken {
+                break candidate;
+            }
+            clip_counter += 1;
+        };
+        let candidate = timeline::TimelineClip::new(
+            track,
+            start_sec,
+            duration,
+            item.name.clone(),
+            color_for_kind(kind),
+        );
+        if !crate::timeline_ops::insert_clip_at(&mut self.timeline_clips, candidate, start_sec, false)
+        {
+            self.status_line = format!(
+                "Cannot drop \"{}\" at {:.2}s on {}: overlaps an existing clip",
+                item.name,
+                start_sec,
+                timeline::default_track_name(track)
+            );
+            return false;
+        }
+        let idx = self.timeline_clips.len() - 1;
+        let placed_start = self.timeline_clips[idx].start_sec;
+        if let Some(f) = &mut self.project_file {
+            // Materialise the typed model only now that the insert
+            // succeeded, so a rejected drop cannot leave stray
+            // empty tracks behind: extend with filler Video tracks
+            // up to the drop track, the drop track itself typed by
+            // the item's kind (the `ensure_model_track` pattern).
+            while f.project.timeline.tracks.len() <= track {
+                let i = f.project.timeline.tracks.len();
+                let (track_type, track_name) = if i == track {
+                    (track_type_for_kind(kind), format!("{} {}", kind.label(), i))
+                } else {
+                    (model::TrackType::Video, format!("Video {i}"))
+                };
+                f.project
+                    .timeline
+                    .tracks
+                    .push(empty_track(format!("track-{}", i + 1), track_type, track_name));
+            }
+            if !f
+                .project
+                .media_library
+                .items
+                .iter()
+                .any(|m| m.id == model_media_id)
+            {
+                let dims = (
+                    f.project.settings.width.max(0) as u32,
+                    f.project.settings.height.max(0) as u32,
+                );
+                let dims = if dims.0 > 0 && dims.1 > 0 {
+                    dims
+                } else {
+                    (1920, 1080)
+                };
+                f.project
+                    .media_library
+                    .items
+                    .push(model_media_item_with_channel_preset(
+                        &item,
+                        model_media_id.clone(),
+                        dims,
+                        self.settings.default_audio_channels.as_deref(),
+                    ));
+            }
+            let track_id = f.project.timeline.tracks[track].id.clone();
+            f.project.timeline.tracks[track].clips.push(model_clip_for_pool(
+                model_clip_id.clone(),
+                model_media_id.clone(),
+                track_id,
+                item.name.clone(),
+                placed_start as f64,
+                duration_f64,
+            ));
+        }
+        self.clip_media.push(ClipMediaRef {
+            model_clip_id: Some(model_clip_id),
+            model_media_id: Some(model_media_id),
+            path: Some(item.path.clone()),
+            kind,
+            text_id: None,
+        });
+        let end = self.timeline_clips[idx].end_sec() as f64;
+        if end > self.transport.duration_sec {
+            self.transport.set_duration(end);
+        }
+        self.selected_clip = Some(idx);
+        self.inspector_synced_to = None;
+        self.reconcile_inspector();
+        self.load_preview_for_selection(idx);
+        self.sync_undo_clips_from_timeline();
+        self.mark_dirty();
+        self.status_line = format!(
+            "Added {} to timeline at {:.2}s on {}",
+            item.name,
+            placed_start,
+            timeline::default_track_name(track)
+        );
+        true
+    }
+
     fn add_text_clip(&mut self) {
         // T1261 T2: ensure a Text track, materialise in the typed
         // model immediately (mirrors `add_pool_item` ordering), and
@@ -13926,6 +14186,29 @@ impl NativeEditorApp {
                             timeline::TimelineTool::Blade,
                         );
                     }
+                    // T2438: Snap/Linked toggles (web parity) beside
+                    // the T2288 tools, binding the existing fields
+                    // (both default on): `snap_enabled` gates
+                    // `snap_threshold_sec` in clip drags (plain `N`
+                    // flips the same field), and `linked_selection`
+                    // expands selection to the selected clip's
+                    // `group_id` group via `linked_indices`.
+                    if ui
+                        .selectable_label(self.timeline.snap_enabled, "Snap")
+                        .on_hover_text("Snap clips to playhead/edits (N)")
+                        .clicked()
+                    {
+                        self.timeline.snap_enabled = !self.timeline.snap_enabled;
+                    }
+                    if ui
+                        .selectable_label(self.timeline.linked_selection, "Linked")
+                        .on_hover_text(
+                            "Linked selection — selecting a clip also selects its group",
+                        )
+                        .clicked()
+                    {
+                        self.timeline.linked_selection = !self.timeline.linked_selection;
+                    }
                     // T2278: add-track entry point (web parity: the
                     // timeline toolbar's "+ Track" / "Add track"
                     // menu). Gated on a typed project — unlike
@@ -14032,6 +14315,17 @@ impl NativeEditorApp {
             if let Some(idx) = self.selected_clip {
                 self.load_preview_for_selection(idx);
             }
+        }
+        // T2439 (R5): a pool item dropped on the timeline canvas is
+        // applied here, after the selection sync above (so it wins
+        // the selection, as `add_pool_item` does) and before the
+        // delete/move handling below — the non-ripple insert pushes
+        // at the end of `timeline_clips`, so those index-based
+        // reports (and `starts_before`) stay valid this frame.
+        // Overlap/lock/unknown rejections set an honest status in
+        // `add_pool_item_at` and add nothing.
+        if let Some(dropped) = outcome.dropped_pool_item {
+            self.add_pool_item_at(dropped.media_id, dropped.start_sec, dropped.track);
         }
         // The slice timeline widget reports Delete but leaves removal
         // to the caller: drop the clip from both index-aligned vecs and
@@ -15526,6 +15820,89 @@ pub fn run_native_with_app(app: NativeEditorApp) -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_toggle_defs_table() {
+        // T2440: `window_toggle_defs` is the single source both the
+        // View and Window menus render, so pin its exact length,
+        // labels (i18n keys; Collaboration's render-time `Ctrl+J`
+        // suffix aside), variants, and order — the items the View
+        // menu hand-wrote before this factoring. No menu_bar UI
+        // harness exists (T2289), so the shared list is the
+        // testable surface.
+        let expected: [(&str, WindowToggle); 17] = [
+            ("Voiceover", WindowToggle::Voiceover),
+            ("Keyframes", WindowToggle::Keyframes),
+            ("Mixer", WindowToggle::Mixer),
+            ("Captions", WindowToggle::Captions),
+            ("Transcript", WindowToggle::Transcript),
+            ("Markers", WindowToggle::Markers),
+            ("Transitions", WindowToggle::Transitions),
+            ("Effects", WindowToggle::Effects),
+            ("Speed", WindowToggle::Speed),
+            ("Color", WindowToggle::Color),
+            ("AI Chat", WindowToggle::AiChat),
+            ("Collaboration", WindowToggle::Collaboration),
+            ("Share", WindowToggle::Share),
+            ("Render Cache", WindowToggle::RenderCache),
+            ("Templates", WindowToggle::Templates),
+            ("History", WindowToggle::History),
+            ("Shapes", WindowToggle::Shapes),
+        ];
+        assert_eq!(window_toggle_defs(), &expected[..]);
+        // No duplicated label or variant (a duplicate would render
+        // the same window twice in both menus).
+        for (i, &(label, toggle)) in window_toggle_defs().iter().enumerate() {
+            for &(prev_label, prev_toggle) in &window_toggle_defs()[..i] {
+                assert_ne!(label, prev_label, "duplicate label at {i}");
+                assert_ne!(toggle, prev_toggle, "duplicate toggle at {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn window_toggle_flag_opens_only_its_window() {
+        // T2440: the render click path is `*flag = true`
+        // (open-only, View semantics). Each variant must bind its
+        // own field: opening one leaves every other flag false,
+        // re-opening is idempotent, and the field it sets is the
+        // named one (pinned per-field so a swapped match arm in
+        // `window_toggle_flag` fails despite distinctness holding).
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        for &(_, toggle) in window_toggle_defs() {
+            for &(_, other) in window_toggle_defs() {
+                *app.window_toggle_flag(other) = false;
+            }
+            *app.window_toggle_flag(toggle) = true;
+            *app.window_toggle_flag(toggle) = true;
+            for &(_, other) in window_toggle_defs() {
+                assert_eq!(
+                    *app.window_toggle_flag(other),
+                    other == toggle,
+                    "opening {toggle:?} must not affect {other:?}"
+                );
+            }
+            match toggle {
+                WindowToggle::Voiceover => assert!(app.voiceover_open),
+                WindowToggle::Keyframes => assert!(app.keyframes_open),
+                WindowToggle::Mixer => assert!(app.mixer_open),
+                WindowToggle::Captions => assert!(app.captions_open),
+                WindowToggle::Transcript => assert!(app.transcript_open),
+                WindowToggle::Markers => assert!(app.markers_open),
+                WindowToggle::Transitions => assert!(app.transitions_open),
+                WindowToggle::Effects => assert!(app.effects_open),
+                WindowToggle::Speed => assert!(app.speed_open),
+                WindowToggle::Color => assert!(app.color_open),
+                WindowToggle::AiChat => assert!(app.ai_chat_open),
+                WindowToggle::Collaboration => assert!(app.collab_open),
+                WindowToggle::Share => assert!(app.share_open),
+                WindowToggle::RenderCache => assert!(app.render_cache_open),
+                WindowToggle::Templates => assert!(app.templates_open),
+                WindowToggle::History => assert!(app.history_open),
+                WindowToggle::Shapes => assert!(app.shapes_open),
+            }
+        }
+    }
 
     #[test]
     fn surface_error_recreates_table() {
@@ -17713,6 +18090,90 @@ mod tests {
             ),
             vec![(1920, 1080), (1920, 1080)]
         );
+    }
+
+    #[test]
+    fn pool_drop_adds_clip_at_drop_sec_and_track() {
+        // T2439 (R5), mirror-only (`blank()` has no typed project):
+        // the drop sec/track land verbatim, the unprobed duration
+        // falls back to 5s, and mirror/`clip_media` stay aligned.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let id = app.media_pool.add_path("drop-test.mp4");
+        assert!(app.add_pool_item_at(id, 2.0, 1));
+        assert_eq!(app.timeline_clips.len(), 1);
+        assert_eq!(app.clip_media.len(), 1);
+        let clip = &app.timeline_clips[0];
+        assert_eq!(clip.track, 1);
+        assert_eq!(clip.start_sec, 2.0);
+        assert_eq!(clip.duration_sec, 5.0);
+        assert_eq!(app.selected_clip, Some(0));
+        assert!(app.status_line.contains("at 2.00s"), "status: {}", app.status_line);
+        // Touching the end edge ([2,7) then starting at 7) is no overlap.
+        assert!(app.add_pool_item_at(id, 7.0, 1));
+        assert_eq!(app.timeline_clips.len(), 2);
+        assert_eq!(app.clip_media.len(), 2);
+    }
+
+    #[test]
+    fn pool_drop_rejects_overlap_locked_invalid_and_unknown() {
+        // T2439 (R5): every rejection leaves the timeline untouched
+        // and says why in the status line (no ripple, no silent drop).
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let id = app.media_pool.add_path("drop-test.mp4");
+        assert!(app.add_pool_item_at(id, 2.0, 1));
+        // Overlap on the same track ([2,7) vs [3,8)).
+        assert!(!app.add_pool_item_at(id, 3.0, 1));
+        assert_eq!(app.timeline_clips.len(), 1);
+        assert!(app.status_line.contains("overlaps"), "status: {}", app.status_line);
+        // Same interval on a free track is fine.
+        assert!(app.add_pool_item_at(id, 3.0, 0));
+        assert_eq!(app.timeline_clips.len(), 2);
+        // Locked track.
+        assert!(app.timeline.toggle_track_locked(2));
+        assert!(!app.add_pool_item_at(id, 0.0, 2));
+        assert_eq!(app.timeline_clips.len(), 2);
+        assert!(app.status_line.contains("locked"), "status: {}", app.status_line);
+        // Non-finite position and unknown item.
+        assert!(!app.add_pool_item_at(id, f32::NAN, 0));
+        assert!(!app.add_pool_item_at(media_pool::MediaId(0xdead_beef), 0.0, 0));
+        assert!(app.status_line.contains("no longer in the pool"), "status: {}", app.status_line);
+        assert_eq!(app.timeline_clips.len(), 2);
+        assert_eq!(app.clip_media.len(), 2);
+    }
+
+    #[test]
+    fn pool_drop_materialises_model_clip_on_drop_track() {
+        // T2439 (R5) with a typed project: the model clip lands in
+        // the drop track (creating tracks up to it on first drop),
+        // and a rejected overlapping drop adds no model clip.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state = welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        app.project_file = Some(minimal_project_file(&state));
+        let tracks_before = app
+            .project_file
+            .as_ref()
+            .expect("typed project")
+            .project
+            .timeline
+            .tracks
+            .len();
+        let id = app.media_pool.add_path("drop-test.mp4");
+        assert!(app.add_pool_item_at(id, 4.0, 1));
+        let file = app.project_file.as_ref().expect("typed project");
+        let clips_on_track = &file.project.timeline.tracks[1].clips;
+        assert_eq!(clips_on_track.len(), 1);
+        assert_eq!(clips_on_track[0].start_time, 4.0);
+        assert_eq!(clips_on_track[0].duration, 5.0);
+        assert!(!file.project.media_library.items.is_empty());
+        // Beyond the existing tracks: filler + kind-typed tracks appear.
+        assert!(app.add_pool_item_at(id, 0.0, tracks_before + 1));
+        let file = app.project_file.as_ref().expect("typed project");
+        assert_eq!(file.project.timeline.tracks.len(), tracks_before + 2);
+        assert_eq!(file.project.timeline.tracks[tracks_before + 1].clips.len(), 1);
+        // Overlapping re-drop on track 1 adds nothing anywhere.
+        assert!(!app.add_pool_item_at(id, 5.0, 1));
+        let file = app.project_file.as_ref().expect("typed project");
+        assert_eq!(file.project.timeline.tracks[1].clips.len(), 1);
     }
 
     #[test]

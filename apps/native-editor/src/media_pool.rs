@@ -338,6 +338,43 @@ pub fn media_id_for_path(path: &Path) -> MediaId {
     MediaId(hash)
 }
 
+/// Drag-and-drop payload for dragging a pool item onto the timeline
+/// canvas (T2439, Parity R5): set on the row/cell response via egui
+/// 0.29's `Response::dnd_set_drag_payload` when that widget's drag
+/// starts, and read by the timeline widget via
+/// `egui::DragAndDrop::payload` / `take_payload` to paint the drop
+/// ghost and report `timeline::TimelineOutcome::dropped_pool_item`.
+/// `duration_sec` is only the ghost width hint (the probed duration,
+/// or [`DEFAULT_MEDIA_CLIP_DURATION_SEC`] when unknown); the app
+/// re-derives the real duration from the pool item on drop, exactly
+/// as `add_pool_item` does. `MediaId` is `Copy` and the payload is
+/// `Send + Sync + 'static`, satisfying egui's
+/// `Payload: Any + Send + Sync` bound.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PoolDragPayload {
+    /// Pooled item being dragged.
+    pub media_id: MediaId,
+    /// Ghost-width hint in seconds (sanitized by the consumer).
+    pub duration_sec: f32,
+}
+
+impl PoolDragPayload {
+    /// Payload for dragging `item`: its probed duration when finite
+    /// and positive (and representable as `f32`), else
+    /// [`DEFAULT_MEDIA_CLIP_DURATION_SEC`]. Pure.
+    pub fn for_item(item: &MediaItem) -> Self {
+        let duration_sec = item
+            .duration_sec
+            .filter(|d| d.is_finite() && *d > 0.0 && *d <= f64::from(f32::MAX))
+            .map(|d| d as f32)
+            .unwrap_or(DEFAULT_MEDIA_CLIP_DURATION_SEC as f32);
+        Self {
+            media_id: item.id,
+            duration_sec,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Async work generation (generation-cancel for probe/thumbnail work)
 // ---------------------------------------------------------------------------
@@ -4736,8 +4773,10 @@ impl MediaPool {
     /// are distinguishable from a missing cell. The allocated
     /// response carries the item's name/path hover text
     /// (`media_item_hover_text`, audit finding 9 partial) and is
-    /// returned: it senses clicks (`Sense::click`, T2290 -- egui's
-    /// `Response::context_menu` requires a click-sensing widget) so
+    /// returned: it senses clicks and drags (`Sense::click_and_drag`,
+    /// T2290 -- egui's `Response::context_menu` requires a
+    /// click-sensing widget; T2439 adds drags for the
+    /// pool->timeline drag payload) so
     /// the grid cell attaches its per-item context menu to this
     /// largest cell target (see [`Self::render_item_context_menu`];
     /// painting/hover behavior is unchanged). Purely
@@ -4751,7 +4790,7 @@ impl MediaPool {
     ) -> egui::Response {
         let size = egui::vec2(cell, cell * 9.0 / 16.0);
         let (rect, response) =
-            ui.allocate_exact_size(size, egui::Sense::click());
+            ui.allocate_exact_size(size, egui::Sense::click_and_drag());
         // `on_hover_text` consumes and returns the response (egui
         // 0.29), so rebind it before returning it below (T2290).
         let response = response.on_hover_text(media_item_hover_text(item));
@@ -5200,6 +5239,12 @@ impl MediaPool {
                                 // like `add_clicked`) carries this
                                 // row's context menu; the label senses
                                 // clicks for it (egui requires that).
+                                // T2439 (R5): it also senses drags
+                                // (`click_and_drag` still reports
+                                // secondary clicks, as the timeline
+                                // clip widgets rely on) so
+                                // `dnd_set_drag_payload` below can
+                                // start a pool->timeline drag.
                                 let mut name_response: Option<egui::Response> = None;
                                 // T2231 (audit finding 2): two lines
                                 // per row instead of one non-wrapping
@@ -5218,7 +5263,7 @@ impl MediaPool {
                                         name_response = Some(
                                             ui.add(
                                                 egui::Label::new(&item.name)
-                                                    .sense(egui::Sense::click()),
+                                                    .sense(egui::Sense::click_and_drag()),
                                             )
                                             .on_hover_text(media_item_hover_text(item)),
                                         );
@@ -5294,6 +5339,13 @@ impl MediaPool {
                                 // the button used, remove/reveal land
                                 // in the pendings returned below.
                                 if let Some(name_response) = &name_response {
+                                    // T2439 (R5): arm the drag payload
+                                    // (egui 0.29 `dnd_set_drag_payload`
+                                    // stores it only on the
+                                    // `drag_started` frame; it then
+                                    // persists until release/Esc).
+                                    name_response
+                                        .dnd_set_drag_payload(PoolDragPayload::for_item(item));
                                     Self::render_item_context_menu(
                                         name_response,
                                         *item,
@@ -5381,6 +5433,11 @@ impl MediaPool {
                                             });
                                             if let Some(thumb_response) = &thumb_response
                                             {
+                                                // T2439 (R5): same drag
+                                                // payload as list rows.
+                                                thumb_response.dnd_set_drag_payload(
+                                                    PoolDragPayload::for_item(item),
+                                                );
                                                 Self::render_item_context_menu(
                                                     thumb_response,
                                                     *item,
@@ -6257,6 +6314,29 @@ mod tests {
             media_id_for_path(Path::new("/media/clip.mp4/")),
             a
         );
+    }
+
+    #[test]
+    fn pool_drag_payload_uses_probed_duration_or_fallback() {
+        // T2439 (R5): the drag payload carries the item identity plus
+        // a sanitized ghost-width duration (probed, else the 5s
+        // fallback `add_pool_item` would use). The egui payload
+        // round-trip itself needs a live pointer drag and is not
+        // exercised headlessly; this pins the pure constructor.
+        let mut item = MediaItem::new("/media/clip.mp4");
+        let unknown = PoolDragPayload::for_item(&item);
+        assert_eq!(unknown.media_id, item.id);
+        assert_eq!(unknown.duration_sec, DEFAULT_MEDIA_CLIP_DURATION_SEC as f32);
+        item.duration_sec = Some(12.5);
+        assert_eq!(PoolDragPayload::for_item(&item).duration_sec, 12.5);
+        for bad in [Some(0.0), Some(-3.0), Some(f64::NAN), Some(f64::INFINITY), Some(f64::MAX)] {
+            item.duration_sec = bad;
+            assert_eq!(
+                PoolDragPayload::for_item(&item).duration_sec,
+                DEFAULT_MEDIA_CLIP_DURATION_SEC as f32,
+                "bad duration {bad:?} must fall back"
+            );
+        }
     }
 
     #[test]

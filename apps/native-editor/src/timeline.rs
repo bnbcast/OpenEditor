@@ -1874,6 +1874,26 @@ pub struct BladeSplitRequest {
     pub at_sec: f32,
 }
 
+/// A media-pool item dropped onto the timeline canvas this frame
+/// (T2439, Parity R5): the dragged [`crate::media_pool::MediaId`]
+/// released at `start_sec` on `track` (both from
+/// [`pool_drop_target`]). Reported only — no widget variant applies
+/// it (the widget cannot build the model/`clip_media` entries a new
+/// clip needs); the caller (app.rs `add_pool_item_at`) inserts the
+/// clip at that position, or rejects it with an honest status when
+/// the interval overlaps a clip already on the track or the track
+/// is locked. [`crate::media_pool::PoolDragPayload`] is the egui
+/// drag payload this is decoded from on the release frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PoolItemDrop {
+    /// Pooled item that was dropped.
+    pub media_id: crate::media_pool::MediaId,
+    /// Drop position in seconds (the clip start).
+    pub start_sec: f32,
+    /// Drop track row.
+    pub track: usize,
+}
+
 /// What happened during one [`timeline_ui`] frame.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct TimelineOutcome {
@@ -1969,6 +1989,16 @@ pub struct TimelineOutcome {
     /// into the project/mixer model (or just describe it). `None` when
     /// no header button was pressed this frame.
     pub header_toggled: Option<TrackHeaderPress>,
+    /// A media-pool drag (`crate::media_pool::PoolDragPayload`, set by
+    /// the pool row/cell drag source) was released over a valid
+    /// canvas drop target this frame (T2439, R5 — see
+    /// [`PoolItemDrop`]). Reported on *every* valid-target release,
+    /// including intervals that overlap an existing clip or land on
+    /// a locked track (the ghost paints blocked either way): the
+    /// caller owns the insert-or-reject decision and its status
+    /// text, so this widget never silently swallows a drop.
+    /// `None` in the default outcome and on every non-release frame.
+    pub dropped_pool_item: Option<PoolItemDrop>,
 }
 
 // ---------------------------------------------------------------------------
@@ -3186,6 +3216,88 @@ pub fn drag_preview_track(
     track_at_y_in_layout(pointer_y, canvas_min_y, track_count)
         .unwrap_or(current_track)
         .min(track_count - 1)
+}
+
+/// Canvas drop target for a media-pool drag (T2439, Parity R5):
+/// the `(start_sec, track)` a pool item released at pointer
+/// (`pointer_x`, `pointer_y`) would occupy, or `None` when the
+/// pointer is not over a droppable track row.
+///
+/// Pure composition of the widget's existing conversions:
+/// horizontal via [`sec_at_x`] (needs `origin_x`, the content-space
+/// x of time zero, and a valid `px_per_sec`), vertical via
+/// [`track_at_y_in_layout`] (needs `canvas_min_y`, the painted row
+/// count `rows` — the widget's `effective_track_rows` value — and
+/// inherits its boundaries exactly: row top inclusive, row bottom
+/// exclusive into the following [`TRACK_GAP`], gap pixels resolving
+/// to the next row except after the last row).
+///
+/// `None` regions (no ghost, no drop): pointer left of
+/// `min_valid_x` or right of `max_valid_x` — the widget passes the
+/// timeline-area rect's edges (right of the frozen track-header
+/// gutter .. the canvas right edge), so a release over the gutter
+/// or outside the canvas never drops — `pointer_y` above row 0
+/// (overview/ruler) or at/below the last row's bottom,
+/// `rows == 0`, any non-finite coordinate argument, or an invalid
+/// `px_per_sec` (see `px_per_sec_is_valid`). Unlike
+/// [`drag_preview_track`] there is deliberately no hold-current
+/// fallback: outside the rows is simply not a drop target.
+pub fn pool_drop_target(
+    pointer_x: f32,
+    pointer_y: f32,
+    origin_x: f32,
+    min_valid_x: f32,
+    max_valid_x: f32,
+    canvas_min_y: f32,
+    rows: usize,
+    px_per_sec: f32,
+) -> Option<(f32, usize)> {
+    if !px_per_sec_is_valid(px_per_sec)
+        || !pointer_x.is_finite()
+        || !pointer_y.is_finite()
+        || !origin_x.is_finite()
+        || !min_valid_x.is_finite()
+        || !max_valid_x.is_finite()
+        || !canvas_min_y.is_finite()
+        || pointer_x < min_valid_x.max(origin_x)
+        || pointer_x > max_valid_x
+    {
+        return None;
+    }
+    let track = track_at_y_in_layout(pointer_y, canvas_min_y, rows)?;
+    Some((sec_at_x(pointer_x, origin_x, px_per_sec), track))
+}
+
+/// Whether `[start_sec, start_sec + duration_sec)` on `track` would
+/// collide with an existing clip (T2439, R5): the non-ripple
+/// insert test of `timeline_ops::insert_clip_at`, mirrored on this
+/// module's slice exactly as [`move_clip_to_track`] mirrors it for
+/// cross-track drops — sanitized spans in `f64`, positive-length
+/// overlap only (touching an edge is not an overlap), other tracks
+/// ignored, a duration sanitizing to `0.0` never overlaps. The
+/// widget uses it to paint the pool-drop ghost blocked; the app's
+/// `add_pool_item_at` re-checks authoritatively via
+/// `insert_clip_at(.., ripple = false)` before inserting.
+pub fn pool_drop_overlaps(
+    clips: &[TimelineClip],
+    start_sec: f32,
+    duration_sec: f32,
+    track: usize,
+) -> bool {
+    let duration_sec = sanitize_non_negative(duration_sec);
+    if duration_sec <= 0.0 || !start_sec.is_finite() {
+        return false;
+    }
+    let at_sec = sanitize_non_negative(start_sec) as f64;
+    let end_sec = at_sec + duration_sec as f64;
+    clips.iter().any(|clip| {
+        if clip.track != track {
+            return false;
+        }
+        let other_start_sec = sanitize_non_negative(clip.start_sec) as f64;
+        let other_end_sec = other_start_sec + sanitize_non_negative(clip.duration_sec) as f64;
+        other_start_sec.max(at_sec) < other_end_sec.min(end_sec)
+    })
 }
 
 /// Move the clip at `clip_index` to `target_track` at `at_time_sec`,
@@ -7122,6 +7234,69 @@ pub fn timeline_ui_readonly(
             }
         }
 
+        // ---- interaction: media-pool drag-and-drop (T2439, R5) ----
+        // The pool panel runs before this bottom panel in the app's
+        // `editor_ui`, and egui 0.29's payload
+        // (`DragAndDrop::set_payload`, armed by the pool row
+        // `dnd_set_drag_payload` on its `drag_started` frame)
+        // persists in temp data until the pointer is released (or
+        // Esc, which egui's end-of-pass clears without re-arming —
+        // the source only sets it on the one `drag_started` frame,
+        // so Esc cancels the drop). Reading it here therefore sees
+        // the payload from the drag-start frame on, and on the
+        // release frame — before egui's end-pass clears it — this
+        // is the one place that can `take_payload` and report
+        // `outcome.dropped_pool_item`. The target comes from the
+        // same pointer conversions as clip drags (`pointer_sec` /
+        // `drag_preview_track`'s row math, factored as
+        // [`pool_drop_target`]); the ghost (painted below, after
+        // the clips) is `blocked` when the interval overlaps a clip
+        // on that track ([`pool_drop_overlaps`]) or the track is
+        // locked ([`can_edit_track`], the same gate clip drags
+        // use) — a blocked release is still reported so the caller
+        // can reject it with an honest status instead of silence.
+        let mut pool_drop_preview: Option<(f32, f32, usize, bool)> = None;
+        if let Some(payload) =
+            egui::DragAndDrop::payload::<crate::media_pool::PoolDragPayload>(ui.ctx())
+        {
+            if let Some(pos) = ui.input(|input| input.pointer.interact_pos()) {
+                if let Some((sec, track)) = pool_drop_target(
+                    pos.x,
+                    pos.y,
+                    origin_x,
+                    timeline_area_rect.min.x,
+                    timeline_area_rect.max.x,
+                    canvas.min.y,
+                    rows,
+                    px_per_sec,
+                ) {
+                    let duration_sec = {
+                        let hinted = sanitize_non_negative(payload.duration_sec);
+                        if hinted > 0.0 {
+                            hinted
+                        } else {
+                            crate::media_pool::DEFAULT_MEDIA_CLIP_DURATION_SEC as f32
+                        }
+                    };
+                    let blocked = !can_edit_track(state, track)
+                        || pool_drop_overlaps(clips, sec, duration_sec, track);
+                    pool_drop_preview = Some((sec, duration_sec, track, blocked));
+                    if ui.input(|input| input.pointer.any_released()) {
+                        if let Some(released) = egui::DragAndDrop::take_payload::<
+                            crate::media_pool::PoolDragPayload,
+                        >(ui.ctx())
+                        {
+                            outcome.dropped_pool_item = Some(PoolItemDrop {
+                                media_id: released.media_id,
+                                start_sec: sec,
+                                track,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
         // ---- interaction: editing keys (delete / ripple-delete /
         // duplicate / split) + keyboard nudge (T900/T1044) +
         // selection cycling (T1044/T1067) + snap toggle (T1044) ----
@@ -7721,6 +7896,40 @@ pub fn timeline_ui_readonly(
                             text_color_for(fill),
                         );
                     }
+                }
+            }
+
+            // Media-pool drop ghost (T2439, R5): translucent rect at
+            // the [`pool_drop_target`] the pointer is currently over
+            // (computed in the interaction pass above), sized by the
+            // payload duration hint via the same `clip_pixel_rect`
+            // math as real clips — green when the drop would land,
+            // red when it is blocked (overlap on the track or a
+            // locked track; a blocked release is still reported for
+            // the caller to reject with a status). Painted after
+            // the clips so it reads over them, before the transition
+            // spans/overview/playhead below. Empty outside a valid
+            // target, so non-drag frames paint exactly as before.
+            if let Some((start_sec, duration_sec, track, blocked)) = pool_drop_preview {
+                let rect = clip_pixel_rect(start_sec, duration_sec, track).intersect(canvas);
+                if rect.width() > 0.0 && rect.height() > 0.0 {
+                    let (fill, stroke_color) = if blocked {
+                        (
+                            Color32::from_rgba_unmultiplied(220, 70, 60, 70),
+                            Color32::from_rgb(220, 70, 60),
+                        )
+                    } else {
+                        (
+                            Color32::from_rgba_unmultiplied(70, 200, 120, 70),
+                            Color32::from_rgb(70, 200, 120),
+                        )
+                    };
+                    painter.rect_filled(rect, Rounding::same(3.0), fill);
+                    painter.rect_stroke(
+                        rect,
+                        Rounding::same(3.0),
+                        Stroke::new(1.5_f32, stroke_color),
+                    );
                 }
             }
 
@@ -14394,6 +14603,74 @@ mod tests {
         assert_eq!(drag_preview_track(160.0, 100.0, 0, 2), 2);
         assert_eq!(drag_preview_track(0.0, 0.0, 0, 7), 7);
         assert_eq!(drag_preview_track(f32::NAN, f32::NAN, 0, 3), 3);
+    }
+
+    #[test]
+    fn pool_drop_target_resolves_sec_and_track_rows() {
+        // T2439 (R5): canvas_min_y 100 => row 0 is [160, 196), rows
+        // pitch 40 with a 4px gap resolving to the next row; origin
+        // 300 at 10px/s, valid x in [300, 1000].
+        let target = |x: f32, y: f32| pool_drop_target(x, y, 300.0, 300.0, 1000.0, 100.0, 3, 10.0);
+        for (x, y, want_sec, want_track) in [
+            (300.0, 160.0, 0.0, 0),   // time zero, row 0 top (inclusive)
+            (350.0, 170.0, 5.0, 0),   // row 0 interior
+            (350.0, 195.9, 5.0, 0),   // row 0 just above its bottom
+            (350.0, 196.0, 5.0, 1),   // row 0 bottom / first gap px -> row 1
+            (350.0, 200.0, 5.0, 1),   // row 1 top (inclusive)
+            (400.0, 239.9, 10.0, 2),  // gap below row 1 -> row 2
+            (400.0, 240.0, 10.0, 2),  // row 2 top
+            (400.0, 275.9, 10.0, 2),  // row 2 just above its bottom
+            (1000.0, 160.0, 70.0, 0), // right valid edge is inclusive
+        ] {
+            let (sec, track) = target(x, y).unwrap_or_else(|| panic!("({x},{y}) must drop"));
+            approx(sec, want_sec);
+            assert_eq!(track, want_track, "({x},{y})");
+        }
+    }
+
+    #[test]
+    fn pool_drop_target_rejects_outside_rows_and_canvas() {
+        let target = |x: f32, y: f32, min_x: f32, rows: usize, px: f32| {
+            pool_drop_target(x, y, 300.0, min_x, 1000.0, 100.0, rows, px)
+        };
+        // Left of time zero / left of the valid (frozen-gutter) edge.
+        assert_eq!(target(299.9, 170.0, 300.0, 3, 10.0), None);
+        assert_eq!(target(350.0, 170.0, 400.0, 3, 10.0), None);
+        // Right of the canvas.
+        assert_eq!(target(1000.1, 170.0, 300.0, 3, 10.0), None);
+        // Above row 0 (overview/ruler) and at/below the last row bottom.
+        assert_eq!(target(350.0, 159.9, 300.0, 3, 10.0), None);
+        assert_eq!(target(350.0, 100.0, 300.0, 3, 10.0), None);
+        assert_eq!(target(350.0, 276.0, 300.0, 3, 10.0), None);
+        assert_eq!(target(350.0, 10_000.0, 300.0, 3, 10.0), None);
+        // No rows, non-finite pointer, invalid zoom.
+        assert_eq!(target(350.0, 170.0, 300.0, 0, 10.0), None);
+        assert_eq!(target(f32::NAN, 170.0, 300.0, 3, 10.0), None);
+        assert_eq!(target(350.0, f32::NAN, 300.0, 3, 10.0), None);
+        assert_eq!(target(350.0, 170.0, 300.0, 3, 0.0), None);
+        assert_eq!(target(350.0, 170.0, 300.0, 3, f32::NAN), None);
+    }
+
+    #[test]
+    fn pool_drop_overlaps_mirrors_non_ripple_insert() {
+        // Existing clip occupies [2, 6) on track 1.
+        let clips = vec![clip(1, 2.0, 4.0), clip(0, 0.0, 10.0)];
+        assert!(pool_drop_overlaps(&clips, 5.0, 2.0, 1)); // [5,7) overlaps
+        assert!(pool_drop_overlaps(&clips, 1.0, 2.0, 1)); // [1,3) overlaps
+        assert!(pool_drop_overlaps(&clips, 3.0, 1.0, 1)); // inside
+        assert!(!pool_drop_overlaps(&clips, 0.0, 2.0, 1)); // touches start edge
+        assert!(!pool_drop_overlaps(&clips, 6.0, 2.0, 1)); // touches end edge
+        assert!(!pool_drop_overlaps(&clips, 6.0, 2.0, 2)); // other track free
+        assert!(!pool_drop_overlaps(&clips, 3.0, 0.0, 1)); // zero duration
+        assert!(!pool_drop_overlaps(&clips, f32::NAN, 2.0, 1)); // non-finite start
+        assert!(!pool_drop_overlaps(&[], 0.0, 5.0, 0)); // empty timeline
+    }
+
+    #[test]
+    fn pool_item_drop_outcome_defaults_to_none() {
+        // T2439: no drop is reported unless a release over a valid
+        // target actually happened this frame.
+        assert_eq!(TimelineOutcome::default().dropped_pool_item, None);
     }
 
     #[test]
