@@ -997,6 +997,26 @@ pub fn last_assistant_text(state: &ChatState) -> Option<&str> {
         .map(|msg| msg.text.as_str())
 }
 
+/// Text of the most recent [`ChatRole::User`] message, if any.
+/// Scans `state.messages` in reverse (newest first) for the first
+/// message satisfying [`ChatMsg::is_user`]; `None` when the
+/// conversation is empty or contains no user message (e.g.
+/// assistant-only or error-only). Pure: never mutates `state`.
+///
+/// Selection is purely role-based: a user message counts even
+/// when its text is empty or it carries a [`ToolCallCard`]
+/// (see [`ChatMsg::with_tool_card`]) — tool-card presence never
+/// disqualifies a user turn, and a later assistant/error turn
+/// does not hide an earlier user message.
+pub fn last_user_text(state: &ChatState) -> Option<&str> {
+    state
+        .messages
+        .iter()
+        .rev()
+        .find(|msg| msg.is_user())
+        .map(|msg| msg.text.as_str())
+}
+
 /// Count messages by role as `(user, assistant, error)`, in that
 /// order. Pure: never mutates `state`.
 pub fn message_count_by_role(state: &ChatState) -> (usize, usize, usize) {
@@ -3696,6 +3716,68 @@ mod tests {
             ChatMsg::assistant("").with_tool_card(card),
         ]);
         assert_eq!(last_assistant_text(&empty_text), Some(""));
+    }
+
+    #[test]
+    fn last_user_text_empty_and_assistant_only() {
+        let empty = ChatState::default();
+        assert_eq!(last_user_text(&empty), None);
+        // Method form agrees on empty.
+        assert_eq!(empty.last_message(), None);
+
+        let assistant_only = state_with(vec![
+            ChatMsg::assistant("a1"),
+            ChatMsg::assistant("a2"),
+        ]);
+        assert_eq!(
+            last_user_text(&assistant_only),
+            None,
+            "no user turn yet"
+        );
+    }
+
+    #[test]
+    fn last_user_text_scans_reverse_for_most_recent_user() {
+        let state = state_with(vec![
+            ChatMsg::user("u1"),
+            ChatMsg::assistant("a1"),
+            ChatMsg::user("u2"),
+            ChatMsg::error("e1"),
+            ChatMsg::assistant("a2"),
+        ]);
+        let before = state.clone();
+
+        // Trailing assistant/error turns are skipped; newest user wins.
+        assert_eq!(last_user_text(&state), Some("u2"));
+        assert_eq!(last_message(&state), Some(&ChatMsg::assistant("a2")));
+        assert_eq!(state, before, "lookups are pure");
+    }
+
+    #[test]
+    fn last_user_text_tool_card_user_counts_role_based() {
+        // Pin: selection is role-based only — a user carrying a
+        // ToolCallCard (even with empty text) still counts, and its
+        // text is returned verbatim.
+        let card = ToolCallCard::new("resize_frame", "", ToolCallStatus::Running);
+        let state = state_with(vec![
+            ChatMsg::assistant("plain earlier reply"),
+            ChatMsg::user("earlier ask"),
+            ChatMsg::user("Resizing.").with_tool_card(card.clone()),
+            ChatMsg::assistant("and then?"),
+        ]);
+        assert_eq!(last_user_text(&state), Some("Resizing."));
+        assert!(
+            last_message(&state).unwrap().is_assistant(),
+            "trailing assistant turn is still the last message"
+        );
+
+        // Empty-text tool-card user counts too: `Some("")`, not
+        // `None`, and not skipped for an earlier plain user message.
+        let empty_text = state_with(vec![
+            ChatMsg::user("earlier").with_tool_card(card.clone()),
+            ChatMsg::user("").with_tool_card(card),
+        ]);
+        assert_eq!(last_user_text(&empty_text), Some(""));
     }
 
     #[test]

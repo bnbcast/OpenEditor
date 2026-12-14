@@ -19,7 +19,8 @@
 //!   rolling backup ([`backup_path_for`], `<path>.bak`, replaced on every
 //!   overwriting save), so a crash mid-save still leaves the previous save
 //!   available via [`load_backup`]. Opt-in numbered multi-backup rotation
-//!   ([`numbered_backup_path_for`] / [`rotate_backups`]) is additive:
+//!   ([`numbered_backup_path_for`] / [`rotate_backups`], listed by
+//!   [`numbered_backup_paths`] / [`has_numbered_backups`]) is additive:
 //!   `save_project` itself still keeps only that single rolling `.bak`.
 //! * Typed-model load/save ([`load_project_model`],
 //!   [`save_project_model`]) over `crate::model::ProjectFile`, plus
@@ -594,6 +595,34 @@ fn existing_numbered_backup_indices(
     indices.sort_unstable();
     indices.dedup();
     Ok(indices)
+}
+
+/// Existing numbered backups (`<project_path>.bak{index}`) beside
+/// `project_path`, sorted by index ascending — the listing counterpart
+/// to [`numbered_backup_path_for`].
+///
+/// Reuses the same scan as [`rotate_backups`]
+/// (`existing_numbered_backup_indices`), so only siblings whose suffix
+/// after `.bak` is a plain number count: the unnumbered
+/// [`backup_path_for`] `.bak`, other projects' backups, and
+/// non-numeric suffixes are ignored. A missing parent directory (or
+/// any other scan failure) yields an empty list rather than panicking;
+/// this listing never creates directories or touches any file. Note
+/// the ascending order differs from [`rotate_backups`]'s
+/// newest-first return value.
+pub fn numbered_backup_paths(project_path: &Path) -> Vec<PathBuf> {
+    existing_numbered_backup_indices(project_path)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|index| numbered_backup_path_for(project_path, index))
+        .collect()
+}
+
+/// Whether any numbered backup (`<path>.bak{index}`, see
+/// [`numbered_backup_paths`]) exists beside `path`: `true` iff that
+/// listing is non-empty. A missing parent directory yields `false`.
+pub fn has_numbered_backups(path: &Path) -> bool {
+    !numbered_backup_paths(path).is_empty()
 }
 
 /// Rotate `path`'s rolling backups, keeping at most `keep` numbered
@@ -2904,6 +2933,53 @@ mod tests {
         assert!(!bak2.exists());
         assert_eq!(fs::read_to_string(&path).unwrap(), "current");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn numbered_backup_paths_lists_existing_backups_sorted_by_index() {
+        let dir = temp_test_dir("t2067-numbered-backup-paths");
+        let path = dir.join("movie.oreel");
+        fs::write(&path, "current").unwrap();
+        let bak1 = numbered_backup_path_for(&path, 1);
+        let bak2 = numbered_backup_path_for(&path, 2);
+        let bak10 = numbered_backup_path_for(&path, 10);
+        // Create out of order (and include a two-digit index) so the
+        // assertion below can only pass on a numeric ascending sort,
+        // not on directory or lexicographic order.
+        fs::write(&bak10, "backup-10").unwrap();
+        fs::write(&bak2, "backup-2").unwrap();
+        fs::write(&bak1, "backup-1").unwrap();
+        // Distractors the scan must ignore: the unnumbered rolling
+        // backup, another project's numbered backup, and a
+        // non-numeric `.bak` suffix.
+        fs::write(backup_path_for(&path), "newest-backup").unwrap();
+        fs::write(dir.join("other.oreel.bak1"), "other").unwrap();
+        fs::write(dir.join("movie.oreel.bakX"), "not-a-backup").unwrap();
+
+        assert_eq!(numbered_backup_paths(&path), vec![bak1, bak2, bak10]);
+        assert!(has_numbered_backups(&path));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn numbered_backup_paths_empty_when_no_backups_or_parent_missing() {
+        let dir = temp_test_dir("t2067-numbered-backup-paths-empty");
+        let path = dir.join("movie.oreel");
+        fs::write(&path, "current").unwrap();
+        // Only the unnumbered rolling backup: not a numbered backup.
+        fs::write(backup_path_for(&path), "newest-backup").unwrap();
+
+        assert_eq!(numbered_backup_paths(&path), Vec::<PathBuf>::new());
+        assert!(!has_numbered_backups(&path));
+
+        // Missing parent directory: empty, and listing creates nothing.
+        let absent_path = dir.join("nope").join("movie.oreel");
+        assert_eq!(numbered_backup_paths(&absent_path), Vec::<PathBuf>::new());
+        assert!(!has_numbered_backups(&absent_path));
+        assert!(!dir.join("nope").exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

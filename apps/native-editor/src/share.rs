@@ -85,6 +85,16 @@
 //! projections; neither dedupes entries by link nor mutates state
 //! (see [`dedupe_share_history`] for that cleanup).
 //!
+//! Latest-entry lookup (T2065): [`share_history_latest_for_project`]
+//! delegates its filtering to [`share_history_for_project`] and
+//! returns the matching entry with the maximum
+//! [`ShareHistoryEntry::generated_at_unix`] (ties go to the last such
+//! entry in stored order; `None` when nothing matches). The
+//! timestamp -- not stored position -- is the primary key: although
+//! [`ShareState::record_history`] prepends (most recent first), a
+//! history assigned directly or stamped non-monotonically need not
+//! be in timestamp order.
+//!
 //! Expiry preset picker (T1822): [`EXPIRY_PRESET_OPTIONS`] pins the
 //! panel's selectable next-upload lifetimes in hours -- the same
 //! units as the `expires_hours` field of [`ShareUploadRequest`]
@@ -1125,6 +1135,47 @@ pub fn share_history_project_ids(state: &ShareState) -> Vec<String> {
         }
     }
     project_ids
+}
+
+/// Latest history entry for one project (T2065): the entry returned
+/// by [`share_history_for_project`] with the maximum
+/// [`ShareHistoryEntry::generated_at_unix`], or `None` when that
+/// filter yields nothing (no match, an empty history, or a blank
+/// query).
+///
+/// Filtering is delegated verbatim to [`share_history_for_project`]
+/// (T2028), so the query is trimmed, a blank query matches nothing,
+/// and stored project ids are matched exactly (case-sensitive, no
+/// trimming/normalization of the stored values). Like that filter,
+/// this function does no link deduping or blank-link filtering and
+/// never mutates state; it returns a reference to the stored entry.
+///
+/// "Latest" is defined primarily by `generated_at_unix`, *not* by
+/// stored position. [`ShareState::record_history`] inserts each new
+/// entry at the front of the history (`insert(0, …)`), so a history
+/// built through it (or through the `generate*` paths) is stored
+/// most-recent-first and its first matching entry would normally
+/// also carry the newest timestamp. But `record_history` stores the
+/// caller-supplied `now_unix` verbatim (any `i64`), and a history
+/// can also be assigned directly via the public `history` field, so
+/// stored order need not agree with timestamp order. Picking by
+/// maximum `generated_at_unix` keeps the result independent of
+/// those variations. When several matching entries share the
+/// maximum timestamp, the *last* such entry in stored order wins
+/// (the scan below replaces the current best on `>=`): an explicit,
+/// deterministic tie-break, not a claim about recording order.
+pub fn share_history_latest_for_project<'a>(
+    state: &'a ShareState,
+    project_id: &str,
+) -> Option<&'a ShareHistoryEntry> {
+    let mut latest: Option<&'a ShareHistoryEntry> = None;
+    for entry in share_history_for_project(state, project_id) {
+        match latest {
+            Some(current) if entry.generated_at_unix < current.generated_at_unix => {}
+            _ => latest = Some(entry),
+        }
+    }
+    latest
 }
 
 // ---------------------------------------------------------------------------
@@ -4838,6 +4889,119 @@ mod tests {
         assert_eq!(
             share_history_project_ids(&blanks),
             vec!["".to_string(), "x".to_string(), " ".to_string()]
+        );
+    }
+
+    #[test]
+    fn share_history_latest_for_project_picks_max_generated_at_not_position() {
+        let mut state = ShareState::default();
+        // Stored order deliberately disagrees with timestamp order
+        // (possible via the public field / non-monotonic injected
+        // timestamps): the max-timestamp `a` entry is neither the
+        // first nor the last matching entry in the slice.
+        state.history = vec![
+            share_history_entry("https://example.test/p/a1", "a", ShareRole::Viewer, 100),
+            // Another project's higher timestamp must not win.
+            share_history_entry("https://example.test/p/b", "b", ShareRole::Editor, 9_999),
+            share_history_entry("https://example.test/p/a2", "a", ShareRole::Editor, 300),
+            share_history_entry("https://example.test/p/a3", "a", ShareRole::Viewer, 500),
+            share_history_entry("https://example.test/p/a4", "a", ShareRole::Viewer, 400),
+        ];
+
+        let latest = share_history_latest_for_project(&state, "a");
+        assert_eq!(latest, Some(&state.history[3]));
+        assert_eq!(latest.expect("a matches").link, "https://example.test/p/a3");
+        assert_eq!(latest.expect("a matches").generated_at_unix, 500);
+
+        // A single matching entry is returned as-is.
+        assert_eq!(
+            share_history_latest_for_project(&state, "b"),
+            Some(&state.history[1])
+        );
+
+        // Pure read-only projection: nothing was removed or reordered.
+        assert_eq!(state.history.len(), 5);
+        assert_eq!(state.history[0].link, "https://example.test/p/a1");
+    }
+
+    #[test]
+    fn share_history_latest_for_project_ties_go_to_last_in_stored_order() {
+        let mut state = ShareState::default();
+        state.history = vec![
+            share_history_entry("https://example.test/p/a1", "a", ShareRole::Viewer, 500),
+            share_history_entry("https://example.test/p/b", "b", ShareRole::Viewer, 500),
+            // Same maximum timestamp as `a1`, later in stored order:
+            // this is the documented tie-break winner.
+            share_history_entry("https://example.test/p/a2", "a", ShareRole::Editor, 500),
+            share_history_entry("https://example.test/p/a3", "a", ShareRole::Viewer, 499),
+        ];
+
+        assert_eq!(
+            share_history_latest_for_project(&state, "a"),
+            Some(&state.history[2]),
+            "equal-maximum entries: the last in stored order wins"
+        );
+    }
+
+    #[test]
+    fn share_history_latest_for_project_none_and_blank_query_cases() {
+        let mut state = ShareState::default();
+        state.history = vec![
+            share_history_entry("https://example.test/p/a", "a", ShareRole::Viewer, 100),
+            share_history_entry("https://example.test/p/blank", "", ShareRole::Viewer, 200),
+        ];
+
+        // No exact match (case-sensitive, as in T2028) and no history.
+        assert_eq!(share_history_latest_for_project(&state, "missing"), None);
+        assert_eq!(share_history_latest_for_project(&state, "A"), None);
+        assert_eq!(
+            share_history_latest_for_project(&ShareState::default(), "a"),
+            None
+        );
+
+        // Delegated T2028 query handling: surrounding whitespace is
+        // trimmed, and a blank query matches nothing -- not even the
+        // stored blank project id above.
+        assert_eq!(
+            share_history_latest_for_project(&state, "  a  "),
+            Some(&state.history[0])
+        );
+        for blank in ["", "   ", "\t\n "] {
+            assert_eq!(
+                share_history_latest_for_project(&state, blank),
+                None,
+                "blank query {blank:?} must yield None"
+            );
+        }
+    }
+
+    #[test]
+    fn share_history_latest_for_project_with_record_history_built_history() {
+        // `record_history` prepends, so the stored order is
+        // most-recent-first and the latest `a` entry is at the front
+        // of the filtered slice -- when timestamps increase, which
+        // they do here.
+        let mut state = ShareState::default();
+        state.record_history("https://example.test/p/a1", "a", ShareRole::Viewer, 100);
+        state.record_history("https://example.test/p/b", "b", ShareRole::Editor, 200);
+        state.record_history("https://example.test/p/a2", "a", ShareRole::Editor, 300);
+        assert_eq!(
+            share_history_latest_for_project(&state, "a").map(|e| e.link.as_str()),
+            Some("https://example.test/p/a2")
+        );
+        assert_eq!(
+            share_history_latest_for_project(&state, "b"),
+            Some(&state.history[1])
+        );
+
+        // The timestamp is primary even here: a later-recorded entry
+        // stamped with a *smaller* `now_unix` is prepended by
+        // `record_history` but does not become "latest".
+        state.record_history("https://example.test/p/a0", "a", ShareRole::Viewer, 50);
+        assert_eq!(
+            share_history_latest_for_project(&state, "a").map(|e| e.link.as_str()),
+            Some("https://example.test/p/a2"),
+            "max generated_at_unix wins over stored (prepend) position"
         );
     }
 

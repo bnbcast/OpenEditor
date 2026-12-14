@@ -86,7 +86,10 @@
 //!   (see the storage/restore snippet in `restore_version`'s docs).
 
 use std::cell::RefCell;
+use std::path::Path;
 use std::rc::Rc;
+
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 /// A reversible mutation. `redo` must apply (or re-apply) the change and
 /// `undo` must restore the exact prior state; both should be idempotent

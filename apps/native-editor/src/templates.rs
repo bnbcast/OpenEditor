@@ -711,6 +711,18 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
     },
 ];
 
+/// Number of built-in templates (`BUILTIN_TEMPLATES.len()`).
+pub fn builtin_template_count() -> usize {
+    BUILTIN_TEMPLATES.len()
+}
+
+/// Ids of the built-in templates, in catalog ([`BUILTIN_TEMPLATES`])
+/// order: `spec.id` for each spec, in the order they appear in the
+/// catalog.
+pub fn builtin_template_ids() -> Vec<&'static str> {
+    BUILTIN_TEMPLATES.iter().map(|spec| spec.id).collect()
+}
+
 /// Format a duration like the web `TemplateCard`: `"{s}s"` below a
 /// minute, `"{m}m"` for whole minutes, `"{m}m {s}s"` otherwise.
 pub fn format_duration_secs(duration_secs: u32) -> String {
@@ -2797,6 +2809,32 @@ mod tests {
                 assert_ne!(template.name, other.name);
             }
         }
+    }
+
+    #[test]
+    fn builtin_template_count_and_ids_agree_and_are_nonempty() {
+        let ids = builtin_template_ids();
+        assert!(builtin_template_count() > 0);
+        assert_eq!(builtin_template_count(), ids.len());
+        assert_eq!(builtin_template_count(), BUILTIN_TEMPLATES.len());
+        // Catalog order: ids are exactly each spec's `id`, in order.
+        let catalog_ids: Vec<&str> = BUILTIN_TEMPLATES.iter().map(|spec| spec.id).collect();
+        assert_eq!(ids, catalog_ids);
+    }
+
+    #[test]
+    fn builtin_template_ids_are_unique() {
+        let ids = builtin_template_ids();
+        // Mirror the pairwise uniqueness check in
+        // `ids_and_names_are_unique` above.
+        for (index, id) in ids.iter().enumerate() {
+            for other in &ids[index + 1..] {
+                assert_ne!(id, other);
+            }
+        }
+        // And the set-cardinality check in `assert_ids_unique` below.
+        let unique: BTreeSet<&str> = ids.iter().copied().collect();
+        assert_eq!(unique.len(), ids.len(), "duplicate ids in {ids:?}");
     }
 
     #[test]

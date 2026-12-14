@@ -1073,6 +1073,14 @@ pub fn segment_texts(segments: &[TranscriptSegment]) -> Vec<String> {
         .collect()
 }
 
+/// Speaker-only display label for a segment (T2063): delegates to
+/// [`crate::transcript::segment_speaker_label`] (T1929), including its
+/// [`crate::transcript::FALLBACK_SPEAKER_LABEL`] fallback when
+/// `segment.speaker` is `None` or blank. Pure.
+pub fn whisper_segment_speaker_label(segment: &TranscriptSegment) -> String {
+    crate::transcript::segment_speaker_label(segment)
+}
+
 /// Format integer milliseconds as an SRT timestamp `HH:MM:SS,mmm`.
 /// Negative input clamps to `00:00:00,000`. Hours are a minimum of two
 /// digits and unbounded (values of 100+ hours expand past two digits).
@@ -2374,5 +2382,23 @@ mod tests {
         ];
         assert_eq!(segment_texts(&blanks), Vec::<String>::new());
         assert_eq!(merged_transcript_text(&blanks), "");
+    }
+
+    #[test]
+    fn whisper_segment_speaker_label_none_speaker_matches_delegate_fallback() {
+        // `None` speaker: the delegate (T1929) yields its fallback
+        // label; assert via delegate equality, not a literal.
+        let segment = segment_with_text("hi");
+        assert_eq!(
+            whisper_segment_speaker_label(&segment),
+            crate::transcript::segment_speaker_label(&segment)
+        );
+        // Present speaker: delegation passes the sanitized name through.
+        let mut named = segment_with_text("hi");
+        named.speaker = Some("Ada".to_string());
+        assert_eq!(
+            whisper_segment_speaker_label(&named),
+            crate::transcript::segment_speaker_label(&named)
+        );
     }
 }

@@ -125,6 +125,13 @@
 //! [`load_track_cuts_into_state`] accept the bridge's
 //! `(usize, TransitionKind, f64)` triples directly.
 //!
+//! Transition pixel rects (T2061): [`transition_pixel_rects`] maps
+//! each stored cut's centred transition window to a
+//! viewport-relative `(cut_index, x_left, width)` rect in pixels for
+//! timeline overlays. Partially visible rects are included with
+//! UNCLAMPED coordinates (negative `x_left`, or extending past the
+//! viewport's right edge); clipping is the caller's job.
+//!
 //! Source of truth (web / core):
 //! - `packages/core/src/types/effects.ts` — `TRANSITION_TYPES` (the exact
 //!   wire strings mirrored by [`TransitionKind::as_str`]) and
@@ -2223,6 +2230,103 @@ pub fn transitions_at_time(
         }
     }
     active
+}
+
+// ---------------------------------------------------------------------------
+// Transition pixel rects (T2061)
+// ---------------------------------------------------------------------------
+
+/// Viewport-relative pixel rects for the stored cuts' centred
+/// transitions (T2061): for cut `i`, the transition window centred
+/// on `cut_times[i]` becomes `(i, x_left, width)` in pixels, where
+/// (all arithmetic in `f64`, cast to `f32` only for the result)
+///
+/// - `centre_px = cut_times[i] * px_per_sec - scroll_x_px`,
+/// - `width_px = duration_i * px_per_sec`, with `duration_i` the
+///   stored [`CutTransition::duration_sec`] for cut `i`,
+/// - `x_left = centre_px - width_px / 2`.
+///
+/// Rects are returned in ascending cut-index order. Pure read:
+/// neither input is mutated.
+///
+/// `cut_times` is a dense parallel slice indexed by cut index, as
+/// in [`transitions_at_time`], and `cuts` is the actual storage
+/// shape (`TransitionsState::cuts`, `BTreeMap<usize, CutTransition>`).
+/// Only indices present in BOTH are considered: a `cut_times` entry
+/// with no stored cut is skipped (no duration — the synthesised
+/// default from [`TransitionsState::selected`] is deliberately NOT
+/// substituted), and a stored cut at or past `cut_times.len()` is
+/// ignored (no parallel time to place it at).
+///
+/// Inclusion: only rects intersecting `[0, viewport_width_px]` are
+/// returned — a rect is included iff `x_left + width > 0.0` and
+/// `x_left < viewport_width_px`, so a rect merely touching an edge
+/// (`right == 0.0` or `left == viewport_width_px`) is excluded. The
+/// returned values are UNCLAMPED: a partially visible rect keeps its
+/// true `x_left` (possibly negative) and `width` (possibly extending
+/// past the viewport's right edge); clipping to the viewport is the
+/// caller's job.
+///
+/// Sanitising: `px_per_sec` must be finite and `> 0.0`, otherwise
+/// the result is empty; `scroll_x_px` must be finite (any sign — the
+/// formula applies verbatim) and `viewport_width_px` finite and
+/// `> 0.0`, otherwise empty. Per cut, a non-finite `cut_times[i]`,
+/// or a non-finite / `<= 0.0` stored duration, skips only that cut
+/// (other cuts are unaffected). A cut whose computed centre, width
+/// or edges are non-finite (overflow at extreme magnitudes), or
+/// non-finite after the `f32` cast, is likewise skipped. Finite
+/// positive durations are used as given with no re-clamp — stored
+/// cuts normally already carry sanitised durations (see
+/// [`transitions_at_time`]).
+pub fn transition_pixel_rects(
+    cut_times: &[f64],
+    cuts: &BTreeMap<usize, CutTransition>,
+    px_per_sec: f64,
+    scroll_x_px: f64,
+    viewport_width_px: f64,
+) -> Vec<(usize, f32, f32)> {
+    if !px_per_sec.is_finite()
+        || px_per_sec <= 0.0
+        || !scroll_x_px.is_finite()
+        || !viewport_width_px.is_finite()
+        || viewport_width_px <= 0.0
+    {
+        return Vec::new();
+    }
+    let mut rects = Vec::new();
+    for (index, &cut_time_sec) in cut_times.iter().enumerate() {
+        let Some(cut) = cuts.get(&index) else {
+            continue;
+        };
+        if !cut_time_sec.is_finite() {
+            continue;
+        }
+        let duration_sec = cut.duration_sec;
+        if !duration_sec.is_finite() || duration_sec <= 0.0 {
+            continue;
+        }
+        let centre_px = cut_time_sec * px_per_sec - scroll_x_px;
+        let width_px = duration_sec * px_per_sec;
+        if !centre_px.is_finite() || !width_px.is_finite() || width_px <= 0.0 {
+            continue;
+        }
+        let x_left_px = centre_px - width_px / 2.0;
+        let x_right_px = x_left_px + width_px;
+        if !x_left_px.is_finite() || !x_right_px.is_finite() {
+            continue;
+        }
+        // Intersects [0, viewport_width_px]? Edge-touching excluded.
+        // Partial rects are kept unclamped (see above).
+        if x_right_px <= 0.0 || x_left_px >= viewport_width_px {
+            continue;
+        }
+        let (x_left, width) = (x_left_px as f32, width_px as f32);
+        if !x_left.is_finite() || !width.is_finite() {
+            continue;
+        }
+        rects.push((index, x_left, width));
+    }
+    rects
 }
 
 // ---------------------------------------------------------------------------

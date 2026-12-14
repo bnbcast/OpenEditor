@@ -81,5 +81,12 @@ pub use project_io::{
 #[unsafe(no_mangle)]
 pub fn android_main(app: winit::platform::android::activity::AndroidApp) {
     crate::crash::install_crash_hook();
-    let _ = crate::app::run_native_android(app);
+    // `eprintln!` on Android routes to logcat; this is the
+    // diagnostic for R8 pid-none exits, where discarding the
+    // `Err` previously left no trace.
+    let result = crate::app::run_native_android(app);
+    match result {
+        Ok(()) => {}
+        Err(e) => eprintln!("openeditor: run_native_android failed: {e}"),
+    }
 }

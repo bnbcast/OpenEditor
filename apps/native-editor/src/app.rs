@@ -1394,6 +1394,24 @@ pub(crate) fn thumb_grab_time_sec(duration_sec: Option<f64>) -> f64 {
     }
 }
 
+/// Whether the retained preview frame should be LUT-graded in place
+/// (T2051 guarded apply, upgrading the T1978 skip-apply): exactly
+/// when `current_fp` is neither the last applied source fingerprint
+/// (`source_fp`) nor the fingerprint of the pixels that apply
+/// produced (`graded_fp` — the retained buffer now holds those, so
+/// re-grading them would double-apply), and `params_changed` is
+/// false (the picker path/intensity snapshot differs from the last
+/// applied one). Pure; the caller owns computing both fingerprints
+/// and `params_changed`.
+pub(crate) fn lut_should_apply(
+    current_fp: u64,
+    source_fp: Option<u64>,
+    graded_fp: Option<u64>,
+    params_changed: bool,
+) -> bool {
+    !params_changed && Some(current_fp) != source_fp && Some(current_fp) != graded_fp
+}
+
 // ---------------------------------------------------------------------------
 // App state
 // ---------------------------------------------------------------------------
@@ -1707,9 +1725,30 @@ pub struct NativeEditorApp {
     /// hosted in `color_window` via
     /// `crate::color::render_lut_picker_section`, fed by that
     /// window's rfd picker; blank (inactive) by default. Preview
-    /// application is deliberately pending — see the skip note in
-    /// `central_preview_ui`.
+    /// application is the guarded apply in `central_preview_ui`
+    /// (T2051), keyed on the three `lut_applied_*` fingerprints /
+    /// parameter snapshot below.
     pub lut_picker: crate::color::LutPickerState,
+    /// Fingerprint of the retained source frame last LUT-graded in
+    /// place by `central_preview_ui` (T2051:
+    /// `preview::retained_frame_fingerprint` over the retained frame
+    /// before the graded clone overwrites it via
+    /// `PreviewPane::set_program_frame_rgba`); `None` until the first
+    /// guarded apply.
+    pub lut_applied_source_fp: Option<u64>,
+    /// Fingerprint of the graded pixels installed by that same apply
+    /// (`preview::frame_fingerprint` over the graded clone, before
+    /// install): after the install the retained buffer holds exactly
+    /// these pixels, so a later frame fingerprinting to this value
+    /// is the already-graded frame and must not be re-graded
+    /// (double-apply guard); `None` until the first guarded apply.
+    pub lut_applied_graded_fp: Option<u64>,
+    /// Snapshot of the LUT parameters at that apply — selected-path
+    /// display string plus sanitized-intensity bits widened to `u64`;
+    /// `None` until the first guarded apply. A mismatch against the
+    /// picker's current parameters blocks re-grading in place (see
+    /// the `params_changed` limitation in `central_preview_ui`).
+    pub lut_applied_params: Option<(String, u64)>,
     effects_open: bool,
     color_open: bool,
     /// AI chat state (T757); panel Send routes to the worker below
@@ -1901,6 +1940,9 @@ impl NativeEditorApp {
             effect_state: crate::effects::EffectState::default(),
             color_wb: crate::color::ColorPanelState::default(),
             lut_picker: crate::color::LutPickerState::default(),
+            lut_applied_source_fp: None,
+            lut_applied_graded_fp: None,
+            lut_applied_params: None,
             effects_open: false,
             color_open: false,
             ai_chat_state: {
@@ -3466,8 +3508,8 @@ impl NativeEditorApp {
     /// button is the app-side rfd dialog `color.rs` delegates to
     /// (the share-window pattern: `.cube` filter, Android stub),
     /// feeding the pick to `LutPickerState::set_selected_path`.
-    /// Preview application of the picked LUT is pending by design
-    /// (skip note in `central_preview_ui`).
+    /// Preview application of the picked LUT is the guarded apply
+    /// in `central_preview_ui` (T2051).
     fn color_window(&mut self, ctx: &egui::Context) {
         if !self.color_open {
             return;
@@ -5792,6 +5834,12 @@ impl NativeEditorApp {
         self.waveform_peaks.clear();
         self.waveform_rx = None;
         self.waveform_for = None;
+        // T2043: a new project gets fresh thumbnails -- forget
+        // in-flight/failed ids from the replaced pool (a late
+        // worker result for a stale id is dropped by the drain's
+        // `attach_thumb` false case; the channel pair is kept).
+        self.thumb_inflight.clear();
+        self.thumb_failed.clear();
         // T1435: stop preview audio with the project it belonged to
         // (unload joins the reader + deletes the owned temp; the
         // lazy handle itself is kept for the next load).
@@ -8361,24 +8409,78 @@ impl NativeEditorApp {
                 self.preview.ui(ui);
             });
 
-            // LUT preview status (T1978 mount of T1744/T1971,
-            // skip-apply decision): `PreviewPane::set_program_frame_rgba`
-            // (T1974) is NOT display-only — it retains the supplied
-            // pixels via `retain_frame_rgba`, overwriting the retained
-            // source frame `PreviewPane::frame_rgba` returns. Feeding
-            // it `preview::preview_frame_with_lut(...)` here would
-            // therefore grade the retained buffer in place, and the
-            // next frame would grade the already-graded pixels again
-            // (double-apply); the pane has no retained-frame sequence
-            // number for pumped frames (T1917) to guard "changed
-            // since last apply", and the pool-thumbnail slot is the
-            // wrong slot. So this wave deliberately does NOT call the
-            // setter: the picker is mounted (color window) and this
-            // row only reports it. Wiring the apply needs a
-            // display-only texture path or a retained-frame seq guard
-            // in `preview.rs` first.
+            // LUT preview guarded apply (T2051, upgrading the T1978
+            // skip-apply; mount of T1744/T1971):
+            // `PreviewPane::set_program_frame_rgba` (T1974) retains the
+            // supplied pixels via `retain_frame_rgba`, overwriting the
+            // retained source frame `PreviewPane::frame_rgba` returns,
+            // so feeding it `preview::preview_frame_with_lut(...)`
+            // grades the retained buffer in place. The T2016/T2046
+            // fingerprints guard the double-apply the T1978 skip
+            // avoided: fingerprint the retained frame first, and only
+            // apply when it matches neither the last applied source
+            // nor the pixels that apply produced (`lut_should_apply`),
+            // recording both fingerprints plus a picker-parameter
+            // snapshot on success. `params_changed` limitation: a
+            // path/intensity change against already-applied pixels
+            // does not re-grade in place — the status label reports
+            // instead, until a new source frame is applied under a
+            // snapshot that matches the picker again.
             if self.lut_picker.is_active() {
-                ui.label("LUT active (preview apply pending)");
+                if let Some(fp) = crate::preview::retained_frame_fingerprint(&self.preview) {
+                    let params = (
+                        self.lut_picker
+                            .selected_path
+                            .as_ref()
+                            .map_or_else(String::new, |path| path.display().to_string()),
+                        // Sanitized intensity is `f32`; its bits widen
+                        // to the snapshot's `u64`.
+                        u64::from(self.lut_picker.sanitized_intensity().to_bits()),
+                    );
+                    let params_changed = self
+                        .lut_applied_params
+                        .as_ref()
+                        .map_or(false, |applied| *applied != params)
+                        && self.lut_applied_source_fp.is_some();
+                    if lut_should_apply(
+                        fp,
+                        self.lut_applied_source_fp,
+                        self.lut_applied_graded_fp,
+                        params_changed,
+                    ) {
+                        if let Some(graded) = crate::preview::preview_frame_with_lut(
+                            &self.preview,
+                            &self.lut_picker,
+                        ) {
+                            // Dims from the retained frame, captured in
+                            // a scoped borrow that ends before the
+                            // mutable install below: `graded` is an
+                            // owned clone, so no borrow of `preview`
+                            // is live across `set_program_frame_rgba`.
+                            let dims = match self.preview.frame_rgba() {
+                                Some((_, width, height)) => Some((width, height)),
+                                None => None,
+                            };
+                            if let Some((width, height)) = dims {
+                                let graded_fp =
+                                    crate::preview::frame_fingerprint(&graded, width, height);
+                                if self
+                                    .preview
+                                    .set_program_frame_rgba(ctx, &graded, width, height)
+                                {
+                                    self.lut_applied_source_fp = Some(fp);
+                                    self.lut_applied_graded_fp = Some(graded_fp);
+                                    self.lut_applied_params = Some(params);
+                                }
+                            }
+                        }
+                    } else {
+                        // Already graded in place, or params changed on
+                        // already-graded pixels: report only, never
+                        // grade the graded pixels again.
+                        ui.label("LUT active");
+                    }
+                }
             }
 
             // Colour scopes (T1968 mount of T1738): a small toggle
@@ -10537,6 +10639,95 @@ mod tests {
     }
 
     #[test]
+    fn blank_thumb_fields_start_idle() {
+        // T2043: `blank()` (sole constructor) seeds the thumbnail
+        // pump idle -- no channel pair (created lazily by the
+        // first `poll_thumbnails`), nothing in flight or failed.
+        let app = NativeEditorApp::blank(settings::Settings::default());
+        assert!(app.thumb_tx.is_none());
+        assert!(app.thumb_rx.is_none());
+        assert!(app.thumb_inflight.is_empty());
+        assert!(app.thumb_failed.is_empty());
+    }
+
+    #[test]
+    fn thumb_channel_ensure_creates_pair_once() {
+        // T2043: lazy init creates one pair; a second ensure does
+        // not replace it (the sent marker still arrives).
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.ensure_thumb_channel();
+        assert!(app.thumb_tx.is_some());
+        assert!(app.thumb_rx.is_some());
+        let tx = app.thumb_tx.clone().expect("tx after ensure");
+        app.ensure_thumb_channel();
+        tx.send(ThumbResult::Err {
+            id: media_pool::MediaId(7),
+        })
+        .expect("send on ensured channel");
+        let received = app
+            .thumb_rx
+            .as_ref()
+            .expect("rx after ensure")
+            .try_recv()
+            .expect("marker queued");
+        assert!(
+            matches!(received, ThumbResult::Err { id } if id == media_pool::MediaId(7)),
+            "ensured pair must deliver: {received:?}"
+        );
+    }
+
+    #[test]
+    fn thumb_sets_clear_on_rebuild_from_project() {
+        // T2043: rebuild forgets in-flight/failed thumbnail ids
+        // (new project, fresh thumbs).
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.thumb_inflight.insert(media_pool::MediaId(1));
+        app.thumb_failed.insert(media_pool::MediaId(2));
+        app.rebuild_from_project();
+        assert!(app.thumb_inflight.is_empty(), "inflight cleared on rebuild");
+        assert!(app.thumb_failed.is_empty(), "failed cleared on rebuild");
+    }
+
+    #[test]
+    fn thumb_upload_pixels_valid_table() {
+        // T2043 pure gate. The drain itself (live egui context
+        // texture upload + ffmpeg worker threads) is not
+        // headless-testable here, so only this decision -- plus
+        // the blank/ensure/rebuild state above -- is pinned.
+        assert!(thumb_upload_pixels_valid(1, 1, &[0u8; 4]));
+        assert!(thumb_upload_pixels_valid(2, 2, &vec![0u8; 16]));
+        assert!(thumb_upload_pixels_valid(320, 180, &vec![0u8; 320 * 180 * 4]));
+        // Short / long buffers never match.
+        assert!(!thumb_upload_pixels_valid(2, 2, &vec![0u8; 15]));
+        assert!(!thumb_upload_pixels_valid(2, 2, &vec![0u8; 17]));
+        assert!(!thumb_upload_pixels_valid(320, 180, &[0u8; 4]));
+        // Zero dimensions are not an uploadable texture, even
+        // with the (zero) exact-length buffer.
+        assert!(!thumb_upload_pixels_valid(0, 2, &[]));
+        assert!(!thumb_upload_pixels_valid(2, 0, &[]));
+        assert!(!thumb_upload_pixels_valid(0, 0, &[]));
+        // Checked multiplication: huge dims overflow instead of
+        // wrapping to a small expected length.
+        assert!(!thumb_upload_pixels_valid(u32::MAX, u32::MAX, &[0u8; 4]));
+        assert!(!thumb_upload_pixels_valid(u32::MAX, 2, &[0u8; 8]));
+    }
+
+    #[test]
+    fn thumb_grab_time_sec_table() {
+        // T2043: quarter-in, capped at 1s; unknown/invalid -> 0.
+        assert_eq!(thumb_grab_time_sec(None), 0.0);
+        assert_eq!(thumb_grab_time_sec(Some(0.0)), 0.0);
+        assert_eq!(thumb_grab_time_sec(Some(-2.0)), 0.0);
+        assert_eq!(thumb_grab_time_sec(Some(f64::NAN)), 0.0);
+        assert_eq!(thumb_grab_time_sec(Some(f64::INFINITY)), 0.0);
+        assert_eq!(thumb_grab_time_sec(Some(f64::NEG_INFINITY)), 0.0);
+        assert_eq!(thumb_grab_time_sec(Some(1.0)), 0.25);
+        assert_eq!(thumb_grab_time_sec(Some(2.0)), 0.5);
+        assert_eq!(thumb_grab_time_sec(Some(4.0)), 1.0);
+        assert_eq!(thumb_grab_time_sec(Some(400.0)), 1.0);
+    }
+
+    #[test]
     fn color_window_without_retained_frame_renders_placeholder() {
         // T1658: `blank()`'s preview retains no frame, so
         // `color_window` must take the `(None, 0, 0)` placeholder
@@ -10587,21 +10778,43 @@ mod tests {
             crate::color::LutPickerState::default()
         );
         assert!(!app.lut_picker.is_active());
+        // T2051: no guarded apply has run yet on a blank app.
+        assert_eq!(app.lut_applied_source_fp, None);
+        assert_eq!(app.lut_applied_graded_fp, None);
+        assert_eq!(app.lut_applied_params, None);
     }
 
     #[test]
-    fn color_window_renders_lut_picker_and_preview_status_skips_apply() {
-        // T1978 headless mounts (the `color_window` / scopes-test
-        // patterns above): an active picker renders in the color
-        // window without a click mutating it, and `central_preview_ui`
-        // reports-then-skips — the retained frame installed via the
-        // T1974 setter is byte-identical after two preview frames, so
-        // no LUT grade (let alone a double grade) has been applied
-        // to the retained source.
+    fn lut_should_apply_table() {
+        // T2051 guard table: apply exactly when the current retained
+        // fingerprint is neither the last applied source nor the
+        // graded pixels it produced, and the picker parameters are
+        // unchanged since that apply.
+        assert!(lut_should_apply(10, None, None, false));
+        assert!(lut_should_apply(10, Some(9), Some(11), false));
+        assert!(!lut_should_apply(10, Some(10), Some(11), false));
+        assert!(!lut_should_apply(10, Some(9), Some(10), false));
+        assert!(!lut_should_apply(10, Some(10), Some(10), false));
+        assert!(!lut_should_apply(10, None, None, true));
+        assert!(!lut_should_apply(10, Some(9), Some(11), true));
+        assert!(!lut_should_apply(10, Some(10), Some(11), true));
+        assert!(!lut_should_apply(10, Some(9), Some(10), true));
+    }
+
+    #[test]
+    fn color_window_renders_lut_picker_and_preview_guarded_apply_no_double_apply() {
+        // T1978/T2051 headless mounts (the `color_window` /
+        // scopes-test patterns above): an active picker renders in
+        // the color window without a click mutating it, and
+        // `central_preview_ui` now guarded-applies — the retained
+        // frame installed via the T1974 setter is graded in place on
+        // the first preview render, and the pixel bytes are stable
+        // after that first apply (no double-apply on the second).
         let mut app = NativeEditorApp::blank(settings::Settings::default());
         // Active picker by hand: an all-white size-2 LUT — applying
-        // it would change any pixel, so the retained-frame assertion
-        // below distinguishes skip-apply from an identity no-op.
+        // it would change any pixel, so the retained-frame assertions
+        // below distinguish guarded apply from skip-apply and from an
+        // identity no-op.
         app.lut_picker = crate::color::LutPickerState {
             selected_path: Some(PathBuf::from("look.cube")),
             lut: Some(
@@ -10631,6 +10844,14 @@ mod tests {
         let rgba: Vec<u8> = (0..16).collect();
         assert!(app.preview.set_program_frame_rgba(&ctx, &rgba, 2, 2));
         assert_eq!(app.preview.frame_rgba(), Some((rgba.as_slice(), 2, 2)));
+        let expected_graded =
+            crate::preview::preview_frame_with_lut(&app.preview, &app.lut_picker)
+                .expect("active picker grades the retained frame");
+        assert_ne!(
+            expected_graded, rgba,
+            "all-white LUT at full intensity changes the source pixels"
+        );
+        let mut after_first: Option<Vec<u8>> = None;
         for _ in 0..2 {
             let _ = ctx.run(
                 egui::RawInput {
@@ -10642,11 +10863,45 @@ mod tests {
                 },
                 |ctx| app.central_preview_ui(ctx),
             );
+            if after_first.is_none() {
+                assert_eq!(
+                    app.preview.frame_rgba(),
+                    Some((expected_graded.as_slice(), 2, 2)),
+                    "first preview render grades the retained frame in place"
+                );
+                after_first = Some(
+                    app.preview
+                        .frame_rgba()
+                        .expect("graded frame retained")
+                        .0
+                        .to_vec(),
+                );
+            }
         }
         assert_eq!(
             app.preview.frame_rgba(),
-            Some((rgba.as_slice(), 2, 2)),
-            "preview apply is pending-skip: retained source untouched"
+            Some((expected_graded.as_slice(), 2, 2)),
+            "second preview render must not double-apply the LUT"
+        );
+        assert_eq!(
+            app.preview.frame_rgba().map(|(pixels, _, _)| pixels.to_vec()),
+            after_first,
+            "pixel bytes are stable after the first guarded apply"
+        );
+        assert_eq!(
+            app.lut_applied_source_fp,
+            Some(crate::preview::frame_fingerprint(&rgba, 2, 2))
+        );
+        assert_eq!(
+            app.lut_applied_graded_fp,
+            Some(crate::preview::frame_fingerprint(&expected_graded, 2, 2))
+        );
+        assert_eq!(
+            app.lut_applied_params,
+            Some((
+                "look.cube".to_string(),
+                u64::from(snapshot.sanitized_intensity().to_bits()),
+            ))
         );
         assert_eq!(app.lut_picker, snapshot);
     }

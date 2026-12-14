@@ -1919,6 +1919,55 @@ pub fn tab_for_group_title(title: &str) -> usize {
     }
 }
 
+/// egui temp-data id under which the selected settings tab index
+/// (`usize` into [`SETTINGS_TABS`]) is kept (T2068, enabling the
+/// deferred T1991 render wiring — see [`SETTINGS_TABS`]). Temp data
+/// is session-only (never persisted to disk). Mirrors the
+/// `about.rs` (T1757) crash-bundle status id
+/// (`CRASH_BUNDLE_STATUS_ID`, there a private const handed to
+/// `egui::Id::new(..)` at each `insert_temp`/`get_temp` site); here
+/// the id string is `pub` so the deferred render wiring and tests
+/// can name the same key instead of duplicating the literal.
+pub const SETTINGS_TAB_TEMP_ID_STR: &str = "openeditor.settings.tab";
+
+/// Clamp a settings tab index to `< SETTINGS_TABS.len()`
+/// (`0..=SETTINGS_TABS.len() - 1`; `saturating_sub` keeps `0` even
+/// if the tab list were ever empty). Shared by
+/// [`settings_current_tab`] and [`set_settings_current_tab`] so a
+/// stored or supplied out-of-range index can never index past
+/// [`SETTINGS_TABS`].
+fn clamp_settings_tab_index(index: usize) -> usize {
+    index.min(SETTINGS_TABS.len().saturating_sub(1))
+}
+
+/// Currently selected settings tab: the `usize` stored under
+/// [`SETTINGS_TAB_TEMP_ID_STR`] in egui temp data (T2068), or `0`
+/// (`"General"`, the [`tab_for_group_title`] default) when nothing
+/// has been stored yet. The result is clamped to
+/// `< SETTINGS_TABS.len()`, so even a raw out-of-range temp value
+/// written by other code cannot be returned. Reads via
+/// `ctx.data(|data| data.get_temp::<usize>(..))`, mirroring the
+/// `about.rs` (T1757) `get_temp` pattern.
+pub fn settings_current_tab(ctx: &egui::Context) -> usize {
+    let stored = ctx
+        .data(|data| data.get_temp::<usize>(egui::Id::new(SETTINGS_TAB_TEMP_ID_STR)));
+    clamp_settings_tab_index(stored.unwrap_or(0))
+}
+
+/// Select a settings tab: clamp `index` to `< SETTINGS_TABS.len()`
+/// (see [`clamp_settings_tab_index`]) and store it under
+/// [`SETTINGS_TAB_TEMP_ID_STR`] in egui temp data for
+/// [`settings_current_tab`] (and the deferred T1991 render wiring)
+/// to read. Writes via
+/// `ctx.data_mut(|data| data.insert_temp(.., clamped))`, mirroring
+/// the `about.rs` (T1757) `insert_temp` pattern.
+pub fn set_settings_current_tab(ctx: &egui::Context, index: usize) {
+    let clamped = clamp_settings_tab_index(index);
+    ctx.data_mut(|data| {
+        data.insert_temp(egui::Id::new(SETTINGS_TAB_TEMP_ID_STR), clamped);
+    });
+}
+
 /// Show the settings window (always visible while this is called; no
 /// close button) and return whether any setting changed this frame.
 ///
@@ -4065,6 +4114,42 @@ mod tests {
         // Surrounding whitespace does not change the mapping.
         assert_eq!(tab_for_group_title("  Whisper  "), 3);
         assert_eq!(tab_for_group_title(" Render cache "), 4);
+    }
+
+    #[test]
+    fn settings_current_tab_temp_default_set_and_clamp() {
+        // T2068: the deferred T1991 tab render reads its index from
+        // egui temp data (`SETTINGS_TAB_TEMP_ID_STR`, mirroring the
+        // `about.rs` `insert_temp`/`get_temp` pattern). A fresh
+        // headless context has nothing stored, so the default is
+        // tab 0 ("General").
+        assert_eq!(SETTINGS_TAB_TEMP_ID_STR, "openeditor.settings.tab");
+        let ctx = egui::Context::default();
+        assert_eq!(settings_current_tab(&ctx), 0);
+
+        // A valid index round-trips unchanged.
+        set_settings_current_tab(&ctx, 3);
+        assert_eq!(settings_current_tab(&ctx), 3);
+        assert_eq!(SETTINGS_TABS[settings_current_tab(&ctx)], "AI");
+
+        // Out-of-range indices clamp to the last tab
+        // (`SETTINGS_TABS.len() - 1` == 4, "System") instead of
+        // indexing past `SETTINGS_TABS`.
+        let last = SETTINGS_TABS.len() - 1;
+        assert_eq!(last, 4);
+        set_settings_current_tab(&ctx, 999);
+        assert_eq!(settings_current_tab(&ctx), last);
+        set_settings_current_tab(&ctx, usize::MAX);
+        assert_eq!(settings_current_tab(&ctx), last);
+        assert!(settings_current_tab(&ctx) < SETTINGS_TABS.len());
+
+        // The getter clamps too: a raw out-of-range temp value
+        // written directly (bypassing the setter) still reads
+        // back as the last tab, never `>= SETTINGS_TABS.len()`.
+        ctx.data_mut(|data| {
+            data.insert_temp(egui::Id::new("openeditor.settings.tab"), 999usize);
+        });
+        assert_eq!(settings_current_tab(&ctx), last);
     }
 
     #[test]

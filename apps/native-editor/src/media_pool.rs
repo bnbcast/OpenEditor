@@ -2736,6 +2736,34 @@ impl MediaPool {
         self.items.iter().find(|item| item.id == id)
     }
 
+    /// First pooled item whose [`MediaItem::path`] equals `path`
+    /// (T2055), mirroring [`Self::get`] for path-keyed callers. When
+    /// several items share the path (the public adders dedupe by
+    /// [`MediaId`], so this can only arise from a hand-built pool),
+    /// the first in pool insertion order is returned.
+    ///
+    /// Matching is exact [`Path`] equality only
+    /// (`item.path.as_path() == path`): no canonicalization, no
+    /// filesystem access, and no [`media_id_for_path`] normalization
+    /// (separator rewriting, trailing-separator stripping, Windows
+    /// lowercasing) is layered on top -- a path that would merely
+    /// hash to a pooled item's [`MediaId`] but is not `Path`-equal
+    /// to its stored path does not match. `None` on an empty pool
+    /// or when no item matches. Pure.
+    pub fn get_by_path(&self, path: &Path) -> Option<&MediaItem> {
+        self.items.iter().find(|item| item.path.as_path() == path)
+    }
+
+    /// Index (in pool insertion order, i.e. [`Self::items`] order)
+    /// of the first pooled item whose [`MediaItem::path`] equals
+    /// `path` (T2055): the position of the item [`Self::get_by_path`]
+    /// returns, so `pool.items()[pool.index_by_path(path)?]` is that
+    /// item. Same exact [`Path`] equality as [`Self::get_by_path`];
+    /// `None` on an empty pool or when no item matches. Pure.
+    pub fn index_by_path(&self, path: &Path) -> Option<usize> {
+        self.items.iter().position(|item| item.path.as_path() == path)
+    }
+
     /// Borrowed view of the pooled items in `sort` order (see
     /// [`PoolSort`]); the pool's own insertion order is unchanged.
     pub fn sorted_items(&self, sort: PoolSort) -> Vec<&MediaItem> {
@@ -8008,6 +8036,94 @@ mod tests {
                 "view mode must not reorder items ({mode:?})"
             );
         }
+    }
+
+    #[test]
+    fn pool_get_by_path_and_index_by_path_exact_match() {
+        // T2055: path-keyed counterparts to `get` (by id). Fixtures
+        // are `pooled_item`s (`MediaItem::new(path)` verbatim, plus a
+        // seeded duration), pushed directly as elsewhere in these
+        // tests -- so their stored `path` is exactly the string
+        // passed here.
+        let empty = MediaPool::new();
+        assert_eq!(empty.get_by_path(Path::new("/media/clip.mp4")), None);
+        assert_eq!(empty.index_by_path(Path::new("/media/clip.mp4")), None);
+
+        let mut pool = MediaPool::new();
+        pool.items.push(pooled_item("/media/clip.mp4", Some(12.5)));
+        pool.items.push(pooled_item("/media/song.mp3", Some(4.25)));
+        pool.items.push(pooled_item("/media/photo.png", None));
+
+        // Hits agree with the by-id lookup (`get`).
+        let clip_id = media_id_for_path(Path::new("/media/clip.mp4"));
+        let by_path = pool
+            .get_by_path(Path::new("/media/clip.mp4"))
+            .expect("clip.mp4 is pooled");
+        assert_eq!(Some(by_path), pool.get(clip_id));
+        assert_eq!(by_path.id, clip_id);
+        assert_eq!(by_path.path, PathBuf::from("/media/clip.mp4"));
+        assert_eq!(by_path.name, "clip.mp4");
+        assert_eq!(by_path.duration_sec, Some(12.5));
+
+        // Indices are in pool insertion order and point at the
+        // same item `get_by_path` returns.
+        assert_eq!(
+            pool.index_by_path(Path::new("/media/clip.mp4")),
+            Some(0)
+        );
+        assert_eq!(
+            pool.index_by_path(Path::new("/media/song.mp3")),
+            Some(1)
+        );
+        assert_eq!(
+            pool.index_by_path(Path::new("/media/photo.png")),
+            Some(2)
+        );
+        let song_index = pool
+            .index_by_path(Path::new("/media/song.mp3"))
+            .expect("song.mp3 is pooled");
+        assert_eq!(
+            &pool.items()[song_index],
+            pool.get_by_path(Path::new("/media/song.mp3"))
+                .expect("song.mp3 is pooled")
+        );
+
+        // Misses: absent paths, in either lookup.
+        assert_eq!(pool.get_by_path(Path::new("/media/missing.mp4")), None);
+        assert_eq!(pool.index_by_path(Path::new("/media/missing.mp4")), None);
+        assert_eq!(pool.get_by_path(Path::new("/other/clip.mp4")), None);
+        assert_eq!(pool.index_by_path(Path::new("/other/clip.mp4")), None);
+
+        // Exact `Path` equality only: no normalization or trimming
+        // is layered on top. A relative spelling of an absolute
+        // stored path, and a path differing only by a trailing
+        // space in the file name, both miss.
+        assert_eq!(pool.get_by_path(Path::new("/media/clip.mp4 ")), None);
+        assert_eq!(pool.index_by_path(Path::new("/media/clip.mp4 ")), None);
+        assert_eq!(pool.get_by_path(Path::new("media/clip.mp4")), None);
+        assert_eq!(pool.index_by_path(Path::new("media/clip.mp4")), None);
+    }
+
+    #[test]
+    fn pool_get_by_path_returns_first_of_duplicate_paths() {
+        // T2055: with duplicate stored paths (only reachable here
+        // by direct pushes, since `add_path` dedupes by id) the
+        // first item in pool order wins, in both lookups; the later
+        // duplicate is untouched.
+        let mut pool = MediaPool::new();
+        pool.items.push(pooled_item("/media/clip.mp4", Some(1.0)));
+        pool.items.push(pooled_item("/media/song.mp3", Some(4.25)));
+        pool.items.push(pooled_item("/media/clip.mp4", Some(2.0)));
+
+        let found = pool
+            .get_by_path(Path::new("/media/clip.mp4"))
+            .expect("clip.mp4 is pooled");
+        assert_eq!(found.duration_sec, Some(1.0));
+        assert_eq!(
+            pool.index_by_path(Path::new("/media/clip.mp4")),
+            Some(0)
+        );
+        assert_eq!(pool.items()[2].duration_sec, Some(2.0));
     }
 
     // -- panel bin filter + bins UI wiring (T1816) ----------------------

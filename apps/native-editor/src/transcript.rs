@@ -122,9 +122,10 @@
 //! sharing the same sanitized speaker (`None`/empty/blank speakers group
 //! together as `None`) into [`SpeakerRun`]s carrying the cue range,
 //! sanitized span, and word count, for display/search grouping. The
-//! panel render still lists cues flat; grouping-aware display is left
-//! to the integrator using [`TranscriptPanelState::runs`] /
-//! [`run_index_for_cue`].
+//! panel render lists cues flat (T2059) but adds a small weak speaker
+//! label above the first cue of each run whose speaker sanitizes to
+//! `Some(..)`; `None` runs get no such label (no fallback label), and
+//! the label is non-interactive — it never selects or seeks.
 //!
 //! Playhead sync (T1732, AUDIT-TRANSCRIPT-38 §3.8.1): the pure helpers
 //! [`cue_index_at_playhead`] / [`word_index_at_playhead`] locate the cue /
@@ -3994,6 +3995,20 @@ pub fn render_transcript_panel(ui: &mut Ui, state: &mut TranscriptPanelState) ->
 /// `None`, a playhead in a gap between cues, or a non-finite playhead
 /// highlights nothing extra and clears `last_sync_cue`. Search/click
 /// highlighting is unchanged and composes with sync highlighting.
+///
+/// Speaker-run headers (T2059): [`TranscriptPanelState::runs`] is
+/// computed once before the cue loop; when a visible cue's absolute
+/// index equals a run's `cue_range.start` and that run's speaker
+/// sanitizes to `Some(..)` (non-blank), a small weak speaker label
+/// renders above the cue's existing (clickable) header. `None`/blank
+/// runs render no label — deliberately no
+/// [`FALLBACK_SPEAKER_LABEL`] fallback here, unlike
+/// [`cue_speaker_label`]. The label is a plain `ui.label`
+/// (non-interactive: it never selects, seeks, or highlights), and the
+/// existing per-cue header/word click, seek, and highlight behaviour
+/// is unchanged. Grouping is over all cues (the search filter does
+/// not re-group), so under a filter the label shows only when the
+/// run's absolute first cue is itself visible.
 ///
 /// Selected-word ops (T1982): when a word is selected, a small row
 /// under the cue list edits its `words` vec via the T1730 ops

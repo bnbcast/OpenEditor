@@ -83,15 +83,18 @@
 //! `exportable_cues`, and file order is preserved (no sorting).
 //!
 //! File IO wrappers ([`cues_from_srt_file`] / [`cues_from_vtt_file`] /
-//! [`write_srt_file`] / [`write_vtt_file`]) are the thin path-based
-//! counterparts of those builders/parsers: reads delegate to
-//! [`parse_srt`] / [`parse_vtt`], writes create missing parent
-//! directories and write [`to_srt`] / [`to_vtt`] output, and every IO or
-//! parse failure names the path. They take a path directly — picking one
-//! via a native file dialog is the app/integrator follow-up — and, like
-//! the parsers, touch no panel state. Speaker handling is inherited
-//! from the parsers/builders: SRT stays lossy (see above), WebVTT
-//! voice tags round-trip.
+//! [`cues_from_ass_file`] / [`write_srt_file`] / [`write_vtt_file`] /
+//! [`write_ass_file`]) are the thin path-based counterparts of those
+//! builders/parsers: reads delegate to [`parse_srt`] / [`parse_vtt`] /
+//! [`parse_ass`], writes create missing parent directories and write
+//! [`to_srt`] / [`to_vtt`] / [`build_ass`] output, and every IO or parse
+//! failure names the path. They take a path directly — picking one via
+//! a native file dialog is the app/integrator follow-up — and, like the
+//! parsers, touch no panel state. Speaker handling is inherited from
+//! the parsers/builders: SRT stays lossy (see above), WebVTT voice tags
+//! round-trip, and ASS's builder-written `Speaker: ` text prefix is
+//! recovered as the speaker by [`parse_ass`] (the builder's sanitizing
+//! aside — see [`build_ass_with_style`]).
 //!
 //! Pure cue-timing ops ([`shift_cues`] / [`trim_cues_to_range`] /
 //! [`nudge_cue_times`]) retime cues in place without touching text or
@@ -2404,7 +2407,7 @@ pub fn parse_vtt(text: &str) -> Result<Vec<CaptionCueView>, String> {
 }
 
 // ---------------------------------------------------------------------------
-// File IO wrappers: SRT / WebVTT files (path-in, path-out)
+// File IO wrappers: SRT / WebVTT / ASS files (path-in, path-out)
 // ---------------------------------------------------------------------------
 
 /// Create `path`'s parent directory (and any missing ancestors), when it
@@ -2486,6 +2489,45 @@ pub fn write_vtt_file(path: &Path, cues: &[CaptionCueView]) -> Result<(), String
     create_parent_dirs(path)?;
     std::fs::write(path, to_vtt(cues)).map_err(|err| {
         format!("failed to write WebVTT file {}: {err}", path.display())
+    })
+}
+
+/// Load cues from the ASS file at `path`: read it as UTF-8 text and
+/// delegate to [`parse_ass`]. Both read and parse failures name `path`
+/// (parse failures keep the parser's line-naming message).
+///
+/// Speaker caveat (inherited from [`parse_ass`]): [`build_ass`] writes
+/// the speaker as a `Speaker: ` prefix in the Dialogue `Text` field
+/// (its Format has no `Speaker` field and its `Name` field is left
+/// empty), and [`parse_ass`] recovers that prefix as `speaker` — so,
+/// unlike SRT, the speaker round-trips through the file (a structural
+/// `Speaker` Format field in files from other writers takes
+/// precedence). The builder's lossy sanitizing still applies (braces
+/// parenthesized, speaker newlines flattened — see
+/// [`build_ass_with_style`]). Touches no panel state — loading the
+/// cues into a [`CaptionsPanelState`] (and its `changed` flag) is the
+/// caller's job, as is choosing `path` (file dialogs are an app
+/// follow-up).
+pub fn cues_from_ass_file(path: &Path) -> Result<Vec<CaptionCueView>, String> {
+    let text = std::fs::read_to_string(path).map_err(|err| {
+        format!("failed to read ASS file {}: {err}", path.display())
+    })?;
+    parse_ass(&text)
+        .map_err(|err| format!("failed to parse ASS file {}: {err}", path.display()))
+}
+
+/// Write `cues` to the ASS file at `path` as [`build_ass`] output:
+/// missing parent directories are created first, then the file is
+/// written (truncating any existing file). Cue selection/sorting and
+/// the `Speaker: ` text prefixes are exactly [`build_ass`]'s
+/// (blank/degenerate cues dropped, sorted by start then end, times
+/// rounded to centiseconds). Every failure names `path`. Choosing
+/// `path` (file dialogs) is an app follow-up; no panel state is
+/// touched.
+pub fn write_ass_file(path: &Path, cues: &[CaptionCueView]) -> Result<(), String> {
+    create_parent_dirs(path)?;
+    std::fs::write(path, build_ass(cues)).map_err(|err| {
+        format!("failed to write ASS file {}: {err}", path.display())
     })
 }
 
@@ -5264,6 +5306,50 @@ mod tests {
     }
 
     #[test]
+    fn ass_file_write_read_roundtrip_recovers_speaker_prefix() {
+        let dir = caption_files_temp_dir("ass-roundtrip");
+        let cues = caption_files_sample_cues();
+        let path = dir.join("captions.ass");
+
+        write_ass_file(&path, &cues).expect("write ASS file");
+        // The file holds exactly the pure builder's output.
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read written ASS file"),
+            build_ass(&cues)
+        );
+
+        // Unlike SRT (lossy), the `Ada: ` text prefix `build_ass`
+        // emits is parsed back as the speaker (`parse_ass` prefix
+        // recovery), so the cues come back exactly as written; the
+        // sample times are already centisecond-exact.
+        let parsed = cues_from_ass_file(&path).expect("read ASS file");
+        assert_eq!(parsed, cues);
+        assert_eq!(parsed[0].speaker, Some("Ada".to_string()));
+
+        // The file round-trip inherits the builder/parser loss
+        // verbatim: braces are parenthesized on export and stay
+        // parenthesized on import (speaker included).
+        let lossy = vec![CaptionCueView::new(
+            0.0,
+            1.0,
+            "{now}",
+            Some("{Ada}".to_string()),
+        )];
+        let lossy_path = dir.join("lossy.ass");
+        write_ass_file(&lossy_path, &lossy).expect("write lossy ASS file");
+        assert_eq!(
+            cues_from_ass_file(&lossy_path).expect("read lossy ASS file"),
+            vec![CaptionCueView::new(
+                0.0,
+                1.0,
+                "(now)",
+                Some("(Ada)".to_string())
+            )]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn caption_files_missing_file_err_names_path() {
         let dir = caption_files_temp_dir("missing");
 
@@ -5282,6 +5368,14 @@ mod tests {
             "{err:?}"
         );
         assert!(err.contains("failed to read WebVTT file"), "{err:?}");
+
+        let missing_ass = dir.join("missing.ass");
+        let err = cues_from_ass_file(&missing_ass).unwrap_err();
+        assert!(
+            err.contains(&missing_ass.display().to_string()),
+            "{err:?}"
+        );
+        assert!(err.contains("failed to read ASS file"), "{err:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -5303,6 +5397,22 @@ mod tests {
         let err = cues_from_vtt_file(&vtt_path).unwrap_err();
         assert!(err.contains(&vtt_path.display().to_string()), "{err:?}");
         assert!(err.contains("missing WEBVTT header"), "{err:?}");
+
+        let ass_path = dir.join("bad.ass");
+        std::fs::write(
+            &ass_path,
+            concat!(
+                "[Events]\n",
+                "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+                "Dialogue: 0,0:00:01.00,bogus,Default,,0,0,0,,x\n",
+            ),
+        )
+        .expect("write malformed ASS fixture");
+        let err = cues_from_ass_file(&ass_path).unwrap_err();
+        assert!(err.contains(&ass_path.display().to_string()), "{err:?}");
+        assert!(err.contains("failed to parse ASS file"), "{err:?}");
+        assert!(err.contains("line 3"), "{err:?}");
+        assert!(err.contains("bogus"), "{err:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -3801,6 +3801,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "needs audio device: manual only (cpal output enumeration crashes device-less CI runners; CI device-less runner cpal crash 2026-12-14 (exit 139 @25003ee); see TEST-CRASH-HUNT); manual run: cargo test -p openreel-native-editor -- --ignored enumerate_output_devices_shape_only"]
     fn enumerate_output_devices_shape_only() {
         // Host-dependent shape test: CI runners may have no audio host
         // or devices, in which case an empty vec is the correct shape.
@@ -3836,6 +3837,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "needs audio device: manual only (cpal output enumeration crashes device-less CI runners; CI device-less runner cpal crash 2026-12-14 (exit 139 @25003ee); see TEST-CRASH-HUNT); manual run: cargo test -p openreel-native-editor -- --ignored find_output_device_by_name_unknown_name_err_contains_name"]
     fn find_output_device_by_name_unknown_name_err_contains_name() {
         // Host may have devices on CI, but this name is guaranteed to miss.
         let unknown = "OpenReel T1861 device definitely not present 9f3k2";
@@ -3872,6 +3874,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "needs audio device: manual only (cpal output enumeration crashes device-less CI runners; CI device-less runner cpal crash 2026-12-14 (exit 139 @25003ee); see TEST-CRASH-HUNT); manual run: cargo test -p openreel-native-editor -- --ignored resolve_preview_device_unknown_name_err_contains_name"]
     fn resolve_preview_device_unknown_name_err_contains_name() {
         // Host may have devices on CI, but this name is guaranteed to miss.
         let unknown = "OpenReel T2009 device definitely not present 9f3k2";
@@ -3890,6 +3893,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "needs audio device: manual only (cpal output enumeration crashes device-less CI runners; CI device-less runner cpal crash 2026-12-14 (exit 139 @25003ee); see TEST-CRASH-HUNT); manual run: cargo test -p openreel-native-editor -- --ignored handle_load_wav_unknown_device_emits_stream_error_after_loaded"]
     fn handle_load_wav_unknown_device_emits_stream_error_after_loaded() {
         // A valid WAV on an unknown named device: validation/reader
         // succeed (`Loaded`, source stays loaded), then the engine's

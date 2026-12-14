@@ -21,8 +21,9 @@
 //! [`duplicate_selected`], [`linked_indices`],
 //! [`selection_range_indices`]/[`selection_range_inclusive_count`]/
 //! [`clips_between_indices`] (T1900 range-selection indices) and
-//! [`SelectionSet`] (T1979 multi-select state, lib only — app/widget
-//! adoption is a follow-up, see [`SelectionSet`]),
+//! [`SelectionSet`] (T1979 multi-select state; stored on
+//! [`TimelineState::selection_set`] and wired into clip clicks
+//! since T2047 — see [`SelectionSet`]),
 //! [`ripple_delete_at`], [`ripple_delete_selected`], [`ripple_trim_clip`],
 //! [`roll_edit`], [`slide_clip`], [`slip_clip`]/[`SlipState`],
 //! [`keyboard_nudge_delta_sec`], [`keyboard_alt_nudge_delta_sec`],
@@ -120,7 +121,10 @@
 //!   [`intersects_viewport`]), and the playhead still paints
 //!   (clipped by the painter when off-screen).
 //! - Clips are painted per track row (`clip.track`, rows derived from
-//!   the slice, at least one row). Clicking selects (white outline);
+//!   the slice, at least one row). Clicking selects (white outline;
+//!   `Ctrl`/`Cmd` toggles and `Shift` extends in
+//!   [`TimelineState::selection_set`], exact modifiers — see the
+//!   range/multi-select bullet below);
 //!   dragging the body moves horizontally only in the widget (no
 //!   track change during a drag, no collision handling for moves —
 //!   overlapping clips can be created). The pure cross-track helpers
@@ -200,21 +204,38 @@
 //!   Drags/trims and the delete/duplicate keys still act on the single
 //!   primary selected clip; callers wanting multi-clip edits apply
 //!   [`TimelineState::linked_indices`] themselves.
-//! - Range selection (T1900) and multi-select state (T1979): the
-//!   pure [`selection_range_indices`] /
+//! - Range selection (T1900) and multi-select state (T1979,
+//!   wired into the widget T2047): the pure
+//!   [`selection_range_indices`] /
 //!   [`selection_range_inclusive_count`] / [`clips_between_indices`]
 //!   helpers compute the inclusive slice-index range between an
 //!   anchor and a target clip (order-independent), clamped to the
-//!   clips slice in the clip-aware variant, and the standalone
-//!   [`SelectionSet`] stores a multi-selection of slice indices
-//!   (`select`/`toggle`/`extend_range`/`retain_within`). Lib only
-//!   this wave: [`TimelineState::selected`] remains a single
-//!   `Option<usize>` UNCHANGED, no `TimelineState` field holds a
-//!   `SelectionSet` yet, and no widget wiring stores an anchor,
-//!   reads a multi-selection, or wires shift-click — see
-//!   [`SelectionSet`] for the documented app-adoption follow-up
-//!   (`TimelineState` field + shift-click widget via
-//!   [`clips_between_indices`]).
+//!   clips slice in the clip-aware variant, and [`SelectionSet`]
+//!   stores a multi-selection of slice indices
+//!   (`select`/`toggle`/`extend_range`/`retain_within`).
+//!   [`TimelineState::selection_set`] now holds that set alongside
+//!   the single primary [`TimelineState::selected`]
+//!   `Option<usize>` (UNCHANGED as the primary/anchor index and
+//!   outcome source): a plain primary clip click selects only
+//!   ([`TimelineState::select_clip_only`]), a `Ctrl`/`Cmd`-only
+//!   click toggles ([`TimelineState::toggle_clip_selection`]), and
+//!   a `Shift`-only click extends the range from the primary
+//!   ([`TimelineState::extend_selection_to`]) — exact modifiers
+//!   like the blade/snap key helpers, with any other chord
+//!   (e.g. `Alt`, `Ctrl`/`Cmd`+`Shift`) falling back to the plain
+//!   single-select it was before. Only the click branch is wired:
+//!   drag-start, secondary-click and keyboard-cycling selection
+//!   still single-select via [`TimelineState::select_clip`]
+//!   (which now also resets the set, keeping the two in sync).
+//!   The set is pruned with `retain_within(clips.len())` at the
+//!   readonly frame start and, in [`timeline_ui_vec`], after the
+//!   reported edits have been applied to the `Vec` (it drops
+//!   out-of-range indices only; it does not renumber middle
+//!   insert/delete shifts). Painting still outlines the primary
+//!   `selected` (plus its linked group) only, and drags/trims and
+//!   delete/duplicate still act on the single primary clip —
+//!   painting outlines for every set member and multi-clip edits
+//!   remain follow-ups (see [`SelectionSet`]).
 //! - Track headers (T616) paint in a left gutter ([`TRACK_HEADER_WIDTH`]
 //!   wide; time zero starts to its right): per track row the header
 //!   name (custom [`TimelineState::track_names`] entry or the
@@ -1106,7 +1127,34 @@ pub struct TimelineState {
     /// end are skipped), so no invariant is required of the caller.
     pub markers: Vec<crate::markers::MarkerView>,
     /// Selected clip as an index into the clips slice, if any.
+    /// This remains the primary/anchor selection: the widget's
+    /// drags, trims, delete/duplicate/split keys, context menu and
+    /// [`TimelineOutcome::selected`] reporting all act on and
+    /// mirror this single index, exactly as before T2047.
     pub selected: Option<usize>,
+    /// Multi-clip selection state (T1979, wired in T2047): the set
+    /// of selected slice indices maintained alongside the primary
+    /// [`Self::selected`]. The widget's clip-click branch writes
+    /// it via [`Self::select_clip_only`] (plain click),
+    /// [`Self::toggle_clip_selection`] (`Ctrl`/`Cmd`-only click)
+    /// and [`Self::extend_selection_to`] (`Shift`-only click), and
+    /// [`Self::select_clip`] (drag-start, secondary click and
+    /// keyboard cycling) resets it to the singleton `{index}` so
+    /// those single-select paths stay in sync. Invariant when
+    /// those helpers mediate: `selected` is `Some(i)` only when
+    /// `i` is in the set, and `None` exactly when the set is
+    /// empty. Assigning the pub `selected` field directly (as
+    /// `app.rs` does at its mirror sites) bypasses that sync —
+    /// such a caller must route through the helpers (or accept a
+    /// stale set, pruned only by [`SelectionSet::retain_within`]
+    /// at the widget frame start / after [`timeline_ui_vec`]
+    /// applies its edits; that prune drops indices
+    /// `>= clips.len()` and never renumbers middle
+    /// insert/delete shifts). Painting still outlines only the
+    /// primary `selected` plus its linked group this wave; read
+    /// the full multi-selection via
+    /// [`SelectionSet::selected_sorted`].
+    pub selection_set: SelectionSet,
     /// Active tool (MIGRATION 3.4.3): [`TimelineTool::Select`] (the
     /// default) or [`TimelineTool::Blade`]. The caller may set it
     /// directly (e.g. from its own panel-chrome toolbar button — see
@@ -1173,6 +1221,7 @@ impl Default for TimelineState {
             snap_enabled: true,
             markers: Vec::new(),
             selected: None,
+            selection_set: SelectionSet::default(),
             tool: TimelineTool::Select,
             linked_selection: true,
             track_mixer: Vec::new(),
@@ -1256,18 +1305,79 @@ impl TimelineState {
         linked_indices(clips, self.selected)
     }
 
-    /// Select the clip at `index` (the widget's click/drag/context-menu
-    /// entry point): sets the primary [`Self::selected`] clip, from
-    /// which [`Self::linked_indices`] derives the linked group when
-    /// [`Self::linked_selection`] is on. Returns `true` when the index
-    /// is in range; an out-of-range index leaves the selection
-    /// unchanged and returns `false`.
+    /// Select the clip at `index` (the widget's drag-start,
+    /// context-menu and keyboard-cycling entry point — the primary
+    /// click branch uses [`Self::select_clip_only`] instead, to
+    /// dispatch on click modifiers): sets the primary
+    /// [`Self::selected`] clip, from which
+    /// [`Self::linked_indices`] derives the linked group when
+    /// [`Self::linked_selection`] is on, and resets
+    /// [`Self::selection_set`] to exactly `{index}` (T2047, via
+    /// [`Self::select_clip_only`]) so these single-select paths
+    /// never leave a stale multi-selection behind. Returns `true`
+    /// when the index is in range; an out-of-range index leaves
+    /// both selections unchanged and returns `false`.
     pub fn select_clip(&mut self, clips: &[TimelineClip], index: usize) -> bool {
         if index >= clips.len() {
             return false;
         }
-        self.selected = Some(index);
+        self.select_clip_only(index);
         true
+    }
+
+    /// Select exactly `index` and nothing else (T2047, the
+    /// plain-click primitive): [`Self::selection_set`] becomes
+    /// `{index}` and [`Self::selected`] becomes `Some(index)`.
+    /// Like the [`SelectionSet`] primitives it consults no clips
+    /// slice, so any `usize` may be stored (the widget only calls
+    /// it with an enumerated, in-range index; prune with
+    /// [`SelectionSet::retain_within`] once a slice length is
+    /// known). Contrast [`Self::select_clip`], the bounds-checked
+    /// variant taking a slice.
+    pub fn select_clip_only(&mut self, index: usize) {
+        self.selection_set.select(index);
+        self.selected = Some(index);
+    }
+
+    /// Toggle `index` in the multi-selection (T2047, the
+    /// `Ctrl`/`Cmd`-click primitive): delegates to
+    /// [`SelectionSet::toggle`], then re-derives the primary
+    /// [`Self::selected`] as follows — when `index` is now
+    /// selected, `selected` tracks the last clicked index
+    /// (`Some(index)`, even when it is not the largest selected
+    /// index); when `index` was toggled off, `selected` becomes
+    /// `selection_set.selected_sorted().last()` — the largest
+    /// remaining selected index, or `None` when the set is now
+    /// empty. (So toggling off a non-primary member still moves
+    /// the primary to that largest remaining index; that is the
+    /// documented rule, pinned by tests.) No clips slice is
+    /// consulted, so any `usize` may be toggled.
+    pub fn toggle_clip_selection(&mut self, index: usize) {
+        if self.selection_set.toggle(index) {
+            self.selected = Some(index);
+        } else {
+            self.selected = self.selection_set.selected_sorted().last().copied();
+        }
+    }
+
+    /// Extend the multi-selection from the primary selection to
+    /// `target` (T2047, the `Shift`-click primitive): the anchor
+    /// is the current [`Self::selected`] (or `target` itself when
+    /// nothing is selected), the inclusive slice-index range
+    /// `anchor..=target` is unioned into [`Self::selection_set`]
+    /// via [`SelectionSet::extend_range`] (indices already
+    /// selected outside the range are kept — this extends, it
+    /// does not replace-with-range), and `selected` becomes
+    /// `Some(target)`. Because the primary moves to `target`, a
+    /// second extend anchors at the previous target (chained
+    /// extends), not at the original anchor. No clips slice is
+    /// consulted: the range is not clamped to any clip list, so
+    /// indices past the end are stored until
+    /// [`SelectionSet::retain_within`] prunes them.
+    pub fn extend_selection_to(&mut self, target: usize) {
+        let anchor = self.selected.unwrap_or(target);
+        self.selection_set.extend_range(anchor, target);
+        self.selected = Some(target);
     }
 
     fn sanitized_px_per_sec(&mut self) -> f32 {
@@ -1417,6 +1527,51 @@ impl TimelineState {
             TrackHeaderButton::Lock => self.toggle_track_locked(track),
             TrackHeaderButton::Eye => self.toggle_track_eye(track),
         }
+    }
+}
+
+/// What a primary clip click does to the selection (T2047), by
+/// exact modifiers — see [`clip_click_selection_action`]. Private:
+/// the widget's click branch is the only consumer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClipClickSelectionAction {
+    /// Plain single-select: [`TimelineState::select_clip_only`].
+    SelectOnly,
+    /// Toggle membership: [`TimelineState::toggle_clip_selection`].
+    Toggle,
+    /// Extend the range from the primary:
+    /// [`TimelineState::extend_selection_to`].
+    Extend,
+}
+
+/// Pure exact-modifier dispatch for a primary clip click (T2047):
+/// the [`ClipClickSelectionAction`] for one click whose modifiers
+/// the caller read from egui's input, with `cmd` collapsed as
+/// `ctrl || command || mac_cmd` (the convention at the
+/// editing-key site in `timeline_ui_readonly` and in
+/// [`apply_timeline_editing_key_presses`]).
+///
+/// | Modifiers | Action |
+/// |---|---|
+/// | none | `SelectOnly` |
+/// | `Ctrl`/`Cmd` only | `Toggle` |
+/// | `Shift` only | `Extend` |
+/// | `Alt` present, or `Ctrl`/`Cmd`+`Shift` (any others) | `SelectOnly` |
+///
+/// The last row is the documented fallback, mirroring the blade
+/// helpers' exactness (`Ctrl`/`Cmd` and `Shift` are each
+/// recognised only alone; see [`snap_toggle_requested`]) while
+/// preserving the pre-T2047 behaviour that every primary clip
+/// click selected the clicked clip: an unrecognised chord
+/// single-selects instead of toggling/extending, so a click
+/// never *deselects* by falling through. Pure.
+fn clip_click_selection_action(cmd: bool, alt: bool, shift: bool) -> ClipClickSelectionAction {
+    if cmd && !alt && !shift {
+        ClipClickSelectionAction::Toggle
+    } else if shift && !alt && !cmd {
+        ClipClickSelectionAction::Extend
+    } else {
+        ClipClickSelectionAction::SelectOnly
     }
 }
 
@@ -3703,6 +3858,30 @@ pub fn linked_indices(clips: &[TimelineClip], selected: Option<usize>) -> Vec<us
     }
 }
 
+/// Whether the clip at `index` paints with the selection outline
+/// (T2056): `index` is the primary [`TimelineState::selected`],
+/// is in the caller-supplied `linked` slice, or is in the
+/// multi-selection [`TimelineState::selection_set`]. The widget's
+/// clip paint loop passes its flag-gated
+/// [`TimelineState::linked_indices`] slice as `linked` (this
+/// helper itself recomputes no group expansion and consults no
+/// clips slice or `linked_selection` flag) and paints every
+/// outlined clip with the same white stroke. The explicit primary
+/// check keeps the predicate correct for any `linked` slice —
+/// unlike the flag-gated slice the widget passes, it need not
+/// already contain the primary. Pure and boundless: a stale
+/// `index` still reports outlined when the primary or the set
+/// names it (the paint loop only queries enumerated clips, and
+/// the widget prunes the set at the frame start). Outline only:
+/// this says nothing about the lightened selected fill, the
+/// primary-only trim hints, dimming of non-members (none is
+/// added), or which clip edits act on.
+pub fn clip_is_selection_outlined(state: &TimelineState, index: usize, linked: &[usize]) -> bool {
+    state.selected == Some(index)
+        || linked.contains(&index)
+        || state.selection_set.contains(index)
+}
+
 // ---------------------------------------------------------------------------
 // Range selection indices (T1900, pure helpers, unit-tested below)
 // ---------------------------------------------------------------------------
@@ -3751,14 +3930,15 @@ pub fn selection_range_indices(anchor: usize, target: usize) -> Vec<usize> {
 /// before materializing, so a huge `target` cannot force an
 /// allocation larger than `clips.len()` entries. Pure.
 ///
-/// Indices only (T1900; state T1979): this helper itself adds no
-/// widget wiring — [`TimelineState::selected`] remains a single
-/// `Option<usize>`. The standalone [`SelectionSet`] (lib only,
-/// below) can store the resulting indices; storing an anchor / a
-/// multi-selection on `TimelineState` and wiring e.g. shift-click
-/// in the widget to it is the app-adoption follow-up documented
-/// on [`SelectionSet`]. Until then callers can keep the anchor
-/// themselves and apply this range when the target click lands.
+/// Indices only (T1900; state T1979, widget wiring T2047): this
+/// helper itself adds no widget wiring, and the widget's
+/// `Shift`-click path does not call it — that path is
+/// [`TimelineState::extend_selection_to`], which unions the
+/// unclamped [`selection_range_indices`] range from the primary
+/// `selected` anchor into [`TimelineState::selection_set`] (see
+/// [`SelectionSet`]). This clamped variant remains for callers
+/// who need the range materialised against a concrete clips
+/// slice (e.g. to act on exactly those clips).
 pub fn clips_between_indices(clips: &[TimelineClip], anchor: usize, target: usize) -> Vec<usize> {
     if clips.is_empty() {
         return Vec::new();
@@ -3774,62 +3954,63 @@ pub fn clips_between_indices(clips: &[TimelineClip], anchor: usize, target: usiz
 }
 
 // ---------------------------------------------------------------------------
-// Multi-select state (T1979, lib only, unit-tested below)
+// Multi-select state (T1979; wired into TimelineState T2047,
+// unit-tested below)
 // ---------------------------------------------------------------------------
 
-/// Multi-clip selection state (T1979): a sorted set of selected
-/// slice indices, the standalone state a future multi-select /
-/// shift-click widget will operate on.
+/// Multi-clip selection state (T1979, wired into the widget
+/// T2047): a sorted set of selected slice indices, stored on
+/// [`TimelineState::selection_set`] alongside the single
+/// `Option<usize>` primary selection
+/// ([`TimelineState::selected`], UNCHANGED as the primary/anchor
+/// index for the existing single-clip paths and outcome
+/// reporting).
 ///
-/// This is *lib only* this wave: [`SelectionSet`] is deliberately
-/// NOT stored on [`TimelineState`] yet — [`TimelineState::selected`]
-/// remains the single `Option<usize>` primary selection, UNCHANGED,
-/// and the widget (`timeline_ui` / `timeline_ui_readonly` /
-/// `timeline_ui_vec`) neither reads nor writes a `SelectionSet`,
-/// paints outlines for one, nor acts on one for drags/trims or
-/// delete/duplicate. Indices are positional slice indices (the
-/// same basis as [`TimelineState::selected`] / [`linked_indices`]);
-/// nothing here consults a clips slice, so out-of-range indices
-/// can be stored until pruned with
-/// [`SelectionSet::retain_within`]. Pure value type: no egui, no
-/// allocation beyond the set's own nodes (and the vec returned by
+/// Widget wiring (T2047): the primary clip-click branch in
+/// `timeline_ui_readonly` dispatches on exact modifiers (see
+/// `clip_click_selection_action`) — plain click:
+/// [`TimelineState::select_clip_only`] (`select(index)` plus
+/// `selected = Some(index)`); `Ctrl`/`Cmd`-only click:
+/// [`TimelineState::toggle_clip_selection`]; `Shift`-only click:
+/// [`TimelineState::extend_selection_to`], which unions the
+/// unclamped range from the primary anchor via
+/// [`SelectionSet::extend_range`] (callers needing the range
+/// clamped to a slice can materialise [`clips_between_indices`]
+/// themselves). Drag-start, secondary-click and keyboard-cycling
+/// single-selects go through [`TimelineState::select_clip`],
+/// which resets the set to the singleton, so the two selections
+/// stay in sync on those paths; direct assignment to the pub
+/// `selected` field bypasses the sync (see the field docs).
+/// The widget prunes with [`SelectionSet::retain_within`]
+/// (`clips.len()`) at the readonly frame start and, in
+/// `timeline_ui_vec`, after the reported edits have been
+/// applied to the `Vec`.
+///
+/// Still follow-ups (not this wave): painting a selection
+/// outline for every index in
+/// [`SelectionSet::selected_sorted`] alongside the primary
+/// `selected` outline (painting reads the primary/linked
+/// selection only), rebuilding/remapping the set when an
+/// insert/delete/split shifts slice indices (`retain_within`
+/// only drops indices `>= len`; it does not renumber), routing
+/// `app.rs`'s direct `selected` assignments through the helpers,
+/// and only then letting multi-clip drag/delete/duplicate act
+/// on the set instead of the single primary clip. Indices are
+/// positional slice indices (the same basis as
+/// [`TimelineState::selected`] / [`linked_indices`]); nothing
+/// here consults a clips slice, so out-of-range indices can be
+/// stored until pruned with [`SelectionSet::retain_within`].
+/// Pure value type: no egui, no allocation beyond the set's own
+/// nodes (and the vec returned by
 /// [`SelectionSet::selected_sorted`]).
-///
-/// App adoption follow-up (a later wave, documented here so the
-/// integrator does not have to guess the intended wiring):
-/// - Add a `TimelineState` field (e.g.
-///   `pub selection_set: SelectionSet`, starting from
-///   `SelectionSet::default()`) alongside `selected`, keeping
-///   `selected` as the primary/anchor index for the existing
-///   single-clip paths and outcome reporting.
-/// - Plain clip click: `selection_set.select(index)` (plus
-///   `selected = Some(index)`); Ctrl/Cmd+click:
-///   `selection_set.toggle(index)`; Shift+click (shift-click
-///   widget): resolve the clamped range with
-///   [`clips_between_indices`] from the anchor to the clicked
-///   clip, then fold it into the set — start from
-///   `select(anchor)` and call [`SelectionSet::extend_range`] for
-///   the classic replace-with-range behaviour, call
-///   `extend_range` alone to union onto existing toggled
-///   selections, or extend the pub `indices` set directly from
-///   the `clips_between_indices` vec when it must match exactly.
-/// - Paint a selection outline for every index in
-///   [`SelectionSet::selected_sorted`] alongside the primary
-///   `selected` outline, prune with
-///   [`SelectionSet::retain_within`] (`clips.len()`) whenever the
-///   clips slice shrinks, and rebuild/remap the set when an
-///   insert/delete/split shifts slice indices (`retain_within`
-///   only drops indices `>= len`; it does not renumber). Only
-///   then should multi-clip drag/delete/duplicate act on the set
-///   instead of the single primary clip.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectionSet {
     /// Selected slice indices, ascending (the `BTreeSet` iteration
     /// order); duplicates are impossible by construction. Pub so
     /// callers can build/inspect a set directly (e.g.
 /// `SelectionSet { indices: BTreeSet::from([1, 3]) }` in tests, or
-    /// folding a [`clips_between_indices`] vec in during the
-    /// app-adoption shift-click wiring); the methods below are
+    /// folding a [`clips_between_indices`] vec in when a caller
+    /// needs a slice-clamped range); the methods below are
     /// the intended mutation surface.
     pub indices: std::collections::BTreeSet<usize>,
 }
@@ -3887,8 +4068,9 @@ impl SelectionSet {
     /// and indices already selected outside the range are kept.
     /// Contrast [`Self::select`], which replaces everything, and
     /// a leading `select(anchor)` + `extend_range(..)`, which
-    /// gives the classic replace-with-range behaviour (see the
-    /// struct-level adoption follow-up).
+    /// gives the classic replace-with-range behaviour (the
+    /// widget's `Shift`-click instead unions onto the existing
+    /// set — see [`TimelineState::extend_selection_to`]).
     ///
     /// No slice is consulted, so the range is NOT clamped to any
     /// clip list (unlike [`clips_between_indices`]): a range past
@@ -5071,6 +5253,13 @@ pub fn timeline_ui(
 /// clamped into the selected clip. The applied index (if
 /// any) is reported as `deleted_clip` / `duplicated_clip` / `split_clip` / `frozen_clip`
 /// and `selected`/`selection_changed` reflect the post-edit state.
+/// After every reported edit above has been applied (those are
+/// the only length-changing mutations this fn makes to `clips`),
+/// `state.selection_set` is pruned with
+/// `retain_within(clips.len())` (T2047): indices past the new
+/// end are dropped; middle insert/delete shifts are not
+/// renumbered, so the set may then point at shifted clips until
+/// a caller rebuilds it (see [`SelectionSet`]).
 /// This is the entry point to prefer for editing; it needs `Vec`
 /// because split/duplicate insert and delete removes.
 pub fn timeline_ui_vec(
@@ -5150,6 +5339,13 @@ pub fn timeline_ui_vec(
         }
     }
 
+    // T2047 prune: every length-changing outcome application
+    // above (delete / ripple-delete / duplicate / split / blade
+    // split / freeze) has now mutated `clips`. Drop selected
+    // indices past the new end; this does not renumber indices
+    // shifted by a middle insert/delete (see `SelectionSet`).
+    state.selection_set.retain_within(clips.len());
+
     outcome.selected = state.selected;
     outcome.selection_changed = outcome.selected != previous_selection;
     outcome
@@ -5181,6 +5377,12 @@ pub fn timeline_ui_readonly(
     if state.drag.is_some_and(|drag| drag.clip_index >= clips.len()) {
         state.drag = None;
     }
+    // T2047: the same shrink prune for the multi-selection — a
+    // caller-side slice replacement via `timeline_ui` /
+    // `timeline_ui_readonly` (which never applies the reported
+    // length-changing edits themselves) can leave indices past
+    // the end behind. Drops `>= clips.len()` only; no renumber.
+    state.selection_set.retain_within(clips.len());
     let declared_duration = effective_duration_sec(state.duration_sec, clips);
     // Clamp to what will actually be painted below: the declared/clip
     // duration, widened to at least the visible viewport (the scroll
@@ -5441,11 +5643,41 @@ pub fn timeline_ui_readonly(
                 any_timeline_widget_focused = true;
             }
 
-            // Selection goes through the linked-aware entry point
-            // (`select_clip` sets the primary clip; `linked_indices`
-            // expands it to the linked group for painting/callers).
+            // Click selection (T2047): only this `clicked()` branch
+            // (a press+release without a drag) is modifier-aware;
+            // the `drag_started` selection below is unchanged. A
+            // plain click single-selects via `select_clip_only`
+            // (the linked-aware primary `selected`, from which
+            // `linked_indices` expands the linked group for
+            // painting/callers, is set exactly as before), a
+            // `Ctrl`/`Cmd`-only click toggles the clip in
+            // `selection_set`, and a `Shift`-only click extends
+            // the set's range from the primary — exact modifiers
+            // (`cmd` collapsed `ctrl || command || mac_cmd`, as
+            // at the editing-key site below), with any other
+            // chord (e.g. `Alt`, `Ctrl`/`Cmd`+`Shift`) falling
+            // back to the plain single-select. See
+            // `clip_click_selection_action`.
             if response.clicked() {
-                state.select_clip(clips, index);
+                let (cmd, alt, shift) = ui.input(|input| {
+                    let modifiers = &input.modifiers;
+                    (
+                        modifiers.ctrl || modifiers.command || modifiers.mac_cmd,
+                        modifiers.alt,
+                        modifiers.shift,
+                    )
+                });
+                match clip_click_selection_action(cmd, alt, shift) {
+                    ClipClickSelectionAction::Toggle => {
+                        state.toggle_clip_selection(index);
+                    }
+                    ClipClickSelectionAction::Extend => {
+                        state.extend_selection_to(index);
+                    }
+                    ClipClickSelectionAction::SelectOnly => {
+                        state.select_clip_only(index);
+                    }
+                }
                 // Track lock (T1767): a blade click on a locked
                 // track's clip still selects it (above) but emits no
                 // split request.
@@ -6113,9 +6345,14 @@ pub fn timeline_ui_readonly(
             // Clips. Linked selection (T615): every clip in the linked
             // group around the primary selection paints highlighted
             // alongside it; the trim grab-zone hints below stay on the
-            // primary clip only.
+            // primary clip only. Multi-selection (T2056): the outline
+            // below additionally covers every `selection_set` member
+            // (same white stroke, via `clip_is_selection_outlined`);
+            // the lightened fill stays primary/linked-only and
+            // non-members are not dimmed.
+            let linked = state.linked_indices(clips);
             let mut linked_highlight = vec![false; clips.len()];
-            for linked_index in state.linked_indices(clips) {
+            for &linked_index in &linked {
                 if linked_index < linked_highlight.len() {
                     linked_highlight[linked_index] = true;
                 }
@@ -6140,6 +6377,9 @@ pub fn timeline_ui_readonly(
                 let rect = clip_pixel_rect(start_sec, duration_sec, clip);
                 let is_primary = state.selected == Some(index);
                 let is_selected = linked_highlight[index];
+                // T2056: outline-only multi-selection extension — the
+                // `is_selected` fill above is unchanged.
+                let is_outlined = clip_is_selection_outlined(state, index, &linked);
                 let mut fill = if is_selected {
                     lighten(clip.color, 0.18)
                 } else {
@@ -6200,7 +6440,7 @@ pub fn timeline_ui_readonly(
                         ));
                     },
                 );
-                if is_selected {
+                if is_outlined {
                     painter.rect_stroke(
                         rect,
                         Rounding::same(3.0),
@@ -9680,6 +9920,204 @@ mod tests {
         assert_eq!(set.selected_sorted(), (0..=9).collect::<Vec<_>>());
         assert_eq!(set.retain_within(5), 5);
         assert_eq!(set.selected_sorted(), vec![0, 1, 2, 3, 4]);
+    }
+
+    // -- TimelineState multi-select helpers (T2047) --------------------------
+    // No egui harness exists for `timeline_ui_readonly` in this module
+    // (T749/T1767 precedent above), so the widget click branch itself
+    // — including its `retain_within` prunes — is not exercised here;
+    // the pure helpers it dispatches to, and the exact-modifier
+    // classifier it reads, are pinned by the tables below.
+
+    #[test]
+    fn timeline_state_default_starts_with_empty_selection_set() {
+        for state in [TimelineState::default(), TimelineState::new()] {
+            assert_eq!(state.selected, None);
+            assert!(state.selection_set.is_empty());
+            assert_eq!(state.selection_set.len(), 0);
+            assert_eq!(state.selection_set.selected_sorted(), Vec::<usize>::new());
+            assert_eq!(state.selection_set, SelectionSet::default());
+        }
+        assert_eq!(TimelineState::default(), TimelineState::new());
+    }
+
+    #[test]
+    fn select_clip_only_replaces_set_and_primary_table() {
+        // (clicked index, expected set, expected primary afterwards):
+        // every call discards the previous multi-selection.
+        let cases: &[(usize, &[usize])] = &[(2, &[2]), (4, &[4]), (4, &[4]), (0, &[0])];
+        let mut state = TimelineState::default();
+        // Start from a multi-selection to prove the replace.
+        state.toggle_clip_selection(1);
+        state.toggle_clip_selection(3);
+        assert_eq!(state.selection_set.selected_sorted(), vec![1, 3]);
+        assert_eq!(state.selected, Some(3));
+        for &(index, expected) in cases {
+            state.select_clip_only(index);
+            assert_eq!(
+                state.selection_set.selected_sorted(),
+                expected.to_vec(),
+                "select_clip_only {index}"
+            );
+            assert_eq!(state.selected, Some(index), "primary after {index}");
+            assert!(state.selection_set.contains(index));
+        }
+        // No slice is consulted: even the largest index is stored.
+        state.select_clip_only(usize::MAX);
+        assert_eq!(state.selection_set.selected_sorted(), vec![usize::MAX]);
+        assert_eq!(state.selected, Some(usize::MAX));
+    }
+
+    #[test]
+    fn toggle_clip_selection_tracks_clicked_on_and_last_remaining_off_table() {
+        // (toggled index, expected set, expected primary afterwards):
+        // on -> primary is the clicked index (not the max); off ->
+        // primary is the largest remaining index, or None when empty.
+        let cases: &[(usize, &[usize], Option<usize>)] = &[
+            (3, &[3], Some(3)),
+            (1, &[1, 3], Some(1)),
+            (0, &[0, 1, 3], Some(0)),
+            (2, &[0, 1, 2, 3], Some(2)),
+            // Toggling off a non-primary member still moves the
+            // primary to the largest remaining index (3, not the
+            // previously primary 2) — the documented rule.
+            (0, &[1, 2, 3], Some(3)),
+            (3, &[1, 2], Some(2)),
+            (1, &[2], Some(2)),
+            (2, &[], None),
+            (2, &[2], Some(2)),
+        ];
+        let mut state = TimelineState::default();
+        for &(index, expected_set, expected_selected) in cases {
+            state.toggle_clip_selection(index);
+            assert_eq!(
+                state.selection_set.selected_sorted(),
+                expected_set.to_vec(),
+                "toggle {index}"
+            );
+            assert_eq!(state.selected, expected_selected, "primary after toggle {index}");
+            assert_eq!(
+                state.selection_set.contains(index),
+                expected_set.contains(&index),
+                "contains {index}"
+            );
+            // Invariant: a present primary is always a set member.
+            if let Some(primary) = state.selected {
+                assert!(state.selection_set.contains(primary), "primary {primary} in set");
+            }
+        }
+    }
+
+    #[test]
+    fn extend_selection_to_anchors_at_primary_chains_and_unions_table() {
+        // From no selection the anchor is the target itself.
+        let mut state = TimelineState::default();
+        state.extend_selection_to(2);
+        assert_eq!(state.selection_set.selected_sorted(), vec![2]);
+        assert_eq!(state.selected, Some(2));
+
+        // (initial primary via select_clip_only, target, expected set):
+        // the range unions onto the existing set, in either
+        // direction, and the primary moves to the target.
+        let cases: &[(usize, usize, &[usize])] = &[
+            (2, 4, &[2, 3, 4]),
+            (2, 0, &[0, 1, 2]),
+            (2, 2, &[2]),
+            (4, 1, &[1, 2, 3, 4]),
+            (0, 0, &[0]),
+        ];
+        for &(anchor, target, expected) in cases {
+            let mut state = TimelineState::default();
+            state.select_clip_only(anchor);
+            state.extend_selection_to(target);
+            assert_eq!(
+                state.selection_set.selected_sorted(),
+                expected.to_vec(),
+                "anchor {anchor} extend to {target}"
+            );
+            assert_eq!(state.selected, Some(target), "primary after extend to {target}");
+        }
+
+        // Chained extends anchor at the previous target (the
+        // primary moved there), not at the original anchor, and
+        // union rather than replace: 2 -> 4 -> 1 keeps 1..=4.
+        let mut chained = TimelineState::default();
+        chained.select_clip_only(2);
+        chained.extend_selection_to(4);
+        assert_eq!(chained.selection_set.selected_sorted(), vec![2, 3, 4]);
+        assert_eq!(chained.selected, Some(4));
+        chained.extend_selection_to(1);
+        assert_eq!(chained.selection_set.selected_sorted(), vec![1, 2, 3, 4]);
+        assert_eq!(chained.selected, Some(1));
+
+        // Drifted state (pub-field assignment cleared the primary
+        // but not the set): the anchor falls back to the target,
+        // so only `{target}` is unioned onto the existing set.
+        let mut drifted = TimelineState::default();
+        drifted.select_clip_only(5);
+        drifted.selected = None;
+        drifted.extend_selection_to(2);
+        assert_eq!(drifted.selection_set.selected_sorted(), vec![2, 5]);
+        assert_eq!(drifted.selected, Some(2));
+
+        // No slice is consulted (no clamping): an extended range
+        // past a later-known end is stored verbatim until pruned
+        // with `retain_within` — the prune the widget applies at
+        // its frame start / after `timeline_ui_vec` applies edits.
+        let mut unclamped = TimelineState::default();
+        unclamped.select_clip_only(0);
+        unclamped.extend_selection_to(9);
+        assert_eq!(unclamped.selection_set.selected_sorted(), (0..=9).collect::<Vec<_>>());
+        assert_eq!(unclamped.selection_set.retain_within(3), 7);
+        assert_eq!(unclamped.selection_set.selected_sorted(), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn select_clip_resyncs_selection_set_and_rejects_out_of_range() {
+        // The bounds-checked single-select path (drag-start,
+        // secondary click, keyboard cycling) resets the set to
+        // the singleton, so a prior multi-selection cannot leak
+        // into those paths; out-of-range leaves both untouched.
+        let clips = vec![clip(0, 0.0, 2.0), clip(0, 2.0, 2.0), clip(0, 4.0, 2.0)];
+        let mut state = TimelineState::default();
+        state.toggle_clip_selection(0);
+        state.toggle_clip_selection(2);
+        assert_eq!(state.selection_set.selected_sorted(), vec![0, 2]);
+        assert_eq!(state.selected, Some(2));
+
+        assert!(state.select_clip(&clips, 1));
+        assert_eq!(state.selected, Some(1));
+        assert_eq!(state.selection_set.selected_sorted(), vec![1]);
+
+        assert!(!state.select_clip(&clips, 99));
+        assert_eq!(state.selected, Some(1));
+        assert_eq!(state.selection_set.selected_sorted(), vec![1]);
+    }
+
+    #[test]
+    fn clip_click_selection_action_exact_modifier_table() {
+        // (cmd, alt, shift, expected): `cmd` is the caller-collapsed
+        // `ctrl || command || mac_cmd`; Ctrl/Cmd and Shift are
+        // recognised only alone, every other chord falls back to
+        // the plain single-select (the pre-T2047 click behaviour).
+        use ClipClickSelectionAction::{Extend, SelectOnly, Toggle};
+        let cases: &[(bool, bool, bool, ClipClickSelectionAction)] = &[
+            (false, false, false, SelectOnly),
+            (true, false, false, Toggle),
+            (false, false, true, Extend),
+            (true, false, true, SelectOnly),
+            (false, true, false, SelectOnly),
+            (true, true, false, SelectOnly),
+            (false, true, true, SelectOnly),
+            (true, true, true, SelectOnly),
+        ];
+        for &(cmd, alt, shift, expected) in cases {
+            assert_eq!(
+                clip_click_selection_action(cmd, alt, shift),
+                expected,
+                "cmd={cmd} alt={alt} shift={shift}"
+            );
+        }
     }
 
     // -- speed badge (T603 display label) ------------------------------------

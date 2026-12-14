@@ -8,9 +8,10 @@
 //! with `max_tokens: 4096`, `x-api-key` + `anthropic-version:
 //! 2023-06-01` headers, and text-block message content. There is no
 //! `stream` field in the non-streaming builders, no `tools` there
-//! either (the opt-in [`build_openai_request_with_tools`] is the
-//! sole OpenAI tools producer this wave; no Anthropic tools variant
-//! exists — see its docs), and no `system` prompt here: the
+//! either (the opt-in [`build_openai_request_with_tools`] /
+//! [`build_anthropic_request_with_tools`] builders are the sole
+//! tools producers this wave — see their docs), and no `system`
+//! prompt here: the
 //! native [`ChatMsg`] history has no system/tool roles (the design's
 //! §2.3 "native scope reduction"), so the Anthropic top-level
 //! `system` field — extracted from a system message on the web —
@@ -235,10 +236,10 @@ pub fn build_openai_request(
 /// neither `tools` nor `tool_choice` is inserted, so URL, headers,
 /// and body all match exactly (pinned by test).
 ///
-/// Wire scope (this wave): OpenAI only. There is deliberately no
-/// Anthropic `tools` variant — [`build_anthropic_request`] is
-/// unchanged — until a follow-up carries the Anthropic tool wire
-/// shape.
+/// Wire scope (this wave): OpenAI only here; the Anthropic wire
+/// has its own variant, [`build_anthropic_request_with_tools`],
+/// with the deliberate difference documented there (no
+/// `tool_choice` insertion).
 pub fn build_openai_request_with_tools(
     base: &str,
     model: &str,
@@ -337,12 +338,10 @@ fn build_openai_request_shared_v2(
 /// usable key is present, `anthropic-version: 2023-06-01` always
 /// (never the browser-only dangerous-direct-access header), body
 /// `{model, max_tokens: 4096, messages:[{role, content:[{type:
-/// "text", text}]}]}`.
+/// "text", text}]}]}` (no `tools`).
 ///
-/// Tools: intentionally none this wave — the tool-calling producer
-/// is OpenAI-only (see [`build_openai_request_with_tools`]); a
-/// future Anthropic variant would need its own translated tool
-/// definitions. This builder is unchanged.
+/// Tools: none here — see [`build_anthropic_request_with_tools`]
+/// for the opt-in Anthropic tools variant.
 ///
 /// System handling: on the web the system prompt is a top-level
 /// `system` field extracted from the conversation's system turn
@@ -354,6 +353,54 @@ pub fn build_anthropic_request(
     model: &str,
     messages: &[ChatMsg],
     key: Option<&str>,
+) -> HttpRequestParts {
+    build_anthropic_request_shared(base, model, messages, key, &[])
+}
+
+/// Build an Anthropic-wire request carrying tool definitions:
+/// identical to [`build_anthropic_request`] (same URL, headers,
+/// messages, and token cap; non-streaming — no `stream` field),
+/// except that a non-empty `tools` additionally inserts
+/// `"tools": <tools>` into the body.
+///
+/// - `tools` values are inserted verbatim (no schema validation
+///   or normalisation): the caller owns the Anthropic tool shape
+///   (e.g. `{"name": ..., "description": ..., "input_schema":
+///   {...}}` entries) — no translation from the OpenAI shape is
+///   attempted here.
+/// - Deliberately no `"tool_choice"` insertion (documented
+///   choice, differing from the OpenAI helper
+///   [`build_openai_request_with_tools`], which pins both `tools`
+///   and `"tool_choice": "auto"`): Anthropic's default
+///   `tool_choice` is already `auto` when `tools` is present, so
+///   this builder inserts only the `tools` key and leaves that
+///   default in effect rather than pinning it explicitly.
+///
+/// Empty `tools` is byte-identical to [`build_anthropic_request`]:
+/// no `tools` (and no `tool_choice`) is inserted, so URL, headers,
+/// and body all match exactly (pinned by test).
+pub fn build_anthropic_request_with_tools(
+    base: &str,
+    model: &str,
+    messages: &[ChatMsg],
+    api_key: Option<&str>,
+    tools: &[serde_json::Value],
+) -> HttpRequestParts {
+    build_anthropic_request_shared(base, model, messages, api_key, tools)
+}
+
+/// Shared Anthropic-wire request core for [`build_anthropic_request`]
+/// and [`build_anthropic_request_with_tools`]. A non-empty `tools`
+/// inserts `"tools": <tools>` verbatim — and deliberately no
+/// `tool_choice` (see [`build_anthropic_request_with_tools`]); an
+/// empty `tools` inserts nothing, leaving the body byte-identical
+/// to the plain builder's.
+fn build_anthropic_request_shared(
+    base: &str,
+    model: &str,
+    messages: &[ChatMsg],
+    key: Option<&str>,
+    tools: &[serde_json::Value],
 ) -> HttpRequestParts {
     let mut headers = vec![("Content-Type".to_string(), "application/json".to_string())];
     if let Some(key) = usable_key(key) {
@@ -371,12 +418,23 @@ pub fn build_anthropic_request(
             })
         })
         .collect();
-    let body = serde_json::json!({
+    let mut body_value = serde_json::json!({
         "model": model,
         "max_tokens": MAX_TOKENS,
         "messages": wire,
-    })
-    .to_string();
+    });
+    // Empty `tools` inserts nothing: the body stays byte-identical
+    // to `build_anthropic_request`. Non-empty inserts only the
+    // `tools` key (no `tool_choice`; see the with-tools docs).
+    if !tools.is_empty() {
+        if let Some(object) = body_value.as_object_mut() {
+            object.insert(
+                "tools".to_string(),
+                serde_json::Value::Array(tools.to_vec()),
+            );
+        }
+    }
+    let body = body_value.to_string();
     HttpRequestParts {
         url: endpoint_url(base, "/messages"),
         headers,
@@ -2763,6 +2821,92 @@ data: {"type":"message_stop"}
             })
         );
         assert!(body.get("stream").is_none(), "body: {body}");
+    }
+
+    #[test]
+    fn anthropic_request_with_tools_empty_tools_is_byte_identical_to_plain() {
+        let plain = build_anthropic_request(
+            "https://api.anthropic.com/v1",
+            "claude-sonnet-5-5",
+            &sample_history(),
+            Some("sk-ant"),
+        );
+        let with_empty_tools = build_anthropic_request_with_tools(
+            "https://api.anthropic.com/v1",
+            "claude-sonnet-5-5",
+            &sample_history(),
+            Some("sk-ant"),
+            &[],
+        );
+        // Equality of the whole (url, headers, body) triple, and of
+        // the body bytes in particular: empty tools inserts no
+        // `tools`/`tool_choice` keys.
+        assert_eq!(
+            (
+                with_empty_tools.url.clone(),
+                with_empty_tools.headers.clone(),
+                with_empty_tools.body.clone()
+            ),
+            (plain.url.clone(), plain.headers.clone(), plain.body.clone())
+        );
+        assert_eq!(with_empty_tools, plain);
+        assert_eq!(with_empty_tools.body, plain.body);
+    }
+
+    #[test]
+    fn anthropic_request_with_tools_inserts_tools_verbatim_without_tool_choice() {
+        let tools = vec![json!({
+            "name": "add_track",
+            "description": "Add a track to the timeline",
+            "input_schema": {
+                "type": "object",
+                "properties": {"trackId": {"type": "string"}},
+                "required": ["trackId"],
+            },
+        })];
+        let parts = build_anthropic_request_with_tools(
+            "https://api.anthropic.com/v1",
+            "claude-sonnet-5-5",
+            &sample_history(),
+            Some("sk-ant"),
+            &tools,
+        );
+        assert_eq!(parts.url, "https://api.anthropic.com/v1/messages");
+        assert_eq!(
+            parts.headers,
+            vec![
+                ("Content-Type".to_string(), "application/json".to_string()),
+                ("x-api-key".to_string(), "sk-ant".to_string()),
+                (
+                    "anthropic-version".to_string(),
+                    "2023-06-01".to_string()
+                ),
+            ]
+        );
+        let body: serde_json::Value = serde_json::from_str(&parts.body).expect("body json");
+        assert_eq!(
+            body.get("tools").cloned(),
+            Some(serde_json::Value::Array(tools.clone())),
+            "body: {body}"
+        );
+        // Deliberate difference from the OpenAI helper: only the
+        // `tools` key is inserted — no `tool_choice` (Anthropic's
+        // default is already `auto` when tools are present).
+        assert!(body.get("tool_choice").is_none(), "body: {body}");
+        assert_eq!(
+            body,
+            json!({
+                "model": "claude-sonnet-5-5",
+                "max_tokens": 4096,
+                "messages": [
+                    {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+                    {"role": "assistant", "content": [{"type": "text", "text": "hello"}]},
+                ],
+                "tools": tools,
+            })
+        );
+        assert!(body.get("stream").is_none(), "body: {body}");
+        assert!(body.get("system").is_none(), "body: {body}");
     }
 
     #[test]

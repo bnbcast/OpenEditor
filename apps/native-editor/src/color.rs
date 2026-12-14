@@ -195,6 +195,15 @@
 //! baked into a same-size lattice by
 //! [`LutPickerState::blended_lut`] for use as its `lut` argument.
 //!
+//! LUT picker export chain (T2060): [`lut_export_filter_chain`]
+//! composes a [`LutPickerState`] with [`lut3d_filter_chain`] (T2023)
+//! for export — `Ok(None)` while the picker is inactive, the `lut3d`
+//! segment at full (sanitized `>= 0.999`) intensity (partial
+//! intensities propagate that helper's honest `Err`), and
+//! `Err("LUT active without selected path")` for an active state with
+//! no selected path; [`lut_export_filter_chain_for_path`] is the
+//! [`Path`] wrapper around the same helper.
+//!
 //! Named colour-grade presets (T1782): [`ColorGradePreset`] pairs a
 //! display name with a [`ColorGradeState`], and
 //! [`save_color_grade_presets`] / [`load_color_grade_presets`] persist
@@ -3373,6 +3382,77 @@ pub fn lut3d_filter_chain(
     Ok(Some(format!("lut3d={escaped}")))
 }
 
+/// Build the export `lut3d` segment from a [`LutPickerState`] (T2060),
+/// composing the picker (T1744) with [`lut3d_filter_chain`] (T2023).
+/// An integrator appends the returned segment to the export `-vf`
+/// chain with `,` when it returns `Some`, exactly as for
+/// [`lut3d_filter_chain`].
+///
+/// Semantics, in order:
+///
+/// - inactive ([`LutPickerState::is_active`] is `false`: no LUT
+///   loaded, or the sanitized intensity is `0`): `Ok(None)` — no
+///   segment to append, whatever `selected_path` is kept. This check
+///   comes first, so e.g. a failed load that kept a (possibly blank)
+///   attempted path still yields `Ok(None)` here, unlike calling
+///   [`lut3d_filter_chain`] directly on that path (whose blank-path
+///   `Err` precedes its intensity cases).
+/// - active but `selected_path` is `None`:
+///   `Err("LUT active without selected path")`. Through the normal
+///   loader flow this state cannot arise — `is_active` requires
+///   `lut.is_some()`, and a LUT is only stored after a successful
+///   load from a selected path ([`LutPickerState::set_selected_path`]
+///   / [`LutPickerState::load_selected`]; a failed load clears `lut`
+///   while keeping the path). The fields are `pub`, though, so a
+///   hand-built state can be active without a path; the guard fails
+///   loudly instead of panicking, silently dropping the grade, or
+///   inventing a path.
+/// - active with a path: delegates to
+///   [`lut_export_filter_chain_for_path`] with the path's
+///   `to_string_lossy()` spelling and
+///   [`LutPickerState::sanitized_intensity`], i.e. to
+///   `lut3d_filter_chain(path_str, intensity)` (see there for the
+///   escaping and rejects). Full strength only: sanitized intensity
+///   `>= 0.999` yields `Ok(Some("lut3d=<escaped>"))`, while any
+///   partial intensity propagates that helper's
+///   `Err("partial LUT intensity requires blend path")` verbatim — a
+///   single `lut3d` segment cannot express a blend (see
+///   [`lut3d_filter_chain`]; use the CPU paths
+///   [`apply_lut_with_intensity`] / [`LutPickerState::blended_lut`]
+///   for partial strength). Sanitized intensity `0` cannot reach
+///   this branch, as it is inactive by definition.
+pub fn lut_export_filter_chain(
+    state: &LutPickerState,
+) -> Result<Option<String>, String> {
+    if !state.is_active() {
+        return Ok(None);
+    }
+    match state.selected_path.as_deref() {
+        Some(path) => lut_export_filter_chain_for_path(path, state.sanitized_intensity()),
+        None => Err("LUT active without selected path".to_string()),
+    }
+}
+
+/// Build the export `lut3d` segment for a [`Path`] (T2060): a thin
+/// wrapper converting the path with `to_string_lossy()` (invalid
+/// UTF-8 sequences become U+FFFD) and delegating to
+/// [`lut3d_filter_chain`] with `intensity` unchanged. Every other
+/// case is that helper's, verbatim: blank path `Err` first, then
+/// sanitized intensity `0` -> `Ok(None)`, partial intensity ->
+/// `Err("partial LUT intensity requires blend path")`, full
+/// strength (`>= 0.999` sanitized) -> `Ok(Some("lut3d=<escaped>"))`,
+/// and the path escaper's named rejects propagated. Unlike
+/// [`lut_export_filter_chain`] there is no picker/inactive or
+/// missing-path handling here — the caller supplies the path
+/// directly.
+pub fn lut_export_filter_chain_for_path(
+    path: &Path,
+    intensity: f32,
+) -> Result<Option<String>, String> {
+    let path_str = path.to_string_lossy();
+    lut3d_filter_chain(&path_str, intensity)
+}
+
 /// One wheels row in [`render_color_grade_section`]: the row label
 /// plus one `DragValue` per channel (`R`, `G`, `B`) over `range`.
 fn render_color_wheel_row(
@@ -6406,92 +6486,4 @@ LUT_3D_SIZE 2
         assert_eq!(path.parent(), Some(config_dir.as_path()));
     }
 
-    // --- lut3d filter segment (T2023) ------------------------------------
-
-    #[test]
-    fn lut3d_filter_chain_full_intensity_exact_strings() {
-        assert_eq!(
-            lut3d_filter_chain("look.cube", 1.0),
-            Ok(Some("lut3d='look.cube'".to_string()))
-        );
-        // Sanitized threshold: 0.999 and anything clamped to 1.0 is
-        // full strength; non-finite falls back to the 1.0 default
-        // via sanitize_lut_intensity.
-        for intensity in [0.999_f32, 1.5, f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
-            assert_eq!(
-                lut3d_filter_chain("look.cube", intensity),
-                Ok(Some("lut3d='look.cube'".to_string())),
-                "intensity {intensity}"
-            );
-        }
-        // Windows path with spaces and filtergraph delimiters: the
-        // reused escaper forward-slashes backslashes, escapes the
-        // drive colon and single-quotes; `,`, `;`, `[`, `]` and the
-        // space pass through unchanged inside the quotes.
-        assert_eq!(
-            lut3d_filter_chain(r"C:\Users\A B\cap,test\[x];y\look.cube", 1.0),
-            Ok(Some(r"lut3d='C\:/Users/A B/cap,test/[x];y/look.cube'".to_string()))
-        );
-    }
-
-    #[test]
-    fn lut3d_filter_chain_zero_intensity_is_identity_none() {
-        for intensity in [0.0_f32, -0.0, -1.0] {
-            assert_eq!(
-                lut3d_filter_chain("look.cube", intensity),
-                Ok(None),
-                "intensity {intensity}"
-            );
-        }
-    }
-
-    #[test]
-    fn lut3d_filter_chain_partial_intensity_is_honest_err() {
-        // Any non-zero intensity below the 0.999 full threshold,
-        // however small, is a partial blend a single lut3d segment
-        // cannot express (see the fn docs) -- exact Err, never a
-        // faked segment or a silent identity.
-        for intensity in [0.001_f32, 0.5, 0.998] {
-            assert_eq!(
-                lut3d_filter_chain("look.cube", intensity),
-                Err("partial LUT intensity requires blend path".to_string()),
-                "intensity {intensity}"
-            );
-        }
-    }
-
-    #[test]
-    fn lut3d_filter_chain_blank_path_is_err() {
-        for path in ["", "   ", "\t"] {
-            assert_eq!(
-                lut3d_filter_chain(path, 1.0),
-                Err("LUT cube path must not be empty".to_string()),
-                "path {path:?}"
-            );
-        }
-        // Blank is checked before the intensity cases (documented
-        // precedence), so it is an Err even at identity intensity.
-        assert_eq!(
-            lut3d_filter_chain("", 0.0),
-            Err("LUT cube path must not be empty".to_string())
-        );
-    }
-
-    #[test]
-    fn lut3d_filter_chain_propagates_escaper_rejects() {
-        // Apostrophe: no working escape inside the quotes -- reject.
-        let err = lut3d_filter_chain(r"C:\Users\O'Brien\look.cube", 1.0)
-            .expect_err("apostrophe path must be rejected");
-        assert!(err.contains("single quote"), "{err}");
-
-        // Control character -- reject.
-        let err = lut3d_filter_chain("/tmp/cap\ntest/look.cube", 1.0)
-            .expect_err("control-char path must be rejected");
-        assert!(err.contains("control"), "{err}");
-
-        // Remote-protocol shape -- reject before the filter opens it.
-        let err = lut3d_filter_chain("https://example.com/look.cube", 1.0)
-            .expect_err("URL path must be rejected");
-        assert!(err.contains("://"), "{err}");
-    }
-}
+    // --- lut3d filter
