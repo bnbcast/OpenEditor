@@ -42,6 +42,12 @@
 //! per-script selection), so e.g. Hangul coverage on a Chinese-locale
 //! Windows install depends on that single font's glyphs.
 //!
+//! The read and registration halves are also available separately:
+//! [`load_font_bytes_from_candidates`] only reads (no `egui::Context`,
+//! no status recording), [`register_font`] only registers already-read
+//! bytes, and [`spawn_font_loader`] runs the read on a named
+//! background thread for callers that register the bytes on arrival.
+//!
 //! # Availability vs loading
 //!
 //! [`available_system_fonts`], [`first_available_font`], and
@@ -69,19 +75,23 @@
 //! not recorded individually — only the final outcome is. Before any
 //! call the status is the default (`attempted == false`).
 //! [`load_fonts`] delegates to [`try_load_fonts`], so it inherits this
-//! recording.
+//! recording. A direct [`register_font`] call likewise records at
+//! registration time (success for non-empty bytes, failure for empty
+//! bytes), which is the registration point of the async path.
 //!
-//! Async note (T934): if a future design spawns a reader
-//! thread/task instead of reading inline, these semantics must
-//! survive — record the status at registration time (the success
-//! record once the bytes are handed to `Context::set_fonts`, the
-//! failure record once the reader has exhausted all candidates),
-//! exactly once per logical attempt, rather than when the background
-//! read starts or per candidate read. The snapshot then keeps
-//! meaning "the last completed [`try_load_fonts`] outcome" regardless
-//! of where the reading happens.
+//! Async note (T934): the read half ([`load_font_bytes_from_candidates`]
+//! / [`spawn_font_loader`]) records nothing — neither when the
+//! background read starts nor per candidate read. Recording happens
+//! at registration time, exactly once per logical attempt: by
+//! [`register_font`] once bytes are handed to `Context::set_fonts`
+//! (or rejected as empty), and by [`try_load_fonts`] for its
+//! no-candidate failure outcome. An async arrival with no font at
+//! all (`None` / disconnected channel) performs no registration and
+//! is not recorded by these helpers; recording that outcome is left
+//! to the consumer wiring it.
 
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 /// Environment variable naming an explicit font file to load first.
@@ -299,8 +309,8 @@ fn font_definitions_with(font_bytes: Vec<u8>) -> egui::FontDefinitions {
     fonts
 }
 
-/// Outcome of the most recent [`try_load_fonts`] attempt (see
-/// [`last_font_load_status`]).
+/// Outcome of the most recent font-load attempt — [`try_load_fonts`],
+/// or a direct [`register_font`] call (see [`last_font_load_status`]).
 ///
 /// Before any attempt this is the default: `loaded_path == None`,
 /// `registered == false`, `attempted == false`. After an attempt,
@@ -317,7 +327,9 @@ pub struct FontLoadStatus {
     /// `Context::set_fonts`. Invariant after an attempt:
     /// `registered == loaded_path.is_some()`.
     pub registered: bool,
-    /// Whether [`try_load_fonts`] has been called at least once.
+    /// Whether a logical load attempt has been recorded: at least one
+    /// [`try_load_fonts`] call completed, or [`register_font`] was
+    /// called directly.
     pub attempted: bool,
 }
 

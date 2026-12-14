@@ -37,6 +37,18 @@
 //! appended verbatim and still parses back; rejecting an expired
 //! link is a (future) server-side decision, not done here.
 //!
+//! Recent-links history (T1077): every *successful*
+//! `generate`/`generate_with`/`generate_with_expiry` records its
+//! stored link at the front of [`ShareState::history`] (most recent
+//! first, deduped by link string, capped at [`MAX_SHARE_HISTORY`]
+//! entries, timestamped with the current system time; failed
+//! generations record nothing). [`ShareState::record_history`] is
+//! the injectable-timestamp core of that recording, and the panel
+//! lists the history (truncated link, role, date) with a Copy
+//! button per entry. [`ShareState::clear_history`] empties only the
+//! history; [`ShareState::reset`] clears it along with everything
+//! else (back to the default state).
+//!
 //! Reverse parsing (T886, pure; extended by T999): [`parse_share_link`]
 //! inverts [`build_share_link_with_role`] (and the T999 expiry
 //! variant) -- it splits a built (or legacy bare) link at its last
@@ -717,13 +729,65 @@ pub fn format_unix_date(epoch_secs: i64) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// Recent-links history (T1077)
+// ---------------------------------------------------------------------------
+
+/// Maximum number of entries kept in [`ShareState::history`] (T1077):
+/// recording a new link beyond the cap drops the oldest entries.
+pub const MAX_SHARE_HISTORY: usize = 10;
+
+/// One previously generated share link kept in [`ShareState::history`]
+/// (T1077): the stored link verbatim, the (raw) project id it was
+/// generated for, the [`ShareRole`] it was generated with, and when
+/// it was generated as Unix epoch seconds
+/// ([`generated_at_unix`](Self::generated_at_unix), any `i64`
+/// verbatim, as recorded by [`ShareState::record_history`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ShareHistoryEntry {
+    /// The generated (stored) link string, exactly as generated.
+    pub link: String,
+    /// The (raw) project id passed to the generating call.
+    pub project_id: String,
+    /// Role the link was generated with (recorded at generation time;
+    /// later [`ShareState::set_role`] calls do not rewrite history).
+    pub role: ShareRole,
+    /// When the link was generated, as Unix epoch seconds.
+    pub generated_at_unix: i64,
+}
+
+/// Current system time as Unix epoch seconds, saturating/falling back
+/// exactly as the panel's expiry label always has: `i64::MAX` when
+/// the clock is past that, `0` when it is before the epoch (or the
+/// system clock is unavailable). Used for history timestamps in the
+/// `generate*` paths (which take no clock parameter) and the panel.
+fn system_now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+/// Truncate `link` to at most `max_chars` characters for one-line
+/// panel display (T1077), appending `…` when anything was cut.
+/// Character-based (not byte-based), so multi-byte text is never
+/// split mid-character.
+fn truncate_link_for_display(link: &str, max_chars: usize) -> String {
+    if link.chars().count() <= max_chars {
+        return link.to_string();
+    }
+    let truncated: String = link.chars().take(max_chars).collect();
+    format!("{truncated}…")
+}
+
+// ---------------------------------------------------------------------------
 // Panel state + UI
 // ---------------------------------------------------------------------------
 
 /// State for the share panel: the last generated link, if any, whether
 /// it has been copied to the clipboard since, the project id it was
-/// generated for, its access [`role`](Self::role), and its optional
-/// expiry ([`expires_at_unix`](Self::expires_at_unix), T784).
+/// generated for, its access [`role`](Self::role), its optional
+/// expiry ([`expires_at_unix`](Self::expires_at_unix), T784), and its
+/// recent-links history ([`history`](Self::history), T1077).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ShareState {
     /// The generated share link (`None` until Generate is clicked).
@@ -764,6 +828,19 @@ pub struct ShareState {
     /// left alone, so callers assigning `link` directly should call
     /// [`Self::reset`] themselves on a project change.
     pub generated_for_project_id: Option<String>,
+    /// Recently generated links, most recent first (T1077): capped
+    /// at [`MAX_SHARE_HISTORY`] entries and deduped by link string
+    /// (re-recording a link moves it to the front with its new
+    /// role/timestamp). Recorded on every successful
+    /// [`Self::generate`]/[`Self::generate_with`]/
+    /// [`Self::generate_with_expiry`] (see [`Self::record_history`]);
+    /// read via [`Self::history`], emptied via
+    /// [`Self::clear_history`]. Cleared (with everything else) by
+    /// [`Self::reset`]; *not* touched by [`Self::set_role`] -- past
+    /// entries keep the role they were generated with. Empty by
+    /// default. (This state has no serde derive, so the field needs
+    /// no `#[serde(default)]` compat attribute.)
+    pub history: Vec<ShareHistoryEntry>,
 }
 
 impl ShareState {
@@ -823,6 +900,69 @@ impl ShareState {
         self.expires_at_unix = sanitize_expires_at_unix(raw);
     }
 
+    /// Record a generated link in [`Self::history`] (T1077): the new
+    /// [`ShareHistoryEntry`] goes at the front (most recent first),
+    /// any existing entry with the *same link string* is removed
+    /// first (so re-recording a link dedupes it and refreshes its
+    /// project/role/timestamp to the values passed here), and the
+    /// history is then truncated to [`MAX_SHARE_HISTORY`] entries,
+    /// dropping the oldest. `now_unix` is stored verbatim (any
+    /// `i64`, past/negative included -- timestamps are injected
+    /// here so callers/tests are deterministic; the `generate*`
+    /// paths, which take no clock parameter, pass the current
+    /// system time). A blank link records nothing. The current
+    /// link/`copied`/`role`/expiry state is left untouched.
+    pub fn record_history(
+        &mut self,
+        link: &str,
+        project_id: &str,
+        role: ShareRole,
+        now_unix: i64,
+    ) {
+        if link.trim().is_empty() {
+            return;
+        }
+        self.history.retain(|entry| entry.link != link);
+        self.history.insert(
+            0,
+            ShareHistoryEntry {
+                link: link.to_owned(),
+                project_id: project_id.to_owned(),
+                role,
+                generated_at_unix: now_unix,
+            },
+        );
+        self.history.truncate(MAX_SHARE_HISTORY);
+    }
+
+    /// Record the currently stored [`Self::link`] in the history
+    /// (T1077), timestamped with the current system time -- the
+    /// funnel used by the `generate*` paths after a successful
+    /// generation. No-op when no link is stored (a blank stored
+    /// link is likewise skipped by [`Self::record_history`]).
+    fn record_generated_link(&mut self, project_id: &str) {
+        let Some(link) = self.link.clone() else {
+            return;
+        };
+        let role = self.role;
+        self.record_history(&link, project_id, role, system_now_unix());
+    }
+
+    /// Recently generated links, most recent first (T1077); see
+    /// [`Self::history`]. Empty until a link is successfully
+    /// generated (or recorded via [`Self::record_history`]).
+    pub fn history(&self) -> &[ShareHistoryEntry] {
+        &self.history
+    }
+
+    /// Empty the recent-links history (T1077) without touching
+    /// anything else -- the current link, role, expiry, and
+    /// `copied` flag all survive (contrast [`Self::reset`], which
+    /// clears the history along with everything else).
+    pub fn clear_history(&mut self) {
+        self.history.clear();
+    }
+
     /// Whether this state's link is expired at `now_unix`; see
     /// [`is_expired_link`] (expired when `now_unix >= expires_at`,
     /// never when unset).
@@ -845,12 +985,18 @@ impl ShareState {
     /// If `project_id` sanitizes to empty there is nothing to share:
     /// the builder is not called, any previous link is cleared, and
     /// `""` is returned -- the bare base URL is never stored as a link.
+    ///
+    /// On success the stored link is recorded in
+    /// [`Self::history`] (T1077, current system time); a failed
+    /// generation records nothing.
     pub fn generate(&mut self, project_id: &str) -> &str {
         if !can_generate_link(project_id) {
             self.reset();
             return "";
         }
-        self.set_link(default_share_link(project_id), project_id)
+        self.set_link(default_share_link(project_id), project_id);
+        self.record_generated_link(project_id);
+        self.link.as_deref().unwrap_or_default()
     }
 
     /// Generate a link via the injected `generate` closure, which maps
@@ -862,12 +1008,18 @@ impl ShareState {
     ///
     /// If `project_id` sanitizes to empty the closure is not called,
     /// any previous link is cleared, and `""` is returned.
+    ///
+    /// On success the stored link (role parameter applied, as
+    /// stored) is recorded in [`Self::history`] (T1077, current
+    /// system time); a failed generation records nothing.
     pub fn generate_with(&mut self, project_id: &str, generate: &dyn Fn(&str) -> String) -> &str {
         if !can_generate_link(project_id) {
             self.reset();
             return "";
         }
-        self.set_link(generate(project_id), project_id)
+        self.set_link(generate(project_id), project_id);
+        self.record_generated_link(project_id);
+        self.link.as_deref().unwrap_or_default()
     }
 
     /// Like [`Self::generate_with`], plus opt-in expiry encoding
@@ -886,6 +1038,10 @@ impl ShareState {
     /// If `project_id` sanitizes to empty the closure is not called,
     /// any previous link is cleared (via [`Self::reset`], as in
     /// `generate_with`), and `""` is returned.
+    ///
+    /// On success the *final* stored link (role and, when set, expiry
+    /// applied) is recorded in [`Self::history`] (T1077, current
+    /// system time); a failed generation records nothing.
     pub fn generate_with_expiry(
         &mut self,
         project_id: &str,
@@ -903,6 +1059,9 @@ impl ShareState {
         if self.expires_at_unix.is_some() {
             self.link = Some(append_expiry_query(&role_applied, self.expires_at_unix));
         }
+        // Record only now, so the entry carries the final stored
+        // link (expiry appended), not the role-only intermediate.
+        self.record_generated_link(project_id);
         self.link.as_deref().unwrap_or_default()
     }
 
@@ -972,18 +1131,22 @@ impl ShareState {
     }
 
     /// Forget the generated link, the copied flag, the project id the
-    /// link was generated for, and (T784) the role/expiry selections:
-    /// the state returns to [`ShareState::default()`] (Viewer, never
-    /// expires). (The panel calls this automatically when a generated
+    /// link was generated for, (T784) the role/expiry selections, and
+    /// (T1077) the recent-links history: the state returns to
+    /// [`ShareState::default()`] (Viewer, never expires, empty
+    /// history). (The panel calls this automatically when a generated
     /// link's project no longer matches, so a role/expiry chosen for
-    /// the previous project must be re-selected for the new one;
-    /// manual callers may call it on any project change.)
+    /// the previous project must be re-selected for the new one, and
+    /// its history is dropped with it; manual callers may call it on
+    /// any project change. To drop *only* the history, see
+    /// [`Self::clear_history`].)
     pub fn reset(&mut self) {
         self.link = None;
         self.copied = false;
         self.role = ShareRole::Viewer;
         self.expires_at_unix = None;
         self.generated_for_project_id = None;
+        self.history.clear();
     }
 
     /// Draw the share panel with the default placeholder link builder.
@@ -1016,6 +1179,15 @@ impl ShareState {
     /// uses plain [`Self::generate_with`] (expiry encoding remains
     /// opt-in via [`Self::generate_with_expiry`] /
     /// [`Self::current_link_with_expiry`], T999).
+    ///
+    /// T1077: below the current link, a "Recent links" list shows
+    /// each [`Self::history`] entry (link truncated for display,
+    /// role label, generation date via [`format_unix_date`]) with a
+    /// Copy button that copies that entry's full link (leaving the
+    /// current link's `copied` flag untouched), plus a
+    /// "Clear history" button ([`Self::clear_history`]). Shown only
+    /// when the history is non-empty; rendering without clicks
+    /// mutates nothing.
     pub fn show_panel_with(
         &mut self,
         ui: &mut Ui,
@@ -1047,11 +1219,7 @@ impl ShareState {
         self.set_role(role);
 
         // Expiry display (T784): pure label logic, current time here.
-        let now_unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-            .unwrap_or(0);
-        ui.label(self.expiry_label(now_unix));
+        ui.label(self.expiry_label(system_now_unix()));
 
         let can_generate = can_generate_link(project_id);
         if ui
@@ -1092,6 +1260,33 @@ impl ShareState {
             }
             _ => {
                 ui.label("No link generated yet.");
+            }
+        }
+
+        // Recent links (T1077): truncated link + role + generation
+        // date per entry, with a Copy button copying that entry's
+        // full link. A per-frame clone (like `shown` above) keeps
+        // the handlers from borrowing `self` across the closures;
+        // `push_id` keeps the identically-labelled Copy buttons
+        // distinct. Copying an entry deliberately does not touch
+        // the current link's `copied` flag.
+        let history = self.history.clone();
+        if !history.is_empty() {
+            ui.label("Recent links");
+            for (index, entry) in history.iter().enumerate() {
+                ui.push_id(index, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(truncate_link_for_display(&entry.link, 48));
+                        ui.label(entry.role.label());
+                        ui.label(format_unix_date(entry.generated_at_unix));
+                        if ui.add(Button::new("Copy")).clicked() {
+                            ui.ctx().copy_text(entry.link.clone());
+                        }
+                    });
+                });
+            }
+            if ui.add(Button::new("Clear history")).clicked() {
+                self.clear_history();
             }
         }
     }
@@ -1509,6 +1704,9 @@ mod tests {
         assert_eq!(state.role, ShareRole::Viewer);
         assert_eq!(state.role, ShareRole::default());
         assert_eq!(state.expires_at_unix, None);
+        // T1077 default: empty recent-links history.
+        assert!(state.history.is_empty());
+        assert!(state.history().is_empty());
         assert!(!state.has_link());
         assert_eq!(ShareState::new(), state);
     }
@@ -1522,6 +1720,7 @@ mod tests {
             role: ShareRole::Viewer,
             expires_at_unix: None,
             generated_for_project_id: Some("old-project".to_string()),
+            history: Vec::new(),
         };
 
         let stored = state.generate_with("proj-1", &|id: &str| {
@@ -1638,6 +1837,7 @@ mod tests {
             role: ShareRole::Viewer,
             expires_at_unix: None,
             generated_for_project_id: Some("abc".to_string()),
+            history: Vec::new(),
         };
         state.reset();
         assert_eq!(state, ShareState::default());
@@ -2615,6 +2815,244 @@ mod tests {
         );
     }
 
+    // -- recent-links history (T1077) --------------------------------------
+    // `ShareState`/`ShareHistoryEntry`/`ShareRole` carry no serde
+    // derive (checked: `#[derive(Debug, Clone, Default, PartialEq, Eq)]`),
+    // so there is no serialized form and no old-JSON compat surface
+    // to pin here -- adding the field cannot break deserialization.
+
+    #[test]
+    fn record_history_orders_most_recent_first_with_entry_fields() {
+        assert_eq!(MAX_SHARE_HISTORY, 10);
+        let mut state = ShareState::default();
+        assert!(state.history().is_empty());
+
+        state.record_history("https://example.test/p/a", "a", ShareRole::Viewer, 100);
+        state.record_history("https://example.test/p/b", "b", ShareRole::Editor, 200);
+        state.record_history("https://example.test/p/c", "c", ShareRole::Viewer, 300);
+
+        let links: Vec<&str> = state.history().iter().map(|entry| entry.link.as_str()).collect();
+        assert_eq!(
+            links,
+            vec![
+                "https://example.test/p/c",
+                "https://example.test/p/b",
+                "https://example.test/p/a",
+            ],
+            "most recently recorded link must be first"
+        );
+        // Full entry pinned (fields stored verbatim, timestamp injected).
+        assert_eq!(
+            state.history()[1],
+            ShareHistoryEntry {
+                link: "https://example.test/p/b".to_string(),
+                project_id: "b".to_string(),
+                role: ShareRole::Editor,
+                generated_at_unix: 200,
+            }
+        );
+        assert_eq!(state.history()[0].generated_at_unix, 300);
+    }
+
+    #[test]
+    fn record_history_dedupes_by_link_and_refreshes_the_entry() {
+        let mut state = ShareState::default();
+        state.record_history("https://example.test/p/a", "a", ShareRole::Viewer, 100);
+        state.record_history("https://example.test/p/b", "b", ShareRole::Viewer, 200);
+
+        // Re-recording link a (new project/role/time): one entry for
+        // the link, moved to the front, refreshed to the new values.
+        state.record_history("https://example.test/p/a", "a2", ShareRole::Editor, 300);
+        assert_eq!(state.history().len(), 2, "no duplicate link entry");
+        assert_eq!(
+            state.history()[0],
+            ShareHistoryEntry {
+                link: "https://example.test/p/a".to_string(),
+                project_id: "a2".to_string(),
+                role: ShareRole::Editor,
+                generated_at_unix: 300,
+            }
+        );
+        assert_eq!(state.history()[1].link, "https://example.test/p/b");
+
+        // A blank link records nothing.
+        state.record_history("   ", "x", ShareRole::Viewer, 400);
+        state.record_history("", "x", ShareRole::Viewer, 500);
+        assert_eq!(state.history().len(), 2);
+    }
+
+    #[test]
+    fn record_history_caps_at_max_share_history_dropping_oldest() {
+        let mut state = ShareState::default();
+        for i in 0..(MAX_SHARE_HISTORY as i64 + 3) {
+            state.record_history(
+                &format!("https://example.test/p/proj{i}"),
+                &format!("proj{i}"),
+                ShareRole::Viewer,
+                1_000 + i,
+            );
+        }
+        assert_eq!(state.history().len(), MAX_SHARE_HISTORY);
+        // Entries proj12 (newest) .. proj3 survive; proj2..proj0 dropped.
+        assert_eq!(
+            state.history().first().map(|entry| entry.link.as_str()),
+            Some("https://example.test/p/proj12")
+        );
+        assert_eq!(
+            state.history().last().map(|entry| entry.link.as_str()),
+            Some("https://example.test/p/proj3")
+        );
+
+        // Dedupe still applies at the cap (re-record does not grow it).
+        state.record_history(
+            "https://example.test/p/proj3",
+            "proj3",
+            ShareRole::Editor,
+            9_999,
+        );
+        assert_eq!(state.history().len(), MAX_SHARE_HISTORY);
+        assert_eq!(state.history()[0].link, "https://example.test/p/proj3");
+        assert_eq!(state.history()[0].role, ShareRole::Editor);
+    }
+
+    #[test]
+    fn clear_history_empties_only_the_history() {
+        let mut state = ShareState::default();
+        state.set_role(ShareRole::Editor);
+        state.set_expires_at_unix(Some(1_700_000_000));
+        state.generate("proj1");
+        state.copied = true;
+        assert_eq!(state.history().len(), 1);
+
+        state.clear_history();
+        assert!(state.history().is_empty());
+        assert!(state.history.is_empty());
+        // Everything else survives (contrast `reset`).
+        assert_eq!(
+            state.link.as_deref(),
+            Some("https://app.openreel.video/p/proj1?role=editor")
+        );
+        assert!(state.copied);
+        assert_eq!(state.role, ShareRole::Editor);
+        assert_eq!(state.expires_at_unix, Some(1_700_000_000));
+        assert_eq!(state.generated_for_project_id.as_deref(), Some("proj1"));
+
+        // Clearing an already-empty history is a no-op.
+        state.clear_history();
+        assert!(state.history().is_empty());
+        assert!(state.has_link());
+    }
+
+    #[test]
+    fn generate_records_a_history_entry_on_each_successful_path() {
+        // `generate` (default builder, Viewer): bare link recorded.
+        let mut state = ShareState::default();
+        state.generate("proj1");
+        assert_eq!(state.history().len(), 1);
+        let entry = &state.history()[0];
+        assert_eq!(entry.link, "https://app.openreel.video/p/proj1");
+        assert_eq!(entry.project_id, "proj1");
+        assert_eq!(entry.role, ShareRole::Viewer);
+        assert!(
+            entry.generated_at_unix > 0,
+            "generate paths stamp the current system time, got {}",
+            entry.generated_at_unix
+        );
+
+        // `generate_with` (injected builder, Editor): the *stored*
+        // link (role applied) and the Editor role are recorded.
+        let mut state = ShareState::default();
+        state.set_role(ShareRole::Editor);
+        state.generate_with("proj1", &|id: &str| {
+            format!("https://example.test/s/{id}?v=2")
+        });
+        assert_eq!(state.history().len(), 1);
+        let entry = &state.history()[0];
+        assert_eq!(entry.link, "https://example.test/s/proj1?v=2&role=editor");
+        assert_eq!(entry.project_id, "proj1");
+        assert_eq!(entry.role, ShareRole::Editor);
+
+        // `generate_with_expiry`: the final stored link (role *and*
+        // exp) is recorded, identical to the returned/stored link.
+        let mut state = ShareState::default();
+        state.set_role(ShareRole::Editor);
+        state.set_expires_at_unix(Some(7));
+        state.generate_with_expiry("proj1", |id: &str| {
+            format!("https://example.test/s/{id}")
+        });
+        assert_eq!(state.history().len(), 1);
+        assert_eq!(
+            state.history()[0].link,
+            "https://example.test/s/proj1?role=editor&exp=7"
+        );
+        assert_eq!(
+            state.history()[0].link.as_str(),
+            state.link.as_deref().unwrap_or_default(),
+            "history entry must be the final stored link"
+        );
+        assert_eq!(state.history()[0].role, ShareRole::Editor);
+
+        // Regenerating the same link dedupes; a different link goes
+        // to the front.
+        state.generate_with_expiry("proj1", |id: &str| {
+            format!("https://example.test/s/{id}")
+        });
+        assert_eq!(state.history().len(), 1, "same link must not duplicate");
+        state.generate_with_expiry("proj2", |id: &str| {
+            format!("https://example.test/s/{id}")
+        });
+        assert_eq!(state.history().len(), 2);
+        assert_eq!(
+            state.history()[0].link,
+            "https://example.test/s/proj2?role=editor&exp=7"
+        );
+        assert_eq!(state.history()[0].project_id, "proj2");
+
+        // Changing the role for the *next* link drops the current
+        // link but keeps history, with the role it was made with.
+        state.set_role(ShareRole::Viewer);
+        assert_eq!(state.link, None);
+        assert_eq!(state.history().len(), 2);
+        assert_eq!(state.history()[0].role, ShareRole::Editor);
+    }
+
+    #[test]
+    fn failed_generate_records_nothing_and_reset_clears_history() {
+        // Empty id: builder not called, nothing recorded, and the
+        // failed call's reset leaves the full default state.
+        let mut state = ShareState::default();
+        assert_eq!(state.generate(" / / "), "");
+        assert!(state.history().is_empty());
+        assert_eq!(state, ShareState::default());
+
+        // `reset` (T1077) clears the history along with everything
+        // else, so equality-with-default assertions keep holding.
+        state.generate("proj1");
+        state.generate("proj2");
+        assert_eq!(state.history().len(), 2);
+        state.reset();
+        assert!(state.history().is_empty());
+        assert_eq!(state, ShareState::default());
+    }
+
+    #[test]
+    fn truncate_link_for_display_cuts_on_a_char_boundary() {
+        // Short links pass through unchanged.
+        assert_eq!(
+            truncate_link_for_display("https://x.test/p/a", 48),
+            "https://x.test/p/a"
+        );
+        // Long links are cut to max_chars + the ellipsis.
+        let long = format!("https://example.test/p/{}", "a".repeat(60));
+        let shown = truncate_link_for_display(&long, 48);
+        assert!(shown.ends_with('…'), "cut link must end with ellipsis: {shown}");
+        assert_eq!(shown.chars().count(), 49);
+        assert!(long.starts_with(&shown[..shown.len() - '…'.len_utf8()]));
+        // Multi-byte text is counted/sliced by char, never by byte.
+        let unicode = "é".repeat(60);
+        assert_eq!(truncate_link_for_display(&unicode, 10).chars().count(), 11);
+    }
+
     // -- panel rendering (headless smoke) ----------------------------------
 
     #[test]
@@ -2643,6 +3081,31 @@ mod tests {
         });
         assert_eq!(state.link.as_deref(), Some("https://example.test/p/proj1"));
         assert!(!state.copied);
+    }
+
+    #[test]
+    fn panel_renders_recent_links_without_mutating_state() {
+        // T1077: a non-empty history renders the Recent links rows
+        // (truncated link + role + date, Copy per entry, Clear
+        // history); with no clicks the state is untouched.
+        let ctx = Context::default();
+        let mut state = ShareState::default();
+        state.generate("proj1");
+        state.record_history(
+            "https://example.test/p/old-project-with-a-long-link",
+            "old",
+            ShareRole::Editor,
+            1_700_000_000,
+        );
+        assert_eq!(state.history().len(), 2);
+        let before = state.clone();
+
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                show_share_panel(ui, &mut state, "proj1");
+            });
+        });
+        assert_eq!(state, before, "rendering history without clicks must not mutate");
     }
 
     #[test]

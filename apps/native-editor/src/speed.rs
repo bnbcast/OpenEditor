@@ -31,6 +31,13 @@
 //! rates are unsupported by design (see [`SPEED_PRESETS`]), so there is
 //! deliberately no reverse-rate helper.
 //!
+//! Speed-curve drawing (T1065) adds [`curve_points`] (pure sampled
+//! polyline data over a clip's duration) and [`paint_speed_curve`]
+//! (the egui painter for it, with a solid `1×` baseline). The speed
+//! panel previews the state's constant rate under the preset row;
+//! callers holding a real ramp pass their keys and clip duration to
+//! [`paint_speed_curve`] directly.
+//!
 //! Wire-up in the app crate: hold a [`SpeedState`] field and, inside any
 //! panel/window, call [`render_speed_panel`]:
 //!
@@ -562,6 +569,159 @@ pub fn source_time_at_timeline_time(
     start + integrate_rate(keys, 0.0, t)
 }
 
+/// Number of samples in a speed curve drawn by [`curve_points`]:
+/// the polyline has exactly this many points, endpoints included
+/// (sample `i` sits at fraction `i / (SPEED_CURVE_SAMPLES - 1)` of
+/// the duration).
+pub const SPEED_CURVE_SAMPLES: usize = 64;
+
+/// Height (points) of the speed-curve preview allocated by
+/// [`render_speed_panel`] under the preset row.
+pub const SPEED_CURVE_PREVIEW_HEIGHT: f32 = 56.0;
+
+/// Stroke color of the curve drawn by [`paint_speed_curve`].
+pub const SPEED_CURVE_COLOR: egui::Color32 = egui::Color32::from_rgb(0x38, 0xbd, 0xf8);
+
+/// Color of the solid `1×` baseline drawn by [`paint_speed_curve`].
+pub const SPEED_CURVE_BASELINE_COLOR: egui::Color32 =
+    egui::Color32::from_rgb(0x8a, 0x94, 0xa6);
+
+/// Effective vertical scale maximum for [`curve_points`]: a finite
+/// positive `max_rate` is clamped via [`clamp_rate`] (`0.1..=4.0`);
+/// a non-finite or non-positive `max_rate` falls back to
+/// [`MAX_RATE`] (`4.0`) instead of [`clamp_rate`]'s `1.0` default,
+/// which would push every rate above `1×` off the top of the curve.
+fn sanitized_curve_max_rate(max_rate: f64) -> f64 {
+    if max_rate.is_finite() && max_rate > 0.0 {
+        clamp_rate(max_rate)
+    } else {
+        MAX_RATE
+    }
+}
+
+/// Sampled speed-curve polyline for drawing (pure, T1065): `rate_at_time`
+/// sampled at [`SPEED_CURVE_SAMPLES`] points evenly across
+/// `[0, duration_sec]`, endpoints included, mapped into a
+/// `width_px` × `height_px` box.
+///
+/// Mapping (screen coordinates, y down): sample `i` is taken at
+/// clip-relative time `t = duration_sec * i / (N - 1)` with
+/// `N = ` [`SPEED_CURVE_SAMPLES`], giving
+/// `x = t / duration_sec * width_px` (linear in `i`, so the x values
+/// are monotonic non-decreasing — strictly increasing for any
+/// positive width at ordinary magnitudes) and
+/// `y = height_px - (rate_at_time(keys, t) / max) * height_px`,
+/// where `max` is `max_rate` sanitized by
+/// [`sanitized_curve_max_rate`] (finite positive values clamped via
+/// [`clamp_rate`], anything else `4.0`). The first point therefore
+/// carries the rate at time `0` — the first (sanitized) key's rate,
+/// or `1.0` for an empty ramp — and the last point the rate at
+/// `duration_sec`. Rates are clamped to `0.1..=4.0` by
+/// [`rate_at_time`], but the y ratio is **not** clamped: passing a
+/// `max_rate` below a rate in the ramp legitimately yields negative
+/// y values (above the box), which painters should clip.
+///
+/// Degenerate geometry yields no points: a non-finite or
+/// non-positive `duration_sec`, or a non-finite or non-positive
+/// `width_px` / `height_px`, returns an empty `Vec`. The keys are
+/// sanitized on the fly by [`rate_at_time`], exactly like the other
+/// ramp helpers.
+pub fn curve_points(
+    keys: &[SpeedKey],
+    duration_sec: f64,
+    width_px: f32,
+    height_px: f32,
+    max_rate: f64,
+) -> Vec<(f32, f32)> {
+    if !duration_sec.is_finite()
+        || duration_sec <= 0.0
+        || !width_px.is_finite()
+        || width_px <= 0.0
+        || !height_px.is_finite()
+        || height_px <= 0.0
+    {
+        return Vec::new();
+    }
+    let max_rate = sanitized_curve_max_rate(max_rate);
+    let last_index = (SPEED_CURVE_SAMPLES - 1) as f64;
+    let mut points = Vec::with_capacity(SPEED_CURVE_SAMPLES);
+    for i in 0..SPEED_CURVE_SAMPLES {
+        let t = duration_sec * i as f64 / last_index;
+        let rate = rate_at_time(keys, t);
+        let x = (t / duration_sec * f64::from(width_px)) as f32;
+        let y = (f64::from(height_px) - (rate / max_rate) * f64::from(height_px)) as f32;
+        points.push((x, y));
+    }
+    points
+}
+
+/// Paint a speed curve (T1065) into the next `size` points of `ui`:
+/// the [`curve_points`] polyline for `keys` over `[0, duration_sec]`
+/// (scaled to `size`, against a `4×` vertical maximum), on top of a
+/// solid thin baseline at the `1×` rate (`y = size.y - size.y / 4`).
+///
+/// Layout follows the waveform painter in `waveform::render_waveform`:
+/// the exact `size` is allocated up front with
+/// `ui.allocate_exact_size(size, egui::Sense::hover())` — degenerate
+/// sizes (non-finite or non-positive components sanitized to `0`)
+/// still allocate (at zero size) and then paint nothing, so the
+/// surrounding layout does not collapse or panic. Painting is
+/// clipped to the allocated rect, so a key rate above the `4×`
+/// maximum (impossible for sanitized keys, but harmless) or a
+/// caller-visible curve point outside the box cannot spill.
+///
+/// Call-site with a real ramp:
+///
+/// ```ignore
+/// speed::paint_speed_curve(
+///     ui,
+///     &keys,
+///     clip_duration_sec,
+///     egui::vec2(ui.available_width(), 64.0),
+/// );
+/// ```
+pub fn paint_speed_curve(ui: &mut Ui, keys: &[SpeedKey], duration_sec: f64, size: egui::Vec2) {
+    let width = if size.x.is_finite() && size.x > 0.0 {
+        size.x
+    } else {
+        0.0
+    };
+    let height = if size.y.is_finite() && size.y > 0.0 {
+        size.y
+    } else {
+        0.0
+    };
+    let (rect, _response) =
+        ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
+
+    let painter = ui.painter().with_clip_rect(rect);
+    // Solid thin baseline at the 1x rate, in the same mapping as
+    // `curve_points` (y measured down from the top of the box).
+    let baseline_y = rect.bottom()
+        - (DEFAULT_RATE / MAX_RATE) as f32 * rect.height();
+    painter.line_segment(
+        [
+            egui::pos2(rect.left(), baseline_y),
+            egui::pos2(rect.right(), baseline_y),
+        ],
+        egui::Stroke::new(1.0, SPEED_CURVE_BASELINE_COLOR),
+    );
+
+    let points = curve_points(keys, duration_sec, rect.width(), rect.height(), MAX_RATE);
+    for pair in points.windows(2) {
+        painter.line_segment(
+            [
+                rect.min + egui::vec2(pair[0].0, pair[0].1),
+                rect.min + egui::vec2(pair[1].0, pair[1].1),
+            ],
+            egui::Stroke::new(2.0, SPEED_CURVE_COLOR),
+        );
+    }
+}
+
 /// Playback speed settings for one clip.
 ///
 /// `rate` is expected to stay within `0.1..=4.0`; call [`Self::sanitize`]
@@ -654,9 +814,9 @@ impl SpeedState {
 /// Render the speed controls into an existing `ui`: a rate slider
 /// (`0.1..=4.0`, value shown), one button per entry of
 /// [`SPEED_PRESETS`] (its `label` shown, highlighted while its rate
-/// is active, applied after the preset row on click), Reverse and
-/// Pitch correct checkboxes, and a Reset button restoring the
-/// defaults.
+/// is active, applied after the preset row on click), a speed-curve
+/// preview of the current constant rate, Reverse and Pitch correct
+/// checkboxes, and a Reset button restoring the defaults.
 ///
 /// Mutates `state` in place (state only, no side effects); the rate is
 /// sanitized before and after the widgets run.
@@ -696,6 +856,24 @@ pub fn render_speed_panel(ui: &mut Ui, state: &mut SpeedState) {
     if let Some(preset) = clicked {
         state.set_rate(preset.rate);
     }
+
+    // Speed-curve preview (T1065): `SpeedState` holds a single
+    // constant rate (no ramp keys or clip duration), so preview that
+    // rate as a one-key ramp; the normalization makes the arbitrary
+    // 1s duration invisible (a flat line at the current rate against
+    // the 1x baseline). Real ramps call `paint_speed_curve` with
+    // their keys and clip duration (see its docs).
+    ui.label("Speed curve");
+    let preview_keys = [SpeedKey {
+        time_sec: 0.0,
+        rate: state.rate,
+    }];
+    paint_speed_curve(
+        ui,
+        &preview_keys,
+        1.0,
+        egui::vec2(ui.available_width(), SPEED_CURVE_PREVIEW_HEIGHT),
+    );
 
     ui.checkbox(&mut state.reverse, "Reverse");
     ui.checkbox(&mut state.pitch_correct, "Pitch correct");
@@ -1417,5 +1595,159 @@ mod tests {
             timeline_duration_for_source_span(&[], f64::INFINITY),
             f64::INFINITY
         );
+    }
+
+    // --- speed curve drawing (T1065) ---------------------------------------
+
+    #[test]
+    fn curve_points_count_monotonic_x_and_endpoints() {
+        // Ramp 1x -> 3x over [0, 2], then a 3x tail to the 4s duration.
+        let keys = [sk(0.0, 1.0), sk(2.0, 3.0)];
+        let points = curve_points(&keys, 4.0, 200.0, 100.0, MAX_RATE);
+        assert_eq!(points.len(), 64);
+        assert_eq!(points.len(), SPEED_CURVE_SAMPLES);
+        assert_eq!(SPEED_CURVE_SAMPLES, 64);
+        for pair in points.windows(2) {
+            assert!(pair[0].0 < pair[1].0, "x strictly increasing: {points:?}");
+            assert!(pair[0].0.is_finite() && pair[1].0.is_finite());
+            assert!(pair[0].1.is_finite() && pair[1].1.is_finite());
+        }
+        // Endpoints: x spans the full width; y carries the rates at
+        // t=0 (first key, 1x -> y = 75) and t=duration (3x tail -> 25).
+        assert_eq!(points[0].0, 0.0);
+        assert!((points[0].1 - 75.0).abs() < 1e-3, "first {:?}", points[0]);
+        assert!((points[63].0 - 200.0).abs() < 1e-3, "last {:?}", points[63]);
+        assert!((points[63].1 - 25.0).abs() < 1e-3, "last {:?}", points[63]);
+        // Every rate lies between 1x and 3x, so every y lies in [25, 75].
+        assert!(
+            points.iter().all(|&(_, y)| (25.0..=75.0).contains(&y)),
+            "{points:?}"
+        );
+    }
+
+    #[test]
+    fn curve_points_hand_mapped_samples_and_rate_at_time_mapping() {
+        // Duration 63s puts sample i at t=i seconds (63 gaps), so the
+        // 1x -> 4x ramp hits exact hand-computable rates per sample.
+        let keys = [sk(0.0, 1.0), sk(63.0, 4.0)];
+        let points = curve_points(&keys, 63.0, 630.0, 100.0, MAX_RATE);
+        let hand = [(0, 0.0, 75.0), (21, 210.0, 50.0), (42, 420.0, 25.0), (63, 630.0, 0.0)];
+        for (i, expected_x, expected_y) in hand {
+            let (x, y) = points[i];
+            assert!((x - expected_x).abs() < 1e-3, "sample {i} x: {x} vs {expected_x}");
+            assert!((y - expected_y).abs() < 1e-3, "sample {i} y: {y} vs {expected_y}");
+        }
+
+        // General mapping: every point equals (t/duration*w,
+        // h - rate_at_time(t)/max*h) at its evenly spaced t, for a
+        // non-default max_rate and an unsanitised ramp (99 -> 4x).
+        let mixed = [sk(1.0, 0.5), sk(3.0, 2.0), sk(5.0, 99.0)];
+        let (duration, width, height, max_rate) = (5.0, 320.0f32, 80.0f32, 2.5f64);
+        let points = curve_points(&mixed, duration, width, height, max_rate);
+        assert_eq!(points.len(), SPEED_CURVE_SAMPLES);
+        for (i, &(x, y)) in points.iter().enumerate() {
+            let t = duration * i as f64 / (SPEED_CURVE_SAMPLES - 1) as f64;
+            let expected_x = (t / duration * f64::from(width)) as f32;
+            let expected_y =
+                (f64::from(height) - (rate_at_time(&mixed, t) / max_rate) * f64::from(height))
+                    as f32;
+            assert!((x - expected_x).abs() < 1e-3, "sample {i} x {x} vs {expected_x}");
+            assert!((y - expected_y).abs() < 1e-3, "sample {i} y {y} vs {expected_y}");
+        }
+    }
+
+    #[test]
+    fn curve_points_constant_empty_and_unsanitised_ramps() {
+        // Empty ramp: identity rate 1x everywhere -> flat at y(1) = 75.
+        let points = curve_points(&[], 4.0, 200.0, 100.0, MAX_RATE);
+        assert_eq!(points.len(), SPEED_CURVE_SAMPLES);
+        assert!(
+            points.iter().all(|&(_, y)| (y - 75.0).abs() < 1e-3),
+            "empty ramp flat at 1x: {points:?}"
+        );
+        // All-invalid keys sanitize to the empty ramp inside rate_at_time.
+        let invalid = [sk(f64::NAN, MAX_RATE), sk(-1.0, MAX_RATE)];
+        assert_eq!(curve_points(&invalid, 4.0, 200.0, 100.0, MAX_RATE), points);
+
+        // Single key at a constant 2x (even though the key sits at
+        // t=2): rate at 0 is the first/only key's rate, so the curve
+        // is flat at y(2) = 50 from the first sample on.
+        let single = [sk(2.0, 2.0)];
+        let points = curve_points(&single, 4.0, 200.0, 100.0, MAX_RATE);
+        assert!(
+            points.iter().all(|&(_, y)| (y - 50.0).abs() < 1e-3),
+            "single key flat at 2x: {points:?}"
+        );
+        assert!((points[0].1 - 50.0).abs() < 1e-3, "first {:?}", points[0]);
+    }
+
+    #[test]
+    fn curve_points_degenerate_inputs_are_empty_and_max_rate_sanitized() {
+        let keys = [sk(0.0, 1.0), sk(2.0, 3.0)];
+        for duration in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(
+                curve_points(&keys, duration, 200.0, 100.0, MAX_RATE).is_empty(),
+                "duration {duration}"
+            );
+        }
+        for bad in [0.0, -5.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(
+                curve_points(&keys, 4.0, bad, 100.0, MAX_RATE).is_empty(),
+                "width {bad}"
+            );
+            assert!(
+                curve_points(&keys, 4.0, 200.0, bad, MAX_RATE).is_empty(),
+                "height {bad}"
+            );
+        }
+
+        // max_rate: non-finite or non-positive falls back to 4.0 (not
+        // clamp_rate's 1.0), over-max clamps to 4.0, and a finite
+        // in-range value is used as-is.
+        let reference = curve_points(&keys, 4.0, 200.0, 100.0, MAX_RATE);
+        for bad_max in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -2.0, 99.0] {
+            assert_eq!(
+                curve_points(&keys, 4.0, 200.0, 100.0, bad_max),
+                reference,
+                "max_rate {bad_max} behaves as {MAX_RATE}"
+            );
+        }
+        assert_eq!(sanitized_curve_max_rate(2.5), 2.5);
+        assert_eq!(sanitized_curve_max_rate(0.05), MIN_RATE); // via clamp_rate
+        assert_eq!(sanitized_curve_max_rate(f64::NAN), MAX_RATE);
+        // With max 2x, a constant 2x ramp sits at the very top (y=0)
+        // and a constant 1x ramp halfway down (y=50 for h=100).
+        let top = curve_points(&[sk(0.0, 2.0)], 4.0, 200.0, 100.0, 2.0);
+        assert!(top.iter().all(|&(_, y)| y.abs() < 1e-3), "2x at max: {top:?}");
+        let mid = curve_points(&[sk(0.0, 1.0)], 4.0, 200.0, 100.0, 2.0);
+        assert!(
+            mid.iter().all(|&(_, y)| (y - 50.0).abs() < 1e-3),
+            "1x at max 2x: {mid:?}"
+        );
+    }
+
+    #[test]
+    fn paint_speed_curve_and_panel_preview_smoke_headless() {
+        // Headless egui harness (same pattern as the shapes overlay
+        // smoke test): painting must not panic for any degenerate
+        // input, and the panel preview path paints too.
+        let keys = [sk(0.0, 1.0), sk(2.0, 3.0)];
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                paint_speed_curve(ui, &keys, 4.0, egui::vec2(200.0, 64.0));
+                paint_speed_curve(ui, &[], 4.0, egui::vec2(200.0, 64.0));
+                paint_speed_curve(ui, &keys, 0.0, egui::vec2(200.0, 64.0));
+                paint_speed_curve(ui, &keys, f64::NAN, egui::vec2(200.0, 64.0));
+                paint_speed_curve(ui, &keys, 4.0, egui::vec2(0.0, 0.0));
+                paint_speed_curve(ui, &keys, 4.0, egui::vec2(-10.0, 64.0));
+                paint_speed_curve(ui, &keys, 4.0, egui::vec2(f32::NAN, f32::INFINITY));
+                let mut panel_state = SpeedState::default();
+                render_speed_panel(ui, &mut panel_state);
+                let mut raw_state = state(99.0, true, false);
+                render_speed_panel(ui, &mut raw_state);
+                assert_eq!(raw_state.rate, MAX_RATE, "panel sanitizes its state");
+            });
+        });
     }
 }

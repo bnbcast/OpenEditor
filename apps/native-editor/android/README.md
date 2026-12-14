@@ -1,0 +1,198 @@
+# Native-editor Android skeleton — `apps/native-editor/android/`
+
+**Status: T1063 skeleton only.** A minimal Gradle project that *would* package
+the Rust egui editor on Android, plus P1 bridge API sketches. Nothing here has
+been built: no Gradle run, no `cargo` run (no Rust toolchain is installed —
+that decision is pending, see Prerequisites). No `Cargo.toml`/`lib.rs` changes
+were made by T1063; the Cargo changes below are a report-only list for P0.
+
+Sources this skeleton is built from:
+
+- **T736** `ci-logs/ANDROID-NATIVE-SPIKE.md` §1.2/§5.2/§6 (P0/P1) — at
+  `VideoEditor/ci-logs/` (parent of this repo checkout, not in-repo).
+- **T937** `ci-logs/CAPACITOR-PLUGINS-AUDIT.md` §5 (B1–B14 bridge list) — same
+  parent `ci-logs/` directory.
+- **T924** `ci-logs/ANDROID-NDK-READINESS.md` — same directory (NDK pinning,
+  toolchain prerequisites).
+- Pins copied read-only from `apps/mobile/android/` (the Capacitor project).
+
+## Pins mirrored from `apps/mobile/android/`
+
+| Pin | Value | Copied from |
+|---|---|---|
+| AGP | 8.13.0 | `apps/mobile/android/build.gradle:10` |
+| `google-services` 4.4.4 | **not copied** (no push plugin natively) | `build.gradle:11` |
+| compileSdk / targetSdk | 36 / 36 | `variables.gradle:3-4` |
+| minSdk | 24 | `variables.gradle:2` |
+| Gradle wrapper | 8.14.3 (not generated yet — see below) | `gradle/wrapper/gradle-wrapper.properties:3` |
+| `namespace` / `applicationId` | `video.openeditor.android` | `app/build.gradle:29,32` |
+| Java | 21 | `app/capacitor.build.gradle:4-7` (kept "verbatim", T937 §1) |
+| Signing contract | optional `android/keystore.properties`, PKCS12, debug keyless | `app/build.gradle:9-26,44-63` (guarded block mirrored in `app/build.gradle`) |
+| `org.gradle.jvmargs` / `android.useAndroidX` | `-Xmx1536m` / `true` | `gradle.properties:12,22` |
+
+Not mirrored, deliberately: `capacitor.settings.gradle`, the Cordova scaffold
+module, `project(':capacitor-android')` and the other plugin modules, the
+`flatDir` Capacitor libs repo, and the mobile manifest's permissions/intake
+filters/FileProvider (P1, T937 B4/B6/B10 — noted as TODOs in the manifest).
+
+## Files in this skeleton
+
+| File | What it is |
+|---|---|
+| `settings.gradle` | `include ':app'` only (no Capacitor/Cordova). |
+| `build.gradle` (root) | AGP 8.13.0 classpath + SDK `ext` pins above; Kotlin plugin placeholder (see TODO in-file: mobile is Java-only, there is no in-repo Kotlin pin to mirror — verify compatibility at P0). |
+| `gradle.properties` | AndroidX/JVM flags mirroring mobile. |
+| `app/build.gradle` | `video.openeditor.android`, `abiFilters 'arm64-v8a', 'x86_64'` (32-bit dropped, T736 §4.2), guarded signing mirror, **commented-out `ndkVersion` placeholder**, **commented-out cargo-ndk hook stub** (`buildCargoNdk` task sketch at the bottom). |
+| `app/src/main/AndroidManifest.xml` | `NativeActivity` path (see Activities), `.MainActivity` `exported=true`, label `OpenEditor`, `android.app.lib_name=main`, LAUNCHER filter only. |
+| `…/video/openeditor/android/MainActivity.kt` | Empty `NativeActivity` subclass stub (zero-Java P0 path). |
+| `…/video/openeditor/android/IntakeBridge.kt` | **Sketch only** (T937 B4): signatures + porting notes from `IntakePlugin.java`; every method throws `NotImplementedError`. |
+| `…/video/openeditor/android/MediaStoreBridge.kt` | **Sketch only** (T937 B5): `saveToMovies(sourcePath, name, mimeType)` signature + `IS_PENDING`/API-29 notes from `MediaStorePlugin.java`; throws `NotImplementedError`. |
+| `README.md` | This file. |
+
+Intentionally absent: Gradle wrapper (`gradlew`, wrapper jar/properties),
+`res/` (icons/themes/strings — the manifest uses a literal label and no
+custom theme), `proguard-rules.pro` (referenced by the release block as in
+mobile; create at P0), `jniLibs/` (cargo-ndk output lands here at P0), tests,
+and any CI workflow. A literal `android:label="OpenEditor"` replaces mobile's
+`@string/app_name` because there is no `res/` in this skeleton.
+
+## Activity choice: NativeActivity (P0) vs GameActivity (open decision)
+
+Per T736 §1.2/§6-P0, the P0-cheapest path is **`android.app.NativeActivity`**
+(eframe feature `android-native-activity`): built into Android, no Java/Kotlin
+compile of a support library, no Maven fetch of AndroidX Games, no AppCompat.
+That is what the manifest + `MainActivity.kt` stub assume.
+
+**TODO(P0, in the manifest and `MainActivity.kt`):** decide NativeActivity vs
+**GameActivity** (`com.google.androidgames.activity.GameActivity`, eframe
+`android-game-activity`, GameTextInput IME, AppCompat parent) from the P0
+text-entry test — egui text fields (captions/AI chat) are the risk, and the
+dead `@capacitor/keyboard` wrapper is *not* the spec (T937 §2 row 6, B11).
+Flipping the decision means changing activity class (manifest + `.kt`),
+Cargo feature, and Gradle dependencies together. Note T937 B1: the P1
+bridges (SAF, intake, MediaStore, share) force *some* Java/Kotlin host either
+way — a hand-written `NativeActivity` subclass is that host on the P0 path.
+
+## P0 spike steps (T736 §6-P0, adapted to this skeleton)
+
+Exit criteria: debug APK installs via `adb` on the API 36 x86_64 emulator
+**and** one physical arm64 device; egui renders (welcome screen or plain
+hello-egui); touch tap registers; logcat clean of panics across
+background/foreground (suspend/resume).
+
+1. **Toolchain first** (Prerequisites below) — including the pending
+   reinstall-vs-CI-only Rust decision (T924 §5.A1). No cargo runs in T1063.
+2. **Apply the required Cargo changes** (next section) in a separate,
+   reviewed change — T1063 deliberately did not touch Cargo.
+3. **Pin `ndkVersion`** in `app/build.gradle` (the commented placeholder):
+   one explicit NDK version, used identically in the local/CI `sdkmanager`
+   package list, `ANDROID_NDK_HOME`, and Gradle (T924 §2/§5). Criteria:
+   wgpu 22 / android-activity 0.6.1 compatibility + 16 KB page-size alignment
+   at targetSdk 36. Also verify the Kotlin plugin placeholder pin (root
+   `build.gradle` TODO) against AGP 8.13.0/Gradle 8.14.3/JDK 21.
+4. **Generate the Gradle wrapper** pinned to mobile's version, e.g.
+   `gradle wrapper --gradle-version 8.14.3` (wrapper properties then match
+   `apps/mobile/android/gradle/wrapper/gradle-wrapper.properties:3`), and
+   create `app/proguard-rules.pro` if the release block is exercised.
+5. **Uncomment/wire the cargo-ndk hook** in `app/build.gradle` (sketch at the
+   bottom of that file): cargo-ndk builds the `main` cdylib per ABI
+   (`arm64-v8a`, `x86_64`) into `app/src/main/jniLibs/<abi>/libmain.so`;
+   confirm exact cargo-ndk flags at P0. `cargo-apk` is only a throwaway
+   hello-world shortcut (T736 §5.2.4) — cargo-ndk + Gradle is the shippable
+   shape and reuses the signing contract above.
+6. **Build/install/smoke:** `assembleDebug` → `adb install` on emulator +
+   one physical arm64 device. Launch component is
+   `video.openeditor.android/.MainActivity`. Evidence = screenshot + logcat +
+   process-alive (uiautomator text dumps do not work for egui, T736 §5.2.6).
+7. **Record in the spike log:** wgpu adapter/backend actually selected
+   (SwiftShader Vulkan vs GLES on emulator; Adreno/Mali on device), whether
+   a glow retry path ever engages, `.so` size per ABI, and the IME/
+   virtual-keyboard behaviour for a text field (feeds the step-0 activity
+   decision above).
+8. **Cfg-gate desktop-only code** (in the Cargo change, step 2): every `rfd`
+   call site behind `#[cfg(not(target_os = "android"))]` with stub `None`
+   returns (`project_io.rs` open/save, `app.rs` media multi-pick,
+   `export_dialog.rs` export save — T736 §3); gate MCP-server start and any
+   `ffplay` spawns similarly; verify with
+   `cargo check --target aarch64-linux-android`.
+
+P1 (not this skeleton): bridge host + JNI plumbing (B1/B2), SAF picker (B3),
+intake (B4) and MediaStore (B5) implementations behind the two `.kt` sketches,
+share-out (B6), settings deep-link (B7), haptics (B8), back/lifecycle (B9),
+runtime permissions (B10), splash/status/insets/IME (B11), orientation (B12),
+`AndroidApp`-based storage paths (B13). P2 (media backend / FFmpeg licensing)
+is out of scope here entirely (T736 §4/§6).
+
+## Required Cargo changes — REPORT ONLY (do not apply in T1063)
+
+None of these were made by T1063. Current state verified read-only against
+`apps/native-editor/Cargo.toml` at skeleton time.
+
+1. **cdylib crate-type.** The lib must be named `main` for Android
+   (`android-activity`/winit requirement, T736 §1.2):
+   ```toml
+   [lib]
+   name = "main"
+   crate-type = ["cdylib", "rlib"]
+   ```
+   Adding `"rlib"` alongside `"cdylib"` keeps the desktop binary/tests
+   linking the same library target (confirm at P0; keep the `[[bin]]`
+   `openeditor-native` for desktop). Today the lib is
+   `openreel_native_editor` (`Cargo.toml:13-15`) with no `crate-type` —
+   **this change is required before cargo-ndk has anything to stage.**
+2. **Activity-backend feature (preferred) vs direct `android-activity` dep.**
+   Preferred: enable ONE eframe feature —
+   `eframe = { version = "0.29", features = ["wgpu", "android-native-activity"] }`
+   (today only `"wgpu"`, `Cargo.toml:36`; features exist upstream at
+   eframe 0.29.1 `Cargo.toml:110-111`, forwarding eframe → egui-winit →
+   winit 0.30 → android-activity 0.6.1, already in the lock graph).
+   Alternative `android-game-activity` (GameActivity) — decide at P0.
+   A *direct* `android-activity = "0.6"` dependency is **not** recommended:
+   winit's docs say exactly one glue version may link and apps should consume
+   the re-exported `winit::platform::android::activity::*` API instead
+   (T736 §1.2). If a direct dep is ever used, it must stay version-locked to
+   winit's android-activity to avoid duplicate-glue link errors.
+3. **`event_loop_builder` / `AndroidApp` plumbing.** Add a
+   `#[cfg(target_os = "android")] android_main(app: AndroidApp)` entrypoint
+   that captures a clone of the `AndroidApp` and threads it through
+   `NativeOptions.event_loop_builder` → `with_android_app(...)` **before**
+   `build()` (T736 §1.2/§1.3; winit panics otherwise). Today
+   `launch_native` in `app.rs` sets no `event_loop_builder` and `main.rs`
+   is a desktop argv `fn main()` — gate the argv/CLI path off Android and
+   watch the cached-event-loop / wgpu→glow retry interaction on a second
+   `resumed` (T736 §1.3 caveat).
+4. **Platform gating so Android compiles at all:** cfg-gate the `rfd` call
+   sites (no Android backend exists in rfd 0.15), MCP start and `ffplay`
+   spawns (T736 §3, P0 step 4/8 above). `eframe` defaults pull glow etc.;
+   confirm no desktop-only default breaks the Android cross-check.
+5. **FFI/`unsafe` split (P1, T937 B2):** the crate is
+   `#![forbid(unsafe_code)]` (`src/lib.rs:8`). Any JNI/FFI layer (SAF,
+   clipboard, MediaStore) needs a separate FFI crate or a scoped allow —
+   decide in P1, do not relax the crate-wide forbid implicitly.
+6. **Storage paths from `AndroidApp` (P1, T937 B13):** settings/crash/
+   projects resolution currently assumes `APPDATA`/`XDG_CONFIG_HOME`/`HOME`
+   with a relative `.config/OpenEditor` fallback that can be unwritable on
+   Android. Wire internal/cache/external dirs from the captured
+   `AndroidApp` (another reason step 3 captures it in P0, not later).
+
+## Prerequisites before any P0 build (T924 §5 — none satisfied locally yet)
+
+- **JDK 21** (matches CI `android.yml`; required by Gradle 8.14.3/AGP 8.13.0).
+- **Android SDK:** `platforms;android-36`, `build-tools;36.0.0`,
+  `platform-tools` (plus `emulator` + the API 36 `google_apis` x86_64 image
+  for local smoke), licenses accepted.
+- **NDK at the one pinned version** (step 3 above) + `ANDROID_HOME` /
+  `ANDROID_NDK_HOME` env wired consistently (3-place agreement).
+- **Rust toolchain** (pending decision — T1063 ran no cargo): rustup stable
+  locally *or* CI-only P0; then `rustup target add aarch64-linux-android
+  x86_64-linux-android`.
+- **`cargo-ndk`** installed pinned (`cargo install cargo-ndk --locked`).
+- **A physical arm64 device** with USB debugging (P0 exit criteria want
+  emulator *and* device; wgpu-on-real-GPU is otherwise unverified).
+- Disk headroom for SDK+NDK+emulator image+`target/` (T924 §5.A3).
+
+Signing for release reuses the mobile contract above (four CI secrets →
+`keystore.properties`; tag builds fail without them, debug builds work
+keyless) and the same `applicationId` — but note the T736 §8 warning: do not
+replace the shipped Capacitor app under this id until native parity + the
+P2 media backend exist.

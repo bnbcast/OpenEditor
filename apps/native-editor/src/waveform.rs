@@ -340,6 +340,84 @@ pub fn level_at_time(peaks: &[f32], playhead01: f32) -> f32 {
     clamp01(peaks[index].abs())
 }
 
+/// Maximum absolute value among the finite entries of `peaks`, or
+/// `0.0` when `peaks` is empty or has no finite entries.
+///
+/// Non-finite entries (`NaN`, `±inf`) are ignored entirely: they
+/// neither raise the maximum nor make the result non-finite, so the
+/// result is always finite and `>= 0.0`. It is *not* clamped to
+/// `1.0` — a peak above full scale yields a maximum above `1.0`
+/// (see [`normalize_peaks`], which divides by this value).
+pub fn peak_max(peaks: &[f32]) -> f32 {
+    peaks
+        .iter()
+        .filter(|peak| peak.is_finite())
+        .map(|peak| peak.abs())
+        .fold(0.0, f32::max)
+}
+
+/// Returns a copy of `peaks` scaled so the largest absolute finite
+/// entry has magnitude exactly `1.0`, for feeding meter normalization
+/// ([`level_at_time`] / [`meter_rects`]) with quiet material.
+///
+/// Scaling divides every finite entry by [`peak_max`], so signs are
+/// preserved and the peak entry itself becomes exactly `1.0` or
+/// `-1.0`; the length and order are unchanged, and an
+/// already-normalized input's values are unchanged (division by
+/// `1.0`).
+///
+/// Edge cases:
+///
+/// - Empty input yields an empty vec, and silence (every finite entry
+///   `0.0`, so [`peak_max`] is `0.0`) is returned unchanged: finite
+///   entries are copied verbatim instead of dividing by zero.
+/// - Non-finite entries (`NaN`, `±inf`) are treated as `0.0` for this
+///   function: they are ignored when computing the maximum and are
+///   emitted as `0.0` in their own slot. This is the one refinement
+///   of the bullets above — a silent (or all-non-finite) input
+///   containing non-finite slots returns the same length with those
+///   slots zeroed rather than copied verbatim (`[0.0, NaN]` ->
+///   `[0.0, 0.0]`, `[NaN, inf]` -> `[0.0, 0.0]`).
+pub fn normalize_peaks(peaks: &[f32]) -> Vec<f32> {
+    let maximum = peak_max(peaks);
+    if maximum == 0.0 {
+        // Empty or silent (no finite non-zero entry): copy finite
+        // entries verbatim, zero the non-finite slots (see doc).
+        return peaks
+            .iter()
+            .map(|peak| if peak.is_finite() { *peak } else { 0.0 })
+            .collect();
+    }
+    peaks
+        .iter()
+        .map(|peak| if peak.is_finite() { *peak / maximum } else { 0.0 })
+        .collect()
+}
+
+/// Root-mean-square level of `peaks`: `sqrt(mean(p^2))`.
+/// A constant signal's RMS is its magnitude (constant `0.5` -> `0.5`).
+/// Empty `peaks` yields `0.0`.
+///
+/// Non-finite entries contribute a zero square but still count
+/// toward the mean's denominator, `peaks.len()`: the mean is over
+/// slots (buckets), so a non-finite entry behaves exactly as the
+/// `0.0` slot [`normalize_peaks`] emits for it (at the same scale) —
+/// e.g. `rms_level(&[0.5, NaN])` is `sqrt(0.25 / 2)`, not `0.5`.
+/// Squares are accumulated in `f64` so large finite entries cannot
+/// overflow an `f32` intermediate. The result is not clamped to
+/// `1.0`; callers feeding [`meter_rects`] get clamping there.
+pub fn rms_level(peaks: &[f32]) -> f32 {
+    if peaks.is_empty() {
+        return 0.0;
+    }
+    let mut sum_squares = 0.0_f64;
+    for peak in peaks.iter().filter(|peak| peak.is_finite()) {
+        let value = f64::from(*peak);
+        sum_squares += value * value;
+    }
+    (sum_squares / peaks.len() as f64).sqrt() as f32
+}
+
 /// Decodes `path` to mono 8 kHz `f32le` samples with
 /// `ffmpeg -v error -protocol_whitelist file,pipe -i <path> -ac 1
 /// -ar 8000 -f f32le -`, streaming
@@ -1223,6 +1301,107 @@ mod tests {
         assert_eq!(segments.len(), 2);
         assert_eq!(segments[1].1, METER_YELLOW_COLOR);
         assert_close(segments[1].0.max.x, rect.min.x + rect.width() * 0.85);
+    }
+
+    #[test]
+    fn peak_max_is_max_finite_abs_or_zero() {
+        assert_eq!(peak_max(&[]), 0.0);
+        assert_eq!(peak_max(&[0.0, 0.0]), 0.0);
+        // Non-finite entries are ignored, never the maximum.
+        assert_eq!(peak_max(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY]), 0.0);
+        assert_eq!(peak_max(&[-0.25, 0.5, -0.125]), 0.5);
+        assert_eq!(peak_max(&[f32::NAN, -0.75, f32::INFINITY]), 0.75);
+        // No clamping to 1.0: above full scale stays above.
+        assert_eq!(peak_max(&[2.0, -1.0]), 2.0);
+    }
+
+    #[test]
+    fn normalize_peaks_scales_max_abs_to_one_exactly() {
+        // Max abs 0.5 -> scale x2, exact in binary floating point.
+        assert_eq!(
+            normalize_peaks(&[0.25, 0.5, 0.125]),
+            vec![0.5, 1.0, 0.25]
+        );
+        // Signs are preserved; over-full-scale material scales down.
+        assert_eq!(normalize_peaks(&[-2.0, 1.0]), vec![-1.0, 0.5]);
+        // The peak entry is exactly +-1.0 (x / x), and the result's
+        // own maximum is exactly 1.0.
+        let normalized = normalize_peaks(&[0.3, -0.1, 0.2]);
+        assert_eq!(normalized[0], 1.0);
+        assert_eq!(peak_max(&normalized), 1.0);
+        // Already normalized: values unchanged.
+        assert_eq!(normalize_peaks(&[0.5, 1.0]), vec![0.5, 1.0]);
+    }
+
+    #[test]
+    fn normalize_peaks_silence_and_empty_unchanged() {
+        assert_eq!(normalize_peaks(&[]), Vec::<f32>::new());
+        assert_eq!(normalize_peaks(&[0.0, 0.0, 0.0]), vec![0.0; 3]);
+        assert_eq!(peak_max(&normalize_peaks(&[0.0, 0.0])), 0.0);
+        // Finite entries are copied verbatim, sign bit included.
+        let normalized = normalize_peaks(&[-0.0, 0.0]);
+        assert_eq!(normalized[0].to_bits(), (-0.0_f32).to_bits());
+        assert_eq!(normalized[1].to_bits(), 0.0_f32.to_bits());
+    }
+
+    #[test]
+    fn normalize_peaks_zeroes_non_finite_slots() {
+        // Ignored for the maximum (0.5, from -0.5) and emitted as 0.0.
+        assert_eq!(
+            normalize_peaks(&[0.25, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.5]),
+            vec![0.5, 0.0, 0.0, 0.0, -1.0]
+        );
+        // All-non-finite input: same length, all zeros, no NaN leakage.
+        assert_eq!(
+            normalize_peaks(&[f32::NAN, f32::INFINITY]),
+            vec![0.0, 0.0]
+        );
+        // Silent finite entries plus a non-finite slot: the slot is
+        // zeroed instead of copied verbatim.
+        assert_eq!(normalize_peaks(&[0.0, f32::NAN]), vec![0.0, 0.0]);
+    }
+
+    #[test]
+    fn rms_level_known_values() {
+        assert_eq!(rms_level(&[]), 0.0);
+        assert_eq!(rms_level(&[0.0, 0.0]), 0.0);
+        // Constant signal: RMS is its magnitude, sign irrelevant.
+        assert_eq!(rms_level(&[0.5, 0.5, 0.5]), 0.5);
+        assert_eq!(rms_level(&[0.5, -0.5]), 0.5);
+        assert_eq!(rms_level(&[1.0, 1.0]), 1.0);
+        // sqrt((1 + 0) / 2).
+        assert_close(rms_level(&[1.0, 0.0]), std::f32::consts::FRAC_1_SQRT_2);
+        // f64 accumulation: squares of huge finite entries do not
+        // overflow to inf (an f32 sum of squares would).
+        assert_eq!(rms_level(&[1.0e20, -1.0e20]), 1.0e20);
+        // Not clamped to 1.0.
+        assert_eq!(rms_level(&[2.0, 2.0]), 2.0);
+    }
+
+    #[test]
+    fn rms_level_non_finite_slots_count_as_zero_squares() {
+        assert_eq!(rms_level(&[f32::NAN]), 0.0);
+        assert_eq!(rms_level(&[f32::INFINITY, f32::NEG_INFINITY]), 0.0);
+        // Denominator is peaks.len(): sqrt(0.25 / 3), not 0.5 — a
+        // non-finite slot is a silent slot, so zeroing it (as
+        // normalize_peaks does) cannot change the RMS.
+        let expected = (0.25_f32 / 3.0).sqrt();
+        assert_close(rms_level(&[0.5, f32::NAN, f32::INFINITY]), expected);
+        assert_eq!(
+            rms_level(&[0.5, f32::NAN, f32::INFINITY]),
+            rms_level(&[0.5, 0.0, 0.0])
+        );
+    }
+
+    #[test]
+    fn normalized_constant_peaks_drive_meter_to_full_scale() {
+        // End to end: quiet constant peaks normalize to full scale,
+        // whose RMS fills every meter zone.
+        let normalized = normalize_peaks(&[0.25, 0.25]);
+        assert_eq!(normalized, vec![1.0, 1.0]);
+        assert_eq!(rms_level(&normalized), 1.0);
+        assert_eq!(level_at_time(&normalized, 0.9), 1.0);
+        assert_eq!(meter_rects(meter_test_rect(), rms_level(&normalized)).len(), 3);
     }
 
     /// Unique empty directory under the OS temp dir for one test (the

@@ -10,17 +10,19 @@
 //! text and flags the cue with `has_word_timing: false`, so synthetic
 //! timings are never mistaken for measured ones.
 //!
-//! Transcription backend seam (T688): [`Transcriber`] is the object-safe
-//! trait a real Whisper backend will implement, but the only backend
-//! shipped here is [`NotWiredTranscriber`], which always fails honestly
-//! with [`TranscribeError::NotWired`] naming the missing pieces
-//! (whisper.cpp/rten linking + a model file) — it never fabricates
-//! segments. The panel's Transcribe button attempts a transcription
-//! through that backend and surfaces the error in the panel state, so
-//! the UI never pretends audio was transcribed. Pure mapping helpers
-//! ([`segments_to_cues`] / [`apply_transcription`]) already convert real
-//! backend segments into cue views for whenever a backend lands;
-//! remaining real-backend work (linking, model acquisition, and audio
+//! Transcription backend seam (T688, wired to the real sidecar in
+//! T1062): [`Transcriber`] is the object-safe trait a real Whisper
+//! backend implements. The panel's Transcribe button now constructs
+//! [`crate::whisper_sidecar::WhisperSidecarBackend`] (with the state's
+//! configured model, when any) and attempts a transcription through
+//! it, surfacing the outcome in the panel state — a missing model or
+//! missing `whisper-cli` binary shows up as honest error text, and no
+//! segments are ever fabricated. [`NotWiredTranscriber`] is retained
+//! as a pub-API honest placeholder (it always fails with
+//! [`TranscribeError::NotWired`]) but the panel no longer constructs
+//! it. Pure mapping helpers ([`segments_to_cues`] /
+//! [`apply_transcription`]) convert backend segments into cue views;
+//! remaining real-backend work (model acquisition and audio
 //! extraction to WAV) is documented on [`Transcriber`].
 //!
 //! The view model is [`TranscriptCueView`] / [`TranscriptWordView`],
@@ -115,6 +117,7 @@
 use std::cmp::Ordering;
 use std::fmt;
 use std::ops::Range;
+use std::path::PathBuf;
 
 use egui::Ui;
 
@@ -1198,16 +1201,19 @@ pub fn build_txt_from_model(
 // Transcription backend seam (T688): trait + honest not-wired backend
 // ---------------------------------------------------------------------------
 //
-// A real backend still has to land all of: (a) linking whisper.cpp (or an
-// rten inference lane) and building it behind this trait, (b) model
-// acquisition/management — downloading or locating a Whisper model file
-// and validating it before inference (`model_path` in
-// [`TranscribeRequest`]), and (c) audio extraction — decoding the
-// project's audio to the WAV format the backend consumes (candidate:
-// the export-core decode path) plus threading/cancellation around the
-// potentially long inference. Until then [`NotWiredTranscriber`] is the
-// only implementation and every attempt fails with
-// [`TranscribeError::NotWired`]; no segments are ever synthesized.
+// The panel's real backend is
+// [`crate::whisper_sidecar::WhisperSidecarBackend`] (T1062): it spawns
+// the whisper.cpp `whisper-cli` binary as a subprocess — no linking
+// needed — and validates the model before spawning. Remaining work
+// still to land: (b) model acquisition/management — downloading or
+// locating a Whisper model file (`model_path` in
+// [`TranscribeRequest`] / the panel's `whisper_model_path`), and (c)
+// audio extraction — decoding the project's audio to the WAV format
+// the backend consumes (candidate: the export-core decode path) plus
+// threading/cancellation around the potentially long inference.
+// [`NotWiredTranscriber`] remains as a pub-API placeholder whose every
+// attempt fails with [`TranscribeError::NotWired`]; no segments are
+// ever synthesized by it.
 
 /// One transcribed segment as returned by a [`Transcriber`] backend:
 /// a time span plus its text (and speaker, when diarization produced
@@ -1406,9 +1412,10 @@ impl std::error::Error for TranscribeError {}
 /// so `Box<dyn Transcriber>` works and the app/panel can hold whichever
 /// backend is wired. Implementations must return sanitized-or-dropped
 /// segments honestly: failing (not fabricating segments) when the
-/// model or audio is missing — see [`TranscribeError`]. Real-backend
-/// follow-ups (whisper.cpp/rten linking, model acquisition, audio
-/// extraction to WAV) are listed at the top of this section.
+/// model or audio is missing — see [`TranscribeError`]. The real
+/// backend is [`crate::whisper_sidecar::WhisperSidecarBackend`];
+/// remaining follow-ups (model acquisition, audio extraction to WAV)
+/// are listed at the top of this section.
 pub trait Transcriber: Send + Sync {
     /// Short backend name for display/logging, e.g. `"whisper (not wired)"`.
     fn name(&self) -> &str;
@@ -1427,9 +1434,12 @@ pub const NOT_WIRED_TRANSCRIBE_MESSAGE: &str = "Whisper transcription is not wir
     the whisper.cpp/rten backend lane is not linked and no Whisper model file is \
     loaded, so no audio was transcribed and no segments were produced.";
 
-/// Placeholder transcriber used until a real (whisper.cpp/rten) backend
-/// lands: every attempt fails honestly with
-/// [`TranscribeError::NotWired`]. Never pretends segments were produced.
+/// Honest placeholder transcriber, retained as pub API: every attempt
+/// fails with [`TranscribeError::NotWired`]. The panel no longer
+/// constructs it (it wires
+/// [`crate::whisper_sidecar::WhisperSidecarBackend`] since T1062), but
+/// it stays available for callers/tests that want the not-wired
+/// behaviour. Never pretends segments were produced.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct NotWiredTranscriber;
 
@@ -1575,8 +1585,11 @@ pub struct TranscriptPanelState {
     /// The word most recently clicked, if any. Kept across searches; the
     /// panel highlights it whenever its cue is visible.
     pub selected_word: Option<(usize, usize)>,
-    /// Whisper model file for a future wired backend, as configured via
+    /// Whisper model file for transcription, as configured via
     /// [`Self::set_whisper_model_path`] (trimmed; blank is `None`).
+    /// The render path passes it to the sidecar backend via
+    /// `WhisperSidecarBackend::with_model`, and
+    /// [`Self::transcribe_request`] also carries it on the request.
     pub whisper_model_path: Option<String>,
     /// BCP-47 language override for transcription, as configured via
     /// [`Self::set_whisper_language`] (trimmed; blank is `None` =
@@ -1993,8 +2006,10 @@ impl TranscriptPanelState {
 /// [`TranscriptCueView::seek_target`] / [`TranscriptPanelState::click_cue`])
 /// without changing the word selection. Returns `None` when neither a
 /// word/cue click nor a match step happened this frame. The Transcribe button
-/// attempts a transcription through [`NotWiredTranscriber`] and shows
-/// the resulting status/error from state; it never fabricates cues.
+/// attempts a transcription through a freshly constructed
+/// [`crate::whisper_sidecar::WhisperSidecarBackend`] (seeded with the
+/// state's configured model, when any) and shows the resulting
+/// status/error from state; it never fabricates cues.
 pub fn render_transcript_panel(
     ui: &mut Ui,
     state: &mut TranscriptPanelState,
@@ -2063,12 +2078,16 @@ pub fn render_transcript_panel(
 
     ui.label(state.match_count_text());
 
-    // T688: minimal Transcribe row. The panel has no WAV picker yet
-    // (file IO is the integrator's job, per the module docs), so the
-    // request carries no audio path; the only wired backend is
-    // `NotWiredTranscriber`, which honestly reports that the
-    // whisper.cpp/rten lane and a model file are missing. The outcome
-    // is shown from state (never faked segments).
+    // T688/T1062: minimal Transcribe row. The panel has no WAV picker
+    // yet (file IO is the integrator's job, per the module docs), so
+    // the request carries no audio path. The attempt goes through the
+    // real sidecar backend, constructed here on click: creation is
+    // cheap (program resolution only), and model resolution/validation
+    // happens inside `transcribe()`, so a missing model or missing
+    // `whisper-cli` binary surfaces below as the panel error text from
+    // `attempt_transcription` — never faked segments. (`with_model`
+    // takes an `Into<PathBuf>`, not an `Option`, hence the `Some` arm;
+    // `transcribe_request` also carries the same path on the request.)
     let mut transcribe_clicked = false;
     ui.horizontal(|ui| {
         if ui.button("Transcribe").clicked() {
@@ -2077,7 +2096,12 @@ pub fn render_transcript_panel(
     });
     if transcribe_clicked {
         let req = state.transcribe_request("");
-        let _ = state.attempt_transcription(&NotWiredTranscriber, &req);
+        let backend = match state.whisper_model_path.as_deref() {
+            Some(model_path) => crate::whisper_sidecar::WhisperSidecarBackend::new()
+                .with_model(PathBuf::from(model_path)),
+            None => crate::whisper_sidecar::WhisperSidecarBackend::new(),
+        };
+        let _ = state.attempt_transcription(&backend, &req);
     }
     if let Some(message) = &state.transcribe_message {
         ui.label(message.as_str());
@@ -3357,7 +3381,7 @@ mod tests {
     }
 
     /// Test-only backend proving the seam applies real segments; the
-    /// production panel only ever wires `NotWiredTranscriber`.
+    /// production panel wires `WhisperSidecarBackend` (T1062).
     struct StubTranscriber(Vec<TranscriptSegment>);
 
     impl Transcriber for StubTranscriber {
@@ -3638,6 +3662,36 @@ mod tests {
         assert_eq!(
             state.transcribe_message,
             Some("Added 1 transcribed cue(s).".to_string())
+        );
+    }
+
+    #[test]
+    fn attempt_transcription_sidecar_missing_model_surfaces_model_error_in_state() {
+        // T1062: the render path constructs this same backend type on
+        // Transcribe click; exercised here via `attempt_transcription`
+        // directly (not egui render). Both the program and the model
+        // name things that do not exist; model resolution runs before
+        // any spawn/WAV check, so the surfaced error is `ModelMissing`
+        // regardless of what is installed locally.
+        let mut state = TranscriptPanelState::new(search_fixture());
+        assert_eq!(state.click_word(0, 0), Some(0.0));
+        let backend = crate::whisper_sidecar::WhisperSidecarBackend::new()
+            .with_program("openreel-nonexistent-whisper-cli-t1062")
+            .with_model("openreel-nonexistent-ggml-model-t1062.bin");
+        let req = state.transcribe_request("a.wav");
+        let error = state.attempt_transcription(&backend, &req).unwrap_err();
+        assert!(matches!(error, TranscribeError::ModelMissing(_)));
+        assert_eq!(error.code(), "model-missing");
+        // Nothing faked: cues and selection untouched, message cleared.
+        assert_eq!(state.cues.len(), 3);
+        assert_eq!(state.selected_word, Some((0, 0)));
+        assert_eq!(state.transcribe_message, None);
+        let shown = state.transcribe_error.clone().expect("error shown in state");
+        assert!(!shown.trim().is_empty(), "shown error must be non-empty");
+        assert!(shown.contains("model"), "shown error mentions model: {shown}");
+        assert!(
+            shown.contains("openreel-nonexistent-ggml-model-t1062.bin"),
+            "shown error names the missing model: {shown}"
         );
     }
 

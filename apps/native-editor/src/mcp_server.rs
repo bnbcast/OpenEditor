@@ -66,8 +66,9 @@
 //!
 //! JSON-RPC surface: `initialize`, `notifications/initialized` +
 //! `notifications/cancelled` (202 empty), `ping`, `tools/list`,
-//! `tools/call`; anything else is `-32601` (unknown notifications are
-//! dropped with 202). Batch arrays are handled sequentially, as in
+//! `tools/call`, `resources/list`, `resources/read`; anything else is
+//! `-32601` (unknown notifications are dropped with 202). Batch arrays
+//! are handled sequentially, as in
 //! desktop-tauri. `tools/call` is served in-process from the
 //! [`NativeMcpState`] snapshot: `get_app_state`, `get_timeline_state`,
 //! `get_selected_clip`, `get_project_info`, `get_playback_state` and
@@ -159,6 +160,12 @@ pub const SERVER_NAME: &str = "openeditor-native";
 /// `serverInfo.version` reported by `initialize`. Keep in sync with the
 /// `openeditor-native` package version in `Cargo.toml` (2.0.2).
 pub const SERVER_VERSION: &str = "2.0.2";
+/// `uri` of the sole static resource served by `resources/list` and
+/// `resources/read`: the current project info from the state snapshot.
+pub const PROJECT_INFO_RESOURCE_URI: &str = "openeditor://project-info";
+/// `mimeType` of the `resources/read` contents for
+/// [`PROJECT_INFO_RESOURCE_URI`] (the contents text is JSON).
+pub const PROJECT_INFO_RESOURCE_MIME_TYPE: &str = "application/json";
 /// Maximum number of concurrent MCP connection threads (audit F4
 /// remainder): slots are try-acquired non-blocking at accept time; a
 /// connection arriving while this many are in flight gets an immediate
@@ -1170,7 +1177,7 @@ fn handle_rpc_message(
             &id,
             json!({
                 "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {"tools": {"listChanged": false}},
+                "capabilities": {"tools": {"listChanged": false}, "resources": {"listChanged": false}},
                 "serverInfo": {
                     "name": SERVER_NAME,
                     "version": SERVER_VERSION,
@@ -1188,6 +1195,39 @@ fn handle_rpc_message(
         "notifications/initialized" | "notifications/cancelled" => None,
         "ping" => Some(rpc_reply(&id, json!({}))),
         "tools/list" => Some(rpc_reply(&id, json!({"tools": tools_list_value(&state.tools)}))),
+        "resources/list" => Some(rpc_reply(
+            &id,
+            json!({"resources": resources_list_value()}),
+        )),
+        "resources/read" => {
+            let params = message.get("params").cloned().unwrap_or_else(|| json!({}));
+            let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
+            if uri.is_empty() {
+                return Some(rpc_error(
+                    &id,
+                    -32602,
+                    "Invalid params: missing resource uri",
+                ));
+            }
+            if uri != PROJECT_INFO_RESOURCE_URI {
+                return Some(rpc_error(
+                    &id,
+                    -32602,
+                    &format!("Invalid params: unknown resource uri: {uri}"),
+                ));
+            }
+            let text = project_info_snapshot(state).to_string();
+            Some(rpc_reply(
+                &id,
+                json!({
+                    "contents": [{
+                        "uri": uri,
+                        "mimeType": PROJECT_INFO_RESOURCE_MIME_TYPE,
+                        "text": text,
+                    }],
+                }),
+            ))
+        }
         "tools/call" => {
             let params = message.get("params").cloned().unwrap_or_else(|| json!({}));
             let has_name = params
@@ -1296,6 +1336,19 @@ pub fn project_info_snapshot(state: &NativeMcpState) -> Value {
         "projectName": state.project_name,
         "route": state.route,
     })
+}
+
+/// `resources/list` result array (2025-11-25): the sole static resource
+/// this host serves, [`PROJECT_INFO_RESOURCE_URI`]. Its contents are the
+/// [`project_info_snapshot`] object (the same `projectName`/`route`
+/// fields as the `get_project_info` tool), served by `resources/read`.
+pub fn resources_list_value() -> Value {
+    Value::Array(vec![json!({
+        "uri": PROJECT_INFO_RESOURCE_URI,
+        "name": "Project info",
+        "description": "Current project info from the native editor snapshot: projectName (null when no project is open) and route. Read-only.",
+        "mimeType": PROJECT_INFO_RESOURCE_MIME_TYPE,
+    })])
 }
 
 /// `get_playback_state` snapshot object: playhead/duration plus derived
@@ -1979,6 +2032,10 @@ mod tests {
         assert_eq!(reply["result"]["serverInfo"]["name"], json!("openeditor-native"));
         assert_eq!(reply["result"]["serverInfo"]["version"], json!("2.0.2"));
         assert_eq!(reply["result"]["capabilities"]["tools"]["listChanged"], json!(false));
+        assert_eq!(
+            reply["result"]["capabilities"]["resources"],
+            json!({"listChanged": false})
+        );
     }
 
     #[test]
@@ -2115,6 +2172,115 @@ mod tests {
         assert_eq!(result["isError"], json!(false));
         assert_eq!(result["structuredContent"]["projectName"], Value::Null);
         assert_eq!(result["structuredContent"]["route"], json!("editor"));
+    }
+
+    #[test]
+    fn resources_list_returns_project_info_descriptor() {
+        let state = sample_state();
+        let message = json!({"jsonrpc": "2.0", "id": 7, "method": "resources/list"});
+        let reply = handle_rpc_message(&message, &state, None).expect("resources/list replies");
+        assert_eq!(reply["id"], json!(7));
+        let resources = reply["result"]["resources"].as_array().expect("resources array");
+        assert_eq!(resources.len(), 1);
+        assert_eq!(resources[0]["uri"], json!("openeditor://project-info"));
+        assert_eq!(resources[0]["name"], json!("Project info"));
+        assert_eq!(resources[0]["mimeType"], json!("application/json"));
+        let description = resources[0]["description"]
+            .as_str()
+            .expect("description is a string");
+        assert!(!description.is_empty(), "description must be non-empty");
+    }
+
+    #[test]
+    fn resources_read_roundtrip_matches_get_project_info_tool() {
+        let state = sample_state();
+
+        // Baseline: the `get_project_info` tool output this resource mirrors.
+        let tool_message = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "get_project_info", "arguments": {}},
+        });
+        let tool_reply =
+            handle_rpc_message(&tool_message, &state, None).expect("tools/call replies");
+        let structured = &tool_reply["result"]["structuredContent"];
+
+        let message = json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "resources/read",
+            "params": {"uri": "openeditor://project-info"},
+        });
+        let reply = handle_rpc_message(&message, &state, None).expect("resources/read replies");
+        assert_eq!(reply["id"], json!(8));
+        let contents = reply["result"]["contents"]
+            .as_array()
+            .expect("contents array");
+        assert_eq!(contents.len(), 1);
+        assert_eq!(contents[0]["uri"], json!("openeditor://project-info"));
+        assert_eq!(contents[0]["mimeType"], json!("application/json"));
+        let text = contents[0]["text"].as_str().expect("text content");
+        let parsed: Value = serde_json::from_str(text).expect("contents text is JSON");
+        // Roundtrip: identical fields to the tool's structuredContent,
+        // and to the snapshot helper both paths are built on.
+        assert_eq!(&parsed, structured);
+        assert_eq!(parsed, project_info_snapshot(&state));
+        assert_eq!(parsed["projectName"], json!("Demo"));
+        assert_eq!(parsed["route"], json!("editor"));
+
+        // No project open: the resource reports a null name, like the tool.
+        let unopened = NativeMcpState {
+            project_name: None,
+            ..sample_state()
+        };
+        let reply =
+            handle_rpc_message(&message, &unopened, None).expect("resources/read replies");
+        let text = reply["result"]["contents"][0]["text"]
+            .as_str()
+            .expect("text content");
+        let parsed: Value = serde_json::from_str(text).expect("contents text is JSON");
+        assert_eq!(parsed["projectName"], Value::Null);
+        assert_eq!(parsed["route"], json!("editor"));
+    }
+
+    #[test]
+    fn resources_read_unknown_or_missing_uri_is_invalid_params() {
+        let state = sample_state();
+
+        // Unknown uri: JSON-RPC -32602 (invalid params), id preserved,
+        // and the requested uri named in the message.
+        let unknown = json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "resources/read",
+            "params": {"uri": "openeditor://nope"},
+        });
+        let reply = handle_rpc_message(&unknown, &state, None).expect("resources/read replies");
+        assert_eq!(reply["id"], json!(9));
+        assert_eq!(reply["error"]["code"], json!(-32602));
+        assert!(reply.get("result").is_none(), "reply: {reply}");
+        let error_message = reply["error"]["message"]
+            .as_str()
+            .expect("error message");
+        assert!(
+            error_message.contains("openeditor://nope"),
+            "message: {error_message}"
+        );
+
+        // Missing or non-string uri is the same invalid-params error.
+        for params in [json!({}), json!({"uri": 42})] {
+            let missing = json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "resources/read",
+                "params": params,
+            });
+            let reply =
+                handle_rpc_message(&missing, &state, None).expect("resources/read replies");
+            assert_eq!(reply["error"]["code"], json!(-32602));
+            assert!(reply.get("result").is_none(), "reply: {reply}");
+        }
     }
 
     #[test]

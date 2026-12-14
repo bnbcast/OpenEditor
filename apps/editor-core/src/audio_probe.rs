@@ -292,6 +292,108 @@ pub fn parse_loudnorm_json(stderr: &str) -> Option<LoudnormStats> {
     })
 }
 
+/// Format a loudnorm numeric value the way the filter string expects it:
+/// `format!("{:.4}", value)` (the `%.4f` style used for effect numbers)
+/// with trailing zeros -- and a bare trailing `.` left behind by trimming
+/// them -- removed, so `-23.5` stays `-23.5` rather than `-23.5000` and
+/// `-16.0` renders as `-16`. A value that rounds to zero loses any sign
+/// (`-0.00001` -> `"0"`, not `"-0"`).
+pub(crate) fn fmt_f64(value: f64) -> String {
+    let raw = format!("{:.4}", value);
+    if !raw.contains('.') {
+        return raw;
+    }
+    let trimmed = raw.trim_end_matches('0').trim_end_matches('.');
+    if trimmed == "-0" {
+        "0".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// First pass of the two-pass loudnorm flow: measure `input` and print the
+/// JSON summary (parsed by [`parse_loudnorm_json`]) without writing any
+/// real output:
+///
+/// `ffmpeg -hide_banner -protocol_whitelist file -i <input>
+/// -af loudnorm=print_format=json -f null -`
+///
+/// Builder conventions follow this crate: a `-hide_banner` head like
+/// `decode_args::build_decode_args`, owned `Vec<String>` argv, and the
+/// T858 pattern adjusted for a local-file input -- `-protocol_whitelist
+/// file` immediately precedes `-i` (the `file,pipe` pair in
+/// `export_args` also covers its `pipe:0` input; these helpers only take
+/// local files, so the whitelist is narrowed to `file`). The `-af`
+/// fragment is [`loudnorm_args`] verbatim, and `-f null -` decodes to the
+/// null muxer at stdout purely so ffmpeg runs the filter to completion.
+pub fn build_loudnorm_measure_args(input: &str) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "-hide_banner",
+        "-protocol_whitelist",
+        "file",
+        "-i",
+        input,
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    args.extend(loudnorm_args().iter().map(|s| s.to_string()));
+    args.extend(["-f".to_string(), "null".to_string(), "-".to_string()]);
+    args
+}
+
+/// Second pass of the two-pass loudnorm flow: apply the normalization
+/// measured by a first pass ([`build_loudnorm_measure_args`] +
+/// [`parse_loudnorm_json`]) to `input`, writing `output`;
+///
+/// `ffmpeg -hide_banner -protocol_whitelist file -i <input>
+/// -af loudnorm=I=-16:TP=-1.5:LRA=11:measured_I=<input_i>
+/// :measured_TP=<input_tp>:measured_LRA=<input_lra>
+/// :measured_thresh=<input_thresh>:offset=<target_offset>:linear=true
+/// <output>`
+///
+/// Filter-string construction, per the ffmpeg `loudnorm` docs for a
+/// measured second pass: the targets are ffmpeg's own loudnorm defaults
+/// written out explicitly (`I=-16` LUFS integrated loudness,
+/// `TP=-1.5` dBTP true peak, `LRA=11` LU loudness range) so the pass does
+/// not silently depend on a future ffmpeg changing its defaults. The
+/// `measured_*` fields and `offset` replay the first pass's summary --
+/// mapped field-for-field from [`LoudnormStats`] (`input_i` ->
+/// `measured_I`, `input_tp` -> `measured_TP`, `input_lra` ->
+/// `measured_LRA`, `input_thresh` -> `measured_thresh`, `target_offset`
+/// -> `offset`) -- and `linear=true` requests linear normalization
+/// (offset-only gain) where the measured values make it possible instead
+/// of dynamic compression. Every number is rendered by [`fmt_f64`]
+/// (`{:.4}` with trailing zeros trimmed). As in
+/// [`build_loudnorm_measure_args`], `-protocol_whitelist file`
+/// immediately precedes the single `-i` (T858 pattern for a local-file
+/// input); `output` is a plain trailing path with no output mux/format
+/// flags, so the caller picks the container by extension.
+pub fn build_loudnorm_apply_args(
+    input: &str,
+    output: &str,
+    measured: &LoudnormStats,
+) -> Vec<String> {
+    let filter = format!(
+        "loudnorm=I=-16:TP=-1.5:LRA=11:measured_I={}:measured_TP={}:measured_LRA={}:measured_thresh={}:offset={}:linear=true",
+        fmt_f64(measured.input_i),
+        fmt_f64(measured.input_tp),
+        fmt_f64(measured.input_lra),
+        fmt_f64(measured.input_thresh),
+        fmt_f64(measured.target_offset),
+    );
+    vec![
+        "-hide_banner".to_string(),
+        "-protocol_whitelist".to_string(),
+        "file".to_string(),
+        "-i".to_string(),
+        input.to_string(),
+        "-af".to_string(),
+        filter,
+        output.to_string(),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -535,5 +637,118 @@ trailing progress line without braces\n";
         // fallback to the earlier block.
         let shadowed = format!("{stderr}{{}}");
         assert_eq!(parse_loudnorm_json(&shadowed), None);
+    }
+
+    fn sample_stats() -> LoudnormStats {
+        LoudnormStats {
+            input_i: -23.5,
+            input_tp: -3.25,
+            input_lra: 7.5,
+            input_thresh: -33.75,
+            target_offset: 0.25,
+        }
+    }
+
+    #[test]
+    fn fmt_f64_four_decimal_places_trimmed() {
+        assert_eq!(fmt_f64(-23.5), "-23.5");
+        assert_eq!(fmt_f64(-3.25), "-3.25");
+        assert_eq!(fmt_f64(7.5), "7.5");
+        assert_eq!(fmt_f64(-33.75), "-33.75");
+        assert_eq!(fmt_f64(0.25), "0.25");
+        // Trailing zeros and the bare dot they leave behind are removed.
+        assert_eq!(fmt_f64(-16.0), "-16");
+        assert_eq!(fmt_f64(11.0), "11");
+        assert_eq!(fmt_f64(-1.5), "-1.5");
+        assert_eq!(fmt_f64(0.0), "0");
+        // Rounds to four places like `{:.4}`; a zero result drops any sign.
+        assert_eq!(fmt_f64(1.234567), "1.2346");
+        assert_eq!(fmt_f64(-10.5), "-10.5");
+        assert_eq!(fmt_f64(-0.00001), "0");
+    }
+
+    #[test]
+    fn build_loudnorm_measure_args_exact_argv() {
+        let args = build_loudnorm_measure_args("input.wav");
+        assert_eq!(
+            args,
+            vec![
+                "-hide_banner".to_string(),
+                "-protocol_whitelist".to_string(),
+                "file".to_string(),
+                "-i".to_string(),
+                "input.wav".to_string(),
+                "-af".to_string(),
+                "loudnorm=print_format=json".to_string(),
+                "-f".to_string(),
+                "null".to_string(),
+                "-".to_string(),
+            ]
+        );
+        // T858 pattern: the whitelist pair sits immediately before `-i`.
+        let i_pos = args.iter().position(|a| a == "-i").expect("-i");
+        assert_eq!(args[i_pos - 2], "-protocol_whitelist");
+        assert_eq!(args[i_pos - 1], "file");
+        // The `-af` fragment is the T1014 `loudnorm_args` verbatim.
+        let af_pos = args.iter().position(|a| a == "-af").expect("-af");
+        assert_eq!(args[af_pos + 1], "loudnorm=print_format=json");
+    }
+
+    #[test]
+    fn build_loudnorm_apply_args_exact_argv_for_sample_stats() {
+        let args = build_loudnorm_apply_args("input.wav", "output.wav", &sample_stats());
+        assert_eq!(
+            args,
+            vec![
+                "-hide_banner".to_string(),
+                "-protocol_whitelist".to_string(),
+                "file".to_string(),
+                "-i".to_string(),
+                "input.wav".to_string(),
+                "-af".to_string(),
+                "loudnorm=I=-16:TP=-1.5:LRA=11:measured_I=-23.5:measured_TP=-3.25:\
+                 measured_LRA=7.5:measured_thresh=-33.75:offset=0.25:linear=true"
+                    .to_string(),
+                "output.wav".to_string(),
+            ]
+        );
+        // T858 pattern: the whitelist pair sits immediately before `-i`.
+        let i_pos = args.iter().position(|a| a == "-i").expect("-i");
+        assert_eq!(args[i_pos - 2], "-protocol_whitelist");
+        assert_eq!(args[i_pos - 1], "file");
+    }
+
+    #[test]
+    fn build_loudnorm_apply_args_contains_measured_fields() {
+        let args = build_loudnorm_apply_args("in.mov", "out.m4a", &sample_stats());
+        let joined = args.join(" ");
+        for fragment in [
+            "measured_I=-23.5",
+            "measured_TP=-3.25",
+            "measured_LRA=7.5",
+            "measured_thresh=-33.75",
+            "offset=0.25",
+            "linear=true",
+            "loudnorm=I=-16:TP=-1.5:LRA=11:",
+        ] {
+            assert!(joined.contains(fragment), "{fragment} missing from {joined}");
+        }
+
+        // Distinct values per field, so a swapped mapping cannot pass:
+        // every `LoudnormStats` field lands in its own filter slot.
+        let distinct = LoudnormStats {
+            input_i: -20.25,
+            input_tp: -2.75,
+            input_lra: 9.5,
+            input_thresh: -31.25,
+            target_offset: -1.5,
+        };
+        let args = build_loudnorm_apply_args("a.wav", "b.wav", &distinct);
+        let af_pos = args.iter().position(|a| a == "-af").expect("-af");
+        assert_eq!(
+            args[af_pos + 1],
+            "loudnorm=I=-16:TP=-1.5:LRA=11:measured_I=-20.25:measured_TP=-2.75:\
+             measured_LRA=9.5:measured_thresh=-31.25:offset=-1.5:linear=true"
+        );
     }
 }

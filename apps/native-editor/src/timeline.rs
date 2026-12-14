@@ -17,6 +17,8 @@
 //! [`roll_edit`], [`slide_clip`], [`slip_clip`]/[`SlipState`],
 //! [`keyboard_nudge_delta_sec`], [`keyboard_alt_nudge_delta_sec`],
 //! [`cycled_selection`]/[`keyboard_selection_cycle_target`],
+//! [`cycled_selection_temporal`]/[`selection_temporal_index`]/
+//! [`keyboard_selection_cycle_target_temporal`],
 //! [`snap_toggle_requested`], [`nudged_start_sec`],
 //! [`nudge_selected_by_keyboard`],
 //! [`find_clips`]/[`FindState`],
@@ -127,11 +129,14 @@
 //!   (transport-seek parity) — those reach the widget only when
 //!   transport yields them (T962: a non-canvas timeline widget holds
 //!   focus). `Ctrl`/`Cmd` with either arrow is a no-op on both paths.
-//!   Selection cycling (Phase 1): plain `[`/`]` select the
-//!   previous/next clip by slice index, clamped at the first/last
-//!   clip (no wrap; from no selection `]` selects the first clip and
-//!   `[` the last — see [`cycled_selection`] /
-//!   [`keyboard_selection_cycle_target`]); the new selection is
+//!   Selection cycling (Phase 1; temporal order T1067): plain
+//!   `[`/`]` select the previous/next clip in temporal order
+//!   (`start_sec`, then slice index), clamped at the temporally
+//!   first/last clip (no wrap; from no selection `]` selects the
+//!   temporally first clip and `[` the temporally last — see
+//!   [`cycled_selection_temporal`] / [`selection_temporal_index`] /
+//!   [`keyboard_selection_cycle_target_temporal`]; the older
+//!   slice-index [`cycled_selection`] helper is retained); the new selection is
 //!   written to [`TimelineState::selected`] like a click-select, so
 //!   `outcome.selected`/`selection_changed` report it the same frame.
 //!   Plain `N` toggles [`TimelineState::snap_enabled`] (see
@@ -1462,7 +1467,10 @@ pub fn keyboard_alt_nudge_delta_sec(
 /// Selection-cycling index math (T1044, KEYBOARD-OPS-DESIGN Phase 1
 /// row F2, as scoped for this change): the slice index selected by
 /// stepping `next` (or previous) from `selected` in a timeline of
-/// `clip_count` clips, or `None` when there are no clips.
+/// `clip_count` clips, or `None` when there are no clips. The
+/// widget's `[`/`]` keys use the temporal variant
+/// ([`cycled_selection_temporal`], T1067); this slice-order helper
+/// is retained as the pure slice-index math it was scoped as in T1044.
 ///
 /// Semantics — deliberately simpler than the design doc's temporal/
 /// wrap/seek sketch, and pinned by tests:
@@ -1499,6 +1507,8 @@ pub fn cycled_selection(selected: Option<usize>, clip_count: usize, next: bool) 
 /// (T1044): the target index for one plain `[` (previous) / `]`
 /// (next) press — `Key::OpenBracket` / `Key::CloseBracket` in egui
 /// 0.29 — over [`cycled_selection`], or `None` for no cycling.
+/// Slice-order dispatch; the widget uses
+/// [`keyboard_selection_cycle_target_temporal`] (T1067).
 ///
 /// Exact modifiers (the T749 rule): only a *plain* bracket press
 /// (no `Shift`/`Alt`/`Ctrl`/`Cmd`-collapsed `cmd`) cycles; any
@@ -1523,6 +1533,103 @@ pub fn keyboard_selection_cycle_target(
         return None;
     }
     cycled_selection(selected, clip_count, bracket_right)
+}
+
+/// Slice indices of `clips` in temporal order: by sanitized
+/// `start_sec` (a non-finite/negative start assigned straight into
+/// the pub field reads as `0.0`, as at the other time boundaries in
+/// this module), then by slice index — so clips starting together
+/// keep their slice order. Pure.
+fn temporal_clip_order(clips: &[TimelineClip]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..clips.len()).collect();
+    order.sort_by(|&a, &b| {
+        sanitize_non_negative(clips[a].start_sec)
+            .total_cmp(&sanitize_non_negative(clips[b].start_sec))
+            .then_with(|| a.cmp(&b))
+    });
+    order
+}
+
+/// Temporal rank of the selected clip (T1067): `Some(0)` for the
+/// temporally first clip (earliest `start_sec`, then slice index —
+/// see `temporal_clip_order`), increasing towards the temporally
+/// last clip, or `None` when nothing is selected, the selection is
+/// stale (`>= clips.len()`), or `clips` is empty. Pure.
+pub fn selection_temporal_index(
+    clips: &[TimelineClip],
+    selected: Option<usize>,
+) -> Option<usize> {
+    let selected = selected.filter(|index| *index < clips.len())?;
+    temporal_clip_order(clips)
+        .iter()
+        .position(|index| *index == selected)
+}
+
+/// Selection-cycling index math, temporal variant (T1067, the part
+/// deferred from T1044): the slice index selected by stepping
+/// `next` (or previous) from `selected`, where stepping follows
+/// temporal order — `(start_sec, slice index)` — instead of slice
+/// index. Returns a slice index (the value stored in
+/// [`TimelineState::selected`]), or `None` when there are no clips.
+///
+/// Semantics mirror [`cycled_selection`], re-ordered:
+///
+/// - **Clamp, no wrap**: stepping past the temporally first/last
+///   clip stays on that clip (`Some(selected)` unchanged), so
+///   `selection_changed` stays `false` at the boundary.
+/// - **From no selection**: `next` selects the temporally first
+///   clip, previous the temporally last (not slice `0` / last).
+/// - A **stale** `selected` (`>= clips.len()`) reads as no selection.
+///
+/// On an unsorted slice this diverges from [`cycled_selection`]:
+/// e.g. slice `[10s, 0s, 5s]` has temporal order `[1, 2, 0]`, so
+/// `next` from slice `2` selects slice `0`, and previous from
+/// slice `1` clamps on slice `1`. Pure; modifiers are
+/// [`keyboard_selection_cycle_target_temporal`]'s concern.
+pub fn cycled_selection_temporal(
+    clips: &[TimelineClip],
+    selected: Option<usize>,
+    next: bool,
+) -> Option<usize> {
+    if clips.is_empty() {
+        return None;
+    }
+    let order = temporal_clip_order(clips);
+    let position = selected
+        .filter(|index| *index < clips.len())
+        .and_then(|index| order.iter().position(|candidate| *candidate == index));
+    match position {
+        None => Some(order[if next { 0 } else { order.len() - 1 }]),
+        Some(position) => Some(order[if next {
+            (position + 1).min(order.len() - 1)
+        } else {
+            position.saturating_sub(1)
+        }]),
+    }
+}
+
+/// Pure exact-modifier dispatch for the temporal selection-cycling
+/// keys (T1067): like [`keyboard_selection_cycle_target`], but over
+/// [`cycled_selection_temporal`] — only a *plain* `[` (previous) /
+/// `]` (next) press cycles, in temporal order; any modifier, both
+/// brackets at once, or neither is a no-op, as is an empty clip
+/// list. At a clamp boundary the target is `Some(selected)`
+/// unchanged. `clips` takes the place of the slice variant's
+/// `clip_count`; `cmd` is the caller-collapsed
+/// `ctrl || command || mac_cmd`. Pure.
+pub fn keyboard_selection_cycle_target_temporal(
+    bracket_left: bool,
+    bracket_right: bool,
+    shift: bool,
+    alt: bool,
+    cmd: bool,
+    selected: Option<usize>,
+    clips: &[TimelineClip],
+) -> Option<usize> {
+    if shift || alt || cmd || bracket_left == bracket_right {
+        return None;
+    }
+    cycled_selection_temporal(clips, selected, bracket_right)
 }
 
 /// Pure exact-modifier predicate for the snap-toggle key (T1044,
@@ -4144,7 +4251,7 @@ pub fn timeline_ui_readonly(
 
         // ---- interaction: editing keys (delete / ripple-delete /
         // duplicate / split) + keyboard nudge (T900/T1044) +
-        // selection cycling + snap toggle (T1044) ----
+        // selection cycling (T1044/T1067) + snap toggle (T1044) ----
         // Only while the timeline is hovered or any timeline widget
         // (canvas, a clip, the ruler, a track header) is focused
         // (`any_timeline_widget_focused`, T1039 — previously only the
@@ -4178,8 +4285,11 @@ pub fn timeline_ui_readonly(
         // Within a frame a landed nudge suppresses both of the
         // remaining keys; cycling and the snap toggle are independent
         // state-only flips and may both act on one frame. Plain
-        // `[`/`]` cycle the selection by slice index, clamped with no
-        // wrap (see `keyboard_selection_cycle_target`/`cycled_selection`),
+        // `[`/`]` cycle the selection in temporal order
+        // (`start_sec`, then slice index), clamped with no wrap
+        // (see `keyboard_selection_cycle_target_temporal` /
+        // `cycled_selection_temporal`; T1067 rewired this from
+        // T1044's slice-index cycling),
         // applied to `state.selected` via `select_clip` exactly like a
         // click-select — the end-of-frame outcome diff below then sets
         // `selected`/`selection_changed` (pattern: state mutate +
@@ -4296,14 +4406,14 @@ pub fn timeline_ui_readonly(
                     // re-derived in `timeline_ui_vec`), so `app.rs`
                     // sees the new selection through `outcome.selected`
                     // with no new outcome fields.
-                    if let Some(target) = keyboard_selection_cycle_target(
+                    if let Some(target) = keyboard_selection_cycle_target_temporal(
                         bracket_left_pressed,
                         bracket_right_pressed,
                         shift,
                         alt,
                         cmd,
                         state.selected,
-                        clips.len(),
+                        clips,
                     ) {
                         state.select_clip(clips, target);
                     }
@@ -7603,7 +7713,7 @@ mod tests {
         }
     }
 
-    // -- Alt nudge + selection cycling + snap toggle (T1044) --------------------
+    // -- Alt nudge + selection cycling + snap toggle (T1044; temporal T1067) ----
     // Same no-egui-harness precedent as T749/T900 above: drive the pure
     // helpers and apply the results exactly as the widget key section does.
 
@@ -7826,13 +7936,18 @@ mod tests {
         // target into `state.selected` via `select_clip` (mirroring
         // click-select), then derive the changed flag the way the
         // readonly frame end does (`outcome.selected` vs the
-        // frame-start selection).
+        // frame-start selection). T1067: the widget now dispatches
+        // through the temporal helper, so this apply half does too;
+        // the fixture's starts (0s, 2s, 2s) are sorted, so temporal
+        // and slice order coincide and the expectations below are
+        // unchanged — the unsorted divergence is pinned by
+        // `cycled_selection_temporal_*` below.
         let clips = vec![clip(0, 0.0, 2.0), clip(0, 2.0, 2.0), clip(1, 2.0, 2.0)];
         let mut state = TimelineState::default();
         let mut apply_cycle = |st: &mut TimelineState, left: bool, right: bool| -> bool {
             let previous = st.selected;
-            if let Some(target) = keyboard_selection_cycle_target(
-                left, right, false, false, false, st.selected, clips.len(),
+            if let Some(target) = keyboard_selection_cycle_target_temporal(
+                left, right, false, false, false, st.selected, &clips,
             ) {
                 st.select_clip(&clips, target);
             }
@@ -7846,6 +7961,196 @@ mod tests {
         assert_eq!(state.selected, Some(0));
         assert!(!apply_cycle(&mut state, true, false)); // clamp at first: unchanged
         assert_eq!(state.selected, Some(0));
+    }
+
+    #[test]
+    fn selection_temporal_index_ranks_by_start_then_slice_index() {
+        // Slice order is deliberately unsorted: slice is [10s, 0s, 5s],
+        // temporal order is [1 (0s), 2 (5s), 0 (10s)].
+        let clips = vec![clip(0, 10.0, 2.0), clip(0, 0.0, 2.0), clip(0, 5.0, 2.0)];
+        assert_eq!(selection_temporal_index(&clips, Some(1)), Some(0));
+        assert_eq!(selection_temporal_index(&clips, Some(2)), Some(1));
+        assert_eq!(selection_temporal_index(&clips, Some(0)), Some(2));
+        // No selection, a stale selection, and an empty timeline have
+        // no temporal rank.
+        assert_eq!(selection_temporal_index(&clips, None), None);
+        assert_eq!(selection_temporal_index(&clips, Some(99)), None);
+        assert_eq!(selection_temporal_index(&[], Some(0)), None);
+        assert_eq!(
+            selection_temporal_index(&[clip(0, 3.0, 1.0)], Some(0)),
+            Some(0)
+        );
+
+        // Equal starts tie-break on slice index: temporal order is
+        // [1 (0s), 0 (5s), 2 (5s)].
+        let tied = vec![clip(0, 5.0, 2.0), clip(1, 0.0, 2.0), clip(0, 5.0, 2.0)];
+        assert_eq!(selection_temporal_index(&tied, Some(1)), Some(0));
+        assert_eq!(selection_temporal_index(&tied, Some(0)), Some(1));
+        assert_eq!(selection_temporal_index(&tied, Some(2)), Some(2));
+    }
+
+    #[test]
+    fn cycled_selection_temporal_clamps_no_wrap_and_diverges_from_slice() {
+        // Unsorted slice: [10s idx0, 0s idx1, 5s idx2]; temporal
+        // order [1, 2, 0]. Several rows diverge from the slice-index
+        // variant (`cycled_selection`), pinned explicitly below.
+        let clips = vec![clip(0, 10.0, 2.0), clip(0, 0.0, 2.0), clip(0, 5.0, 2.0)];
+        // (selected, next) -> target slice index
+        let cases: [(Option<usize>, bool, Option<usize>); 10] = [
+            (None, true, Some(1)),     // ] from none: temporally first (slice: 0)
+            (None, false, Some(0)),    // [ from none: temporally last (slice: 2)
+            (Some(1), true, Some(2)),  // temporal first -> middle
+            (Some(1), false, Some(1)), // clamp at temporal first (slice prev: 0)
+            (Some(2), true, Some(0)),  // temporal middle -> last (slice next: clamp 2)
+            (Some(2), false, Some(1)),
+            (Some(0), true, Some(0)),  // clamp at temporal last, no wrap (slice: 2)
+            (Some(0), false, Some(2)), // temporal last -> middle (slice prev: clamp 0)
+            (Some(99), true, Some(1)), // stale reads as no selection
+            (Some(99), false, Some(0)),
+        ];
+        for (selected, next, expected) in cases {
+            assert_eq!(
+                cycled_selection_temporal(&clips, selected, next),
+                expected,
+                "selected={selected:?} next={next}"
+            );
+        }
+        // Divergence from slice-index cycling on the same unsorted slice.
+        assert_ne!(
+            cycled_selection_temporal(&clips, Some(2), true),
+            cycled_selection(Some(2), clips.len(), true)
+        );
+        assert_ne!(
+            cycled_selection_temporal(&clips, Some(1), false),
+            cycled_selection(Some(1), clips.len(), false)
+        );
+        assert_ne!(
+            cycled_selection_temporal(&clips, None, true),
+            cycled_selection(None, clips.len(), true)
+        );
+
+        // Empty timeline and single clip: no target / always that clip.
+        assert_eq!(cycled_selection_temporal(&[], None, true), None);
+        assert_eq!(cycled_selection_temporal(&[], Some(0), false), None);
+        let single = [clip(0, 3.0, 1.0)];
+        assert_eq!(cycled_selection_temporal(&single, None, true), Some(0));
+        assert_eq!(cycled_selection_temporal(&single, Some(0), true), Some(0));
+        assert_eq!(cycled_selection_temporal(&single, Some(0), false), Some(0));
+
+        // Equal starts step in slice-index order within the tie:
+        // temporal [1 (0s), 0 (5s), 2 (5s)].
+        let tied = vec![clip(0, 5.0, 2.0), clip(1, 0.0, 2.0), clip(0, 5.0, 2.0)];
+        assert_eq!(cycled_selection_temporal(&tied, Some(0), true), Some(2));
+        assert_eq!(cycled_selection_temporal(&tied, Some(2), false), Some(0));
+        assert_eq!(cycled_selection_temporal(&tied, Some(2), true), Some(2));
+    }
+
+    #[test]
+    fn keyboard_selection_cycle_target_temporal_exact_modifiers_and_applies() {
+        // Unsorted slice again: temporal order [1 (0s), 2 (5s), 0 (10s)].
+        let clips = vec![clip(0, 10.0, 2.0), clip(0, 0.0, 2.0), clip(0, 5.0, 2.0)];
+
+        // Plain brackets cycle temporally (clamp, no wrap; None
+        // starts at the temporally first/last clip).
+        assert_eq!(
+            keyboard_selection_cycle_target_temporal(
+                false, true, false, false, false, None, &clips
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            keyboard_selection_cycle_target_temporal(
+                true, false, false, false, false, None, &clips
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            keyboard_selection_cycle_target_temporal(
+                false, true, false, false, false, Some(2), &clips
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            keyboard_selection_cycle_target_temporal(
+                true, false, false, false, false, Some(1), &clips
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            keyboard_selection_cycle_target_temporal(
+                false, true, false, false, false, Some(0), &clips
+            ),
+            Some(0)
+        );
+
+        // No bracket, both brackets, or an empty timeline: no target.
+        assert_eq!(
+            keyboard_selection_cycle_target_temporal(
+                false, false, false, false, false, Some(1), &clips
+            ),
+            None
+        );
+        assert_eq!(
+            keyboard_selection_cycle_target_temporal(
+                true, true, false, false, false, Some(1), &clips
+            ),
+            None
+        );
+        assert_eq!(
+            keyboard_selection_cycle_target_temporal(
+                false, true, false, false, false, Some(1), &[]
+            ),
+            None
+        );
+
+        // Any modifier (Shift/Alt/Cmd-collapsed) is a no-op: exact
+        // modifiers, T749 rule — no fall-through to the plain cycle.
+        for (shift, alt, cmd) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+            (true, true, true),
+        ] {
+            assert_eq!(
+                keyboard_selection_cycle_target_temporal(
+                    false, true, shift, alt, cmd, Some(2), &clips
+                ),
+                None,
+                "] shift={shift} alt={alt} cmd={cmd}"
+            );
+            assert_eq!(
+                keyboard_selection_cycle_target_temporal(
+                    true, false, shift, alt, cmd, Some(2), &clips
+                ),
+                None,
+                "[ shift={shift} alt={alt} cmd={cmd}"
+            );
+        }
+
+        // Apply exactly as the widget key section does (temporal
+        // dispatch + `select_clip`, mirroring click-select): walk
+        // None -> 1 -> 2 -> 0 on `]`, clamp at the temporally last
+        // clip, then step back to 2 on `[`.
+        let mut state = TimelineState::default();
+        let mut apply_cycle = |st: &mut TimelineState, left: bool, right: bool| -> bool {
+            let previous = st.selected;
+            if let Some(target) = keyboard_selection_cycle_target_temporal(
+                left, right, false, false, false, st.selected, &clips,
+            ) {
+                st.select_clip(&clips, target);
+            }
+            st.selected != previous
+        };
+        assert!(apply_cycle(&mut state, false, true)); // None -> temporal first (])
+        assert_eq!(state.selected, Some(1));
+        assert!(apply_cycle(&mut state, false, true)); // temporal first -> middle (])
+        assert_eq!(state.selected, Some(2));
+        assert!(apply_cycle(&mut state, false, true)); // middle -> temporal last (])
+        assert_eq!(state.selected, Some(0));
+        assert!(!apply_cycle(&mut state, false, true)); // clamp at temporal last
+        assert_eq!(state.selected, Some(0));
+        assert!(apply_cycle(&mut state, true, false)); // temporal last -> middle ([)
+        assert_eq!(state.selected, Some(2));
     }
 
     #[test]

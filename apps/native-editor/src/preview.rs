@@ -25,8 +25,12 @@
 //! frame index, a plain `scale=<probe w>:<probe h>` filter; the free
 //! grab functions can optionally precede it with a `crop=...` filter
 //! built from [`crate::crop::CropRect`] (see [`crop_filter_string`]),
-//! while [`PreviewPane`] itself grabs the full frame and paints the
-//! pane's crop ([`PreviewPane::crop`] / [`PreviewPane::set_crop`]) as a
+//! and the effects-aware free grab ([`grab_frame_rgba_with_effects`])
+//! appends the [`crate::effects::ffmpeg_filter_chain`] after the
+//! `scale=...` segment in the same single `-vf` argument (mirroring
+//! export's T762 composition), while [`PreviewPane`] itself grabs the
+//! full frame and paints the pane's crop ([`PreviewPane::crop`] /
+//! [`PreviewPane::set_crop`]) as a
 //! UV sub-rect of the texture (see [`crop_uv_rect`]) (no rotation or
 //! colour-matrix handling), 8-bit `rgba` only (no
 //! `rgba64le`), no frame cache and no past-end bisection. Paused/still
@@ -402,9 +406,37 @@ pub fn build_frame_args_os(
     height: u32,
     crop: Option<&CropRect>,
 ) -> Vec<OsString> {
-    let vf = match crop_filter_string(crop) {
-        Some(filter) => format!("{filter},scale={width}:{height}"),
-        None => format!("scale={width}:{height}"),
+    build_frame_args_with_effects_os(path, time_sec, width, height, crop, &[])
+}
+
+/// Like [`build_frame_args_os`], but appending the effects chain from
+/// [`crate::effects::ffmpeg_filter_chain`] to the `-vf` filter when
+/// `effects` yields one (T1055). Pure.
+///
+/// Composition (mirroring export's T762 `scale=...,<chain>`): a crop
+/// filter, when present, stays immediately before `scale=...`, and the
+/// effects chain is appended after the `scale=...` segment inside the
+/// same single `-vf` argv element (`[crop=...,]scale=W:H,<chain>`), so
+/// commas inside the chain stay within that one element and there is
+/// never a second `-vf`. An empty slice — or a slice whose states are
+/// all disabled/neutral, for which the chain is `None` — yields exactly
+/// the [`build_frame_args_os`] argv.
+pub(crate) fn build_frame_args_with_effects_os(
+    path: &Path,
+    time_sec: f64,
+    width: u32,
+    height: u32,
+    crop: Option<&CropRect>,
+    effects: &[crate::effects::EffectState],
+) -> Vec<OsString> {
+    let scale = format!("scale={width}:{height}");
+    let base = match crop_filter_string(crop) {
+        Some(filter) => format!("{filter},{scale}"),
+        None => scale,
+    };
+    let vf = match crate::effects::ffmpeg_filter_chain(effects) {
+        Some(chain) => format!("{base},{chain}"),
+        None => base,
     };
     let s = |v: &str| OsString::from(v);
     vec![
@@ -738,6 +770,46 @@ pub fn grab_frame_rgba_with_crop(
     )
 }
 
+/// Like [`grab_frame_rgba_with`], but applying `effects` to the frame:
+/// the chain from [`crate::effects::ffmpeg_filter_chain`] is appended
+/// after the `scale=...` segment inside the single `-vf` argument
+/// (`scale=W:H,<chain>`; see `build_frame_args_with_effects_os`),
+/// mirroring export's T762 composition. Empty, disabled-only, or
+/// fully-neutral `effects` yield exactly the plain grab's argv.
+/// Blocking: call on a worker thread.
+///
+/// Zero or oversized dimensions (see [`grab_frame_too_large`]) are
+/// rejected before any ffmpeg spawn (T970), via the internal timed
+/// grab this delegates to.
+///
+/// Integrator note: [`PreviewPane`] does not call this — the pane (and
+/// its decode pump) still grabs ungained frames, so an app holding an
+/// [`crate::effects::EffectState`] must apply effects at preview time
+/// itself (e.g. by grabbing stills through this function when an
+/// effect state is present) if it wants them visible before export.
+///
+/// [`crate::effects::EffectState`]: crate::effects::EffectState
+pub fn grab_frame_rgba_with_effects(
+    program: &Path,
+    source: &Path,
+    time_sec: f64,
+    width: u32,
+    height: u32,
+    effects: &[crate::effects::EffectState],
+) -> Result<Vec<u8>, String> {
+    grab_frame_rgba_with_effects_timed(
+        program,
+        source,
+        time_sec,
+        width,
+        height,
+        None,
+        effects,
+        FFMPEG_GRAB_TIMEOUT,
+        None,
+    )
+}
+
 /// [`grab_frame_rgba_with_crop`] with an explicit timeout and optional
 /// cancellation flag. Zero or oversized dimensions (see
 /// [`grab_frame_too_large`]) are rejected before argv is built or any
@@ -754,6 +826,38 @@ fn grab_frame_rgba_with_crop_timed(
     width: u32,
     height: u32,
     crop: Option<&CropRect>,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<u8>, String> {
+    grab_frame_rgba_with_effects_timed(
+        ffmpeg,
+        path,
+        time_sec,
+        width,
+        height,
+        crop,
+        &[],
+        timeout,
+        cancel,
+    )
+}
+
+/// [`grab_frame_rgba_with_crop_timed`] plus an effects chain: when
+/// [`crate::effects::ffmpeg_filter_chain`] yields a chain for
+/// `effects`, argv is built by [`build_frame_args_with_effects_os`]
+/// (chain appended after `scale=...` in the single `-vf` element);
+/// an empty/disabled/neutral slice delegates to exactly the baseline
+/// argv. The T970 dimension guard below runs before argv is built or
+/// any child is spawned, whichever variant called in.
+#[allow(clippy::too_many_arguments)]
+fn grab_frame_rgba_with_effects_timed(
+    ffmpeg: &Path,
+    path: &Path,
+    time_sec: f64,
+    width: u32,
+    height: u32,
+    crop: Option<&CropRect>,
+    effects: &[crate::effects::EffectState],
     timeout: Duration,
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<u8>, String> {
@@ -776,7 +880,7 @@ fn grab_frame_rgba_with_crop_timed(
     if !time_sec.is_finite() {
         return Err(format!("frame time must be finite, got {time_sec}"));
     }
-    let args = build_frame_args_os(path, time_sec, width, height, crop);
+    let args = build_frame_args_with_effects_os(path, time_sec, width, height, crop, effects);
     let mut child = Command::new(ffmpeg)
         .args(&args)
         .stdin(Stdio::null())
@@ -2286,6 +2390,182 @@ mod tests {
         let ffmpeg = Path::new("ffmpeg");
         assert!(grab_frame_rgba_with(ffmpeg, Path::new("in.mov"), 0.0, 0, 4).is_err());
         assert!(grab_frame_rgba_with(ffmpeg, Path::new("in.mov"), f64::NAN, 4, 4).is_err());
+    }
+
+    // --- effects-aware grab (T1055) ------------------------------------------
+
+    #[test]
+    fn frame_args_with_effects_appends_chain_after_scale() {
+        let effects = [crate::effects::EffectState {
+            brightness: 25.0,
+            contrast: 20.0,
+            saturation: -30.0,
+            blur_px: 4.0,
+            enabled: true,
+        }];
+        let args = build_frame_args_with_effects_os(
+            Path::new("in.mov"),
+            1.5,
+            1280,
+            720,
+            None,
+            &effects,
+        );
+        let vf = args
+            .iter()
+            .position(|a| a.to_str() == Some("-vf"))
+            .expect("-vf present");
+        // `scale=...,<chain>` in the single `-vf` element (T762
+        // composition): the chain's commas stay inside that element,
+        // the next argv entry is `-pix_fmt`, and there is no second `-vf`.
+        assert_eq!(
+            args[vf + 1].to_str(),
+            Some("scale=1280:720,eq=brightness=0.25:contrast=1.2:saturation=0.7,gblur=sigma=4"),
+            "{args:?}"
+        );
+        assert_eq!(args[vf + 2].to_str(), Some("-pix_fmt"), "{args:?}");
+        assert_eq!(args.iter().filter(|a| a.to_str() == Some("-vf")).count(), 1);
+        let chain = args[vf + 1].to_string_lossy();
+        assert!(chain.contains("eq=brightness=0.25"), "{chain}");
+        assert!(chain.find("scale=").unwrap() < chain.find("eq=").unwrap(), "{chain}");
+    }
+
+    #[test]
+    fn frame_args_with_effects_keeps_crop_before_scale_before_chain() {
+        let crop = CropRect::new(0.1, 0.2, 0.3, 0.05);
+        let effects = [crate::effects::EffectState {
+            brightness: 0.0,
+            contrast: 0.0,
+            saturation: 50.0,
+            blur_px: 0.0,
+            enabled: true,
+        }];
+        let args = build_frame_args_with_effects_os(
+            Path::new("in.mov"),
+            1.5,
+            1280,
+            720,
+            Some(&crop),
+            &effects,
+        );
+        let vf = args
+            .iter()
+            .position(|a| a.to_str() == Some("-vf"))
+            .expect("-vf present");
+        let chain = args[vf + 1].to_string_lossy().into_owned();
+        assert_eq!(
+            chain,
+            "crop=iw*(1-0.1-0.3):ih*(1-0.2-0.05):iw*0.1:ih*0.2,\
+             scale=1280:720,eq=saturation=1.5",
+            "{args:?}"
+        );
+        assert!(
+            chain.find("crop=").unwrap() < chain.find("scale=").unwrap()
+                && chain.find("scale=").unwrap() < chain.find("eq=").unwrap(),
+            "{chain}"
+        );
+    }
+
+    #[test]
+    fn frame_args_with_empty_effects_matches_baseline() {
+        let baseline = build_frame_args_os(Path::new("in.mov"), 1.5, 1280, 720, None);
+        assert_eq!(
+            build_frame_args_with_effects_os(Path::new("in.mov"), 1.5, 1280, 720, None, &[]),
+            baseline
+        );
+        // Fully-neutral and disabled-only slices yield no chain, so
+        // they are the baseline argv too.
+        let neutral = [crate::effects::EffectState::default()];
+        assert_eq!(
+            build_frame_args_with_effects_os(
+                Path::new("in.mov"),
+                1.5,
+                1280,
+                720,
+                None,
+                &neutral
+            ),
+            baseline
+        );
+        let mut disabled = crate::effects::EffectState::default();
+        disabled.brightness = 50.0;
+        disabled.enabled = false;
+        assert_eq!(
+            build_frame_args_with_effects_os(
+                Path::new("in.mov"),
+                1.5,
+                1280,
+                720,
+                None,
+                &[disabled]
+            ),
+            baseline
+        );
+        // Empty effects with a crop also match the cropped baseline.
+        let crop = CropRect::new(0.1, 0.1, 0.1, 0.1);
+        assert_eq!(
+            build_frame_args_with_effects_os(
+                Path::new("in.mov"),
+                0.0,
+                640,
+                360,
+                Some(&crop),
+                &[]
+            ),
+            build_frame_args_os(Path::new("in.mov"), 0.0, 640, 360, Some(&crop))
+        );
+    }
+
+    #[test]
+    fn grab_with_effects_missing_ffmpeg_is_an_error_not_a_panic() {
+        let effects = [crate::effects::EffectState {
+            brightness: 25.0,
+            contrast: 0.0,
+            saturation: 0.0,
+            blur_px: 0.0,
+            enabled: true,
+        }];
+        let err = grab_frame_rgba_with_effects(
+            Path::new("openreel-no-such-ffmpeg-binary-xyz"),
+            Path::new("in.mov"),
+            0.0,
+            4,
+            4,
+            &effects,
+        )
+        .expect_err("spawn must fail");
+        assert!(err.contains("could not run ffmpeg"), "{err}");
+    }
+
+    #[test]
+    fn grab_with_effects_rejects_oversized_and_zero_before_spawning() {
+        // A nonexistent ffmpeg path: any spawn attempt would fail with
+        // "could not run ffmpeg", so a different error proves the T970
+        // guard fired before `Command::spawn`.
+        let missing = Path::new("openreel-no-such-ffmpeg-binary-xyz");
+        let effects = [crate::effects::EffectState {
+            brightness: 25.0,
+            contrast: 0.0,
+            saturation: 0.0,
+            blur_px: 0.0,
+            enabled: true,
+        }];
+        let err = grab_frame_rgba_with_effects(
+            missing,
+            Path::new("in.mov"),
+            0.0,
+            16384,
+            16384,
+            &effects,
+        )
+        .expect_err("oversized grab rejected");
+        assert!(err.contains("exceeds"), "{err}");
+        assert!(!err.contains("could not run ffmpeg"), "pre-spawn: {err}");
+        let err =
+            grab_frame_rgba_with_effects(missing, Path::new("in.mov"), 0.0, 0, 360, &effects)
+                .expect_err("zero-width grab rejected");
+        assert!(err.contains("invalid frame size"), "{err}");
+        assert!(!err.contains("could not run ffmpeg"), "pre-spawn: {err}");
     }
 
     // --- transport ----------------------------------------------------------

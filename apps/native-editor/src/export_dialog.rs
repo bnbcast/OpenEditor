@@ -1,4 +1,4 @@
-//! Export dialog (T531): egui window for configuring a serial MP4 export
+//! Export dialog (T531): egui window for configuring a serial MP4/MKV export
 //! and the raw-frame runner that feeds it.
 //!
 //! Flow: the caller owns the timeline/rendering side.
@@ -57,11 +57,15 @@ use crate::export_queue::{
     ExportQueue, ExportRunner, ExportRunnerConfig, JobState, EXPORT_CANCELLED_ERROR,
 };
 
-/// Default file name offered by [`save_export_dialog`].
+/// Default file name offered by [`save_export_dialog`]. This is the
+/// MP4 default: the documented default format stays MP4 (see
+/// [`ExportSettings::default`]), so this name is unchanged by MKV
+/// support. Format-specific defaults come from
+/// `default_export_file_name_for_format` (`"output.mkv"` for MKV).
 pub const DEFAULT_EXPORT_FILE_NAME: &str = "output.mp4";
 
 /// File extensions in the export save-dialog filter.
-pub const EXPORT_EXTENSIONS: &[&str] = &["mp4"];
+pub const EXPORT_EXTENSIONS: &[&str] = &["mp4", "mkv"];
 
 /// Environment variable overriding the default export-queue snapshot
 /// path (see [`default_queue_snapshot_path`]).
@@ -154,16 +158,35 @@ pub fn ellipsize_middle(path: &str, max_len: usize) -> String {
     out
 }
 
-/// Append the MP4 extension when `path` has none (some platforms' save
-/// dialogs do this for the user, others don't -- same policy as
-/// `project_io::save_project_dialog`). An existing extension, of any
-/// kind, is kept verbatim.
-pub fn ensure_mp4_extension(path: &Path) -> PathBuf {
+/// Append `format`'s extension ([`ExportFormat::extension`]) when
+/// `path` has none (some platforms' save dialogs do this for the user,
+/// others don't -- same policy as `project_io::save_project_dialog`).
+/// An existing extension, of any kind, is kept verbatim: the chosen
+/// container is carried by [`ExportSettings::format`] (for MKV the
+/// muxer is forced with `-f matroska`, so the extension is advisory;
+/// see `export.rs`), not by rewriting a name the user already picked.
+pub fn ensure_format_extension(path: &Path, format: ExportFormat) -> PathBuf {
     if path.extension().is_none() {
-        path.with_extension(ExportFormat::Mp4.extension())
+        path.with_extension(format.extension())
     } else {
         path.to_path_buf()
     }
+}
+
+/// Append the MP4 extension when `path` has none (some platforms' save
+/// dialogs do this for the user, others don't -- same policy as
+/// `project_io::save_project_dialog`). An existing extension, of any
+/// kind, is kept verbatim. Kept as the MP4 specialization of
+/// [`ensure_format_extension`] for existing callers/tests.
+pub fn ensure_mp4_extension(path: &Path) -> PathBuf {
+    ensure_format_extension(path, ExportFormat::Mp4)
+}
+
+/// Default file name for an export in `format`: `"output.<extension>"`
+/// via [`ExportFormat::extension`]. For the default MP4 format this is
+/// exactly [`DEFAULT_EXPORT_FILE_NAME`]; for MKV it is `"output.mkv"`.
+fn default_export_file_name_for_format(format: ExportFormat) -> String {
+    format!("output.{}", format.extension())
 }
 
 /// Validation error for `settings`, if any. Delegates to
@@ -248,7 +271,7 @@ fn sanitize_dimension_json(value: &Value, field: &str) -> Result<u32, String> {
 /// [`ExportSettings::default`] fps, bitrates clamped to the dialog ranges),
 /// so a snapshot always restores to encoder-valid numerics and
 /// valid settings round-trip unchanged. `format` is written via
-/// [`ExportFormat::as_str`] (`"mp4"` -- the only container). `output_path`
+/// [`ExportFormat::as_str`] (`"mp4"` by default, `"mkv"` for MKV). `output_path`
 /// is written lossily (JSON strings are UTF-8, mirroring the dialog's
 /// text field) and otherwise verbatim: an empty path stays empty here and
 /// remains for [`settings_error`] to report, exactly as typed in the UI.
@@ -283,10 +306,10 @@ pub fn settings_to_json_value(settings: &ExportSettings) -> Value {
 /// `output_path` must be a string and is otherwise kept verbatim.
 ///
 /// `format` must name a supported container. [`ExportFormat`] exposes
-/// `as_str()` but no parse/`from_str` in `export.rs`, and MP4 is the only
-/// container the engine supports, so the match is against `"mp4"`
-/// (case-insensitive, surrounding whitespace ignored); any other string
-/// is an error naming `format` rather than being guessed at.
+/// `as_str()` but no parse/`from_str` in `export.rs`, so the match is
+/// against `"mp4"`/`"mkv"` (case-insensitive, surrounding whitespace
+/// ignored); any other string is an error naming `format` rather than
+/// being guessed at.
 pub fn settings_from_json_value(value: &Value) -> Result<ExportSettings, String> {
     let Some(map) = value.as_object() else {
         return Err("export settings JSON value must be an object".to_string());
@@ -325,11 +348,14 @@ pub fn settings_from_json_value(value: &Value) -> Result<ExportSettings, String>
         let Some(format) = format.as_str() else {
             return Err("\"format\" must be a string".to_string());
         };
-        if format.trim().eq_ignore_ascii_case(ExportFormat::Mp4.as_str()) {
+        let normalized = format.trim();
+        if normalized.eq_ignore_ascii_case(ExportFormat::Mp4.as_str()) {
             settings.format = ExportFormat::Mp4;
+        } else if normalized.eq_ignore_ascii_case(ExportFormat::Mkv.as_str()) {
+            settings.format = ExportFormat::Mkv;
         } else {
             return Err(format!(
-                "\"format\" is unsupported ({format:?}); only \"mp4\" is supported"
+                "\"format\" is unsupported ({format:?}); only \"mp4\" and \"mkv\" are supported"
             ));
         }
     }
@@ -403,37 +429,54 @@ fn default_queue_snapshot_path_from(env_override: Option<&str>) -> PathBuf {
 }
 
 /// Show the native save dialog for the export output, pre-filled with
-/// `default_name` (see [`ensure_mp4_extension`]). Returns the chosen
+/// `default_name` (see [`ensure_format_extension`]). Returns the chosen
 /// path, or `None` if the user cancelled. An empty `default_name` falls
-/// back to [`DEFAULT_EXPORT_FILE_NAME`].
+/// back to the format's default file name (`"output.<extension>"`):
+/// [`DEFAULT_EXPORT_FILE_NAME`] for MP4, `"output.mkv"` for MKV. A
+/// chosen path with no extension gains `format`'s
+/// [`ExportFormat::extension`]; an existing extension is kept verbatim.
 ///
 /// Uses `rfd` directly, mirroring `project_io::save_project_dialog`:
 /// the `project_io` helpers are project-file specific (`.oreel` filter
-/// and extension), which would be wrong for an MP4 output.
+/// and extension), which would be wrong for a video output.
 ///
 /// Blocking: see the threading caveat in `project_io` -- call only from
 /// the egui UI thread in response to a click, never per-frame or from a
 /// worker thread.
-pub fn save_export_dialog(default_name: &str) -> Option<PathBuf> {
-    let default_name = if default_name.trim().is_empty() {
-        DEFAULT_EXPORT_FILE_NAME
+pub fn save_export_dialog_for_format(
+    default_name: &str,
+    format: ExportFormat,
+) -> Option<PathBuf> {
+    let default_name_owned = if default_name.trim().is_empty() {
+        default_export_file_name_for_format(format)
     } else {
-        default_name
+        default_name.to_owned()
     };
+    let default_name = default_name_owned.as_str();
     rfd::FileDialog::new()
-        .add_filter("MP4 Video", EXPORT_EXTENSIONS)
+        .add_filter("MP4/MKV Video", EXPORT_EXTENSIONS)
         .set_title("Export Video")
         .set_file_name(default_name)
         .save_file()
-        .map(|path| ensure_mp4_extension(&path))
+        .map(|path| ensure_format_extension(&path, format))
+}
+
+/// [`save_export_dialog_for_format`] with the default MP4 format, kept
+/// for existing callers: an empty `default_name` falls back to
+/// [`DEFAULT_EXPORT_FILE_NAME`] and a chosen path with no extension
+/// gains `.mp4` (see [`ensure_mp4_extension`]).
+pub fn save_export_dialog(default_name: &str) -> Option<PathBuf> {
+    save_export_dialog_for_format(default_name, ExportFormat::Mp4)
 }
 
 // ---------------------------------------------------------------------------
 // Frame-sequence runner
 // ---------------------------------------------------------------------------
 
-/// Encode a rendered frame sequence to MP4 by piping raw RGBA frames to
-/// ffmpeg's stdin (see [`crate::export::run_export_pipe_frames`]).
+/// Encode a rendered frame sequence to the settings' container (MP4 by
+/// default, MKV when `settings.format` is [`ExportFormat::Mkv`]) by
+/// piping raw RGBA frames to ffmpeg's stdin (see
+/// [`crate::export::run_export_pipe_frames`]).
 /// No-effects form: delegates to [`run_export_png_frames_with_effects`]
 /// with an empty slice, so its argv is exactly the historical one.
 ///
@@ -544,7 +587,8 @@ where
 /// needs to live here.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ExportDialogState {
-    /// Export settings edited by the window (format is fixed to MP4).
+    /// Export settings edited by the window (format defaults to MP4 and
+    /// is selectable MP4/MKV in the window; [`Self::reset`] keeps it).
     pub settings: ExportSettings,
     /// `true` once Export has been clicked / [`Self::run`] started, until
     /// [`Self::reset`]. While `started && result.is_none()` an export is
@@ -795,14 +839,26 @@ impl ExportDialogState {
     /// field is focused also requests an export, subject to the same
     /// validation / in-flight gating as the Export button.
     pub fn ui(&mut self, ui: &mut Ui, total_frames: u64) -> bool {
-        // Format is fixed: MP4 is the only container the export engine
-        // supports, so there is deliberately no picker.
-        self.settings.format = ExportFormat::Mp4;
+        // Format selector (T972 follow-up): selectable MP4/MKV labels
+        // editing `settings.format` in place (MP4 stays the default via
+        // `ExportSettings::default`). Labels rather than a ComboBox: no
+        // popup/widget-id state to collide when the panel is rendered
+        // more than once in a frame (the `share.rs` role-selector
+        // pattern), and a headless/no-click render leaves the chosen
+        // format untouched.
+        let mut format = self.settings.format;
         ui.horizontal(|ui| {
             ui.label("Format:");
-            ui.label(self.settings.format.as_str().to_uppercase());
-            ui.label("(MP4 only)");
+            for candidate in [ExportFormat::Mp4, ExportFormat::Mkv] {
+                if ui
+                    .selectable_label(format == candidate, candidate.as_str().to_uppercase())
+                    .clicked()
+                {
+                    format = candidate;
+                }
+            }
         });
+        self.settings.format = format;
 
         // Output path: text field plus the native save dialog. The text
         // field edits a lossy UTF-8 view of the `PathBuf` (egui text
@@ -816,7 +872,7 @@ impl ExportDialogState {
             .file_name()
             .and_then(|name| name.to_str())
             .map(str::to_owned)
-            .unwrap_or_else(|| DEFAULT_EXPORT_FILE_NAME.to_string());
+            .unwrap_or_else(|| default_export_file_name_for_format(self.settings.format));
         // Enter in the output field requests an export, mirroring the
         // ai_chat prompt field (`lost_focus` + Enter). It is only
         // captured here and acted on below, once this frame's
@@ -840,9 +896,13 @@ impl ExportDialogState {
             if ellipsize_middle(&path_text, PATH_DISPLAY_MAX_CHARS) != path_text {
                 response.on_hover_text(path_text.clone());
             }
-            // Blocking dialog, only on click -- see `save_export_dialog`.
+            // Blocking dialog, only on click -- see
+            // `save_export_dialog_for_format` (extension follows the
+            // currently selected format).
             if ui.button("Browse…").clicked() {
-                if let Some(path) = save_export_dialog(&default_name) {
+                if let Some(path) =
+                    save_export_dialog_for_format(&default_name, self.settings.format)
+                {
                     self.settings.output_path = path;
                 }
             }
@@ -1061,6 +1121,63 @@ mod tests {
     }
 
     #[test]
+    fn ensure_format_extension_follows_format_when_missing() {
+        // MP4: same appended extension as `ensure_mp4_extension`.
+        assert_eq!(
+            ensure_format_extension(Path::new("out"), ExportFormat::Mp4),
+            PathBuf::from("out.mp4")
+        );
+        assert_eq!(
+            ensure_format_extension(Path::new("some/dir/out"), ExportFormat::Mp4),
+            PathBuf::from("some/dir/out.mp4")
+        );
+        // MKV: the appended extension follows `format.extension()`.
+        assert_eq!(ExportFormat::Mkv.extension(), "mkv");
+        assert_eq!(
+            ensure_format_extension(Path::new("out"), ExportFormat::Mkv),
+            PathBuf::from("out.mkv")
+        );
+        assert_eq!(
+            ensure_format_extension(Path::new("some/dir/out"), ExportFormat::Mkv),
+            PathBuf::from("some/dir/out.mkv")
+        );
+        // An existing extension, of any kind, is kept verbatim for
+        // both formats (not replaced by the format's extension).
+        assert_eq!(
+            ensure_format_extension(Path::new("out.mkv"), ExportFormat::Mkv),
+            PathBuf::from("out.mkv")
+        );
+        assert_eq!(
+            ensure_format_extension(Path::new("out.MKV"), ExportFormat::Mkv),
+            PathBuf::from("out.MKV")
+        );
+        assert_eq!(
+            ensure_format_extension(Path::new("out.mp4"), ExportFormat::Mkv),
+            PathBuf::from("out.mp4")
+        );
+        assert_eq!(
+            ensure_format_extension(Path::new("out.mov"), ExportFormat::Mkv),
+            PathBuf::from("out.mov")
+        );
+        assert_eq!(
+            ensure_format_extension(Path::new("out.mkv"), ExportFormat::Mp4),
+            PathBuf::from("out.mkv")
+        );
+
+        // The save-dialog filter and format defaults follow suit; the
+        // MP4 default name is unchanged.
+        assert_eq!(EXPORT_EXTENSIONS, ["mp4", "mkv"].as_slice());
+        assert_eq!(
+            default_export_file_name_for_format(ExportFormat::Mp4),
+            DEFAULT_EXPORT_FILE_NAME
+        );
+        assert_eq!(
+            default_export_file_name_for_format(ExportFormat::Mkv),
+            "output.mkv"
+        );
+    }
+
+    #[test]
     fn settings_error_delegates_to_argv_validation() {
         assert_eq!(settings_error(&ExportSettings::default()), None);
 
@@ -1112,6 +1229,34 @@ mod tests {
                 .expect("default snapshot must parse"),
             ExportSettings::default()
         );
+    }
+
+    #[test]
+    fn settings_json_roundtrips_mkv_settings() {
+        let mut settings = ExportSettings::new("final.mkv");
+        settings.format = ExportFormat::Mkv;
+        settings.width = 1280;
+        settings.height = 720;
+        settings.fps = 29.97;
+        settings.video_bitrate_kbps = 8000;
+        settings.audio_bitrate_kbps = 0;
+
+        let value = settings_to_json_value(&settings);
+        assert_eq!(value["format"], serde_json::json!("mkv"));
+        assert_eq!(value["output_path"], serde_json::json!("final.mkv"));
+        assert_eq!(
+            settings_from_json_value(&value).expect("mkv snapshot must parse"),
+            settings
+        );
+        assert_eq!(settings_error(&settings), None);
+
+        // Like MP4, MKV is matched case-insensitively with
+        // surrounding whitespace ignored.
+        for spelling in ["mkv", "MKV", "Mkv", " mkv "] {
+            let parsed = settings_from_json_value(&serde_json::json!({ "format": spelling }))
+                .expect("mkv (any case) must parse");
+            assert_eq!(parsed.format, ExportFormat::Mkv, "{spelling:?}");
+        }
     }
 
     #[test]

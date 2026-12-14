@@ -185,6 +185,37 @@ pub fn loop_progress_for(playhead: f64, range_in: f64, range_out: f64) -> f32 {
     }
 }
 
+/// `mm:ss.s` transport timecode for a time in seconds (T1064),
+/// delegating to [`crate::preview::format_timecode`] — the pub
+/// formatter shared with the preview pane — so transport labels match
+/// preview timecodes exactly (minutes zero-padded and allowed past
+/// 59, tenths rounded as an integer so the seconds field never renders
+/// as `60.0`, and non-finite/negative times sanitize to `00:00.0`).
+/// Shared by [`TransportState::format_loop_range`].
+pub fn format_transport_timecode(sec: f64) -> String {
+    crate::preview::format_timecode(sec)
+}
+
+/// UI-ready snapshot of the effective loop range (T1064): the
+/// *effective* endpoints (see
+/// [`TransportState::effective_loop_range`], so an out point past a
+/// shrunk duration is already clamped) plus the playhead progress
+/// through the range and the seconds remaining to its out point,
+/// taken from [`TransportState::loop_progress`] /
+/// [`TransportState::loop_remaining_sec`]. Constructed only by
+/// [`TransportState::loop_range_display`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LoopRangeDisplay {
+    /// Effective range start in seconds.
+    pub in_sec: f64,
+    /// Effective range end in seconds (clamped to a known duration).
+    pub out_sec: f64,
+    /// Playhead progress through the range, `0.0..=1.0`.
+    pub progress: f32,
+    /// Seconds from the playhead to `out_sec`, clamped to `>= 0.0`.
+    pub remaining_sec: f64,
+}
+
 // ---------------------------------------------------------------------------
 // Transport state
 // ---------------------------------------------------------------------------
@@ -569,6 +600,48 @@ impl TransportState {
             self.playhead_sec
         };
         Some((range_out - playhead).max(0.0))
+    }
+
+    /// UI-ready snapshot of the effective loop range (T1064): `None`
+    /// exactly when [`Self::loop_progress`] is `None` (looping off, or
+    /// no effective range — unset/partial/invalid, or one lying wholly
+    /// at/past a shrunk duration); otherwise the effective range from
+    /// [`Self::effective_loop_range`] at the stored
+    /// [`Self::duration_sec`] bundled with the progress from
+    /// [`Self::loop_progress`] and the remaining seconds from
+    /// [`Self::loop_remaining_sec`], so a UI label/progress bar can
+    /// read one snapshot instead of re-deriving the three helpers.
+    pub fn loop_range_display(&self) -> Option<LoopRangeDisplay> {
+        // Gate on `loop_progress` first so the `None` cases match it
+        // exactly; the other two lookups share its conditions (enabled
+        // + effective range present), so they agree whenever it does.
+        let progress = self.loop_progress()?;
+        let remaining_sec = self.loop_remaining_sec()?;
+        let (in_sec, out_sec) = self.effective_loop_range(self.duration_sec)?;
+        Some(LoopRangeDisplay {
+            in_sec,
+            out_sec,
+            progress,
+            remaining_sec,
+        })
+    }
+
+    /// `"Loop mm:ss.s–mm:ss.s"` label for the effective loop range
+    /// (T1064; e.g. `"Loop 00:12.0–00:34.5"`), built from
+    /// [`Self::loop_range_display`] via [`format_transport_timecode`]
+    /// — so the endpoints shown are the effective (duration-clamped)
+    /// ones. Returns `"Loop off"` when there is no display snapshot
+    /// ([`Self::loop_range_display`] is `None`), letting a UI render
+    /// the label unconditionally.
+    pub fn format_loop_range(&self) -> String {
+        match self.loop_range_display() {
+            Some(display) => format!(
+                "Loop {}–{}",
+                format_transport_timecode(display.in_sec),
+                format_transport_timecode(display.out_sec)
+            ),
+            None => "Loop off".to_string(),
+        }
     }
 
     /// Toggle play/pause (the Space action): pauses when playing in
@@ -1713,6 +1786,184 @@ mod tests {
         t.seek_clamped(9.0);
         assert_eq!(t.loop_progress(), Some(1.0));
         assert_eq!(t.loop_remaining_sec(), Some(0.0));
+    }
+
+    // --- loop range display (T1064) -------------------------------------------
+
+    #[test]
+    fn loop_range_display_none_cases_match_loop_progress() {
+        fn enabled_range_state() -> TransportState {
+            let mut t = TransportState::new(10.0, 30.0);
+            assert!(t.set_loop_in(2.0));
+            assert!(t.set_loop_out(5.0));
+            assert!(t.toggle_loop());
+            t
+        }
+
+        // Default state: looping off and no range marked.
+        let t = TransportState::new(10.0, 30.0);
+        assert_eq!(t.loop_progress(), None);
+        assert_eq!(t.loop_range_display(), None);
+        assert_eq!(t.format_loop_range(), "Loop off");
+
+        // Valid range marked but looping disabled.
+        let mut t = TransportState::new(10.0, 30.0);
+        assert!(t.set_loop_in(2.0));
+        assert!(t.set_loop_out(5.0));
+        assert_eq!(t.loop_range_display(), None);
+        assert_eq!(t.format_loop_range(), "Loop off");
+
+        // Looping on but no range, or only a partial range, marked.
+        let mut t = TransportState::new(10.0, 30.0);
+        assert!(t.toggle_loop());
+        assert_eq!(t.loop_range_display(), None);
+        assert!(t.set_loop_in(2.0));
+        assert_eq!(t.loop_range_display(), None);
+        let mut t = TransportState::new(10.0, 30.0);
+        assert!(t.toggle_loop());
+        assert!(t.set_loop_out(5.0));
+        assert_eq!(t.loop_range_display(), None);
+
+        // Toggling loop off, or clearing the range while on, drops the
+        // display back to `None`/`"Loop off"`.
+        let mut t = enabled_range_state();
+        assert!(t.loop_range_display().is_some());
+        assert!(!t.toggle_loop());
+        assert_eq!(t.loop_range_display(), None);
+        assert_eq!(t.format_loop_range(), "Loop off");
+        assert!(t.toggle_loop());
+        t.clear_loop_range();
+        assert_eq!(t.loop_range_display(), None);
+
+        // A range lying wholly at/past a shrunk duration has no
+        // effective range, even with looping on.
+        let mut t = enabled_range_state();
+        t.set_duration(2.0);
+        assert!(t.loop_enabled);
+        assert_eq!(t.loop_range_display(), None);
+        assert_eq!(t.format_loop_range(), "Loop off");
+
+        // Invalid direct field writes (reversed / NaN bounds) are not a
+        // displayable range either.
+        let mut t = enabled_range_state();
+        t.loop_in_sec = Some(5.0);
+        t.loop_out_sec = Some(2.0);
+        assert_eq!(t.loop_range_display(), None);
+        let mut t = enabled_range_state();
+        t.loop_in_sec = Some(f64::NAN);
+        assert_eq!(t.loop_range_display(), None);
+    }
+
+    #[test]
+    fn loop_range_display_values_at_playhead_positions() {
+        let mut t = TransportState::new(10.0, 30.0);
+        assert!(t.set_loop_in(2.0));
+        assert!(t.set_loop_out(5.0));
+        assert!(t.toggle_loop());
+
+        // (playhead, expected progress, expected remaining seconds);
+        // the effective range is 2..5 throughout.
+        let cases: [(f64, f32, f64); 5] = [
+            (0.0, 0.0, 5.0), // before in: 0, remaining counts to the out point
+            (2.0, 0.0, 3.0), // at in: full effective span remains
+            (3.5, 0.5, 1.5), // mid-range
+            (5.0, 1.0, 0.0), // at out
+            (8.0, 1.0, 0.0), // past out: clamped, never negative
+        ];
+        for (playhead, expected_progress, expected_remaining) in cases {
+            t.seek_clamped(playhead);
+            let display = t
+                .loop_range_display()
+                .expect("enabled valid range has a display snapshot");
+            assert_eq!(display.in_sec, 2.0, "playhead {playhead}");
+            assert_eq!(display.out_sec, 5.0, "playhead {playhead}");
+            assert!(
+                (display.progress - expected_progress).abs() < 1e-6,
+                "playhead {playhead}: expected progress {expected_progress}, \
+                 got {}",
+                display.progress
+            );
+            approx(display.remaining_sec, expected_remaining, 1e-9);
+            // The snapshot agrees with the T976 state-level helpers.
+            assert_eq!(Some(display.progress), t.loop_progress());
+            assert_eq!(Some(display.remaining_sec), t.loop_remaining_sec());
+        }
+
+        // The whole snapshot at mid-range, as a UI would consume it.
+        t.seek_clamped(3.5);
+        assert_eq!(
+            t.loop_range_display(),
+            Some(LoopRangeDisplay {
+                in_sec: 2.0,
+                out_sec: 5.0,
+                progress: 0.5,
+                remaining_sec: 1.5,
+            })
+        );
+    }
+
+    #[test]
+    fn loop_range_display_uses_duration_clamped_effective_range() {
+        // Raw range 2..8 with the duration shrunk to 5: the display
+        // (and therefore the formatted label) uses the effective
+        // out point 5, not the stored one.
+        let mut t = TransportState::new(10.0, 30.0);
+        assert!(t.toggle_loop());
+        assert!(t.set_loop_in(2.0));
+        assert!(t.set_loop_out(8.0));
+        t.set_duration(5.0);
+        t.seek_clamped(3.5);
+        let display = t.loop_range_display().expect("clamped range displays");
+        assert_eq!(display.in_sec, 2.0);
+        assert_eq!(display.out_sec, 5.0);
+        approx(display.progress as f64, 0.5, 1e-6);
+        approx(display.remaining_sec, 1.5, 1e-9);
+        assert_eq!(t.format_loop_range(), "Loop 00:02.0–00:05.0");
+
+        // Unknown duration: the display shows the raw range unchanged.
+        let mut t = TransportState::new(0.0, 30.0);
+        assert!(t.toggle_loop());
+        assert!(t.set_loop_in(2.0));
+        assert!(t.set_loop_out(5.0));
+        t.seek_clamped(3.5);
+        let display = t.loop_range_display().expect("unknown-duration range displays");
+        assert_eq!((display.in_sec, display.out_sec), (2.0, 5.0));
+        approx(display.progress as f64, 0.5, 1e-6);
+        approx(display.remaining_sec, 1.5, 1e-9);
+    }
+
+    #[test]
+    fn format_loop_range_and_transport_timecode_strings() {
+        // `format_transport_timecode` delegates to
+        // `preview::format_timecode` (`mm:ss.s`).
+        let cases: [(f64, &str); 9] = [
+            (0.0, "00:00.0"),
+            (12.0, "00:12.0"),
+            (34.5, "00:34.5"),
+            (65.5, "01:05.5"),
+            (600.0, "10:00.0"),
+            (59.99, "01:00.0"), // rounding carries, never ":60.0"
+            (-2.0, "00:00.0"),
+            (f64::NAN, "00:00.0"),
+            (f64::INFINITY, "00:00.0"),
+        ];
+        for (sec, expected) in cases {
+            assert_eq!(format_transport_timecode(sec), expected, "sec {sec}");
+        }
+
+        // Active range: "Loop <in>–<out>" from the effective endpoints,
+        // wherever the playhead is inside the timeline.
+        let mut t = TransportState::new(60.0, 30.0);
+        assert!(t.set_loop_in(12.0));
+        assert!(t.set_loop_out(34.5));
+        assert!(t.toggle_loop());
+        t.seek_clamped(20.0);
+        assert_eq!(t.format_loop_range(), "Loop 00:12.0–00:34.5");
+
+        // No display snapshot (here: looping toggled back off) renders
+        // the documented fallback label.
+        assert!(!t.toggle_loop());
+        assert_eq!(t.format_loop_range(), "Loop off");
     }
 
     #[test]

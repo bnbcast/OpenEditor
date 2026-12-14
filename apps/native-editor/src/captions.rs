@@ -9,7 +9,13 @@
 //! overwrites only the four view fields on a clone of an existing subtitle.
 //! [`CaptionCueView::to_model`] mints a fresh subtitle with a placeholder
 //! empty id — at the persistence boundary prefer `to_model_with_id` or
-//! `apply_to_model` so ids/styles are not lost.
+//! `apply_to_model` so ids/styles are not lost. The view carries no
+//! `words` (nor id/style/...), so `to_model` necessarily yields
+//! `words: None`: that loss is inherent to a fresh conversion from the
+//! view alone, and the preserving paths are `apply_to_model` (single cue)
+//! and [`apply_captions_to_model`] (whole `project.timeline.subtitles`
+//! vec, index-matched — see its docs), paired with
+//! [`captions_from_project`] for reading the vec back into views.
 //!
 //! Style presets ([`CaptionStylePreset`]) are panel state only for now:
 //! they are not mapped onto `Subtitle.style`/`animation_style` and drive no
@@ -57,10 +63,14 @@
 //! dividing its words proportionally by the time fraction (with a
 //! full-text-duplication fallback for single-word cues — `CaptionCueView`
 //! carries no per-word timings, only `text` + `speaker`).
+//! [`merge_cues`] merges two *adjacent* cues (`second == first + 1` only)
+//! into the left cue: trimmed texts joined with a single space, times
+//! spanning left-start to right-end (sanitized, degenerate spans kept),
+//! and the left speaker unless it is blank.
 //! [`CaptionsPanelState`] wraps them (`shift_cues` / `shift_selected` /
 //! `nudge_selected_edge` / `trim_cues_to_range` /
-//! `split_selected_at_playhead`) keeping the selection valid; no panel
-//! buttons are wired for them yet.
+//! `split_selected_at_playhead` / `merge_selected_with_next`) keeping the
+//! selection valid; no panel buttons are wired for them yet.
 //!
 //! Pure caption find & replace ([`CaptionSearchOptions`] /
 //! [`count_caption_matches`] / [`replace_caption_matches`]) mirrors the
@@ -175,6 +185,16 @@ impl CaptionCueView {
 
     /// Fresh persistence-model subtitle for this cue under `id`; all
     /// optional fields empty, `extra` empty.
+    ///
+    /// Limitation (words): `CaptionCueView` has no `words` field — it
+    /// carries only start/end/text/speaker — so there is nothing to map
+    /// from and `words` is hard-coded `None` here; likewise `id` is the
+    /// caller's, and style/animation/speaker_base/language/
+    /// caption_track_id/hidden/cue_settings/`extra` are all empty. This
+    /// conversion therefore cannot preserve a source subtitle's words.
+    /// To preserve them, apply onto the existing subtitle instead:
+    /// [`Self::apply_to_model`] for one cue, or
+    /// [`apply_captions_to_model`] for a whole project vec.
     pub fn to_model_with_id(&self, id: impl Into<String>) -> model::Subtitle {
         model::Subtitle {
             id: id.into(),
@@ -257,6 +277,71 @@ impl From<CaptionCueView> for model::Subtitle {
 /// Views for a slice of persistence-model subtitles, in slice order. Pure.
 pub fn views_from_model(subtitles: &[model::Subtitle]) -> Vec<CaptionCueView> {
     subtitles.iter().map(CaptionCueView::from_model).collect()
+}
+
+/// Caption cue views for `project.timeline.subtitles`, in stored order:
+/// a thin wrapper over [`views_from_model`] on that vec. Model-only fields
+/// (id, style, words, language, `extra`, ...) are not carried by the view
+/// (see [`CaptionCueView`]); pair this with [`apply_captions_to_model`] to
+/// write edits back without losing them. Pure.
+pub fn captions_from_project(project: &model::Project) -> Vec<CaptionCueView> {
+    views_from_model(&project.timeline.subtitles)
+}
+
+/// Write `cues` back into `project.timeline.subtitles`, preserving every
+/// model-only field of matched subtitles.
+///
+/// Matching strategy — **index-based, not id-based**:
+/// [`CaptionCueView`] has no `id` field (only start/end/text/speaker), so
+/// id matching is impossible. Pairing is positional: `cues[i]` is applied
+/// to the existing `subtitles[i]`, on the assumption that the cue was
+/// derived from that subtitle (e.g. via [`captions_from_project`] /
+/// [`views_from_model`]) and the two lists have not been reordered
+/// relative to each other. Model-only fields stay with the *position*,
+/// not with cue content: if a caller sorts or reorders cues before
+/// write-back, a cue inherits the words/id/`extra` of whichever subtitle
+/// previously sat at its index, which may then be stale for its text.
+///
+/// Length reconciliation, in order:
+///
+/// * Matched pairs (`i < min(old_len, cues.len())`): the existing
+///   subtitle at `i` is cloned and only the four panel fields are
+///   overwritten from `cues[i]` (via [`CaptionCueView::apply_to_model`]):
+///   `text`, `start_time`, `end_time`, `speaker`. Everything else is
+///   preserved verbatim: `id`, `style`, `words` (including each word's
+///   own `extra`), `animation_style`, `speaker_base`, `language`,
+///   `caption_track_id`, `hidden`, `cue_settings`, and the subtitle-level
+///   `extra`. Note the words are preserved *verbatim* even when the
+///   panel edit changed the text or times they were timed against —
+///   retiming/regenerating words is outside this view's vocabulary, so
+///   callers that need fresh word timings must update `words` on the
+///   model subtitles separately afterwards.
+/// * Appended cues (`cues.len() > old_len`): each cue beyond the old
+///   length becomes a fresh subtitle via [`CaptionCueView::to_model`] —
+///   placeholder empty `id`, `words: None`, all other optionals `None`,
+///   empty `extra`. The persistence boundary should mint real ids for
+///   these afterwards (no id supply exists in this bulk API).
+/// * Truncated cues (`cues.len() < old_len`): the stored vec is truncated
+///   to `cues.len()`, dropping the tail subtitles (and their words/
+///   `extra`/...) — this is the deletion path, so passing a partial or
+///   filtered cue slice intentionally deletes the tail; an empty `cues`
+///   slice clears `project.timeline.subtitles` entirely.
+///
+/// Other project/timeline fields are untouched. Round-trip: applying
+/// `captions_from_project(project)` back unedited leaves
+/// `project.timeline.subtitles` exactly equal to the original vec.
+pub fn apply_captions_to_model(project: &mut model::Project, cues: &[CaptionCueView]) {
+    let subtitles = &mut project.timeline.subtitles;
+    let common_len = subtitles.len().min(cues.len());
+    for index in 0..common_len {
+        let updated = cues[index].apply_to_model(&subtitles[index]);
+        subtitles[index] = updated;
+    }
+    if cues.len() > common_len {
+        subtitles.extend(cues[common_len..].iter().map(CaptionCueView::to_model));
+    } else if subtitles.len() > common_len {
+        subtitles.truncate(common_len);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -673,6 +758,82 @@ pub fn split_cue_at(cues: &mut Vec<CaptionCueView>, index: usize, at_sec: f64) -
             speaker,
         },
     );
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Pure helpers: merge adjacent cues
+// ---------------------------------------------------------------------------
+
+/// Merge the cue at `second_index` into the cue at `first_index`, returning
+/// `true` iff the merge happened. The right cue is removed and the left cue
+/// is mutated in place, keeping its index; the list is never re-sorted, so
+/// all other cues keep their order.
+///
+/// * Adjacent only: `second_index` must be exactly `first_index + 1`.
+///   Any other pairing — same index, reversed indices, or a gap
+///   (`second_index > first_index + 1`) — is rejected (`false`, cues
+///   completely untouched). Out-of-bounds indices (including either index
+///   on an empty list) likewise reject untouched; this op never panics,
+///   and an overflowing `first_index` (`usize::MAX`) cannot trick the
+///   adjacency check.
+/// * Text: each side is trimmed ([`str::trim`]) and joined with a single
+///   space (`"{left} {right}"`), so interior whitespace is preserved
+///   verbatim. When one side trims to empty, the other side's trimmed text
+///   is used as-is (no leading/trailing joining space); when both trim to
+///   empty the merged text is empty.
+/// * Times: `start_sec` is the left cue's start and `end_sec` is the right
+///   cue's end, each passed through `sanitize_sec` (non-finite or negative
+///   becomes `0.0`). A merged end at or before the merged start — from
+///   reversed/overlapping hand-built cues, or from sanitizing collapsing
+///   both bounds to `0.0` — is *not* rejected: the merge still happens and
+///   the degenerate (zero/negative-duration) cue is kept as built, unlike
+///   [`split_cue_at`]'s strict-interior guard (exporters already skip such
+///   cues via `exportable_cues`).
+/// * Speaker: the left cue's speaker when it is non-blank (`Some` with a
+///   non-empty trim), otherwise the right cue's speaker verbatim (which
+///   may itself be `None` or blank). The kept speaker is never trimmed.
+pub fn merge_cues(
+    cues: &mut Vec<CaptionCueView>,
+    first_index: usize,
+    second_index: usize,
+) -> bool {
+    if second_index.checked_sub(first_index) != Some(1) {
+        return false;
+    }
+    // `second_index == first_index + 1` here, so bounding the second index
+    // bounds the first too.
+    if second_index >= cues.len() {
+        return false;
+    }
+    let (merged_text, start_sec, end_sec, speaker) = {
+        let left = &cues[first_index];
+        let right = &cues[second_index];
+        let left_text = left.text.trim();
+        let right_text = right.text.trim();
+        let merged_text = if left_text.is_empty() {
+            right_text.to_string()
+        } else if right_text.is_empty() {
+            left_text.to_string()
+        } else {
+            format!("{left_text} {right_text}")
+        };
+        let speaker = match &left.speaker {
+            Some(speaker) if !speaker.trim().is_empty() => Some(speaker.clone()),
+            _ => right.speaker.clone(),
+        };
+        (
+            merged_text,
+            sanitize_sec(left.start_sec),
+            sanitize_sec(right.end_sec),
+            speaker,
+        )
+    };
+    cues[first_index].start_sec = start_sec;
+    cues[first_index].end_sec = end_sec;
+    cues[first_index].text = merged_text;
+    cues[first_index].speaker = speaker;
+    cues.remove(second_index);
     true
 }
 
@@ -1602,6 +1763,31 @@ impl CaptionsPanelState {
             self.selected = Some(idx);
         }
         split
+    }
+
+    /// Merge the selected cue with the next cue (see [`merge_cues`]),
+    /// returning `true` iff the merge happened. On success the selection
+    /// stays on the merged cue's index (it keeps the left cue's index;
+    /// the right cue is removed). No selection reports `false`; a stale
+    /// out-of-bounds selection is cleared and reported as `false` (the
+    /// [`Self::split_selected_at_playhead`] pattern). Selecting the last
+    /// cue has no next cue to merge with, so it is a `false` no-op with
+    /// the cues untouched and the (valid) selection kept.
+    pub fn merge_selected_with_next(&mut self) -> bool {
+        let idx = match self.selected.filter(|idx| *idx < self.cues.len()) {
+            Some(idx) => idx,
+            None => {
+                self.selected = None;
+                return false;
+            }
+        };
+        let merged = merge_cues(&mut self.cues, idx, idx + 1);
+        if merged {
+            // The merged cue keeps the left cue's index, so the selection
+            // is already on it.
+            self.selected = Some(idx);
+        }
+        merged
     }
 
     /// Trim the cue list to `[range_start, range_end]` (see
@@ -3269,6 +3455,185 @@ mod tests {
         // Stale selection: cleared and reported false, cues untouched.
         state.selected = Some(99);
         assert!(!state.split_selected_at_playhead(3.0));
+        assert_eq!(state.selected, None);
+        assert_eq!(state.cues, before);
+    }
+
+    // -- cue merge (adjacent only) --------------------------------------------
+
+    #[test]
+    fn merge_adjacent_normal_joins_trimmed_text_and_spans_times() {
+        let mut cues = vec![
+            CaptionCueView::new(0.0, 2.0, "  hello ", Some("Ada".to_string())),
+            CaptionCueView::new(2.0, 5.0, " world  ", Some("Bob".to_string())),
+            cue(6.0, 7.0, "next"),
+        ];
+        assert!(merge_cues(&mut cues, 0, 1));
+        assert_eq!(cues.len(), 2);
+        // Left start to right end; trimmed halves joined with one space;
+        // the left speaker wins over the right.
+        assert_eq!((cues[0].start_sec, cues[0].end_sec), (0.0, 5.0));
+        assert_eq!(cues[0].text, "hello world");
+        assert_eq!(cues[0].speaker, Some("Ada".to_string()));
+        // The following cue is shifted down untouched.
+        assert_eq!(cues[1], cue(6.0, 7.0, "next"));
+    }
+
+    #[test]
+    fn merge_speaker_precedence_left_non_blank_else_right() {
+        let cases: [(Option<&str>, Option<&str>, Option<&str>); 6] = [
+            // Left non-blank wins, even over a non-blank right.
+            (Some("Ada"), Some("Bob"), Some("Ada")),
+            (Some("Ada"), None, Some("Ada")),
+            // No left speaker: fall back to the right's.
+            (None, Some("Bob"), Some("Bob")),
+            // Blank left speakers (empty / whitespace-only) fall back too.
+            (Some(""), Some("Bob"), Some("Bob")),
+            (Some("  "), Some("Bob"), Some("Bob")),
+            (None, None, None),
+        ];
+        for (left, right, expected) in cases {
+            let mut cues = vec![
+                CaptionCueView::new(0.0, 1.0, "a", left.map(|s| s.to_string())),
+                CaptionCueView::new(1.0, 2.0, "b", right.map(|s| s.to_string())),
+            ];
+            assert!(merge_cues(&mut cues, 0, 1), "left {left:?} right {right:?}");
+            assert_eq!(cues.len(), 1);
+            assert_eq!(
+                cues[0].speaker.as_deref(),
+                expected,
+                "left {left:?} right {right:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn merge_empty_text_sides_use_other_side_trimmed_verbatim() {
+        let cases: [(&str, &str, &str); 6] = [
+            ("", " right ", "right"),
+            (" left ", "", "left"),
+            ("   ", " right ", "right"),
+            (" left ", "   ", "left"),
+            ("", "", ""),
+            ("   ", "  ", ""),
+        ];
+        for (left, right, expected) in cases {
+            let mut cues = vec![cue(0.0, 1.0, left), cue(1.0, 2.0, right)];
+            assert!(merge_cues(&mut cues, 0, 1), "left {left:?} right {right:?}");
+            assert_eq!(cues.len(), 1);
+            assert_eq!(cues[0].text, expected, "left {left:?} right {right:?}");
+        }
+        // Both sides non-empty: only the edges trim — interior whitespace
+        // runs survive verbatim around the single joining space.
+        let mut cues = vec![cue(0.0, 1.0, "  a  b "), cue(1.0, 2.0, " c  d  ")];
+        assert!(merge_cues(&mut cues, 0, 1));
+        assert_eq!(cues[0].text, "a  b c  d");
+    }
+
+    #[test]
+    fn merge_non_adjacent_rejects_leave_cues_untouched() {
+        let original = vec![
+            cue(0.0, 1.0, "a"),
+            cue(1.0, 2.0, "b"),
+            cue(2.0, 3.0, "c"),
+        ];
+        // Same index, reversed pair, and gaps all reject: only first + 1
+        // merges, even though every index here is in bounds.
+        for (first, second) in [(0usize, 0usize), (1, 1), (1, 0), (2, 0), (0, 2)] {
+            let mut cues = original.clone();
+            assert!(
+                !merge_cues(&mut cues, first, second),
+                "first {first} second {second}"
+            );
+            assert_eq!(cues, original, "first {first} second {second} must be untouched");
+        }
+    }
+
+    #[test]
+    fn merge_oob_rejects_leave_cues_untouched() {
+        let original = vec![cue(0.0, 1.0, "a"), cue(1.0, 2.0, "b")];
+        // Adjacent pairs running off the end, and far out-of-bounds pairs.
+        for (first, second) in [(1usize, 2usize), (2, 3), (99, 100)] {
+            let mut cues = original.clone();
+            assert!(
+                !merge_cues(&mut cues, first, second),
+                "first {first} second {second}"
+            );
+            assert_eq!(cues, original, "first {first} second {second} must be untouched");
+        }
+        // Single cue: there is no next cue to merge with.
+        let mut single = vec![cue(0.0, 1.0, "only")];
+        assert!(!merge_cues(&mut single, 0, 1));
+        assert_eq!(single, vec![cue(0.0, 1.0, "only")]);
+        // Empty list, and an overflowing first index (no panic, no merge).
+        let mut empty: Vec<CaptionCueView> = Vec::new();
+        assert!(!merge_cues(&mut empty, 0, 1));
+        assert!(empty.is_empty());
+        let mut cues = original.clone();
+        assert!(!merge_cues(&mut cues, usize::MAX, 0));
+        assert!(!merge_cues(&mut cues, usize::MAX, usize::MAX));
+        assert_eq!(cues, original);
+    }
+
+    #[test]
+    fn merge_degenerate_times_still_merge_with_sanitized_bounds() {
+        // Reversed hand-built cues: sanitized end (3.0) <= start (5.0) is
+        // kept degenerate rather than rejected.
+        let mut cues = vec![cue(5.0, 6.0, "a"), cue(1.0, 3.0, "b")];
+        assert!(merge_cues(&mut cues, 0, 1));
+        assert_eq!(cues.len(), 1);
+        assert_eq!((cues[0].start_sec, cues[0].end_sec), (5.0, 3.0));
+        assert_eq!(cues[0].text, "a b");
+
+        // Negative / non-finite bounds sanitize to 0.0 via sanitize_sec,
+        // collapsing this merge to a zero-length cue — still merged.
+        let mut cues = vec![
+            CaptionCueView::new(-2.0, 1.0, "a", None),
+            CaptionCueView::new(1.0, f64::NAN, "b", None),
+        ];
+        assert!(merge_cues(&mut cues, 0, 1));
+        assert_eq!((cues[0].start_sec, cues[0].end_sec), (0.0, 0.0));
+        assert_eq!(cues[0].text, "a b");
+    }
+
+    #[test]
+    fn state_merge_selected_with_next_keeps_selection_on_merged_cue() {
+        let mut state = CaptionsPanelState {
+            cues: vec![
+                cue(0.0, 1.0, "a"),
+                CaptionCueView::new(1.0, 3.0, "b", Some("Ada".to_string())),
+                CaptionCueView::new(3.0, 6.0, "c", Some("Bob".to_string())),
+                cue(7.0, 8.0, "d"),
+            ],
+            selected: Some(1),
+            ..CaptionsPanelState::default()
+        };
+        assert!(state.merge_selected_with_next());
+        assert_eq!(state.cues.len(), 3);
+        // Selection stays on the merged cue at the left cue's index.
+        assert_eq!(state.selected, Some(1));
+        assert_eq!(state.selected_cue().map(|c| c.text.as_str()), Some("b c"));
+        assert_eq!((state.cues[1].start_sec, state.cues[1].end_sec), (1.0, 6.0));
+        assert_eq!(state.cues[1].speaker, Some("Ada".to_string()));
+        assert_eq!(state.cues[0], cue(0.0, 1.0, "a"));
+        assert_eq!(state.cues[2], cue(7.0, 8.0, "d"));
+
+        // Last cue selected: no next cue, false no-op, selection kept.
+        state.selected = Some(2);
+        let before = state.cues.clone();
+        assert!(!state.merge_selected_with_next());
+        assert_eq!(state.cues, before);
+        assert_eq!(state.selected, Some(2));
+
+        // No selection: false no-op.
+        state.selected = None;
+        assert!(!state.merge_selected_with_next());
+        assert_eq!(state.cues, before);
+        assert_eq!(state.selected, None);
+
+        // Stale selection: cleared and reported false, cues untouched.
+        state.selected = Some(99);
+        assert!(!state.merge_selected_with_next());
         assert_eq!(state.selected, None);
         assert_eq!(state.cues, before);
     }

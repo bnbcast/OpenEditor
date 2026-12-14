@@ -22,6 +22,21 @@
 //! [`has_running_job`] / [`running_job_id`]), so check-and-flip is atomic
 //! against concurrent claims. Two forms:
 //!
+//! Output-path collisions are guarded twice (T919: two concurrent
+//! ffmpeg `-y` encodes to the same `settings.output_path` would
+//! corrupt each other's file). [`enqueue_checked`] rejects a new
+//! job whose output path exactly matches (lossy string equality, no
+//! path normalization) a `Queued` or `Running` job -- terminal jobs
+//! never block, so a finished render's path can be reused. The
+//! unchecked [`ExportQueue::enqueue`] stays for existing callers
+//! (the export dialog, T846), but new integrators should switch to
+//! the checked form. As a second defense, the claim picker
+//! (`claim_next_queued`, called under the single-flight claim the
+//! public runners use) skips queued jobs whose output collides
+//! with a `Running` job and tries the next queued job, leaving the
+//! skipped job `Queued`; see its doc for the ordering-fairness
+//! trade-off.
+//!
 //! - [`run_next_in_background`]: the original injected-closure runner,
 //!   `FnOnce(ExportSettings) -> Result<PathBuf, String>`, kept for callers
 //!   (and tests) with their own execution strategy.
@@ -223,6 +238,14 @@ impl ExportQueue {
     /// Ids come from a monotonic counter and skip any id already present
     /// (e.g. a job pushed into `jobs` by hand), so they are unique and
     /// never reused for the lifetime of this queue.
+    ///
+    /// This form is unchecked with respect to output paths: it happily
+    /// enqueues a second job for a `settings.output_path` that is already
+    /// queued or running, and two such jobs reaching ffmpeg concurrently
+    /// would corrupt each other's output (T919). It is kept unchanged
+    /// for existing callers (the export dialog, T846); new integrators
+    /// should prefer [`enqueue_checked`] (or
+    /// [`ExportQueue::enqueue_checked`]), which rejects those collisions.
     pub fn enqueue(
         &mut self,
         settings: ExportSettings,
@@ -231,6 +254,14 @@ impl ExportQueue {
         let id = self.allocate_id();
         self.jobs.push(ExportJob::new(id, settings, label));
         id
+    }
+
+    /// Checked form of [`ExportQueue::enqueue`]: append `job` only when
+    /// its `settings.output_path` is not already queued or running (see
+    /// the free [`enqueue_checked`] for the exact rules); method form of
+    /// that function.
+    pub fn enqueue_checked(&mut self, job: ExportJob) -> Result<ExportJobId, String> {
+        crate::export_queue::enqueue_checked(self, job)
     }
 
     /// Cancel a queued or running job.
@@ -273,7 +304,7 @@ impl ExportQueue {
 
     /// The first [`JobState::Running`] job in queue order, if any: the
     /// job currently holding the single flight slot (see the claim
-    /// guard on `claim_next_queued`). Snapshot only -- concurrent
+    /// guard on `claim_next_single_flight`). Snapshot only -- concurrent
     /// callers must not treat a `None` here as a reservation; the
     /// authoritative check is the one the claim makes under the lock.
     pub fn running_job_id(&self) -> Option<ExportJobId> {
@@ -287,6 +318,18 @@ impl ExportQueue {
     /// [`ExportQueue::running_job_id`]).
     pub fn has_running_job(&self) -> bool {
         self.running_job_id().is_some()
+    }
+
+    /// Whether `output_path` is already the `settings.output_path` of a
+    /// queued or running job in this queue (see the free
+    /// [`output_path_in_use`] for the exact equality rule); method form
+    /// of that function.
+    pub fn output_path_in_use(
+        &self,
+        output_path: &str,
+        excluding: Option<ExportJobId>,
+    ) -> bool {
+        crate::export_queue::output_path_in_use(self, output_path, excluding)
     }
 
     /// Update a running job's progress fraction, clamped to `0.0..=1.0`
@@ -327,31 +370,74 @@ impl ExportQueue {
         }
     }
 
-    /// Claim the first queued job for a runner: mark it
+    /// Claim the first claimable queued job for a runner: mark it
     /// `Running{progress01: 0.0}` and return its id and a cloned
     /// [`ExportSettings`] (the thread must not hold the lock while the
     /// runner executes, hence the clone).
     ///
-    /// Single-flight guard (T973): refuses with `None` -- without
-    /// claiming or changing any state -- when another job is already
-    /// `Running`. Every `run_next_in_background*` caller invokes this
-    /// while holding the queue lock (`lock_queue`), so the
-    /// has-running check and the `Queued -> Running` flip below happen
-    /// under that same lock hold: two concurrent claims serialize on
-    /// the lock and the second necessarily observes the first's
-    /// `Running` state. This shared helper is the one guard point for
-    /// the injected-closure runner, the [`ExportRunner`] runner, and
-    /// (via the closure runner) the no-provider default runner alike.
+    /// Output-collision guard (T919, second defense): a queued job whose
+    /// `settings.output_path` collides (exact lossy string equality, see
+    /// [`output_path_in_use`]) with any currently `Running` job's output
+    /// is skipped -- left `Queued`, in place -- and the next queued job
+    /// is tried instead. When no job is running this is exactly the old
+    /// first-queued claim, so ordinary FIFO order is unchanged.
+    ///
+    /// Ordering fairness: skipping is a deliberate head-of-line bypass,
+    /// not a drop or a reorder -- the skipped job keeps its position in
+    /// `jobs` and is reconsidered on every later claim, so once the
+    /// running job whose output it collides with reaches a terminal
+    /// state (nothing running with that path remains), it is claimable
+    /// again, in its original relative order among the jobs that were
+    /// not bypassed. A later non-colliding job may therefore overtake an
+    /// earlier colliding one for this one claim; that bounded unfairness
+    /// is the price of not idling the flight slot behind a job that
+    /// cannot safely start yet.
+    ///
+    /// This picker does NOT by itself enforce queue-wide single-flight
+    /// (T973): it never claims a job colliding with a running output,
+    /// but it would claim a non-colliding job while another job runs.
+    /// The public `run_next_in_background*` runners go through
+    /// [`ExportQueue::claim_next_single_flight`], which layers the
+    /// has-running refusal on top of this picker under the same lock
+    /// hold, so the public claim path remains single-flight exactly as
+    /// before; the picker is the guarantee that holds even for a caller
+    /// that claims without the single-flight wrapper (or a future
+    /// parallel scheduler).
     fn claim_next_queued(&mut self) -> Option<(ExportJobId, ExportSettings)> {
+        let running_paths: Vec<PathBuf> = self
+            .jobs
+            .iter()
+            .filter(|job| matches!(job.state, JobState::Running { .. }))
+            .map(|job| job.settings.output_path.clone())
+            .collect();
+        let job = self.jobs.iter_mut().find(|job| {
+            matches!(job.state, JobState::Queued)
+                && !running_paths
+                    .iter()
+                    .any(|path| output_path_eq(path, &job.settings.output_path))
+        })?;
+        job.state = JobState::Running { progress01: 0.0 };
+        Some((job.id, job.settings.clone()))
+    }
+
+    /// Single-flight claim used by every public runner (T973): refuses
+    /// with `None` -- without claiming or changing any state -- when
+    /// another job is already `Running`, otherwise delegates to the
+    /// output-collision-aware picker [`ExportQueue::claim_next_queued`].
+    ///
+    /// Every `run_next_in_background*` caller invokes this while holding
+    /// the queue lock (`lock_queue`), so the has-running check and the
+    /// `Queued -> Running` flip happen under that same lock hold: two
+    /// concurrent claims serialize on the lock and the second necessarily
+    /// observes the first's `Running` state. This shared helper is the
+    /// one guard point for the injected-closure runner, the
+    /// [`ExportRunner`] runner, and (via the closure runner) the
+    /// no-provider default runner alike.
+    fn claim_next_single_flight(&mut self) -> Option<(ExportJobId, ExportSettings)> {
         if self.has_running_job() {
             return None;
         }
-        let job = self
-            .jobs
-            .iter_mut()
-            .find(|job| matches!(job.state, JobState::Queued))?;
-        job.state = JobState::Running { progress01: 0.0 };
-        Some((job.id, job.settings.clone()))
+        self.claim_next_queued()
     }
 
     /// Write a runner result back onto its claimed job
@@ -418,6 +504,96 @@ pub fn running_job_id(queue: &ExportQueue) -> Option<ExportJobId> {
     queue.running_job_id()
 }
 
+/// Exact output-path equality for the collision guards (T919): lossy
+/// UTF-8 string equality of the two paths (`a/b.mp4` equals only
+/// `a/b.mp4`). Deliberately no canonicalization, case folding, or
+/// separator/`./` normalization -- alias spellings of one file do not
+/// collide here, so callers that build paths from several sources
+/// should normalize them before enqueueing if they need semantic
+/// equality. This matches how the dialog clones one
+/// [`ExportSettings`] verbatim into the queue, which is the duplicate
+/// the guard exists to stop.
+fn output_path_eq(left: &Path, right: &Path) -> bool {
+    &*left.to_string_lossy() == &*right.to_string_lossy()
+}
+
+/// Whether any job in `queue` is already queued or running for
+/// `output_path` (T919): true iff some [`JobState::Queued`] or
+/// [`JobState::Running`] job other than `excluding` has
+/// `settings.output_path` exactly equal to `output_path` (lossy string
+/// equality, see `output_path_eq`). Terminal jobs (`Done` / `Failed` /
+/// `Cancelled`) never count, so a finished render's path can be reused
+/// for a fresh encode. `excluding` names the one job to ignore (e.g.
+/// re-checking a job against its own queue without matching itself);
+/// `None` (or an id not present) excludes nothing.
+///
+/// Snapshot caveat, as with [`has_running_job`]: this is a read-only
+/// query; a `false` here is not a reservation, because another thread
+/// may enqueue the same path before the caller acts. The authoritative
+/// check-and-enqueue is [`enqueue_checked`], which the caller invokes
+/// on `&mut ExportQueue` (under the queue lock, for a shared queue), so
+/// the check and the push are atomic against other enqueues.
+pub fn output_path_in_use(
+    queue: &ExportQueue,
+    output_path: &str,
+    excluding: Option<ExportJobId>,
+) -> bool {
+    queue.jobs.iter().any(|job| {
+        !matches!(excluding, Some(id) if id == job.id)
+            && matches!(job.state, JobState::Queued | JobState::Running { .. })
+            && output_path_eq(&job.settings.output_path, Path::new(output_path))
+    })
+}
+
+/// Checked enqueue (T919): append `job` to `queue` and return its id
+/// only when no queued or running job already uses
+/// `job.settings.output_path` (exact lossy string equality against
+/// `settings.output_path`, see [`output_path_in_use`]). On collision
+/// nothing is pushed (the queue, including its id counter, is
+/// unchanged) and the error is exactly
+/// `output path already queued/running: {path}` with `{path}` the
+/// rejected job's `settings.output_path` display form. Terminal jobs
+/// do not block, so the same path may be enqueued again once the
+/// earlier job is `Done` / `Failed` / `Cancelled`.
+///
+/// Id handling mirrors the push the caller built: `job.id` is kept as
+/// supplied (the common case is a caller-allocated unique id, or
+/// `ExportJobId(0)` for "let the queue decide"), except that
+/// `ExportJobId(0)` -- never issued by the allocator, which starts at
+/// 1 -- or an id already present in the queue is replaced with a
+/// freshly [`ExportQueue::enqueue`]-allocated id, so ids in the queue
+/// stay unique. Always use the returned id, not necessarily `job.id`.
+/// The job is pushed as supplied otherwise (its settings, label and
+/// state verbatim; freshly built jobs are [`JobState::Queued`]).
+///
+/// Call this instead of [`ExportQueue::enqueue`] wherever a new export
+/// is added to a live queue (integrators: switch your enqueue sites to
+/// this checked form and surface the `Err` to the user): two jobs
+/// accepted here can never be queued/running for the same output at
+/// once, so concurrent ffmpeg `-y` encodes cannot truncate each
+/// other's file. [`ExportQueue::enqueue`] remains, unchanged and
+/// unchecked, for existing callers (the export dialog, T846) that have
+/// not switched yet. For a shared `Arc<Mutex<ExportQueue>>`, hold the
+/// queue lock across this call so check-and-push stays atomic.
+pub fn enqueue_checked(
+    queue: &mut ExportQueue,
+    mut job: ExportJob,
+) -> Result<ExportJobId, String> {
+    let output_path = job.settings.output_path.to_string_lossy().into_owned();
+    if output_path_in_use(queue, &output_path, None) {
+        return Err(format!(
+            "output path already queued/running: {}",
+            job.settings.output_path.display()
+        ));
+    }
+    if job.id.0 == 0 || queue.get(job.id).is_some() {
+        job.id = queue.allocate_id();
+    }
+    let id = job.id;
+    queue.jobs.push(job);
+    Ok(id)
+}
+
 /// Clamp a progress fraction to `0.0..=1.0`; non-finite becomes `0.0`.
 fn clamp_progress01(progress01: f32) -> f32 {
     if progress01.is_finite() {
@@ -460,7 +636,7 @@ pub const EXPORT_QUEUE_SNAPSHOT_VERSION: u32 = 1;
 /// Persisted shadow of [`ExportSettings`]: every field copied verbatim,
 /// except `output_path` (a lossy UTF-8 string, the same convention as
 /// [`editor_core_ctx_for_settings`]) and `format` (the
-/// [`ExportFormat::as_str`] name, currently only `"mp4"`).
+/// [`ExportFormat::as_str`] name: `"mp4"` or `"mkv"`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExportSettingsSnapshot {
     /// Lossy UTF-8 form of `ExportSettings::output_path`.
@@ -476,7 +652,7 @@ pub struct ExportSettingsSnapshot {
     /// Audio bitrate in kbit/s (`0` = ffmpeg default; see
     /// [`ExportSettings`]).
     pub audio_bitrate_kbps: u32,
-    /// Container name (currently only `"mp4"`).
+    /// Container name ([`ExportFormat::as_str`]: `"mp4"` or `"mkv"`).
     pub format: String,
 }
 
@@ -496,15 +672,16 @@ impl ExportSettingsSnapshot {
     }
 
     /// The live settings for this snapshot. Errs on an unknown
-    /// `format` name (anything but `"mp4"` today) instead of guessing
-    /// a container.
+    /// `format` name (anything but `"mp4"` / `"mkv"`) instead of
+    /// guessing a container.
     pub fn to_settings(&self) -> Result<ExportSettings, String> {
         let format = match self.format.as_str() {
             "mp4" => ExportFormat::Mp4,
+            "mkv" => ExportFormat::Mkv,
             other => {
                 return Err(format!(
                     "unsupported export format \"{other}\" in persisted export queue \
-                     (only \"mp4\" is supported)"
+                     (supported formats: \"mp4\", \"mkv\")"
                 ));
             }
         };
@@ -756,7 +933,9 @@ pub fn load_queue_from_path(path: impl AsRef<Path>) -> Result<ExportQueue, Strin
 /// racing the new thread. Claims are single-flight: while a job is
 /// `Running` (including one claimed by an earlier call whose thread is
 /// still executing), a further call returns `None` without claiming or
-/// changing any state -- see `claim_next_queued`. The spawned thread then calls
+/// changing any state -- see `claim_next_single_flight` (which layers
+/// the refusal over the output-collision-aware `claim_next_queued`
+/// picker). The spawned thread then calls
 /// `runner(settings)` (with the lock released) and writes the result back
 /// under the lock: `Ok(path)` -> [`JobState::Done`], `Err(error)` ->
 /// [`JobState::Failed`], discarded entirely if the job was cancelled (or
@@ -783,7 +962,7 @@ where
 {
     let claimed = {
         let mut queue = lock_queue(&queue);
-        queue.claim_next_queued()
+        queue.claim_next_single_flight()
     };
     let (id, settings) = claimed?;
 
@@ -840,6 +1019,21 @@ const EXPORT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// (`crate::export::build_ffmpeg_args`) remains the validated path for
 /// the dialog's own pipe runner.
 ///
+/// Container (T1059): `settings.format` in the ctx is now
+/// `settings.format.as_str()` (`"mp4"` -- byte-identical to the former
+/// hardcoded value for MP4 settings -- or `"mkv"` for
+/// [`ExportFormat::Mkv`]) instead of ignoring `settings.format`.
+/// Downstream verdict (editor-core `export_args.rs`, read-only here):
+/// `build_args` currently REJECTS every non-`"mp4"` whole-file container
+/// (`unsupported container 'mkv' yet`, before any argv is built), so a
+/// queued MKV job fails pre-spawn via [`build_editor_core_ffmpeg_args`]
+/// -- it does NOT silently fall through to ffmpeg's `.mkv`-extension
+/// muxer inference, and that builder's whole-file tail also emits the
+/// MP4-only `-movflags +faststart` unconditionally. Queued MKV needs
+/// editor-core to accept `"mkv"` (and skip `faststart` / emit the
+/// matroska muxer) before it can encode; until then the honest outcome
+/// is the named editor-core error, pinned by a test below.
+///
 /// This is the no-effects form: it delegates to
 /// [`editor_core_ctx_for_settings_with_effects`] with an empty slice, so
 /// its ctx carries no `videoFilter` key (exactly as before T846).
@@ -868,7 +1062,7 @@ pub fn editor_core_ctx_for_settings_with_effects(
     let mut ctx = serde_json::json!({
         "settings": {
             "codec": "h264",
-            "format": "mp4",
+            "format": settings.format.as_str(),
             "hdr": "none",
             "colorDepth": 8,
             "quality": 80,
@@ -1376,7 +1570,7 @@ where
 {
     let claimed = {
         let mut queue = lock_queue(&queue);
-        queue.claim_next_queued()
+        queue.claim_next_single_flight()
     };
     let (id, settings) = claimed?;
 
@@ -1826,6 +2020,263 @@ mod tests {
     }
 
     #[test]
+    fn output_path_in_use_matches_only_queued_and_running_jobs() {
+        let mut queue = ExportQueue::new();
+        queue.enqueue(settings("render/queued.mp4"), "queued");
+        queue.enqueue(settings("render/running.mp4"), "running");
+        queue.enqueue(settings("render/done.mp4"), "done");
+        queue.enqueue(settings("render/failed.mp4"), "failed");
+        queue.enqueue(settings("render/cancelled.mp4"), "cancelled");
+        queue.jobs[1].state = JobState::Running { progress01: 0.5 };
+        queue.jobs[2].state = JobState::Done {
+            path: PathBuf::from("render/done.mp4"),
+        };
+        queue.jobs[3].state = JobState::Failed {
+            error: "boom".to_string(),
+        };
+        queue.jobs[4].state = JobState::Cancelled;
+
+        assert!(output_path_in_use(&queue, "render/queued.mp4", None));
+        assert!(output_path_in_use(&queue, "render/running.mp4", None));
+        // Terminal jobs never block a path (T919).
+        assert!(!output_path_in_use(&queue, "render/done.mp4", None), "Done does not block");
+        assert!(!output_path_in_use(&queue, "render/failed.mp4", None), "Failed does not block");
+        assert!(
+            !output_path_in_use(&queue, "render/cancelled.mp4", None),
+            "Cancelled does not block"
+        );
+        assert!(!output_path_in_use(&queue, "render/missing.mp4", None));
+        // Exact string equality: a different spelling is a different path.
+        assert!(!output_path_in_use(&queue, "render/QUEUED.mp4", None));
+
+        // Method form agrees with the free function.
+        assert!(queue.output_path_in_use("render/running.mp4", None));
+        assert!(!queue.output_path_in_use("render/done.mp4", None));
+    }
+
+    #[test]
+    fn output_path_in_use_excluding_ignores_only_that_job() {
+        let mut queue = ExportQueue::new();
+        let only = queue.enqueue(settings("render/shared.mp4"), "only");
+        assert!(output_path_in_use(&queue, "render/shared.mp4", None));
+        assert!(
+            !output_path_in_use(&queue, "render/shared.mp4", Some(only)),
+            "excluding self finds nothing"
+        );
+        assert!(
+            output_path_in_use(&queue, "render/shared.mp4", Some(ExportJobId(999))),
+            "an unknown excluding id excludes nothing"
+        );
+
+        // With a second job on the same path, excluding either one
+        // still matches the other, whichever state it is in.
+        let other = queue.enqueue(settings("render/shared.mp4"), "other");
+        queue.jobs[0].state = JobState::Running { progress01: 0.25 };
+        assert!(
+            output_path_in_use(&queue, "render/shared.mp4", Some(only)),
+            "the queued other job still matches"
+        );
+        assert!(
+            output_path_in_use(&queue, "render/shared.mp4", Some(other)),
+            "the running other job still matches"
+        );
+    }
+
+    #[test]
+    fn enqueue_checked_rejects_paths_already_queued_or_running() {
+        let mut queue = ExportQueue::new();
+        let first = enqueue_checked(
+            &mut queue,
+            ExportJob::new(ExportJobId(1), settings("render/final.mp4"), "Final"),
+        )
+        .expect("first use of the path is accepted");
+        assert_eq!(first, ExportJobId(1));
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue.get(first).expect("first job").state, JobState::Queued);
+
+        let err = enqueue_checked(
+            &mut queue,
+            ExportJob::new(ExportJobId(2), settings("render/final.mp4"), "Dupe"),
+        )
+        .expect_err("a queued path must be rejected");
+        assert_eq!(err, "output path already queued/running: render/final.mp4");
+        assert_eq!(queue.len(), 1, "rejection pushes nothing");
+
+        // A different path is accepted (method form).
+        let teaser = queue
+            .enqueue_checked(ExportJob::new(
+                ExportJobId(2),
+                settings("render/teaser.mp4"),
+                "Teaser",
+            ))
+            .expect("a different path is accepted");
+        assert_eq!(teaser, ExportJobId(2));
+        assert_eq!(queue.len(), 2);
+
+        // A running job blocks its path the same way.
+        queue.jobs[1].state = JobState::Running { progress01: 0.5 };
+        let err = enqueue_checked(
+            &mut queue,
+            ExportJob::new(ExportJobId(3), settings("render/teaser.mp4"), "Dupe running"),
+        )
+        .expect_err("a running path must be rejected");
+        assert_eq!(err, "output path already queued/running: render/teaser.mp4");
+        assert_eq!(queue.len(), 2, "rejection pushes nothing");
+        assert_eq!(
+            queue.get(first).unwrap().state,
+            JobState::Queued,
+            "rejection changes no existing job"
+        );
+    }
+
+    #[test]
+    fn enqueue_checked_allows_a_path_once_its_job_is_terminal() {
+        // Done: the finished render's path is reusable (T919).
+        let mut queue = ExportQueue::new();
+        enqueue_checked(
+            &mut queue,
+            ExportJob::new(ExportJobId(1), settings("render/final.mp4"), "Final"),
+        )
+        .expect("first use accepted");
+        queue.jobs[0].state = JobState::Done {
+            path: PathBuf::from("render/final.mp4"),
+        };
+        let rerun = enqueue_checked(
+            &mut queue,
+            ExportJob::new(ExportJobId(2), settings("render/final.mp4"), "Re-render"),
+        )
+        .expect("Done does not block its path");
+        assert_eq!(rerun, ExportJobId(2));
+        assert_eq!(queue.get(rerun).unwrap().state, JobState::Queued);
+
+        // Failed does not block either.
+        let mut queue = ExportQueue::new();
+        enqueue_checked(
+            &mut queue,
+            ExportJob::new(ExportJobId(1), settings("render/final.mp4"), "Final"),
+        )
+        .expect("first use accepted");
+        queue.jobs[0].state = JobState::Failed {
+            error: "boom".to_string(),
+        };
+        let retry = enqueue_checked(
+            &mut queue,
+            ExportJob::new(ExportJobId(2), settings("render/final.mp4"), "Retry"),
+        )
+        .expect("Failed does not block its path");
+        assert_eq!(queue.get(retry).unwrap().state, JobState::Queued);
+
+        // Cancelled does not block either.
+        let mut queue = ExportQueue::new();
+        enqueue_checked(
+            &mut queue,
+            ExportJob::new(ExportJobId(1), settings("render/final.mp4"), "Final"),
+        )
+        .expect("first use accepted");
+        queue.jobs[0].state = JobState::Cancelled;
+        let retry = enqueue_checked(
+            &mut queue,
+            ExportJob::new(ExportJobId(2), settings("render/final.mp4"), "Retry"),
+        )
+        .expect("Cancelled does not block its path");
+        assert_eq!(queue.get(retry).unwrap().state, JobState::Queued);
+    }
+
+    #[test]
+    fn enqueue_checked_reallocates_zero_or_duplicate_job_ids() {
+        let mut queue = ExportQueue::new();
+        let first = enqueue_checked(
+            &mut queue,
+            ExportJob::new(ExportJobId(0), settings("a.mp4"), "a"),
+        )
+        .expect("zero placeholder id accepted");
+        assert_eq!(first, ExportJobId(1), "ExportJobId(0) is replaced by an allocated id");
+
+        let second = enqueue_checked(
+            &mut queue,
+            ExportJob::new(ExportJobId(0), settings("b.mp4"), "b"),
+        )
+        .expect("second zero placeholder accepted");
+        assert_eq!(second, ExportJobId(2));
+
+        let third = enqueue_checked(
+            &mut queue,
+            ExportJob::new(ExportJobId(1), settings("c.mp4"), "c"),
+        )
+        .expect("duplicate id accepted with a fresh id");
+        assert_eq!(third, ExportJobId(3), "an id already present is reallocated");
+        assert_eq!(queue.len(), 3);
+
+        // An explicit unused id is kept verbatim.
+        let kept = enqueue_checked(
+            &mut queue,
+            ExportJob::new(ExportJobId(42), settings("d.mp4"), "d"),
+        )
+        .expect("explicit unused id accepted");
+        assert_eq!(kept, ExportJobId(42));
+        assert!(queue.get(kept).is_some());
+    }
+
+    #[test]
+    fn claim_skips_queued_job_colliding_with_running_and_picks_next() {
+        // Claim-side second defense (T919): while render/shared.mp4 is
+        // running, the queued job for the same output is skipped (left
+        // Queued) and the next queued job is claimed instead. The
+        // picker is exercised directly here; the public runners layer
+        // queue-wide single-flight (T973) over it, which the
+        // run_next_* tests above cover.
+        let mut queue = ExportQueue::new();
+        let running = queue.enqueue(settings("render/shared.mp4"), "Running");
+        let colliding = queue.enqueue(settings("render/shared.mp4"), "Colliding");
+        let next = queue.enqueue(settings("render/other.mp4"), "Next");
+        queue.jobs[0].state = JobState::Running { progress01: 0.5 };
+
+        let (claimed_id, claimed_settings) =
+            queue.claim_next_queued().expect("next non-colliding job claimed");
+        assert_eq!(claimed_id, next);
+        assert_eq!(claimed_settings.output_path, PathBuf::from("render/other.mp4"));
+        assert_eq!(
+            queue.get(running).unwrap().state,
+            JobState::Running { progress01: 0.5 },
+            "running job untouched"
+        );
+        assert_eq!(
+            queue.get(colliding).unwrap().state,
+            JobState::Queued,
+            "colliding job left queued, in place"
+        );
+        assert_eq!(
+            queue.get(next).unwrap().state,
+            JobState::Running { progress01: 0.0 },
+            "picked job is now running"
+        );
+
+        // With only the colliding job left queued, nothing is claimable.
+        assert!(
+            queue.claim_next_queued().is_none(),
+            "sole queued job still collides with the running shared output"
+        );
+        assert_eq!(queue.get(colliding).unwrap().state, JobState::Queued);
+
+        // Once the running jobs finish, the skipped job is claimable
+        // again (fairness: bypassed, never dropped or reordered).
+        queue.jobs[0].state = JobState::Done {
+            path: PathBuf::from("render/shared.mp4"),
+        };
+        queue.jobs[2].state = JobState::Done {
+            path: PathBuf::from("render/other.mp4"),
+        };
+        let (claimed_id, _) = queue
+            .claim_next_queued()
+            .expect("skipped job claimable once the running jobs finished");
+        assert_eq!(claimed_id, colliding);
+        assert_eq!(
+            queue.get(colliding).unwrap().state,
+            JobState::Running { progress01: 0.0 }
+        );
+    }
+
+    #[test]
     fn default_runner_fails_claimed_job_with_no_frame_provider() {
         // The default runner runs the real ExportRunner validation/argv
         // path with no provider: it must fail pre-spawn (no ffmpeg is
@@ -1989,6 +2440,70 @@ mod tests {
             );
             assert_eq!(ctx, baseline, "empty/inert effects: {effects:?}");
         }
+    }
+
+    #[test]
+    fn editor_core_ctx_format_mirrors_settings_format() {
+        // T1059: the ctx `format` is `settings.format.as_str()`, not a
+        // hardcoded "mp4". MP4 settings keep the pre-T1059 ctx exactly
+        // (byte-identical Value); MKV settings carry "mkv" instead.
+        let mp4 = settings("render/final.mp4");
+        let ctx = editor_core_ctx_for_settings(&mp4, None, 48);
+        assert_eq!(
+            ctx,
+            serde_json::json!({
+                "settings": {
+                    "codec": "h264",
+                    "format": "mp4",
+                    "hdr": "none",
+                    "colorDepth": 8,
+                    "quality": 80,
+                    "encodeMode": "balanced",
+                    "audioSettings": { "format": "aac", "bitrate": 192 },
+                },
+                "outputPath": "render/final.mp4",
+                "width": 1920,
+                "height": 1080,
+                "frameRate": 30.0,
+                "totalFrames": 48,
+                "audioWavPath": null,
+            }),
+            "default MP4 ctx must stay byte-identical to the pre-T1059 hardcoded ctx"
+        );
+
+        let mut mkv = settings("render/final.mkv");
+        mkv.format = ExportFormat::Mkv;
+        let ctx = editor_core_ctx_for_settings(&mkv, None, 48);
+        assert_eq!(ctx["settings"]["format"], serde_json::json!("mkv"));
+        assert_eq!(ctx["outputPath"], serde_json::json!("render/final.mkv"));
+        // Everything except format/outputPath is the MP4 ctx unchanged.
+        let mut expected = editor_core_ctx_for_settings(&mp4, None, 48);
+        expected["settings"]["format"] = serde_json::json!("mkv");
+        expected["outputPath"] = serde_json::json!("render/final.mkv");
+        assert_eq!(ctx, expected);
+        // The effects-aware variant (empty effects) mirrors it identically.
+        assert_eq!(editor_core_ctx_for_settings_with_effects(&mkv, None, 48, &[]), ctx);
+    }
+
+    #[test]
+    fn editor_core_args_reject_mkv_until_editor_core_accepts_it() {
+        // T1059 verdict, pinned: editor-core `export_args::build_args`
+        // (read-only for this task) rejects every non-"mp4" whole-file
+        // container before building argv, so a queued MKV job fails
+        // pre-spawn with this named error -- it does not reach ffmpeg
+        // for `.mkv`-extension muxer inference. When editor-core learns
+        // "mkv", this test is the one to flip.
+        let mut mkv = settings("render/final.mkv");
+        mkv.format = ExportFormat::Mkv;
+        let err = build_editor_core_ffmpeg_args(&mkv, None, 48)
+            .expect_err("editor-core must reject mkv today");
+        assert!(err.contains("unsupported container 'mkv'"), "{err}");
+        assert!(
+            err.contains("editor-core export_args rejected export settings"),
+            "{err}"
+        );
+        // MP4 settings are unaffected and still build.
+        assert!(build_editor_core_ffmpeg_args(&settings("render/final.mp4"), None, 48).is_ok());
     }
 
     #[test]
@@ -2284,6 +2799,34 @@ mod tests {
         let restored = queue_from_json(&json).expect("snapshot loads");
         assert_eq!(restored.get(running).unwrap().state, JobState::Queued);
         assert_eq!(restored.next_queued().map(|job| job.id), Some(running));
+    }
+
+    #[test]
+    fn queue_persistence_mkv_settings_survive_snapshot_roundtrip() {
+        // T1059: MKV settings survive the persistence DTO both ways --
+        // `from_settings` writes `as_str()` ("mkv", already the case)
+        // and `to_settings` now accepts it instead of Err-ing unknown.
+        let mut mkv = settings("render/final.mkv");
+        mkv.format = ExportFormat::Mkv;
+
+        let snapshot = ExportSettingsSnapshot::from_settings(&mkv);
+        assert_eq!(snapshot.format, "mkv");
+        assert_eq!(snapshot.to_settings().expect("mkv snapshot converts back"), mkv);
+
+        // Full queue JSON round-trip preserves the MKV container.
+        let mut queue = ExportQueue::new();
+        let id = queue.enqueue(mkv.clone(), "MKV render");
+        let json = queue_to_json(&queue);
+        assert!(json.contains("\"format\": \"mkv\""), "{json}");
+        let restored = queue_from_json(&json).expect("mkv snapshot loads");
+        assert_eq!(restored.get(id).unwrap().settings, mkv);
+        assert_eq!(restored.get(id).unwrap().settings.format, ExportFormat::Mkv);
+
+        // MP4 settings are unchanged (the pre-T1059 snapshot shape).
+        let mp4 = settings("render/final.mp4");
+        let snapshot = ExportSettingsSnapshot::from_settings(&mp4);
+        assert_eq!(snapshot.format, "mp4");
+        assert_eq!(snapshot.to_settings().expect("mp4 snapshot converts back"), mp4);
     }
 
     #[test]

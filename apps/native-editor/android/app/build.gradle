@@ -1,0 +1,134 @@
+apply plugin: 'com.android.application'
+apply plugin: 'org.jetbrains.kotlin.android'
+
+// --- OpenEditor: version from -POPENREEL_VERSION_CODE/-POPENREEL_VERSION_NAME (CI), sane local defaults ---
+// Mirrors apps/mobile/android/app/build.gradle:3-7; '2.0.2' is the current
+// apps/native-editor/Cargo.toml [package] version.
+def openReelVersionCodeRaw = project.findProperty('OPENREEL_VERSION_CODE')?.toString()?.trim()
+def openReelVersionCode = openReelVersionCodeRaw ? (openReelVersionCodeRaw as int) : 1
+def openReelVersionNameRaw = project.findProperty('OPENREEL_VERSION_NAME')?.toString()?.trim()
+def openReelVersionName = openReelVersionNameRaw ? openReelVersionNameRaw : '2.0.2'
+
+// --- OpenEditor: optional release signing from android/keystore.properties (guarded; debug builds work keyless) ---
+// Mirrors apps/mobile/android/app/build.gradle:9-26,44-63 (the signing
+// contract a native AAB must satisfy to update the installed Capacitor app;
+// T736 spike section 2). CI writes an absolute storeFile; resolve a local
+// relative one against android/ (rootProject), NOT app/.
+def keystorePropertiesFile = rootProject.file('keystore.properties')
+def keystoreProperties = new Properties()
+if (keystorePropertiesFile.exists()) {
+    keystorePropertiesFile.withInputStream { stream -> keystoreProperties.load(stream) }
+}
+def requiredSigningKeys = ['storeFile', 'storePassword', 'keyAlias', 'keyPassword']
+def hasReleaseSigning = keystorePropertiesFile.exists() && requiredSigningKeys.every { key ->
+    def value = keystoreProperties.getProperty(key)
+    value != null && !value.trim().isEmpty()
+}
+def releaseStoreFile = null
+if (hasReleaseSigning) {
+    def storeFileValue = keystoreProperties.getProperty('storeFile').trim()
+    def candidate = new File(storeFileValue)
+    releaseStoreFile = candidate.isAbsolute() ? candidate : rootProject.file(storeFileValue)
+}
+
+android {
+    namespace = "video.openeditor.android"
+    compileSdk = rootProject.ext.compileSdkVersion
+
+    // TODO(P0, T924): pin ndkVersion DELIBERATELY before the first build.
+    // There is deliberately NO active pin here yet: no NDK version is proven
+    // for wgpu 22 / android-activity 0.6.1 + 16 KB page-size alignment at
+    // targetSdk 36 (T736 sections 1.4/4.2, T924 sections 2/5). The chosen pin
+    // must agree in three places: the local/CI sdkmanager package list
+    // ("ndk;<PINNED_NDK_VERSION>"), ANDROID_NDK_HOME, and this line:
+    // ndkVersion = "<PINNED_NDK_VERSION>"
+
+    defaultConfig {
+        applicationId "video.openeditor.android"
+        minSdkVersion rootProject.ext.minSdkVersion
+        targetSdkVersion rootProject.ext.targetSdkVersion
+        versionCode openReelVersionCode
+        versionName openReelVersionName
+        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+
+        ndk {
+            // arm64-v8a (physical devices) + x86_64 (API 36 emulator) only.
+            // 32-bit armeabi-v7a is dropped (T736 section 4.2 / P0.5).
+            abiFilters 'arm64-v8a', 'x86_64'
+        }
+        // cargo-ndk output (libmain.so per ABI) is expected under
+        // app/src/main/jniLibs/<abi>/ — AGP's default jniLibs location,
+        // so no sourceSets override is declared in this skeleton.
+    }
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            release {
+                storeType = "PKCS12"
+                storeFile releaseStoreFile
+                storePassword keystoreProperties.getProperty('storePassword')
+                keyAlias keystoreProperties.getProperty('keyAlias')
+                keyPassword keystoreProperties.getProperty('keyPassword')
+            }
+        }
+    }
+
+    compileOptions {
+        // Carried verbatim from apps/mobile/android/app/capacitor.build.gradle:4-7
+        // (T937 section 1: the only part worth keeping verbatim).
+        sourceCompatibility JavaVersion.VERSION_21
+        targetCompatibility JavaVersion.VERSION_21
+    }
+    kotlinOptions {
+        // TODO(P0): confirm this aligns with compileOptions / JDK 21.
+        jvmTarget = '21'
+    }
+
+    buildTypes {
+        release {
+            if (hasReleaseSigning) {
+                signingConfig signingConfigs.release
+            }
+            minifyEnabled false
+            proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+        }
+    }
+}
+
+dependencies {
+    // Kotlin stdlib only. NativeActivity is built into Android, so the P0
+    // zero-Java path needs NO androidx.appcompat / androidx.games dependency.
+    // TODO(P1): if the GameActivity decision lands (see AndroidManifest.xml),
+    // add the AndroidX Games (`androidx.games`) + AppCompat dependencies here
+    // and enable the eframe `android-game-activity` feature (Cargo side).
+    // TODO(P1, T937 B6): FileProvider share-out would use androidx.core here.
+    implementation "org.jetbrains.kotlin:kotlin-stdlib:${rootProject.ext.kotlinVersion}"
+    testImplementation "junit:junit:${rootProject.ext.junitVersion}"
+    androidTestImplementation "androidx.test.ext:junit:${rootProject.ext.androidxJunitVersion}"
+    androidTestImplementation "androidx.test.espresso:espresso-core:${rootProject.ext.androidxEspressoCoreVersion}"
+}
+
+// ---------------------------------------------------------------------------
+// cargo-ndk invocation hook — COMMENTED STUB (T1063 skeleton: not wired,
+// not run). Uncomment only after ALL of the following hold (see README.md):
+//   * a Rust toolchain is installed (decision pending; T924 section 5.A/E),
+//     with targets aarch64-linux-android + x86_64-linux-android added;
+//   * cargo-ndk is installed (`cargo install cargo-ndk --locked`);
+//   * ANDROID_HOME / ANDROID_NDK_HOME point at the pinned SDK/NDK;
+//   * the report-only Cargo changes in README.md have actually landed
+//     (the crate must be a `main` cdylib with an android_main entrypoint,
+//     or there is no libmain.so for cargo-ndk to stage).
+// Expected shape (T736 section 5.2.4: cargo-ndk + Gradle for anything
+// shippable; command sketch only — argument order/flags to confirm at P0):
+//
+// tasks.register('buildCargoNdk', Exec) {
+//     workingDir = rootProject.projectDir
+//     // -o stages libmain.so into app/src/main/jniLibs/<abi>/, which is
+//     // where AGP packages it (see the abiFilters note above).
+//     commandLine 'cargo', 'ndk', '-t', 'arm64-v8a', '-t', 'x86_64',
+//         '-o', 'app/src/main/jniLibs',
+//         'build', '--release',
+//         '--manifest-path', '../Cargo.toml', '-p', 'openreel-native-editor'
+// }
+// tasks.named('preBuild').configure { dependsOn 'buildCargoNdk' }
+// ---------------------------------------------------------------------------

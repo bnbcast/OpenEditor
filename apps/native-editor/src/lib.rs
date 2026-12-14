@@ -9,6 +9,7 @@
 
 pub mod about;
 pub mod ai_chat;
+pub mod ai_http;
 pub mod ai_settings;
 pub mod app;
 pub mod audio_out;

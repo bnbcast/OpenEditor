@@ -774,6 +774,84 @@ pub fn remove_shape_clip(
 }
 
 // ---------------------------------------------------------------------------
+// Z-order ops
+// ---------------------------------------------------------------------------
+//
+// Front is the END of the vec: `render_shape_overlay` paints
+// `visible_shape_clips(clips, ..)` sequentially, and that filter uses
+// `iter()` order, so later clips paint over earlier ones. "Up" is
+// therefore toward a higher index, "down" toward a lower one.
+//
+// Return convention for all four ops: `true` when `index` is in range
+// — including the no-op cases where the clip is already at its
+// destination (last for bring-to-front / move-up, first for
+// send-to-back / move-down, so every valid op on a single-clip vec is
+// a `true` no-op) — and `false` only when `index` is out of range,
+// in which case the vec is left untouched.
+
+/// Move `clips[index]` to the front (the end of the vec, painted last
+/// by [`render_shape_overlay`]) by removing and pushing it. `true`
+/// when `index` is in range — a no-op (unchanged vec) when the clip
+/// is already front-most; `false`, untouched, when out of range.
+pub fn bring_to_front(clips: &mut Vec<ShapeOverlayClip>, index: usize) -> bool {
+    if index >= clips.len() {
+        return false;
+    }
+    if index == clips.len() - 1 {
+        return true;
+    }
+    let clip = clips.remove(index);
+    clips.push(clip);
+    true
+}
+
+/// Move `clips[index]` to the back (index 0, painted first) by
+/// removing and re-inserting it. `true` when `index` is in range — a
+/// no-op (unchanged vec) when the clip is already back-most; `false`,
+/// untouched, when out of range.
+pub fn send_to_back(clips: &mut Vec<ShapeOverlayClip>, index: usize) -> bool {
+    if index >= clips.len() {
+        return false;
+    }
+    if index == 0 {
+        return true;
+    }
+    let clip = clips.remove(index);
+    clips.insert(0, clip);
+    true
+}
+
+/// Move `clips[index]` one step toward the front by swapping it with
+/// `index + 1`. `true` when `index` is in range — a no-op (unchanged
+/// vec) when the clip is already front-most (last); `false`,
+/// untouched, when out of range.
+pub fn move_shape_up(clips: &mut Vec<ShapeOverlayClip>, index: usize) -> bool {
+    if index >= clips.len() {
+        return false;
+    }
+    if index == clips.len() - 1 {
+        return true;
+    }
+    clips.swap(index, index + 1);
+    true
+}
+
+/// Move `clips[index]` one step toward the back by swapping it with
+/// `index - 1`. `true` when `index` is in range — a no-op (unchanged
+/// vec) when the clip is already back-most (first); `false`,
+/// untouched, when out of range.
+pub fn move_shape_down(clips: &mut Vec<ShapeOverlayClip>, index: usize) -> bool {
+    if index >= clips.len() {
+        return false;
+    }
+    if index == 0 {
+        return true;
+    }
+    clips.swap(index, index - 1);
+    true
+}
+
+// ---------------------------------------------------------------------------
 // Persistence bridge: ShapeOverlayClip <-> model::ShapeClip
 // ---------------------------------------------------------------------------
 
@@ -2295,6 +2373,133 @@ mod tests {
         assert_eq!(clips.len(), 2);
         let mut empty: Vec<ShapeOverlayClip> = Vec::new();
         assert_eq!(remove_shape_clip(&mut empty, 0), None);
+    }
+
+    // --- z-order ops -----------------------------------------------------------
+
+    fn shape_ids(clips: &[ShapeOverlayClip]) -> Vec<String> {
+        clips.iter().map(|clip| clip.id.clone()).collect()
+    }
+
+    fn abcd_clips() -> Vec<ShapeOverlayClip> {
+        vec![
+            clip_with_id("a"),
+            clip_with_id("b"),
+            clip_with_id("c"),
+            clip_with_id("d"),
+        ]
+    }
+
+    #[test]
+    fn bring_to_front_moves_clip_to_end_and_noops_when_already_front() {
+        let mut clips = abcd_clips();
+        assert!(bring_to_front(&mut clips, 0));
+        assert_eq!(shape_ids(&clips), ["b", "c", "d", "a"]);
+
+        let mut clips = abcd_clips();
+        assert!(bring_to_front(&mut clips, 2));
+        assert_eq!(shape_ids(&clips), ["a", "b", "d", "c"]);
+
+        // Already front (last): true, unchanged.
+        let mut clips = abcd_clips();
+        assert!(bring_to_front(&mut clips, 3));
+        assert_eq!(shape_ids(&clips), ["a", "b", "c", "d"]);
+    }
+
+    #[test]
+    fn send_to_back_moves_clip_to_front_of_vec_and_noops_when_already_back() {
+        let mut clips = abcd_clips();
+        assert!(send_to_back(&mut clips, 2));
+        assert_eq!(shape_ids(&clips), ["c", "a", "b", "d"]);
+
+        let mut clips = abcd_clips();
+        assert!(send_to_back(&mut clips, 3));
+        assert_eq!(shape_ids(&clips), ["d", "a", "b", "c"]);
+
+        // Already back (first): true, unchanged.
+        let mut clips = abcd_clips();
+        assert!(send_to_back(&mut clips, 0));
+        assert_eq!(shape_ids(&clips), ["a", "b", "c", "d"]);
+    }
+
+    #[test]
+    fn move_shape_up_swaps_toward_end_and_noops_at_front() {
+        let mut clips = abcd_clips();
+        assert!(move_shape_up(&mut clips, 1));
+        assert_eq!(shape_ids(&clips), ["a", "c", "b", "d"]);
+
+        let mut clips = abcd_clips();
+        assert!(move_shape_up(&mut clips, 0));
+        assert_eq!(shape_ids(&clips), ["b", "a", "c", "d"]);
+
+        // Already front (last): true no-op, unchanged.
+        let mut clips = abcd_clips();
+        assert!(move_shape_up(&mut clips, 3));
+        assert_eq!(shape_ids(&clips), ["a", "b", "c", "d"]);
+    }
+
+    #[test]
+    fn move_shape_down_swaps_toward_start_and_noops_at_back() {
+        let mut clips = abcd_clips();
+        assert!(move_shape_down(&mut clips, 2));
+        assert_eq!(shape_ids(&clips), ["a", "c", "b", "d"]);
+
+        let mut clips = abcd_clips();
+        assert!(move_shape_down(&mut clips, 3));
+        assert_eq!(shape_ids(&clips), ["a", "b", "d", "c"]);
+
+        // Already back (first): true no-op, unchanged.
+        let mut clips = abcd_clips();
+        assert!(move_shape_down(&mut clips, 0));
+        assert_eq!(shape_ids(&clips), ["a", "b", "c", "d"]);
+    }
+
+    #[test]
+    fn z_order_ops_reject_oob_without_mutating() {
+        // `index == len` and huge indices: false, vec untouched, for
+        // every op.
+        for index in [4, usize::MAX] {
+            let mut clips = abcd_clips();
+            let before = clips.clone();
+            assert!(!bring_to_front(&mut clips, index), "bring_to_front {index}");
+            assert_eq!(clips, before);
+            assert!(!send_to_back(&mut clips, index), "send_to_back {index}");
+            assert_eq!(clips, before);
+            assert!(!move_shape_up(&mut clips, index), "move_shape_up {index}");
+            assert_eq!(clips, before);
+            assert!(!move_shape_down(&mut clips, index), "move_shape_down {index}");
+            assert_eq!(clips, before);
+        }
+    }
+
+    #[test]
+    fn z_order_ops_on_empty_are_all_oob() {
+        for index in [0, usize::MAX] {
+            let mut clips: Vec<ShapeOverlayClip> = Vec::new();
+            assert!(!bring_to_front(&mut clips, index), "bring_to_front {index}");
+            assert!(!send_to_back(&mut clips, index), "send_to_back {index}");
+            assert!(!move_shape_up(&mut clips, index), "move_shape_up {index}");
+            assert!(!move_shape_down(&mut clips, index), "move_shape_down {index}");
+            assert!(clips.is_empty());
+        }
+    }
+
+    #[test]
+    fn z_order_ops_on_single_clip_are_true_noops() {
+        // Index 0 is simultaneously front and back: every op is a
+        // `true` no-op; index 1 is OOB (`false`, untouched).
+        let mut clips = vec![clip_with_id("only")];
+        let before = clips.clone();
+        assert!(bring_to_front(&mut clips, 0));
+        assert!(send_to_back(&mut clips, 0));
+        assert!(move_shape_up(&mut clips, 0));
+        assert!(move_shape_down(&mut clips, 0));
+        assert_eq!(clips, before);
+        assert!(!bring_to_front(&mut clips, 1));
+        assert!(!send_to_back(&mut clips, 1));
+        assert!(!move_shape_up(&mut clips, 1));
+        assert!(!move_shape_down(&mut clips, 1));
+        assert_eq!(clips, before);
     }
 
     // --- project-level helpers (T987) ----------------------------------------

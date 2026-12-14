@@ -1002,6 +1002,27 @@ pub fn delete_keyframe(
     }
 }
 
+/// Whether a key press is the plain Delete/Backspace press that
+/// deletes the selected keyframe in [`render_keyframes_panel`]
+/// (T1072): `egui::Key::Delete` or `egui::Key::Backspace` with **no
+/// modifiers at all**. Any modifier (`Ctrl`/`Alt`/`Shift`/Cmd —
+/// `command` or `mac_cmd`) makes it `false`, as does every other
+/// key, so modified chords and ordinary typing never delete a
+/// keyframe through this path. Pure classifier (the
+/// `shortcuts_help::help_open_key_pressed` shape, but strict about
+/// `Shift` too: there is no ripple-delete variant here to route a
+/// shifted press to). The caller additionally gates on
+/// `!ctx.wants_keyboard_input()` so a press destined for a text
+/// field / value editor is never treated as a delete. Pure.
+pub fn delete_key_pressed(key: egui::Key, modifiers: egui::Modifiers) -> bool {
+    (key == egui::Key::Delete || key == egui::Key::Backspace)
+        && !modifiers.ctrl
+        && !modifiers.alt
+        && !modifiers.shift
+        && !modifiers.command
+        && !modifiers.mac_cmd
+}
+
 /// Set the `value` of the keyframe at `index` to `value`, returning
 /// whether the write happened. Pure list operation used by the panel
 /// per-row `DragValue` editors ([`render_keyframes_panel`]): on
@@ -1793,8 +1814,11 @@ impl KeyframesPanelState {
 /// that clip-local time), the sorted keyframe list for the selected
 /// clip (each row is `"<at>s · <property>"` plus a per-row value
 /// `DragValue`; clicking the label selects the row), and — for the
-/// selected keyframe — a value field plus "Delete keyframe". Row
-/// value edits go through a temp copy + `changed()`
+/// selected keyframe — a value field plus "Delete keyframe" (also
+/// triggered by a plain Delete/Backspace press, see
+/// [`delete_key_pressed`]; gated on `!wants_keyboard_input`, so
+/// editing a value field still edits text).
+/// Row value edits go through a temp copy + `changed()`
 /// ([`set_keyframe_value`], finite-only — this file has no
 /// per-property value-range constants to clamp to).
 ///
@@ -1822,6 +1846,26 @@ pub fn render_keyframes_panel(
         ui.label("No clip selected");
         return None;
     };
+
+    // Panel-level Delete key (T1072): snapshot a plain
+    // Delete/Backspace press ([`delete_key_pressed`]) gated on
+    // `!wants_keyboard_input`, mirroring the timeline's text gate
+    // (`timeline_keys_allowed` in `timeline.rs`: editing keys never
+    // fire while a text field wants keyboard input). A panel has no
+    // single hovered/focused widget response to gate on like the
+    // timeline canvas, so the snapshot is taken here and applied in
+    // the selected-keyframe editor below (combined with the
+    // "Delete keyframe" button into one `delete_selected` call, so
+    // key + click in one frame still delete at most one keyframe);
+    // while a value `DragValue` has keyboard focus the gate blocks
+    // it and Delete/Backspace keep editing the value text.
+    let delete_key_pressed_this_frame = !ui.ctx().wants_keyboard_input()
+        && ui.input(|input| {
+            (input.key_pressed(egui::Key::Delete)
+                && delete_key_pressed(egui::Key::Delete, input.modifiers))
+                || (input.key_pressed(egui::Key::Backspace)
+                    && delete_key_pressed(egui::Key::Backspace, input.modifiers))
+        });
 
     // Chosen property for the next add.
     ui.horizontal(|ui| {
@@ -1931,7 +1975,9 @@ pub fn render_keyframes_panel(
                     set_keyframe_value(&mut state.keyframes, idx, temp_value);
                 }
             });
-            if ui.button("Delete keyframe").clicked() {
+            // Button click or the snapshotted plain Delete/Backspace
+            // press above — one call either way (see the snapshot).
+            if ui.button("Delete keyframe").clicked() || delete_key_pressed_this_frame {
                 state.delete_selected();
             }
         }
@@ -2659,6 +2705,115 @@ mod tests {
         assert_eq!(state.selected, None);
         assert!(state.delete_selected().is_none());
         assert!(!state.update_selected_value(1.0));
+    }
+
+    #[test]
+    fn delete_selected_clamps_selection_and_noops_without_valid_selection() {
+        // Delete the first row: selection stays at index 0, which now
+        // holds the former second row (the row that took its place).
+        let mut state = KeyframesPanelState {
+            keyframes: vec![
+                view(0.0, "opacity", 0.1),
+                view(1.0, "opacity", 0.5),
+                view(2.0, "opacity", 0.9),
+            ],
+            selected: Some(0),
+            ..KeyframesPanelState::default()
+        };
+        assert_eq!(
+            state.delete_selected(),
+            Some(view(0.0, "opacity", 0.1)),
+            "first keyframe removed"
+        );
+        assert_eq!(state.len(), 2);
+        assert_eq!(state.selected, Some(0));
+        let now_first = view(1.0, "opacity", 0.5);
+        assert_eq!(state.selected_keyframe(), Some(&now_first));
+
+        // No selection: no-op, list and selection untouched.
+        let mut state = KeyframesPanelState {
+            keyframes: vec![view(0.0, "opacity", 0.1), view(1.0, "opacity", 0.5)],
+            selected: None,
+            ..KeyframesPanelState::default()
+        };
+        assert_eq!(state.delete_selected(), None);
+        assert_eq!(state.len(), 2, "nothing removed without a selection");
+        assert_eq!(state.selected, None);
+
+        // Stale (out-of-bounds) selection: no-op, list untouched.
+        let mut state = KeyframesPanelState {
+            keyframes: vec![view(0.0, "opacity", 0.1), view(1.0, "opacity", 0.5)],
+            selected: Some(99),
+            ..KeyframesPanelState::default()
+        };
+        assert_eq!(state.delete_selected(), None);
+        assert_eq!(state.len(), 2, "stale selection removes nothing");
+
+        // Empty list: no-op.
+        let mut state = KeyframesPanelState {
+            keyframes: Vec::new(),
+            selected: Some(0),
+            ..KeyframesPanelState::default()
+        };
+        assert_eq!(state.delete_selected(), None);
+        assert_eq!(state.len(), 0);
+    }
+
+    #[test]
+    fn delete_key_pressed_plain_delete_and_backspace_only() {
+        use egui::{Key, Modifiers};
+
+        // Plain (unmodified) Delete / Backspace: the delete press.
+        assert!(delete_key_pressed(Key::Delete, Modifiers::NONE));
+        assert!(delete_key_pressed(Key::Backspace, Modifiers::NONE));
+
+        // Any modifier disqualifies both keys — modified chords
+        // belong to other handlers / text editing, never delete.
+        let modified = [
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::NONE
+            },
+            Modifiers {
+                alt: true,
+                ..Modifiers::NONE
+            },
+            Modifiers {
+                shift: true,
+                ..Modifiers::NONE
+            },
+            Modifiers {
+                command: true,
+                ..Modifiers::NONE
+            },
+            Modifiers {
+                mac_cmd: true,
+                ..Modifiers::NONE
+            },
+            Modifiers {
+                ctrl: true,
+                shift: true,
+                ..Modifiers::NONE
+            },
+        ];
+        for modifiers in modified {
+            assert!(
+                !delete_key_pressed(Key::Delete, modifiers),
+                "modified Delete must not delete: {modifiers:?}"
+            );
+            assert!(
+                !delete_key_pressed(Key::Backspace, modifiers),
+                "modified Backspace must not delete: {modifiers:?}"
+            );
+        }
+
+        // Every other key is not a delete press, even plain.
+        for key in [Key::Escape, Key::Enter, Key::F1, Key::A] {
+            assert!(
+                !delete_key_pressed(key, Modifiers::NONE),
+                "{key:?} must not delete"
+            );
+        }
     }
 
     #[test]

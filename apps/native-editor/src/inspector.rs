@@ -712,6 +712,55 @@ impl ClipPropsView {
         self.duration_sec = clamp_duration_sec(value);
     }
 
+    /// Set the clip start (seconds) while preserving this clip's end
+    /// time (`start_sec + duration_sec`).
+    ///
+    /// Pair counterpart to the plain-trim
+    /// [`set_start_sec`](Self::set_start_sec): the current end is
+    /// captured from the *sanitized* current fields
+    /// (`clamp_start_sec(start_sec) + clamp_duration_sec(duration_sec)`,
+    /// so dirty/non-finite direct writes are repaired rather than
+    /// poisoning the result), the new start is sanitized via
+    /// [`clamp_start_sec`] (negative/non-finite -> `0.0`), and
+    /// `duration_sec` is recomputed as `end - new_start`, then run
+    /// through [`clamp_duration_sec`].
+    ///
+    /// At/past the end the new start cannot stand (it would leave a
+    /// zero/negative duration), so it is pulled back to
+    /// `(end - MIN_CLIP_DURATION_SEC).max(0.0)` and the duration
+    /// becomes the floor. Symmetrically, a new start within the floor
+    /// of the end yields a raw duration below
+    /// [`MIN_CLIP_DURATION_SEC`], which the final
+    /// [`clamp_duration_sec`] bumps up to the floor — in that narrow
+    /// case the end moves by less than the floor instead of being
+    /// preserved exactly one-for-one (at/past the end, by contrast,
+    /// the pull-back keeps the end exact). Non-finite `new_start`
+    /// sanitizes to `0.0` via [`clamp_start_sec`], stretching the
+    /// duration to the full end.
+    ///
+    /// Model/UI scope: this only mutates this view's
+    /// [`start_sec`](Self::start_sec)/[`duration_sec`](Self::duration_sec)
+    /// pair — the existing
+    /// [`apply_to_model_clip`](Self::apply_to_model_clip) still writes
+    /// them out unchanged, and reaching the model clip still goes
+    /// through that call. No neighbouring clip moves (plain trim, no
+    /// ripple: see [`TIMING_PLAIN_TRIM_NOTE`]). Function-only for now:
+    /// the Timing UI exposes no "preserve end" toggle yet; a future UI
+    /// integrator can gate the Start row on such a flag and call this
+    /// setter instead of `set_start_sec`. The symmetric
+    /// preserving-start edit needs no new fn:
+    /// [`set_duration_sec`](Self::set_duration_sec) already preserves
+    /// the start by construction (it touches only the duration).
+    pub fn set_start_preserving_end(&mut self, new_start: f64) {
+        let end_sec = clamp_start_sec(self.start_sec) + clamp_duration_sec(self.duration_sec);
+        let mut new_start_sec = clamp_start_sec(new_start);
+        if new_start_sec >= end_sec {
+            new_start_sec = (end_sec - MIN_CLIP_DURATION_SEC).max(DEFAULT_START_SEC);
+        }
+        self.start_sec = new_start_sec;
+        self.duration_sec = clamp_duration_sec(end_sec - new_start_sec);
+    }
+
     /// Toggle the aspect-ratio lock.
     ///
     /// Locking captures [`lock_ratio`](Self::lock_ratio) from the
@@ -2276,6 +2325,129 @@ mod tests {
         assert_eq!(clip.duration_sec, DEFAULT_DURATION_SEC);
         clip.set_duration_sec(9.0);
         assert_eq!(clip.start_sec, 4.0);
+    }
+
+    #[test]
+    fn set_start_preserving_end_keeps_end_time() {
+        let mut clip = ClipPropsView::new(ClipKind::Video, "clip");
+        clip.set_start_sec(2.0);
+        clip.set_duration_sec(4.0); // end 6.0
+
+        clip.set_start_preserving_end(3.5);
+        assert_eq!(clip.start_sec, 3.5);
+        assert_eq!(clip.duration_sec, 2.5);
+        assert_eq!(clip.start_sec + clip.duration_sec, 6.0);
+
+        // Moving the start earlier stretches the duration instead.
+        clip.set_start_preserving_end(1.0);
+        assert_eq!(clip.start_sec, 1.0);
+        assert_eq!(clip.duration_sec, 5.0);
+        assert_eq!(clip.start_sec + clip.duration_sec, 6.0);
+    }
+
+    #[test]
+    fn set_start_preserving_end_clamps_at_zero_and_past_end() {
+        let mut clip = ClipPropsView::new(ClipKind::Video, "clip");
+
+        // Below zero: sanitizes to the origin, duration stretches to
+        // the full end.
+        clip.set_start_sec(2.0);
+        clip.set_duration_sec(4.0); // end 6.0
+        clip.set_start_preserving_end(-5.0);
+        assert_eq!(clip.start_sec, 0.0);
+        assert_eq!(clip.duration_sec, 6.0);
+
+        // Exactly at the end: pulled back to `end - MIN` with the
+        // floor duration, so the end is still preserved.
+        clip.set_start_sec(2.0);
+        clip.set_duration_sec(4.0); // end 6.0
+        clip.set_start_preserving_end(6.0);
+        assert_eq!(clip.start_sec, 6.0 - MIN_CLIP_DURATION_SEC);
+        assert_eq!(clip.duration_sec, MIN_CLIP_DURATION_SEC);
+        assert!((clip.start_sec + clip.duration_sec - 6.0).abs() < 1e-9);
+
+        // Past the end: same pull-back as at the end.
+        clip.set_start_sec(2.0);
+        clip.set_duration_sec(4.0); // end 6.0
+        clip.set_start_preserving_end(99.0);
+        assert_eq!(clip.start_sec, 6.0 - MIN_CLIP_DURATION_SEC);
+        assert_eq!(clip.duration_sec, MIN_CLIP_DURATION_SEC);
+        assert!((clip.start_sec + clip.duration_sec - 6.0).abs() < 1e-9);
+
+        // Within the floor of the end: the raw duration is below the
+        // floor, so the final clamp bumps it and the end moves by
+        // less than the floor (the documented exception).
+        clip.set_start_sec(2.0);
+        clip.set_duration_sec(4.0); // end 6.0
+        let near_end = 6.0 - MIN_CLIP_DURATION_SEC / 2.0;
+        clip.set_start_preserving_end(near_end);
+        assert_eq!(clip.start_sec, near_end);
+        assert_eq!(clip.duration_sec, MIN_CLIP_DURATION_SEC);
+        assert!(clip.start_sec + clip.duration_sec > 6.0);
+
+        // Degenerate floor-length clip at the origin: a start past its
+        // end pulls back to the origin and keeps the floor duration.
+        let mut tiny = ClipPropsView::new(ClipKind::Video, "tiny");
+        tiny.set_start_sec(0.0);
+        tiny.set_duration_sec(MIN_CLIP_DURATION_SEC); // end 0.1
+        tiny.set_start_preserving_end(5.0);
+        assert_eq!(tiny.start_sec, 0.0);
+        assert_eq!(tiny.duration_sec, MIN_CLIP_DURATION_SEC);
+    }
+
+    #[test]
+    fn set_start_preserving_end_sanitizes_value_and_current_fields() {
+        let mut clip = ClipPropsView::new(ClipKind::Video, "clip");
+        clip.set_start_sec(2.0);
+        clip.set_duration_sec(4.0); // end 6.0
+
+        // Non-finite new starts sanitize via `clamp_start_sec` to the
+        // origin, stretching the duration to the full end.
+        clip.set_start_preserving_end(f64::NAN);
+        assert_eq!(clip.start_sec, 0.0);
+        assert_eq!(clip.duration_sec, 6.0);
+        clip.set_start_preserving_end(f64::INFINITY);
+        assert_eq!(clip.start_sec, 0.0);
+        assert_eq!(clip.duration_sec, 6.0);
+        clip.set_start_preserving_end(f64::NEG_INFINITY);
+        assert_eq!(clip.start_sec, 0.0);
+        assert_eq!(clip.duration_sec, 6.0);
+
+        // Dirty current fields are sanitized before the end is
+        // captured: NaN start -> 0.0, NaN duration -> default 1.0,
+        // so the preserved end is 1.0.
+        clip.start_sec = f64::NAN;
+        clip.duration_sec = f64::NAN;
+        clip.set_start_preserving_end(0.5);
+        assert_eq!(clip.start_sec, 0.5);
+        assert_eq!(clip.duration_sec, 0.5);
+    }
+
+    #[test]
+    fn set_start_preserving_end_round_trips_through_model_clip() {
+        let mut clip = sample_model_clip(); // start 1.0, duration 4.0, end 5.0
+        let mut view = ClipPropsView::from_model_clip(&clip);
+        view.set_start_preserving_end(2.5);
+        assert_eq!(view.start_sec, 2.5);
+        assert_eq!(view.duration_sec, 2.5);
+
+        // The setter only mutates the view: the model clip is
+        // untouched until the existing apply writes the pair out.
+        assert_eq!(clip.start_time, 1.0);
+        assert_eq!(clip.duration, 4.0);
+
+        view.apply_to_model_clip(&mut clip);
+        assert_eq!(clip.start_time, 2.5);
+        assert_eq!(clip.duration, 2.5); // end preserved at 5.0
+        // Plain trim changes nothing else about timing: in/out points
+        // and identity are preserved.
+        assert_eq!(clip.in_point, 0.0);
+        assert_eq!(clip.out_point, 4.0);
+        assert_eq!(clip.id, "clip-1");
+
+        let view2 = ClipPropsView::from_model_clip(&clip);
+        assert_eq!(view2.start_sec, 2.5);
+        assert_eq!(view2.duration_sec, 2.5);
     }
 
     #[test]

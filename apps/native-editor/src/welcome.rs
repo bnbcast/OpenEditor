@@ -63,6 +63,27 @@
 //! capped at [`MAX_RECENT_PROJECTS`] entries. A missing/unreadable
 //! directory scans as empty.
 //!
+//! The scan itself is asynchronous (T1132): [`WelcomeState::new`] /
+//! [`WelcomeState::with_dir`] / [`WelcomeState::refresh`] spawn a
+//! named `"openreel-welcome-scan"` thread running
+//! [`scan_recent_projects_in_dir`] and return immediately, so the
+//! format cards are interactive before the recents land. The result
+//! is applied by [`WelcomeState::poll_scan`], which the welcome
+//! render calls once per frame (see
+//! [`WelcomeState::is_scanned`]): while the first scan is pending
+//! and nothing is listed yet the panel shows
+//! [`LOADING_RECENT_TEXT`] instead of the empty text. `refresh()`
+//! keeps the previous rows visible until the new result polls in
+//! (stale-while-revalidate) and supersedes any in-flight scan via a
+//! generation counter, so a stale result can never overwrite a
+//! newer one. If the OS refuses the thread spawn, the scan falls
+//! back to running inline on the calling thread (the pre-T1132
+//! behaviour). Semantic change: `with_dir`/`new` no longer
+//! guarantee `recent` is populated on return — poll (or render)
+//! before reading it; the synchronous
+//! [`scan_recent_projects_in_dir`] remains available for callers
+//! who must scan inline.
+//!
 //! Recents management ([`remove_recent_project`] /
 //! [`touch_recent_project`]) operates on the in-memory list owned by
 //! [`WelcomeState`]: there is no persisted recents store (the

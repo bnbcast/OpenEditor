@@ -28,14 +28,17 @@
 //! `TauriFFmpegBackend::start` rejects colour-managed/HDR before spawn;
 //! `settings.hdr`/`colorDepth` are re-checked here regardless).
 //!
-//! SUPPORTED (the default path only): SDR 8-bit, `settings.format == "mp4"`,
+//! SUPPORTED (the default path only): SDR 8-bit, `settings.format == "mp4"`
+//! (whole-file and segment finals) or `"mkv"` (whole-file only; the format
+//! string is trimmed/lowercased first, so `" MKV "` also matches),
 //! `settings.codec` `"h264"` (libx264) or `"h265"`/`"hevc"` (libx265),
 //! constant-quality (CRF) rate control, software encoders. Absent
 //! `codec`/`format`/`quality`/`encodeMode` fall back to the Electron/
 //! `DEFAULT_VIDEO_SETTINGS` defaults (h264/mp4/80/balanced). Anything else is
 //! an honest `Err("unsupported ... yet: ...")` -- never a guessed argv: other
 //! codecs (av1/vp9/prores/dnxhr/broadcast), other containers
-//! (mov/webm/mkv/mxf), HDR (`settings.hdr` pq/hlg) or `colorDepth` != 8,
+//! (whole-file mov/webm/mxf, or mkv in segment mode), HDR
+//! (`settings.hdr` pq/hlg) or `colorDepth` != 8,
 //! one/two-pass VBR (`rateControl`, else `bitrateMode`, vbr1/vbr2), hardware
 //! or vendor `encoderChoice`, Dolby `audioSettings.format` ac3/eac3, and
 //! parallel-segment windows sent WITHOUT a segment ctx (below). By
@@ -54,7 +57,9 @@
 //! Input indices are computed, not assumed: the sidecar is input 2 with
 //! audio and input 1 without. A sidecar in segment mode is rejected (a
 //! segment is a video-only MPEG-TS piece; embedding there would drop or
-//! duplicate the track) rather than ignored.
+//! duplicate the track) rather than ignored. A sidecar with an mkv
+//! whole-file export is likewise rejected (named error: caption sidecar
+//! requires mp4) -- `mov_text` is never silently muxed into Matroska.
 //!
 //! VIDEO FILTER (T763): opt-in `ctx.videoFilter` (camelCase, like
 //! `audioWavPath`/`captionSidecarPath` here and the
@@ -110,7 +115,10 @@
 //! libx265), and `-f mpegts -muxdelay 0 -muxpreload 0 -output_ts_offset
 //! <2s + startFrame/fps>` with `ctx.outputPath` (the caller's
 //! `segment-####.ts` path) last. No `-movflags +faststart`; the final
-//! container may be mp4 or mov (the segment muxer overrides it), and
+//! container may be mp4 or mov (the segment muxer overrides it). mkv
+//! finals are deliberately single-encode-only here: segment mode with
+//! format mkv is rejected (future parallel-MKV would need the segment
+//! plan, the join, and this builder changed together), and
 //! `settings.segmentWindow` is accepted when it agrees with `ctx.segment`
 //! (the engine sets it) but still rejected without `ctx.segment`, so a
 //! whole-file caller cannot silently encode one window. ProRes segments
@@ -149,13 +157,13 @@
 //! | `quality` (default 80) | `-crf` (`qualityToCrf`: x264 30..16, x265 30..18 over quality 50..100) plus `-threads 0` |
 //! | `keyframeInterval` | `-g` clamped 1..600 when present |
 //! | SDR `COLOR_PIPELINE_ARGS` | verbatim `-vf scale=out_color_matrix=bt709:out_range=tv` + bt709/tv tags (+`,<ctx.videoFilter>` in the same single arg when valid; see VIDEO FILTER above) |
-//! | `pixelFormatForPlan` (h264/h265) | `-pix_fmt yuv420p`; hevc/h265 adds `-tag:v hvc1` |
+//! | `pixelFormatForPlan` (h264/h265) | `-pix_fmt yuv420p`; hevc/h265 adds `-tag:v hvc1` for mp4/mov only (suppressed for mkv) |
 //! | `threadQueueSize(w, h)` | same 512 MiB-budget clamp, 4..64 |
 //! | `-y` + rawvideo rgba pipe input | verbatim `-y -f rawvideo -pix_fmt rgba -s WxH -r FPS -thread_queue_size N -protocol_whitelist file,pipe -i pipe:0` |
 //! | `audioWavPath` (temp WAV, always present on Electron) | `-protocol_whitelist file,pipe -i ctx.audioWavPath` only when present/non-empty (video-only export otherwise) |
 //! | `captionInputs` (SRT -> mov_text, Electron `captionMuxArgs`) | `-protocol_whitelist file,pipe -i ctx.captionSidecarPath` when present/non-empty (whole-file MP4 only), then `-map 0:v:0` (+ `-map <wav>:a:0` with audio) `-map <sidecar>:0 -c:s:0 mov_text -metadata:s:s:0 language=<ctx.captionLanguage if 3 lowercase letters, else und>` |
-//! | `audioCodecFor` mp4 -> aac; `audioBitrateKbps` clamped 32..512 | `-c:a aac` (+ `-b:a Nk` when `audioSettings.bitrate` set), with an audio input only |
-//! | mp4 -> `-movflags +faststart`, no `-f` (`explicitMuxerArgs`) | verbatim (muxer inferred from the .mp4 output path) |
+//! | `audioCodecFor` mp4/mkv -> aac; `audioBitrateKbps` clamped 32..512 | `-c:a aac` (+ `-b:a Nk` when `audioSettings.bitrate` set), with an audio input only |
+//! | mp4 -> `-movflags +faststart`, no `-f` (`explicitMuxerArgs`); mkv -> `-f matroska`, no `-movflags` | mp4 verbatim (muxer inferred from the .mp4 output path); mkv explicit muxer before `outputPath` (mirrors native `export.rs`), output extension not consulted |
 //! | `-progress pipe:2` (`ExportJob` parses stderr) | `-progress pipe:2 -nostats` (`-nostats` is the Tauri addition: keeps stats chatter out of the progress stream) |
 //! | `outputPath` last | verbatim, last |
 //!
@@ -167,6 +175,10 @@
 //!  -colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv
 //!  -c:v libx264 -threads 0 -crf 22 -preset fast -g 60 -pix_fmt yuv420p
 //!  -c:a aac -b:a 192k -movflags +faststart -progress pipe:2 -nostats <out.mp4>`
+//!
+//! The mkv whole-file variant of that example differs only in the tail:
+//! `-f matroska` in place of `-movflags +faststart` (and no `-tag:v hvc1`
+//! for x265), with `<out.mkv>` still last.
 
 use serde_json::Value;
 
@@ -598,18 +610,27 @@ pub fn build_args(ctx: &Value) -> Result<Vec<String>, String> {
         None
     };
 
-    // --- Container: mp4 only for a whole file (settings default mp4). A
-    // segment joins into an mp4 or mov final container, so both pass here
-    // and `-f mpegts` (below) decides the segment's own muxer.
-    let format = str_field(settings, "format").unwrap_or("mp4");
-    let container_ok = if segment.is_some() {
-        format == "mp4" || format == "mov"
-    } else {
-        format == "mp4"
-    };
-    if !container_ok {
+    // --- Container (settings default mp4; normalized trim+lowercase, like
+    // the other format parsers, so " MKV " matches "mkv"). Whole-file
+    // accepts mp4 or mkv; a segment joins into an mp4 or mov final, so
+    // those pass here and `-f mpegts` (below) decides the segment's own
+    // muxer. mkv finals are single-encode-only (G4): segment + mkv is
+    // rejected with its own message rather than the whole-file one.
+    let format = str_field(settings, "format")
+        .unwrap_or("mp4")
+        .trim()
+        .to_ascii_lowercase();
+    let is_mkv = format == "mkv";
+    if segment.is_some() {
+        if format != "mp4" && format != "mov" {
+            return Err(format!(
+                "unsupported container '{format}' yet: export_build_args segment mode \
+                 supports only mp4 (and mov) finals; mkv is whole-file only"
+            ));
+        }
+    } else if format != "mp4" && !is_mkv {
         return Err(format!(
-            "unsupported container '{format}' yet: export_build_args supports only mp4"
+            "unsupported container '{format}' yet: export_build_args supports only mp4 and mkv"
         ));
     }
 

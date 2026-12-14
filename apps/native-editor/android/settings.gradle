@@ -1,0 +1,8 @@
+// T1063 skeleton — native (egui) Android project settings.
+// Mirrors the shape of apps/mobile/android/settings.gradle (include ':app')
+// minus Capacitor: no capacitor.settings.gradle, no Cordova scaffold module,
+// no generated plugin includes (T937 B14 drop-list).
+
+rootProject.name = 'OpenEditorNative'
+
+include ':app'

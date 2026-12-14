@@ -31,6 +31,14 @@
 //! the per-kind clamp/defaults, which supersede the global range
 //! wherever they are narrower.
 //!
+//! Kind-picker search (T1074): [`filter_transition_kinds`] filters
+//! [`TRANSITION_KIND_INFOS`] by trimmed, case-insensitive substring
+//! against each kind's display name ([`TransitionKind::label`]) and
+//! wire/debug name ([`TransitionKind::as_str`]); a blank query returns
+//! the whole table in order. [`TransitionsState::query`] holds the
+//! panel search text (see [`render_transitions_panel`] and
+//! [`TransitionsState::filtered_kinds`]).
+//!
 //! Track persistence write-back (T986): [`apply_transitions_to_track`] /
 //! [`sync_track_transitions`] replace a `model::Track`'s `transitions`
 //! from a `&[CutTransition]` (clip ids taken from `track.clips` in
@@ -80,7 +88,7 @@
 
 use std::collections::BTreeMap;
 
-use egui::{Button, Grid, Slider, Ui};
+use egui::{Button, Grid, Slider, TextEdit, Ui};
 use serde::{Deserialize, Serialize};
 
 use crate::model;
@@ -799,6 +807,44 @@ pub fn clamp_duration_for(kind: TransitionKind, duration_sec: f64) -> f64 {
     }
 }
 
+/// Kind-picker search (T1074): the [`TRANSITION_KIND_INFOS`] entries
+/// matching `query`, in table order.
+///
+/// Matching is a trimmed, Unicode-lowercased substring test (the
+/// templates-gallery search pattern, T781) against, per kind:
+///
+/// - [`TransitionKindInfo::display_name`] (the [`TransitionKind::label`]
+///   display name, e.g. `"Radial Wipe"`),
+/// - the kind's label via [`TransitionKind::label`] (the same string as
+///   `display_name` today, checked explicitly so the filter stays
+///   correct if the two ever diverge), and
+/// - the core wire name via [`TransitionKind::as_str`] /
+///   [`TransitionKind::wire_str`] (e.g. `"dipToBlack"`), plus the `Debug`
+///   variant name lowercased (`DipToBlack` — the same letters as the
+///   lowercased wire string, so wire- and variant-style queries with no
+///   spaces both match even though they are not substrings of the
+///   spaced display name).
+///
+/// A blank query (empty or all-whitespace after trimming) returns every
+/// entry — all 46 kinds in [`TRANSITION_KIND_INFOS`] /
+/// [`TransitionKind::ALL`] order. The returned references borrow the
+/// static table (no copies are made). Pure.
+pub fn filter_transition_kinds(query: &str) -> Vec<&'static TransitionKindInfo> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return TRANSITION_KIND_INFOS.iter().collect();
+    }
+    TRANSITION_KIND_INFOS
+        .iter()
+        .filter(|info| {
+            info.display_name.to_lowercase().contains(&needle)
+                || info.kind.label().to_lowercase().contains(&needle)
+                || info.kind.as_str().to_lowercase().contains(&needle)
+                || format!("{:?}", info.kind).to_lowercase().contains(&needle)
+        })
+        .collect()
+}
+
 /// The transition set on one cut: a kind plus a duration in seconds
 /// (`0.1..=2.0` in the panel). The project-file mirror is
 /// [`crate::model::Transition`]; convert with [`Self::to_model`].
@@ -1416,15 +1462,23 @@ pub fn transition_for_pair(
 }
 
 /// Per-cut transition state for one track: a transition per cut index
-/// (cut `i` is between clips `i` and `i + 1`) plus the cut currently
-/// selected in the panel. In-memory panel state only — persist via
-/// [`Self::to_models`].
+/// (cut `i` is between clips `i` and `i + 1`), the cut currently
+/// selected in the panel, and the kind-picker search text (T1074).
+/// In-memory panel state only — persist via [`Self::to_models`]; the
+/// search text is panel-only and never written to a model.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct TransitionsState {
     /// Transition per cut index, 0-based.
     pub cuts: BTreeMap<usize, CutTransition>,
     /// Cut index the panel is editing.
     pub selected_cut: usize,
+    /// Kind-picker search text (T1074): edited by the search box in
+    /// [`render_transitions_panel`] and applied with
+    /// [`filter_transition_kinds`] (see [`Self::filtered_kinds`]). Stored
+    /// verbatim (trimming/casing is the filter's job); blank matches
+    /// every kind. Defaults to empty, so a default/new state shows all
+    /// 46 kinds exactly as before this field existed.
+    pub query: String,
 }
 
 /// Alias for [`TransitionsState`] (panel-state naming).
@@ -1479,6 +1533,25 @@ impl TransitionsState {
     /// Set the selected cut's duration (clamped to `0.1..=2.0`).
     pub fn set_selected_duration(&mut self, duration_sec: f64) {
         self.selected_mut().duration_sec = clamp_duration_sec(duration_sec);
+    }
+
+    /// Set the kind-picker search text, stored verbatim (the filter
+    /// trims and lowercases it; see [`filter_transition_kinds`]).
+    pub fn set_query(&mut self, query: impl Into<String>) {
+        self.query = query.into();
+    }
+
+    /// The [`TRANSITION_KIND_INFOS`] entries matching the current
+    /// [`Self::query`] (T1074), in table order: all 46 kinds for a blank
+    /// query. Pure read — inserts nothing and never touches `cuts`.
+    pub fn filtered_kinds(&self) -> Vec<&'static TransitionKindInfo> {
+        filter_transition_kinds(&self.query)
+    }
+
+    /// Method form of the free [`filter_transition_kinds`] over
+    /// [`Self::query`]; identical to [`Self::filtered_kinds`].
+    pub fn filtered_transition_kinds(&self) -> Vec<&'static TransitionKindInfo> {
+        self.filtered_kinds()
     }
 
     /// Clamp every stored duration into range in place.
@@ -1696,9 +1769,10 @@ pub fn sync_track_transitions(track: &mut model::Track, cuts: &[CutTransition]) 
 }
 
 /// Render the transitions panel into `ui`: cut selector (prev/next buttons
-/// plus an index slider), a grid of kind buttons, a duration slider
-/// (`0.1..=2.0`s), and an "Apply to all cuts" button copying the selected
-/// cut's kind+duration everywhere.
+/// plus an index slider), a kind-search box (T1074, bound to
+/// [`TransitionsState::query`]) filtering a grid of kind buttons, a
+/// duration slider (`0.1..=2.0`s), and an "Apply to all cuts" button
+/// copying the selected cut's kind+duration everywhere.
 ///
 /// `cut_count` is the number of cuts on the edited track
 /// (`clips.len().saturating_sub(1)`); the state is synced to it first
@@ -1736,24 +1810,54 @@ pub fn render_transitions_panel(ui: &mut Ui, state: &mut TransitionsState, cut_c
     );
     state.clamp_selected(cut_count);
 
-    // Kind buttons grid (3 columns); collect the click and apply it after
-    // the grid closes so no borrow is held across the closure.
+    // Kind-picker search (T1074), following the templates-gallery search
+    // pattern (T781): a labelled single-line TextEdit with a hint and an
+    // inline Clear button. The query is snapshotted (cloned) after the
+    // edit widget runs, so the grid below filters by this frame's text —
+    // edits and Clear apply immediately — without holding the
+    // `state.query` borrow across the grid.
+    ui.horizontal(|ui| {
+        ui.label("Search:");
+        ui.add(
+            TextEdit::singleline(&mut state.query)
+                .hint_text("Search transitions…")
+                .desired_width(240.0),
+        );
+        if !state.query.is_empty() && ui.button("Clear").clicked() {
+            state.query.clear();
+        }
+    });
+    ui.add_space(6.0);
+    let filtered_kinds = {
+        let query_string = state.query.clone();
+        filter_transition_kinds(&query_string)
+    };
+
+    // Kind buttons grid (3 columns) over the filtered kinds; collect the
+    // click and apply it after the grid closes so no borrow is held
+    // across the closure. A blank query filters nothing away, so the
+    // grid is the full 46-kind picker exactly as before T1074.
     let current_kind = state.selected().kind;
     let mut clicked_kind: Option<TransitionKind> = None;
-    Grid::new("transition_kinds")
-        .num_columns(3)
-        .spacing([6.0, 6.0])
-        .show(ui, |ui| {
-            for (index, kind) in TransitionKind::ALL.iter().enumerate() {
-                let selected = *kind == current_kind;
-                if ui.selectable_label(selected, kind.label()).clicked() {
-                    clicked_kind = Some(*kind);
+    if filtered_kinds.is_empty() {
+        ui.label("No transitions match your search.");
+    } else {
+        Grid::new("transition_kinds")
+            .num_columns(3)
+            .spacing([6.0, 6.0])
+            .show(ui, |ui| {
+                for (index, info) in filtered_kinds.iter().enumerate() {
+                    let kind = info.kind;
+                    let selected = kind == current_kind;
+                    if ui.selectable_label(selected, info.display_name).clicked() {
+                        clicked_kind = Some(kind);
+                    }
+                    if (index + 1) % 3 == 0 {
+                        ui.end_row();
+                    }
                 }
-                if (index + 1) % 3 == 0 {
-                    ui.end_row();
-                }
-            }
-        });
+            });
+    }
     if let Some(kind) = clicked_kind {
         state.set_selected_kind(kind);
     }
@@ -3102,6 +3206,185 @@ mod tests {
             CutTransition::new_with_default(TransitionKind::MorphCut).duration_sec,
             1.5
         );
+    }
+
+    // --- kind-picker search filtering (T1074) ------------------------------
+
+    fn kinds_of(infos: &[&'static TransitionKindInfo]) -> Vec<TransitionKind> {
+        infos.iter().map(|info| info.kind).collect()
+    }
+
+    #[test]
+    fn filter_transition_kinds_blank_query_returns_all_46_in_table_order() {
+        let all_refs: Vec<&TransitionKindInfo> = TRANSITION_KIND_INFOS.iter().collect();
+        let all_kinds: Vec<TransitionKind> = TransitionKind::ALL.iter().copied().collect();
+        for blank in ["", "   ", " \t\n "] {
+            let filtered = filter_transition_kinds(blank);
+            assert_eq!(filtered.len(), 46, "blank {blank:?}");
+            assert_eq!(filtered.len(), TRANSITION_KIND_INFOS.len(), "blank {blank:?}");
+            // Same references (the static table), same order.
+            assert_eq!(filtered, all_refs, "blank {blank:?}");
+            assert_eq!(kinds_of(&filtered), all_kinds, "blank {blank:?}");
+        }
+    }
+
+    #[test]
+    fn filter_transition_kinds_wipe_subset_contains_wipe_kinds_in_table_order() {
+        let filtered = filter_transition_kinds("wipe");
+        let kinds = kinds_of(&filtered);
+
+        // Subset property (not an exact list): the plain kind and every
+        // *Wipe kind named in the table are present, non-wipe kinds are
+        // not, and the result is a strict subset of the full table.
+        for expected in [
+            TransitionKind::Wipe,
+            TransitionKind::RadialWipe,
+            TransitionKind::BandWipe,
+            TransitionKind::ClockWipe,
+            TransitionKind::GradientWipe,
+            TransitionKind::CheckerWipe,
+            TransitionKind::WedgeWipe,
+            TransitionKind::RandomWipe,
+        ] {
+            assert!(kinds.contains(&expected), "{expected:?} in {kinds:?}");
+        }
+        for excluded in [
+            TransitionKind::Crossfade,
+            TransitionKind::Slide,
+            TransitionKind::Zoom,
+            TransitionKind::MorphCut,
+        ] {
+            assert!(!kinds.contains(&excluded), "{excluded:?} filtered out");
+        }
+        assert!(!filtered.is_empty() && filtered.len() < TRANSITION_KIND_INFOS.len());
+
+        // Every hit genuinely matches "wipe" on a searched name (display
+        // name, label, wire or debug — all lowercased).
+        for info in &filtered {
+            assert!(
+                info.display_name.to_lowercase().contains("wipe")
+                    || info.kind.label().to_lowercase().contains("wipe")
+                    || info.kind.as_str().to_lowercase().contains("wipe")
+                    || format!("{:?}", info.kind).to_lowercase().contains("wipe"),
+                "{:?} really matches",
+                info.kind
+            );
+        }
+
+        // Table order preserved (strictly increasing table positions),
+        // and the references are the static entries: the first hit is
+        // the table's own `Wipe` row (index 3, after Crossfade and the
+        // two dips, none of which match).
+        let positions: Vec<usize> = filtered
+            .iter()
+            .map(|info| {
+                TRANSITION_KIND_INFOS
+                    .iter()
+                    .position(|candidate| candidate.kind == info.kind)
+                    .expect("filtered kind is in the table")
+            })
+            .collect();
+        assert!(positions.windows(2).all(|pair| pair[0] < pair[1]), "{positions:?}");
+        assert!(std::ptr::eq(filtered[0], &TRANSITION_KIND_INFOS[3]));
+        assert_eq!(filtered[0].kind, TransitionKind::Wipe);
+    }
+
+    #[test]
+    fn filter_transition_kinds_is_trimmed_and_case_insensitive() {
+        let lower = kinds_of(&filter_transition_kinds("wipe"));
+        for variant in ["WIPE", "WiPe", "  wipe  ", "\tWIPE\n", " Wipe "] {
+            assert_eq!(
+                kinds_of(&filter_transition_kinds(variant)),
+                lower,
+                "query {variant:?}"
+            );
+        }
+
+        // Case-insensitivity applies to the wire/debug spellings too,
+        // and trimming to display-name queries with spaces.
+        for query in ["dipToBlack", "DIPTOBLACK", "dip to black", "  Dip To Black  "] {
+            assert_eq!(
+                kinds_of(&filter_transition_kinds(query)),
+                vec![TransitionKind::DipToBlack],
+                "query {query:?}"
+            );
+        }
+        assert_eq!(
+            kinds_of(&filter_transition_kinds("FILMDISSOLVE")),
+            vec![TransitionKind::FilmDissolve]
+        );
+        assert_eq!(
+            kinds_of(&filter_transition_kinds("CrossFade")),
+            vec![TransitionKind::Crossfade],
+            "wire lowercased matches crossfade (unlike exact parsing)"
+        );
+    }
+
+    #[test]
+    fn filter_transition_kinds_matches_wire_and_debug_names_without_spaces() {
+        // "diptoblack" is NOT a substring of the spaced display name, so
+        // a hit can only come from the wire/debug name.
+        assert!(!"Dip to Black".to_lowercase().contains("diptoblack"));
+        assert_eq!(
+            kinds_of(&filter_transition_kinds("diptoblack")),
+            vec![TransitionKind::DipToBlack]
+        );
+        assert!(!"Radial Wipe".to_lowercase().contains("radialwipe"));
+        assert_eq!(
+            kinds_of(&filter_transition_kinds("radialwipe")),
+            vec![TransitionKind::RadialWipe]
+        );
+        assert_eq!(
+            kinds_of(&filter_transition_kinds("additivedissolve")),
+            vec![TransitionKind::AdditiveDissolve]
+        );
+        // A spaced display query matches the spaced names instead.
+        assert_eq!(
+            kinds_of(&filter_transition_kinds("dip to")),
+            vec![TransitionKind::DipToBlack, TransitionKind::DipToWhite]
+        );
+    }
+
+    #[test]
+    fn filter_transition_kinds_no_match_is_empty() {
+        for query in ["zzzqqq", "no-such-transition", "wipewipewipe"] {
+            assert!(filter_transition_kinds(query).is_empty(), "query {query:?}");
+        }
+    }
+
+    #[test]
+    fn transitions_state_query_defaults_blank_and_filters_kinds() {
+        let mut state = TransitionsState::new();
+        assert_eq!(state.query, "", "default query is blank");
+        assert_eq!(state.filtered_kinds().len(), 46);
+        assert_eq!(state.filtered_transition_kinds().len(), TRANSITION_KIND_INFOS.len());
+        assert!(state.is_empty(), "reading the filtered kinds inserts nothing");
+
+        state.query = "wipe".to_string();
+        let filtered = state.filtered_kinds();
+        assert!(!filtered.is_empty() && filtered.len() < 46);
+        assert!(filtered.iter().any(|info| info.kind == TransitionKind::Wipe));
+        assert!(filtered
+            .iter()
+            .all(|info| info.display_name.to_lowercase().contains("wipe")
+                || info.kind.as_str().to_lowercase().contains("wipe")));
+        // The method alias agrees with the primary method and with the
+        // free function over the same text.
+        assert_eq!(kinds_of(&state.filtered_transition_kinds()), kinds_of(&filtered));
+        assert_eq!(
+            kinds_of(&filtered),
+            kinds_of(&filter_transition_kinds("wipe"))
+        );
+
+        // Stored verbatim; the filter trims/cases, so the hits are the
+        // same, and setting the query never touches the stored cuts.
+        state.set_query("  WIPE ");
+        assert_eq!(state.query, "  WIPE ");
+        assert_eq!(kinds_of(&state.filtered_kinds()), kinds_of(&filtered));
+        assert!(state.is_empty(), "query edits never materialise cuts");
+
+        state.query.clear();
+        assert_eq!(state.filtered_kinds().len(), 46, "blank again shows all kinds");
     }
 
     // --- track transitions write-back / read-back (T986) -------------------

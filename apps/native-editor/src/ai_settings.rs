@@ -26,7 +26,12 @@
 //! (errors only); [`settings_warnings`] reports non-blocking ones
 //! side by side, and [`is_ready_to_connect`] is true exactly when
 //! there are no errors. `remember` is a no-op for both: it is only
-//! recorded, never validated.
+//! recorded, never validated. The panel (see [`show_ai_settings`])
+//! displays both lists live under the connection fields — errors in
+//! light red, warnings in amber — whenever they are non-empty, and
+//! [`validation_summary`] joins them into one plain-text string
+//! (errors first, then warnings, one per line; `""` when neither
+//! list has anything).
 //!
 //! `remember` is only recorded here. This module writes nothing to
 //! disk and has no keychain access: when real persistence is wired up,
@@ -184,6 +189,11 @@ impl AiSettings {
     /// Method form of the free [`is_ready_to_connect`] function.
     pub fn is_ready_to_connect(&self) -> bool {
         is_ready_to_connect(self)
+    }
+
+    /// Method form of the free [`validation_summary`] function.
+    pub fn validation_summary(&self) -> String {
+        validation_summary(self)
     }
 }
 
@@ -551,6 +561,24 @@ pub fn is_ready_to_connect(settings: &AiSettings) -> bool {
     validate_settings(settings).is_empty()
 }
 
+/// Plain-text summary of every validation message for `settings`:
+/// the [`validate_settings`] errors first (in their stable order),
+/// then the [`settings_warnings`] warnings (in their stable order),
+/// joined with `\n` — one message per line. Returns `""` when there
+/// are no errors and no warnings. Pure: the messages are the fixed
+/// strings from those two functions, never derived from the input,
+/// so a summary can never echo a URL or key back.
+///
+/// The panel itself renders the two lists separately (errors in
+/// light red, warnings in amber), so this helper is for plain-text
+/// contexts (tests, logs, accessibility text) that need the same
+/// content without colours.
+pub fn validation_summary(settings: &AiSettings) -> String {
+    let mut lines = validate_settings(settings);
+    lines.extend(settings_warnings(settings));
+    lines.join("\n")
+}
+
 // ---------------------------------------------------------------------------
 // Transient panel state (the only place a raw key may briefly exist)
 // ---------------------------------------------------------------------------
@@ -628,6 +656,16 @@ impl AiSettingsPanelState {
 /// `settings`), a "Remember on this device" checkbox, and the
 /// connection-test button with its (stub) result.
 ///
+/// Under the connection fields (provider/model/base URL), the live
+/// validation from [`validate_settings`] / [`settings_warnings`] is
+/// shown whenever either list is non-empty: errors as light-red
+/// labels (the `export_dialog` pattern) and warnings as amber
+/// labels. Both are cheap pure functions computed from the current
+/// `settings` each frame — after this frame's edits to those fields
+/// — and they are shown always when present (this is a settings
+/// panel, so there is no "touched" gating to wait for); rendering
+/// them never mutates `settings` or `state`.
+///
 /// Returns whether `settings` changed this frame, so the caller can
 /// persist the non-secret fields, e.g.
 /// `if show_ai_settings(ui, &mut settings, &mut panel) { /* save */ }`.
@@ -670,6 +708,20 @@ pub fn show_ai_settings(
         );
     });
 
+    // Live validation under the connection fields, computed from the
+    // current settings each frame (the text edits above have already
+    // applied this frame's typing). Shown always when non-empty:
+    // errors in light red, warnings in amber. Display only — nothing
+    // here mutates settings/state, and the messages are the fixed
+    // strings from `validate_settings`/`settings_warnings`, so this
+    // can never echo a typed URL or key.
+    for error in validate_settings(settings) {
+        ui.colored_label(egui::Color32::LIGHT_RED, error);
+    }
+    for warning in settings_warnings(settings) {
+        ui.colored_label(egui::Color32::from_rgb(0xE5, 0xB5, 0x44), warning);
+    }
+
     ui.separator();
     ui.label(format!("API key: {}", settings.api_key_display()));
     ui.horizontal(|ui| {
@@ -705,7 +757,13 @@ pub fn show_ai_settings(
     ui.label("Remembering is not wired yet; the raw key is never saved here.");
 
     ui.separator();
-    if ui.button("Test connection").clicked() {
+    // Honest stub labelling (same "not wired" wording as
+    // `NOT_WIRED_MESSAGE`/`NO_API_KEY_MESSAGE` below): the button
+    // stays enabled so its stub message can explain that nothing
+    // was sent, but it must never look like a live connection test.
+    // Any blocking problems with the fields above are already shown
+    // by the validation labels under the connection fields.
+    if ui.button("Test connection (not wired)").clicked() {
         test_requested = true;
     }
     if let Some(result) = &state.test_result {
@@ -934,6 +992,34 @@ mod tests {
         });
 
         assert!(!changed, "rendering alone must not change settings");
+        assert_eq!(settings, settings_before);
+        assert_eq!(state, state_before);
+    }
+
+    #[test]
+    fn rendering_with_validation_problems_changes_nothing() {
+        // Errors (blank provider, bad base URL) plus a warning
+        // (blank model): the panel now renders the validation labels
+        // for these, and rendering them must still be display-only.
+        let ctx = Context::default();
+        let mut settings = AiSettings::default();
+        settings.provider = "  ".to_string();
+        settings.base_url = "example.com/v1".to_string();
+        settings.model = "".to_string();
+        let mut state = AiSettingsPanelState::new();
+        let settings_before = settings.clone();
+        let state_before = state.clone();
+        assert!(!validate_settings(&settings).is_empty());
+        assert!(!settings_warnings(&settings).is_empty());
+
+        let mut changed = true;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                changed = show_ai_settings(ui, &mut settings, &mut state);
+            });
+        });
+
+        assert!(!changed, "rendering validation must not change settings");
         assert_eq!(settings, settings_before);
         assert_eq!(state, state_before);
     }
@@ -1509,5 +1595,76 @@ mod tests {
         assert_eq!(errors, vec![BASE_URL_INVALID_CHARS_ERROR.to_string()]);
         assert!(!errors[0].contains("exa mple"), "error must be a fixed string");
         assert!(!errors[0].contains(SECRET));
+    }
+
+    // -- validation summary ---------------------------------------------------
+
+    #[test]
+    fn validation_summary_is_empty_when_there_are_no_errors_or_warnings() {
+        // Default connection with a key set: no errors, no warnings.
+        let mut settings = AiSettings::default();
+        settings.api_key_set = true;
+        assert_eq!(validation_summary(&settings), "");
+        assert_eq!(settings.validation_summary(), "");
+
+        // A keyless, fully-specified local connection is clean too.
+        let mut ollama = AiSettings::default();
+        assert!(apply_preset_by_id(&mut ollama, "ollama"));
+        ollama.model = "llama3".to_string();
+        assert_eq!(validation_summary(&ollama), "");
+    }
+
+    #[test]
+    fn validation_summary_joins_errors_then_warnings_one_per_line() {
+        // Warnings only: the default (keyless OpenAI) connection.
+        let settings = AiSettings::default();
+        assert_eq!(validation_summary(&settings), API_KEY_REQUIRED_WARNING);
+        assert_eq!(settings.validation_summary(), validation_summary(&settings));
+
+        // Errors and warnings together: errors first (provider, then
+        // base URL — the `validate_settings` order), then the warning
+        // (blank model). A blank provider resolves no preset, so there
+        // is no API-key warning on top.
+        let mut settings = AiSettings::default();
+        settings.provider = "  ".to_string();
+        settings.base_url = "example.com/v1".to_string(); // no scheme
+        settings.model = "".to_string();
+        let expected = format!(
+            "{}\n{}\n{}",
+            PROVIDER_REQUIRED_ERROR, BASE_URL_INVALID_SCHEME_ERROR, MODEL_REQUIRED_WARNING
+        );
+        assert_eq!(validation_summary(&settings), expected);
+        assert_eq!(
+            validation_summary(&settings),
+            "Provider is required\nBase URL must start with http:// or https://\nModel is not set"
+        );
+        assert_eq!(settings.validation_summary(), expected);
+
+        // The summary is exactly the two lists joined: errors before
+        // warnings, each on its own line, nothing else added.
+        let joined = validate_settings(&settings)
+            .into_iter()
+            .chain(settings_warnings(&settings))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(validation_summary(&settings), joined);
+    }
+
+    #[test]
+    fn validation_summary_never_echoes_input() {
+        // OpenAI + hostile base URL + no key: the fixed error string
+        // plus the API-key warning, and no trace of the typed URL.
+        let mut settings = AiSettings::default();
+        settings.base_url = "https://exa mple.com/v1".to_string();
+        let summary = validation_summary(&settings);
+        assert_eq!(
+            summary,
+            format!(
+                "{}\n{}",
+                BASE_URL_INVALID_CHARS_ERROR, API_KEY_REQUIRED_WARNING
+            )
+        );
+        assert!(!summary.contains("exa mple"), "summary: {summary}");
+        assert!(!summary.contains(SECRET));
     }
 }

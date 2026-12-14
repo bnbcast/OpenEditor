@@ -87,6 +87,14 @@ pub const MIN_PAN: f32 = -1.0;
 pub const MAX_PAN: f32 = 1.0;
 /// Effective gain of a silenced (muted or solo-suppressed) track.
 pub const SILENCE_DB: f32 = f32::NEG_INFINITY;
+/// Peak-meter decay time constant, in seconds (T1070): when the
+/// instantaneous level does not exceed the held [`TrackMixerState::meter_level`],
+/// the meter decays exponentially as
+/// `level * exp(-dt / METER_DECAY_TAU_SEC)` — i.e. it falls to ~36.8 %
+/// of its value after `0.25` s of quiet (and to ~13.5 % after `0.5` s),
+/// rather than by a fixed linear amount per second. See
+/// [`TrackMixerState::tick_meter`].
+pub const METER_DECAY_TAU_SEC: f32 = 0.25;
 
 /// Clamp a gain in dB into `-60..=12`.
 ///
@@ -127,6 +135,26 @@ pub fn clamp_pan(value: f32) -> f32 {
         }
     } else {
         0.0
+    }
+}
+
+/// Clamp a peak-meter level into `0..=1` for sanitizing a (possibly
+/// dirty, directly-written) [`TrackMixerState::meter_level`]: `NaN`
+/// reads as silence (`0.0`), `+inf` saturates at full scale (`1.0`),
+/// `-inf`/negative saturate at `0.0`, and `-0.0` is normalised to
+/// `0.0`. Private: [`TrackMixerState::tick_meter`] checks the
+/// *instantaneous* level for finiteness separately (a non-finite
+/// sample decays the meter instead of attacking it).
+fn clamp_meter_level(level: f32) -> f32 {
+    if level.is_nan() {
+        0.0
+    } else {
+        let clamped = level.clamp(0.0, 1.0);
+        if clamped == 0.0 {
+            0.0
+        } else {
+            clamped
+        }
     }
 }
 
@@ -215,6 +243,13 @@ pub struct TrackMixerState {
     /// Stereo pan, `-1..=1` (`0` = centre; `-1` left, `1` right).
     /// Mirrors the model rack's `pan` range; see [`clamp_pan`].
     pub pan: f32,
+    /// Held peak-meter level, `0..=1` (`0` = silence, `1` = full
+    /// scale); see [`Self::tick_meter`] / [`Self::meter_db`]. Runtime
+    /// display state only — it is not part of the fader/mute/solo
+    /// state above, is never written to the project model, and every
+    /// constructor starts it at `0.0` (there is no meter reading to
+    /// restore from a saved track).
+    pub meter_level: f32,
 }
 
 impl Default for TrackMixerState {
@@ -224,6 +259,7 @@ impl Default for TrackMixerState {
             muted: false,
             soloed: false,
             pan: 0.0,
+            meter_level: 0.0,
         }
     }
 }
@@ -243,14 +279,19 @@ impl TrackMixerState {
             muted,
             soloed,
             pan: clamp_pan(pan),
+            meter_level: 0.0,
         }
     }
 
     /// Clamp `gain_db` into `-60..=12` and `pan` into `-1..=1` in
     /// place (non-finite -> `0.0`); `muted`/`soloed` are untouched.
+    /// `meter_level` is likewise clamped into `0..=1` (`NaN` -> `0.0`,
+    /// `+inf` -> `1.0`), so a dirty direct write cannot leave the
+    /// meter out of range; an in-range level is preserved.
     pub fn sanitize(&mut self) {
         self.gain_db = clamp_gain_db(self.gain_db);
         self.pan = clamp_pan(self.pan);
+        self.meter_level = clamp_meter_level(self.meter_level);
     }
 
     /// Restore unity gain, centre pan, with mute/solo off.
@@ -302,6 +343,53 @@ impl TrackMixerState {
     /// [`Self::effective_linear_gain`] for mixdown.
     pub fn linear_gain(&self) -> f32 {
         gain_db_to_linear(clamp_gain_db(self.gain_db))
+    }
+
+    /// Advance the peak meter by one frame (T1070).
+    ///
+    /// Attack is (near-)instant: a finite `instant_level` above the
+    /// held level snaps the meter straight to it, clamped into
+    /// `0..=1`, whatever `dt_sec` is. Otherwise the meter decays
+    /// exponentially towards silence,
+    /// `level * exp(-dt / METER_DECAY_TAU_SEC)` with
+    /// [`METER_DECAY_TAU_SEC`] `= 0.25` s (so a full-scale peak reads
+    /// ~0.368 after `0.25` s of quiet and ~0.135 after `0.5` s).
+    ///
+    /// Sanitizing: a non-finite `instant_level` (`NaN`, `±inf`) never
+    /// attacks — it takes the decay path only, so a hot/`inf` sample
+    /// cannot pin the meter at full scale. `dt_sec` is sanitized to
+    /// `0.0` unless finite and `> 0.0`, so an invalid step freezes the
+    /// decay (the meter holds) while still allowing the attack path
+    /// above. A dirty held level is clamped into `0..=1` first
+    /// (`NaN` -> silence). Only `meter_level` changes.
+    pub fn tick_meter(&mut self, instant_level: f32, dt_sec: f32) {
+        let dt = if dt_sec.is_finite() && dt_sec > 0.0 {
+            dt_sec
+        } else {
+            0.0
+        };
+        let current = clamp_meter_level(self.meter_level);
+        if instant_level.is_finite() {
+            let instant = instant_level.clamp(0.0, 1.0);
+            if instant > current {
+                self.meter_level = instant;
+                return;
+            }
+        }
+        self.meter_level = clamp_meter_level(current * (-dt / METER_DECAY_TAU_SEC).exp());
+    }
+
+    /// Held peak-meter level in dB for display:
+    /// `20 * log10(max(meter_level, 1e-6))`, clamped into `-60..=0`
+    /// (`1.0` -> `0` dB, `0.5` -> ~`-6.02` dB, silence -> `-60` dB).
+    ///
+    /// The held level is clamped into `0..=1` first (via
+    /// `clamp_meter_level`: `NaN` -> the `-60` dB floor, `+inf`/hot
+    /// -> `0` dB), so the result is always finite and in range.
+    /// Pure: `self` is not mutated.
+    pub fn meter_db(&self) -> f32 {
+        let level = clamp_meter_level(self.meter_level).max(1e-6);
+        (20.0 * level.log10()).clamp(MIN_GAIN_DB, 0.0)
     }
 }
 
@@ -490,6 +578,24 @@ impl MixerState {
         effective_gain_dbs(&self.tracks)
     }
 
+    /// Advance every track's peak meter by one frame (T1070), zipping
+    /// `levels` against `tracks` in order (see
+    /// [`TrackMixerState::tick_meter`] for the attack/decay and
+    /// sanitizing rules).
+    ///
+    /// Tracks beyond the end of `levels` tick with an instantaneous
+    /// level of `0.0` — i.e. they only decay — and extra levels
+    /// beyond the track count are ignored, so a short/empty `levels`
+    /// slice (or an empty mixer) is safe. Only the tracks'
+    /// `meter_level`s change; gains, pans, names and the master are
+    /// untouched.
+    pub fn tick_all_meters(&mut self, levels: &[f32], dt_sec: f32) {
+        for (index, track) in self.tracks.iter_mut().enumerate() {
+            let instant = levels.get(index).copied().unwrap_or(0.0);
+            track.tick_meter(instant, dt_sec);
+        }
+    }
+
     /// Master gain in dB, clamped on the fly via [`clamp_gain_db`].
     pub fn effective_master_gain_db(&self) -> f32 {
         clamp_gain_db(self.master_gain_db)
@@ -626,6 +732,8 @@ fn track_mixer_state_from_model_track(track: &model::Track) -> TrackMixerState {
         muted: track.muted,
         soloed: track.solo,
         pan: pan_from_model_pan(pan),
+        // The model carries no meter reading: start at silence.
+        meter_level: 0.0,
     };
     state.sanitize();
     state
@@ -935,6 +1043,7 @@ mod tests {
             muted,
             soloed,
             pan: 0.0,
+            meter_level: 0.0,
         }
     }
 
@@ -949,6 +1058,14 @@ mod tests {
             muted,
             soloed,
             pan,
+            meter_level: 0.0,
+        }
+    }
+
+    fn track_with_meter(meter_level: f32) -> TrackMixerState {
+        TrackMixerState {
+            meter_level,
+            ..TrackMixerState::default()
         }
     }
 
@@ -968,6 +1085,7 @@ mod tests {
         assert!(!t.muted);
         assert!(!t.soloed);
         assert_eq!(t.pan, 0.0);
+        assert_eq!(t.meter_level, 0.0);
     }
 
     #[test]
@@ -1092,6 +1210,203 @@ mod tests {
         let mut t = track(-20.0, true, true);
         t.reset();
         assert_eq!(t, TrackMixerState::default());
+    }
+
+    // --- peak meter (T1070) ----------------------------------------------
+
+    #[test]
+    fn meter_defaults_to_silence_in_every_constructor_and_reset() {
+        assert_eq!(TrackMixerState::default().meter_level, 0.0);
+        assert_eq!(TrackMixerState::new(-3.0, true, true).meter_level, 0.0);
+        assert_eq!(
+            TrackMixerState::new_with_pan(-3.0, true, true, 0.5).meter_level,
+            0.0
+        );
+        assert_eq!(track(0.0, false, false).meter_level, 0.0);
+        assert_eq!(track_with_pan(0.0, false, false, 0.5).meter_level, 0.0);
+
+        // Reset also clears a held peak (via Default).
+        let mut t = TrackMixerState::default();
+        t.tick_meter(0.9, 0.016);
+        assert_eq!(t.meter_level, 0.9);
+        t.reset();
+        assert_eq!(t, TrackMixerState::default());
+    }
+
+    #[test]
+    fn meter_attack_snaps_from_silence_and_clamps() {
+        // Instant-ish attack: straight to the sample, no ramp, even
+        // for a tiny (or invalid) dt.
+        let mut t = TrackMixerState::default();
+        t.tick_meter(0.8, 0.016);
+        assert_eq!(t.meter_level, 0.8);
+        // A higher sample attacks again from the held level.
+        t.tick_meter(0.95, f32::NAN);
+        assert_eq!(t.meter_level, 0.95);
+        // A lower sample does not pull the meter down (decay path,
+        // covered below) — here dt = 0 freezes that decay entirely.
+        t.tick_meter(0.1, 0.0);
+        assert_eq!(t.meter_level, 0.95);
+
+        // Finite samples saturate at full scale / silence.
+        let mut t = TrackMixerState::default();
+        t.tick_meter(2.5, 0.016);
+        assert_eq!(t.meter_level, 1.0);
+        let mut t = TrackMixerState::default();
+        t.tick_meter(-0.5, 0.016);
+        assert_eq!(t.meter_level, 0.0);
+    }
+
+    #[test]
+    fn meter_decay_is_exponential_with_tau_quarter_second() {
+        // exp(-dt / 0.25): dt = tau -> e^-1, dt = 2*tau -> e^-2,
+        // dt = 0.1 -> e^-0.4, dt = 0.05 -> e^-0.2.
+        assert_eq!(METER_DECAY_TAU_SEC, 0.25);
+        let mut t = track_with_meter(1.0);
+        t.tick_meter(0.0, 0.25);
+        approx(t.meter_level, 0.367_879_4); // e^-1
+        // A second quiet tau multiplies again: e^-1 * e^-1 = e^-2.
+        t.tick_meter(0.0, 0.25);
+        approx(t.meter_level, 0.135_335_3); // e^-2
+
+        let mut t = track_with_meter(1.0);
+        t.tick_meter(0.0, 0.1);
+        approx(t.meter_level, 0.670_320_0); // e^-0.4
+
+        let mut t = track_with_meter(1.0);
+        t.tick_meter(0.0, 0.05);
+        approx(t.meter_level, 0.818_730_8); // e^-0.2
+
+        let mut t = track_with_meter(1.0);
+        t.tick_meter(0.0, 0.5);
+        approx(t.meter_level, 0.135_335_3); // e^-2 in one step
+
+        // A lower (but nonzero) sample still takes the decay path:
+        // the meter decays from its held peak, it does not chase the
+        // sample down. 0.8 * e^-1.
+        let mut t = track_with_meter(0.8);
+        t.tick_meter(0.2, 0.25);
+        approx(t.meter_level, 0.294_303_6);
+    }
+
+    #[test]
+    fn meter_tick_invalid_inputs_decay_only_or_hold() {
+        // Non-finite instant levels never attack (+inf does not pin
+        // the meter at 1.0): they decay like silence. 0.8 * e^-1.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut t = track_with_meter(0.8);
+            t.tick_meter(bad, 0.25);
+            approx(t.meter_level, 0.294_303_6);
+        }
+        // Invalid dt (non-finite or <= 0) sanitizes to 0: a
+        // non-attacking tick holds the level exactly...
+        for bad_dt in [0.0, -0.1, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut t = track_with_meter(0.8);
+            t.tick_meter(0.0, bad_dt);
+            assert_eq!(t.meter_level, 0.8, "dt {bad_dt}");
+        }
+        // ...but an attacking sample still lands with an invalid dt.
+        let mut t = track_with_meter(0.2);
+        t.tick_meter(0.7, f32::NAN);
+        assert_eq!(t.meter_level, 0.7);
+        // A dirty held level is clamped before use: NaN reads as
+        // silence (so 0.4 attacks), hot clamps to full scale and
+        // then decays (e^-1).
+        let mut t = track_with_meter(f32::NAN);
+        t.tick_meter(0.4, 0.25);
+        assert_eq!(t.meter_level, 0.4);
+        let mut t = track_with_meter(2.0);
+        t.tick_meter(0.0, 0.25);
+        approx(t.meter_level, 0.367_879_4);
+    }
+
+    #[test]
+    fn meter_db_conversion_and_clamping() {
+        assert_eq!(track_with_meter(1.0).meter_db(), 0.0);
+        approx(track_with_meter(0.5).meter_db(), -6.020_6);
+        approx(track_with_meter(0.1).meter_db(), -20.0);
+        approx(track_with_meter(0.001).meter_db(), -60.0);
+        // Silence and anything at/below the 1e-6 floor read the
+        // finite -60 dB floor, never -inf/NaN.
+        assert_eq!(track_with_meter(0.0).meter_db(), MIN_GAIN_DB);
+        assert_eq!(track_with_meter(0.000_1).meter_db(), MIN_GAIN_DB);
+        assert_eq!(track_with_meter(-0.5).meter_db(), MIN_GAIN_DB);
+        assert_eq!(track_with_meter(f32::NAN).meter_db(), MIN_GAIN_DB);
+        // Hot levels clamp to 0 dB.
+        assert_eq!(track_with_meter(2.0).meter_db(), 0.0);
+        assert_eq!(track_with_meter(f32::INFINITY).meter_db(), 0.0);
+        // Pure: reading the meter does not mutate it.
+        let t = track_with_meter(0.5);
+        let _ = t.meter_db();
+        assert_eq!(t.meter_level, 0.5);
+    }
+
+    #[test]
+    fn meter_sanitize_clamps_dirty_level() {
+        for (dirty, expected) in [
+            (2.0, 1.0),
+            (f32::INFINITY, 1.0),
+            (-1.0, 0.0),
+            (f32::NEG_INFINITY, 0.0),
+            (f32::NAN, 0.0),
+            (0.5, 0.5),
+            (0.0, 0.0),
+            (1.0, 1.0),
+        ] {
+            let mut t = track_with_meter(dirty);
+            t.sanitize();
+            assert_eq!(t.meter_level, expected, "dirty {dirty}");
+        }
+    }
+
+    #[test]
+    fn tick_all_meters_zips_levels_and_missing_levels_decay() {
+        let mut mixer = MixerState::new(vec![
+            track(0.0, false, false),
+            track(-3.0, false, false),
+            track(3.0, true, false),
+        ]);
+        mixer.tracks[1].meter_level = 0.8;
+        mixer.tracks[2].meter_level = 0.5;
+        let gains_before: Vec<f32> = mixer.tracks.iter().map(|t| t.gain_db).collect();
+
+        // Row 0 attacks, row 1 decays (0.8 * e^-1), row 2 has no
+        // level supplied and decays from its held peak (0.5 * e^-1).
+        mixer.tick_all_meters(&[0.9, 0.0], 0.25);
+        assert_eq!(mixer.tracks[0].meter_level, 0.9);
+        approx(mixer.tracks[1].meter_level, 0.294_303_6);
+        approx(mixer.tracks[2].meter_level, 0.183_939_7);
+        // Only meter levels moved.
+        assert_eq!(
+            mixer.tracks.iter().map(|t| t.gain_db).collect::<Vec<_>>(),
+            gains_before
+        );
+
+        // Empty levels: every track decays (here dt = 0.5 -> e^-2).
+        mixer.tick_all_meters(&[], 0.5);
+        approx(mixer.tracks[0].meter_level, 0.9 * 0.135_335_3);
+        approx(mixer.tracks[1].meter_level, 0.294_303_6 * 0.135_335_3);
+        approx(mixer.tracks[2].meter_level, 0.183_939_7 * 0.135_335_3);
+
+        // Extra levels beyond the track count are ignored.
+        let mut single = MixerState::new(vec![track_with_meter(0.2)]);
+        single.tick_all_meters(&[0.0, 1.0], 0.25);
+        assert_eq!(single.tracks.len(), 1);
+        approx(single.tracks[0].meter_level, 0.2 * 0.367_879_4);
+
+        // Invalid dt reaches every track: attacks land, decays hold.
+        let mut mixer = MixerState::new(vec![
+            track_with_meter(0.1),
+            track_with_meter(0.8),
+        ]);
+        mixer.tick_all_meters(&[0.6, 0.0], f32::NAN);
+        assert_eq!(mixer.tracks[0].meter_level, 0.6);
+        assert_eq!(mixer.tracks[1].meter_level, 0.8);
+
+        // An empty mixer ticks without panicking.
+        let mut empty = MixerState::default();
+        empty.tick_all_meters(&[1.0], 0.25);
+        assert!(empty.tracks.is_empty());
     }
 
     // --- dB <-> linear conversion --------------------------------------

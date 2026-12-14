@@ -234,6 +234,190 @@ impl FramePumpConfig {
         config.start_sec = sanitize_start(start_sec);
         config
     }
+
+    /// Non-looping config for `source` at `width`x`height`: associated
+    /// form of the free `config_for_source` convenience constructor
+    /// (see it for the sanitising rules), with [`PumpLoopMode::Off`].
+    pub fn config_for_source(
+        source: impl AsRef<Path>,
+        width: u32,
+        height: u32,
+        fps: f64,
+        start_sec: f64,
+    ) -> Self {
+        config_for_source_with_loop_mode(
+            source.as_ref(),
+            width,
+            height,
+            fps,
+            start_sec,
+            PumpLoopMode::Off,
+        )
+    }
+
+    /// Looping config for `source` at `width`x`height`: associated form
+    /// of the free `config_for_source_looping` convenience constructor
+    /// (see it for the sanitising rules), with [`PumpLoopMode::Repeat`].
+    pub fn config_for_source_looping(
+        source: impl AsRef<Path>,
+        width: u32,
+        height: u32,
+        fps: f64,
+        start_sec: f64,
+    ) -> Self {
+        config_for_source_with_loop_mode(
+            source.as_ref(),
+            width,
+            height,
+            fps,
+            start_sec,
+            PumpLoopMode::Repeat,
+        )
+    }
+
+    /// Suggested decode dimensions for a `source_w`x`source_h` source:
+    /// associated form of the free `suggested_dimensions` helper (see
+    /// it for the cap, aspect and zero-dimension rules).
+    pub fn suggested_dimensions(
+        source_w: u32,
+        source_h: u32,
+        max_dimension: u32,
+    ) -> (u32, u32) {
+        suggested_dimensions_capped(source_w, source_h, max_dimension)
+    }
+}
+
+/// Shared core of the `config_for_source*` convenience constructors:
+/// build the raw config and return its [`FramePumpConfig::sanitized`]
+/// copy with `loop_mode` as given.
+fn config_for_source_with_loop_mode(
+    source: &Path,
+    width: u32,
+    height: u32,
+    fps: f64,
+    start_sec: f64,
+    loop_mode: PumpLoopMode,
+) -> FramePumpConfig {
+    FramePumpConfig {
+        source: source.to_path_buf(),
+        width,
+        height,
+        fps,
+        start_sec,
+        loop_mode,
+    }
+    .sanitized()
+}
+
+/// Convenience constructor for preview/app integrators: a sanitised
+/// [`FramePumpConfig`] decoding `source` at `width`x`height`, assumed
+/// constant `fps`, from `start_sec`, with [`PumpLoopMode::Off`] (play
+/// once to EOF).
+///
+/// Equivalent to building the struct literal and calling
+/// [`FramePumpConfig::sanitized`]: `source` is copied via
+/// `source.as_ref().to_path_buf()` and otherwise unchanged (an empty
+/// path is preserved here and rejected later by [`FramePump::start`]),
+/// dimensions are clamped to `1..=MAX_DIMENSION`, `fps` falls back to
+/// [`DEFAULT_FPS`] when not finite and in `0.0 < fps <= 240.0`, and
+/// `start_sec` becomes `0.0` unless finite and positive. Any
+/// `AsRef<Path>` works (`&str`, `String`, `&Path`, `PathBuf`, ...).
+/// Also available as [`FramePumpConfig::config_for_source`].
+pub fn config_for_source(
+    source: impl AsRef<Path>,
+    width: u32,
+    height: u32,
+    fps: f64,
+    start_sec: f64,
+) -> FramePumpConfig {
+    FramePumpConfig::config_for_source(source, width, height, fps, start_sec)
+}
+
+/// Convenience constructor for preview/app integrators: like
+/// [`config_for_source`], but with [`PumpLoopMode::Repeat`] so an
+/// EOF-ended pump is restarted for looping by the integrator via
+/// [`needs_restart_on_eof`] / [`FramePump::restart_with_same_config`].
+/// Also available as [`FramePumpConfig::config_for_source_looping`].
+pub fn config_for_source_looping(
+    source: impl AsRef<Path>,
+    width: u32,
+    height: u32,
+    fps: f64,
+    start_sec: f64,
+) -> FramePumpConfig {
+    FramePumpConfig::config_for_source_looping(source, width, height, fps, start_sec)
+}
+
+/// Shared core of [`suggested_dimensions`] /
+/// [`FramePumpConfig::suggested_dimensions`]; see the free function
+/// for the rules.
+fn suggested_dimensions_capped(
+    source_w: u32,
+    source_h: u32,
+    max_dimension: u32,
+) -> (u32, u32) {
+    if source_w == 0 || source_h == 0 {
+        return (0, 0);
+    }
+    // Effective per-axis cap: min(max_dimension, MAX_DIMENSION), with
+    // max_dimension == 0 meaning "no per-call cap" (MAX_DIMENSION alone).
+    let cap = if max_dimension == 0 {
+        MAX_DIMENSION
+    } else {
+        max_dimension.min(MAX_DIMENSION)
+    };
+    // Single aspect-preserving scale factor, never above 1.0 (no upscale).
+    let scale = (cap as f64 / source_w as f64)
+        .min(cap as f64 / source_h as f64)
+        .min(1.0);
+    let fit = |dim: u32| -> u32 {
+        let rounded = (dim as f64 * scale).round();
+        if rounded < 1.0 {
+            1
+        } else if rounded > cap as f64 {
+            cap
+        } else {
+            rounded as u32
+        }
+    };
+    (fit(source_w), fit(source_h))
+}
+
+/// Suggested decode dimensions for a source of `source_w`x`source_h`:
+/// the source size scaled *down* (never up) to fit a per-axis cap, with
+/// aspect preserved, for integrators that must pick a pump size from a
+/// probed source size and a maximum dimension.
+///
+/// Rules:
+/// - Effective cap: `min(max_dimension, MAX_DIMENSION)` — the result
+///   always fits within both [`MAX_DIMENSION`] (8192) and the
+///   `max_dimension` parameter — except that `max_dimension == 0`
+///   means "no per-call cap", so the effective cap is `MAX_DIMENSION`
+///   alone (source dims are then only scaled down to fit 8192).
+/// - Aspect is preserved with a single `f64` scale factor,
+///   `min(1.0, cap / source_w, cap / source_h)`, applied to both axes
+///   and rounded to nearest (`f64::round`), with a minimum of 1 per
+///   axis (a tiny dimension that would round to 0 becomes 1) and a
+///   final clamp at the effective cap. When the source already fits
+///   the cap the scale is `1.0`, so the source size is returned
+///   unchanged (identity; never upscaled towards a larger cap).
+/// - Invalid source: if either source dimension is `0`, returns
+///   `(0, 0)` as a "no suggestion" sentinel for unknown/probe-failed
+///   sizes, rather than inventing a 1px dimension (contrast
+///   [`FramePumpConfig::sanitized`], which clamps `0` to `1` for a
+///   config). Callers should treat `(0, 0)` as a signal to fall back
+///   to their own default size.
+///
+/// For example `suggested_dimensions(7680, 4320, 1920)` is exactly
+/// `(1920, 1080)`, and the portrait `suggested_dimensions(1080, 1920,
+/// 720)` is `(405, 720)`. Also available as
+/// [`FramePumpConfig::suggested_dimensions`].
+pub fn suggested_dimensions(
+    source_w: u32,
+    source_h: u32,
+    max_dimension: u32,
+) -> (u32, u32) {
+    FramePumpConfig::suggested_dimensions(source_w, source_h, max_dimension)
 }
 
 /// Whether an EOF-ended pump should be restarted for looping: only
@@ -1184,6 +1368,114 @@ mod tests {
         assert!(!needs_restart_on_eof(PumpLoopMode::Off, false));
         assert!(!needs_restart_on_eof(PumpLoopMode::Repeat, true));
         assert!(needs_restart_on_eof(PumpLoopMode::Repeat, false));
+    }
+
+    #[test]
+    fn config_for_source_builds_sanitized_off_config() {
+        let cfg = config_for_source("dir/clip.mp4", 640, 360, 25.0, 2.5);
+        assert_eq!(cfg.source, PathBuf::from("dir/clip.mp4"));
+        assert_eq!((cfg.width, cfg.height, cfg.fps, cfg.start_sec), (640, 360, 25.0, 2.5));
+        assert_eq!(cfg.loop_mode, PumpLoopMode::Off);
+        // Associated form agrees, field for field.
+        assert_eq!(
+            FramePumpConfig::config_for_source("dir/clip.mp4", 640, 360, 25.0, 2.5),
+            cfg
+        );
+
+        // Any AsRef<Path> works; every field is sanitised.
+        let path = Path::new("dir/other.mp4");
+        let dirty = config_for_source(path, 0, 99_999, f64::NAN, -3.0);
+        assert_eq!(dirty.source, PathBuf::from("dir/other.mp4"));
+        assert_eq!(
+            (dirty.width, dirty.height, dirty.fps, dirty.start_sec),
+            (1, MAX_DIMENSION, DEFAULT_FPS, 0.0)
+        );
+        assert_eq!(dirty.loop_mode, PumpLoopMode::Off);
+
+        let owned = config_for_source(PathBuf::from("a/b.mp4"), 2, 3, 30.0, 0.0);
+        assert_eq!(owned.source, PathBuf::from("a/b.mp4"));
+        assert_eq!((owned.width, owned.height), (2, 3));
+
+        // Source is preserved verbatim (empty stays empty; FramePump::start
+        // is the layer that rejects it).
+        assert!(config_for_source("", 2, 2, 25.0, 0.0).source.as_os_str().is_empty());
+    }
+
+    #[test]
+    fn config_for_source_looping_builds_sanitized_repeat_config() {
+        let cfg = config_for_source_looping("dir/clip.mp4", 1920, 1080, 30.0, 1.25);
+        assert_eq!(cfg.source, PathBuf::from("dir/clip.mp4"));
+        assert_eq!(
+            (cfg.width, cfg.height, cfg.fps, cfg.start_sec),
+            (1920, 1080, 30.0, 1.25)
+        );
+        assert_eq!(cfg.loop_mode, PumpLoopMode::Repeat);
+        assert_eq!(
+            FramePumpConfig::config_for_source_looping("dir/clip.mp4", 1920, 1080, 30.0, 1.25),
+            cfg
+        );
+
+        // Same sanitising as the non-looping builder.
+        let dirty = config_for_source_looping("x.mp4", u32::MAX, 0, f64::INFINITY, f64::NAN);
+        assert_eq!(dirty.source, PathBuf::from("x.mp4"));
+        assert_eq!(
+            (dirty.width, dirty.height, dirty.fps, dirty.start_sec),
+            (MAX_DIMENSION, 1, DEFAULT_FPS, 0.0)
+        );
+        assert_eq!(dirty.loop_mode, PumpLoopMode::Repeat);
+    }
+
+    #[test]
+    fn suggested_dimensions_identity_when_fits_and_never_upscales() {
+        assert_eq!(suggested_dimensions(640, 360, 1920), (640, 360));
+        assert_eq!(suggested_dimensions(1920, 1080, 1920), (1920, 1080), "exactly at cap");
+        assert_eq!(suggested_dimensions(640, 360, 8192), (640, 360), "larger cap: no upscale");
+        assert_eq!(suggested_dimensions(1, 1, 1), (1, 1));
+        assert_eq!(
+            FramePumpConfig::suggested_dimensions(640, 360, 1920),
+            (640, 360)
+        );
+    }
+
+    #[test]
+    fn suggested_dimensions_downscales_landscape_and_portrait() {
+        // Landscape: exact quarter scale to the 1920 cap.
+        assert_eq!(suggested_dimensions(7680, 4320, 1920), (1920, 1080));
+        assert_eq!(suggested_dimensions(7680, 4320, 3840), (3840, 2160));
+        // Portrait: the height is the limiting axis, aspect preserved.
+        assert_eq!(suggested_dimensions(1080, 1920, 720), (405, 720));
+        assert_eq!(suggested_dimensions(4320, 7680, 1920), (1080, 1920));
+        // Square stays square.
+        assert_eq!(suggested_dimensions(3000, 3000, 1000), (1000, 1000));
+    }
+
+    #[test]
+    fn suggested_dimensions_zero_source_and_zero_max() {
+        // Zero in either source dimension -> (0, 0) sentinel, whatever the cap.
+        assert_eq!(suggested_dimensions(0, 1080, 1920), (0, 0));
+        assert_eq!(suggested_dimensions(1920, 0, 1920), (0, 0));
+        assert_eq!(suggested_dimensions(0, 0, 1920), (0, 0));
+        assert_eq!(suggested_dimensions(0, 0, 0), (0, 0));
+        // max_dimension == 0 -> no per-call cap, only MAX_DIMENSION:
+        // fitting sources are returned unchanged...
+        assert_eq!(suggested_dimensions(1920, 1080, 0), (1920, 1080));
+        assert_eq!(suggested_dimensions(640, 360, 0), (640, 360));
+        // ...and oversized sources are aspect-scaled down to fit 8192.
+        assert_eq!(suggested_dimensions(9000, 4500, 0), (8192, 4096));
+    }
+
+    #[test]
+    fn suggested_dimensions_global_cap_and_rounding() {
+        // A per-call cap above MAX_DIMENSION is limited to MAX_DIMENSION.
+        assert_eq!(suggested_dimensions(16384, 8192, 16384), (8192, 4096));
+        assert_eq!(suggested_dimensions(9000, 4500, 16_384), (8192, 4096));
+        // ...but a source that fits MAX_DIMENSION is still identity.
+        assert_eq!(suggested_dimensions(7680, 4320, 16_384), (7680, 4320));
+        // Rounding to nearest: 333 * 0.5 = 166.5 rounds to 167.
+        assert_eq!(suggested_dimensions(1000, 333, 500), (500, 167));
+        // Minimum 1: the 1px axis would round to 0 at this scale.
+        assert_eq!(suggested_dimensions(10_000, 1, 10), (10, 1));
+        assert_eq!(suggested_dimensions(1, 10_000, 10), (1, 10));
     }
 
     // --- decode args --------------------------------------------------------

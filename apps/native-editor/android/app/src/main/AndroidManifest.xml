@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- T1063 P0 skeleton manifest: LAUNCHER entry only. No permissions, no
+         intake filters and no FileProvider are declared yet.
+
+         Activity choice (T736 spike sections 1.2, 6-P0 steps 1+7): this P0
+         skeleton uses android.app.NativeActivity — the zero-Java path
+         (eframe feature `android-native-activity`, no Maven/AndroidX Games
+         fetch, no AppCompat) — via the empty Kotlin subclass in
+         MainActivity.kt, which exists only so the component name resolves.
+
+         TODO(P0 GameActivity/IME decision): NativeActivity's text-input/IME
+         path is limited; GameActivity (com.google.androidgames.activity,
+         eframe `android-game-activity`) adds GameTextInput but requires
+         compiling Java/Kotlin against AndroidX Games from Maven. Decide
+         from the P0 text-entry test on emulator + a physical arm64 device,
+         then flip the activity class, the Cargo feature and the Gradle
+         dependencies together (see app/build.gradle).
+
+         TODO(P1, T937 B4/B6/B10): add here, with their bridges —
+         VIEW/SEND/SEND_MULTIPLE intake filters for video/*, image/*,
+         audio/* and application/vnd.openreel.project+json (copy the
+         mobile manifest filters verbatim), the FileProvider
+         (${applicationId}.fileprovider), RECORD_AUDIO +
+         MODIFY_AUDIO_SETTINGS, and POST_NOTIFICATIONS /
+         FOREGROUND_SERVICE* if/when the phase-2 export service lands.
+         A literal android:label is used (no @string resource) because
+         this skeleton intentionally ships no res/ files yet. -->
+
+    <application
+        android:allowBackup="false"
+        android:label="OpenEditor"
+        android:supportsRtl="true"
+        android:hardwareAccelerated="true"
+        android:largeHeap="true">
+
+        <activity
+            android:name=".MainActivity"
+            android:label="OpenEditor"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode|navigation|density">
+
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+
+            <!-- NativeActivity loads the `main` cdylib named here (T736
+                 section 1.2: the lib must be a cdylib named `main`).
+                 cargo-ndk stages libmain.so per ABI under jniLibs
+                 (see app/build.gradle hook). -->
+            <meta-data
+                android:name="android.app.lib_name"
+                android:value="main" />
+
+        </activity>
+
+    </application>
+
+</manifest>

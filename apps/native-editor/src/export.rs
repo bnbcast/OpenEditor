@@ -39,6 +39,13 @@
 //! runner spawns editor-core-built argv, not this builder, so effects
 //! do not reach queued exports through here.
 //!
+//! Future-compositing pure builders (no wiring in this change):
+//! [`concat_filter_complex`] and [`audio_mixdown_filter_complex`] build
+//! exact `-filter_complex` strings, and [`build_mixdown_args`] builds the
+//! standalone WAV-mixdown argv on top of the latter. Nothing spawns them
+//! yet; a future integrator wires them into the compositing/export path
+//! (see their docs).
+//!
 //! Scope / limitations (no full pipeline is claimed here): [`run_export`]
 //! spawns ffmpeg, closes its stdin immediately, drains stderr to the
 //! progress callback, and reports the exit status -- that stdin drop is a
@@ -742,6 +749,128 @@ pub fn build_ffmpeg_args_with_effects(
     let existing = args[value_index].to_string_lossy().into_owned();
     args[value_index] = OsString::from(format!("{existing},{chain}"));
     Ok(args)
+}
+
+/// Build the exact `-filter_complex` graph that concatenates `inputs`
+/// inputs, each contributing one video stream (`[i:v]`) and one audio
+/// stream (`[i:a]`), into the labelled outputs `[v]` / `[a]`:
+///
+/// ```text
+/// [0:v][0:a][1:v][1:a]...[n-1:v][n-1:a]concat=n=N:v=1:a=1[v][a]
+/// ```
+///
+/// e.g. `inputs == 2` yields
+/// `"[0:v][0:a][1:v][1:a]concat=n=2:v=1:a=1[v][a]"`. A future caller
+/// passes it as a single `-filter_complex` argv element and maps the
+/// labels with `-map "[v]" -map "[a]"`.
+///
+/// Returns `None` for `inputs < 2`: concatenating zero inputs is
+/// meaningless and a single input needs no `concat` filter at all (the
+/// caller should map that input's streams directly instead). This is a
+/// pure string builder -- it does not check that the inputs actually
+/// carry audio+video streams of matching dimensions/format/sample-rate,
+/// which ffmpeg's `concat` filter requires; that validation belongs to
+/// the future compositing caller that knows the inputs.
+pub fn concat_filter_complex(inputs: usize) -> Option<String> {
+    if inputs < 2 {
+        return None;
+    }
+    let mut graph = String::new();
+    for index in 0..inputs {
+        graph.push_str(&format!("[{index}:v][{index}:a]"));
+    }
+    graph.push_str(&format!("concat=n={inputs}:v=1:a=1[v][a]"));
+    Some(graph)
+}
+
+/// Build the exact `-filter_complex` graph that mixes `inputs` audio
+/// inputs (`[0:a]`, `[1:a]`, ...) into the labelled output `[a]`:
+///
+/// - `inputs == 0` -> `None` (there is nothing to mix).
+/// - `inputs == 1` -> `Some("[0:a]anull[a]")`: a passthrough `anull`
+///   graph, so a caller can use one uniform
+///   `-filter_complex <graph> -map "[a]"` shape for every non-empty
+///   input list instead of special-casing the single-input map.
+/// - `inputs >= 2` ->
+///   `"[0:a][1:a]...[n-1:a]amix=inputs=N:duration=longest[a]"`, e.g.
+///   `inputs == 2` yields
+///   `"[0:a][1:a]amix=inputs=2:duration=longest[a]"` (`duration=longest`:
+///   the mix runs until the longest input ends).
+///
+/// Pure string builder: stream/layout/sample-rate agreement between the
+/// inputs is ffmpeg `amix`'s concern at run time, not checked here.
+pub fn audio_mixdown_filter_complex(inputs: usize) -> Option<String> {
+    match inputs {
+        0 => None,
+        1 => Some("[0:a]anull[a]".to_string()),
+        _ => {
+            let mut graph = String::new();
+            for index in 0..inputs {
+                graph.push_str(&format!("[{index}:a]"));
+            }
+            graph.push_str(&format!("amix=inputs={inputs}:duration=longest[a]"));
+            Some(graph)
+        }
+    }
+}
+
+/// Build the ffmpeg argv (without the program name) that mixes every
+/// path in `inputs` down to one WAV at `output` with
+/// [`audio_mixdown_filter_complex`].
+///
+/// Exact shape for two inputs `a.wav` / `b.wav` and output `out.wav`:
+///
+/// ```text
+/// -y -protocol_whitelist file -i a.wav
+///    -protocol_whitelist file -i b.wav
+///    -filter_complex [0:a][1:a]amix=inputs=2:duration=longest[a]
+///    -map [a] -c:a pcm_s16le -f wav out.wav
+/// ```
+///
+/// Notes:
+/// - `-protocol_whitelist file` (T850 pattern) precedes *every* `-i`:
+///   input options are per-input in ffmpeg, so one whitelist before the
+///   first `-i` would not cover later inputs. The value is `file` only
+///   (not `file,pipe` as in [`build_ffmpeg_args`]): these inputs are
+///   regular files and no stdin pipe carries media here, so the tighter
+///   whitelist is correct.
+/// - `-f wav` is explicit before the output, so the muxer is `wav`
+///   regardless of the output path's extension; `-c:a pcm_s16le` is the
+///   uncompressed 16-bit PCM codec for the mixdown WAV.
+/// - Paths are copied verbatim as single `OsString` argv elements (no
+///   shell, no quoting), and `output` is the last element.
+/// - `inputs.is_empty()` returns an **empty** `Vec`: the filter graph
+///   is `None` for zero inputs (see [`audio_mixdown_filter_complex`]),
+///   and this infallible signature has no error channel, so the empty
+///   argv is the documented "nothing to run" sentinel -- a future
+///   caller must check `is_empty()` and must not spawn it. A single
+///   input is still a valid (passthrough) mixdown via `anull`.
+///
+/// Pure: no filesystem, process, or environment access, and nothing in
+/// this change spawns it. Future wiring (integrator note): spawn via
+/// [`ffmpeg_program`] + [`assembled_command`], verify the result with
+/// [`check_output_file`], then feed the mixdown WAV to
+/// [`build_ffmpeg_args`] as its `wav_path`; the editor-core context
+/// equivalent of these builders is future work alongside that wiring.
+pub fn build_mixdown_args(inputs: &[PathBuf], output: &Path) -> Vec<OsString> {
+    let Some(filter) = audio_mixdown_filter_complex(inputs.len()) else {
+        return Vec::new();
+    };
+    let mut args: Vec<OsString> = Vec::new();
+    // Overwrite prompt safety, mirroring `build_ffmpeg_args`.
+    push(&mut args, "-y");
+    for input in inputs {
+        // T850/F1: repeated before each `-i` (per-input options), file
+        // inputs only.
+        push_pair(&mut args, "-protocol_whitelist", "file");
+        push_pair(&mut args, "-i", input.as_os_str().to_os_string());
+    }
+    push_pair(&mut args, "-filter_complex", filter);
+    push_pair(&mut args, "-map", "[a]");
+    push_pair(&mut args, "-c:a", "pcm_s16le");
+    push_pair(&mut args, "-f", "wav");
+    push(&mut args, output.as_os_str().to_os_string());
+    args
 }
 
 /// Resolve the ffmpeg program to spawn: `$OPENREEL_FFMPEG`, else the legacy
@@ -2257,5 +2386,164 @@ mod tests {
         ] {
             assert_eq!(nearest_preset(width, height), None, "{width}x{height}");
         }
+    }
+
+    #[test]
+    fn concat_filter_complex_exact_strings_and_edges() {
+        // Fewer than two inputs cannot be concatenated.
+        assert_eq!(concat_filter_complex(0), None);
+        assert_eq!(concat_filter_complex(1), None);
+        // Exact format: per-input [i:v][i:a] labels, then the concat
+        // filter with v=1:a=1 into [v][a].
+        assert_eq!(
+            concat_filter_complex(2).as_deref(),
+            Some("[0:v][0:a][1:v][1:a]concat=n=2:v=1:a=1[v][a]")
+        );
+        assert_eq!(
+            concat_filter_complex(3).as_deref(),
+            Some("[0:v][0:a][1:v][1:a][2:v][2:a]concat=n=3:v=1:a=1[v][a]")
+        );
+        assert_eq!(
+            concat_filter_complex(4).as_deref(),
+            Some("[0:v][0:a][1:v][1:a][2:v][2:a][3:v][3:a]concat=n=4:v=1:a=1[v][a]")
+        );
+    }
+
+    #[test]
+    fn audio_mixdown_filter_complex_exact_strings_and_edges() {
+        // Zero inputs: nothing to mix.
+        assert_eq!(audio_mixdown_filter_complex(0), None);
+        // Single input: documented anull passthrough, so callers keep a
+        // uniform -filter_complex / -map "[a]" shape.
+        assert_eq!(
+            audio_mixdown_filter_complex(1).as_deref(),
+            Some("[0:a]anull[a]")
+        );
+        // Two or more: amix over every [i:a], longest duration wins.
+        assert_eq!(
+            audio_mixdown_filter_complex(2).as_deref(),
+            Some("[0:a][1:a]amix=inputs=2:duration=longest[a]")
+        );
+        assert_eq!(
+            audio_mixdown_filter_complex(3).as_deref(),
+            Some("[0:a][1:a][2:a]amix=inputs=3:duration=longest[a]")
+        );
+    }
+
+    #[test]
+    fn build_mixdown_args_exact_golden_two_inputs() {
+        let inputs = [PathBuf::from("a.wav"), PathBuf::from("b.wav")];
+        let args = build_mixdown_args(&inputs, Path::new("out.wav"));
+        let a = str_args(&args);
+        let expected: Vec<String> = [
+            "-y",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+            "a.wav",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+            "b.wav",
+            "-filter_complex",
+            "[0:a][1:a]amix=inputs=2:duration=longest[a]",
+            "-map",
+            "[a]",
+            "-c:a",
+            "pcm_s16le",
+            "-f",
+            "wav",
+            "out.wav",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(a, expected);
+    }
+
+    #[test]
+    fn build_mixdown_args_whitelist_precedes_every_input() {
+        // T850/F1 scan (mirrors protocol_whitelist_precedes_every_input):
+        // every `-i` must be covered by a preceding
+        // `-protocol_whitelist file` pair since the previous `-i`.
+        let assert_covers_all_inputs = |a: &[String], input_count: usize| {
+            let mut covered = false;
+            let mut input_seen = 0usize;
+            for (idx, arg) in a.iter().enumerate() {
+                if arg == "-protocol_whitelist" {
+                    assert_eq!(a[idx + 1], "file", "{}", a.join(" "));
+                    covered = true;
+                } else if arg == "-i" {
+                    assert!(covered, "uncovered -i in: {}", a.join(" "));
+                    covered = false;
+                    input_seen += 1;
+                }
+            }
+            assert_eq!(input_seen, input_count, "{}", a.join(" "));
+            assert_eq!(
+                a.iter().filter(|arg| arg.as_str() == "-protocol_whitelist").count(),
+                input_count,
+                "{}",
+                a.join(" ")
+            );
+        };
+
+        for inputs in [
+            vec![PathBuf::from("only.wav")],
+            vec![PathBuf::from("a.wav"), PathBuf::from("b.wav")],
+            vec![
+                PathBuf::from("a.wav"),
+                PathBuf::from("b.wav"),
+                PathBuf::from("c.wav"),
+            ],
+        ] {
+            let args = build_mixdown_args(&inputs, Path::new("out.wav"));
+            assert_covers_all_inputs(&str_args(&args), inputs.len());
+        }
+    }
+
+    #[test]
+    fn build_mixdown_args_single_input_passthrough_and_empty_edge() {
+        // Single input: the anull passthrough graph, still mapped via
+        // [a], with the path (space included) as one argv element.
+        let inputs = [PathBuf::from("in one.wav")];
+        let args = build_mixdown_args(&inputs, Path::new("out.wav"));
+        let a = str_args(&args);
+        assert!(pair(&a, "-filter_complex", "[0:a]anull[a]"), "{}", a.join(" "));
+        assert!(pair(&a, "-map", "[a]"), "{}", a.join(" "));
+        assert!(pair(&a, "-c:a", "pcm_s16le"), "{}", a.join(" "));
+        // Explicit wav muxer before the output, which stays last.
+        assert!(pair(&a, "-f", "wav"), "{}", a.join(" "));
+        let f_pos = a.iter().position(|arg| arg == "-f").expect("-f present");
+        assert!(f_pos + 1 < a.len() - 1, "{}", a.join(" "));
+        assert_eq!(a.last().map(String::as_str), Some("out.wav"));
+        assert!(args.iter().any(|arg| arg == OsString::from("in one.wav")));
+
+        // No inputs: the documented empty-argv sentinel (the filter
+        // graph is None); a caller must not spawn this.
+        let empty = build_mixdown_args(&[], Path::new("out.wav"));
+        assert!(empty.is_empty());
+        assert_eq!(audio_mixdown_filter_complex(0), None);
+
+        // Three inputs: filter counts every input, one -i/-protocol_
+        // whitelist pair each (covered in depth by the scan test).
+        let inputs = [
+            PathBuf::from("a.wav"),
+            PathBuf::from("b.wav"),
+            PathBuf::from("c.wav"),
+        ];
+        let args = build_mixdown_args(&inputs, Path::new("mix.wav"));
+        let a = str_args(&args);
+        assert!(
+            pair(
+                &a,
+                "-filter_complex",
+                "[0:a][1:a][2:a]amix=inputs=3:duration=longest[a]"
+            ),
+            "{}",
+            a.join(" ")
+        );
+        assert_eq!(a.iter().filter(|arg| arg.as_str() == "-i").count(), 3);
+        assert_eq!(a.last().map(String::as_str), Some("mix.wav"));
     }
 }

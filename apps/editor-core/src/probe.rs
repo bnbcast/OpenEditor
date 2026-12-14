@@ -16,6 +16,26 @@
 
 use serde::Serialize;
 
+/// Per-stream tags from the indented `Metadata:` block following a
+/// stream line in `ffmpeg -i` stderr (T1080). `language` is the metadata
+/// value only; the `(eng)` in the stream header itself continues to
+/// populate `AudioStreamProbe::language`. Both fields stay `None` when
+/// the metadata block (or the key) is absent.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamTags {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+impl StreamTags {
+    fn is_empty(&self) -> bool {
+        self.language.is_none() && self.title.is_none()
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AudioStreamProbe {
@@ -25,6 +45,10 @@ pub struct AudioStreamProbe {
     pub sample_rate: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
+    /// `language`/`title` keys from the stream's `Metadata:` block;
+    /// omitted from JSON when both are absent.
+    #[serde(skip_serializing_if = "StreamTags::is_empty")]
+    pub tags: StreamTags,
 }
 
 /// Simplified port of Electron `MediaProbe` (`ingest/probe-media.ts` `parseFfmpegProbe`,
@@ -331,6 +355,7 @@ fn parse_audio_stream(line: &str) -> AudioStreamProbe {
         channels,
         sample_rate,
         language,
+        tags: StreamTags::default(),
     }
 }
 
@@ -348,6 +373,39 @@ fn contains_field_word(lower_line: &str, word: &str) -> bool {
         .any(|tok| tok == word)
 }
 
+/// Leading-space/tab count of `line` (ffmpeg indents with spaces:
+/// stream lines by 2, a stream's `Metadata:` header by 4, its entries
+/// by 6 in the fixtures above).
+fn leading_indent(line: &str) -> usize {
+    line.chars()
+        .take_while(|c| *c == ' ' || *c == '\t')
+        .count()
+}
+
+/// Capture one trimmed metadata entry (`language        : eng`) into
+/// `tags`: keys match case-insensitively, values are trimmed (and may
+/// themselves contain `:`), empty values are ignored, and the first
+/// non-empty value for a key wins.
+fn capture_stream_tag(tags: &mut StreamTags, trimmed_entry: &str) {
+    let Some((key, value)) = trimmed_entry.split_once(':') else {
+        return;
+    };
+    let value = value.trim();
+    if value.is_empty() {
+        return;
+    }
+    let key = key.trim();
+    if key.eq_ignore_ascii_case("language") {
+        if tags.language.is_none() {
+            tags.language = Some(value.to_string());
+        }
+    } else if key.eq_ignore_ascii_case("title") {
+        if tags.title.is_none() {
+            tags.title = Some(value.to_string());
+        }
+    }
+}
+
 /// Parse the stream summary `ffmpeg -hide_banner -i <file>` prints to stderr.
 /// Pure function (no process), ported from `parseFfmpegProbe` + `parseAudioStreams`.
 pub fn parse_ffmpeg_probe(stderr: &str) -> MediaProbe {
@@ -361,18 +419,69 @@ pub fn parse_ffmpeg_probe(stderr: &str) -> MediaProbe {
     probe.duration = parse_duration_secs(stderr);
 
     let mut in_video_stream = false;
+    // Index (into `probe.audio_streams`) of the audio stream whose
+    // following `Metadata:` block is being collected, if any. Reset by
+    // every stream line, so a video/attached-pic/subtitle stream's
+    // metadata can never leak into an earlier audio stream's tags.
+    // (There is no separate video-stream type in this file -- the video
+    // fields live flat on `MediaProbe` -- so only audio streams carry
+    // `StreamTags`.)
+    let mut current_audio_stream: Option<usize> = None;
+    // Indent of the current stream's (or container's) `Metadata:`
+    // header while inside its block; entries are indented deeper than
+    // the header (header 4, entries 6 in the fixtures above).
+    let mut metadata_indent: Option<usize> = None;
     for line in stderr.lines() {
         if probe.start_timecode.is_none() {
             if let Some(tc) = parse_timecode_line(line) {
                 probe.start_timecode = Some(tc);
             }
         }
-        let is_stream = line.contains("Stream #");
+        let indent = leading_indent(line);
+        let trimmed = line.trim();
+        let in_metadata_entry = matches!(metadata_indent, Some(mi) if indent > mi);
+        // A stream line starts the (trimmed) line; an indented entry or
+        // continuation inside a `Metadata:` block is never a new stream,
+        // even when its value contains "Stream #...".
+        let is_stream = trimmed.starts_with("Stream #") && !in_metadata_entry;
         if is_stream {
             in_video_stream = false;
+            metadata_indent = None;
+            current_audio_stream = None;
             if line.contains("Audio:") {
                 probe.has_audio = true;
                 probe.audio_streams.push(parse_audio_stream(line));
+                current_audio_stream = Some(probe.audio_streams.len() - 1);
+            }
+        } else {
+            // Track every `Metadata:` block (container, video, audio) so
+            // indented entries/continuations are never mistaken for a
+            // stream line above; only audio entries are captured below.
+            // `get(..9)` (not `[..9]`) so a multibyte char near the slice
+            // point cannot panic, as in `parse_timecode_line`.
+            let is_metadata_header =
+                matches!(trimmed.get(..9), Some(p) if p.eq_ignore_ascii_case("metadata:"))
+                    && trimmed[9..].trim().is_empty();
+            if is_metadata_header {
+                metadata_indent = Some(indent);
+            } else {
+                if let Some(audio_idx) = current_audio_stream {
+                    let in_metadata = matches!(metadata_indent, Some(mi) if indent > mi);
+                    // Entries of a headerless block in synthetic fixtures:
+                    // SAMPLE entries sit at indent 6 vs stream lines at 2,
+                    // so an indented-enough (>= 4) line right after the
+                    // stream line also counts as an entry.
+                    let indented_entry = metadata_indent.is_none() && indent >= 4;
+                    if in_metadata || indented_entry {
+                        if let Some(stream) = probe.audio_streams.get_mut(audio_idx) {
+                            capture_stream_tag(&mut stream.tags, trimmed);
+                        }
+                    }
+                }
+                // A line dedented to the header's level ends the block.
+                if matches!(metadata_indent, Some(mi) if indent <= mi) {
+                    metadata_indent = None;
+                }
             }
         }
         if in_video_stream {
@@ -495,6 +604,10 @@ mod tests {
         assert_eq!(audio.channels, 2);
         assert_eq!(audio.sample_rate, 48000);
         assert_eq!(audio.language.as_deref(), Some("eng"));
+        // T1080: the audio `Metadata:` block's `language` lands in
+        // `tags`; no `title` key there, so it stays `None`.
+        assert_eq!(audio.tags.language.as_deref(), Some("eng"));
+        assert_eq!(audio.tags.title, None);
     }
 
     #[test]
@@ -768,5 +881,153 @@ mod tests {
             assert_eq!(probe.width, None, "{dims}");
             assert_eq!(probe.height, None, "{dims}");
         }
+    }
+
+    // --- StreamTags from stream `Metadata:` blocks (T1080) ---------------
+    // Fixtures mirror SAMPLE's indentation: stream lines at 2 spaces,
+    // `Metadata:` at 4, entries at 6. `tags` come from the metadata
+    // entries only; the `(eng)` stream-header tag still populates the
+    // separate `language` field, and container/video metadata never
+    // leaks into an audio stream's tags.
+
+    #[test]
+    fn stream_tags_captured_from_eng_and_default_audio_metadata_blocks() {
+        let stderr = r#"Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'clip.mp4':
+  Metadata:
+    title           : Container Title
+    language        : xxx
+  Duration: 00:01:23.45, start: 0.000000, bitrate: 1234 kb/s
+  Stream #0:0(und): Video: h264 (High), yuv420p(progressive), 1920x1080 [SAR 1:1 DAR 16:9], 25 fps, 25 tbr, 90k tbn (default)
+    Metadata:
+      title           : Main Feature
+      rotate          : 90
+  Stream #0:1(eng): Audio: aac (LC), 48000 Hz, stereo, fltp, 128 kb/s (default)
+    Metadata:
+      language        : eng
+      title           : English: Stereo
+  Stream #0:2(fra): Audio: ac3, 48000 Hz, 5.1(side), 384 kb/s
+    Metadata:
+      TITLE           : French 5.1
+      language        : fra
+"#;
+        let probe = parse_ffmpeg_probe(stderr);
+        assert_eq!(probe.audio_streams.len(), 2);
+        let eng = &probe.audio_streams[0];
+        assert_eq!(eng.language.as_deref(), Some("eng"));
+        assert_eq!(eng.tags.language.as_deref(), Some("eng"));
+        // Values are trimmed and keep any later `:`; the video stream's
+        // `Main Feature` title must not leak into the audio tags.
+        assert_eq!(eng.tags.title.as_deref(), Some("English: Stereo"));
+        let fra = &probe.audio_streams[1];
+        assert_eq!(fra.language.as_deref(), Some("fra"));
+        // Case-insensitive keys (`TITLE`).
+        assert_eq!(fra.tags.title.as_deref(), Some("French 5.1"));
+        assert_eq!(fra.tags.language.as_deref(), Some("fra"));
+    }
+
+    #[test]
+    fn stream_tags_missing_metadata_yields_none_fields() {
+        let stderr = r#"Input #0, mp3, from 'song.mp3':
+  Metadata:
+    title           : Container Song
+    language        : eng
+  Duration: 00:03:00.00, start: 0.000000, bitrate: 128 kb/s
+  Stream #0:0(eng): Audio: mp3, 44100 Hz, stereo, fltp, 128 kb/s
+  Stream #0:1: Audio: aac (LC), 48000 Hz, mono, fltp, 64 kb/s (default)
+    Metadata:
+      encoder         : Lavf61.1.101
+      handler_name    : SoundHandler
+  title             : Dedented After Block
+"#;
+        let probe = parse_ffmpeg_probe(stderr);
+        assert_eq!(probe.audio_streams.len(), 2);
+        // No metadata block at all: the header `(eng)` still fills
+        // `language`, but `tags` stay empty (`None`/`None`) and the
+        // container `title`/`language` above never leak in.
+        assert_eq!(probe.audio_streams[0].language.as_deref(), Some("eng"));
+        assert_eq!(probe.audio_streams[0].tags, StreamTags::default());
+        // A metadata block without language/title keys (and a dedented
+        // `title:` line that ends the block) also yields `None` fields.
+        assert_eq!(
+            probe.audio_streams[1].tags,
+            StreamTags {
+                language: None,
+                title: None,
+            }
+        );
+    }
+
+    #[test]
+    fn stream_tags_duplicate_keys_first_wins() {
+        let stderr = r#"Input #0, mov, from 'clip.mp4':
+  Duration: 00:00:10.00, start: 0.000000, bitrate: 1234 kb/s
+  Stream #0:1(eng): Audio: aac (LC), 48000 Hz, stereo, fltp, 128 kb/s (default)
+    Metadata:
+      Language        : eng
+      language        : fra
+      TITLE           : First Title
+      title           : Second Title
+      language        : deu
+"#;
+        let probe = parse_ffmpeg_probe(stderr);
+        assert_eq!(probe.audio_streams.len(), 1);
+        assert_eq!(probe.audio_streams[0].tags.language.as_deref(), Some("eng"));
+        assert_eq!(
+            probe.audio_streams[0].tags.title.as_deref(),
+            Some("First Title")
+        );
+    }
+
+    #[test]
+    fn stream_tags_indented_continuations_are_not_new_streams() {
+        // Inside a `Metadata:` block (indent 6 > header 4) a line is an
+        // entry/continuation even when it starts with (or the value
+        // contains) "Stream #...": it must neither spawn a stream nor
+        // end the block. The real next stream (indent 2) does both.
+        let stderr = r#"Input #0, mov, from 'clip.mp4':
+  Duration: 00:00:10.00, start: 0.000000, bitrate: 1234 kb/s
+  Stream #0:1(eng): Audio: aac (LC), 48000 Hz, stereo, fltp, 128 kb/s (default)
+    Metadata:
+      language        : eng
+      title           : Stream #0:9(eng): Audio: not-a-real-stream
+      Stream #0:9(eng): Audio: fake, 8000 Hz, mono, 8 kb/s
+      title           : Should Not Win
+  Stream #0:2(fra): Audio: ac3, 48000 Hz, 5.1(side), 384 kb/s
+    Metadata:
+      language        : fra
+"#;
+        let probe = parse_ffmpeg_probe(stderr);
+        assert_eq!(probe.audio_streams.len(), 2);
+        let first = &probe.audio_streams[0];
+        assert_eq!(first.codec, "aac");
+        assert_eq!(first.sample_rate, 48000);
+        assert_eq!(first.tags.language.as_deref(), Some("eng"));
+        assert_eq!(
+            first.tags.title.as_deref(),
+            Some("Stream #0:9(eng): Audio: not-a-real-stream")
+        );
+        assert_eq!(probe.audio_streams[1].codec, "ac3");
+        assert_eq!(probe.audio_streams[1].tags.language.as_deref(), Some("fra"));
+        assert_eq!(probe.audio_streams[1].tags.title, None);
+    }
+
+    #[test]
+    fn stream_tags_indented_entries_without_metadata_header_are_captured() {
+        // ffmpeg always prints the `Metadata:` header, but synthetic
+        // headerless blocks still land under the indent rule: entries
+        // are indented well past the stream line (SAMPLE: 6 vs 2).
+        let stderr = r#"Input #0, mov, from 'clip.mp4':
+  Duration: 00:00:10.00, start: 0, bitrate: 1 kb/s
+  Stream #0:0(eng): Audio: aac (LC), 48000 Hz, stereo, fltp, 128 kb/s
+      language        : eng
+      title           : Headerless
+"#;
+        let probe = parse_ffmpeg_probe(stderr);
+        assert_eq!(probe.audio_streams.len(), 1);
+        assert_eq!(probe.audio_streams[0].tags.language.as_deref(), Some("eng"));
+        assert_eq!(
+            probe.audio_streams[0].tags.title.as_deref(),
+            Some("Headerless")
+        );
     }
 }

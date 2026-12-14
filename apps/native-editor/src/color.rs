@@ -77,6 +77,19 @@
 //!     color::render_vectorscope_section(ui, &scope);
 //! }
 //! ```
+//!
+//! White-balance scope (T1073): [`kelvin_to_rgb_gains`] converts a
+//! colour temperature (kelvin) plus a tint (`-1.0..=1.0`) into
+//! per-channel gains via the Tanner Helland blackbody approximation
+//! (green-normalised; see that function for the exact model and its
+//! limits), and [`apply_white_balance`] multiplies packed RGBA pixels
+//! by those gains. The RGBA bytes are integrator-supplied, as for the
+//! histogram/vectorscope; wiring example:
+//!
+//! ```ignore
+//! let mut frame = preview_rgba.clone();
+//! color::apply_white_balance(&mut frame, 3200.0, 0.0);
+//! ```
 
 use egui::epaint::PathShape;
 use egui::{Color32, Grid, Pos2, Rect, Rounding, Shape, Stroke, Ui, Vec2};
@@ -1220,6 +1233,158 @@ pub fn render_color_panel_with_vectorscope(
     render_vectorscope_section(ui, data);
 }
 
+// --- white-balance scope ---------------------------------------------------
+
+/// Smallest accepted colour temperature for [`kelvin_to_rgb_gains`] /
+/// [`apply_white_balance`] (finite inputs below this clamp up to it).
+pub const WHITE_BALANCE_MIN_KELVIN: f64 = 1000.0;
+/// Largest accepted colour temperature for [`kelvin_to_rgb_gains`] /
+/// [`apply_white_balance`] (finite inputs above this clamp down to it).
+pub const WHITE_BALANCE_MAX_KELVIN: f64 = 40_000.0;
+/// Neutral reference temperature: non-finite (`NaN`/infinite) kelvin
+/// inputs fall back to this (approximate daylight, gains ≈ `(1, 1, 1)`
+/// at zero tint).
+pub const WHITE_BALANCE_DEFAULT_KELVIN: f64 = 6500.0;
+/// Tint strength: the peak green-gain change at `tint == ±1.0` is a
+/// factor of `1.0 - WHITE_BALANCE_TINT_STRENGTH * tint` (i.e. `0.75`
+/// for `tint == 1.0`, `1.25` for `tint == -1.0`).
+pub const WHITE_BALANCE_TINT_STRENGTH: f32 = 0.25;
+
+/// Sanitized kelvin for [`kelvin_to_rgb_gains`]: non-finite values
+/// become [`WHITE_BALANCE_DEFAULT_KELVIN`], finite values clamp to
+/// `1000.0..=40000.0`.
+fn sanitize_white_balance_kelvin(kelvin: f64) -> f64 {
+    if kelvin.is_finite() {
+        kelvin.clamp(WHITE_BALANCE_MIN_KELVIN, WHITE_BALANCE_MAX_KELVIN)
+    } else {
+        WHITE_BALANCE_DEFAULT_KELVIN
+    }
+}
+
+/// Sanitized tint for [`kelvin_to_rgb_gains`]: non-finite values
+/// become neutral (`0.0`), finite values clamp to `-1.0..=1.0`.
+fn sanitize_white_balance_tint(tint: f32) -> f32 {
+    if tint.is_finite() {
+        tint.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Tanner Helland blackbody RGB approximation for a sanitized kelvin
+/// (see [`sanitize_white_balance_kelvin`]; callers sanitize first):
+/// with `t = kelvin / 100`, each channel is an empirical fit clamped
+/// to `0.0..=255.0` — red is `255` up to `t = 66` then a power law in
+/// `t - 60`, green is logarithmic in `t` up to `66` then a power law,
+/// and blue is `0` up to `t = 19`, logarithmic in `t - 10` up to `66`,
+/// then `255`. This is a cheap fit for display RGB, not a Planckian
+/// computation through CIE XYZ.
+fn blackbody_rgb_tanner_helland(kelvin: f64) -> (f64, f64, f64) {
+    let t = kelvin / 100.0;
+    let red = if t <= 66.0 {
+        255.0
+    } else {
+        329.698_727_446 * (t - 60.0).powf(-0.133_204_759_2)
+    };
+    let green = if t <= 66.0 {
+        99.470_802_586_1 * t.ln() - 161.119_568_166_1
+    } else {
+        288.122_169_528_3 * (t - 60.0).powf(-0.075_514_849_2)
+    };
+    let blue = if t <= 19.0 {
+        0.0
+    } else if t <= 66.0 {
+        138.517_731_223_1 * (t - 10.0).ln() - 305.044_792_730_7
+    } else {
+        255.0
+    };
+    (
+        red.clamp(0.0, 255.0),
+        green.clamp(0.0, 255.0),
+        blue.clamp(0.0, 255.0),
+    )
+}
+
+/// Per-channel white-balance gains `(red, green, blue)` for a colour
+/// temperature and tint.
+///
+/// Temperature part: the Tanner Helland blackbody RGB of `kelvin`
+/// (see `blackbody_rgb_tanner_helland`) normalized so green is `1.0`
+/// — red/blue are the blackbody red/blue divided by its green — so
+/// the returned gains are relative weights, not absolute colours.
+/// Warm temperatures boost red over blue (at `3200 K` the gains are
+/// ≈ `(1.389, 1.0, 0.671)`), cool temperatures boost blue over red
+/// (at `9000 K`, ≈ `(0.940, 1.0, 1.144)`), and `6500 K` is near-neutral
+/// (≈ `(1.004, 1.0, 0.984)`, within `0.05` of `(1, 1, 1)` but not
+/// exactly it, because the Helland fit does not pass exactly through
+/// neutral at daylight). Multiplying by these gains therefore tints
+/// *toward* the colour of `kelvin`; it is not the inverse correction
+/// (dividing out) for light shot at `kelvin`.
+///
+/// Approximation limits: Helland is an empirical fit for display RGB
+/// over roughly `1000..=40000 K` (its blue channel is `0` at or below
+/// `1900 K`, so the blue gain is `0.0` there), not a spectral/Planckian
+/// integration; treat extreme-temperature gains as a look, not colorimetry.
+///
+/// Sanitization: non-finite `kelvin` (`NaN`/infinite) falls back to
+/// `6500 K` ([`WHITE_BALANCE_DEFAULT_KELVIN`]); finite `kelvin`
+/// clamps to `1000.0..=40000.0`. Non-finite `tint` is `0.0`
+/// (neutral); finite `tint` clamps to `-1.0..=1.0`.
+///
+/// Tint part (simple green/magenta model): the green gain — `1.0`
+/// after the temperature normalization — is multiplied by
+/// `1.0 - 0.25 * tint` ([`WHITE_BALANCE_TINT_STRENGTH`]): at
+/// `tint == 1.0` green is cut to `0.75` (a magenta shift, red/blue
+/// unchanged), at `tint == -1.0` green is raised to `1.25` (a green
+/// shift), and `tint == 0.0` leaves every gain untouched.
+pub fn kelvin_to_rgb_gains(kelvin: f64, tint: f32) -> (f32, f32, f32) {
+    let kelvin = sanitize_white_balance_kelvin(kelvin);
+    let tint = sanitize_white_balance_tint(tint);
+    let (red, green, blue) = blackbody_rgb_tanner_helland(kelvin);
+    // Green is strictly positive over the sanitized range (its
+    // smallest value, at 1000 K, is ≈ 67.9 before clamping); fall
+    // back to a neutral divisor rather than dividing by a degenerate
+    // value if the fit ever changes.
+    let green = if green > 0.0 && green.is_finite() { green } else { 1.0 };
+    let green_gain = 1.0_f32 - WHITE_BALANCE_TINT_STRENGTH * tint;
+    (
+        (red / green) as f32,
+        green_gain,
+        (blue / green) as f32,
+    )
+}
+
+/// One scaled channel byte for [`apply_white_balance`]: multiply,
+/// round to nearest, clamp to `0..=255`.
+fn scale_byte_for_white_balance(value: u8, gain: f32) -> u8 {
+    (f32::from(value) * gain).round().clamp(0.0, 255.0) as u8
+}
+
+/// Applies [`kelvin_to_rgb_gains`] (`kelvin`, `tint`) to packed RGBA
+/// bytes in place (stride 4, byte order R, G, B, A): each colour
+/// channel is multiplied by its gain, rounded to nearest and clamped
+/// to `0..=255`; alpha is untouched. A trailing incomplete pixel (a
+/// final 1–3 bytes) is left untouched, as in
+/// [`histogram_from_rgba`]/[`vectorscope_from_rgba`]; an empty slice
+/// is a no-op.
+///
+/// At `6500 K` with `tint == 0.0` this is identity-ish (a `128` grey
+/// pixel becomes `(128, 128, 126)`, since the Helland gains there are
+/// ≈ `(1.004, 1.0, 0.984)` — see [`kelvin_to_rgb_gains`]); warm
+/// temperatures boost red (a `128` grey at `3200 K` becomes
+/// `(178, 128, 86)`) and cool temperatures boost blue. Non-finite and
+/// out-of-range `kelvin`/`tint` sanitize exactly as in
+/// [`kelvin_to_rgb_gains`].
+pub fn apply_white_balance(rgba: &mut [u8], kelvin: f64, tint: f32) {
+    let (red_gain, green_gain, blue_gain) = kelvin_to_rgb_gains(kelvin, tint);
+    for pixel in rgba.chunks_exact_mut(4) {
+        pixel[0] = scale_byte_for_white_balance(pixel[0], red_gain);
+        pixel[1] = scale_byte_for_white_balance(pixel[1], green_gain);
+        pixel[2] = scale_byte_for_white_balance(pixel[2], blue_gain);
+        // pixel[3] (alpha) is deliberately untouched.
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1887,5 +2052,131 @@ mod tests {
         assert_eq!(vectorscope_block_count(&data, 1, 1, 2), 0);
         data.bins[15] = 7; // cr3cb3: block (1, 1) with stride 2
         assert_eq!(vectorscope_block_count(&data, 1, 1, 2), 7);
+    }
+
+    // --- white balance -----------------------------------------------------
+
+    #[test]
+    fn white_balance_gains_at_daylight_are_approx_identity() {
+        // Tanner Helland at 6500 K (t = 65): RGB ≈ (255, 254.11,
+        // 250.04), normalised by green -> ≈ (1.004, 1.0, 0.984).
+        let (red, green, blue) = kelvin_to_rgb_gains(6500.0, 0.0);
+        for gain in [red, green, blue] {
+            assert!((gain - 1.0).abs() <= 0.05, "gain {gain} at 6500 K");
+        }
+        assert_eq!(green, 1.0, "green is the normaliser at zero tint");
+        assert!((red - 1.0035).abs() < 0.001, "red gain {red}");
+        assert!((blue - 0.9840).abs() < 0.001, "blue gain {blue}");
+    }
+
+    #[test]
+    fn white_balance_warm_and_cool_gains_order_channels() {
+        // Warm tungsten (3200 K): Helland RGB (255, 183.62, 123.12)
+        // -> gains ≈ (1.389, 1.0, 0.671): red boosted, blue cut.
+        let (red, green, blue) = kelvin_to_rgb_gains(3200.0, 0.0);
+        assert!(red > blue, "warm red {red} must exceed blue {blue}");
+        assert!(red > green && blue < green, "warm gains {:?}", (red, green, blue));
+        assert!((red - 1.3887).abs() < 0.001, "warm red {red}");
+        assert!((blue - 0.6705).abs() < 0.001, "warm blue {blue}");
+
+        // Cool shade daylight (9000 K): Helland RGB ≈ (209.58,
+        // 222.86, 255) -> gains ≈ (0.940, 1.0, 1.144).
+        let (red, green, blue) = kelvin_to_rgb_gains(9000.0, 0.0);
+        assert!(blue > red, "cool blue {blue} must exceed red {red}");
+        assert!(blue > green && red < green, "cool gains {:?}", (red, green, blue));
+        assert!((red - 0.9404).abs() < 0.001, "cool red {red}");
+        assert!((blue - 1.1442).abs() < 0.001, "cool blue {blue}");
+    }
+
+    #[test]
+    fn white_balance_kelvin_and_tint_clamps_and_sanitizes() {
+        // Finite kelvin clamps into 1000..=40000 (identical gains to
+        // the bound itself, not merely close ones).
+        let at_min = kelvin_to_rgb_gains(WHITE_BALANCE_MIN_KELVIN, 0.0);
+        assert_eq!(kelvin_to_rgb_gains(0.0, 0.0), at_min);
+        assert_eq!(kelvin_to_rgb_gains(-500.0, 0.0), at_min);
+        assert_eq!(kelvin_to_rgb_gains(999.0, 0.0), at_min);
+        let at_max = kelvin_to_rgb_gains(WHITE_BALANCE_MAX_KELVIN, 0.0);
+        assert_eq!(kelvin_to_rgb_gains(40_001.0, 0.0), at_max);
+        assert_eq!(kelvin_to_rgb_gains(1.0e9, 0.0), at_max);
+        assert_ne!(at_min, at_max);
+
+        // Non-finite kelvin falls back to 6500 K exactly (whose gains
+        // are within 0.05 of identity — see the daylight test).
+        let daylight = kelvin_to_rgb_gains(6500.0, 0.0);
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(kelvin_to_rgb_gains(invalid, 0.0), daylight, "{invalid}");
+        }
+
+        // Tint model: green *= (1.0 - 0.25 * tint) on the normalised
+        // green of 1.0; red/blue are unaffected by tint.
+        let neutral = kelvin_to_rgb_gains(6500.0, 0.0);
+        let magenta = kelvin_to_rgb_gains(6500.0, 1.0);
+        assert_eq!(magenta.1, 0.75);
+        let green_shift = kelvin_to_rgb_gains(6500.0, -1.0);
+        assert_eq!(green_shift.1, 1.25);
+        for shifted in [magenta, green_shift] {
+            assert_eq!(shifted.0, neutral.0, "tint must not move red");
+            assert_eq!(shifted.2, neutral.2, "tint must not move blue");
+        }
+        // Out-of-range tint clamps to the ±1 endpoints; non-finite
+        // tint is neutral (identical to tint 0.0).
+        assert_eq!(kelvin_to_rgb_gains(6500.0, 2.0), magenta);
+        assert_eq!(kelvin_to_rgb_gains(6500.0, -5.0), green_shift);
+        assert_eq!(kelvin_to_rgb_gains(6500.0, f32::NAN), neutral);
+        assert_eq!(kelvin_to_rgb_gains(6500.0, f32::INFINITY), neutral);
+        assert_eq!(kelvin_to_rgb_gains(6500.0, f32::NEG_INFINITY), neutral);
+    }
+
+    #[test]
+    fn white_balance_apply_daylight_is_identity_ish_and_alpha_untouched() {
+        // 128 * (1.0035, 1.0, 0.9840) = (128.45, 128, 125.95)
+        // -> rounds to (128, 128, 126): identity-ish, alpha kept.
+        let mut rgba = [128_u8, 128, 128, 255];
+        apply_white_balance(&mut rgba, 6500.0, 0.0);
+        assert_eq!(rgba, [128, 128, 126, 255]);
+
+        // Non-finite kelvin takes the same 6500 K path.
+        let mut invalid = [128_u8, 128, 128, 7];
+        apply_white_balance(&mut invalid, f64::NAN, 0.0);
+        assert_eq!(invalid, [128, 128, 126, 7]);
+    }
+
+    #[test]
+    fn white_balance_apply_warm_boosts_red_tint_shifts_green_and_clamps() {
+        // Warm (3200 K): 128 * (1.3887, 1.0, 0.6705) = (177.76, 128,
+        // 85.83) -> (178, 128, 86): red boosted, blue cut.
+        let mut warm = [128_u8, 128, 128, 255];
+        apply_white_balance(&mut warm, 3200.0, 0.0);
+        assert_eq!(warm, [178, 128, 86, 255]);
+
+        // Cool (9000 K) is the mirror: 128 * (0.9404, 1.0, 1.1442)
+        // = (120.37, 128, 146.46) -> (120, 128, 146).
+        let mut cool = [128_u8, 128, 128, 255];
+        apply_white_balance(&mut cool, 9000.0, 0.0);
+        assert_eq!(cool, [120, 128, 146, 255]);
+
+        // Tint at daylight only moves green: ±1 scales 128 by 0.75
+        // (magenta, 96) or 1.25 (green, 160).
+        let mut magenta = [128_u8, 128, 128, 255];
+        apply_white_balance(&mut magenta, 6500.0, 1.0);
+        assert_eq!(magenta, [128, 96, 126, 255]);
+        let mut green_shift = [128_u8, 128, 128, 255];
+        apply_white_balance(&mut green_shift, 6500.0, -1.0);
+        assert_eq!(green_shift, [128, 160, 126, 255]);
+
+        // Saturated channels clamp at 255 (warm red gain 1.3887 on
+        // 255 would overflow unclamped); black stays black.
+        let mut bright = [255_u8, 255, 255, 200, 0, 0, 0, 0];
+        apply_white_balance(&mut bright, 3200.0, 0.0);
+        assert_eq!(bright, [255, 255, 171, 200, 0, 0, 0, 0]);
+
+        // A trailing incomplete pixel is untouched; empty is a no-op.
+        let mut partial = [128_u8, 128, 128, 255, 10, 20, 30];
+        apply_white_balance(&mut partial, 3200.0, 0.0);
+        assert_eq!(partial, [178, 128, 86, 255, 10, 20, 30]);
+        let mut empty: [u8; 0] = [];
+        apply_white_balance(&mut empty, 3200.0, 1.0);
+        assert!(empty.is_empty());
     }
 }

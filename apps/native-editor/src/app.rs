@@ -1342,7 +1342,10 @@ impl NativeEditorApp {
     /// and the project is marked dirty. Gating the write-back on an
     /// actual change keeps merely opening the window from creating
     /// audio racks on tracks that have none. The master gain is
-    /// panel state only (the bridge writes no master).
+    /// seeded from `Timeline.master_audio_rack` in
+    /// `rebuild_from_project` (`sync_master_from_timeline`) and
+    /// written back in this gated block
+    /// (`apply_master_to_timeline`).
     fn mixer_window(&mut self, ctx: &egui::Context) {
         if !self.mixer_open {
             return;
@@ -1365,6 +1368,7 @@ impl NativeEditorApp {
                     &bindings,
                     &mut f.project.timeline.tracks,
                 );
+                state.apply_master_to_timeline(&mut f.project.timeline);
             }
         }
     }
@@ -2309,8 +2313,9 @@ impl NativeEditorApp {
             );
             self.markers_panel =
                 crate::markers::MarkersPanelState::from_model(&f.project.timeline.markers);
-            let (mixer_state, mixer_bindings) =
+            let (mut mixer_state, mixer_bindings) =
                 crate::mixer::mixer_state_and_bindings_from_tracks(&f.project.timeline.tracks);
+            mixer_state.sync_master_from_timeline(&f.project.timeline);
             self.mixer_state = mixer_state;
             self.mixer_bindings = mixer_bindings;
             self.shape_overlay_clips = f
@@ -3817,6 +3822,28 @@ mod tests {
             crate::render_cache_panel::DEFAULT_LIMIT_BYTES
         );
         assert!(app.shape_overlay_clips.is_empty());
+    }
+
+    #[test]
+    fn rebuild_syncs_mixer_master_gain_from_timeline() {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state =
+            welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        let mut file = minimal_project_file(&state);
+        file.project.timeline.master_audio_rack = Some(model::AudioRack {
+            effects: Vec::new(),
+            volume: Some(0.5),
+            pan: None,
+            extra: BTreeMap::new(),
+        });
+        app.project_file = Some(file);
+        app.rebuild_from_project();
+        // Volume 0.5 linear is about -6.02 dB (blank starts at 0.0 dB).
+        assert!(
+            (app.mixer_state.master_gain_db - (-6.020_6)).abs() < 1e-3,
+            "master gain synced from timeline volume 0.5, got {}",
+            app.mixer_state.master_gain_db
+        );
     }
 
     #[test]
