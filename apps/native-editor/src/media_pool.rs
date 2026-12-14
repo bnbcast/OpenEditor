@@ -4680,8 +4680,21 @@ impl MediaPool {
 
         let mut actions = Vec::new();
         ui.heading("Media Pool");
-        if ui.button("Import media").clicked() {
-            self.import_via_dialog(pick_files);
+        #[cfg(not(target_os = "android"))]
+        {
+            if ui.button("Import media").clicked() {
+                self.import_via_dialog(pick_files);
+            }
+        }
+        // T2265 (T2251 follow-up #1): rfd has no Android backend,
+        // so on Android render the button disabled with the reason
+        // instead of an enabled button whose injected `pick_files`
+        // closure is a stub returning empty (T2190/T2251 pattern in
+        // app.rs). Desktop branch above is unchanged.
+        #[cfg(target_os = "android")]
+        {
+            ui.add_enabled(false, egui::Button::new("Import media"))
+                .on_hover_text("File picker not available on Android yet");
         }
         // T1360 list organization controls, bound directly to the
         // pool's `sort`/`filter_query` state (see [`Self::visible_items`]).

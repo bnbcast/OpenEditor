@@ -2176,12 +2176,21 @@ impl ExportDialogState {
             // Blocking dialog, only on click -- see
             // `save_export_dialog_for_format` (extension follows the
             // currently selected format).
-            if ui.button("Browse…").clicked() {
-                if let Some(path) =
-                    save_export_dialog_for_format(&default_name, self.settings.format)
-                {
-                    self.settings.output_path = path;
+            #[cfg(not(target_os = "android"))]
+            {
+                if ui.button("Browse…").clicked() {
+                    if let Some(path) =
+                        save_export_dialog_for_format(&default_name, self.settings.format)
+                    {
+                        self.settings.output_path = path;
+                    }
                 }
+            }
+            #[cfg(target_os = "android")]
+            {
+                let _ = &default_name;
+                ui.add_enabled(false, egui::Button::new("Browse…"))
+                    .on_hover_text("File picker not available on Android yet");
             }
         });
 

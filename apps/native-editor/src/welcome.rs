@@ -3075,8 +3075,16 @@ pub fn show_welcome_with_thumb_loader(
                     open_path = Some(project.path.clone());
                 }
             }
-            if ui.button(BROWSE_PROJECT_TEXT).clicked() {
-                browse_requested = true;
+            #[cfg(not(target_os = "android"))]
+            {
+                if ui.button(BROWSE_PROJECT_TEXT).clicked() {
+                    browse_requested = true;
+                }
+            }
+            #[cfg(target_os = "android")]
+            {
+                ui.add_enabled(false, egui::Button::new(BROWSE_PROJECT_TEXT))
+                    .on_hover_text("File picker not available on Android yet");
             }
         });
     });
