@@ -1572,7 +1572,7 @@ mod tests {
               }]
             }
           }
-        }"#;
+        }"##;
 
         let file: ProjectFile =
             serde_json::from_str(json).expect("inline fixture must parse");
