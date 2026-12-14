@@ -7858,6 +7858,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "needs audio device: manual only (cpal capture thread crashes device-less CI runners; see TEST-CRASH-HUNT); CI device-less runner crash 2026-12-14 (exit 139 @15c5f24); manual run: cargo test -p openreel-native-editor -- --ignored backend_probe_helpers_never_panic_shape_only"]
     fn backend_probe_helpers_never_panic_shape_only() {
         // Shape-only, host-dependent: a runner with a mic yields the
         // Ok arm, one without yields a display-ready Err; neither may

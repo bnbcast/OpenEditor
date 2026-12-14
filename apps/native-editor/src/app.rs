@@ -1720,7 +1720,11 @@ pub struct NativeEditorApp {
     transitions_state: crate::transitions::TransitionsState,
     transitions_open: bool,
     /// Shared effects/color state (T757): the effects sliders and the
-    /// color preset grids edit the same `EffectState`.
+    /// color preset grids edit the same `EffectState`. T2098: seeded
+    /// per selected clip in `reconcile_inspector` (the previously
+    /// global-shared panel state is now a per-clip view; panel edits
+    /// are in-memory and clobbered on clip switch — write-back is the
+    /// follow-up documented at the seed site).
     effect_state: crate::effects::EffectState,
     /// White-balance panel state (T1280): Kelvin/tint sliders edited
     /// beside `effect_state` in the color window; daylight-neutral by
@@ -3475,8 +3479,11 @@ impl NativeEditorApp {
 
     /// Effects panel (T757): toggled window hosting
     /// `render_effects_panel` over the shared `effect_state` (the
-    /// color window edits the same state). The preview/export path
-    /// does not consume this state yet.
+    /// color window edits the same state). `effect_state` is seeded
+    /// per selected clip by `reconcile_inspector` (T2098) and consumed
+    /// by the preview/export paths; panel edits are not written back
+    /// to the model clip yet — `render_effects_panel` returns `()`
+    /// (no changed signal), see the seed-site follow-up there.
     fn effects_window(&mut self, ctx: &egui::Context) {
         if !self.effects_open {
             return;
@@ -7515,11 +7522,17 @@ impl NativeEditorApp {
     /// renders; the name/text sync below stays because that adapter
     /// deliberately does not write `name`/`kind`/text fields (they
     /// have no `model::Clip` field — see inspector.rs).
+    ///
+    /// T2098: the seeding branch below also seeds the shared effects
+    /// panel state (`effect_state`) from the selected clip's stored
+    /// model effects, under the same identity gate; no selection
+    /// resets it to the neutral default (no clip, no clip effects).
     fn reconcile_inspector(&mut self) {
         let Some(idx) = self.selected_clip else {
             self.inspector_props = None;
             self.inspector_synced_to = None;
             self.inspector_seeded_for = None;
+            self.effect_state = crate::effects::EffectState::default();
             return;
         };
         if idx >= self.timeline_clips.len() {
@@ -7527,6 +7540,7 @@ impl NativeEditorApp {
             self.inspector_props = None;
             self.inspector_synced_to = None;
             self.inspector_seeded_for = None;
+            self.effect_state = crate::effects::EffectState::default();
             return;
         }
         let identity = self.inspector_seed_identity(idx);
@@ -7566,6 +7580,54 @@ impl NativeEditorApp {
                             .cloned()
                     })
                 });
+            // T2098 per-clip effects seeding (read-only): seed the
+            // shared effects/color panel state from THIS clip's stored
+            // model effects, resolved by the mirror's `model_clip_id`
+            // (`meta`, as above; the resolved typed clip's id when
+            // present). Clobber semantics: switching clips replaces
+            // `effect_state` wholesale with the new clip's stored
+            // effects (`unwrap_or_default` when the clip has none /
+            // is unknown / there is no typed project) — the
+            // previously global-shared panel state becomes a per-clip
+            // view. That is desired: the preview consumes
+            // `effect_state` every frame (`central_preview_ui` ->
+            // `set_effects`), so preview follows the selection.
+            // Same-identity reconciles never reach here, so same-clip
+            // panel edits survive them (the T1817 gate above).
+            //
+            // Write-back verdict (T2098): SKIPPED — no clean signal.
+            // `effects::render_effects_panel(ui, &mut EffectState)`
+            // returns `()` (effects.rs), this app's `effects_window`
+            // returns `()`, and the color window mutates the same
+            // `effect_state` through equally `()`-returning color
+            // renderers, so there is no change signal to hook cheaply
+            // (a snapshot-diff/poll here would be per-frame write-back
+            // reminting ids every slider tick and fighting panel
+            // edits/undo — deliberately not invented). Exact
+            // follow-up: (1) effects.rs/color.rs: make
+            // `render_effects_panel` (and the color renderers sharing
+            // `effect_state`) return `bool` changed (egui
+            // `Response::changed` / before-after inside the panel,
+            // post-sanitize); (2) app.rs: thread it out of
+            // `effects_window`/`color_window` and, on changed, write
+            // `effects::model_effects_from_state(&[self.effect_state.clone()])`
+            // into the selected typed clip's `effects` field
+            // (`model::Clip::effects: Vec<model::Effect>`), reminting
+            // every empty id it emits via
+            // `crate::project_io::fresh_id("effect")` (the
+            // `fresh_model_effect` contract), then `mark_dirty`.
+            // Until then panel edits are preview/export-only in-memory
+            // state and are clobbered by the next clip-switch seed.
+            let seeded_effect_state = model_clip
+                .as_ref()
+                .map(|c| c.id.clone())
+                .or_else(|| meta.as_ref().and_then(|m| m.model_clip_id.clone()))
+                .and_then(|cid| {
+                    self.project_file
+                        .as_ref()
+                        .and_then(|f| crate::effects::effect_state_for_clip(f, &cid))
+                })
+                .unwrap_or_default();
             let mut props = match &model_clip {
                 Some(model_clip) => {
                     inspector::ClipPropsView::from_model_clip_with_context(
@@ -7599,6 +7661,8 @@ impl NativeEditorApp {
             self.inspector_props = Some(props);
             self.inspector_synced_to = Some(idx);
             self.inspector_seeded_for = identity;
+            // T2098: seed the effects panel state with the view.
+            self.effect_state = seeded_effect_state;
             return;
         }
         if self.inspector_seeded_for.is_none() {
@@ -9575,6 +9639,134 @@ mod tests {
         assert_eq!(app.inspector_seeded_for, None);
         assert!(app.inspector_props.is_none());
         assert_eq!(app.selected_clip, None);
+    }
+
+    /// Blank app rebuilt from a typed project with three track clips
+    /// (T2098 fixture, T1817 pattern): `clip-fx-a` / `clip-fx-b` carry
+    /// distinct stored effects (built through the read-only
+    /// `model_effects_from_state` bridge), `clip-fx-c` carries none.
+    /// Returns the app plus the two clips' expected seeded states.
+    fn app_with_effects_model_clips() -> (
+        NativeEditorApp,
+        crate::effects::EffectState,
+        crate::effects::EffectState,
+    ) {
+        let state_a = crate::effects::EffectState {
+            brightness: 20.0,
+            contrast: -15.0,
+            saturation: 25.0,
+            blur_px: 2.5,
+            enabled: true,
+        };
+        let state_b = crate::effects::EffectState {
+            brightness: -10.0,
+            contrast: 25.0,
+            saturation: -50.0,
+            blur_px: 0.0,
+            enabled: false,
+        };
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state = welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        let mut file = minimal_project_file(&state);
+        let track_id = file.project.timeline.tracks[0].id.clone();
+        let mut clip_a = model_clip_for_pool(
+            "clip-fx-a".to_string(),
+            "media-1".to_string(),
+            track_id.clone(),
+            "FxA".to_string(),
+            0.0,
+            3.0,
+        );
+        clip_a.effects = crate::effects::model_effects_from_state(&[state_a.clone()]);
+        let mut clip_b = model_clip_for_pool(
+            "clip-fx-b".to_string(),
+            "media-1".to_string(),
+            track_id.clone(),
+            "FxB".to_string(),
+            3.0,
+            3.0,
+        );
+        clip_b.effects = crate::effects::model_effects_from_state(&[state_b.clone()]);
+        let clip_c = model_clip_for_pool(
+            "clip-fx-c".to_string(),
+            "media-1".to_string(),
+            track_id,
+            "FxC".to_string(),
+            6.0,
+            3.0,
+        );
+        file.project.timeline.tracks[0].clips.push(clip_a);
+        file.project.timeline.tracks[0].clips.push(clip_b);
+        file.project.timeline.tracks[0].clips.push(clip_c);
+        app.project_file = Some(file);
+        app.rebuild_from_project();
+        (app, state_a, state_b)
+    }
+
+    #[test]
+    fn effects_state_seeds_per_clip_on_selection_change() {
+        // T2098: the seeding branch (same T1817 identity gate as the
+        // inspector view) replaces the shared panel state with the
+        // selected clip's stored effects; a clip with no stored
+        // effects and no selection both seed the neutral default.
+        // Seeding alone never dirties.
+        let (mut app, state_a, state_b) = app_with_effects_model_clips();
+        // Stale/global panel state is clobbered by the seed.
+        app.effect_state = crate::effects::EffectState {
+            brightness: 99.0,
+            contrast: 0.0,
+            saturation: 0.0,
+            blur_px: 0.0,
+            enabled: true,
+        };
+        app.selected_clip = Some(0);
+        app.inspector_synced_to = None;
+        app.reconcile_inspector();
+        assert_eq!(app.effect_state, state_a, "clip A effects seeded");
+        assert!(!app.dirty, "effects seeding alone must not dirty");
+        // Same identity: reconcile must not clobber same-clip panel
+        // edits (in-memory until the write-back follow-up lands).
+        app.effect_state.brightness = 21.0;
+        app.reconcile_inspector();
+        assert_eq!(
+            app.effect_state.brightness, 21.0,
+            "same-identity reconcile keeps panel edits"
+        );
+        // Selection change to clip B reseeds with B's stored effects.
+        app.selected_clip = Some(1);
+        app.reconcile_inspector();
+        assert_eq!(app.effect_state, state_b, "clip B effects seeded");
+        // Clip C has no stored effects -> neutral default.
+        app.selected_clip = Some(2);
+        app.reconcile_inspector();
+        assert_eq!(
+            app.effect_state,
+            crate::effects::EffectState::default(),
+            "clip without stored effects seeds the default"
+        );
+        // Back to clip A: seeded effects switch again.
+        app.selected_clip = Some(0);
+        app.reconcile_inspector();
+        assert_eq!(app.effect_state, state_a, "reselecting A reseeds A");
+        // No clip selected -> default (no clip, no clip effects).
+        app.selected_clip = None;
+        app.reconcile_inspector();
+        assert_eq!(
+            app.effect_state,
+            crate::effects::EffectState::default(),
+            "no selection seeds the default"
+        );
+        assert!(!app.dirty, "selection seeding must not dirty");
+    }
+
+    #[test]
+    fn effects_seed_on_blank_app_stays_default() {
+        // T2098 blank-unaffected: a blank app (no typed project, no
+        // selection) reconciles to the neutral default, clean.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.reconcile_inspector();
+        assert_eq!(app.effect_state, crate::effects::EffectState::default());
+        assert!(!app.dirty);
     }
 
     #[test]

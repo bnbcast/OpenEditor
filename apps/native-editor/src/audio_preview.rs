@@ -3848,6 +3848,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "needs audio device: manual only (cpal output enumeration crashes device-less CI runners; see TEST-CRASH-HUNT); CI device-less runner cpal crash 2026-12-14 (exit 139 @25003ee); manual run: cargo test -p openreel-native-editor -- --ignored default_output_device_or_err_shape_only"]
     fn default_output_device_or_err_shape_only() {
         // Host-dependent shape test: a default device may or may not
         // exist on the CI host; either outcome is correct, and neither

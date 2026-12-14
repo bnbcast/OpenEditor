@@ -4189,6 +4189,48 @@ mod tests {
     }
 
     #[test]
+    fn settings_window_smoke_export_tab_without_input_skips_voiceover_enumeration() {
+        // T2070 tab-render smoke, deliberately NOT ignored,
+        // unlike the quarantined settings-window smokes above
+        // and below. Those render the default tab and so reach
+        // the Voiceover block, which calls
+        // enumerate_output_devices and needs an audio device.
+        // This test presets the temp tab to 2 before the frame,
+        // so the Voiceover guard is false, that block never
+        // renders, enumeration never runs, and no audio device
+        // is needed. Only the tab row and the Export block
+        // render, and a no-input frame must leave settings and
+        // the selected tab untouched.
+        let ctx = egui::Context::default();
+        assert_eq!(settings_current_tab(&ctx), 0);
+        set_settings_current_tab(&ctx, 2);
+        assert_eq!(settings_current_tab(&ctx), 2);
+        assert_eq!(SETTINGS_TABS[settings_current_tab(&ctx)], "Export");
+        let mut settings = Settings {
+            export_format: "mov".to_string(),
+            last_export_dir: Some("/tmp/exports".to_string()),
+            last_open_dir: Some("/tmp/projects".to_string()),
+            voiceover_device: Some("USB Mic".to_string()),
+            audio_output_device: Some("USB Headphones".to_string()),
+            whisper_model_path: Some("/tmp/ggml-tiny.bin".to_string()),
+            render_cache_max_bytes: 10 * 1024 * 1024 * 1024,
+            ..Settings::default()
+        };
+        let before = settings.clone();
+        let mut open = true;
+        let mut changed = false;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            changed = render_settings_window(ctx, &mut settings, &mut open, |key: &str| {
+                key.to_owned()
+            });
+        });
+        assert!(open, "rendering without a close click keeps window open");
+        assert!(!changed, "no input events must not change settings");
+        assert_eq!(settings, before);
+        assert_eq!(settings_current_tab(&ctx), 2);
+    }
+
+    #[test]
     fn render_cache_bounds_mirror_panel_consts_and_defaults() {
         // T1655: the settings bounds/default are deliberately
         // duplicated literals (module independence, like the
