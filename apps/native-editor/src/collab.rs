@@ -7401,14 +7401,32 @@ mod tests {
         // payload survives whole (the cap is Unknown-only).
         let long_id = "clip-".to_string() + &"x".repeat(1500);
         let long_frame = format!(
-            r#"{{"type":"op","op":{{"opId":"o","baseSeq":0,"actions":[{{"type":"clip/remove","id":"a1","timestamp":1,"params":{{"clipId":"{long_id}"}}}}],"touches":[],"locks":[],"seq":1,"clientId":"c","userId":"u","at":2}}}})"#
+            r#"{{"type":"op","op":{{"opId":"o","baseSeq":0,"actions":[{{"type":"clip/remove","id":"a1","timestamp":1,"params":{{"clipId":"{long_id}"}}}}],"touches":[],"locks":[],"seq":1,"clientId":"c","userId":"u","at":2}}}}"#
         );
         match parse_wire_message(&long_frame) {
             CollabWireEvent::Op { op } => {
                 let clip_id = op.op.actions[0].params["clipId"].as_str().expect("clipId");
-                assert_eq!(clip_id.len(), long_id.len());
+                assert_eq!(clip_id, long_id.as_str(), "long params survive whole");
+                assert!(long_frame.chars().count() > MAX_UNKNOWN_WIRE_CHARS);
             }
             other => panic!("expected long Op, got {other:?}"),
+        }
+        // Regression (T2271): the same long frame with trailing
+        // garbage after the closing brace is malformed JSON and
+        // must stay Unknown (truncated), never a fake Op.
+        let trailing_garbage = format!("{long_frame})");
+        match parse_wire_message(&trailing_garbage) {
+            CollabWireEvent::Unknown(text) => {
+                assert_eq!(text.chars().count(), MAX_UNKNOWN_WIRE_CHARS);
+                assert_eq!(
+                    text,
+                    trailing_garbage
+                        .chars()
+                        .take(MAX_UNKNOWN_WIRE_CHARS)
+                        .collect::<String>()
+                );
+            }
+            other => panic!("expected Unknown for trailing garbage, got {other:?}"),
         }
 
         // welcome: snapshot + a well-formed ops tail both decode;
