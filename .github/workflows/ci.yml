@@ -3,6 +3,16 @@ name: CI
 on:
   push:
     branches: [feat/ios-app, main]
+    # Pure-Rust native editor only: no package.json, not a pnpm workspace
+    # member, and no web job (typecheck/lint/test/build:wasm/web build/e2e)
+    # reads it. A native-only push must not run (and, via
+    # cancel-in-progress, cancel) the full web CI. Mixed pushes still run.
+    # Deliberately NOT mirrored to pull_request below: the same paths are
+    # provably inert for the jobs, but a path-filtered PR run may never
+    # report (potentially required, cf. perf-smoke) checks, and branch
+    # protection settings cannot be verified from this repo.
+    paths-ignore:
+      - "apps/native-editor/**"
   pull_request:
     branches: [feat/ios-app, main]
 
