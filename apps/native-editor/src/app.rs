@@ -1160,6 +1160,52 @@ fn app_shortcut_for(key: egui::Key, modifiers: egui::Modifiers) -> Option<AppSho
     }
 }
 
+/// Whether `focused` is a timeline widget whose Left/Right arrows
+/// belong to transport/timeline, not egui spatial focus navigation
+/// (T2276, audit P0 #3): the canvas, the ruler, or a clip.
+///
+/// The canvas id is allocation-generated, so app code reads the
+/// per-frame registration in [`transport::canvas_id`] (T2176 thread
+/// registry). The ruler and clip ids reconstruct exactly: they are
+/// the `Id::new(...)` sources the timeline widget passes to
+/// `Ui::interact` (`"timeline.ruler"`; `("timeline.clip", index)`
+/// per clip in `timeline_ui_readonly` / `timeline_ui_vec`), and
+/// egui 0.29.1 `Id::new` is a fixed-seed hash (`id.rs:54-56`) while
+/// `Ui::interact` uses the given id verbatim (`ui.rs:1040-1052`).
+/// Track-header buttons are deliberately excluded — they are
+/// buttons, so their arrows keep egui's spatial navigation. Pure.
+fn is_timeline_focus_lock_id(
+    focused: egui::Id,
+    canvas: Option<egui::Id>,
+    clip_count: usize,
+) -> bool {
+    if Some(focused) == canvas || focused == egui::Id::new("timeline.ruler") {
+        return true;
+    }
+    (0..clip_count).any(|index| focused == egui::Id::new(("timeline.clip", index)))
+}
+
+/// Focus-lock filter choice for a timeline widget (T2276, audit
+/// P0 #3; egui 0.29.1 `EventFilter`, `data/input.rs:1189-1241`):
+/// when `locked`, only `horizontal_arrows` is set — Left/Right
+/// (any modifiers, incl. the Alt layer's nudge chords) act on the
+/// widget instead of moving focus. Tab, Escape and the vertical
+/// arrows keep their defaults deliberately: Tab/Shift+Tab still
+/// leave the widget, Escape still surrenders focus, and ArrowUp/
+/// ArrowDown still navigate spatially (no vertical-arrow consumer
+/// exists on the timeline today). When not `locked`, the default
+/// (nothing locked) filter. Pure.
+fn timeline_focus_lock_filter(locked: bool) -> egui::EventFilter {
+    if locked {
+        egui::EventFilter {
+            horizontal_arrows: true,
+            ..Default::default()
+        }
+    } else {
+        egui::EventFilter::default()
+    }
+}
+
 /// What the app may do when a close is requested (T619).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CloseGuard {
@@ -4121,6 +4167,77 @@ impl NativeEditorApp {
         Some(placement)
     }
 
+    /// "+ Track" header action (T2278): append one new empty Video
+    /// track to the typed project. Kind evidence (web): the plain
+    /// "Track" item in `Timeline.tsx`'s `addTrackItems` calls
+    /// `addTrack("video", undefined, { mode: "standard" })` (the
+    /// other items are Dialogue/Music/Captions roles, likewise
+    /// video-mode), so Video is the web default for a bare add-track.
+    ///
+    /// Mint follows the T2240 `place_voiceover_take` new-track
+    /// branch above: `empty_track` pushed immediately on the typed
+    /// model, then mirror sync + `mark_dirty` — here the
+    /// clip/selection/preview steps drop out because no clip is
+    /// created. The id comes from the canonical
+    /// `project_io::fresh_id("track-video")` (the `project_io.rs`
+    /// new-project mint), reminted on the vanishingly unlikely
+    /// collision, and the name is the first free `"Video N"` so
+    /// repeated adds stay unique. Mirror side:
+    /// `ensure_track_headers` grows the per-track header state and
+    /// the header name is seeded; `sync_undo_clips_from_timeline`
+    /// keeps the undo mirror aligned exactly as at the tail of
+    /// `place_voiceover_take`. `sync_typed_from_mirror` is
+    /// deliberately not called: it only writes mirror clip timings
+    /// back by model clip id and cannot create/prune tracks, and
+    /// the typed push above already landed before `mark_dirty`
+    /// (its autosave snapshot therefore contains the new track).
+    ///
+    /// Known painting limit (pre-existing, `timeline.rs`):
+    /// `track_count(clips)` derives painted rows from clips, so an
+    /// empty track paints its row once a clip lands on it; the
+    /// typed track itself persists and saves immediately.
+    ///
+    /// Returns `false` (nothing created, not dirtied) with no typed
+    /// project — the header button is also `add_enabled(false)`
+    /// then. `blank()` has `project_file: None`, so headless tests
+    /// seed `minimal_project_file` first (the take-test fixture).
+    fn add_track_from_header(&mut self) -> bool {
+        let (track_idx, name) = {
+            let Some(f) = &mut self.project_file else {
+                return false;
+            };
+            let track_idx = f.project.timeline.tracks.len();
+            let mut n = f
+                .project
+                .timeline
+                .tracks
+                .iter()
+                .filter(|t| t.track_type == model::TrackType::Video)
+                .count()
+                + 1;
+            let mut name = format!("Video {n}");
+            while f.project.timeline.tracks.iter().any(|t| t.name == name) {
+                n += 1;
+                name = format!("Video {n}");
+            }
+            let mut track_id = project_io::fresh_id("track-video");
+            while f.project.timeline.tracks.iter().any(|t| t.id == track_id) {
+                track_id = project_io::fresh_id("track-video");
+            }
+            f.project
+                .timeline
+                .tracks
+                .push(empty_track(track_id, model::TrackType::Video, name.clone()));
+            (track_idx, name)
+        };
+        self.timeline.ensure_track_headers(track_idx + 1);
+        self.timeline.set_track_name(track_idx, name);
+        self.sync_undo_clips_from_timeline();
+        self.mark_dirty();
+        self.status_line = "Added track".to_string();
+        true
+    }
+
     // -- panels (T757, following the voiceover window) -------------------
 
     /// Keyframes panel (T720/T757): toggled `egui::Window` (View menu)
@@ -4198,6 +4315,118 @@ impl NativeEditorApp {
         }
     }
 
+    /// Instantaneous meter level of one mirror clip at the playhead
+    /// (T2284): the clip's painted peak bucket under the playhead.
+    ///
+    /// Data source: `clip.peaks` — the whole-clip peaks attached in
+    /// `rebuild_from_project` from `waveform::cached_peaks_for_media`
+    /// (media-pool peaks at `TIMELINE_CLIP_PEAK_BUCKETS`), i.e. the
+    /// same slice `peaks_for_clip_range` paints stretched across the
+    /// clip rect. The bucket therefore maps by clip fraction, exactly
+    /// like the paint: `crate::mixer::instant_level_at` over the
+    /// clip-local time with `px_per_sec = peaks.len() / duration`
+    /// (the mirror stores no source in/out points, so there is no
+    /// truer mapping to take — the documented
+    /// `peaks_for_clip_range` approximation). No peaks (`None` /
+    /// empty) reads `0.0` — honest silence, never a level invented
+    /// from clip volume. Before the clip start, at/past its end, and
+    /// for any non-finite geometry, `instant_level_at` also reads
+    /// `0.0`. Pure: `clip` is not mutated.
+    fn timeline_clip_level_at(clip: &timeline::TimelineClip, playhead_sec: f64) -> f32 {
+        let Some(peaks) = clip.peaks.as_deref() else {
+            return 0.0;
+        };
+        let local_sec = playhead_sec - f64::from(clip.start_sec);
+        let px_per_sec = peaks.len() as f64 / f64::from(clip.duration_sec);
+        crate::mixer::instant_level_at(peaks, local_sec, px_per_sec)
+    }
+
+    /// Per-row instantaneous meter levels at the playhead (T2284):
+    /// for each mixer row, the summed [`Self::timeline_clip_level_at`]
+    /// of every clip on the row's model track
+    /// (`row_track_indices[row]`, from `mixer_bindings[row].track_index`
+    /// — mixer rows are audio-only, so this is NOT the row index as a
+    /// model track index), clamped to `1.0` when overlapping clips
+    /// sum past full scale. Rows flagged inaudible in
+    /// `audible_rows` (mute/solo — see [`Self::poll_mixer_meters`])
+    /// and rows with no sounding clip read `0.0`. Pure.
+    fn mixer_levels_at_playhead(
+        clips: &[timeline::TimelineClip],
+        row_track_indices: &[usize],
+        audible_rows: &[bool],
+        playhead_sec: f64,
+    ) -> Vec<f32> {
+        let mut levels = vec![0.0f32; row_track_indices.len()];
+        for clip in clips {
+            let Some(row) = row_track_indices
+                .iter()
+                .position(|&track_index| track_index == clip.track)
+            else {
+                continue;
+            };
+            if !audible_rows.get(row).copied().unwrap_or(false) {
+                continue;
+            }
+            levels[row] =
+                (levels[row] + Self::timeline_clip_level_at(clip, playhead_sec)).min(1.0);
+        }
+        levels
+    }
+
+    /// Feed the mixer peak meters for this frame (T2284, finding
+    /// T2277): sync `mixer_state.playhead_sec` from the transport
+    /// (the automation lanes read it per row) and tick every row's
+    /// `meter_level` once via `tick_all_meters`.
+    ///
+    /// Honesty rules: while playing, a row's instant level is the
+    /// painted peak bucket at the playhead
+    /// ([`Self::mixer_levels_at_playhead`]) or `0.0` when no clip
+    /// with peaks sounds there — never faked from clip/track volume,
+    /// and the fader gain is not applied either (the meter shows the
+    /// source peak, matching the `tick_meters_from_peaks` contract;
+    /// `master_peak_dbfs` applies the master gain after). Mute/solo
+    /// are gated here because `TrackMixerState::tick_meter` has no
+    /// audibility concept: an inaudible row ticks with `0.0` and
+    /// decays. While paused every row ticks with `0.0` (an empty
+    /// `levels` slice decays all rows in `tick_all_meters`), so the
+    /// meters fall instead of freezing on the last frame.
+    ///
+    /// Ordering contract: callers must tick BEFORE any
+    /// snapshot-compare of `mixer_state` (see `mixer_window`), so
+    /// meter motion and the playhead sync never count as a panel
+    /// edit (no write-back, no dirty). Never marks the project
+    /// dirty itself.
+    fn poll_mixer_meters(&mut self, dt_sec: f32) {
+        if self.mixer_state.tracks.is_empty() {
+            return;
+        }
+        let playhead_sec = self.transport.playhead_sec;
+        self.mixer_state.set_playhead_sec(playhead_sec);
+        let levels = if self.transport.playing {
+            let any_solo = self.mixer_state.any_soloed();
+            let audible_rows: Vec<bool> = self
+                .mixer_state
+                .tracks
+                .iter()
+                .map(|track| track.is_audible(any_solo))
+                .collect();
+            let row_track_indices: Vec<usize> = self
+                .mixer_bindings
+                .iter()
+                .map(|binding| binding.track_index)
+                .collect();
+            Self::mixer_levels_at_playhead(
+                &self.timeline_clips,
+                &row_track_indices,
+                &audible_rows,
+                playhead_sec,
+            )
+        } else {
+            Vec::new()
+        };
+        self.mixer_state.tick_all_meters(&levels, dt_sec);
+    }
+
     /// Mixer panel (T727/T757): toggled window (View menu) hosting
     /// `render_mixer_panel`. Rows were rebuilt from the typed tracks
     /// in `rebuild_from_project`
@@ -4216,6 +4445,12 @@ impl NativeEditorApp {
         if !self.mixer_open {
             return;
         }
+        // T2284: tick the meters (and sync the stored playhead)
+        // BEFORE the snapshot below, so meter motion never reads as
+        // a panel edit (no write-back, no dirty) — see
+        // `poll_mixer_meters`.
+        let dt_sec = ctx.input(|i| i.predicted_dt);
+        self.poll_mixer_meters(dt_sec);
         let before = self.mixer_state.clone();
         let mut open = self.mixer_open;
         egui::Window::new(self.i18n.t("Mixer", &[]))
@@ -10793,6 +11028,54 @@ impl NativeEditorApp {
         }
     }
 
+    /// Re-assert the timeline focus lock for the currently focused
+    /// widget (T2276, audit P0 #3): with no `set_focus_lock_filter`
+    /// anywhere in this crate, egui 0.29.1's `Focus::begin_pass`
+    /// mapped ArrowLeft/Right (modifiers ignored) to a spatial
+    /// `FocusDirection` from the raw input, so a canvas-focused
+    /// arrow stepped the playhead in transport *and* jumped focus
+    /// at `end_pass`, and a clip/ruler-focused arrow moved focus
+    /// instead of nudging the selected clip.
+    ///
+    /// Vendored timing (egui 0.29.1): `Context::run` calls
+    /// `begin_pass` (which reads the focused widget's stored
+    /// `EventFilter` and records the direction from this pass's
+    /// events) *before* the `update` closure, then `end_pass`
+    /// applies any cardinal move (`context.rs:814-816`;
+    /// `memory/mod.rs:544-603,605-621`). A filter set here therefore
+    /// takes effect at the *next* pass's `begin_pass` — the same
+    /// re-assert-every-frame pattern egui's own Slider/TextEdit
+    /// use (`widgets/slider.rs:681-696`). `Memory::
+    /// set_focus_lock_filter` additionally requires the widget to
+    /// have held focus last frame (`memory/mod.rs:848-856`), so the
+    /// residual leak is exactly one pass: an arrow landing in the
+    /// first pass after focus is gained (its begin_pass still read
+    /// the default filter) can still navigate once. Steady state
+    /// is locked, which is what makes repeated stepping/nudging
+    /// keep focus.
+    ///
+    /// Arrows are not stranded by the lock: canvas-focused arrows
+    /// are consumed by `transport::handle_shortcuts` (its
+    /// `should_consume_for_focus` exempts the canvas), and
+    /// clip/ruler-focused arrows are yielded by transport and read
+    /// by the timeline nudge helpers under
+    /// `timeline_keys_allowed` (text-edit probe gate, T2275).
+    /// Non-timeline focused widgets are untouched: only the
+    /// focused id is passed, egui holds a single focused widget,
+    /// and the `Memory` guard no-ops unless it is that widget — a
+    /// focused slider/text edit keeps its own internal filter.
+    fn apply_timeline_focus_lock(&self, ctx: &egui::Context) {
+        let Some(focused) = ctx.memory(|m| m.focused()) else {
+            return;
+        };
+        if !is_timeline_focus_lock_id(focused, transport::canvas_id(), self.timeline_clips.len())
+        {
+            return;
+        }
+        let filter = timeline_focus_lock_filter(true);
+        ctx.memory_mut(|m| m.set_focus_lock_filter(focused, filter));
+    }
+
     // -- editor layout ---------------------------------------------------
 
     fn editor_ui(&mut self, ctx: &egui::Context) {
@@ -11095,6 +11378,24 @@ impl NativeEditorApp {
                                 0.0,
                             );
                         }
+                    }
+                    // T2278: add-track entry point (web parity: the
+                    // timeline toolbar's "+ Track" / "Add track"
+                    // menu). Gated on a typed project — unlike
+                    // Fit/zoom above (purely mirror `TimelineState`
+                    // ops that also work mirror-only), a new track
+                    // only exists in the typed model, so with no
+                    // `project_file` (`blank()` / mirror-only) the
+                    // button is disabled and the helper no-ops.
+                    if ui
+                        .add_enabled(
+                            self.project_file.is_some(),
+                            egui::Button::new("+ Track"),
+                        )
+                        .on_hover_text("Add a new video track")
+                        .clicked()
+                    {
+                        self.add_track_from_header();
                     }
                     ui.label(format!("{} clips", self.timeline_clips.len()));
                 });
@@ -11662,6 +11963,15 @@ impl NativeEditorApp {
 
 impl eframe::App for NativeEditorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // T2276: re-assert the timeline focus lock first in the
+        // pass (editor screen only — the canvas registry is stale
+        // on Welcome), so the stored filter is read by the next
+        // pass's `Focus::begin_pass`. See
+        // `apply_timeline_focus_lock` for the vendored timing and
+        // its one-pass warm-up leak.
+        if self.screen.is_editor() {
+            self.apply_timeline_focus_lock(ctx);
+        }
         // T2223: apply the EFFECTIVE dark flag so `theme_auto`
         // tracks the OS via the startup-cached `system_dark_cached`
         // (was manual `theme_dark` only — Auto was a dead control).
@@ -12034,6 +12344,85 @@ pub fn run_native_with_app(app: NativeEditorApp) -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timeline_focus_lock_ids_and_filter_table() {
+        // T2276 pure decision table for audit P0 #3: which focused
+        // ids get the horizontal-arrow lock, and what that filter
+        // matches. Ids mirror the timeline widget's constructions
+        // (`Id::new` is a fixed-seed hash in egui 0.29.1); the clip
+        // indices are `usize`, exactly as the widget's enumeration
+        // produces them.
+        let canvas = egui::Id::new("t2276.canvas.fixture");
+        let ruler = egui::Id::new("timeline.ruler");
+        let clip0 = egui::Id::new(("timeline.clip", 0usize));
+        let clip2 = egui::Id::new(("timeline.clip", 2usize));
+        let clip3 = egui::Id::new(("timeline.clip", 3usize));
+        let other = egui::Id::new("t2276.other.fixture");
+        for (focused, expected) in [
+            (canvas, true),
+            (ruler, true),
+            (clip0, true),
+            (clip2, true),
+            (clip3, false),
+            (other, false),
+        ] {
+            assert_eq!(
+                is_timeline_focus_lock_id(focused, Some(canvas), 3),
+                expected,
+                "focused={focused:?} with 3 clips"
+            );
+        }
+        // No canvas registered yet (opening frames): ruler/clips
+        // still lock; the would-be canvas id does not.
+        assert!(is_timeline_focus_lock_id(ruler, None, 3));
+        assert!(is_timeline_focus_lock_id(clip0, None, 3));
+        assert!(!is_timeline_focus_lock_id(canvas, None, 3));
+        // Empty timeline: no clip id matches, canvas/ruler still do.
+        assert!(!is_timeline_focus_lock_id(clip0, Some(canvas), 0));
+        assert!(is_timeline_focus_lock_id(canvas, Some(canvas), 0));
+
+        // Filter choice: locked = horizontal arrows only; Tab,
+        // Escape and vertical arrows keep the defaults so the user
+        // can still Tab away / Esc-surrender / navigate vertically.
+        let locked = timeline_focus_lock_filter(true);
+        assert!(locked.horizontal_arrows, "Left/Right must lock");
+        assert!(!locked.vertical_arrows, "Up/Down stay navigation");
+        assert!(!locked.tab, "Tab stays navigation");
+        assert!(!locked.escape, "Escape still surrenders focus");
+        let unlocked = timeline_focus_lock_filter(false);
+        assert!(
+            !unlocked.horizontal_arrows
+                && !unlocked.vertical_arrows
+                && !unlocked.tab
+                && !unlocked.escape,
+            "unlocked must be the all-default filter"
+        );
+
+        // `EventFilter::matches` (egui 0.29.1 `data/input.rs:
+        // 1228-1240`) keys on the `Key` alone — pin that the locked
+        // filter also matches Alt+arrows (the timeline nudge
+        // chord), which is what keeps Alt+arrows from navigating.
+        let key_event = |key: egui::Key, alt: bool| {
+            egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: if alt {
+                    egui::Modifiers::ALT
+                } else {
+                    egui::Modifiers::NONE
+                },
+            }
+        };
+        assert!(locked.matches(&key_event(egui::Key::ArrowLeft, false)));
+        assert!(locked.matches(&key_event(egui::Key::ArrowRight, true)));
+        assert!(!locked.matches(&key_event(egui::Key::ArrowUp, false)));
+        assert!(!locked.matches(&key_event(egui::Key::ArrowDown, true)));
+        assert!(!locked.matches(&key_event(egui::Key::Tab, false)));
+        assert!(!locked.matches(&key_event(egui::Key::Escape, false)));
+    }
 
     #[test]
     fn minimal_project_file_has_spec_dims_version_and_two_tracks() {
@@ -14231,6 +14620,157 @@ mod tests {
         );
     }
 
+    /// Blank app with two mixer rows bound to model tracks 1 and 2
+    /// (T2284): row 0's clip (model track 1, 2s..6s) carries peaks
+    /// `[0.0, 0.5, 1.0, 0.25]` (one bucket per second); row 1's clip
+    /// (model track 2) has NO peaks; a full-scale clip on model
+    /// track 0 (no mixer row) must never feed either meter.
+    fn app_with_mixer_meter_clips() -> NativeEditorApp {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.mixer_state = crate::mixer::MixerState::new(vec![
+            crate::mixer::TrackMixerState::default(),
+            crate::mixer::TrackMixerState::default(),
+        ]);
+        app.mixer_bindings = vec![
+            crate::mixer::TrackMixerBinding::new(
+                1,
+                crate::mixer::TrackMixerState::default(),
+            ),
+            crate::mixer::TrackMixerBinding::new(
+                2,
+                crate::mixer::TrackMixerState::default(),
+            ),
+        ];
+        app.timeline_clips.push(
+            timeline::TimelineClip::new(1, 2.0, 4.0, "a", egui::Color32::RED)
+                .with_peaks(vec![0.0, 0.5, 1.0, 0.25]),
+        );
+        app.timeline_clips.push(timeline::TimelineClip::new(
+            2,
+            2.0,
+            4.0,
+            "b",
+            egui::Color32::RED,
+        ));
+        app.timeline_clips.push(
+            timeline::TimelineClip::new(0, 2.0, 4.0, "v", egui::Color32::RED)
+                .with_peaks(vec![1.0, 1.0, 1.0, 1.0]),
+        );
+        app
+    }
+
+    #[test]
+    fn mixer_meters_attack_from_clip_peaks_at_playhead() {
+        // T2284: while playing, the row meter attacks to the peak
+        // bucket sounding at the playhead; a clip without peaks and
+        // a clip on a track with no mixer row stay silent.
+        let mut app = app_with_mixer_meter_clips();
+        app.transport.playing = true;
+        // Local 1.5s into the 4s/4-bucket clip -> bucket 1 (0.5).
+        app.transport.playhead_sec = 3.5;
+        app.poll_mixer_meters(0.016);
+        assert_eq!(app.mixer_state.tracks[0].meter_level, 0.5);
+        assert_eq!(
+            app.mixer_state.tracks[1].meter_level, 0.0,
+            "no peaks attached -> honest silence, never faked"
+        );
+        assert_eq!(app.mixer_state.playhead_sec, 3.5, "playhead synced for lanes");
+        assert!(!app.dirty, "meter ticks never dirty the project");
+
+        // Local 2.5s -> bucket 2 (full scale) attacks straight up.
+        app.transport.playhead_sec = 4.5;
+        app.poll_mixer_meters(0.016);
+        assert_eq!(app.mixer_state.tracks[0].meter_level, 1.0);
+
+        // Before the clip starts the instant level is silence, so
+        // the meter only decays (0.25s = one decay tau -> ~e^-1).
+        app.transport.playhead_sec = 1.0;
+        app.poll_mixer_meters(0.25);
+        let decayed = app.mixer_state.tracks[0].meter_level;
+        assert!(
+            decayed > 0.0 && decayed < 0.5,
+            "post-clip playhead decays, got {decayed}"
+        );
+        assert!((decayed - 0.367_879_4).abs() < 1e-6, "got {decayed}");
+    }
+
+    #[test]
+    fn mixer_meters_decay_when_paused_and_stay_silent_when_inaudible() {
+        // T2284: paused ticks feed 0.0 (decay, no attack even over a
+        // sounding peak); mute/solo gating lives in the producer
+        // (`tick_meter` itself has no audibility concept).
+        let mut app = app_with_mixer_meter_clips();
+        app.mixer_state.tracks[0].meter_level = 0.8;
+        app.transport.playing = false;
+        app.transport.playhead_sec = 4.5; // bucket 2 would be 1.0
+        app.poll_mixer_meters(0.25);
+        let paused = app.mixer_state.tracks[0].meter_level;
+        assert!(
+            (paused - 0.8 * 0.367_879_4).abs() < 1e-6,
+            "paused decays from the held level, got {paused}"
+        );
+
+        // Muted row: sounding peak never attacks.
+        let mut app = app_with_mixer_meter_clips();
+        app.mixer_state.tracks[0].muted = true;
+        app.transport.playing = true;
+        app.transport.playhead_sec = 4.5;
+        app.poll_mixer_meters(0.016);
+        assert_eq!(app.mixer_state.tracks[0].meter_level, 0.0, "muted row silent");
+
+        // Solo on row 1 suppresses row 0 (which is sounding).
+        let mut app = app_with_mixer_meter_clips();
+        app.mixer_state.tracks[1].soloed = true;
+        app.transport.playing = true;
+        app.transport.playhead_sec = 4.5;
+        app.poll_mixer_meters(0.016);
+        assert_eq!(
+            app.mixer_state.tracks[0].meter_level, 0.0,
+            "solo-suppressed row silent"
+        );
+    }
+
+    #[test]
+    fn mixer_level_helpers_sum_overlap_and_boundaries() {
+        // T2284 pure helpers: boundaries read silence, overlapping
+        // clips on one row sum and clamp at full scale, inaudible
+        // rows read 0.0.
+        let clip = timeline::TimelineClip::new(1, 2.0, 4.0, "a", egui::Color32::RED)
+            .with_peaks(vec![0.0, 0.5, 1.0, 0.25]);
+        assert_eq!(NativeEditorApp::timeline_clip_level_at(&clip, 1.99), 0.0);
+        assert_eq!(NativeEditorApp::timeline_clip_level_at(&clip, 2.0), 0.0);
+        assert_eq!(NativeEditorApp::timeline_clip_level_at(&clip, 3.5), 0.5);
+        assert_eq!(NativeEditorApp::timeline_clip_level_at(&clip, 6.0), 0.0);
+        assert_eq!(NativeEditorApp::timeline_clip_level_at(&clip, f64::NAN), 0.0);
+
+        let no_peaks =
+            timeline::TimelineClip::new(1, 2.0, 4.0, "b", egui::Color32::RED);
+        assert_eq!(
+            NativeEditorApp::timeline_clip_level_at(&no_peaks, 3.5),
+            0.0,
+            "no peaks -> silence"
+        );
+
+        let overlap = timeline::TimelineClip::new(1, 2.0, 4.0, "c", egui::Color32::RED)
+            .with_peaks(vec![0.0, 0.8, 0.8, 0.8]);
+        let clips = vec![clip, overlap];
+        // Bucket 1: 0.5 + 0.8 sums past full scale -> clamped 1.0.
+        assert_eq!(
+            NativeEditorApp::mixer_levels_at_playhead(&clips, &[1], &[true], 3.5),
+            vec![1.0]
+        );
+        assert_eq!(
+            NativeEditorApp::mixer_levels_at_playhead(&clips, &[1], &[false], 3.5),
+            vec![0.0],
+            "inaudible row reads silence"
+        );
+        assert_eq!(
+            NativeEditorApp::mixer_levels_at_playhead(&clips, &[9], &[true], 3.5),
+            vec![0.0],
+            "no clip on the row's track -> silence"
+        );
+    }
+
     /// Blank app rebuilt from the vertical default project (T1825):
     /// model `tracks[0]` is Video and `tracks[1]` is Audio, so the
     /// mixer has exactly one row (row 0) bound to model track 1 —
@@ -15789,6 +16329,66 @@ mod tests {
         let file = app.project_file.as_ref().expect("typed project");
         assert_eq!(file.project.timeline.tracks.len(), 2);
         assert!(file.project.timeline.tracks.iter().all(|t| t.clips.is_empty()));
+    }
+
+    #[test]
+    fn add_track_from_header_appends_video_track_and_mirrors_headers() {
+        // T2278: the "+ Track" header button's click path (direct
+        // helper call, the `place_voiceover_take` test pattern).
+        // No typed project (`blank()` is mirror-only): no-op, no
+        // dirty — the button is `add_enabled(false)` in that state.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        assert!(app.project_file.is_none());
+        assert!(!app.add_track_from_header());
+        assert!(!app.dirty);
+        assert_ne!(app.status_line, "Added track");
+
+        let state = welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        app.project_file = Some(minimal_project_file(&state));
+        // Simulate a painted frame's header sizing so the mirror
+        // header rows are track-typed, then add.
+        app.timeline.ensure_track_headers(2);
+        let mirror_rows_before = crate::timeline::track_count(&app.timeline_clips);
+        assert_eq!(app.timeline.track_mixer.len(), 2);
+
+        assert!(app.add_track_from_header());
+
+        let file = app.project_file.as_ref().expect("typed project");
+        assert_eq!(file.project.timeline.tracks.len(), 3);
+        let added = &file.project.timeline.tracks[2];
+        assert_eq!(added.track_type, model::TrackType::Video);
+        assert_eq!(added.name, "Video 2");
+        assert!(added.id.starts_with("track-video-"), "{}", added.id);
+        assert!(added.clips.is_empty());
+        // Mirror header state grew one row and carries the name;
+        // painted rows derive from clips in `timeline.rs`, so the
+        // clip-derived count is unchanged until a clip lands on
+        // the new track (no fake clip is created here).
+        assert_eq!(app.timeline.track_mixer.len(), 3);
+        assert_eq!(app.timeline.track_name(2), "Video 2");
+        assert_eq!(
+            crate::timeline::track_count(&app.timeline_clips),
+            mirror_rows_before
+        );
+        assert!(app.timeline_clips.is_empty());
+        assert!(app.dirty);
+        assert_eq!(app.status_line, "Added track");
+
+        // Second add: unique id and name, typed tracks +1 again.
+        app.dirty = false;
+        assert!(app.add_track_from_header());
+        let file = app.project_file.as_ref().expect("typed project");
+        assert_eq!(file.project.timeline.tracks.len(), 4);
+        let (first, second) = (
+            &file.project.timeline.tracks[2],
+            &file.project.timeline.tracks[3],
+        );
+        assert_ne!(first.id, second.id);
+        assert_ne!(first.name, second.name);
+        assert_eq!(second.name, "Video 3");
+        assert_eq!(second.track_type, model::TrackType::Video);
+        assert_eq!(app.timeline.track_mixer.len(), 4);
+        assert!(app.dirty);
     }
 
     #[test]
@@ -18047,6 +18647,119 @@ mod tests {
         assert_eq!(
             app.status_line,
             "Choose a format or open a recent project."
+        );
+    }
+
+    #[test]
+    fn app_shortcuts_fire_with_non_text_focus_but_not_text_focus() {
+        // T2272 poll-level regression: egui 0.29's
+        // `wants_keyboard_input` is true for *any* focused widget, so
+        // the old gate suppressed every app chord after a
+        // button/slider/canvas click until focus cleared. The gate now
+        // blocks only for a focused text edit. Harness mirrors
+        // `app_shortcut_chords_drive_undo_redo_and_export` (release-
+        // then-press injection) and transport's focused-widget tests
+        // (`request_focus()` in one frame, handler at the top of the
+        // next, before the panel re-renders); Ctrl+J/`collab_open` is
+        // the observable (no native dialog).
+        use egui::{CentralPanel, Event, Modifiers, RawInput};
+
+        fn ctrl_j_events(ctrl: Modifiers) -> Vec<Event> {
+            vec![
+                Event::Key {
+                    key: egui::Key::J,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: ctrl,
+                },
+                Event::Key {
+                    key: egui::Key::J,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: ctrl,
+                },
+            ]
+        }
+
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+        let ctx = egui::Context::default();
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        assert!(!app.collab_open);
+
+        // Focused button: Ctrl+J still fires.
+        let mut button_id = None;
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let response = ui.button("Activate");
+                button_id = Some(response.id);
+                response.request_focus();
+            });
+        });
+        let mut focused_at_gate = None;
+        let mut wants_any_focus = false;
+        let _ = ctx.run(
+            RawInput {
+                events: ctrl_j_events(ctrl),
+                ..Default::default()
+            },
+            |ctx| {
+                focused_at_gate = ctx.memory(|m| m.focused());
+                wants_any_focus = ctx.wants_keyboard_input();
+                app.handle_app_shortcuts(ctx);
+                CentralPanel::default().show(ctx, |ui| {
+                    let _ = ui.button("Activate");
+                });
+            },
+        );
+        assert_eq!(
+            focused_at_gate, button_id,
+            "harness: button must hold focus at the gate"
+        );
+        assert!(
+            wants_any_focus,
+            "harness: a focused button makes egui 0.29 wants_keyboard_input true"
+        );
+        assert!(
+            app.collab_open,
+            "T2272: Ctrl+J must fire with a button focused"
+        );
+
+        // Focused text edit: Ctrl+J stays with the field (no toggle).
+        app.collab_open = false;
+        let mut text = String::from("hi");
+        let mut text_id = None;
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let response = ui.add(egui::TextEdit::singleline(&mut text));
+                text_id = Some(response.id);
+                response.request_focus();
+            });
+        });
+        let _ = ctx.run(
+            RawInput {
+                events: ctrl_j_events(ctrl),
+                ..Default::default()
+            },
+            |ctx| {
+                focused_at_gate = ctx.memory(|m| m.focused());
+                app.handle_app_shortcuts(ctx);
+                CentralPanel::default().show(ctx, |ui| {
+                    let _ = ui.add(egui::TextEdit::singleline(&mut text));
+                });
+            },
+        );
+        assert_eq!(
+            focused_at_gate, text_id,
+            "harness: text edit must hold focus at the gate"
+        );
+        assert!(
+            !app.collab_open,
+            "T2272: Ctrl+J must not fire while a text edit is focused"
         );
     }
 

@@ -1960,8 +1960,11 @@ pub fn delete_keyframe(
 /// `shortcuts_help::help_open_key_pressed` shape, but strict about
 /// `Shift` too: there is no ripple-delete variant here to route a
 /// shifted press to). The caller additionally gates on
-/// `!ctx.wants_keyboard_input()` so a press destined for a text
-/// field / value editor is never treated as a delete. Pure.
+/// `!crate::shortcuts_help::focused_widget_is_text_edit(ctx)`
+/// (T2283) so a press destined for a text field / value editor is
+/// never treated as a delete; egui 0.29's `wants_keyboard_input()`
+/// is any-widget focus and would also suppress the key while a
+/// button/slider/canvas merely retains focus. Pure.
 pub fn delete_key_pressed(key: egui::Key, modifiers: egui::Modifiers) -> bool {
     (key == egui::Key::Delete || key == egui::Key::Backspace)
         && !modifiers.ctrl
@@ -3195,8 +3198,11 @@ impl KeyframesPanelState {
 /// `DragValue`; clicking the label selects the row), and — for the
 /// selected keyframe — a value field plus "Delete keyframe" (also
 /// triggered by a plain Delete/Backspace press, see
-/// [`delete_key_pressed`]; gated on `!wants_keyboard_input`, so
-/// editing a value field still edits text).
+/// [`delete_key_pressed`]; gated on text-edit focus only
+/// ([`crate::shortcuts_help::focused_widget_is_text_edit`], T2283 —
+/// not egui's any-focus `wants_keyboard_input`), so editing a value
+/// field still edits text, and the accepted press is *consumed* at
+/// the delete site so no later handler in the frame also fires).
 /// Row value edits go through a temp copy + `changed()`
 /// ([`set_keyframe_value`], finite-only — this file has no
 /// per-property value-range constants to clamp to).
@@ -3226,25 +3232,50 @@ pub fn render_keyframes_panel(
         return None;
     };
 
-    // Panel-level Delete key (T1072): snapshot a plain
-    // Delete/Backspace press ([`delete_key_pressed`]) gated on
-    // `!wants_keyboard_input`, mirroring the timeline's text gate
-    // (`timeline_keys_allowed` in `timeline.rs`: editing keys never
-    // fire while a text field wants keyboard input). A panel has no
-    // single hovered/focused widget response to gate on like the
-    // timeline canvas, so the snapshot is taken here and applied in
-    // the selected-keyframe editor below (combined with the
-    // "Delete keyframe" button into one `delete_selected` call, so
-    // key + click in one frame still delete at most one keyframe);
-    // while a value `DragValue` has keyboard focus the gate blocks
-    // it and Delete/Backspace keep editing the value text.
-    let delete_key_pressed_this_frame = !ui.ctx().wants_keyboard_input()
-        && ui.input(|input| {
-            (input.key_pressed(egui::Key::Delete)
-                && delete_key_pressed(egui::Key::Delete, input.modifiers))
-                || (input.key_pressed(egui::Key::Backspace)
-                    && delete_key_pressed(egui::Key::Backspace, input.modifiers))
-        });
+    // Panel-level Delete key (T1072; gate + consumption fixed
+    // T2283, audit P1 #4): snapshot a plain Delete/Backspace press
+    // ([`delete_key_pressed`]) gated on *text-edit* focus only
+    // (`crate::shortcuts_help::focused_widget_is_text_edit`, the
+    // T2272 probe) — egui 0.29's `wants_keyboard_input()` is
+    // `focused().is_some()` for ANY widget, so the old gate left
+    // this key dead whenever a button/slider/canvas retained focus
+    // after a click. A panel has no single hovered/focused widget
+    // response to gate on like the timeline canvas, so this
+    // function's own execution (the caller only renders it while
+    // its panel/window is shown) is the scope; the snapshot is
+    // taken here and applied in the selected-keyframe editor below
+    // (combined with the "Delete keyframe" button into one
+    // `delete_selected` call, so key + click in one frame still
+    // delete at most one keyframe); while a value `DragValue` or
+    // other text edit has focus the gate blocks it and
+    // Delete/Backspace keep editing the value text.
+    //
+    // The snapshot only *peeks* (`key_pressed`): consumption is
+    // deferred to the delete site below, so the press is removed
+    // from this frame's input (`consume_key`) only when a keyframe
+    // is actually targeted and deleted — with no valid selection
+    // (or a text edit focused) the event stays in the input for
+    // handlers later in the frame. In `app` the keyframes window
+    // renders before the timeline panel, so consuming at the
+    // delete site makes this panel win the press and the timeline's
+    // later `key_pressed(Delete)` peek sees nothing (the timeline's
+    // own canvas-only delete scope, T2275, additionally keeps its
+    // Delete from answering while the pointer is in this panel and
+    // the canvas itself is neither hovered nor focused).
+    // `consume_key`
+    // matches modifiers *logically* in egui 0.29 (extra Shift/Alt
+    // ignored), so it is called only after the strict
+    // `delete_key_pressed` classifier (no modifiers at all) has
+    // accepted the press — a Shift+Delete (the timeline's
+    // ripple-delete) therefore never reaches it and is left intact.
+    let delete_key_candidate_this_frame =
+        !crate::shortcuts_help::focused_widget_is_text_edit(ui.ctx())
+            && ui.input(|input| {
+                (input.key_pressed(egui::Key::Delete)
+                    && delete_key_pressed(egui::Key::Delete, input.modifiers))
+                    || (input.key_pressed(egui::Key::Backspace)
+                        && delete_key_pressed(egui::Key::Backspace, input.modifiers))
+            });
 
     // Chosen property for the next add.
     ui.horizontal(|ui| {
@@ -3355,8 +3386,36 @@ pub fn render_keyframes_panel(
                 }
             });
             // Button click or the snapshotted plain Delete/Backspace
-            // press above — one call either way (see the snapshot).
-            if ui.button("Delete keyframe").clicked() || delete_key_pressed_this_frame {
+            // candidate above — one call either way (see the
+            // snapshot). The keyboard path consumes the press here,
+            // at the only point a keyframe is known targeted (a
+            // valid selection, this arm): `consume_key` removes it
+            // from this frame's input so a handler later in the
+            // frame (the timeline's Delete peek) cannot also fire
+            // on the same press (audit P1 #4 double-fire), and it
+            // returns false if an earlier handler already consumed
+            // it — then the keyframe survives. A button click
+            // deletes regardless: it is a mouse press, not the
+            // consumed key event (the consume still runs on a click
+            // frame so a same-frame plain Delete cannot additionally
+            // fire a later handler).
+            let button_clicked = ui.button("Delete keyframe").clicked();
+            let key_consumed = delete_key_candidate_this_frame
+                && ui.input_mut(|input| {
+                    // Both keys attempted (no short-circuit) so a
+                    // same-frame Delete+Backspace batch is fully
+                    // consumed; at most one keyframe deletes below.
+                    // Gated by the strict `delete_key_pressed`
+                    // snapshot, so `consume_key`'s logical modifier
+                    // matching (extra Shift/Alt ignored) can never
+                    // swallow a Shift+Delete on its own.
+                    let delete_consumed =
+                        input.consume_key(egui::Modifiers::NONE, egui::Key::Delete);
+                    let backspace_consumed =
+                        input.consume_key(egui::Modifiers::NONE, egui::Key::Backspace);
+                    delete_consumed || backspace_consumed
+                });
+            if button_clicked || key_consumed {
                 state.delete_selected();
             }
         }
@@ -4210,6 +4269,224 @@ mod tests {
                 "{key:?} must not delete"
             );
         }
+    }
+
+    // -- panel Delete key harness (T2283, audit P1 #4) -------------------
+    //
+    // Headless egui harness (the `shortcuts_help`/transport focus
+    // pattern): a synthetic key press lands in the same frame the
+    // panel renders, and the frame's input is re-read after the panel
+    // to prove whether the press was consumed for handlers later in
+    // the frame (the timeline's Delete peek) or left in place.
+
+    fn panel_delete_state(selected: Option<usize>) -> KeyframesPanelState {
+        KeyframesPanelState {
+            keyframes: vec![view(0.0, "opacity", 0.1), view(1.0, "opacity", 0.5)],
+            selected,
+            ..KeyframesPanelState::default()
+        }
+    }
+
+    fn panel_key_press(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    /// Render the model-keyframes panel for one frame carrying a
+    /// single synthetic key press; return whether `key` is still
+    /// present in the frame input afterwards (i.e. NOT consumed).
+    fn run_panel_key_frame(
+        ctx: &egui::Context,
+        state: &mut KeyframesPanelState,
+        clip: &model::Clip,
+        key: egui::Key,
+        modifiers: egui::Modifiers,
+    ) -> bool {
+        let mut still_pressed = false;
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![panel_key_press(key, modifiers)],
+                modifiers,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = render_keyframes_panel(ui, &mut *state, Some(clip), 11.0);
+                    still_pressed = ui.ctx().input(|input| input.key_pressed(key));
+                });
+            },
+        );
+        still_pressed
+    }
+
+    #[test]
+    fn panel_plain_delete_and_backspace_delete_selected_and_consume() {
+        use egui::{Key, Modifiers};
+
+        for key in [Key::Delete, Key::Backspace] {
+            let ctx = egui::Context::default();
+            let clip = sample_clip();
+            let mut state = panel_delete_state(Some(0));
+            let still_pressed =
+                run_panel_key_frame(&ctx, &mut state, &clip, key, Modifiers::NONE);
+            assert_eq!(
+                state.len(),
+                1,
+                "{key:?}: the selected keyframe must be deleted"
+            );
+            assert_eq!(
+                state.keyframes[0],
+                view(1.0, "opacity", 0.5),
+                "{key:?}: only the selected keyframe must be removed"
+            );
+            assert!(
+                !still_pressed,
+                "{key:?}: the press must be consumed at the delete site \
+                 so a handler later in the frame (the timeline) cannot \
+                 also fire on it (audit P1 #4 double-fire)"
+            );
+        }
+    }
+
+    #[test]
+    fn panel_modified_delete_neither_deletes_nor_consumes() {
+        use egui::{Key, Modifiers};
+
+        // `consume_key` matches modifiers logically in egui 0.29
+        // (extra Shift/Alt ignored), so the strict classifier gate in
+        // front of it must keep Shift+Delete (the timeline's
+        // ripple-delete) and Alt+Delete fully intact.
+        for modifiers in [
+            Modifiers {
+                shift: true,
+                ..Modifiers::NONE
+            },
+            Modifiers {
+                alt: true,
+                ..Modifiers::NONE
+            },
+        ] {
+            let ctx = egui::Context::default();
+            let clip = sample_clip();
+            let mut state = panel_delete_state(Some(0));
+            let still_pressed =
+                run_panel_key_frame(&ctx, &mut state, &clip, Key::Delete, modifiers);
+            assert_eq!(
+                state.len(),
+                2,
+                "{modifiers:?}: modified Delete must not delete a keyframe"
+            );
+            assert!(
+                still_pressed,
+                "{modifiers:?}: modified Delete must stay in the input \
+                 for its own handler (e.g. timeline ripple-delete)"
+            );
+        }
+    }
+
+    #[test]
+    fn panel_plain_delete_without_selection_is_not_consumed() {
+        use egui::{Key, Modifiers};
+
+        let ctx = egui::Context::default();
+        let clip = sample_clip();
+        let mut state = panel_delete_state(None);
+        let still_pressed =
+            run_panel_key_frame(&ctx, &mut state, &clip, Key::Delete, Modifiers::NONE);
+        assert_eq!(state.len(), 2, "nothing targeted, nothing deleted");
+        assert!(
+            still_pressed,
+            "with no valid selection the press must not be consumed: \
+             consumption happens only at an actual delete (T2283)"
+        );
+    }
+
+    #[test]
+    fn panel_plain_delete_fires_with_button_focus_but_not_text_focus() {
+        use egui::{Key, Modifiers};
+
+        // Focused button: egui 0.29 `wants_keyboard_input()` is true
+        // for ANY focused widget, which used to suppress this key
+        // entirely (audit P1 #4 dead-key half). The text-edit-only
+        // probe must let the press through.
+        let ctx = egui::Context::default();
+        let clip = sample_clip();
+        let mut state = panel_delete_state(Some(0));
+        let mut button_id = None;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let response = ui.button("Activate");
+                button_id = Some(response.id);
+                response.request_focus();
+            });
+        });
+        let mut focused_at_panel = None;
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![panel_key_press(Key::Delete, Modifiers::NONE)],
+                modifiers: Modifiers::NONE,
+                ..Default::default()
+            },
+            |ctx| {
+                focused_at_panel = ctx.memory(|m| m.focused());
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = ui.button("Activate");
+                    let _ = render_keyframes_panel(ui, &mut state, Some(&clip), 11.0);
+                });
+            },
+        );
+        assert_eq!(
+            focused_at_panel, button_id,
+            "harness: button must hold focus in the panel frame"
+        );
+        assert_eq!(
+            state.len(),
+            1,
+            "plain Delete must fire while a (non-text) button is focused"
+        );
+
+        // Focused text edit: the gate blocks and nothing is consumed.
+        let ctx = egui::Context::default();
+        let clip = sample_clip();
+        let mut state = panel_delete_state(Some(0));
+        let mut text = String::from("hi");
+        let mut text_id = None;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let response = ui.add(egui::TextEdit::singleline(&mut text));
+                text_id = Some(response.id);
+                response.request_focus();
+            });
+        });
+        let mut focused_at_panel = None;
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![panel_key_press(Key::Delete, Modifiers::NONE)],
+                modifiers: Modifiers::NONE,
+                ..Default::default()
+            },
+            |ctx| {
+                focused_at_panel = ctx.memory(|m| m.focused());
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = render_keyframes_panel(ui, &mut state, Some(&clip), 11.0);
+                    let _ = ui.add(egui::TextEdit::singleline(&mut text));
+                });
+            },
+        );
+        assert_eq!(
+            focused_at_panel, text_id,
+            "harness: text edit must hold focus in the panel frame"
+        );
+        assert_eq!(
+            state.len(),
+            2,
+            "plain Delete must not delete while a text edit is focused"
+        );
     }
 
     #[test]

@@ -48,7 +48,13 @@
 //! [`render_speed_ramp_section_with_keys`] render a summary preset
 //! row + curve preview over a `crate::speed::SpeedState` — ramp
 //! *editing* stays in the speed panel; this section only previews a
-//! ramp and applies base-speed presets. [`align_position`] /
+//! ramp and applies base-speed presets. Mounted in
+//! [`render_inspector`] after Timing for Video/Audio clips (T2285):
+//! the view carries a seeded `speed_rate` +
+//! `speed_keyframes` snapshot, preset clicks edit the view rate
+//! only, and [`ClipPropsView::apply_to_model_clip`] deliberately
+//! has no speed write-back (seam — persistence is the app Speed
+//! window's, T2244). [`align_position`] /
 //! [`render_alignment_row`] plus [`AlignOp`] move a clip's canvas
 //! position to the conventional `0.0` / `0.5` / `1.0` stops (distinct
 //! from the text `align` string).
@@ -1291,6 +1297,35 @@ pub struct ClipPropsView {
     /// volume slider is disabled but the stored `volume` is preserved
     /// untouched.
     pub muted: bool,
+    /// Base playback-rate multiplier for the Speed section, clamped
+    /// to `0.1..=4.0` by [`crate::speed::clamp_rate`] in
+    /// [`sanitize`](Self::sanitize) (non-finite -> `1.0`); only shown
+    /// for Video/Audio clips (see [`render_inspector`]).
+    ///
+    /// Seeded from `model::Clip::speed` by `from_model_clip*`
+    /// (`None` -> [`crate::speed::DEFAULT_RATE`], mirroring the app
+    /// Speed window's `speed_state_for_model_clip`, T2244). View-only
+    /// seam (T2285):
+    /// [`apply_to_model_clip`](Self::apply_to_model_clip) deliberately
+    /// does not write it back to `clip.speed` — the inspector preset
+    /// row edits this field only (via a transient
+    /// [`crate::speed::SpeedState`] copied back after the section
+    /// renders), while persistence is owned by the app Speed window.
+    /// Rebuilding the view therefore reseeds it from the model, and
+    /// it is never reported by either `changed_fields` list.
+    pub speed_rate: f64,
+    /// Sanitized speed-ramp keyframe snapshot for the Speed
+    /// section's curve preview, seeded from
+    /// `model::Clip::speed_keyframes` by `from_model_clip*` via
+    /// [`speed_keyframes_from_model`] (absent -> empty, i.e. no ramp;
+    /// per-key `id`/`easing`/`extra` do not survive onto
+    /// [`crate::speed::SpeedKey`] — see that fn). Display-only:
+    /// the section renders a preview of these keys and offers no
+    /// ramp editing, and [`apply_to_model_clip`](Self::apply_to_model_clip)
+    /// never writes them back (the model's ramp is preserved
+    /// untouched; see [`speed_rate`](Self::speed_rate) for the seam).
+    /// Sanitized by [`sanitize`](Self::sanitize).
+    pub speed_keyframes: Vec<crate::speed::SpeedKey>,
     /// Text content; only meaningful for text clips.
     pub text_content: String,
     /// Stabilization settings; only meaningful for video clips. Seeded
@@ -1395,6 +1430,8 @@ impl ClipPropsView {
             volume: 1.0,
             pan: DEFAULT_PAN,
             muted: false,
+            speed_rate: crate::speed::DEFAULT_RATE,
+            speed_keyframes: Vec::new(),
             text_content: String::new(),
             stabilization: StabilizationState::default(),
             font_size: DEFAULT_FONT_SIZE,
@@ -1433,6 +1470,8 @@ impl ClipPropsView {
         self.opacity = clamp_opacity(self.opacity);
         self.volume = clamp_volume(self.volume);
         self.pan = clamp_pan(self.pan);
+        self.speed_rate = crate::speed::clamp_rate(self.speed_rate);
+        self.speed_keyframes = crate::speed::sanitize_speed_keys(&self.speed_keyframes);
         self.stabilization.sanitize();
         self.font_size = clamp_font_size(self.font_size);
         let align = sanitize_align(&self.align);
@@ -1750,6 +1789,14 @@ impl ClipPropsView {
             // on write-back, never guessed at.
             pan: clip_pan_from_model(clip),
             muted: false,
+            // Speed snapshot (T2285): base rate from `clip.speed`
+            // (`None` -> neutral `1.0×`, as in the app Speed window's
+            // seeding; `sanitize` below clamps it into `0.1..=4.0`)
+            // and the ramp keys sanitized onto `SpeedKey`s. Both are
+            // view-only here — `apply_to_model_clip` writes neither
+            // back (see `speed_rate`).
+            speed_rate: clip.speed.unwrap_or(crate::speed::DEFAULT_RATE),
+            speed_keyframes: speed_keyframes_from_model(clip),
             text_content: String::new(),
             // Read bridge (T2048): seed from the model's legacy
             // `{enabled, strength}` subset via `stabilization_from_model`
@@ -1864,9 +1911,15 @@ impl ClipPropsView {
     /// `model::Clip` has no rack field — the rack lives on the track /
     /// timeline master — so persistence goes through
     /// `crate::audio_rack::AudioRackPanelState::apply_to_model` at the
-    /// app boundary, not through this adapter. All other model fields
-    /// (identity, in/out points, anchor, other effects, ...) are left
-    /// untouched.
+    /// app boundary, not through this adapter.
+    /// [`speed_rate`](Self::speed_rate) / [`speed_keyframes`](Self::speed_keyframes)
+    /// are likewise not written (T2285 seam): the Speed section is a
+    /// seeded preview whose preset row edits the view rate only, so
+    /// `clip.speed` / `clip.speed_keyframes` are preserved untouched
+    /// here — persistence is the app Speed window's write-back
+    /// (T2244); wiring it into this adapter is a follow-up. All other
+    /// model fields (identity, in/out points, anchor, other effects,
+    /// ...) are left untouched.
     ///
     /// Timing is plain-trim semantics: writing `start_time`/`duration`
     /// moves this clip's end (`start_time + duration`) but never
@@ -1926,6 +1979,10 @@ impl ClipPropsView {
         // written: `model::Clip` has no such routing flag — only the
         // start/duration pair it produced, written above.
         clip.transform.rotation = clamp_rotation_degrees(self.rotation_degrees) as f64;
+        // `speed_rate`/`speed_keyframes` are deliberately not written
+        // (T2285 seam, see the doc comment): the inspector Speed
+        // section is a view-only preview/preset row, and the model
+        // clip's speed fields are preserved untouched here.
         // Stabilization write-back (T2057): delegate to the T2020
         // view-level bridge, which merges the legacy
         // `{enabled, strength}` subset over the clip's existing opaque
@@ -1987,8 +2044,11 @@ fn sanitize_position_value(value: f32) -> f32 {
 /// `scale_x_percent` by [`ClipPropsView::sanitize`]),
 /// `lock_aspect` / `lock_ratio`, `preserve_end` (the Timing Start-row
 /// routing flag; only the start/duration pair it produces is
-/// model-backed), `muted`, and `text_content` / `font_size` / `align` /
-/// `show_background` / `background_color`.
+/// model-backed), `muted`, `speed_rate` / `speed_keyframes` (the
+/// Speed section's seeded view-only snapshot, T2285 — not written
+/// back by [`ClipPropsView::apply_to_model_clip`], so they have no
+/// model-backed entry here), and `text_content` / `font_size` /
+/// `align` / `show_background` / `background_color`.
 ///
 /// Both sides are sanitized with the same clamp helpers used by
 /// [`ClipPropsView::sanitize`], `from_model_clip*`, and
@@ -2850,25 +2910,27 @@ pub fn inspector_section_id(title: &str) -> egui::Id {
 /// the section helpers it calls:
 ///
 /// 1. `"Timing"` — every kind.
-/// 2. `"Transform"` — visual kinds only ([`ClipKind::is_visual`]).
-/// 3. `"Linked"` — only when the view carries a linked-group
+/// 2. `"Speed"` — Video/Audio clips only, via
+///    [`render_speed_ramp_section_with_keys`] (mounted T2285; a
+///    seeded preview/preset row over the view's speed snapshot —
+///    see [`ClipPropsView::speed_rate`]).
+/// 3. `"Transform"` — visual kinds only ([`ClipKind::is_visual`]).
+/// 4. `"Linked"` — only when the view carries a linked-group
 ///    snapshot (via `show_linked_group`).
-/// 4. `"Nested sequence"` — only when the view carries a nested-
+/// 5. `"Nested sequence"` — only when the view carries a nested-
 ///    sequence snapshot (via `show_nested_sequence`).
-/// 5. `"Stabilization"` — video clips only ([`ClipKind::is_video`]),
+/// 6. `"Stabilization"` — video clips only ([`ClipKind::is_video`]),
 ///    via [`render_inspector_section_isolated`]; the standalone
 ///    [`render_stabilization_section`] uses the same title.
-/// 6. `"Audio"` — audio-carrying kinds ([`ClipKind::has_audio`]).
-/// 7. `"Audio effects"` — audio-carrying kinds, via
+/// 7. `"Audio"` — audio-carrying kinds ([`ClipKind::has_audio`]).
+/// 8. `"Audio effects"` — audio-carrying kinds, via
 ///    [`render_audio_effects_section`].
-/// 8. `"Text"` — text clips only ([`ClipKind::is_text`]).
+/// 9. `"Text"` — text clips only ([`ClipKind::is_text`]).
 ///
 /// Not sections, so excluded: the top-level `"Inspector"` heading
-/// and the `"Name"`/`"Kind:"` rows above Timing, and the standalone
-/// `"Speed"` section ([`render_speed_ramp_section_with_keys`]),
-/// which `render_inspector` does not call. Conditional sections
-/// keep their existing `render_inspector` gating; a given clip
-/// renders only the subset in rows 1–8 that its kind/snapshots
+/// and the `"Name"`/`"Kind:"` rows above Timing. Conditional
+/// sections keep their existing `render_inspector` gating; a given
+/// clip renders only the subset in rows 1–9 that its kind/snapshots
 /// qualify for, in this relative order.
 ///
 /// Pure data only (T2106): nothing renders tabs from this list yet —
@@ -2876,6 +2938,7 @@ pub fn inspector_section_id(title: &str) -> egui::Id {
 /// [`render_inspector`]; tab UI is a follow-up.
 pub const INSPECTOR_SECTION_TITLES: &[&str] = &[
     "Timing",
+    "Speed",
     "Transform",
     "Linked",
     "Nested sequence",
@@ -2894,7 +2957,7 @@ pub const INSPECTOR_SECTION_TITLES: &[&str] = &[
 /// normalisation (contrast [`inspector_section_slug`]), so
 /// `"timing"` or `" Timing"` do not match `"Timing"`. Unknown
 /// titles (including `""` and titles of non-`render_inspector`
-/// sections such as `"Speed"`) fall back to `0` — the first tab,
+/// sections) fall back to `0` — the first tab,
 /// `"Timing"` — rather than clamping to a sentinel, so callers
 /// needing to tell "unknown" apart from `"Timing"` must check
 /// membership in [`INSPECTOR_SECTION_TITLES`] themselves.
@@ -2933,9 +2996,10 @@ pub fn inspector_section_count() -> usize {
 ///
 /// This fn does not decide which sections are *rendered* for a given
 /// clip: that gating stays in [`render_inspector`] (Timing for every
-/// kind, Transform for visual kinds, Linked / Nested sequence when the
-/// view carries those snapshots, Stabilization for video, Audio and
-/// Audio effects for audio-carrying kinds, Text for text clips). A
+/// kind, Speed for Video/Audio clips, Transform for visual kinds,
+/// Linked / Nested sequence when the view carries those snapshots,
+/// Stabilization for video, Audio and Audio effects for
+/// audio-carrying kinds, Text for text clips). A
 /// tab's title may therefore name a section the current clip does not
 /// render; a future tab UI must reconcile that itself (e.g. disable
 /// the tab or make the scroll a no-op), exactly as it must supply the
@@ -2956,7 +3020,7 @@ pub fn inspector_sections_for_tab(tab: usize) -> &'static [&'static str] {
 }
 
 /// Number of tabs (T2157): [`INSPECTOR_SECTION_TITLES`]`len()`, currently
-/// `8` — one tab per section title, so tab index == section index (see
+/// `9` — one tab per section title, so tab index == section index (see
 /// [`inspector_sections_for_tab`]).
 ///
 /// Equal to [`inspector_section_count`]() by construction (both read
@@ -3433,6 +3497,32 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
                     ui.label(TIMING_PLAIN_TRIM_NOTE);
                 });
             ui.add_space(8.0);
+
+            // Speed (T2285): the ramp summary section, placed after
+            // Timing (its temporal neighbour) and before Transform —
+            // no summary-only stub rendered here before, so this is
+            // the section's first mount in the panel. Video/Audio
+            // only: still-image and text clips carry no playback
+            // rate to preview. The section fn mutates only the
+            // transient `SpeedState` (preset clicks set its rate;
+            // the ramp keys are an immutable preview slice), so the
+            // rate is copied back into the view field it was seeded
+            // from. Honest scope: that copy-back is view state only —
+            // `apply_to_model_clip` has no speed write-back (seam,
+            // see `speed_rate`), and ramp editing/persistence remain
+            // the app Speed window's (T2244); the section's own
+            // `SPEED_RAMP_SUMMARY_NOTE` says as much in-panel.
+            if matches!(clip.kind, ClipKind::Video | ClipKind::Audio) {
+                let mut speed_state = crate::speed::SpeedState::with_rate(clip.speed_rate);
+                render_speed_ramp_section_with_keys(
+                    ui,
+                    &mut speed_state,
+                    clip.duration_sec,
+                    &clip.speed_keyframes,
+                );
+                clip.speed_rate = speed_state.rate;
+                ui.add_space(8.0);
+            }
 
             // Transform (visual kinds only; audio clips have no canvas transform).
             if clip.kind.is_visual() {
@@ -6070,6 +6160,9 @@ mod tests {
         // No pan effect / muted field on the sample clip: neutral defaults.
         assert_eq!(view.pan, DEFAULT_PAN);
         assert!(!view.muted);
+        // No speed fields on the sample clip (T2285): neutral rate, no ramp.
+        assert_eq!(view.speed_rate, crate::speed::DEFAULT_RATE);
+        assert!(view.speed_keyframes.is_empty());
         assert_eq!(view.text_content, "");
         // model::Clip carries no text style: neutral text defaults.
         assert_eq!(view.font_size, DEFAULT_FONT_SIZE);
@@ -6997,6 +7090,122 @@ mod tests {
     }
 
     #[test]
+    fn speed_fields_seeded_from_model_clip_and_sanitized() {
+        // T2285: `from_model_clip*` seeds the Speed section snapshot:
+        // base rate from `clip.speed` (clamped), ramp keys sanitized
+        // via `speed_keyframes_from_model`.
+        let mut clip = sample_model_clip();
+        clip.speed = Some(2.5);
+        clip.speed_keyframes = Some(vec![
+            sample_speed_keyframe("b", 2.0, 2.0, "linear"),
+            sample_speed_keyframe("a", 0.0, 0.5, "ease-in"),
+            sample_speed_keyframe("bad", -1.0, 1.0, "linear"),
+        ]);
+        let view = ClipPropsView::from_model_clip(&clip);
+        assert_eq!(view.speed_rate, 2.5);
+        assert_eq!(
+            view.speed_keyframes,
+            vec![
+                crate::speed::SpeedKey {
+                    time_sec: 0.0,
+                    rate: 0.5
+                },
+                crate::speed::SpeedKey {
+                    time_sec: 2.0,
+                    rate: 2.0
+                },
+            ]
+        );
+
+        // Out-of-range stored rate clamps; absent speed/ramp is neutral.
+        clip.speed = Some(99.0);
+        assert_eq!(
+            ClipPropsView::from_model_clip(&clip).speed_rate,
+            crate::speed::MAX_RATE
+        );
+        clip.speed = None;
+        clip.speed_keyframes = None;
+        let view = ClipPropsView::from_model_clip(&clip);
+        assert_eq!(view.speed_rate, crate::speed::DEFAULT_RATE);
+        assert!(view.speed_keyframes.is_empty());
+
+        // `new`/`Default` views carry the neutral snapshot too.
+        assert_eq!(
+            ClipPropsView::new(ClipKind::Video, "clip").speed_rate,
+            crate::speed::DEFAULT_RATE
+        );
+        assert!(ClipPropsView::default().speed_keyframes.is_empty());
+
+        // Sanitize repairs a dirty view in place.
+        let mut dirty = ClipPropsView::new(ClipKind::Video, "clip");
+        dirty.speed_rate = f64::NAN;
+        dirty.speed_keyframes = vec![crate::speed::SpeedKey {
+            time_sec: -1.0,
+            rate: 2.0,
+        }];
+        dirty.sanitize();
+        assert_eq!(dirty.speed_rate, crate::speed::DEFAULT_RATE);
+        assert!(dirty.speed_keyframes.is_empty());
+    }
+
+    #[test]
+    fn speed_view_edits_are_not_written_back_to_model_clip() {
+        // T2285 seam, pinned: inspector Speed edits are view-only.
+        // `apply_to_model_clip` has no speed handling, so the model's
+        // `speed` / `speed_keyframes` survive a view edit untouched
+        // (persistence is the app Speed window's, T2244).
+        let mut clip = sample_model_clip();
+        clip.speed = Some(1.5);
+        clip.speed_keyframes = Some(vec![sample_speed_keyframe("a", 0.0, 0.5, "linear")]);
+        let model_keys_before = clip.speed_keyframes.clone();
+        let mut view = ClipPropsView::from_model_clip(&clip);
+        view.speed_rate = 3.0;
+        view.speed_keyframes.clear();
+        view.apply_to_model_clip(&mut clip);
+        assert_eq!(clip.speed, Some(1.5));
+        assert_eq!(clip.speed_keyframes, model_keys_before);
+        // View-only fields are never reported as unsynced changes.
+        let changed = changed_fields(&view, &clip);
+        assert!(!changed.contains(&"speed_rate"), "changed = {changed:?}");
+        assert!(
+            !changed.contains(&"speed_keyframes"),
+            "changed = {changed:?}"
+        );
+    }
+
+    #[test]
+    fn render_inspector_with_speed_keyframes_clip_does_not_panic() {
+        // T2285 smoke: the full panel mounts the Speed section for a
+        // clip carrying a ramp (Video/Audio gate; the other kinds
+        // render the rest of the panel without it). No clicks in a
+        // headless pass, so the seeded snapshot survives the render.
+        let mut clip = sample_model_clip();
+        clip.speed = Some(2.0);
+        clip.speed_keyframes = Some(vec![
+            sample_speed_keyframe("a", 0.0, 0.5, "linear"),
+            sample_speed_keyframe("b", 2.0, 2.0, "linear"),
+        ]);
+        for kind in [
+            ClipKind::Video,
+            ClipKind::Audio,
+            ClipKind::Image,
+            ClipKind::Text,
+        ] {
+            let view = ClipPropsView::from_model_clip_with_kind(&clip, kind);
+            let mut selected = Some(view);
+            let ctx = egui::Context::default();
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_inspector(ui, &mut selected);
+                });
+            });
+            let view = selected.expect("selection survives render");
+            assert_eq!(view.speed_rate, 2.0, "kind = {kind:?}");
+            assert_eq!(view.speed_keyframes.len(), 2, "kind = {kind:?}");
+        }
+    }
+
+    #[test]
     fn audio_fx_defaults_empty_in_new_and_from_model_views() {
         // `new` / `Default` views carry an empty rack panel state.
         let view = ClipPropsView::new(ClipKind::Audio, "take.wav");
@@ -7243,12 +7452,13 @@ mod tests {
     #[test]
     fn inspector_section_titles_tab_mapping_and_unknown_fallback() {
         // Exact titles, verbatim and in `render_inspector` render
-        // order (Timing / Transform / Linked / Nested sequence /
-        // Stabilization / Audio / Audio effects / Text).
+        // order (Timing / Speed / Transform / Linked / Nested
+        // sequence / Stabilization / Audio / Audio effects / Text).
         assert_eq!(
             INSPECTOR_SECTION_TITLES,
             &[
                 "Timing",
+                "Speed",
                 "Transform",
                 "Linked",
                 "Nested sequence",
@@ -7259,7 +7469,7 @@ mod tests {
             ]
         );
         assert_eq!(inspector_section_count(), INSPECTOR_SECTION_TITLES.len());
-        assert_eq!(inspector_section_count(), 8);
+        assert_eq!(inspector_section_count(), 9);
 
         // Every listed title maps to its own index, round-tripping
         // through the const.
@@ -7269,18 +7479,18 @@ mod tests {
         }
         // Specific known mappings read from `render_inspector`.
         assert_eq!(inspector_section_tab("Timing"), 0);
-        assert_eq!(inspector_section_tab("Transform"), 1);
-        assert_eq!(inspector_section_tab("Linked"), 2);
-        assert_eq!(inspector_section_tab("Nested sequence"), 3);
-        assert_eq!(inspector_section_tab("Stabilization"), 4);
-        assert_eq!(inspector_section_tab("Audio"), 5);
-        assert_eq!(inspector_section_tab("Audio effects"), 6);
-        assert_eq!(inspector_section_tab("Text"), 7);
+        assert_eq!(inspector_section_tab("Speed"), 1);
+        assert_eq!(inspector_section_tab("Transform"), 2);
+        assert_eq!(inspector_section_tab("Linked"), 3);
+        assert_eq!(inspector_section_tab("Nested sequence"), 4);
+        assert_eq!(inspector_section_tab("Stabilization"), 5);
+        assert_eq!(inspector_section_tab("Audio"), 6);
+        assert_eq!(inspector_section_tab("Audio effects"), 7);
+        assert_eq!(inspector_section_tab("Text"), 8);
 
         // Unknown titles fall back to 0 (documented): wrong case,
-        // surrounding whitespace, empty, nonsense, and "Speed" (a
-        // standalone section `render_inspector` never calls).
-        for unknown in ["", "timing", " Timing", "Timing ", "Nope", "Speed", "Inspector"] {
+        // surrounding whitespace, empty, and nonsense.
+        for unknown in ["", "timing", " Timing", "Timing ", "Nope", "Inspector"] {
             assert_eq!(inspector_section_tab(unknown), 0, "unknown = {unknown:?}");
         }
     }
@@ -7289,7 +7499,7 @@ mod tests {
     fn inspector_sections_for_tab_single_title_per_tab_and_oob_empty() {
         // Tab count (T2157): one tab per section title, both counts
         // read the same const so they agree by construction.
-        assert_eq!(inspector_tab_count(), 8);
+        assert_eq!(inspector_tab_count(), 9);
         assert_eq!(inspector_tab_count(), INSPECTOR_SECTION_TITLES.len());
         assert_eq!(inspector_tab_count(), inspector_section_count());
 
@@ -7298,6 +7508,7 @@ mod tests {
         // inverse round-trip through `inspector_section_tab`.
         let expected_titles = [
             "Timing",
+            "Speed",
             "Transform",
             "Linked",
             "Nested sequence",
@@ -7328,7 +7539,7 @@ mod tests {
         // Out-of-bounds tabs (including `usize::MAX`, which must not
         // overflow any `tab + 1` arithmetic) yield an empty slice —
         // no fallback to the first tab, no panic.
-        for tab in [8, 9, 100, usize::MAX] {
+        for tab in [9, 10, 100, usize::MAX] {
             let sections = inspector_sections_for_tab(tab);
             assert!(sections.is_empty(), "tab = {tab}");
             assert_eq!(sections.len(), 0, "tab = {tab}");
@@ -7353,6 +7564,7 @@ mod tests {
 
         let render_markers = [
             "CollapsingHeader::new(\"Timing\")",
+            "render_speed_ramp_section_with_keys(",
             "CollapsingHeader::new(\"Transform\")",
             "show_linked_group(ui, &linked_group_label(&group_id))",
             "show_nested_sequence(ui, &info, &[])",
