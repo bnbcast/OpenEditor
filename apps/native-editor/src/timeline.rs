@@ -7995,7 +7995,7 @@ pub fn timeline_ui_readonly(
                                 truncate_clip_label(display_text, avail_width, char_px);
                             while !truncated.is_empty()
                                 && painter
-                                    .layout_no_wrap(truncated.clone(), font_id, label_color)
+                                    .layout_no_wrap(truncated.clone(), font_id.clone(), label_color)
                                     .size()
                                     .x
                                     > avail_width
