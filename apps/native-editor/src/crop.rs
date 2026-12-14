@@ -36,10 +36,32 @@
 //! });
 //! clip.transform.crop = self.crop.to_model_crop_option();
 //! ```
+//!
+//! Direct manipulation on the preview (T790) is pure geometry only —
+//! no egui interact is wired here. The preview/app side owns pointer
+//! events and supplies the picture-mapped crop rect plus, per drag
+//! frame, egui's per-frame `drag_delta()` in screen px:
+//!
+//! ```ignore
+//! // `picture_rect` = the FULL (uncropped) frame rect on screen.
+//! let screen_crop = crop::crop_rect_in_picture(&self.crop, picture_rect);
+//! // On press: `let handle = crop::handle_at(screen_crop, pos, crop::HANDLE_TOLERANCE_PX);`
+//! // Each drag frame, with the handle captured on press:
+//! if let Some(handle) = active_handle {
+//!     let start = self.crop;
+//!     self.crop = crop::apply_handle_drag(&start, handle, response.drag_delta(), picture_rect);
+//! }
+//! ```
+//!
+//! `apply_handle_drag` expects the per-frame delta applied to the
+//! current rect; a cumulative delta since press must instead be
+//! applied to the snapshot taken at press time. Passing the cropped
+//! screen rect as `picture_rect` would be wrong — the conversion
+//! denominator must stay the full picture size.
 
 use std::str::FromStr;
 
-use egui::{Button, Slider, Ui};
+use egui::{Button, Pos2, Rect, Slider, Ui, Vec2};
 
 use crate::model;
 
@@ -456,6 +478,408 @@ pub fn fit_aspect_in_texture(
     texture_height: f32,
 ) -> CropRect {
     fit_aspect(CropRect::default(), preset, texture_width, texture_height)
+}
+
+/// Named aspect-ratio presets as `(label, target width / height)`
+/// pairs, for integer-pixel callers of [`crop_to_aspect`] /
+/// [`preset_crop`].
+///
+/// This is a separate, narrower list than [`ASPECT_PRESETS`] — which
+/// already names the [`AspectPreset`] panel order (`Free`, `9:16`,
+/// `1:1`, `16:9`, `4:3`, `3:4`, `4:5`, `21:9`) — hence the distinct
+/// name; the six ratios here are exactly the presets
+/// [`preset_crop`] accepts.
+pub const ASPECT_PRESET_RATIOS: &[(&str, f64)] = &[
+    ("16:9", 16.0 / 9.0),
+    ("9:16", 9.0 / 16.0),
+    ("4:3", 4.0 / 3.0),
+    ("3:4", 3.0 / 4.0),
+    ("1:1", 1.0),
+    ("21:9", 21.0 / 9.0),
+];
+
+/// The largest centred rect with aspect `target_ratio`
+/// (`visible width / visible height`, in source pixels) that fits
+/// inside a `source_w` × `source_h` source, expressed as
+/// [`CropRect`] shave fractions.
+///
+/// Derivation: with visible fractions `vw`/`vh` of the source width
+/// and height, the visible pixel aspect is
+/// `(vw * source_w) / (vh * source_h) = target_ratio`. Maximising
+/// the visible area sets one fraction to `1.0`:
+///
+/// - source wider than the target (`source_w / source_h >=
+///   target_ratio`): keep the full height (`vh = 1`) and shrink the
+///   width, `vw = target_ratio / src_ar`;
+/// - source narrower than the target: keep the full width
+///   (`vw = 1`) and shrink the height, `vh = src_ar / target_ratio`;
+/// - equal aspects keep the whole frame (`vw = vh = 1`, identity).
+///
+/// Unified: `vw = min(1, target_ratio / src_ar)` and
+/// `vh = min(1, src_ar / target_ratio)`, centred so
+/// `left = right = (1 - vw) / 2` and `top = bottom = (1 - vh) / 2`.
+/// E.g. `1920×1080` to `9:16`: `vw = (9/16) / (16/9) = 0.31640625`,
+/// so `left = right = 0.341796875` and `top = bottom = 0`.
+///
+/// The constructed rect is passed through [`CropRect::sanitize`], so
+/// the result always satisfies the [`CropRect`] invariants; for
+/// extreme ratios (visible fraction under [`MIN_VISIBLE_FRACTION`]
+/// on an axis) sanitising widens that axis to the minimum visible
+/// sliver and the aspect is then only approximate.
+///
+/// Zero source dimensions, or a non-finite / non-positive
+/// `target_ratio`, yield the identity [`CropRect::default`] (full
+/// frame, no crop). Pure. For the `f32` texture-panel spelling of
+/// the same fit see [`fit_aspect_in_texture`].
+pub fn crop_to_aspect(source_w: u32, source_h: u32, target_ratio: f64) -> CropRect {
+    if source_w == 0 || source_h == 0 || !target_ratio.is_finite() || target_ratio <= 0.0 {
+        return CropRect::default();
+    }
+    let src_ar = source_w as f64 / source_h as f64;
+    let visible_w = (target_ratio / src_ar).min(1.0);
+    let visible_h = (src_ar / target_ratio).min(1.0);
+    let horizontal_shave = ((1.0 - visible_w) * 0.5) as f32;
+    let vertical_shave = ((1.0 - visible_h) * 0.5) as f32;
+    let mut rect = CropRect {
+        left: horizontal_shave,
+        top: vertical_shave,
+        right: horizontal_shave,
+        bottom: vertical_shave,
+    };
+    rect.sanitize();
+    rect
+}
+
+/// [`crop_to_aspect`] for a named preset in [`ASPECT_PRESET_RATIOS`]:
+/// `preset_crop(w, h, name)` is `Some(crop_to_aspect(w, h, ratio))`
+/// when `name` matches a preset label, and `None` on a miss.
+///
+/// The name is matched case-insensitively, ignoring surrounding
+/// whitespace, and the `9x16` spelling is accepted as well as
+/// `9:16` (mirroring [`AspectPreset::from_label`]); anything else —
+/// including `Free` and `4:5`, which are panel presets in
+/// [`ASPECT_PRESETS`] but not ratios here — is `None`. A matching
+/// name with invalid dimensions yields `Some` of the identity rect,
+/// following [`crop_to_aspect`]'s invalid-input rule. Pure.
+pub fn preset_crop(source_w: u32, source_h: u32, preset_name: &str) -> Option<CropRect> {
+    let normalized = preset_name.trim().to_ascii_lowercase().replace('x', ":");
+    let (_, ratio) = ASPECT_PRESET_RATIOS
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(&normalized))?;
+    Some(crop_to_aspect(source_w, source_h, *ratio))
+}
+
+/// Default hit tolerance (screen px) around crop handles, used by
+/// [`handle_at`] whenever the caller-supplied tolerance is not finite
+/// and positive.
+pub const HANDLE_TOLERANCE_PX: f32 = 8.0;
+
+/// A direct-manipulation handle on the picture-mapped crop rect:
+/// four corners, four edge midpoints' worth of edge band, and the
+/// interior (`Move`). See [`handle_at`] for hit priority and
+/// [`apply_handle_drag`] for drag semantics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CropHandle {
+    /// Top-left corner: adjusts `left` and `top`.
+    TopLeft,
+    /// Top-right corner: adjusts `right` and `top`.
+    TopRight,
+    /// Bottom-left corner: adjusts `left` and `bottom`.
+    BottomLeft,
+    /// Bottom-right corner: adjusts `right` and `bottom`.
+    BottomRight,
+    /// Top edge: adjusts `top` only.
+    Top,
+    /// Bottom edge: adjusts `bottom` only.
+    Bottom,
+    /// Left edge: adjusts `left` only.
+    Left,
+    /// Right edge: adjusts `right` only.
+    Right,
+    /// Interior: shifts the whole visible rect, preserving its size.
+    Move,
+}
+
+/// Sanitise a hit tolerance: finite and `> 0` values pass through,
+/// everything else (zero, negative, NaN, infinite) falls back to
+/// [`HANDLE_TOLERANCE_PX`].
+fn sanitize_tolerance(tolerance_px: f32) -> f32 {
+    if tolerance_px.is_finite() && tolerance_px > 0.0 {
+        tolerance_px
+    } else {
+        HANDLE_TOLERANCE_PX
+    }
+}
+
+/// Hit-test `point` (screen px, egui coordinates: y down) against
+/// `rect`, the picture-mapped crop rect in px — i.e.
+/// [`crop_rect_in_picture`] applied to the full picture rect.
+///
+/// Priority is strict:
+///
+/// 1. **Corners** — a square hit box (`|dx| <= tol && |dy| <= tol`)
+///    around each corner point, checked `TopLeft`, `TopRight`,
+///    `BottomLeft`, `BottomRight`;
+/// 2. **Edges** — within `tol` perpendicular to the edge line segment
+///    and within the segment's span along the edge, checked `Top`,
+///    `Bottom`, `Left`, `Right`;
+/// 3. **Interior** — inside the rect (but not caught above, including
+///    points just inside an edge within `tol`, which the edge wins)
+///    yields [`CropHandle::Move`];
+/// 4. Anything else — outside every hit band — yields `None`.
+///
+/// `tolerance_px` is sanitised before use: non-finite
+/// or non-positive values use [`HANDLE_TOLERANCE_PX`] (`8.0` px). An
+/// inverted `rect` is normalised; a non-finite `point`, a non-finite
+/// rect coordinate, or a zero-area rect yields `None`. Pure.
+pub fn handle_at(rect: Rect, point: Pos2, tolerance_px: f32) -> Option<CropHandle> {
+    if !point.x.is_finite()
+        || !point.y.is_finite()
+        || !rect.min.x.is_finite()
+        || !rect.min.y.is_finite()
+        || !rect.max.x.is_finite()
+        || !rect.max.y.is_finite()
+    {
+        return None;
+    }
+    let min_x = rect.min.x.min(rect.max.x);
+    let max_x = rect.min.x.max(rect.max.x);
+    let min_y = rect.min.y.min(rect.max.y);
+    let max_y = rect.min.y.max(rect.max.y);
+    if max_x - min_x <= 0.0 || max_y - min_y <= 0.0 {
+        return None;
+    }
+    let tol = sanitize_tolerance(tolerance_px);
+
+    // Corners first: square hit box around the corner point.
+    let near_corner = |cx: f32, cy: f32| {
+        (point.x - cx).abs() <= tol && (point.y - cy).abs() <= tol
+    };
+    if near_corner(min_x, min_y) {
+        return Some(CropHandle::TopLeft);
+    }
+    if near_corner(max_x, min_y) {
+        return Some(CropHandle::TopRight);
+    }
+    if near_corner(min_x, max_y) {
+        return Some(CropHandle::BottomLeft);
+    }
+    if near_corner(max_x, max_y) {
+        return Some(CropHandle::BottomRight);
+    }
+
+    // Edges next: perpendicular distance within `tol`, projection
+    // within the edge segment's span (endpoints inclusive).
+    if (point.y - min_y).abs() <= tol && point.x >= min_x && point.x <= max_x {
+        return Some(CropHandle::Top);
+    }
+    if (point.y - max_y).abs() <= tol && point.x >= min_x && point.x <= max_x {
+        return Some(CropHandle::Bottom);
+    }
+    if (point.x - min_x).abs() <= tol && point.y >= min_y && point.y <= max_y {
+        return Some(CropHandle::Left);
+    }
+    if (point.x - max_x).abs() <= tol && point.y >= min_y && point.y <= max_y {
+        return Some(CropHandle::Right);
+    }
+
+    // Interior last.
+    if point.x >= min_x && point.x <= max_x && point.y >= min_y && point.y <= max_y {
+        return Some(CropHandle::Move);
+    }
+    None
+}
+
+/// Map a [`CropRect`] onto a picture rect in screen px: the rect of
+/// `picture_rect` left visible by `crop`
+/// (`left .. 1-right` by `top .. 1-bottom` of its size). This is the
+/// `rect` argument [`handle_at`] expects. An empty, inverted or
+/// non-finite `picture_rect` (zero/non-finite width or height) yields
+/// a zero rect at the origin. Pure.
+pub fn crop_rect_in_picture(crop: &CropRect, picture_rect: Rect) -> Rect {
+    let width = picture_rect.width();
+    let height = picture_rect.height();
+    if !width.is_finite()
+        || !height.is_finite()
+        || width <= 0.0
+        || height <= 0.0
+        || !picture_rect.min.x.is_finite()
+        || !picture_rect.min.y.is_finite()
+    {
+        return Rect::from_min_max(Pos2::ZERO, Pos2::ZERO);
+    }
+    let clean = crop.sanitized();
+    Rect::from_min_max(
+        Pos2::new(
+            picture_rect.min.x + clean.left * width,
+            picture_rect.min.y + clean.top * height,
+        ),
+        Pos2::new(
+            picture_rect.min.x + (1.0 - clean.right) * width,
+            picture_rect.min.y + (1.0 - clean.bottom) * height,
+        ),
+    )
+}
+
+/// Clamp `value` into `0.0..=0.9` and additionally so the pair with
+/// `opposite` keeps at least [`MIN_VISIBLE_FRACTION`] visible
+/// (`value + opposite <= MAX_EDGE_PAIR_FRACTION`). This mirrors the
+/// panel sliders' per-edge cap (`render_crop_panel`'s `max_for`), so
+/// dragging one edge never disturbs the opposite edge; the final
+/// [`CropRect::sanitize`] in the drag functions is then a safety net.
+fn clamp_edge_against(value: f32, opposite: f32) -> f32 {
+    let upper = MAX_EDGE_FRACTION
+        .min(MAX_EDGE_PAIR_FRACTION - opposite)
+        .max(MIN_EDGE_FRACTION);
+    if value.is_finite() {
+        value.clamp(MIN_EDGE_FRACTION, upper)
+    } else {
+        MIN_EDGE_FRACTION
+    }
+}
+
+/// Clamp a `Move` delta on one axis so the visible rect stays inside
+/// the texture while preserving size exactly: the low edge
+/// (`left`/`top`) must stay in `0.0..=MAX_EDGE_FRACTION` and the high
+/// edge (`right`/`bottom`, which moves against the delta) likewise.
+fn clamp_move_delta(delta: f32, low_edge: f32, high_edge: f32) -> f32 {
+    let lo = (-low_edge).max(high_edge - MAX_EDGE_FRACTION);
+    let hi = high_edge.min(MAX_EDGE_FRACTION - low_edge);
+    if lo <= hi {
+        delta.clamp(lo, hi)
+    } else {
+        // Unreachable for a sanitised rect; never panic on clamp
+        // bounds, just don't move on this axis.
+        0.0
+    }
+}
+
+fn finite_or_zero(value: f32) -> f32 {
+    if value.is_finite() {
+        value
+    } else {
+        0.0
+    }
+}
+
+/// Apply a direct-manipulation drag to `crop` given a handle and a
+/// delta already expressed in texture fractions (pan right/down is
+/// positive, egui screen direction).
+///
+/// Semantics per handle (`dx`/`dy` are the fraction deltas; only the
+/// relevant component is used by edge handles):
+///
+/// - `Left`: `left += dx` · `Right`: `right -= dx` ·
+///   `Top`: `top += dy` · `Bottom`: `bottom -= dy` — dragging a
+///   visible edge right/down shrinks the crop from that side,
+///   dragging it left/up grows it back toward the texture edge.
+/// - Corners combine their two edges (e.g. `TopRight`: `right` and
+///   `top`).
+/// - `Move`: `left += dx`, `right -= dx`, `top += dy`, `bottom -= dy`,
+///   with the shift clamped so the visible rect stays inside
+///   `0..1` on both axes — width/height fractions are preserved
+///   exactly.
+///
+/// Adjusted edges are clamped at the texture bound (`0`), at
+/// [`MAX_EDGE_FRACTION`], and against the opposite edge so at least
+/// [`MIN_VISIBLE_FRACTION`] stays visible; the constructed rect is
+/// then passed through [`CropRect::sanitize`] as a safety net, so the
+/// result always satisfies the invariants (see [`CropRect`]). The
+/// input is sanitised first and never mutated; non-finite delta
+/// components fall back to `0` on that axis, and finite deltas are
+/// clamped to one full texture axis (`-1..=1`) before applying —
+/// anything larger lands on the same clamps anyway. Pure. Prefer
+/// [`apply_handle_drag`] when the delta is in screen px.
+pub fn apply_handle_drag_frac(crop: &CropRect, handle: CropHandle, delta_frac: Vec2) -> CropRect {
+    let clean = crop.sanitized();
+    let dx = finite_or_zero(delta_frac.x).clamp(-1.0, 1.0);
+    let dy = finite_or_zero(delta_frac.y).clamp(-1.0, 1.0);
+
+    let mut out = clean;
+    match handle {
+        CropHandle::Left => out.left = clamp_edge_against(clean.left + dx, clean.right),
+        CropHandle::Right => out.right = clamp_edge_against(clean.right - dx, clean.left),
+        CropHandle::Top => out.top = clamp_edge_against(clean.top + dy, clean.bottom),
+        CropHandle::Bottom => out.bottom = clamp_edge_against(clean.bottom - dy, clean.top),
+        CropHandle::TopLeft => {
+            out.left = clamp_edge_against(clean.left + dx, clean.right);
+            out.top = clamp_edge_against(clean.top + dy, clean.bottom);
+        }
+        CropHandle::TopRight => {
+            out.right = clamp_edge_against(clean.right - dx, clean.left);
+            out.top = clamp_edge_against(clean.top + dy, clean.bottom);
+        }
+        CropHandle::BottomLeft => {
+            out.left = clamp_edge_against(clean.left + dx, clean.right);
+            out.bottom = clamp_edge_against(clean.bottom - dy, clean.top);
+        }
+        CropHandle::BottomRight => {
+            out.right = clamp_edge_against(clean.right - dx, clean.left);
+            out.bottom = clamp_edge_against(clean.bottom - dy, clean.top);
+        }
+        CropHandle::Move => {
+            let mx = clamp_move_delta(dx, clean.left, clean.right);
+            let my = clamp_move_delta(dy, clean.top, clean.bottom);
+            out.left = clean.left + mx;
+            out.right = clean.right - mx;
+            out.top = clean.top + my;
+            out.bottom = clean.bottom - my;
+        }
+    }
+    out.sanitize();
+    out
+}
+
+/// Convert one px delta component to a texture fraction via the
+/// picture size on that axis, saturating to one full axis; a
+/// non-finite delta or size yields `0` on that axis.
+fn px_to_frac(delta_px: f32, picture_size: f32) -> f32 {
+    if !delta_px.is_finite() || !picture_size.is_finite() || picture_size <= 0.0 {
+        return 0.0;
+    }
+    let frac = delta_px / picture_size;
+    if frac.is_nan() {
+        0.0
+    } else {
+        frac.clamp(-1.0, 1.0)
+    }
+}
+
+/// [`apply_handle_drag_frac`] with the delta in screen px: `delta_px`
+/// (e.g. egui's per-frame `drag_delta()`) is converted to texture
+/// fractions via `picture_rect`'s size — the on-screen rect of the
+/// FULL, uncropped picture, never the cropped screen rect, so the
+/// denominator does not shrink as the crop does. A zero, inverted or
+/// non-finite picture size is a no-op returning the sanitised input;
+/// a non-finite delta component falls back to `0` on that axis.
+/// Pure. See [`apply_handle_drag_frac`] for per-handle semantics.
+pub fn apply_handle_drag(
+    crop: &CropRect,
+    handle: CropHandle,
+    delta_px: Vec2,
+    picture_rect: Rect,
+) -> CropRect {
+    let width = picture_rect.width();
+    let height = picture_rect.height();
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+        return crop.sanitized();
+    }
+    apply_handle_drag_frac(
+        crop,
+        handle,
+        Vec2::new(px_to_frac(delta_px.x, width), px_to_frac(delta_px.y, height)),
+    )
+}
+
+/// Alias of [`apply_handle_drag`] under the `drag_crop` spelling.
+/// Pure; see [`apply_handle_drag`] for semantics.
+pub fn drag_crop(
+    crop: &CropRect,
+    handle: CropHandle,
+    delta_px: Vec2,
+    picture_rect: Rect,
+) -> CropRect {
+    apply_handle_drag(crop, handle, delta_px, picture_rect)
 }
 
 /// Render the crop controls into `ui`: one slider per edge
@@ -983,6 +1407,162 @@ mod tests {
         }
     }
 
+    // --- crop_to_aspect / preset_crop (T891) --------------------------------
+
+    #[test]
+    fn crop_to_aspect_ratios_table_is_the_six_spec_presets() {
+        let expected: [(&str, f64); 6] = [
+            ("16:9", 16.0 / 9.0),
+            ("9:16", 9.0 / 16.0),
+            ("4:3", 4.0 / 3.0),
+            ("3:4", 3.0 / 4.0),
+            ("1:1", 1.0),
+            ("21:9", 21.0 / 9.0),
+        ];
+        assert_eq!(ASPECT_PRESET_RATIOS, &expected[..]);
+        // The pre-existing panel list is untouched by the new table.
+        assert_eq!(ASPECT_PRESETS.len(), 8);
+    }
+
+    #[test]
+    fn crop_to_aspect_landscape_to_portrait_shaves_left_and_right() {
+        // 1920x1080 (src_ar 16/9) to 9:16 (narrower than the source):
+        // full height is kept, visible width fraction is
+        // (9/16) / (16/9) = 0.31640625, centred.
+        let rect = crop_to_aspect(1920, 1080, 9.0 / 16.0);
+        let visible_w = ((9.0_f64 / 16.0) / (1920.0_f64 / 1080.0)) as f32;
+        let expected_shave = ((1.0 - visible_w as f64) * 0.5) as f32;
+        assert_close(visible_w, 0.316_406_25, "visible width fraction");
+        assert_close(expected_shave, 0.341_796_88, "expected shave");
+        assert_close(rect.left, expected_shave, "left");
+        assert_close(rect.right, expected_shave, "right");
+        assert_close(rect.top, 0.0, "top");
+        assert_close(rect.bottom, 0.0, "bottom");
+        assert_close(rect.width_fraction(), visible_w, "width fraction");
+        assert_close(rect.height_fraction(), 1.0, "height fraction");
+        assert_close(visible_aspect(rect, 1920.0, 1080.0), 9.0 / 16.0, "pixel aspect");
+        assert_sanitized(rect, "1920x1080 to 9:16");
+    }
+
+    #[test]
+    fn crop_to_aspect_same_aspect_is_identity() {
+        // 16:9 source into 16:9, 9:16 source into 9:16, square into 1:1.
+        assert_eq!(crop_to_aspect(1920, 1080, 16.0 / 9.0), CropRect::default());
+        assert_eq!(crop_to_aspect(1080, 1920, 9.0 / 16.0), CropRect::default());
+        assert_eq!(crop_to_aspect(1000, 1000, 1.0), CropRect::default());
+    }
+
+    #[test]
+    fn crop_to_aspect_square_to_widescreen_shaves_top_and_bottom() {
+        // 1000x1000 (src_ar 1) to 16:9 (wider than the source): full
+        // width is kept, visible height fraction is
+        // 1 / (16/9) = 0.5625, centred.
+        let rect = crop_to_aspect(1000, 1000, 16.0 / 9.0);
+        let visible_h = ((1000.0_f64 / 1000.0) / (16.0_f64 / 9.0)) as f32;
+        let expected_shave = ((1.0 - visible_h as f64) * 0.5) as f32;
+        assert_close(visible_h, 0.5625, "visible height fraction");
+        assert_close(expected_shave, 0.21875, "expected shave");
+        assert_close(rect.top, expected_shave, "top");
+        assert_close(rect.bottom, expected_shave, "bottom");
+        assert_close(rect.left, 0.0, "left");
+        assert_close(rect.right, 0.0, "right");
+        assert_close(rect.height_fraction(), visible_h, "height fraction");
+        assert_close(
+            visible_aspect(rect, 1000.0, 1000.0),
+            16.0 / 9.0,
+            "pixel aspect",
+        );
+        assert_sanitized(rect, "square to 16:9");
+    }
+
+    #[test]
+    fn crop_to_aspect_wider_preset_shrinks_height_on_landscape_source() {
+        // 21:9 is wider than a 16:9 source: visible height fraction
+        // (16/9) / (21/9) = 16/21, centred top/bottom shaves.
+        let rect = crop_to_aspect(1920, 1080, 21.0 / 9.0);
+        assert_close(rect.left, 0.0, "left");
+        assert_close(rect.right, 0.0, "right");
+        assert_close(rect.height_fraction(), 16.0 / 21.0, "height fraction");
+        assert_close(rect.top, (1.0 - 16.0 / 21.0) * 0.5, "top");
+        assert_close(rect.bottom, (1.0 - 16.0 / 21.0) * 0.5, "bottom");
+        assert_close(visible_aspect(rect, 1920.0, 1080.0), 21.0 / 9.0, "pixel aspect");
+        assert_sanitized(rect, "1920x1080 to 21:9");
+    }
+
+    #[test]
+    fn crop_to_aspect_invalid_inputs_return_full_frame() {
+        for (w, h, ratio) in [
+            (0, 1080, 1.0),
+            (1920, 0, 1.0),
+            (0, 0, 16.0 / 9.0),
+            (1920, 1080, 0.0),
+            (1920, 1080, -1.0),
+            (1920, 1080, f64::NAN),
+            (1920, 1080, f64::INFINITY),
+            (1920, 1080, f64::NEG_INFINITY),
+        ] {
+            assert_eq!(
+                crop_to_aspect(w, h, ratio),
+                CropRect::default(),
+                "source {w}x{h}, ratio {ratio}"
+            );
+        }
+    }
+
+    #[test]
+    fn crop_to_aspect_extreme_ratio_is_sanitized_to_a_sliver() {
+        // A ratio far below the source aspect would shave more than
+        // MAX_EDGE_PAIR_FRACTION off the width; sanitising scales the
+        // pair back so MIN_VISIBLE_FRACTION stays visible instead.
+        let rect = crop_to_aspect(1920, 1080, f64::MIN_POSITIVE);
+        assert_sanitized(rect, "extreme narrow ratio");
+        assert_close(rect.width_fraction(), MIN_VISIBLE_FRACTION, "sliver width");
+        assert_close(rect.left, rect.right, "sliver stays centred");
+        let rect = crop_to_aspect(1920, 1080, f64::MAX);
+        assert_sanitized(rect, "extreme wide ratio");
+        assert_close(rect.height_fraction(), MIN_VISIBLE_FRACTION, "sliver height");
+        assert_close(rect.top, rect.bottom, "sliver stays centred");
+    }
+
+    #[test]
+    fn preset_crop_looks_up_every_named_ratio() {
+        for &(name, ratio) in ASPECT_PRESET_RATIOS {
+            assert_eq!(
+                preset_crop(1920, 1080, name),
+                Some(crop_to_aspect(1920, 1080, ratio)),
+                "preset {name}"
+            );
+        }
+        // Agrees with the portrait math above, and with the panel
+        // `fit_aspect` spelling of the same fit.
+        let rect = preset_crop(1920, 1080, "9:16").unwrap();
+        assert_close(rect.left, 0.341_796_88, "9:16 left");
+        assert_rect_close(
+            rect,
+            fit_aspect_in_texture(AspectPreset::Portrait9x16, 1920.0, 1080.0),
+            "preset_crop vs fit_aspect_in_texture 9:16",
+        );
+        assert_rect_close(
+            preset_crop(1000, 1000, "16:9").unwrap(),
+            fit_aspect_in_texture(AspectPreset::Landscape16x9, 1000.0, 1000.0),
+            "preset_crop vs fit_aspect_in_texture 16:9",
+        );
+        // Spelling flexibility mirrors AspectPreset::from_label.
+        assert_eq!(
+            preset_crop(1920, 1080, " 9x16 "),
+            Some(crop_to_aspect(1920, 1080, 9.0 / 16.0))
+        );
+        // A known name with invalid dimensions is the full frame.
+        assert_eq!(preset_crop(0, 1080, "16:9"), Some(CropRect::default()));
+    }
+
+    #[test]
+    fn preset_crop_unknown_name_is_none() {
+        for miss in ["", "wide", "16/9", "16:10", "Free", "4:5", "9:16:9"] {
+            assert_eq!(preset_crop(1920, 1080, miss), None, "preset {miss:?}");
+        }
+    }
+
     // --- model conversion ------------------------------------------------------
 
     #[test]
@@ -1097,5 +1677,336 @@ mod tests {
         assert_close(rect.top, 0.2, "top");
         assert_close(rect.right, 0.0, "right (full width from x=0.1 clamps at pair)");
         assert_sanitized(rect, "non-finite model size");
+    }
+
+    // --- direct manipulation: handle_at (T790) -----------------------------
+
+    /// Screen crop rect (100,100)..(500,400) used by the hit tests.
+    fn screen_crop() -> Rect {
+        Rect::from_min_size(Pos2::new(100.0, 100.0), Vec2::new(400.0, 300.0))
+    }
+
+    #[test]
+    fn handle_at_corners_win_over_edges() {
+        let rect = screen_crop();
+        // Exact corners.
+        assert_eq!(handle_at(rect, Pos2::new(100.0, 100.0), HANDLE_TOLERANCE_PX), Some(CropHandle::TopLeft));
+        assert_eq!(handle_at(rect, Pos2::new(500.0, 100.0), HANDLE_TOLERANCE_PX), Some(CropHandle::TopRight));
+        assert_eq!(handle_at(rect, Pos2::new(100.0, 400.0), HANDLE_TOLERANCE_PX), Some(CropHandle::BottomLeft));
+        assert_eq!(handle_at(rect, Pos2::new(500.0, 400.0), HANDLE_TOLERANCE_PX), Some(CropHandle::BottomRight));
+        // Near a corner the point is also inside the Top/Left edge
+        // bands; the corner must win.
+        assert_eq!(handle_at(rect, Pos2::new(102.0, 103.0), HANDLE_TOLERANCE_PX), Some(CropHandle::TopLeft));
+        assert_eq!(handle_at(rect, Pos2::new(498.0, 102.0), HANDLE_TOLERANCE_PX), Some(CropHandle::TopRight));
+        assert_eq!(handle_at(rect, Pos2::new(103.0, 397.0), HANDLE_TOLERANCE_PX), Some(CropHandle::BottomLeft));
+        assert_eq!(handle_at(rect, Pos2::new(497.0, 398.0), HANDLE_TOLERANCE_PX), Some(CropHandle::BottomRight));
+        // Just outside the rect diagonally, inside the square corner
+        // hit box (|dx| <= 8 && |dy| <= 8).
+        assert_eq!(handle_at(rect, Pos2::new(94.0, 95.0), HANDLE_TOLERANCE_PX), Some(CropHandle::TopLeft));
+        assert_eq!(handle_at(rect, Pos2::new(506.0, 406.0), HANDLE_TOLERANCE_PX), Some(CropHandle::BottomRight));
+    }
+
+    #[test]
+    fn handle_at_edges_win_over_move_and_interior_is_move() {
+        let rect = screen_crop();
+        // Edge midpoints.
+        assert_eq!(handle_at(rect, Pos2::new(300.0, 100.0), HANDLE_TOLERANCE_PX), Some(CropHandle::Top));
+        assert_eq!(handle_at(rect, Pos2::new(300.0, 400.0), HANDLE_TOLERANCE_PX), Some(CropHandle::Bottom));
+        assert_eq!(handle_at(rect, Pos2::new(100.0, 250.0), HANDLE_TOLERANCE_PX), Some(CropHandle::Left));
+        assert_eq!(handle_at(rect, Pos2::new(500.0, 250.0), HANDLE_TOLERANCE_PX), Some(CropHandle::Right));
+        // Within tolerance outside the rect, and just inside it:
+        // the edge band wins over Move in both cases.
+        assert_eq!(handle_at(rect, Pos2::new(300.0, 94.0), HANDLE_TOLERANCE_PX), Some(CropHandle::Top));
+        assert_eq!(handle_at(rect, Pos2::new(300.0, 105.0), HANDLE_TOLERANCE_PX), Some(CropHandle::Top));
+        assert_eq!(handle_at(rect, Pos2::new(94.0, 250.0), HANDLE_TOLERANCE_PX), Some(CropHandle::Left));
+        assert_eq!(handle_at(rect, Pos2::new(105.0, 250.0), HANDLE_TOLERANCE_PX), Some(CropHandle::Left));
+        assert_eq!(handle_at(rect, Pos2::new(506.0, 250.0), HANDLE_TOLERANCE_PX), Some(CropHandle::Right));
+        assert_eq!(handle_at(rect, Pos2::new(300.0, 406.0), HANDLE_TOLERANCE_PX), Some(CropHandle::Bottom));
+        // Exactly at the tolerance boundary still hits (inclusive).
+        assert_eq!(handle_at(rect, Pos2::new(300.0, 92.0), HANDLE_TOLERANCE_PX), Some(CropHandle::Top));
+        // Interior beyond every edge band.
+        assert_eq!(handle_at(rect, Pos2::new(300.0, 250.0), HANDLE_TOLERANCE_PX), Some(CropHandle::Move));
+        assert_eq!(handle_at(rect, Pos2::new(120.0, 120.0), HANDLE_TOLERANCE_PX), Some(CropHandle::Move));
+    }
+
+    #[test]
+    fn handle_at_tolerance_miss_is_none() {
+        let rect = screen_crop();
+        // 9 px past the edge band (tolerance 8), away from corners.
+        assert_eq!(handle_at(rect, Pos2::new(300.0, 91.0), HANDLE_TOLERANCE_PX), None);
+        assert_eq!(handle_at(rect, Pos2::new(91.0, 250.0), HANDLE_TOLERANCE_PX), None);
+        assert_eq!(handle_at(rect, Pos2::new(509.0, 250.0), HANDLE_TOLERANCE_PX), None);
+        assert_eq!(handle_at(rect, Pos2::new(300.0, 409.0), HANDLE_TOLERANCE_PX), None);
+        assert_eq!(handle_at(rect, Pos2::new(600.0, 250.0), HANDLE_TOLERANCE_PX), None);
+        assert_eq!(handle_at(rect, Pos2::new(300.0, 50.0), HANDLE_TOLERANCE_PX), None);
+        // A tighter caller tolerance misses where the default hits...
+        assert_eq!(handle_at(rect, Pos2::new(300.0, 96.0), 2.0), None);
+        assert_eq!(handle_at(rect, Pos2::new(300.0, 96.0), HANDLE_TOLERANCE_PX), Some(CropHandle::Top));
+        // ...and a wider one hits further out.
+        assert_eq!(handle_at(rect, Pos2::new(300.0, 85.0), 20.0), Some(CropHandle::Top));
+    }
+
+    #[test]
+    fn handle_at_sanitizes_tolerance_and_rejects_invalid_geometry() {
+        let rect = screen_crop();
+        assert_eq!(HANDLE_TOLERANCE_PX, 8.0);
+        for bad in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            // Falls back to 8 px: 6 px away hits, 9 px away misses.
+            assert_eq!(
+                handle_at(rect, Pos2::new(300.0, 94.0), bad),
+                Some(CropHandle::Top),
+                "tolerance {bad}"
+            );
+            assert_eq!(handle_at(rect, Pos2::new(300.0, 91.0), bad), None, "tolerance {bad}");
+        }
+        // Non-finite point and zero-area rect hit nothing.
+        assert_eq!(handle_at(rect, Pos2::new(f32::NAN, 250.0), HANDLE_TOLERANCE_PX), None);
+        assert_eq!(handle_at(rect, Pos2::new(300.0, f32::INFINITY), HANDLE_TOLERANCE_PX), None);
+        let degenerate = Rect::from_min_size(Pos2::new(100.0, 100.0), Vec2::ZERO);
+        assert_eq!(handle_at(degenerate, Pos2::new(100.0, 100.0), HANDLE_TOLERANCE_PX), None);
+        // An inverted rect is normalised before hit-testing.
+        let inverted = Rect {
+            min: Pos2::new(500.0, 400.0),
+            max: Pos2::new(100.0, 100.0),
+        };
+        assert_eq!(handle_at(inverted, Pos2::new(100.0, 100.0), HANDLE_TOLERANCE_PX), Some(CropHandle::TopLeft));
+        assert_eq!(handle_at(inverted, Pos2::new(300.0, 250.0), HANDLE_TOLERANCE_PX), Some(CropHandle::Move));
+    }
+
+    #[test]
+    fn crop_rect_in_picture_maps_fractions_to_screen_px() {
+        let picture = Rect::from_min_size(Pos2::new(100.0, 50.0), Vec2::new(800.0, 400.0));
+        let crop = CropRect::new(0.1, 0.25, 0.2, 0.1);
+        let mapped = crop_rect_in_picture(&crop, picture);
+        assert_close(mapped.min.x, 180.0, "min.x");
+        assert_close(mapped.min.y, 150.0, "min.y");
+        assert_close(mapped.max.x, 660.0, "max.x");
+        assert_close(mapped.max.y, 410.0, "max.y");
+        // Identity crop maps to the whole picture.
+        assert_eq!(crop_rect_in_picture(&CropRect::default(), picture), picture);
+        // Invalid picture sizes yield the zero rect at the origin.
+        for size in [Vec2::ZERO, Vec2::new(800.0, 0.0), Vec2::new(f32::NAN, 400.0)] {
+            let bad = crop_rect_in_picture(&crop, Rect::from_min_size(Pos2::new(100.0, 50.0), size));
+            assert_eq!(bad.min, Pos2::ZERO, "size {size:?}");
+            assert_eq!(bad.max, Pos2::ZERO, "size {size:?}");
+        }
+    }
+
+    // --- direct manipulation: drag (T790) ----------------------------------
+
+    /// 1000x1000 picture at the origin: 100 px == 0.1 fraction.
+    fn drag_picture() -> Rect {
+        Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 1000.0))
+    }
+
+    /// Base crop for the drag tests: visible 0.6 x 0.7.
+    fn drag_base() -> CropRect {
+        CropRect::new(0.1, 0.2, 0.3, 0.1)
+    }
+
+    #[test]
+    fn apply_handle_drag_each_edge_direction() {
+        let base = drag_base();
+        let pic = drag_picture();
+        let drag = |handle: CropHandle, dx: f32, dy: f32| {
+            apply_handle_drag(&base, handle, Vec2::new(dx, dy), pic)
+        };
+        // Dragging a visible edge right/down shrinks from that side;
+        // dragging it left/up grows back toward the texture edge.
+        assert_rect_close(drag(CropHandle::Left, 100.0, 0.0),
+            CropRect { left: 0.2, top: 0.2, right: 0.3, bottom: 0.1 }, "Left +x");
+        assert_rect_close(drag(CropHandle::Left, -100.0, 0.0),
+            CropRect { left: 0.0, top: 0.2, right: 0.3, bottom: 0.1 }, "Left -x");
+        assert_rect_close(drag(CropHandle::Right, 100.0, 0.0),
+            CropRect { left: 0.1, top: 0.2, right: 0.2, bottom: 0.1 }, "Right +x");
+        assert_rect_close(drag(CropHandle::Right, -100.0, 0.0),
+            CropRect { left: 0.1, top: 0.2, right: 0.4, bottom: 0.1 }, "Right -x");
+        assert_rect_close(drag(CropHandle::Top, 0.0, 100.0),
+            CropRect { left: 0.1, top: 0.3, right: 0.3, bottom: 0.1 }, "Top +y");
+        assert_rect_close(drag(CropHandle::Top, 0.0, -100.0),
+            CropRect { left: 0.1, top: 0.1, right: 0.3, bottom: 0.1 }, "Top -y");
+        assert_rect_close(drag(CropHandle::Bottom, 0.0, 100.0),
+            CropRect { left: 0.1, top: 0.2, right: 0.3, bottom: 0.0 }, "Bottom +y");
+        assert_rect_close(drag(CropHandle::Bottom, 0.0, -100.0),
+            CropRect { left: 0.1, top: 0.2, right: 0.3, bottom: 0.2 }, "Bottom -y");
+        // Edge handles ignore the orthogonal delta component.
+        assert_rect_close(drag(CropHandle::Left, 100.0, 500.0),
+            CropRect { left: 0.2, top: 0.2, right: 0.3, bottom: 0.1 }, "Left ignores dy");
+        assert_rect_close(drag(CropHandle::Top, 500.0, 100.0),
+            CropRect { left: 0.1, top: 0.3, right: 0.3, bottom: 0.1 }, "Top ignores dx");
+        // The fraction form and the `drag_crop` alias agree.
+        assert_eq!(
+            apply_handle_drag_frac(&base, CropHandle::Left, Vec2::new(0.1, 0.0)),
+            drag(CropHandle::Left, 100.0, 0.0)
+        );
+        assert_eq!(
+            drag_crop(&base, CropHandle::Right, Vec2::new(100.0, -50.0), pic),
+            drag(CropHandle::Right, 100.0, -50.0)
+        );
+        // Input is never mutated.
+        assert_eq!(base, drag_base());
+    }
+
+    #[test]
+    fn apply_handle_drag_each_corner_direction() {
+        let base = drag_base();
+        let pic = drag_picture();
+        let drag = |handle: CropHandle, dx: f32, dy: f32| {
+            apply_handle_drag(&base, handle, Vec2::new(dx, dy), pic)
+        };
+        assert_rect_close(drag(CropHandle::TopLeft, 100.0, 100.0),
+            CropRect { left: 0.2, top: 0.3, right: 0.3, bottom: 0.1 }, "TopLeft ++");
+        assert_rect_close(drag(CropHandle::TopRight, 100.0, 100.0),
+            CropRect { left: 0.1, top: 0.3, right: 0.2, bottom: 0.1 }, "TopRight ++");
+        assert_rect_close(drag(CropHandle::BottomLeft, 100.0, 100.0),
+            CropRect { left: 0.2, top: 0.2, right: 0.3, bottom: 0.0 }, "BottomLeft ++");
+        assert_rect_close(drag(CropHandle::BottomRight, 100.0, 100.0),
+            CropRect { left: 0.1, top: 0.2, right: 0.2, bottom: 0.0 }, "BottomRight ++");
+        assert_rect_close(drag(CropHandle::TopLeft, -100.0, -100.0),
+            CropRect { left: 0.0, top: 0.1, right: 0.3, bottom: 0.1 }, "TopLeft --");
+        assert_rect_close(drag(CropHandle::BottomRight, -100.0, -100.0),
+            CropRect { left: 0.1, top: 0.2, right: 0.4, bottom: 0.2 }, "BottomRight --");
+    }
+
+    #[test]
+    fn apply_handle_drag_clamps_at_texture_bounds_0_and_1() {
+        let base = drag_base();
+        let pic = drag_picture();
+        // Growing past the texture edge stops at fraction 0 on that
+        // side (visible edge at 0 or 1); the other edges stay put.
+        let grown = apply_handle_drag(&base, CropHandle::Left, Vec2::new(-1000.0, 0.0), pic);
+        assert_close(grown.left, 0.0, "Left grows to 0");
+        let grown = apply_handle_drag(&base, CropHandle::Right, Vec2::new(1000.0, 0.0), pic);
+        assert_close(grown.right, 0.0, "Right grows to 0 (visible max.x = 1)");
+        let grown = apply_handle_drag(&base, CropHandle::Top, Vec2::new(0.0, -1000.0), pic);
+        assert_close(grown.top, 0.0, "Top grows to 0");
+        let grown = apply_handle_drag(&base, CropHandle::Bottom, Vec2::new(0.0, 1000.0), pic);
+        assert_close(grown.bottom, 0.0, "Bottom grows to 0 (visible max.y = 1)");
+        let grown = apply_handle_drag_frac(&base, CropHandle::Left, Vec2::new(-5.0, 0.0));
+        assert_close(grown.left, 0.0, "frac Left grows to 0");
+        assert_sanitized(grown, "grown past bounds");
+    }
+
+    #[test]
+    fn apply_handle_drag_preserves_min_visible_size() {
+        let base = drag_base();
+        let pic = drag_picture();
+        // Shrinking one axis to nothing stops at MIN_VISIBLE_FRACTION
+        // visible, leaving the opposite edge untouched.
+        let shrunk = apply_handle_drag(&base, CropHandle::Left, Vec2::new(10000.0, 0.0), pic);
+        assert_close(shrunk.left, 0.69, "Left capped at 0.99 - right");
+        assert_close(shrunk.right, 0.3, "Left drag leaves right");
+        assert_close(shrunk.width_fraction(), MIN_VISIBLE_FRACTION, "min width (Left)");
+        assert_sanitized(shrunk, "Left shrunk to min");
+
+        let shrunk = apply_handle_drag(&base, CropHandle::Right, Vec2::new(-10000.0, 0.0), pic);
+        assert_close(shrunk.right, 0.89, "Right capped at 0.99 - left");
+        assert_close(shrunk.left, 0.1, "Right drag leaves left");
+        assert_close(shrunk.width_fraction(), MIN_VISIBLE_FRACTION, "min width (Right)");
+        assert_sanitized(shrunk, "Right shrunk to min");
+
+        let shrunk = apply_handle_drag(&base, CropHandle::Top, Vec2::new(0.0, 10000.0), pic);
+        assert_close(shrunk.top, 0.89, "Top capped at 0.99 - bottom");
+        assert_close(shrunk.bottom, 0.1, "Top drag leaves bottom");
+        assert_close(shrunk.height_fraction(), MIN_VISIBLE_FRACTION, "min height (Top)");
+        assert_sanitized(shrunk, "Top shrunk to min");
+
+        let shrunk = apply_handle_drag(&base, CropHandle::Bottom, Vec2::new(0.0, -10000.0), pic);
+        assert_close(shrunk.bottom, 0.79, "Bottom capped at 0.99 - top");
+        assert_close(shrunk.top, 0.2, "Bottom drag leaves top");
+        assert_close(shrunk.height_fraction(), MIN_VISIBLE_FRACTION, "min height (Bottom)");
+        assert_sanitized(shrunk, "Bottom shrunk to min");
+
+        // Corner drags clamp both axes independently.
+        let shrunk = apply_handle_drag(&base, CropHandle::TopLeft, Vec2::new(10000.0, 10000.0), pic);
+        assert_close(shrunk.left, 0.69, "TopLeft left capped");
+        assert_close(shrunk.top, 0.89, "TopLeft top capped");
+        assert_sanitized(shrunk, "TopLeft shrunk to min");
+    }
+
+    #[test]
+    fn apply_handle_drag_move_preserves_size_and_clamps_inside() {
+        let base = drag_base();
+        let pic = drag_picture();
+        let moved = apply_handle_drag(&base, CropHandle::Move, Vec2::new(50.0, -30.0), pic);
+        assert_rect_close(moved,
+            CropRect { left: 0.15, top: 0.17, right: 0.25, bottom: 0.13 }, "Move by (50,-30)px");
+        assert_close(moved.width_fraction(), base.width_fraction(), "Move keeps width");
+        assert_close(moved.height_fraction(), base.height_fraction(), "Move keeps height");
+
+        // Huge positive shift: visible rect pins to the bottom-right
+        // texture corner (right == bottom == 0), size preserved.
+        let pinned = apply_handle_drag(&base, CropHandle::Move, Vec2::new(10000.0, 10000.0), pic);
+        assert_rect_close(pinned,
+            CropRect { left: 0.4, top: 0.3, right: 0.0, bottom: 0.0 }, "Move pinned ++");
+        assert_close(pinned.width_fraction(), base.width_fraction(), "pinned width");
+        assert_close(pinned.height_fraction(), base.height_fraction(), "pinned height");
+        assert_sanitized(pinned, "Move pinned ++");
+
+        // Huge negative shift: pins to the top-left texture corner.
+        let pinned = apply_handle_drag(&base, CropHandle::Move, Vec2::new(-10000.0, -10000.0), pic);
+        assert_rect_close(pinned,
+            CropRect { left: 0.0, top: 0.0, right: 0.4, bottom: 0.3 }, "Move pinned --");
+        assert_close(pinned.width_fraction(), base.width_fraction(), "pinned width --");
+        assert_close(pinned.height_fraction(), base.height_fraction(), "pinned height --");
+        assert_sanitized(pinned, "Move pinned --");
+    }
+
+    #[test]
+    fn apply_handle_drag_zero_or_invalid_picture_is_noop() {
+        let base = drag_base();
+        let delta = Vec2::new(100.0, 100.0);
+        for size in [Vec2::ZERO, Vec2::new(0.0, 1000.0), Vec2::new(1000.0, 0.0)] {
+            let pic = Rect::from_min_size(Pos2::ZERO, size);
+            assert_eq!(apply_handle_drag(&base, CropHandle::Move, delta, pic), base, "size {size:?}");
+            assert_eq!(apply_handle_drag(&base, CropHandle::TopLeft, delta, pic), base, "size {size:?}");
+        }
+        // Non-finite picture sizes are a no-op too.
+        for pic in [
+            Rect::from_min_size(Pos2::ZERO, Vec2::new(f32::NAN, 1000.0)),
+            Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, f32::INFINITY)),
+        ] {
+            assert_eq!(apply_handle_drag(&base, CropHandle::Move, delta, pic), base);
+        }
+        // An unsanitised input comes back sanitised, not raw.
+        let raw = CropRect { left: 0.9, top: 0.0, right: 0.9, bottom: 0.0 };
+        let pic = Rect::from_min_size(Pos2::ZERO, Vec2::ZERO);
+        assert_eq!(apply_handle_drag(&raw, CropHandle::Move, delta, pic), raw.sanitized());
+    }
+
+    #[test]
+    fn apply_handle_drag_zero_and_nonfinite_deltas() {
+        let base = drag_base();
+        let pic = drag_picture();
+        let all_handles = [
+            CropHandle::TopLeft, CropHandle::TopRight, CropHandle::BottomLeft,
+            CropHandle::BottomRight, CropHandle::Top, CropHandle::Bottom,
+            CropHandle::Left, CropHandle::Right, CropHandle::Move,
+        ];
+        for handle in all_handles {
+            assert_eq!(
+                apply_handle_drag_frac(&base, handle, Vec2::ZERO),
+                base,
+                "zero frac delta {handle:?}"
+            );
+            assert_eq!(
+                apply_handle_drag(&base, handle, Vec2::ZERO, pic),
+                base,
+                "zero px delta {handle:?}"
+            );
+        }
+        // Non-finite components fall back to 0 on their own axis.
+        assert_eq!(
+            apply_handle_drag_frac(&base, CropHandle::Move, Vec2::new(f32::NAN, f32::INFINITY)),
+            base
+        );
+        let partial = apply_handle_drag(&base, CropHandle::TopLeft, Vec2::new(f32::NAN, 100.0), pic);
+        assert_rect_close(partial,
+            CropRect { left: 0.1, top: 0.3, right: 0.3, bottom: 0.1 }, "NaN dx ignored, dy applied");
+        // A non-square picture converts each axis by its own size:
+        // 100 px right on a 500 px wide picture is 0.2 of the width.
+        let wide = Rect::from_min_size(Pos2::ZERO, Vec2::new(500.0, 1000.0));
+        let moved = apply_handle_drag(&base, CropHandle::Left, Vec2::new(100.0, 0.0), wide);
+        assert_close(moved.left, 0.3, "per-axis px->frac conversion");
     }
 }

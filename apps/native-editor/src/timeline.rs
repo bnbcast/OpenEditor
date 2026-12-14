@@ -15,8 +15,11 @@
 //! [`duplicate_selected`], [`linked_indices`],
 //! [`ripple_delete_at`], [`ripple_delete_selected`], [`ripple_trim_clip`],
 //! [`roll_edit`], [`slide_clip`], [`slip_clip`]/[`SlipState`],
+//! [`keyboard_nudge_delta_sec`], [`nudged_start_sec`],
+//! [`nudge_selected_by_keyboard`],
 //! [`find_clips`]/[`FindState`],
-//! [`format_timecode`], [`choose_tick_step_sec`], [`marker_x`],
+//! [`format_timecode`], [`choose_tick_step_sec`], [`visible_time_range`],
+//! [`intersects_viewport`], [`first_tick_at_or_after`], [`marker_x`],
 //! [`marker_x_positions`], [`marker_hover_text`],
 //! [`peaks_for_clip_range`], [`peak_bar_rects`], [`cell_rects`],
 //! [`keyframe_diamond_points`],
@@ -54,8 +57,10 @@
 //! and trims to the slice live. [`timeline_ui_readonly`] takes the plain
 //! `&[TimelineClip]` slice from the spec and *reports* moves/trims
 //! through [`TimelineOutcome`] (`preview_move`/`preview_trim` while
-//! dragging, `moved_clip`/`trimmed_clip` on release) without mutating
-//! the clips; it still paints the dragged clip at its preview position,
+//! dragging, `moved_clip`/`trimmed_clip` on release; a discrete
+//! keyboard nudge sets `preview_move` and `moved_clip` together in
+//! the same frame — see the editing-keys bullet below) without
+//! mutating the clips; it still paints the dragged clip at its preview position,
 //! so a readonly caller only has to apply the reported range to see
 //! persistent movement. Length-changing edits (split/delete/duplicate)
 //! cannot be applied to a slice: use [`timeline_ui_vec`], which takes
@@ -82,6 +87,13 @@
 //!   diamond's ruler column shows its label ([`marker_hover_text`])
 //!   via the hover response. Markers past the painted timeline end
 //!   are skipped.
+//! - Viewport culling (painting only, PERF-AUDIT-T742 §1): ticks,
+//!   markers and clips outside the visible time range
+//!   ([`visible_time_range`]) are not formed/painted each frame;
+//!   edge-touching items still paint (inclusive bounds, see
+//!   [`intersects_viewport`]). Hit-testing for selection/drag/trim
+//!   still covers every clip, and the playhead still paints
+//!   (clipped by the painter when off-screen).
 //! - Clips are painted per track row (`clip.track`, rows derived from
 //!   the slice, at least one row). Clicking selects (white outline);
 //!   dragging the body moves horizontally only (no track change, no
@@ -95,7 +107,18 @@
 //!   focused and no text field wants keyboard input. Modifiers are
 //!   exact (T749): `Alt`/`Ctrl`/`Cmd`+`Delete`, and `Shift`/`Alt` on
 //!   the `Ctrl`/`Cmd+D`/`B` chords, are no-ops rather than falling
-//!   through to the plain actions.
+//!   through to the plain actions. Keyboard move (T900, A11Y P1#2):
+//!   plain `Left`/`Right` nudges the selected clip by one frame
+//!   (`1/fps`, fps sanitized with a 30 fps fallback; the widget has no
+//!   fps field yet, so it passes [`crate::transport::DEFAULT_FPS`]),
+//!   `Shift+Left`/`Right` by one second (transport-seek parity), and
+//!   `Alt`/`Ctrl`/`Cmd` with either arrow is a no-op (see
+//!   [`keyboard_nudge_delta_sec`]). A nudge is discrete (no drag), so
+//!   it reports the same [`ClipMove`] as both `preview_move` and
+//!   `moved_clip` in one frame: the slice/`Vec` variants apply it once
+//!   via `apply_move_and_trim` (idempotent), readonly callers apply
+//!   `moved_clip`, and callers that build undo from `moved_clip`
+//!   (as `app.rs` does for drag ends) see the nudge the same frame.
 //! - Linked selection (T615): when [`TimelineState::linked_selection`]
 //!   is on (the default), every clip sharing the selected clip's
 //!   non-empty `group_id` (see [`TimelineClip::with_group_id`]) is
@@ -699,8 +722,8 @@ const TRACK_HEADER_NAME_MAX_CHARS: usize = 24;
 
 /// Fill colour of an active (on) track-header mini button: red for
 /// Mute, green for Solo, amber for Lock, blue for Eye; inactive
-/// buttons paint dark grey (see the header painting in
-/// [`timeline_ui_readonly`]). Pure.
+/// buttons paint [`track_header_button_inactive_color()`] (see the
+/// header painting in [`timeline_ui_readonly`]). Pure.
 pub fn track_header_button_active_color(button: TrackHeaderButton) -> Color32 {
     match button {
         TrackHeaderButton::Mute => Color32::from_rgb(196, 74, 56),
@@ -708,6 +731,13 @@ pub fn track_header_button_active_color(button: TrackHeaderButton) -> Color32 {
         TrackHeaderButton::Lock => Color32::from_rgb(198, 150, 52),
         TrackHeaderButton::Eye => Color32::from_rgb(72, 124, 210),
     }
+}
+
+/// Fill colour of an inactive (off) track-header mini button: dark
+/// grey for every button (see the header painting in
+/// [`timeline_ui_readonly`]). Pure.
+pub fn track_header_button_inactive_color() -> Color32 {
+    Color32::from_rgb(52, 52, 60)
 }
 
 fn header_name_text(name: &str) -> String {
@@ -1070,10 +1100,15 @@ pub struct TimelineOutcome {
     pub selection_changed: bool,
     /// Live drag position while a clip is being dragged. With
     /// [`timeline_ui_readonly`] the caller applies this to the clip;
-    /// with [`timeline_ui`] it is already applied.
+    /// with [`timeline_ui`] it is already applied. A discrete keyboard
+    /// nudge (T900) also sets this, together with `moved_clip` carrying
+    /// the same value, in the frame the key lands — there is no drag
+    /// in progress to preview.
     pub preview_move: Option<ClipMove>,
-    /// Final position of a clip whose drag ended this frame. With
-    /// [`timeline_ui`] it is already applied to the slice.
+    /// Final position of a clip whose drag ended this frame, or of a
+    /// discrete keyboard nudge applied this frame (T900; then equal to
+    /// `preview_move`). With [`timeline_ui`] it is already applied to
+    /// the slice.
     pub moved_clip: Option<ClipMove>,
     /// Live trim range while an edge is being dragged. With
     /// [`timeline_ui`]/[`timeline_ui_vec`] it is already applied.
@@ -1264,6 +1299,149 @@ fn apply_timeline_editing_key_presses(
     } else if b_pressed && cmd && !alt && !shift {
         outcome.split_requested = true;
     }
+}
+
+/// Sanitized frame rate for a keyboard nudge: `fps` when finite and
+/// `> 0.0`, else [`crate::transport::DEFAULT_FPS`] (30). Pure.
+fn sanitized_nudge_fps(fps: f64) -> f64 {
+    if fps.is_finite() && fps > 0.0 {
+        fps
+    } else {
+        crate::transport::DEFAULT_FPS
+    }
+}
+
+/// One-frame duration in seconds at `fps` (sanitized via
+/// [`sanitized_nudge_fps`]). An absurd-but-finite rate whose frame
+/// duration would overflow/underflow `f32` (`1/fps` non-finite or
+/// `0.0` as `f32`) falls back to one frame at the default fps instead
+/// of nudging by infinity/nothing. Pure.
+fn keyboard_nudge_frame_sec(fps: f64) -> f32 {
+    let frame_sec = (1.0 / sanitized_nudge_fps(fps)) as f32;
+    if frame_sec.is_finite() && frame_sec > 0.0 {
+        frame_sec
+    } else {
+        (1.0 / crate::transport::DEFAULT_FPS) as f32
+    }
+}
+
+/// Pure exact-modifier dispatch for the canvas keyboard-nudge keys
+/// (T900, A11Y-AUDIT P1#2): the signed delta in seconds for one
+/// `Left`/`Right` press, or `None` for no nudge. Additive to (and
+/// independent of) [`apply_timeline_editing_key_presses`], whose
+/// signature/T749 tests are unchanged.
+///
+/// | Key | Modifiers | Delta |
+/// |---|---|---|
+/// | `Left`/`Right` | none | `-/+ 1/fps` (one frame) |
+/// | `Left`/`Right` | `Shift` only | `-1.0`/`+1.0` s (transport seek parity) |
+/// | either | `Alt` and/or `Ctrl`/`Cmd` (`cmd`), any `Shift` | — (no-op) |
+/// | both arrows, or neither | any | — (no-op) |
+///
+/// `fps` is sanitized by [`sanitized_nudge_fps`] (finite `> 0` kept,
+/// else 30 fps); only the plain-arrow row reads it. Key repeat is the
+/// caller's concern, exactly as for the editing keys: this helper
+/// sees the `key_pressed` booleans, so a held arrow (repeat events
+/// included by egui's `key_pressed`) nudges once per press event.
+pub fn keyboard_nudge_delta_sec(
+    key_left: bool,
+    key_right: bool,
+    shift: bool,
+    alt: bool,
+    cmd: bool,
+    fps: f64,
+) -> Option<f32> {
+    if alt || cmd || key_left == key_right {
+        return None;
+    }
+    let direction = if key_right { 1.0 } else { -1.0 };
+    if shift {
+        Some(direction)
+    } else {
+        Some(direction * keyboard_nudge_frame_sec(fps))
+    }
+}
+
+/// New start after nudging `start_sec` by `delta_sec`, mirroring
+/// `crate::timeline_ops::nudge_clip` exactly: the stored start is
+/// sanitized (non-finite/negative counts as `0.0`), the sum is
+/// computed in `f64`, clamped to `>= 0.0`, and capped at `f32::MAX`
+/// rather than overflowing to infinity. `None` — no move — only when
+/// `delta_sec` is non-finite (the ops' rejection). There is no upper
+/// timeline bound and no snapping, as in the ops. Pure.
+pub fn nudged_start_sec(start_sec: f32, delta_sec: f32) -> Option<f32> {
+    if !delta_sec.is_finite() {
+        return None;
+    }
+    let nudged = sanitize_non_negative(start_sec) as f64 + delta_sec as f64;
+    Some(if !nudged.is_finite() || nudged <= 0.0 {
+        0.0
+    } else if nudged > f32::MAX as f64 {
+        f32::MAX
+    } else {
+        nudged as f32
+    })
+}
+
+/// [`crate::timeline_ops::nudge_selected`] on `state.selected`, for
+/// callers holding a `&mut [TimelineClip]` (T900): shifts the selected
+/// clip by `delta_sec` clamped to `>= 0.0` (see [`nudged_start_sec`]
+/// for the shared math) and returns whether it applied (`false` for
+/// no/stale selection or a non-finite delta; a zero delta on a valid
+/// index is the ops' `true` no-op).
+///
+/// The widget's readonly path cannot use this — [`timeline_ui_readonly`]
+/// takes `&[TimelineClip]` — so it reports the same move through the
+/// outcome instead (see `apply_keyboard_nudge_to_outcome`).
+/// [`timeline_ui`]/[`timeline_ui_vec`] already apply that outcome via
+/// `apply_move_and_trim`; do not call this helper on the same frame
+/// for the same key press or the delta would apply twice.
+pub fn nudge_selected_by_keyboard(
+    state: &mut TimelineState,
+    clips: &mut [TimelineClip],
+    delta_sec: f32,
+) -> bool {
+    crate::timeline_ops::nudge_selected(clips, state.selected, delta_sec)
+}
+
+/// Report a discrete keyboard nudge on the selected clip into
+/// `outcome` (T900): sets **both** `preview_move` and `moved_clip` to
+/// the same [`ClipMove`] (start from [`nudged_start_sec`]) and returns
+/// it. Both fields are set together because a key press has no drag
+/// lifecycle: `preview_move` carries the move for readonly callers
+/// applying previews (and for same-frame painting via the widget's
+/// `paint_ranges`), while `moved_clip` is the field `app.rs` keys its
+/// undo/dirty bookkeeping off at drag end — emitting only the preview
+/// would move the clip in the mutating variants yet leave the app
+/// with no undo entry. `apply_move_and_trim` applies the pair
+/// idempotently, so the slice/`Vec` variants move the clip once.
+///
+/// Returns `None` and leaves `outcome` untouched when there is no
+/// selection, the selection is stale, `delta_sec` is non-finite, or
+/// `delta_sec == 0.0` (unlike the ops' zero-delta `true` no-op, a
+/// zero nudge must not fabricate a `moved_clip`). The immutable slice
+/// is never mutated; a delta that clamps at `0.0` (clip already at
+/// the origin) still reports `Some(start 0.0)`, mirroring a drag
+/// released back at its start. Pure.
+fn apply_keyboard_nudge_to_outcome(
+    selected: Option<usize>,
+    clips: &[TimelineClip],
+    delta_sec: f32,
+    outcome: &mut TimelineOutcome,
+) -> Option<ClipMove> {
+    if delta_sec == 0.0 || !delta_sec.is_finite() {
+        return None;
+    }
+    let clip_index = selected?;
+    let clip = clips.get(clip_index)?;
+    let start_sec = nudged_start_sec(clip.start_sec, delta_sec)?;
+    let mv = ClipMove {
+        clip_index,
+        start_sec,
+    };
+    outcome.preview_move = Some(mv);
+    outcome.moved_clip = Some(mv);
+    Some(mv)
 }
 
 /// Time at which a context-menu `Freeze` of `clip` acts for a given
@@ -2760,6 +2938,137 @@ pub fn choose_tick_step_sec(px_per_sec: f32) -> f32 {
 }
 
 // ---------------------------------------------------------------------------
+// Viewport culling for ruler/clip/marker painting (PERF-AUDIT-T742 §1;
+// pure helpers, unit-tested below)
+// ---------------------------------------------------------------------------
+
+/// Time for one viewport x edge inside [`visible_time_range`]: edges
+/// left of the origin (and any negative result) clamp to `0.0`, like
+/// [`sec_at_x`]; `+INFINITY` (including overflow) is kept unbounded
+/// so the far edge never culls. A `NaN` left edge reads as the
+/// timeline start (`0.0`) and a `NaN` right edge as unbounded;
+/// `-INFINITY` reads as `0.0`. Pure.
+fn view_edge_time_sec(edge_x: f32, origin_x: f32, px_per_sec: f32, right_edge: bool) -> f32 {
+    if edge_x.is_nan() {
+        return if right_edge {
+            f32::INFINITY
+        } else {
+            0.0
+        };
+    }
+    if edge_x == f32::INFINITY {
+        return f32::INFINITY;
+    }
+    if edge_x == f32::NEG_INFINITY {
+        return 0.0;
+    }
+    let raw_sec = (edge_x - origin_x) / px_per_sec;
+    if raw_sec.is_nan() || raw_sec <= 0.0 {
+        0.0
+    } else {
+        // Finite positive, or +INFINITY on overflow: kept unbounded.
+        raw_sec
+    }
+}
+
+/// Visible timeline time range `(start_sec, end_sec)` for the screen
+/// x span `[view_left_x, view_right_x]` at `origin_x`/`px_per_sec`
+/// (the same inputs [`x_at_sec`]/[`sec_at_x`] use), for culling
+/// ruler tick, marker and clip *painting* to the viewport instead of
+/// the full scroll content.
+///
+/// Sanitized semantics: finite edges convert exactly like
+/// [`sec_at_x`] (edges left of the origin clamp to `0.0`); a finite
+/// span passed right-to-left is ordered (swapped); a `NaN` left edge
+/// reads as `0.0` and a `NaN` right edge as unbounded. An invalid
+/// zoom (non-finite or `<= 0.0`) or a non-finite `origin_x` cannot be
+/// converted and yields the *full* range `(0.0, f32::INFINITY)` --
+/// i.e. no culling on either side; callers still bound painting by
+/// the content duration and their own hard caps. The returned bounds
+/// are inclusive: an item exactly at `start_sec` or `end_sec` is
+/// visible (see [`intersects_viewport`] and
+/// [`first_tick_at_or_after`]). Pure.
+pub fn visible_time_range(
+    origin_x: f32,
+    px_per_sec: f32,
+    view_left_x: f32,
+    view_right_x: f32,
+) -> (f32, f32) {
+    if !px_per_sec_is_valid(px_per_sec) || !origin_x.is_finite() {
+        return (0.0, f32::INFINITY);
+    }
+    let left = view_edge_time_sec(view_left_x, origin_x, px_per_sec, false);
+    let right = view_edge_time_sec(view_right_x, origin_x, px_per_sec, true);
+    if right < left {
+        (right, left)
+    } else {
+        (left, right)
+    }
+}
+
+/// Whether the time interval `[start_sec, end_sec]` intersects the
+/// visible `view` range (as returned by [`visible_time_range`]) --
+/// the clip-painting cull test. Bounds are *inclusive on both
+/// sides*: an interval ending exactly at the view start, or starting
+/// exactly at the view end, still intersects (touching edges paint),
+/// as does a zero-duration point on either edge.
+///
+/// Sanitized like the rest of this module: negative/`NaN` times read
+/// as `0.0` (`+INFINITY` is kept, so the full-range view
+/// `(0.0, f32::INFINITY)` returned for an invalid zoom intersects
+/// every sane interval), an inverted interval collapses to its start
+/// point, a reversed `view` is ordered, and a `NaN` view end reads
+/// as unbounded. Pure.
+pub fn intersects_viewport(start_sec: f32, end_sec: f32, view: (f32, f32)) -> bool {
+    let clamp_time = |sec: f32| {
+        if sec.is_nan() || sec <= 0.0 {
+            0.0
+        } else {
+            sec
+        }
+    };
+    let start = clamp_time(start_sec);
+    let end = clamp_time(end_sec).max(start);
+    let view_start = clamp_time(view.0);
+    let view_end = if view.1.is_nan() {
+        f32::INFINITY
+    } else {
+        clamp_time(view.1)
+    };
+    let (view_start, view_end) = if view_end < view_start {
+        (view_end, view_start)
+    } else {
+        (view_start, view_end)
+    };
+    start <= view_end && end >= view_start
+}
+
+/// First ruler tick at or after `view_start_sec` on a `step_sec`
+/// grid anchored at time zero: `ceil(view_start_sec / step_sec) *
+/// step_sec`, so the tick loops in [`timeline_ui_readonly`] can
+/// start at the first visible tick instead of accumulating from
+/// `0.0` over the whole content. An exactly-aligned view start
+/// returns itself (the boundary tick paints; bounds are inclusive).
+///
+/// A negative/`NaN` view start clamps to `0.0` (first tick `0.0`);
+/// `+INFINITY` stays `+INFINITY`, which no finite content bound
+/// admits. A non-positive/non-finite step cannot define a grid and
+/// yields the sanitized view start itself -- callers pass the steps
+/// from [`choose_tick_step_sec`] (always finite and `>= 1.0`) or
+/// `1.0`, so this is only a defensive fallback. Pure.
+pub fn first_tick_at_or_after(view_start_sec: f32, step_sec: f32) -> f32 {
+    let start = if view_start_sec.is_nan() || view_start_sec <= 0.0 {
+        0.0
+    } else {
+        view_start_sec
+    };
+    if !step_sec.is_finite() || step_sec <= 0.0 {
+        return start;
+    }
+    (start / step_sec).ceil() * step_sec
+}
+
+// ---------------------------------------------------------------------------
 // Timeline markers on the ruler (T601; pure helpers, unit-tested below)
 // ---------------------------------------------------------------------------
 
@@ -3285,8 +3594,23 @@ pub fn timeline_ui_readonly(
         let content_height = RULER_HEIGHT + rows as f32 * (TRACK_HEIGHT + TRACK_GAP) + TRACK_GAP;
 
         ui.set_min_width(content_width);
-        let (canvas, canvas_response) =
-            ui.allocate_exact_size(Vec2::new(content_width, content_height), Sense::hover());
+        // `Sense::click_and_drag()` (not `hover()`) makes the canvas
+        // focusable (`focusable: true` in egui 0.29), so keyboard users
+        // can Tab to it — or click empty canvas — and then use the
+        // editing keys gated on `hovered() || has_focus()` below
+        // without keeping the pointer over the canvas. Inner widgets
+        // (track headers, clips, ruler) are interacted *after* this
+        // allocation, so in egui's hit-test they are on top and keep
+        // winning their own click/drag rects; the canvas only reports
+        // `clicked()` on empty canvas. Clicking another focusable
+        // widget (or Tabbing away) surrenders focus by egui default.
+        let (canvas, canvas_response) = ui.allocate_exact_size(
+            Vec2::new(content_width, content_height),
+            Sense::click_and_drag(),
+        );
+        if canvas_response.clicked() {
+            canvas_response.request_focus();
+        }
         // Time zero (the x origin for ruler ticks, track rows, clips
         // and the playhead alike) starts right of the track-header
         // gutter; the strip above the gutter is the header corner.
@@ -3558,7 +3882,7 @@ pub fn timeline_ui_readonly(
         }
 
         // ---- interaction: editing keys (delete / ripple-delete /
-        // duplicate / split) ----
+        // duplicate / split) + keyboard nudge (T900) ----
         // Only while the canvas is hovered or focused, and never while a
         // text field wants keyboard input (so `Delete` still edits text
         // elsewhere). At most one request fires per frame, in
@@ -3568,14 +3892,36 @@ pub fn timeline_ui_readonly(
         // `Shift+Delete` ripple-deletes, and `Shift`/`Alt` on the
         // `Ctrl`/`Cmd+D`/`B` chords (or `Ctrl`/`Cmd`/`Alt` on `Delete`)
         // are no-ops — see `apply_timeline_editing_key_presses`.
+        // Keyboard nudge (T900): plain `Left`/`Right` moves the selected
+        // clip one frame, `Shift+Left`/`Right` one second (see
+        // `keyboard_nudge_delta_sec`). This variant takes `&[TimelineClip]`,
+        // so the move is reported as `preview_move` + `moved_clip`
+        // together (`apply_keyboard_nudge_to_outcome`) and painted this
+        // frame via `paint_ranges`; the mutating variants apply it via
+        // `apply_move_and_trim`. `TimelineState` carries no fps, so the
+        // widget passes the 30 fps default. An editing/freeze request
+        // or an active/just-finished drag this frame wins: the nudge
+        // never overwrites a drag's preview/final report, whose start
+        // the readonly slice does not reflect yet.
         let canvas_active = canvas_response.hovered() || canvas_response.has_focus();
         if canvas_active && !ui.ctx().wants_keyboard_input() {
-            let (delete_pressed, d_pressed, b_pressed, cmd, alt, shift) = ui.input(|input| {
+            let (
+                delete_pressed,
+                d_pressed,
+                b_pressed,
+                left_pressed,
+                right_pressed,
+                cmd,
+                alt,
+                shift,
+            ) = ui.input(|input| {
                 let modifiers = &input.modifiers;
                 (
                     input.key_pressed(Key::Delete),
                     input.key_pressed(Key::D),
                     input.key_pressed(Key::B),
+                    input.key_pressed(Key::ArrowLeft),
+                    input.key_pressed(Key::ArrowRight),
                     modifiers.ctrl || modifiers.command || modifiers.mac_cmd,
                     modifiers.alt,
                     modifiers.shift,
@@ -3591,6 +3937,36 @@ pub fn timeline_ui_readonly(
                 state.selected.is_some(),
                 &mut outcome,
             );
+            if state.drag.is_none()
+                && outcome.preview_move.is_none()
+                && outcome.moved_clip.is_none()
+                && !outcome.delete_requested
+                && !outcome.ripple_delete_requested
+                && !outcome.duplicate_requested
+                && !outcome.split_requested
+                && !outcome.freeze_requested
+            {
+                if let Some(delta_sec) = keyboard_nudge_delta_sec(
+                    left_pressed,
+                    right_pressed,
+                    shift,
+                    alt,
+                    cmd,
+                    crate::transport::DEFAULT_FPS,
+                ) {
+                    if let Some(mv) = apply_keyboard_nudge_to_outcome(
+                        state.selected,
+                        clips,
+                        delta_sec,
+                        &mut outcome,
+                    ) {
+                        if let Some(clip) = clips.get(mv.clip_index) {
+                            paint_ranges[mv.clip_index] =
+                                Some((mv.start_sec, clip.duration_sec));
+                        }
+                    }
+                }
+            }
         }
 
         // ---- painting (after interaction, so playhead/selection win) ----
@@ -3671,7 +4047,7 @@ pub fn timeline_ui_readonly(
                 let fill = if active {
                     track_header_button_active_color(button)
                 } else {
-                    Color32::from_rgb(52, 52, 60)
+                    track_header_button_inactive_color()
                 };
                 painter.rect_filled(button_rect, Rounding::same(2.0), fill);
                 painter.rect_stroke(
@@ -3684,11 +4060,7 @@ pub fn timeline_ui_readonly(
                     Align2::CENTER_CENTER,
                     button.label(),
                     FontId::proportional(10.0),
-                    if active {
-                        Color32::WHITE
-                    } else {
-                        Color32::from_rgb(170, 170, 182)
-                    },
+                    text_color_for(fill),
                 );
             }
         }
@@ -3700,7 +4072,31 @@ pub fn timeline_ui_readonly(
             Stroke::new(1.0_f32, Color32::from_rgb(70, 70, 80)),
         );
 
-        // Ruler ticks + timecode labels.
+        // Visible time range for painting culling
+        // (PERF-AUDIT-T742 §1): the scroll viewport -- `ui.clip_rect()`
+        // inside the `ScrollArea`, in the same screen coordinates as
+        // `canvas`/`ruler_rect` (there is no scroll-offset field on
+        // `TimelineState`; egui's `ScrollArea` shifts the content
+        // instead) -- intersected with the ruler strip. Painting
+        // only: the interaction pass above already hit-tested every
+        // clip and recorded `paint_ranges`, and those are untouched
+        // by the skips below. Bounds are inclusive on both sides.
+        let ruler_view_rect = ui.clip_rect().intersect(ruler_rect);
+        let (view_start_sec, view_end_sec) = visible_time_range(
+            origin_x,
+            px_per_sec,
+            ruler_view_rect.min.x,
+            ruler_view_rect.max.x,
+        );
+        let view_time_range = (view_start_sec, view_end_sec);
+
+        // Ruler ticks + timecode labels. Culling point (ticks): each
+        // loop starts at the first tick at/after the view start
+        // (aligned up to its step multiple) and stops past the view
+        // end, instead of accumulating from 0 over the full content;
+        // the `content_duration` bound and the `MAX_TICKS` hard cap
+        // remain as safety bounds (the cap still binds when the view
+        // is the unbounded full range of an invalid zoom).
         let major_step = choose_tick_step_sec(px_per_sec);
         let minor_step = if major_step > 1.0 && px_per_sec >= 10.0 {
             1.0
@@ -3708,9 +4104,9 @@ pub fn timeline_ui_readonly(
             major_step
         };
         if minor_step < major_step {
-            let mut tick = 0.0;
+            let mut tick = first_tick_at_or_after(view_start_sec, minor_step);
             let mut count = 0usize;
-            while tick <= content_duration && count < MAX_TICKS {
+            while tick <= view_end_sec && tick <= content_duration && count < MAX_TICKS {
                 let x = x_at_sec(tick, origin_x, px_per_sec);
                 painter.line_segment(
                     [
@@ -3724,9 +4120,9 @@ pub fn timeline_ui_readonly(
             }
         }
         {
-            let mut tick = 0.0;
+            let mut tick = first_tick_at_or_after(view_start_sec, major_step);
             let mut count = 0usize;
-            while tick <= content_duration && count < MAX_TICKS {
+            while tick <= view_end_sec && tick <= content_duration && count < MAX_TICKS {
                 let x = x_at_sec(tick, origin_x, px_per_sec);
                 painter.line_segment(
                     [
@@ -3756,7 +4152,15 @@ pub fn timeline_ui_readonly(
         // is unaffected.
         let marker_center_y = ruler_rect.max.y - MARKER_DIAMOND_HALF_SIZE_PX - 2.0;
         for (index, marker) in state.markers.iter().enumerate() {
-            if marker_time_sec(marker) > content_duration {
+            // Culling point (markers): skip markers outside the
+            // visible ruler time range (inclusive at both edges)
+            // before forming any shape/hover text; the existing
+            // content-end and full-ruler x checks remain as safety.
+            let marker_sec = marker_time_sec(marker);
+            if marker_sec > content_duration
+                || marker_sec < view_start_sec
+                || marker_sec > view_end_sec
+            {
                 continue;
             }
             let x = marker_x(marker, origin_x, px_per_sec);
@@ -3797,6 +4201,16 @@ pub fn timeline_ui_readonly(
         for (index, clip) in clips.iter().enumerate() {
             let (start_sec, duration_sec) =
                 paint_ranges[index].unwrap_or((clip.start_sec, clip.duration_sec));
+            // Culling point (clips, painting only): skip clips whose
+            // painted-range interval (the drag/trim preview range
+            // when present, else the clip's own) lies fully outside
+            // the visible time range; edge-touching clips paint.
+            // This runs after the interaction pass, so selection,
+            // drag and trim hit-testing above still cover every
+            // clip (including this one) exactly as before.
+            if !intersects_viewport(start_sec, start_sec + duration_sec, view_time_range) {
+                continue;
+            }
             let rect = clip_pixel_rect(start_sec, duration_sec, clip);
             let is_primary = state.selected == Some(index);
             let is_selected = linked_highlight[index];
@@ -3955,14 +4369,50 @@ fn peak_bar_color_for(fill: Color32) -> Color32 {
     darken(fill, 0.55)
 }
 
-/// Readable label colour on a clip fill: near-black on bright fills,
-/// near-white on dark fills (Rec. 709 luma threshold).
-fn text_color_for(fill: Color32) -> Color32 {
-    let luma = 0.2126 * fill.r() as f32 + 0.7152 * fill.g() as f32 + 0.0722 * fill.b() as f32;
-    if luma > 150.0 {
-        Color32::from_rgb(24, 24, 28)
+/// WCAG 2.x relative luminance of an (opaque) colour: each sRGB
+/// channel is linearised (`c / 12.92` at or below 0.04045, otherwise
+/// `((c + 0.055) / 1.055)^2.4`) and combined as
+/// `0.2126 R + 0.7152 G + 0.0722 B`. Alpha is ignored — clip fills are
+/// opaque `from_rgb` colours. Pure.
+fn relative_luminance(color: Color32) -> f32 {
+    let linearise = |channel: u8| {
+        let c = channel as f32 / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * linearise(color.r())
+        + 0.7152 * linearise(color.g())
+        + 0.0722 * linearise(color.b())
+}
+
+/// WCAG contrast ratio between two colours,
+/// `(lighter + 0.05) / (darker + 0.05)` on their
+/// `relative_luminance`s. Symmetric; identical colours give 1.0
+/// and black against white gives 21.0. Pure.
+pub fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+    let (l1, l2) = (relative_luminance(a), relative_luminance(b));
+    let (lighter, darker) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (lighter + 0.05) / (darker + 0.05)
+}
+
+/// Readable label colour on a fill: pure black or pure white,
+/// whichever gives the higher WCAG [`contrast_ratio`] against the
+/// fill (maximin). This replaces the old gamma-luma threshold,
+/// which left ~31% of colours below the 4.5:1 small-text minimum
+/// (A11Y-AUDIT §3.1). With pure black/white inks the better ratio
+/// is at least `sqrt(21) ≈ 4.58` for *every* background (the two
+/// ratios multiply to 21, so their max is minimised where they are
+/// equal, at luminance ≈ 0.179), so the 4.5:1 floor is always met;
+/// the sub-4.5 mid-luminance band only existed for the previous
+/// near-black/near-white inks. Pure.
+pub fn text_color_for(bg: Color32) -> Color32 {
+    if contrast_ratio(bg, Color32::BLACK) >= contrast_ratio(bg, Color32::WHITE) {
+        Color32::BLACK
     } else {
-        Color32::from_rgb(240, 240, 245)
+        Color32::WHITE
     }
 }
 
@@ -4169,6 +4619,126 @@ mod tests {
         approx(sanitize_px_per_sec(-10.0), DEFAULT_PX_PER_SEC);
         approx(sanitize_px_per_sec(f32::NAN), DEFAULT_PX_PER_SEC);
         approx(sanitize_px_per_sec(f32::INFINITY), DEFAULT_PX_PER_SEC);
+    }
+
+    // -- viewport culling (PERF-AUDIT-T742 §1) ----------------------------
+
+    #[test]
+    fn visible_time_range_converts_viewport_edges() {
+        // Origin 100 at 80 px/s: x=100 -> 0s, x=900 -> 10s.
+        let (start, end) = visible_time_range(100.0, 80.0, 100.0, 900.0);
+        approx(start, 0.0);
+        approx(end, 10.0);
+        // Scrolled view: x=500 -> 5s, x=1300 -> 15s.
+        let (start, end) = visible_time_range(100.0, 80.0, 500.0, 1300.0);
+        approx(start, 5.0);
+        approx(end, 15.0);
+        // Edges left of the origin clamp to 0 (negative times).
+        let (start, end) = visible_time_range(100.0, 80.0, -300.0, 300.0);
+        approx(start, 0.0);
+        approx(end, 2.5);
+        // Reversed finite edges are ordered.
+        let (start, end) = visible_time_range(100.0, 80.0, 900.0, 100.0);
+        approx(start, 0.0);
+        approx(end, 10.0);
+    }
+
+    #[test]
+    fn visible_time_range_invalid_zoom_is_full_range() {
+        // Invalid zoom cannot be converted: full range (no culling).
+        for bad_zoom in [0.0, -80.0, f32::NAN, f32::INFINITY] {
+            let (start, end) = visible_time_range(100.0, bad_zoom, 500.0, 1300.0);
+            approx(start, 0.0);
+            assert!(
+                end.is_infinite() && end > 0.0,
+                "bad zoom {bad_zoom} must not cull the right side"
+            );
+        }
+        // A non-finite origin likewise cannot be converted.
+        for bad_origin in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let (start, end) = visible_time_range(bad_origin, 80.0, 500.0, 1300.0);
+            approx(start, 0.0);
+            assert!(end.is_infinite() && end > 0.0);
+        }
+        // Unknown edges: NaN left -> 0, NaN right -> unbounded.
+        let (start, end) = visible_time_range(100.0, 80.0, f32::NAN, 900.0);
+        approx(start, 0.0);
+        approx(end, 10.0);
+        let (start, end) = visible_time_range(100.0, 80.0, 100.0, f32::NAN);
+        approx(start, 0.0);
+        assert!(end.is_infinite() && end > 0.0);
+    }
+
+    #[test]
+    fn first_tick_at_or_after_aligns_up_to_step_multiple() {
+        approx(first_tick_at_or_after(0.0, 10.0), 0.0);
+        // An exactly-aligned view start returns itself (inclusive).
+        approx(first_tick_at_or_after(10.0, 10.0), 10.0);
+        approx(first_tick_at_or_after(11.0, 10.0), 20.0);
+        approx(first_tick_at_or_after(7.5, 5.0), 10.0);
+        approx(first_tick_at_or_after(5.2, 1.0), 6.0);
+        // Negative/NaN view starts clamp to time zero.
+        approx(first_tick_at_or_after(-3.0, 10.0), 0.0);
+        approx(first_tick_at_or_after(f32::NAN, 10.0), 0.0);
+        // Alignment property: a step multiple in [start, start + step).
+        for (start, step) in [
+            (0.0, 1.0),
+            (3.3, 2.0),
+            (59.9, 60.0),
+            (3600.0, 600.0),
+            (3600.1, 600.0),
+        ] {
+            let tick = first_tick_at_or_after(start, step);
+            approx(tick / step, (tick / step).round());
+            assert!(
+                tick >= start && tick - step < start,
+                "tick {tick} for start {start} step {step}"
+            );
+        }
+        // Invalid steps yield the sanitized view start (no grid).
+        for bad_step in [0.0, -5.0, f32::NAN, f32::INFINITY] {
+            approx(first_tick_at_or_after(7.5, bad_step), 7.5);
+        }
+        approx(first_tick_at_or_after(-7.5, 0.0), 0.0);
+    }
+
+    #[test]
+    fn intersects_viewport_inclusive_touching_table() {
+        let view = (10.0, 20.0);
+        // Fully outside on either side.
+        assert!(!intersects_viewport(0.0, 5.0, view));
+        assert!(!intersects_viewport(0.0, 9.999, view));
+        assert!(!intersects_viewport(20.001, 30.0, view));
+        assert!(!intersects_viewport(25.0, 30.0, view));
+        // Touching either edge counts (inclusive bounds).
+        assert!(intersects_viewport(0.0, 10.0, view));
+        assert!(intersects_viewport(20.0, 30.0, view));
+        assert!(intersects_viewport(10.0, 10.0, view));
+        assert!(intersects_viewport(20.0, 20.0, view));
+        // Overlapping, contained, spanning and exact intervals.
+        assert!(intersects_viewport(5.0, 15.0, view));
+        assert!(intersects_viewport(12.0, 18.0, view));
+        assert!(intersects_viewport(15.0, 25.0, view));
+        assert!(intersects_viewport(0.0, 30.0, view));
+        assert!(intersects_viewport(10.0, 20.0, view));
+        // Zero-duration point inside vs outside.
+        assert!(intersects_viewport(15.0, 15.0, view));
+        assert!(!intersects_viewport(9.0, 9.0, view));
+    }
+
+    #[test]
+    fn intersects_viewport_sanitizes_times_and_full_range() {
+        // The invalid-zoom full range never culls a sane interval.
+        assert!(intersects_viewport(1000.0, 2000.0, (0.0, f32::INFINITY)));
+        assert!(intersects_viewport(0.0, 0.0, (0.0, f32::INFINITY)));
+        // Negative times clamp to 0: [-5, 5] reads as [0, 5].
+        assert!(intersects_viewport(-5.0, 5.0, (0.0, 10.0)));
+        assert!(intersects_viewport(-5.0, 5.0, (5.0, 10.0)));
+        assert!(!intersects_viewport(-5.0, 4.0, (5.0, 10.0)));
+        // NaN start reads as 0; an inverted end collapses to the start.
+        assert!(intersects_viewport(f32::NAN, 15.0, (10.0, 20.0)));
+        assert!(intersects_viewport(15.0, 12.0, (10.0, 20.0)));
+        assert!(!intersects_viewport(25.0, 22.0, (10.0, 20.0)));
     }
 
     // -- duration / tracks / model ----------------------------------------
@@ -5443,9 +6013,126 @@ mod tests {
         assert_eq!(lighten(Color32::BLACK, 0.0), Color32::BLACK);
         assert_eq!(lighten(Color32::BLACK, 1.0), Color32::WHITE);
         assert_eq!(lighten(Color32::WHITE, 0.5), Color32::WHITE);
-        // Bright fill -> dark text; dark fill -> light text.
-        assert_eq!(text_color_for(Color32::from_rgb(240, 240, 240)), Color32::from_rgb(24, 24, 28));
-        assert_eq!(text_color_for(Color32::from_rgb(20, 20, 60)), Color32::from_rgb(240, 240, 245));
+        // Bright fill -> black text; dark fill -> white text.
+        assert_eq!(text_color_for(Color32::from_rgb(240, 240, 240)), Color32::BLACK);
+        assert_eq!(text_color_for(Color32::from_rgb(20, 20, 60)), Color32::WHITE);
+    }
+
+    #[test]
+    fn contrast_ratio_known_pairs() {
+        // Black/white is the maximum, 21:1; identical colours are 1:1.
+        let bw = contrast_ratio(Color32::BLACK, Color32::WHITE);
+        assert!((bw - 21.0).abs() < 1e-3, "black/white = {bw}");
+        approx(contrast_ratio(Color32::WHITE, Color32::BLACK), bw);
+        for colour in [
+            Color32::BLACK,
+            Color32::WHITE,
+            Color32::from_rgb(80, 140, 220),
+            Color32::from_rgb(128, 128, 128),
+        ] {
+            approx(contrast_ratio(colour, colour), 1.0);
+        }
+        // Symmetry on a non-trivial pair.
+        let a = Color32::from_rgb(80, 140, 220);
+        let b = Color32::from_rgb(240, 200, 80);
+        approx(contrast_ratio(a, b), contrast_ratio(b, a));
+        // Mid grey 128: luminance ~= 0.216, so ~5.32:1 vs black and
+        // ~3.95:1 vs white (computed via the WCAG formula).
+        let grey = Color32::from_rgb(128, 128, 128);
+        let vs_black = contrast_ratio(grey, Color32::BLACK);
+        let vs_white = contrast_ratio(grey, Color32::WHITE);
+        assert!((vs_black - 5.32).abs() < 0.02, "grey128/black = {vs_black}");
+        assert!((vs_white - 3.95).abs() < 0.02, "grey128/white = {vs_white}");
+        // The two ratios against pure black/white multiply to 21.
+        assert!((vs_black * vs_white - 21.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn text_color_for_picks_higher_contrast_ink() {
+        // Dark/light/mid fills pick the expected ink.
+        assert_eq!(text_color_for(Color32::BLACK), Color32::WHITE);
+        assert_eq!(text_color_for(Color32::WHITE), Color32::BLACK);
+        assert_eq!(text_color_for(Color32::from_rgb(20, 20, 60)), Color32::WHITE);
+        assert_eq!(text_color_for(Color32::from_rgb(240, 240, 240)), Color32::BLACK);
+        assert_eq!(text_color_for(Color32::from_rgb(80, 140, 220)), Color32::BLACK);
+        assert_eq!(text_color_for(Color32::from_rgb(128, 128, 128)), Color32::BLACK);
+        // Property: for every fill the chosen ink is black or white
+        // and is at least as good as the alternative.
+        for fill in [
+            Color32::from_rgb(0, 204, 51),
+            Color32::from_rgb(60, 180, 120),
+            Color32::from_rgb(170, 110, 220),
+            Color32::from_rgb(240, 200, 80),
+            Color32::from_rgb(10, 10, 10),
+            Color32::from_rgb(250, 250, 250),
+        ] {
+            let chosen = text_color_for(fill);
+            assert!(chosen == Color32::BLACK || chosen == Color32::WHITE);
+            let other = if chosen == Color32::BLACK {
+                Color32::WHITE
+            } else {
+                Color32::BLACK
+            };
+            assert!(
+                contrast_ratio(fill, chosen) >= contrast_ratio(fill, other),
+                "{fill:?}: chosen {chosen:?} must beat {other:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn text_color_for_default_kind_colours_meet_wcag_aa() {
+        // The A11Y-AUDIT §3.1 failing default-kind fills (both the
+        // `app.rs` and `media_pool.rs` constant sets) now reach the
+        // 4.5:1 small-text floor with the maximin ink: Video blue
+        // 6.13, Audio-app 7.99, Audio-pool 8.85, Image 5.97 / 5.76,
+        // Text 13.08, Unknown grey 5.32 (all vs black).
+        for fill in [
+            Color32::from_rgb(80, 140, 220),
+            Color32::from_rgb(60, 180, 120),
+            Color32::from_rgb(80, 190, 90),
+            Color32::from_rgb(170, 110, 220),
+            Color32::from_rgb(170, 105, 220),
+            Color32::from_rgb(240, 200, 80),
+            Color32::from_rgb(128, 128, 128),
+        ] {
+            let ink = text_color_for(fill);
+            let ratio = contrast_ratio(fill, ink);
+            assert!(ratio >= 4.5, "{fill:?} with {ink:?} = {ratio:.2} < 4.5");
+        }
+        // Guarantee spot-check over a grey ramp: the better of
+        // black/white is always >= sqrt(21) ~= 4.58, hence >= 4.5.
+        for step in 0..=255u8 {
+            let fill = Color32::from_rgb(step, step, step);
+            let ratio = contrast_ratio(fill, text_color_for(fill));
+            assert!(ratio >= 4.5, "grey {step} = {ratio:.2} < 4.5");
+        }
+    }
+
+    #[test]
+    fn text_color_for_track_header_button_fills_meet_wcag_aa() {
+        // T859: header button labels paint with `text_color_for(fill)`
+        // in both states (previously unconditional WHITE when active:
+        // Solo 3.30, Lock 2.69 and Eye 4.13 all failed WCAG AA). The
+        // fills come from the actual colour fns, not copies. Maximin
+        // ratios: Mute (white) 4.79, Solo (black) 6.36, Lock (black)
+        // 7.81, Eye (black) 5.09, inactive (white) 12.34.
+        for button in TrackHeaderButton::ALL {
+            let fill = track_header_button_active_color(button);
+            let ink = text_color_for(fill);
+            let ratio = contrast_ratio(fill, ink);
+            assert!(
+                ratio >= 4.5,
+                "{button:?} active {fill:?} with {ink:?} = {ratio:.2} < 4.5"
+            );
+        }
+        let inactive = track_header_button_inactive_color();
+        let ink = text_color_for(inactive);
+        let ratio = contrast_ratio(inactive, ink);
+        assert!(
+            ratio >= 4.5,
+            "inactive {inactive:?} with {ink:?} = {ratio:.2} < 4.5"
+        );
     }
 
     // -- waveform strips (T535) -------------------------------------------
@@ -6166,6 +6853,213 @@ mod tests {
         assert_eq!(clips[2].track, 1);
         approx(clips[2].start_sec, 4.0);
         assert_eq!(state.selected, None);
+    }
+
+    // -- keyboard nudge: delta table + clamp + emission (T900) ----------------
+    // No egui harness for `timeline_ui_readonly` in this module (T749
+    // precedent), so these drive the pure helpers and apply the
+    // outcome exactly as the mutating variants do.
+
+    #[test]
+    fn keyboard_nudge_delta_sec_table_exact_modifiers() {
+        // (left, right, shift, alt, cmd, fps) -> delta
+        fn delta(
+            left: bool,
+            right: bool,
+            shift: bool,
+            alt: bool,
+            cmd: bool,
+            fps: f64,
+        ) -> Option<f32> {
+            keyboard_nudge_delta_sec(left, right, shift, alt, cmd, fps)
+        }
+        fn assert_delta(actual: Option<f32>, expected: f32) {
+            let actual = actual.expect("expected a nudge delta");
+            approx(actual, expected);
+        }
+
+        // Plain arrows: one frame at the given fps.
+        assert_delta(delta(false, true, false, false, false, 30.0), 1.0 / 30.0);
+        assert_delta(delta(true, false, false, false, false, 30.0), -1.0 / 30.0);
+        assert_delta(delta(false, true, false, false, false, 25.0), 1.0 / 25.0);
+        assert_delta(delta(true, false, false, false, false, 24.0), -1.0 / 24.0);
+
+        // Shift+arrows: one second regardless of fps (transport parity).
+        assert_delta(delta(false, true, true, false, false, 30.0), 1.0);
+        assert_delta(delta(true, false, true, false, false, 30.0), -1.0);
+        assert_delta(delta(false, true, true, false, false, 25.0), 1.0);
+
+        // Alt and/or Cmd (any Shift): no-op, never the plain/shift nudge.
+        for (shift, alt, cmd) in [
+            (false, true, false),
+            (true, true, false),
+            (false, false, true),
+            (true, false, true),
+            (false, true, true),
+            (true, true, true),
+        ] {
+            assert_eq!(
+                delta(false, true, shift, alt, cmd, 30.0),
+                None,
+                "right shift={shift} alt={alt} cmd={cmd}"
+            );
+            assert_eq!(
+                delta(true, false, shift, alt, cmd, 30.0),
+                None,
+                "left shift={shift} alt={alt} cmd={cmd}"
+            );
+        }
+
+        // Neither arrow, or both at once: no-op.
+        assert_eq!(delta(false, false, false, false, false, 30.0), None);
+        assert_eq!(delta(false, false, true, false, false, 30.0), None);
+        assert_eq!(delta(true, true, false, false, false, 30.0), None);
+        assert_eq!(delta(true, true, true, false, false, 30.0), None);
+
+        // Invalid fps falls back to 30 fps for the plain (frame) row,
+        // including absurd finite rates whose 1/fps would overflow or
+        // underflow f32; the Shift row never reads fps.
+        for bad_fps in [0.0, -24.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e308, 1e-300] {
+            assert_delta(
+                delta(false, true, false, false, false, bad_fps),
+                1.0 / 30.0,
+            );
+        }
+        assert_delta(delta(false, true, true, false, false, f64::NAN), 1.0);
+    }
+
+    #[test]
+    fn nudged_start_sec_clamps_and_sanitizes_like_nudge_clip() {
+        approx(nudged_start_sec(2.0, 0.5).unwrap(), 2.5);
+        approx(nudged_start_sec(2.0, -3.0).unwrap(), 0.0);
+        approx(nudged_start_sec(0.0, -1.0 / 30.0).unwrap(), 0.0);
+        // Stored start sanitized first (non-finite/negative counts as 0).
+        approx(nudged_start_sec(f32::NAN, 1.0).unwrap(), 1.0);
+        approx(nudged_start_sec(-5.0, 1.0).unwrap(), 1.0);
+        approx(nudged_start_sec(f32::INFINITY, 1.0).unwrap(), 1.0);
+
+        // Non-finite delta is the ops' rejection: no move.
+        for bad_delta in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(nudged_start_sec(2.0, bad_delta), None, "delta {bad_delta}");
+        }
+
+        // Overflow caps at f32::MAX instead of becoming infinite.
+        assert_eq!(
+            nudged_start_sec(f32::MAX, f32::MAX),
+            Some(f32::MAX)
+        );
+
+        // Equivalence with the delegated-to ops on sanitized starts:
+        // the outcome helper's mirrored clamp must not drift from
+        // `timeline_ops::nudge_clip`.
+        for (start, delta) in [
+            (0.0_f32, 1.0_f32),
+            (2.0, -1.0 / 30.0),
+            (2.0, -5.0),
+            (10.0, 0.25),
+        ] {
+            let mut clips = vec![clip(0, start, 1.0)];
+            assert!(crate::timeline_ops::nudge_clip(&mut clips, 0, delta));
+            approx(clips[0].start_sec, nudged_start_sec(start, delta).unwrap());
+        }
+    }
+
+    #[test]
+    fn nudge_selected_by_keyboard_delegates_to_timeline_ops() {
+        let mut clips = vec![clip(0, 1.0, 2.0), clip(0, 3.0, 2.0), clip(1, 3.0, 2.0)];
+        let mut state = TimelineState::default();
+        state.selected = Some(1);
+
+        // Moves only the selected clip.
+        assert!(nudge_selected_by_keyboard(&mut state, &mut clips, 0.5));
+        approx(clips[0].start_sec, 1.0);
+        approx(clips[1].start_sec, 3.5);
+        approx(clips[2].start_sec, 3.0);
+
+        // Clamps at zero.
+        assert!(nudge_selected_by_keyboard(&mut state, &mut clips, -100.0));
+        approx(clips[1].start_sec, 0.0);
+
+        // No selection / stale selection / non-finite delta: false,
+        // slice untouched.
+        let before = clips.clone();
+        state.selected = None;
+        assert!(!nudge_selected_by_keyboard(&mut state, &mut clips, 1.0));
+        state.selected = Some(99);
+        assert!(!nudge_selected_by_keyboard(&mut state, &mut clips, 1.0));
+        state.selected = Some(0);
+        assert!(!nudge_selected_by_keyboard(
+            &mut state,
+            &mut clips,
+            f32::INFINITY
+        ));
+        assert_eq!(clips, before);
+
+        // Zero delta on a valid index is the ops' true no-op (contrast
+        // the widget emission helper, which emits nothing for zero).
+        assert!(nudge_selected_by_keyboard(&mut state, &mut clips, 0.0));
+        assert_eq!(clips, before);
+    }
+
+    #[test]
+    fn keyboard_nudge_emission_sets_preview_and_moved_together() {
+        let clips = vec![clip(0, 1.0, 2.0), clip(0, 3.0, 2.0), clip(1, 3.0, 2.0)];
+        let mut state = TimelineState::default();
+        state.selected = Some(1);
+
+        // Delta via the pure dispatch (plain Right at 30 fps), applied
+        // to the immutable slice exactly as the widget key section does.
+        let delta = keyboard_nudge_delta_sec(false, true, false, false, false, 30.0).unwrap();
+        let mut outcome = TimelineOutcome::default();
+        let mv = apply_keyboard_nudge_to_outcome(state.selected, &clips, delta, &mut outcome)
+            .expect("selected clip nudges");
+        assert_eq!(mv.clip_index, 1);
+        approx(mv.start_sec, 3.0 + 1.0 / 30.0);
+        // Discrete nudge: preview and final carry the same value in the
+        // same frame, so preview-only readonly callers and moved_clip
+        // (undo) callers both see it.
+        assert_eq!(outcome.preview_move, Some(mv));
+        assert_eq!(outcome.moved_clip, Some(mv));
+        // The readonly slice itself is untouched.
+        approx(clips[1].start_sec, 3.0);
+
+        // Applying the outcome as `timeline_ui`/`timeline_ui_vec` do
+        // (`apply_move_and_trim`) moves the clip exactly once (both
+        // fields idempotent) and matches the `&mut` helper's result.
+        let mut applied = clips.clone();
+        apply_move_and_trim(&mut applied, &outcome);
+        approx(applied[1].start_sec, mv.start_sec);
+        approx(applied[0].start_sec, 1.0);
+        approx(applied[2].start_sec, 3.0);
+        let mut direct = clips.clone();
+        assert!(nudge_selected_by_keyboard(&mut state, &mut direct, delta));
+        assert_eq!(applied, direct);
+
+        // Shift+Left clamps at zero and still reports (drag-release
+        // back at the origin reports too).
+        let mut outcome = TimelineOutcome::default();
+        let delta = keyboard_nudge_delta_sec(true, false, true, false, false, 30.0).unwrap();
+        let mv = apply_keyboard_nudge_to_outcome(Some(0), &clips, delta, &mut outcome).unwrap();
+        approx(mv.start_sec, 0.0);
+        assert_eq!(outcome.preview_move, outcome.moved_clip);
+
+        // No selection, stale selection, non-finite and zero deltas
+        // emit nothing and leave the outcome untouched.
+        for (selected, bad_delta) in [
+            (None, 1.0),
+            (Some(99), 1.0),
+            (Some(1), f32::NAN),
+            (Some(1), f32::INFINITY),
+            (Some(1), 0.0),
+        ] {
+            let mut outcome = TimelineOutcome::default();
+            assert_eq!(
+                apply_keyboard_nudge_to_outcome(selected, &clips, bad_delta, &mut outcome),
+                None,
+                "selected={selected:?} delta={bad_delta}"
+            );
+            assert_eq!(outcome, TimelineOutcome::default());
+        }
     }
 
     // -- ripple trim ------------------------------------------------------------

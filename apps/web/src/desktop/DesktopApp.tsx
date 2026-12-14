@@ -5,7 +5,6 @@ import { WindowControls } from "./shell/WindowControls";
 import App from "../App";
 import { ErrorBoundary } from "../components/ErrorBoundary";
 import { useProjectStore } from "../stores/project-store";
-import { useEngineStore } from "../stores/engine-store";
 import { openEditorProject } from "../services/project-replacement";
 import { autoSaveManager } from "../services/auto-save";
 import { UpdateBanner } from "./UpdateBanner";
@@ -18,7 +17,7 @@ import { useSettingsStore } from "../stores/settings-store";
 import { usePluginManagerStore } from "../stores/plugin-manager-store";
 import { useProjectManagerStore } from "../stores/project-manager-store";
 import { keyboardShortcuts } from "../services/keyboard-shortcuts";
-import { loadEditorModule } from "../editor-loader";
+import { ensureEditorInitialized } from "../hooks/useEditorPreload";
 import { useOnboardingStore } from "../stores/onboarding-store";
 import { installOnboardingSync } from "../components/onboarding/shell/onboarding-sync";
 import { handleProjectOpenedOnWelcomeRoute, isWelcomeRoute } from "../components/onboarding/shell/agent-flip";
@@ -105,51 +104,31 @@ export function DesktopApp(): JSX.Element {
   );
   useEffect(() => {
     mark("openreel:desktop-app-mounted");
-    // Warm the editor chunk and the engines (WebGPU adapter/device, audio,
-    // playback, export: ~1.1 s measured in the real app) while the welcome
-    // screen is showing, so "New project" does not wait for them. initialize()
-    // is idempotent and the editor hook awaits an in-flight init.
-    const warm = () => {
-      mark("openreel:warm-start");
-      void loadEditorModule()
-        .then((module) => {
-          mark("openreel:warm-editor");
-          return module;
-        })
-        .then(() => useEngineStore.getState().initialize())
-        // The effects bridge (GPU context + shader compile, ~40 ms of main-thread work) is
-        // otherwise the slowest step of editor init, after the click. The effects engine
-        // resizes itself to the frames it processes, so the default 1920x1080 start size is
-        // safe for every project format. A failure just leaves the editor to init it later.
-        .then(() => import("../bridges/effects-bridge"))
-        .then((bridge) => bridge.initializeEffectsBridge())
-        .catch((error) => {
-          console.warn("[desktop] editor warm-up failed", error);
-        })
-        .finally(() => {
-          mark("openreel:warm-done");
-        });
-    };
-    const useIdle = typeof window.requestIdleCallback === "function";
-    const idle = useIdle
-      ? window.requestIdleCallback(warm, { timeout: 300 })
-      : window.setTimeout(warm, 1500);
-    return () => {
-      if (useIdle) window.cancelIdleCallback(idle);
-      else window.clearTimeout(idle);
-    };
+    // No idle warm-up of the editor chunk/engines here: loading them while the
+    // welcome screen shows inflates idle RAM (the GPU process in particular).
+    // Editor initialization is deferred to `ensureEditorInitialized`, triggered
+    // below only on entering the editor route or an explicit open/new action.
   }, []);
   // Tauri-only audio warm (Electron keeps its preload warm frame): silent playback on first gesture.
   useEffect(() => ((window.openreel as any)?.__tauri ? installTauriAudioWarm() : undefined), []);
   useEffect(() => {
     mark(editorRoute ? "openreel:editor-mounted" : "openreel:welcome-visible");
+    if (editorRoute) void ensureEditorInitialized();
   }, [editorRoute]);
   // Returning users need no onboarding code until they open a sheet.
   const sheetRequested = useOnboardingStore((state) => Boolean(state.openSheet));
   useEffect(() => installOnboardingSync(), []);
   useEffect(() => {
-    const update = () =>
-      setEditorRoute(window.location.hash.startsWith("#/editor"));
+    const update = () => {
+      const hash = window.location.hash;
+      setEditorRoute(hash.startsWith("#/editor"));
+      // `#/new` is already editor intent (a project is being created), so
+      // start initialization during creation instead of waiting for `#/editor`.
+      if (hash.startsWith("#/editor") || hash.startsWith("#/new")) {
+        void ensureEditorInitialized();
+      }
+    };
+    update();
     window.addEventListener("hashchange", update);
     return () => window.removeEventListener("hashchange", update);
   }, []);
@@ -182,6 +161,7 @@ export function DesktopApp(): JSX.Element {
         }
         case "newProject":
           // Onboarding is retired by the #/new flow once the project exists, so a cancel keeps it.
+          void ensureEditorInitialized();
           window.location.hash = "#/new";
           break;
         case "showWelcomeSetup": {
@@ -200,6 +180,7 @@ export function DesktopApp(): JSX.Element {
           void withUserProjectCreation(() => openEditorProject())
             .then((opened) => {
               if (!opened) return;
+              void ensureEditorInitialized();
               useOnboardingStore.getState().skip("user");
               window.location.hash = "#/editor";
             })
@@ -317,6 +298,7 @@ export function DesktopApp(): JSX.Element {
           // An MCP client created or opened a project while the welcome UI (band or a sheet) was up:
           // retire onboarding quietly (skippedBy "agent") and flip to the editor.
           handleProjectOpenedOnWelcomeRoute();
+          void ensureEditorInitialized();
           window.location.hash = "#/editor";
         }
       }),

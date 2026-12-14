@@ -13,6 +13,24 @@
 //! direction and pitch correction only audio handling, so neither
 //! affects the effective duration's magnitude.
 //!
+//! Speed-ramp math (T789) adds the pure helpers [`SpeedKey`],
+//! [`sanitize_speed_keys`], [`rate_at_time`], [`integrate_rate`],
+//! [`source_time_at_timeline_time`] and
+//! [`timeline_duration_for_source_span`]. A ramp is a piecewise-linear
+//! playback rate over clip-relative timeline time: keys are constant
+//! before the first key and after the last, and linearly interpolated
+//! between keys (easing variants — such as the model
+//! `SpeedKeyframe.easing` string, which this module deliberately does
+//! not interpret — are out of scope). Because every sanitized rate is
+//! clamped to `0.1..=4.0`, the integral of the rate is strictly
+//! increasing, so the source-span -> timeline-duration inverse exists
+//! and is unique for every finite span.
+//!
+//! Labelled rate presets (T890) add [`SpeedPreset`], [`SPEED_PRESETS`]
+//! and the [`preset_for_rate`] / [`nearest_preset`] lookups. Negative
+//! rates are unsupported by design (see [`SPEED_PRESETS`]), so there is
+//! deliberately no reverse-rate helper.
+//!
 //! Wire-up in the app crate: hold a [`SpeedState`] field and, inside any
 //! panel/window, call [`render_speed_panel`]:
 //!
@@ -23,6 +41,7 @@
 //! ```
 
 use egui::{Slider, Ui};
+use std::cmp::Ordering;
 
 /// Minimum playback rate offered by the panel (`0.1×`).
 pub const MIN_RATE: f64 = 0.1;
@@ -46,6 +65,87 @@ pub fn clamp_rate(rate: f64) -> f64 {
     }
 }
 
+/// One labelled playback-rate preset for the speed panel (T890): a
+/// display `label` such as `"0.5×"` — using the `×` multiplication
+/// sign, as in the panel's slider formatter (`"{v:.2}×"`) and the
+/// timeline speed badge — paired with the exact playback `rate`
+/// that applying the preset sets.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpeedPreset {
+    /// Display label, e.g. `"0.25×"`, `"1×"`, `"4×"`.
+    pub label: &'static str,
+    /// Playback rate applied on click, within `0.1..=4.0`.
+    pub rate: f64,
+}
+
+/// Labelled playback-rate presets offered by the speed panel, in
+/// ascending `rate` order.
+///
+/// This is the panel-facing catalogue used by [`render_speed_panel`];
+/// it extends the older bare [`PRESETS`] list (kept unchanged for the
+/// existing [`SpeedState::selected_preset`] API) with `0.75×` and
+/// `3×`. Every rate is inside `0.1..=4.0` and positive: negative
+/// ("reverse") rates are deliberately not represented — [`clamp_rate`]
+/// maps them onto the range (or the default for non-finite input) and
+/// reversing playback is the separate [`SpeedState::reverse`] toggle,
+/// so there is intentionally no `is_reverse_rate` helper; call sites
+/// that need direction should read `SpeedState::reverse`.
+pub const SPEED_PRESETS: &[SpeedPreset] = &[
+    SpeedPreset { label: "0.25×", rate: 0.25 },
+    SpeedPreset { label: "0.5×", rate: 0.5 },
+    SpeedPreset { label: "0.75×", rate: 0.75 },
+    SpeedPreset { label: "1×", rate: 1.0 },
+    SpeedPreset { label: "1.5×", rate: 1.5 },
+    SpeedPreset { label: "2×", rate: 2.0 },
+    SpeedPreset { label: "3×", rate: 3.0 },
+    SpeedPreset { label: "4×", rate: 4.0 },
+];
+
+/// Exact preset for `rate`, if any: both `rate` and each preset's
+/// rate are passed through [`clamp_rate`] first, then compared with
+/// an epsilon of `1e-9` (`abs(diff) < 1e-9`, matching
+/// [`SpeedState::is_preset`]).
+///
+/// Because the input is clamped first, an out-of-range rate can
+/// still match at the bounds (`99.0` clamps to `4.0`, an exact
+/// preset; non-finite input falls back to `1.0×`), while a clamped
+/// value that is not itself a preset matches nothing (`0.05` clamps
+/// to `0.1`, which is not in [`SPEED_PRESETS`], so the result is
+/// `None`) — as does any in-range rate between presets (`1.25`).
+pub fn preset_for_rate(rate: f64) -> Option<&'static SpeedPreset> {
+    let clamped = clamp_rate(rate);
+    SPEED_PRESETS
+        .iter()
+        .find(|preset| (clamp_rate(preset.rate) - clamped).abs() < 1e-9)
+}
+
+/// Closest preset to `rate`, by absolute rate difference after
+/// [`clamp_rate`] (so out-of-range rates resolve to the nearest end
+/// preset, and non-finite rates — clamped to `1.0×` — resolve to the
+/// `1×` preset).
+///
+/// Ties choose the **lower** rate: the presets are scanned in
+/// ascending order and a later preset replaces the incumbent only on
+/// a strictly smaller difference, so an exact midpoint (e.g. `1.25`,
+/// equidistant from `1×` and `1.5×`) resolves to the lower preset
+/// (`1×`).
+pub fn nearest_preset(rate: f64) -> &'static SpeedPreset {
+    let clamped = clamp_rate(rate);
+    let mut presets = SPEED_PRESETS.iter();
+    // SPEED_PRESETS is a non-empty const (8 entries); the expect is
+    // unreachable unless that const is edited to be empty.
+    let mut best = presets.next().expect("SPEED_PRESETS is non-empty");
+    let mut best_diff = (clamp_rate(best.rate) - clamped).abs();
+    for preset in presets {
+        let diff = (clamp_rate(preset.rate) - clamped).abs();
+        if diff < best_diff {
+            best = preset;
+            best_diff = diff;
+        }
+    }
+    best
+}
+
 /// Effective (timeline) duration in seconds for a piece of source media
 /// at `rate`: `source_duration_sec / clamped_rate`. E.g. 10s of source
 /// at `2.0×` occupies 5s; at `0.5×` it occupies 20s.
@@ -59,6 +159,407 @@ pub fn effective_duration(source_duration_sec: f64, rate: f64) -> f64 {
     } else {
         0.0
     }
+}
+
+/// One keyframe of a piecewise-linear speed ramp (pure math, T789).
+///
+/// `time_sec` is clip-relative timeline time in seconds (`0` at the
+/// clip's start offset — callers subtract the clip's timeline start
+/// before using it, and map model `SpeedKeyframe`s onto this shape as
+/// `{ time_sec: kf.time, rate: kf.speed }`; the model's `easing`
+/// string is not represented here because interpolation is defined as
+/// linear, see [`rate_at_time`]). `rate` is source seconds per
+/// timeline second.
+///
+/// A raw `SpeedKey` built with a struct literal may be unsanitized
+/// (negative/non-finite time, out-of-range rate). [`Self::new`] and
+/// [`Self::sanitize`] produce the sanitized form — finite
+/// `time_sec >= 0`, `rate` clamped via [`clamp_rate`] — and every
+/// public ramp function in this module sanitizes its input slice on
+/// the fly, exactly like [`SpeedState::effective_duration`] clamps on
+/// the fly without mutating.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpeedKey {
+    /// Clip-relative timeline time in seconds; finite and `>= 0` after
+    /// sanitizing (`-0.0` is normalized to `0.0`).
+    pub time_sec: f64,
+    /// Playback rate (source sec per timeline sec); `0.1..=4.0` after
+    /// sanitizing.
+    pub rate: f64,
+}
+
+impl Default for SpeedKey {
+    // `time_sec = 0`, `rate = 1.0` (normal speed at the clip start).
+    fn default() -> Self {
+        Self {
+            time_sec: 0.0,
+            rate: DEFAULT_RATE,
+        }
+    }
+}
+
+impl SpeedKey {
+    /// Create a sanitized key: `rate` clamped via [`clamp_rate`]
+    /// (non-finite -> `1.0`, out-of-range -> `0.1..=4.0`); `-0.0` time
+    /// normalized to `0.0`.
+    ///
+    /// Returns `None` iff `time_sec` is negative or non-finite — the
+    /// only invalidity a `SpeedKey` can have, since the rate is always
+    /// sanitizable by clamping.
+    pub fn new(time_sec: f64, rate: f64) -> Option<Self> {
+        if time_sec.is_finite() && time_sec >= 0.0 {
+            Some(Self {
+                time_sec: if time_sec == 0.0 { 0.0 } else { time_sec },
+                rate: clamp_rate(rate),
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Sanitized copy of this key, or `None` if its time is negative
+    /// or non-finite (see [`Self::new`]).
+    pub fn sanitize(&self) -> Option<Self> {
+        Self::new(self.time_sec, self.rate)
+    }
+
+    /// Whether this (possibly raw) key survives sanitizing: finite
+    /// `time_sec >= 0`. The rate never affects validity (see
+    /// [`Self::new`]).
+    pub fn is_valid(&self) -> bool {
+        self.time_sec.is_finite() && self.time_sec >= 0.0
+    }
+}
+
+/// Sanitize a slice of ramp keys into a clean ramp: drop keys whose
+/// time is negative or non-finite, clamp each remaining rate via
+/// [`clamp_rate`], sort ascending by `time_sec`, and dedupe equal
+/// times.
+///
+/// Dedupe semantics (deterministic): when several valid keys share
+/// the exact same `time_sec`, the **first** such key in the input
+/// slice wins and later duplicates are dropped. This falls out of a
+/// stable sort (input order is preserved among equal times) followed
+/// by a keep-first dedupe. Times that are merely close but not
+/// exactly equal are distinct keys and are both kept.
+///
+/// Pure: the input slice is not mutated. Empty input (or all-invalid
+/// input) yields an empty `Vec`, which the ramp functions treat as
+/// the identity ramp (constant `1.0×`).
+pub fn sanitize_speed_keys(keys: &[SpeedKey]) -> Vec<SpeedKey> {
+    let mut sanitized: Vec<SpeedKey> = keys.iter().filter_map(SpeedKey::sanitize).collect();
+    // Times are finite here, so the partial ordering is total; the
+    // fallback is unreachable and only keeps the comparator honest.
+    sanitized.sort_by(|a, b| {
+        a.time_sec.partial_cmp(&b.time_sec).unwrap_or(Ordering::Equal)
+    });
+    let mut out: Vec<SpeedKey> = Vec::with_capacity(sanitized.len());
+    for key in sanitized {
+        if matches!(out.last(), Some(prev) if prev.time_sec == key.time_sec) {
+            continue; // keep first at this exact time
+        }
+        out.push(key);
+    }
+    out
+}
+
+/// Playback rate at clip-relative timeline time `t` for a ramp.
+///
+/// Semantics, on the sanitized ramp (consecutive keys
+/// `(t0, r0)`, `(t1, r1)`):
+///
+/// * empty ramp -> [`DEFAULT_RATE`] (`1.0`) for every `t`;
+/// * `t` at or before the first key -> first rate (constant
+///   extrapolation, including negative `t` and `-inf`);
+/// * `t` at or after the last key -> last rate (constant
+///   extrapolation, including `+inf`);
+/// * between keys -> **linear** interpolation of the rate. Easing
+///   variants are out of scope by definition here; the model
+///   `SpeedKeyframe.easing` field is not consulted;
+/// * `t = NaN` -> [`DEFAULT_RATE`] (no ordering exists, so fall back
+///   to normal speed rather than leaking `NaN` downstream).
+///
+/// The single-key ramp is therefore constant everywhere (except the
+/// `NaN` fallback). The result is always within `0.1..=4.0`.
+pub fn rate_at_time(keys: &[SpeedKey], t: f64) -> f64 {
+    let sanitized = sanitize_speed_keys(keys);
+    rate_at_sorted(&sanitized, t)
+}
+
+/// [`rate_at_time`] on an already-sanitized (sorted, deduped,
+/// clamped) ramp.
+fn rate_at_sorted(keys: &[SpeedKey], t: f64) -> f64 {
+    if keys.is_empty() || t.is_nan() {
+        return DEFAULT_RATE;
+    }
+    if t <= keys[0].time_sec {
+        return keys[0].rate;
+    }
+    let last = &keys[keys.len() - 1];
+    if t >= last.time_sec {
+        return last.rate;
+    }
+    // First key strictly after t; the segment is `idx - 1 ..= idx`.
+    let idx = keys.partition_point(|k| k.time_sec <= t);
+    let a = &keys[idx - 1];
+    let b = &keys[idx];
+    if b.time_sec == a.time_sec {
+        // Unreachable on a deduped ramp; defensive only.
+        return b.rate;
+    }
+    let frac = (t - a.time_sec) / (b.time_sec - a.time_sec);
+    clamp_rate(a.rate + (b.rate - a.rate) * frac)
+}
+
+/// One elementary segment of a ramp: the rate is constant on the outer
+/// tails (`r_start == r_end`) and linear between `r_start` and
+/// `r_end` on interior segments.
+#[derive(Clone, Copy, Debug)]
+struct RateSegment {
+    start: f64,
+    end: f64,
+    r_start: f64,
+    r_end: f64,
+}
+
+/// Elementary segments of a sanitized ramp partitioning either the
+/// whole real line (`all_reals = true`, used for integration, whose
+/// tails extend the end rates to `-inf` / `+inf`) or `[0, +inf)`
+/// (`all_reals = false`, used for the inverse, whose duration is
+/// measured from the clip start at `0`).
+fn rate_segments(keys: &[SpeedKey], all_reals: bool) -> Vec<RateSegment> {
+    if keys.is_empty() {
+        return vec![RateSegment {
+            start: if all_reals { f64::NEG_INFINITY } else { 0.0 },
+            end: f64::INFINITY,
+            r_start: DEFAULT_RATE,
+            r_end: DEFAULT_RATE,
+        }];
+    }
+    let mut segments = Vec::with_capacity(keys.len() + 1);
+    let first = &keys[0];
+    if all_reals {
+        segments.push(RateSegment {
+            start: f64::NEG_INFINITY,
+            end: first.time_sec,
+            r_start: first.rate,
+            r_end: first.rate,
+        });
+    } else if first.time_sec > 0.0 {
+        // Constant-rate lead-in: the first key's rate applies from
+        // the clip start (`0`) up to the first key.
+        segments.push(RateSegment {
+            start: 0.0,
+            end: first.time_sec,
+            r_start: first.rate,
+            r_end: first.rate,
+        });
+    }
+    for pair in keys.windows(2) {
+        segments.push(RateSegment {
+            start: pair[0].time_sec,
+            end: pair[1].time_sec,
+            r_start: pair[0].rate,
+            r_end: pair[1].rate,
+        });
+    }
+    let last = &keys[keys.len() - 1];
+    segments.push(RateSegment {
+        start: last.time_sec,
+        end: f64::INFINITY,
+        r_start: last.rate,
+        r_end: last.rate,
+    });
+    segments
+}
+
+/// Signed/unsigned integral of the rate over `[lo, hi]` on a
+/// sanitized ramp; caller guarantees `lo < hi` and neither bound is
+/// `NaN`. Each elementary segment contributes a trapezoid
+/// `(r(a) + r(b)) / 2 * (b - a)` over its overlap with `[lo, hi]`
+/// (exact for constant and linear pieces). Infinite bounds flow
+/// through the constant tails and yield `+/-inf` as the math dictates.
+fn integrate_sorted(keys: &[SpeedKey], lo: f64, hi: f64) -> f64 {
+    let mut total = 0.0;
+    for segment in rate_segments(keys, true) {
+        let a = lo.max(segment.start);
+        let b = hi.min(segment.end);
+        if b <= a {
+            continue;
+        }
+        let ra = rate_at_sorted(keys, a);
+        let rb = rate_at_sorted(keys, b);
+        total += (ra + rb) * 0.5 * (b - a);
+    }
+    total
+}
+
+/// Source seconds elapsed while timeline time advances from `from`
+/// to `to` under a ramp: the **signed** integral
+/// `∫[from..to] rate(u) du` of the piecewise-linear rate (see
+/// [`rate_at_time`] for the rate's extension outside the keys).
+///
+/// * `from < to` -> positive elapsed source time; each constant or
+///   linear piece contributes its exact trapezoid area, e.g. a
+///   constant `2.0×` over 3s of timeline is `6.0` source seconds,
+///   and a `1.0 -> 3.0` ramp over 2s is `(1 + 3) / 2 * 2 = 4.0`;
+/// * `from > to` -> the negated integral over `[to, from]` (signed
+///   integral convention, so swapping the bounds negates the
+///   result);
+/// * `from == to` -> `0.0`;
+/// * either bound `NaN` -> `0.0` (no interval exists);
+/// * infinite bounds follow the constant tails: integrating to
+///   `+inf` (from a finite start) yields `+inf`, from `-inf` yields
+///   `-inf` net, etc.
+///
+/// An empty ramp integrates as the identity (`rate = 1.0`): the
+/// result is simply `to - from` (with the sign/`NaN` rules above).
+/// The input keys are sanitized on the fly (see
+/// [`sanitize_speed_keys`]).
+pub fn integrate_rate(keys: &[SpeedKey], from: f64, to: f64) -> f64 {
+    if from.is_nan() || to.is_nan() || from == to {
+        return 0.0;
+    }
+    let sanitized = sanitize_speed_keys(keys);
+    if from < to {
+        integrate_sorted(&sanitized, from, to)
+    } else {
+        -integrate_sorted(&sanitized, to, from)
+    }
+}
+
+/// Offset `u >= 0` within `segment` at which the source time consumed
+/// from the segment start reaches `source_span` (assumed finite and
+/// `>= 0`, and no more than the segment's total source span).
+///
+/// Within a segment the rate is `r(u) = r0 + k*u` with
+/// `k = (r_end - r_start) / len`, so the consumed source is the
+/// quadratic `r0*u + k*u²/2`. Solving `k*u²/2 + r0*u - S = 0` gives
+/// `u = (-r0 + sqrt(r0² + 2kS)) / k`; the algebraically equivalent
+/// conjugate form `u = 2S / (r0 + sqrt(r0² + 2kS))` is used instead
+/// because it has no cancellation for small `k`/`S` and reduces to
+/// the linear solution `S / r0` when `k = 0`, so one formula covers
+/// constant, ramp-up and ramp-down segments. The discriminant equals
+/// the squared rate at `u`, hence is positive for `S` inside the
+/// segment (rates are clamped `>= 0.1`); it is still clamped at `0`
+/// against rounding, and non-finite slopes (pathologically close
+/// keys) or a non-positive denominator fall back to the linear
+/// estimate `S / r0`.
+fn solve_offset_in_segment(segment: &RateSegment, source_span: f64) -> f64 {
+    if !(source_span > 0.0) {
+        return 0.0;
+    }
+    let len = segment.end - segment.start;
+    let slope = if len.is_finite() && len > 0.0 {
+        (segment.r_end - segment.r_start) / len
+    } else {
+        0.0
+    };
+    let r0 = segment.r_start;
+    if !slope.is_finite() || !r0.is_finite() {
+        return if r0 > 0.0 { source_span / r0 } else { 0.0 };
+    }
+    let discriminant = r0 * r0 + 2.0 * slope * source_span;
+    let denominator = r0 + discriminant.max(0.0).sqrt();
+    if denominator > 0.0 && denominator.is_finite() {
+        2.0 * source_span / denominator
+    } else if r0 > 0.0 {
+        source_span / r0
+    } else {
+        0.0
+    }
+}
+
+/// Inverse of [`integrate_rate`] from the clip start: the timeline
+/// duration `T >= 0` whose ramp consumes exactly `source_span`
+/// source seconds, i.e. `integrate_rate(keys, 0, T) == source_span`.
+///
+/// Method: walk the elementary segments over `[0, +inf)` (constant
+/// lead-in at the first key's rate, linear interior pieces, constant
+/// tail at the last key's rate), subtracting each full segment's
+/// trapezoid source span until the remaining span falls inside a
+/// segment, then solve that segment's quadratic analytically (see
+/// the conjugate-form solver; no numeric stepping/bisection, so the
+/// round trip against [`integrate_rate`] holds to ~1e-12 for
+/// ordinary magnitudes, well within the tested `1e-6` tolerance).
+/// Existence and uniqueness: sanitized rates are `>= 0.1`, so the
+/// integral from `0` is continuous and strictly increasing from `0`
+/// to `+inf`.
+///
+/// Edge cases: `source_span <= 0` or `NaN` -> `0.0`; `+inf` ->
+/// `+inf`; empty ramp -> identity (`T = source_span`, rate `1.0`).
+/// The input keys are sanitized on the fly.
+pub fn timeline_duration_for_source_span(keys: &[SpeedKey], source_span: f64) -> f64 {
+    if source_span.is_nan() || source_span <= 0.0 {
+        return 0.0;
+    }
+    if source_span == f64::INFINITY {
+        return f64::INFINITY;
+    }
+    let sanitized = sanitize_speed_keys(keys);
+    let mut remaining = source_span;
+    let mut last_segment = RateSegment {
+        start: 0.0,
+        end: f64::INFINITY,
+        r_start: DEFAULT_RATE,
+        r_end: DEFAULT_RATE,
+    };
+    for segment in rate_segments(&sanitized, false) {
+        last_segment = segment;
+        let len = segment.end - segment.start;
+        // Trapezoid source span of the whole segment (`+inf` for the
+        // constant tail, which therefore always absorbs the rest).
+        let segment_span = (segment.r_start + segment.r_end) * 0.5 * len;
+        if remaining > segment_span {
+            remaining -= segment_span;
+            continue;
+        }
+        let offset = solve_offset_in_segment(&segment, remaining);
+        // Guard against rounding nudging the solution just outside
+        // the segment at a boundary.
+        let offset = offset.clamp(0.0, len);
+        return segment.start + offset;
+    }
+    // Unreachable: the final segment is an infinite constant tail
+    // whose span is `+inf > remaining`. Kept as a defensive fallback
+    // (extend the last rate) rather than a panic.
+    let rate = if last_segment.r_start > 0.0 {
+        last_segment.r_start
+    } else {
+        DEFAULT_RATE
+    };
+    last_segment.start + remaining / rate
+}
+
+/// Source-media time at clip-relative timeline offset `timeline_t`
+/// under a ramp, given the source time at the clip start
+/// (`clip_start_source`, typically the clip's in-point):
+/// `clip_start_source + ∫[0..timeline_t] rate(u) du`.
+///
+/// `timeline_t` is measured from the clip start (seconds along the
+/// clip's timeline occupancy), **not** absolute project time — the
+/// caller subtracts the clip's timeline start. Domain handling suits
+/// that clip-relative meaning: a negative, `-inf` or `NaN`
+/// `timeline_t` is treated as `0` (the clip start), unlike the raw
+/// signed [`integrate_rate`]; `+inf` maps to `+inf`. A negative or
+/// non-finite `clip_start_source` is treated as `0.0`. An empty ramp
+/// is the identity: `clip_start_source + timeline_t`.
+pub fn source_time_at_timeline_time(
+    keys: &[SpeedKey],
+    timeline_t: f64,
+    clip_start_source: f64,
+) -> f64 {
+    let start = if clip_start_source.is_finite() && clip_start_source > 0.0 {
+        clip_start_source
+    } else {
+        0.0
+    };
+    let t = if timeline_t.is_nan() || timeline_t < 0.0 {
+        0.0
+    } else {
+        timeline_t
+    };
+    start + integrate_rate(keys, 0.0, t)
 }
 
 /// Playback speed settings for one clip.
@@ -151,9 +652,11 @@ impl SpeedState {
 }
 
 /// Render the speed controls into an existing `ui`: a rate slider
-/// (`0.1..=4.0`, value shown), one button per entry of [`PRESETS`]
-/// (highlighted while its rate is active), Reverse and Pitch correct
-/// checkboxes, and a Reset button restoring the defaults.
+/// (`0.1..=4.0`, value shown), one button per entry of
+/// [`SPEED_PRESETS`] (its `label` shown, highlighted while its rate
+/// is active, applied after the preset row on click), Reverse and
+/// Pitch correct checkboxes, and a Reset button restoring the
+/// defaults.
 ///
 /// Mutates `state` in place (state only, no side effects); the rate is
 /// sanitized before and after the widgets run.
@@ -172,14 +675,27 @@ pub fn render_speed_panel(ui: &mut Ui, state: &mut SpeedState) {
     );
 
     ui.label("Presets");
-    ui.horizontal(|ui| {
-        for preset in PRESETS {
-            let selected = state.is_preset(preset);
-            if ui.selectable_label(selected, format!("{preset}×")).clicked() {
-                state.rate = preset;
+    // The active preset (for highlighting), resolved before the row
+    // so no borrow of `state` is held across it; the click is
+    // likewise deferred until after the row (the same pattern as
+    // `effects::render_effects_panel`).
+    let active_label: Option<&'static str> =
+        preset_for_rate(state.rate).map(|preset| preset.label);
+    let mut clicked: Option<&'static SpeedPreset> = None;
+    ui.horizontal_wrapped(|ui| {
+        for preset in SPEED_PRESETS {
+            if ui
+                .selectable_label(active_label == Some(preset.label), preset.label)
+                .clicked()
+                && clicked.is_none()
+            {
+                clicked = Some(preset);
             }
         }
     });
+    if let Some(preset) = clicked {
+        state.set_rate(preset.rate);
+    }
 
     ui.checkbox(&mut state.reverse, "Reverse");
     ui.checkbox(&mut state.pitch_correct, "Pitch correct");
@@ -359,6 +875,120 @@ mod tests {
         assert_eq!(state(f64::NAN, false, true).selected_preset(), Some(1.0));
     }
 
+    // --- labelled presets (T890) -----------------------------------------
+
+    #[test]
+    fn speed_presets_are_labelled_rates_within_bounds_ascending() {
+        let expected = [
+            ("0.25×", 0.25),
+            ("0.5×", 0.5),
+            ("0.75×", 0.75),
+            ("1×", 1.0),
+            ("1.5×", 1.5),
+            ("2×", 2.0),
+            ("3×", 3.0),
+            ("4×", 4.0),
+        ];
+        assert_eq!(SPEED_PRESETS.len(), expected.len());
+        assert_eq!(SPEED_PRESETS.len(), 8);
+        for (preset, &(label, rate)) in SPEED_PRESETS.iter().zip(&expected) {
+            assert_eq!(preset.label, label);
+            assert_eq!(preset.rate, rate);
+            // Labels carry the `×` multiplication sign (U+00D7) used
+            // by the slider formatter and the timeline speed badge.
+            assert!(preset.label.ends_with('\u{00d7}'), "label {}", preset.label);
+            assert!(
+                (MIN_RATE..=MAX_RATE).contains(&preset.rate),
+                "preset {} within clamp bounds",
+                preset.rate
+            );
+            assert_eq!(clamp_rate(preset.rate), preset.rate, "preset {preset:?}");
+        }
+        for pair in SPEED_PRESETS.windows(2) {
+            assert!(pair[0].rate < pair[1].rate, "presets ascending: {SPEED_PRESETS:?}");
+        }
+        assert!(SPEED_PRESETS.iter().any(|preset| preset.rate == DEFAULT_RATE));
+        // The legacy bare PRESETS list is preserved unchanged and is
+        // fully covered by the labelled catalogue.
+        assert_eq!(PRESETS, [0.25, 0.5, 1.0, 1.5, 2.0, 4.0]);
+        for rate in PRESETS {
+            assert!(
+                SPEED_PRESETS.iter().any(|preset| preset.rate == rate),
+                "legacy preset {rate} covered by SPEED_PRESETS"
+            );
+        }
+    }
+
+    #[test]
+    fn preset_for_rate_exact_match_after_clamping() {
+        for preset in SPEED_PRESETS {
+            assert_eq!(preset_for_rate(preset.rate), Some(preset), "{preset:?}");
+        }
+        // Within the 1e-9 epsilon (on the clamped value) still matches.
+        assert_eq!(preset_for_rate(1.0 + 5e-10).map(|preset| preset.label), Some("1×"));
+        assert_eq!(preset_for_rate(0.75 - 5e-10).map(|preset| preset.rate), Some(0.75));
+        // Between presets (including the 1.25 midpoint): no exact match.
+        assert_eq!(preset_for_rate(1.25), None);
+        assert_eq!(preset_for_rate(1.3), None);
+        // Clamp edge: 0.05 clamps to 0.1, which is not a preset.
+        assert_eq!(clamp_rate(0.05), MIN_RATE);
+        assert_eq!(preset_for_rate(0.05), None);
+        assert_eq!(preset_for_rate(0.0), None);
+        assert_eq!(preset_for_rate(-2.0), None);
+        assert_eq!(preset_for_rate(MIN_RATE), None);
+        // Over-max clamps to the 4x preset; non-finite falls back to 1x.
+        assert_eq!(preset_for_rate(99.0).map(|preset| preset.label), Some("4×"));
+        assert_eq!(preset_for_rate(MAX_RATE), preset_for_rate(99.0));
+        assert_eq!(preset_for_rate(f64::NAN).map(|preset| preset.label), Some("1×"));
+        assert_eq!(
+            preset_for_rate(f64::INFINITY).map(|preset| preset.label),
+            Some("1×")
+        );
+    }
+
+    #[test]
+    fn nearest_preset_picks_closest_after_clamping() {
+        let cases = [
+            (0.05, 0.25), // clamps to 0.1 -> nearest is the lowest preset
+            (0.1, 0.25),
+            (0.3, 0.25),
+            (0.4, 0.5),
+            (0.75, 0.75),
+            (1.3, 1.5),
+            (2.6, 3.0),
+            (3.9, 4.0),
+            (99.0, 4.0),  // clamps to 4.0
+            (-5.0, 0.25), // clamps to 0.1
+            (f64::NAN, 1.0),
+        ];
+        for (rate, expected) in cases {
+            assert_eq!(nearest_preset(rate).rate, expected, "rate {rate}");
+        }
+        // At an exact preset rate, nearest and exact lookup agree.
+        for preset in SPEED_PRESETS {
+            assert_eq!(nearest_preset(preset.rate), preset, "{preset:?}");
+            assert_eq!(preset_for_rate(preset.rate), Some(nearest_preset(preset.rate)));
+        }
+    }
+
+    #[test]
+    fn nearest_preset_tie_chooses_lower_rate() {
+        // Exact midpoints (binary-exact differences): the lower
+        // preset wins by definition (see `nearest_preset`).
+        let ties = [
+            (0.375, 0.25), // 0.25 / 0.5
+            (0.625, 0.5),  // 0.5 / 0.75
+            (1.25, 1.0),   // 1.0 / 1.5
+            (1.75, 1.5),   // 1.5 / 2.0
+            (2.5, 2.0),    // 2.0 / 3.0
+            (3.5, 3.0),    // 3.0 / 4.0
+        ];
+        for (rate, expected) in ties {
+            assert_eq!(nearest_preset(rate).rate, expected, "tie at {rate}");
+        }
+        assert_eq!(nearest_preset(1.25).label, "1×");
+    }
+
     // --- effective duration ----------------------------------------------
 
     #[test]
@@ -444,5 +1074,348 @@ mod tests {
                 approx(s.effective_duration(source), effective_duration(source, rate));
             }
         }
+    }
+
+    // --- speed ramp keys (T789) -------------------------------------------
+
+    /// Raw (possibly unsanitized) ramp key for tests.
+    fn sk(time_sec: f64, rate: f64) -> SpeedKey {
+        SpeedKey { time_sec, rate }
+    }
+
+    fn approx_tol(actual: f64, expected: f64, tol: f64) {
+        assert!(
+            (actual - expected).abs() < tol,
+            "expected {expected} +/- {tol}, got {actual}"
+        );
+    }
+
+    #[test]
+    fn speed_key_new_sanitizes_rate_and_rejects_bad_times() {
+        assert_eq!(SpeedKey::new(1.5, 99.0), Some(sk(1.5, MAX_RATE)));
+        assert_eq!(SpeedKey::new(1.5, 0.0), Some(sk(1.5, MIN_RATE)));
+        assert_eq!(SpeedKey::new(1.5, f64::NAN), Some(sk(1.5, DEFAULT_RATE)));
+        assert_eq!(SpeedKey::new(1.5, 2.0), Some(sk(1.5, 2.0)));
+        // -0.0 is a valid zero time, normalized to +0.0.
+        let neg_zero = SpeedKey::new(-0.0, 2.0).expect("-0.0 time is valid");
+        assert_eq!(neg_zero, sk(0.0, 2.0));
+        assert!(neg_zero.time_sec.is_sign_positive());
+        for bad in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(SpeedKey::new(bad, 1.0), None, "time {bad}");
+            assert_eq!(sk(bad, 1.0).sanitize(), None, "time {bad}");
+            assert!(!sk(bad, 1.0).is_valid(), "time {bad}");
+        }
+        // Validity concerns the time only: any rate is sanitizable.
+        assert!(sk(0.0, f64::NAN).is_valid());
+        assert_eq!(sk(0.0, f64::NAN).sanitize(), Some(sk(0.0, DEFAULT_RATE)));
+        assert_eq!(SpeedKey::default(), sk(0.0, DEFAULT_RATE));
+    }
+
+    #[test]
+    fn sanitize_speed_keys_sorts_clamps_drops_invalid_and_dedupes_keep_first() {
+        let raw = [
+            sk(2.0, 2.0),
+            sk(0.0, 1.0),
+            sk(1.0, 0.5),
+            sk(1.0, 3.0), // duplicate time: FIRST key (0.5) must win
+            sk(f64::NAN, 2.0),
+            sk(-1.0, 2.0),
+            sk(f64::INFINITY, 2.0),
+            sk(f64::NEG_INFINITY, 2.0),
+            sk(3.0, 99.0),     // rate clamped to MAX_RATE
+            sk(4.0, f64::NAN), // rate falls back to DEFAULT_RATE
+            sk(5.0, 0.0),      // rate clamped to MIN_RATE
+        ];
+        let got = sanitize_speed_keys(&raw);
+        assert_eq!(
+            got,
+            vec![
+                sk(0.0, 1.0),
+                sk(1.0, 0.5),
+                sk(2.0, 2.0),
+                sk(3.0, MAX_RATE),
+                sk(4.0, DEFAULT_RATE),
+                sk(5.0, MIN_RATE),
+            ]
+        );
+        // Pure: the raw input slice is untouched.
+        assert_eq!(raw[2], sk(1.0, 0.5));
+        assert_eq!(raw[3], sk(1.0, 3.0));
+
+        // Keep-first also holds when the first duplicate's rate needed
+        // sanitizing: NaN -> 1.0 wins over the later 2.0 at same time.
+        assert_eq!(
+            sanitize_speed_keys(&[sk(1.0, f64::NAN), sk(1.0, 2.0)]),
+            vec![sk(1.0, DEFAULT_RATE)]
+        );
+        // -0.0 and 0.0 are the same time; first (normalized +0.0) wins.
+        let got = sanitize_speed_keys(&[sk(-0.0, 2.0), sk(0.0, 3.0)]);
+        assert_eq!(got, vec![sk(0.0, 2.0)]);
+        assert!(got[0].time_sec.is_sign_positive());
+
+        // Close-but-not-equal times are distinct keys, both kept.
+        assert_eq!(
+            sanitize_speed_keys(&[sk(1.0, 1.0), sk(1.0 + 1e-12, 2.0)]).len(),
+            2
+        );
+        // Empty and all-invalid inputs sanitize to an empty ramp.
+        assert!(sanitize_speed_keys(&[]).is_empty());
+        assert!(sanitize_speed_keys(&[sk(-1.0, 1.0), sk(f64::NAN, 1.0)]).is_empty());
+    }
+
+    #[test]
+    fn rate_at_time_boundaries_and_linear_interpolation() {
+        // Empty ramp: identity rate everywhere, including extremes.
+        for t in [-100.0, -1.0, 0.0, 2.5, 100.0, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(rate_at_time(&[], t), DEFAULT_RATE, "t {t}");
+        }
+        assert_eq!(rate_at_time(&[], f64::NAN), DEFAULT_RATE);
+
+        let keys = [sk(1.0, 0.5), sk(3.0, 2.0), sk(5.0, 1.0)];
+        let cases = [
+            (-100.0, 0.5),      // before first: constant extrapolation
+            (-1.0, 0.5),
+            (0.0, 0.5),
+            (1.0, 0.5),         // exactly at first key
+            (2.0, 1.25),        // midpoint of 0.5 -> 2.0 (linear)
+            (2.5, 1.625),       // 0.5 + 1.5 * 0.75
+            (3.0, 2.0),         // exactly at middle key
+            (4.0, 1.5),         // midpoint of 2.0 -> 1.0
+            (5.0, 1.0),         // exactly at last key
+            (100.0, 1.0),       // after last: constant extrapolation
+            (f64::INFINITY, 1.0),
+            (f64::NEG_INFINITY, 0.5),
+        ];
+        for (t, expected) in cases {
+            approx(rate_at_time(&keys, t), expected);
+        }
+        // NaN time: documented fallback to normal speed.
+        assert_eq!(rate_at_time(&keys, f64::NAN), DEFAULT_RATE);
+
+        // Single key: constant everywhere (except the NaN fallback).
+        let single = [sk(2.0, 3.0)];
+        for t in [-5.0, 0.0, 2.0, 999.0] {
+            assert_eq!(rate_at_time(&single, t), 3.0, "t {t}");
+        }
+        assert_eq!(rate_at_time(&single, f64::NAN), DEFAULT_RATE);
+
+        // Unsanitized input is sanitized on the fly: 99 -> 4, 0 -> 0.1,
+        // invalid-time key dropped.
+        let raw = [sk(f64::NAN, 0.25), sk(0.0, 99.0), sk(2.0, 0.0)];
+        assert_eq!(rate_at_time(&raw, 0.0), MAX_RATE);
+        approx(rate_at_time(&raw, 1.0), 2.05); // midpoint of 4.0 and 0.1
+        assert_eq!(rate_at_time(&raw, 2.0), MIN_RATE);
+    }
+
+    #[test]
+    fn integrate_rate_constant_and_identity_ramps() {
+        // Empty ramp is the identity: integral = signed length.
+        approx(integrate_rate(&[], 0.0, 3.0), 3.0);
+        approx(integrate_rate(&[], 2.0, 5.0), 3.0);
+        approx(integrate_rate(&[], 5.0, 2.0), -3.0);
+        approx(integrate_rate(&[], -2.0, 2.0), 4.0);
+
+        // Constant 2x for 3s of timeline consumes 6s of source.
+        let constant = [sk(0.0, 2.0)];
+        approx(integrate_rate(&constant, 0.0, 3.0), 6.0);
+        approx(integrate_rate(&constant, 1.0, 4.0), 6.0);
+        approx(integrate_rate(&constant, 3.0, 0.0), -6.0); // signed
+        approx(integrate_rate(&constant, 2.0, 2.0), 0.0); // empty interval
+
+        // A lone key at t=5 still governs before it (constant
+        // extrapolation of the pre-first rate).
+        let late = [sk(5.0, 2.0)];
+        approx(integrate_rate(&late, 0.0, 3.0), 6.0);
+        approx(integrate_rate(&late, -2.0, 1.0), 6.0);
+
+        // Constant between equal-rate keys behaves as a constant ramp.
+        let flat = [sk(1.0, 0.5), sk(4.0, 0.5)];
+        approx(integrate_rate(&flat, 0.0, 6.0), 3.0);
+
+        // NaN bounds: no interval, zero elapsed.
+        assert_eq!(integrate_rate(&constant, f64::NAN, 3.0), 0.0);
+        assert_eq!(integrate_rate(&constant, 0.0, f64::NAN), 0.0);
+        assert_eq!(integrate_rate(&[], f64::NAN, f64::NAN), 0.0);
+    }
+
+    #[test]
+    fn integrate_rate_ramp_trapezoids_hand_values() {
+        // Ramp up 1.0 -> 3.0 over [0, 2], then constant 3.0.
+        let up = [sk(0.0, 1.0), sk(2.0, 3.0)];
+        approx(integrate_rate(&up, 0.0, 1.0), 1.5); // trapezoid (1+2)/2
+        approx(integrate_rate(&up, 1.0, 2.0), 2.5); // trapezoid (2+3)/2
+        approx(integrate_rate(&up, 0.0, 2.0), 4.0); // (1+3)/2 * 2
+        approx(integrate_rate(&up, 0.0, 3.0), 7.0); // 4 + 3*1 tail
+        approx(integrate_rate(&up, 2.0, 3.0), 3.0); // tail only
+        approx(integrate_rate(&up, -1.0, 0.0), 1.0); // pre-first rate 1
+        approx(integrate_rate(&up, 2.0, 0.0), -4.0); // signed reversal
+        approx(integrate_rate(&up, 0.5, 0.5), 0.0);
+
+        // Two interior pieces: [0,1] 1->3 contributes 2, [1,3] 3->1
+        // contributes 4, tail at 1.0 thereafter.
+        let peak = [sk(0.0, 1.0), sk(1.0, 3.0), sk(3.0, 1.0)];
+        approx(integrate_rate(&peak, 0.0, 3.0), 6.0);
+        approx(integrate_rate(&peak, 0.0, 4.0), 7.0);
+        approx(integrate_rate(&peak, 1.0, 3.0), 4.0);
+        approx(integrate_rate(&peak, 0.0, 0.5), 0.75); // (1+2)/2 * 0.5
+        approx(integrate_rate(&peak, 3.0, 0.0), -6.0);
+
+        // Constant lead-in before the first key, then a ramp:
+        // [0,2] at 2.0 = 4, [2,4] 2->4 trapezoid = 6, tail 4.0.
+        let lead = [sk(2.0, 2.0), sk(4.0, 4.0)];
+        approx(integrate_rate(&lead, 0.0, 2.0), 4.0);
+        approx(integrate_rate(&lead, 0.0, 4.0), 10.0);
+        approx(integrate_rate(&lead, 0.0, 6.0), 18.0);
+        approx(integrate_rate(&lead, 4.0, 0.0), -10.0);
+
+        // Additivity across a split point inside a ramp segment.
+        let whole = integrate_rate(&up, 0.0, 2.0);
+        approx(integrate_rate(&up, 0.0, 0.7) + integrate_rate(&up, 0.7, 2.0), whole);
+    }
+
+    #[test]
+    fn source_time_at_timeline_time_matches_integral_plus_start() {
+        // Empty ramp: identity offset from the clip start source time.
+        approx(source_time_at_timeline_time(&[], 2.5, 5.0), 7.5);
+        // Constant 2x: 3s of timeline advances source by 6s.
+        let constant = [sk(0.0, 2.0)];
+        approx(source_time_at_timeline_time(&constant, 3.0, 10.0), 16.0);
+        // Ramp 1 -> 3 over [0,2], then 3x: integrals 1.5, 4, 7.
+        let up = [sk(0.0, 1.0), sk(2.0, 3.0)];
+        approx(source_time_at_timeline_time(&up, 1.0, 10.0), 11.5);
+        approx(source_time_at_timeline_time(&up, 2.0, 10.0), 14.0);
+        approx(source_time_at_timeline_time(&up, 3.0, 10.0), 17.0);
+        for t in [0.0, 0.25, 1.3, 2.0, 5.5] {
+            approx(
+                source_time_at_timeline_time(&up, t, 10.0) - 10.0,
+                integrate_rate(&up, 0.0, t),
+            );
+        }
+        // Clip-relative domain: negative / NaN timeline offsets clamp
+        // to the clip start (unlike raw signed integrate_rate).
+        assert_eq!(source_time_at_timeline_time(&up, -3.0, 10.0), 10.0);
+        assert_eq!(source_time_at_timeline_time(&up, f64::NAN, 10.0), 10.0);
+        assert_eq!(
+            source_time_at_timeline_time(&up, f64::NEG_INFINITY, 10.0),
+            10.0
+        );
+        // Bad clip-start source times fall back to 0.
+        approx(source_time_at_timeline_time(&[], 2.0, f64::NAN), 2.0);
+        approx(source_time_at_timeline_time(&[], 2.0, f64::INFINITY), 2.0);
+        approx(source_time_at_timeline_time(&[], 2.0, -5.0), 2.0);
+        // Unsanitized keys are sanitized on the fly (99 clamps to 4).
+        approx(source_time_at_timeline_time(&[sk(0.0, 99.0)], 1.0, 0.0), 4.0);
+    }
+
+    #[test]
+    fn timeline_duration_for_source_span_hand_values() {
+        // Empty ramp: identity.
+        assert_eq!(timeline_duration_for_source_span(&[], 0.0), 0.0);
+        approx_tol(timeline_duration_for_source_span(&[], 2.5), 2.5, 1e-9);
+        // Constant 2x: 6 source seconds take 3 timeline seconds.
+        let constant = [sk(0.0, 2.0)];
+        approx_tol(timeline_duration_for_source_span(&constant, 6.0), 3.0, 1e-9);
+        approx_tol(timeline_duration_for_source_span(&constant, 1.0), 0.5, 1e-9);
+
+        // Ramp up 1 -> 3 over [0,2] (total 4), then tail at 3.
+        let up = [sk(0.0, 1.0), sk(2.0, 3.0)];
+        approx_tol(timeline_duration_for_source_span(&up, 1.5), 1.0, 1e-9);
+        approx_tol(timeline_duration_for_source_span(&up, 4.0), 2.0, 1e-9);
+        approx_tol(timeline_duration_for_source_span(&up, 5.5), 2.5, 1e-9);
+        approx_tol(timeline_duration_for_source_span(&up, 7.0), 3.0, 1e-9);
+
+        // Ramp down 3 -> 1 over [0,2] (total 4), then tail at 1.
+        let down = [sk(0.0, 3.0), sk(2.0, 1.0)];
+        approx_tol(timeline_duration_for_source_span(&down, 2.5), 1.0, 1e-9);
+        approx_tol(timeline_duration_for_source_span(&down, 4.0), 2.0, 1e-9);
+        approx_tol(timeline_duration_for_source_span(&down, 6.0), 4.0, 1e-9);
+
+        // Flat segment (equal endpoint rates): linear solve path.
+        let flat = [sk(0.0, 2.0), sk(2.0, 2.0)];
+        approx_tol(timeline_duration_for_source_span(&flat, 3.0), 1.5, 1e-9);
+        approx_tol(timeline_duration_for_source_span(&flat, 6.0), 3.0, 1e-9);
+
+        // Constant lead-in at the first key's rate before its time:
+        // [0,2] at 4 = 8, [2,4] 4->1 adds 5 (total 13), tail at 1.
+        let lead = [sk(2.0, 4.0), sk(4.0, 1.0)];
+        approx_tol(timeline_duration_for_source_span(&lead, 4.0), 1.0, 1e-9);
+        approx_tol(timeline_duration_for_source_span(&lead, 8.0), 2.0, 1e-9);
+        approx_tol(timeline_duration_for_source_span(&lead, 13.0), 4.0, 1e-9);
+        approx_tol(timeline_duration_for_source_span(&lead, 14.0), 5.0, 1e-9);
+
+        // Steep ramp down to the minimum rate: segment total
+        // (4 + 0.1)/2 * 1 = 2.05 source seconds lands exactly at t=1.
+        let steep = [sk(0.0, 4.0), sk(1.0, 0.1)];
+        approx_tol(timeline_duration_for_source_span(&steep, 2.05), 1.0, 1e-6);
+
+        // Multi-segment: [0,1] 1->3 = 2, [1,3] 3->0.5 = 3.5
+        // (cumulative 5.5 at t=3), tail at 0.5.
+        let multi = [sk(0.0, 1.0), sk(1.0, 3.0), sk(3.0, 0.5)];
+        approx_tol(timeline_duration_for_source_span(&multi, 2.0), 1.0, 1e-9);
+        approx_tol(timeline_duration_for_source_span(&multi, 4.375), 2.0, 1e-9);
+        approx_tol(timeline_duration_for_source_span(&multi, 5.5), 3.0, 1e-9);
+        approx_tol(timeline_duration_for_source_span(&multi, 8.0), 8.0, 1e-9);
+    }
+
+    /// Both directions of the integrate <-> inverse round trip must
+    /// hold to 1e-6 for every finite span.
+    fn assert_inverse_roundtrip(keys: &[SpeedKey], source_spans: &[f64]) {
+        for &span in source_spans {
+            let t = timeline_duration_for_source_span(keys, span);
+            let back = integrate_rate(keys, 0.0, t);
+            approx_tol(back, span, 1e-6);
+            approx_tol(timeline_duration_for_source_span(keys, back), t, 1e-6);
+        }
+    }
+
+    #[test]
+    fn timeline_duration_inverse_roundtrips_within_1e_6() {
+        assert_inverse_roundtrip(&[], &[0.0, 1.5, 42.0]);
+        assert_inverse_roundtrip(&[sk(0.0, 2.0)], &[0.0, 0.25, 3.0, 6.0, 100.0]);
+        // Ramp up crosses its segment and tail.
+        assert_inverse_roundtrip(
+            &[sk(0.0, 1.0), sk(2.0, 3.0)],
+            &[0.001, 0.5, 1.5, 4.0, 5.5, 10.0, 100.0],
+        );
+        // Ramp down (negative slope, quadratic solver's other branch).
+        assert_inverse_roundtrip(
+            &[sk(0.0, 3.0), sk(2.0, 1.0)],
+            &[0.001, 1.0, 2.5, 4.0, 9.0],
+        );
+        // Steep multi-segment up/down/up/down, plus tail spans.
+        assert_inverse_roundtrip(
+            &[sk(0.0, 4.0), sk(1.0, 0.1), sk(4.0, 4.0), sk(6.0, 0.25)],
+            &[0.1, 1.0, 2.05, 3.0, 10.0, 20.0],
+        );
+        // Constant lead-in before the first key.
+        assert_inverse_roundtrip(&[sk(2.0, 4.0), sk(4.0, 1.0)], &[1.0, 4.0, 8.0, 13.0, 30.0]);
+        // Near-flat segment (tiny slope) and very close keys.
+        assert_inverse_roundtrip(&[sk(0.0, 1.0), sk(10.0, 1.001)], &[0.01, 5.0, 10.005, 40.0]);
+        assert_inverse_roundtrip(&[sk(0.0, 0.5), sk(0.01, 3.5)], &[0.01, 0.02, 1.0]);
+        // Gentle ramp starting at the minimum rate.
+        assert_inverse_roundtrip(&[sk(0.0, MIN_RATE), sk(8.0, MAX_RATE)], &[0.04, 2.0, 16.4, 50.0]);
+        // Circular check in the other direction: starting from
+        // timeline times, integrate then invert.
+        let keys = [sk(0.5, 0.75), sk(2.5, 3.25), sk(5.0, 0.5)];
+        for t in [0.0, 0.25, 0.5, 1.7, 2.5, 4.9, 5.0, 12.0] {
+            let span = integrate_rate(&keys, 0.0, t);
+            approx_tol(timeline_duration_for_source_span(&keys, span), t, 1e-6);
+        }
+    }
+
+    #[test]
+    fn timeline_duration_for_source_span_bad_spans() {
+        let keys = [sk(0.0, 2.0)];
+        assert_eq!(timeline_duration_for_source_span(&keys, 0.0), 0.0);
+        assert_eq!(timeline_duration_for_source_span(&keys, -5.0), 0.0);
+        assert_eq!(timeline_duration_for_source_span(&keys, f64::NAN), 0.0);
+        assert_eq!(
+            timeline_duration_for_source_span(&keys, f64::INFINITY),
+            f64::INFINITY
+        );
+        assert_eq!(
+            timeline_duration_for_source_span(&[], f64::INFINITY),
+            f64::INFINITY
+        );
     }
 }

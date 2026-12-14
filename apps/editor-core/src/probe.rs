@@ -138,14 +138,42 @@ pub fn parse_dims(line: &str) -> Option<(u64, u64)> {
     None
 }
 
+/// Container duration (seconds) from the `Duration:` line of ffprobe /
+/// `ffmpeg -i` stderr. STRICT token grammar (T844), mirroring the
+/// native `media_pool::parse_duration_secs` (lines 475-490) exactly:
+///
+/// - find the first `Duration:`, skip leading whitespace, then take
+///   the token up to the first `,` or whitespace (or end of input);
+/// - the token must be exactly three `:`-separated components
+///   `HH:MM:SS.cc`, each parsed *in full*: hours and minutes as `u64`,
+///   seconds as `f64`, with seconds additionally required finite and
+///   `>= 0.0`; hours/minutes are summed arithmetically with no range
+///   check (minutes or seconds `>= 60` are accepted, as in media_pool).
+///
+/// Anything else is `None`: `MM:SS.cc` and plain-seconds tokens (too
+/// few components), a fourth colon component (`HH:MM:SS.cc:extra`,
+/// timecode-shaped), garbage suffixes on any component
+/// (`00:99x:..`, `..:23.45abc`), empty components, `N/A`, negative or
+/// non-finite seconds, and a missing `Duration:` line. The pre-T844
+/// loose parser (leading-number parses per component) silently
+/// accepted the extra-component and garbage-suffix shapes; those were
+/// the only behaviour changes -- every shape it rejected (missing
+/// components, `N/A`, negatives) is still rejected.
 pub fn parse_duration_secs(stderr: &str) -> Option<f64> {
     let pos = stderr.find("Duration:")?;
-    let rest = &stderr[pos + "Duration:".len()..];
-    let mut parts = rest.trim_start().split(':');
-    let h = parse_leading_u64(parts.next()?)?;
-    let m = parse_leading_u64(parts.next()?)?;
-    let s = parse_leading_f64(parts.next()?)?;
-    Some(h as f64 * 3600.0 + m as f64 * 60.0 + s)
+    let rest = stderr[pos + "Duration:".len()..].trim_start();
+    let token = rest
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .next()
+        .filter(|token| !token.is_empty())?;
+    let mut parts = token.split(':');
+    let hours: u64 = parts.next()?.parse().ok()?;
+    let minutes: u64 = parts.next()?.parse().ok()?;
+    let seconds: f64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || !seconds.is_finite() || seconds < 0.0 {
+        return None;
+    }
+    Some(hours as f64 * 3600.0 + minutes as f64 * 60.0 + seconds)
 }
 
 fn parse_timecode_line(line: &str) -> Option<String> {
@@ -471,5 +499,87 @@ mod tests {
             assert!(!probe.has_audio);
             assert!(probe.audio_streams.is_empty());
         }
+    }
+
+    // --- parse_duration_secs strict grammar (T844) -----------------------
+    // No pre-existing test pinned the loose parser: every duration in
+    // the SAMPLE fixtures above is a well-formed `HH:MM:SS.cc` token
+    // the strict grammar accepts unchanged. The cases below are new.
+
+    #[test]
+    fn parse_duration_secs_accepts_strict_hh_mm_ss_token() {
+        assert_eq!(
+            parse_duration_secs("Duration: 00:01:23.50, start: 0.000000, bitrate: 1 kb/s"),
+            Some(83.5)
+        );
+        // No space after the colon, and token at end of input.
+        assert_eq!(parse_duration_secs("Duration:00:00:10.00"), Some(10.0));
+        assert_eq!(parse_duration_secs("Duration: 01:00:00"), Some(3600.0));
+        // Whitespace (not just a comma) terminates the token.
+        assert_eq!(
+            parse_duration_secs("Duration: 00:00:05.50 start: 1.4"),
+            Some(5.5)
+        );
+        // The Duration line need not be first in the stderr.
+        assert_eq!(
+            parse_duration_secs("Input #0, mp3\n  Duration: 00:03:00.00, start: 0"),
+            Some(180.0)
+        );
+    }
+
+    #[test]
+    fn parse_duration_secs_rejects_shapes_the_loose_parser_accepted() {
+        // Changed in T844: the loose leading-number parser accepted
+        // each of these; the strict full-component parse rejects them.
+        for stderr in [
+            // Extra fourth colon component (loose ignored it).
+            "Duration: 00:01:23.50:extra, start: 0",
+            // Garbage suffix on minutes (loose read leading `99`).
+            "Duration: 00:99x:23.50, start: 0",
+            // Garbage suffix on hours (loose read leading `00`).
+            "Duration: 00x:01:23.50, start: 0",
+            // Garbage suffix on seconds (loose read leading `23.50`).
+            "Duration: 00:01:23.50abc, start: 0",
+            // Whitespace inside the token ends it at `00:` with an
+            // empty minutes component (loose trimmed per component).
+            "Duration: 00: 01:23.50, start: 0",
+        ] {
+            assert_eq!(parse_duration_secs(stderr), None, "{stderr}");
+        }
+    }
+
+    #[test]
+    fn parse_duration_secs_rejects_invalid_and_mirrors_no_range_check() {
+        // Unchanged rejects: the loose parser refused these too.
+        for stderr in [
+            "",
+            "no duration line here",
+            "Duration: N/A, start: 0",
+            // `MM:SS.cc` (two components) is not accepted: the strict
+            // grammar is exactly HH:MM:SS.cc.
+            "Duration: 01:23.50, start: 0",
+            // Plain-seconds tokens are not accepted either.
+            "Duration: 83.50, start: 0",
+            "Duration: 00:01, start: 0",
+            "Duration: 00::23.50, start: 0",
+            "Duration: -01:00:00.00, start: 0",
+            "Duration: 00:01:-5.00, start: 0",
+            "Duration: 00:01:inf, start: 0",
+            "Duration: 00:01:NaN, start: 0",
+            "Duration: ",
+            "Duration:",
+        ] {
+            assert_eq!(parse_duration_secs(stderr), None, "{stderr}");
+        }
+        // Mirrored from media_pool: no minutes/seconds < 60 range
+        // check, values are summed arithmetically.
+        assert_eq!(
+            parse_duration_secs("Duration: 00:99:00.00, start: 0"),
+            Some(5940.0)
+        );
+        assert_eq!(
+            parse_duration_secs("Duration: 00:00:75.50, start: 0"),
+            Some(75.5)
+        );
     }
 }

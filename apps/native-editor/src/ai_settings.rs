@@ -16,6 +16,18 @@
 //! base URL `"https://api.openai.com/v1"`, `remember: false` (opt-in
 //! on the web, off by default).
 //!
+//! [`AI_PROVIDER_PRESETS`] mirrors the web `AI_PROVIDER_CHOICES` in
+//! that same `ai-models.ts`; [`apply_preset`] overwrites only
+//! `provider`/`base_url`/`model` from a preset and never touches
+//! `api_key_set` (or `remember`). [`validate_base_url`] is the pure
+//! base-URL check/normalizer behind it.
+//!
+//! [`validate_settings`] aggregates the connection-blocking checks
+//! (errors only); [`settings_warnings`] reports non-blocking ones
+//! side by side, and [`is_ready_to_connect`] is true exactly when
+//! there are no errors. `remember` is a no-op for both: it is only
+//! recorded, never validated.
+//!
 //! `remember` is only recorded here. This module writes nothing to
 //! disk and has no keychain access: when real persistence is wired up,
 //! the key hand-off to the OS keychain must happen at submit time in
@@ -140,6 +152,39 @@ impl AiSettings {
             NO_API_KEY_MESSAGE.to_string()
         }
     }
+
+    /// Normalize `base_url` in place via [`validate_base_url`]:
+    /// trim, require http/https + host, strip trailing `/`. On
+    /// error the settings are left untouched. Never touches
+    /// `api_key_set`/`remember`. (There was no pre-existing sanitize
+    /// path in this module; this is it, for submit/blur-time use —
+    /// the panel's live text fields are not rewritten per frame.)
+    pub fn sanitize_base_url(&mut self) -> Result<String, String> {
+        let normalized = validate_base_url(&self.base_url)?;
+        self.base_url = normalized.clone();
+        Ok(normalized)
+    }
+
+    /// Method form of the free `apply_preset` function.
+    pub fn apply_preset(&mut self, preset: &AiProviderPreset) -> bool {
+        apply_preset(self, preset)
+    }
+
+    /// Method form of the free [`validate_settings`] function:
+    /// connection-blocking errors only.
+    pub fn validate_settings(&self) -> Vec<String> {
+        validate_settings(self)
+    }
+
+    /// Method form of the free [`settings_warnings`] function.
+    pub fn settings_warnings(&self) -> Vec<String> {
+        settings_warnings(self)
+    }
+
+    /// Method form of the free [`is_ready_to_connect`] function.
+    pub fn is_ready_to_connect(&self) -> bool {
+        is_ready_to_connect(self)
+    }
 }
 
 /// Masked API-key display helper: [`MASKED_API_KEY_DISPLAY`] when
@@ -157,6 +202,353 @@ pub fn masked_api_key_display(api_key_set: bool) -> &'static str {
 /// Free-function form of [`AiSettings::test_connection`].
 pub fn test_connection(settings: &AiSettings) -> String {
     settings.test_connection()
+}
+
+// ---------------------------------------------------------------------------
+// Provider presets & base-URL validation
+// ---------------------------------------------------------------------------
+
+/// `validate_base_url` error (empty after trimming) — static text,
+/// never derived from the input.
+pub const BASE_URL_EMPTY_ERROR: &str = "Base URL is empty";
+/// `validate_base_url` error (whitespace/control character present).
+pub const BASE_URL_INVALID_CHARS_ERROR: &str =
+    "Base URL must not contain whitespace or control characters";
+/// `validate_base_url` error (scheme missing or not http/https).
+pub const BASE_URL_INVALID_SCHEME_ERROR: &str = "Base URL must start with http:// or https://";
+/// `validate_base_url` error (no host in the URL).
+pub const BASE_URL_MISSING_HOST_ERROR: &str = "Base URL must include a host";
+
+/// One ready-made provider configuration, mirroring a web
+/// `AIProviderChoice` (`AI_PROVIDER_CHOICES` in
+/// `apps/web/src/services/ai-models.ts:81-147`).
+///
+/// `id` is the web *choice* id (`"ollama"`, `"anthropic"`,
+/// `"openai"`, `"google"`, `"openrouter"`, `"custom"`), which is not
+/// always [`AiSettings::provider`]: the web maps every choice onto
+/// an `AIProviderKind` (`"openai" | "anthropic" | "compatible"`,
+/// `ai-models.ts:8`), and [`apply_preset`] performs that mapping.
+/// `default_model` may be `""` where the web choice has no model yet
+/// (the user types/picks one). `requires_api_key` mirrors the web
+/// `keyRequired`; it is advisory UI metadata only — applying a
+/// preset never sets or clears [`AiSettings::api_key_set`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AiProviderPreset {
+    /// Web choice id, e.g. `"openai"` or `"ollama"`.
+    pub id: &'static str,
+    /// Display name, e.g. `"OpenAI"` / `"Local model (Ollama)"`.
+    pub display_name: &'static str,
+    /// Default endpoint base URL (no trailing `/`).
+    pub default_base_url: &'static str,
+    /// Default model id; `""` when the web choice ships none.
+    pub default_model: &'static str,
+    /// Whether this provider needs an API key before it can answer.
+    pub requires_api_key: bool,
+}
+
+/// Provider presets, in the web `AI_PROVIDER_CHOICES` order
+/// (`apps/web/src/services/ai-models.ts:81-147`). Every entry is
+/// sourced from that list (base URLs via `AI_PROVIDER_DEFAULTS`
+/// at `ai-models.ts:32-36` / `OLLAMA_BASE_URL` at `:38`); nothing
+/// is invented beyond them.
+pub const AI_PROVIDER_PRESETS: &[AiProviderPreset] = &[
+    // ai-models.ts:82-91 — `provider: "compatible"`, no key, no model yet.
+    AiProviderPreset {
+        id: "ollama",
+        display_name: "Local model (Ollama)",
+        default_base_url: "http://localhost:11434/v1",
+        default_model: "",
+        requires_api_key: false,
+    },
+    // ai-models.ts:92-102 — defaults at :34 (`claude-sonnet-5-5` at :29).
+    AiProviderPreset {
+        id: "anthropic",
+        display_name: "Anthropic",
+        default_base_url: "https://api.anthropic.com/v1",
+        default_model: "claude-sonnet-5-5",
+        requires_api_key: true,
+    },
+    // ai-models.ts:103-113 — defaults at :33; matches DEFAULT_* above.
+    AiProviderPreset {
+        id: "openai",
+        display_name: "OpenAI",
+        default_base_url: "https://api.openai.com/v1",
+        default_model: "gpt-4o",
+        requires_api_key: true,
+    },
+    // ai-models.ts:114-124 — `provider: "compatible"`, no model yet.
+    AiProviderPreset {
+        id: "google",
+        display_name: "Google",
+        default_base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
+        default_model: "",
+        requires_api_key: true,
+    },
+    // ai-models.ts:125-135 — `provider: "compatible"`, no model yet.
+    AiProviderPreset {
+        id: "openrouter",
+        display_name: "OpenRouter",
+        default_base_url: "https://openrouter.ai/api/v1",
+        default_model: "",
+        requires_api_key: true,
+    },
+    // ai-models.ts:136-146 — the `compatible` defaults at :35.
+    AiProviderPreset {
+        id: "custom",
+        display_name: "Custom endpoint",
+        default_base_url: "http://localhost:1234/v1",
+        default_model: "local-model",
+        requires_api_key: false,
+    },
+];
+
+/// Look a preset up by id, trimming surrounding whitespace and
+/// ASCII-lowercasing first (`" OpenAI "` finds `"openai"`); empty
+/// or unknown ids yield `None`.
+///
+/// One alias beyond the web choice ids: `"compatible"` finds the
+/// `"custom"` preset — the web `custom` choice *is* the
+/// `compatible` provider kind with `AI_PROVIDER_DEFAULTS.compatible`
+/// (`ai-models.ts:35,136-146`), and `"compatible"` is the word
+/// [`AiSettings::provider`] itself carries for such endpoints.
+pub fn preset_by_id(id: &str) -> Option<&'static AiProviderPreset> {
+    let needle = id.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return None;
+    }
+    let canonical = if needle == "compatible" {
+        "custom"
+    } else {
+        needle.as_str()
+    };
+    AI_PROVIDER_PRESETS
+        .iter()
+        .find(|preset| preset.id == canonical)
+}
+
+/// Map a preset choice id to the `AIProviderKind` vocabulary of
+/// [`AiSettings::provider`] (`"openai" | "anthropic" | "compatible"`,
+/// `ai-models.ts:8`): the `ollama`/`google`/`openrouter`/`custom`
+/// choices are all `provider: "compatible"` on the web
+/// (`ai-models.ts:86,118,129,140`), and the web store/chat reject
+/// any other provider string. Unknown (hand-made) ids pass through
+/// verbatim, so e.g. `"compatible"` itself stays `"compatible"`.
+fn provider_kind_for_preset_id(id: &str) -> &str {
+    match id {
+        "ollama" | "google" | "openrouter" | "custom" => "compatible",
+        other => other,
+    }
+}
+
+/// Validate and normalize a base URL. Pure: no I/O, and error
+/// strings are the fixed `BASE_URL_*_ERROR` constants, never
+/// derived from the input (so an error can never echo a URL or key
+/// back into logs/UI).
+///
+/// Rules: trim surrounding whitespace; reject interior
+/// whitespace/control characters; require an `http://` or
+/// `https://` scheme (case-insensitive, normalized to lowercase)
+/// and a non-empty host (IPv6 literals and `user@host` tolerated);
+/// strip all trailing `/` from the result.
+pub fn validate_base_url(url: &str) -> Result<String, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err(BASE_URL_EMPTY_ERROR.to_string());
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(BASE_URL_INVALID_CHARS_ERROR.to_string());
+    }
+    let (scheme_raw, rest) = match trimmed.split_once("://") {
+        Some(parts) => parts,
+        None => return Err(BASE_URL_INVALID_SCHEME_ERROR.to_string()),
+    };
+    let scheme = scheme_raw.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err(BASE_URL_INVALID_SCHEME_ERROR.to_string());
+    }
+    if rest.is_empty() {
+        return Err(BASE_URL_MISSING_HOST_ERROR.to_string());
+    }
+    let host_port = rest
+        .split(|c: char| c == '/' || c == '?' || c == '#')
+        .next()
+        .unwrap_or("");
+    let host_port = host_port.rsplit('@').next().unwrap_or(host_port);
+    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+        // IPv6 literal: require a non-empty `[...]` part.
+        match bracketed.find(']') {
+            Some(end) if end > 0 => &host_port[..end + 2],
+            _ => return Err(BASE_URL_MISSING_HOST_ERROR.to_string()),
+        }
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() {
+        return Err(BASE_URL_MISSING_HOST_ERROR.to_string());
+    }
+    let mut normalized = format!("{scheme}://{rest}");
+    while normalized.len() > scheme.len() + 3 && normalized.ends_with('/') {
+        normalized.pop();
+    }
+    Ok(normalized)
+}
+
+/// Apply `preset` to `settings`: overwrite `provider` (mapped via
+/// `provider_kind_for_preset_id`), `base_url` (run through
+/// [`validate_base_url`]) and `model` (verbatim — including `""`
+/// for presets whose web choice ships no model yet, meaning "type
+/// or pick one").
+///
+/// **Never touches `api_key_set` or `remember`**, whatever
+/// `preset.requires_api_key` says: that flag records whether a key
+/// exists, and switching presets neither invents nor forgets a key
+/// (forgetting is [`AiSettingsPanelState::clear_api_key`]'s job).
+///
+/// If the preset's URL fails validation the settings are left
+/// completely untouched. Returns whether `settings` changed.
+pub fn apply_preset(settings: &mut AiSettings, preset: &AiProviderPreset) -> bool {
+    let base_url = match validate_base_url(preset.default_base_url) {
+        Ok(url) => url,
+        Err(_) => return false,
+    };
+    let before = settings.clone();
+    settings.provider = provider_kind_for_preset_id(preset.id).to_string();
+    settings.base_url = base_url;
+    settings.model = preset.default_model.to_string();
+    *settings != before
+}
+
+/// [`apply_preset`] by id (see [`preset_by_id`]): unknown ids leave
+/// `settings` untouched and return `false`.
+pub fn apply_preset_by_id(settings: &mut AiSettings, id: &str) -> bool {
+    match preset_by_id(id) {
+        Some(preset) => apply_preset(settings, preset),
+        None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Aggregate validation (errors vs warnings)
+// ---------------------------------------------------------------------------
+
+/// `validate_settings` error (provider blank after trimming) — stable
+/// text; the message for a blank provider is exactly this string.
+pub const PROVIDER_REQUIRED_ERROR: &str = "Provider is required";
+
+/// `settings_warnings` warning (model blank after trimming) — stable
+/// text. A blank model is a warning, never an error (see
+/// [`settings_warnings`]).
+pub const MODEL_REQUIRED_WARNING: &str = "Model is not set";
+
+/// `settings_warnings` warning (no API key set while the resolved
+/// preset requires one) — stable text.
+pub const API_KEY_REQUIRED_WARNING: &str =
+    "API key is not set, but this provider requires one";
+
+/// Resolve the preset that describes `settings` for warning purposes.
+///
+/// Normally this is [`preset_by_id`] on the raw `provider` string
+/// (trimmed/case-folded, with `"compatible"` aliasing `"custom"`).
+/// One ambiguity needs the base URL: every `compatible`-kind choice
+/// (`ollama`/`google`/`openrouter`/`custom`) collapses to
+/// `provider: "compatible"` after [`apply_preset`], so for a literal
+/// `"compatible"` provider the preset is recovered by matching the
+/// normalized `base_url` against the presets' default URLs. If no
+/// preset URL matches (unknown endpoint, or an invalid URL), it
+/// falls back to the `custom` preset [`preset_by_id`] yields for
+/// `"compatible"`. A directly-typed choice id (`"ollama"`,
+/// `"google"`, …) always resolves to that choice, URL or not.
+fn preset_for_settings(settings: &AiSettings) -> Option<&'static AiProviderPreset> {
+    if settings.provider.trim().eq_ignore_ascii_case("compatible") {
+        if let Ok(url) = validate_base_url(&settings.base_url) {
+            for preset in AI_PROVIDER_PRESETS {
+                if validate_base_url(preset.default_base_url).ok().as_deref()
+                    == Some(url.as_str())
+                {
+                    return Some(preset);
+                }
+            }
+        }
+    }
+    preset_by_id(&settings.provider)
+}
+
+/// Aggregate validation: the connection-blocking **errors** for
+/// `settings`, as stable message strings, in a fixed order —
+/// provider first, then base URL. An empty result means the
+/// settings are structurally connectable; non-blocking issues are
+/// reported separately by [`settings_warnings`] and never appear
+/// here.
+///
+/// Exactly two checks are errors:
+///
+/// - blank `provider` (after trimming) → [`PROVIDER_REQUIRED_ERROR`];
+/// - invalid `base_url` → the [`validate_base_url`] error verbatim
+///   (one of the fixed `BASE_URL_*_ERROR` strings, never derived
+///   from the input, so an error can never echo a URL or key).
+///
+/// Everything else is deliberately *not* an error: a blank `model`
+/// and a missing-but-required API key are warnings (see
+/// [`settings_warnings`]); an unknown (hand-made) provider string is
+/// allowed — only blankness is rejected; and `remember`/`api_key_set`
+/// never affect the result. Pure: no I/O, no mutation.
+pub fn validate_settings(settings: &AiSettings) -> Vec<String> {
+    let mut errors = Vec::new();
+    if settings.provider.trim().is_empty() {
+        errors.push(PROVIDER_REQUIRED_ERROR.to_string());
+    }
+    if let Err(message) = validate_base_url(&settings.base_url) {
+        errors.push(message);
+    }
+    errors
+}
+
+/// Non-blocking warnings for `settings`, as stable message strings,
+/// in a fixed order — model first, then API key. Warnings are
+/// computed independently of [`validate_settings`]: errors never
+/// suppress them (a bad base URL still yields its model/API-key
+/// warnings), and warnings never block readiness (see
+/// [`is_ready_to_connect`]).
+///
+/// Two checks:
+///
+/// - blank `model` (after trimming) → [`MODEL_REQUIRED_WARNING`],
+///   for *every* provider. In particular the presets whose web
+///   choice ships no model yet (`default_model == ""`: `ollama`,
+///   `google`, `openrouter`) are not exempt: applying one leaves
+///   `model` blank for the user to type/pick, and that is exactly
+///   the state this warning names. It is a warning, not an error,
+///   because the settings are still structurally connectable.
+/// - `api_key_set == false` while the resolved preset (see
+///   `preset_for_settings`) has `requires_api_key == true` →
+///   [`API_KEY_REQUIRED_WARNING`]. Keyless presets (`ollama`,
+///   `custom`) and unknown providers never warn here — for an
+///   unknown provider nothing in the preset table says whether a
+///   key is needed.
+///
+/// `remember` is a no-op: it is only recorded (the module persists
+/// nothing), so neither value of the flag ever warns or errors.
+pub fn settings_warnings(settings: &AiSettings) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if settings.model.trim().is_empty() {
+        warnings.push(MODEL_REQUIRED_WARNING.to_string());
+    }
+    if !settings.api_key_set {
+        if let Some(preset) = preset_for_settings(settings) {
+            if preset.requires_api_key {
+                warnings.push(API_KEY_REQUIRED_WARNING.to_string());
+            }
+        }
+    }
+    warnings
+}
+
+/// Whether `settings` is ready to attempt a connection: exactly
+/// when [`validate_settings`] reports no errors. Warnings from
+/// [`settings_warnings`] (blank model, or a missing API key the
+/// resolved preset requires) never block readiness on their own.
+pub fn is_ready_to_connect(settings: &AiSettings) -> bool {
+    validate_settings(settings).is_empty()
 }
 
 // ---------------------------------------------------------------------------
@@ -544,5 +936,578 @@ mod tests {
         assert!(!changed, "rendering alone must not change settings");
         assert_eq!(settings, settings_before);
         assert_eq!(state, state_before);
+    }
+
+    // -- provider presets -------------------------------------------------------
+
+    #[test]
+    fn preset_lookup_trims_case_folds_and_rejects_unknown() {
+        for raw in ["openai", " openai ", "OPENAI", "OpenAi"] {
+            let preset = preset_by_id(raw).expect("known preset");
+            assert_eq!(preset.id, "openai", "lookup {raw:?}");
+            assert_eq!(preset.display_name, "OpenAI");
+        }
+        assert_eq!(preset_by_id("anthropic").map(|p| p.id), Some("anthropic"));
+        assert_eq!(preset_by_id("OLLAMA").map(|p| p.id), Some("ollama"));
+        assert_eq!(preset_by_id(" Google ").map(|p| p.id), Some("google"));
+        assert_eq!(
+            preset_by_id("openrouter").map(|p| p.id),
+            Some("openrouter")
+        );
+        assert_eq!(preset_by_id("custom").map(|p| p.id), Some("custom"));
+        // `compatible` is the web provider kind of the `custom`
+        // choice (ai-models.ts:35,136-146) — the word
+        // `settings.provider` itself carries for such endpoints.
+        assert_eq!(preset_by_id("compatible").map(|p| p.id), Some("custom"));
+        assert_eq!(
+            preset_by_id(" Compatible ").map(|p| p.id),
+            Some("custom")
+        );
+
+        for unknown in ["", "   ", "nope", "open-ai", "gpt-4o"] {
+            assert_eq!(preset_by_id(unknown), None, "lookup {unknown:?}");
+        }
+    }
+
+    #[test]
+    fn presets_mirror_web_provider_choices() {
+        // Web `AI_PROVIDER_CHOICES` order/values (ai-models.ts:81-147).
+        let expected: [(&str, &str, &str, &str, bool); 6] = [
+            (
+                "ollama",
+                "Local model (Ollama)",
+                "http://localhost:11434/v1",
+                "",
+                false,
+            ),
+            (
+                "anthropic",
+                "Anthropic",
+                "https://api.anthropic.com/v1",
+                "claude-sonnet-5-5",
+                true,
+            ),
+            (
+                "openai",
+                "OpenAI",
+                "https://api.openai.com/v1",
+                "gpt-4o",
+                true,
+            ),
+            (
+                "google",
+                "Google",
+                "https://generativelanguage.googleapis.com/v1beta/openai",
+                "",
+                true,
+            ),
+            (
+                "openrouter",
+                "OpenRouter",
+                "https://openrouter.ai/api/v1",
+                "",
+                true,
+            ),
+            (
+                "custom",
+                "Custom endpoint",
+                "http://localhost:1234/v1",
+                "local-model",
+                false,
+            ),
+        ];
+        assert_eq!(AI_PROVIDER_PRESETS.len(), expected.len());
+        for (index, preset) in AI_PROVIDER_PRESETS.iter().enumerate() {
+            let (id, display_name, base_url, model, requires_api_key) = expected[index];
+            assert_eq!(preset.id, id, "preset {index}");
+            assert_eq!(preset.display_name, display_name, "preset {id}");
+            assert_eq!(preset.default_base_url, base_url, "preset {id}");
+            assert_eq!(preset.default_model, model, "preset {id}");
+            assert_eq!(preset.requires_api_key, requires_api_key, "preset {id}");
+            assert!(!preset.display_name.is_empty(), "preset {id}");
+            // Every shipped preset URL passes validation unchanged.
+            assert_eq!(
+                validate_base_url(preset.default_base_url),
+                Ok(preset.default_base_url.to_string()),
+                "preset {id} url must validate"
+            );
+            // Ids are unique.
+            for other in &AI_PROVIDER_PRESETS[index + 1..] {
+                assert_ne!(preset.id, other.id, "duplicate preset id");
+            }
+        }
+        // The OpenAI preset is the module default connection.
+        let openai = preset_by_id(DEFAULT_PROVIDER).expect("openai preset");
+        assert_eq!(openai.default_model, DEFAULT_MODEL);
+        assert_eq!(openai.default_base_url, DEFAULT_BASE_URL);
+    }
+
+    #[test]
+    fn apply_preset_overwrites_connection_but_preserves_api_key_sentinel() {
+        // Key set (and remembered): both survive a preset switch.
+        let mut settings = AiSettings::default();
+        settings.api_key_set = true;
+        settings.remember = true;
+        let anthropic = preset_by_id("anthropic").expect("anthropic preset");
+        assert!(apply_preset(&mut settings, anthropic));
+        assert_eq!(settings.provider, "anthropic");
+        assert_eq!(settings.base_url, "https://api.anthropic.com/v1");
+        assert_eq!(settings.model, "claude-sonnet-5-5");
+        assert!(settings.api_key_set, "apply must never touch api_key_set");
+        assert!(settings.remember, "apply must never touch remember");
+
+        // Re-applying the same preset changes nothing, flag intact.
+        assert!(!apply_preset(&mut settings, anthropic));
+        assert!(settings.api_key_set);
+
+        // Key unset: stays unset — even for the keyless Ollama
+        // preset, `requires_api_key: false` must not flip the flag
+        // in either direction. Empty default model overwrites.
+        let mut settings = AiSettings::default();
+        let ollama = preset_by_id("ollama").expect("ollama preset");
+        assert!(!ollama.requires_api_key);
+        assert!(apply_preset(&mut settings, ollama));
+        assert_eq!(settings.provider, "compatible");
+        assert_eq!(settings.base_url, "http://localhost:11434/v1");
+        assert_eq!(settings.model, "");
+        assert!(!settings.api_key_set);
+        assert!(!settings.remember);
+    }
+
+    #[test]
+    fn apply_preset_maps_choice_ids_to_web_provider_kinds() {
+        // `settings.provider` vocabulary is the web AIProviderKind
+        // (`openai | anthropic | compatible`, ai-models.ts:8); the
+        // ollama/google/openrouter/custom choices are all
+        // `provider: "compatible"` there (:86,118,129,140).
+        let table = [
+            ("openai", "openai"),
+            ("anthropic", "anthropic"),
+            ("ollama", "compatible"),
+            ("google", "compatible"),
+            ("openrouter", "compatible"),
+            ("custom", "compatible"),
+        ];
+        for (id, kind) in table {
+            let mut settings = AiSettings::default();
+            settings.api_key_set = true;
+            let preset = preset_by_id(id).expect("known preset");
+            apply_preset(&mut settings, preset);
+            assert_eq!(settings.provider, kind, "preset {id}");
+            assert_eq!(settings.base_url, preset.default_base_url, "preset {id}");
+            assert_eq!(settings.model, preset.default_model, "preset {id}");
+            assert!(settings.api_key_set, "preset {id} must preserve the flag");
+        }
+    }
+
+    #[test]
+    fn apply_preset_by_id_and_invalid_preset_are_safe() {
+        let mut settings = AiSettings::default();
+        settings.api_key_set = true;
+        let before = settings.clone();
+        assert!(!apply_preset_by_id(&mut settings, "nope"));
+        assert_eq!(settings, before);
+
+        assert!(apply_preset_by_id(&mut settings, " OpenRouter "));
+        assert_eq!(settings.provider, "compatible");
+        assert_eq!(settings.base_url, "https://openrouter.ai/api/v1");
+        assert_eq!(settings.model, "");
+        assert!(settings.api_key_set);
+
+        // A hand-made preset whose URL fails validation applies
+        // nothing at all (no partial provider/model overwrite).
+        let bogus = AiProviderPreset {
+            id: "bogus",
+            display_name: "Bogus",
+            default_base_url: "ftp://example.com/v1",
+            default_model: "m",
+            requires_api_key: false,
+        };
+        let before = settings.clone();
+        assert!(!apply_preset(&mut settings, &bogus));
+        assert_eq!(settings, before);
+
+        // The method form agrees with the free function.
+        let mut other = AiSettings::default();
+        assert!(other.apply_preset(preset_by_id("custom").expect("custom preset")));
+        assert_eq!(other.provider, "compatible");
+        assert_eq!(other.base_url, "http://localhost:1234/v1");
+        assert_eq!(other.model, "local-model");
+        assert!(!other.api_key_set);
+    }
+
+    // -- base-URL validation ------------------------------------------------------
+
+    #[test]
+    fn validate_base_url_accepts_and_normalizes() {
+        let valid: [(&str, &str); 9] = [
+            ("https://api.openai.com/v1", "https://api.openai.com/v1"),
+            ("http://localhost:11434/v1", "http://localhost:11434/v1"),
+            ("http://localhost:1234/v1", "http://localhost:1234/v1"),
+            (
+                "http://127.0.0.1:11434/v1",
+                "http://127.0.0.1:11434/v1",
+            ),
+            ("http://[::1]:11434/v1", "http://[::1]:11434/v1"),
+            // Trailing slashes are stripped.
+            ("https://example.com/v1/", "https://example.com/v1"),
+            ("https://example.com/v1///", "https://example.com/v1"),
+            ("https://example.com/", "https://example.com"),
+            // Surrounding whitespace is trimmed; scheme lowercased.
+            ("  https://example.com/v1  ", "https://example.com/v1"),
+        ];
+        for (input, expected) in valid {
+            assert_eq!(
+                validate_base_url(input),
+                Ok(expected.to_string()),
+                "input {input:?}"
+            );
+        }
+        assert_eq!(
+            validate_base_url("HTTPS://example.com/v1"),
+            Ok("https://example.com/v1".to_string())
+        );
+    }
+
+    #[test]
+    fn validate_base_url_rejects_with_static_errors() {
+        let tab_url = format!(
+            "https://exam{}ple.com/v1",
+            char::from_u32(9).expect("tab char")
+        );
+        let invalid: [(&str, &str); 10] = [
+            ("", BASE_URL_EMPTY_ERROR),
+            ("   ", BASE_URL_EMPTY_ERROR),
+            ("api.openai.com/v1", BASE_URL_INVALID_SCHEME_ERROR),
+            ("//example.com/v1", BASE_URL_INVALID_SCHEME_ERROR),
+            ("ftp://example.com/v1", BASE_URL_INVALID_SCHEME_ERROR),
+            (
+                "https://exa mple.com/v1",
+                BASE_URL_INVALID_CHARS_ERROR,
+            ),
+            (
+                "https://example.com/v 1",
+                BASE_URL_INVALID_CHARS_ERROR,
+            ),
+            ("https://", BASE_URL_MISSING_HOST_ERROR),
+            ("https:///v1", BASE_URL_MISSING_HOST_ERROR),
+            ("http://:11434/v1", BASE_URL_MISSING_HOST_ERROR),
+        ];
+        for (input, error) in invalid {
+            assert_eq!(
+                validate_base_url(input),
+                Err(error.to_string()),
+                "input {input:?}"
+            );
+        }
+        // Interior tab (control/whitespace) is rejected too.
+        assert_eq!(
+            validate_base_url(&tab_url),
+            Err(BASE_URL_INVALID_CHARS_ERROR.to_string())
+        );
+    }
+
+    #[test]
+    fn sanitize_base_url_normalizes_in_place_and_preserves_on_error() {
+        let mut settings = AiSettings::default();
+        settings.api_key_set = true;
+        settings.base_url = "  https://example.com/v1/ ".to_string();
+        assert_eq!(
+            settings.sanitize_base_url(),
+            Ok("https://example.com/v1".to_string())
+        );
+        assert_eq!(settings.base_url, "https://example.com/v1");
+        assert!(settings.api_key_set, "sanitize must not touch the flag");
+
+        settings.base_url = "example.com/v1".to_string();
+        assert_eq!(
+            settings.sanitize_base_url(),
+            Err(BASE_URL_INVALID_SCHEME_ERROR.to_string())
+        );
+        assert_eq!(
+            settings.base_url, "example.com/v1",
+            "failed sanitize leaves the field untouched"
+        );
+        assert!(settings.api_key_set);
+    }
+
+    // -- aggregate validation ---------------------------------------------------
+
+    #[test]
+    fn validate_settings_valid_default_openai_has_no_errors_but_api_key_warning() {
+        let settings = AiSettings::default();
+        assert_eq!(validate_settings(&settings), Vec::<String>::new());
+        assert!(is_ready_to_connect(&settings), "warnings must not block");
+        assert_eq!(
+            settings_warnings(&settings),
+            vec![API_KEY_REQUIRED_WARNING.to_string()]
+        );
+        assert_eq!(API_KEY_REQUIRED_WARNING, "API key is not set, but this provider requires one");
+        assert_eq!(MODEL_REQUIRED_WARNING, "Model is not set");
+        // Method forms agree with the free functions.
+        assert_eq!(settings.validate_settings(), validate_settings(&settings));
+        assert_eq!(settings.settings_warnings(), settings_warnings(&settings));
+        assert_eq!(settings.is_ready_to_connect(), is_ready_to_connect(&settings));
+
+        // With a key set the default connection is warning-free too.
+        let mut with_key = settings.clone();
+        with_key.api_key_set = true;
+        assert!(validate_settings(&with_key).is_empty());
+        assert!(settings_warnings(&with_key).is_empty());
+        assert!(is_ready_to_connect(&with_key));
+    }
+
+    #[test]
+    fn validate_settings_blank_provider_is_the_only_error() {
+        for blank in ["", "   ", "\t"] {
+            let mut settings = AiSettings::default();
+            settings.provider = blank.to_string();
+            settings.api_key_set = true; // isolate the provider check
+            assert_eq!(
+                validate_settings(&settings),
+                vec![PROVIDER_REQUIRED_ERROR.to_string()],
+                "provider {blank:?}"
+            );
+            assert_eq!(PROVIDER_REQUIRED_ERROR, "Provider is required");
+            assert!(!is_ready_to_connect(&settings));
+            // No preset resolves for a blank provider and the model
+            // is set, so there are no warnings either.
+            assert!(settings_warnings(&settings).is_empty(), "provider {blank:?}");
+        }
+    }
+
+    #[test]
+    fn validate_settings_bad_base_url_maps_validate_error_verbatim() {
+        let cases: [(&str, &str); 4] = [
+            ("", BASE_URL_EMPTY_ERROR),
+            ("   ", BASE_URL_EMPTY_ERROR),
+            ("example.com/v1", BASE_URL_INVALID_SCHEME_ERROR),
+            ("ftp://example.com/v1", BASE_URL_INVALID_SCHEME_ERROR),
+        ];
+        for (url, expected) in cases {
+            let mut settings = AiSettings::default();
+            settings.base_url = url.to_string();
+            settings.api_key_set = true; // isolate the URL check
+            assert_eq!(
+                validate_settings(&settings),
+                vec![expected.to_string()],
+                "url {url:?}"
+            );
+            assert!(!is_ready_to_connect(&settings), "url {url:?}");
+        }
+    }
+
+    #[test]
+    fn validate_settings_combines_provider_and_base_url_errors_in_stable_order() {
+        let mut settings = AiSettings::default();
+        settings.provider = "  ".to_string();
+        settings.base_url = "example.com/v1".to_string(); // no scheme
+        settings.model = "".to_string();
+        assert_eq!(
+            validate_settings(&settings),
+            vec![
+                PROVIDER_REQUIRED_ERROR.to_string(),
+                BASE_URL_INVALID_SCHEME_ERROR.to_string(),
+            ]
+        );
+        assert!(!is_ready_to_connect(&settings));
+        // Warnings are independent of the errors above: blank model
+        // still warns, and a blank provider resolves no preset, so
+        // no API-key warning is added on top.
+        assert_eq!(
+            settings_warnings(&settings),
+            vec![MODEL_REQUIRED_WARNING.to_string()]
+        );
+    }
+
+    #[test]
+    fn settings_warnings_are_not_suppressed_by_base_url_errors() {
+        // OpenAI (unambiguous preset), bad scheme, blank model, no
+        // key: the error blocks readiness, but both warnings are
+        // still reported alongside it.
+        let mut settings = AiSettings::default();
+        settings.base_url = "ftp://example.com/v1".to_string();
+        settings.model = "  ".to_string();
+        assert_eq!(
+            validate_settings(&settings),
+            vec![BASE_URL_INVALID_SCHEME_ERROR.to_string()]
+        );
+        assert_eq!(
+            settings_warnings(&settings),
+            vec![
+                MODEL_REQUIRED_WARNING.to_string(),
+                API_KEY_REQUIRED_WARNING.to_string(),
+            ]
+        );
+        assert!(!is_ready_to_connect(&settings));
+    }
+
+    #[test]
+    fn blank_model_is_a_warning_not_an_error_even_for_empty_default_presets() {
+        // The Ollama preset ships `default_model: ""`: applying it
+        // leaves the model blank (user picks/types one) and needs
+        // no key — warning for the model only, still ready.
+        let mut settings = AiSettings::default();
+        assert!(apply_preset_by_id(&mut settings, "ollama"));
+        assert_eq!(settings.provider, "compatible");
+        assert_eq!(settings.model, "");
+        assert!(!settings.api_key_set);
+        assert!(validate_settings(&settings).is_empty());
+        assert_eq!(
+            settings_warnings(&settings),
+            vec![MODEL_REQUIRED_WARNING.to_string()]
+        );
+        assert!(is_ready_to_connect(&settings), "warnings do not block");
+
+        // Every provider: blank model warns, never errors (key set
+        // to isolate the model check from the API-key warning).
+        for preset in AI_PROVIDER_PRESETS {
+            let mut settings = AiSettings::default();
+            settings.provider = preset.id.to_string();
+            settings.base_url = preset.default_base_url.to_string();
+            settings.model = " ".to_string();
+            settings.api_key_set = true;
+            assert!(validate_settings(&settings).is_empty(), "preset {}", preset.id);
+            assert_eq!(
+                settings_warnings(&settings),
+                vec![MODEL_REQUIRED_WARNING.to_string()],
+                "preset {}",
+                preset.id
+            );
+            assert!(is_ready_to_connect(&settings), "preset {}", preset.id);
+        }
+    }
+
+    #[test]
+    fn api_key_warning_follows_the_preset_requires_api_key_matrix() {
+        for preset in AI_PROVIDER_PRESETS {
+            // Direct form: provider is the preset choice id itself.
+            let mut settings = AiSettings::default();
+            settings.provider = preset.id.to_string();
+            settings.base_url = preset.default_base_url.to_string();
+            settings.model = "some-model".to_string();
+            settings.api_key_set = false;
+            if preset.requires_api_key {
+                assert_eq!(
+                    settings_warnings(&settings),
+                    vec![API_KEY_REQUIRED_WARNING.to_string()],
+                    "preset {}",
+                    preset.id
+                );
+            } else {
+                assert!(
+                    settings_warnings(&settings).is_empty(),
+                    "preset {} must not warn: {:?}",
+                    preset.id,
+                    settings_warnings(&settings)
+                );
+            }
+            assert!(validate_settings(&settings).is_empty(), "preset {}", preset.id);
+            assert!(is_ready_to_connect(&settings), "preset {}", preset.id);
+
+            // With a key set, no preset ever warns about the key.
+            settings.api_key_set = true;
+            assert!(settings_warnings(&settings).is_empty(), "preset {}", preset.id);
+
+            // Applied form: `provider` may have been mapped to
+            // "compatible"; the preset is recovered from the base
+            // URL, so the matrix still tracks `requires_api_key`
+            // (google/openrouter applied presets included).
+            let mut applied = AiSettings::default();
+            // Not asserted: applying the openai preset to default
+            // settings legitimately returns false (nothing changes).
+            apply_preset_by_id(&mut applied, preset.id);
+            applied.model = "some-model".to_string();
+            applied.api_key_set = false;
+            if preset.requires_api_key {
+                assert_eq!(
+                    settings_warnings(&applied),
+                    vec![API_KEY_REQUIRED_WARNING.to_string()],
+                    "applied preset {}",
+                    preset.id
+                );
+            } else {
+                assert!(
+                    settings_warnings(&applied).is_empty(),
+                    "applied preset {} must not warn: {:?}",
+                    preset.id,
+                    settings_warnings(&applied)
+                );
+            }
+        }
+
+        // The headline case from the spec: Ollama needs no key.
+        let mut ollama = AiSettings::default();
+        ollama.provider = "ollama".to_string();
+        ollama.base_url = "http://localhost:11434/v1".to_string();
+        ollama.model = "llama3".to_string();
+        assert!(!ollama.api_key_set);
+        assert!(settings_warnings(&ollama).is_empty());
+    }
+
+    #[test]
+    fn api_key_warning_absent_for_unknown_provider_and_custom_compatible() {
+        // Unknown provider: nothing in the preset table says a key
+        // is required, and an unknown-but-non-blank provider is not
+        // an error either.
+        let mut settings = AiSettings::default();
+        settings.provider = "my-local-endpoint".to_string();
+        settings.model = "m".to_string();
+        settings.api_key_set = false;
+        assert!(validate_settings(&settings).is_empty());
+        assert!(settings_warnings(&settings).is_empty());
+        assert!(is_ready_to_connect(&settings));
+
+        // Literal "compatible" at the custom preset's URL resolves
+        // to the keyless custom preset.
+        let mut settings = AiSettings::default();
+        settings.provider = "compatible".to_string();
+        settings.base_url = "http://localhost:1234/v1".to_string();
+        settings.model = "local-model".to_string();
+        settings.api_key_set = false;
+        assert!(settings_warnings(&settings).is_empty());
+    }
+
+    #[test]
+    fn remember_flag_is_a_no_op_for_validation() {
+        let mut bad_url = AiSettings::default();
+        bad_url.base_url = "".to_string();
+        bad_url.model = "".to_string();
+        let mut blank_provider = AiSettings::default();
+        blank_provider.provider = "".to_string();
+        let cases = [AiSettings::default(), bad_url, blank_provider];
+        for case in cases {
+            let mut remembered = case.clone();
+            remembered.remember = true;
+            let mut forgotten = case.clone();
+            forgotten.remember = false;
+            assert_eq!(
+                validate_settings(&remembered),
+                validate_settings(&forgotten),
+                "remember must not change errors: {case:?}"
+            );
+            assert_eq!(
+                settings_warnings(&remembered),
+                settings_warnings(&forgotten),
+                "remember must not change warnings: {case:?}"
+            );
+            assert_eq!(
+                is_ready_to_connect(&remembered),
+                is_ready_to_connect(&forgotten),
+                "remember must not change readiness: {case:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_settings_errors_are_stable_and_never_echo_input() {
+        // The mapped base-URL error is the fixed validate_base_url
+        // string, never derived from the (here hostile) input.
+        let mut settings = AiSettings::default();
+        settings.base_url = "https://exa mple.com/v1".to_string();
+        let errors = validate_settings(&settings);
+        assert_eq!(errors, vec![BASE_URL_INVALID_CHARS_ERROR.to_string()]);
+        assert!(!errors[0].contains("exa mple"), "error must be a fixed string");
+        assert!(!errors[0].contains(SECRET));
     }
 }

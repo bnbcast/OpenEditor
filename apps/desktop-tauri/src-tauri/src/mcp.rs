@@ -24,6 +24,13 @@
 //!   same file the stdio shim reads; `OPENREEL_MCP_ENDPOINT_FILE` overrides
 //!   the path, as in Electron `shared/mcp.ts`.
 //!
+//! Token entropy (T905, mirroring native T852): 32 bytes read from
+//! `/dev/urandom` on Unix; elsewhere (Windows) four 8-byte blocks hashed
+//! with a fresh OS-seeded `RandomState` each — see
+//! `token_bytes_from_random_state`. No new dependency is taken (this
+//! crate has no direct `getrandom`/`rand` dep), and the previous
+//! guessable xorshift fallback is gone.
+//!
 //! JSON-RPC surface: `initialize`, `notifications/initialized` (202 empty),
 //! `notifications/cancelled` (202), `ping`, `tools/list`, `tools/call`;
 //! anything else is `-32601` (unknown notifications are dropped with 202).
@@ -60,9 +67,10 @@
 //!   other-agent concerns and are not reimplemented here.
 //! - Body cap mirrors Electron: 4 MiB (`http-server.ts` `MAX_BODY_BYTES`).
 
-use std::collections::HashMap;
+use std::collections::{hash_map::RandomState, HashMap};
 use std::env;
 use std::fs;
+use std::hash::{BuildHasher, Hasher};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -139,55 +147,86 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 // Token generation
 // ---------------------------------------------------------------------------
 
-/// 64-char lowercase hex token (32 bytes hex-encoded), like Electron
-/// `randomBytes(32).toString("hex")` in `server.ts`.
+/// 64-char lowercase hex encoding of 32 token bytes — the same token
+/// shape/length as the previous xorshift-based generator (which emitted
+/// four `{:016x}` u64s), so endpoint-file consumers and the (unchanged)
+/// constant-time compare path are unaffected. Pure function of its
+/// input so tests can pin the encoding without any entropy source.
+fn token_from_entropy(bytes: &[u8; 32]) -> String {
+    let mut hex = String::with_capacity(64);
+    for byte in bytes {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    hex
+}
+
+/// Unix entropy source: 32 bytes from `/dev/urandom` via a plain
+/// `fs::File` + `read_exact` (std-only, safe code — no FFI).
+#[cfg(unix)]
+fn read_urandom_bytes() -> Option<[u8; 32]> {
+    let mut file = fs::File::open("/dev/urandom").ok()?;
+    let mut bytes = [0u8; 32];
+    file.read_exact(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+/// Fallback entropy on all platforms (the primary source on non-Unix,
+/// notably Windows): 32 bytes produced by hashing the given material in
+/// four 8-byte blocks, each with a *fresh* `RandomState`.
 ///
-/// On unix this reads `/dev/urandom` (cryptographically secure). Elsewhere
-/// (notably Windows, which has no std-only CSPRNG entry point) it falls back
-/// to an xorshift64* PRNG seeded from `SystemTime` nanos + pid + a counter.
-/// That fallback is NOT cryptographically secure: the seed space is small
-/// and guessable by a same-user attacker who knows roughly when the app
-/// started. It is only a placeholder keeping the "no new heavy deps"
-/// constraint. TODO: replace the fallback with the `getrandom` crate
-/// (32 bytes, hex) on all platforms and drop the xorshift path.
-fn generate_token() -> String {
+/// SECURITY BASIS — read before "simplifying": `counter`, `nanos`,
+/// `pid` and the heap address below are guessable / low-entropy and
+/// are *not* what makes this secure; they only diversify the hash
+/// inputs. The entropy comes from std's internal OS seeding of
+/// `RandomState`'s SipHash keys (std draws them from the OS — e.g.
+/// getrandom on Linux, BCrypt-backed randomness on Windows — per its
+/// platform `rand` plumbing). `RandomState` is documented by std as a
+/// DoS-resistant hasher-key source rather than a general CSPRNG API,
+/// which is exactly why `/dev/urandom` (Unix) is preferred and this is
+/// only the no-new-dependency fallback (this crate has no direct
+/// `getrandom`/`rand` dependency to call; algorithm semantics mirror
+/// native-editor `mcp_server.rs`, T852). Split out from
+/// [`token_entropy_bytes`] so its inputs are explicit.
+fn token_bytes_from_random_state(counter: u64, nanos: u64, pid: u32) -> [u8; 32] {
+    // Kept alive for the whole loop so the hashed heap address is the
+    // address of a live allocation (diversification only, see above).
+    let salt = Box::new([counter, nanos, u64::from(pid)]);
+    let heap_addr = std::ptr::addr_of!(*salt) as usize;
+    let mut out = [0u8; 32];
+    for (block, chunk) in out.chunks_mut(8).enumerate() {
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u64(counter);
+        hasher.write_u64(nanos);
+        hasher.write_u32(pid);
+        hasher.write_u64(block as u64);
+        hasher.write_u64(heap_addr as u64);
+        chunk.copy_from_slice(&hasher.finish().to_be_bytes());
+    }
+    out
+}
+
+/// 32 token bytes: `/dev/urandom` on Unix when available, otherwise
+/// the `RandomState` fallback (see [`token_bytes_from_random_state`]).
+fn token_entropy_bytes(counter: u64, nanos: u64, pid: u32) -> [u8; 32] {
     #[cfg(unix)]
     {
-        use std::io::Read as _;
-        if let Ok(mut file) = fs::File::open("/dev/urandom") {
-            let mut bytes = [0u8; 32];
-            if file.read_exact(&mut bytes).is_ok() {
-                let mut hex = String::with_capacity(64);
-                for byte in bytes {
-                    hex.push_str(&format!("{byte:02x}"));
-                }
-                return hex;
-            }
+        if let Some(bytes) = read_urandom_bytes() {
+            return bytes;
         }
     }
+    token_bytes_from_random_state(counter, nanos, pid)
+}
 
+/// 64-char lowercase hex token (32 bytes hex-encoded), like Electron
+/// `randomBytes(32).toString("hex")` in `server.ts`. Entropy: see
+/// [`token_bytes_from_random_state`] (no xorshift PRNG anymore).
+fn generate_token() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
     let counter = TOKEN_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let mut x = nanos
-        ^ (process::id() as u64).rotate_left(32)
-        ^ counter.wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ (&TOKEN_COUNTER as *const AtomicU64 as u64);
-    if x == 0 {
-        x = 0x2545_F491_4F6C_DD1D;
-    }
-    let mut hex = String::with_capacity(64);
-    for _ in 0..4 {
-        // xorshift64*
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        let value = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
-        hex.push_str(&format!("{value:016x}"));
-    }
-    hex
+    token_from_entropy(&token_entropy_bytes(counter, nanos, process::id()))
 }
 
 // ---------------------------------------------------------------------------
@@ -1587,4 +1626,68 @@ fn static_tools() -> Value {
             })
             .collect(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_is_64_lowercase_hex_chars() {
+        let token = generate_token();
+        assert_eq!(token.len(), 64);
+        assert!(
+            token.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+            "token must be lowercase hex: {token}"
+        );
+    }
+
+    #[test]
+    fn token_from_entropy_hex_encodes_32_bytes() {
+        // Known vector: encoding is a pure function of the entropy
+        // bytes (same 64-char lowercase-hex shape as the old generator).
+        let bytes: [u8; 32] = std::array::from_fn(|i| i as u8);
+        assert_eq!(
+            token_from_entropy(&bytes),
+            "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+        );
+        assert_eq!(token_from_entropy(&[0u8; 32]).len(), 64);
+        assert_ne!(token_from_entropy(&[0u8; 32]), token_from_entropy(&[1u8; 32]));
+    }
+
+    #[test]
+    fn random_state_fallback_varies_and_is_not_the_old_seeded_prng() {
+        // The fallback must not be a deterministic xorshift-style
+        // function of guessable inputs alone: across successive calls
+        // (counter incremented as `generate_token` does, a fresh
+        // OS-seeded `RandomState` per block inside std) the outputs
+        // must differ. (Probabilistic sanity: a 256-bit collision is
+        // not a concern. Deliberately not asserted for identical
+        // repeated inputs — std need not guarantee that case.)
+        let a = token_bytes_from_random_state(7, 1_700_000_000_000_000_000, 4242);
+        let b = token_bytes_from_random_state(8, 1_700_000_000_000_000_000, 4242);
+        assert_ne!(a, b);
+        assert_ne!(
+            token_from_entropy(&a),
+            token_from_entropy(&[0u8; 32]),
+            "fallback output must not be the all-zero token"
+        );
+    }
+
+    #[test]
+    fn successive_generated_tokens_differ() {
+        // Length/format preserved across a loop, and tokens are
+        // pairwise distinct (probabilistic sanity for OS entropy:
+        // /dev/urandom where available, RandomState fallback else).
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..16 {
+            let token = generate_token();
+            assert_eq!(token.len(), 64);
+            assert!(
+                token.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+                "token must be lowercase hex: {token}"
+            );
+            assert!(seen.insert(token), "generated tokens must differ");
+        }
+    }
 }

@@ -13,7 +13,10 @@
 //! [`ExportSettings`] instead of constant-quality CRF, and arguments are
 //! `OsString`s passed straight to `Command::args` -- there is no shell
 //! anywhere in this path, so paths containing spaces or shell metacharacters
-//! stay single argv elements exactly as given.
+//! stay single argv elements exactly as given. One deliberate addition
+//! over `export_args.rs` (T850/F1): `-protocol_whitelist file,pipe`
+//! before every `-i`, so no input (pipe frames, PNG pattern, or WAV)
+//! can be opened over a network protocol by a crafted path.
 //!
 //! Inputs: [`VideoInputSpec::Pipe`] reproduces the Tauri rawvideo pipe input
 //! (`-f rawvideo -pix_fmt rgba -s WxH -r FPS -thread_queue_size N
@@ -21,6 +24,18 @@
 //! image sequence (`-framerate FPS -i <pattern>`, e.g. `frame-%06d.png`).
 //! An optional mixdown WAV ([`build_ffmpeg_args`] `wav_path`) joins as the
 //! second input and is encoded to AAC; without it the export is video-only.
+//!
+//! [`build_ffmpeg_args_with_effects`] is the effects-aware variant of
+//! [`build_ffmpeg_args`]: when [`crate::effects::ffmpeg_filter_chain`]
+//! yields a chain for the supplied [`EffectState`] slice, it is appended
+//! after the `scale=` segment inside the single `-vf` argv element
+//! (`scale=...,<chain>`); disabled/neutral/empty effects yield exactly
+//! the [`build_ffmpeg_args`] argv. [`ExportSettings`] deliberately gains
+//! no effects field (existing struct literals stay valid) -- callers
+//! thread the slice through the `*_with_effects` entry points instead.
+//! This covers only this direct builder/runners: the export-queue
+//! runner spawns editor-core-built argv, not this builder, so effects
+//! do not reach queued exports through here.
 //!
 //! Scope / limitations (no full pipeline is claimed here): [`run_export`]
 //! spawns ffmpeg, closes its stdin immediately, drains stderr to the
@@ -46,6 +61,8 @@ use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
+
+use crate::effects::EffectState;
 
 /// Container for a serial export. Only MP4 exists today (mirroring the
 /// `export_args.rs` default path); the enum keeps the settings explicit so
@@ -189,6 +206,81 @@ impl From<ExportPreset> for ExportSettings {
 /// offers (720p, then 1080p, then 4K), matching [`ExportPreset::ALL`].
 pub fn export_presets() -> [ExportPreset; 3] {
     ExportPreset::ALL
+}
+
+/// A named output-resolution preset: a frame size only, with no frame
+/// rate or bitrate attached. This is distinct from [`ExportPreset`],
+/// which bundles a resolution with an fps and a video bitrate over
+/// [`ExportSettings`] defaults; a resolution preset applied via
+/// [`apply_resolution_preset`] changes only the dimensions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExportResolutionPreset {
+    /// Lookup/UI name (`"720p"`, `"1080p"`, `"1440p"`, `"4K"`,
+    /// `"Vertical"`, `"Square"`), matched trimmed and ASCII
+    /// case-insensitively by [`preset_by_name`].
+    pub name: &'static str,
+    /// Frame width in pixels.
+    pub width: u32,
+    /// Frame height in pixels.
+    pub height: u32,
+}
+
+/// All built-in resolution presets, in order: 720p, 1080p, 1440p, 4K,
+/// Vertical (9:16), Square (1:1). Every built-in has positive, even
+/// dimensions, so each passes the dimension rule in
+/// [`build_ffmpeg_args`] (`yuv420p` requires even width/height).
+pub const EXPORT_RESOLUTION_PRESETS: &[ExportResolutionPreset] = &[
+    ExportResolutionPreset { name: "720p", width: 1280, height: 720 },
+    ExportResolutionPreset { name: "1080p", width: 1920, height: 1080 },
+    ExportResolutionPreset { name: "1440p", width: 2560, height: 1440 },
+    ExportResolutionPreset { name: "4K", width: 3840, height: 2160 },
+    ExportResolutionPreset { name: "Vertical", width: 1080, height: 1920 },
+    ExportResolutionPreset { name: "Square", width: 1080, height: 1080 },
+];
+
+/// Look up a built-in resolution preset by name, from
+/// [`EXPORT_RESOLUTION_PRESETS`].
+///
+/// The input is trimmed and matched ASCII-case-insensitively against
+/// each preset's `name`, so `"1080p"`, `" 1080P "` and `"4k"` all match.
+/// Matching is otherwise exact: partial names (`"720"`), decorated
+/// names (`"4K UHD"`) and unknown or blank inputs return `None`.
+pub fn preset_by_name(name: &str) -> Option<&ExportResolutionPreset> {
+    let needle = name.trim();
+    EXPORT_RESOLUTION_PRESETS
+        .iter()
+        .find(|preset| preset.name.eq_ignore_ascii_case(needle))
+}
+
+/// Apply a resolution preset to `settings`, setting only
+/// [`ExportSettings::width`] and [`ExportSettings::height`].
+///
+/// `output_path`, `fps`, `video_bitrate_kbps`, `audio_bitrate_kbps` and
+/// `format` are left untouched -- use [`ExportPreset::settings`] instead
+/// when the preset should also select fps/bitrate. This does not
+/// validate: every built-in preset in [`EXPORT_RESOLUTION_PRESETS`] has
+/// positive, even dimensions, but a caller-constructed preset with
+/// zero/odd dimensions is rejected later by [`build_ffmpeg_args`].
+pub fn apply_resolution_preset(settings: &mut ExportSettings, preset: &ExportResolutionPreset) {
+    settings.width = preset.width;
+    settings.height = preset.height;
+}
+
+/// Return the built-in preset whose dimensions exactly equal
+/// `width`x`height`, if any.
+///
+/// Despite the name, this is exact-match only by definition: there is
+/// no distance computation and no closest-preset fallback. A size one
+/// pixel off, a transposed landscape size (e.g. 720x1280), zero, or any
+/// other non-preset size returns `None` rather than a nearby preset a
+/// caller might silently adopt at the wrong resolution.
+pub fn nearest_preset(
+    width: u32,
+    height: u32,
+) -> Option<&'static ExportResolutionPreset> {
+    EXPORT_RESOLUTION_PRESETS
+        .iter()
+        .find(|preset| preset.width == width && preset.height == height)
 }
 
 /// Where the video frames come from.
@@ -430,7 +522,8 @@ fn push_pair(args: &mut Vec<OsString>, flag: &str, value: impl Into<OsString>) {
 /// step to get wrong.
 ///
 /// Example (1920x1080@30, 5000 kbps video, 192 kbps audio, PNG sequence):
-/// `-y -framerate 30 -i frame-%06d.png -i mixdown.wav
+/// `-y -protocol_whitelist file,pipe -framerate 30 -i frame-%06d.png
+///  -protocol_whitelist file,pipe -i mixdown.wav
 ///  -vf scale=out_color_matrix=bt709:out_range=tv
 ///  -colorspace bt709 -color_primaries bt709 -color_trc bt709
 ///  -color_range tv -c:v libx264 -threads 0 -b:v 5000k -preset fast
@@ -507,18 +600,27 @@ pub fn build_ffmpeg_args(
                 "-thread_queue_size",
                 thread_queue_size(settings.width, settings.height).to_string(),
             );
+            // T850/F1: file/pipe inputs only, before this `-i`
+            // (`pipe` is required for the `pipe:0` stdin frames).
+            push_pair(&mut args, "-protocol_whitelist", "file,pipe");
             push_pair(&mut args, "-i", "pipe:0");
         }
         VideoInputSpec::PngSequence(pattern) => {
             // image2 input; numbering (`%06d`, start frame) is the caller's,
             // encoded in the pattern itself.
             push_pair(&mut args, "-framerate", fps.clone());
+            // T850/F1: file/pipe inputs only, before this `-i`.
+            push_pair(&mut args, "-protocol_whitelist", "file,pipe");
             push_pair(&mut args, "-i", pattern.clone().into_os_string());
         }
     }
 
     // --- Optional mixdown WAV (input 1 when present).
     if let Some(wav) = wav_path {
+        // T850/F1: repeated before this second `-i` -- input options
+        // apply per input, so the first input's whitelist alone would
+        // not necessarily cover the WAV input.
+        push_pair(&mut args, "-protocol_whitelist", "file,pipe");
         push_pair(&mut args, "-i", wav.as_os_str().to_os_string());
     }
 
@@ -568,6 +670,51 @@ pub fn build_ffmpeg_args(
     push(&mut args, "-nostats");
     push(&mut args, settings.output_path.as_os_str().to_os_string());
 
+    Ok(args)
+}
+
+/// Build the ffmpeg argv for one serial export, with an optional
+/// effects filter chain appended to the video filter.
+///
+/// Effects-aware variant of [`build_ffmpeg_args`] with an identical
+/// signature plus `effects`: when
+/// [`crate::effects::ffmpeg_filter_chain`] returns `Some(chain)` for
+/// `effects`, the chain is appended after the `scale=` segment inside
+/// the *same single* `-vf` argv element --
+/// `-vf scale=out_color_matrix=bt709:out_range=tv,<chain>` -- so commas
+/// inside the chain stay within that one element (correct ffmpeg
+/// filter-chain syntax; there is never a second `-vf`). When the chain
+/// is `None` (empty slice, or every state disabled/neutral), this
+/// delegates to [`build_ffmpeg_args`] and returns its argv unchanged.
+/// Settings validation errors are exactly [`build_ffmpeg_args`]'s.
+///
+/// [`ExportSettings`] intentionally carries no effects field (adding
+/// one would break struct literals elsewhere), so callers holding
+/// app-side [`EffectState`]s must thread the slice through here (or
+/// [`run_export_with_effects`] / [`run_export_pipe_frames_with_effects`]).
+/// Integrator note: the export-queue runner does not spawn argv from
+/// this builder, so queued exports are not covered by this threading.
+pub fn build_ffmpeg_args_with_effects(
+    settings: &ExportSettings,
+    input: &VideoInputSpec,
+    wav_path: Option<&Path>,
+    effects: &[EffectState],
+) -> Result<Vec<OsString>, String> {
+    let Some(chain) = crate::effects::ffmpeg_filter_chain(effects) else {
+        return build_ffmpeg_args(settings, input, wav_path);
+    };
+    let mut args = build_ffmpeg_args(settings, input, wav_path)?;
+    let Some(vf_index) = args.iter().position(|arg| arg.to_str() == Some("-vf")) else {
+        return Err(
+            "internal error: ffmpeg args are missing the -vf scale filter".to_string(),
+        );
+    };
+    let value_index = vf_index + 1;
+    if value_index >= args.len() {
+        return Err("internal error: ffmpeg -vf filter value is missing".to_string());
+    }
+    let existing = args[value_index].to_string_lossy().into_owned();
+    args[value_index] = OsString::from(format!("{existing},{chain}"));
     Ok(args)
 }
 
@@ -655,6 +802,29 @@ where
     spawn_and_wait(&program, &args, &mut on_progress)
 }
 
+/// Effects-aware variant of [`run_export`]: identical spawning, progress
+/// draining, and exit handling, except the argv is built by
+/// [`build_ffmpeg_args_with_effects`], so a non-empty
+/// [`crate::effects::ffmpeg_filter_chain`] for `effects` is applied in
+/// the single `-vf` element. Empty/disabled/neutral `effects` spawn
+/// exactly the [`run_export`] argv. The stdin-closing placeholder
+/// caveat of [`run_export`] applies unchanged; for raw pipe frames use
+/// [`run_export_pipe_frames_with_effects`].
+pub fn run_export_with_effects<F>(
+    settings: &ExportSettings,
+    input: &VideoInputSpec,
+    wav_path: Option<&Path>,
+    effects: &[EffectState],
+    mut on_progress: F,
+) -> Result<ExitStatus, String>
+where
+    F: FnMut(ExportProgress),
+{
+    let args = build_ffmpeg_args_with_effects(settings, input, wav_path, effects)?;
+    let program = ffmpeg_program();
+    spawn_and_wait(&program, &args, &mut on_progress)
+}
+
 /// Exact byte count of one 8-bit RGBA frame, or `None` for zero/overflowing
 /// dimensions.
 pub(crate) fn expected_rgba_frame_bytes(width: u32, height: u32) -> Option<usize> {
@@ -723,7 +893,57 @@ where
     F: FnMut(u64) -> Result<Vec<u8>, String> + Send,
     P: FnMut(ExportProgress) + Send,
 {
-    let args = build_ffmpeg_args(settings, &VideoInputSpec::Pipe, wav_path)?;
+    run_export_pipe_frames_inner(
+        settings,
+        total_frames,
+        frame_provider,
+        wav_path,
+        &[],
+        on_progress,
+    )
+}
+
+/// Effects-aware variant of [`run_export_pipe_frames`]: identical
+/// frame feeding, progress draining, and failure handling, except the
+/// argv is built by [`build_ffmpeg_args_with_effects`] (`Pipe` input),
+/// so a non-empty [`crate::effects::ffmpeg_filter_chain`] for
+/// `effects` is applied in the single `-vf` element. Empty/disabled/
+/// neutral `effects` run exactly the [`run_export_pipe_frames`] argv.
+pub fn run_export_pipe_frames_with_effects<F, P>(
+    settings: &ExportSettings,
+    total_frames: u64,
+    frame_provider: F,
+    wav_path: Option<&Path>,
+    effects: &[EffectState],
+    on_progress: P,
+) -> Result<ExitStatus, String>
+where
+    F: FnMut(u64) -> Result<Vec<u8>, String> + Send,
+    P: FnMut(ExportProgress) + Send,
+{
+    run_export_pipe_frames_inner(
+        settings,
+        total_frames,
+        frame_provider,
+        wav_path,
+        effects,
+        on_progress,
+    )
+}
+
+fn run_export_pipe_frames_inner<F, P>(
+    settings: &ExportSettings,
+    total_frames: u64,
+    frame_provider: F,
+    wav_path: Option<&Path>,
+    effects: &[EffectState],
+    on_progress: P,
+) -> Result<ExitStatus, String>
+where
+    F: FnMut(u64) -> Result<Vec<u8>, String> + Send,
+    P: FnMut(ExportProgress) + Send,
+{
+    let args = build_ffmpeg_args_with_effects(settings, &VideoInputSpec::Pipe, wav_path, effects)?;
     if total_frames == 0 {
         return Err("total_frames must be positive (got 0)".to_string());
     }
@@ -949,6 +1169,9 @@ mod tests {
         assert!(pair(&a, "-framerate", "30"));
         assert!(pair(&a, "-i", "frame-%06d.png"));
         assert!(pair(&a, "-i", "/tmp/audio.wav"));
+        // T850/F1: inserted `-protocol_whitelist file,pipe` pair before
+        // each `-i` (golden otherwise unchanged).
+        assert!(pair(&a, "-protocol_whitelist", "file,pipe"));
         // SDR colour pipeline (export_args.rs COLOR_PIPELINE_ARGS, verbatim).
         assert!(pair(&a, "-vf", "scale=out_color_matrix=bt709:out_range=tv"));
         assert!(pair(&a, "-colorspace", "bt709"));
@@ -983,7 +1206,45 @@ mod tests {
         assert!(pair(&a, "-r", "30"));
         assert!(pair(&a, "-thread_queue_size", "64"));
         assert!(pair(&a, "-i", "pipe:0"));
+        // T850/F1: `pipe` in the whitelist keeps the pipe:0 input working.
+        assert!(pair(&a, "-protocol_whitelist", "file,pipe"));
         assert!(!a.iter().any(|x| x == "-framerate"), "{}", a.join(" "));
+    }
+
+    #[test]
+    fn protocol_whitelist_precedes_every_input() {
+        // T850/F1: each `-i` (video input and optional WAV input) must be
+        // preceded by `-protocol_whitelist file,pipe` since the previous
+        // `-i` (input options are per-input in ffmpeg).
+        let assert_covers_all_inputs = |a: &[String]| {
+            let mut covered = false;
+            for (idx, arg) in a.iter().enumerate() {
+                if arg == "-protocol_whitelist" {
+                    assert_eq!(a[idx + 1], "file,pipe", "{}", a.join(" "));
+                    covered = true;
+                } else if arg == "-i" {
+                    assert!(covered, "uncovered -i in: {}", a.join(" "));
+                    covered = false;
+                }
+            }
+        };
+        let png = build_ffmpeg_args(
+            &settings(),
+            &VideoInputSpec::PngSequence(PathBuf::from("frame-%06d.png")),
+            Some(Path::new("/tmp/audio.wav")),
+        )
+        .expect("png+wav settings build");
+        assert_covers_all_inputs(&str_args(&png));
+        let pipe = build_ffmpeg_args(
+            &settings(),
+            &VideoInputSpec::Pipe,
+            Some(Path::new("/tmp/audio.wav")),
+        )
+        .expect("pipe+wav settings build");
+        assert_covers_all_inputs(&str_args(&pipe));
+        let pipe_only =
+            build_ffmpeg_args(&settings(), &VideoInputSpec::Pipe, None).expect("pipe builds");
+        assert_covers_all_inputs(&str_args(&pipe_only));
     }
 
     #[test]
@@ -1392,6 +1653,154 @@ mod tests {
         assert!(err.contains("width"), "{err}");
     }
 
+    fn effect_state(
+        brightness: f32,
+        contrast: f32,
+        saturation: f32,
+        blur_px: f32,
+    ) -> EffectState {
+        EffectState {
+            brightness,
+            contrast,
+            saturation,
+            blur_px,
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn effects_chain_is_appended_after_scale_in_single_vf_arg() {
+        let baseline = build_ffmpeg_args(&settings(), &VideoInputSpec::Pipe, None)
+            .expect("baseline settings build");
+        // Two states: the joined chain contains commas and must still
+        // stay inside the one `-vf` argv element.
+        let effects = [
+            effect_state(25.0, 20.0, -30.0, 4.0),
+            effect_state(0.0, 0.0, 50.0, 0.0),
+        ];
+        let args = build_ffmpeg_args_with_effects(
+            &settings(),
+            &VideoInputSpec::Pipe,
+            None,
+            &effects,
+        )
+        .expect("effects settings build");
+        let a = str_args(&args);
+
+        let expected_vf = "scale=out_color_matrix=bt709:out_range=tv,eq=brightness=0.25:contrast=1.2:saturation=0.7,gblur=sigma=4,eq=saturation=1.5";
+        assert!(pair(&a, "-vf", expected_vf), "{}", a.join(" "));
+        // Exactly one `-vf`, and its value is one argv element (commas
+        // and all): the chain itself is not split into separate elements.
+        assert_eq!(a.iter().filter(|arg| arg.as_str() == "-vf").count(), 1);
+        assert!(!a
+            .iter()
+            .any(|arg| arg == "eq=brightness=0.25:contrast=1.2:saturation=0.7,gblur=sigma=4"));
+        // Nothing else in the argv changed.
+        assert_eq!(args.len(), baseline.len());
+        for (got, expected) in args.iter().zip(baseline.iter()) {
+            if expected.to_str() == Some("scale=out_color_matrix=bt709:out_range=tv") {
+                assert_eq!(got.to_str(), Some(expected_vf));
+            } else {
+                assert_eq!(got, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn disabled_neutral_and_empty_effects_leave_args_unchanged() {
+        let s = settings();
+        let input = VideoInputSpec::PngSequence(PathBuf::from("frame-%06d.png"));
+        let wav = Path::new("/tmp/audio.wav");
+        let baseline =
+            build_ffmpeg_args(&s, &input, Some(wav)).expect("baseline settings build");
+
+        let mut disabled = effect_state(50.0, 20.0, -30.0, 4.0);
+        disabled.enabled = false;
+        let cases: Vec<Vec<EffectState>> = vec![
+            Vec::new(),
+            vec![EffectState::default()],
+            vec![effect_state(0.0, 0.0, 0.0, 0.0)],
+            vec![disabled.clone()],
+            vec![disabled, EffectState::default()],
+        ];
+        for effects in &cases {
+            assert_eq!(
+                build_ffmpeg_args_with_effects(&s, &input, Some(wav), effects)
+                    .expect("inert effects must still build"),
+                baseline,
+                "{effects:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn effects_variants_keep_validation_before_spawning() {
+        // A non-neutral effect must not bypass `build_ffmpeg_args`
+        // validation, and neither runner may spawn ffmpeg (or call the
+        // frame provider) on invalid settings.
+        let effects = [effect_state(25.0, 0.0, 0.0, 0.0)];
+        let mut s = settings();
+        s.width = 0;
+
+        let err = build_ffmpeg_args_with_effects(&s, &VideoInputSpec::Pipe, None, &effects)
+            .expect_err("invalid settings must fail with effects");
+        assert!(err.contains("width"), "{err}");
+
+        let err = run_export_with_effects(
+            &s,
+            &VideoInputSpec::Pipe,
+            None,
+            &effects,
+            |_p: ExportProgress| {},
+        )
+        .expect_err("invalid settings must fail before spawn");
+        assert!(err.contains("width"), "{err}");
+    }
+
+    #[test]
+    fn pipe_runner_with_effects_rejects_zero_frames_and_invalid_before_provider() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Arc;
+
+        let effects = [effect_state(25.0, 0.0, 0.0, 0.0)];
+
+        let calls = Arc::new(AtomicU64::new(0));
+        let provider_calls = Arc::clone(&calls);
+        let err = run_export_pipe_frames_with_effects(
+            &settings(),
+            0,
+            move |_index: u64| -> Result<Vec<u8>, String> {
+                provider_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Vec::new())
+            },
+            None,
+            &effects,
+            |_p: ExportProgress| {},
+        )
+        .expect_err("total_frames 0 must fail before spawn");
+        assert!(err.contains("total_frames"), "{err}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "provider must not be called");
+
+        let calls = Arc::new(AtomicU64::new(0));
+        let provider_calls = Arc::clone(&calls);
+        let mut s = settings();
+        s.width = 0;
+        let err = run_export_pipe_frames_with_effects(
+            &s,
+            90,
+            move |_index: u64| -> Result<Vec<u8>, String> {
+                provider_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Vec::new())
+            },
+            None,
+            &effects,
+            |_p: ExportProgress| {},
+        )
+        .expect_err("invalid settings must fail before spawn");
+        assert!(err.contains("width"), "{err}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "provider must not be called");
+    }
+
     #[test]
     fn ffmpeg_progress_parser_extracts_time_and_percent() {
         // Stats line carrying every field at once (duration 10s).
@@ -1530,5 +1939,143 @@ mod tests {
         std::fs::write(&empty, b"video-bytes").expect("write nonempty fixture");
         assert!(check_output_file(&empty).is_ok());
         let _ = std::fs::remove_file(&empty);
+    }
+
+    #[test]
+    fn resolution_preset_list_matches_specification_in_order() {
+        let expected = [
+            ("720p", 1280, 720),
+            ("1080p", 1920, 1080),
+            ("1440p", 2560, 1440),
+            ("4K", 3840, 2160),
+            ("Vertical", 1080, 1920),
+            ("Square", 1080, 1080),
+        ];
+        assert_eq!(EXPORT_RESOLUTION_PRESETS.len(), expected.len());
+        for (preset, (name, width, height)) in
+            EXPORT_RESOLUTION_PRESETS.iter().zip(expected.iter())
+        {
+            assert_eq!(preset.name, *name);
+            assert_eq!((preset.width, preset.height), (*width, *height), "{name}");
+        }
+    }
+
+    #[test]
+    fn preset_by_name_trims_and_matches_case_insensitively() {
+        let cases = [
+            ("720p", "720p", 1280, 720),
+            (" 720P ", "720p", 1280, 720),
+            ("1080p", "1080p", 1920, 1080),
+            ("\t1080P\n", "1080p", 1920, 1080),
+            ("1440p", "1440p", 2560, 1440),
+            ("1440P", "1440p", 2560, 1440),
+            ("4K", "4K", 3840, 2160),
+            ("4k", "4K", 3840, 2160),
+            (" 4k ", "4K", 3840, 2160),
+            ("Vertical", "Vertical", 1080, 1920),
+            ("vertical", "Vertical", 1080, 1920),
+            (" VERTICAL ", "Vertical", 1080, 1920),
+            ("Square", "Square", 1080, 1080),
+            (" square ", "Square", 1080, 1080),
+            ("SQUARE", "Square", 1080, 1080),
+        ];
+        for (input, name, width, height) in cases {
+            let preset = preset_by_name(input)
+                .unwrap_or_else(|| panic!("preset_by_name({input:?}) must match"));
+            assert_eq!(preset.name, name, "input={input:?}");
+            assert_eq!((preset.width, preset.height), (width, height), "input={input:?}");
+        }
+
+        // Exact name (after trim/case) only: blanks, partials, decorated
+        // and unknown names match nothing.
+        for input in ["", "   ", "720", "1080", "4K UHD", "ultra", "720p50"] {
+            assert_eq!(preset_by_name(input), None, "input={input:?}");
+        }
+    }
+
+    #[test]
+    fn apply_resolution_preset_sets_only_width_and_height() {
+        for preset in EXPORT_RESOLUTION_PRESETS {
+            let mut s = settings();
+            // Distinguishable non-default values so preservation of every
+            // non-dimension field is observable, not just defaults.
+            s.output_path = PathBuf::from("keep-me.mp4");
+            s.fps = 29.97;
+            s.video_bitrate_kbps = 1234;
+            s.audio_bitrate_kbps = 96;
+            let before = s.clone();
+
+            apply_resolution_preset(&mut s, preset);
+
+            assert_eq!(s.width, preset.width, "{}", preset.name);
+            assert_eq!(s.height, preset.height, "{}", preset.name);
+            assert_eq!(s.output_path, before.output_path, "{}", preset.name);
+            assert_eq!(s.fps, before.fps, "{}", preset.name);
+            assert_eq!(
+                s.video_bitrate_kbps, before.video_bitrate_kbps,
+                "{}",
+                preset.name
+            );
+            assert_eq!(
+                s.audio_bitrate_kbps, before.audio_bitrate_kbps,
+                "{}",
+                preset.name
+            );
+            assert_eq!(s.format, before.format, "{}", preset.name);
+        }
+
+        // Lookup + apply compose: a looked-up name drives the dimensions.
+        let mut s = settings();
+        let square = preset_by_name("square").expect("square preset");
+        apply_resolution_preset(&mut s, square);
+        assert_eq!((s.width, s.height), (1080, 1080));
+    }
+
+    #[test]
+    fn all_resolution_presets_pass_dimension_validation() {
+        // There is no standalone pub validation fn: the positive/even
+        // dimension rule lives in `build_ffmpeg_args`, so exercise it as
+        // the validation entry point and check `-s WxH` reaches the argv.
+        for preset in EXPORT_RESOLUTION_PRESETS {
+            assert!(preset.width > 0 && preset.width % 2 == 0, "{}", preset.name);
+            assert!(preset.height > 0 && preset.height % 2 == 0, "{}", preset.name);
+
+            let mut s = settings();
+            apply_resolution_preset(&mut s, preset);
+            let args = build_ffmpeg_args(&s, &VideoInputSpec::Pipe, None)
+                .unwrap_or_else(|e| panic!("preset {} must pass validation: {e}", preset.name));
+            let a = str_args(&args);
+            assert!(
+                pair(&a, "-s", &format!("{}x{}", preset.width, preset.height)),
+                "{}: {}",
+                preset.name,
+                a.join(" ")
+            );
+        }
+    }
+
+    #[test]
+    fn nearest_preset_is_exact_match_only() {
+        for preset in EXPORT_RESOLUTION_PRESETS {
+            let got = nearest_preset(preset.width, preset.height)
+                .unwrap_or_else(|| panic!("{} dims must match exactly", preset.name));
+            assert_eq!(got.name, preset.name);
+            assert!(std::ptr::eq(got, preset), "{}", preset.name);
+        }
+
+        // One pixel off, transposed, zero and non-preset sizes get no
+        // "nearest" fallback.
+        for (width, height) in [
+            (0, 0),
+            (1280, 1080),
+            (1920, 1079),
+            (1919, 1080),
+            (720, 1280),
+            (3840, 1080),
+            (1080, 719),
+            (2560, 1441),
+        ] {
+            assert_eq!(nearest_preset(width, height), None, "{width}x{height}");
+        }
     }
 }

@@ -48,10 +48,25 @@
 //! jump beyond the expected tick advance, see [`pump_seek_detected`])
 //! stops and restarts it at the new time; pump start failure/EOF-end
 //! falls back to the one-frame grab path above, which still supplies
-//! every paused/seek still. Pump frames are uploaded as they arrive
-//! without pacing their `pts_sec` against the playhead clock, so a fast
-//! decode can race ahead of realtime (bounded by the pump's channel);
-//! there is still no audio.
+//! every paused/seek still. Pump frames are paced against the playhead
+//! clock (T760): each frame's timeline pts (the pump's start playhead
+//! plus its `pts_sec`) is compared with the current transport playhead
+//! by [`pump_frame_timing`] — a frame more than 1.5 frames ahead is held
+//! in a single pending-frame buffer until the playhead catches up, a
+//! frame more than 4 frames behind is dropped (on top of `poll_latest`
+//! already dropping stale channel frames), and anything within those
+//! tolerances is uploaded; there is still no audio.
+//!
+//! External-playing mirror (T860): an embedder that owns the canonical
+//! transport (and therefore advances/copies the playhead itself, keeping
+//! `transport.playing == false` in the pane so its 1x tick cannot
+//! double-advance) can call [`PreviewPane::set_external_playing`] with
+//! the canonical playing state. The mirror then counts as "playing" for
+//! pump purposes only — [`PreviewPane::effective_playing`] drives
+//! `sync_pump` lifecycle and every `should_use_pump` gate — while
+//! playhead advancement remains caller-driven: [`PreviewPane::tick`]
+//! still advances `transport` only when `transport.playing` (pane-owned
+//! playback), never from the mirror, and the transport bar is unchanged.
 //!
 //! ffmpeg lookup: `OPENREEL_FFMPEG`, then the desktop-tauri spellings
 //! `OPENREEL_FFMPEG_PATH` / `OPENEDITOR_FFMPEG_PATH`, then bare `"ffmpeg"`
@@ -71,7 +86,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::crop::CropRect;
-use crate::playback::{FramePump, FramePumpConfig, MAX_DIMENSION as PUMP_MAX_DIMENSION};
+use crate::playback::{
+    FramePump, FramePumpConfig, PumpedFrame, MAX_DIMENSION as PUMP_MAX_DIMENSION,
+};
 
 // ---------------------------------------------------------------------------
 // Transport state
@@ -313,6 +330,8 @@ pub fn crop_filter_string(crop: Option<&CropRect>) -> Option<String> {
 /// argv for a one-frame raw-RGBA grab at `time_sec` (negative/non-finite
 /// times clamp to 0). Input seeking (`-ss` before `-i`) keeps the spawn
 /// fast; ffmpeg decodes-and-discards to the requested time.
+/// `-protocol_whitelist file,pipe` precedes the input (T850/F1): a
+/// crafted project path must never make ffmpeg fetch a network URL.
 ///
 /// When `crop` yields a filter (see [`crop_filter_string`]), it is
 /// inserted in the `-vf` chain immediately before `scale=...`, so it
@@ -354,6 +373,11 @@ pub fn build_frame_args_os(
         s("-loglevel"),
         s("error"),
         s("-nostdin"),
+        // T850/F1: input-only protocols, before `-i` (and before `-ss`,
+        // the other input option): local files (and pipes) only, so a
+        // URL-shaped project path cannot trigger a network fetch.
+        s("-protocol_whitelist"),
+        s("file,pipe"),
         s("-ss"),
         OsString::from(format!("{:.6}", sanitize_sec(time_sec))),
         s("-i"),
@@ -458,9 +482,22 @@ pub fn should_grab(playhead_sec: f64, last_frame: Option<i64>, fps: f64) -> bool
 /// this frame instead of spawning a one-frame grab: only while playing,
 /// with a (valid) source present, and a pump still alive. When the pump
 /// is not alive (not started yet, start failed, or it hit EOF) the
-/// caller falls back to the grab path. Pure.
+/// caller falls back to the grab path. Pure. Callers pass the combined
+/// playing state ([`effective_playing`]: pane-owned `transport.playing`
+/// or the T860 external mirror), so an externally-driven pane pumps
+/// coherently while its transport stays paused (see
+/// [`PreviewPane::effective_playing`]).
 pub fn should_use_pump(playing: bool, has_source: bool, pump_alive: bool) -> bool {
     playing && has_source && pump_alive
+}
+
+/// Combined playing state for pump purposes (T860): the pane's own
+/// transport flag OR the embedder's external-playing mirror (see
+/// [`PreviewPane::set_external_playing`]). This OR is the *only* effect
+/// of the mirror: it never advances the playhead (that stays with
+/// `transport.playing`/the caller). Pure.
+pub(crate) fn effective_playing(transport_playing: bool, external_playing: bool) -> bool {
+    transport_playing || external_playing
 }
 
 /// Whether `playhead_sec` jumped from `prev_playhead_sec` by more than
@@ -512,6 +549,55 @@ pub fn pump_needs_restart(
         )
 }
 
+/// How far ahead of the playhead (in frames) a pumped frame may be
+/// before it is held instead of uploaded (see [`pump_frame_timing`]).
+pub const PUMP_FRAME_AHEAD_HOLD_FRAMES: f64 = 1.5;
+/// How far behind the playhead (in frames) a pumped frame may be before
+/// it is dropped as stale (see [`pump_frame_timing`]).
+pub const PUMP_FRAME_BEHIND_DROP_FRAMES: f64 = 4.0;
+
+/// Pacing decision for one pumped frame (T760): [`Upload`](PumpFrameAction::Upload)
+/// it now, [`Hold`](PumpFrameAction::Hold) it in the pane's single
+/// pending-frame buffer until the playhead catches up, or
+/// [`Drop`](PumpFrameAction::Drop) it as stale.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PumpFrameAction {
+    /// Show the frame now.
+    Upload,
+    /// Frame is ahead of the playhead: buffer it (one pending frame) and
+    /// show it once the playhead is within tolerance.
+    Hold,
+    /// Frame is behind the playhead: discard it (and any older held
+    /// frame); the pump's next frame is closer to realtime.
+    Drop,
+}
+
+/// Pace one pumped frame against the transport playhead clock (T760):
+/// `frame_pts_sec` is the frame's *timeline* pts in seconds — the pump's
+/// start playhead (`config.start_sec`) plus the frame's pump-relative
+/// `pts_sec` — and `playhead_sec` is the current transport playhead.
+/// The signed distance in frames,
+/// `(frame_pts_sec - playhead_sec) * effective_fps(fps)`, decides:
+/// more than [`PUMP_FRAME_AHEAD_HOLD_FRAMES`] frames ahead is
+/// [`Hold`](PumpFrameAction::Hold), more than
+/// [`PUMP_FRAME_BEHIND_DROP_FRAMES`] frames behind is
+/// [`Drop`](PumpFrameAction::Drop), and anything within tolerance
+/// (boundaries inclusive) is [`Upload`](PumpFrameAction::Upload). Both
+/// times are sanitised (negative/non-finite become `0.0`, like
+/// [`frame_index`]) and an invalid `fps` falls back to 30 via
+/// [`effective_fps`]. Pure.
+pub fn pump_frame_timing(frame_pts_sec: f64, playhead_sec: f64, fps: f64) -> PumpFrameAction {
+    let delta_frames =
+        (sanitize_sec(frame_pts_sec) - sanitize_sec(playhead_sec)) * effective_fps(fps);
+    if delta_frames > PUMP_FRAME_AHEAD_HOLD_FRAMES {
+        PumpFrameAction::Hold
+    } else if delta_frames < -PUMP_FRAME_BEHIND_DROP_FRAMES {
+        PumpFrameAction::Drop
+    } else {
+        PumpFrameAction::Upload
+    }
+}
+
 /// [`FramePumpConfig`] for pumping `source` from `playhead_sec` at
 /// `fps` (the caller passes the transport frame rate): source path as
 /// probed, dimensions capped to the pump's per-side cap
@@ -526,6 +612,7 @@ pub fn pump_config_for(source: &PreviewSource, playhead_sec: f64, fps: f64) -> F
         height: source.height.min(PUMP_MAX_DIMENSION),
         fps: effective_fps(fps),
         start_sec: sanitize_sec(playhead_sec),
+        loop_mode: crate::playback::PumpLoopMode::Off,
     }
 }
 
@@ -805,6 +892,16 @@ pub struct PreviewPane {
     /// filters remain available as free functions
     /// ([`grab_frame_with_crop`]).
     pub crop: Option<CropRect>,
+    /// External-playing mirror (T860): the embedder's canonical
+    /// playing state, mirrored in via [`Self::set_external_playing`]
+    /// when the embedder owns (and advances) the playhead and keeps
+    /// `transport.playing == false` in the pane. Defaults to `false`
+    /// and is caller-owned: `load_source`/`clear_source` do not reset
+    /// it (like `crop`), so the embedder re-sets it whenever the
+    /// canonical state changes. It is consulted only through
+    /// [`Self::effective_playing`] for pump lifecycle/`should_use_pump`
+    /// gating; it never advances `transport.playhead_sec`.
+    external_playing: bool,
     /// Cancellation flag for the in-flight grab worker: set by
     /// `load_source`/`clear_source` so an orphaned worker kills its
     /// ffmpeg child promptly instead of running to completion.
@@ -840,6 +937,25 @@ pub struct PreviewPane {
     /// (playhead seconds; see `PUMP_RETRY_SEC`). Cleared on pause, on a
     /// seek jump, and on source load/clear.
     pump_suppress_until_sec: Option<f64>,
+    /// The one pumped frame held back by pacing (T760): a frame more
+    /// than `PUMP_FRAME_AHEAD_HOLD_FRAMES` ahead of the playhead (see
+    /// [`pump_frame_timing`]) is buffered here instead of uploaded, and
+    /// uploaded by a later `poll_pump` once the playhead catches up.
+    /// Single slot: a newer held-behind frame replaces/discards it per
+    /// the rules in `poll_pump`. Cleared on pause, seek, source change,
+    /// and any pump stop (see `stop_pump`/`clear_pump_pacing_state`).
+    pending_pumped_frame: Option<PumpedFrame>,
+    /// Timeline origin of the current pump (T760): the playhead the pump
+    /// was started at, i.e. its config's `start_sec`. A pumped frame's
+    /// timeline pts is this plus `frame.pts_sec`. Set by a successful
+    /// `start_pump`, cleared with the pump.
+    pump_start_playhead_sec: Option<f64>,
+    /// Wall-clock instant the current pump was started (T760), recorded
+    /// alongside [`Self::pump_start_playhead_sec`] at `start_pump` time
+    /// (see `PreviewPane::pump_elapsed`). The pacing decision itself
+    /// compares against the transport playhead, which `tick` advances
+    /// from the egui input (wall) clock. Cleared with the pump.
+    pump_started_at: Option<Instant>,
 }
 
 impl PreviewPane {
@@ -857,6 +973,57 @@ impl PreviewPane {
         self.crop = crop
             .map(|c| c.sanitized())
             .filter(|c| *c != CropRect::default());
+    }
+
+    /// Mirror the embedder's canonical playing state into the pane
+    /// (T860). An embedder that owns the transport keeps
+    /// `transport.playing == false` here (so the pane's 1x tick cannot
+    /// double-advance the playhead it already advanced/copied in) and
+    /// instead mirrors its canonical `playing` through this setter,
+    /// typically once per frame before [`Self::ui`]:
+    ///
+    /// ```ignore
+    /// // app-side embedder (canonical transport is authoritative):
+    /// self.preview.transport.playhead_sec = self.transport.playhead_sec;
+    /// self.preview.transport.duration_sec = self.transport.duration_sec;
+    /// self.preview.transport.frame_rate = self.transport.frame_rate();
+    /// self.preview.transport.playing = false; // pane must not advance it
+    /// self.preview.set_external_playing(self.transport.playing);
+    /// self.preview.ui(ui);
+    /// ```
+    ///
+    /// While the mirror is `true` the pane treats itself as playing
+    /// for pump purposes only (see [`Self::effective_playing`]):
+    /// `sync_pump` starts/keeps/restarts the decode pump and gated
+    /// `should_use_pump` checks pass, exactly as for pane-owned
+    /// playback. The mirror never mutates `transport.playing` and the
+    /// pane never advances the playhead from it — in external mode the
+    /// caller advances and copies in the playhead (advancement stays
+    /// caller-driven; shuttle/loop/rate semantics remain the caller's).
+    /// Forced grabs are unchanged: [`Self::request_frame_now`] still
+    /// stops the pump and suppresses its restart briefly, so a forced
+    /// still is not superseded by pumped frames. Panes used standalone
+    /// never set this and keep the default `false`.
+    pub fn set_external_playing(&mut self, playing: bool) {
+        self.external_playing = playing;
+    }
+
+    /// The embedder-mirrored canonical playing state set via
+    /// [`Self::set_external_playing`] (default `false`). Distinct from
+    /// `transport.playing`: setting it does not change the pane-owned
+    /// transport flag.
+    pub fn external_playing(&self) -> bool {
+        self.external_playing
+    }
+
+    /// Playing state for pump purposes (T860): pane-owned
+    /// `transport.playing` OR the external mirror. This is the single
+    /// predicate `sync_pump` and every `should_use_pump` call site in
+    /// the pane gate on, so external playback pumps coherently while
+    /// `transport.tick` advancement remains gated on
+    /// `transport.playing` alone.
+    pub(crate) fn effective_playing(&self) -> bool {
+        effective_playing(self.transport.playing, self.external_playing)
     }
 
     /// Signal any in-flight grab worker to kill its ffmpeg child and
@@ -881,13 +1048,26 @@ impl PreviewPane {
         self.pump.as_ref().is_some_and(|pump| pump.is_alive())
     }
 
+    /// Clear the T760 pacing state (held frame + pump start tracking).
+    /// Called on every pump stop and at the pause/seek lifecycle points
+    /// in `sync_pump`, so a held frame can never be uploaded against a
+    /// different transport position or source than it was paced for.
+    fn clear_pump_pacing_state(&mut self) {
+        self.pending_pumped_frame = None;
+        self.pump_start_playhead_sec = None;
+        self.pump_started_at = None;
+    }
+
     /// Stop (kill ffmpeg + join its threads) and drop the pump, if any.
     /// The current texture is untouched, so a pause-stop keeps the last
-    /// pumped frame on screen.
+    /// pumped frame on screen. Also clears the pacing state (held frame
+    /// and start tracking), which is what makes pause/seek-restart/
+    /// source-change/stop paths drop a held frame.
     fn stop_pump(&mut self) {
         if let Some(mut pump) = self.pump.take() {
             pump.stop();
         }
+        self.clear_pump_pacing_state();
     }
 
     /// Suppress pump (re)starts until the playhead advances past
@@ -996,9 +1176,22 @@ impl PreviewPane {
     }
 
     /// Whether a decode pump is currently running (started, ffmpeg not
-    /// yet exited). Always `false` while paused or with no valid source.
+    /// yet exited). Always `false` while effectively paused (neither
+    /// transport nor external mirror playing) or with no valid source.
     pub fn is_pump_running(&self) -> bool {
         self.pump_alive()
+    }
+
+    /// Whether pacing (T760) is currently holding one pumped frame back
+    /// from upload until the playhead catches up to it.
+    pub fn has_pending_pumped_frame(&self) -> bool {
+        self.pending_pumped_frame.is_some()
+    }
+
+    /// Wall-clock time since the current pump started (T760 start
+    /// tracking), or `None` when no pump start is being tracked.
+    pub fn pump_elapsed(&self) -> Option<Duration> {
+        self.pump_started_at.map(|started| started.elapsed())
     }
 
     pub fn texture(&self) -> Option<&TextureHandle> {
@@ -1144,7 +1337,9 @@ impl PreviewPane {
     /// Start a pump for the current source at the current playhead
     /// (config from [`pump_config_for`]: source path, pane/source dims
     /// capped, `fps` = transport frame rate, start at the playhead),
-    /// using [`ffmpeg_path`]. On failure records the error and
+    /// using [`ffmpeg_path`]. On success records the pacing start
+    /// tracking (start playhead + wall-clock instant, T760) and clears
+    /// any held frame; on failure records the error and
     /// suppresses retries for `PUMP_RETRY_SEC` of playhead time, so the
     /// caller falls back to the grab path. Returns whether a pump is
     /// now running.
@@ -1156,14 +1351,21 @@ impl PreviewPane {
             return false;
         }
         let config = pump_config_for(&source, self.transport.playhead_sec, self.transport.frame_rate);
+        // Timeline origin for pacing (T760): frames from this pump get
+        // timeline pts = this start playhead + frame.pts_sec.
+        let pump_start_sec = sanitize_sec(config.start_sec);
         let ffmpeg = ffmpeg_path();
         match FramePump::start(config, ffmpeg.as_os_str()) {
             Ok(pump) => {
                 self.pump = Some(pump);
+                self.pump_start_playhead_sec = Some(pump_start_sec);
+                self.pump_started_at = Some(Instant::now());
+                self.pending_pumped_frame = None;
                 self.pump_suppress_until_sec = None;
                 true
             }
             Err(e) => {
+                self.clear_pump_pacing_state();
                 self.last_error = Some(format!("playback pump failed to start: {e}"));
                 self.suppress_pump_retry();
                 false
@@ -1171,32 +1373,119 @@ impl PreviewPane {
         }
     }
 
-    /// Drain the pump's newest frame (if any) into the texture via
-    /// [`Self::upload_color_image`]. Returns `true` when the pump path
-    /// is in use this frame (pump still alive afterwards — including
-    /// "just started, no frame yet", which suppresses a competing
-    /// grab); `false` when there is no pump or it died/failed this
-    /// poll, in which case the caller falls back to the grab path for
-    /// the still at the current playhead. A delivered frame aligns the
-    /// grab trackers to the current playhead, so a pump that dies
-    /// right after delivering does not trigger a redundant grab that
-    /// could clear its frame. Death (EOF/error) reaps the pump,
-    /// suppresses restarts briefly, and surfaces ffmpeg's stderr tail
-    /// when no frame arrived to show.
+    /// Drain the pump's newest frame (if any), pace it against the
+    /// transport playhead (T760), and upload it if due via
+    /// [`Self::upload_color_image`]. A frame's timeline pts is the
+    /// tracked pump start playhead (`pump_start_playhead_sec`, falling
+    /// back to the pump config's `start_sec`) plus `frame.pts_sec`;
+    /// [`pump_frame_timing`] then decides (tolerances in frames):
+    ///
+    /// - `Upload` (within +1.5/-4 frames of the playhead): upload now,
+    ///   superseding any older held frame.
+    /// - `Hold` (ahead by >1.5 frames): buffer the frame in the single
+    ///   `pending_pumped_frame` slot and upload nothing for it yet (the
+    ///   previous texture stays on screen). If an older held frame has
+    ///   just become due, upload that instead and hold the new frame; if
+    ///   the older held frame is still ahead it is kept (it is due
+    ///   sooner) and the newer ahead frame is dropped; if the older
+    ///   held frame is stale, the new frame replaces it.
+    /// - `Drop` (behind by >4 frames): discard the frame and any older
+    ///   held frame with it (`poll_latest` has already dropped stale
+    ///   channel frames, so this only fires when decode fell behind).
+    ///
+    /// With no fresh frame, a held frame is re-evaluated against the
+    /// current playhead: uploaded when due, kept while ahead, discarded
+    /// when stale. Returns `true` when the pump path is in use this
+    /// frame (pump still alive afterwards — including "just started, no
+    /// frame yet" and held/dropped frames, which suppress a competing
+    /// grab); `false` when there is no pump or it died/failed this poll,
+    /// in which case the caller falls back to the grab path for the
+    /// still at the current playhead. A delivered frame aligns the grab
+    /// trackers to the current playhead, so a pump that dies right after
+    /// delivering does not trigger a redundant grab that could clear
+    /// its frame. Death (EOF/error) reaps the pump, clears the pacing
+    /// state, suppresses restarts briefly, and surfaces ffmpeg's stderr
+    /// tail when no frame arrived to show.
     fn poll_pump(&mut self, ctx: &Context) -> bool {
-        let (frame, alive, width, height) = {
+        let (fresh_frame, alive, width, height, config_start_sec) = {
             let Some(pump) = self.pump.as_mut() else {
                 return false;
             };
             let frame = pump.poll_latest();
             let alive = pump.is_alive();
             let config = pump.config();
-            (frame, alive, config.width, config.height)
+            (frame, alive, config.width, config.height, config.start_sec)
         };
-        let had_frame = frame.is_some();
+        let had_frame = fresh_frame.is_some();
+        let playhead_sec = sanitize_sec(self.transport.playhead_sec);
+        let origin_sec = self
+            .pump_start_playhead_sec
+            .unwrap_or_else(|| sanitize_sec(config_start_sec));
+        let timeline_pts = |frame: &PumpedFrame| origin_sec + sanitize_sec(frame.pts_sec);
+        let fps = self.transport.frame_rate;
+
+        // Pacing (T760): choose at most one frame to upload this poll and
+        // maintain the single held-frame slot.
+        let pending = self.pending_pumped_frame.take();
+        let mut candidate: Option<PumpedFrame> = None;
+        match fresh_frame {
+            Some(frame) => {
+                match pump_frame_timing(timeline_pts(&frame), playhead_sec, fps) {
+                    PumpFrameAction::Upload => {
+                        // Newest due frame wins; a held older frame is
+                        // superseded (already taken, not restored).
+                        candidate = Some(frame);
+                    }
+                    PumpFrameAction::Hold => match pending {
+                        Some(held) => {
+                            match pump_frame_timing(timeline_pts(&held), playhead_sec, fps) {
+                                PumpFrameAction::Upload => {
+                                    // The held frame is due now: show it,
+                                    // and hold the newer ahead frame.
+                                    candidate = Some(held);
+                                    self.pending_pumped_frame = Some(frame);
+                                }
+                                PumpFrameAction::Hold => {
+                                    // Both ahead: the held frame is closer
+                                    // to the playhead (due sooner), so keep
+                                    // it and drop the newer ahead frame.
+                                    self.pending_pumped_frame = Some(held);
+                                }
+                                PumpFrameAction::Drop => {
+                                    // Held frame went stale while the new
+                                    // one raced ahead: replace it.
+                                    self.pending_pumped_frame = Some(frame);
+                                }
+                            }
+                        }
+                        None => {
+                            self.pending_pumped_frame = Some(frame);
+                        }
+                    },
+                    PumpFrameAction::Drop => {
+                        // Behind the playhead by >4 frames: drop the fresh
+                        // frame and the older held frame with it.
+                    }
+                }
+            }
+            None => {
+                if let Some(held) = pending {
+                    match pump_frame_timing(timeline_pts(&held), playhead_sec, fps) {
+                        PumpFrameAction::Upload => {
+                            candidate = Some(held);
+                        }
+                        PumpFrameAction::Hold => {
+                            self.pending_pumped_frame = Some(held);
+                        }
+                        PumpFrameAction::Drop => {}
+                    }
+                }
+            }
+        }
+
         let mut delivered = false;
         let mut upload_failed = false;
-        if let Some(frame) = frame {
+        if let Some(frame) = candidate {
             match rgba_to_color_image(&frame.rgba, width, height) {
                 Ok(image) => {
                     delivered = self.upload_color_image(ctx, image);
@@ -1222,8 +1511,9 @@ impl PreviewPane {
                 }
                 None => String::new(),
             };
+            self.clear_pump_pacing_state();
             self.suppress_pump_retry();
-            if !had_frame && !tail.is_empty() {
+            if !delivered && !had_frame && !tail.is_empty() {
                 self.last_error = Some(format!("playback pump ended: {tail}"));
             }
             return false;
@@ -1232,12 +1522,13 @@ impl PreviewPane {
             // A frame the pane can never display (bad size / oversized
             // for this backend): stop rather than rejecting every
             // pumped frame, and let the grab path report the still.
+            // (`stop_pump` also clears the pacing state.)
             self.stop_pump();
             self.suppress_pump_retry();
             return false;
         }
         should_use_pump(
-            self.transport.playing,
+            self.effective_playing(),
             self.has_valid_source(),
             self.pump_alive(),
         )
@@ -1250,13 +1541,17 @@ impl PreviewPane {
     /// frame (caller must not also spawn a grab); `false` to fall back
     /// to the grab path.
     ///
-    /// - Paused / no valid source: stop the pump, keeping the last
-    ///   texture. Unless the playhead jumped (step/scrub while
+    /// - Effectively paused (neither `transport.playing` nor the T860
+    ///   external mirror; see [`Self::effective_playing`]) / no valid
+    ///   source: stop the pump, keeping the last
+    ///   texture, and clear any pacing-held frame (T760). Unless the
+    ///   playhead jumped (step/scrub while
     ///   pausing), the grab trackers are aligned to the playhead so
     ///   the paused still-grab does not replace the kept frame; after
     ///   a jump they stay stale and the grab fires at the new time.
     /// - Playing with a pump and a seek/step jump: stop + restart at
-    ///   the new playhead (also re-arms a suppressed/dead pump).
+    ///   the new playhead (also re-arms a suppressed/dead pump), clearing
+    ///   any pacing-held frame for the old position (T760).
     /// - Playing without a (live) pump: start one at the playhead,
     ///   unless retry-suppressed (see `PUMP_RETRY_SEC`).
     fn sync_pump(&mut self, ctx: &Context, expected_advance_sec: f64) -> bool {
@@ -1269,7 +1564,7 @@ impl PreviewPane {
             fps,
         );
 
-        if !self.transport.playing || !self.has_valid_source() {
+        if !self.effective_playing() || !self.has_valid_source() {
             let had_pump = self.pump.is_some();
             if had_pump {
                 self.stop_pump();
@@ -1277,6 +1572,8 @@ impl PreviewPane {
                     self.align_grab_trackers_to_current();
                 }
             }
+            // Pause (or losing the source) drops any pacing-held frame.
+            self.clear_pump_pacing_state();
             self.pump_suppress_until_sec = None;
             self.last_seen_playhead = Some(playhead);
             return false;
@@ -1292,7 +1589,10 @@ impl PreviewPane {
             self.stop_pump();
         }
         if seek_detected {
-            // A fresh position re-arms even a suppressed pump.
+            // A fresh position re-arms even a suppressed pump, and drops
+            // any pacing-held frame timed for the old position (T760);
+            // `start_pump` below re-tracks pacing for the new pump.
+            self.clear_pump_pacing_state();
             self.pump_suppress_until_sec = None;
         }
 
@@ -1320,7 +1620,13 @@ impl PreviewPane {
     ///
     /// When paused the playhead does not move, but the pump is still
     /// synchronised (an external pause/step/seek stops it; see
-    /// `sync_pump`). When playing it delegates to
+    /// `sync_pump`). With only the T860 external mirror playing
+    /// (`transport.playing == false`), the playhead likewise does not
+    /// move here — advancement is caller-driven (the embedder copies
+    /// its canonical playhead in) — but the pump is synchronised as
+    /// playing (with `dt_sec` as the expected advance), so it
+    /// starts/keeps/restarts and supplies frames. When pane-owned
+    /// playing it delegates to
     /// [`TransportState::tick`] (which pauses at the end of a known
     /// duration), then synchronises the pump at the new playhead:
     /// while a pump is alive this frame's display comes from
@@ -1336,7 +1642,21 @@ impl PreviewPane {
     /// reactive (eframe) mode.
     pub fn tick(&mut self, dt_sec: f64, ctx: &Context) {
         if !self.transport.playing {
-            self.sync_pump(ctx, 0.0);
+            // Pane-owned playback is off, so the pane must not advance
+            // the playhead here. In external-only mode (T860 mirror set,
+            // transport paused) the caller has already advanced/copied
+            // the playhead over this tick's wall interval, so that
+            // interval (`dt_sec`, the egui-clock diff when driven via
+            // `ui`) is the expected advance for pump seek detection —
+            // a caller seek/loop/rate jump beyond tolerance still
+            // restarts the pump at the new playhead. Fully paused
+            // keeps the historic expected advance of `0.0`.
+            let expected_advance_sec = if self.external_playing {
+                dt_sec
+            } else {
+                0.0
+            };
+            self.sync_pump(ctx, expected_advance_sec);
             return;
         }
         self.transport.tick(dt_sec);
@@ -1387,7 +1707,7 @@ impl PreviewPane {
     /// this is also the fallback used when the pump is absent/dead.
     pub fn request_frame_if_needed(&mut self, ctx: &Context) {
         if should_use_pump(
-            self.transport.playing,
+            self.effective_playing(),
             self.has_valid_source(),
             self.pump_alive(),
         ) {
@@ -1715,6 +2035,15 @@ mod tests {
         let ss = args.iter().position(|a| a == "-ss").unwrap();
         let i = args.iter().position(|a| a == "-i").unwrap();
         assert!(ss < i, "{j}");
+        // T850/F1: `-protocol_whitelist file,pipe` (inserted pair, golden
+        // otherwise unchanged) must precede -ss/-i so ffmpeg can only
+        // open local-file/pipe inputs, never a crafted URL.
+        let wl = args
+            .iter()
+            .position(|a| a == "-protocol_whitelist")
+            .expect("protocol whitelist present");
+        assert_eq!(args[wl + 1], "file,pipe", "{j}");
+        assert!(wl < ss && ss < i, "{j}");
     }
 
     #[test]
@@ -2243,6 +2572,14 @@ mod tests {
             .position(|a| a.to_str() == Some("-i"))
             .expect("-i present");
         assert_eq!(args[i + 1], OsString::from("in.mov"));
+        // T850/F1: the OsString builder carries the same whitelist pair
+        // before -i.
+        let wl = args
+            .iter()
+            .position(|a| a.to_str() == Some("-protocol_whitelist"))
+            .expect("protocol whitelist present");
+        assert_eq!(args[wl + 1], OsString::from("file,pipe"));
+        assert!(wl < i);
         // The lossy legacy spelling agrees for ordinary UTF-8 paths.
         let lossy = build_frame_args(Path::new("in.mov"), 1.5, 1280, 720, None);
         let j = lossy.iter().position(|a| a == "-i").expect("-i present");
@@ -2416,6 +2753,96 @@ mod tests {
         }
     }
 
+    // --- external-playing mirror (T860) -------------------------------------
+
+    #[test]
+    fn external_playing_defaults_false_and_set_get_roundtrip() {
+        let mut pane = PreviewPane::default();
+        assert!(!pane.external_playing(), "mirror defaults to false");
+        assert!(!pane.transport.playing);
+        assert!(!pane.effective_playing());
+
+        pane.set_external_playing(true);
+        assert!(pane.external_playing());
+        assert!(
+            !pane.transport.playing,
+            "the mirror must not mutate pane-owned transport.playing"
+        );
+        assert!(pane.effective_playing());
+
+        pane.set_external_playing(false);
+        assert!(!pane.external_playing());
+        assert!(!pane.effective_playing());
+
+        // Caller-owned mirror (like `crop`): a source load/clear resets
+        // the pane transport but not the embedder's mirror; the
+        // embedder re-sets it when its canonical state changes.
+        pane.set_external_playing(true);
+        pane.load_source(PreviewSource {
+            path: PathBuf::from("clip.mov"),
+            width: 640,
+            height: 360,
+            duration_sec: 12.0,
+            frame_rate: 24.0,
+        });
+        assert!(pane.external_playing(), "load_source preserves the mirror");
+        assert!(!pane.transport.playing, "load_source still resets transport");
+        pane.clear_source();
+        assert!(pane.external_playing(), "clear_source preserves the mirror");
+    }
+
+    #[test]
+    fn effective_playing_truth_table_all_four_combos() {
+        for transport_playing in [false, true] {
+            for external_playing in [false, true] {
+                let expected = transport_playing || external_playing;
+                assert_eq!(
+                    effective_playing(transport_playing, external_playing),
+                    expected,
+                    "pure helper: transport={transport_playing} external={external_playing}"
+                );
+                let mut pane = PreviewPane::default();
+                pane.transport.playing = transport_playing;
+                pane.set_external_playing(external_playing);
+                assert_eq!(
+                    pane.effective_playing(),
+                    expected,
+                    "pane method: transport={transport_playing} external={external_playing}"
+                );
+                // Pump gate integration: effective playing alone is not
+                // enough — a source and a live pump are still required.
+                assert_eq!(
+                    should_use_pump(pane.effective_playing(), true, true),
+                    expected,
+                    "pump gate with source+alive pump"
+                );
+                assert!(!should_use_pump(pane.effective_playing(), false, true));
+                assert!(!should_use_pump(pane.effective_playing(), true, false));
+            }
+        }
+    }
+
+    #[test]
+    fn pane_tick_external_only_never_advances_transport() {
+        let ctx = Context::default();
+        let mut pane = PreviewPane::default();
+        pane.transport.seek(2.0);
+        pane.set_external_playing(true);
+        // External-only: advancement is caller-driven, so the pane tick
+        // leaves the (copied-in) playhead and transport flag untouched
+        // (it only synchronises the pump, which needs a source here).
+        pane.tick(0.5, &ctx);
+        assert_eq!(pane.transport.playhead_sec, 2.0, "mirror never advances");
+        assert!(!pane.transport.playing, "mirror does not set transport.playing");
+        assert!(pane.external_playing());
+        assert!(!pane.is_pump_running(), "no source: no pump");
+
+        // Contrast: pane-owned playing still advances by dt as before.
+        pane.transport.play();
+        pane.tick(0.5, &ctx);
+        assert!((pane.transport.playhead_sec - 2.5).abs() < 1e-9);
+    }
+
     #[test]
     fn pump_seek_detected_only_beyond_expected_advance_plus_tolerance() {
         // 30 fps tolerance is 0.75 frame = 0.025s.
@@ -2513,5 +2940,204 @@ mod tests {
         assert_eq!(pane.source_path(), None);
         assert_eq!(pane.source_dimensions(), None);
         assert!(!pane.is_pump_running());
+    }
+
+    // --- pump frame pacing (T760) -------------------------------------------
+
+    #[test]
+    fn pump_frame_timing_uploads_within_tolerances() {
+        // 30 fps: at the playhead, +1 frame ahead, and -3 frames behind
+        // are all within the +1.5/-4 frame tolerances.
+        assert_eq!(pump_frame_timing(1.0, 1.0, 30.0), PumpFrameAction::Upload);
+        assert_eq!(
+            pump_frame_timing(1.0 + 1.0 / 30.0, 1.0, 30.0),
+            PumpFrameAction::Upload,
+            "+1 frame ahead"
+        );
+        assert_eq!(
+            pump_frame_timing(1.0 - 3.0 / 30.0, 1.0, 30.0),
+            PumpFrameAction::Upload,
+            "-3 frames behind"
+        );
+        // Exact boundaries upload (4 fps: 1.5 frames = 0.375s and 4
+        // frames = 1.0s are exact in binary floating point).
+        assert_eq!(
+            pump_frame_timing(1.375, 1.0, 4.0),
+            PumpFrameAction::Upload,
+            "exactly +1.5 frames ahead"
+        );
+        assert_eq!(
+            pump_frame_timing(0.0, 1.0, 4.0),
+            PumpFrameAction::Upload,
+            "exactly -4 frames behind"
+        );
+    }
+
+    #[test]
+    fn pump_frame_timing_holds_beyond_1p5_frames_ahead() {
+        // +2 frames at 30 fps, and far ahead: hold for the playhead.
+        assert_eq!(
+            pump_frame_timing(1.0 + 2.0 / 30.0, 1.0, 30.0),
+            PumpFrameAction::Hold,
+            "+2 frames ahead"
+        );
+        assert_eq!(
+            pump_frame_timing(5.0, 1.0, 30.0),
+            PumpFrameAction::Hold,
+            "far ahead"
+        );
+        // Just past the boundary at 4 fps: 0.376s = 1.504 frames.
+        assert_eq!(
+            pump_frame_timing(1.376, 1.0, 4.0),
+            PumpFrameAction::Hold,
+            "just over +1.5 frames"
+        );
+        assert_eq!(
+            pump_frame_timing(2.0, 1.0, 4.0),
+            PumpFrameAction::Hold,
+            "+4 frames at 4 fps"
+        );
+    }
+
+    #[test]
+    fn pump_frame_timing_drops_beyond_4_frames_behind() {
+        // -5 frames at 30 fps, and far behind: stale, drop it.
+        assert_eq!(
+            pump_frame_timing(1.0 - 5.0 / 30.0, 1.0, 30.0),
+            PumpFrameAction::Drop,
+            "-5 frames behind"
+        );
+        assert_eq!(
+            pump_frame_timing(0.0, 10.0, 30.0),
+            PumpFrameAction::Drop,
+            "far behind"
+        );
+        // Just past the boundary at 4 fps: -1.01s = -4.04 frames, and
+        // exactly -5 frames (1.25s at 4 fps from a 2.0s playhead).
+        assert_eq!(
+            pump_frame_timing(0.99, 2.0, 4.0),
+            PumpFrameAction::Drop,
+            "just over -4 frames"
+        );
+        assert_eq!(
+            pump_frame_timing(0.75, 2.0, 4.0),
+            PumpFrameAction::Drop,
+            "-5 frames at 4 fps"
+        );
+    }
+
+    #[test]
+    fn pump_frame_timing_invalid_fps_falls_back_to_effective_30() {
+        // Every absurd fps falls back to 30 via effective_fps, so the
+        // same +1/+2/-5 frame offsets decide identically.
+        for fps in [f64::NAN, f64::INFINITY, 0.0, -24.0, 2000.0, 1e308, 0.0001] {
+            assert_eq!(
+                pump_frame_timing(1.0 + 1.0 / 30.0, 1.0, fps),
+                PumpFrameAction::Upload,
+                "fps={fps} +1 frame"
+            );
+            assert_eq!(
+                pump_frame_timing(1.0 + 2.0 / 30.0, 1.0, fps),
+                PumpFrameAction::Hold,
+                "fps={fps} +2 frames"
+            );
+            assert_eq!(
+                pump_frame_timing(1.0 - 5.0 / 30.0, 1.0, fps),
+                PumpFrameAction::Drop,
+                "fps={fps} -5 frames"
+            );
+        }
+        // In-band rates are honoured: -0.15s is -1.5 frames at 10 fps
+        // (upload) but -4.5 frames at 30 fps (drop).
+        assert_eq!(
+            pump_frame_timing(0.85, 1.0, 10.0),
+            PumpFrameAction::Upload,
+            "10 fps honoured"
+        );
+        assert_eq!(
+            pump_frame_timing(0.85, 1.0, 30.0),
+            PumpFrameAction::Drop,
+            "30 fps honoured"
+        );
+    }
+
+    #[test]
+    fn pump_frame_timing_sanitizes_nonfinite_times_to_zero() {
+        // Both times bad: both sanitize to 0, delta 0 -> upload.
+        assert_eq!(
+            pump_frame_timing(f64::NAN, f64::NAN, 30.0),
+            PumpFrameAction::Upload
+        );
+        // Bad playhead sanitizes to 0: a frame at 1.0s is 30 frames
+        // ahead of it -> hold. Bad frame pts sanitizes to 0: 30 frames
+        // behind a 1.0s playhead -> drop.
+        assert_eq!(
+            pump_frame_timing(1.0, f64::NAN, 30.0),
+            PumpFrameAction::Hold
+        );
+        assert_eq!(
+            pump_frame_timing(f64::NAN, 1.0, 30.0),
+            PumpFrameAction::Drop
+        );
+        assert_eq!(
+            pump_frame_timing(f64::INFINITY, f64::INFINITY, 30.0),
+            PumpFrameAction::Upload
+        );
+    }
+
+    #[test]
+    fn pump_pacing_state_cleared_on_pause_and_source_change() {
+        let ctx = Context::default();
+        let frame = || PumpedFrame {
+            index: 3,
+            pts_sec: 0.1,
+            rgba: vec![0u8; 16],
+            start_sec: 0.0,
+        };
+        let mut pane = PreviewPane::default();
+        pane.load_source(PreviewSource {
+            path: PathBuf::from("clip.mov"),
+            width: 640,
+            height: 360,
+            duration_sec: 12.0,
+            frame_rate: 24.0,
+        });
+
+        // Paused sync_pump (the pause lifecycle point) clears the held
+        // frame and the start tracking.
+        pane.pending_pumped_frame = Some(frame());
+        pane.pump_start_playhead_sec = Some(0.0);
+        pane.pump_started_at = Some(Instant::now());
+        assert!(pane.has_pending_pumped_frame());
+        assert!(pane.pump_elapsed().is_some());
+        assert!(!pane.sync_pump(&ctx, 0.0), "paused: no pump supplies");
+        assert!(!pane.has_pending_pumped_frame(), "pause clears held frame");
+        assert_eq!(pane.pump_start_playhead_sec, None);
+        assert_eq!(pane.pump_started_at, None);
+        assert_eq!(pane.pump_elapsed(), None);
+
+        // Source load clears it (via stop_pump).
+        pane.pending_pumped_frame = Some(frame());
+        pane.pump_start_playhead_sec = Some(0.0);
+        pane.pump_started_at = Some(Instant::now());
+        pane.load_source(PreviewSource {
+            path: PathBuf::from("other.mov"),
+            width: 640,
+            height: 360,
+            duration_sec: 12.0,
+            frame_rate: 24.0,
+        });
+        assert!(!pane.has_pending_pumped_frame(), "source load clears held frame");
+        assert_eq!(pane.pump_start_playhead_sec, None);
+        assert_eq!(pane.pump_started_at, None);
+
+        // Source clear clears it too.
+        pane.pending_pumped_frame = Some(frame());
+        pane.pump_start_playhead_sec = Some(0.0);
+        pane.pump_started_at = Some(Instant::now());
+        pane.clear_source();
+        assert!(!pane.has_pending_pumped_frame(), "source clear clears held frame");
+        assert_eq!(pane.pump_start_playhead_sec, None);
+        assert_eq!(pane.pump_started_at, None);
     }
 }

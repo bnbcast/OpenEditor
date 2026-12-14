@@ -1,6 +1,6 @@
-//! Audio mixer panel prototype (T540): per-track gain / mute / solo
-//! state, a master gain, pure effective-gain logic, and dB <-> linear
-//! conversion helpers.
+//! Audio mixer panel prototype (T540): per-track gain / pan / mute /
+//! solo state, a master gain, pure effective-gain logic, and dB <->
+//! linear conversion helpers.
 //!
 //! Editing mutates [`MixerState`] / [`TrackMixerState`] in place —
 //! no playback wiring yet. When the preview/export mixdown lands,
@@ -19,11 +19,18 @@
 //! `Track.audio_rack.pan` (`-1..=1`). A missing rack/volume/pan reads
 //! as unity gain / centre pan. Non-audio tracks (`track_type !=
 //! Audio`) are skipped in both directions, preserving their original
-//! index in [`TrackMixerBinding::track_index`]. The master gain has
-//! no track-level counterpart (`Timeline.master_audio_rack` exists
-//! but is deliberately not read or written here), and `solo_safe`,
-//! automation, rack effects/`extra`, and per-clip volumes are left
-//! untouched.
+//! index in [`TrackMixerBinding::track_index`]. The master gain is
+//! timeline-level only — there is no per-track counterpart — and is
+//! bridged separately against `Timeline.master_audio_rack` via
+//! [`master_gain_db_from_timeline`] / [`apply_master_gain_db`] (or
+//! the [`MixerState::sync_master_from_timeline`] /
+//! [`MixerState::apply_master_to_timeline`] wrappers): the same
+//! linear `volume` conversion in both directions, creating the
+//! master rack on write when absent while preserving its effects/
+//! `extra` and leaving `pan` untouched. This is unrelated to
+//! `timeline.rs`'s `TimelineState.track_mixer` vec, which is not
+//! read or written here. `solo_safe`, automation, rack effects/
+//! `extra`, and per-clip volumes are otherwise left untouched.
 //!
 //! Effective-gain rule (mirrors the web engine's
 //! `packages/core/src/audio/track-audibility.ts`, minus solo-safe,
@@ -114,6 +121,35 @@ pub fn clamp_pan(value: f32) -> f32 {
     }
 }
 
+/// Format a stereo pan for display: `"Center"` at (or rounding to)
+/// `0`, otherwise `"L<percent>"` / `"R<percent>"` — e.g.
+/// `pan_label(-0.5)` is `"L50"`, `pan_label(0.3)` is `"R30"`,
+/// `pan_label(0.0)` is `"Center"`.
+///
+/// The input is sanitized first via [`clamp_pan`]: out-of-range
+/// values saturate at `L100`/`R100` and non-finite input is
+/// `"Center"`. The percent is `abs(pan) * 100` rounded to the
+/// nearest integer, so values within half a percent of centre also
+/// read `"Center"`.
+///
+/// This mirrors the semantics of `crate::inspector::pan_label`
+/// exactly, duplicated here because the mixer panel formats its pan
+/// slider locally and this module deliberately keeps no dependency
+/// on `inspector`. Integrator dedupe candidate: hoist one shared
+/// `pan_label` (and the pan clamp beside it) into a common home and
+/// re-export it from both modules.
+pub fn pan_label(pan: f32) -> String {
+    let pan = clamp_pan(pan);
+    let percent = (pan.abs() * 100.0).round() as i64;
+    if percent == 0 {
+        "Center".to_string()
+    } else if pan < 0.0 {
+        format!("L{percent}")
+    } else {
+        format!("R{percent}")
+    }
+}
+
 /// Convert a gain in dB to a linear amplitude multiplier:
 /// `10^(db/20)` (so `0` dB -> `1.0`, `+6.02` dB -> `2.0`, `-6.02` dB ->
 /// `0.5`).
@@ -154,9 +190,10 @@ pub fn linear_to_gain_db(linear: f32) -> f32 {
 /// `-1..=1`; call [`Self::sanitize`] after any untrusted edit (the
 /// panel does this before and after its widgets run, and the
 /// effective-gain getters clamp on the fly without mutating). The
-/// panel widgets do not edit `pan` yet — it is carried so the model
-/// bridge can round-trip `AudioRack.pan` honestly instead of
-/// flattening it to centre.
+/// panel edits `pan` with a slider bound directly to this field
+/// (see [`render_track_mixer_row`]), so the model bridge can
+/// round-trip `AudioRack.pan` honestly instead of flattening it to
+/// centre.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TrackMixerState {
     /// Fader gain in dB, `-60..=12` (`0` = unity).
@@ -378,6 +415,23 @@ impl MixerState {
     pub fn master_linear_gain(&self) -> f32 {
         gain_db_to_linear(clamp_gain_db(self.master_gain_db))
     }
+
+    /// Sync `master_gain_db` from `timeline.master_audio_rack` (see
+    /// [`master_gain_db_from_timeline`]): an absent rack/volume or a
+    /// non-finite stored volume reads as unity (`0.0` dB). Only the
+    /// master field changes; the per-track rows are untouched.
+    pub fn sync_master_from_timeline(&mut self, timeline: &model::Timeline) {
+        self.master_gain_db = master_gain_db_from_timeline(timeline);
+    }
+
+    /// Write `master_gain_db` back to `timeline.master_audio_rack`
+    /// (see [`apply_master_gain_db`]): the rack is created with an
+    /// empty effects list when absent, otherwise its effects/`extra`
+    /// and `pan` are preserved. Only the master rack's `volume`
+    /// changes; the per-track rows are untouched.
+    pub fn apply_master_to_timeline(&self, timeline: &mut model::Timeline) {
+        apply_master_gain_db(timeline, self.master_gain_db);
+    }
 }
 
 // --- Project-model bridge ([`crate::model::Track`]) ----------------------
@@ -389,7 +443,10 @@ impl MixerState {
 // `volume: Option<f64>` (0..4, 1.0 = 0 dB) and `pan: Option<f64>`
 // (-1..1). Absent rack/volume/pan therefore reads as unity gain /
 // centre pan on the way in, and is materialised (with an empty
-// effects list) on the way out only for bound audio tracks.
+// effects list) on the way out only for bound audio tracks. The
+// timeline-level master rack follows the same volume conversion
+// (but its `pan` is never written); see the master functions below
+// `apply_mixer_state_to_tracks`.
 
 /// Which entry of the project track slice a mixer row belongs to.
 ///
@@ -510,8 +567,12 @@ pub fn mixer_bindings_from_tracks(tracks: &[model::Track]) -> Vec<TrackMixerBind
 
 /// Whole-mixer state built from `tracks`: one sanitized
 /// [`TrackMixerState`] per **audio** track, in audio-track order,
-/// with unity master gain (the master is not read from the model —
-/// `Timeline.master_audio_rack` is out of scope for this bridge).
+/// with unity master gain. This constructor only receives tracks,
+/// so it cannot read the timeline-level master; callers holding
+/// the `Timeline` should call
+/// [`MixerState::sync_master_from_timeline`] (or
+/// [`master_gain_db_from_timeline`]) afterwards to seed the master
+/// from `Timeline.master_audio_rack`.
 ///
 /// Because non-audio tracks are skipped, `mixer.tracks[i]` is *not*
 /// project track `i` in general. Use
@@ -594,8 +655,11 @@ pub fn apply_mixer_to_tracks(bindings: &[TrackMixerBinding], tracks: &mut [model
 /// `state.tracks[i]` supplies the (re-sanitized) values — the
 /// bindings' own states are ignored, so panel edits made only in
 /// the `MixerState` are not lost. Zips to the shorter of the two
-/// lists; extra rows/bindings are ignored. The master gain is not
-/// written anywhere (see [`mixer_state_from_tracks`]).
+/// lists; extra rows/bindings are ignored. This per-track
+/// write-back does not write the master gain (it only receives
+/// tracks); use [`apply_master_gain_db`] /
+/// [`MixerState::apply_master_to_timeline`] for the timeline-level
+/// master.
 pub fn apply_mixer_state_to_tracks(
     state: &MixerState,
     bindings: &[TrackMixerBinding],
@@ -608,13 +672,61 @@ pub fn apply_mixer_state_to_tracks(
     }
 }
 
+/// Master gain in dB read from `timeline.master_audio_rack`.
+///
+/// Uses the same linear-volume conversion as the per-track bridge
+/// ([`gain_db_from_model_volume`]): an absent rack or absent
+/// `volume`, and any non-finite stored volume, read as unity
+/// (`0.0` dB, as [`clamp_gain_db`] falls back to); a finite
+/// non-positive volume reads as the finite floor [`MIN_GAIN_DB`]
+/// (which [`gain_db_to_linear`] maps back to exactly `0.0`); finite
+/// positive volumes are converted and clamped into `-60..=12`.
+/// Timeline-level only — this does not read
+/// `timeline.rs`'s `TimelineState.track_mixer`.
+pub fn master_gain_db_from_timeline(timeline: &model::Timeline) -> f32 {
+    let volume = timeline
+        .master_audio_rack
+        .as_ref()
+        .and_then(|rack| rack.volume);
+    gain_db_from_model_volume(volume)
+}
+
+/// Write `gain_db` to `timeline.master_audio_rack.volume` as a
+/// linear gain.
+///
+/// `gain_db` is sanitized via [`clamp_gain_db`] first (non-finite ->
+/// unity `0.0` dB, out-of-range saturates at `-60..=12`), then
+/// converted with [`gain_db_to_linear`] — so `-60` dB (or below,
+/// after clamping) writes back as exactly `0.0`. Mirrors the
+/// per-track rack handling: the master rack is created with an
+/// empty effects list when absent, and otherwise its effects and
+/// `extra` are preserved. `pan` is left untouched in both cases
+/// (absent stays absent; a present value, however dirty, is not
+/// sanitized or rewritten here). Nothing else on the timeline
+/// changes.
+pub fn apply_master_gain_db(timeline: &mut model::Timeline, gain_db: f32) {
+    let gain_db = clamp_gain_db(gain_db);
+    let rack = timeline.master_audio_rack.get_or_insert_with(|| model::AudioRack {
+        effects: Vec::new(),
+        volume: None,
+        pan: None,
+        extra: BTreeMap::new(),
+    });
+    rack.volume = Some(f64::from(gain_db_to_linear(gain_db)));
+}
+
 /// Render one track's mixer row: a label, `M` (mute) and `S` (solo)
 /// toggle buttons (highlighted while active), and a dB fader slider
-/// showing its value. The fader stays editable while muted/soloed —
-/// mute/solo only gate audibility, they do not lock the gain.
+/// showing its value on the first line, plus a stereo pan slider
+/// (formatted with [`pan_label`]) on a compact second line directly
+/// beneath it. The pan gets its own line because an egui slider
+/// takes the remaining width, so a second slider in the same
+/// horizontal row would squeeze the gain fader. The fader and pan
+/// stay editable while muted/soloed — mute/solo only gate
+/// audibility, they do not lock the gain or pan.
 ///
-/// Mutates `track` in place (no side effects); the gain is sanitized
-/// before and after the widgets run.
+/// Mutates `track` in place (no side effects); gain and pan are
+/// sanitized (clamped) before and after the widgets run.
 pub fn render_track_mixer_row(ui: &mut Ui, label: &str, track: &mut TrackMixerState) {
     track.sanitize();
 
@@ -641,19 +753,27 @@ pub fn render_track_mixer_row(ui: &mut Ui, label: &str, track: &mut TrackMixerSt
                 .custom_formatter(|v, _| format!("{v:+.1} dB")),
         );
     });
+    ui.add(
+        Slider::new(&mut track.pan, MIN_PAN..=MAX_PAN)
+            .text("Pan")
+            .clamping(egui::SliderClamping::Always)
+            .show_value(true)
+            .custom_formatter(|v, _| pan_label(v as f32)),
+    );
 
     track.sanitize();
 }
 
 /// Render the mixer panel into an existing `ui`: a heading, one row
-/// per track (auto-labelled `Track 1`, `Track 2`, …, since
-/// [`MixerState`] carries no names — use [`render_track_mixer_row`]
-/// directly for named tracks), then a separator and the master gain
-/// slider. An empty mixer shows a `No audio tracks` placeholder row
-/// but still renders the master slider.
+/// per track (label, mute/solo toggles, gain fader and pan slider —
+/// see [`render_track_mixer_row`]; auto-labelled `Track 1`,
+/// `Track 2`, …, since [`MixerState`] carries no names), then a
+/// separator and the master gain slider. An empty mixer shows a
+/// `No audio tracks` placeholder row but still renders the master
+/// slider.
 ///
 /// Mutates `state` in place (state only, no side effects); all gains
-/// are sanitized before and after the widgets run.
+/// and track pans are sanitized before and after the widgets run.
 pub fn render_mixer_panel(ui: &mut Ui, state: &mut MixerState) {
     state.sanitize();
 
@@ -806,6 +926,40 @@ mod tests {
         let mut dirty = track_with_pan(0.0, true, true, f32::NAN);
         dirty.sanitize();
         assert_eq!(dirty, track_with_pan(0.0, true, true, 0.0));
+    }
+
+    #[test]
+    fn pan_label_formats_left_center_right() {
+        // (input, expected): percent is abs(pan) * 100, rounded.
+        // Mirrors `crate::inspector::pan_label`'s table.
+        let cases = [
+            (-1.0, "L100"),
+            (-0.5, "L50"),
+            (-0.3, "L30"),
+            (-0.01, "L1"),
+            (0.0, "Center"),
+            (0.01, "R1"),
+            (0.3, "R30"),
+            (0.456, "R46"),
+            (0.5, "R50"),
+            (1.0, "R100"),
+        ];
+        for (pan, expected) in cases {
+            assert_eq!(pan_label(pan), expected, "pan = {pan}");
+        }
+    }
+
+    #[test]
+    fn pan_label_sanitizes_input() {
+        // Out of range saturates; non-finite and near-centre read Center.
+        assert_eq!(pan_label(-2.0), "L100");
+        assert_eq!(pan_label(2.0), "R100");
+        assert_eq!(pan_label(-0.0), "Center");
+        assert_eq!(pan_label(0.004), "Center");
+        assert_eq!(pan_label(-0.004), "Center");
+        assert_eq!(pan_label(f32::NAN), "Center");
+        assert_eq!(pan_label(f32::INFINITY), "Center");
+        assert_eq!(pan_label(f32::NEG_INFINITY), "Center");
     }
 
     #[test]
@@ -1199,6 +1353,35 @@ mod tests {
         track.audio_rack.as_ref().and_then(|rack| rack.pan)
     }
 
+    fn model_timeline(master_audio_rack: Option<model::AudioRack>) -> model::Timeline {
+        model::Timeline {
+            tracks: Vec::new(),
+            subtitles: Vec::new(),
+            duration: 0.0,
+            markers: Vec::new(),
+            beat_markers: None,
+            beat_analysis: None,
+            background_fill_mode: None,
+            layout_background_color: None,
+            master_audio_rack,
+            master_plugin_rack: None,
+            audio_buses: None,
+            mixer_snapshots: None,
+            extra: BTreeMap::new(),
+        }
+    }
+
+    fn master_volume(timeline: &model::Timeline) -> Option<f64> {
+        timeline
+            .master_audio_rack
+            .as_ref()
+            .and_then(|rack| rack.volume)
+    }
+
+    fn master_pan(timeline: &model::Timeline) -> Option<f64> {
+        timeline.master_audio_rack.as_ref().and_then(|rack| rack.pan)
+    }
+
     #[test]
     fn mixer_from_tracks_audio_only_sanitized_with_original_indices() {
         let tracks = vec![
@@ -1495,5 +1678,224 @@ mod tests {
         assert_eq!(rack_volume(&round_tripped[2]), Some(0.0));
         // Non-audio track is byte-for-byte the same model value.
         assert_eq!(round_tripped[0], tracks[0]);
+    }
+
+    // --- master (timeline-level) bridge --------------------------------
+
+    #[test]
+    fn master_from_timeline_absent_and_non_finite_read_unity() {
+        // No rack at all -> unity.
+        assert_eq!(master_gain_db_from_timeline(&model_timeline(None)), 0.0);
+        // Rack present, volume absent -> unity (pan is irrelevant).
+        let tl = model_timeline(Some(model_rack(None, Some(0.5))));
+        assert_eq!(master_gain_db_from_timeline(&tl), 0.0);
+        // Unity volume -> 0 dB.
+        let tl = model_timeline(Some(model_rack(Some(1.0), None)));
+        approx(master_gain_db_from_timeline(&tl), 0.0);
+        // Non-finite stored volumes fall back to unity, mirroring
+        // `clamp_gain_db` / the per-track conversion.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let tl = model_timeline(Some(model_rack(Some(bad), None)));
+            assert_eq!(master_gain_db_from_timeline(&tl), 0.0, "volume {bad}");
+        }
+        // Finite non-positive volume is the finite floor, as for tracks.
+        for silent in [0.0, -1.0] {
+            let tl = model_timeline(Some(model_rack(Some(silent), None)));
+            assert_eq!(
+                master_gain_db_from_timeline(&tl),
+                MIN_GAIN_DB,
+                "volume {silent}"
+            );
+        }
+        // Hot volume saturates at the fader maximum.
+        let tl = model_timeline(Some(model_rack(Some(999.0), None)));
+        assert_eq!(master_gain_db_from_timeline(&tl), MAX_GAIN_DB);
+    }
+
+    #[test]
+    fn master_round_trip_gain_linear_db_and_floor_exact_zero() {
+        for db in [-59.0, -30.0, -6.020_6, -0.5, 0.0, 3.0, 12.0] {
+            let mut tl = model_timeline(None);
+            apply_master_gain_db(&mut tl, db);
+            approx(
+                master_volume(&tl).expect("rack created") as f32,
+                gain_db_to_linear(db),
+            );
+            approx(master_gain_db_from_timeline(&tl), db);
+        }
+        // -60 dB floor: linear is exactly 0.0 (per T727), and reading
+        // that silence back yields the finite floor exactly.
+        let mut tl = model_timeline(None);
+        apply_master_gain_db(&mut tl, MIN_GAIN_DB);
+        assert_eq!(master_volume(&tl), Some(0.0), "floor writes exact 0.0");
+        assert_eq!(master_gain_db_from_timeline(&tl), MIN_GAIN_DB);
+    }
+
+    #[test]
+    fn apply_master_creates_rack_and_preserves_effects_extra_and_pan() {
+        // Absent rack: created with empty effects/extra, pan stays
+        // absent (untouched, not invented).
+        let mut tl = model_timeline(None);
+        apply_master_gain_db(&mut tl, -6.020_6);
+        let rack = tl.master_audio_rack.as_ref().expect("rack created");
+        approx(rack.volume.expect("volume") as f32, 0.5);
+        assert_eq!(rack.pan, None, "created rack leaves pan absent");
+        assert!(rack.effects.is_empty(), "created rack has no effects");
+        assert!(rack.extra.is_empty(), "created rack has no extra");
+
+        // Present rack: effects sentinel, extra and pan preserved;
+        // only volume changes.
+        let mut tl = model_timeline(Some(model::AudioRack {
+            effects: vec![model::AudioRackEffect {
+                id: "master-fx".to_string(),
+                effect_type: "eq".to_string(),
+                params: BTreeMap::new(),
+                bypassed: false,
+                automation: None,
+                extra: BTreeMap::new(),
+            }],
+            volume: Some(0.9),
+            pan: Some(-0.375),
+            extra: BTreeMap::from([("vendor".to_string(), serde_json::json!("keep"))]),
+        }));
+        apply_master_gain_db(&mut tl, -6.020_6);
+        let rack = tl.master_audio_rack.as_ref().expect("rack preserved");
+        approx(rack.volume.expect("volume") as f32, 0.5);
+        assert_eq!(rack.pan, Some(-0.375), "master pan untouched");
+        assert_eq!(rack.effects.len(), 1, "master rack effects preserved");
+        assert_eq!(rack.effects[0].id, "master-fx");
+        assert_eq!(rack.effects[0].effect_type, "eq");
+        assert_eq!(
+            rack.extra.get("vendor"),
+            Some(&serde_json::json!("keep")),
+            "master rack extra preserved"
+        );
+
+        // Present rack with pan absent: apply must not invent a pan.
+        let mut tl = model_timeline(Some(model_rack(Some(1.0), None)));
+        apply_master_gain_db(&mut tl, 0.0);
+        assert_eq!(master_pan(&tl), None, "absent pan untouched");
+        assert_eq!(master_volume(&tl), Some(1.0));
+    }
+
+    #[test]
+    fn apply_master_sanitizes_non_finite_and_clamps() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut tl = model_timeline(None);
+            apply_master_gain_db(&mut tl, bad);
+            assert_eq!(master_volume(&tl), Some(1.0), "gain {bad} -> unity");
+            assert_eq!(master_gain_db_from_timeline(&tl), 0.0, "gain {bad}");
+        }
+        let mut tl = model_timeline(None);
+        apply_master_gain_db(&mut tl, 999.0);
+        approx(
+            master_volume(&tl).expect("volume") as f32,
+            gain_db_to_linear(MAX_GAIN_DB),
+        );
+        assert_eq!(master_gain_db_from_timeline(&tl), MAX_GAIN_DB);
+
+        let mut tl = model_timeline(None);
+        apply_master_gain_db(&mut tl, -999.0);
+        assert_eq!(master_volume(&tl), Some(0.0), "clamped floor is exact 0.0");
+        assert_eq!(master_gain_db_from_timeline(&tl), MIN_GAIN_DB);
+    }
+
+    #[test]
+    fn mixer_state_master_wrappers_sync_and_apply() {
+        let tracks_before = vec![track_with_pan(-3.0, true, false, 0.25)];
+        let mut mixer = MixerState {
+            tracks: tracks_before.clone(),
+            master_gain_db: 9.0,
+        };
+
+        // Sync from an absent rack resets a dirty master to unity.
+        let tl = model_timeline(None);
+        mixer.sync_master_from_timeline(&tl);
+        assert_eq!(mixer.master_gain_db, 0.0);
+        assert_eq!(mixer.tracks, tracks_before, "sync leaves tracks alone");
+
+        // Sync reads the timeline-level master rack.
+        let tl = model_timeline(Some(model_rack(Some(0.5), Some(-0.375))));
+        mixer.sync_master_from_timeline(&tl);
+        approx(mixer.master_gain_db, -6.020_6);
+        assert_eq!(mixer.tracks, tracks_before, "sync leaves tracks alone");
+
+        // Apply writes the (sanitized) master back, preserving pan.
+        mixer.master_gain_db = 3.0;
+        let mut tl = tl;
+        mixer.apply_master_to_timeline(&mut tl);
+        approx(
+            master_volume(&tl).expect("volume") as f32,
+            gain_db_to_linear(3.0),
+        );
+        approx(master_gain_db_from_timeline(&tl), 3.0);
+        assert_eq!(master_pan(&tl), Some(-0.375), "wrapper leaves pan alone");
+        assert_eq!(mixer.tracks, tracks_before, "apply leaves tracks alone");
+
+        // A dirty (NaN) master sanitizes to unity on apply.
+        mixer.master_gain_db = f32::NAN;
+        mixer.apply_master_to_timeline(&mut tl);
+        assert_eq!(master_volume(&tl), Some(1.0));
+        assert_eq!(master_gain_db_from_timeline(&tl), 0.0);
+        assert_eq!(master_pan(&tl), Some(-0.375), "pan still untouched");
+    }
+
+    // --- panel smoke (headless egui) -------------------------------------
+    //
+    // No input events are fed, so the sliders must not move values on
+    // their own; what the render proves is that the widgets run
+    // without panicking and that the sanitize-before/after the panel
+    // performs clamps dirty gain/pan/master values.
+
+    #[test]
+    fn render_panel_smoke_sanitizes_dirty_gain_and_pan() {
+        use egui::{Context, RawInput};
+
+        let mut mixer = MixerState {
+            tracks: vec![
+                track_with_pan(999.0, false, false, 999.0),
+                track_with_pan(-3.0, true, true, -0.25),
+                track_with_pan(f32::NAN, false, false, f32::NAN),
+            ],
+            master_gain_db: 999.0,
+        };
+        let ctx = Context::default();
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_mixer_panel(ui, &mut mixer);
+            });
+        });
+        assert_eq!(mixer.tracks[0].gain_db, MAX_GAIN_DB);
+        assert_eq!(mixer.tracks[0].pan, MAX_PAN);
+        assert_eq!(
+            mixer.tracks[1],
+            track_with_pan(-3.0, true, true, -0.25),
+            "in-range row (incl. pan) untouched without input"
+        );
+        assert_eq!(mixer.tracks[2].gain_db, 0.0);
+        assert_eq!(mixer.tracks[2].pan, 0.0);
+        assert_eq!(mixer.master_gain_db, MAX_GAIN_DB);
+
+        // An empty mixer still renders (placeholder + master slider)
+        // and sanitizes the master.
+        let mut empty = MixerState {
+            tracks: Vec::new(),
+            master_gain_db: f32::INFINITY,
+        };
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_mixer_panel(ui, &mut empty);
+            });
+        });
+        assert_eq!(empty.master_gain_db, 0.0);
+
+        // The named row renderer alone sanitizes pan the same way.
+        let mut row = track_with_pan(0.0, false, false, -999.0);
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_track_mixer_row(ui, "Vocals", &mut row);
+            });
+        });
+        assert_eq!(row.pan, MIN_PAN);
     }
 }

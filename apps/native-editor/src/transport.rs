@@ -17,17 +17,43 @@
 //! This module is distinct from `preview::TransportState` (which predates
 //! it and has no shuttle rate / looping): the integrator should pick one
 //! at the crate root, not re-export both under the same name. This type is
-//! the richer one (`fps`, `rate`, `loop_enabled`, `seek_clamped`).
+//! the richer one (`fps`, `rate`, `loop_enabled`, a marked loop range,
+//! `seek_clamped`).
 
 use egui::{Context, Event, InputState, Key};
+use std::time::{Duration, Instant};
 
 /// Frame rate used when the stored rate is invalid (mirrors the web
 /// `normalizeEditingFrameRate` default).
 pub const DEFAULT_FPS: f64 = 30.0;
 /// Upper bound kept by fps normalization (web parity).
 pub const MAX_FPS: f64 = 240.0;
-/// Fastest shuttle magnitude; repeated J/L presses double up to this.
+/// Fastest shuttle magnitude, and the last [`SHUTTLE_RATE_TIERS`] entry:
+/// the web cap (`useKeyboardShortcuts.ts:361` L: `min(4, rate * 2)`;
+/// `source-monitor-store.ts:120` reverse: `max(-4, rate * 2)`).
 pub const MAX_SHUTTLE_RATE: f64 = 4.0;
+/// Shuttle magnitude tiers for one direction, in press order (T901).
+///
+/// Mirrors the web tiers exactly: the Source Monitor's
+/// `nextShuttleRate` steps 1x, 2x, 4x in each direction
+/// (`apps/web/src/stores/source-monitor-store.ts:117-121`), and the
+/// timeline L handler doubles the playing rate up to the same 4x cap
+/// (`apps/web/src/hooks/useKeyboardShortcuts.ts:357-366`). No -5/-10 or
+/// 8x tier exists in the web code, so none is defined here either; a
+/// larger tier would also be clamped away by [`MAX_SHUTTLE_RATE`] in
+/// [`TransportState::set_rate`] / [`TransportState::tick`].
+pub const SHUTTLE_RATE_TIERS: [f64; 3] = [1.0, 2.0, 4.0];
+/// Same-direction J/L presses at most this many milliseconds apart
+/// escalate to the next [`SHUTTLE_RATE_TIERS`] tier; a press after a
+/// longer gap (or after K/stop, or in the opposite direction) restarts
+/// at tier 1.
+///
+/// The web handlers have no time window — any repeat press while
+/// playing escalates (`useKeyboardShortcuts.ts:360-362`,
+/// `source-monitor-store.ts:118-121`) — so this 500 ms window is a
+/// documented native addition: it keeps a press made long after the
+/// previous one from unexpectedly jumping to a high tier.
+pub const ESCALATION_WINDOW_MS: u64 = 500;
 
 /// Smallest zoom kept by [`TimelineViewState`], matching `timeline.rs`.
 pub const MIN_PX_PER_SEC: f32 = 1.0;
@@ -89,6 +115,49 @@ fn sanitize_scroll_x(x: f32) -> f32 {
     }
 }
 
+/// Pure J/L shuttle tier step (T901), mirroring the web
+/// `nextShuttleRate` (`source-monitor-store.ts:117-121`):
+/// magnitudes step through [`SHUTTLE_RATE_TIERS`] (1, 2, 4, capped at
+/// [`MAX_SHUTTLE_RATE`]) instead of doubling an arbitrary rate.
+///
+/// - `same_dir_recent == false` — first press, opposite direction, a
+///   K/stop reset, or the [`ESCALATION_WINDOW_MS`] window expired:
+///   tier 1 in `dir` (`-1.0` for J, `+1.0` for L), whatever
+///   `current_rate` was.
+/// - `same_dir_recent == true`: the next tier above `|current_rate|`
+///   in `dir`, capped at the last tier — so `-1 -> -2 -> -4 -> -4`
+///   (and `1 -> 2 -> 4 -> 4`) on repeated same-direction presses, and
+///   a between-tiers current (e.g. `3.0`) steps to the next tier
+///   above it (`4.0`). A non-finite or zero `current_rate` reads as
+///   magnitude `0.0`, i.e. tier 1.
+/// - `dir == 0` (no direction): the reset rate `1.0`, matching
+///   [`TransportState::stop`].
+///
+/// The caller (`TransportState::apply_shuttle_press`) supplies
+/// `same_dir_recent` from its stored direction/timestamp, which keeps
+/// this helper — and the tier choice above — unit-testable without
+/// real time.
+pub fn next_shuttle_rate(current_rate: f64, dir: i32, same_dir_recent: bool) -> f64 {
+    if dir == 0 {
+        return 1.0;
+    }
+    let sign = if dir < 0 { -1.0 } else { 1.0 };
+    if !same_dir_recent {
+        return sign * SHUTTLE_RATE_TIERS[0];
+    }
+    let magnitude = if current_rate.is_finite() {
+        current_rate.abs()
+    } else {
+        0.0
+    };
+    for tier in SHUTTLE_RATE_TIERS {
+        if magnitude < tier {
+            return sign * tier;
+        }
+    }
+    sign * MAX_SHUTTLE_RATE
+}
+
 // ---------------------------------------------------------------------------
 // Transport state
 // ---------------------------------------------------------------------------
@@ -98,11 +167,14 @@ fn sanitize_scroll_x(x: f32) -> f32 {
 ///
 /// `rate` is the signed shuttle speed multiplier applied by [`Self::tick`]:
 /// `1.0` is normal forward play, negative values play in reverse, and
-/// magnitudes double (capped at [`MAX_SHUTTLE_RATE`]) on repeated J/L
-/// shuttle presses. Invariant maintained by the methods here:
+/// repeated same-direction J/L presses within
+/// [`ESCALATION_WINDOW_MS`] step through [`SHUTTLE_RATE_TIERS`]
+/// (magnitudes 1, 2, 4, capped at [`MAX_SHUTTLE_RATE`]; see
+/// [`next_shuttle_rate`]). Invariant maintained by the methods here:
 /// `playing == false` after [`Self::shuttle_stop`] / [`Self::stop`], and
 /// reaching either end of a known duration stops playback (unless
-/// `loop_enabled`).
+/// `loop_enabled`, in which case a valid marked loop range bounds the
+/// wrap instead of the full timeline — see [`Self::tick`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct TransportState {
     /// Playhead position in seconds, `>= 0` (and `<= duration_sec` when known).
@@ -116,8 +188,35 @@ pub struct TransportState {
     /// Signed playback-rate multiplier (see the type docs).
     pub rate: f64,
     /// When true, ticking past either end wraps to the other end instead
-    /// of stopping. Has no effect while the duration is unknown.
+    /// of stopping. Without a marked range this is full-timeline looping
+    /// and has no effect while the duration is unknown; with a valid
+    /// marked range (see [`Self::effective_loop_range`]) the wrap is
+    /// bounded by that range instead, even when the duration is unknown.
     pub loop_enabled: bool,
+    /// Marked loop-range start in seconds (`>= 0` when set via
+    /// [`Self::set_loop_in`]); `None` when unset (the default).
+    pub loop_in_sec: Option<f64>,
+    /// Marked loop-range end in seconds (`> loop_in_sec` when both are
+    /// set via the setters); `None` when unset (the default). Only
+    /// bounds [`Self::tick`] wrapping while [`Self::loop_enabled`] is
+    /// true and the range is valid for the current duration.
+    pub loop_out_sec: Option<f64>,
+    /// Direction of the most recent J/L shuttle press: `-1` (J), `+1`
+    /// (L), or `0` when there is none (the default, and after
+    /// [`Self::stop`] / the K key). Together with
+    /// [`Self::last_shuttle_press`] this decides whether the next
+    /// press escalates a tier or restarts at tier 1 (see
+    /// [`next_shuttle_rate`]).
+    pub last_shuttle_dir: i32,
+    /// When the most recent J/L shuttle press happened, as a monotonic
+    /// [`Instant`] (the state has no egui clock of its own — `tick`
+    /// gets its `dt` from the caller). `None` when there is no
+    /// press to escalate from (the default, and after
+    /// [`Self::stop`] / K). Real time is used by
+    /// [`Self::shuttle_reverse`] / [`Self::shuttle_forward`]; the
+    /// window comparison itself is factored into
+    /// `apply_shuttle_press` so tests can pass synthetic instants.
+    pub last_shuttle_press: Option<Instant>,
 }
 
 impl Default for TransportState {
@@ -129,6 +228,10 @@ impl Default for TransportState {
             fps: DEFAULT_FPS,
             rate: 1.0,
             loop_enabled: false,
+            loop_in_sec: None,
+            loop_out_sec: None,
+            last_shuttle_dir: 0,
+            last_shuttle_press: None,
         }
     }
 }
@@ -270,10 +373,16 @@ impl TransportState {
     }
 
     /// Stop playback and reset the shuttle rate to `1.0`; the playhead
-    /// does not move. This is the K-key / shuttle-stop action.
+    /// does not move. This is the K-key / shuttle-stop action. Also
+    /// clears the shuttle-escalation tracking
+    /// ([`Self::last_shuttle_dir`] / [`Self::last_shuttle_press`]), so
+    /// the next J/L press restarts at tier 1 instead of resuming the
+    /// pre-stop tier.
     pub fn stop(&mut self) {
         self.playing = false;
         self.rate = 1.0;
+        self.last_shuttle_dir = 0;
+        self.last_shuttle_press = None;
     }
 
     /// Alias for [`Self::stop`] under its shuttle name.
@@ -281,14 +390,107 @@ impl TransportState {
         self.stop();
     }
 
-    /// Toggle full-timeline looping (`loop_enabled`) and return the new
-    /// value; the `Shift+L` action (web `playback.toggleLoop`,
-    /// `keyboard-shortcuts.ts:352`). Gap vs web: the web toggle can loop
-    /// a marked in/out range, but this state carries no range, so native
-    /// looping is full-timeline only (see [`Self::tick`]).
+    /// Toggle looping (`loop_enabled`, the master switch) and return
+    /// the new value; the `Shift+L` action (web `playback.toggleLoop`,
+    /// `keyboard-shortcuts.ts:352`). The marked range (if any) is left
+    /// untouched: while `loop_enabled` is true a valid marked range
+    /// bounds the [`Self::tick`] wrap, otherwise the wrap is
+    /// full-timeline. Toggling therefore needs no range/full variant —
+    /// [`Self::tick`] selects by [`Self::effective_loop_range`].
     pub fn toggle_loop(&mut self) -> bool {
         self.loop_enabled = !self.loop_enabled;
         self.loop_enabled
+    }
+
+    /// Mark the loop-range start at `sec`, returning whether it was
+    /// stored. `sec` must be finite and `>= 0.0`; when an out point is
+    /// already stored, `sec` must also be `< loop_out_sec` (a valid
+    /// range requires `in < out`). Any rejection leaves the state
+    /// unchanged. The duration is not consulted: the point may be
+    /// marked before the duration is known or beyond a later-shrunk
+    /// duration (see [`Self::effective_loop_range`]). Setting the in
+    /// point alone does not create a range; see [`Self::loop_range`].
+    pub fn set_loop_in(&mut self, sec: f64) -> bool {
+        if !sec.is_finite() || sec < 0.0 {
+            return false;
+        }
+        if let Some(out) = self.loop_out_sec {
+            if !(sec < out) {
+                return false;
+            }
+        }
+        // Normalize `-0.0` to `0.0`.
+        self.loop_in_sec = Some(if sec == 0.0 { 0.0 } else { sec });
+        true
+    }
+
+    /// Mark the loop-range end at `sec`, returning whether it was
+    /// stored. `sec` must be finite and `>= 0.0`; when an in point is
+    /// already stored, `sec` must also be `> loop_in_sec` (a valid
+    /// range requires `in < out`). Any rejection leaves the state
+    /// unchanged. The duration is not consulted (see
+    /// [`Self::set_loop_in`]); setting the out point alone does not
+    /// create a range.
+    pub fn set_loop_out(&mut self, sec: f64) -> bool {
+        if !sec.is_finite() || sec < 0.0 {
+            return false;
+        }
+        if let Some(inn) = self.loop_in_sec {
+            if !(sec > inn) {
+                return false;
+            }
+        }
+        self.loop_out_sec = Some(if sec == 0.0 { 0.0 } else { sec });
+        true
+    }
+
+    /// Clear both marked loop-range endpoints. `loop_enabled`, the
+    /// playhead and the duration are untouched, so with looping on the
+    /// next [`Self::tick`] wrap is full-timeline again.
+    pub fn clear_loop_range(&mut self) {
+        self.loop_in_sec = None;
+        self.loop_out_sec = None;
+    }
+
+    /// The marked `(in, out)` range, iff both endpoints are set and
+    /// valid (finite, `>= 0.0`, `in < out`). This is the raw stored
+    /// range: it ignores the duration and `loop_enabled`, and it
+    /// validates direct field writes. Use
+    /// [`Self::effective_loop_range`] for the range that bounds
+    /// [`Self::tick`] at a given duration.
+    pub fn loop_range(&self) -> Option<(f64, f64)> {
+        let inn = self.loop_in_sec?;
+        let out = self.loop_out_sec?;
+        if inn.is_finite() && out.is_finite() && inn >= 0.0 && out > inn {
+            Some((inn, out))
+        } else {
+            None
+        }
+    }
+
+    /// The loop range that bounds [`Self::tick`] wrapping for
+    /// `duration_sec`, purely (the stored endpoints are not mutated).
+    ///
+    /// Starts from [`Self::loop_range`]. An unknown duration
+    /// (sanitized like [`Self::set_duration`]: non-finite or `<= 0.0`)
+    /// yields the raw range unchanged. For a known duration the out
+    /// point is clamped to it, so a duration shrink shortens — never
+    /// removes — a range that still starts inside the timeline; if the
+    /// clamped out point is not past the in point (the range sits
+    /// wholly at/past the end) the result is `None` and ticking falls
+    /// back to full-timeline looping. `loop_enabled` is not consulted.
+    pub fn effective_loop_range(&self, duration_sec: f64) -> Option<(f64, f64)> {
+        let (inn, out) = self.loop_range()?;
+        let duration = sanitize_duration(duration_sec);
+        if duration <= 0.0 {
+            return Some((inn, out));
+        }
+        let effective_out = out.min(duration);
+        if inn < effective_out {
+            Some((inn, effective_out))
+        } else {
+            None
+        }
     }
 
     /// Toggle play/pause (the Space action): pauses when playing in
@@ -309,6 +511,8 @@ impl TransportState {
     /// Set an explicit shuttle rate, clamped to
     /// `[-MAX_SHUTTLE_RATE, MAX_SHUTTLE_RATE]`. A rate of `0.0` pauses;
     /// any other rate plays at that rate. Non-finite becomes `1.0`.
+    /// This is the setter the J/L press path reuses, so it deliberately
+    /// does not touch the escalation tracking fields.
     pub fn set_rate(&mut self, rate: f64) {
         let rate = if rate.is_finite() {
             rate.clamp(-MAX_SHUTTLE_RATE, MAX_SHUTTLE_RATE)
@@ -319,33 +523,69 @@ impl TransportState {
         self.playing = rate != 0.0;
     }
 
-    /// J key: shuttle in reverse. From stopped/forward this starts at
-    /// `-1.0`; pressing again while already reversing doubles the reverse
-    /// speed up to [`MAX_SHUTTLE_RATE`].
-    pub fn shuttle_reverse(&mut self) {
-        self.rate = if self.playing && self.rate < 0.0 {
-            -((-self.rate * 2.0).min(MAX_SHUTTLE_RATE))
-        } else {
-            -1.0
-        };
-        self.playing = true;
+    /// One J/L shuttle press at instant `now` (thin state integration
+    /// over the pure [`next_shuttle_rate`]): escalates to the next
+    /// tier only when the previous press was in the same direction
+    /// (`last_shuttle_dir == dir`) and happened within
+    /// [`ESCALATION_WINDOW_MS`] of `now`; otherwise it restarts at
+    /// tier 1 in `dir`. Records `dir`/`now` as the new last press and
+    /// applies the result through [`Self::set_rate`] (which clamps to
+    /// the [`MAX_SHUTTLE_RATE`]-bounded range and sets `playing` — the
+    /// tier rates are never `0.0`, so a press always plays). K
+    /// ([`Self::stop`]) clears the tracking, so the next press
+    /// restarts at tier 1 regardless of timing.
+    fn apply_shuttle_press(&mut self, dir: i32, now: Instant) {
+        let dir = if dir < 0 { -1 } else { 1 };
+        let same_dir_recent = self.last_shuttle_dir == dir
+            && match self.last_shuttle_press {
+                // `now >= last` guards the subtraction: a stored
+                // instant in the future (direct field writes, synthetic
+                // test times) reads as not recent, never a panic.
+                Some(last) if now >= last => {
+                    now.duration_since(last) <= Duration::from_millis(ESCALATION_WINDOW_MS)
+                }
+                _ => false,
+            };
+        let rate = next_shuttle_rate(self.rate, dir, same_dir_recent);
+        self.last_shuttle_dir = dir;
+        self.last_shuttle_press = Some(now);
+        self.set_rate(rate);
     }
 
-    /// L key: shuttle forward. From stopped/reverse this starts at
-    /// `1.0`; pressing again while already playing forward doubles the
-    /// speed up to [`MAX_SHUTTLE_RATE`].
+    /// J key: shuttle in reverse at tier 1 (`-1.0`), escalating
+    /// through `-2.0`, `-4.0` (capped at [`MAX_SHUTTLE_RATE`]) on
+    /// repeat presses within [`ESCALATION_WINDOW_MS`] of the previous
+    /// J press. An opposite-direction press, an expired window, or a
+    /// K/stop reset restarts at `-1.0`. See [`next_shuttle_rate`] for
+    /// the web-mirrored tiers.
+    pub fn shuttle_reverse(&mut self) {
+        self.apply_shuttle_press(-1, Instant::now());
+    }
+
+    /// L key: shuttle forward at tier 1 (`1.0`), escalating through
+    /// `2.0`, `4.0` (capped at [`MAX_SHUTTLE_RATE`]) on repeat presses
+    /// within [`ESCALATION_WINDOW_MS`] of the previous L press. An
+    /// opposite-direction press, an expired window, or a K/stop reset
+    /// restarts at `1.0`. See [`next_shuttle_rate`] for the
+    /// web-mirrored tiers.
     pub fn shuttle_forward(&mut self) {
-        self.rate = if self.playing && self.rate > 0.0 {
-            (self.rate * 2.0).min(MAX_SHUTTLE_RATE)
-        } else {
-            1.0
-        };
-        self.playing = true;
+        self.apply_shuttle_press(1, Instant::now());
     }
 
     /// Advance the playhead by `dt_sec * rate` seconds when playing.
     ///
     /// - Not playing, or a non-positive/non-finite `dt_sec`: no-op.
+    /// - Loop range: while `loop_enabled` and
+    ///   [`Self::effective_loop_range`] at the current duration is
+    ///   `Some((range_in, range_out))`, forward playback reaching
+    ///   `range_out` wraps to `range_in` (and reverse playback crossing
+    ///   below `range_in` wraps to the range end), preserving overshoot
+    ///   modulo the range length and still playing — even when the
+    ///   duration is unknown. Forward playback before `range_in` simply
+    ///   enters the range; the wrap fires on reaching `range_out`. The
+    ///   range is ignored while `loop_enabled` is false, and an unset
+    ///   or invalid/shrunk-away range falls back to the full-timeline
+    ///   behaviour below, unchanged.
     /// - Known duration: crossing the far end either wraps
     ///   (`loop_enabled`, preserving overshoot via `rem_euclid`, still
     ///   playing) or stops exactly at the end (`playing = false`, rate
@@ -367,6 +607,28 @@ impl TransportState {
         };
         self.rate = rate;
         let next = self.playhead_sec + dt_sec * rate;
+
+        // Marked-range wrap (master switch `loop_enabled` required):
+        // forward reaching the effective out point, or reverse crossing
+        // below the in point, cycles within the range with overshoot
+        // preserved modulo its length. Any other tick just advances
+        // (clamped, which is a no-op for these in-range landings). With
+        // no valid effective range this is skipped and the
+        // full-timeline branches below run exactly as before.
+        if self.loop_enabled {
+            if let Some((range_in, range_out)) =
+                self.effective_loop_range(self.duration_sec)
+            {
+                let range_len = range_out - range_in;
+                if (rate > 0.0 && next >= range_out) || (rate < 0.0 && next < range_in) {
+                    self.playhead_sec =
+                        range_in + (next - range_in).rem_euclid(range_len);
+                } else {
+                    self.playhead_sec = clamp_time(next, self.duration_sec);
+                }
+                return self.playhead_sec;
+            }
+        }
 
         if self.duration_sec <= 0.0 {
             if rate < 0.0 && next <= 0.0 {
@@ -610,9 +872,9 @@ fn take_key_press(input: &mut InputState, key: Key, allow_repeat: bool, shift: b
 /// | Key               | Action                                   |
 /// |-------------------|------------------------------------------|
 /// | `Space`           | play/pause ([`TransportState::toggle_playing`]) |
-/// | `J`               | shuttle reverse ([`TransportState::shuttle_reverse`]) |
-/// | `K`               | shuttle stop ([`TransportState::shuttle_stop`]) |
-/// | `L`               | shuttle forward ([`TransportState::shuttle_forward`]) |
+/// | `J`               | shuttle reverse, escalating ([`TransportState::shuttle_reverse`]) |
+/// | `K`               | shuttle stop + tier reset ([`TransportState::shuttle_stop`]) |
+/// | `L`               | shuttle forward, escalating ([`TransportState::shuttle_forward`]) |
 /// | `Shift+L`         | toggle loop ([`TransportState::toggle_loop`]) |
 /// | `←` / `→`         | step one frame back/forward (repeats held) |
 /// | `Shift+←`/`Shift+→` | seek −1s/+1s and stop (repeats held)   |
@@ -627,6 +889,10 @@ fn take_key_press(input: &mut InputState, key: Key, allow_repeat: bool, shift: b
 /// `shift+arrowleft`/`shift+arrowright` = ±1s (L212,222),
 /// `shift+l` = toggle loop (L352). `Shift+=` is kept as the documented
 /// `+` zoom alias (the help panel lists `+/=`); `Shift+-` is a no-op.
+/// Plain J/L presses go through the windowed tier escalation in
+/// [`TransportState::shuttle_reverse`] / [`TransportState::shuttle_forward`]
+/// (T901: tiers mirroring the web, [`ESCALATION_WINDOW_MS`] window,
+/// K resets the tier chain); OS key-repeats never count as presses.
 ///
 /// Notes:
 /// - Returns `false` without consuming anything while
@@ -833,6 +1099,288 @@ mod tests {
         t.tick(1.0);
         approx(t.playhead_sec, 9.5, 1e-9);
         assert!(t.playing);
+    }
+
+    // --- loop range -----------------------------------------------------------
+
+    #[test]
+    fn loop_range_setters_validation_matrix() {
+        let mut t = TransportState::new(10.0, 30.0);
+        assert_eq!(t.loop_in_sec, None);
+        assert_eq!(t.loop_out_sec, None);
+        assert_eq!(t.loop_range(), None);
+        assert_eq!(t.effective_loop_range(10.0), None);
+
+        // Non-finite / negative points are rejected, state unchanged.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+            assert!(!t.set_loop_in(bad), "set_loop_in({bad}) must reject");
+            assert!(!t.set_loop_out(bad), "set_loop_out({bad}) must reject");
+        }
+        assert_eq!(t.loop_in_sec, None);
+        assert_eq!(t.loop_out_sec, None);
+
+        // The in point alone is stored but is not yet a range.
+        assert!(t.set_loop_in(2.0));
+        assert_eq!(t.loop_in_sec, Some(2.0));
+        assert_eq!(t.loop_range(), None);
+
+        // The out point must be strictly past the in point.
+        assert!(!t.set_loop_out(2.0), "out == in rejects");
+        assert!(!t.set_loop_out(1.0), "out < in rejects");
+        assert_eq!(t.loop_out_sec, None);
+        assert!(t.set_loop_out(5.0));
+        assert_eq!(t.loop_range(), Some((2.0, 5.0)));
+
+        // Moving either endpoint onto/past the other rejects unchanged.
+        assert!(!t.set_loop_in(5.0), "in == out rejects");
+        assert!(!t.set_loop_in(7.5), "in > out rejects");
+        assert_eq!(t.loop_in_sec, Some(2.0));
+        assert!(t.set_loop_in(4.5));
+        assert_eq!(t.loop_range(), Some((4.5, 5.0)));
+        assert!(!t.set_loop_out(4.5), "out == in rejects");
+        assert!(t.set_loop_out(9.0));
+        assert_eq!(t.loop_range(), Some((4.5, 9.0)));
+
+        // Zero is a valid in point.
+        assert!(t.set_loop_in(0.0));
+        assert_eq!(t.loop_range(), Some((0.0, 9.0)));
+
+        // Clearing drops both endpoints but leaves the master switch.
+        t.loop_enabled = true;
+        t.clear_loop_range();
+        assert_eq!(t.loop_in_sec, None);
+        assert_eq!(t.loop_out_sec, None);
+        assert_eq!(t.loop_range(), None);
+        assert!(t.loop_enabled, "clear must not toggle loop_enabled");
+
+        // Order independence, and no duration is required to mark points.
+        let mut t = TransportState::new(0.0, 30.0);
+        assert!(t.set_loop_out(5.0));
+        assert!(!t.set_loop_in(5.0));
+        assert!(t.set_loop_in(2.0));
+        assert_eq!(t.loop_range(), Some((2.0, 5.0)));
+    }
+
+    #[test]
+    fn loop_range_validates_direct_field_writes() {
+        let mut t = TransportState::new(10.0, 30.0);
+        t.loop_in_sec = Some(5.0);
+        t.loop_out_sec = Some(5.0);
+        assert_eq!(t.loop_range(), None, "in == out is not a range");
+        t.loop_in_sec = Some(f64::NAN);
+        t.loop_out_sec = Some(6.0);
+        assert_eq!(t.loop_range(), None);
+        t.loop_in_sec = Some(-1.0);
+        assert_eq!(t.loop_range(), None);
+        t.loop_in_sec = Some(2.0);
+        t.loop_out_sec = Some(f64::INFINITY);
+        assert_eq!(t.loop_range(), None);
+        assert_eq!(t.effective_loop_range(10.0), None);
+        // A setter against an invalid stored endpoint also rejects.
+        t.loop_out_sec = Some(f64::NAN);
+        assert!(!t.set_loop_in(1.0));
+        assert_eq!(t.loop_in_sec, Some(2.0), "rejection leaves state unchanged");
+    }
+
+    #[test]
+    fn effective_loop_range_clamps_out_to_duration_and_is_pure() {
+        let mut t = TransportState::new(10.0, 30.0);
+        assert!(t.set_loop_in(2.0));
+        assert!(t.set_loop_out(8.0));
+        assert_eq!(t.effective_loop_range(10.0), Some((2.0, 8.0)));
+        assert_eq!(t.effective_loop_range(8.0), Some((2.0, 8.0)));
+        // Duration shrink clamps the out point...
+        assert_eq!(t.effective_loop_range(5.0), Some((2.0, 5.0)));
+        // ...until the in point is no longer inside the timeline.
+        assert_eq!(t.effective_loop_range(2.0), None);
+        assert_eq!(t.effective_loop_range(1.0), None);
+        // Unknown duration (sanitized) yields the raw range.
+        assert_eq!(t.effective_loop_range(0.0), Some((2.0, 8.0)));
+        assert_eq!(t.effective_loop_range(-4.0), Some((2.0, 8.0)));
+        assert_eq!(t.effective_loop_range(f64::NAN), Some((2.0, 8.0)));
+        assert_eq!(t.effective_loop_range(f64::INFINITY), Some((2.0, 8.0)));
+        // Pure: querying never mutates the stored range.
+        assert_eq!(t.loop_range(), Some((2.0, 8.0)));
+        // A partial range is never effective.
+        t.loop_out_sec = None;
+        assert_eq!(t.effective_loop_range(10.0), None);
+    }
+
+    #[test]
+    fn tick_wraps_within_loop_range_forward() {
+        let mut t = TransportState::new(10.0, 30.0);
+        assert!(t.toggle_loop());
+        assert!(t.set_loop_in(2.0));
+        assert!(t.set_loop_out(5.0));
+
+        // Crossing the out point wraps to the in point + overshoot.
+        t.seek_clamped(4.5);
+        t.play();
+        t.tick(1.0);
+        approx(t.playhead_sec, 2.5, 1e-9);
+        assert!(t.playing, "range looping keeps playing");
+
+        // Landing exactly on the out point lands on the in point.
+        t.seek_clamped(4.0);
+        t.tick(1.0);
+        approx(t.playhead_sec, 2.0, 1e-9);
+
+        // Overshoot spanning several range cycles wraps by remainder.
+        t.seek_clamped(4.5);
+        t.tick(10.0);
+        approx(t.playhead_sec, 2.5, 1e-9);
+        assert!(t.playing);
+
+        // Approaching from before the in point just enters the range.
+        t.seek_clamped(0.0);
+        t.tick(1.0);
+        approx(t.playhead_sec, 1.0, 1e-9);
+        t.tick(1.5);
+        approx(t.playhead_sec, 2.5, 1e-9);
+
+        // A playhead already past the out point wraps into the range.
+        t.seek_clamped(8.0);
+        t.tick(0.5);
+        approx(t.playhead_sec, 2.5, 1e-9);
+        assert!(t.playing);
+    }
+
+    #[test]
+    fn tick_wraps_within_loop_range_reverse() {
+        let mut t = TransportState::new(10.0, 30.0);
+        assert!(t.toggle_loop());
+        assert!(t.set_loop_in(2.0));
+        assert!(t.set_loop_out(5.0));
+
+        // Crossing below the in point wraps to the range end - overshoot.
+        t.seek_clamped(2.5);
+        t.shuttle_reverse();
+        t.tick(1.0);
+        approx(t.playhead_sec, 4.5, 1e-9);
+        assert!(t.playing, "range looping keeps playing");
+
+        // Landing exactly on the in point stays there.
+        t.seek_clamped(3.0);
+        t.shuttle_stop();
+        t.shuttle_reverse();
+        t.tick(1.0);
+        approx(t.playhead_sec, 2.0, 1e-9);
+
+        // Overshoot spanning several range cycles wraps by remainder.
+        t.seek_clamped(2.5);
+        t.shuttle_stop();
+        t.shuttle_reverse();
+        t.tick(10.0);
+        approx(t.playhead_sec, 4.5, 1e-9);
+        assert!(t.playing);
+    }
+
+    #[test]
+    fn tick_loop_range_requires_loop_enabled_and_unset_range_is_full_timeline() {
+        // Range marked but looping off: the range is ignored entirely.
+        let mut t = TransportState::new(10.0, 30.0);
+        assert!(t.set_loop_in(2.0));
+        assert!(t.set_loop_out(5.0));
+        t.seek_clamped(4.5);
+        t.play();
+        t.tick(1.0);
+        approx(t.playhead_sec, 5.5, 1e-9,);
+        assert!(t.playing, "passes the out point when loop is off");
+        t.tick(100.0);
+        assert_eq!(t.playhead_sec, 10.0, "stops at the duration as before");
+        assert!(!t.playing);
+
+        // No range marked: full-timeline wrap identical to before.
+        let mut t = TransportState::new(10.0, 30.0);
+        t.toggle_loop();
+        t.seek_clamped(9.5);
+        t.play();
+        t.tick(1.0);
+        approx(t.playhead_sec, 0.5, 1e-9);
+
+        // An invalid (directly written) range also falls back to full.
+        t.loop_in_sec = Some(5.0);
+        t.loop_out_sec = Some(5.0);
+        t.seek_clamped(9.5);
+        t.tick(1.0);
+        approx(t.playhead_sec, 0.5, 1e-9);
+        assert!(t.playing);
+    }
+
+    #[test]
+    fn tick_loop_range_shrink_clamps_out_then_falls_back_past_end() {
+        // Shrinking the duration clamps the effective out point.
+        let mut t = TransportState::new(10.0, 30.0);
+        t.toggle_loop();
+        assert!(t.set_loop_in(2.0));
+        assert!(t.set_loop_out(8.0));
+        t.seek_clamped(4.5);
+        t.play();
+        t.set_duration(5.0);
+        assert_eq!(t.loop_range(), Some((2.0, 8.0)), "stored range untouched");
+        assert_eq!(t.effective_loop_range(5.0), Some((2.0, 5.0)));
+        t.tick(1.0);
+        // 5.5 wraps within (2, 5), not around the full 5s timeline (0.5).
+        approx(t.playhead_sec, 2.5, 1e-9);
+        assert!(t.playing);
+
+        // A range wholly past the shrunk end falls back to full-timeline.
+        let mut t = TransportState::new(10.0, 30.0);
+        t.toggle_loop();
+        assert!(t.set_loop_in(8.0));
+        assert!(t.set_loop_out(9.0));
+        t.set_duration(5.0);
+        assert_eq!(t.effective_loop_range(5.0), None);
+        t.seek_clamped(4.5);
+        t.play();
+        t.tick(1.0);
+        approx(t.playhead_sec, 0.5, 1e-9,);
+        assert!(t.playing);
+    }
+
+    #[test]
+    fn tick_loop_range_wraps_with_unknown_duration() {
+        // The marked endpoints bound the wrap even with no duration.
+        let mut t = TransportState::new(0.0, 30.0);
+        t.toggle_loop();
+        assert!(t.set_loop_in(2.0));
+        assert!(t.set_loop_out(5.0));
+        t.seek_clamped(4.5);
+        t.play();
+        t.tick(1.0);
+        approx(t.playhead_sec, 2.5, 1e-9);
+        assert!(t.playing);
+        t.seek_clamped(2.5);
+        t.shuttle_stop();
+        t.shuttle_reverse();
+        t.tick(1.0);
+        approx(t.playhead_sec, 4.5, 1e-9);
+        assert!(t.playing);
+
+        // Without loop_enabled the unknown duration stays unbounded.
+        let mut t = TransportState::new(0.0, 30.0);
+        assert!(t.set_loop_in(2.0));
+        assert!(t.set_loop_out(5.0));
+        t.seek_clamped(4.5);
+        t.play();
+        t.tick(101.0);
+        approx(t.playhead_sec, 105.5, 1e-9);
+        assert!(t.playing);
+    }
+
+    #[test]
+    fn toggle_loop_preserves_marked_range() {
+        // T748 semantics: `toggle_loop` is only the master switch; the
+        // marked range survives toggling in both directions.
+        let mut t = TransportState::new(10.0, 30.0);
+        assert!(t.set_loop_in(2.0));
+        assert!(t.set_loop_out(5.0));
+        assert!(t.toggle_loop());
+        assert_eq!(t.loop_range(), Some((2.0, 5.0)));
+        assert!(!t.toggle_loop());
+        assert_eq!(t.loop_range(), Some((2.0, 5.0)));
+        assert_eq!(t.loop_in_sec, Some(2.0));
+        assert_eq!(t.loop_out_sec, Some(5.0));
     }
 
     #[test]
@@ -1088,6 +1636,35 @@ mod tests {
             }
         }
 
+        // A fresh tap of `key`: prepend its release, because egui
+        // tracks `keys_down` across frames and would rewrite a re-press
+        // of a still-down synthetic key to `repeat = true`, which the
+        // shuttle keys (correctly) ignore.
+        fn tap(
+            ctx: &Context,
+            transport: &mut TransportState,
+            view: &mut TimelineViewState,
+            key: Key,
+        ) -> bool {
+            let _ = ctx.run(
+                RawInput {
+                    events: vec![
+                        Event::Key {
+                            key,
+                            physical_key: None,
+                            pressed: false,
+                            repeat: false,
+                            modifiers: Modifiers::NONE,
+                        },
+                        key_event(key, false),
+                    ],
+                    ..Default::default()
+                },
+                |_| {},
+            );
+            handle_shortcuts(ctx, transport, view)
+        }
+
         let ctx = Context::default();
         let mut transport = TransportState::new(10.0, 30.0);
         let mut view = TimelineViewState::new();
@@ -1113,15 +1690,15 @@ mod tests {
         assert!(!handle_shortcuts(&ctx, &mut transport, &mut view));
         assert!(transport.playing, "repeat Space must not re-toggle");
 
-        // L escalates the shuttle, K stops it.
-        let _ = ctx.run(
-            RawInput {
-                events: vec![key_event(Key::L, false)],
-                ..Default::default()
-            },
-            |_| {},
-        );
-        assert!(handle_shortcuts(&ctx, &mut transport, &mut view));
+        // L escalates the shuttle within the window, K stops it. The
+        // Space above is not a shuttle press, so the first L restarts
+        // at tier 1 (1.0, already playing from Space); the second L,
+        // a same-direction repeat within ESCALATION_WINDOW_MS, steps
+        // to tier 2.
+        assert!(tap(&ctx, &mut transport, &mut view, Key::L));
+        assert_eq!(transport.rate, 1.0);
+        assert_eq!(transport.last_shuttle_dir, 1);
+        assert!(tap(&ctx, &mut transport, &mut view, Key::L));
         assert_eq!(transport.rate, 2.0);
         let _ = ctx.run(
             RawInput {
@@ -1133,6 +1710,8 @@ mod tests {
         assert!(handle_shortcuts(&ctx, &mut transport, &mut view));
         assert!(!transport.playing);
         assert_eq!(transport.rate, 1.0);
+        assert_eq!(transport.last_shuttle_dir, 0, "K resets the tier chain");
+        assert_eq!(transport.last_shuttle_press, None);
 
         // Arrow steps a frame (and repeats are allowed through).
         let _ = ctx.run(
@@ -1208,9 +1787,32 @@ mod tests {
             view: &mut TimelineViewState,
             event: Event,
         ) -> bool {
+            // A non-repeat press is a fresh tap, so prepend its release:
+            // egui tracks `keys_down` across frames and rewrites a press
+            // of an already-down key to `repeat = true`, which would turn
+            // a re-tap of a never-released synthetic key into a held-key
+            // repeat. Repeat presses go as-is (the key is still down).
+            let mut events = Vec::new();
+            if let Event::Key {
+                key,
+                modifiers,
+                pressed: true,
+                repeat: false,
+                ..
+            } = &event
+            {
+                events.push(Event::Key {
+                    key: *key,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: *modifiers,
+                });
+            }
+            events.push(event);
             let _ = ctx.run(
                 RawInput {
-                    events: vec![event],
+                    events,
                     ..Default::default()
                 },
                 |_| {},

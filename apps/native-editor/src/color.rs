@@ -46,8 +46,37 @@
 //!
 //! The pure form for non-UI callers is [`apply_preset`] /
 //! [`apply_preset_by_id`] (or [`LookPreset::to_effect_state`]).
+//!
+//! Histogram scope (T777): [`histogram_from_rgba`] computes 256-bin
+//! per-channel RGB + Rec.709 luma counts from packed RGBA bytes
+//! (alpha ignored), [`RgbaHistogram::percentile_luma`] gives
+//! auto-level points from the luma distribution, and
+//! [`paint_histogram`] / [`render_histogram_section`] draw the RGB
+//! curves. The RGBA bytes themselves are integrator-supplied (the
+//! preview-frame grab bytes); wiring example:
+//!
+//! ```ignore
+//! if let Some(hist) = color::histogram_from_rgba(&preview_rgba, width, height) {
+//!     color::render_histogram_section(ui, &hist);
+//! }
+//! ```
+//!
+//! Vectorscope scope (T871): [`vectorscope_from_rgba`] complements the
+//! histogram with a `grid` x `grid` Cb/Cr density grid (BT.601, alpha
+//! ignored; see that function for the exact formula and bin semantics),
+//! [`VectorscopeData::max_bin`] is its normaliser, and
+//! [`paint_vectorscope`] / [`render_vectorscope_section`] draw it. The
+//! RGBA bytes are integrator-supplied, as for the histogram; wiring
+//! example:
+//!
+//! ```ignore
+//! if let Some(scope) = color::vectorscope_from_rgba(&preview_rgba, width, height, 64) {
+//!     color::render_vectorscope_section(ui, &scope);
+//! }
+//! ```
 
-use egui::{Grid, Ui};
+use egui::epaint::PathShape;
+use egui::{Color32, Grid, Pos2, Rect, Rounding, Shape, Stroke, Ui, Vec2};
 
 use crate::effects::EffectState;
 
@@ -662,6 +691,491 @@ pub fn render_look_presets_panel(ui: &mut Ui, state: &mut EffectState) {
     render_color_panel(ui, state);
 }
 
+// --- histogram scope -------------------------------------------------------
+
+/// Height (points) allocated by [`render_histogram_section`].
+pub const HISTOGRAM_HEIGHT: f32 = 96.0;
+/// Background painted behind the histogram curves (cf. waveform meter track).
+pub const HISTOGRAM_BACKGROUND_COLOR: Color32 = Color32::from_rgb(0x33, 0x3a, 0x45);
+/// Stroke color of the red channel curve in [`paint_histogram`].
+pub const HISTOGRAM_RED_COLOR: Color32 = Color32::from_rgb(0xff, 0x00, 0x00);
+/// Stroke color of the green channel curve in [`paint_histogram`].
+pub const HISTOGRAM_GREEN_COLOR: Color32 = Color32::from_rgb(0x00, 0xff, 0x00);
+/// Stroke color of the blue channel curve in [`paint_histogram`].
+pub const HISTOGRAM_BLUE_COLOR: Color32 = Color32::from_rgb(0x00, 0x00, 0xff);
+
+/// Per-channel 256-bin histogram of an RGBA frame: counts of each
+/// byte value in the red/green/blue channels plus a Rec.709 luma
+/// channel (see [`histogram_from_rgba`] for the exact luma formula).
+/// Bin `i` of every array holds the number of pixels whose channel
+/// value is `i`; alpha is never counted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RgbaHistogram {
+    /// Counts per red byte value (`0..=255`).
+    pub red: [u32; 256],
+    /// Counts per green byte value (`0..=255`).
+    pub green: [u32; 256],
+    /// Counts per blue byte value (`0..=255`).
+    pub blue: [u32; 256],
+    /// Counts per Rec.709 luma value (`0..=255`, see [`histogram_from_rgba`]).
+    pub luma: [u32; 256],
+    /// Pixels counted (`width * height` for [`histogram_from_rgba`]
+    /// results; the sum of any one channel's bins for those too).
+    pub total_pixels: u64,
+}
+
+impl RgbaHistogram {
+    /// Largest bin count across the RGB channels (the luma channel is
+    /// deliberately excluded): the normaliser for [`paint_histogram`].
+    /// `0` for an all-zero histogram.
+    pub fn max_value(&self) -> u32 {
+        self.red
+            .iter()
+            .chain(self.green.iter())
+            .chain(self.blue.iter())
+            .copied()
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Luma percentile for auto-levels: the smallest luma bin whose
+    /// cumulative count reaches `ceil(p * N)` (`N` = total luma count,
+    /// at least 1), so `p = 0.0` yields the first occupied bin, `p =
+    /// 0.5` the median bin, and `p = 1.0` the last occupied bin.
+    ///
+    /// `p` is clamped to `0.0..=1.0` (`NaN` counts as `0.0`, like
+    /// `waveform::clamp01`). An empty histogram (no luma counts,
+    /// including `total_pixels == 0`) yields `0`.
+    pub fn percentile_luma(&self, p: f32) -> u8 {
+        let total: u64 = self.luma.iter().map(|&count| u64::from(count)).sum();
+        if total == 0 {
+            return 0;
+        }
+        let p = if p.is_nan() { 0.0 } else { p.clamp(0.0, 1.0) };
+        let threshold = ((f64::from(p) * total as f64).ceil() as u64).max(1).min(total);
+        let mut cumulative: u64 = 0;
+        for (bin, &count) in self.luma.iter().enumerate() {
+            cumulative += u64::from(count);
+            if cumulative >= threshold {
+                return bin as u8;
+            }
+        }
+        // Unreachable: `threshold <= total` and the bins sum to `total`.
+        255
+    }
+}
+
+/// Rec.709 luma of one pixel, rounded to the nearest integer (half
+/// away from zero, via `f32::round`) and clamped to `0..=255` — the
+/// coefficients sum to 1.0, so in-range inputs stay in range up to
+/// floating-point rounding, which the round/clamp absorbs.
+fn luma_rec709(red: u8, green: u8, blue: u8) -> u8 {
+    let luma = 0.2126 * f32::from(red) + 0.7152 * f32::from(green) + 0.0722 * f32::from(blue);
+    luma.round().clamp(0.0, 255.0) as u8
+}
+
+/// Builds the [`RgbaHistogram`] of the `width` x `height` packed RGBA
+/// frame in `rgba` (stride 4, byte order R, G, B, A; alpha ignored).
+///
+/// The luma bin of a pixel is Rec.709 luma
+/// `0.2126*R + 0.7152*G + 0.0722*B`, rounded to nearest and clamped
+/// to `0..=255` (see `luma_rec709`).
+///
+/// Returns `None` when `width` or `height` is `0`, when
+/// `width * height * 4` overflows (checked arithmetic), or when
+/// `rgba` holds fewer than `width * height * 4` bytes. Bytes beyond
+/// the first `width * height` pixels — including a trailing
+/// incomplete pixel — are ignored.
+pub fn histogram_from_rgba(rgba: &[u8], width: u32, height: u32) -> Option<RgbaHistogram> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let pixel_count = (width as usize).checked_mul(height as usize)?;
+    let byte_len = pixel_count.checked_mul(4)?;
+    if rgba.len() < byte_len {
+        return None;
+    }
+    let mut hist = RgbaHistogram {
+        total_pixels: pixel_count as u64,
+        ..RgbaHistogram::default()
+    };
+    for pixel in rgba[..byte_len].chunks_exact(4) {
+        let (red, green, blue) = (pixel[0], pixel[1], pixel[2]);
+        hist.red[red as usize] += 1;
+        hist.green[green as usize] += 1;
+        hist.blue[blue as usize] += 1;
+        hist.luma[luma_rec709(red, green, blue) as usize] += 1;
+    }
+    Some(hist)
+}
+
+/// Pure curve geometry behind [`paint_histogram`]: one point per bin,
+/// `x` spanning `rect` left-to-right for bins `0..=255` and `y` rising
+/// from `rect`'s bottom by `count / max` of its height (`max == 0`
+/// flattens every point onto the bottom edge). Counts above `max`
+/// are not clamped here; painting passes [`RgbaHistogram::max_value`].
+fn histogram_channel_points(rect: Rect, bins: &[u32; 256], max: u32) -> Vec<Pos2> {
+    let mut points = Vec::with_capacity(bins.len());
+    for (bin, &count) in bins.iter().enumerate() {
+        let x = rect.left() + bin as f32 * rect.width() / 255.0;
+        let fraction = if max == 0 {
+            0.0
+        } else {
+            count as f32 / max as f32
+        };
+        let y = rect.bottom() - fraction * rect.height();
+        points.push(Pos2::new(x, y));
+    }
+    points
+}
+
+/// Paints the RGB curves of `hist` as line strips over a
+/// `HISTOGRAM_BACKGROUND_COLOR` track in an exact-size `size` rect,
+/// each bin normalised to [`RgbaHistogram::max_value`] (shared across
+/// channels, so relative channel heights stay comparable). A
+/// non-finite or non-positive `size` paints nothing and allocates
+/// nothing; an all-zero histogram paints only the background track.
+pub fn paint_histogram(ui: &mut Ui, hist: &RgbaHistogram, size: Vec2) {
+    if !size.x.is_finite() || !size.y.is_finite() || size.x <= 0.0 || size.y <= 0.0 {
+        return;
+    }
+    let (rect, _response) = ui.allocate_exact_size(size, egui::Sense::hover());
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
+    let painter = ui.painter();
+    painter.rect_filled(rect, Rounding::ZERO, HISTOGRAM_BACKGROUND_COLOR);
+    let max = hist.max_value();
+    if max == 0 {
+        return;
+    }
+    for (bins, color) in [
+        (&hist.red, HISTOGRAM_RED_COLOR),
+        (&hist.green, HISTOGRAM_GREEN_COLOR),
+        (&hist.blue, HISTOGRAM_BLUE_COLOR),
+    ] {
+        painter.add(Shape::Path(PathShape::line(
+            histogram_channel_points(rect, bins, max),
+            Stroke::new(1.0, color),
+        )));
+    }
+}
+
+/// The histogram scope section for the color panel layout: a
+/// "Histogram" collapsible header (open by default, following the
+/// inspector's section pattern) painting [`paint_histogram`] at
+/// [`HISTOGRAM_HEIGHT`] over the available width, or a placeholder
+/// label when `hist` counts no pixels. Call it inside the same panel
+/// as [`render_color_panel`], with a histogram built by the
+/// integrator from the preview-frame grab bytes.
+pub fn render_histogram_section(ui: &mut Ui, hist: &RgbaHistogram) {
+    let _ = egui::CollapsingHeader::new("Histogram")
+        .default_open(true)
+        .show(ui, |ui| {
+            if hist.total_pixels == 0 {
+                ui.label("No preview frame.");
+            } else {
+                paint_histogram(ui, hist, Vec2::new(ui.available_width(), HISTOGRAM_HEIGHT));
+            }
+        });
+}
+
+/// [`render_color_panel`] plus the [`render_histogram_section`] below
+/// it, in one call. Convenience wrapper for integrators holding both
+/// the [`EffectState`] and a preview-derived histogram; the original
+/// panel signature is unchanged.
+pub fn render_color_panel_with_histogram(
+    ui: &mut Ui,
+    state: &mut EffectState,
+    hist: &RgbaHistogram,
+) {
+    render_color_panel(ui, state);
+    ui.add_space(4.0);
+    render_histogram_section(ui, hist);
+}
+
+// --- vectorscope scope -----------------------------------------------------
+
+/// Smallest grid accepted by [`vectorscope_from_rgba`] (smaller nonzero
+/// grids are clamped up to this).
+pub const VECTORSCOPE_MIN_GRID: usize = 16;
+/// Largest grid accepted by [`vectorscope_from_rgba`] (larger grids are
+/// clamped down to this).
+pub const VECTORSCOPE_MAX_GRID: usize = 256;
+/// Largest painted grid, per axis, in [`paint_vectorscope`]: finer data
+/// grids are painted through aggregated blocks of a documented stride
+/// (see that function), bounding the painter to at most
+/// `VECTORSCOPE_MAX_PAINT_GRID * VECTORSCOPE_MAX_PAINT_GRID` rects.
+pub const VECTORSCOPE_MAX_PAINT_GRID: usize = 128;
+/// Height (points) allocated by [`render_vectorscope_section`].
+pub const VECTORSCOPE_HEIGHT: f32 = 160.0;
+/// Background painted behind the vectorscope bins (same dark track as
+/// the histogram).
+pub const VECTORSCOPE_BACKGROUND_COLOR: Color32 = Color32::from_rgb(0x33, 0x3a, 0x45);
+/// Base colour of the painted bins in [`paint_vectorscope`]; the alpha
+/// of each bin rect scales with its normalized count over this colour.
+pub const VECTORSCOPE_BIN_COLOR: Color32 = Color32::from_rgb(0x00, 0xff, 0x00);
+
+/// Cb/Cr density grid of an RGBA frame: a `grid` x `grid` histogram of
+/// the BT.601 chroma of every pixel (see [`vectorscope_from_rgba`] for
+/// the formula), as produced by [`vectorscope_from_rgba`].
+///
+/// Bin semantics: `bins` has `grid * grid` entries and the bin index is
+/// `cr_row * grid + cb_col`, where `cb_col` (`0..grid`) increases with
+/// Cb (`0` = lowest Cb at the left edge, `grid - 1` = highest Cb at the
+/// right edge) and `cr_row` (`0..grid`) increases with Cr (`0` = lowest
+/// Cr, `grid - 1` = highest Cr). [`paint_vectorscope`] flips the row
+/// axis when painting so +Cr points up and +Cb points right; grey
+/// pixels (Cb = Cr = 128) land on the centre bin(s).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct VectorscopeData {
+    /// Per-bin pixel counts, `grid * grid` entries, indexed
+    /// `cr_row * grid + cb_col` (see the struct docs).
+    pub bins: Vec<u32>,
+    /// Grid side length (the clamped grid of [`vectorscope_from_rgba`];
+    /// `0` for a default/empty value).
+    pub grid: usize,
+    /// Pixels counted (`width * height` for [`vectorscope_from_rgba`]
+    /// results; the sum of `bins` for those too).
+    pub total: u64,
+}
+
+impl VectorscopeData {
+    /// Largest bin count: the normaliser for [`paint_vectorscope`].
+    /// `0` for an all-zero (or empty) grid.
+    pub fn max_bin(&self) -> u32 {
+        self.bins.iter().copied().max().unwrap_or(0)
+    }
+}
+
+/// BT.601 chroma of one pixel (before binning):
+/// `Cb = 128 - 0.168736*R - 0.331264*G + 0.5*B` and
+/// `Cr = 128 + 0.5*R - 0.418688*G - 0.081312*B`, with `R`/`G`/`B` the
+/// byte values as floats. The coefficients of each row sum to `0`
+/// (Cb: `-0.168736 - 0.331264 + 0.5`; Cr: `0.5 - 0.418688 - 0.081312`),
+/// so any grey pixel (`R == G == B`) yields exactly `Cb = Cr = 128`.
+fn cb_cr_bt601(red: u8, green: u8, blue: u8) -> (f32, f32) {
+    let (red, green, blue) = (f32::from(red), f32::from(green), f32::from(blue));
+    let cb = 128.0 - 0.168736 * red - 0.331264 * green + 0.5 * blue;
+    let cr = 128.0 + 0.5 * red - 0.418688 * green - 0.081312 * blue;
+    (cb, cr)
+}
+
+/// Bin coordinate (`0..grid`) of one chroma value along one axis: the
+/// value is rounded to the nearest integer and clamped to `0..=255`
+/// (absorbing out-of-range results such as a saturated channel's
+/// `255.5`), then scaled by `grid / 256` and truncated toward zero,
+/// clamped to the last bin. Grey (`128`) maps to `grid / 2` — the exact
+/// centre bin for odd grids.
+fn vectorscope_axis_bin(value: f32, grid: usize) -> usize {
+    debug_assert!(grid > 0);
+    let value = value.round().clamp(0.0, 255.0);
+    (((value * grid as f32) / 256.0) as usize).min(grid - 1)
+}
+
+/// Bin index of one `(Cb, Cr)` pair: `cr_row * grid + cb_col` (see
+/// [`VectorscopeData`]).
+fn vectorscope_bin_index(cb: f32, cr: f32, grid: usize) -> usize {
+    vectorscope_axis_bin(cr, grid) * grid + vectorscope_axis_bin(cb, grid)
+}
+
+/// Builds the [`VectorscopeData`] of the `width` x `height` packed RGBA
+/// frame in `rgba` (stride 4, byte order R, G, B, A; alpha ignored).
+///
+/// Per pixel the BT.601 chroma (see `cb_cr_bt601`) is
+/// `Cb = 128 - 0.168736*R - 0.331264*G + 0.5*B` and
+/// `Cr = 128 + 0.5*R - 0.418688*G - 0.081312*B`, rounded and clamped to
+/// `0..=255`, then binned by `vectorscope_axis_bin` into
+/// `cb_col`/`cr_row` and accumulated at `cr_row * grid + cb_col`.
+///
+/// `grid` is clamped to `16..=256` ([`VECTORSCOPE_MIN_GRID`]..=
+/// [`VECTORSCOPE_MAX_GRID`]): a nonzero grid below/above the range uses
+/// the nearest bound (and the clamped value is stored in the result),
+/// while `grid == 0` is invalid and yields `None`.
+///
+/// Returns `None` when `width` or `height` is `0`, when `grid == 0`,
+/// when `width * height * 4` overflows (checked arithmetic), or when
+/// `rgba` holds fewer than `width * height * 4` bytes — the same
+/// buffer checks as [`histogram_from_rgba`]. Bytes beyond the first
+/// `width * height` pixels — including a trailing incomplete pixel —
+/// are ignored.
+pub fn vectorscope_from_rgba(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    grid: usize,
+) -> Option<VectorscopeData> {
+    if width == 0 || height == 0 || grid == 0 {
+        return None;
+    }
+    let pixel_count = (width as usize).checked_mul(height as usize)?;
+    let byte_len = pixel_count.checked_mul(4)?;
+    if rgba.len() < byte_len {
+        return None;
+    }
+    let grid = grid.clamp(VECTORSCOPE_MIN_GRID, VECTORSCOPE_MAX_GRID);
+    let mut data = VectorscopeData {
+        // `grid <= 256`, so `grid * grid` cannot overflow.
+        bins: vec![0; grid * grid],
+        grid,
+        total: pixel_count as u64,
+    };
+    for pixel in rgba[..byte_len].chunks_exact(4) {
+        let (cb, cr) = cb_cr_bt601(pixel[0], pixel[1], pixel[2]);
+        data.bins[vectorscope_bin_index(cb, cr, grid)] += 1;
+    }
+    Some(data)
+}
+
+/// Stride (in data bins) of one painted block in [`paint_vectorscope`]:
+/// `1` for grids up to [`VECTORSCOPE_MAX_PAINT_GRID`], otherwise the
+/// smallest stride keeping the painted grid at or below the cap.
+fn vectorscope_paint_stride(grid: usize) -> usize {
+    if grid <= VECTORSCOPE_MAX_PAINT_GRID {
+        1
+    } else {
+        (grid + VECTORSCOPE_MAX_PAINT_GRID - 1) / VECTORSCOPE_MAX_PAINT_GRID
+    }
+}
+
+/// Summed count of the `stride` x `stride` data-bin block at painted
+/// block (`cb_block`, `cr_block`) (edge blocks are clipped to the grid).
+/// Assumes a well-formed `data` (`bins.len() == grid * grid`), as
+/// checked by [`paint_vectorscope`] before calling.
+fn vectorscope_block_count(
+    data: &VectorscopeData,
+    cb_block: usize,
+    cr_block: usize,
+    stride: usize,
+) -> u32 {
+    let cb_start = cb_block * stride;
+    let cr_start = cr_block * stride;
+    let cb_end = (cb_start + stride).min(data.grid);
+    let cr_end = (cr_start + stride).min(data.grid);
+    let mut count = 0_u32;
+    for cr_row in cr_start..cr_end {
+        for cb_col in cb_start..cb_end {
+            count += data.bins[cr_row * data.grid + cb_col];
+        }
+    }
+    count
+}
+
+/// Paints the bins of `data` as filled rects over a
+/// `VECTORSCOPE_BACKGROUND_COLOR` track in an exact-size `size` rect:
+/// each bin's alpha is its count normalized by the largest painted
+/// block count (`1..=255`, so the densest bin is opaque and fainter
+/// bins blend toward the background). +Cb points right and +Cr points
+/// up (the data's ascending `cr_row` axis is flipped to screen rows).
+///
+/// Grids finer than [`VECTORSCOPE_MAX_PAINT_GRID`] (128) per axis are
+/// painted through a stride: bins are grouped into
+/// `stride` x `stride` blocks (`stride = ceil(grid / 128)`, counts
+/// summed, normalization over the largest block sum) and each block is
+/// one rect, so painting issues at most `128 * 128` rects however fine
+/// the data grid is. Empty bins/blocks are skipped.
+///
+/// A non-finite or non-positive `size` paints nothing and allocates
+/// nothing. An inconsistent `data` (empty grid, or
+/// `bins.len() != grid * grid`) and an all-zero grid paint only the
+/// background track.
+pub fn paint_vectorscope(ui: &mut Ui, data: &VectorscopeData, size: Vec2) {
+    if !size.x.is_finite() || !size.y.is_finite() || size.x <= 0.0 || size.y <= 0.0 {
+        return;
+    }
+    let (rect, _response) = ui.allocate_exact_size(size, egui::Sense::hover());
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
+    let painter = ui.painter();
+    painter.rect_filled(rect, Rounding::ZERO, VECTORSCOPE_BACKGROUND_COLOR);
+    if data.grid == 0 || data.grid.checked_mul(data.grid) != Some(data.bins.len()) {
+        return;
+    }
+    let stride = vectorscope_paint_stride(data.grid);
+    let paint_grid = (data.grid + stride - 1) / stride;
+    // Normaliser: largest block sum (the single-bin max when stride 1).
+    let mut block_max = 0_u32;
+    for cr_block in 0..paint_grid {
+        for cb_block in 0..paint_grid {
+            block_max = block_max.max(vectorscope_block_count(data, cb_block, cr_block, stride));
+        }
+    }
+    if block_max == 0 {
+        return;
+    }
+    let cell_width = rect.width() / data.grid as f32;
+    let cell_height = rect.height() / data.grid as f32;
+    for screen_row in 0..paint_grid {
+        // Screen rows run top-to-bottom; data `cr_row` runs
+        // lowest-Cr first, so flip: the top row is the highest Cr.
+        let cr_block = paint_grid - 1 - screen_row;
+        for cb_block in 0..paint_grid {
+            let count = vectorscope_block_count(data, cb_block, cr_block, stride);
+            if count == 0 {
+                continue;
+            }
+            let cb_start = cb_block * stride;
+            let cr_start = cr_block * stride;
+            let block_cols = stride.min(data.grid - cb_start);
+            let block_rows = stride.min(data.grid - cr_start);
+            let block_width = block_cols as f32 * cell_width;
+            let block_height = block_rows as f32 * cell_height;
+            // Top edge of the block: `cr_start + block_rows` cells above the bottom.
+            let top = rect.bottom() - (cr_start + block_rows) as f32 * cell_height;
+            let block_rect = Rect::from_min_size(
+                Pos2::new(rect.left() + cb_start as f32 * cell_width, top),
+                Vec2::new(block_width, block_height),
+            );
+            let fraction = count as f32 / block_max as f32;
+            let alpha = ((fraction * 255.0).round() as i32).clamp(1, 255) as u8;
+            let color = Color32::from_rgba_unmultiplied(
+                VECTORSCOPE_BIN_COLOR.r(),
+                VECTORSCOPE_BIN_COLOR.g(),
+                VECTORSCOPE_BIN_COLOR.b(),
+                alpha,
+            );
+            painter.rect_filled(block_rect, Rounding::ZERO, color);
+        }
+    }
+}
+
+/// The vectorscope section for the color panel layout: a "Vectorscope"
+/// collapsible header (open by default, following the inspector's
+/// section pattern — cf. [`render_histogram_section`]) painting
+/// [`paint_vectorscope`] at [`VECTORSCOPE_HEIGHT`] over the available
+/// width, or a placeholder label when `data` counts no pixels. Call it
+/// inside the same panel as [`render_color_panel`], with a vectorscope
+/// built by the integrator from the preview-frame grab bytes (the
+/// one-call convenience form is
+/// [`render_color_panel_with_vectorscope`]; [`render_color_panel`]'s
+/// own signature is unchanged).
+pub fn render_vectorscope_section(ui: &mut Ui, data: &VectorscopeData) {
+    let _ = egui::CollapsingHeader::new("Vectorscope")
+        .default_open(true)
+        .show(ui, |ui| {
+            if data.total == 0 {
+                ui.label("No preview frame.");
+            } else {
+                paint_vectorscope(ui, data, Vec2::new(ui.available_width(), VECTORSCOPE_HEIGHT));
+            }
+        });
+}
+
+/// [`render_color_panel`] plus the [`render_vectorscope_section`] below
+/// it, in one call. Convenience wrapper for integrators holding both
+/// the [`EffectState`] and a preview-derived vectorscope; the original
+/// panel signature is unchanged.
+pub fn render_color_panel_with_vectorscope(
+    ui: &mut Ui,
+    state: &mut EffectState,
+    data: &VectorscopeData,
+) {
+    render_color_panel(ui, state);
+    ui.add_space(4.0);
+    render_vectorscope_section(ui, data);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -940,5 +1454,306 @@ mod tests {
         state.enabled = true;
         state.saturation += 1.0;
         assert!(!teal.matches_state(&state));
+    }
+
+    // --- histogram ---------------------------------------------------------
+
+    /// 2x2 frame: black, red, green, white (varied alpha; ignored).
+    /// Rec.709 luma: black 0, red 54.213 -> 54, green 182.376 -> 182,
+    /// white 255.
+    fn hist_2x2_rgba() -> [u8; 16] {
+        [
+            0, 0, 0, 0, // black (alpha 0)
+            255, 0, 0, 255, // red
+            0, 255, 0, 128, // green
+            255, 255, 255, 255, // white
+        ]
+    }
+
+    fn hist_2x2() -> RgbaHistogram {
+        histogram_from_rgba(&hist_2x2_rgba(), 2, 2).expect("2x2 RGBA buffer")
+    }
+
+    #[test]
+    fn histogram_2x2_bins_are_exact() {
+        let hist = hist_2x2();
+        let mut red = [0_u32; 256];
+        red[0] = 2; // black, green
+        red[255] = 2; // red, white
+        let mut green = [0_u32; 256];
+        green[0] = 2; // black, red
+        green[255] = 2; // green, white
+        let mut blue = [0_u32; 256];
+        blue[0] = 3; // black, red, green
+        blue[255] = 1; // white
+        let mut luma = [0_u32; 256];
+        luma[0] = 1;
+        luma[54] = 1;
+        luma[182] = 1;
+        luma[255] = 1;
+        assert_eq!(hist.red, red);
+        assert_eq!(hist.green, green);
+        assert_eq!(hist.blue, blue);
+        assert_eq!(hist.luma, luma);
+        assert_eq!(hist.total_pixels, 4);
+        for channel in [&hist.red, &hist.green, &hist.blue, &hist.luma] {
+            assert_eq!(channel.iter().sum::<u32>(), 4);
+        }
+    }
+
+    #[test]
+    fn histogram_ignores_trailing_partial_pixel() {
+        let mut rgba = hist_2x2_rgba().to_vec();
+        rgba.extend_from_slice(&[200, 201, 202]); // incomplete 5th pixel
+        assert_eq!(histogram_from_rgba(&rgba, 2, 2), Some(hist_2x2()));
+    }
+
+    #[test]
+    fn histogram_short_buffer_and_zero_dimensions_are_none() {
+        // 2x2 needs 16 bytes; 15 (and 0) are short.
+        assert_eq!(histogram_from_rgba(&hist_2x2_rgba()[..15], 2, 2), None);
+        assert_eq!(histogram_from_rgba(&[], 2, 2), None);
+        // Zero width/height is always None, buffer notwithstanding.
+        assert_eq!(histogram_from_rgba(&hist_2x2_rgba(), 0, 2), None);
+        assert_eq!(histogram_from_rgba(&hist_2x2_rgba(), 2, 0), None);
+        assert_eq!(histogram_from_rgba(&[], 0, 0), None);
+        // Checked size arithmetic: u32::MAX * u32::MAX * 4 overflows usize.
+        assert_eq!(histogram_from_rgba(&[], u32::MAX, u32::MAX), None);
+    }
+
+    #[test]
+    fn histogram_luma_rec709_rounds_to_nearest() {
+        // 0.2126*200 + 0.7152*100 + 0.0722*50 = 42.52 + 71.52 + 3.61
+        // = 117.65 -> rounds to 118 (truncation would give 117).
+        let hist = histogram_from_rgba(&[200, 100, 50, 255], 1, 1).expect("1x1 RGBA");
+        assert_eq!(hist.luma[118], 1);
+        assert_eq!(hist.luma[117], 0);
+        assert_eq!(hist.red[200], 1);
+        assert_eq!(hist.green[100], 1);
+        assert_eq!(hist.blue[50], 1);
+        assert_eq!(hist.total_pixels, 1);
+    }
+
+    #[test]
+    fn histogram_max_value_is_the_largest_rgb_bin() {
+        // 2x2: blue bin 0 holds 3 (red/green peaks are 2, luma peaks 1).
+        assert_eq!(hist_2x2().max_value(), 3);
+
+        // Luma is excluded even when it dwarfs every RGB bin.
+        let mut hist = RgbaHistogram::default();
+        hist.red[7] = 2;
+        hist.green[9] = 5;
+        hist.blue[1] = 1;
+        hist.luma[3] = 99;
+        assert_eq!(hist.max_value(), 5);
+        assert_eq!(RgbaHistogram::default().max_value(), 0);
+    }
+
+    #[test]
+    fn histogram_percentile_luma_endpoints_median_and_clamp() {
+        // Luma counts: 0, 54, 182, 255 (one pixel each).
+        let hist = hist_2x2();
+        assert_eq!(hist.percentile_luma(0.0), 0);
+        assert_eq!(hist.percentile_luma(0.25), 0); // ceil(0.25*4) = 1
+        assert_eq!(hist.percentile_luma(0.5), 54); // ceil(0.5*4) = 2
+        assert_eq!(hist.percentile_luma(1.0), 255);
+        // `p` clamps to 0..=1; NaN counts as 0.0.
+        assert_eq!(hist.percentile_luma(-1.0), 0);
+        assert_eq!(hist.percentile_luma(2.0), 255);
+        assert_eq!(hist.percentile_luma(f32::NAN), 0);
+        assert_eq!(hist.percentile_luma(f32::INFINITY), 255);
+
+        // p = 0 is the first *occupied* bin, not necessarily bin 0.
+        let mut sparse = RgbaHistogram::default();
+        sparse.luma[10] = 1;
+        sparse.luma[20] = 3;
+        sparse.total_pixels = 4;
+        assert_eq!(sparse.percentile_luma(0.0), 10);
+        assert_eq!(sparse.percentile_luma(0.25), 10);
+        assert_eq!(sparse.percentile_luma(0.5), 20);
+        assert_eq!(sparse.percentile_luma(1.0), 20);
+
+        // Empty histogram: every percentile is 0.
+        let empty = RgbaHistogram::default();
+        assert_eq!(empty.percentile_luma(0.0), 0);
+        assert_eq!(empty.percentile_luma(0.5), 0);
+        assert_eq!(empty.percentile_luma(1.0), 0);
+    }
+
+    #[test]
+    fn histogram_channel_points_normalise_to_max() {
+        let rect = Rect::from_min_size(Pos2::new(10.0, 20.0), Vec2::new(255.0, 100.0));
+        let mut bins = [0_u32; 256];
+        bins[0] = 1;
+        bins[255] = 4;
+        let points = histogram_channel_points(rect, &bins, 4);
+        assert_eq!(points.len(), 256);
+        // bin 0: count 1 of max 4 -> quarter height above the bottom (y=120).
+        assert_eq!(points[0], Pos2::new(10.0, 95.0));
+        // Empty bin: on the bottom edge, x centered on its slot fraction.
+        assert_eq!(points[128], Pos2::new(138.0, 120.0));
+        // bin 255 at max: top edge, right edge.
+        assert_eq!(points[255], Pos2::new(265.0, 20.0));
+        // max == 0 flattens onto the bottom edge instead of dividing by zero.
+        let flat = histogram_channel_points(rect, &bins, 0);
+        assert!(flat.iter().all(|point| point.y == 120.0));
+    }
+
+    // --- vectorscope -------------------------------------------------------
+
+    /// Expected bin of one pixel, computed in the test from the BT.601
+    /// formula (`Cb = 128 - 0.168736*R - 0.331264*G + 0.5*B`,
+    /// `Cr = 128 + 0.5*R - 0.418688*G - 0.081312*B`): each chroma value
+    /// is rounded/clamped to `0..=255`, scaled by `grid / 256` and
+    /// truncated (clamped to the last bin), and the index is
+    /// `cr_row * grid + cb_col`.
+    fn expected_vectorscope_bin(red: u8, green: u8, blue: u8, grid: usize) -> usize {
+        let (red, green, blue) = (f32::from(red), f32::from(green), f32::from(blue));
+        let cb = 128.0 - 0.168736 * red - 0.331264 * green + 0.5 * blue;
+        let cr = 128.0 + 0.5 * red - 0.418688 * green - 0.081312 * blue;
+        let axis = |value: f32| {
+            (((value.round().clamp(0.0, 255.0) * grid as f32) / 256.0) as usize).min(grid - 1)
+        };
+        axis(cr) * grid + axis(cb)
+    }
+
+    #[test]
+    fn vectorscope_2x2_bins_are_exact() {
+        // Same 2x2 frame as the histogram tests (black, red, green,
+        // white; varied alpha, ignored).
+        // BT.601 chroma (grid 16):
+        //   black/white: Cb = Cr = 128            -> col 8,  row 8  -> bin 136
+        //   red:         Cb = 84.97232 -> 85, Cr = 255.5 -> 255     -> col 5,  row 15 -> bin 245
+        //   green:       Cb = 43.52768 -> 44, Cr = 21.23456 -> 21   -> col 2,  row 1  -> bin 18
+        assert_eq!(expected_vectorscope_bin(0, 0, 0, 16), 136);
+        assert_eq!(expected_vectorscope_bin(255, 0, 0, 16), 245);
+        assert_eq!(expected_vectorscope_bin(0, 255, 0, 16), 18);
+        assert_eq!(expected_vectorscope_bin(255, 255, 255, 16), 136);
+
+        let data = vectorscope_from_rgba(&hist_2x2_rgba(), 2, 2, 16).expect("2x2 RGBA buffer");
+        let mut bins = vec![0_u32; 16 * 16];
+        bins[136] = 2; // black + white (both Cb = Cr = 128)
+        bins[245] = 1; // red
+        bins[18] = 1; // green
+        assert_eq!(data.bins, bins);
+        assert_eq!(data.grid, 16);
+        assert_eq!(data.total, 4);
+        assert_eq!(data.bins.iter().sum::<u32>(), 4);
+        assert_eq!(data.bins.iter().filter(|&&count| count > 0).count(), 3);
+    }
+
+    #[test]
+    fn vectorscope_gray_pixel_is_center_bin() {
+        // Any grey has Cb = Cr = 128 (the formula coefficients cancel),
+        // so every grey lands on the same centre bin.
+        for gray in [0_u8, 77, 128, 200, 255] {
+            let (cb, cr) = cb_cr_bt601(gray, gray, gray);
+            assert!((cb - 128.0).abs() < 0.01, "Cb for grey {gray}: {cb}");
+            assert!((cr - 128.0).abs() < 0.01, "Cr for grey {gray}: {cr}");
+        }
+        // Odd grid 17: the exact centre bin (col == row == 8 of 0..17).
+        let data = vectorscope_from_rgba(&[128, 128, 128, 255], 1, 1, 17).expect("1x1 RGBA");
+        assert_eq!(expected_vectorscope_bin(128, 128, 128, 17), 144);
+        assert_eq!(data.bins[144], 1);
+        assert_eq!(144_usize, (17 * 17 - 1) / 2);
+        assert_eq!(data.total, 1);
+        assert_eq!(data.bins.iter().sum::<u32>(), 1);
+        // Even grid 16: Cb = Cr = 128 maps to col == row == 8 (`grid / 2`).
+        let even = vectorscope_from_rgba(&[90, 90, 90, 255], 1, 1, 16).expect("1x1 RGBA");
+        assert_eq!(expected_vectorscope_bin(90, 90, 90, 16), 136);
+        assert_eq!(even.bins[136], 1);
+    }
+
+    #[test]
+    fn vectorscope_saturated_red_is_high_cr_low_cb_quadrant() {
+        // Saturated red (255, 0, 0) by the BT.601 formula:
+        //   Cb = 128 - 0.168736*255 = 84.97232 (< 128: low Cb),
+        //   Cr = 128 + 0.5*255 = 255.5, clamped to 255 (> 128: high Cr).
+        let cb = 128.0 - 0.168736 * 255.0;
+        let cr = 128.0 + 0.5 * 255.0;
+        assert!(cb < 128.0 && cr > 128.0, "Cb = {cb}, Cr = {cr}");
+
+        let data = vectorscope_from_rgba(&[255, 0, 0, 255], 1, 1, 16).expect("1x1 RGBA");
+        let bin = expected_vectorscope_bin(255, 0, 0, 16);
+        assert_eq!(bin, 245);
+        assert_eq!(data.bins[245], 1);
+        assert_eq!(data.total, 1);
+        // Quadrant on a grid-16 scope: cr_row 15 (top half — high Cr
+        // paints up), cb_col 5 (left half — low Cb paints left).
+        let (cr_row, cb_col) = (bin / 16, bin % 16);
+        assert_eq!((cr_row, cb_col), (15, 5));
+        assert!(cr_row >= 16 / 2, "high Cr half, row {cr_row}");
+        assert!(cb_col < 16 / 2, "low Cb half, col {cb_col}");
+    }
+
+    #[test]
+    fn vectorscope_invalid_inputs_are_none_and_grid_clamps() {
+        let gray = [128_u8, 128, 128, 255];
+        // grid == 0 is the only invalid grid: None (buffer notwithstanding).
+        assert_eq!(vectorscope_from_rgba(&gray, 1, 1, 0), None);
+        // Buffer checks mirror histogram_from_rgba.
+        assert_eq!(vectorscope_from_rgba(&hist_2x2_rgba()[..15], 2, 2, 16), None);
+        assert_eq!(vectorscope_from_rgba(&[], 2, 2, 16), None);
+        assert_eq!(vectorscope_from_rgba(&gray, 0, 1, 16), None);
+        assert_eq!(vectorscope_from_rgba(&gray, 1, 0, 16), None);
+        assert_eq!(vectorscope_from_rgba(&[], 0, 0, 16), None);
+        // Checked size arithmetic: u32::MAX * u32::MAX * 4 overflows.
+        assert_eq!(vectorscope_from_rgba(&[], u32::MAX, u32::MAX, 16), None);
+
+        // Nonzero grids outside 16..=256 clamp to the nearest bound
+        // (and the clamped grid is what gets stored).
+        let low = vectorscope_from_rgba(&gray, 1, 1, 1).expect("clamp up to minimum grid");
+        assert_eq!(low.grid, VECTORSCOPE_MIN_GRID);
+        assert_eq!(low.bins.len(), 16 * 16);
+        assert_eq!(low.total, 1);
+        let high = vectorscope_from_rgba(&gray, 1, 1, 1000).expect("clamp down to maximum grid");
+        assert_eq!(high.grid, VECTORSCOPE_MAX_GRID);
+        assert_eq!(high.bins.len(), 256 * 256);
+        // Grey on a 256 grid: col == row == 128.
+        assert_eq!(expected_vectorscope_bin(128, 128, 128, 256), 128 * 256 + 128);
+        assert_eq!(high.bins[128 * 256 + 128], 1);
+
+        // Trailing bytes past width * height pixels (including an
+        // incomplete pixel) are ignored, as for the histogram.
+        let baseline = vectorscope_from_rgba(&hist_2x2_rgba(), 2, 2, 16);
+        let mut extended = hist_2x2_rgba().to_vec();
+        extended.extend_from_slice(&[200, 201, 202]);
+        assert_eq!(vectorscope_from_rgba(&extended, 2, 2, 16), baseline);
+    }
+
+    #[test]
+    fn vectorscope_max_bin_is_the_largest_bin() {
+        // 2x2: the centre bin holds black + white (2); red/green hold 1.
+        let data = vectorscope_from_rgba(&hist_2x2_rgba(), 2, 2, 16).expect("2x2 RGBA buffer");
+        assert_eq!(data.max_bin(), 2);
+
+        let hand_built = VectorscopeData { bins: vec![0, 3, 9, 1], grid: 2, total: 13 };
+        assert_eq!(hand_built.max_bin(), 9);
+        assert_eq!(
+            VectorscopeData { bins: vec![0, 0, 0, 0], grid: 2, total: 0 }.max_bin(),
+            0
+        );
+        assert_eq!(VectorscopeData::default().max_bin(), 0);
+    }
+
+    #[test]
+    fn vectorscope_paint_stride_caps_painted_grid_and_blocks_sum() {
+        // Stride 1 at/below the paint cap; 2 above it (<= 256 max grid).
+        assert_eq!(vectorscope_paint_stride(16), 1);
+        assert_eq!(vectorscope_paint_stride(VECTORSCOPE_MAX_PAINT_GRID), 1);
+        assert_eq!(vectorscope_paint_stride(129), 2);
+        assert_eq!(vectorscope_paint_stride(VECTORSCOPE_MAX_GRID), 2);
+
+        // Block counts sum their member bins (paint aggregation):
+        // bins cr0cb0 = 2, cr0cb1 = 3, cr1cb0 = 4, cr1cb1 = 5 -> block 14.
+        let mut data = VectorscopeData { bins: vec![0; 4 * 4], grid: 4, total: 0 };
+        data.bins[0] = 2;
+        data.bins[1] = 3;
+        data.bins[4] = 4;
+        data.bins[5] = 5;
+        assert_eq!(vectorscope_block_count(&data, 0, 0, 2), 14);
+        assert_eq!(vectorscope_block_count(&data, 1, 1, 2), 0);
+        data.bins[15] = 7; // cr3cb3: block (1, 1) with stride 2
+        assert_eq!(vectorscope_block_count(&data, 1, 1, 2), 7);
     }
 }

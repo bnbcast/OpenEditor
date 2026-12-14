@@ -49,6 +49,10 @@ if (!sdk) {
 
 const hostArch = process.arch === "arm64" ? "arm64" : "x64";
 const arches = process.platform === "darwin" && process.argv.includes("--all") ? ["arm64", "x64"] : [hostArch];
+// Resource folder the runtime looks up (vst3host_rel_path in plughost.rs / plughost_live.rs):
+// linux+aarch64 falls through its match unmapped, yielding "linux-aarch64", not Node's
+// "linux-arm64". Every other platform/arch pair already matches `${platform}-${arch}`.
+const folderFor = (platform, arch) => (platform === "linux" && arch === "arm64" ? "linux-aarch64" : `${platform}-${arch}`);
 // Windows builds with MSVC through CMake's default Visual Studio generator: Ninja on a GitHub Windows runner picks up
 // MinGW g++, whose libstdc++ has no std::aligned_alloc, and the VST3 SDK does not compile there.
 const generatorFor = (arch) =>
@@ -56,7 +60,7 @@ const generatorFor = (arch) =>
 let failed = false;
 for (const arch of arches) {
   const build = path.join(root, ".cache", "vst3host-build", `${process.platform}-${arch}`);
-  const outDir = path.join(root, "src-tauri", "resources", "vst3host", `${process.platform}-${arch}`);
+  const outDir = path.join(root, "src-tauri", "resources", "vst3host", folderFor(process.platform, arch));
   const exe = process.platform === "win32" ? "openreel-vst3host.exe" : "openreel-vst3host";
   mkdirSync(outDir, { recursive: true });
   const archFlags = process.platform === "darwin" ? [`-DCMAKE_OSX_ARCHITECTURES=${arch === "arm64" ? "arm64" : "x86_64"}`] : [];

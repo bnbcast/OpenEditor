@@ -39,10 +39,11 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use egui::{Button, Context, DragValue, Grid, ProgressBar, TextEdit, Ui};
+use serde_json::Value;
 
 use crate::export::{
-    build_ffmpeg_args, check_output_file, ffmpeg_program, run_export_pipe_frames, ExportFormat,
-    ExportProgress, ExportSettings, VideoInputSpec,
+    build_ffmpeg_args, check_output_file, ffmpeg_program, run_export_pipe_frames_with_effects,
+    ExportFormat, ExportProgress, ExportSettings, VideoInputSpec,
 };
 use crate::export_queue::{
     run_next_in_background_with_runner, ExportJobId, ExportQueue, ExportRunner,
@@ -61,6 +62,15 @@ const MIN_FPS: f64 = 0.1;
 const MAX_FPS: f64 = 240.0;
 const MAX_VIDEO_BITRATE_KBPS: u32 = 1_000_000;
 const MAX_AUDIO_BITRATE_KBPS: u32 = 512;
+
+/// Approximate number of path characters that fit the dialog's
+/// 280-wide output field / exported-path label before a long path
+/// is shown middle-truncated with the full path on hover (see
+/// [`ellipsize_middle`]). egui does not report whether a
+/// single-line `TextEdit` has scrolled its contents out of view, so
+/// this is a character-count budget at the default font, not a
+/// pixel measurement.
+const PATH_DISPLAY_MAX_CHARS: usize = 48;
 
 // ---------------------------------------------------------------------------
 // Pure helpers (unit-tested below)
@@ -97,6 +107,38 @@ pub fn progress_fraction(frame: Option<u64>, total_frames: u64) -> Option<f32> {
     Some(frame.min(total_frames) as f32 / total_frames as f32)
 }
 
+/// Middle-truncate `path` for display to at most `max_len` characters,
+/// keeping both ends: a string of length `<= max_len` is returned
+/// unchanged; a longer string becomes `head + '…' + tail` with exactly
+/// `max_len` characters (the single-char ellipsis `…` counts as one).
+/// The kept-character budget (`max_len - 1`) is split tail-biased --
+/// head gets `budget / 2`, tail gets the remainder -- so an odd budget
+/// gives the extra character to the tail: for a path the suffix (file
+/// name and extension) is the most identifying part. Degenerate
+/// budgets: `max_len == 0` yields `""`, `1` yields `"…"`, `2` yields
+/// `"…"` plus the last character, `3` yields first char + `"…"` + last
+/// char. Length is measured in Unicode scalar values (`char`s), not
+/// bytes or pixels, and a multi-byte character is never split.
+/// Display only: callers keep/store the full string (e.g. in the
+/// editable output field) and offer it alongside, such as on hover.
+pub fn ellipsize_middle(path: &str, max_len: usize) -> String {
+    if max_len == 0 {
+        return String::new();
+    }
+    let char_count = path.chars().count();
+    if char_count <= max_len {
+        return path.to_string();
+    }
+    let budget = max_len - 1;
+    let head_len = budget / 2;
+    let tail_len = budget - head_len;
+    let mut out = String::new();
+    out.extend(path.chars().take(head_len));
+    out.push('…');
+    out.extend(path.chars().skip(char_count - tail_len));
+    out
+}
+
 /// Append the MP4 extension when `path` has none (some platforms' save
 /// dialogs do this for the user, others don't -- same policy as
 /// `project_io::save_project_dialog`). An existing extension, of any
@@ -116,6 +158,168 @@ pub fn ensure_mp4_extension(path: &Path) -> PathBuf {
 /// output path.
 pub fn settings_error(settings: &ExportSettings) -> Option<String> {
     build_ffmpeg_args(settings, &VideoInputSpec::Pipe, None).err()
+}
+
+/// Clamp one dimension to the dialog's `MIN_DIMENSION_PX..=MAX_DIMENSION_PX`
+/// range and floor it to an even value. The even step matters because
+/// `crate::export::build_ffmpeg_args` *rejects* odd dimensions for
+/// `yuv420p` rather than correcting them; persistence must not resurrect
+/// settings the encoder would refuse. Both range bounds are even, so the
+/// floored result stays in range (an odd interior value drops by one).
+fn sanitize_dimension(value: u32) -> u32 {
+    let clamped = value.clamp(MIN_DIMENSION_PX, MAX_DIMENSION_PX);
+    clamped - (clamped % 2)
+}
+
+/// Clamp a finite frame rate to the dialog's `MIN_FPS..=MAX_FPS` range
+/// (the `DragValue` clamp in [`ExportDialogState::ui`]); a non-finite rate
+/// falls back to [`ExportSettings::default`]'s fps (30.0), again mirroring
+/// the dialog's own handling.
+fn sanitize_fps(value: f64) -> f64 {
+    if value.is_finite() {
+        value.clamp(MIN_FPS, MAX_FPS)
+    } else {
+        ExportSettings::default().fps
+    }
+}
+
+fn sanitize_video_bitrate_kbps(value: u32) -> u32 {
+    value.clamp(1, MAX_VIDEO_BITRATE_KBPS)
+}
+
+fn sanitize_audio_bitrate_kbps(value: u32) -> u32 {
+    // 0 is meaningful (AAC default / omitted `-b:a`), so the floor is 0.
+    value.clamp(0, MAX_AUDIO_BITRATE_KBPS)
+}
+
+/// Read an integer-valued JSON number for `field` as `f64` (the range
+/// clamps are applied in `f64` before any cast, so out-of-range magnitudes
+/// cannot overflow). Unsigned/signed JSON integers are accepted directly;
+/// a float spelling such as `1920.0` is accepted when it is integral and
+/// finite, while a fractional float is a type error naming `field`, as is
+/// any non-number value.
+fn json_integer_value(value: &Value, field: &str) -> Result<f64, String> {
+    let Some(number) = value.as_number() else {
+        return Err(format!("\"{field}\" must be a number"));
+    };
+    if let Some(unsigned) = number.as_u64() {
+        return Ok(unsigned as f64);
+    }
+    if let Some(signed) = number.as_i64() {
+        return Ok(signed as f64);
+    }
+    match number.as_f64() {
+        Some(parsed) if parsed.is_finite() && parsed.fract() == 0.0 => Ok(parsed),
+        Some(_) => Err(format!("\"{field}\" must be an integer")),
+        None => Err(format!("\"{field}\" must be a number")),
+    }
+}
+
+fn sanitize_dimension_json(value: &Value, field: &str) -> Result<u32, String> {
+    let raw = json_integer_value(value, field)?;
+    Ok(sanitize_dimension(
+        raw.clamp(MIN_DIMENSION_PX as f64, MAX_DIMENSION_PX as f64) as u32,
+    ))
+}
+
+/// Serialize `settings` to a flat JSON object with exactly the seven
+/// [`ExportSettings`] field names (`output_path`, `width`, `height`,
+/// `fps`, `video_bitrate_kbps`, `audio_bitrate_kbps`, `format`).
+///
+/// Values are sanitized with the same rules
+/// [`settings_from_json_value`] applies on the way back in (dimensions
+/// clamped to `MIN_DIMENSION_PX..=MAX_DIMENSION_PX` and floored to even,
+/// fps clamped to `MIN_FPS..=MAX_FPS` with non-finite falling back to the
+/// [`ExportSettings::default`] fps, bitrates clamped to the dialog ranges),
+/// so a snapshot always restores to encoder-valid numerics and
+/// valid settings round-trip unchanged. `format` is written via
+/// [`ExportFormat::as_str`] (`"mp4"` -- the only container). `output_path`
+/// is written lossily (JSON strings are UTF-8, mirroring the dialog's
+/// text field) and otherwise verbatim: an empty path stays empty here and
+/// remains for [`settings_error`] to report, exactly as typed in the UI.
+pub fn settings_to_json_value(settings: &ExportSettings) -> Value {
+    serde_json::json!({
+        "output_path": settings.output_path.to_string_lossy().into_owned(),
+        "width": sanitize_dimension(settings.width),
+        "height": sanitize_dimension(settings.height),
+        "fps": sanitize_fps(settings.fps),
+        "video_bitrate_kbps": sanitize_video_bitrate_kbps(settings.video_bitrate_kbps),
+        "audio_bitrate_kbps": sanitize_audio_bitrate_kbps(settings.audio_bitrate_kbps),
+        "format": settings.format.as_str(),
+    })
+}
+
+/// Parse export settings from a JSON object of the shape written by
+/// [`settings_to_json_value`].
+///
+/// `value` must be an object; anything else is an error. Missing fields
+/// fall back to [`ExportSettings::default`] field by field, so a partial
+/// object (even `{}`) is accepted, and unknown fields are ignored. A
+/// field that is present with the wrong type (`null` included) is an
+/// error naming the field. Present values are sanitized exactly as in
+/// [`settings_to_json_value`]: dimensions clamp to
+/// `MIN_DIMENSION_PX..=MAX_DIMENSION_PX` and floor from odd to the
+/// previous even value (the encoder rejects odd dimensions for `yuv420p`
+/// instead of correcting them), fps clamps to `MIN_FPS..=MAX_FPS`
+/// (non-finite values, unreachable from strict JSON text, would fall
+/// back to the default fps), video bitrate clamps to
+/// `1..=MAX_VIDEO_BITRATE_KBPS`, and audio bitrate to
+/// `0..=MAX_AUDIO_BITRATE_KBPS` (`0` keeps its ffmpeg-default meaning).
+/// `output_path` must be a string and is otherwise kept verbatim.
+///
+/// `format` must name a supported container. [`ExportFormat`] exposes
+/// `as_str()` but no parse/`from_str` in `export.rs`, and MP4 is the only
+/// container the engine supports, so the match is against `"mp4"`
+/// (case-insensitive, surrounding whitespace ignored); any other string
+/// is an error naming `format` rather than being guessed at.
+pub fn settings_from_json_value(value: &Value) -> Result<ExportSettings, String> {
+    let Some(map) = value.as_object() else {
+        return Err("export settings JSON value must be an object".to_string());
+    };
+    let mut settings = ExportSettings::default();
+
+    if let Some(output_path) = map.get("output_path") {
+        let Some(output_path) = output_path.as_str() else {
+            return Err("\"output_path\" must be a string".to_string());
+        };
+        settings.output_path = PathBuf::from(output_path);
+    }
+    if let Some(width) = map.get("width") {
+        settings.width = sanitize_dimension_json(width, "width")?;
+    }
+    if let Some(height) = map.get("height") {
+        settings.height = sanitize_dimension_json(height, "height")?;
+    }
+    if let Some(fps) = map.get("fps") {
+        let Some(fps) = fps.as_f64() else {
+            return Err("\"fps\" must be a number".to_string());
+        };
+        settings.fps = sanitize_fps(fps);
+    }
+    if let Some(video_bitrate_kbps) = map.get("video_bitrate_kbps") {
+        let raw = json_integer_value(video_bitrate_kbps, "video_bitrate_kbps")?;
+        settings.video_bitrate_kbps =
+            sanitize_video_bitrate_kbps(raw.clamp(1.0, MAX_VIDEO_BITRATE_KBPS as f64) as u32);
+    }
+    if let Some(audio_bitrate_kbps) = map.get("audio_bitrate_kbps") {
+        let raw = json_integer_value(audio_bitrate_kbps, "audio_bitrate_kbps")?;
+        settings.audio_bitrate_kbps =
+            sanitize_audio_bitrate_kbps(raw.clamp(0.0, MAX_AUDIO_BITRATE_KBPS as f64) as u32);
+    }
+    if let Some(format) = map.get("format") {
+        let Some(format) = format.as_str() else {
+            return Err("\"format\" must be a string".to_string());
+        };
+        if format.trim().eq_ignore_ascii_case(ExportFormat::Mp4.as_str()) {
+            settings.format = ExportFormat::Mp4;
+        } else {
+            return Err(format!(
+                "\"format\" is unsupported ({format:?}); only \"mp4\" is supported"
+            ));
+        }
+    }
+
+    Ok(settings)
 }
 
 /// Show the native save dialog for the export output, pre-filled with
@@ -150,6 +354,8 @@ pub fn save_export_dialog(default_name: &str) -> Option<PathBuf> {
 
 /// Encode a rendered frame sequence to MP4 by piping raw RGBA frames to
 /// ffmpeg's stdin (see [`crate::export::run_export_pipe_frames`]).
+/// No-effects form: delegates to [`run_export_png_frames_with_effects`]
+/// with an empty slice, so its argv is exactly the historical one.
 ///
 /// Despite the name, no PNG files are written and no PNG encoder exists
 /// in this crate: `frame_provider(frame_index)` returns one raw RGBA
@@ -187,17 +393,54 @@ where
     F: FnMut(u64) -> Result<Vec<u8>, String> + Send,
     P: FnMut(ExportProgress) + Send,
 {
+    run_export_png_frames_with_effects(
+        settings,
+        frame_provider,
+        total_frames,
+        width,
+        height,
+        wav,
+        &[],
+        on_progress,
+    )
+}
+
+/// Effects-aware variant of [`run_export_png_frames`]: identical frame
+/// feeding, dimension/settings validation (both still happen before
+/// any provider call or ffmpeg spawn), progress, and output checking,
+/// except the encode delegates to
+/// [`crate::export::run_export_pipe_frames_with_effects`], so a
+/// non-empty [`crate::effects::ffmpeg_filter_chain`] for `effects` is
+/// appended after the pinned `scale=` segment inside the single `-vf`
+/// argv element. Empty/disabled/neutral `effects` encode exactly the
+/// [`run_export_png_frames`] argv. Signature is
+/// [`run_export_png_frames`]'s plus `effects` (before `on_progress`).
+pub fn run_export_png_frames_with_effects<F, P>(
+    settings: &ExportSettings,
+    frame_provider: F,
+    total_frames: u64,
+    width: u32,
+    height: u32,
+    wav: Option<PathBuf>,
+    effects: &[crate::effects::EffectState],
+    on_progress: P,
+) -> Result<String, String>
+where
+    F: FnMut(u64) -> Result<Vec<u8>, String> + Send,
+    P: FnMut(ExportProgress) + Send,
+{
     if width != settings.width || height != settings.height {
         return Err(format!(
             "frame size {width}x{height} does not match export settings {}x{}",
             settings.width, settings.height
         ));
     }
-    match run_export_pipe_frames(
+    match run_export_pipe_frames_with_effects(
         settings,
         total_frames,
         frame_provider,
         wav.as_deref(),
+        effects,
         on_progress,
     ) {
         Ok(_status) => {
@@ -243,6 +486,28 @@ impl ExportDialogState {
             progress: None,
             result: None,
         }
+    }
+
+    /// Snapshot only the settings fields of this dialog as JSON (see
+    /// [`settings_to_json_value`]), for persisting the user's export
+    /// choices. The `started`/`progress`/`result` run state is
+    /// deliberately *not* included: a snapshot taken mid-export or after
+    /// a failure restores as plain settings, never as a resumed run.
+    pub fn snapshot_settings_json(&self) -> Value {
+        settings_to_json_value(&self.settings)
+    }
+
+    /// Restore settings previously produced by
+    /// [`Self::snapshot_settings_json`] (see [`settings_from_json_value`]
+    /// for the accepted shape, defaults, and sanitization). Only
+    /// `self.settings` is replaced: `started`/`progress`/`result` are
+    /// left untouched (restoring neither starts nor clears an export),
+    /// and on error this state is unchanged, since the value is fully
+    /// parsed before anything is assigned.
+    pub fn restore_settings_json(&mut self, value: &Value) -> Result<(), String> {
+        let settings = settings_from_json_value(value)?;
+        self.settings = settings;
+        Ok(())
     }
 
     /// Record the latest progress line (call from the UI thread with
@@ -430,7 +695,9 @@ impl ExportDialogState {
 
     /// Draw the dialog contents into `ui` (for embedding in a caller's
     /// own window/panel). Returns `true` if Export was clicked this
-    /// frame; see [`Self::window`].
+    /// frame; see [`Self::window`]. Pressing Enter while the output
+    /// field is focused also requests an export, subject to the same
+    /// validation / in-flight gating as the Export button.
     pub fn ui(&mut self, ui: &mut Ui, total_frames: u64) -> bool {
         // Format is fixed: MP4 is the only container the export engine
         // supports, so there is deliberately no picker.
@@ -454,11 +721,28 @@ impl ExportDialogState {
             .and_then(|name| name.to_str())
             .map(str::to_owned)
             .unwrap_or_else(|| DEFAULT_EXPORT_FILE_NAME.to_string());
+        // Enter in the output field requests an export, mirroring the
+        // ai_chat prompt field (`lost_focus` + Enter). It is only
+        // captured here and acted on below, once this frame's
+        // validation / in-flight state is known -- exactly like a
+        // click on the (possibly disabled) Export button.
+        let mut output_enter_requested = false;
         ui.horizontal(|ui| {
             ui.label("Output:");
             let response = ui.add(TextEdit::singleline(&mut path_text).desired_width(280.0));
-            if response.changed() {
+            if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                output_enter_requested = true;
+            }
+            if response.changed() || output_enter_requested {
                 self.settings.output_path = PathBuf::from(&path_text);
+            }
+            // Full path on hover when the single-line field cannot
+            // show it all (it scrolls long paths out of view and egui
+            // does not report that truncation, hence the character
+            // budget -- see `PATH_DISPLAY_MAX_CHARS`). The field's
+            // text itself is never truncated, so editing is unaffected.
+            if ellipsize_middle(&path_text, PATH_DISPLAY_MAX_CHARS) != path_text {
+                response.on_hover_text(path_text.clone());
             }
             // Blocking dialog, only on click -- see `save_export_dialog`.
             if ui.button("Browse…").clicked() {
@@ -517,7 +801,15 @@ impl ExportDialogState {
 
         match &self.result {
             Some(Ok(path)) => {
-                ui.label(format!("Exported: {path}"));
+                // Display-only middle truncation for a long path; the
+                // full path stays in the Output field above and on
+                // hover here. (The `Err` arm below renders the
+                // `finish`/`sync_from_queue` error in full, in red.)
+                let shown = ellipsize_middle(path, PATH_DISPLAY_MAX_CHARS);
+                let response = ui.label(format!("Exported: {shown}"));
+                if shown.as_str() != path.as_str() {
+                    response.on_hover_text(path.clone());
+                }
             }
             Some(Err(error)) => {
                 ui.colored_label(
@@ -531,13 +823,26 @@ impl ExportDialogState {
                     ui.label("Exporting…");
                 });
                 if let Some(progress) = &self.progress {
-                    if let Some(fraction) = progress_fraction(progress.frame, total_frames) {
-                        ui.add(ProgressBar::new(fraction));
-                    } else if let Some(percent) = progress.percent_opt {
-                        // Queued-runner progress arrives as a percent
-                        // (from ffmpeg `time=`), with no frame count.
-                        ui.add(ProgressBar::new(percent));
-                        ui.label(format!("{:.0}%", percent * 100.0));
+                    // Frame-count progress takes precedence; the
+                    // queued runner instead arrives as a percent
+                    // (from ffmpeg `time=`), with no frame count.
+                    // Either way the bar gets an adjacent percent
+                    // text label ("42%") in every progress branch --
+                    // the voiceover mic-meter pattern -- instead of
+                    // a bare bar the user can only gauge by eye.
+                    let fraction =
+                        progress_fraction(progress.frame, total_frames).or(progress.percent_opt);
+                    if let Some(fraction) = fraction {
+                        let fraction = if fraction.is_finite() {
+                            fraction.clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let bar_width = (ui.available_width() - 52.0).max(80.0);
+                        ui.horizontal(|ui| {
+                            ui.add(ProgressBar::new(fraction).desired_width(bar_width));
+                            ui.label(format!("{:.0}%", fraction * 100.0));
+                        });
                     }
                     if let Some(frame) = progress.frame {
                         if total_frames > 0 {
@@ -562,6 +867,12 @@ impl ExportDialogState {
                 export_clicked = true;
             }
         });
+        // Enter in the output field (captured above) counts as an
+        // Export click only under the same gating as the button:
+        // valid settings and no export already in flight.
+        if output_enter_requested && can_export {
+            export_clicked = true;
+        }
         if export_clicked {
             self.started = true;
             self.progress = None;
@@ -674,6 +985,208 @@ mod tests {
     }
 
     #[test]
+    fn settings_json_roundtrips_full_settings() {
+        let mut settings = ExportSettings::new("final.mp4");
+        settings.width = 1280;
+        settings.height = 720;
+        settings.fps = 29.97;
+        settings.video_bitrate_kbps = 8000;
+        // 0 is a real value (AAC default), not a missing field.
+        settings.audio_bitrate_kbps = 0;
+
+        let value = settings_to_json_value(&settings);
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "output_path": "final.mp4",
+                "width": 1280,
+                "height": 720,
+                "fps": 29.97,
+                "video_bitrate_kbps": 8000,
+                "audio_bitrate_kbps": 0,
+                "format": "mp4",
+            })
+        );
+        assert_eq!(
+            settings_from_json_value(&value).expect("full snapshot must parse"),
+            settings
+        );
+        assert_eq!(
+            settings_from_json_value(&settings_to_json_value(&ExportSettings::default()))
+                .expect("default snapshot must parse"),
+            ExportSettings::default()
+        );
+    }
+
+    #[test]
+    fn settings_from_json_partial_object_uses_defaults() {
+        assert_eq!(
+            settings_from_json_value(&serde_json::json!({})).expect("empty object must parse"),
+            ExportSettings::default()
+        );
+
+        let settings = settings_from_json_value(&serde_json::json!({ "width": 1280 }))
+            .expect("partial object must parse");
+        assert_eq!(
+            settings,
+            ExportSettings {
+                width: 1280,
+                ..ExportSettings::default()
+            }
+        );
+        assert_eq!(settings_error(&settings), None);
+
+        // Unknown fields are ignored (forward compatibility).
+        let settings = settings_from_json_value(&serde_json::json!({
+            "height": 720,
+            "future_field": true,
+        }))
+        .expect("unknown fields must be ignored");
+        assert_eq!(settings.height, 720);
+    }
+
+    #[test]
+    fn settings_from_json_wrong_field_types_name_the_field() {
+        for (value, field) in [
+            (serde_json::json!({ "output_path": 42 }), "output_path"),
+            (serde_json::json!({ "width": "1280" }), "width"),
+            (serde_json::json!({ "height": true }), "height"),
+            // A fractional number is the wrong type for an integer field.
+            (serde_json::json!({ "width": 1279.5 }), "width"),
+            (serde_json::json!({ "fps": "30" }), "fps"),
+            (
+                serde_json::json!({ "video_bitrate_kbps": [8000] }),
+                "video_bitrate_kbps",
+            ),
+            (
+                serde_json::json!({ "audio_bitrate_kbps": { "value": 192 } }),
+                "audio_bitrate_kbps",
+            ),
+            (serde_json::json!({ "format": 1 }), "format"),
+            // Present-but-null is a wrong type, not a missing field.
+            (serde_json::json!({ "width": null }), "width"),
+        ] {
+            let err = settings_from_json_value(&value)
+                .expect_err("wrong-typed field must fail");
+            assert!(err.contains(field), "{field}: {err}");
+        }
+
+        // The top level itself must be an object.
+        let err = settings_from_json_value(&serde_json::json!([1280, 720]))
+            .expect_err("non-object settings must fail");
+        assert!(err.contains("object"), "{err}");
+    }
+
+    #[test]
+    fn settings_from_json_unknown_format_is_an_error() {
+        let err = settings_from_json_value(&serde_json::json!({ "format": "mov" }))
+            .expect_err("unsupported container must fail");
+        assert!(err.contains("format"), "{err}");
+        assert!(err.contains("mov"), "{err}");
+
+        // The one supported container is matched case-insensitively.
+        let settings = settings_from_json_value(&serde_json::json!({ "format": "MP4" }))
+            .expect("mp4 (any case) must parse");
+        assert_eq!(settings.format, ExportFormat::Mp4);
+    }
+
+    #[test]
+    fn settings_json_clamps_and_sanitizes_out_of_range_values() {
+        // Odd dimensions: `build_ffmpeg_args` rejects odd sizes for
+        // yuv420p instead of fixing them, so persistence floors an odd
+        // in-range size to the previous even value (1919 -> 1918); the
+        // restored settings then pass encoder validation. Out-of-range
+        // values clamp to the dialog ranges first.
+        let settings = settings_from_json_value(&serde_json::json!({
+            "width": 1919,
+            "height": 1081,
+            "fps": 300.0,
+            "video_bitrate_kbps": 0,
+            "audio_bitrate_kbps": 9999,
+        }))
+        .expect("out-of-range values must sanitize, not fail");
+        assert_eq!(settings.width, 1918);
+        assert_eq!(settings.height, 1080);
+        assert_eq!(settings.fps, MAX_FPS);
+        assert_eq!(settings.video_bitrate_kbps, 1);
+        assert_eq!(settings.audio_bitrate_kbps, MAX_AUDIO_BITRATE_KBPS);
+        assert_eq!(settings_error(&settings), None);
+
+        // The emit side sanitizes identically.
+        let mut odd = ExportSettings::default();
+        odd.width = 1919;
+        odd.height = 1081;
+        let value = settings_to_json_value(&odd);
+        assert_eq!(value["width"], serde_json::json!(1918));
+        assert_eq!(value["height"], serde_json::json!(1080));
+
+        // Below-range dimensions/bitrates clamp up to the minima (16 is
+        // already even); a finite fps below the floor clamps to MIN_FPS.
+        let settings = settings_from_json_value(&serde_json::json!({
+            "width": 17,
+            "height": -3,
+            "fps": 0.0,
+            "video_bitrate_kbps": -5,
+            "audio_bitrate_kbps": -5,
+        }))
+        .expect("below-range values must sanitize, not fail");
+        assert_eq!(settings.width, 16);
+        assert_eq!(settings.height, MIN_DIMENSION_PX);
+        assert_eq!(settings.fps, MIN_FPS);
+        assert_eq!(settings.video_bitrate_kbps, 1);
+        assert_eq!(settings.audio_bitrate_kbps, 0);
+
+        // A non-finite fps (only reachable via a hand-built settings
+        // value, never via strict JSON text) emits the default fps,
+        // mirroring the dialog's DragValue handling.
+        let mut nan_fps = ExportSettings::default();
+        nan_fps.fps = f64::NAN;
+        let value = settings_to_json_value(&nan_fps);
+        assert_eq!(value["fps"], serde_json::json!(30.0));
+        assert_eq!(
+            settings_from_json_value(&value).expect("sanitized fps must parse").fps,
+            ExportSettings::default().fps
+        );
+    }
+
+    #[test]
+    fn dialog_state_snapshot_and_restore_settings_json_only_settings() {
+        let mut state = ExportDialogState::default();
+        state.settings = ExportSettings::new("renders/final.mp4");
+        state.settings.width = 1280;
+        state.started = true;
+        state.finish(Ok("renders/final.mp4".to_string()));
+
+        let snapshot = state.snapshot_settings_json();
+        assert_eq!(snapshot, settings_to_json_value(&state.settings));
+        // Run state is not persisted: exactly the seven settings fields.
+        let object = snapshot.as_object().expect("snapshot is an object");
+        assert_eq!(object.len(), 7);
+        for run_field in ["started", "progress", "result"] {
+            assert!(!object.contains_key(run_field), "{run_field} leaked");
+        }
+
+        // Restoring replaces only the settings; run state is untouched.
+        let mut restored = ExportDialogState::default();
+        restored.started = true;
+        restored.result = Some(Err("keep me".to_string()));
+        restored
+            .restore_settings_json(&snapshot)
+            .expect("snapshot must restore");
+        assert_eq!(restored.settings, state.settings);
+        assert!(restored.started, "restore must not clear `started`");
+        assert_eq!(restored.result, Some(Err("keep me".to_string())));
+
+        // A failed restore leaves the whole state unchanged.
+        let before = restored.clone();
+        let err = restored
+            .restore_settings_json(&serde_json::json!({ "width": "1280" }))
+            .expect_err("bad snapshot must fail");
+        assert!(err.contains("width"), "{err}");
+        assert_eq!(restored, before);
+    }
+
+    #[test]
     fn dialog_state_defaults_and_progress_result_transitions() {
         let mut state = ExportDialogState::default();
         assert_eq!(state.settings.width, 1920);
@@ -757,6 +1270,73 @@ mod tests {
         )
         .expect_err("width 0 settings must fail");
         assert!(err.contains("width"), "{err}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "provider must not be called");
+    }
+
+    #[test]
+    fn png_frames_with_effects_runner_rejects_invalid_settings_before_provider() {
+        // Mirror of `png_frames_runner_rejects_invalid_settings_before_provider`
+        // for the effects variant: a non-neutral effect must not bypass
+        // engine validation, and the provider must not be called.
+        let calls = Arc::new(AtomicU64::new(0));
+        let provider_calls = Arc::clone(&calls);
+        let mut settings = ExportSettings::default();
+        settings.width = 0;
+        let effects = [crate::effects::EffectState {
+            brightness: 25.0,
+            contrast: 20.0,
+            saturation: -30.0,
+            blur_px: 4.0,
+            enabled: true,
+        }];
+        let err = run_export_png_frames_with_effects(
+            &settings,
+            move |_index: u64| -> Result<Vec<u8>, String> {
+                provider_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Vec::new())
+            },
+            90,
+            0,
+            1080,
+            None,
+            &effects,
+            |_p: ExportProgress| {},
+        )
+        .expect_err("width 0 settings must fail even with effects");
+        assert!(err.contains("width"), "{err}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "provider must not be called");
+    }
+
+    #[test]
+    fn png_frames_with_effects_runner_rejects_mismatched_dimensions_before_provider() {
+        // The wrapper's own dimension check runs before delegating, so
+        // a mismatch fails before the provider (and before spawn) even
+        // when effects are supplied.
+        let calls = Arc::new(AtomicU64::new(0));
+        let provider_calls = Arc::clone(&calls);
+        let settings = ExportSettings::default(); // 1920x1080
+        let effects = [crate::effects::EffectState {
+            brightness: 25.0,
+            contrast: 0.0,
+            saturation: 0.0,
+            blur_px: 0.0,
+            enabled: true,
+        }];
+        let err = run_export_png_frames_with_effects(
+            &settings,
+            move |_index: u64| -> Result<Vec<u8>, String> {
+                provider_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Vec::new())
+            },
+            90,
+            640,
+            1080,
+            None,
+            &effects,
+            |_p: ExportProgress| {},
+        )
+        .expect_err("640x1080 against 1920x1080 settings must fail");
+        assert!(err.contains("does not match"), "{err}");
         assert_eq!(calls.load(Ordering::SeqCst), 0, "provider must not be called");
     }
 
@@ -883,5 +1463,140 @@ mod tests {
             other => panic!("expected recorded validation Err, got {other:?}"),
         }
         assert_eq!(calls.load(Ordering::SeqCst), 0, "provider must not be called");
+    }
+
+    #[test]
+    fn ellipsize_middle_keeps_both_ends_within_budget() {
+        // Shorter than (and exactly at) the budget: unchanged.
+        assert_eq!(ellipsize_middle("output.mp4", 48), "output.mp4");
+        assert_eq!(ellipsize_middle("abcde", 5), "abcde");
+        assert_eq!(ellipsize_middle("", 5), "");
+        assert_eq!(ellipsize_middle("", 0), "");
+
+        // Longer: head + single-char ellipsis + tail, exactly
+        // `max_len` chars, both ends kept (budget 9 -> head 4, tail
+        // 5: the tail-biased split preserves the path suffix).
+        let shown = ellipsize_middle("abcdefghijklmnopqrstuvwxyz", 10);
+        assert_eq!(shown, "abcd…vwxyz");
+        assert_eq!(shown.chars().count(), 10);
+        assert!(shown.starts_with("abcd"));
+        assert!(shown.ends_with("vwxyz"));
+        assert_eq!(
+            ellipsize_middle("/very/long/path/to/final.mp4", 16),
+            "/very/l…inal.mp4"
+        );
+
+        // Degenerate budgets.
+        assert_eq!(ellipsize_middle("anything", 0), "");
+        assert_eq!(ellipsize_middle("anything", 1), "…");
+        assert_eq!(ellipsize_middle("abc", 2), "…c");
+        assert_eq!(ellipsize_middle("abc", 3), "abc");
+        assert_eq!(ellipsize_middle("abcd", 3), "a…d");
+
+        // Measured in chars, not bytes: multi-byte characters are
+        // never split and the result stays within the char budget.
+        let shown = ellipsize_middle("héllo wörld", 6);
+        assert_eq!(shown, "hé…rld");
+        assert_eq!(shown.chars().count(), 6);
+        for max_len in [1usize, 2, 3, 4, 5, 8] {
+            let shown = ellipsize_middle("héllo wörld, café.mp4", max_len);
+            assert!(
+                shown.chars().count() <= max_len,
+                "max_len={max_len} shown={shown:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn dialog_ui_headless_smoke_render_leaves_state_unchanged() {
+        // Idle dialog: rendering (including a window render) clicks
+        // nothing and mutates nothing. Mirrors the share-panel
+        // headless smoke pattern (`Context::default` + `ctx.run`).
+        let ctx = Context::default();
+        let mut state = ExportDialogState::default();
+        let before = state.clone();
+        let mut clicked = false;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                clicked = state.ui(ui, 90);
+            });
+        });
+        assert!(!clicked, "no click in a headless pass");
+        assert_eq!(state, before);
+
+        // Failed state (as `finish`/`sync_from_queue` record it):
+        // the error stays recorded for the dialog's red error label
+        // and rendering neither clicks Export nor clears it.
+        state.finish(Err("encode exploded".to_string()));
+        let before = state.clone();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                clicked = state.ui(ui, 90);
+            });
+        });
+        assert!(!clicked);
+        assert_eq!(state, before);
+        assert_eq!(
+            state.result,
+            Some(Err("encode exploded".to_string())),
+            "the failed error must remain for the dialog to display"
+        );
+
+        // The window wrapper likewise renders without a click.
+        let mut open = true;
+        let before = state.clone();
+        let mut window_clicked = false;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            window_clicked = state.window(ctx, &mut open, 90);
+        });
+        assert!(open, "rendering without a close click keeps the window open");
+        assert!(!window_clicked);
+        assert_eq!(state, before);
+    }
+
+    #[test]
+    fn dialog_ui_headless_smoke_render_running_progress_leaves_state_unchanged() {
+        let ctx = Context::default();
+
+        // Frame-count progress (percent label is derived from
+        // frame/total alongside the "Frame X / Y" text).
+        let mut state = ExportDialogState::default();
+        state.started = true;
+        state.note_progress(ExportProgress {
+            frame: Some(42),
+            fps: Some(30.0),
+            processed_sec: None,
+            percent_opt: None,
+            raw_line: "frame=42".to_string(),
+        });
+        let before = state.clone();
+        let mut clicked = false;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                clicked = state.ui(ui, 100);
+            });
+        });
+        assert!(!clicked, "Export is disabled while an export is in flight");
+        assert_eq!(state, before);
+
+        // Percent-only progress (the queued runner's shape): the
+        // same bar + adjacent percent label, total_frames unknown.
+        state.reset();
+        state.started = true;
+        state.note_progress(ExportProgress {
+            frame: None,
+            fps: None,
+            processed_sec: None,
+            percent_opt: Some(0.42),
+            raw_line: String::new(),
+        });
+        let before = state.clone();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                clicked = state.ui(ui, 0);
+            });
+        });
+        assert!(!clicked);
+        assert_eq!(state, before);
     }
 }

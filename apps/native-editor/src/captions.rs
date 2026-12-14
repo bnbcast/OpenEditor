@@ -39,10 +39,34 @@
 //! 3.0s caption default is distinct from the text-clip/title default of
 //! 5.0s (`crate::text_clip::DEFAULT_DURATION_SEC` in `text_clip.rs`).
 //!
-//! Pure export builders ([`build_srt`] / [`build_vtt`] / [`build_ass`])
-//! render a cue slice as SRT (`HH:MM:SS,mmm`), WebVTT (`HH:MM:SS.mmm`), or
-//! SubStation Alpha (`H:MM:SS.cc`, see [`ass_timecode`]) documents; saving
-//! the returned string to a file is the caller's job.
+//! Pure export builders ([`build_srt`] / [`build_vtt`] / [`build_ass`] /
+//! [`build_ass_with_style`]) render a cue slice as SRT
+//! (`HH:MM:SS,mmm`), WebVTT (`HH:MM:SS.mmm`), or SubStation Alpha
+//! (`H:MM:SS.cc`, see [`ass_timecode`]) documents; saving the returned
+//! string to a file is the caller's job. ASS output is parameterized by
+//! [`AssStyle`] (whose `Default` is the former fixed T722 style, so
+//! [`build_ass`] is byte-identical to before).
+//!
+//! Pure cue-timing ops ([`shift_cues`] / [`trim_cues_to_range`] /
+//! [`nudge_cue_times`]) retime cues in place without touching text or
+//! speaker: shift preserves each cue's duration (clamping the applied
+//! delta per cue so no start goes below zero), trim keeps only the part
+//! of each cue overlapping a range, and a single-edge nudge is rejected
+//! when it would leave a cue shorter than [`MIN_CUE_DURATION_SEC`].
+//! [`CaptionsPanelState`] wraps them (`shift_cues` / `shift_selected` /
+//! `nudge_selected_edge` / `trim_cues_to_range`) keeping the selection
+//! valid; no panel buttons are wired for them yet.
+//!
+//! Pure caption find & replace ([`CaptionSearchOptions`] /
+//! [`count_caption_matches`] / [`replace_caption_matches`]) mirrors the
+//! web `createCaptionSearch` in `apps/web/src/utils/caption-search.ts`
+//! (used by `CaptionEditorPanel.tsx`): the query is a **literal** string
+//! (web escapes every regex metacharacter, so punctuation and `$` in the
+//! query/replacement are never syntax), matching is non-overlapping
+//! left-to-right, `match_case` selects exact vs `to_lowercase` folding,
+//! and `whole_word` requires non-word neighbours. The panel find row in
+//! [`render_captions_panel`] drives the same ops via
+//! [`CaptionsPanelState::caption_search`] / `replacement`.
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -66,6 +90,21 @@ pub const DEFAULT_CUE_DURATION_SEC: f64 = 3.0;
 
 /// Text used for a cue added from the panel when the draft field is blank.
 pub const DEFAULT_NEW_CUE_TEXT: &str = "New caption";
+
+/// Minimum cue duration (seconds) a single-edge nudge
+/// ([`nudge_cue_times`]) may leave behind: a nudge whose result would
+/// be shorter than this is rejected, cue untouched. **0.1s**, matching
+/// the house minimum clip/transition duration
+/// (`crate::timeline::MIN_CLIP_DURATION_SEC`,
+/// `crate::transitions::MIN_DURATION_SEC`); this module previously had
+/// no minimum-duration constant, so this defines it. Only nudges are
+/// floored: [`shift_cues`] preserves durations whatever they are and
+/// [`trim_cues_to_range`] keeps any positive-length overlap.
+pub const MIN_CUE_DURATION_SEC: f64 = 0.1;
+
+/// Alias for [`MIN_CUE_DURATION_SEC`] (same **0.1s** value, without the
+/// `_SEC` suffix).
+pub const MIN_CUE_DURATION: f64 = MIN_CUE_DURATION_SEC;
 
 /// Same sanitize rule as `preview.rs::sanitize_sec`: non-finite or negative
 /// times become `0.0`.
@@ -346,6 +385,394 @@ pub fn delete_cue(
 }
 
 // ---------------------------------------------------------------------------
+// Pure helpers: cue timing (shift / trim-to-range / single-edge nudge)
+// ---------------------------------------------------------------------------
+
+/// Shift every cue in `cues` by `delta_sec`, returning how many cues
+/// actually moved. Both times move together, so each cue's duration is
+/// preserved, and the slice order is kept (never re-sorted).
+///
+/// * Sanitizing: a non-finite or zero `delta_sec` (including `-0.0`) is
+///   a no-op returning `0` with every cue untouched. A cue whose start
+///   or end is non-finite is skipped (untouched, not counted), as is a
+///   cue whose shifted times would overflow to a non-finite value.
+/// * Clamping at zero is per cue, via the *applied* delta
+///   `applied = max(delta_sec, -start_sec)`: when the raw delta would
+///   push a start below `0.0`, that cue moves only by `applied` (landing
+///   its start exactly on `0.0`) and its end moves by the same
+///   `applied`, so the duration survives the clamp. A cue already at
+///   `0.0` under a negative delta has `applied == 0.0` and is not
+///   counted as shifted. Pure.
+pub fn shift_cues(cues: &mut [CaptionCueView], delta_sec: f64) -> usize {
+    if !delta_sec.is_finite() || delta_sec == 0.0 {
+        return 0;
+    }
+    let mut shifted = 0;
+    for cue in cues.iter_mut() {
+        if !cue.start_sec.is_finite() || !cue.end_sec.is_finite() {
+            continue;
+        }
+        let applied = delta_sec.max(-cue.start_sec);
+        if applied == 0.0 {
+            continue;
+        }
+        let new_start_sec = cue.start_sec + applied;
+        let new_end_sec = cue.end_sec + applied;
+        if !new_start_sec.is_finite() || !new_end_sec.is_finite() {
+            continue;
+        }
+        cue.start_sec = new_start_sec;
+        cue.end_sec = new_end_sec;
+        shifted += 1;
+    }
+    shifted
+}
+
+/// Sanitized `[range_start, range_end]` for [`trim_cues_to_range`]:
+/// `None` (invalid range) when either bound is non-finite or when the
+/// sanitized end is not strictly after the sanitized start. Finite
+/// negative bounds sanitize to `0.0` via `sanitize_sec`.
+fn sanitized_trim_range(range_start: f64, range_end: f64) -> Option<(f64, f64)> {
+    if !range_start.is_finite() || !range_end.is_finite() {
+        return None;
+    }
+    let range_start = sanitize_sec(range_start);
+    let range_end = sanitize_sec(range_end);
+    if range_end <= range_start {
+        return None;
+    }
+    Some((range_start, range_end))
+}
+
+/// Trim `cues` to `[range_start, range_end]`, returning how many cues
+/// were removed. Each surviving cue is clamped to the range
+/// (`start = max(start, range_start)`, `end = min(end, range_end)`);
+/// text and speaker are preserved and the surviving order is the
+/// original order (never re-sorted). A cue is dropped when it does not
+/// overlap the range or is invalid after clamping — including cues
+/// merely touching a range edge (clamped to zero length), zero-length /
+/// backwards cues, and cues with a non-finite time. Any
+/// positive-length overlap survives, however small: unlike
+/// [`nudge_cue_times`] this op applies no minimum-duration floor.
+///
+/// Invalid range = no-op: a non-finite bound, or a sanitized end not
+/// strictly after the sanitized start (see `sanitized_trim_range`),
+/// leaves `cues` completely untouched and returns `0` — it does *not*
+/// clear the list. Finite negative bounds sanitize to `0.0`. Pure.
+pub fn trim_cues_to_range(
+    cues: &mut Vec<CaptionCueView>,
+    range_start: f64,
+    range_end: f64,
+) -> usize {
+    let Some((range_start, range_end)) = sanitized_trim_range(range_start, range_end) else {
+        return 0;
+    };
+    let original_len = cues.len();
+    let mut kept: Vec<CaptionCueView> = Vec::with_capacity(original_len);
+    for mut cue in cues.drain(..) {
+        if !cue.start_sec.is_finite() || !cue.end_sec.is_finite() {
+            continue;
+        }
+        let start_sec = cue.start_sec.max(range_start);
+        let end_sec = cue.end_sec.min(range_end);
+        if end_sec > start_sec {
+            cue.start_sec = start_sec;
+            cue.end_sec = end_sec;
+            kept.push(cue);
+        }
+    }
+    *cues = kept;
+    original_len - cues.len()
+}
+
+/// Which edge of a cue [`nudge_cue_times`] moves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum CueEdge {
+    /// The `start_sec` edge; the end stays put.
+    #[default]
+    Start,
+    /// The `end_sec` edge; the start stays put.
+    End,
+}
+
+/// Move one edge of `cue` by `delta_sec`, returning `true` iff the edge
+/// actually changed. The other edge, text and speaker are untouched.
+///
+/// * Guard (reject, don't clamp): a result whose duration would drop
+///   below [`MIN_CUE_DURATION_SEC`] (`end < start + MIN`, i.e. the
+///   surviving duration must be at least the minimum) is rejected —
+///   `false` and the cue completely untouched, never clamped onto the
+///   boundary. The one clamp is the timeline bound: a `Start` nudge
+///   past zero lands the start on `0.0` (still subject to the duration
+///   guard; if the clamped start equals the current start, nothing
+///   changed and the result is `false`).
+/// * Sanitizing: a non-finite or zero `delta_sec`, a cue with a
+///   non-finite start or end, or a candidate time that overflows to a
+///   non-finite value are all rejected (`false`, cue untouched). Pure.
+pub fn nudge_cue_times(cue: &mut CaptionCueView, edge: CueEdge, delta_sec: f64) -> bool {
+    if !delta_sec.is_finite() || delta_sec == 0.0 {
+        return false;
+    }
+    if !cue.start_sec.is_finite() || !cue.end_sec.is_finite() {
+        return false;
+    }
+    match edge {
+        CueEdge::Start => {
+            let new_start_sec = (cue.start_sec + delta_sec).max(0.0);
+            if !new_start_sec.is_finite() || new_start_sec == cue.start_sec {
+                return false;
+            }
+            if cue.end_sec - new_start_sec < MIN_CUE_DURATION_SEC {
+                return false;
+            }
+            cue.start_sec = new_start_sec;
+            true
+        }
+        CueEdge::End => {
+            let new_end_sec = cue.end_sec + delta_sec;
+            if !new_end_sec.is_finite() {
+                return false;
+            }
+            if new_end_sec - cue.start_sec < MIN_CUE_DURATION_SEC {
+                return false;
+            }
+            cue.end_sec = new_end_sec;
+            true
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure helpers: caption find & replace (literal search, web parity)
+// ---------------------------------------------------------------------------
+
+/// Options for [`count_caption_matches`] / [`replace_caption_matches`]:
+/// the find query plus the web captions panel's two toggles
+/// (`CaptionEditorPanel.tsx` "Match case" / "Whole words", backed by
+/// `createCaptionSearch` in `caption-search.ts`).
+///
+/// The query is always a **literal** string, never a regex: web escapes
+/// `[.*+?^${}()|[\]\\]` before building its `RegExp` ("punctuation and
+/// replacement dollar signs are never regex syntax",
+/// `caption-search.ts:3-5`), and this module has no regex at all, so
+/// e.g. `$5.00 (today)` matches only that exact text.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CaptionSearchOptions {
+    /// Literal substring to find in cue texts. Leading/trailing
+    /// whitespace is insignificant: [`Self::sanitized`] trims it (the
+    /// count/replace ops sanitize internally too, so a raw options
+    /// value works and a whitespace-only query behaves as empty).
+    /// Interior whitespace is preserved and significant. Note web does
+    /// *not* trim its find text; trimming here only changes queries
+    /// with edge whitespace, which the native panel treats as typos.
+    pub query: String,
+    /// `true`: exact case-sensitive match. `false` (web default):
+    /// case-insensitive via per-char `to_lowercase` folding of both
+    /// text and query (full Unicode, e.g. `Ä` folds to `ä`; per-char,
+    /// so `Σ` folds to `σ` everywhere like web's Unicode `i` flag,
+    /// rather than the whole-string final-sigma `ς` rule).
+    pub match_case: bool,
+    /// `true`: a candidate occurrence counts only when both neighbouring
+    /// characters (if any) are non-word characters. A *word character*
+    /// is `char::is_alphanumeric()` (Unicode letters/numbers) or `'_'`
+    /// — underscore is a word char even though it is not alphanumeric,
+    /// so `action_foo` / `_action` are not whole-word `action` hits,
+    /// while `action,` / `(action)` are. Start/end of the cue text
+    /// count as boundaries. The check looks only at the neighbours,
+    /// never at the query's own edge characters, mirroring the web
+    /// `accepted()` probe (`caption-search.ts:6-8`): web's class is
+    /// `[\p{L}\p{N}\p{M}_]`; std has no `\p{M}` (combining marks), so a
+    /// mark that is neither alphabetic nor numeric in Rust would be a
+    /// boundary here but a word char on web — the one documented
+    /// approximation. `false` (web default): plain substring.
+    pub whole_word: bool,
+}
+
+impl CaptionSearchOptions {
+    /// Options with explicit flags (stored as given; see
+    /// [`Self::sanitized`] for the trimming rule).
+    pub fn new(query: impl Into<String>, match_case: bool, whole_word: bool) -> Self {
+        Self {
+            query: query.into(),
+            match_case,
+            whole_word,
+        }
+    }
+
+    /// Copy with the query trimmed ([`str::trim`], Unicode whitespace);
+    /// flags unchanged. Idempotent. An all-whitespace query sanitizes
+    /// to empty, which the count/replace ops treat as "no search"
+    /// (0 matches / unchanged), mirroring web's empty-query behaviour
+    /// (`caption-search.ts:11,17`). Pure.
+    pub fn sanitized(&self) -> Self {
+        Self {
+            query: self.query.trim().to_string(),
+            match_case: self.match_case,
+            whole_word: self.whole_word,
+        }
+    }
+
+    /// Whether the (sanitized) query is empty — i.e. no search.
+    pub fn is_empty(&self) -> bool {
+        self.query.trim().is_empty()
+    }
+}
+
+/// Whether `c` is a word character for [`CaptionSearchOptions::whole_word`]:
+/// Unicode alphanumeric or `'_'` (see the field docs for the `\p{M}`
+/// approximation vs web).
+fn is_caption_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Whole-word boundary check for the occurrence `text[start..end]`:
+/// the immediately preceding and following characters (when present)
+/// must both be non-word characters. Pure.
+fn whole_word_boundaries_ok(text: &str, start: usize, end: usize) -> bool {
+    let before_ok = match text[..start].chars().next_back() {
+        Some(c) => !is_caption_word_char(c),
+        None => true,
+    };
+    let after_ok = match text[end..].chars().next() {
+        Some(c) => !is_caption_word_char(c),
+        None => true,
+    };
+    before_ok && after_ok
+}
+
+/// Lowercase-fold `s` char-by-char with `to_lowercase` when
+/// `match_case` is false; identity when true. Used for the needle.
+fn fold_for_search(s: &str, match_case: bool) -> String {
+    if match_case {
+        s.to_string()
+    } else {
+        s.chars().flat_map(|c| c.to_lowercase()).collect()
+    }
+}
+
+/// Accepted occurrences of `opts`' query in a single cue `text`, as
+/// `(start, end)` byte ranges into the *original* text, in
+/// left-to-right order. `opts` need not be pre-sanitized (its query is
+/// trimmed here). Pure.
+///
+/// Occurrence definition (mirrors web's global-regex scan in
+/// `caption-search.ts`): scan left-to-right for the next literal
+/// candidate; after **every** candidate — accepted or rejected by the
+/// whole-word check — resume scanning at that candidate's end, so
+/// occurrences never overlap (`"aa"` in `"aaa"` is 1 occurrence, in
+/// `"aaaa"` is 2) and a rejected whole-word candidate still consumes
+/// its span, exactly like JS `matchAll`/`replace` advancing
+/// `lastIndex` past a match the `accepted()` probe then vetoes.
+///
+/// Case folding maps each original char through `to_lowercase`
+/// (expansions such as `İ` -> `i` + combining dot included); a search
+/// hit whose folded span does not align with original char boundaries
+/// (only possible mid-expansion) is not an occurrence here. The
+/// whole-word neighbours are always read from the original text.
+fn caption_search_occurrences(text: &str, opts: &CaptionSearchOptions) -> Vec<(usize, usize)> {
+    let query = opts.query.trim();
+    if query.is_empty() {
+        return Vec::new();
+    }
+    // Folded haystack plus, for each folded byte offset that ends an
+    // original char, the original byte offset it maps back to.
+    let mut haystack = String::with_capacity(text.len());
+    let mut boundary: BTreeMap<usize, usize> = BTreeMap::new();
+    boundary.insert(0, 0);
+    for (orig_pos, ch) in text.char_indices() {
+        if opts.match_case {
+            haystack.push(ch);
+        } else {
+            haystack.extend(ch.to_lowercase());
+        }
+        boundary.insert(haystack.len(), orig_pos + ch.len_utf8());
+    }
+    let needle = fold_for_search(query, opts.match_case);
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let mut occurrences = Vec::new();
+    let mut pos = 0usize;
+    while pos < haystack.len() {
+        let Some(rel) = haystack[pos..].find(needle.as_str()) else {
+            break;
+        };
+        let folded_start = pos + rel;
+        let folded_end = folded_start + needle.len();
+        if let (Some(&start), Some(&end)) =
+            (boundary.get(&folded_start), boundary.get(&folded_end))
+        {
+            if !opts.whole_word || whole_word_boundaries_ok(text, start, end) {
+                occurrences.push((start, end));
+            }
+        }
+        // Non-overlapping scan: resume past this candidate whether it
+        // was accepted, boundary-rejected, or unaligned (needle is
+        // non-empty, so `folded_end > pos` and the loop progresses).
+        pos = folded_end;
+    }
+    occurrences
+}
+
+/// Total number of occurrences of `opts`' query across all cue texts:
+/// the sum over cues of `caption_search_occurrences` (non-overlapping
+/// substring occurrences, left-to-right), **not** the number of cues
+/// containing a match. Only `CaptionCueView::text` is searched —
+/// speaker names are ignored, as on web where the search runs over
+/// caption text only (`CaptionEditorPanel.tsx:74,104`). Empty
+/// (trimmed) query -> `0`. Pure; `opts` is sanitized internally.
+pub fn count_caption_matches(cues: &[CaptionCueView], opts: &CaptionSearchOptions) -> usize {
+    cues.iter()
+        .map(|cue| caption_search_occurrences(&cue.text, opts).len())
+        .sum()
+}
+
+/// Replace every occurrence of `opts`' query in every cue text with
+/// `replacement`, returning the number of occurrences replaced (the
+/// same count [`count_caption_matches`] reported for the same inputs).
+/// Only `text` changes: start/end times, speaker, cue count and order
+/// are all preserved, so a selection index into the list stays valid.
+///
+/// Mirrors web exactly (`caption-search.ts:16-19` plus
+/// `CaptionEditorPanel.tsx:174-186`): the replacement is inserted
+/// **verbatim** — never trimmed, never rescanned (a replacement
+/// containing the query does not re-match, and `$` sequences such as
+/// `$&` stay literal because web's replacer is a function), and an
+/// empty replacement deletes the matched text. The resulting cue text
+/// is likewise **not** trimmed or whitespace-collapsed: deleting
+/// `"hello"` from `"a hello b"` yields `"a  b"` (double space), and
+/// deleting a whole cue's match may leave a blank/space-only text
+/// (exporters already skip blank cues). Empty (trimmed) query -> `0`
+/// with every cue untouched. `opts` is sanitized internally.
+pub fn replace_caption_matches(
+    cues: &mut [CaptionCueView],
+    opts: &CaptionSearchOptions,
+    replacement: &str,
+) -> usize {
+    if opts.query.trim().is_empty() {
+        return 0;
+    }
+    let mut replaced = 0usize;
+    for cue in cues.iter_mut() {
+        let occurrences = caption_search_occurrences(&cue.text, opts);
+        if occurrences.is_empty() {
+            continue;
+        }
+        let mut text = String::with_capacity(cue.text.len());
+        let mut last = 0usize;
+        for (start, end) in occurrences {
+            text.push_str(&cue.text[last..start]);
+            text.push_str(replacement);
+            last = end;
+            replaced += 1;
+        }
+        text.push_str(&cue.text[last..]);
+        cue.text = text;
+    }
+    replaced
+}
+
+// ---------------------------------------------------------------------------
 // Export: pure SRT / WebVTT / ASS string builders
 // ---------------------------------------------------------------------------
 
@@ -505,9 +932,15 @@ pub const ASS_PLAY_RES_X: u32 = 1920;
 /// authored resolution and scales proportionally in the player.
 pub const ASS_PLAY_RES_Y: u32 = 1080;
 
-/// Font size in the default ASS style: fixed **48** at
+/// Font size in the default ASS style: **48** at
 /// [`ASS_PLAY_RES_X`]×[`ASS_PLAY_RES_Y`], for the scaling reason above.
+/// This is [`AssStyle::default`]'s value; [`AssStyle::sanitized`] clamps
+/// sizes to `12..=200`.
 pub const ASS_FONT_SIZE: u32 = 48;
+
+/// Font name in the default ASS style (**Arial**); also the fallback
+/// [`AssStyle::sanitized`] substitutes for a blank font name.
+pub const ASS_DEFAULT_FONT_NAME: &str = "Arial";
 
 /// Name of the single default style [`build_ass`] emits and references
 /// from every `Dialogue:` line.
@@ -519,6 +952,112 @@ pub const ASS_OUTLINE_WIDTH: u32 = 2;
 /// `Alignment` of the default ASS style, in the numpad layout:
 /// **2 = bottom-center**.
 pub const ASS_ALIGNMENT: u32 = 2;
+
+/// Parameterized ASS style for [`build_ass_with_style`]: the fields of
+/// the single emitted `Style:` line (and the `PlayResX`/`PlayResY`
+/// header) that T722 previously hard-coded.
+///
+/// [`Self::default`] is exactly the former fixed style — Arial at
+/// [`ASS_FONT_SIZE`] (48), opaque white primary, [`ASS_OUTLINE_WIDTH`]
+/// (2), [`ASS_ALIGNMENT`] (2, bottom-center), [`ASS_PLAY_RES_X`]×
+/// [`ASS_PLAY_RES_Y`] (1920x1080) — so [`build_ass`], which delegates
+/// with the default, is byte-identical to the pre-parameterization
+/// output (the golden test in this module locks that). Construct a
+/// custom style with a struct literal over `..AssStyle::default()`;
+/// [`build_ass_with_style`] sanitizes it internally, and
+/// [`Self::sanitized`] is available standalone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssStyle {
+    /// `Fontname` field of the `Style:` line.
+    pub font_name: String,
+    /// `Fontsize` field, in PlayRes units (default [`ASS_FONT_SIZE`]).
+    pub font_size: u32,
+    /// `PrimaryColour` as `(red, green, blue)` bytes, rendered in ASS
+    /// `&HAABBGGRR` byte order (see [`Self::primary_color_ass`]);
+    /// default opaque white `(255, 255, 255)`.
+    pub primary_color: (u8, u8, u8),
+    /// `Outline` field (border width, in PlayRes units; default
+    /// [`ASS_OUTLINE_WIDTH`]).
+    pub outline_width: u8,
+    /// `Alignment` field, in the numpad layout (default
+    /// [`ASS_ALIGNMENT`], 2 = bottom-center).
+    pub alignment: u8,
+    /// `PlayResX` header value (default [`ASS_PLAY_RES_X`]).
+    pub play_res_x: u32,
+    /// `PlayResY` header value (default [`ASS_PLAY_RES_Y`]).
+    pub play_res_y: u32,
+}
+
+impl Default for AssStyle {
+    /// The former fixed T722 style, exactly: Arial, 48, opaque white,
+    /// outline 2, alignment 2, 1920x1080.
+    fn default() -> Self {
+        Self {
+            font_name: ASS_DEFAULT_FONT_NAME.to_string(),
+            font_size: ASS_FONT_SIZE,
+            primary_color: (255, 255, 255),
+            outline_width: ASS_OUTLINE_WIDTH as u8,
+            alignment: ASS_ALIGNMENT as u8,
+            play_res_x: ASS_PLAY_RES_X,
+            play_res_y: ASS_PLAY_RES_Y,
+        }
+    }
+}
+
+impl AssStyle {
+    /// Copy with every field brought into its valid range. Pure and
+    /// idempotent; `self` is not mutated.
+    ///
+    /// * `font_name`: trimmed, with whitespace runs collapsed to single
+    ///   spaces and `,`/CR/LF neutralized to spaces (a comma or newline
+    ///   would corrupt the comma-separated 23-field `Style:` line); a
+    ///   blank result falls back to [`ASS_DEFAULT_FONT_NAME`] (Arial).
+    /// * `font_size`: clamped to `12..=200`.
+    /// * `alignment`: kept when in `1..=9` (numpad layout); any other
+    ///   value (`0`, `10..=255`) falls back to `2` (bottom-center) —
+    ///   deliberately *not* clamped to the nearest edge.
+    /// * `outline_width`: clamped down to at most `16` (`0` = no
+    ///   outline is valid and kept).
+    /// * `play_res_x`: clamped to `320..=7680`; `play_res_y`: clamped
+    ///   to `240..=4320`.
+    /// * `primary_color`: already bytes, always valid, unchanged.
+    pub fn sanitized(&self) -> Self {
+        let font_name = self.font_name.trim().replace([',', '\r', '\n'], " ");
+        let font_name = font_name.split_whitespace().collect::<Vec<_>>().join(" ");
+        Self {
+            font_name: if font_name.is_empty() {
+                ASS_DEFAULT_FONT_NAME.to_string()
+            } else {
+                font_name
+            },
+            font_size: self.font_size.clamp(12, 200),
+            primary_color: self.primary_color,
+            outline_width: self.outline_width.min(16),
+            alignment: if (1..=9).contains(&self.alignment) {
+                self.alignment
+            } else {
+                2
+            },
+            play_res_x: self.play_res_x.clamp(320, 7680),
+            play_res_y: self.play_res_y.clamp(240, 4320),
+        }
+    }
+
+    /// `PrimaryColour` field for this style in ASS `&HAABBGGRR` form:
+    /// opaque (`AA` = `00`), then blue, green, red as two-digit
+    /// uppercase hex each — e.g. white `(255, 255, 255)` ->
+    /// `&H00FFFFFF`, red `(255, 0, 0)` -> `&H000000FF`, blue
+    /// `(0, 0, 255)` -> `&H00FF0000`. Pure.
+    pub fn primary_color_ass(&self) -> String {
+        format_ass_primary_color(self.primary_color)
+    }
+}
+
+/// Format an `(red, green, blue)` byte triple as an opaque ASS colour
+/// `&H00BBGGRR` (see [`AssStyle::primary_color_ass`]). Pure.
+fn format_ass_primary_color((red, green, blue): (u8, u8, u8)) -> String {
+    format!("&H00{blue:02X}{green:02X}{red:02X}")
+}
 
 /// ASS timestamp `H:MM:SS.cc` for `sec` (hours unpadded and allowed to
 /// exceed 99, minutes/seconds/centiseconds zero-padded: ASS has
@@ -579,19 +1118,32 @@ fn sanitize_ass_speaker(speaker: &str) -> String {
         .replace('}', ")")
 }
 
-/// Build a SubStation Alpha (ASS) document from `cues`, with valid
-/// `[Script Info]` / `[V4+ Styles]` / `[Events]` sections:
+/// Build a SubStation Alpha (ASS) document from `cues` with the
+/// default style ([`AssStyle::default`]). Delegates to
+/// [`build_ass_with_style`], so the output is byte-identical to the
+/// former fixed-style T722 builder. Pure; writes no files.
+pub fn build_ass(cues: &[CaptionCueView]) -> String {
+    build_ass_with_style(cues, &AssStyle::default())
+}
+
+/// Build a SubStation Alpha (ASS) document from `cues` with `style`,
+/// with valid `[Script Info]` / `[V4+ Styles]` / `[Events]` sections.
+/// `style` is sanitized internally ([`AssStyle::sanitized`]), so any
+/// raw value yields a valid document.
 ///
 /// * `[Script Info]`: `Title: Captions`, `ScriptType: v4.00+`, and
-///   `PlayResX`/`PlayResY` from [`ASS_PLAY_RES_X`]/[`ASS_PLAY_RES_Y`]
-///   (1920x1080 — coordinates are authored at that resolution and
-///   players scale them to the video).
-/// * `[V4+ Styles]`: a single `Default` style — Arial at fixed
-///   [`ASS_FONT_SIZE`] (48), primary colour `&H00FFFFFF` (opaque
-///   white, in ASS `&HAABBGGRR` order), black outline/back colours,
-///   [`ASS_OUTLINE_WIDTH`] (2), [`ASS_ALIGNMENT`] (2, bottom-center),
-///   10-unit margins. There is deliberately no font-size parameter:
-///   at the fixed PlayRes the size scales with the video in the player.
+///   `PlayResX`/`PlayResY` from the (sanitized) style — coordinates
+///   are authored at that resolution and players scale them to the
+///   video.
+/// * `[V4+ Styles]`: a single `Default` style whose Fontname, Fontsize,
+///   PrimaryColour, Outline and Alignment fields come from the style
+///   (primary colour in ASS `&HAABBGGRR` order, see
+///   [`AssStyle::primary_color_ass`]); yellow secondary and black
+///   outline/back colours, no bold/italic/underline/strikeout, 100%
+///   scale, no spacing/angle, border style 1, shadow 0 and 10-unit
+///   margins are fixed. The `Style:` line keeps the exact Format
+///   field order and count (23 fields) of the fixed builder, with the
+///   style values substituted.
 /// * `[Events]`: one `Dialogue:` line per selectable cue,
 ///   `Dialogue: 0,<start>,<end>,Default,,0,0,0,,<text>`, timestamps via
 ///   [`ass_timecode`]. The speaker goes in the `Text` field as a
@@ -609,13 +1161,14 @@ fn sanitize_ass_speaker(speaker: &str) -> String {
 /// selectable cues the result is the bare document (headers and an
 /// empty `[Events]` section) with a trailing newline. Pure; writes no
 /// files (the caller saves the returned UTF-8 string, e.g. as `.ass`).
-pub fn build_ass(cues: &[CaptionCueView]) -> String {
+pub fn build_ass_with_style(cues: &[CaptionCueView], style: &AssStyle) -> String {
+    let style = style.sanitized();
     let mut out = String::new();
     out.push_str("[Script Info]\n");
     out.push_str("Title: Captions\n");
     out.push_str("ScriptType: v4.00+\n");
-    out.push_str(&format!("PlayResX: {ASS_PLAY_RES_X}\n"));
-    out.push_str(&format!("PlayResY: {ASS_PLAY_RES_Y}\n"));
+    out.push_str(&format!("PlayResX: {}\n", style.play_res_x));
+    out.push_str(&format!("PlayResY: {}\n", style.play_res_y));
     out.push_str("\n[V4+ Styles]\n");
     out.push_str(
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, \
@@ -623,14 +1176,20 @@ pub fn build_ass(cues: &[CaptionCueView]) -> String {
          ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, \
          Alignment, MarginL, MarginR, MarginV, Encoding\n",
     );
-    // Style fields, in Format order: Default, Arial, 48, opaque white
-    // primary (&HAABBGGRR), yellow secondary, black outline/back,
-    // no bold/italic/underline/strikeout, 100% scale, no spacing/angle,
-    // border style 1 (outline + shadow), outline/shadow/alignment from
-    // the constants above, 10-unit margins, encoding 1.
+    // Style fields, in Format order (23 fields): Default, the style's
+    // font name/size/primary colour (&HAABBGGRR), yellow secondary,
+    // black outline/back, no bold/italic/underline/strikeout, 100%
+    // scale, no spacing/angle, border style 1 (outline + shadow), the
+    // style's outline width, shadow 0, the style's alignment, 10-unit
+    // margins, encoding 1.
     out.push_str(&format!(
-        "Style: {ASS_DEFAULT_STYLE_NAME},Arial,{ASS_FONT_SIZE},&H00FFFFFF,&H0000FFFF,\
-         &H00000000,&H00000000,0,0,0,0,100,100,0,0,1,{ASS_OUTLINE_WIDTH},0,{ASS_ALIGNMENT},10,10,10,1\n",
+        "Style: {ASS_DEFAULT_STYLE_NAME},{},{},{},&H0000FFFF,\
+         &H00000000,&H00000000,0,0,0,0,100,100,0,0,1,{},0,{},10,10,10,1\n",
+        style.font_name,
+        style.font_size,
+        style.primary_color_ass(),
+        style.outline_width,
+        style.alignment,
     ));
     out.push_str("\n[Events]\n");
     out.push_str(
@@ -691,8 +1250,9 @@ impl CaptionStylePreset {
 // ---------------------------------------------------------------------------
 
 /// State for the captions panel prototype: the cue list, the selected cue
-/// index, the chosen style preset, and the draft text for the
-/// add-at-playhead row.
+/// index, the chosen style preset, the draft text for the
+/// add-at-playhead row, the find & replace options/replacement, and
+/// the ASS export style (`ass_style`).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct CaptionsPanelState {
     pub cues: Vec<CaptionCueView>,
@@ -706,6 +1266,21 @@ pub struct CaptionsPanelState {
     /// Draft text for the next added cue; blank falls back to
     /// [`DEFAULT_NEW_CUE_TEXT`]. Cleared after a successful add.
     pub draft_text: String,
+    /// Find options for the panel's find row: `caption_search.query`
+    /// is the search text, plus the match-case / whole-word toggles
+    /// (web defaults both off). See [`CaptionSearchOptions`].
+    pub caption_search: CaptionSearchOptions,
+    /// Replacement draft for "Replace all"; inserted verbatim (never
+    /// trimmed) by [`Self::replace_all_matches`], so empty deletes the
+    /// matched text. Mirrors web's `replacement` state
+    /// (`CaptionEditorPanel.tsx:62`).
+    pub replacement: String,
+    /// ASS export style used by the panel's "Copy ASS" button (via
+    /// [`build_ass_with_style`]; it sanitizes internally). The default
+    /// is the former fixed T722 style ([`AssStyle::default`]), so an
+    /// untouched panel copies byte-identical output to the old
+    /// `build_ass`. The export row edits `font_size` only.
+    pub ass_style: AssStyle,
 }
 
 impl CaptionsPanelState {
@@ -719,6 +1294,9 @@ impl CaptionsPanelState {
             selected: None,
             style_preset: CaptionStylePreset::default(),
             draft_text: String::new(),
+            caption_search: CaptionSearchOptions::default(),
+            replacement: String::new(),
+            ass_style: AssStyle::default(),
         }
     }
 
@@ -820,6 +1398,117 @@ impl CaptionsPanelState {
         apply_order(&mut self.cues, &order);
     }
 
+    /// Shift every cue by `delta_sec` (see [`shift_cues`] for the
+    /// per-cue clamp-at-zero semantics), returning the shifted count.
+    /// The cue count and order are unchanged, so a valid selection
+    /// stays exactly as-is; a stale out-of-bounds selection is cleared
+    /// (as in [`Self::delete_selected`]). An invalid delta shifts
+    /// nothing and returns `0`.
+    pub fn shift_cues(&mut self, delta_sec: f64) -> usize {
+        let selected = self.selected.filter(|idx| *idx < self.cues.len());
+        let shifted = shift_cues(&mut self.cues, delta_sec);
+        self.selected = selected;
+        shifted
+    }
+
+    /// Shift only the selected cue by `delta_sec` (both edges, same
+    /// per-cue applied-delta clamp as [`shift_cues`]), returning `true`
+    /// iff the selected cue actually moved. The cue count and order
+    /// are unchanged, so the selection index stays valid and is kept
+    /// as-is; a stale out-of-bounds selection is cleared and reported
+    /// as `false`, as is having no selection.
+    pub fn shift_selected(&mut self, delta_sec: f64) -> bool {
+        let idx = match self.selected.filter(|idx| *idx < self.cues.len()) {
+            Some(idx) => idx,
+            None => {
+                self.selected = None;
+                return false;
+            }
+        };
+        shift_cues(&mut self.cues[idx..idx + 1], delta_sec) == 1
+    }
+
+    /// Nudge one edge of the selected cue (see [`nudge_cue_times`]),
+    /// returning `true` iff that edge actually changed. A stale
+    /// out-of-bounds selection is cleared and reported as `false`, as
+    /// is having no selection; a valid selection is kept as-is (the
+    /// cue count and order are unchanged).
+    pub fn nudge_selected_edge(&mut self, edge: CueEdge, delta_sec: f64) -> bool {
+        let idx = match self.selected.filter(|idx| *idx < self.cues.len()) {
+            Some(idx) => idx,
+            None => {
+                self.selected = None;
+                return false;
+            }
+        };
+        nudge_cue_times(&mut self.cues[idx], edge, delta_sec)
+    }
+
+    /// Trim the cue list to `[range_start, range_end]` (see
+    /// [`trim_cues_to_range`]), returning how many cues were removed.
+    /// Selection follows [`Self::delete_selected`]'s clamp pattern: a
+    /// previously valid selection is kept at its numeric index clamped
+    /// to the new last cue (`None` when the list is now empty) — it is
+    /// *not* tracked to the same cue across removals — while a stale
+    /// out-of-bounds selection is cleared outright. An invalid range
+    /// is a complete no-op (`0`, cues and selection untouched).
+    pub fn trim_cues_to_range(&mut self, range_start: f64, range_end: f64) -> usize {
+        if sanitized_trim_range(range_start, range_end).is_none() {
+            return 0;
+        }
+        let selected = self.selected.filter(|idx| *idx < self.cues.len());
+        let removed = trim_cues_to_range(&mut self.cues, range_start, range_end);
+        self.selected = match selected {
+            Some(idx) if !self.cues.is_empty() => Some(idx.min(self.cues.len() - 1)),
+            _ => None,
+        };
+        removed
+    }
+
+    /// The panel's current search text (`caption_search.query`).
+    pub fn search_query(&self) -> &str {
+        &self.caption_search.query
+    }
+
+    /// Total occurrences of the current find options across all cue
+    /// texts (see [`count_caption_matches`]); `0` for an empty query.
+    pub fn caption_match_count(&self) -> usize {
+        count_caption_matches(&self.cues, &self.caption_search)
+    }
+
+    /// `(total occurrences, cues containing at least one)` for the
+    /// current find options — the web count label's
+    /// `"{m} matches in {k} captions"` pair
+    /// (`CaptionEditorPanel.tsx:104-105,253`).
+    pub fn find_totals(&self) -> (usize, usize) {
+        let mut matches = 0usize;
+        let mut cues = 0usize;
+        for cue in &self.cues {
+            let count = caption_search_occurrences(&cue.text, &self.caption_search).len();
+            if count > 0 {
+                cues += 1;
+                matches += count;
+            }
+        }
+        (matches, cues)
+    }
+
+    /// Replace every current match with `replacement` (verbatim, via
+    /// [`replace_caption_matches`]), returning the replaced count.
+    /// Cue count, order, times and speakers never change, so a valid
+    /// selection index stays exactly as-is; a stale out-of-bounds
+    /// selection is cleared (the [`Self::shift_cues`] /
+    /// [`Self::trim_cues_to_range`] pattern). An empty query replaces
+    /// nothing and returns `0`.
+    pub fn replace_all_matches(&mut self) -> usize {
+        let selected = self.selected.filter(|idx| *idx < self.cues.len());
+        let opts = self.caption_search.sanitized();
+        let replacement = self.replacement.clone();
+        let replaced = replace_caption_matches(&mut self.cues, &opts, &replacement);
+        self.selected = selected;
+        replaced
+    }
+
     /// Render the panel into `ui`; see [`render_captions_panel`].
     pub fn ui(&mut self, ui: &mut Ui, playhead_sec: f64) -> Option<f64> {
         render_captions_panel(ui, self, playhead_sec)
@@ -831,11 +1520,18 @@ impl CaptionsPanelState {
 // ---------------------------------------------------------------------------
 
 /// Render the captions panel: style-preset row, draft + "Add caption at
-/// playhead" row, the cue list (timecode range + speaker + text; clicking
-/// a row selects it), and — for the selected cue — a multiline text edit
-/// field plus "Delete cue". A final export row copies the current cue
+/// playhead" row, the find & replace row (find field, match-case /
+/// whole-word checkboxes, `"{m} matches in {k} captions"` count label,
+/// replacement field and "Replace all" button over
+/// [`CaptionsPanelState::caption_search`] / `replacement`, applying
+/// [`CaptionsPanelState::replace_all_matches`]), the cue list (timecode
+/// range + speaker + text; clicking a row selects it), and — for the
+/// selected cue — a multiline text edit field plus "Delete cue". A final
+/// export row copies the current cue
 /// list as SRT, WebVTT, or ASS ("Copy SRT" / "Copy VTT" / "Copy ASS")
-/// to the clipboard via `ui.ctx().copy_text`.
+/// to the clipboard via `ui.ctx().copy_text`; the row also carries an
+/// ASS font-size drag value over [`CaptionsPanelState::ass_style`], and
+/// "Copy ASS" exports via [`build_ass_with_style`] with that style.
 ///
 /// `playhead_sec` is the current transport playhead, used only by the add
 /// button. Returns `Some(start_sec)` when a cue row was clicked this
@@ -866,6 +1562,34 @@ pub fn render_captions_panel(
             state.add_caption_at_playhead(playhead_sec);
         }
     });
+
+    // Find & replace row (web `CaptionEditorPanel.tsx:242-259`): find
+    // field + match-case/whole-word toggles + count label + replacement
+    // field + Replace All. The cue list below stays unfiltered; the
+    // replacement is applied verbatim via `replace_all_matches`.
+    ui.horizontal(|ui| {
+        ui.label("Find:");
+        ui.add(
+            egui::TextEdit::singleline(&mut state.caption_search.query)
+                .hint_text("Find in captions"),
+        );
+    });
+    ui.horizontal(|ui| {
+        ui.checkbox(&mut state.caption_search.match_case, "Match case");
+        ui.checkbox(&mut state.caption_search.whole_word, "Whole words");
+    });
+    let (match_count, matched_cues) = state.find_totals();
+    ui.horizontal(|ui| {
+        ui.label("Replace:");
+        ui.add(egui::TextEdit::singleline(&mut state.replacement).hint_text("Replace with"));
+        if ui
+            .add_enabled(match_count > 0, egui::Button::new("Replace all"))
+            .clicked()
+        {
+            state.replace_all_matches();
+        }
+    });
+    ui.label(format!("{match_count} matches in {matched_cues} captions"));
 
     // Cue list: click selects the cue and yields its seek target.
     egui::ScrollArea::vertical()
@@ -916,7 +1640,10 @@ pub fn render_captions_panel(
 
     // Copy-to-clipboard export row (SRT/VTT/ASS): each button copies the
     // corresponding pure builder's output for the current cue list via
-    // the egui context. Saving to a file remains the caller's job.
+    // the egui context. Saving to a file remains the caller's job. The
+    // font-size drag value edits `ass_style.font_size` in place (clamped
+    // to the sanitized range, as `build_ass_with_style` also sanitizes),
+    // and "Copy ASS" exports with the panel's style.
     ui.horizontal(|ui| {
         ui.label("Export:");
         if ui.button("Copy SRT").clicked() {
@@ -925,8 +1652,12 @@ pub fn render_captions_panel(
         if ui.button("Copy VTT").clicked() {
             ui.ctx().copy_text(build_vtt(&state.cues));
         }
+        ui.label("Font size:");
+        ui.add(egui::DragValue::new(&mut state.ass_style.font_size).speed(1.0));
+        state.ass_style.font_size = state.ass_style.font_size.clamp(12, 200);
         if ui.button("Copy ASS").clicked() {
-            ui.ctx().copy_text(build_ass(&state.cues));
+            ui.ctx()
+                .copy_text(build_ass_with_style(&state.cues, &state.ass_style));
         }
     });
 
@@ -1558,5 +2289,823 @@ mod tests {
         let doc = build_ass(&cues[1..4]);
         assert!(doc.contains("[Events]"), "{doc:?}");
         assert_eq!(doc.matches("Dialogue:").count(), 0, "{doc:?}");
+    }
+
+    // -- ASS style parameterization -------------------------------------------
+
+    #[test]
+    fn ass_style_default_is_former_fixed_style_and_build_ass_delegates() {
+        let style = AssStyle::default();
+        assert_eq!(style.font_name, ASS_DEFAULT_FONT_NAME);
+        assert_eq!(style.font_name, "Arial");
+        assert_eq!(style.font_size, ASS_FONT_SIZE);
+        assert_eq!(style.font_size, 48);
+        assert_eq!(style.primary_color, (255, 255, 255), "opaque white");
+        assert_eq!(style.outline_width, ASS_OUTLINE_WIDTH as u8);
+        assert_eq!(style.outline_width, 2);
+        assert_eq!(style.alignment, ASS_ALIGNMENT as u8);
+        assert_eq!(style.alignment, 2);
+        assert_eq!(style.play_res_x, ASS_PLAY_RES_X);
+        assert_eq!(style.play_res_y, ASS_PLAY_RES_Y);
+        assert_eq!((style.play_res_x, style.play_res_y), (1920, 1080));
+
+        // `build_ass` delegates with the default; the unchanged golden
+        // test above (`build_ass_golden_single_cue_document`) therefore
+        // still locks byte-identical output for `build_ass`.
+        let cues = vec![cue(0.0, 1.5, "Hello"), cue(2.0, 3.0, "Again")];
+        assert_eq!(
+            build_ass(&cues),
+            build_ass_with_style(&cues, &AssStyle::default())
+        );
+        assert_eq!(build_ass(&[]), build_ass_with_style(&[], &style));
+
+        // Panel state carries the default from both constructors.
+        assert_eq!(CaptionsPanelState::default().ass_style, style);
+        assert_eq!(
+            CaptionsPanelState::from_model(&[model_subtitle()]).ass_style,
+            style
+        );
+    }
+
+    #[test]
+    fn ass_style_sanitized_matrix() {
+        // Everything out of range at once; primary colour untouched.
+        let raw = AssStyle {
+            font_name: "  ".to_string(),
+            font_size: 0,
+            primary_color: (1, 2, 3),
+            outline_width: 255,
+            alignment: 0,
+            play_res_x: 0,
+            play_res_y: u32::MAX,
+        };
+        let sanitized = raw.sanitized();
+        assert_eq!(
+            (
+                sanitized.font_name.as_str(),
+                sanitized.font_size,
+                sanitized.primary_color,
+                sanitized.outline_width,
+                sanitized.alignment,
+                sanitized.play_res_x,
+                sanitized.play_res_y,
+            ),
+            ("Arial", 12, (1, 2, 3), 16, 2, 320, 4320)
+        );
+        // Sanitizing does not mutate the source and is idempotent.
+        assert_eq!(raw.font_name, "  ");
+        assert_eq!(raw.font_size, 0);
+        assert_eq!(sanitized.sanitized(), sanitized);
+
+        // Font: trimmed, whitespace collapsed, comma/CR/LF neutralized
+        // (they would break the 23-field Style line), blank -> Arial.
+        for (input, expected) in [
+            ("  JetBrains   Mono\t", "JetBrains Mono"),
+            ("Bad,Font\nName", "Bad Font Name"),
+            ("Arial", "Arial"),
+            ("", "Arial"),
+            ("   ", "Arial"),
+            (",\n", "Arial"),
+        ] {
+            let style = AssStyle {
+                font_name: input.to_string(),
+                ..AssStyle::default()
+            };
+            assert_eq!(style.sanitized().font_name, expected, "font {input:?}");
+        }
+
+        // Font size: clamp 12..=200 (edges kept).
+        for (input, expected) in [
+            (0, 12),
+            (11, 12),
+            (12, 12),
+            (48, 48),
+            (200, 200),
+            (201, 200),
+            (u32::MAX, 200),
+        ] {
+            let style = AssStyle {
+                font_size: input,
+                ..AssStyle::default()
+            };
+            assert_eq!(style.sanitized().font_size, expected, "size {input}");
+        }
+
+        // Alignment: 1..=9 kept, anything else falls back to 2 (not
+        // clamped to the nearest edge).
+        for (input, expected) in [(0, 2), (1, 1), (5, 5), (9, 9), (10, 2), (255, 2)] {
+            let style = AssStyle {
+                alignment: input,
+                ..AssStyle::default()
+            };
+            assert_eq!(style.sanitized().alignment, expected, "alignment {input}");
+        }
+
+        // PlayRes: x clamped to 320..=7680, y to 240..=4320.
+        for (input, expected) in [
+            (0, 320),
+            (319, 320),
+            (320, 320),
+            (7680, 7680),
+            (7681, 7680),
+            (u32::MAX, 7680),
+        ] {
+            let style = AssStyle {
+                play_res_x: input,
+                ..AssStyle::default()
+            };
+            assert_eq!(style.sanitized().play_res_x, expected, "play_res_x {input}");
+        }
+        for (input, expected) in [
+            (0, 240),
+            (239, 240),
+            (240, 240),
+            (4320, 4320),
+            (4321, 4320),
+            (u32::MAX, 4320),
+        ] {
+            let style = AssStyle {
+                play_res_y: input,
+                ..AssStyle::default()
+            };
+            assert_eq!(style.sanitized().play_res_y, expected, "play_res_y {input}");
+        }
+
+        // Outline: capped at 16; 0 (no outline) is valid and kept.
+        for (input, expected) in [(0, 0), (2, 2), (16, 16), (17, 16), (255, 16)] {
+            let style = AssStyle {
+                outline_width: input,
+                ..AssStyle::default()
+            };
+            assert_eq!(style.sanitized().outline_width, expected, "outline {input}");
+        }
+    }
+
+    #[test]
+    fn ass_primary_color_formats_bbggrr() {
+        // ASS colour bytes are &HAABBGGRR: opaque 00, then blue, green,
+        // red — so pure red lands in the last byte pair and pure blue
+        // in the first colour pair.
+        for (rgb, expected) in [
+            ((255, 255, 255), "&H00FFFFFF"),
+            ((255, 0, 0), "&H000000FF"),
+            ((0, 255, 0), "&H0000FF00"),
+            ((0, 0, 255), "&H00FF0000"),
+            ((0, 0, 0), "&H00000000"),
+            ((0x12, 0x34, 0x56), "&H00563412"),
+        ] {
+            let style = AssStyle {
+                primary_color: rgb,
+                ..AssStyle::default()
+            };
+            assert_eq!(style.primary_color_ass(), expected, "RGB {rgb:?}");
+            assert_eq!(format_ass_primary_color(rgb), expected, "RGB {rgb:?}");
+        }
+    }
+
+    #[test]
+    fn build_ass_with_style_custom_style_line_and_playres_exact() {
+        let style = AssStyle {
+            font_name: "Courier New".to_string(),
+            font_size: 72,
+            primary_color: (255, 0, 0),
+            outline_width: 5,
+            alignment: 8,
+            play_res_x: 1280,
+            play_res_y: 720,
+        };
+        let expected = [
+            "[Script Info]",
+            "Title: Captions",
+            "ScriptType: v4.00+",
+            "PlayResX: 1280",
+            "PlayResY: 720",
+            "",
+            "[V4+ Styles]",
+            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, \
+             OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, \
+             ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, \
+             Alignment, MarginL, MarginR, MarginV, Encoding",
+            "Style: Default,Courier New,72,&H000000FF,&H0000FFFF,&H00000000,&H00000000,\
+             0,0,0,0,100,100,0,0,1,5,0,8,10,10,10,1",
+            "",
+            "[Events]",
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+            "Dialogue: 0,0:00:00.00,0:00:01.50,Default,,0,0,0,,Hello",
+        ]
+        .join("\n")
+            + "\n";
+        let doc = build_ass_with_style(&[cue(0.0, 1.5, "Hello")], &style);
+        assert_eq!(doc, expected);
+
+        // Same 23-field Style line, values substituted in place.
+        let style_line = doc
+            .lines()
+            .find(|line| line.starts_with("Style: "))
+            .expect("one Style line");
+        let fields: Vec<&str> = style_line.trim_start_matches("Style: ").split(',').collect();
+        assert_eq!(fields.len(), 23, "V4+ Style field count: {fields:?}");
+        assert_eq!(fields[1], "Courier New", "font name");
+        assert_eq!(fields[2], "72", "font size");
+        assert_eq!(fields[3], "&H000000FF", "primary colour (opaque red, BBGGRR)");
+        assert_eq!(fields[16], "5", "outline width");
+        assert_eq!(fields[18], "8", "alignment");
+    }
+
+    #[test]
+    fn build_ass_with_style_sanitizes_invalid_style_before_rendering() {
+        let style = AssStyle {
+            font_name: "   ".to_string(),
+            font_size: 9999,
+            primary_color: (0, 0, 255),
+            outline_width: 99,
+            alignment: 0,
+            play_res_x: 1,
+            play_res_y: 99_999,
+        };
+        let doc = build_ass_with_style(&[], &style);
+        assert!(doc.contains("PlayResX: 320"), "{doc:?}");
+        assert!(doc.contains("PlayResY: 4320"), "{doc:?}");
+        let style_line = doc
+            .lines()
+            .find(|line| line.starts_with("Style: "))
+            .expect("one Style line");
+        assert_eq!(
+            style_line,
+            "Style: Default,Arial,200,&H00FF0000,&H0000FFFF,&H00000000,&H00000000,\
+             0,0,0,0,100,100,0,0,1,16,0,2,10,10,10,1"
+        );
+        let fields: Vec<&str> = style_line.trim_start_matches("Style: ").split(',').collect();
+        assert_eq!(fields.len(), 23, "V4+ Style field count: {fields:?}");
+    }
+
+    // -- cue timing: shift ----------------------------------------------------
+
+    #[test]
+    fn shift_moves_both_times_preserves_duration_and_order() {
+        // Deliberately unsorted: shifting must keep the slice order,
+        // not re-sort it.
+        let mut cues = vec![cue(5.0, 7.0, "b"), cue(0.0, 2.0, "a")];
+        assert_eq!(shift_cues(&mut cues, 1.5), 2);
+        assert_eq!(cues[0].text, "b");
+        assert_eq!((cues[0].start_sec, cues[0].end_sec), (6.5, 8.5));
+        assert_eq!((cues[1].start_sec, cues[1].end_sec), (1.5, 3.5));
+        assert_eq!(cues[0].duration_sec(), 2.0);
+        assert_eq!(cues[1].duration_sec(), 2.0);
+    }
+
+    #[test]
+    fn shift_negative_clamps_per_cue_with_applied_delta() {
+        // applied = max(delta, -start) per cue:
+        // - "a" (start 1) under -2 applies only -1 -> lands on 0,
+        //   and its end moves by the same -1 (duration preserved).
+        // - "b" (start 5) applies the full -2.
+        // - "c" (start 0) applies 0 -> untouched and not counted.
+        let mut cues = vec![cue(1.0, 3.0, "a"), cue(5.0, 7.0, "b"), cue(0.0, 2.0, "c")];
+        assert_eq!(shift_cues(&mut cues, -2.0), 2);
+        assert_eq!((cues[0].start_sec, cues[0].end_sec), (0.0, 2.0));
+        assert_eq!(cues[0].duration_sec(), 2.0, "clamp must not shrink the cue");
+        assert_eq!((cues[1].start_sec, cues[1].end_sec), (3.0, 5.0));
+        assert_eq!((cues[2].start_sec, cues[2].end_sec), (0.0, 2.0));
+    }
+
+    #[test]
+    fn shift_invalid_delta_is_noop_and_empty_is_zero() {
+        let original = vec![cue(0.0, 2.0, "a"), cue(5.0, 7.0, "b")];
+        for bad in [0.0, -0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut cues = original.clone();
+            assert_eq!(shift_cues(&mut cues, bad), 0, "delta {bad}");
+            assert_eq!(cues, original, "delta {bad} must leave cues untouched");
+        }
+        assert_eq!(shift_cues(&mut [], 1.0), 0);
+    }
+
+    #[test]
+    fn shift_skips_non_finite_cues_without_counting_them() {
+        let mut cues = vec![cue(f64::NAN, 2.0, "bad"), cue(1.0, 2.0, "ok")];
+        assert_eq!(shift_cues(&mut cues, 1.0), 1);
+        assert!(cues[0].start_sec.is_nan(), "non-finite cue untouched");
+        assert_eq!(cues[0].end_sec, 2.0);
+        assert_eq!((cues[1].start_sec, cues[1].end_sec), (2.0, 3.0));
+    }
+
+    // -- cue timing: trim to range ---------------------------------------------
+
+    #[test]
+    fn trim_keeps_overlaps_clamps_edges_and_counts_removed() {
+        let mut cues = vec![
+            cue(0.0, 2.0, "before"),
+            CaptionCueView::new(2.0, 4.0, "left", Some("Ada".to_string())),
+            cue(4.0, 6.0, "inside"),
+            cue(6.0, 8.0, "right"),
+            cue(9.0, 10.0, "after"),
+        ];
+        assert_eq!(trim_cues_to_range(&mut cues, 3.0, 7.0), 2);
+        assert_eq!(cues.len(), 3);
+        // Left partial clamped at range start, speaker/text preserved.
+        assert_eq!((cues[0].start_sec, cues[0].end_sec), (3.0, 4.0));
+        assert_eq!(cues[0].text, "left");
+        assert_eq!(cues[0].speaker, Some("Ada".to_string()));
+        // Fully inside: unchanged.
+        assert_eq!((cues[1].start_sec, cues[1].end_sec), (4.0, 6.0));
+        // Right partial clamped at range end. Original order preserved.
+        assert_eq!((cues[2].start_sec, cues[2].end_sec), (6.0, 7.0));
+        assert_eq!(
+            cues.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
+            vec!["left", "inside", "right"]
+        );
+    }
+
+    #[test]
+    fn trim_drops_touching_zero_length_and_backwards_cues() {
+        let mut cues = vec![
+            cue(0.0, 2.0, "touching-start"),
+            cue(2.5, 3.5, "kept"),
+            cue(3.0, 3.0, "zero-length"),
+            cue(4.5, 4.0, "backwards"),
+            cue(5.0, 7.0, "touching-end"),
+        ];
+        assert_eq!(trim_cues_to_range(&mut cues, 2.0, 5.0), 4);
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].text, "kept");
+        assert_eq!((cues[0].start_sec, cues[0].end_sec), (2.5, 3.5));
+    }
+
+    #[test]
+    fn trim_invalid_range_is_noop_not_clear() {
+        let original = vec![cue(0.0, 2.0, "a"), cue(5.0, 7.0, "b")];
+        for (range_start, range_end) in [
+            (2.0, 2.0),
+            (5.0, 2.0),
+            (f64::NAN, 5.0),
+            (2.0, f64::NAN),
+            (2.0, f64::INFINITY),
+            (f64::NEG_INFINITY, 5.0),
+        ] {
+            let mut cues = original.clone();
+            assert_eq!(
+                trim_cues_to_range(&mut cues, range_start, range_end),
+                0,
+                "range ({range_start}, {range_end})"
+            );
+            assert_eq!(cues, original, "invalid range must be a no-op");
+        }
+    }
+
+    #[test]
+    fn trim_sanitizes_negative_range_start_and_handles_empty_and_non_finite() {
+        // Finite negative bound sanitizes to 0.0 (valid range).
+        let mut cues = vec![cue(0.0, 2.0, "a"), cue(2.0, 6.0, "b")];
+        assert_eq!(trim_cues_to_range(&mut cues, -5.0, 3.0), 0);
+        assert_eq!((cues[0].start_sec, cues[0].end_sec), (0.0, 2.0));
+        assert_eq!((cues[1].start_sec, cues[1].end_sec), (2.0, 3.0));
+
+        // Empty list: nothing to remove.
+        let mut empty: Vec<CaptionCueView> = Vec::new();
+        assert_eq!(trim_cues_to_range(&mut empty, 0.0, 5.0), 0);
+        assert!(empty.is_empty());
+
+        // A non-finite cue is invalid-after-clamp: dropped and counted.
+        let mut cues = vec![cue(f64::NAN, 1.0, "bad"), cue(1.0, 2.0, "ok")];
+        assert_eq!(trim_cues_to_range(&mut cues, 0.0, 5.0), 1);
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].text, "ok");
+    }
+
+    // -- cue timing: single-edge nudge ------------------------------------------
+
+    #[test]
+    fn nudge_moves_single_edge_only() {
+        let mut c = CaptionCueView::new(2.0, 5.0, "hi", Some("Ada".to_string()));
+        assert!(nudge_cue_times(&mut c, CueEdge::Start, -0.5));
+        assert_eq!((c.start_sec, c.end_sec), (1.5, 5.0));
+        assert!(nudge_cue_times(&mut c, CueEdge::End, 1.0));
+        assert_eq!((c.start_sec, c.end_sec), (1.5, 6.0));
+        assert!(nudge_cue_times(&mut c, CueEdge::Start, 0.5));
+        assert_eq!((c.start_sec, c.end_sec), (2.0, 6.0));
+        assert_eq!(c.text, "hi");
+        assert_eq!(c.speaker, Some("Ada".to_string()));
+    }
+
+    #[test]
+    fn nudge_min_duration_guard_rejects_and_leaves_cue_untouched() {
+        // Start edge pushed to within MIN_CUE_DURATION_SEC of the end
+        // is allowed (0.2s survives); anything shorter is rejected.
+        let mut c = cue(2.0, 5.0, "hi");
+        assert!(!nudge_cue_times(&mut c, CueEdge::Start, 2.95));
+        assert_eq!((c.start_sec, c.end_sec), (2.0, 5.0), "rejected nudge is a no-op");
+        assert!(nudge_cue_times(&mut c, CueEdge::Start, 2.8));
+        assert_eq!((c.start_sec, c.end_sec), (4.8, 5.0));
+
+        // End edge likewise: -2.95 would leave 0.05s (< MIN 0.1s).
+        let mut c = cue(2.0, 5.0, "hi");
+        assert!(!nudge_cue_times(&mut c, CueEdge::End, -2.95));
+        assert_eq!((c.start_sec, c.end_sec), (2.0, 5.0), "rejected nudge is a no-op");
+        assert!(nudge_cue_times(&mut c, CueEdge::End, -2.8));
+        assert_eq!((c.start_sec, c.end_sec), (2.0, 2.2));
+        assert_eq!(MIN_CUE_DURATION_SEC, 0.1);
+        assert_eq!(MIN_CUE_DURATION, MIN_CUE_DURATION_SEC);
+    }
+
+    #[test]
+    fn nudge_start_clamps_at_zero() {
+        let mut c = cue(1.0, 3.0, "hi");
+        assert!(nudge_cue_times(&mut c, CueEdge::Start, -5.0));
+        assert_eq!((c.start_sec, c.end_sec), (0.0, 3.0));
+
+        // Already at zero: clamping changes nothing -> false, untouched.
+        let mut c = cue(0.0, 3.0, "hi");
+        assert!(!nudge_cue_times(&mut c, CueEdge::Start, -1.0));
+        assert_eq!((c.start_sec, c.end_sec), (0.0, 3.0));
+    }
+
+    #[test]
+    fn nudge_invalid_inputs_are_noop() {
+        for bad in [0.0, -0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for edge in [CueEdge::Start, CueEdge::End] {
+                let mut c = cue(2.0, 5.0, "hi");
+                assert!(!nudge_cue_times(&mut c, edge, bad), "delta {bad} {edge:?}");
+                assert_eq!((c.start_sec, c.end_sec), (2.0, 5.0));
+            }
+        }
+        // Non-finite stored times reject either edge, untouched.
+        let mut c = cue(f64::NAN, 5.0, "hi");
+        assert!(!nudge_cue_times(&mut c, CueEdge::End, 1.0));
+        assert!(c.start_sec.is_nan());
+        assert_eq!(c.end_sec, 5.0);
+
+        let mut c = cue(1.0, f64::INFINITY, "hi");
+        assert!(!nudge_cue_times(&mut c, CueEdge::Start, 1.0));
+        assert_eq!(c.start_sec, 1.0);
+        assert!(c.end_sec.is_infinite());
+    }
+
+    // -- cue timing: panel-state wrappers ----------------------------------------
+
+    #[test]
+    fn state_shift_selected_and_shift_all_keep_valid_selection() {
+        let mut state = CaptionsPanelState {
+            cues: vec![cue(1.0, 3.0, "a"), cue(5.0, 7.0, "b")],
+            selected: Some(1),
+            ..CaptionsPanelState::default()
+        };
+        // Per-cue clamp applies to the selected cue alone; the other
+        // cue is untouched and the selection index is unchanged.
+        assert!(state.shift_selected(-2.0));
+        assert_eq!((state.cues[0].start_sec, state.cues[0].end_sec), (1.0, 3.0));
+        assert_eq!((state.cues[1].start_sec, state.cues[1].end_sec), (3.0, 5.0));
+        assert_eq!(state.selected, Some(1));
+
+        // Invalid deltas move nothing and report false.
+        assert!(!state.shift_selected(0.0));
+        assert!(!state.shift_selected(f64::NAN));
+        assert_eq!((state.cues[1].start_sec, state.cues[1].end_sec), (3.0, 5.0));
+
+        // All-cues wrapper returns the shifted count; selection kept.
+        assert_eq!(state.shift_cues(1.0), 2);
+        assert_eq!((state.cues[0].start_sec, state.cues[0].end_sec), (2.0, 4.0));
+        assert_eq!((state.cues[1].start_sec, state.cues[1].end_sec), (4.0, 6.0));
+        assert_eq!(state.selected, Some(1));
+
+        // No selection: shift_selected is a false no-op.
+        state.selected = None;
+        assert!(!state.shift_selected(1.0));
+        assert_eq!((state.cues[0].start_sec, state.cues[0].end_sec), (2.0, 4.0));
+
+        // Stale selection: cleared by both wrappers (delete_selected
+        // pattern), while the all-cues shift still applies.
+        state.selected = Some(99);
+        assert!(!state.shift_selected(1.0));
+        assert_eq!(state.selected, None);
+        state.selected = Some(99);
+        assert_eq!(state.shift_cues(1.0), 2);
+        assert_eq!(state.selected, None);
+    }
+
+    #[test]
+    fn state_nudge_selected_edge_guards_and_clears_stale_selection() {
+        let mut state = CaptionsPanelState {
+            cues: vec![cue(2.0, 5.0, "a"), cue(6.0, 8.0, "b")],
+            selected: Some(0),
+            ..CaptionsPanelState::default()
+        };
+        assert!(state.nudge_selected_edge(CueEdge::End, 1.0));
+        assert_eq!((state.cues[0].start_sec, state.cues[0].end_sec), (2.0, 6.0));
+        assert_eq!(state.selected, Some(0));
+
+        // Min-duration guard rejection leaves cue and selection alone.
+        assert!(!state.nudge_selected_edge(CueEdge::Start, 10.0));
+        assert_eq!((state.cues[0].start_sec, state.cues[0].end_sec), (2.0, 6.0));
+        assert_eq!(state.selected, Some(0));
+
+        state.selected = None;
+        assert!(!state.nudge_selected_edge(CueEdge::End, 1.0));
+        state.selected = Some(99);
+        assert!(!state.nudge_selected_edge(CueEdge::End, 1.0));
+        assert_eq!(state.selected, None, "stale selection cleared");
+        assert_eq!((state.cues[1].start_sec, state.cues[1].end_sec), (6.0, 8.0));
+    }
+
+    #[test]
+    fn state_trim_clamps_selection_like_delete_selected() {
+        // Selected last cue removed: selection clamps to the new last.
+        let mut state = CaptionsPanelState {
+            cues: vec![
+                cue(0.0, 1.0, "a"),
+                cue(1.0, 2.0, "b"),
+                cue(2.0, 3.0, "c"),
+                cue(3.0, 4.0, "d"),
+            ],
+            selected: Some(3),
+            ..CaptionsPanelState::default()
+        };
+        assert_eq!(state.trim_cues_to_range(0.0, 2.0), 2);
+        assert_eq!(state.cues.len(), 2);
+        assert_eq!(state.selected, Some(1));
+        assert_eq!(state.selected_cue().map(|c| c.text.as_str()), Some("b"));
+
+        // Earlier cue removed: numeric index clamped into bounds.
+        let mut state = CaptionsPanelState {
+            cues: vec![cue(0.0, 1.0, "a"), cue(5.0, 6.0, "b"), cue(10.0, 11.0, "c")],
+            selected: Some(2),
+            ..CaptionsPanelState::default()
+        };
+        assert_eq!(state.trim_cues_to_range(4.0, 12.0), 1);
+        assert_eq!(state.selected, Some(1));
+        assert_eq!(state.selected_cue().map(|c| c.text.as_str()), Some("c"));
+
+        // Everything removed: selection clears.
+        assert_eq!(state.trim_cues_to_range(100.0, 101.0), 2);
+        assert!(state.cues.is_empty());
+        assert_eq!(state.selected, None);
+
+        // Stale selection is cleared outright, not clamped to last.
+        let mut state = CaptionsPanelState {
+            cues: vec![cue(0.0, 1.0, "a"), cue(5.0, 6.0, "b")],
+            selected: Some(99),
+            ..CaptionsPanelState::default()
+        };
+        assert_eq!(state.trim_cues_to_range(0.0, 3.0), 1);
+        assert_eq!(state.selected, None);
+
+        // Invalid range: complete no-op, valid selection preserved.
+        let mut state = CaptionsPanelState {
+            cues: vec![cue(0.0, 1.0, "a"), cue(5.0, 6.0, "b")],
+            selected: Some(1),
+            ..CaptionsPanelState::default()
+        };
+        let before = state.cues.clone();
+        assert_eq!(state.trim_cues_to_range(5.0, 5.0), 0);
+        assert_eq!(state.cues, before);
+        assert_eq!(state.selected, Some(1));
+    }
+
+    // -- caption find & replace: options + count ------------------------------
+
+    fn search_opts(query: &str, match_case: bool, whole_word: bool) -> CaptionSearchOptions {
+        CaptionSearchOptions::new(query, match_case, whole_word)
+    }
+
+    fn cues_with_texts(texts: &[&str]) -> Vec<CaptionCueView> {
+        texts
+            .iter()
+            .enumerate()
+            .map(|(i, &text)| cue((i as f64) * 2.0, (i as f64) * 2.0 + 1.0, text))
+            .collect()
+    }
+
+    #[test]
+    fn search_sanitized_trims_query_and_preserves_flags() {
+        let opts = search_opts("  hello world\t", true, true);
+        let sanitized = opts.sanitized();
+        assert_eq!(sanitized.query, "hello world");
+        assert!(sanitized.match_case);
+        assert!(sanitized.whole_word);
+        assert_eq!(opts.query, "  hello world\t", "sanitized() does not mutate");
+        assert!(search_opts("   ", false, false).sanitized().is_empty());
+        assert!(search_opts("", false, false).is_empty());
+        assert!(!opts.is_empty());
+        // The ops sanitize internally, so a raw padded query still finds.
+        let cues = cues_with_texts(&["say hello world now"]);
+        assert_eq!(count_caption_matches(&cues, &opts), 1);
+    }
+
+    #[test]
+    fn search_count_case_on_off_across_cues_and_ignores_speaker() {
+        let cues = vec![
+            CaptionCueView::new(0.0, 1.0, "Edit edit EDIT", Some("edit speaker".into())),
+            cue(2.0, 3.0, "no hit"),
+            cue(4.0, 5.0, "another EDIT here"),
+        ];
+        // Occurrences summed across cues (speaker text is not searched),
+        // mirroring web `search.count` + panel totals.
+        assert_eq!(count_caption_matches(&cues, &search_opts("Edit", false, false)), 4);
+        assert_eq!(count_caption_matches(&cues, &search_opts("Edit", true, false)), 1);
+        assert_eq!(count_caption_matches(&cues, &search_opts("edit", true, false)), 1);
+        assert_eq!(
+            count_caption_matches(&cues, &CaptionSearchOptions::default()),
+            0,
+            "default (empty) query matches nothing, like web"
+        );
+    }
+
+    #[test]
+    fn search_count_whole_word_boundaries_punctuation_and_underscore() {
+        // Whole-word hits: "action," "action!" "(action)" and the final
+        // bare "action" (end of text). Digits and '_' are word chars, so
+        // "action123" "123action" "action_foo" "foo_action" "_action"
+        // "action_" are all rejected.
+        let cues = cues_with_texts(&[
+            "action, action! (action) action123 123action action_foo foo_action _action action_ action",
+        ]);
+        assert_eq!(
+            count_caption_matches(&cues, &search_opts("action", false, true)),
+            4
+        );
+        assert_eq!(
+            count_caption_matches(&cues, &search_opts("action", false, false)),
+            10,
+            "without whole-word every token contains one substring hit"
+        );
+        // Start and end of the cue text themselves are boundaries.
+        assert_eq!(
+            count_caption_matches(
+                &cues_with_texts(&["action"]),
+                &search_opts("action", false, true)
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn search_count_whole_word_uses_unicode_word_boundaries() {
+        // Mirrors caption-search.test.ts:14-18 (`ação`): `reação` hides the
+        // hit behind letters, `ação123`/`ação_ação` behind digits/underscore.
+        let cues = cues_with_texts(&["ação, reação, ação! ação123 ação_ação"]);
+        assert_eq!(
+            count_caption_matches(&cues, &search_opts("ação", false, true)),
+            2
+        );
+    }
+
+    #[test]
+    fn search_count_occurrences_are_non_overlapping() {
+        // Spec definition: scan resumes past each candidate, so "aa" in
+        // "aaa" is 1 (not 2 overlapping), in "aaaa" is 2.
+        assert_eq!(
+            count_caption_matches(&cues_with_texts(&["aaa"]), &search_opts("aa", false, false)),
+            1
+        );
+        let cues = cues_with_texts(&["aaa", "aaaa", "aaaaa"]);
+        assert_eq!(
+            count_caption_matches(&cues, &search_opts("aa", false, false)),
+            5,
+            "1 + 2 + 2 across cues"
+        );
+        assert_eq!(
+            count_caption_matches(&cues, &search_opts("hello!", false, false)),
+            0,
+            "query longer than any text"
+        );
+    }
+
+    #[test]
+    fn search_empty_or_blank_query_counts_and_replaces_nothing() {
+        let cues = cues_with_texts(&["anything", ""]);
+        assert_eq!(count_caption_matches(&cues, &search_opts("", false, false)), 0);
+        assert_eq!(count_caption_matches(&cues, &search_opts("   ", true, true)), 0);
+        let mut cues = cues.clone();
+        assert_eq!(
+            replace_caption_matches(&mut cues, &search_opts("   ", false, false), "wrong"),
+            0
+        );
+        assert_eq!(cues, cues_with_texts(&["anything", ""]));
+    }
+
+    #[test]
+    fn search_count_unicode_case_folding() {
+        // Ä/ä: full Unicode folding, not ASCII-only.
+        let cues = cues_with_texts(&["Äpfel äpfel ÄPFEL"]);
+        assert_eq!(count_caption_matches(&cues, &search_opts("ä", false, false)), 3);
+        assert_eq!(count_caption_matches(&cues, &search_opts("ä", true, false)), 1);
+        // Mirrors caption-search.test.ts:4-8 (`edição`, hard line break kept
+        // in the text; counting is per cue text).
+        let cues = cues_with_texts(&["A EDIÇÃO\nprecisa de edição."]);
+        assert_eq!(
+            count_caption_matches(&cues, &search_opts("edição", false, false)),
+            2
+        );
+    }
+
+    // -- caption find & replace: replace ----------------------------------------
+
+    #[test]
+    fn search_replace_is_literal_and_dollars_are_not_syntax() {
+        // Mirrors caption-search.test.ts:9-13: the query is escaped on web
+        // (literal here), and the function replacer keeps "$&" verbatim.
+        let mut cues = cues_with_texts(&["$5.00 (today) and $5X00 today"]);
+        let opts = search_opts("$5.00 (today)", false, false);
+        assert_eq!(count_caption_matches(&cues, &opts), 1);
+        assert_eq!(replace_caption_matches(&mut cues, &opts, "$&"), 1);
+        assert_eq!(cues[0].text, "$& and $5X00 today");
+    }
+
+    #[test]
+    fn search_replace_preserves_speaker_times_and_respects_toggles() {
+        let mut cues = vec![
+            CaptionCueView::new(1.0, 2.5, "Edit edit EDIT edited", Some("Ada".into())),
+            cue(3.0, 4.0, "nothing"),
+            CaptionCueView::new(5.0, 6.0, "an EDIT here", None),
+        ];
+        let opts = search_opts("Edit", false, true);
+        // Case-insensitive whole-word: 3 in cue 0 ("edited" rejected — the
+        // candidate is followed by 'e') + 1 in cue 2.
+        assert_eq!(replace_caption_matches(&mut cues, &opts, "Fix"), 4);
+        assert_eq!(cues.len(), 3, "replace never adds/removes cues");
+        assert_eq!(cues[0].text, "Fix Fix Fix edited");
+        assert_eq!(cues[0].speaker, Some("Ada".to_string()));
+        assert_eq!((cues[0].start_sec, cues[0].end_sec), (1.0, 2.5));
+        assert_eq!(cues[1].text, "nothing");
+        assert_eq!(cues[2].text, "an Fix here");
+
+        // Match-case on: only the exact-case occurrence is replaced.
+        let mut cues = cues_with_texts(&["Edit edit EDIT"]);
+        assert_eq!(
+            replace_caption_matches(&mut cues, &search_opts("Edit", true, false), "Fix"),
+            1
+        );
+        assert_eq!(cues[0].text, "Fix edit EDIT");
+    }
+
+    #[test]
+    fn search_replace_inserts_verbatim_without_trimming_or_rescanning() {
+        // Empty replacement deletes the matched text; surrounding spaces
+        // survive exactly (web parity — no trim/collapse, see the
+        // `replace_caption_matches` docs).
+        let mut cues = cues_with_texts(&["a hello b", "hello world hello"]);
+        let opts = search_opts("hello", false, false);
+        assert_eq!(replace_caption_matches(&mut cues, &opts, ""), 3);
+        assert_eq!(cues[0].text, "a  b", "double space preserved");
+        assert_eq!(cues[1].text, " world ", "edge spaces preserved");
+
+        // Non-overlapping on the *original* text; replacement not rescanned.
+        let mut cues = cues_with_texts(&["aaa"]);
+        assert_eq!(
+            replace_caption_matches(&mut cues, &search_opts("aa", false, false), "b"),
+            1
+        );
+        assert_eq!(cues[0].text, "ba");
+        let mut cues = cues_with_texts(&["a a"]);
+        assert_eq!(
+            replace_caption_matches(&mut cues, &search_opts("a", false, false), "aa"),
+            2
+        );
+        assert_eq!(cues[0].text, "aa aa", "replacement containing the query is not re-matched");
+    }
+
+    #[test]
+    fn state_search_defaults_from_model_and_replace_all_keeps_selection() {
+        let mut state = CaptionsPanelState::default();
+        assert_eq!(state.caption_search, CaptionSearchOptions::default());
+        assert!(state.replacement.is_empty());
+        assert_eq!(state.search_query(), "");
+        assert_eq!(state.find_totals(), (0, 0));
+        let from_model = CaptionsPanelState::from_model(&[model_subtitle()]);
+        assert_eq!(from_model.caption_search, CaptionSearchOptions::default());
+        assert!(from_model.replacement.is_empty());
+
+        state.cues = vec![
+            CaptionCueView::new(0.0, 1.0, "hello HELLO", Some("Ada".into())),
+            cue(2.0, 3.0, "say hello"),
+        ];
+        state.selected = Some(1);
+        state.caption_search = search_opts("hello", false, false);
+        state.replacement = "bye".to_string();
+        assert_eq!(state.search_query(), "hello");
+        assert_eq!(state.caption_match_count(), 3);
+        assert_eq!(state.find_totals(), (3, 2));
+        assert_eq!(state.replace_all_matches(), 3);
+        assert_eq!(state.cues[0].text, "bye bye");
+        assert_eq!(state.cues[0].speaker, Some("Ada".to_string()));
+        assert_eq!((state.cues[0].start_sec, state.cues[0].end_sec), (0.0, 1.0));
+        assert_eq!(state.cues[1].text, "say bye");
+        // Replace never changes the cue count, so the index stays valid.
+        assert_eq!(state.selected, Some(1));
+
+        // Stale selection is cleared (trim-wrapper pattern) while the
+        // replacement still applies to all cues.
+        state.selected = Some(99);
+        state.caption_search.query = "bye".to_string();
+        state.replacement = "hi".to_string();
+        assert_eq!(state.replace_all_matches(), 3);
+        assert_eq!(state.selected, None);
+        assert_eq!(state.cues[0].text, "hi hi");
+        assert_eq!(state.cues[1].text, "say hi");
+
+        // Blank query: complete no-op through the wrapper too.
+        state.caption_search.query = "  ".to_string();
+        assert_eq!(state.replace_all_matches(), 0);
+        assert_eq!(state.cues[0].text, "hi hi");
+        assert_eq!(state.cues[1].text, "say hi");
     }
 }

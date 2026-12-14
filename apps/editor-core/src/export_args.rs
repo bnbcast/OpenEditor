@@ -21,7 +21,8 @@
 //! `export_build_args(ctx: Value)` (owned-value convenience below).
 //! `ctx` is T21's `TauriFfmpegArgsContext` as sent by the frontend:
 //! `{ settings, project, outputPath, jobId, width, height, frameRate,
-//!    totalFrames, audioWavPath?, captionSidecarPath?, captionLanguage? }`.
+//!    totalFrames, audioWavPath?, captionSidecarPath?, captionLanguage?,
+//!    videoFilter? }`.
 //! `project`/`jobId`/`totalFrames` are
 //! accepted and unused (the pipe keys jobs by id, ffmpeg counts frames, and
 //! `TauriFFmpegBackend::start` rejects colour-managed/HDR before spawn;
@@ -55,6 +56,50 @@
 //! segment is a video-only MPEG-TS piece; embedding there would drop or
 //! duplicate the track) rather than ignored.
 //!
+//! VIDEO FILTER (T763): opt-in `ctx.videoFilter` (camelCase, like
+//! `audioWavPath`/`captionSidecarPath` here and the
+//! `editor_core_ctx_for_settings` keys `outputPath`/`totalFrames` in
+//! the native export queue; the alias `extraFilters` is deliberately
+//! NOT read, so there is exactly one spelling) -- a trimmed, non-empty
+//! ffmpeg filter-chain fragment such as the native effects chain
+//! `eq=brightness=0.25:contrast=1.2,gblur=sigma=4`. When valid it is
+//! appended to the pinned SDR scale as ONE `-vf` argument,
+//! `scale=out_color_matrix=bt709:out_range=tv,<videoFilter>`, in both
+//! whole-file and segment mode (segments must carry the same effects
+//! to join cleanly). Validation is charset-only, not filter
+//! semantics: ASCII letters/digits and `_ = . , : ( ) -` plus space.
+//! Control characters (newline, tab, NUL, ...) and any other character
+//! (e.g. `;`, `'`, `/`, `[`), or a leading `-`, make the value invalid.
+//! Invalid, blank, null or non-string values are IGNORED (never an
+//! error): the `-vf` argument stays byte-identical to the no-filter
+//! default, unlike `audioWavPath`/`captionSidecarPath` which reject
+//! non-string values. The value travels as a single argv entry (no
+//! shell), so this is a sanity filter, not shell quoting; a
+//! charset-valid but unknown ffmpeg filter still fails at spawn.
+//!
+//! PROTOCOL WHITELIST (T858; T850 residual for the queued path): every
+//! `-i` this builder emits is immediately preceded by
+//! `-protocol_whitelist file,pipe`. The native builder got that pair in
+//! T850, but queued exports spawn THIS builder's argv, so it needs the
+//! same hardening. The pair is repeated before EACH `-i` (input options
+//! are per-input in ffmpeg: the first input's whitelist alone would not
+//! necessarily cover the next input). The `-i` sites are: the rawvideo
+//! `pipe:0` input (always -- there is no mode without an `-i`, and no
+//! pure-pipe mode without one either: `pipe:0` itself carries the pair,
+//! which its `pipe` entry permits), the optional whole-file mixdown WAV
+//! (`ctx.audioWavPath`), and the optional whole-file caption sidecar
+//! (`ctx.captionSidecarPath`). Segment mode therefore carries exactly
+//! one pair (pipe only: the WAV is ignored and a sidecar is rejected
+//! there). Byte-compat: the argv changes for ALL consumers -- notably
+//! `desktop-tauri`, whose thin wrapper delegates here and whose spawn
+//! (`export_start_pipe` / `segment_spawn`) passes the argv verbatim
+//! (it only requires a `pipe:0` element, which is unchanged). That is
+//! strictly safer and compatible for desktop's inputs, which are only
+//! `pipe:0` plus local temp files (mixdown WAV, caption `.srt`): the
+//! `file`/`pipe` entries permit exactly those, and a caller-supplied
+//! URL or other non-file protocol is now refused by ffmpeg instead of
+//! fetched -- intended, and no in-tree caller emits such an input.
+//!
 //! SEGMENT MODE (T81): when `ctx.segment` is present --
 //! `{ sessionId?, index, startFrame, endFrame? }`, sent by
 //! `TauriSegmentBackend` (`services/tauri-segment-backend.ts`) -- the argv
@@ -72,6 +117,15 @@
 //! (`.mov`) stay unsupported here: the codec subset above rejects
 //! `prores` in both modes, exactly as the whole-file builder does.
 //!
+//! SEGMENT CTX VALIDATION (T899): `validate_segment_ctx` is the single
+//! strict extractor for `ctx.segment` (`index`/`startFrame` required,
+//! `endFrame` optional -- the only keys this builder reads; see its doc
+//! for the validation table). It rejects, naming the field, strings,
+//! booleans, fractional/negative numbers and values > u64::MAX for any
+//! of the three keys. Behaviour change: a malformed optional `endFrame`
+//! (e.g. `"540"`) and overflowing frames previously built garbage argv
+//! (dropped end / saturated `u64`); they now return `Err`.
+//!
 //! Electron -> Rust mapping (single-pass SDR software path):
 //!
 //! | Electron | here |
@@ -82,12 +136,12 @@
 //! | `mode` (default balanced) | `-preset` veryfast/fast/slow for fast/balanced/smallest |
 //! | `quality` (default 80) | `-crf` (`qualityToCrf`: x264 30..16, x265 30..18 over quality 50..100) plus `-threads 0` |
 //! | `keyframeInterval` | `-g` clamped 1..600 when present |
-//! | SDR `COLOR_PIPELINE_ARGS` | verbatim `-vf scale=out_color_matrix=bt709:out_range=tv` + bt709/tv tags |
+//! | SDR `COLOR_PIPELINE_ARGS` | verbatim `-vf scale=out_color_matrix=bt709:out_range=tv` + bt709/tv tags (+`,<ctx.videoFilter>` in the same single arg when valid; see VIDEO FILTER above) |
 //! | `pixelFormatForPlan` (h264/h265) | `-pix_fmt yuv420p`; hevc/h265 adds `-tag:v hvc1` |
 //! | `threadQueueSize(w, h)` | same 512 MiB-budget clamp, 4..64 |
-//! | `-y` + rawvideo rgba pipe input | verbatim `-y -f rawvideo -pix_fmt rgba -s WxH -r FPS -thread_queue_size N -i pipe:0` |
-//! | `audioWavPath` (temp WAV, always present on Electron) | `-i ctx.audioWavPath` only when present/non-empty (video-only export otherwise) |
-//! | `captionInputs` (SRT -> mov_text, Electron `captionMuxArgs`) | `-i ctx.captionSidecarPath` when present/non-empty (whole-file MP4 only), then `-map 0:v:0` (+ `-map <wav>:a:0` with audio) `-map <sidecar>:0 -c:s:0 mov_text -metadata:s:s:0 language=<ctx.captionLanguage if 3 lowercase letters, else und>` |
+//! | `-y` + rawvideo rgba pipe input | verbatim `-y -f rawvideo -pix_fmt rgba -s WxH -r FPS -thread_queue_size N -protocol_whitelist file,pipe -i pipe:0` |
+//! | `audioWavPath` (temp WAV, always present on Electron) | `-protocol_whitelist file,pipe -i ctx.audioWavPath` only when present/non-empty (video-only export otherwise) |
+//! | `captionInputs` (SRT -> mov_text, Electron `captionMuxArgs`) | `-protocol_whitelist file,pipe -i ctx.captionSidecarPath` when present/non-empty (whole-file MP4 only), then `-map 0:v:0` (+ `-map <wav>:a:0` with audio) `-map <sidecar>:0 -c:s:0 mov_text -metadata:s:s:0 language=<ctx.captionLanguage if 3 lowercase letters, else und>` |
 //! | `audioCodecFor` mp4 -> aac; `audioBitrateKbps` clamped 32..512 | `-c:a aac` (+ `-b:a Nk` when `audioSettings.bitrate` set), with an audio input only |
 //! | mp4 -> `-movflags +faststart`, no `-f` (`explicitMuxerArgs`) | verbatim (muxer inferred from the .mp4 output path) |
 //! | `-progress pipe:2` (`ExportJob` parses stderr) | `-progress pipe:2 -nostats` (`-nostats` is the Tauri addition: keeps stats chatter out of the progress stream) |
@@ -95,7 +149,9 @@
 //!
 //! Example (h264, 1920x1080@30, quality 80, balanced, keyframe 60, audio):
 //! `-y -f rawvideo -pix_fmt rgba -s 1920x1080 -r 30 -thread_queue_size 64
-//!  -i pipe:0 -i <wav> -vf scale=out_color_matrix=bt709:out_range=tv
+//!  -protocol_whitelist file,pipe -i pipe:0
+//!  -protocol_whitelist file,pipe -i <wav>
+//!  -vf scale=out_color_matrix=bt709:out_range=tv
 //!  -colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv
 //!  -c:v libx264 -threads 0 -crf 22 -preset fast -g 60 -pix_fmt yuv420p
 //!  -c:a aac -b:a 192k -movflags +faststart -progress pipe:2 -nostats <out.mp4>`
@@ -189,49 +245,114 @@ fn segment_ts_offset(start_frame: u64, fps: f64) -> String {
     format!("{seconds:.6}")
 }
 
-/// Parsed `ctx.segment` (T81): one video-only piece of a parallel export.
-struct SegmentCtx {
-    index: u64,
-    start_frame: u64,
-    end_frame: Option<u64>,
+/// Validated `ctx.segment` (T81; strict extraction T899): one video-only
+/// piece of a parallel export, as extracted by [`validate_segment_ctx`].
+///
+/// Field mapping -- adapted to the keys the builder actually reads, which
+/// are the only keys any producer sends (`TauriSegmentBackend` sends
+/// `{ sessionId, index, startFrame, endFrame }` and rewrites
+/// `ctx.totalFrames` to this segment's frame count; this builder reads
+/// neither `sessionId` nor `totalFrames`). In particular there is NO
+/// segment-count/"total" key in the ctx, so this spec carries no `total`
+/// field and there is no `index < total` check to make -- inventing a
+/// required count would reject every real segment ctx (and the test
+/// fixture, which is valid). `frame_count` is the count the builder can
+/// derive: `end_frame - start_frame` when `end_frame` is present.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SegmentSpec {
+    /// `ctx.segment.index` (required): the segment's index in its session.
+    pub index: u64,
+    /// `ctx.segment.startFrame` (required): first frame of this segment;
+    /// drives the segment `-output_ts_offset`.
+    pub start_frame: u64,
+    /// `ctx.segment.endFrame` (optional, as the builder has always
+    /// allowed): one past the last frame of this segment.
+    pub end_frame: Option<u64>,
+    /// `end_frame - start_frame` when `end_frame` is present, else `None`.
+    /// `Some` values are always > 0 (validated).
+    pub frame_count: Option<u64>,
 }
 
-/// Parse the optional `ctx.segment` object. Absent/null means a whole-file
-/// export; anything malformed is a named error, never a guessed segment.
-fn parse_segment_ctx(ctx: &Value) -> Result<Option<SegmentCtx>, String> {
-    let Some(segment) = field(ctx, "segment") else {
+/// One `ctx.segment.<key>` as a non-negative integer, or a field-naming
+/// error. Absent/null yields `None` (the caller decides requiredness).
+/// JSON unsigned integers pass exactly; integral floats (`360.0`) keep
+/// the pre-T899 `as_f64` acceptance; strings, booleans, fractional or
+/// negative numbers, and values that would saturate `u64` (> u64::MAX)
+/// are rejected -- previously a string `endFrame` read as `None` via
+/// `as_f64` and was silently dropped, and a huge frame saturated.
+fn segment_int_value(segment: &Value, key: &str) -> Result<Option<u64>, String> {
+    let Some(value) = field(segment, key) else {
         return Ok(None);
     };
+    let err = || format!("ctx.segment.{key} must be a non-negative integer, got {value}");
+    match value {
+        Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                return Ok(Some(u));
+            }
+            if let Some(f) = n.as_f64() {
+                // 18446744073709551616.0 == 2^64 (one past u64::MAX): the
+                // strict `<` keeps `f as u64` from saturating.
+                if f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f < 18446744073709551616.0 {
+                    return Ok(Some(f as u64));
+                }
+            }
+            Err(err())
+        }
+        _ => Err(err()),
+    }
+}
+
+/// Strictly validate and extract `ctx.segment` (T899), the segment-mode
+/// gate `build_args` runs before building any segment argv. Requires
+/// `ctx.segment` to be present (whole-file callers simply do not call
+/// this -- `build_args` branches on presence first, so absent/null
+/// `segment` still means a whole-file export there).
+///
+/// Validation, every error naming the offending field:
+///
+/// | ctx key | required | rule |
+/// | --- | --- | --- |
+/// | `segment` | yes | an object (absent/null/non-object rejected) |
+/// | `segment.index` | yes | non-negative integer (see `segment_int_value`) |
+/// | `segment.startFrame` | yes | non-negative integer |
+/// | `segment.endFrame` | no | non-negative integer when present (absent/null = `None`) |
+/// | derived `frame_count` | -- | `endFrame > startFrame`, i.e. `frame_count > 0`, when `endFrame` present |
+///
+/// Behaviour change vs the pre-T899 inline parser: malformed values that
+/// used to build garbage argv -- a string/fractional/negative `endFrame`
+/// silently dropped, an overflowing frame saturated to `u64::MAX` -- now
+/// return `Err`. Valid segment ctxs (including integral floats and a
+/// missing `endFrame`) behave exactly as before.
+pub fn validate_segment_ctx(ctx: &Value) -> Result<SegmentSpec, String> {
+    let segment = field(ctx, "segment").ok_or_else(|| {
+        "ctx.segment is required (object with index/startFrame)".to_string()
+    })?;
     if !segment.is_object() {
         return Err("ctx.segment must be an object when present".to_string());
     }
-    let non_negative_int = |key: &str| -> Result<Option<u64>, String> {
-        match field(segment, key).and_then(Value::as_f64) {
-            None => Ok(None),
-            Some(n) if n.is_finite() && n >= 0.0 && n.fract() == 0.0 => Ok(Some(n as u64)),
-            Some(_) => Err(format!(
-                "ctx.segment.{key} must be a non-negative integer"
-            )),
-        }
-    };
-    let index = non_negative_int("index")?
+    let index = segment_int_value(segment, "index")?
         .ok_or_else(|| "ctx.segment.index is required (non-negative integer)".to_string())?;
-    let start_frame = non_negative_int("startFrame")?.ok_or_else(|| {
-        "ctx.segment.startFrame is required (non-negative integer)".to_string()
-    })?;
-    let end_frame = non_negative_int("endFrame")?;
-    if let Some(end) = end_frame {
-        if end <= start_frame {
-            return Err(format!(
-                "ctx.segment.endFrame ({end}) must be greater than startFrame ({start_frame})"
-            ));
+    let start_frame = segment_int_value(segment, "startFrame")?
+        .ok_or_else(|| "ctx.segment.startFrame is required (non-negative integer)".to_string())?;
+    let end_frame = segment_int_value(segment, "endFrame")?;
+    let frame_count = match end_frame {
+        Some(end) => {
+            if end <= start_frame {
+                return Err(format!(
+                    "ctx.segment.endFrame ({end}) must be greater than startFrame ({start_frame})"
+                ));
+            }
+            Some(end - start_frame)
         }
-    }
-    Ok(Some(SegmentCtx {
+        None => None,
+    };
+    Ok(SegmentSpec {
         index,
         start_frame,
         end_frame,
-    }))
+        frame_count,
+    })
 }
 
 /// `export-job.ts::threadQueueSize`: raw RGBA packets buffered for the pipe
@@ -240,6 +361,29 @@ fn thread_queue_size(width: u64, height: u64) -> u64 {
     let frame_bytes = ((width as u128) * (height as u128) * 4).max(1);
     let by_budget = (512u128 * 1024 * 1024) / frame_bytes;
     by_budget.clamp(4, 64) as u64
+}
+
+/// Validated opt-in `ctx.videoFilter` fragment (T763; see the module
+/// header): the trimmed string when present, non-empty, not starting
+/// with `-`, and using only `[A-Za-z0-9_=.,:()\- ]` -- which also
+/// excludes every control character (newline, tab, NUL, ...). Absent,
+/// null, blank, non-string or invalid values yield `None`, i.e. the
+/// caller keeps the default `-vf` argv byte-identically (ignore,
+/// never an error).
+fn validated_video_filter(ctx: &Value) -> Option<String> {
+    let trimmed = ctx.get("videoFilter")?.as_str()?.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return None;
+    }
+    let charset_ok = trimmed.chars().all(|c| {
+        c.is_ascii_alphanumeric()
+            || matches!(c, '_' | '=' | '.' | ',' | ':' | '(' | ')' | '-' | ' ')
+    });
+    if charset_ok {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -251,7 +395,11 @@ fn thread_queue_size(width: u64, height: u64) -> u64 {
 /// header for the mapping table and the unsupported cases). Tauri-free
 /// owned-value convenience over [`build_args`]; the desktop
 /// tauri-command wrapper has this same signature and delegates here
-/// via `build_args`.
+/// via `build_args`. As there: `-protocol_whitelist file,pipe` precedes
+/// every `-i` (T858; see the module header's PROTOCOL WHITELIST section),
+/// so the returned argv differs from the pre-T858 argv for every consumer
+/// by those pairs only -- desktop-tauri spawns it verbatim and its inputs
+/// are `pipe:0` plus local files only, so it stays compatible.
 pub fn export_build_args(ctx: Value) -> Result<Vec<String>, String> {
     build_args(&ctx)
 }
@@ -259,6 +407,17 @@ pub fn export_build_args(ctx: Value) -> Result<Vec<String>, String> {
 /// Pure core of `export_build_args`: a pure function of the ctx `Value`
 /// (no Tauri, no state, no I/O), so tests and non-Tauri shells call it
 /// directly.
+///
+/// PROTOCOL WHITELIST (T858): `-protocol_whitelist file,pipe` immediately
+/// precedes EVERY `-i` emitted below (the unconditional `pipe:0` input,
+/// the optional whole-file WAV input, and the optional whole-file caption
+/// sidecar input; segment mode has only the pipe input). Input options
+/// are per-input, so the pair repeats rather than appearing once.
+/// Byte-compat: this changes the argv for all consumers (including
+/// desktop-tauri, which delegates here and spawns the result verbatim);
+/// `file,pipe` covers exactly the local-file/`pipe:0` inputs those
+/// consumers use, so it is strictly safer with no behaviour change for
+/// them. See the module header for the full note.
 pub fn build_args(ctx: &Value) -> Result<Vec<String>, String> {
     let settings = field(ctx, "settings")
         .ok_or_else(|| "ctx.settings is required (TauriFfmpegArgsContext)".to_string())?;
@@ -280,10 +439,17 @@ pub fn build_args(ctx: &Value) -> Result<Vec<String>, String> {
         }
     };
 
-    // --- Segment ctx (T81), parsed before the container/audio checks it
-    // relaxes: a segment's muxer is MPEG-TS regardless of the final
-    // container, and it carries no audio to validate.
-    let segment = parse_segment_ctx(ctx)?;
+    // --- Segment ctx (T81), validated before the container/audio checks
+    // it relaxes: a segment's muxer is MPEG-TS regardless of the final
+    // container, and it carries no audio to validate. Absent/null means
+    // a whole-file export; a present segment must pass
+    // `validate_segment_ctx` (T899) or the build errors instead of
+    // emitting garbage argv.
+    let segment = if field(ctx, "segment").is_some() {
+        Some(validate_segment_ctx(ctx)?)
+    } else {
+        None
+    };
 
     // --- Container: mp4 only for a whole file (settings default mp4). A
     // segment joins into an mp4 or mov final container, so both pass here
@@ -467,6 +633,10 @@ pub fn build_args(ctx: &Value) -> Result<Vec<String>, String> {
         Some(_) => return Err("ctx.captionLanguage must be a string when present".to_string()),
     };
 
+    // Optional opt-in video filter chain (T763): invalid values are
+    // ignored with the default `-vf` (see `validated_video_filter`).
+    let video_filter = validated_video_filter(ctx);
+
     // --- Quality-mode tuning (Electron defaults: quality 80, mode balanced).
     let quality = f64_field(settings, "quality").unwrap_or(80.0);
     let crf = quality_to_crf(is_x265, quality);
@@ -507,6 +677,10 @@ pub fn build_args(ctx: &Value) -> Result<Vec<String>, String> {
     args.push(format_frame_rate(frame_rate));
     args.push("-thread_queue_size".to_string());
     args.push(thread_queue_size(width, height).to_string());
+    // T858/T850 residual: local pipe input only (`pipe` keeps `pipe:0`
+    // working), immediately before this `-i`.
+    args.push("-protocol_whitelist".to_string());
+    args.push("file,pipe".to_string());
     args.push("-i".to_string());
     args.push("pipe:0".to_string());
     // Finished mixdown WAV as the second input (when there is one). A
@@ -515,6 +689,10 @@ pub fn build_args(ctx: &Value) -> Result<Vec<String>, String> {
     // `buildSegmentArgs` likewise has a single pipe input).
     if segment.is_none() {
         if let Some(wav) = &audio_wav_path {
+            // T858: repeated before this second `-i` -- input options
+            // are per-input, so the pipe input's pair does not cover it.
+            args.push("-protocol_whitelist".to_string());
+            args.push("file,pipe".to_string());
             args.push("-i".to_string());
             args.push(wav.clone());
         }
@@ -536,6 +714,10 @@ pub fn build_args(ctx: &Value) -> Result<Vec<String>, String> {
         }
     });
     if let Some(sidecar) = &caption_sidecar_path {
+        // T858: repeated before this `-i` too (per-input, as above) --
+        // the sidecar is a local temp file, covered by `file`.
+        args.push("-protocol_whitelist".to_string());
+        args.push("file,pipe".to_string());
         args.push("-i".to_string());
         args.push(sidecar.clone());
     }
@@ -559,8 +741,12 @@ pub fn build_args(ctx: &Value) -> Result<Vec<String>, String> {
     }
     // SDR colour pipeline, verbatim: the canvas is sRGB, players read
     // untagged HD as BT.709, and ffmpeg's RGB->YUV default is BT.601.
+    // A valid `ctx.videoFilter` appends to the same single `-vf` arg.
     args.push("-vf".to_string());
-    args.push("scale=out_color_matrix=bt709:out_range=tv".to_string());
+    args.push(match &video_filter {
+        Some(filter) => format!("scale=out_color_matrix=bt709:out_range=tv,{filter}"),
+        None => "scale=out_color_matrix=bt709:out_range=tv".to_string(),
+    });
     args.push("-colorspace".to_string());
     args.push("bt709".to_string());
     args.push("-color_primaries".to_string());
@@ -685,6 +871,9 @@ mod tests {
         assert!(pair(&args, "-thread_queue_size", "64"));
         assert!(pair(&args, "-i", "pipe:0"));
         assert!(pair(&args, "-i", "/tmp/audio.wav"));
+        // T858 (golden update): `-protocol_whitelist file,pipe` pair inserted
+        // before each `-i` above (per-input; see dedicated scan test below).
+        assert!(pair(&args, "-protocol_whitelist", "file,pipe"));
         // SDR colour pipeline (Electron COLOR_PIPELINE_ARGS, verbatim).
         assert!(pair(&args, "-vf", "scale=out_color_matrix=bt709:out_range=tv"));
         assert!(pair(&args, "-colorspace", "bt709"));
@@ -723,6 +912,8 @@ mod tests {
         ctx["audioWavPath"] = Value::Null;
         let args = build_args(&ctx).expect("video-only ctx builds");
         assert!(pair(&args, "-i", "pipe:0"));
+        // T858 (golden update): sole pipe input still gets the whitelist pair.
+        assert!(pair(&args, "-protocol_whitelist", "file,pipe"));
         assert!(!args.iter().any(|a| a == "-c:a"));
         assert!(!args.iter().any(|a| a == "aac"));
     }
@@ -783,6 +974,8 @@ mod tests {
         // audioWavPath is present in base_ctx and must be ignored.
         let args = build_args(&segment_ctx()).expect("segment ctx builds");
         assert!(pair(&args, "-i", "pipe:0"));
+        // T858 (golden update): segment pipe-only argv gets one whitelist pair.
+        assert!(pair(&args, "-protocol_whitelist", "file,pipe"));
         assert!(!args.iter().any(|a| a == "/tmp/audio.wav"));
         assert!(!args.iter().any(|a| a == "-c:a"));
         assert!(!args.iter().any(|a| a == "-movflags"));
@@ -842,6 +1035,206 @@ mod tests {
     }
 
     #[test]
+    fn validate_segment_ctx_extracts_valid_spec() {
+        // Fixture segment: index 2, frames 360..540 -> 180 frames.
+        assert_eq!(
+            validate_segment_ctx(&segment_ctx()).expect("valid segment ctx"),
+            SegmentSpec {
+                index: 2,
+                start_frame: 360,
+                end_frame: Some(540),
+                frame_count: Some(180),
+            }
+        );
+        // Minimal segment: `endFrame` is optional for the builder, so a
+        // segment without it extracts with no derived frame_count.
+        let minimal = json!({ "segment": { "sessionId": "s", "index": 0, "startFrame": 0 } });
+        assert_eq!(
+            validate_segment_ctx(&minimal).expect("minimal segment ctx"),
+            SegmentSpec {
+                index: 0,
+                start_frame: 0,
+                end_frame: None,
+                frame_count: None,
+            }
+        );
+        // `endFrame: null` counts as absent (the builder's `field()` rule).
+        let null_end = json!({ "segment": { "index": 1, "startFrame": 60, "endFrame": null } });
+        assert_eq!(
+            validate_segment_ctx(&null_end).expect("null endFrame ctx").end_frame,
+            None
+        );
+        // Integral floats keep the pre-T899 builder acceptance (360.0 == 360).
+        let floaty = json!({ "segment": { "index": 2.0, "startFrame": 360.0, "endFrame": 540.0 } });
+        let spec = validate_segment_ctx(&floaty).expect("integral-float segment ctx");
+        assert_eq!(spec.frame_count, Some(180));
+    }
+
+    #[test]
+    fn validate_segment_ctx_rejects_malformed_fields() {
+        // Absent segment (a whole-file ctx) is an error for the validator
+        // itself; `build_args` branches on presence before calling it.
+        let err = validate_segment_ctx(&base_ctx()).expect_err("absent segment rejected");
+        assert!(err.contains("ctx.segment is required"), "{err}");
+
+        // Non-object segment.
+        for bad in [json!("seg"), json!([2, 360]), json!(42)] {
+            let mut ctx = segment_ctx();
+            ctx["segment"] = bad;
+            let err = validate_segment_ctx(&ctx).expect_err("non-object segment rejected");
+            assert!(err.contains("ctx.segment must be an object"), "{err}");
+        }
+
+        // Missing required fields name the field.
+        for key in ["index", "startFrame"] {
+            let mut ctx = segment_ctx();
+            ctx["segment"]
+                .as_object_mut()
+                .expect("segment object")
+                .remove(key);
+            let err = validate_segment_ctx(&ctx).expect_err("missing required field");
+            assert!(
+                err.contains(&format!("ctx.segment.{key} is required")),
+                "{err}"
+            );
+        }
+
+        // Wrong-typed, fractional, negative and overflowing numbers are
+        // rejected naming the field. (`endFrame` as a string is the T899
+        // regression pin: it previously read as `None` via `as_f64` and
+        // silently built a segment argv with the end dropped; `1e30`
+        // previously saturated to `u64::MAX` via `as u64`.)
+        for (key, value) in [
+            ("index", json!("2")),
+            ("index", json!(2.5)),
+            ("index", json!(-1)),
+            ("index", json!(true)),
+            ("index", json!(1e30)),
+            ("startFrame", json!("360")),
+            ("startFrame", json!(360.5)),
+            ("startFrame", json!(-360)),
+            ("endFrame", json!("540")),
+            ("endFrame", json!(540.5)),
+            ("endFrame", json!(-1)),
+            ("endFrame", json!(false)),
+            ("endFrame", json!(1e30)),
+        ] {
+            let mut ctx = segment_ctx();
+            ctx["segment"][key] = value.clone();
+            let err = validate_segment_ctx(&ctx).expect_err("malformed segment field");
+            assert!(
+                err.contains(&format!("ctx.segment.{key} must be a non-negative integer")),
+                "{key}={value}: {err}"
+            );
+        }
+
+        // frame_count must be > 0: `endFrame <= startFrame` is rejected.
+        for end in [360, 300] {
+            let mut ctx = segment_ctx();
+            ctx["segment"]["endFrame"] = json!(end);
+            let err = validate_segment_ctx(&ctx).expect_err("end <= start rejected");
+            assert!(err.contains("ctx.segment.endFrame"), "{err}");
+            assert!(err.contains("must be greater than startFrame"), "{err}");
+        }
+    }
+
+    #[test]
+    fn builder_rejects_invalid_segment_ctx_instead_of_building_garbage() {
+        // String `endFrame`: pre-T899 this silently built (end dropped).
+        let mut ctx = segment_ctx();
+        ctx["segment"]["endFrame"] = json!("540");
+        let err = build_args(&ctx).expect_err("string endFrame must be rejected");
+        assert!(err.contains("ctx.segment.endFrame"), "{err}");
+
+        // Fractional `index`.
+        let mut ctx = segment_ctx();
+        ctx["segment"]["index"] = json!(2.5);
+        let err = build_args(&ctx).expect_err("fractional index must be rejected");
+        assert!(err.contains("ctx.segment.index"), "{err}");
+
+        // Negative `startFrame`.
+        let mut ctx = segment_ctx();
+        ctx["segment"]["startFrame"] = json!(-360);
+        let err = build_args(&ctx).expect_err("negative startFrame must be rejected");
+        assert!(err.contains("ctx.segment.startFrame"), "{err}");
+
+        // Empty segment range (frame_count would be 0).
+        let mut ctx = segment_ctx();
+        ctx["segment"]["endFrame"] = json!(360);
+        let err = build_args(&ctx).expect_err("empty segment range must be rejected");
+        assert!(err.contains("ctx.segment.endFrame"), "{err}");
+    }
+
+    #[test]
+    fn valid_segment_argv_is_unchanged_golden() {
+        // Full-argv golden for the valid fixture (T899 must not change
+        // the segment argv; the pair-wise asserts in
+        // `segment_ctx_builds_mpegts_video_only_argv` pin the same
+        // elements). 1920x1080@30, quality 80 balanced -> crf 22/fast,
+        // keyframe 60; audioWavPath present but ignored in segment mode;
+        // ts offset 2 + 360/30 = 14s.
+        let args = build_args(&segment_ctx()).expect("segment ctx builds");
+        let expected: Vec<String> = [
+            "-y",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "-s",
+            "1920x1080",
+            "-r",
+            "30",
+            "-thread_queue_size",
+            "64",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-i",
+            "pipe:0",
+            "-vf",
+            "scale=out_color_matrix=bt709:out_range=tv",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-color_range",
+            "tv",
+            "-c:v",
+            "libx264",
+            "-threads",
+            "0",
+            "-crf",
+            "22",
+            "-preset",
+            "fast",
+            "-g",
+            "60",
+            "-pix_fmt",
+            "yuv420p",
+            "-flags",
+            "+cgop",
+            "-an",
+            "-f",
+            "mpegts",
+            "-muxdelay",
+            "0",
+            "-muxpreload",
+            "0",
+            "-output_ts_offset",
+            "14.000000",
+            "-progress",
+            "pipe:2",
+            "-nostats",
+            "/sess/segment-0002.ts",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(args, expected);
+    }
+
+    #[test]
     fn segment_ts_offset_matches_electron_grid() {
         // TS_BASE_SECONDS + frameTime: 2s at segment 0, exact NTSC rational.
         assert_eq!(segment_ts_offset(0, 30.0), "2.000000");
@@ -860,6 +1253,9 @@ mod tests {
         let args = build_args(&ctx).expect("caption sidecar ctx builds");
         // Inputs: pipe:0 (0), mixdown WAV (1), sidecar (2); maps pin all three.
         assert!(pair(&args, "-i", "/tmp/captions.srt"));
+        // T858 (golden update): whitelist pair before each of the three `-i`s
+        // (count pinned by the dedicated scan test below).
+        assert!(pair(&args, "-protocol_whitelist", "file,pipe"));
         let joined = args.join(" ");
         assert!(
             joined.contains(
@@ -932,6 +1328,170 @@ mod tests {
         let args = build_args(&base_ctx()).expect("default ctx builds");
         assert!(!args.iter().any(|a| a == "-map"), "{}", args.join(" "));
         assert!(!args.iter().any(|a| a == "mov_text"), "{}", args.join(" "));
+    }
+
+    #[test]
+    fn video_filter_appends_after_pinned_scale_as_single_arg() {
+        let baseline = build_args(&base_ctx()).expect("default ctx builds");
+
+        let mut ctx = base_ctx();
+        ctx["videoFilter"] =
+            json!("eq=brightness=0.25:contrast=1.2:saturation=0.7,gblur=sigma=4");
+        let args = build_args(&ctx).expect("videoFilter ctx builds");
+        assert!(pair(
+            &args,
+            "-vf",
+            "scale=out_color_matrix=bt709:out_range=tv,\
+             eq=brightness=0.25:contrast=1.2:saturation=0.7,gblur=sigma=4"
+        ));
+        assert!(!pair(
+            &args,
+            "-vf",
+            "scale=out_color_matrix=bt709:out_range=tv"
+        ));
+        assert_eq!(args.iter().filter(|a| *a == "-vf").count(), 1);
+        // Only the `-vf` value differs from the no-filter argv.
+        assert_eq!(args.len(), baseline.len());
+        let vf_at = args.iter().position(|a| a == "-vf").expect("-vf present");
+        let mut unfiltered = args.clone();
+        unfiltered[vf_at + 1] = "scale=out_color_matrix=bt709:out_range=tv".to_string();
+        assert_eq!(unfiltered, baseline);
+
+        // Surrounding whitespace is trimmed before appending.
+        let mut ctx = base_ctx();
+        ctx["videoFilter"] = json!("  eq=brightness=0.1  ");
+        let args = build_args(&ctx).expect("padded videoFilter builds");
+        assert!(pair(
+            &args,
+            "-vf",
+            "scale=out_color_matrix=bt709:out_range=tv,eq=brightness=0.1"
+        ));
+
+        // Segment mode carries the same filter so pieces join consistently.
+        let mut ctx = segment_ctx();
+        ctx["videoFilter"] = json!("eq=brightness=0.1");
+        let args = build_args(&ctx).expect("segment videoFilter builds");
+        assert!(pair(
+            &args,
+            "-vf",
+            "scale=out_color_matrix=bt709:out_range=tv,eq=brightness=0.1"
+        ));
+    }
+
+    #[test]
+    fn video_filter_absent_blank_null_and_non_string_are_ignored() {
+        let baseline = build_args(&base_ctx()).expect("default ctx builds");
+        // Absent is the baseline itself (pinned by the golden tests above);
+        // every value below must keep the argv byte-identical to it.
+        for value in [
+            json!(""),
+            json!("   "),
+            json!("\t\n "),
+            Value::Null,
+            json!(42),
+            json!(true),
+            json!(["eq=brightness=0.1"]),
+            json!({ "chain": "eq=brightness=0.1" }),
+        ] {
+            let mut ctx = base_ctx();
+            ctx["videoFilter"] = value.clone();
+            assert_eq!(
+                build_args(&ctx).expect("ignored videoFilter builds"),
+                baseline,
+                "videoFilter {value} must keep the default argv"
+            );
+        }
+        // `extraFilters` is deliberately not an alias: it changes nothing.
+        let mut ctx = base_ctx();
+        ctx["extraFilters"] = json!("eq=brightness=0.1");
+        assert_eq!(
+            build_args(&ctx).expect("extraFilters ctx builds"),
+            baseline
+        );
+    }
+
+    #[test]
+    fn video_filter_control_or_unsafe_chars_and_leading_dash_are_ignored() {
+        let baseline = build_args(&base_ctx()).expect("default ctx builds");
+        for value in [
+            "eq=brightness=0.1\n,gblur=sigma=4",
+            "eq=brightness=0.1\u{0}",
+            "eq=brightness=0.1\rgblur=sigma=4",
+            "eq=brightness=0.1\tcontrast=1.2",
+            "-eq=brightness=0.1",
+            "eq=brightness=0.1;eq=contrast=1.2",
+            "eq=brightness='0.1'",
+            "crop=iw/2:ih/2",
+            "[v]eq=brightness=0.1",
+        ] {
+            let mut ctx = base_ctx();
+            ctx["videoFilter"] = json!(value);
+            assert_eq!(
+                build_args(&ctx).expect("invalid videoFilter builds"),
+                baseline,
+                "videoFilter {value:?} must keep the default argv"
+            );
+        }
+    }
+
+    #[test]
+    fn protocol_whitelist_precedes_every_input() {
+        // T858 (T850 residual, queued/editor-core path): for each `-i`
+        // index, the previous two elements are exactly
+        // `-protocol_whitelist`, `file,pipe`. Input options are per-input
+        // in ffmpeg, so the pair must repeat before every `-i`, not appear
+        // once. Modes covered: whole-file pipe+wav, whole-file pipe-only
+        // (video-only), whole-file pipe+wav+sidecar, whole-file
+        // pipe+sidecar (the file inputs here are the WAV/sidecar -- this
+        // builder has no file *video* input; video is always `pipe:0`),
+        // and segment pipe-only. No mode has zero `-i`: `pipe:0` is
+        // unconditional, so every successful argv carries >= 1 pair.
+        fn scan(args: &[String], expected_inputs: usize) {
+            let mut inputs = 0usize;
+            for (idx, arg) in args.iter().enumerate() {
+                if arg == "-i" {
+                    inputs += 1;
+                    assert!(
+                        idx >= 2
+                            && args[idx - 2].as_str() == "-protocol_whitelist"
+                            && args[idx - 1].as_str() == "file,pipe",
+                        "input #{inputs} at {idx} lacks preceding whitelist pair: {}",
+                        args.join(" ")
+                    );
+                }
+            }
+            assert_eq!(inputs, expected_inputs, "{}", args.join(" "));
+            assert_eq!(
+                args.iter()
+                    .filter(|a| *a == "-protocol_whitelist")
+                    .count(),
+                expected_inputs,
+                "{}",
+                args.join(" ")
+            );
+        }
+
+        // Whole-file pipe + WAV (base_ctx): 2 inputs.
+        scan(&build_args(&base_ctx()).expect("pipe+wav builds"), 2);
+
+        // Whole-file pipe only (no WAV): 1 input.
+        let mut ctx = base_ctx();
+        ctx["audioWavPath"] = Value::Null;
+        scan(&build_args(&ctx).expect("pipe-only builds"), 1);
+
+        // Whole-file pipe + WAV + caption sidecar (file input): 3 inputs.
+        let mut ctx = base_ctx();
+        ctx["captionSidecarPath"] = json!("/tmp/captions.srt");
+        scan(&build_args(&ctx).expect("pipe+wav+sidecar builds"), 3);
+
+        // Whole-file pipe + sidecar, no WAV: 2 inputs.
+        let mut ctx = base_ctx();
+        ctx["audioWavPath"] = Value::Null;
+        ctx["captionSidecarPath"] = json!("/tmp/captions.srt");
+        scan(&build_args(&ctx).expect("pipe+sidecar builds"), 2);
+
+        // Segment mode: pipe only (WAV ignored there): 1 input.
+        scan(&build_args(&segment_ctx()).expect("segment builds"), 1);
     }
 
     #[test]

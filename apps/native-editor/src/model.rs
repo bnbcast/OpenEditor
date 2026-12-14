@@ -78,6 +78,148 @@ pub struct ProjectFile {
     pub extra: BTreeMap<String, Value>,
 }
 
+/// Pack a dotted version (`"1.2.0"`) as `major * 1_000_000 + minor * 1_000
+/// + patch`, padding missing components with `0` (mirroring
+/// `compareVersions` in `packages/core/src/storage/project-serializer.ts`,
+/// which pads to three components). Returns `None` for anything that is
+/// not one to three dot-separated decimal components below `1000` each
+/// (the packing base, so distinct versions cannot collide).
+fn pack_dotted_version(text: &str) -> Option<u64> {
+    let mut packed: u64 = 0;
+    let mut components = 0usize;
+    for part in text.split('.') {
+        if components >= 3
+            || part.is_empty()
+            || !part.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return None;
+        }
+        let value: u64 = part.parse().ok()?;
+        if value >= 1_000 {
+            return None;
+        }
+        packed = packed * 1_000 + value;
+        components += 1;
+    }
+    while components < 3 {
+        packed *= 1_000;
+        components += 1;
+    }
+    Some(packed)
+}
+
+fn schema_version_value_as_u64(value: &Value) -> Option<u64> {
+    match value {
+        Value::Number(number) => number.as_u64(),
+        Value::String(text) => {
+            if text.contains('.') {
+                pack_dotted_version(text)
+            } else {
+                text.parse::<u64>().ok()
+            }
+        }
+        _ => None,
+    }
+}
+
+fn current_schema_version_packed() -> u64 {
+    pack_dotted_version(SCHEMA_VERSION).expect("SCHEMA_VERSION is a dotted numeric version")
+}
+
+/// The version as written in the document (`"1.2.0"`, `9`, ...), for use
+/// in error messages. `None` when no usable version key is present.
+fn schema_version_display(value: &Value) -> Option<String> {
+    let object = value.as_object()?;
+    for key in ["version", "schemaVersion"] {
+        match object.get(key) {
+            Some(Value::String(text)) => return Some(text.clone()),
+            Some(Value::Number(number)) => return Some(number.to_string()),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Extract the schema version from a project-file JSON document, as a
+/// packed `u64` (dotted components packed base-1000; see the helper
+/// above).
+///
+/// The real on-disk shape (in this module and in
+/// `packages/core/src/storage/project-serializer.ts`) is the
+/// [`ProjectFile`] envelope: the serde name of `ProjectFile.version` is
+/// `"version"` and its value is the dotted string [`SCHEMA_VERSION`]
+/// (`"1.2.0"`), so an envelope yields `Some(1_002_000)`. A
+/// `"schemaVersion"` key is accepted as a fallback (current writers
+/// never emit one); a numeric JSON value or a plain integer string
+/// under either key is returned verbatim. A bare [`Project`] document
+/// normally yields `None`: `Project` has no version field, and the
+/// loader (`project_io::load_project_model`) wraps bare projects in a
+/// fresh envelope at [`SCHEMA_VERSION`] instead. Missing keys,
+/// wrong-typed values (bool/object/array/null/negative), and
+/// non-numeric strings also yield `None`.
+pub fn project_schema_version(value: &Value) -> Option<u64> {
+    let object = value.as_object()?;
+    for key in ["version", "schemaVersion"] {
+        if let Some(version) = object.get(key).and_then(schema_version_value_as_u64) {
+            return Some(version);
+        }
+    }
+    None
+}
+
+/// Bring a project-file JSON document to [`SCHEMA_VERSION`], operating
+/// purely on the [`Value`] (no typed round-trip, so unknown keys and
+/// key order survive untouched).
+///
+/// A document already at the current version is returned unchanged. Any
+/// other version — older, newer, or missing/invalid — is currently an
+/// error (`unsupported schema version X (current Y)`): there is nothing
+/// honest to migrate *from*, because no prior schema version is
+/// evidenced. Git history supports exactly one value so far:
+/// `SCHEMA_VERSION` was introduced as `"1.2.0"` in `37b5473` (the unit's
+/// only other commit, `ac5741e`, fixed a test raw string), and the TS
+/// serializer has carried `"1.2.0"` unchanged since its initial import
+/// (`6004634`/`d6bbac4`); its `migrateProject` is a version-agnostic
+/// field normalisation, not a step keyed to a named prior schema. The
+/// TS reader thresholds (`1.3.0`/`1.4.0`) live in
+/// `minimumReaderVersion`, not in the envelope `version`, so they are
+/// not treated as current here either.
+///
+/// Forward framework: when [`SCHEMA_VERSION`] next bumps, add one pure
+/// `fn migrate_v<old>_to_v<new>(value: Value) -> Result<Value, String>`
+/// per evidenced historical difference (renamed fields, ...) and chain
+/// them in ascending order in the older-than-current branch below,
+/// bumping the document's version key at each step, instead of widening
+/// the error case. Until a prior shape is evidenced, do not invent
+/// transforms.
+pub fn migrate_project_value(value: Value) -> Result<Value, String> {
+    let version = match project_schema_version(&value) {
+        Some(version) => version,
+        None => {
+            return Err(format!(
+                "unsupported schema version: missing or invalid version (current {SCHEMA_VERSION})"
+            ));
+        }
+    };
+    if version == current_schema_version_packed() {
+        return Ok(value);
+    }
+    let shown = schema_version_display(&value).unwrap_or_else(|| version.to_string());
+    Err(format!(
+        "unsupported schema version {shown} (current {SCHEMA_VERSION})"
+    ))
+}
+
+/// Alias of [`migrate_project_value`], named for the loader call site:
+/// `ensure_current_schema(value)?` before deserializing a
+/// [`ProjectFile`] from `value`. Not yet wired into `project_io` (see
+/// the snippet in the task report); envelope documents at the current
+/// version pass through unchanged, everything else is an error rather
+/// than a silently reshaped or truncated load.
+pub fn ensure_current_schema(value: Value) -> Result<Value, String> {
+    migrate_project_value(value)
+}
+
 /// `Project` from `types/project.ts`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -131,6 +273,13 @@ pub struct Project {
     /// preserved here until ported.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
+}
+
+impl Project {
+    /// Number of items in the media library (`media_library.items`).
+    pub fn total_media_count(&self) -> usize {
+        self.media_library.items.len()
+    }
 }
 
 /// `Sequence` from `types/project.ts`: a named timeline + its own settings.
@@ -238,6 +387,15 @@ pub struct Timeline {
     pub extra: BTreeMap<String, Value>,
 }
 
+impl Timeline {
+    /// Latest clip end across all tracks, or `0.0` when there are no
+    /// clips. Derived from clips only; the stored `duration` field is
+    /// not consulted.
+    pub fn max_clip_end(&self) -> f64 {
+        self.tracks.iter().map(Track::duration_of_track).fold(0.0, f64::max)
+    }
+}
+
 /// `TimelineBeatMarker` from `types/timeline.ts`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -305,6 +463,20 @@ pub struct Track {
     pub surround_pan: Option<Value>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
+}
+
+impl Track {
+    /// Number of clips on this track.
+    pub fn clip_count(&self) -> usize {
+        self.clips.len()
+    }
+
+    /// Latest clip end on this track, or `0.0` when it has no clips.
+    /// Negative clip ends (raw negative start times) do not pull the
+    /// result below `0.0`.
+    pub fn duration_of_track(&self) -> f64 {
+        self.clips.iter().map(Clip::end_time).fold(0.0, f64::max)
+    }
 }
 
 /// `TrackType`: the `Track.type` union from `types/timeline.ts`.
@@ -467,6 +639,41 @@ pub struct Clip {
     /// Unknown clip keys (newer writers) are preserved here.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
+}
+
+impl Clip {
+    /// Timeline end time in seconds (`start_time + duration`).
+    ///
+    /// The model layer stays raw: when the sum is finite it is
+    /// returned verbatim, even if a negative `duration` makes it
+    /// earlier than `start_time` (see `effective_duration` for the
+    /// sanitized duration). When the sum is not finite (a NaN or
+    /// infinite operand, or overflow), falls back to `start_time`
+    /// if that is finite, else `0.0`.
+    pub fn end_time(&self) -> f64 {
+        let end = self.start_time + self.duration;
+        if end.is_finite() {
+            end
+        } else if self.start_time.is_finite() {
+            self.start_time
+        } else {
+            0.0
+        }
+    }
+
+    /// Sanitized duration: `duration` when finite and `> 0.0`, else `0.0`.
+    pub fn effective_duration(&self) -> f64 {
+        if self.duration.is_finite() && self.duration > 0.0 {
+            self.duration
+        } else {
+            0.0
+        }
+    }
+
+    // No `is_audio` helper: `Clip` carries no kind/media-type field;
+    // the kind is resolved via `media_id` -> `MediaItem.media_type`
+    // in the project media library, so it is not derivable from a
+    // `Clip` alone (`audio_type` is a dialogue/music/... role).
 }
 
 /// Inline `Clip.automation` object from `types/timeline.ts`.
@@ -1602,5 +1809,297 @@ mod tests {
             serde_json::from_str(&serialized).expect("re-parse inline fixture");
         assert_eq!(reparsed, file);
         assert_eq!(reparsed.project.extra.get("futureProjectField").unwrap(), &serde_json::json!({"enabled": true}));
+    }
+
+    #[test]
+    fn schema_version_extraction_envelope_and_fallbacks() {
+        // Real envelope shape: ProjectFile.version is the dotted string
+        // "1.2.0", packed as 1 * 1_000_000 + 2 * 1_000 + 0.
+        let envelope = serde_json::json!({"version": "1.2.0", "project": {}});
+        assert_eq!(project_schema_version(&envelope), Some(1_002_000));
+        assert_eq!(
+            project_schema_version(&envelope),
+            Some(current_schema_version_packed())
+        );
+        // Missing dotted components pad with zero ("1.2" == "1.2.0"), and
+        // packing preserves dotted ordering ("1.10.0" > "1.2.0").
+        assert_eq!(
+            project_schema_version(&serde_json::json!({"version": "1.2"})),
+            Some(1_002_000)
+        );
+        assert!(project_schema_version(&serde_json::json!({"version": "1.10.0"})).unwrap()
+            > current_schema_version_packed());
+
+        // "schemaVersion" fallback: numeric and plain-integer-string
+        // forms are returned verbatim (current writers never emit them).
+        assert_eq!(
+            project_schema_version(&serde_json::json!({"schemaVersion": 7})),
+            Some(7)
+        );
+        assert_eq!(
+            project_schema_version(&serde_json::json!({"schemaVersion": "7"})),
+            Some(7)
+        );
+        // The real envelope key wins when both are present.
+        assert_eq!(
+            project_schema_version(
+                &serde_json::json!({"version": "1.2.0", "schemaVersion": 9})
+            ),
+            Some(1_002_000)
+        );
+
+        // Bare Project: no version field in the model, so None; a
+        // "schemaVersion" key on the bare document is still picked up.
+        let bare_project = serde_json::json!({"id": "p1", "name": "Bare"});
+        assert_eq!(project_schema_version(&bare_project), None);
+        assert_eq!(
+            project_schema_version(
+                &serde_json::json!({"id": "p1", "name": "Bare", "schemaVersion": 3})
+            ),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn schema_version_extraction_missing_and_wrong_type() {
+        assert_eq!(project_schema_version(&serde_json::json!({})), None);
+        assert_eq!(project_schema_version(&Value::Null), None);
+        assert_eq!(project_schema_version(&serde_json::json!(42)), None);
+        assert_eq!(
+            project_schema_version(&serde_json::json!("1.2.0")),
+            None
+        );
+        for document in [
+            serde_json::json!({"version": true}),
+            serde_json::json!({"version": null}),
+            serde_json::json!({"version": {"nested": true}}),
+            serde_json::json!({"version": ["1.2.0"]}),
+            serde_json::json!({"version": -1}),
+            serde_json::json!({"version": "abc"}),
+            serde_json::json!({"version": "1.x.0"}),
+            serde_json::json!({"version": "1.1000.0"}),
+            serde_json::json!({"version": "1.2.3.4"}),
+            serde_json::json!({"version": ""}),
+        ] {
+            assert_eq!(
+                project_schema_version(&document),
+                None,
+                "document {document} must yield no schema version"
+            );
+        }
+    }
+
+    #[test]
+    fn migrate_current_version_passthrough_unchanged() {
+        // Envelope at the current version (with an unknown key that a
+        // typed round-trip would still keep, but a Value transform must
+        // not even touch): identity, via both entry points.
+        let current = serde_json::json!({
+            "version": SCHEMA_VERSION,
+            "futureEnvelopeField": {"kept": true},
+            "project": {"id": "p1", "name": "Current"},
+        });
+        assert_eq!(
+            migrate_project_value(current.clone()).expect("current passes through"),
+            current
+        );
+        assert_eq!(
+            ensure_current_schema(current.clone()).expect("alias passes through"),
+            current
+        );
+
+        // The real 1.2.0 compat fixture pins the envelope shape.
+        let value: Value =
+            serde_json::from_str(W5_JSON).expect("w5 fixture must parse as Value");
+        assert_eq!(
+            project_schema_version(&value),
+            Some(current_schema_version_packed())
+        );
+        assert_eq!(
+            migrate_project_value(value.clone()).expect("w5 is current"),
+            value
+        );
+    }
+
+    #[test]
+    fn migrate_newer_version_is_rejected() {
+        // "1.3.0" is the TS reader threshold (minimumReaderVersion), not
+        // a schema version this build writes; both it and a far-future
+        // version are newer than SCHEMA_VERSION and must be rejected.
+        for (document, shown) in [
+            (serde_json::json!({"version": "9.0.0", "project": {}}), "9.0.0"),
+            (serde_json::json!({"version": "1.3.0", "project": {}}), "1.3.0"),
+        ] {
+            assert_eq!(
+                migrate_project_value(document),
+                Err(format!(
+                    "unsupported schema version {shown} (current {SCHEMA_VERSION})"
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn migrate_older_unknown_version_is_rejected() {
+        // No prior schema version is evidenced in git history (see
+        // migrate_project_value), so older documents are rejected
+        // honestly instead of being guessed at. (If a 1.1.x shape is
+        // ever evidenced, this test is what flips to a migrated fixture.)
+        assert_eq!(
+            migrate_project_value(serde_json::json!({"version": "1.1.0", "project": {}})),
+            Err(format!(
+                "unsupported schema version 1.1.0 (current {SCHEMA_VERSION})"
+            ))
+        );
+        assert_eq!(
+            migrate_project_value(serde_json::json!({"schemaVersion": 1, "project": {}})),
+            Err(format!(
+                "unsupported schema version 1 (current {SCHEMA_VERSION})"
+            ))
+        );
+    }
+
+    #[test]
+    fn migrate_missing_version_is_rejected() {
+        let missing = format!(
+            "unsupported schema version: missing or invalid version (current {SCHEMA_VERSION})"
+        );
+        assert_eq!(
+            migrate_project_value(serde_json::json!({"project": {}})),
+            Err(missing.clone())
+        );
+        // A bare Project has no version to migrate; the loader wraps it
+        // at SCHEMA_VERSION itself (project_io::load_project_model), so
+        // the Value-level migration must not silently label it current.
+        assert_eq!(
+            ensure_current_schema(serde_json::json!({"id": "p1", "name": "Bare"})),
+            Err(missing)
+        );
+    }
+
+    // Minimal JSON fixtures (mirroring the inline fixture above), with
+    // the times under test patched in afterwards, since JSON cannot
+    // spell NaN/infinity.
+    fn test_clip(start_time: f64, duration: f64) -> Clip {
+        let mut clip: Clip = serde_json::from_str(
+            r#"{"id":"clip-test","mediaId":"media-test","trackId":"track-test","startTime":0,"duration":0,"inPoint":0,"outPoint":0,"transform":{"position":{"x":0.5,"y":0.5},"scale":{"x":1,"y":1},"rotation":0,"anchor":{"x":0.5,"y":0.5},"opacity":1}}"#,
+        )
+        .expect("minimal clip JSON must parse");
+        clip.start_time = start_time;
+        clip.duration = duration;
+        clip
+    }
+
+    fn test_track(clips: Vec<Clip>) -> Track {
+        let mut track: Track = serde_json::from_str(
+            r#"{"id":"track-test","type":"video","name":"Test","clips":[],"transitions":[],"locked":false,"hidden":false,"muted":false,"solo":false}"#,
+        )
+        .expect("minimal track JSON must parse");
+        track.clips = clips;
+        track
+    }
+
+    fn test_timeline(tracks: Vec<Track>) -> Timeline {
+        Timeline {
+            tracks,
+            subtitles: Vec::new(),
+            duration: 0.0,
+            markers: Vec::new(),
+            beat_markers: None,
+            beat_analysis: None,
+            background_fill_mode: None,
+            layout_background_color: None,
+            master_audio_rack: None,
+            master_plugin_rack: None,
+            audio_buses: None,
+            mixer_snapshots: None,
+            extra: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn clip_end_time_finite_sum_and_fallbacks() {
+        assert_eq!(test_clip(1.5, 2.5).end_time(), 4.0);
+        assert_eq!(test_clip(3.0, 0.0).end_time(), 3.0);
+        // Raw model layer: a finite negative duration is summed plain.
+        assert_eq!(test_clip(3.0, -1.0).end_time(), 2.0);
+        // Non-finite duration falls back to a finite start_time.
+        assert_eq!(test_clip(3.0, f64::NAN).end_time(), 3.0);
+        assert_eq!(test_clip(3.0, f64::INFINITY).end_time(), 3.0);
+        // Overflow to a non-finite sum also falls back to start_time.
+        assert_eq!(test_clip(1e308, 1e308).end_time(), 1e308);
+        // Non-finite start_time yields 0.0.
+        assert_eq!(test_clip(f64::NAN, 2.0).end_time(), 0.0);
+        assert_eq!(test_clip(f64::NAN, f64::NAN).end_time(), 0.0);
+        assert_eq!(test_clip(f64::INFINITY, 2.0).end_time(), 0.0);
+    }
+
+    #[test]
+    fn clip_effective_duration_sanitizes() {
+        assert_eq!(test_clip(1.5, 2.5).effective_duration(), 2.5);
+        assert_eq!(test_clip(3.0, 0.0).effective_duration(), 0.0);
+        assert_eq!(test_clip(3.0, -1.0).effective_duration(), 0.0);
+        assert_eq!(test_clip(3.0, f64::NAN).effective_duration(), 0.0);
+        assert_eq!(test_clip(3.0, f64::INFINITY).effective_duration(), 0.0);
+        // Depends on `duration` only, regardless of `start_time`.
+        assert_eq!(test_clip(f64::NAN, 2.0).effective_duration(), 2.0);
+    }
+
+    #[test]
+    fn track_clip_count_and_duration_of_track() {
+        let empty = test_track(Vec::new());
+        assert_eq!(empty.clip_count(), 0);
+        assert_eq!(empty.duration_of_track(), 0.0);
+
+        let track = test_track(vec![
+            test_clip(0.0, 2.0),
+            test_clip(5.0, 1.5),
+            test_clip(2.0, 2.0),
+        ]);
+        assert_eq!(track.clip_count(), 3);
+        assert_eq!(track.duration_of_track(), 6.5);
+
+        // A NaN-duration clip ends at its (finite) start_time.
+        let nan_track = test_track(vec![test_clip(4.0, f64::NAN)]);
+        assert_eq!(nan_track.clip_count(), 1);
+        assert_eq!(nan_track.duration_of_track(), 4.0);
+
+        // A wholly negative clip end does not go below 0.0.
+        let negative_track = test_track(vec![test_clip(-10.0, 2.0)]);
+        assert_eq!(negative_track.clip_count(), 1);
+        assert_eq!(negative_track.duration_of_track(), 0.0);
+    }
+
+    #[test]
+    fn timeline_max_clip_end_across_tracks() {
+        assert_eq!(test_timeline(Vec::new()).max_clip_end(), 0.0);
+        assert_eq!(test_timeline(vec![test_track(Vec::new())]).max_clip_end(), 0.0);
+
+        let mut timeline = test_timeline(vec![
+            test_track(Vec::new()),
+            test_track(vec![test_clip(1.0, 2.0)]),
+            test_track(vec![test_clip(4.0, 3.5), test_clip(0.0, 1.0)]),
+        ]);
+        assert_eq!(timeline.max_clip_end(), 7.5);
+        // Derived from clips only, not the stored `duration` field.
+        timeline.duration = 99.0;
+        assert_eq!(timeline.max_clip_end(), 7.5);
+    }
+
+    #[test]
+    fn project_total_media_count() {
+        // The w5 fixture carries two media items (pinned above too).
+        let file: ProjectFile =
+            serde_json::from_str(W5_JSON).expect("w5 fixture must parse as ProjectFile");
+        let mut project = file.project;
+        assert_eq!(project.total_media_count(), 2);
+
+        let item = project.media_library.items[0].clone();
+        project.media_library.items.pop();
+        assert_eq!(project.total_media_count(), 1);
+        project.media_library.items.clear();
+        assert_eq!(project.total_media_count(), 0);
+        project.media_library.items.push(item);
+        assert_eq!(project.total_media_count(), 1);
     }
 }

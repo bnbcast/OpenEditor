@@ -26,9 +26,12 @@
 //! The recovery half below ([`recovery_decision`]) decides, from file
 //! mtimes alone, whether opening a project should offer a newer
 //! autosave instead; [`load_autosave_project`] then loads an accepted
-//! autosave exactly like a project file. Writing autosave snapshots is
-//! the caller's job (e.g. via `project_io::save_project_model` to
-//! [`autosave_path_for_project`]).
+//! autosave exactly like a project file. The write half
+//! ([`write_autosave`] / [`write_autosave_value`], or the stateful
+//! [`AutosaveState::write_now`]) writes a snapshot to the canonical
+//! [`project_io::autosave_path_for`] path (also exposed as
+//! [`autosave_path_for_project`]) via `project_io`'s atomic save, so
+//! writers and recovery can never disagree on where an autosave lives.
 
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -103,6 +106,54 @@ impl AutosaveState {
         self.dirty = false;
     }
 
+    /// Unix-seconds form of [`mark_saved`](Self::mark_saved): records a
+    /// successful save at epoch second `now_unix` by delegating to it
+    /// with the equivalent millisecond timestamp (`now_unix * 1000`,
+    /// saturating at `u64::MAX`). For callers on the unix-second clock
+    /// used by [`should_autosave_now`]/[`next_autosave_due_unix`]; the
+    /// millisecond API above remains the core.
+    pub fn mark_saved_at(&mut self, now_unix: u64) {
+        self.mark_saved(now_unix.saturating_mul(MS_PER_SEC));
+    }
+
+    /// Record that an autosave snapshot was just written to disk at
+    /// `now_ms`: clears `dirty` and restarts the interval from `now_ms`
+    /// (exactly [`mark_saved`](Self::mark_saved)). This is the state
+    /// counterpart of a disk write — call it only after a write has
+    /// succeeded (or use [`write_now`](Self::write_now), which does so
+    /// itself). `mark_saved_at` is deliberately *not* used here: it
+    /// takes unix *seconds* and converts to milliseconds, whereas this
+    /// method's clock is already milliseconds.
+    pub fn record_write(&mut self, now_ms: u64) {
+        self.mark_saved(now_ms);
+    }
+
+    /// Write `file` as the autosave for `project_path` (see
+    /// [`write_autosave`]) and, only on success, record the write at
+    /// `now_ms` via [`record_write`](Self::record_write): returns the
+    /// canonical autosave path written, with `last_saved == now_ms` and
+    /// `dirty == false`.
+    ///
+    /// Failure semantics: on `Err` (the stringified
+    /// `project_io::ProjectIoError`) the state is left completely
+    /// untouched — `last_saved`, `dirty`, `enabled` and `interval_sec`
+    /// are all unchanged — so a later poll can retry while the project
+    /// is still dirty. This is unconditional: `write_now` does not
+    /// consult [`due`](Self::due)/`enabled`/`interval_sec` itself; the
+    /// caller decides *when* to write (e.g. when `due` fires), and a
+    /// direct call while disabled still records the save, like
+    /// `mark_saved`.
+    pub fn write_now(
+        &mut self,
+        project_path: &Path,
+        file: &model::ProjectFile,
+        now_ms: u64,
+    ) -> Result<PathBuf, String> {
+        let autosave_path = write_autosave(project_path, file)?;
+        self.record_write(now_ms);
+        Ok(autosave_path)
+    }
+
     /// Enable or disable autosave without touching `dirty`/`last_saved`.
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
@@ -118,6 +169,13 @@ impl AutosaveState {
     /// The `last_saved` timestamp (alias emphasizing the unit).
     pub fn last_saved_ms(&self) -> u64 {
         self.last_saved
+    }
+
+    /// `last_saved` in whole unix seconds (millisecond timestamp
+    /// truncated by `/ 1000`). Preserves the `0` = "never saved /
+    /// unknown" sentinel of [`AutosaveState::default`].
+    pub fn last_save_unix(&self) -> u64 {
+        self.last_saved / MS_PER_SEC
     }
 
     /// Milliseconds between `last_saved` and `now_ms`, saturating at `0`
@@ -175,6 +233,68 @@ impl Default for AutosaveState {
             interval_sec: DEFAULT_INTERVAL_SEC,
         }
     }
+}
+
+/// Whether an autosave should happen now, on a unix-seconds (-epoch)
+/// clock: the decision layer over [`AutosaveState::due`].
+///
+/// The normal forward-clock case delegates to `due(now_unix * 1000)`
+/// (saturating), so it inherits `due`'s core rule — enabled, dirty,
+/// and at least `interval_sec` elapsed since `last_saved`, boundary
+/// included. On top of that core this layer adds:
+///
+/// - `enabled == false` (the caller's gate) blocks saving, and so does
+///   `state.enabled == false` (via `due`): either being off wins.
+/// - Never-saved-yet (`state.last_saved == 0`, the
+///   [`AutosaveState::default`] sentinel) and dirty → due immediately:
+///   there is no previous save to measure the interval from, so unsaved
+///   work is protected on the first poll rather than after a nominal
+///   interval from the epoch. (A state made with
+///   [`AutosaveState::new`] at a real timestamp is *not* in this case —
+///   its `last_saved` is the open/baseline time, as in `due` — and
+///   `new(0)` is indistinguishable from never-saved, so it shares this
+///   branch; at any realistic current time both readings are due
+///   anyway.)
+/// - Backward clock (`now_unix` before the last save, at whole-second
+///   granularity) → due. This deliberately differs from
+///   [`AutosaveState::due`], where a backwards jump counts as zero
+///   elapsed and defers: here an extra save is preferred over waiting
+///   out a possibly large clock correction, and the save itself (via
+///   [`AutosaveState::mark_saved_at`]) re-baselines `last_saved` to the
+///   corrected clock. Clean or disabled states are never due, even
+///   with a backwards clock.
+pub fn should_autosave_now(state: &AutosaveState, now_unix: u64, enabled: bool) -> bool {
+    if !enabled || !state.dirty {
+        return false;
+    }
+    if state.last_saved == 0 {
+        return true;
+    }
+    if now_unix < state.last_save_unix() {
+        return true;
+    }
+    state.due(now_unix.saturating_mul(MS_PER_SEC))
+}
+
+/// The unix second at which the next autosave is nominally due:
+/// `last_save_unix + interval_sec` (saturating) when the project is
+/// dirty and autosave is enabled — both the caller's `enabled` gate
+/// and `state.enabled` must be on — and `None` otherwise (clean or
+/// disabled), mirroring [`AutosaveState::next_due_in_sec`]'s `None`
+/// cases in absolute-clock form.
+///
+/// This is the nominal deadline derived from `last_saved` alone (it
+/// takes no `now`), so for the never-saved sentinel it is
+/// `interval_sec` after the epoch — already in the past at any
+/// realistic time — and it does not express
+/// [`should_autosave_now`]'s backward-clock fail-safe. As with
+/// `next_due_in_sec`, `should_autosave_now` is authoritative; use this
+/// only to schedule the next poll/wake-up.
+pub fn next_autosave_due_unix(state: &AutosaveState, enabled: bool) -> Option<u64> {
+    if !enabled || !state.enabled || !state.dirty {
+        return None;
+    }
+    Some(state.last_save_unix().saturating_add(state.interval_sec))
 }
 
 /// What to do about a possible autosave of a project being opened,
@@ -325,6 +445,69 @@ pub fn is_autosave_stale_for_project(project_path: &Path, autosave_path: &Path) 
 /// `project_io`'s error type.
 pub fn load_autosave_project(path: &Path) -> Result<model::ProjectFile, String> {
     project_io::load_project_model(path).map_err(|err| err.to_string())
+}
+
+/// Write `file` as the autosave for `project_path` and return the path
+/// written.
+///
+/// The destination is the canonical [`project_io::autosave_path_for`]
+/// (`<parent>/<stem>.autosave.oreel`, see [`autosave_path_for_project`])
+/// — callers never hard-code an autosave name, so this can never
+/// diverge from [`recovery_decision`]/[`load_autosave_project`]. The
+/// write delegates to [`project_io::save_project_model`]: the file is
+/// serialized first, then written atomically (temp sibling, sync,
+/// rename; missing parent directories are created, and overwriting a
+/// non-empty autosave first leaves a rolling `.bak` of its previous
+/// content). Failures (e.g. the parent path is a regular file, so it
+/// cannot be created/used as a directory) are returned as the
+/// stringified `project_io::ProjectIoError`; nothing is recorded here —
+/// pair with [`AutosaveState::record_write`], or use
+/// [`AutosaveState::write_now`] to record only on success.
+pub fn write_autosave(
+    project_path: &Path,
+    file: &model::ProjectFile,
+) -> Result<PathBuf, String> {
+    let autosave_path = project_io::autosave_path_for(project_path);
+    project_io::save_project_model(&autosave_path, file).map_err(|err| err.to_string())?;
+    Ok(autosave_path)
+}
+
+/// Raw-value form of [`write_autosave`]: write `value` verbatim (pretty
+/// JSON) to the canonical autosave path for `project_path` via
+/// [`project_io::save_project`], and return the path written.
+///
+/// Unlike the typed [`write_autosave`], no `ProjectFile` serialization,
+/// envelope wrapping, or schema validation/gating happens — the value
+/// is stored exactly as given (`save_project`'s atomic temp-write,
+/// parent creation, and rolling-`.bak` behaviour are identical, as is
+/// the stringified-error mapping). The caller is therefore responsible
+/// for supplying a value [`load_autosave_project`] accepts (a current
+/// `{version, project}` envelope or a bare project document); an
+/// arbitrary value round-trips as JSON but will fail the typed load.
+pub fn write_autosave_value(
+    project_path: &Path,
+    value: &serde_json::Value,
+) -> Result<PathBuf, String> {
+    let autosave_path = project_io::autosave_path_for(project_path);
+    project_io::save_project(&autosave_path, value).map_err(|err| err.to_string())?;
+    Ok(autosave_path)
+}
+
+/// Whether a regular-file autosave currently exists at the canonical
+/// autosave path for `project_path`
+/// ([`project_io::autosave_path_for`]).
+///
+/// Best-effort, mirroring [`recovery_decision`]: `false` when the file
+/// is missing, when the canonical path exists but is not a regular file
+/// (e.g. a directory), or when its metadata cannot be read — metadata
+/// errors never propagate and never panic. (Symlinks are followed, via
+/// `std::fs::metadata`, so a link to a regular file counts.) Like any
+/// existence check this is subject to TOCTOU races; use
+/// [`recovery_decision`] for the open-time prompt decision.
+pub fn autosave_exists(project_path: &Path) -> bool {
+    std::fs::metadata(project_io::autosave_path_for(project_path))
+        .map(|metadata| metadata.is_file())
+        .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -569,6 +752,157 @@ mod tests {
         assert!(!state.due(1_200_000), "clean until the next edit");
     }
 
+    // --- Unix-seconds decision layer (should_autosave_now /
+    // --- next_autosave_due_unix) over the millisecond core above.
+
+    /// Realistic epoch baseline for the unix-layer tests: a save at
+    /// unix second 1_700_000_000, in the millisecond units `due` uses.
+    const UNIX_BASE_MS: u64 = 1_700_000_000_000;
+    const UNIX_BASE: u64 = UNIX_BASE_MS / MS_PER_SEC;
+
+    #[test]
+    fn unix_layer_disabled_blocks_even_when_due() {
+        let mut state = AutosaveState::new(UNIX_BASE_MS);
+        state.mark_dirty();
+
+        // Caller gate off: never due, however much time has passed.
+        assert!(!should_autosave_now(&state, UNIX_BASE + 86_400, false));
+        assert_eq!(next_autosave_due_unix(&state, false), None);
+
+        // State gate off (via due): the caller's `true` cannot override it.
+        state.set_enabled(false);
+        assert!(!should_autosave_now(&state, UNIX_BASE + 86_400, true));
+        assert_eq!(next_autosave_due_unix(&state, true), None);
+
+        // Re-enabling both gates resumes the retained dirty state.
+        state.set_enabled(true);
+        assert!(should_autosave_now(&state, UNIX_BASE + 300, true));
+    }
+
+    #[test]
+    fn unix_layer_clean_is_never_due() {
+        let state = AutosaveState::new(UNIX_BASE_MS);
+
+        assert!(!should_autosave_now(&state, UNIX_BASE, true));
+        assert!(!should_autosave_now(&state, UNIX_BASE + 300, true));
+        assert!(!should_autosave_now(&state, UNIX_BASE + 86_400, true));
+        assert_eq!(next_autosave_due_unix(&state, true), None);
+    }
+
+    #[test]
+    fn unix_layer_dirty_before_and_after_interval() {
+        let mut state = AutosaveState::new(UNIX_BASE_MS);
+        state.mark_dirty();
+
+        // Before the interval: not due; identical to the ms core due().
+        assert!(!should_autosave_now(&state, UNIX_BASE, true));
+        assert!(!should_autosave_now(&state, UNIX_BASE + 299, true));
+        assert_eq!(
+            should_autosave_now(&state, UNIX_BASE + 299, true),
+            state.due((UNIX_BASE + 299) * MS_PER_SEC),
+        );
+
+        // At (boundary included) and after the interval: due, like due().
+        assert!(should_autosave_now(&state, UNIX_BASE + 300, true));
+        assert!(should_autosave_now(&state, UNIX_BASE + 301, true));
+        assert!(should_autosave_now(&state, UNIX_BASE + 3_600, true));
+        assert_eq!(
+            should_autosave_now(&state, UNIX_BASE + 3_600, true),
+            state.due((UNIX_BASE + 3_600) * MS_PER_SEC),
+        );
+    }
+
+    #[test]
+    fn unix_layer_never_saved_dirty_is_due_immediately() {
+        // Default state: last_saved == 0 sentinel, never saved.
+        let mut state = AutosaveState::default();
+        assert_eq!(state.last_save_unix(), 0);
+        state.mark_dirty();
+
+        assert!(
+            should_autosave_now(&state, 0, true),
+            "no previous save to wait an interval from"
+        );
+        assert!(should_autosave_now(&state, 1, true));
+        assert!(should_autosave_now(&state, UNIX_BASE, true));
+
+        // Still gated: disabled caller, and clean, both block.
+        assert!(!should_autosave_now(&state, UNIX_BASE, false));
+        let clean_never_saved = AutosaveState::default();
+        assert!(!should_autosave_now(&clean_never_saved, UNIX_BASE, true));
+
+        // Nominal next-due math for the sentinel: 0 + DEFAULT_INTERVAL_SEC.
+        assert_eq!(
+            next_autosave_due_unix(&state, true),
+            Some(DEFAULT_INTERVAL_SEC)
+        );
+    }
+
+    #[test]
+    fn unix_layer_backward_clock_is_due_when_dirty() {
+        let mut state = AutosaveState::new(UNIX_BASE_MS);
+        state.mark_dirty();
+
+        // Clock jumped back: fail-safe due now. This intentionally
+        // differs from due(now_ms), where the same instant counts as
+        // zero elapsed and is not due.
+        assert!(!state.due((UNIX_BASE - 1) * MS_PER_SEC));
+        assert!(should_autosave_now(&state, UNIX_BASE - 1, true));
+        assert!(should_autosave_now(&state, UNIX_BASE - 3_600, true));
+
+        // The fail-safe does not override the dirty/enabled gates.
+        let clean = AutosaveState::new(UNIX_BASE_MS);
+        assert!(!should_autosave_now(&clean, UNIX_BASE - 1, true));
+        assert!(!should_autosave_now(&state, UNIX_BASE - 1, false));
+
+        // Same second is not backwards: the normal due() rule applies.
+        assert!(!should_autosave_now(&state, UNIX_BASE, true));
+        assert!(should_autosave_now(&state, UNIX_BASE + 300, true));
+    }
+
+    #[test]
+    fn unix_layer_next_due_math_and_mark_saved_at() {
+        let mut state = AutosaveState::new(UNIX_BASE_MS);
+        state.mark_dirty();
+        assert_eq!(
+            next_autosave_due_unix(&state, true),
+            Some(UNIX_BASE + DEFAULT_INTERVAL_SEC)
+        );
+
+        // Custom interval shifts the nominal deadline accordingly.
+        let mut custom = AutosaveState::with_interval(UNIX_BASE_MS, 60);
+        custom.mark_dirty();
+        assert_eq!(next_autosave_due_unix(&custom, true), Some(UNIX_BASE + 60));
+        assert!(!should_autosave_now(&custom, UNIX_BASE + 59, true));
+        assert!(should_autosave_now(&custom, UNIX_BASE + 60, true));
+
+        // mark_saved_at integrates with mark_saved: baselines in ms,
+        // clears dirty, and restarts the interval from the unix time.
+        custom.mark_saved_at(UNIX_BASE + 60);
+        assert_eq!(custom.last_saved, UNIX_BASE_MS + 60_000);
+        assert_eq!(custom.last_save_unix(), UNIX_BASE + 60);
+        assert!(!custom.dirty);
+        assert_eq!(next_autosave_due_unix(&custom, true), None);
+        assert!(!should_autosave_now(&custom, UNIX_BASE + 86_400, true));
+
+        custom.mark_dirty();
+        assert!(!should_autosave_now(&custom, UNIX_BASE + 119, true));
+        assert!(should_autosave_now(&custom, UNIX_BASE + 120, true));
+        assert_eq!(
+            next_autosave_due_unix(&custom, true),
+            Some(UNIX_BASE + 120)
+        );
+    }
+
+    #[test]
+    fn unix_layer_next_due_saturates_instead_of_overflowing() {
+        // Last save near the top of the range plus a huge interval:
+        // the deadline saturates at u64::MAX rather than wrapping.
+        let mut state = AutosaveState::with_interval(u64::MAX, u64::MAX);
+        state.mark_dirty();
+        assert_eq!(next_autosave_due_unix(&state, true), Some(u64::MAX));
+    }
+
     /// Unique directory under the OS temp dir for one test, mirroring
     /// the `render_cache_panel` test helper (pid + nanosecond stamp).
     fn temp_test_dir(tag: &str) -> PathBuf {
@@ -765,6 +1099,164 @@ mod tests {
         std::fs::write(&bad_path, b"not json").unwrap();
         let bad = load_autosave_project(&bad_path).expect_err("invalid JSON must fail");
         assert!(!bad.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- Write path (write_autosave / write_autosave_value /
+    // --- autosave_exists / record_write / write_now).
+
+    #[test]
+    fn record_write_updates_last_save_via_getters_and_clears_dirty() {
+        let mut state = AutosaveState::with_interval(1_000, 60);
+        state.mark_dirty();
+        assert!(state.dirty);
+        assert_eq!(state.last_saved_ms(), 1_000);
+        assert_eq!(state.last_save_unix(), 1);
+
+        state.record_write(61_000);
+
+        // Same bookkeeping as mark_saved(now_ms) — milliseconds as-is,
+        // not the unix-seconds conversion of mark_saved_at.
+        assert_eq!(state.last_saved, 61_000);
+        assert_eq!(state.last_saved_ms(), 61_000);
+        assert_eq!(state.last_save_unix(), 61);
+        assert!(!state.dirty);
+        assert_eq!(state.elapsed_ms(61_000), 0);
+        assert!(!state.due(61_000 + 86_400_000), "clean until the next edit");
+        assert_eq!(state.interval_sec, 60, "interval is untouched");
+        assert!(state.enabled, "enabled is untouched");
+    }
+
+    #[test]
+    fn write_autosave_creates_file_at_canonical_path_and_round_trips() {
+        let dir = temp_test_dir("write");
+        let project = dir.join("movie.oreel");
+        let canonical = crate::project_io::autosave_path_for(&project);
+        assert!(!autosave_exists(&project), "nothing written yet");
+        assert!(!canonical.exists());
+
+        let file =
+            crate::project_io::default_project_file(crate::welcome::NewProjectSpec::horizontal());
+        let written = write_autosave(&project, &file).unwrap();
+
+        assert_eq!(written, canonical);
+        assert_eq!(written, autosave_path_for_project(&project));
+        assert!(written.is_file());
+        assert!(autosave_exists(&project));
+        // Typed round-trip through the recovery loader (same pattern
+        // as load_autosave_project_round_trips_and_rejects_bad_files).
+        assert_eq!(load_autosave_project(&written).unwrap(), file);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_autosave_value_writes_raw_value_at_canonical_path() {
+        let dir = temp_test_dir("write-value");
+        let project = dir.join("movie.oreel");
+        let canonical = crate::project_io::autosave_path_for(&project);
+
+        // The serialized typed file is a valid loadable envelope, so
+        // the raw write must load back to the same typed model.
+        let file =
+            crate::project_io::default_project_file(crate::welcome::NewProjectSpec::horizontal());
+        let value = serde_json::to_value(&file).unwrap();
+        let written = write_autosave_value(&project, &value).unwrap();
+        assert_eq!(written, canonical);
+        assert!(autosave_exists(&project));
+        assert_eq!(load_autosave_project(&written).unwrap(), file);
+
+        // An arbitrary value is stored verbatim (no envelope/schema
+        // processing): it parses back as JSON, even though the typed
+        // loader need not accept it.
+        let raw_project = dir.join("raw.oreel");
+        let raw_value: serde_json::Value =
+            serde_json::from_str("{\"custom\":true,\"n\":1}").unwrap();
+        let raw_written = write_autosave_value(&raw_project, &raw_value).unwrap();
+        assert_eq!(raw_written, crate::project_io::autosave_path_for(&raw_project));
+        let stored: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&raw_written).unwrap()).unwrap();
+        assert_eq!(stored, raw_value);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn autosave_exists_reports_only_regular_files() {
+        let dir = temp_test_dir("exists");
+        let project = dir.join("movie.oreel");
+        let canonical = crate::project_io::autosave_path_for(&project);
+
+        assert!(!autosave_exists(&project), "missing autosave");
+
+        // A directory at the canonical path is not an autosave file.
+        std::fs::create_dir_all(&canonical).unwrap();
+        assert!(!autosave_exists(&project), "a directory is not a file");
+        std::fs::remove_dir(&canonical).unwrap();
+
+        let file =
+            crate::project_io::default_project_file(crate::welcome::NewProjectSpec::horizontal());
+        write_autosave(&project, &file).unwrap();
+        assert!(autosave_exists(&project), "the written regular file");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_now_writes_then_records_only_on_success() {
+        let dir = temp_test_dir("write-now");
+        let project = dir.join("movie.oreel");
+        let file =
+            crate::project_io::default_project_file(crate::welcome::NewProjectSpec::horizontal());
+
+        let mut state = AutosaveState::with_interval(1_000, 60);
+        state.mark_dirty();
+        let written = state.write_now(&project, &file, 61_000).unwrap();
+
+        assert_eq!(written, crate::project_io::autosave_path_for(&project));
+        assert!(autosave_exists(&project));
+        assert_eq!(load_autosave_project(&written).unwrap(), file);
+        assert_eq!(state.last_saved_ms(), 61_000);
+        assert!(!state.dirty);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_failure_when_parent_is_a_file_leaves_state_untouched() {
+        let dir = temp_test_dir("write-failure");
+        // A regular file where a directory would be needed: the
+        // project (and hence its autosave) lives "under" it, so the
+        // atomic save's parent creation/use must fail.
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let project = blocker.join("movie.oreel");
+        assert!(!autosave_exists(&project));
+
+        let file =
+            crate::project_io::default_project_file(crate::welcome::NewProjectSpec::horizontal());
+
+        // The free write functions surface the failure as Err(String).
+        let typed_err = write_autosave(&project, &file).expect_err("parent is a file");
+        assert!(!typed_err.is_empty());
+        let raw_value = serde_json::to_value(&file).unwrap();
+        let raw_err =
+            write_autosave_value(&project, &raw_value).expect_err("parent is a file");
+        assert!(!raw_err.is_empty());
+
+        // write_now propagates the failure without recording a write.
+        let mut state = AutosaveState::with_interval(1_000, 60);
+        state.mark_dirty();
+        let before = state;
+        let err = state
+            .write_now(&project, &file, 999_000)
+            .expect_err("parent is a file must fail");
+        assert!(!err.is_empty());
+        assert_eq!(state, before, "failed write must not touch the state");
+        assert_eq!(state.last_saved_ms(), 1_000);
+        assert!(state.dirty, "still dirty so a later poll can retry");
+        assert!(!autosave_exists(&project));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

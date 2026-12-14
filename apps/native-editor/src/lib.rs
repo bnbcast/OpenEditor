@@ -32,6 +32,7 @@ pub mod mcp_server;
 pub mod media_pool;
 pub mod mixer;
 pub mod model;
+pub mod onboarding;
 pub mod playback;
 pub mod preview;
 pub mod project_io;

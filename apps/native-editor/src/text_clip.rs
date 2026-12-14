@@ -26,9 +26,16 @@
 //! `create_text_clip_at_playhead`) remain and delegate to the same logic.
 //! This module stays independent of the pane's painting code: the
 //! integrator (in `app.rs` or `PreviewPane::ui`) owns supplying the
-//! rects. The one-call wiring, using the fitted (letterboxed) texture
-//! rect when a frame was drawn and the pane rect otherwise, is
-//! [`preview_overlay_for`] (see its docs); [`overlay_rect_for`] resolves
+//! rects. Entrance/exit animation is parameterised rather than stored
+//! (T881, style field deferred): [`TextAnimation`], [`opacity_at`], and
+//! [`slide_offset_y`] are pure helpers taking the animation (and edge
+//! duration) explicitly, and [`render_preview_overlay_with_animation`]
+//! applies one animation to every visible clip. The pre-existing
+//! `render_preview_overlay` delegates with `TextAnimation::None`, so its
+//! behaviour is unchanged. The one-call wiring, using the fitted
+//! (letterboxed) texture rect when a frame was drawn and the pane rect
+//! otherwise, is [`preview_overlay_for`] (see its docs);
+//! [`overlay_rect_for`] resolves
 //! `Some(fitted)` over the pane rect and ignores a non-finite or
 //! degenerate fitted rect. Passing an estimated full-pane rect instead
 //! of the fitted picture rect positions text over the letterbox bars —
@@ -84,6 +91,32 @@ pub const PREVIEW_PADDING_PX: f32 = 16.0;
 pub const BG_PADDING_X_PX: f32 = 8.0;
 pub const BG_PADDING_Y_PX: f32 = 4.0;
 
+/// Text outline (stroke) width (px) for a new clip: `0.0` = off.
+pub const DEFAULT_OUTLINE_WIDTH_PX: f32 = 0.0;
+
+/// Maximum sanitized text outline width (px); larger finite widths clamp
+/// to this, non-finite widths sanitize to `0.0` (off).
+pub const MAX_OUTLINE_WIDTH_PX: f32 = 24.0;
+
+/// Default text outline color: opaque black (RGBA `[f32; 4]`, linear
+/// 0..=1 channels).
+pub const DEFAULT_OUTLINE_COLOR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+
+/// Unit directions for the outline passes, as `(x, y)` multipliers of the
+/// sanitized outline width: 4 cardinal directions at distance `w`, plus
+/// 4 diagonals at `w / sqrt(2)` per axis (distance `w`) for roundness.
+/// Cardinal-first order is part of [`outline_offsets`]' contract.
+pub const OUTLINE_OFFSETS: [(f32, f32); 8] = [
+    (1.0, 0.0),
+    (-1.0, 0.0),
+    (0.0, 1.0),
+    (0.0, -1.0),
+    (std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2),
+    (std::f32::consts::FRAC_1_SQRT_2, -std::f32::consts::FRAC_1_SQRT_2),
+    (-std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2),
+    (-std::f32::consts::FRAC_1_SQRT_2, -std::f32::consts::FRAC_1_SQRT_2),
+];
+
 /// Vertical gap between stacked overlay clips.
 pub const STACK_GAP_PX: f32 = 8.0;
 
@@ -115,6 +148,16 @@ fn sanitize_font_size_px(size: f32) -> f32 {
     }
 }
 
+/// Clamp an outline width into `0.0..=MAX_OUTLINE_WIDTH_PX` (0..=24);
+/// non-finite widths sanitize to `0.0` (off), negatives clamp to `0.0`.
+fn sanitize_outline_width_px(width: f32) -> f32 {
+    if width.is_finite() {
+        width.clamp(0.0, MAX_OUTLINE_WIDTH_PX)
+    } else {
+        0.0
+    }
+}
+
 /// One `[f32; 4]` channel (linear 0..=1) clamped to a byte; non-finite
 /// channels become 0.
 fn channel_to_u8(v: f32) -> u8 {
@@ -131,6 +174,24 @@ pub fn color32_from_rgba(rgba: [f32; 4]) -> Color32 {
         channel_to_u8(rgba[2]),
         channel_to_u8(rgba[3]),
     )
+}
+
+/// Pure outline-pass offsets for a stroke width `width` (px): the width is
+/// sanitized first (finite clamped to `0.0..=24.0`, non-finite -> `0.0`),
+/// so zero/negative/non-finite widths yield an empty vec (outline off, no
+/// extra paint passes — the default style is pixel-identical to having no
+/// outline). A positive sanitized width yields exactly 8 offsets from
+/// [`OUTLINE_OFFSETS`]: 4 cardinal at distance `width` and 4 diagonal at
+/// per-axis `width * 0.7071` (also distance `width`), for a round stroke.
+pub fn outline_offsets(width: f32) -> Vec<Vec2> {
+    let w = sanitize_outline_width_px(width);
+    if w <= 0.0 {
+        return Vec::new();
+    }
+    OUTLINE_OFFSETS
+        .iter()
+        .map(|&(x, y)| Vec2::new(x * w, y * w))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -171,8 +232,17 @@ fn default_style_color() -> [f32; 4] {
     [1.0, 1.0, 1.0, 1.0]
 }
 
+fn default_outline_width_px() -> f32 {
+    DEFAULT_OUTLINE_WIDTH_PX
+}
+
+fn default_outline_color() -> [f32; 4] {
+    DEFAULT_OUTLINE_COLOR
+}
+
 /// Visual style of a text clip: the string, its font size/color/alignment,
-/// and an optional background-box color. Colors are RGBA `[f32; 4]` with
+/// an optional background-box color, and an optional outline (stroke)
+/// width/color. Colors are RGBA `[f32; 4]` with
 /// linear 0..=1 channels (straight alpha).
 ///
 /// Serde: every field has a default (the [`Default`] impl's values), so
@@ -193,11 +263,21 @@ pub struct TextClipStyle {
     /// Background box color, or `None` for no box (shadow still drawn).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bg: Option<[f32; 4]>,
+    /// Outline (stroke) width in px; `0.0` = off (the default, so legacy
+    /// JSON without this field loads with no outline). Sanitized to
+    /// `0.0..=24.0` at paint time (non-finite -> `0.0`).
+    #[serde(default = "default_outline_width_px")]
+    pub outline_width_px: f32,
+    /// Outline (stroke) color; default opaque black. Channels are clamped
+    /// via [`color32_from_rgba`] at paint time.
+    #[serde(default = "default_outline_color")]
+    pub outline_color: [f32; 4],
 }
 
 impl Default for TextClipStyle {
-    /// `"New Title"`, 48px white, centered, no background — the web title
-    /// defaults, narrowed to this native style struct.
+    /// `"New Title"`, 48px white, centered, no background, no outline
+    /// (width `0.0`, opaque black) — the web title defaults, narrowed to
+    /// this native style struct.
     fn default() -> Self {
         Self {
             text: DEFAULT_TEXT.to_string(),
@@ -205,6 +285,8 @@ impl Default for TextClipStyle {
             color: [1.0, 1.0, 1.0, 1.0],
             align: TextAlign::Center,
             bg: None,
+            outline_width_px: DEFAULT_OUTLINE_WIDTH_PX,
+            outline_color: DEFAULT_OUTLINE_COLOR,
         }
     }
 }
@@ -230,6 +312,16 @@ impl TextClipStyle {
 
     pub fn bg_color32(&self) -> Option<Color32> {
         self.bg.map(color32_from_rgba)
+    }
+
+    /// Sanitized outline width: `outline_width_px` clamped to
+    /// `0.0..=24.0`, non-finite -> `0.0` (off).
+    pub fn sanitized_outline_width_px(&self) -> f32 {
+        sanitize_outline_width_px(self.outline_width_px)
+    }
+
+    pub fn outline_color32(&self) -> Color32 {
+        color32_from_rgba(self.outline_color)
     }
 
     /// Pure layout: where this style's text (and background box) lands
@@ -657,11 +749,236 @@ pub fn add_text_clip_at_playhead(clips: &mut Vec<TextClip>, playhead_sec: f64) -
 }
 
 // ---------------------------------------------------------------------------
+// Entrance/exit animation (pure)
+// ---------------------------------------------------------------------------
+
+/// Default entrance/exit edge duration (seconds) used when a caller passes
+/// a non-finite or non-positive `edge_sec` to [`opacity_at`] /
+/// [`slide_offset_y`] (see the sanitize rule there).
+pub const DEFAULT_ANIMATION_EDGE_SEC: f64 = 1.0;
+
+/// How far (as a fraction of the text height) a `SlideUpIn` clip starts
+/// below its resting position: at the clip start the offset is
+/// `height * SLIDE_UP_OFFSET_FRACTION`, easing to `0.0` over the edge.
+pub const SLIDE_UP_OFFSET_FRACTION: f32 = 0.5;
+
+/// Entrance/exit animation for a text clip (T881). Callers pass the
+/// animation explicitly to [`opacity_at`] / [`slide_offset_y`] /
+/// [`render_preview_overlay_with_animation`]; there is deliberately no
+/// per-clip style field yet, so one animation applies to every painted
+/// clip. [`TextAnimation::None`] is the default and reproduces the
+/// pre-animation renderer exactly (opacity `1.0`, no offset).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextAnimation {
+    #[default]
+    None,
+    FadeIn,
+    FadeOut,
+    FadeInOut,
+    SlideUpIn,
+}
+
+/// Sanitize an animation edge duration (seconds): finite and `> 0.0` is
+/// kept, anything else (zero/negative/non-finite) becomes
+/// [`DEFAULT_ANIMATION_EDGE_SEC`] (`1.0`s).
+fn sanitize_edge_sec(edge_sec: f64) -> f64 {
+    if edge_sec.is_finite() && edge_sec > 0.0 {
+        edge_sec
+    } else {
+        DEFAULT_ANIMATION_EDGE_SEC
+    }
+}
+
+/// Seconds since the clip start at `time_sec`, using the same start
+/// sanitization as [`TextClip::is_visible_at`] (negative finite starts
+/// clamp to `0.0`). A non-finite start yields `NaN` (callers sanitize).
+fn local_elapsed_sec(clip: &TextClip, time_sec: f64) -> f64 {
+    if clip.start_time.is_finite() {
+        time_sec - clip.start_time.max(0.0)
+    } else {
+        f64::NAN
+    }
+}
+
+/// Fade-in curve over `local_t` (seconds since clip start) with the edge
+/// sanitized via [`sanitize_edge_sec`]: `local_t < 0.0` -> `0.0`,
+/// `local_t >= edge` -> `1.0`, else `local_t / edge`. Non-finite `local_t`
+/// yields `1.0` for `+inf` (past any finite edge) and `0.0` otherwise.
+fn fade_in_opacity(local_t: f64, edge_sec: f64) -> f32 {
+    let edge = sanitize_edge_sec(edge_sec);
+    if !local_t.is_finite() {
+        return if local_t == f64::INFINITY {
+            1.0
+        } else {
+            0.0
+        };
+    }
+    if local_t < 0.0 {
+        0.0
+    } else if local_t >= edge {
+        1.0
+    } else {
+        (local_t / edge) as f32
+    }
+}
+
+/// Fade-out curve: the mirror of [`fade_in_opacity`] at the clip end —
+/// `(duration - local_t) / edge`, clamped to `0.0` at/after the end and
+/// to `1.0` at/before `duration - edge`. A non-finite local time or a
+/// non-finite/non-positive `duration` yields `0.0` (such a clip is never
+/// visible; see [`TextClip::is_visible_at`]).
+fn fade_out_opacity(local_t: f64, duration: f64, edge_sec: f64) -> f32 {
+    let edge = sanitize_edge_sec(edge_sec);
+    if !local_t.is_finite() || !duration.is_finite() || duration <= 0.0 {
+        return 0.0;
+    }
+    let remaining = duration - local_t;
+    if remaining <= 0.0 {
+        0.0
+    } else if remaining >= edge {
+        1.0
+    } else {
+        (remaining / edge) as f32
+    }
+}
+
+/// Pure entrance/exit opacity for `clip` at `time_sec` under `animation`,
+/// in `0.0..=1.0`. With local `t = time_sec - start` (start sanitized as
+/// in [`TextClip::is_visible_at`]) and `edge_sec` sanitized to
+/// [`DEFAULT_ANIMATION_EDGE_SEC`] when not finite and `> 0.0`:
+///
+/// - `None`: always `1.0`.
+/// - `FadeIn` / `SlideUpIn`: `0.0` for `t < 0`, `t / edge` during the
+///   edge, `1.0` for `t >= edge` (no exit fade — past the clip end the
+///   curve stays `1.0`; the renderer simply does not paint invisible
+///   clips, see [`visible_clips`]).
+/// - `FadeOut`: `(duration - t) / edge`, clamped to `1.0` before the exit
+///   edge and to `0.0` at/after the end.
+/// - `FadeInOut`: the minimum of the fade-in and fade-out curves.
+///
+/// A non-finite `time_sec` or clip start yields `0.0` for every animated
+/// variant (and `1.0` for `None`); a non-finite/non-positive duration
+/// zeroes the fade-out component.
+pub fn opacity_at(
+    clip: &TextClip,
+    animation: TextAnimation,
+    time_sec: f64,
+    edge_sec: f64,
+) -> f32 {
+    if animation == TextAnimation::None {
+        return 1.0;
+    }
+    if !time_sec.is_finite() || !clip.start_time.is_finite() {
+        return 0.0;
+    }
+    let t = local_elapsed_sec(clip, time_sec);
+    let opacity = match animation {
+        TextAnimation::None => 1.0,
+        TextAnimation::FadeIn | TextAnimation::SlideUpIn => fade_in_opacity(t, edge_sec),
+        TextAnimation::FadeOut => fade_out_opacity(t, clip.duration, edge_sec),
+        TextAnimation::FadeInOut => {
+            fade_in_opacity(t, edge_sec).min(fade_out_opacity(t, clip.duration, edge_sec))
+        }
+    };
+    opacity.clamp(0.0, 1.0)
+}
+
+/// Pure vertical slide offset (px, positive = downward in egui
+/// coordinates) for `animation` at local time `t_sec` (seconds since the
+/// clip start — the caller computes `time_sec - clip.start_time`) over
+/// an edge of `edge_sec` seconds (sanitized as in [`opacity_at`]).
+///
+/// Only `SlideUpIn` moves: `(1 - progress) * text_height *
+/// [`SLIDE_UP_OFFSET_FRACTION`]`, where `progress` is the fade-in curve
+/// (`t / edge` clamped to `0.0..=1.0`). The clip therefore starts
+/// `text_height * 0.5` below its resting position and slides up to `0.0`
+/// by the end of the edge. Every other animation yields `0.0`, as does a
+/// non-finite or non-positive `text_height`.
+pub fn slide_offset_y(
+    animation: TextAnimation,
+    t_sec: f64,
+    edge_sec: f64,
+    text_height: f32,
+) -> f32 {
+    if animation != TextAnimation::SlideUpIn {
+        return 0.0;
+    }
+    let height = if text_height.is_finite() && text_height > 0.0 {
+        text_height
+    } else {
+        0.0
+    };
+    if height <= 0.0 {
+        return 0.0;
+    }
+    (1.0 - fade_in_opacity(t_sec, edge_sec)) * height * SLIDE_UP_OFFSET_FRACTION
+}
+
+/// Scale a color's (straight/unmultiplied) alpha by `opacity`, preserving
+/// its RGB channels. `opacity` is clamped to `0.0..=1.0`; a non-finite
+/// opacity is treated as `1.0`, and any opacity `>= 1.0` returns `color`
+/// unchanged — so the `TextAnimation::None` render path is byte-identical
+/// to the pre-animation renderer. Internal callers pass
+/// [`opacity_at`]'s already-clamped output.
+fn with_opacity(color: Color32, opacity: f32) -> Color32 {
+    let opacity = if opacity.is_finite() {
+        opacity.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    if opacity >= 1.0 {
+        return color;
+    }
+    let [r, g, b, a] = color.to_srgba_unmultiplied();
+    let a = (f32::from(a) * opacity).round() as u8;
+    Color32::from_rgba_unmultiplied(r, g, b, a)
+}
+
+// ---------------------------------------------------------------------------
 // Preview overlay painting
 // ---------------------------------------------------------------------------
 
-/// Draw every clip visible at `time_sec` over the preview `rect`: optional
-/// background box, then text with a drop shadow.
+/// Draw every clip visible at `time_sec` over the preview `rect`, with no
+/// entrance/exit animation. Delegates to
+/// [`render_preview_overlay_with_animation`] with `TextAnimation::None`
+/// (opacity `1.0`, slide offset `0.0` for every clip), so its behaviour
+/// is identical to the pre-animation renderer — existing callers
+/// (including [`render_text_overlay`] / [`preview_overlay_for`]) need no
+/// change. See the delegated-to function for paint order, stacking, and
+/// clipping.
+pub fn render_preview_overlay(painter: &Painter, rect: Rect, clips: &[TextClip], time_sec: f64) {
+    render_preview_overlay_with_animation(
+        painter,
+        rect,
+        clips,
+        time_sec,
+        TextAnimation::None,
+        DEFAULT_ANIMATION_EDGE_SEC,
+    );
+}
+
+/// Draw every clip visible at `time_sec` over the preview `rect`,
+/// applying `animation` (with an `edge_sec` entrance/exit edge, sanitized
+/// as in [`opacity_at`]) to every clip: optional background box, optional
+/// text outline (stroke), then text with a drop shadow. Paint order per
+/// clip: background fill, outline passes (only when the sanitized outline
+/// width is `> 0.0`), shadow galley, main galley. [`TextLayout`] is
+/// unchanged by the outline or the animation: the offset passes may
+/// extend past the glyph/text rect, and the painter clip rect below
+/// clips any overflow to the picture.
+///
+/// Animation is applied per clip as follows (all layers scaled — see
+/// [`opacity_at`]): the clip's opacity multiplies the alpha of *every*
+/// painted layer (background fill, outline passes, drop shadow, and main
+/// text — no layer is exempt), and its [`slide_offset_y`] is added to the
+/// vertical stack translation, shifting the text/bg rects (and anchor)
+/// down by that amount for the entrance. The slide never affects the
+/// stack block-height computation, and the translated bg rect is
+/// re-intersected with `rect` (and everything is painted under the clip
+/// rect), so a slid-down clip cannot paint outside the picture. With
+/// `TextAnimation::None` both are identities (opacity `1.0` leaves colors
+/// byte-unchanged, offset `0.0`), reproducing the pre-animation paint.
 ///
 /// `clips` is expected to be pre-filtered with [`visible_clips`] (matching
 /// the playhead), but each clip is re-checked against `time_sec` here so
@@ -670,28 +987,46 @@ pub fn add_text_clip_at_playhead(clips: &mut Vec<TextClip>, playhead_sec: f64) -
 /// block (each individually laid out by [`TextClipStyle::layout`], then
 /// translated by the stack offset). Painting is clipped to `rect`
 /// (`with_clip_rect`): stacked blocks taller than the preview, oversized
-/// glyphs, and the drop shadow cannot paint outside the picture. A
-/// non-finite or degenerate (zero/negative-area) `rect` paints nothing.
+/// glyphs, outline overflow, and the drop shadow cannot paint outside
+/// the picture. A non-finite or degenerate (zero/negative-area) `rect`
+/// paints nothing.
 ///
 /// Font sizes are screen-space px (see the module docs): only the wrap
 /// width scales with `rect`, the glyph size does not.
 ///
 /// Call-site: paint after the frame texture, over the fitted picture
 /// rect; see the module docs.
-pub fn render_preview_overlay(painter: &Painter, rect: Rect, clips: &[TextClip], time_sec: f64) {
+pub fn render_preview_overlay_with_animation(
+    painter: &Painter,
+    rect: Rect,
+    clips: &[TextClip],
+    time_sec: f64,
+    animation: TextAnimation,
+    edge_sec: f64,
+) {
     if !rect.is_finite() || rect.width() <= 0.0 || rect.height() <= 0.0 {
         return;
     }
     // Measure + lay out first so the stack can be centered as a block.
     let wrap_width = (rect.width() - 2.0 * PREVIEW_PADDING_PX).max(1.0);
-    let mut items: Vec<(Arc<egui::Galley>, TextLayout, Color32, Option<Color32>)> = Vec::new();
+    let mut items: Vec<(
+        Arc<egui::Galley>,
+        TextLayout,
+        Color32,
+        Option<Color32>,
+        Vec<Vec2>,
+        Color32,
+        f32,
+        f32,
+    )> = Vec::new();
     for clip in visible_clips(clips, time_sec) {
         if clip.style.text.trim().is_empty() {
             continue;
         }
         let font_id = clip.style.font_id();
         // Lay out uncolored (PLACEHOLDER) so the same galley can be painted
-        // twice with different colors: shadow, then real text.
+        // multiple times with different colors: outline passes (when on),
+        // shadow, then real text.
         let galley = painter.layout(
             clip.style.text.clone(),
             font_id,
@@ -699,7 +1034,26 @@ pub fn render_preview_overlay(painter: &Painter, rect: Rect, clips: &[TextClip],
             wrap_width,
         );
         let layout = clip.style.layout(rect, galley.rect.size());
-        items.push((galley, layout, clip.style.color32(), clip.style.bg_color32()));
+        // Per-clip animation state (T881): opacity scales every painted
+        // layer's alpha below; slide_y shifts this clip's layout rects
+        // down during a SlideUpIn entrance (on top of the stack offset).
+        let opacity = opacity_at(clip, animation, time_sec, edge_sec);
+        let slide_y = slide_offset_y(
+            animation,
+            local_elapsed_sec(clip, time_sec),
+            edge_sec,
+            layout.text_rect.height(),
+        );
+        items.push((
+            galley,
+            layout,
+            clip.style.color32(),
+            clip.style.bg_color32(),
+            outline_offsets(clip.style.outline_width_px),
+            clip.style.outline_color32(),
+            opacity,
+            slide_y,
+        ));
     }
     if items.is_empty() {
         return;
@@ -707,33 +1061,50 @@ pub fn render_preview_overlay(painter: &Painter, rect: Rect, clips: &[TextClip],
 
     // Stack offsets: each clip is laid out centered on its own; translate
     // so the whole block (heights + gaps) is centered on the preview.
-    let total_height: f32 = items.iter().map(|(_, l, _, _)| l.text_rect.height()).sum::<f32>()
+    let total_height: f32 = items
+        .iter()
+        .map(|(_, l, _, _, _, _, _, _)| l.text_rect.height())
+        .sum::<f32>()
         + STACK_GAP_PX * (items.len() - 1) as f32;
     let mut preceding = 0.0_f32; // heights + gaps of clips above this one
-    for (galley, layout, color, bg) in items {
+    for (galley, layout, color, bg, stroke_offsets, outline_color, opacity, slide_y) in items {
         let height = layout.text_rect.height();
         let dy = preceding - (total_height - height) / 2.0;
         preceding += height + STACK_GAP_PX;
-        let mut layout = layout.translated(Vec2::new(0.0, dy));
+        // Stack offset plus this clip's SlideUpIn entrance offset (0.0 for
+        // every other animation); translates text_rect, bg_rect, and
+        // anchor_pos together. `total_height` above is computed from the
+        // un-slid heights, so sliding never changes the stack layout.
+        let mut layout = layout.translated(Vec2::new(0.0, dy + slide_y));
         // Stacking can push the (individually clipped) bg box outside the
         // picture; re-intersect after translation.
         layout.bg_rect = layout.bg_rect.intersect(rect);
 
         let clipped = painter.with_clip_rect(rect);
+        // Animation opacity scales every layer's alpha (bg, outline,
+        // shadow, main text); at opacity 1.0 each is returned unchanged.
         if let Some(bg) = bg {
             if layout.bg_rect.is_positive() {
                 // `4.0` rounding mirrors preview.rs's rect_filled call.
-                clipped.rect_filled(layout.bg_rect, 4.0, bg);
+                clipped.rect_filled(layout.bg_rect, 4.0, with_opacity(bg, opacity));
             }
         }
         let shadow_offset = (layout.font_id.size * 0.04).clamp(1.0, 3.0);
         let origin = layout.text_rect.min;
+        // Outline (stroke) passes: after the bg fill, before the shadow
+        // and main text. Empty when the sanitized width is 0 (off), so
+        // the default style makes no extra galley calls and paints
+        // pixel-identically to before.
+        let scaled_outline_color = with_opacity(outline_color, opacity);
+        for offset in &stroke_offsets {
+            clipped.galley(origin + *offset, galley.clone(), scaled_outline_color);
+        }
         clipped.galley(
             origin + Vec2::new(shadow_offset, shadow_offset),
             galley.clone(),
-            SHADOW_COLOR,
+            with_opacity(SHADOW_COLOR, opacity),
         );
-        clipped.galley(origin, galley, color);
+        clipped.galley(origin, galley, with_opacity(color, opacity));
     }
 }
 
@@ -816,6 +1187,15 @@ mod tests {
         assert_eq!(style.color, [1.0, 1.0, 1.0, 1.0]);
         assert_eq!(style.align, TextAlign::Center);
         assert_eq!(style.bg, None);
+        // Outline off by default: 0 width, opaque black.
+        assert_eq!(style.outline_width_px, 0.0);
+        assert_eq!(style.outline_color, [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(style.outline_color32(), Color32::BLACK);
+        assert_eq!(style.sanitized_outline_width_px(), 0.0);
+        assert!(
+            outline_offsets(style.outline_width_px).is_empty(),
+            "default style makes no outline passes (pixel-identical)"
+        );
     }
 
     #[test]
@@ -884,6 +1264,109 @@ mod tests {
             color32_from_rgba([f32::NAN, 0.0, 0.0, 1.0]),
             Color32::from_rgba_unmultiplied(0, 0, 0, 255)
         );
+    }
+
+    // -- outline (stroke) ----------------------------------------------------
+
+    #[test]
+    fn outline_width_sanitize_clamps_0_to_24_and_rejects_non_finite() {
+        assert_eq!(MAX_OUTLINE_WIDTH_PX, 24.0);
+        for (bad, expected) in [
+            (f32::NAN, 0.0),
+            (f32::INFINITY, 0.0),
+            (f32::NEG_INFINITY, 0.0),
+            (-1.0, 0.0),
+            (-0.5, 0.0),
+            (0.0, 0.0),
+            (1.5, 1.5),
+            (24.0, 24.0),
+            (24.1, MAX_OUTLINE_WIDTH_PX),
+            (100.0, MAX_OUTLINE_WIDTH_PX),
+            (1e30, MAX_OUTLINE_WIDTH_PX),
+        ] {
+            assert_eq!(
+                sanitize_outline_width_px(bad),
+                expected,
+                "sanitize({bad})"
+            );
+            let style = TextClipStyle {
+                outline_width_px: bad,
+                ..TextClipStyle::default()
+            };
+            assert_eq!(
+                style.sanitized_outline_width_px(),
+                expected,
+                "style sanitize({bad})"
+            );
+        }
+        // Outline color goes through the same channel clamp as `color`.
+        let style = TextClipStyle {
+            outline_color: [2.0, -1.0, 0.5, f32::NAN],
+            ..TextClipStyle::default()
+        };
+        assert_eq!(
+            style.outline_color32(),
+            Color32::from_rgba_unmultiplied(255, 0, 128, 0)
+        );
+    }
+
+    #[test]
+    fn outline_offsets_empty_for_zero_negative_and_non_finite() {
+        // Zero (off) -> no passes: default-style rendering is unchanged.
+        assert!(outline_offsets(0.0).is_empty());
+        assert!(outline_offsets(-1.0).is_empty());
+        assert!(outline_offsets(-24.0).is_empty());
+        assert!(outline_offsets(f32::NAN).is_empty());
+        assert!(outline_offsets(f32::INFINITY).is_empty());
+        assert!(outline_offsets(f32::NEG_INFINITY).is_empty());
+        assert!(outline_offsets(TextClipStyle::default().outline_width_px).is_empty());
+    }
+
+    #[test]
+    fn outline_offsets_eight_passes_at_width_magnitude() {
+        assert_eq!(OUTLINE_OFFSETS.len(), 8);
+        let offsets = outline_offsets(4.0);
+        assert_eq!(offsets.len(), 8, "4 cardinal + 4 diagonal");
+        // Cardinal-first, exact.
+        assert_eq!(offsets[0], Vec2::new(4.0, 0.0));
+        assert_eq!(offsets[1], Vec2::new(-4.0, 0.0));
+        assert_eq!(offsets[2], Vec2::new(0.0, 4.0));
+        assert_eq!(offsets[3], Vec2::new(0.0, -4.0));
+        // Diagonals: per-axis w * 0.7071, so magnitude is also w.
+        let d = 4.0 * std::f32::consts::FRAC_1_SQRT_2;
+        assert!((offsets[4].x - d).abs() < 1e-6 && (offsets[4].y - d).abs() < 1e-6);
+        assert!((offsets[5].x - d).abs() < 1e-6 && (offsets[5].y + d).abs() < 1e-6);
+        assert!((offsets[6].x + d).abs() < 1e-6 && (offsets[6].y - d).abs() < 1e-6);
+        assert!((offsets[7].x + d).abs() < 1e-6 && (offsets[7].y + d).abs() < 1e-6);
+        for o in &offsets {
+            let mag = (o.x * o.x + o.y * o.y).sqrt();
+            assert!((mag - 4.0).abs() < 1e-5, "offset {o:?} magnitude {mag}");
+        }
+        // Oversized widths clamp to 24 before scaling.
+        let clamped = outline_offsets(100.0);
+        assert_eq!(clamped.len(), 8);
+        assert_eq!(clamped[0], Vec2::new(MAX_OUTLINE_WIDTH_PX, 0.0));
+        for o in &clamped {
+            let mag = (o.x * o.x + o.y * o.y).sqrt();
+            assert!((mag - MAX_OUTLINE_WIDTH_PX).abs() < 1e-4, "clamped {o:?} {mag}");
+        }
+        // Any positive width (even < 2) still yields the bounded 8 passes.
+        assert_eq!(outline_offsets(0.5).len(), 8);
+        assert_eq!(outline_offsets(1.0).len(), 8);
+    }
+
+    #[test]
+    fn outline_does_not_change_layout() {
+        // TextLayout is unchanged by the outline: same rects with and
+        // without a (max-width) outline; overflow is painter-clipped.
+        let plain = TextClipStyle::default().layout(preview(), Vec2::new(200.0, 50.0));
+        let outlined = TextClipStyle {
+            outline_width_px: MAX_OUTLINE_WIDTH_PX,
+            outline_color: [1.0, 0.0, 0.0, 1.0],
+            ..TextClipStyle::default()
+        }
+        .layout(preview(), Vec2::new(200.0, 50.0));
+        assert_eq!(outlined, plain);
     }
 
     // -- pure layout ---------------------------------------------------------
@@ -1202,6 +1685,8 @@ mod tests {
             color: [1.0, 0.8, 0.0, 1.0],
             align: TextAlign::Left,
             bg: Some([0.0, 0.0, 0.0, 0.5]),
+            outline_width_px: 2.5,
+            outline_color: [0.0, 0.0, 0.0, 1.0],
         }
     }
 
@@ -1308,6 +1793,8 @@ mod tests {
     fn clip_and_style_serde_round_trip() {
         let mut style = TextClipStyle::default();
         style.bg = Some([0.0, 0.0, 0.0, 0.5]);
+        style.outline_width_px = 3.5;
+        style.outline_color = [1.0, 0.0, 0.0, 0.75];
         let c = TextClip::new("t1", 1.5, 4.0, style);
         let json = serde_json::to_string(&c).expect("serialize");
         let back: TextClip = serde_json::from_str(&json).expect("deserialize");
@@ -1330,6 +1817,29 @@ mod tests {
         assert_eq!(style.color, [1.0, 1.0, 1.0, 1.0]);
         assert_eq!(style.align, TextAlign::Center);
         assert_eq!(style.bg, None);
+        assert_eq!(style.outline_width_px, DEFAULT_OUTLINE_WIDTH_PX);
+        assert_eq!(style.outline_color, DEFAULT_OUTLINE_COLOR);
+
+        // Legacy JSON (written before the outline fields existed): every
+        // pre-outline field present, no outline keys -> outline off/black.
+        let legacy: TextClipStyle = serde_json::from_str(
+            r#"{"text":"Old","font_size_px":32.0,"color":[1.0,0.0,0.0,1.0],"align":"left","bg":[0.0,0.0,0.0,0.5]}"#,
+        )
+        .expect("legacy style without outline fields");
+        assert_eq!(legacy.text, "Old");
+        assert_eq!(legacy.bg, Some([0.0, 0.0, 0.0, 0.5]));
+        assert_eq!(legacy.outline_width_px, 0.0);
+        assert_eq!(legacy.outline_color, [0.0, 0.0, 0.0, 1.0]);
+        assert!(outline_offsets(legacy.outline_width_px).is_empty());
+
+        // New JSON carrying outline fields round-trips them verbatim
+        // (sanitizing happens at paint time, not on load).
+        let outlined: TextClipStyle = serde_json::from_str(
+            r#"{"text":"Hi","outline_width_px":3.5,"outline_color":[1.0,0.0,0.0,0.5]}"#,
+        )
+        .expect("style with outline fields");
+        assert_eq!(outlined.outline_width_px, 3.5);
+        assert_eq!(outlined.outline_color, [1.0, 0.0, 0.0, 0.5]);
 
         // Style: empty object is the full default.
         let style: TextClipStyle = serde_json::from_str("{}").expect("empty style");
@@ -1357,5 +1867,266 @@ mod tests {
         assert_eq!(clip.style.text, "Yo");
         assert_eq!(clip.style.align, TextAlign::Left);
         assert_eq!(clip.style.font_size_px, DEFAULT_FONT_SIZE_PX);
+        assert_eq!(clip.style.outline_width_px, 0.0);
+        assert_eq!(clip.style.outline_color, [0.0, 0.0, 0.0, 1.0]);
+    }
+
+    // -- entrance/exit animation (T881) -------------------------------------
+
+    #[test]
+    fn animation_opacity_fade_in_and_slide_up_curves() {
+        // Clip [2, 7), edge 1s. All expectations are exact binary fractions.
+        let c = clip("a", 2.0, 5.0);
+        for animation in [TextAnimation::FadeIn, TextAnimation::SlideUpIn] {
+            for (time, expected) in [
+                (1.9, 0.0),  // before start
+                (2.0, 0.0),  // at start
+                (2.5, 0.5),  // mid-edge
+                (2.75, 0.75),
+                (3.0, 1.0),  // edge complete
+                (4.0, 1.0),
+                (6.999, 1.0), // still visible, no exit fade
+                (7.0, 1.0),  // at end: curve stays 1 (renderer stops painting)
+                (8.0, 1.0),  // after end
+            ] {
+                assert_eq!(
+                    opacity_at(&c, animation, time, 1.0),
+                    expected,
+                    "{animation:?} at {time}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn animation_opacity_fade_out_curve() {
+        let c = clip("a", 2.0, 5.0); // [2, 7), edge 1s
+        for (time, expected) in [
+            (1.0, 1.0),  // before start: far from the exit edge
+            (2.0, 1.0),  // at start
+            (5.0, 1.0),
+            (6.0, 1.0),  // exactly one edge before the end
+            (6.5, 0.5),  // mid-exit-edge
+            (6.75, 0.25),
+            (7.0, 0.0),  // at end
+            (8.0, 0.0),  // after end
+        ] {
+            assert_eq!(
+                opacity_at(&c, TextAnimation::FadeOut, time, 1.0),
+                expected,
+                "FadeOut at {time}"
+            );
+        }
+    }
+
+    #[test]
+    fn animation_opacity_fade_in_out_is_min_of_both_edges() {
+        let c = clip("a", 2.0, 5.0); // [2, 7), edge 1s
+        for (time, expected) in [
+            (1.0, 0.0), // before start: fade-in component is 0
+            (2.0, 0.0),
+            (2.5, 0.5), // entrance edge
+            (4.5, 1.0), // plateau
+            (6.5, 0.5), // exit edge
+            (7.0, 0.0),
+            (8.0, 0.0),
+        ] {
+            assert_eq!(
+                opacity_at(&c, TextAnimation::FadeInOut, time, 1.0),
+                expected,
+                "FadeInOut at {time}"
+            );
+        }
+        // `None` is opaque at every time, before/during/after visibility.
+        for time in [0.0, 1.9, 2.0, 4.5, 6.999, 7.0, 100.0] {
+            assert_eq!(opacity_at(&c, TextAnimation::None, time, 1.0), 1.0);
+        }
+    }
+
+    #[test]
+    fn animation_edge_sanitizes_to_one_second_unless_finite_positive() {
+        assert_eq!(DEFAULT_ANIMATION_EDGE_SEC, 1.0);
+        let c = clip("a", 2.0, 5.0);
+        for bad_edge in [0.0, -2.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                opacity_at(&c, TextAnimation::FadeIn, 2.5, bad_edge),
+                0.5,
+                "FadeIn half-edge, edge {bad_edge}"
+            );
+            assert_eq!(opacity_at(&c, TextAnimation::FadeIn, 3.0, bad_edge), 1.0);
+            assert_eq!(
+                opacity_at(&c, TextAnimation::FadeOut, 6.5, bad_edge),
+                0.5,
+                "FadeOut half-edge, edge {bad_edge}"
+            );
+            assert_eq!(
+                opacity_at(&c, TextAnimation::FadeInOut, 2.5, bad_edge),
+                0.5
+            );
+            // Slide progress uses the same sanitized edge.
+            assert_eq!(
+                slide_offset_y(TextAnimation::SlideUpIn, 0.5, bad_edge, 40.0),
+                10.0,
+                "slide half-edge, edge {bad_edge}"
+            );
+        }
+        // A valid edge is honored (2s here).
+        assert_eq!(opacity_at(&c, TextAnimation::FadeIn, 2.5, 2.0), 0.25);
+        assert_eq!(opacity_at(&c, TextAnimation::FadeIn, 3.0, 2.0), 0.5);
+        assert_eq!(opacity_at(&c, TextAnimation::FadeOut, 6.0, 2.0), 0.5);
+        assert_eq!(
+            slide_offset_y(TextAnimation::SlideUpIn, 0.5, 2.0, 40.0),
+            15.0,
+            "(1 - 0.25) * 40 * 0.5"
+        );
+    }
+
+    #[test]
+    fn animation_opacity_non_finite_inputs_are_zero_for_animated_variants() {
+        let c = clip("a", 2.0, 5.0);
+        for animation in [
+            TextAnimation::FadeIn,
+            TextAnimation::FadeOut,
+            TextAnimation::FadeInOut,
+            TextAnimation::SlideUpIn,
+        ] {
+            assert_eq!(opacity_at(&c, animation, f64::NAN, 1.0), 0.0, "{animation:?}");
+        }
+        assert_eq!(opacity_at(&c, TextAnimation::None, f64::NAN, 1.0), 1.0);
+
+        // Raw clip with a non-finite start / duration (never visible).
+        let bad_start = TextClip {
+            start_time: f64::NAN,
+            ..c.clone()
+        };
+        assert_eq!(opacity_at(&bad_start, TextAnimation::FadeIn, 0.0, 1.0), 0.0);
+        assert_eq!(opacity_at(&bad_start, TextAnimation::None, 0.0, 1.0), 1.0);
+        let bad_duration = TextClip {
+            start_time: 0.0,
+            duration: f64::NAN,
+            style: TextClipStyle::default(),
+        };
+        assert_eq!(
+            opacity_at(&bad_duration, TextAnimation::FadeOut, 0.0, 1.0),
+            0.0
+        );
+        assert_eq!(
+            opacity_at(&bad_duration, TextAnimation::FadeInOut, 0.5, 0.25),
+            0.0
+        );
+    }
+
+    #[test]
+    fn slide_offset_y_slides_up_over_the_edge_and_is_zero_otherwise() {
+        assert_eq!(SLIDE_UP_OFFSET_FRACTION, 0.5);
+        // Height 40 => starts 20px below resting position, easing to 0.
+        for (t, expected) in [
+            (-1.0, 20.0), // before start: full offset
+            (0.0, 20.0),  // at start
+            (0.5, 10.0),  // half-edge (edge 1s)
+            (0.75, 5.0),
+            (1.0, 0.0), // edge complete
+            (5.0, 0.0),
+        ] {
+            assert_eq!(
+                slide_offset_y(TextAnimation::SlideUpIn, t, 1.0, 40.0),
+                expected,
+                "SlideUpIn t={t}"
+            );
+        }
+        assert_eq!(slide_offset_y(TextAnimation::SlideUpIn, 0.0, 1.0, 48.0), 24.0);
+        // Every other animation never offsets, at any local time.
+        for animation in [
+            TextAnimation::None,
+            TextAnimation::FadeIn,
+            TextAnimation::FadeOut,
+            TextAnimation::FadeInOut,
+        ] {
+            for t in [0.0, 0.5, 1.0] {
+                assert_eq!(slide_offset_y(animation, t, 1.0, 40.0), 0.0, "{animation:?}");
+            }
+        }
+        // Bad heights sanitize to no offset.
+        for bad_height in [0.0, -10.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(
+                slide_offset_y(TextAnimation::SlideUpIn, 0.0, 1.0, bad_height),
+                0.0,
+                "height {bad_height}"
+            );
+        }
+    }
+
+    #[test]
+    fn animation_none_is_the_identity_the_old_render_path_relies_on() {
+        // Spot equivalence for `render_preview_overlay` (which delegates
+        // with `None`): within visibility the old path's opacity is
+        // always 1, its slide offset always 0, and scaling any layer
+        // color by that opacity returns the color unchanged. (Helper
+        // assertion, not a pixel test.)
+        let c = clip("a", 2.0, 5.0); // [2, 7)
+        let colors = [
+            c.style.color32(),
+            color32_from_rgba([0.0, 0.0, 0.0, 0.5]), // bg-style semi-transparent
+            SHADOW_COLOR,
+            c.style.outline_color32(),
+        ];
+        for time in [2.0, 2.5, 3.0, 4.5, 6.999] {
+            assert!(c.is_visible_at(time), "visible at {time}");
+            let opacity = opacity_at(&c, TextAnimation::None, time, 1.0);
+            assert_eq!(opacity, 1.0);
+            assert_eq!(
+                slide_offset_y(
+                    TextAnimation::None,
+                    local_elapsed_sec(&c, time),
+                    1.0,
+                    48.0,
+                ),
+                0.0
+            );
+            for color in colors {
+                assert_eq!(with_opacity(color, opacity), color, "color at {time}");
+            }
+        }
+    }
+
+    #[test]
+    fn with_opacity_scales_alpha_preserving_unmultiplied_rgb() {
+        // Opaque white at half opacity; semi-transparent red at half again.
+        assert_eq!(
+            with_opacity(Color32::WHITE, 0.5),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 128)
+        );
+        let semi_red = color32_from_rgba([1.0, 0.0, 0.0, 0.5]);
+        assert_eq!(semi_red, Color32::from_rgba_unmultiplied(255, 0, 0, 128));
+        assert_eq!(
+            with_opacity(semi_red, 0.5),
+            Color32::from_rgba_unmultiplied(255, 0, 0, 64)
+        );
+        assert_eq!(
+            with_opacity(SHADOW_COLOR, 0.5),
+            Color32::from_rgba_unmultiplied(0, 0, 0, 80)
+        );
+        // Identity at/above 1 (and for a non-finite opacity); transparent at 0.
+        assert_eq!(with_opacity(semi_red, 1.0), semi_red);
+        assert_eq!(with_opacity(semi_red, 1.25), semi_red);
+        assert_eq!(with_opacity(semi_red, f32::NAN), semi_red);
+        assert_eq!(with_opacity(Color32::WHITE, 0.0), Color32::TRANSPARENT);
+    }
+
+    #[test]
+    fn text_animation_default_and_serde_round_trip() {
+        assert_eq!(TextAnimation::default(), TextAnimation::None);
+        for (animation, json) in [
+            (TextAnimation::None, "\"none\""),
+            (TextAnimation::FadeIn, "\"fade_in\""),
+            (TextAnimation::FadeOut, "\"fade_out\""),
+            (TextAnimation::FadeInOut, "\"fade_in_out\""),
+            (TextAnimation::SlideUpIn, "\"slide_up_in\""),
+        ] {
+            assert_eq!(serde_json::to_string(&animation).expect("serialize"), json);
+            let back: TextAnimation =
+                serde_json::from_str(json).expect("deserialize animation");
+            assert_eq!(back, animation);
+        }
     }
 }

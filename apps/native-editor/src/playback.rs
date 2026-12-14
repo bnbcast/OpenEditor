@@ -1,7 +1,9 @@
 //! Continuous decode pump (T686): one long-lived ffmpeg process streams
 //! raw RGBA frames for the preview pane, replacing the per-frame ffmpeg
-//! spawns in `preview.rs` (which remain the current display path; this
-//! module is deliberately not wired into `PreviewPane`/`app.rs` yet).
+//! spawns in `preview.rs` while playing: `PreviewPane` drives it via
+//! `sync_pump`/`start_pump`/`poll_pump` there, but the `app.rs` embed
+//! still forces the pane's `playing` false each frame, so in-app display
+//! falls back to those per-frame grabs.
 //!
 //! How it works:
 //! - [`FramePump::start`] spawns a supervisor thread via
@@ -31,16 +33,37 @@
 //! [`FramePump::poll_latest`] drains the channel to the newest frame,
 //! dropping stale ones — the display-side counterpart of the coalescing
 //! `preview.rs` does while a grab is in flight. `PumpedFrame::pts_sec`
-//! is relative to the first pumped frame (`index / fps`); the absolute
-//! media time is approximately `config.start_sec + pts_sec` (the input
-//! seek lands at or after `start_sec` — see [`build_decode_args`]).
+//! is relative to the first pumped frame (`index / fps`); each frame also
+//! carries the config's sanitised `start_sec` (stamped by the reader at
+//! emission), so [`PumpedFrame::absolute_pts_sec`] is the approximate
+//! absolute media time (`start_sec + pts_sec`; the input seek lands at
+//! or after `start_sec` — see [`build_decode_args`]) without the caller
+//! having to reach back into the pump's config.
 //!
-//! Status / what remains (follow-up wiring, not in this module):
-//! - Nothing here is hooked into `PreviewPane`, `app.rs`, or the
-//!   transport yet: the pane still shows stills from per-frame grabs.
-//!   Wiring needs to (re)start the pump on source/seek changes, pace
-//!   pumped frames against the playhead clock, and upload the newest
-//!   RGBA as a texture each egui frame.
+//! Looping ([`PumpLoopMode::Repeat`]) is deliberately *not* handled in
+//! the reader/supervisor: the ffmpeg process simply reaches EOF and the
+//! stream ends. Instead the integrator drives it at the `FramePump`
+//! level — when `poll_latest` yields `None` (channel drained) and
+//! [`FramePump::is_alive`] is `false` and
+//! [`needs_restart_on_eof`] agrees for the config's mode, call
+//! [`FramePump::restart_with_same_config`] to start a fresh pump with
+//! the same config/program (decoding again from `config.start_sec`).
+//! [`FramePump::restart_with_same_config`] only replaces the running
+//! pump after the new one has started successfully; on failure the old
+//! pump (its receiver, config and stderr tail) is left untouched.
+//! Seek-by-restart is [`FramePump::restart_at`]: the same success-only
+//! swap, but the replacement decodes from a new sanitised `start_sec`
+//! ([`FramePumpConfig::with_start_sec`]) instead of the current one.
+//!
+//! Status / what remains:
+//! - `PreviewPane` (`preview.rs`) is wired up: its `sync_pump`/
+//!   `start_pump`/`poll_pump` (re)start the pump on source/seek changes,
+//!   pace pumped frames against the playhead clock, and upload the
+//!   newest RGBA as a texture each egui frame. The `app.rs` embed still
+//!   forces the pane's `playing` false (`central_preview_ui`), so in the
+//!   full app the pane stays paused and display uses the grab fallback;
+//!   enabling the pump in-app would need that embed to stop forcing
+//!   `playing` false (without double-advancing the canonical transport).
 //! - Audio is out of scope: the pump is video-only (`-an`); lip-sync /
 //!   an audio clock would be a separate stream from the app side.
 //! - `pts_sec` assumes the constant `fps` in [`FramePumpConfig`]; VFR
@@ -140,10 +163,30 @@ fn sanitize_dim(dim: u32) -> u32 {
     dim.clamp(1, MAX_DIMENSION)
 }
 
+/// Whether a pump that reaches EOF should be restarted so the stream
+/// loops. [`Off`](PumpLoopMode::Off) is the default (and the only
+/// behaviour before this field existed): EOF just ends the pump.
+/// [`Repeat`](PumpLoopMode::Repeat) does not make the reader loop
+/// internally — see [`needs_restart_on_eof`] /
+/// [`FramePump::restart_with_same_config`] for the integrator-driven
+/// restart it enables, which re-decodes from `config.start_sec`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PumpLoopMode {
+    /// Play once to EOF, then stop (default).
+    #[default]
+    Off,
+    /// On EOF, restart the pump with the same config (integrator-driven
+    /// via [`FramePump::restart_with_same_config`]).
+    Repeat,
+}
+
 /// What to decode: `source` at `width`x`height`, assumed constant
 /// `fps`, starting near `start_sec`. Fields are stored raw; callers
 /// (and [`build_decode_args`]/[`FramePump::start`] internally) work with
-/// the [`sanitized`](FramePumpConfig::sanitized) copy.
+/// the [`sanitized`](FramePumpConfig::sanitized) copy. `loop_mode` is
+/// appended after the original fields, so existing field order/meaning
+/// is unchanged; external struct-literal constructions must now name it
+/// (e.g. `loop_mode: PumpLoopMode::Off`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct FramePumpConfig {
     pub source: PathBuf,
@@ -151,6 +194,7 @@ pub struct FramePumpConfig {
     pub height: u32,
     pub fps: f64,
     pub start_sec: f64,
+    pub loop_mode: PumpLoopMode,
 }
 
 impl FramePumpConfig {
@@ -166,8 +210,35 @@ impl FramePumpConfig {
             height: sanitize_dim(self.height),
             fps: sanitize_fps(self.fps),
             start_sec: sanitize_start(self.start_sec),
+            // No sanitising needed: the enum has no invalid values.
+            loop_mode: self.loop_mode,
         }
     }
+
+    /// A sanitised copy starting at `start_sec`: the new start is
+    /// sanitised with the same rule as [`sanitized`](Self::sanitized)
+    /// (finite and positive passes through, everything else — negative,
+    /// `NaN`, infinite, `-0.0` — becomes `0.0`), and every other field
+    /// comes from the sanitised copy too. `source` and `loop_mode` are
+    /// preserved; `self` is unchanged. Mirrors
+    /// `audio_out::AudioPreviewConfig::with_start_sec`.
+    pub fn with_start_sec(&self, start_sec: f64) -> Self {
+        let mut config = self.sanitized();
+        config.start_sec = sanitize_start(start_sec);
+        config
+    }
+}
+
+/// Whether an EOF-ended pump should be restarted for looping: only
+/// [`PumpLoopMode::Repeat`] with a dead pump (`alive == false`). Pure.
+///
+/// The integrator (`PreviewPane`) calls this after a poll that yielded
+/// no frame: a `None` from [`FramePump::poll_latest`] alone is not EOF
+/// (the pump may simply have no new frame yet while alive), so combine
+/// it as `needs_restart_on_eof(pump.config().loop_mode, pump.is_alive())`
+/// and, when true, call [`FramePump::restart_with_same_config`].
+pub fn needs_restart_on_eof(mode: PumpLoopMode, alive: bool) -> bool {
+    mode == PumpLoopMode::Repeat && !alive
 }
 
 /// Exact byte count of one 8-bit RGBA frame at `width`x`height`, or
@@ -191,7 +262,9 @@ pub fn frame_bytes(width: u32, height: u32) -> Option<usize> {
 /// the sanitised config. Pure.
 ///
 /// Shape (mirrors `preview.rs::build_frame_args_os`, minus its
-/// one-frame limit): `-ss <start>` *before* `-i <source>` is ffmpeg
+/// one-frame limit): `-protocol_whitelist file,pipe` (after `-nostdin`,
+/// before `-ss`/`-i`) restricts ffmpeg to the `file`/`pipe` protocols
+/// for the input. `-ss <start>` *before* `-i <source>` is ffmpeg
 /// input seeking — ffmpeg packet-seeks near `start_sec` and
 /// decodes-and-discards to it, so the first pumped frame lands at or
 /// just after `start_sec` (fast, but not frame-accurate). The output is
@@ -206,6 +279,8 @@ pub fn build_decode_args(config: &FramePumpConfig) -> Vec<OsString> {
         s("-loglevel"),
         s("error"),
         s("-nostdin"),
+        s("-protocol_whitelist"),
+        s("file,pipe"),
         s("-ss"),
         OsString::from(format!("{:.6}", config.start_sec)),
         s("-i"),
@@ -231,13 +306,27 @@ pub fn build_decode_args(config: &FramePumpConfig) -> Vec<OsString> {
 
 /// One decoded frame from the pump. `rgba` is exactly
 /// `width * height * 4` bytes (the configured size). `pts_sec` is
-/// relative to the first pumped frame (`index / fps`); add the config's
-/// `start_sec` for approximate absolute media time.
+/// relative to the first pumped frame (`index / fps`); `start_sec` is
+/// the sanitised `config.start_sec` of the pump that emitted the frame
+/// (stamped by the reader — see [`PumpedFrame::absolute_pts_sec`]).
+/// `start_sec` is appended after the original fields, so their order
+/// and meaning are unchanged.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PumpedFrame {
     pub index: u64,
     pub pts_sec: f64,
     pub rgba: Vec<u8>,
+    pub start_sec: f64,
+}
+
+impl PumpedFrame {
+    /// Approximate absolute media time of this frame:
+    /// `start_sec + pts_sec`, using the sanitised config start stamped
+    /// onto the frame at emission. The input seek lands at or after
+    /// `start_sec`, so this is approximate (see [`build_decode_args`]).
+    pub fn absolute_pts_sec(&self) -> f64 {
+        self.start_sec + self.pts_sec
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -253,12 +342,16 @@ pub struct PumpedFrame {
 /// a fast reader stops promptly when cancelled mid-stream. A reader
 /// blocked *inside* `read_exact` is not woken by the flag; in the real
 /// pump the supervisor kills ffmpeg, which closes the pipe and ends the
-/// read. `fps` is sanitised the same way as in [`FramePumpConfig`].
+/// read. `fps` is sanitised the same way as in [`FramePumpConfig`];
+/// `start_sec` likewise (finite/non-negative, else `0.0`) and is
+/// stamped onto every emitted frame as
+/// [`PumpedFrame::start_sec`].
 /// Blocking: call on a worker thread (or directly in tests).
 fn pump_reader<R: Read>(
     mut reader: R,
     frame_size: usize,
     fps: f64,
+    start_sec: f64,
     tx: SyncSender<PumpedFrame>,
     cancel: &AtomicBool,
 ) {
@@ -266,6 +359,7 @@ fn pump_reader<R: Read>(
         return;
     }
     let fps = sanitize_fps(fps);
+    let start_sec = sanitize_start(start_sec);
     let mut index: u64 = 0;
     loop {
         if cancel.load(Ordering::SeqCst) {
@@ -284,6 +378,7 @@ fn pump_reader<R: Read>(
             index,
             pts_sec: index as f64 / fps,
             rgba,
+            start_sec,
         };
         if tx.send(frame).is_err() {
             break;
@@ -350,6 +445,7 @@ fn pump_supervisor(
     args: Vec<OsString>,
     frame_size: usize,
     fps: f64,
+    start_sec: f64,
     tx: SyncSender<PumpedFrame>,
     cancel: Arc<AtomicBool>,
     stderr_text: Arc<Mutex<String>>,
@@ -409,7 +505,9 @@ fn pump_supervisor(
     let reader_cancel = Arc::clone(&cancel);
     let reader_handle = match std::thread::Builder::new()
         .name("openreel-playback-reader".to_string())
-        .spawn(move || pump_reader(stdout_pipe, frame_size, fps, tx, &reader_cancel))
+        .spawn(move || {
+            pump_reader(stdout_pipe, frame_size, fps, start_sec, tx, &reader_cancel)
+        })
     {
         Ok(handle) => handle,
         Err(e) => {
@@ -463,6 +561,11 @@ fn pump_supervisor(
 /// kill ffmpeg and join all threads.
 pub struct FramePump {
     config: FramePumpConfig,
+    /// Retained from [`start`](FramePump::start) so
+    /// [`restart_with_same_config`](FramePump::restart_with_same_config)
+    /// and [`restart_at`](FramePump::restart_at) can relaunch the
+    /// identical program.
+    ffmpeg_program: OsString,
     rx: Option<Receiver<PumpedFrame>>,
     handle: Option<JoinHandle<()>>,
     cancel: Arc<AtomicBool>,
@@ -499,6 +602,7 @@ impl FramePump {
             .ok_or(PlaybackError::FrameTooLarge)?;
         let args = build_decode_args(&config);
         let fps = config.fps;
+        let start_sec = config.start_sec;
 
         let (tx, rx) = sync_channel(PUMP_CHANNEL_CAPACITY);
         let cancel = Arc::new(AtomicBool::new(false));
@@ -507,7 +611,10 @@ impl FramePump {
 
         let supervisor_cancel = Arc::clone(&cancel);
         let supervisor_stderr = Arc::clone(&stderr_text);
+        // One copy for the supervisor thread, one retained on the pump
+        // for `restart_with_same_config`.
         let ffmpeg_program = ffmpeg_program.to_os_string();
+        let retained_program = ffmpeg_program.clone();
         // `Builder::spawn` (not `thread::spawn`) so a refused thread
         // start is a recoverable error instead of a panic — and no
         // ffmpeg child exists yet at this point, so nothing can leak.
@@ -519,6 +626,7 @@ impl FramePump {
                     args,
                     frame_size,
                     fps,
+                    start_sec,
                     tx,
                     supervisor_cancel,
                     supervisor_stderr,
@@ -534,6 +642,7 @@ impl FramePump {
         match startup_rx.recv() {
             Ok(Ok(child_pid)) => Ok(Self {
                 config,
+                ffmpeg_program: retained_program,
                 rx: Some(rx),
                 handle: Some(handle),
                 cancel,
@@ -624,6 +733,70 @@ impl FramePump {
         }
         self.child_pid = None;
     }
+
+    /// Restart the pump with the exact config (including `loop_mode`
+    /// and `start_sec` — the new stream decodes again from there, with
+    /// frame indices/`pts_sec` reset) and ffmpeg program retained by
+    /// [`start`](FramePump::start). This is the [`PumpLoopMode::Repeat`]
+    /// mechanism: the integrator (`PreviewPane`) calls it when
+    /// `poll_latest` yields `None`, [`is_alive`](FramePump::is_alive) is
+    /// `false`, and [`needs_restart_on_eof`] says the mode wants a
+    /// restart — i.e. only once the old stream is fully drained, never
+    /// merely because no new frame has arrived yet.
+    ///
+    /// Replacement is success-only: the new pump is started first into
+    /// a temporary, and the old pump is stopped/swapped out only after
+    /// that succeeds (so two ffmpeg decoders briefly overlap on
+    /// success — an accepted trade for never losing the old handle).
+    /// On failure the `Err` is returned and `self` is left completely
+    /// untouched — receiver, cancel flag, config and
+    /// [`stderr_tail`](FramePump::stderr_tail) all preserved — so the
+    /// caller can still surface the old pump's stderr, stop/reap it,
+    /// and fall back (e.g. to per-frame grabs) as it would for a dead
+    /// pump. A dead (EOF) pump therefore stays dead-but-intact after a
+    /// failed restart, rather than being half-replaced.
+    pub fn restart_with_same_config(&mut self) -> Result<(), PlaybackError> {
+        let new_pump = FramePump::start(self.config.clone(), &self.ffmpeg_program)?;
+        self.stop();
+        *self = new_pump;
+        Ok(())
+    }
+
+    /// Restart the pump at a new start offset: the retained source,
+    /// dimensions, frame rate, `loop_mode` and ffmpeg program are kept,
+    /// and the replacement decodes again from `start_sec` (frame
+    /// indices/`pts_sec` reset; the first frame lands at or just after
+    /// it — see [`build_decode_args`] on the input seek). This is the
+    /// seek-by-restart counterpart of
+    /// [`restart_with_same_config`](FramePump::restart_with_same_config)
+    /// (which re-decodes from the current `config.start_sec`, e.g. for
+    /// [`PumpLoopMode::Repeat`]).
+    ///
+    /// `start_sec` is sanitised via
+    /// [`FramePumpConfig::with_start_sec`] — finite and positive passes
+    /// through, negative/`NaN`/infinite becomes `0.0` — so
+    /// `restart_at(-1.0)`/`restart_at(f64::NAN)` start from the
+    /// beginning on success, and [`config`](FramePump::config) then
+    /// reports that sanitised start.
+    ///
+    /// Replacement is success-only, exactly like
+    /// [`restart_with_same_config`](FramePump::restart_with_same_config):
+    /// the new pump is started first into a temporary, and this pump
+    /// is stopped/swapped out only after that succeeds (so two ffmpeg
+    /// decoders briefly overlap on success — an accepted trade for
+    /// never losing the old handle). On failure the `Err` is returned
+    /// and `self` is left completely untouched — receiver, cancel
+    /// flag, config (including the old `start_sec`) and
+    /// [`stderr_tail`](FramePump::stderr_tail) all preserved — so the
+    /// caller can still surface the old pump's stderr, stop/reap it,
+    /// and fall back as it would for a dead pump.
+    pub fn restart_at(&mut self, start_sec: f64) -> Result<(), PlaybackError> {
+        let new_config = self.config.with_start_sec(start_sec);
+        let new_pump = FramePump::start(new_config, &self.ffmpeg_program)?;
+        self.stop();
+        *self = new_pump;
+        Ok(())
+    }
 }
 
 impl Drop for FramePump {
@@ -648,6 +821,7 @@ mod tests {
             height,
             fps,
             start_sec,
+            loop_mode: PumpLoopMode::Off,
         }
     }
 
@@ -663,14 +837,21 @@ mod tests {
             index,
             pts_sec: index as f64 / 25.0,
             rgba: vec![byte; 4],
+            start_sec: 0.0,
         }
     }
 
     /// A `FramePump` backed only by a hand-fed channel (no threads), for
-    /// testing `poll_latest`/`is_alive`/`stop` without ffmpeg.
+    /// testing `poll_latest`/`is_alive`/`stop` without ffmpeg. Its
+    /// retained program is deliberately a missing binary, so
+    /// `restart_with_same_config`/`restart_at` exercise the
+    /// spawn-failure path (and must leave this pump untouched — see
+    /// `restart_with_bogus_program_preserves_old_pump` /
+    /// `restart_at_with_bogus_program_preserves_old_pump`).
     fn test_pump(rx: Receiver<PumpedFrame>) -> FramePump {
         FramePump {
             config: config("unused.mp4", 2, 2, 25.0, 0.0),
+            ffmpeg_program: OsString::from("openreel-definitely-missing-ffmpeg-t761"),
             rx: Some(rx),
             handle: None,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -745,6 +926,79 @@ mod tests {
         assert_eq!(clean.source, PathBuf::from("dir/a.mp4"));
     }
 
+    #[test]
+    fn with_start_sec_sanitize_matrix_preserves_other_fields() {
+        let mut base = config("dir/a.mp4", 640, 360, 25.0, 5.0);
+        base.loop_mode = PumpLoopMode::Repeat;
+        for (input, expected) in [
+            (-1.0, 0.0),
+            (-3.5, 0.0),
+            (f64::NAN, 0.0),
+            (f64::INFINITY, 0.0),
+            (f64::NEG_INFINITY, 0.0),
+            (-0.0, 0.0),
+            (0.0, 0.0),
+            (0.001, 0.001),
+            (12.5, 12.5),
+            (86_400.0, 86_400.0),
+        ] {
+            let moved = base.with_start_sec(input);
+            assert_eq!(moved.start_sec, expected, "start {input}");
+            assert_eq!(moved.source, base.source, "start {input}");
+            assert_eq!(
+                (moved.width, moved.height, moved.fps),
+                (640, 360, 25.0),
+                "start {input}"
+            );
+            assert_eq!(moved.loop_mode, PumpLoopMode::Repeat, "start {input}");
+            assert_eq!(base.start_sec, 5.0, "original unchanged for {input}");
+        }
+        // The sanitised start is what decode/seek would use: a bad
+        // input seeks to 0, a valid one to itself.
+        let zeroed = args_strings(&base.with_start_sec(-1.0));
+        let ss = zeroed.iter().position(|a| a == "-ss").expect("-ss present");
+        assert_eq!(zeroed[ss + 1], "0.000000");
+        let shifted = args_strings(&base.with_start_sec(12.5));
+        let ss = shifted.iter().position(|a| a == "-ss").expect("-ss present");
+        assert_eq!(shifted[ss + 1], "12.500000");
+    }
+
+    #[test]
+    fn with_start_sec_returns_fully_sanitized_copy() {
+        // Like `sanitized()`, every field is sanitised in the copy;
+        // the original is untouched.
+        let dirty = config("a.mp4", 0, 999_999, f64::NAN, -3.0);
+        let moved = dirty.with_start_sec(12.5);
+        assert_eq!((moved.width, moved.height), (1, MAX_DIMENSION));
+        assert_eq!(moved.fps, DEFAULT_FPS);
+        assert_eq!(moved.start_sec, 12.5);
+        assert_eq!(moved.source, PathBuf::from("a.mp4"));
+        assert_eq!(dirty.width, 0);
+        assert_eq!(dirty.height, 999_999);
+        assert!(dirty.fps.is_nan());
+        assert_eq!(dirty.start_sec, -3.0);
+    }
+
+    #[test]
+    fn loop_mode_defaults_to_off_and_sanitized_preserves_it() {
+        assert_eq!(PumpLoopMode::default(), PumpLoopMode::Off);
+        assert_eq!(config("a.mp4", 2, 2, 25.0, 0.0).loop_mode, PumpLoopMode::Off);
+        let mut repeat = config("a.mp4", 2, 2, 25.0, 0.0);
+        repeat.loop_mode = PumpLoopMode::Repeat;
+        assert_eq!(repeat.sanitized().loop_mode, PumpLoopMode::Repeat);
+        assert_eq!(repeat.loop_mode, PumpLoopMode::Repeat, "original unchanged");
+    }
+
+    #[test]
+    fn needs_restart_on_eof_table() {
+        // Only Repeat + dead restarts; alive ("no frame yet") never does,
+        // and Off never does even at EOF.
+        assert!(!needs_restart_on_eof(PumpLoopMode::Off, true));
+        assert!(!needs_restart_on_eof(PumpLoopMode::Off, false));
+        assert!(!needs_restart_on_eof(PumpLoopMode::Repeat, true));
+        assert!(needs_restart_on_eof(PumpLoopMode::Repeat, false));
+    }
+
     // --- decode args --------------------------------------------------------
 
     #[test]
@@ -753,8 +1007,9 @@ mod tests {
         assert_eq!(
             args,
             vec![
-                "-hide_banner", "-loglevel", "error", "-nostdin", "-ss", "2.500000", "-i",
-                "clip.mp4", "-map", "0:v:0", "-an", "-sn", "-dn", "-vf", "scale=640:360", "-f",
+                "-hide_banner", "-loglevel", "error", "-nostdin", "-protocol_whitelist",
+                "file,pipe", "-ss", "2.500000", "-i", "clip.mp4", "-map", "0:v:0", "-an", "-sn",
+                "-dn", "-vf", "scale=640:360", "-f",
                 "rawvideo", "-pix_fmt", "rgba", "-",
             ]
             .iter()
@@ -765,6 +1020,16 @@ mod tests {
         let ss = args.iter().position(|a| a == "-ss").expect("-ss present");
         let i = args.iter().position(|a| a == "-i").expect("-i present");
         assert!(ss < i, "-ss at {ss} must precede -i at {i}");
+        // Protocol whitelist (with its value) precedes `-i`.
+        let whitelist = args
+            .iter()
+            .position(|a| a == "-protocol_whitelist")
+            .expect("-protocol_whitelist present");
+        assert_eq!(args[whitelist + 1], "file,pipe");
+        assert!(
+            whitelist < i,
+            "-protocol_whitelist at {whitelist} must precede -i at {i}"
+        );
         // Streaming pump: no one-frame limit like the preview grab.
         assert!(!args.iter().any(|a| a == "-frames:v"), "no frame limit: {args:?}");
         assert_eq!(args.last().map(String::as_str), Some("-"));
@@ -773,6 +1038,16 @@ mod tests {
     #[test]
     fn build_decode_args_uses_sanitised_values() {
         let args = args_strings(&config("clip.mp4", 0, 99_999, f64::NAN, -3.0));
+        let whitelist = args
+            .iter()
+            .position(|a| a == "-protocol_whitelist")
+            .expect("-protocol_whitelist present");
+        assert_eq!(args[whitelist + 1], "file,pipe");
+        let i = args.iter().position(|a| a == "-i").expect("-i present");
+        assert!(
+            whitelist < i,
+            "-protocol_whitelist at {whitelist} must precede -i at {i}"
+        );
         assert!(args.iter().any(|a| a == "scale=1:8192"), "{args:?}");
         let ss = args.iter().position(|a| a == "-ss").expect("-ss present");
         assert_eq!(args[ss + 1], "0.000000");
@@ -809,7 +1084,7 @@ mod tests {
         let data: Vec<u8> = [10u8, 20, 30].iter().flat_map(|b| [*b; 4]).collect();
         let (tx, rx) = sync_channel(16);
         let cancel = AtomicBool::new(false);
-        pump_reader(Cursor::new(data), 4, 25.0, tx, &cancel);
+        pump_reader(Cursor::new(data), 4, 25.0, 0.0, tx, &cancel);
 
         let frames = collect_frames(&rx);
         assert_eq!(frames.len(), 3);
@@ -831,7 +1106,7 @@ mod tests {
         data.extend_from_slice(&[9, 9]); // partial third frame
         let (tx, rx) = sync_channel(16);
         let cancel = AtomicBool::new(false);
-        pump_reader(Cursor::new(data), 4, 25.0, tx, &cancel);
+        pump_reader(Cursor::new(data), 4, 25.0, 0.0, tx, &cancel);
 
         let frames = collect_frames(&rx);
         assert_eq!(frames.len(), 2);
@@ -842,7 +1117,7 @@ mod tests {
     fn reader_with_pre_set_cancel_emits_nothing() {
         let (tx, rx) = sync_channel(16);
         let cancel = AtomicBool::new(true);
-        pump_reader(Cursor::new(vec![1u8; 40]), 4, 25.0, tx, &cancel);
+        pump_reader(Cursor::new(vec![1u8; 40]), 4, 25.0, 0.0, tx, &cancel);
         assert!(collect_frames(&rx).is_empty());
     }
 
@@ -856,7 +1131,7 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(false));
         let reader_cancel = Arc::clone(&cancel);
         let handle = std::thread::spawn(move || {
-            pump_reader(Cursor::new(data), 4, 25.0, tx, &reader_cancel)
+            pump_reader(Cursor::new(data), 4, 25.0, 0.0, tx, &reader_cancel)
         });
 
         for _ in 0..3 {
@@ -886,10 +1161,51 @@ mod tests {
     fn reader_sanitises_invalid_fps_for_pts() {
         let (tx, rx) = sync_channel(16);
         let cancel = AtomicBool::new(false);
-        pump_reader(Cursor::new(vec![1u8; 8]), 4, f64::NAN, tx, &cancel);
+        pump_reader(Cursor::new(vec![1u8; 8]), 4, f64::NAN, 0.0, tx, &cancel);
         let frames = collect_frames(&rx);
         assert_eq!(frames.len(), 2);
         assert!((frames[1].pts_sec - 1.0 / DEFAULT_FPS).abs() < 1e-12);
+    }
+
+    #[test]
+    fn absolute_pts_sec_is_start_plus_pts() {
+        let frame = PumpedFrame {
+            index: 25,
+            pts_sec: 1.0,
+            rgba: vec![0u8; 4],
+            start_sec: 12.5,
+        };
+        assert_eq!(frame.absolute_pts_sec(), 12.5 + 1.0);
+        // First pumped frame: pts 0, so absolute time is the start itself.
+        let first = PumpedFrame { pts_sec: 0.0, index: 0, ..frame.clone() };
+        assert_eq!(first.absolute_pts_sec(), 12.5);
+    }
+
+    #[test]
+    fn reader_stamps_sanitized_start_sec_on_every_frame() {
+        let (tx, rx) = sync_channel(16);
+        let cancel = AtomicBool::new(false);
+        pump_reader(Cursor::new(vec![1u8; 12]), 4, 25.0, 12.5, tx, &cancel);
+        let frames = collect_frames(&rx);
+        assert_eq!(frames.len(), 3);
+        for (n, frame) in frames.iter().enumerate() {
+            assert_eq!(frame.start_sec, 12.5, "frame {n} stamped start");
+            assert!(
+                (frame.absolute_pts_sec() - (12.5 + n as f64 / 25.0)).abs() < 1e-12,
+                "frame {n} absolute {}",
+                frame.absolute_pts_sec()
+            );
+        }
+
+        // Invalid starts are sanitised to 0.0 at emission, like fps.
+        for bad in [-3.0, f64::NAN, f64::INFINITY] {
+            let (tx, rx) = sync_channel(16);
+            let cancel = AtomicBool::new(false);
+            pump_reader(Cursor::new(vec![1u8; 4]), 4, 25.0, bad, tx, &cancel);
+            let frames = collect_frames(&rx);
+            assert_eq!(frames[0].start_sec, 0.0, "start {bad}");
+            assert_eq!(frames[0].absolute_pts_sec(), frames[0].pts_sec);
+        }
     }
 
     // --- poll_latest ----------------------------------------------------------
@@ -974,6 +1290,112 @@ mod tests {
             }
             Err(other) => panic!("expected Spawn, got {other}"),
             Ok(_) => panic!("expected Spawn, got a running pump"),
+        }
+    }
+
+    #[test]
+    fn restart_with_bogus_program_preserves_old_pump() {
+        // `test_pump` retains a missing ffmpeg program, so the restart's
+        // replacement start must fail with Spawn *before* the old pump
+        // is touched: config, receiver (queued frame still pollable),
+        // cancel flag and stderr slot all survive — the documented
+        // success-only swap.
+        let (tx, rx) = channel();
+        tx.send(frame(7, 42)).expect("send queued frame");
+        let mut pump = test_pump(rx);
+        let config_before = pump.config().clone();
+
+        match pump.restart_with_same_config() {
+            Err(PlaybackError::Spawn(msg)) => {
+                assert!(msg.contains("could not run ffmpeg"), "{msg}")
+            }
+            Err(other) => panic!("expected Spawn, got {other}"),
+            Ok(()) => panic!("expected Spawn, got a restarted pump"),
+        }
+
+        assert_eq!(pump.config(), &config_before);
+        assert!(!pump.cancel.load(Ordering::SeqCst), "cancel not set on failure");
+        assert!(!pump.is_alive());
+        let latest = pump.poll_latest().expect("queued frame survives failed restart");
+        assert_eq!(latest.index, 7);
+        assert_eq!(latest.rgba, vec![42u8; 4]);
+    }
+
+    #[test]
+    fn restart_at_with_bogus_program_preserves_old_pump() {
+        // Mirror of `restart_with_bogus_program_preserves_old_pump`:
+        // `test_pump` retains a missing ffmpeg program, so the
+        // replacement start attempted by `restart_at(12.5)` must fail
+        // with Spawn *before* the old pump is touched — config
+        // (including the old `start_sec`, not the attempted 12.5),
+        // receiver (queued frame still pollable), cancel flag and
+        // stderr slot all survive the success-only swap.
+        let (tx, rx) = channel();
+        tx.send(frame(7, 42)).expect("send queued frame");
+        let mut pump = test_pump(rx);
+        *pump.stderr_text.lock().expect("stderr slot") = "old tail".to_string();
+        let config_before = pump.config().clone();
+
+        match pump.restart_at(12.5) {
+            Err(PlaybackError::Spawn(msg)) => {
+                assert!(msg.contains("could not run ffmpeg"), "{msg}")
+            }
+            Err(other) => panic!("expected Spawn, got {other}"),
+            Ok(()) => panic!("expected Spawn, got a restarted pump"),
+        }
+
+        assert_eq!(pump.config(), &config_before);
+        assert_eq!(pump.config().start_sec, 0.0, "attempted 12.5 not adopted");
+        assert!(!pump.cancel.load(Ordering::SeqCst), "cancel not set on failure");
+        assert!(!pump.is_alive());
+        assert_eq!(pump.stderr_tail(), "old tail");
+        let latest = pump.poll_latest().expect("queued frame survives failed restart_at");
+        assert_eq!(latest.index, 7);
+        assert_eq!(latest.rgba, vec![42u8; 4]);
+        drop(tx);
+    }
+
+    #[test]
+    fn restart_at_bad_starts_sanitize_to_zero_and_preserve_pump_on_failure() {
+        // `restart_at` of a negative/NaN (etc.) start must hand
+        // `FramePump::start` `start_sec == 0.0`, i.e. start from the
+        // beginning on success. With the bogus program the start
+        // fails before any pump/config exists, so the successful
+        // `config().start_sec == 0.0` of a replacement pump cannot be
+        // observed here (no real ffmpeg in tests). What is pinned:
+        // (1) the pure half — `with_start_sec`, the exact config
+        // `restart_at` builds, sanitises these inputs to 0.0 (also
+        // reflected in the `-ss` decode arg); and (2) the error path
+        // for these inputs preserves the old pump/config untouched.
+        for input in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let attempted = config("a.mp4", 2, 2, 25.0, 5.0).with_start_sec(input);
+            assert_eq!(attempted.start_sec, 0.0, "start {input}");
+            let args = args_strings(&attempted);
+            let ss = args.iter().position(|a| a == "-ss").expect("-ss present");
+            assert_eq!(args[ss + 1], "0.000000", "start {input}");
+
+            let (tx, rx) = channel();
+            tx.send(frame(3, 9)).expect("send queued frame");
+            let mut pump = test_pump(rx);
+            let config_before = pump.config().clone();
+            match pump.restart_at(input) {
+                Err(PlaybackError::Spawn(msg)) => {
+                    assert!(msg.contains("could not run ffmpeg"), "{msg}")
+                }
+                Err(other) => panic!("expected Spawn for {input}, got {other}"),
+                Ok(()) => panic!("expected Spawn for {input}, got a restarted pump"),
+            }
+            assert_eq!(pump.config(), &config_before, "start {input}");
+            assert!(
+                !pump.cancel.load(Ordering::SeqCst),
+                "cancel not set on failure for {input}"
+            );
+            let latest = pump
+                .poll_latest()
+                .expect("queued frame survives failed restart_at");
+            assert_eq!(latest.index, 3, "start {input}");
+            assert_eq!(latest.rgba, vec![9u8; 4], "start {input}");
+            drop(tx);
         }
     }
 

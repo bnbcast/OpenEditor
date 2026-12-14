@@ -79,10 +79,13 @@ Largest single files to plan decomposition for, up front:
   `plughost_live.rs` (1,416), `plugins.rs` (1,510), `rigging.rs` (1,710),
   `mcp.rs` (1,590) + `mcp_files.rs` (1,628), `project.rs` (2,360),
   `render_cache.rs` (1,334), `services.rs` (1,083), `cloud.rs` (679),
-  `ffmpeg.rs` (764). Per `docs/TAURI_MIGRATION.md` / `docs/TAURI_RELEASE.md`:
-  ~195 registered commands, bridge covers 163/163 `window.openreel` names
-  by shape, 134 invoke-matched, 14 unavailable-shaped — **shape presence
-  is not a working backend**, and the same warning applies here.
+  `ffmpeg.rs` (764). Per `docs/TAURI_MIGRATION.md` / `docs/TAURI_RELEASE.md`
+  (T801/T843 recount at HEAD `5dacf27`; see `docs/TAURI_RELEASE.md` Parity
+  status for method and tiers): 210 registered commands (210/210 defined),
+  bridge covers 163/163 `window.openreel` names by shape, 154/154
+  invoke-matched (154 unique, 162 sites), 0 invoke names with no registered
+  backend, 47 JS-uncalled registered commands — **shape presence is not a
+  working backend**, and the same warning applies here.
 - **Electron shell** (`apps/desktop/src/main/**`, ~110 files: `ipc/` 21,
   `sidecar/` 20, `mcp/` 18, `ingest/` 11, `plughost/` 9, `watch/` 7…)
   remains the behavioural reference for sidecar/plughost/watch semantics.
@@ -111,8 +114,10 @@ No milestone may be claimed from UI presence alone (see §0 rule).
 > **Status refresh T689 (2026-12-14).** This file was written at T507 and
 > predates waves T641–T688; the bracketed status labels added by T689 in
 > §4 rows (and the inline T689 notes in the §2 M2/M8 rows) supersede the
-> T507-era assumptions for those rows only. All other rows are
-> unannotated and must not be read as done. Labels mean: DONE = row
+> T507-era assumptions for those rows only. Rows not annotated by
+> T689 were, at that refresh, unannotated and must not be read as
+> done (see the T745 refresh below for the current label set).
+> Labels mean: DONE = row
 > scope landed in the native tree; DONE-core = pure core
 > helper/wrapper landed and unit-tested in-tree, but gesture wiring
 > and/or `model::Clip` web parity still partial (see row note); PARTIAL
@@ -125,6 +130,19 @@ No milestone may be claimed from UI presence alone (see §0 rule).
 > 3.3.3, 3.4.1, 3.4.2, 3.4.3, 3.4.11, 3.4.14, 3.7.1, 3.9.1, 3.10.3,
 > 3.10.5, 3.12.1, 3.17.4), MISSING 1 (3.8.4) — 22 rows total. (Row 1.8's
 > pre-existing ✅ predates this refresh and is not counted.)
+>
+> **T745 refresh (2026-12-14).** Bracketed-label recount of §4 rows
+> after the T745 edits below: DONE 1 (2.5), DONE-core 7 (2.1,
+> 3.4.4–3.4.9), PARTIAL 65, MISSING 67 — 140 labelled rows total
+> (the 22 T689 rows above are included in these totals; the only
+> unlabelled §4 rows are M1/M2-only scope: 1.1, 1.2, 1.3, 1.6, 1.11).
+> Per-row evidence: `ci-logs/MIGRATION-M3M8-AUDIT.md` §5 (its §6
+> summary totals differ by one row — recount above follows the §5
+> per-row verdicts). Post-T689 landings now reflected: T716 playback
+> pump wiring (`preview.rs` `sync_pump`/`start_pump`/`poll_pump`),
+> T709 export app wiring (`app.rs::start_export`), T717 `audio_out`
+> module (standalone — no `app.rs` caller yet), T718 collab loopback
+> transport (no `app.rs` hosting yet).
 >
 > Deltas vs `ci-logs/M2-AUDIT-t630.md` (T630): fixture-diff harness
 > landed (`tests/project_fixture_diff.rs` — pass-1 typed `Value`
@@ -149,21 +167,31 @@ No milestone may be claimed from UI presence alone (see §0 rule).
 > Still honest gaps (not flipped): web↔native byte equality PARTIAL —
 > only typed-`Value` equality + native fixed point proven
 > (`tests/project_fixture_diff.rs` header), no web-saved-fixture byte
-> diff; playback engine/pump PARTIAL/MISSING — a persistent decode
-> pump (brief T686) is absent from the tree (grep: no pump/
-> `DecodeStream`; `preview.rs` is slideshow-paced per-frame ffmpeg
-> spawns, §3.3.1); export execution PARTIAL — serial/pipe engine +
-> queue state exist but the app menu is still an explicit stub and no
-> compositor frame feeder is wired (§3.10.3/3.10.5); Whisper backend
+> diff; playback pump PARTIAL — `playback::FramePump` (T686) is now
+> wired into `PreviewPane` (T716: `preview.rs` `sync_pump`/`start_pump`/
+> `poll_pump`); still no audio, no timeline compositing, pumped frames
+> unpaced vs playhead; paused/seek stills remain per-frame grabs
+> (§3.3.1); export execution PARTIAL — File→Export MP4 is wired
+> (T709: `app.rs::start_export` → `export_dialog::ExportDialogState::
+> confirm_and_start_export`, `sync_from_queue` polling); single-clip
+> only, no timeline compositing, no audio (`wav=None`), no
+> ffprobe-valid-output evidence linked (§3.10.3/3.10.5); Whisper backend
 > MISSING — `transcript.rs` is state-only, no recognizer runs
-> (§3.8.4); collab transport MISSING inside §3.12.1 PARTIAL presence
-> stub (`collab.rs`: no transport, `toggle_connect` stub); Android
+> (§3.8.4); collab transport PARTIAL inside §3.12.1 — in-process
+> loopback transport landed (T718: `collab::CollabTransport`/
+> `LoopbackTransport`/`loopback_pair`/`CollabSession`), websocket is
+> an honest `NotConfigured` stub, `toggle_connect` still syncs
+> nothing, and neither panel nor session is hosted in `app.rs` yet; Android
 > native MISSING — no android tree/app and no Android references in
 > `native-editor/src` (cf. §1.3 non-goal); native-desktop release/GUI
 > smoke PARTIAL — `.github/workflows/native-desktop.yml` builds
 > `openeditor-native.exe`, process/title-only smoke-launches it (no
 > screenshot/GUI harness) and drafts a release on `native-v*` tags;
-> no GUI-pass evidence is linked here (see §2 M8 note). Tag note:
+> runs #1 `49235252972`, #2 `49236307009`, #3 `49237453873` all
+> **failed at smoke** (build green, smoke red in ~3s; only
+> `native-smoke-diagnostics` artifact; no exe artifact, no draft
+> release) — T745 API check 2026-12-14; no GUI-pass evidence is
+> linked here (see §2 M8 note). Tag note:
 > brief tags T641/T665/T686 do not appear in `apps/native-editor/src`
 > — rows cite the fn names actually present.
 
@@ -171,12 +199,12 @@ No milestone may be claimed from UI presence alone (see §0 rule).
 |---|---|---|
 | **M1 Scaffold** | Workspace, windowing, titlebar/menus skeleton, empty editor layout, CI build | Builds on `windows-latest` CI; frameless window drags/min/max/close; unsaved-changes guard prompts; native menu IDs route to the app; window bounds/DPI persist; empty panes render; `cargo test`+`clippy` green; launch screenshot archived. |
 | **M2 Core & project IO (T503 gate)** | Project model, timeline model, undo/history, media-probe types extracted from `packages/core` + web stores/services | A web-saved project JSON opens and round-trips byte-stable (modulo ids/timestamps) in fixtures; core timeline ops (split/trim/ripple/roll/slip/slide/stretch/nudge) pass ported unit tests; zero DOM/React types in the core crate; web↔native fixture diff harness in CI. **T689 refresh (2026-12-14): still PARTIAL overall.** Harness clause DONE-core — `tests/project_fixture_diff.rs` (`fixture_deserializes_and_reserializes_byte_stable`): pass-1 typed `serde_json::Value` equality, pass-2 byte-stable fixed point, on the committed `tests/fixtures/minimal-project.json`; it runs via `cargo test` in `native-check.yml`. Byte-stable clause still PARTIAL — no web-saved-fixture byte equality is proven (pass 1 explicitly is not byte equality: key order follows struct field order; `model.rs` still carries 46 "not yet ported" markers by grep). Zero-DOM clause PARTIAL — `editor-core` is serde-only and now a path dependency of native-editor (`Cargo.toml`), but the project/timeline model+ops still live in the egui app crate (`model.rs`/`timeline.rs`, `Color32`, `egui` imports), not in `editor-core` (`lib.rs`: only `audio_probe`/`decode_args`/`export_args`/`probe`). Core-ops clause DONE-core on view `TimelineClip` (§4.4 rows 3.4.4–3.4.9; split §3.4.3 stays PARTIAL), `model::Clip` parity still PARTIAL (T630 cross-cutting finding 1 stands). |
-| **M3 Shell-complete + Welcome + basic edit** | Welcome/project home, templates (basic), editor layout, settings shell, basic asset import, single-track preview | Create/open/recent/recover a project from the welcome screen; import a clip into the media pool and onto the timeline; play/scrub it in preview; select/move a clip; save + reopen. Manual GUI pass vs `ci-logs/screenshot-audit/01-welcome…07-preview` captures. |
-| **M4 Timeline & preview complete** | All timeline tools, preview transport/scopes/source monitor, history/versions | Blade, trim (ripple/roll/stretch/slip/slide + edit-point + dynamic trim), speed/ramp, keyframes, markers, gain/fades, nested/linked edits all work with linked-selection semantics; undo/redo + history panel match web behaviour on fixtures; GUI pass on a multi-track fixture project. |
-| **M5 Inspector, effects, transitions, LUTs** | Video/audio/text/caption inspectors, effects/transitions/LUTs, graphics, mixer (basic) | Every inspector section in §4.5–4.8 edits the model and the preview/export reflects it (fixture diff on project JSON + frame-hash spot checks); effects/transitions/LUT previews render; no section is a dead control. |
-| **M6 Assets full, AI, transcript, voiceover, settings** | Media pool/project panel full, ingest/proxy/render-cache, transcript+captions AI, voiceover/TTS/record, API keys in OS credential store | Import→proxy→transcribe→caption→voiceover→place-on-timeline works end-to-end on a fixture clip; whisper/diarization run as native jobs with golden transcript diffs; API keys never touch plaintext on disk (Credential Manager/DPAPI, fail-closed like Tauri `services.rs`); GUI pass. |
-| **M7 Export, MCP, plughost, rigging, watch folders** | Serial + parallel/segment export, MCP/agent host, VST3 plughost, Blender rigging probe/jobs, watch-folder automation | Serial export and parallel segment export both produce playable files whose probe/args match web/Tauri goldens; MCP `listTools`/`callTool` round-trips against a real client; plughost scan+render of a fixture VST3; rigging backend probe honest (present/absent); watch folder triggers a render job. Integration evidence (`I`) required — screenshots alone insufficient. |
-| **M8 Polish & parity audit** | Collab/share/help, onboarding, search, shortcuts, i18n/a11y, perf/soak, packaging | Parity audit table (§4) re-run item by item with evidence links; screenshot set comparable to the web audit (01–20); idle-memory and export-soak budgets recorded (Electron baseline 385 MiB private per `docs/TAURI_RELEASE.md` — measure, don't quote); installer builds (NSIS/MSI or successor) in CI; every remaining gap is listed in Known limitations, not silently missing. **T689 refresh:** native-desktop release pipeline PARTIAL — `.github/workflows/native-desktop.yml` builds `openeditor-native.exe` (release profile in `Cargo.toml`), smoke-launches it process/window-title only (explicitly no screenshot harness), and drafts a GitHub release on `native-v*` tags; GUI/screenshot smoke, installer, and any linked pass evidence for this DoD are still MISSING. |
+| **M3 Shell-complete + Welcome + basic edit** | Welcome/project home, templates (basic), editor layout, settings shell, basic asset import, single-track preview | Create/open/recent/recover a project from the welcome screen; import a clip into the media pool and onto the timeline; play/scrub it in preview; select/move a clip; save + reopen. Manual GUI pass vs `ci-logs/screenshot-audit/01-welcome…07-preview` captures. **T745 refresh: PARTIAL** — welcome/import/save core present (`welcome::show_welcome_panel`, row 2.5 [DONE]); recover still unwired (`autosave::recovery_decision` has no app caller), play/scrub present (T716 pump/grabs, no audio), and no native GUI pass is linked. |
+| **M4 Timeline & preview complete** | All timeline tools, preview transport/scopes/source monitor, history/versions | Blade, trim (ripple/roll/stretch/slip/slide + edit-point + dynamic trim), speed/ramp, keyframes, markers, gain/fades, nested/linked edits all work with linked-selection semantics; undo/redo + history panel match web behaviour on fixtures; GUI pass on a multi-track fixture project. **T745 refresh: PARTIAL** — core timeline ops DONE-core (rows 3.4.4–3.4.9, spot-checked in T745 §3); gesture surface beyond drag/split, history/versions panels, source/trim monitors, and marker/gain automation still missing; no GUI pass linked. |
+| **M5 Inspector, effects, transitions, LUTs** | Video/audio/text/caption inspectors, effects/transitions/LUTs, graphics, mixer (basic) | Every inspector section in §4.5–4.8 edits the model and the preview/export reflects it (fixture diff on project JSON + frame-hash spot checks); effects/transitions/LUT previews render; no section is a dead control. **T745 refresh: PARTIAL** — inspector shell hosted (`inspector::render_inspector_panel`); most tab/effects panels are state-only and unwired in `app.rs`, and effects are not fed to preview or export. |
+| **M6 Assets full, AI, transcript, voiceover, settings** | Media pool/project panel full, ingest/proxy/render-cache, transcript+captions AI, voiceover/TTS/record, API keys in OS credential store | Import→proxy→transcribe→caption→voiceover→place-on-timeline works end-to-end on a fixture clip; whisper/diarization run as native jobs with golden transcript diffs; API keys never touch plaintext on disk (Credential Manager/DPAPI, fail-closed like Tauri `services.rs`); GUI pass. **T745 refresh: PARTIAL** — end-to-end chain fails at proxy generation, the whisper backend (seam only, row 3.8.4), and voiceover capture (`NotWiredBackend`, row 3.9.1); no OS credential store exists. |
+| **M7 Export, MCP, plughost, rigging, watch folders** | Serial + parallel/segment export, MCP/agent host, VST3 plughost, Blender rigging probe/jobs, watch-folder automation | Serial export and parallel segment export both produce playable files whose probe/args match web/Tauri goldens; MCP `listTools`/`callTool` round-trips against a real client; plughost scan+render of a fixture VST3; rigging backend probe honest (present/absent); watch folder triggers a render job. Integration evidence (`I`) required — screenshots alone insufficient. **T745 refresh: PARTIAL** — serial export is app-wired but single-clip only (T709, rows 3.10.3/3.10.5), parallel/segment export missing; MCP is a minimal loopback host whose queued actions are never drained; plughost, rigging, and watch folders absent; no `I`-grade evidence for any M7 row. |
+| **M8 Polish & parity audit** | Collab/share/help, onboarding, search, shortcuts, i18n/a11y, perf/soak, packaging | Parity audit table (§4) re-run item by item with evidence links; screenshot set comparable to the web audit (01–20); idle-memory and export-soak budgets recorded (Electron baseline 385 MiB private per `docs/TAURI_RELEASE.md` — measure, don't quote); installer builds (NSIS/MSI or successor) in CI; every remaining gap is listed in Known limitations, not silently missing. **T689 refresh:** native-desktop release pipeline PARTIAL — `.github/workflows/native-desktop.yml` builds `openeditor-native.exe` (release profile in `Cargo.toml`), smoke-launches it process/window-title only (explicitly no screenshot harness), and drafts a GitHub release on `native-v*` tags; GUI/screenshot smoke, installer, and any linked pass evidence for this DoD are still MISSING. **T745:** Runs #1 `49235252972`, #2 `49236307009`, #3 `49237453873` all **failed at smoke** (build green, smoke red in ~3s; only `native-smoke-diagnostics` artifact; no exe artifact, no draft release) — T745 API check 2026-12-14. Installer (NSIS/MSI) still MISSING; exe+SHA256SUMS staging only. |
 
 ## 3. Group 1 — Shell / windowing / menus / titlebar
 
@@ -199,16 +227,16 @@ No milestone may be claimed from UI presence alone (see §0 rule).
 | 1.1 | App bootstrap, single-instance, file-association argv → second launch focuses existing window, queues opened files — `src/lib.rs` (single-instance plugin), `src/openfiles.rs`; web `desktop/tauri-bridge.ts` | M1 | — | U+G: launch twice, open `.openreel`-style file arg |
 | 1.2 | Frameless main window + custom titlebar: drag region, min/max/close, maximize restore icon, double-click titlebar — `WindowControls.tsx`, `Toolbar.tsx` header; Tauri `commands/window.rs` `win_*` | M1 | — | G (screenshot vs web titlebar) |
 | 1.3 | Unsaved-changes close/quit guard; `lifecycle_reply` flush handshake; aux windows close freely — `commands/window.rs` `handle_close_requested`, `is_force_close`, `mark_quitting`; `lib.rs` `on_window_event`/`ExitRequested` | M1 | T503/project-model (dirty flag) | G: dirty project → close → cancel/confirm |
-| 1.4 | Native application menu (File/Edit/Effects/View/Window/Help) with accelerators, re-emitted as actions; localized label rebuild (`menu_set_labels`) — `src/menu.rs` (`menu://action`), `apps/desktop/src/main/app-menu.ts`; renderer side `DesktopApp.tsx` | M1 skeleton, M8 labels-complete | — | G: every menu id exercised; U: id/accelerator table vs Electron |
-| 1.5 | In-editor menu bar (project switcher, undo/redo, export, collab, save status) — `EditorMenuBar.tsx`, `Toolbar.tsx`, `ProjectSwitcher.tsx` | M3 | T503/project-model | G |
+| 1.4 | [PARTIAL] Native application menu (File/Edit/Effects/View/Window/Help) with accelerators, re-emitted as actions; localized label rebuild (`menu_set_labels`) — `src/menu.rs` (`menu://action`), `apps/desktop/src/main/app-menu.ts`; renderer side `DesktopApp.tsx` | M1 skeleton, M8 labels-complete | — | G: every menu id exercised; U: id/accelerator table vs Electron |
+| 1.5 | [PARTIAL] In-editor menu bar (project switcher, undo/redo, export, collab, save status) — `EditorMenuBar.tsx`, `Toolbar.tsx`, `ProjectSwitcher.tsx` | M3 | T503/project-model | G |
 | 1.6 | Window state: bounds, maximized, multi-monitor, DPI (`WM_DPICHANGED`), virtual-desktop restore — `src/window_state.rs`; Electron `window-bounds.ts` | M1 | — | G: move across monitors/DPI change |
-| 1.7 | Auxiliary windows: linked-composition windows (1180×780), titles, hub relay — `commands/windows_aux.rs` `linkedcomp_open/close`, `linked_comp_post`; web `components/composition/CompositionWindow.tsx`, `services/linked-comp-*` | M4 (with nested sequences) | T503/linked-comps | G+I: open comp, edit, relay back |
-| 1.8 | ✅ Segment-worker *windows* — **do not port as windows**; become native segment jobs (§4.10) — `windows_aux::segment_worker_open`, `aux_destroy_all` | M7 (jobs) | T503/export | I |
-| 1.9 | Native dialogs: open/save/save-as (media, project, export), folder picker — Tauri `dialog` plugin + `commands/fs.rs`; web `services/open-files.ts`, `open-media-import.ts` | M1 (project/media), M7 (export paths) | — | G |
-| 1.10 | Shell integration: reveal in Explorer, open-with, drag-&-drop files onto window/media pool/timeline, clipboard (files + text) — asset protocol scope in `tauri.conf.json`; web drop handling in `AssetsPanel.tsx`, timeline drop tests | M3 basic drop, M6 full | — | G |
+| 1.7 | [MISSING] Auxiliary windows: linked-composition windows (1180×780), titles, hub relay — `commands/windows_aux.rs` `linkedcomp_open/close`, `linked_comp_post`; web `components/composition/CompositionWindow.tsx`, `services/linked-comp-*` | M4 (with nested sequences) | T503/linked-comps | G+I: open comp, edit, relay back |
+| 1.8 | [MISSING] ✅ Segment-worker *windows* — **do not port as windows**; become native segment jobs (§4.10) — `windows_aux::segment_worker_open`, `aux_destroy_all` | M7 (jobs) | T503/export | I |
+| 1.9 | [PARTIAL] Native dialogs: open/save/save-as (media, project, export), folder picker — Tauri `dialog` plugin + `commands/fs.rs`; web `services/open-files.ts`, `open-media-import.ts` | M1 (project/media), M7 (export paths) | — | G |
+| 1.10 | [PARTIAL] Shell integration: reveal in Explorer, open-with, drag-&-drop files onto window/media pool/timeline, clipboard (files + text) — asset protocol scope in `tauri.conf.json`; web drop handling in `AssetsPanel.tsx`, timeline drop tests | M3 basic drop, M6 full | — | G |
 | 1.11 | App-data paths, cache/log/temp dirs, crash reporting (local-only, no network) — `src/paths.rs`; web `desktop/crash-reporting.ts`; Tauri `commands/system.rs` | M1 | — | U+G: corrupt-dir and unwritable-dir starts |
-| 1.12 | Taskbar/dock: export progress, recent-projects jump list — *new* (webview could not); Electron `window-controls.ts` has no equivalent | M7 (progress), M8 (jump list) | T503/export progress events | G |
-| 1.13 | Power management (keep awake during export/render), tray/toast notifications, updater — Electron `main/power.ts`, `updater.ts` (hard-disabled), `desktop/UpdateBanner.tsx`; Tauri `system::updater_*` stubs | M7 power, M8 tray/toast | T503/export | G+I: export > idle timeout stays awake |
+| 1.12 | [MISSING] Taskbar/dock: export progress, recent-projects jump list — *new* (webview could not); Electron `window-controls.ts` has no equivalent | M7 (progress), M8 (jump list) | T503/export progress events | G |
+| 1.13 | [MISSING] Power management (keep awake during export/render), tray/toast notifications, updater — Electron `main/power.ts`, `updater.ts` (hard-disabled), `desktop/UpdateBanner.tsx`; Tauri `system::updater_*` stubs | M7 power, M8 tray/toast | T503/export | G+I: export > idle timeout stays awake |
 
 ### 3.1 Windows APIs needed (port or add — Windows is the primary target)
 
@@ -254,16 +282,16 @@ Web sources: `components/welcome/` (26 files: `WelcomeScreen.tsx` 629,
 
 | ID | Item — web source | M | Depends-on | Verify |
 |---|---|---|---|---|
-| 2.1 | Welcome screen: New blank / New from template / Open / Recent — `WelcomeScreen.tsx`, `App.tsx` routing, `hooks/use-router.ts` | M3 | T503/project-model | G vs screenshot-audit `01-welcome` |
-| 2.2 | Recent projects list + pin/remove, project thumbnails — `RecentProjects.tsx`; Tauri `project_recent_*` in `project.rs` | M3 | T503/project-model | U+G |
-| 2.3 | New-project dialog: name, dimensions, frame rate, custom sequence — `components/onboarding/pro/CustomSequenceDialog.tsx`, `EmptyProjectStart.tsx`, `services/project-creation.ts` | M3 | T503/project-model | U: defaults per preset; G |
-| 2.4 | Crash recovery / autosave drafts restore — `RecoveryDialog.tsx`, `services/auto-save.ts`, `hooks/useProjectRecovery.ts`, store `project-store.recovery.test` | M3 basic, M6 hardening | T503/project-model | F: corrupt/killed-mid-save fixtures; G |
+| 2.1 | [DONE-core] Welcome screen: New blank / New from template / Open / Recent — `WelcomeScreen.tsx`, `App.tsx` routing, `hooks/use-router.ts` | M3 | T503/project-model | G vs screenshot-audit `01-welcome` |
+| 2.2 | [PARTIAL] Recent projects list + pin/remove, project thumbnails — `RecentProjects.tsx`; Tauri `project_recent_*` in `project.rs` | M3 | T503/project-model | U+G |
+| 2.3 | [PARTIAL] New-project dialog: name, dimensions, frame rate, custom sequence — `components/onboarding/pro/CustomSequenceDialog.tsx`, `EmptyProjectStart.tsx`, `services/project-creation.ts` | M3 | T503/project-model | U: defaults per preset; G |
+| 2.4 | [PARTIAL] Crash recovery / autosave drafts restore — `RecoveryDialog.tsx`, `services/auto-save.ts`, `hooks/useProjectRecovery.ts`, store `project-store.recovery.test` | M3 basic, M6 hardening | T503/project-model | F: corrupt/killed-mid-save fixtures; G |
 | 2.5 | [DONE] Template gallery + category tabs + cards/heroes — `TemplateGallery.tsx`, `CategoryTabs.tsx`, `TemplateCard.tsx`, `TemplateHero.tsx`, `template-thumbnail.ts` — **T689:** `templates::BUILTIN_TEMPLATES` (9 web-mirrored specs), `templates::show_templates_gallery`/`TemplatesState` (category pills + gradient-thumb cards), hosted in `welcome.rs` (`templates::show_templates_gallery` call). | M3 | T503/templates | G vs `19-templates` capture |
 | 2.6 | [PARTIAL] Template preview modal + placeholder customization → project — `TemplatePreviewModal.tsx`, `TemplatePlaceholderField.tsx`, `services/template-customization.ts` — **T689:** app wiring DONE (`app.rs::new_project_from_welcome` → `templates::template_by_id` → `templates::apply_template`) but content instantiation still STUB: `apply_template` ("pure stub") only sets dimensions/duration and lays `placeholder_count` placeholder clips/media on the first video track; web templates' real clips/effects/placeholder-field customization not instantiated. Preview-modal parity also not verified here. | M3 basic, M5 full | T503/templates, T503/text | U (digest/placeholder fixtures) + G |
-| 2.7 | Save-as-template from editor — `components/editor/SaveTemplateDialog.tsx` (403) | M5 | T503/templates | U+G |
-| 2.8 | Project home/switcher, project lock banner, which-project routing — `ProjectSwitcher.tsx` (370), `ProjectLockBanner.tsx`, `services/project-lock.ts`, `project-replacement.ts` | M3 switcher, M6 lock | T503/project-model | G: locked-project second-open |
-| 2.9 | Onboarding sheets (agent / AI / learn / pro) + coach marks/lessons — `components/onboarding/**` (69 files), `stores/onboarding-store.ts` | M8 (basic shell M3) | — (UI) + §4.12 agent | G vs `17-ai-chat*`, `01-welcome` onboarding tests |
-| 2.10 | Practice project for lessons — `services/onboarding/practice-project.ts` | M8 | T503/project-model | U+G |
+| 2.7 | [MISSING] Save-as-template from editor — `components/editor/SaveTemplateDialog.tsx` (403) | M5 | T503/templates | U+G |
+| 2.8 | [PARTIAL] Project home/switcher, project lock banner, which-project routing — `ProjectSwitcher.tsx` (370), `ProjectLockBanner.tsx`, `services/project-lock.ts`, `project-replacement.ts` | M3 switcher, M6 lock | T503/project-model | G: locked-project second-open |
+| 2.9 | [MISSING] Onboarding sheets (agent / AI / learn / pro) + coach marks/lessons — `components/onboarding/**` (69 files), `stores/onboarding-store.ts` | M8 (basic shell M3) | — (UI) + §4.12 agent | G vs `17-ai-chat*`, `01-welcome` onboarding tests |
+| 2.10 | [MISSING] Practice project for lessons — `services/onboarding/practice-project.ts` | M8 | T503/project-model | U+G |
 
 ## 4.2 Editor shell & layout
 
@@ -275,9 +303,9 @@ in `Toolbar.tsx` (Settings/Export/AI/Collab/Recorder/Package dialogs).
 
 | ID | Item — web source | M | Depends-on | Verify |
 |---|---|---|---|---|
-| 3.2.1 | Editor layout: topbar, workspace panels (assets/inspector/preview/timeline/mixer), resizable/dockable panes, persisted layout — `EditorInterface.tsx`, `workspace-layout-store.ts` | M3 skeleton, M5 complete | — | G: resize, hide/show, restart persistence |
-| 3.2.2 | Workspace modes (Manual ⇄ AI assist), panel visibility — `Toolbar.tsx` mode toggle, `ui-store.ts` panels | M6 (AI mode) | §4.12 | G |
-| 3.2.3 | Toasts/notifications, error boundary, loading states — `components/Toast.tsx`, `ErrorBoundary.tsx`, `stores/notification-store.ts`, `ProcessingOverlay.tsx` | M1 skeleton, M3 complete | — | G |
+| 3.2.1 | [PARTIAL] Editor layout: topbar, workspace panels (assets/inspector/preview/timeline/mixer), resizable/dockable panes, persisted layout — `EditorInterface.tsx`, `workspace-layout-store.ts` | M3 skeleton, M5 complete | — | G: resize, hide/show, restart persistence |
+| 3.2.2 | [MISSING] Workspace modes (Manual ⇄ AI assist), panel visibility — `Toolbar.tsx` mode toggle, `ui-store.ts` panels | M6 (AI mode) | §4.12 | G |
+| 3.2.3 | [PARTIAL] Toasts/notifications, error boundary, loading states — `components/Toast.tsx`, `ErrorBoundary.tsx`, `stores/notification-store.ts`, `ProcessingOverlay.tsx` | M1 skeleton, M3 complete | — | G |
 
 ## 4.3 Preview / program monitor
 
@@ -296,16 +324,16 @@ Native decode refs: `services/native-decode.ts`, `native-ffmpeg-backend.ts`
 
 | ID | Item — web source | M | Depends-on | Verify |
 |---|---|---|---|---|
-| 3.3.1 | [PARTIAL] Program monitor: frame decode→composite→present, play/pause, scrub, timecode, loop/range — `Preview.tsx` (decomposed), `bridges/playback-bridge.ts` — **T689:** basic monitor exists (`preview::PreviewPane::ui`/`tick`, `preview::grab_frame_with_crop`, hosted in `app.rs`): one-shot ffmpeg spawn per requested frame, playhead-paced tick, scrub/seek. Playback *engine* still PARTIAL/MISSING: slideshow-paced grabs only, no persistent decode stream/pump in tree (brief T686 absent — grep finds no pump/`DecodeStream`; `preview.rs` docs state true realtime needs a persistent stream), no audio, no composite of timeline tracks, no frame-hash goldens linked. | M3 basic (single track), M4 full | T503/playback, T503/media-probe | F: frame-hash goldens at timestamps; G vs `07-preview` |
-| 3.3.2 | Preview resolution scaling, proxy toggle, dropped-frame indicator/watchdog — `preview/preview-resolution.ts`, `PreviewProxyControls.tsx`, `DroppedFrameIndicator.tsx`, `playback-watchdog.ts` | M4 | T503/proxy | U+G: forced-drop fixture |
+| 3.3.1 | [PARTIAL] Program monitor: frame decode→composite→present, play/pause, scrub, timecode, loop/range — `Preview.tsx` (decomposed), `bridges/playback-bridge.ts` — **T689:** basic monitor exists (`preview::PreviewPane::ui`/`tick`, `preview::grab_frame_with_crop`, hosted in `app.rs`): one-shot ffmpeg spawn per requested frame, playhead-paced tick, scrub/seek. Playback *engine* still PARTIAL — `playback::FramePump` (T686) is now wired into `PreviewPane` (T716: `preview::PreviewPane` `sync_pump`/`start_pump`/`poll_pump` → `playback::FramePump::start`/`poll_latest`); still no audio, no timeline compositing, pumped frames unpaced vs playhead (T716 header in `preview.rs`), paused/seek stills remain per-frame grabs, no frame-hash goldens linked. | M3 basic (single track), M4 full | T503/playback, T503/media-probe | F: frame-hash goldens at timestamps; G vs `07-preview` |
+| 3.3.2 | [MISSING] Preview resolution scaling, proxy toggle, dropped-frame indicator/watchdog — `preview/preview-resolution.ts`, `PreviewProxyControls.tsx`, `DroppedFrameIndicator.tsx`, `playback-watchdog.ts` | M4 | T503/proxy | U+G: forced-drop fixture |
 | 3.3.3 | [PARTIAL] Transform/crop/corner-pin editing on preview (handles, snapping) — `PreviewTransformControls.tsx`, `CornerPinOverlay.tsx`, `CropModeView.tsx`, `canvas-snapping.ts` — **T689:** preview crop + grab timeout DONE in the grab path (brief T665; no T665 tag in code): `crop::CropRect` (+ `to_model_crop`/`from_model_crop`), `preview::crop_filter_string` (ffmpeg `crop=`), `preview::crop_uv_rect` (pane UV sub-rect), `preview::FFMPEG_GRAB_TIMEOUT` (10s) + `grab_frame_rgba_with_crop_timed` (kill-on-timeout/cancel). On-preview transform handles/corner-pin/snapping editing and panel→project `Transform.crop` wiring still MISSING/PARTIAL (`crop.rs` panel is state-only sliders: "does not touch the project … yet"). | M5 | T503/transform | G + U (geometry) |
-| 3.3.4 | Text in-place editing on preview — `TextInPlaceEditor.tsx`, `text-inplace-edit.ts`, `text-selection-layout.ts` | M5 | T503/text | G |
-| 3.3.5 | Mask pen / object-mask / planar-track / motion-path overlays — `MaskPenOverlay.tsx` (474), `ObjectMaskOverlay.tsx`, `PlanarTrackOverlay.tsx`, `MotionPathOverlay.tsx`, `MotionTrackingOverlay.tsx`; workers `object-mask-worker.ts`, `planar-track-worker.ts`, `motion-track-worker.ts` | M5 basic pen/mask, M6 tracking jobs | T503/motion, T503/masks | F: mask fixture frames; G |
-| 3.3.6 | Source monitor: source clip play/trim-to-timeline, source transcript — `SourceMonitor.tsx`, `SourceTranscriptPanel.tsx` (333), `services/source-monitor-controller.ts`, `source-transcripts/*` | M4 | T503/playback, T503/captions | U+G |
-| 3.3.7 | Trim monitor + dynamic-trim two-up — `preview/TrimMonitor.tsx` (219), `DynamicTrimTwoUp.tsx` (149), `services/trim-monitor.ts` (259) | M4 | T503/timeline-ops | U (trim plans) + G |
-| 3.3.8 | Scopes (waveform/vectorscope/histogram) — `scopes/` (3 prod), `workers/scopes.worker.ts`, `services/color-sampling.ts` | M5 | T503/color | F: known-frame scope values |
-| 3.3.9 | Multicam monitor + multiview switching — `MulticamMonitor.tsx`, `inspector/MultiCameraPanel.tsx` (1,906; §4.5), `services/multicam-controller.ts`, `workers/multicam-analysis-worker.ts` | M5 | T503/multicam | U+G (angle-switch sync fixture) |
-| 3.3.10 | Sequence colour-space menu, VR monitor overlay — `preview/SequenceColorSpaceMenu.tsx`, `VrMonitorOverlay.tsx`, `stores/vr-view-store.ts` | M5 basic, M8 VR polish | T503/color | G |
+| 3.3.4 | [MISSING] Text in-place editing on preview — `TextInPlaceEditor.tsx`, `text-inplace-edit.ts`, `text-selection-layout.ts` | M5 | T503/text | G |
+| 3.3.5 | [MISSING] Mask pen / object-mask / planar-track / motion-path overlays — `MaskPenOverlay.tsx` (474), `ObjectMaskOverlay.tsx`, `PlanarTrackOverlay.tsx`, `MotionPathOverlay.tsx`, `MotionTrackingOverlay.tsx`; workers `object-mask-worker.ts`, `planar-track-worker.ts`, `motion-track-worker.ts` | M5 basic pen/mask, M6 tracking jobs | T503/motion, T503/masks | F: mask fixture frames; G |
+| 3.3.6 | [MISSING] Source monitor: source clip play/trim-to-timeline, source transcript — `SourceMonitor.tsx`, `SourceTranscriptPanel.tsx` (333), `services/source-monitor-controller.ts`, `source-transcripts/*` | M4 | T503/playback, T503/captions | U+G |
+| 3.3.7 | [MISSING] Trim monitor + dynamic-trim two-up — `preview/TrimMonitor.tsx` (219), `DynamicTrimTwoUp.tsx` (149), `services/trim-monitor.ts` (259) | M4 | T503/timeline-ops | U (trim plans) + G |
+| 3.3.8 | [MISSING] Scopes (waveform/vectorscope/histogram) — `scopes/` (3 prod), `workers/scopes.worker.ts`, `services/color-sampling.ts` | M5 | T503/color | F: known-frame scope values |
+| 3.3.9 | [MISSING] Multicam monitor + multiview switching — `MulticamMonitor.tsx`, `inspector/MultiCameraPanel.tsx` (1,906; §4.5), `services/multicam-controller.ts`, `workers/multicam-analysis-worker.ts` | M5 | T503/multicam | U+G (angle-switch sync fixture) |
+| 3.3.10 | [MISSING] Sequence colour-space menu, VR monitor overlay — `preview/SequenceColorSpaceMenu.tsx`, `VrMonitorOverlay.tsx`, `stores/vr-view-store.ts` | M5 basic, M8 VR polish | T503/color | G |
 
 ## 4.4 Timeline (tools: blade/trim/speed/etc.)
 
@@ -336,13 +364,13 @@ plus `blade` in `ClipComponent.tsx` (cursor + split on click, track-lock aware).
 | 3.4.7 | [DONE-core] **Trim — slide**: body drag moves clip, neighbours compensate — `BODY_MODES` — **T689:** T670 wrappers in `timeline_ops` (`slide_clip`/`slide_selected` → `timeline::slide_clip`, web slide: subject moves, both neighbours resize, outer ends fixed; plus distinct `slide_with_followers` ripple-style group move) over the T630-tested geometry. Still PARTIAL beyond core: no frame-snap/source-handle/rate/reversed clamping, linked/caption/transition/sync-lock not modelled, no gesture/`app.rs` call site, `TimelineClip` not `model::Clip`. | M4 | T503/timeline-ops | U + G |
 | 3.4.8 | [DONE-core] **Rate stretch**: edge drag scales duration/speed, multi-selection + linked audio, Alt = no ripple — `prepareMultiRateStretch`, `ClipSpeedDialog.tsx` (165) — **T689:** flips T630 M2-13 MISSING→core done via `timeline_ops::stretched_duration`/`rate_stretch_clip`/`rate_stretch_selected` (T649: preserve source length, `duration*old_rate/new_rate`, rates clamped 0.1–4.0 via `speed::clamp_rate`). Still PARTIAL beyond core: single-clip, no ripple/collision (caller-owned), multi-selection/linked-audio is caller's loop not built in, Alt=no-ripple and edge-drag gesture not wired, `TimelineClip` not `model::Clip`. | M4 | T503/timeline-ops | U (multi-stretch fixture) + G |
 | 3.4.9 | [DONE-core] Nudge (frame/large-frame, edge choice, keyboard) — `timeline-tool-nudge.ts` (113), `useTimelineToolGesture.ts` `chooseNudgeEdge` — **T689:** flips T630 M2-14 MISSING→core done via `timeline_ops::nudge_clip`/`nudge_selected` (T649: shift `start_sec` by delta, clamp ≥0, non-finite delta rejected, zero delta verbatim no-op). Still PARTIAL beyond core: no frame/large-frame step or `chooseNudgeEdge` edge-choice semantics, no keyboard handler/`app.rs` call site found, no snapping/collision/upper bound, `TimelineClip` not `model::Clip`. | M4 | T503/timeline-ops | U + G |
-| 3.4.10 | **Speed**: constant speed/duration/reverse/pitch dialog, speed ramps, time interpolation — `ClipSpeedDialog.tsx`, `inspector/SpeedRampSection.tsx` (748), `SpeedSection.tsx`, `services/clip-speed-edit.ts`, `time-interpolation-edit.ts`, `utils/format-speed.ts` | M4 dialog/basic ramp, M5 ramps full | T503/timeline-ops, T503/audio | U + F (duration math) + G |
+| 3.4.10 | [PARTIAL] **Speed**: constant speed/duration/reverse/pitch dialog, speed ramps, time interpolation — `ClipSpeedDialog.tsx`, `inspector/SpeedRampSection.tsx` (748), `SpeedSection.tsx`, `services/clip-speed-edit.ts`, `time-interpolation-edit.ts`, `utils/format-speed.ts` | M4 dialog/basic ramp, M5 ramps full | T503/timeline-ops, T503/audio | U + F (duration math) + G |
 | 3.4.11 | [PARTIAL] Keyframes: clip + effect keyframes, easing curves, keyframe editor panel — `timeline/Keyframe*.tsx`, `EasingCurve.tsx`, `KeyframeEditorPanel.tsx` (668), `inspector/KeyframesSection.tsx` — **T689:** timeline diamonds DONE-core (`timeline::keyframe_diamond_points`, T602, painted in `timeline_ui*`) and panel prototype exists (`keyframes::KeyframesPanelState`/`KeyframeView` ↔ `model::Keyframe`, add-at-playhead/delete, Linear/Hold interpolation). Still PARTIAL: panel is state-only (does not touch project/selected clip's keyframes per its docs), non-numeric channel values lossy via `as_f64`, easing curves/bezier handles and effect-keyframe editor not ported (`Interpolation::from_model` returns `None` for easings other than linear/hold). | M5 | T503/animation | U + G |
-| 3.4.12 | Markers (clip/timeline/beat), clip gain line + fades, track automation lanes — `MarkersPanel.tsx` (456), `ClipMarkersList.tsx`, `BeatMarkerOverlay.tsx`, `ClipGainLine.tsx`, `AudioClipFade.tsx`, `TrackAutomationLanes.tsx`, `services/clip-gain-edit.ts`, `marker-commands.ts` | M4 markers/gain, M5 automation | T503/timeline-model | U + G |
-| 3.4.13 | Sequence tabs, nested sequences, linked comps on timeline — `timeline/SequenceTabs.tsx`, §1.7 comp windows, `services/linked-comp-commands.ts` | M4 tabs/nested basic, M5 comps full | T503/linked-comps | U + G |
+| 3.4.12 | [PARTIAL] Markers (clip/timeline/beat), clip gain line + fades, track automation lanes — `MarkersPanel.tsx` (456), `ClipMarkersList.tsx`, `BeatMarkerOverlay.tsx`, `ClipGainLine.tsx`, `AudioClipFade.tsx`, `TrackAutomationLanes.tsx`, `services/clip-gain-edit.ts`, `marker-commands.ts` | M4 markers/gain, M5 automation | T503/timeline-model | U + G |
+| 3.4.13 | [MISSING] Sequence tabs, nested sequences, linked comps on timeline — `timeline/SequenceTabs.tsx`, §1.7 comp windows, `services/linked-comp-commands.ts` | M4 tabs/nested basic, M5 comps full | T503/linked-comps | U + G |
 | 3.4.14 | [PARTIAL] Clip context menus, graphic-clip menus, cut/copy/paste clips, insert/overwrite edits — `ClipContextMenu.tsx` (410), `GraphicsClipContextMenu.tsx`, `services/premiere-edit-commands.ts`, `assembly-commands.ts`, `timeline-item-actions.ts` (282) — **T689:** clip context menu painting DONE-core (`timeline::ClipContextAction::ALL` — 5 items: Split/Delete/Duplicate/Freeze/Properties — `Response::context_menu` in `timeline_ui*`, `apply_clip_context_action` → outcome request flags, T617; secondary-click selects linked-aware first). Still PARTIAL: graphic-clip menu, cut/copy/paste, and insert/overwrite (premiere/assembly commands) not in the 5-item menu as found. | M4 | T503/timeline-ops | U + G |
-| 3.4.15 | Undo/redo + history/versions panels — `history-slice.ts`, `inspector/HistoryPanel.tsx`, `VersionsPanel.tsx` (232), `services/project-versions.ts`, `version-commands.ts` | M4 basic, M8 versions full | T503/history | U: undo-stack fixtures; G |
-| 3.4.16 | Render-status bar (background render state on timeline) — `timeline/RenderStatusBar.tsx` (196), `services/render-cache-service.ts` | M6 | T503/render-cache | G |
+| 3.4.15 | [PARTIAL] Undo/redo + history/versions panels — `history-slice.ts`, `inspector/HistoryPanel.tsx`, `VersionsPanel.tsx` (232), `services/project-versions.ts`, `version-commands.ts` | M4 basic, M8 versions full | T503/history | U: undo-stack fixtures; G |
+| 3.4.16 | [MISSING] Render-status bar (background render state on timeline) — `timeline/RenderStatusBar.tsx` (196), `services/render-cache-service.ts` | M6 | T503/render-cache | G |
 
 ## 4.5 Inspector — shell, video, audio, text, captions
 
@@ -356,45 +384,45 @@ split by tab below; every section is a separate row in the parity audit.
 
 | ID | Item — web source | M | Depends-on | Verify |
 |---|---|---|---|---|
-| 3.5.1 | Inspector shell: tabs, sections, sliders/numeric drafts, multi-clip editing, tab error boundaries — `InspectorPanel.tsx`, `inspector/shell/*`, `inspector/lazy-inspector-panels.tsx`, `stores/inspector-navigation-store.ts` | M5 | T503/project-model | U (numeric-draft) + G vs `08-inspector-video`, `09-inspector-audio`, `10-text-captions` |
-| 3.5.2 | Clip header / selection summary, linked-comp & nested-sequence sections — `shell/InspectorClipHeader.tsx`, `NestedSequenceSection.tsx`, `AdjustmentLayerSection.tsx` | M5 | T503/timeline-model | G |
+| 3.5.1 | [PARTIAL] Inspector shell: tabs, sections, sliders/numeric drafts, multi-clip editing, tab error boundaries — `InspectorPanel.tsx`, `inspector/shell/*`, `inspector/lazy-inspector-panels.tsx`, `stores/inspector-navigation-store.ts` | M5 | T503/project-model | U (numeric-draft) + G vs `08-inspector-video`, `09-inspector-audio`, `10-text-captions` |
+| 3.5.2 | [PARTIAL] Clip header / selection summary, linked-comp & nested-sequence sections — `shell/InspectorClipHeader.tsx`, `NestedSequenceSection.tsx`, `AdjustmentLayerSection.tsx` | M5 | T503/timeline-model | G |
 
 **Video**
 
 | ID | Item — web source | M | Depends-on | Verify |
 |---|---|---|---|---|
-| 3.5.3 | Transform (position/scale/rotation/anchor), 3D transform, crop, blend mode/opacity, alignment — `PrimaryVideoProperties.tsx` (493), `tabs/TransformTab.tsx`, `Transform3DSection.tsx`, `CropSection.tsx`, `BlendingSection.tsx`, `AlignmentSection.tsx` | M5 | T503/transform | U (transform tests) + G |
-| 3.5.4 | Colour: correction, wheels, HSL + secondary, curves/Hue curves, white balance, match colour, comparison — `ColorGradingSection.tsx` (522), `ColorWheelsControl.tsx`, `HSLControls.tsx`, `CurvesEditor.tsx`, `looks/WhiteBalancePresets.tsx`, `MatchColorPopover.tsx`, `ComparisonSection.tsx`, `tabs/ColorTab.tsx` | M5 | T503/color | F: grade fixtures (frame diffs); G vs `08-inspector-video` |
-| 3.5.5 | Stabilization, warp, morph cut, auto-reframe — `StabilizationSection.tsx`, `BackgroundRemovalSection.tsx`, `MorphCutControls.tsx`, `AutoReframeSection.tsx`; services `warp-stabilizer-service.ts`, `morph-cut-service.ts`, `auto-reframe-subject.ts` | M6 (analysis jobs) | T503/motion | F + G |
-| 3.5.6 | Green screen / UltraKey, behind-subject, PiP — `GreenScreenSection.tsx`, `UltraKeyControls.tsx`, `BehindSubjectSection.tsx`, `PiPSection.tsx` | M5 | T503/video | F + G |
-| 3.5.7 | Masks & tracking (inspector side) — `MaskSection.tsx`, `MaskPenControls.tsx`, `ObjectMaskControls.tsx`, `MotionTrackingSection.tsx`, `PlanarTrackingSection.tsx`, `motion-glyphs.tsx` | M5 controls, M6 track jobs | T503/motion (§3.3.5 overlays) | F + G |
-| 3.5.8 | Multicam panel (sync, angles, flatten) — `MultiCameraPanel.tsx` (1,906), `multicam-workflow.ts`, `MultiCameraDialog.tsx`, `MulticamSourceDialog.tsx` | M5 | T503/multicam | U + G |
-| 3.5.9 | RAW source settings, interpretation, VR fill — `RawSourceSection.tsx`, `project-panel/RawSourceSettingsDialog.tsx`, `VrFillSequenceButton.tsx`, `VrPropertiesDialog.tsx`; `services/raw-import.ts` | M6 | T503/raw | F (RAW fixtures) + G |
-| 3.5.10 | Speed tab (inspector entry to §3.4.10) — `tabs/SpeedTab.tsx`, `SpeedRampSection.tsx` | M5 | T503/timeline-ops | U + G |
+| 3.5.3 | [PARTIAL] Transform (position/scale/rotation/anchor), 3D transform, crop, blend mode/opacity, alignment — `PrimaryVideoProperties.tsx` (493), `tabs/TransformTab.tsx`, `Transform3DSection.tsx`, `CropSection.tsx`, `BlendingSection.tsx`, `AlignmentSection.tsx` | M5 | T503/transform | U (transform tests) + G |
+| 3.5.4 | [PARTIAL] Colour: correction, wheels, HSL + secondary, curves/Hue curves, white balance, match colour, comparison — `ColorGradingSection.tsx` (522), `ColorWheelsControl.tsx`, `HSLControls.tsx`, `CurvesEditor.tsx`, `looks/WhiteBalancePresets.tsx`, `MatchColorPopover.tsx`, `ComparisonSection.tsx`, `tabs/ColorTab.tsx` | M5 | T503/color | F: grade fixtures (frame diffs); G vs `08-inspector-video` |
+| 3.5.5 | [MISSING] Stabilization, warp, morph cut, auto-reframe — `StabilizationSection.tsx`, `BackgroundRemovalSection.tsx`, `MorphCutControls.tsx`, `AutoReframeSection.tsx`; services `warp-stabilizer-service.ts`, `morph-cut-service.ts`, `auto-reframe-subject.ts` | M6 (analysis jobs) | T503/motion | F + G |
+| 3.5.6 | [MISSING] Green screen / UltraKey, behind-subject, PiP — `GreenScreenSection.tsx`, `UltraKeyControls.tsx`, `BehindSubjectSection.tsx`, `PiPSection.tsx` | M5 | T503/video | F + G |
+| 3.5.7 | [MISSING] Masks & tracking (inspector side) — `MaskSection.tsx`, `MaskPenControls.tsx`, `ObjectMaskControls.tsx`, `MotionTrackingSection.tsx`, `PlanarTrackingSection.tsx`, `motion-glyphs.tsx` | M5 controls, M6 track jobs | T503/motion (§3.3.5 overlays) | F + G |
+| 3.5.8 | [MISSING] Multicam panel (sync, angles, flatten) — `MultiCameraPanel.tsx` (1,906), `multicam-workflow.ts`, `MultiCameraDialog.tsx`, `MulticamSourceDialog.tsx` | M5 | T503/multicam | U + G |
+| 3.5.9 | [MISSING] RAW source settings, interpretation, VR fill — `RawSourceSection.tsx`, `project-panel/RawSourceSettingsDialog.tsx`, `VrFillSequenceButton.tsx`, `VrPropertiesDialog.tsx`; `services/raw-import.ts` | M6 | T503/raw | F (RAW fixtures) + G |
+| 3.5.10 | [PARTIAL] Speed tab (inspector entry to §3.4.10) — `tabs/SpeedTab.tsx`, `SpeedRampSection.tsx` | M5 | T503/timeline-ops | U + G |
 
 **Audio**
 
 | ID | Item — web source | M | Depends-on | Verify |
 |---|---|---|---|---|
-| 3.5.11 | Primary audio: volume/pan, channels, ducking, essential sound, loudness — `PrimaryAudioProperties.tsx` (564), `AudioChannelsSection.tsx`, `AudioDuckingSection.tsx` (526), `EssentialSoundSection.tsx` (425), `tabs/AudioTab.tsx`, `SurroundPanSection.tsx`; `components/audio-mixer/*` (mixer, bus/channel strips, loudness panel, snapshots, surround panner) | M5 inspector, M6 mixer full | T503/audio | U (loudness/meter fixtures) + G vs `09-inspector-audio` |
-| 3.5.12 | Audio effects & repair (inspector side) — `AudioEffectsSection.tsx` (535), `RepairSection.tsx`, `NoiseReductionSection.tsx`, `ReduceReverbSection.tsx`, `EnhanceSpeechSection.tsx`, `AutoCutSilenceSection.tsx`; `components/audio-repair/*`, `components/audio-spectral/SpectralEditor.tsx` (1,221) | M6 | T503/audio | F (repair presets) + G; spectral M8 |
-| 3.5.13 | Audio-text sync — `AudioTextSyncPanel.tsx` (367), `bridges/audio-text-sync-bridge.ts` (441) | M6 | T503/captions | U + G |
+| 3.5.11 | [PARTIAL] Primary audio: volume/pan, channels, ducking, essential sound, loudness — `PrimaryAudioProperties.tsx` (564), `AudioChannelsSection.tsx`, `AudioDuckingSection.tsx` (526), `EssentialSoundSection.tsx` (425), `tabs/AudioTab.tsx`, `SurroundPanSection.tsx`; `components/audio-mixer/*` (mixer, bus/channel strips, loudness panel, snapshots, surround panner) | M5 inspector, M6 mixer full | T503/audio | U (loudness/meter fixtures) + G vs `09-inspector-audio` |
+| 3.5.12 | [PARTIAL] Audio effects & repair (inspector side) — `AudioEffectsSection.tsx` (535), `RepairSection.tsx`, `NoiseReductionSection.tsx`, `ReduceReverbSection.tsx`, `EnhanceSpeechSection.tsx`, `AutoCutSilenceSection.tsx`; `components/audio-repair/*`, `components/audio-spectral/SpectralEditor.tsx` (1,221) | M6 | T503/audio | F (repair presets) + G; spectral M8 |
+| 3.5.13 | [PARTIAL] Audio-text sync — `AudioTextSyncPanel.tsx` (367), `bridges/audio-text-sync-bridge.ts` (441) | M6 | T503/captions | U + G |
 
 **Text & graphics**
 
 | ID | Item — web source | M | Depends-on | Verify |
 |---|---|---|---|---|
-| 3.5.14 | Text properties, rich text, fonts, scroll — `TextSection.tsx` (1,022), `RichTextSection.tsx`, `PrimaryTextProperties.tsx`, `TextScrollSection.tsx`, `useTextFontEdit.ts`, `font-options.ts`; `services/font-embedding.ts` (463), `font-catalog.ts` | M5 | T503/text, T503/fonts | U (rich-text/font fixtures) + G vs `10-text-captions` |
-| 3.5.15 | Text animation (phases, emphasis), alignment, shapes, stickers, SVG — `TextAnimationSection.tsx` (780), `EmphasisAnimationSection.tsx`, `ShapeSection.tsx`, `StickerPickerPanel.tsx`, `builtin-stickers.ts`, `SVGSection.tsx` | M5 basic, M8 full animation set | T503/text, T503/animation | G |
-| 3.5.16 | Essential graphics / MOGRT-style templates, graphic inspector, template variables — `graphics/EssentialGraphicsPanel.tsx` (672), `GraphicInspector.tsx`, `GraphicParameterControls.tsx`, `TemplatesBrowserPanel.tsx` (522), `TemplateVariablesPanel.tsx` (442), `graphic-templates/` + `graphic-commands.ts`, `mogrt-import.ts` | M5 | T503/graphic-templates | U + G |
-| 3.5.17 | Saved styles, presets browser — `SavedStylesSection.tsx`, `tabs/StyleTab.tsx`, `TextPresetPreview.tsx` | M5 | T503/text | G |
+| 3.5.14 | [PARTIAL] Text properties, rich text, fonts, scroll — `TextSection.tsx` (1,022), `RichTextSection.tsx`, `PrimaryTextProperties.tsx`, `TextScrollSection.tsx`, `useTextFontEdit.ts`, `font-options.ts`; `services/font-embedding.ts` (463), `font-catalog.ts` | M5 | T503/text, T503/fonts | U (rich-text/font fixtures) + G vs `10-text-captions` |
+| 3.5.15 | [PARTIAL] Text animation (phases, emphasis), alignment, shapes, stickers, SVG — `TextAnimationSection.tsx` (780), `EmphasisAnimationSection.tsx`, `ShapeSection.tsx`, `StickerPickerPanel.tsx`, `builtin-stickers.ts`, `SVGSection.tsx` | M5 basic, M8 full animation set | T503/text, T503/animation | G |
+| 3.5.16 | [MISSING] Essential graphics / MOGRT-style templates, graphic inspector, template variables — `graphics/EssentialGraphicsPanel.tsx` (672), `GraphicInspector.tsx`, `GraphicParameterControls.tsx`, `TemplatesBrowserPanel.tsx` (522), `TemplateVariablesPanel.tsx` (442), `graphic-templates/` + `graphic-commands.ts`, `mogrt-import.ts` | M5 | T503/graphic-templates | U + G |
+| 3.5.17 | [MISSING] Saved styles, presets browser — `SavedStylesSection.tsx`, `tabs/StyleTab.tsx`, `TextPresetPreview.tsx` | M5 | T503/text | G |
 
 **Captions (inspector side; AI generation in §4.7)**
 
 | ID | Item — web source | M | Depends-on | Verify |
 |---|---|---|---|---|
-| 3.5.18 | Subtitle inspector, caption editor, style cards, caption batch select — `SubtitleInspector.tsx` (233), `CaptionEditorPanel.tsx` (367), `CaptionStyleCards.tsx`, `reference-caption-style.ts`, `timeline/CaptionBatchSelectButton.tsx`; stores `subtitle-slice.ts` (255) | M5 basic, M6 full | T503/captions | U (caption-placement fixtures) + G |
-| 3.5.19 | AI tab (enhance/relight/generate entry points) — `tabs/AiTab.tsx` (205), `AnimateTab.tsx`, `EffectsTab.tsx` shells | M6 | §4.7 | G |
+| 3.5.18 | [PARTIAL] Subtitle inspector, caption editor, style cards, caption batch select — `SubtitleInspector.tsx` (233), `CaptionEditorPanel.tsx` (367), `CaptionStyleCards.tsx`, `reference-caption-style.ts`, `timeline/CaptionBatchSelectButton.tsx`; stores `subtitle-slice.ts` (255) | M5 basic, M6 full | T503/captions | U (caption-placement fixtures) + G |
+| 3.5.19 | [PARTIAL] AI tab (enhance/relight/generate entry points) — `tabs/AiTab.tsx` (205), `AnimateTab.tsx`, `EffectsTab.tsx` shells | M6 | §4.7 | G |
 
 ## 4.6 Effects / transitions / LUTs
 
@@ -412,13 +440,13 @@ GPU pool, window-loader), `bridges/effects-bridge.ts` (1,541),
 
 | ID | Item — web source | M | Depends-on | Verify |
 |---|---|---|---|---|
-| 3.6.1 | Effects panel: browse/apply video+audio effects, presets — `EffectsTransitionsPanel.tsx`, `VideoEffectsSection.tsx`, `AudioEffectsSection.tsx`, `EffectPresetsPanel.tsx`, `FilterPresetsPanel.tsx` | M5 | T503/effects-catalog, T503/video | F: effect fixtures (frame diffs) + G vs `11-effects` |
-| 3.6.2 | Effect animation/keyframing, entry/exit clip animations — `EffectAnimationControls.tsx`, `services/clip-entry-exit-animation.ts` (791) | M5 | T503/animation | U + G |
-| 3.6.3 | Particle effects, shaders/GPU-grade previews — `ParticleEffectsSection.tsx`, `ShaderControls.tsx`, `panels/effect-previews/*`, `components/shaders/ShaderPreviewBrowser.tsx`, `bridges/effects-bridge.gpu-grade` tests | M6 (basic library M5) | T503/effects, GPU probe (§3.1) | F + G; perf `P` |
-| 3.6.4 | Transitions: panel, inspector (duration/alignment/cards), timeline handles, global presets — `TransitionInspector.tsx`, `ClipTransitionSection.tsx`, `timeline/transition-handles.ts`, `bridges/transition-cards.ts`, `services/transition-presets.ts`, `global-transition-presets.ts` | M5 | T503/transitions, T503/timeline-ops | U (preset fixtures) + G |
-| 3.6.5 | Looks & LUTs: LUT loader (.cube etc.), filter looks, colour library, OCIO inspection, camera-input picker — `looks/LooksAndLutsSection.tsx` (336), `LUTLoader.tsx` (310), `looks/FilterLooksPanel.tsx`, `ColorLibrarySection.tsx`, `ocio/` (2 files), `services/ocio-inspection.ts`, `color-library.ts`; `scripts/ocio` | M5 | T503/color | F: LUT-application goldens; G |
-| 3.6.6 | Motion presets + motion paths (inspector side) — `MotionPresetsPanel.tsx` (540), `MotionPathSection.tsx`, `services/motion-presets.ts`, `motion-preset-application.ts` | M5 | T503/motion, T503/animation | U + G |
-| 3.6.7 | Colour-library/shareable looks export — `services/color-library-service.ts`, `stores/color-library-store.ts` | M8 | T503/color | U + G |
+| 3.6.1 | [PARTIAL] Effects panel: browse/apply video+audio effects, presets — `EffectsTransitionsPanel.tsx`, `VideoEffectsSection.tsx`, `AudioEffectsSection.tsx`, `EffectPresetsPanel.tsx`, `FilterPresetsPanel.tsx` | M5 | T503/effects-catalog, T503/video | F: effect fixtures (frame diffs) + G vs `11-effects` |
+| 3.6.2 | [PARTIAL] Effect animation/keyframing, entry/exit clip animations — `EffectAnimationControls.tsx`, `services/clip-entry-exit-animation.ts` (791) | M5 | T503/animation | U + G |
+| 3.6.3 | [MISSING] Particle effects, shaders/GPU-grade previews — `ParticleEffectsSection.tsx`, `ShaderControls.tsx`, `panels/effect-previews/*`, `components/shaders/ShaderPreviewBrowser.tsx`, `bridges/effects-bridge.gpu-grade` tests | M6 (basic library M5) | T503/effects, GPU probe (§3.1) | F + G; perf `P` |
+| 3.6.4 | [PARTIAL] Transitions: panel, inspector (duration/alignment/cards), timeline handles, global presets — `TransitionInspector.tsx`, `ClipTransitionSection.tsx`, `timeline/transition-handles.ts`, `bridges/transition-cards.ts`, `services/transition-presets.ts`, `global-transition-presets.ts` | M5 | T503/transitions, T503/timeline-ops | U (preset fixtures) + G |
+| 3.6.5 | [PARTIAL] Looks & LUTs: LUT loader (.cube etc.), filter looks, colour library, OCIO inspection, camera-input picker — `looks/LooksAndLutsSection.tsx` (336), `LUTLoader.tsx` (310), `looks/FilterLooksPanel.tsx`, `ColorLibrarySection.tsx`, `ocio/` (2 files), `services/ocio-inspection.ts`, `color-library.ts`; `scripts/ocio` | M5 | T503/color | F: LUT-application goldens; G |
+| 3.6.6 | [MISSING] Motion presets + motion paths (inspector side) — `MotionPresetsPanel.tsx` (540), `MotionPathSection.tsx`, `services/motion-presets.ts`, `motion-preset-application.ts` | M5 | T503/motion, T503/animation | U + G |
+| 3.6.7 | [MISSING] Colour-library/shareable looks export — `services/color-library-service.ts`, `stores/color-library-store.ts` | M8 | T503/color | U + G |
 
 ## 4.7 Assets / media pool / project panel
 
@@ -438,14 +466,14 @@ probe/thumbnails/waveforms), `media_ops.rs` (1,956), Electron
 | ID | Item — web source | M | Depends-on | Verify |
 |---|---|---|---|---|
 | 3.7.1 | [PARTIAL] Media pool: import, grid/list, bins/folders, search/filter, multi-select, reveal — `AssetsPanel.tsx`, `project-panel/Media*View.tsx`, `BinViews.tsx`, `services/project-panel-commands.ts` — **T689:** basic pool exists (`media_pool::MediaPool::show_panel`, import + OS drop via `add_dropped_files`, duration probing — now editor-core-parsed, see §3.17.4 — and `add_media_to_timeline`/`MediaPoolAction::AddToTimeline`). Full M6 scope (bins/folders, search/filter, multi-select, reveal, relink tests) not verified as ported here. | M3 basic import/grid, M6 full | T503/media-probe | U (selection/relink tests) + G vs `12-assets` |
-| 3.7.2 | Thumbnails + waveforms (generated, cached, par-aware) — `bridges/media-bridge.ts`, `services/media-waveform-loader.ts`, `thumbnail-interpretation.ts`, `workers/preview-thumbnails.worker.ts`; Tauri `media.rs` thumbnail/waveform cmds | M3 thumbs basic, M6 full | T503/media-probe | F (thumb/waveform fixtures) + G |
-| 3.7.3 | Relink / offline-media recovery, preservation of dropped files — `AssetsPanel.relink/preservation.test`, `utils/media-recovery.ts` (150), `services/restore-project-placeholders.ts` | M6 | T503/media-probe | F: moved-media fixture project; G |
-| 3.7.4 | Media browser (filesystem browse → import) — `MediaBrowserPanel.tsx`, `services/media-browser.ts` | M6 | §1.9 dialogs, T503/media-probe | G |
-| 3.7.5 | Sequences section + automate-to-sequence — `project-panel/SequencesSection.tsx`, `AutomateToSequenceDialog.tsx`, `services/sequence-commands.ts` | M4 | T503/timeline-model | U + G |
-| 3.7.6 | Interpret footage / source settings — `InterpretFootageDialog.tsx`, `RawSourceSettingsDialog.tsx`, `services/footage-interpretation-commands.ts` | M6 | T503/raw | U + G |
-| 3.7.7 | Stock footage + music/graphics workspace panels — `StockFootagePanel.tsx`, `WorkspaceStockPanel.tsx`, `WorkspaceGraphicsPanel.tsx`, `WorkspaceTextPanel.tsx` (434), `services/stock-footage.ts` | M6 stock/music basics, M8 full catalogue | T503/media-probe; network for stock | I (mocked API) + G |
-| 3.7.8 | Metadata panel + XMP import — `MetadataPanel.tsx`, `services/xmp-import.ts`, Electron `media-browser/xmp-io.ts` | M8 | T503/media-probe | U + G |
-| 3.7.9 | Clip recipes / workspace recipes, editing templates — `panels/RecipesTab.tsx`, `WorkspaceRecipesPanel.tsx`, `EditingTemplateControls.tsx`, `stores/clip-recipes-store.ts`, `services/clip-recipes.ts` | M5 | T503/templates | U + G |
+| 3.7.2 | [PARTIAL] Thumbnails + waveforms (generated, cached, par-aware) — `bridges/media-bridge.ts`, `services/media-waveform-loader.ts`, `thumbnail-interpretation.ts`, `workers/preview-thumbnails.worker.ts`; Tauri `media.rs` thumbnail/waveform cmds | M3 thumbs basic, M6 full | T503/media-probe | F (thumb/waveform fixtures) + G |
+| 3.7.3 | [MISSING] Relink / offline-media recovery, preservation of dropped files — `AssetsPanel.relink/preservation.test`, `utils/media-recovery.ts` (150), `services/restore-project-placeholders.ts` | M6 | T503/media-probe | F: moved-media fixture project; G |
+| 3.7.4 | [MISSING] Media browser (filesystem browse → import) — `MediaBrowserPanel.tsx`, `services/media-browser.ts` | M6 | §1.9 dialogs, T503/media-probe | G |
+| 3.7.5 | [MISSING] Sequences section + automate-to-sequence — `project-panel/SequencesSection.tsx`, `AutomateToSequenceDialog.tsx`, `services/sequence-commands.ts` | M4 | T503/timeline-model | U + G |
+| 3.7.6 | [MISSING] Interpret footage / source settings — `InterpretFootageDialog.tsx`, `RawSourceSettingsDialog.tsx`, `services/footage-interpretation-commands.ts` | M6 | T503/raw | U + G |
+| 3.7.7 | [MISSING] Stock footage + music/graphics workspace panels — `StockFootagePanel.tsx`, `WorkspaceStockPanel.tsx`, `WorkspaceGraphicsPanel.tsx`, `WorkspaceTextPanel.tsx` (434), `services/stock-footage.ts` | M6 stock/music basics, M8 full catalogue | T503/media-probe; network for stock | I (mocked API) + G |
+| 3.7.8 | [MISSING] Metadata panel + XMP import — `MetadataPanel.tsx`, `services/xmp-import.ts`, Electron `media-browser/xmp-io.ts` | M8 | T503/media-probe | U + G |
+| 3.7.9 | [MISSING] Clip recipes / workspace recipes, editing templates — `panels/RecipesTab.tsx`, `WorkspaceRecipesPanel.tsx`, `EditingTemplateControls.tsx`, `stores/clip-recipes-store.ts`, `services/clip-recipes.ts` | M5 | T503/templates | U + G |
 
 ## 4.8 Transcript / captions AI (+ text-based editing)
 
@@ -462,14 +490,14 @@ core `packages/core/src/captions/*` (24 prod files, 6,503 LOC).
 
 | ID | Item — web source | M | Depends-on | Verify |
 |---|---|---|---|---|
-| 3.8.1 | Transcript panel: view/edit words, speaker labels, click-to-seek, sync highlight — `TranscriptPanel.tsx`, `services/transcript-commands.ts`, `bridges/audio-text-sync-bridge.ts` | M6 | T503/captions, T503/audio | F: golden transcript on fixture audio; G vs `13-transcript` |
-| 3.8.2 | Script view (edit timeline by editing text) — `ScriptViewDialog.tsx`, `utils/linked-caption-edit.ts` | M6 | T503/captions, T503/timeline-ops | U (script-edit fixtures) + G |
-| 3.8.3 | Source transcripts (per-media, hashed, cached) — `SourceTranscriptPanel.tsx`, `services/source-transcripts/storage.ts`, `transcribe.ts`, `media-hash.ts` | M6 | T503/captions | U + F |
-| 3.8.4 | [MISSING] Whisper transcription as native job (model mgmt, threads) — `workers/whisper-*.ts`, `utils/whisper-audio.ts`, `services/diarization.ts` + worker — **T689:** no native recognizer found: `transcript.rs` is explicitly state-only ("No speech recognition (Whisper or otherwise) runs here and no audio is decoded"); word timings come from `model::Subtitle::words` or are synthesized evenly-spaced (`has_word_timing: false`). Model management/threads/job still MISSING. | M6 | T503/captions; model download (§4.11 network) | I: fixture clip → transcript diff tolerance; `P` |
-| 3.8.5 | Auto captions (generate → caption clips, styles) — `useAutoCaptions.ts`, `AutoCaptionPanel.tsx`, `CaptionWorkspace.tsx` | M6 | T503/captions (§3.5.18) | U + G |
-| 3.8.6 | Caption QC, translate, import/export (SRT/VTT/…), SEI embed — `CaptionQcPanel.tsx`, `CaptionTranslateSection.tsx`, `services/caption-file-import.ts`, `caption-sidecar.ts`, `caption-sei.ts`, core `captions/caption-*.ts` | M6 QC/translate, M7 embed (with export) | T503/captions | F: caption-file goldens incl. fuzz cases; G |
-| 3.8.7 | Silence-cut + highlight extraction — `bridges/silence-cut-bridge.ts` (191), `panels/HighlightExtractorPanel.tsx`, `services/highlight-service.ts`, `services/scene-detection.ts` (421) + `SceneDetectionDialog.tsx` | M6 | T503/captions, T503/media-probe | F: cut-list fixtures; G |
-| 3.8.8 | Scene detection dialog/worker — `SceneDetectionDialog.tsx` (403), `workers/scene-detection.worker.ts` | M6 | T503/media-probe | F + G |
+| 3.8.1 | [PARTIAL] Transcript panel: view/edit words, speaker labels, click-to-seek, sync highlight — `TranscriptPanel.tsx`, `services/transcript-commands.ts`, `bridges/audio-text-sync-bridge.ts` | M6 | T503/captions, T503/audio | F: golden transcript on fixture audio; G vs `13-transcript` |
+| 3.8.2 | [MISSING] Script view (edit timeline by editing text) — `ScriptViewDialog.tsx`, `utils/linked-caption-edit.ts` | M6 | T503/captions, T503/timeline-ops | U (script-edit fixtures) + G |
+| 3.8.3 | [PARTIAL] Source transcripts (per-media, hashed, cached) — `SourceTranscriptPanel.tsx`, `services/source-transcripts/storage.ts`, `transcribe.ts`, `media-hash.ts` | M6 | T503/captions | U + F |
+| 3.8.4 | [MISSING] Whisper transcription as native job (model mgmt, threads) — `workers/whisper-*.ts`, `utils/whisper-audio.ts`, `services/diarization.ts` + worker — **T689:** no native recognizer found: `transcript.rs` is explicitly state-only ("No speech recognition (Whisper or otherwise) runs here and no audio is decoded"); word timings come from `model::Subtitle::words` or are synthesized evenly-spaced (`has_word_timing: false`). Model management/threads/job still MISSING. **T745:** Transcriber seam landed (T688, `transcript.rs`: `Transcriber` trait + `NotWiredTranscriber`); whisper.cpp/rten backend + model management still MISSING. | M6 | T503/captions; model download (§4.11 network) | I: fixture clip → transcript diff tolerance; `P` |
+| 3.8.5 | [PARTIAL] Auto captions (generate → caption clips, styles) — `useAutoCaptions.ts`, `AutoCaptionPanel.tsx`, `CaptionWorkspace.tsx` | M6 | T503/captions (§3.5.18) | U + G |
+| 3.8.6 | [PARTIAL] Caption QC, translate, import/export (SRT/VTT/…), SEI embed — `CaptionQcPanel.tsx`, `CaptionTranslateSection.tsx`, `services/caption-file-import.ts`, `caption-sidecar.ts`, `caption-sei.ts`, core `captions/caption-*.ts` | M6 QC/translate, M7 embed (with export) | T503/captions | F: caption-file goldens incl. fuzz cases; G |
+| 3.8.7 | [MISSING] Silence-cut + highlight extraction — `bridges/silence-cut-bridge.ts` (191), `panels/HighlightExtractorPanel.tsx`, `services/highlight-service.ts`, `services/scene-detection.ts` (421) + `SceneDetectionDialog.tsx` | M6 | T503/captions, T503/media-probe | F: cut-list fixtures; G |
+| 3.8.8 | [MISSING] Scene detection dialog/worker — `SceneDetectionDialog.tsx` (403), `workers/scene-detection.worker.ts` | M6 | T503/media-probe | F + G |
 
 ## 4.9 Voiceover / TTS / recording
 
@@ -484,10 +512,10 @@ Electron `main/ipc/microphone.ts`, Tauri `system.rs` mic consent.
 | ID | Item — web source | M | Depends-on | Verify |
 |---|---|---|---|---|
 | 3.9.1 | [PARTIAL] Voiceover recorder: mic input, count-in, punch-in on timeline, replace/add to track — `VoiceOverPanel.tsx`, `services/voiceover/*` — **T689:** P0 logic DONE, backend NOT wired (not Done): `voiceover::VoiceoverState`/`transition` (Idle/Monitoring/Countdown/Recording/Saving/Recorded/Error, T562+T657 extended phases), `voiceover::CaptureBackend` trait + `VoiceoverPrefs` (countdown/punch/device/mute prefs, sanitizers), panel hosted in `app.rs::voiceover_window` with `backend_wired = false` and silence sampler. Capture backend still `NotWiredBackend` → every start/stop `VoiceoverError::CaptureNotWired` (`CAPTURE_NOT_WIRED_ERROR`); no mic/WAV capture, no take seek/placement channel (`render_voiceover_panel` returns `()`). | M6 | T503/audio; WinRT mic (§3.1) | I (loopback/fake device) + G |
-| 3.9.2 | TTS voices browser + generate (ElevenLabs) — `VoiceBrowser.tsx`, `TextToSpeechPanel.tsx`, `useElevenLabsApi.ts`, `stores/tts-store.ts` | M6 | §4.11 API keys; network | I (mocked API fixtures) + G |
-| 3.9.3 | Enhance speech / separate audio (stems) — `EnhanceSpeechSection.tsx`, `services/enhance-speech.ts`, `separate-audio.ts`, `audio-stems.ts` | M6 | T503/audio | F + G |
-| 3.9.4 | Screen/webcam recorder — `ScreenRecorder.tsx`, `Recording*.tsx`, `services/screen-recorder.ts` (451) | M7 (Windows.Graphics.Capture, §3.1) | T503/media-probe | I: record fixture capture; G permission denial path |
-| 3.9.5 | Audio output device selection + preview routing — `settings/AudioOutputSelect.tsx` (89), `services/audio-output-service.ts`, `stores/settings-store.ts` `audioOutputDeviceId` | M6 | WASAPI/MMDevice (§3.1) | G: unplug device mid-session |
+| 3.9.2 | [MISSING] TTS voices browser + generate (ElevenLabs) — `VoiceBrowser.tsx`, `TextToSpeechPanel.tsx`, `useElevenLabsApi.ts`, `stores/tts-store.ts` | M6 | §4.11 API keys; network | I (mocked API fixtures) + G |
+| 3.9.3 | [MISSING] Enhance speech / separate audio (stems) — `EnhanceSpeechSection.tsx`, `services/enhance-speech.ts`, `separate-audio.ts`, `audio-stems.ts` | M6 | T503/audio | F + G |
+| 3.9.4 | [MISSING] Screen/webcam recorder — `ScreenRecorder.tsx`, `Recording*.tsx`, `services/screen-recorder.ts` (451) | M7 (Windows.Graphics.Capture, §3.1) | T503/media-probe | I: record fixture capture; G permission denial path |
+| 3.9.5 | [PARTIAL] Audio output device selection + preview routing — `settings/AudioOutputSelect.tsx` (89), `services/audio-output-service.ts`, `stores/settings-store.ts` `audioOutputDeviceId` — **T745:** ffplay preview module landed (T717, `audio_out::AudioPreviewHandle`/`build_ffplay_args`) — standalone, not yet called from `app.rs`, no sync with video pump; device selection/enumeration (MMDevice/WASAPI) still MISSING. | M6 | WASAPI/MMDevice (§3.1) | G: unplug device mid-session |
 
 ## 4.10 Export — serial / parallel / segments (+ render cache, compress)
 
@@ -510,17 +538,17 @@ Tauri refs `export_args.rs` (938), `export_probe.rs` (2,016),
 
 | ID | Item — web source | M | Depends-on | Verify |
 |---|---|---|---|---|
-| 3.10.1 | Export dialog: format/codec/resolution/fps/bitrate/HDR/range/sequence choice, source-match + smart-render hints — `ExportDialog.tsx`, `export-preset-estimate.ts`, `services/export-source-match.ts`, `export-hdr-choice.ts` | M7 | T503/export-args | F: arg-builder goldens vs `export_args.rs`; G vs `15-export-desktop` |
-| 3.10.2 | Presets + preset manager + quick-export presets — `services/export-presets.ts`, `quick-export-presets.ts`, `ExportPresetManager.tsx`, `pro-delivery-presets.ts`, `broadcast-delivery.ts` | M7 | T503/export | U + G |
-| 3.10.3 | [PARTIAL] **Serial export runner** (single ffmpeg job, progress/cancel/retry) — `services/export-runner.ts`, `tauri-export-backend.ts`, `native-ffmpeg-backend.ts`; Tauri `ffmpeg.rs`/`export_pipe.rs` — **T689:** engine exists (`export::build_ffmpeg_args`, `run_export_pipe_frames` writer-thread feeder, `ExportDialogState`/`run_export_png_frames` in `export_dialog.rs`: caller supplies frames, single serial ffmpeg, stderr progress) but export *execution* from the app is still PARTIAL: `app.rs` File→Export MP4 is an explicit stub ("run_export exists, but its Pipe input is closed empty (no compositor frame feeder yet)"), `run_export` closes stdin empty by design, and no project→frames compositor or ffprobe-valid-output evidence is linked. | M7 | T503/export-args; §1.13 power | I: fixture project → ffprobe-valid output; G cancel mid-render |
-| 3.10.4 | **Parallel segment export** (split → N workers → join; `min(workers,segments)` labels in Tauri become native jobs) — `services/export-queue/parallel-segment-export.ts`, `segment-worker*.ts`, `tauri-segment-backend.ts` (1,266); Tauri `export_segments.rs`, Electron `PARALLEL_EXPORT.md` | M7 | T503/export, §1.8 (no worker windows) | I: segment count/workers matrix, join integrity (hash probe); `P` speedup vs serial |
-| 3.10.5 | [PARTIAL] Export queue (add-dialog-to-queue, persistence, busy-line-up) — `stores/export-queue-store.ts`, `services/export-queue/export-queue-storage.ts`, `ExportQueuePanel.tsx` — **T689:** queue state DONE-core (`export_queue::ExportQueue` enqueue/cancel/clear_finished/next_queued, `run_next_in_background` claim/finish) but execution PARTIAL: default runner is a placeholder failing every job with `FRAME_PROVIDER_NOT_WIRED_ERROR` (module deliberately does not call `export::run_export`); persistence and dialog-to-queue app wiring not verified here. | M7 | T503/export | U (queue persistence tests) + G vs `16-export-mobile-queue` (desktop layout) |
-| 3.10.6 | Audio-only, stems, BWF, loudness report — `ExportStemsSection/BwfSection`, `services/export-queue/stems-job-runner.ts`, `export-bwf-prefs.ts`, `export-loudness-report.ts` | M7 | T503/audio, T503/export | F + I |
-| 3.10.7 | Captions burn-in/sidecar/SEI, Dolby, broadcast, HDR choices — `ExportCaptionOptions.tsx`, `ExportDolbyOptions.tsx`, `ExportBroadcastOptions.tsx`, `services/caption-sei.ts`, `dolby-delivery.ts` | M7 | T503/captions, T503/color, T503/export | F + I (mux probes) |
-| 3.10.8 | Still-frame export, interchange (XML/AAF-ish reports) — `ExportStillPanel.tsx`, `InterchangeExportDialog.tsx` + report, `services/still-export.ts`, `timeline-interchange.ts` (247), `docs/interchange.md` | M7 still, M8 interchange full | T503/export, T503/interchange | F + G |
-| 3.10.9 | Compress dialog (target-size encode) — `CompressDialog.tsx` | M7 | T503/export | I + G |
-| 3.10.10 | Render cache: preview renders, disk store, prefs, invalidation — `services/render-cache-service.ts` (777), `render-cache-backends/prefs.ts`, `settings/RenderCachePanel.tsx`, `background-generator.ts`; Tauri `commands/render_cache.rs` (1,334), `docs/render-cache.md` | M6 basic, M7 full | T503/render-cache | F (cache-hit fixtures) + `P` (disk budget) + G |
-| 3.10.11 | Proxy/full-res export switching — `services/proxy-fullres-export.test`, `PreviewProxyControls.tsx` (§3.3.2) | M7 | T503/proxy | I |
+| 3.10.1 | [PARTIAL] Export dialog: format/codec/resolution/fps/bitrate/HDR/range/sequence choice, source-match + smart-render hints — `ExportDialog.tsx`, `export-preset-estimate.ts`, `services/export-source-match.ts`, `export-hdr-choice.ts` | M7 | T503/export-args | F: arg-builder goldens vs `export_args.rs`; G vs `15-export-desktop` |
+| 3.10.2 | [MISSING] Presets + preset manager + quick-export presets — `services/export-presets.ts`, `quick-export-presets.ts`, `ExportPresetManager.tsx`, `pro-delivery-presets.ts`, `broadcast-delivery.ts` | M7 | T503/export | U + G |
+| 3.10.3 | [PARTIAL] **Serial export runner** (single ffmpeg job, progress/cancel/retry) — `services/export-runner.ts`, `tauri-export-backend.ts`, `native-ffmpeg-backend.ts`; Tauri `ffmpeg.rs`/`export_pipe.rs` — **T689:** engine exists (`export::build_ffmpeg_args`, `run_export_pipe_frames` writer-thread feeder, `ExportDialogState`/`run_export_png_frames` in `export_dialog.rs`: caller supplies frames, single serial ffmpeg, stderr progress) — **T745:** app wiring DONE (T709) — File→Export MP4 is now wired (`app.rs::start_export` → `export_dialog::ExportDialogState::confirm_and_start_export` with a sync per-frame `preview::grab_frame_rgba_with` provider, `app.rs::poll_export_job`/`sync_from_queue` polling, `export_queue::cancel_export` cancel); limits: single selected/first visual clip only, no timeline compositing/text/transforms/gaps, no audio (`wav=None`), no ffprobe-valid-output evidence linked. `run_export` still closes stdin empty by design (the provider supplies frames). | M7 | T503/export-args; §1.13 power | I: fixture project → ffprobe-valid output; G cancel mid-render |
+| 3.10.4 | [MISSING] **Parallel segment export** (split → N workers → join; `min(workers,segments)` labels in Tauri become native jobs) — `services/export-queue/parallel-segment-export.ts`, `segment-worker*.ts`, `tauri-segment-backend.ts` (1,266); Tauri `export_segments.rs`, Electron `PARALLEL_EXPORT.md` | M7 | T503/export, §1.8 (no worker windows) | I: segment count/workers matrix, join integrity (hash probe); `P` speedup vs serial |
+| 3.10.5 | [PARTIAL] Export queue (add-dialog-to-queue, persistence, busy-line-up) — `stores/export-queue-store.ts`, `services/export-queue/export-queue-storage.ts`, `ExportQueuePanel.tsx` — **T689:** queue state DONE-core (`export_queue::ExportQueue` enqueue/cancel/clear_finished/next_queued, `run_next_in_background` claim/finish) but execution PARTIAL: dialog-to-queue wiring DONE via T709 (`app.rs::start_export` → `export_dialog::ExportDialogState::confirm_and_start_export`, `sync_from_queue` polling in `app.rs::poll_export_job`); queue persistence still MISSING (no serialize/load in `export_queue.rs`); the default no-provider runner still fails honestly with `FRAME_PROVIDER_NOT_WIRED_ERROR`. | M7 | T503/export | U (queue persistence tests) + G vs `16-export-mobile-queue` (desktop layout) |
+| 3.10.6 | [MISSING] Audio-only, stems, BWF, loudness report — `ExportStemsSection/BwfSection`, `services/export-queue/stems-job-runner.ts`, `export-bwf-prefs.ts`, `export-loudness-report.ts` | M7 | T503/audio, T503/export | F + I |
+| 3.10.7 | [PARTIAL] Captions burn-in/sidecar/SEI, Dolby, broadcast, HDR choices — `ExportCaptionOptions.tsx`, `ExportDolbyOptions.tsx`, `ExportBroadcastOptions.tsx`, `services/caption-sei.ts`, `dolby-delivery.ts` | M7 | T503/captions, T503/color, T503/export | F + I (mux probes) |
+| 3.10.8 | [MISSING] Still-frame export, interchange (XML/AAF-ish reports) — `ExportStillPanel.tsx`, `InterchangeExportDialog.tsx` + report, `services/still-export.ts`, `timeline-interchange.ts` (247), `docs/interchange.md` | M7 still, M8 interchange full | T503/export, T503/interchange | F + G |
+| 3.10.9 | [MISSING] Compress dialog (target-size encode) — `CompressDialog.tsx` | M7 | T503/export | I + G |
+| 3.10.10 | [PARTIAL] Render cache: preview renders, disk store, prefs, invalidation — `services/render-cache-service.ts` (777), `render-cache-backends/prefs.ts`, `settings/RenderCachePanel.tsx`, `background-generator.ts`; Tauri `commands/render_cache.rs` (1,334), `docs/render-cache.md` | M6 basic, M7 full | T503/render-cache | F (cache-hit fixtures) + `P` (disk budget) + G |
+| 3.10.11 | [MISSING] Proxy/full-res export switching — `services/proxy-fullres-export.test`, `PreviewProxyControls.tsx` (§3.3.2) | M7 | T503/proxy | I |
 
 ## 4.11 Settings / API keys / secure storage
 
@@ -539,12 +567,12 @@ where unconfigured), `system.rs`.
 
 | ID | Item — web source | M | Depends-on | Verify |
 |---|---|---|---|---|
-| 3.11.1 | Settings shell + tabs (General / AI Editor / API Keys / MCP / Render cache / Watch folders) — `SettingsDialog.tsx`, `stores/settings-store.ts` | M3 shell, M6 complete | — | G vs `18-settings` |
-| 3.11.2 | General prefs: autosave interval, language (i18n), theme, audio channels default, audio output (§3.9.5) — `GeneralPanel.tsx`, `LanguageSection.tsx`, `theme-store.ts`, `packages/i18n` | M3 | — | U + G (persist across restart) |
-| 3.11.3 | **API keys vault**: service registry, add/reveal/remove, master-password session (web) → OS credential store (native) — `ApiKeysPanel.tsx`, `services/secure-storage.ts`, `MasterPasswordDialog.tsx`; Tauri `services.rs` `keychain_*` (windows-native, fail-closed) | M6 | §3.1 keyring/DPAPI; **no plaintext fallback** | U: vault round-trip + locked-store failure case; G |
-| 3.11.4 | AI connection settings + test-connection, Ollama detection — `AIConnectionPanel/Dialog` (§4.12), `stores/ai-connection-store.ts`, `services/ai-connection-test.ts`, `ai-models.ts`, `ollama-detect.ts` | M6 | §3.11.3 | I (mock endpoints) + G |
-| 3.11.5 | Cloud proxy (BYOK fetch for elevenlabs/openai/anthropic-compatible) — `services/api-proxy.ts`, `config/api-endpoints.ts` (`CLOUD_URL_CONFIGURED=false` by default); Tauri `cloud.rs` | M6 honest-config only, M8 full if endpoint deployed | §3.11.3 | I (local mock server); **never claim configured when it isn't** |
-| 3.11.6 | Render-cache settings tab — `settings/RenderCachePanel.tsx` | M7 (with §3.10.10) | T503/render-cache | G |
+| 3.11.1 | [PARTIAL] Settings shell + tabs (General / AI Editor / API Keys / MCP / Render cache / Watch folders) — `SettingsDialog.tsx`, `stores/settings-store.ts` | M3 shell, M6 complete | — | G vs `18-settings` |
+| 3.11.2 | [PARTIAL] General prefs: autosave interval, language (i18n), theme, audio channels default, audio output (§3.9.5) — `GeneralPanel.tsx`, `LanguageSection.tsx`, `theme-store.ts`, `packages/i18n` | M3 | — | U + G (persist across restart) |
+| 3.11.3 | [MISSING] **API keys vault**: service registry, add/reveal/remove, master-password session (web) → OS credential store (native) — `ApiKeysPanel.tsx`, `services/secure-storage.ts`, `MasterPasswordDialog.tsx`; Tauri `services.rs` `keychain_*` (windows-native, fail-closed) | M6 | §3.1 keyring/DPAPI; **no plaintext fallback** | U: vault round-trip + locked-store failure case; G |
+| 3.11.4 | [PARTIAL] AI connection settings + test-connection, Ollama detection — `AIConnectionPanel/Dialog` (§4.12), `stores/ai-connection-store.ts`, `services/ai-connection-test.ts`, `ai-models.ts`, `ollama-detect.ts` | M6 | §3.11.3 | I (mock endpoints) + G |
+| 3.11.5 | [PARTIAL] Cloud proxy (BYOK fetch for elevenlabs/openai/anthropic-compatible) — `services/api-proxy.ts`, `config/api-endpoints.ts` (`CLOUD_URL_CONFIGURED=false` by default); Tauri `cloud.rs` | M6 honest-config only, M8 full if endpoint deployed | §3.11.3 | I (local mock server); **never claim configured when it isn't** |
+| 3.11.6 | [PARTIAL] Render-cache settings tab — `settings/RenderCachePanel.tsx` | M7 (with §3.10.10) | T503/render-cache | G |
 
 ## 4.12 Collab / share / help (+ history/search/shortcuts)
 
@@ -560,12 +588,12 @@ services `collab/collab-host.ts` (121), `collab-session.ts` (301),
 
 | ID | Item — web source | M | Depends-on | Verify |
 |---|---|---|---|---|
-| 3.12.1 | [PARTIAL] Collaboration dialog + join/host session, presence avatars/playheads — `CollaborationDialog.tsx`, `services/collab/*`, `packages/collab` — **T689:** presence UI state exists (`collab::PresenceState`, avatar initials/palette, `show_presence_panel`/`show_presence_window`) but transport MISSING: `collab.rs` docs state crate has no collaboration transport, `toggle_connect` is a stub opening no socket/syncing nothing (honest `CLOUD_NOT_CONFIGURED` only when no URL). Join/host session + remote playheads still MISSING. | M8 | network/cloud (§3.11.5); T503/project-model | I (two-process loopback) + G vs `20-collab-share-help` |
-| 3.12.2 | Comments panel (timecoded threads) — `CommentsPanel.tsx`, `services/review-commands.ts` | M8 | T503/project-model | U + G |
-| 3.12.3 | Share page / share-link landing (download, expiry, error states) — `pages/SharePage.tsx`, `services/share-service.ts` | M8 | §3.12.1 backend | I (mock share server incl. expired/not-found) |
-| 3.12.4 | Project package/backup/restore, consolidate — `ProjectPackageDialog.tsx`, `services/project-package.ts` (360), `project-consolidate.ts` | M8 (basic zip M6 if trivial) | T503/project-model | F: package→restore round-trip |
-| 3.12.5 | Help: tours, about, docs/issues links, keyboard-shortcuts overlay — `tour/*`, `KeyboardShortcutsOverlay.tsx`, `services/keyboard-shortcuts.ts`, `about-links.ts` | M4 shortcuts core, M8 tours/help full | — | U (shortcut map vs web) + G |
-| 3.12.6 | Global search (projects/clips/commands) — `SearchModal.tsx`, `services/search` call sites | M8 | T503/search-index over project model | U + G |
+| 3.12.1 | [PARTIAL] Collaboration dialog + join/host session, presence avatars/playheads — `CollaborationDialog.tsx`, `services/collab/*`, `packages/collab` — **T745:** presence UI state exists (`collab::PresenceState`, avatar initials/palette, `show_presence_panel`/`show_presence_window`) and in-process loopback transport landed (T718: `collab::CollabTransport`/`LoopbackTransport`/`loopback_pair`/`CollabSession`); websocket transport is an honest `NotConfigured` stub (`WebSocketTransport`), `PresenceState::toggle_connect` still opens no socket/syncs nothing, and neither panel nor session is hosted in `app.rs` yet. Join/host session + remote playheads still MISSING. | M8 | network/cloud (§3.11.5); T503/project-model | I (two-process loopback) + G vs `20-collab-share-help` |
+| 3.12.2 | [MISSING] Comments panel (timecoded threads) — `CommentsPanel.tsx`, `services/review-commands.ts` | M8 | T503/project-model | U + G |
+| 3.12.3 | [PARTIAL] Share page / share-link landing (download, expiry, error states) — `pages/SharePage.tsx`, `services/share-service.ts` | M8 | §3.12.1 backend | I (mock share server incl. expired/not-found) |
+| 3.12.4 | [MISSING] Project package/backup/restore, consolidate — `ProjectPackageDialog.tsx`, `services/project-package.ts` (360), `project-consolidate.ts` | M8 (basic zip M6 if trivial) | T503/project-model | F: package→restore round-trip |
+| 3.12.5 | [PARTIAL] Help: tours, about, docs/issues links, keyboard-shortcuts overlay — `tour/*`, `KeyboardShortcutsOverlay.tsx`, `services/keyboard-shortcuts.ts`, `about-links.ts` | M4 shortcuts core, M8 tours/help full | — | U (shortcut map vs web) + G |
+| 3.12.6 | [MISSING] Global search (projects/clips/commands) — `SearchModal.tsx`, `services/search` call sites | M8 | T503/search-index over project model | U + G |
 
 ## 4.13 MCP / tools / agent chat
 
@@ -583,12 +611,12 @@ Electron refs `apps/desktop/src/main/mcp/*` (18 files) + `mcp-shim/*`,
 
 | ID | Item — web source | M | Depends-on | Verify |
 |---|---|---|---|---|
-| 3.13.1 | MCP server host: stdio/HTTP listen, `listTools`/`callTool`, path guard, policy/confirmations — `services/agent/mcp-listener.ts`, `live-host.ts`; Tauri `mcp.rs`; Electron `main/mcp/{server,dispatcher,policy,path-guard}.ts` | M7 | T503/tool-registry (extract tool defs from `packages/agent`) | I: real MCP client handshake + tool calls vs web goldens |
-| 3.13.2 | Editing tool set (add/remove/trim clips, transitions, export deliver, frame inspect) — `services/agent/editing-tools.ts`, `transition-tools.ts`, `export-*.ts`, `frame-inspection.ts` | M7 | T503/timeline-ops, T503/export | U (tool fixtures) + I |
-| 3.13.3 | MCP file tools (place output, read project/media safely) — `commands/mcp_files.rs`, `services/agent/path-*.ts`; Electron `mcp/place-output.ts` | M7 | §3.1 path sandbox | I + U (traversal-denial cases) |
-| 3.13.4 | MCP settings panel + agent-connect onboarding snippets — `settings/McpPanel.tsx`, `components/onboarding/agent/*` (5 prod) | M7 panel, M8 onboarding | §3.13.1 | G |
-| 3.13.5 | AI chat panel (manual ⇄ AI mode, tool-call cards, undo-checkpoints) — `components/editor/chat/*`, `stores/chat-store.ts` (579), `services/agent/chat-runtime.ts`, `direct-llm-transport.ts` | M6 basic chat, M8 full | §3.11.4 connection; T503/history | I (mock LLM) + G vs `17-ai-chat` |
-| 3.13.6 | AI generation tabs (KieAI image/video, Freepik, workspace generate) — `AIGenTab.tsx`, `kieai/*`, `WorkspaceGeneratePanel.tsx`, `services/kieai/client.ts` | M6 basic, M8 full | §3.11.3/3.11.5 | I (mocked provider) + G; **degrade honestly when unconfigured** |
+| 3.13.1 | [PARTIAL] MCP server host: stdio/HTTP listen, `listTools`/`callTool`, path guard, policy/confirmations — `services/agent/mcp-listener.ts`, `live-host.ts`; Tauri `mcp.rs`; Electron `main/mcp/{server,dispatcher,policy,path-guard}.ts` | M7 | T503/tool-registry (extract tool defs from `packages/agent`) | I: real MCP client handshake + tool calls vs web goldens |
+| 3.13.2 | [PARTIAL] Editing tool set (add/remove/trim clips, transitions, export deliver, frame inspect) — `services/agent/editing-tools.ts`, `transition-tools.ts`, `export-*.ts`, `frame-inspection.ts` | M7 | T503/timeline-ops, T503/export | U (tool fixtures) + I |
+| 3.13.3 | [MISSING] MCP file tools (place output, read project/media safely) — `commands/mcp_files.rs`, `services/agent/path-*.ts`; Electron `mcp/place-output.ts` | M7 | §3.1 path sandbox | I + U (traversal-denial cases) |
+| 3.13.4 | [PARTIAL] MCP settings panel + agent-connect onboarding snippets — `settings/McpPanel.tsx`, `components/onboarding/agent/*` (5 prod) | M7 panel, M8 onboarding | §3.13.1 | G |
+| 3.13.5 | [PARTIAL] AI chat panel (manual ⇄ AI mode, tool-call cards, undo-checkpoints) — `components/editor/chat/*`, `stores/chat-store.ts` (579), `services/agent/chat-runtime.ts`, `direct-llm-transport.ts` | M6 basic chat, M8 full | §3.11.4 connection; T503/history | I (mock LLM) + G vs `17-ai-chat` |
+| 3.13.6 | [MISSING] AI generation tabs (KieAI image/video, Freepik, workspace generate) — `AIGenTab.tsx`, `kieai/*`, `WorkspaceGeneratePanel.tsx`, `services/kieai/client.ts` | M6 basic, M8 full | §3.11.3/3.11.5 | I (mocked provider) + G; **degrade honestly when unconfigured** |
 
 ## 4.14 Plughost (audio plugin hosting)
 
@@ -604,10 +632,10 @@ Web sources: `inspector/NativePluginsSection.tsx` (271),
 
 | ID | Item — web source | M | Depends-on | Verify |
 |---|---|---|---|---|
-| 3.14.1 | Plugin scan (VST3 paths, validation, blocklist) — Tauri `plugins.rs`, Electron `plughost/scanner.ts`+`scan-paths.ts`+`blocklist.ts`; web `ManagePluginsDialog.tsx` | M7 | T503/plugin-protocol; §3.1 COM/LoadLibrary | I: scan fixture plugin dir incl. broken plugin |
-| 3.14.2 | Offline render insert (apply plugin to clip/render) — `services/native-plugin-host.ts`, Tauri `plughost.rs` | M7 | T503/audio-graph | F: rendered-audio fixture vs web/Tauri |
-| 3.14.3 | Live rack hosting (real-time chain, UI spawn/kill, state save/recall) — `plughost_live.rs`, `desktop/plughost-tauri-live.ts`, `services/live-plugin-inserts.ts` (349), `audio-mixer/RackPluginsPanel.tsx` | M7 basic, M8 full | T503/audio-graph; helper process (§3.1 Job Objects) | I: live insert audible/null-test; G crash-isolation (kill helper, app survives) |
-| 3.14.4 | Plugin manager store/UI state — `stores/plugin-manager-store.ts`, `hooks/use-plugin-registry.ts` | M7 | — | U + G |
+| 3.14.1 | [MISSING] Plugin scan (VST3 paths, validation, blocklist) — Tauri `plugins.rs`, Electron `plughost/scanner.ts`+`scan-paths.ts`+`blocklist.ts`; web `ManagePluginsDialog.tsx` | M7 | T503/plugin-protocol; §3.1 COM/LoadLibrary | I: scan fixture plugin dir incl. broken plugin |
+| 3.14.2 | [MISSING] Offline render insert (apply plugin to clip/render) — `services/native-plugin-host.ts`, Tauri `plughost.rs` | M7 | T503/audio-graph | F: rendered-audio fixture vs web/Tauri |
+| 3.14.3 | [MISSING] Live rack hosting (real-time chain, UI spawn/kill, state save/recall) — `plughost_live.rs`, `desktop/plughost-tauri-live.ts`, `services/live-plugin-inserts.ts` (349), `audio-mixer/RackPluginsPanel.tsx` | M7 basic, M8 full | T503/audio-graph; helper process (§3.1 Job Objects) | I: live insert audible/null-test; G crash-isolation (kill helper, app survives) |
+| 3.14.4 | [MISSING] Plugin manager store/UI state — `stores/plugin-manager-store.ts`, `hooks/use-plugin-registry.ts` | M7 | — | U + G |
 
 ## 4.15 Rigging (Motion Creator / Blender backend)
 
@@ -622,9 +650,9 @@ Tauri `commands/rigging.rs` (1,710), web-adjacent inspector
 
 | ID | Item — web source | M | Depends-on | Verify |
 |---|---|---|---|---|
-| 3.15.1 | Blender backend probe (env override → bundled `resources/rigging/blender/<platform>-<arch>/` → system installs) — `rigging.rs`, Electron `rigging-backend.ts` | M7 | §4.13 MCP tool surface | I: present + absent Blender cases (honest absent state) |
-| 3.15.2 | Headless rigging jobs (import GLB → armature scaffold → weights → retarget/bake → export GLB) — `RIGGING.md` backend contract, `rigging.rs` | M8 (probe M7) | T503/motion; Blender sidecar (§3.1 CreateProcess) | I: fixture GLB → rigged GLB validates; G in Motion Creator |
-| 3.15.3 | 3D model inspect/animation MCP tools — `docs/AGENT-CAPABILITIES.md` rigging entries | M7 inspect, M8 animate | §4.13 | I |
+| 3.15.1 | [MISSING] Blender backend probe (env override → bundled `resources/rigging/blender/<platform>-<arch>/` → system installs) — `rigging.rs`, Electron `rigging-backend.ts` | M7 | §4.13 MCP tool surface | I: present + absent Blender cases (honest absent state) |
+| 3.15.2 | [MISSING] Headless rigging jobs (import GLB → armature scaffold → weights → retarget/bake → export GLB) — `RIGGING.md` backend contract, `rigging.rs` | M8 (probe M7) | T503/motion; Blender sidecar (§3.1 CreateProcess) | I: fixture GLB → rigged GLB validates; G in Motion Creator |
+| 3.15.3 | [MISSING] 3D model inspect/animation MCP tools — `docs/AGENT-CAPABILITIES.md` rigging entries | M7 inspect, M8 animate | §4.13 | I |
 
 ## 4.16 Watch folders
 
@@ -639,8 +667,8 @@ watch must implement the `ReadDirectoryChangesW` loop itself (§3.1).
 
 | ID | Item — web source | M | Depends-on | Verify |
 |---|---|---|---|---|
-| 3.16.1 | Watch-folder manager: register folders, scan ledger, debounce/stable-file detection — Electron `watch/manager.ts`, `folder-scanner.ts`, `ledger.ts` | M7 | §3.1 `ReadDirectoryChangesW` | I: drop file → task queued; U: ledger fixtures |
-| 3.16.2 | Watch render/editor handlers (auto-render, auto-import to project) — Electron `watch/render.ts`, `editor-handlers.ts`; web `WatchFoldersPanel.tsx` | M7 | T503/export (§3.10), T503/project-model | I: watch → export completes; G settings tab (§3.11.1) |
+| 3.16.1 | [MISSING] Watch-folder manager: register folders, scan ledger, debounce/stable-file detection — Electron `watch/manager.ts`, `folder-scanner.ts`, `ledger.ts` | M7 | §3.1 `ReadDirectoryChangesW` | I: drop file → task queued; U: ledger fixtures |
+| 3.16.2 | [MISSING] Watch render/editor handlers (auto-render, auto-import to project) — Electron `watch/render.ts`, `editor-handlers.ts`; web `WatchFoldersPanel.tsx` | M7 | T503/export (§3.10), T503/project-model | I: watch → export completes; G settings tab (§3.11.1) |
 
 ## 4.17 Ingest / proxy / media services (cross-cutting desktop backend)
 
@@ -657,13 +685,13 @@ docs `apps/desktop/NATIVE_DECODE.md`, `docs/pro-media.md`, `docs/raw.md`.
 
 | ID | Item — web source | M | Depends-on | Verify |
 |---|---|---|---|---|
-| 3.17.1 | Copy-ingest: import by copy with checksum verification, destination presets — `desktop-ingest.ts`, Electron `ingest/copy-ingest.ts`+`xxhash64.ts`; Tauri `ingest.rs` | M6 | T503/media-probe | F: checksum fixtures (corrupt-copy case); G |
-| 3.17.2 | Proxy creation queue/presets/background generation — `proxy-ingest.ts`, `ProxyIngestPanel.tsx`, Electron `ingest/proxy-*` | M6 | T503/proxy | I: proxy file probes match preset |
-| 3.17.3 | RAW import + thumbnails/develop — `raw-import.ts`, `workers/raw-develop.worker.ts`, `services/raw-worker-client.ts` | M6 basic, M8 full formats | T503/raw | F + G |
+| 3.17.1 | [MISSING] Copy-ingest: import by copy with checksum verification, destination presets — `desktop-ingest.ts`, Electron `ingest/copy-ingest.ts`+`xxhash64.ts`; Tauri `ingest.rs` | M6 | T503/media-probe | F: checksum fixtures (corrupt-copy case); G |
+| 3.17.2 | [PARTIAL] Proxy creation queue/presets/background generation — `proxy-ingest.ts`, `ProxyIngestPanel.tsx`, Electron `ingest/proxy-*` | M6 | T503/proxy | I: proxy file probes match preset |
+| 3.17.3 | [MISSING] RAW import + thumbnails/develop — `raw-import.ts`, `workers/raw-develop.worker.ts`, `services/raw-worker-client.ts` | M6 basic, M8 full formats | T503/raw | F + G |
 | 3.17.4 | [PARTIAL] Media probe/ops backend (streams, PAR, HDR fields, loudness, waveforms) — Tauri `media.rs`/`media_ops.rs`, Electron `sidecar/probe-*.ts`, `main/ipc/media.ts`; web `services/media-*.ts` — **T689:** editor-core dependency wired DONE (flips T630 M2-06): `apps/native-editor/Cargo.toml` has `editor-core = { path = "../editor-core" }`; `media_pool::probe_duration_from_stderr` parses via `editor_core::probe::parse_ffmpeg_probe` → `MediaProbe` (`apply_media_probe`/`duration_from_probe`; local `parse_duration_secs` kept as fallback; spawning stays in native-editor, editor-core is pure-text). Row still PARTIAL: `MediaProbe`/`AudioStreamProbe` carry streams/PAR/dims/fps/codec but HDR colour fields, loudness, and waveform data are absent from `editor-core` probe types (grep: no hdr/loudness in `probe.rs`; waveforms live separately in `waveform.rs`), and probe-golden fixtures vs ffprobe are not linked here. | M2 types (T503), M6 cmds | T503/media-probe | F: probe goldens vs ffprobe on fixture set |
-| 3.17.5 | Fonts backend (list/install-watch for §3.5.14) — Tauri `fonts.rs`, web `services/font-catalog.ts`, `project-fonts.ts` (239) | M5 | §3.1 DirectWrite | U + G |
-| 3.17.6 | Background tasks panel (ingest/transcode/transcribe jobs) — `BackgroundTasksPanel/List`, `services/background-task-sources.ts`, `processing-manager.ts` | M6 | T503/tasks | G: cancel/retry each job kind |
-| 3.17.7 | Hardware/encoder probe (GPU, AMF/NVENC/QSV…) for export/preview — Electron `main/ipc/hardware.ts`, `sidecar/encoder-probe.ts`; web `EncoderPicker.tsx` | M7 | §3.1 DXGI | I: probe report sane/no-crash on CI runner; G picker |
+| 3.17.5 | [PARTIAL] Fonts backend (list/install-watch for §3.5.14) — Tauri `fonts.rs`, web `services/font-catalog.ts`, `project-fonts.ts` (239) | M5 | §3.1 DirectWrite | U + G |
+| 3.17.6 | [MISSING] Background tasks panel (ingest/transcode/transcribe jobs) — `BackgroundTasksPanel/List`, `services/background-task-sources.ts`, `processing-manager.ts` | M6 | T503/tasks | G: cancel/retry each job kind |
+| 3.17.7 | [MISSING] Hardware/encoder probe (GPU, AMF/NVENC/QSV…) for export/preview — Electron `main/ipc/hardware.ts`, `sidecar/encoder-probe.ts`; web `EncoderPicker.tsx` | M7 | §3.1 DXGI | I: probe report sane/no-crash on CI runner; G picker |
 
 ## 5. Cross-cutting rules
 

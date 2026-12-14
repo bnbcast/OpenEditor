@@ -28,6 +28,10 @@ use egui::{DragValue, Grid, ScrollArea, SidePanel, Slider, TextEdit};
 pub const MIN_SCALE_PERCENT: f32 = 10.0;
 /// Maximum clip scale, in percent.
 pub const MAX_SCALE_PERCENT: f32 = 400.0;
+/// Neutral aspect-lock ratio (`scale_x / scale_y`): square scaling. Used
+/// whenever a captured ratio is missing or invalid (see
+/// [`sanitize_lock_ratio`]) and as the cleared value on unlock.
+pub const DEFAULT_LOCK_RATIO: f32 = 1.0;
 /// Minimum clip opacity.
 pub const MIN_OPACITY: f32 = 0.0;
 /// Maximum clip opacity.
@@ -46,6 +50,22 @@ pub const MIN_PAN: f32 = -1.0;
 pub const MAX_PAN: f32 = 1.0;
 /// Default clip stereo pan (center).
 pub const DEFAULT_PAN: f32 = 0.0;
+/// Minimum clip duration, in seconds. Mirrors the timeline trim floor
+/// `crate::timeline::MIN_CLIP_DURATION_SEC` (`0.1` s) numerically
+/// (that constant is `f32`; the inspector timing fields are `f64`,
+/// matching `model::Clip::duration`).
+pub const MIN_CLIP_DURATION_SEC: f64 = 0.1;
+/// Default clip start, in seconds (timeline origin).
+pub const DEFAULT_START_SEC: f64 = 0.0;
+/// Default clip duration, in seconds: a neutral one-second placeholder
+/// for standalone [`ClipPropsView::new`] views; rebuilding from a model
+/// clip (`from_model_clip*`) overwrites it from `model::Clip::duration`.
+/// Also the non-finite fallback in [`clamp_duration_sec`].
+pub const DEFAULT_DURATION_SEC: f64 = 1.0;
+/// Honest semantics note shown in the Timing section: numeric start /
+/// duration edits are a plain trim of this clip only — no ripple, so
+/// neighbouring clips are left where they are.
+pub const TIMING_PLAIN_TRIM_NOTE: &str = "Trimming does not move neighbouring clips";
 /// Minimum text font size, in px (matches the web Text section's size
 /// input minimum).
 pub const MIN_FONT_SIZE: f32 = 8.0;
@@ -73,6 +93,13 @@ pub const STABILIZATION_UNAVAILABLE_NOTE: &str = "Analysis not available in nati
 /// model. Clip `volume`, by contrast, is model-backed.
 pub const PAN_MUTE_VIEW_ONLY_NOTE: &str =
     "Pan/Mute are view-only — not saved to the clip model yet";
+/// Honest availability note shown in the transform section while the
+/// aspect lock is on: `model::Transform` has no lock field (see
+/// [`ClipPropsView::lock_aspect`]), so the lock (and its captured ratio)
+/// is view state only. The per-axis scales the lock produces *are*
+/// model-backed and written back like any other scale edit.
+pub const LOCK_ASPECT_VIEW_ONLY_NOTE: &str =
+    "Aspect lock is view-only — the lock itself is not saved to the clip model yet";
 
 /// Clamp a scale percentage into `10..=400`.
 ///
@@ -82,6 +109,48 @@ pub fn clamp_scale_percent(value: f32) -> f32 {
         value.clamp(MIN_SCALE_PERCENT, MAX_SCALE_PERCENT)
     } else {
         100.0
+    }
+}
+
+/// Sanitize an aspect-lock ratio (`scale_x / scale_y`): any finite,
+/// strictly positive value is kept as-is; anything else (non-finite,
+/// zero, or negative) falls back to the neutral [`DEFAULT_LOCK_RATIO`].
+pub fn sanitize_lock_ratio(ratio: f32) -> f32 {
+    if ratio.is_finite() && ratio > 0.0 {
+        ratio
+    } else {
+        DEFAULT_LOCK_RATIO
+    }
+}
+
+/// Capture the aspect-lock ratio from current per-axis scale percents:
+/// `scale_x_percent / scale_y_percent`, with both inputs clamped via
+/// [`clamp_scale_percent`] first (so non-finite input reads as `100%`
+/// and the divisor is never below [`MIN_SCALE_PERCENT`]).
+pub fn capture_lock_ratio(scale_x_percent: f32, scale_y_percent: f32) -> f32 {
+    let x = clamp_scale_percent(scale_x_percent);
+    let y = clamp_scale_percent(scale_y_percent);
+    sanitize_lock_ratio(x / y)
+}
+
+/// Compute the linked `(scale_x_percent, scale_y_percent)` pair for an
+/// aspect-locked edit of one axis.
+///
+/// `locked_ratio` is `scale_x / scale_y` as captured when the lock was
+/// toggled on (see [`capture_lock_ratio`]); it is sanitized via
+/// [`sanitize_lock_ratio`]. The edited axis takes `edited_value`
+/// (clamped via [`clamp_scale_percent`]); the other axis follows the
+/// ratio — editing X: `y = x / ratio`, editing Y: `x = y * ratio` — and
+/// is clamped to `10..=400` too, so at the bounds the exact ratio may
+/// saturate (e.g. ratio `4` editing Y to `400%` yields `x = 400%`, not
+/// `1600%`).
+pub fn linked_scale(editing_x: bool, edited_value: f32, locked_ratio: f32) -> (f32, f32) {
+    let ratio = sanitize_lock_ratio(locked_ratio);
+    let edited = clamp_scale_percent(edited_value);
+    if editing_x {
+        (edited, clamp_scale_percent(edited / ratio))
+    } else {
+        (clamp_scale_percent(edited * ratio), edited)
     }
 }
 
@@ -129,6 +198,31 @@ pub fn clamp_volume(value: f32) -> f32 {
         value.clamp(MIN_VOLUME, MAX_VOLUME)
     } else {
         MAX_VOLUME
+    }
+}
+
+/// Clamp a clip start time (seconds) to `>= 0`.
+///
+/// Non-finite input falls back to the timeline origin
+/// ([`DEFAULT_START_SEC`], `0.0`).
+pub fn clamp_start_sec(value: f64) -> f64 {
+    if value.is_finite() {
+        value.max(DEFAULT_START_SEC)
+    } else {
+        DEFAULT_START_SEC
+    }
+}
+
+/// Clamp a clip duration (seconds) to at least [`MIN_CLIP_DURATION_SEC`]
+/// (`0.1` s, mirroring the timeline trim floor): finite values below
+/// the floor — including `0.0` and negatives — clamp up to it.
+///
+/// Non-finite input falls back to [`DEFAULT_DURATION_SEC`].
+pub fn clamp_duration_sec(value: f64) -> f64 {
+    if value.is_finite() {
+        value.max(MIN_CLIP_DURATION_SEC)
+    } else {
+        DEFAULT_DURATION_SEC
     }
 }
 
@@ -356,12 +450,69 @@ pub struct ClipPropsView {
     pub name: String,
     /// Clip kind; gates the audio-section and text-content controls.
     pub kind: ClipKind,
+    /// Clip start on the timeline, in seconds, clamped to `>= 0`
+    /// (see [`clamp_start_sec`]). Model-backed: maps to
+    /// `model::Clip::start_time`.
+    ///
+    /// Plain-trim semantics: moving the start shifts this clip's end
+    /// (`start_sec + duration_sec`) by the same amount and performs no
+    /// ripple — neighbouring clips are untouched (see
+    /// [`TIMING_PLAIN_TRIM_NOTE`]). Shown for every kind (audio clips
+    /// occupy timeline time too, unlike the visual-only Transform
+    /// section), as a numeric DragValue so keyboard users can trim
+    /// without dragging clip edges.
+    pub start_sec: f64,
+    /// Clip duration, in seconds, clamped to at least
+    /// [`MIN_CLIP_DURATION_SEC`] (see [`clamp_duration_sec`]).
+    /// Model-backed: maps to `model::Clip::duration`.
+    ///
+    /// Plain-trim semantics: editing the duration moves only this
+    /// clip's end; no neighbouring clip is pushed or pulled (see
+    /// [`start_sec`](Self::start_sec)).
+    pub duration_sec: f64,
     /// Horizontal position on the canvas.
     pub position_x: f32,
     /// Vertical position on the canvas.
     pub position_y: f32,
-    /// Clip scale in percent, clamped to `10..=400`.
+    /// Legacy uniform clip scale in percent, clamped to `10..=400`.
+    ///
+    /// Kept for source compatibility as a mirror of
+    /// [`scale_x_percent`](Self::scale_x_percent): [`sanitize`](Self::sanitize)
+    /// always overwrites it from the X axis, and
+    /// [`apply_to_model_clip`](Self::apply_to_model_clip) ignores it.
+    /// Prefer [`set_scale_x`](Self::set_scale_x) /
+    /// [`set_scale_y`](Self::set_scale_y) for edits, or
+    /// [`set_scale_percent`](Self::set_scale_percent) for the old
+    /// uniform-scale behavior.
     pub scale_percent: f32,
+    /// Horizontal clip scale in percent, clamped to `10..=400`. The
+    /// authoritative X axis (mirrored into
+    /// [`scale_percent`](Self::scale_percent)); maps to
+    /// `model::Transform::scale.x * 100`.
+    pub scale_x_percent: f32,
+    /// Vertical clip scale in percent, clamped to `10..=400`. Maps to
+    /// `model::Transform::scale.y * 100` (previously dropped on read
+    /// and overwritten with the X scale on write-back).
+    pub scale_y_percent: f32,
+    /// Whether editing one scale axis is linked to the other at the
+    /// ratio captured when the lock was toggled on (see
+    /// [`toggle_aspect_lock`](Self::toggle_aspect_lock)).
+    ///
+    /// View-only: `model::Transform` has no lock/aspect field (its
+    /// `fit_mode` is a contain/cover/stretch enum, not a scale-edit
+    /// lock, and the flattened `extra` map is preserved untouched
+    /// rather than guessed at), so this is neither read from nor
+    /// written to the model clip — it resets to unlocked when the view
+    /// is rebuilt, exactly like [`pan`](Self::pan). The per-axis
+    /// scales it produces are model-backed and do persist.
+    pub lock_aspect: bool,
+    /// Captured aspect-lock ratio `scale_x / scale_y`, set by
+    /// [`toggle_aspect_lock`](Self::toggle_aspect_lock) when the lock
+    /// engages and cleared to [`DEFAULT_LOCK_RATIO`] on unlock.
+    /// Meaningful only while [`lock_aspect`](Self::lock_aspect) is set;
+    /// sanitized to a finite, positive value by
+    /// [`sanitize`](Self::sanitize).
+    pub lock_ratio: f32,
     /// Clip rotation in degrees, clamped to `-180..=180`.
     pub rotation_degrees: f32,
     /// Effective (rendered) clip opacity, clamped to `0..=1`: the product
@@ -427,9 +578,15 @@ impl ClipPropsView {
         Self {
             name: name.into(),
             kind,
+            start_sec: DEFAULT_START_SEC,
+            duration_sec: DEFAULT_DURATION_SEC,
             position_x: 0.0,
             position_y: 0.0,
             scale_percent: 100.0,
+            scale_x_percent: 100.0,
+            scale_y_percent: 100.0,
+            lock_aspect: false,
+            lock_ratio: DEFAULT_LOCK_RATIO,
             rotation_degrees: 0.0,
             opacity: 1.0,
             volume: 1.0,
@@ -448,13 +605,23 @@ impl ClipPropsView {
     ///
     /// Non-finite positions are reset to `0.0`.
     pub fn sanitize(&mut self) {
+        self.start_sec = clamp_start_sec(self.start_sec);
+        self.duration_sec = clamp_duration_sec(self.duration_sec);
         if !self.position_x.is_finite() {
             self.position_x = 0.0;
         }
         if !self.position_y.is_finite() {
             self.position_y = 0.0;
         }
-        self.scale_percent = clamp_scale_percent(self.scale_percent);
+        self.scale_x_percent = clamp_scale_percent(self.scale_x_percent);
+        self.scale_y_percent = clamp_scale_percent(self.scale_y_percent);
+        // `scale_percent` is a legacy mirror of the X axis: the
+        // per-axis fields (edited via `set_scale_x`/`set_scale_y` in
+        // the UI) are authoritative, so direct writes to the mirror
+        // are overwritten here. Use `set_scale_percent` for the old
+        // uniform-scale edit.
+        self.scale_percent = self.scale_x_percent;
+        self.lock_ratio = sanitize_lock_ratio(self.lock_ratio);
         self.rotation_degrees = clamp_rotation_degrees(self.rotation_degrees);
         self.opacity = clamp_opacity(self.opacity);
         self.volume = clamp_volume(self.volume);
@@ -464,6 +631,104 @@ impl ClipPropsView {
         let align = sanitize_align(&self.align);
         self.align = align;
         self.background_color = clamp_rgba(self.background_color);
+    }
+
+    /// Set the horizontal scale percent.
+    ///
+    /// The value is clamped via [`clamp_scale_percent`]. While
+    /// [`lock_aspect`](Self::lock_aspect) is on, the Y axis follows at
+    /// the captured [`lock_ratio`](Self::lock_ratio) (see
+    /// [`linked_scale`]); while off, Y is left untouched. Either way
+    /// the legacy [`scale_percent`](Self::scale_percent) mirror is
+    /// synced to the new X value. The inspector sliders call this
+    /// setter instead of binding the field directly.
+    pub fn set_scale_x(&mut self, value: f32) {
+        if self.lock_aspect {
+            let (x, y) = linked_scale(true, value, self.lock_ratio);
+            self.scale_x_percent = x;
+            self.scale_y_percent = y;
+        } else {
+            self.scale_x_percent = clamp_scale_percent(value);
+        }
+        self.scale_percent = self.scale_x_percent;
+    }
+
+    /// Set the vertical scale percent.
+    ///
+    /// The value is clamped via [`clamp_scale_percent`]. While
+    /// [`lock_aspect`](Self::lock_aspect) is on, the X axis follows at
+    /// the captured [`lock_ratio`](Self::lock_ratio) (see
+    /// [`linked_scale`]); while off, X is left untouched. The legacy
+    /// [`scale_percent`](Self::scale_percent) mirror is synced to the
+    /// (possibly linked) X value.
+    pub fn set_scale_y(&mut self, value: f32) {
+        if self.lock_aspect {
+            let (x, y) = linked_scale(false, value, self.lock_ratio);
+            self.scale_x_percent = x;
+            self.scale_y_percent = y;
+        } else {
+            self.scale_y_percent = clamp_scale_percent(value);
+        }
+        self.scale_percent = self.scale_x_percent;
+    }
+
+    /// Set the legacy uniform scale percent (the pre-per-axis-slider
+    /// edit): both axes take `value` (clamped via
+    /// [`clamp_scale_percent`]) while unlocked. While
+    /// [`lock_aspect`](Self::lock_aspect) is on it behaves exactly
+    /// like [`set_scale_x`](Self::set_scale_x) (X leads, Y follows at
+    /// the captured ratio) instead of forcing a uniform scale.
+    pub fn set_scale_percent(&mut self, value: f32) {
+        if self.lock_aspect {
+            self.set_scale_x(value);
+        } else {
+            let scale = clamp_scale_percent(value);
+            self.scale_x_percent = scale;
+            self.scale_y_percent = scale;
+            self.scale_percent = scale;
+        }
+    }
+
+    /// Set the clip start (seconds), sanitized via [`clamp_start_sec`].
+    ///
+    /// Plain trim: the end (`start + duration`) shifts along and no
+    /// neighbouring clip moves — there is deliberately no ripple.
+    /// The Timing rows call this setter (via a `changed()` check, like
+    /// the T771 scale sliders) instead of binding the field directly;
+    /// direct writes are still repaired by
+    /// [`sanitize`](Self::sanitize) / [`apply_to_model_clip`](Self::apply_to_model_clip).
+    pub fn set_start_sec(&mut self, value: f64) {
+        self.start_sec = clamp_start_sec(value);
+    }
+
+    /// Set the clip duration (seconds), sanitized via
+    /// [`clamp_duration_sec`] (floor [`MIN_CLIP_DURATION_SEC`]).
+    ///
+    /// Plain trim: only this clip's end moves; the start and every
+    /// neighbouring clip are left untouched (no ripple). See
+    /// [`set_start_sec`](Self::set_start_sec) for the UI pattern.
+    pub fn set_duration_sec(&mut self, value: f64) {
+        self.duration_sec = clamp_duration_sec(value);
+    }
+
+    /// Toggle the aspect-ratio lock.
+    ///
+    /// Locking captures [`lock_ratio`](Self::lock_ratio) from the
+    /// current per-axis scales (`scale_x / scale_y`, after
+    /// [`sanitize`](Self::sanitize) so the captured values are the
+    /// clamped ones). Unlocking clears the ratio back to
+    /// [`DEFAULT_LOCK_RATIO`] and leaves both scales untouched, so
+    /// subsequent axis edits are independent again.
+    pub fn toggle_aspect_lock(&mut self) {
+        if self.lock_aspect {
+            self.lock_aspect = false;
+            self.lock_ratio = DEFAULT_LOCK_RATIO;
+        } else {
+            self.sanitize();
+            self.lock_ratio =
+                capture_lock_ratio(self.scale_x_percent, self.scale_y_percent);
+            self.lock_aspect = true;
+        }
     }
 
     /// Background-box color for a text clip: `Some(background_color)`
@@ -492,14 +757,20 @@ impl ClipPropsView {
     ///
     /// Field mapping (see [`apply_to_model_clip`](Self::apply_to_model_clip)
     /// for write-back): `position_x`/`position_y` from
-    /// `transform.position.x`/`.y`, `scale_percent` from
-    /// `transform.scale.x * 100` (percent; `scale.y` has no view field),
+    /// `transform.position.x`/`.y`, `scale_x_percent` (and its legacy
+    /// mirror `scale_percent`) from `transform.scale.x * 100` and
+    /// `scale_y_percent` from `transform.scale.y * 100`,
     /// `rotation_degrees` from `transform.rotation`, `opacity` as the
     /// effective rendered opacity
     /// `transform.opacity * (blend_opacity / 100)` — `blend_opacity` is
     /// on TS's `0..100` scale, absent/non-finite counts as a factor of
-    /// `1.0`, and the factor is clamped to `0..=1` — and `volume` from
-    /// `clip.volume`. `pan`/`muted` start from their neutral defaults
+    /// `1.0`, and the factor is clamped to `0..=1` — `volume` from
+    /// `clip.volume`, and [`start_sec`](Self::start_sec) /
+    /// [`duration_sec`](Self::duration_sec) from `clip.start_time` /
+    /// `clip.duration`. `lock_aspect`/`lock_ratio` start unlocked at
+    /// [`DEFAULT_LOCK_RATIO`] because `model::Transform` has no lock
+    /// field to read (see [`lock_aspect`](Self::lock_aspect)). `pan`/`muted`
+    /// start from their neutral defaults
     /// (center, unmuted) because `model::Clip` has no scalar pan or
     /// muted field to read (see [`pan`](Self::pan) /
     /// [`muted`](Self::muted)). `stabilization` likewise starts from its
@@ -538,9 +809,19 @@ impl ClipPropsView {
         let mut view = Self {
             name: name.into(),
             kind,
+            start_sec: clip.start_time,
+            duration_sec: clip.duration,
             position_x: clip.transform.position.x as f32,
             position_y: clip.transform.position.y as f32,
             scale_percent: clip.transform.scale.x as f32 * 100.0,
+            scale_x_percent: clip.transform.scale.x as f32 * 100.0,
+            scale_y_percent: clip.transform.scale.y as f32 * 100.0,
+            // `model::Transform` has no lock/aspect field to read
+            // (`fit_mode` is a contain/cover/stretch enum; `extra` is
+            // preserved untouched, never guessed at), so the lock
+            // starts unlocked with the neutral ratio — like `pan`.
+            lock_aspect: false,
+            lock_ratio: DEFAULT_LOCK_RATIO,
             rotation_degrees: clip.transform.rotation as f32,
             opacity: opacity as f32,
             volume: clip.volume as f32,
@@ -574,9 +855,14 @@ impl ClipPropsView {
 
     /// Write this view's editable fields back into a model clip.
     ///
-    /// Writes `clip.volume` and the `transform` fields
-    /// `position.x`/`.y`, `scale.x`/`.y` (the single `scale_percent`
-    /// applied uniformly, divided by 100), `rotation`, and `opacity`.
+    /// Writes `clip.volume`, the timing fields `clip.start_time` /
+    /// `clip.duration` (from [`start_sec`](Self::start_sec) /
+    /// [`duration_sec`](Self::duration_sec), sanitized via
+    /// [`clamp_start_sec`] / [`clamp_duration_sec`] exactly as in
+    /// [`sanitize`](Self::sanitize)), and the `transform` fields
+    /// `position.x`/`.y`, `scale.x`/`scale.y` (the per-axis
+    /// `scale_x_percent`/`scale_y_percent`, divided by 100; the legacy
+    /// `scale_percent` mirror is ignored), `rotation`, and `opacity`.
     /// Values are clamped exactly as in [`sanitize`](Self::sanitize)
     /// without mutating `self`.
     ///
@@ -593,6 +879,14 @@ impl ClipPropsView {
     /// clip renders always transparent, so `transform.opacity` is left
     /// unchanged and this slider is effectively inert until the blend
     /// opacity is raised elsewhere.
+    ///
+    /// The aspect lock is likewise view-only: `model::Transform` has
+    /// no lock field (`fit_mode` is a contain/cover/stretch enum, not
+    /// a scale-edit lock), so `lock_aspect`/`lock_ratio` are written
+    /// nowhere and the model's flattened `transform.extra` map is
+    /// preserved untouched rather than guessed at — rebuilding the
+    /// view resets the lock to unlocked. The per-axis scales the lock
+    /// produces are written like any other scale edit (above).
     ///
     /// Pan/mute similarly have no model-clip field to write to:
     /// `model::Clip` has no scalar pan (`surround_pan` is an untyped,
@@ -615,7 +909,20 @@ impl ClipPropsView {
     /// is not yet ported, so it is preserved untouched rather than
     /// guessed at (and no analysis runs — see
     /// [`STABILIZATION_UNAVAILABLE_NOTE`]). All other model fields
-    /// (identity, timing, effects, anchor, ...) are left untouched.
+    /// (identity, in/out points, effects, anchor, ...) are left
+    /// untouched.
+    ///
+    /// Timing is plain-trim semantics: writing `start_time`/`duration`
+    /// moves this clip's end (`start_time + duration`) but never
+    /// ripples — neighbouring clips and this clip's in/out points are
+    /// untouched (see [`TIMING_PLAIN_TRIM_NOTE`]).
+    ///
+    /// App wiring note: `app.rs` `reconcile_inspector` currently
+    /// rebuilds the props via [`ClipPropsView::new`] and syncs back
+    /// only name/text (partial reconcile, T823), so it does not yet
+    /// call `from_model_clip*` / this fn wholesale — timing written
+    /// here reaches the model clip once that reconcile is completed.
+    /// This fn remains the model-side contract regardless.
     pub fn apply_to_model_clip(&self, clip: &mut model::Clip) {
         let position_x = if self.position_x.is_finite() {
             self.position_x
@@ -627,12 +934,17 @@ impl ClipPropsView {
         } else {
             0.0
         };
-        let scale = clamp_scale_percent(self.scale_percent) / 100.0;
+        let scale_x = clamp_scale_percent(self.scale_x_percent) / 100.0;
+        let scale_y = clamp_scale_percent(self.scale_y_percent) / 100.0;
         let opacity = clamp_opacity(self.opacity);
 
         // Written even while `muted`: mute is view-only state and must
         // not destroy the stored volume (the slider is only disabled).
         clip.volume = clamp_volume(self.volume) as f64;
+        // Timing: plain trim of this clip only — neighbouring clips
+        // (and this clip's in/out points) are never moved here.
+        clip.start_time = clamp_start_sec(self.start_sec);
+        clip.duration = clamp_duration_sec(self.duration_sec);
         // `clip.blend_opacity` is deliberately not written: TS applies it
         // (on its 0..100 scale) on top of `transform.opacity`, so only
         // `transform.opacity` is back-solved from the view's effective
@@ -644,8 +956,11 @@ impl ClipPropsView {
         }
         clip.transform.position.x = position_x as f64;
         clip.transform.position.y = position_y as f64;
-        clip.transform.scale.x = scale as f64;
-        clip.transform.scale.y = scale as f64;
+        clip.transform.scale.x = scale_x as f64;
+        clip.transform.scale.y = scale_y as f64;
+        // `lock_aspect`/`lock_ratio` are deliberately not written:
+        // `model::Transform` has no lock field to write them to (see
+        // the doc comment above).
         clip.transform.rotation = clamp_rotation_degrees(self.rotation_degrees) as f64;
     }
 }
@@ -720,6 +1035,46 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
             );
             ui.add_space(8.0);
 
+            // Timing (every kind: all clips occupy timeline time,
+            // including audio clips, which have no canvas transform).
+            // Numeric DragValues — typeable, so keyboard users can trim
+            // to an exact start/duration without dragging clip edges.
+            // Edits go through the setters on `changed()` (the T771
+            // scale-slider pattern) so values sanitize immediately;
+            // there is no upper bound here (timeline length is not
+            // known to the inspector) and no ripple/refusal based on
+            // neighbours: plain trim, neighbours untouched.
+            let _ = egui::CollapsingHeader::new("Timing")
+                .default_open(true)
+                .show(ui, |ui| {
+                    Grid::new("inspector_timing")
+                        .num_columns(2)
+                        .spacing([8.0, 4.0])
+                        .show(ui, |ui| {
+                            ui.label("Start (s)");
+                            let mut start_sec = clip.start_sec;
+                            if ui
+                                .add(DragValue::new(&mut start_sec).speed(0.1))
+                                .changed()
+                            {
+                                clip.set_start_sec(start_sec);
+                            }
+                            ui.end_row();
+
+                            ui.label("Duration (s)");
+                            let mut duration_sec = clip.duration_sec;
+                            if ui
+                                .add(DragValue::new(&mut duration_sec).speed(0.1))
+                                .changed()
+                            {
+                                clip.set_duration_sec(duration_sec);
+                            }
+                            ui.end_row();
+                        });
+                    ui.label(TIMING_PLAIN_TRIM_NOTE);
+                });
+            ui.add_space(8.0);
+
             // Transform (visual kinds only; audio clips have no canvas transform).
             if clip.kind.is_visual() {
                 let _ = egui::CollapsingHeader::new("Transform")
@@ -745,15 +1100,53 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
                                 );
                                 ui.end_row();
 
-                                ui.label("Scale");
-                                ui.add(
-                                    Slider::new(
-                                        &mut clip.scale_percent,
-                                        MIN_SCALE_PERCENT..=MAX_SCALE_PERCENT,
+                                // Scale axes go through the setters
+                                // (not direct field bindings) so the
+                                // aspect lock can link the other axis.
+                                ui.label("Scale X");
+                                let mut scale_x = clip.scale_x_percent;
+                                if ui
+                                    .add(
+                                        Slider::new(
+                                            &mut scale_x,
+                                            MIN_SCALE_PERCENT..=MAX_SCALE_PERCENT,
+                                        )
+                                        .clamping(egui::SliderClamping::Always)
+                                        .custom_formatter(|v, _| format!("{v:.0}%")),
                                     )
-                                    .clamping(egui::SliderClamping::Always)
-                                    .custom_formatter(|v, _| format!("{v:.0}%")),
-                                );
+                                    .changed()
+                                {
+                                    clip.set_scale_x(scale_x);
+                                }
+                                ui.end_row();
+
+                                ui.label("Scale Y");
+                                let mut scale_y = clip.scale_y_percent;
+                                if ui
+                                    .add(
+                                        Slider::new(
+                                            &mut scale_y,
+                                            MIN_SCALE_PERCENT..=MAX_SCALE_PERCENT,
+                                        )
+                                        .clamping(egui::SliderClamping::Always)
+                                        .custom_formatter(|v, _| format!("{v:.0}%")),
+                                    )
+                                    .changed()
+                                {
+                                    clip.set_scale_y(scale_y);
+                                }
+                                ui.end_row();
+
+                                ui.label("Aspect lock");
+                                if ui
+                                    .selectable_label(
+                                        clip.lock_aspect,
+                                        if clip.lock_aspect { "Unlock" } else { "Lock" },
+                                    )
+                                    .clicked()
+                                {
+                                    clip.toggle_aspect_lock();
+                                }
                                 ui.end_row();
 
                                 ui.label("Rotation");
@@ -778,6 +1171,9 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
                                 );
                                 ui.end_row();
                             });
+                        if clip.lock_aspect {
+                            ui.label(LOCK_ASPECT_VIEW_ONLY_NOTE);
+                        }
                     });
                 ui.add_space(8.0);
             }
@@ -1296,9 +1692,225 @@ mod tests {
     }
 
     #[test]
+    fn lock_ratio_sanitize_bad_values_fall_back_to_one() {
+        assert_eq!(sanitize_lock_ratio(f32::NAN), 1.0);
+        assert_eq!(sanitize_lock_ratio(f32::INFINITY), 1.0);
+        assert_eq!(sanitize_lock_ratio(f32::NEG_INFINITY), 1.0);
+        assert_eq!(sanitize_lock_ratio(0.0), 1.0);
+        assert_eq!(sanitize_lock_ratio(-0.0), 1.0);
+        assert_eq!(sanitize_lock_ratio(-1.5), 1.0);
+        assert_eq!(DEFAULT_LOCK_RATIO, 1.0);
+        // Finite positive ratios (however extreme) are kept verbatim.
+        assert_eq!(sanitize_lock_ratio(2.5), 2.5);
+        assert_eq!(sanitize_lock_ratio(0.025), 0.025);
+        assert_eq!(sanitize_lock_ratio(40.0), 40.0);
+    }
+
+    #[test]
+    fn lock_ratio_sanitize_repairs_view_and_keeps_lock_flag() {
+        let mut clip = ClipPropsView::new(ClipKind::Video, "clip");
+        clip.lock_aspect = true;
+        for bad in [f32::NAN, f32::INFINITY, 0.0, -3.0] {
+            clip.lock_ratio = bad;
+            clip.sanitize();
+            assert_eq!(clip.lock_ratio, 1.0, "ratio = {bad}");
+            assert!(clip.lock_aspect);
+        }
+        clip.lock_ratio = 2.0;
+        clip.sanitize();
+        assert_eq!(clip.lock_ratio, 2.0);
+    }
+
+    #[test]
+    fn capture_lock_ratio_divides_clamped_axes() {
+        assert_eq!(capture_lock_ratio(200.0, 100.0), 2.0);
+        assert_eq!(capture_lock_ratio(100.0, 200.0), 0.5);
+        assert_eq!(capture_lock_ratio(150.0, 150.0), 1.0);
+        // Inputs clamp first: non-finite reads as 100%, 0% as the 10% floor.
+        assert_eq!(capture_lock_ratio(f32::NAN, 100.0), 1.0);
+        assert_eq!(capture_lock_ratio(100.0, 0.0), 10.0);
+    }
+
+    #[test]
+    fn linked_scale_editing_x_drives_y_by_ratio() {
+        // Ratio 2 (captured at x=200%, y=100%): doubling the width to
+        // 400% doubles the height too; halving follows likewise.
+        assert_eq!(linked_scale(true, 400.0, 2.0), (400.0, 200.0));
+        assert_eq!(linked_scale(true, 100.0, 2.0), (100.0, 50.0));
+        // Square ratio keeps a uniform scale uniform.
+        assert_eq!(linked_scale(true, 250.0, 1.0), (250.0, 250.0));
+        // Edited value clamps into 10..=400 before linking.
+        assert_eq!(linked_scale(true, 999.0, 2.0), (400.0, 200.0));
+        assert_eq!(linked_scale(true, 0.0, 2.0), (10.0, 10.0));
+        // A bad captured ratio sanitizes to square inside the helper.
+        assert_eq!(linked_scale(true, 200.0, f32::NAN), (200.0, 200.0));
+        assert_eq!(linked_scale(true, 200.0, 0.0), (200.0, 200.0));
+    }
+
+    #[test]
+    fn linked_scale_editing_y_drives_x_by_ratio() {
+        assert_eq!(linked_scale(false, 150.0, 2.0), (300.0, 150.0));
+        assert_eq!(linked_scale(false, 50.0, 2.0), (100.0, 50.0));
+        assert_eq!(linked_scale(false, 200.0, 0.5), (100.0, 200.0));
+        // The linked axis saturates at the 400% bound (exact ratio
+        // cannot hold beyond it): y=400 with ratio 4 would need x=1600.
+        assert_eq!(linked_scale(false, 400.0, 4.0), (400.0, 400.0));
+    }
+
+    #[test]
+    fn toggle_aspect_lock_captures_ratio_and_unlock_clears_it() {
+        let mut clip = ClipPropsView::new(ClipKind::Video, "clip");
+        clip.set_scale_x(200.0);
+        clip.set_scale_y(100.0);
+        assert!(!clip.lock_aspect);
+
+        clip.toggle_aspect_lock();
+        assert!(clip.lock_aspect);
+        assert_eq!(clip.lock_ratio, 2.0);
+        // Capturing does not move either axis.
+        assert_eq!(clip.scale_x_percent, 200.0);
+        assert_eq!(clip.scale_y_percent, 100.0);
+
+        clip.toggle_aspect_lock();
+        assert!(!clip.lock_aspect);
+        assert_eq!(clip.lock_ratio, DEFAULT_LOCK_RATIO);
+        // Unlocking leaves the scales exactly as they were.
+        assert_eq!(clip.scale_x_percent, 200.0);
+        assert_eq!(clip.scale_y_percent, 100.0);
+    }
+
+    #[test]
+    fn locked_setters_link_the_other_axis() {
+        let mut clip = ClipPropsView::new(ClipKind::Video, "clip");
+        clip.set_scale_x(200.0);
+        clip.set_scale_y(100.0);
+        clip.toggle_aspect_lock();
+
+        // 2x width -> height scales by the same factor (100 -> 200).
+        clip.set_scale_x(400.0);
+        assert_eq!(clip.scale_x_percent, 400.0);
+        assert_eq!(clip.scale_y_percent, 200.0);
+        assert_eq!(clip.scale_percent, 400.0);
+
+        // Editing Y leads X the other way: y 150 -> x 300 at ratio 2.
+        clip.set_scale_y(150.0);
+        assert_eq!(clip.scale_y_percent, 150.0);
+        assert_eq!(clip.scale_x_percent, 300.0);
+        assert_eq!(clip.scale_percent, 300.0);
+    }
+
+    #[test]
+    fn unlocked_setters_leave_the_other_axis_alone() {
+        let mut clip = ClipPropsView::new(ClipKind::Video, "clip");
+        clip.set_scale_x(250.0);
+        assert_eq!(clip.scale_x_percent, 250.0);
+        assert_eq!(clip.scale_y_percent, 100.0);
+        assert_eq!(clip.scale_percent, 250.0);
+
+        clip.set_scale_y(50.0);
+        assert_eq!(clip.scale_y_percent, 50.0);
+        assert_eq!(clip.scale_x_percent, 250.0);
+        assert_eq!(clip.scale_percent, 250.0);
+    }
+
+    #[test]
+    fn unlock_stops_linking() {
+        let mut clip = ClipPropsView::new(ClipKind::Video, "clip");
+        clip.set_scale_x(200.0);
+        clip.set_scale_y(100.0);
+        clip.toggle_aspect_lock();
+        clip.set_scale_x(400.0);
+        assert_eq!(clip.scale_y_percent, 200.0);
+
+        clip.toggle_aspect_lock();
+        clip.set_scale_x(100.0);
+        assert_eq!(clip.scale_x_percent, 100.0);
+        // No longer linked: Y stays where the lock left it.
+        assert_eq!(clip.scale_y_percent, 200.0);
+
+        clip.set_scale_y(25.0);
+        assert_eq!(clip.scale_y_percent, 25.0);
+        assert_eq!(clip.scale_x_percent, 100.0);
+    }
+
+    #[test]
+    fn set_scale_percent_is_uniform_unlocked_and_x_led_locked() {
+        let mut clip = ClipPropsView::new(ClipKind::Video, "clip");
+        clip.set_scale_percent(200.0);
+        assert_eq!(clip.scale_x_percent, 200.0);
+        assert_eq!(clip.scale_y_percent, 200.0);
+        assert_eq!(clip.scale_percent, 200.0);
+
+        // Locked at ratio 2, the legacy uniform edit leads with X:
+        // 300% wide -> 150% tall rather than forcing both to 300%.
+        clip.set_scale_x(200.0);
+        clip.set_scale_y(100.0);
+        clip.toggle_aspect_lock();
+        clip.set_scale_percent(300.0);
+        assert_eq!(clip.scale_x_percent, 300.0);
+        assert_eq!(clip.scale_y_percent, 150.0);
+    }
+
+    #[test]
+    fn aspect_lock_is_view_only_and_leaves_model_untouched() {
+        let mut clip = sample_model_clip();
+        // Distinct per-axis scales plus a pre-existing (unrelated)
+        // extra entry that must survive untouched, like pan's
+        // `surround_pan`: the view never guesses a mapping from it.
+        clip.transform.scale = crate::model::Point { x: 1.5, y: 0.75 };
+        clip.transform.extra.insert(
+            "lockAspect".to_string(),
+            serde_json::json!(true),
+        );
+        let extra_before = clip.transform.extra.clone();
+
+        let mut view = ClipPropsView::from_model_clip(&clip);
+        // Per-axis scales read from the model; the lock is not read
+        // from `extra` — it starts neutral like `pan`.
+        assert_eq!(view.scale_x_percent, 150.0);
+        assert_eq!(view.scale_y_percent, 75.0);
+        assert!(!view.lock_aspect);
+        assert_eq!(view.lock_ratio, DEFAULT_LOCK_RATIO);
+
+        view.toggle_aspect_lock();
+        assert_eq!(view.lock_ratio, 2.0); // 150 / 75
+        view.set_scale_x(300.0);
+        assert_eq!(view.scale_y_percent, 150.0);
+        view.apply_to_model_clip(&mut clip);
+
+        // The scales the lock produced are model-backed...
+        assert_eq!(clip.transform.scale.x, 3.0);
+        assert_eq!(clip.transform.scale.y, 1.5);
+        // ...but nothing about the lock itself is written anywhere:
+        // the flattened `extra` map is preserved exactly as it was.
+        assert_eq!(clip.transform.extra, extra_before);
+
+        // Model -> view again loses the lock (honest non-persistence,
+        // mirroring the pan round trip) while keeping the scales.
+        let view2 = ClipPropsView::from_model_clip(&clip);
+        assert!(!view2.lock_aspect);
+        assert_eq!(view2.lock_ratio, DEFAULT_LOCK_RATIO);
+        assert_eq!(view2.scale_x_percent, 300.0);
+        assert_eq!(view2.scale_y_percent, 150.0);
+    }
+
+    #[test]
+    fn lock_aspect_view_only_note_is_honest() {
+        // Exact wording shown in the transform section while locked:
+        // the resulting scales persist, the lock itself does not.
+        assert_eq!(
+            LOCK_ASPECT_VIEW_ONLY_NOTE,
+            "Aspect lock is view-only — the lock itself is not saved to the clip model yet"
+        );
+    }
+
+    #[test]
     fn sanitize_clamps_out_of_range_fields() {
         let mut clip = ClipPropsView::new(ClipKind::Video, "clip");
-        clip.scale_percent = 999.0;
+        clip.scale_x_percent = 999.0;
+        clip.scale_y_percent = -5.0;
+        // Legacy mirror input is overwritten from the X axis.
+        clip.scale_percent = 42.0;
         clip.opacity = -1.0;
         clip.rotation_degrees = 270.0;
         clip.volume = 2.0;
@@ -1307,6 +1919,8 @@ mod tests {
 
         clip.sanitize();
 
+        assert_eq!(clip.scale_x_percent, MAX_SCALE_PERCENT);
+        assert_eq!(clip.scale_y_percent, MIN_SCALE_PERCENT);
         assert_eq!(clip.scale_percent, MAX_SCALE_PERCENT);
         assert_eq!(clip.opacity, MIN_OPACITY);
         assert_eq!(clip.rotation_degrees, MAX_ROTATION_DEGREES);
@@ -1322,7 +1936,16 @@ mod tests {
     #[test]
     fn defaults_are_neutral() {
         let clip = ClipPropsView::default();
+        assert_eq!(clip.start_sec, DEFAULT_START_SEC);
+        assert_eq!(clip.start_sec, 0.0);
+        assert_eq!(clip.duration_sec, DEFAULT_DURATION_SEC);
+        assert_eq!(clip.duration_sec, 1.0);
         assert_eq!(clip.scale_percent, 100.0);
+        assert_eq!(clip.scale_x_percent, 100.0);
+        assert_eq!(clip.scale_y_percent, 100.0);
+        assert!(!clip.lock_aspect);
+        assert_eq!(clip.lock_ratio, DEFAULT_LOCK_RATIO);
+        assert_eq!(clip.lock_ratio, 1.0);
         assert_eq!(clip.opacity, 1.0);
         assert_eq!(clip.rotation_degrees, 0.0);
         assert_eq!(clip.volume, 1.0);
@@ -1333,6 +1956,154 @@ mod tests {
         assert_eq!(clip.align, DEFAULT_ALIGN);
         assert!(!clip.show_background);
         assert_eq!(clip.background_color, [0.0, 0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn start_clamp_sanitizes_matrix() {
+        // Negative clamps to the timeline origin; valid kept verbatim.
+        assert_eq!(clamp_start_sec(-5.0), 0.0);
+        assert_eq!(clamp_start_sec(-0.5), 0.0);
+        assert_eq!(clamp_start_sec(0.0), 0.0);
+        assert_eq!(clamp_start_sec(0.25), 0.25);
+        assert_eq!(clamp_start_sec(2.5), 2.5);
+        assert_eq!(clamp_start_sec(3600.0), 3600.0);
+        // Non-finite falls back to the origin.
+        assert_eq!(clamp_start_sec(f64::NAN), DEFAULT_START_SEC);
+        assert_eq!(clamp_start_sec(f64::INFINITY), 0.0);
+        assert_eq!(clamp_start_sec(f64::NEG_INFINITY), 0.0);
+        assert_eq!(DEFAULT_START_SEC, 0.0);
+    }
+
+    #[test]
+    fn duration_clamp_sanitizes_matrix() {
+        // Floor mirrors timeline::MIN_CLIP_DURATION_SEC (0.1 s).
+        assert_eq!(MIN_CLIP_DURATION_SEC, 0.1);
+        assert_eq!(clamp_duration_sec(0.0), MIN_CLIP_DURATION_SEC);
+        assert_eq!(clamp_duration_sec(-3.0), MIN_CLIP_DURATION_SEC);
+        assert_eq!(clamp_duration_sec(0.05), MIN_CLIP_DURATION_SEC);
+        assert_eq!(clamp_duration_sec(0.1), 0.1);
+        assert_eq!(clamp_duration_sec(0.5), 0.5);
+        assert_eq!(clamp_duration_sec(2.5), 2.5);
+        // Non-finite falls back to the neutral default duration.
+        assert_eq!(clamp_duration_sec(f64::NAN), DEFAULT_DURATION_SEC);
+        assert_eq!(clamp_duration_sec(f64::INFINITY), DEFAULT_DURATION_SEC);
+        assert_eq!(clamp_duration_sec(f64::NEG_INFINITY), DEFAULT_DURATION_SEC);
+        assert_eq!(DEFAULT_DURATION_SEC, 1.0);
+    }
+
+    #[test]
+    fn timing_defaults_are_neutral() {
+        let clip = ClipPropsView::default();
+        assert_eq!(clip.start_sec, 0.0);
+        assert_eq!(clip.duration_sec, 1.0);
+
+        let audio = ClipPropsView::new(ClipKind::Audio, "take.wav");
+        assert_eq!(audio.start_sec, DEFAULT_START_SEC);
+        assert_eq!(audio.duration_sec, DEFAULT_DURATION_SEC);
+    }
+
+    #[test]
+    fn sanitize_repairs_timing_fields() {
+        let mut clip = ClipPropsView::new(ClipKind::Video, "clip");
+
+        clip.start_sec = -2.0;
+        clip.duration_sec = 0.0;
+        clip.sanitize();
+        assert_eq!(clip.start_sec, 0.0);
+        assert_eq!(clip.duration_sec, MIN_CLIP_DURATION_SEC);
+
+        clip.start_sec = f64::NAN;
+        clip.duration_sec = f64::INFINITY;
+        clip.sanitize();
+        assert_eq!(clip.start_sec, DEFAULT_START_SEC);
+        assert_eq!(clip.duration_sec, DEFAULT_DURATION_SEC);
+
+        // Valid values pass through untouched.
+        clip.start_sec = 3.25;
+        clip.duration_sec = 7.5;
+        clip.sanitize();
+        assert_eq!(clip.start_sec, 3.25);
+        assert_eq!(clip.duration_sec, 7.5);
+    }
+
+    #[test]
+    fn timing_setters_sanitize_without_touching_each_other() {
+        let mut clip = ClipPropsView::new(ClipKind::Video, "clip");
+        clip.set_start_sec(2.5);
+        clip.set_duration_sec(3.25);
+        assert_eq!(clip.start_sec, 2.5);
+        assert_eq!(clip.duration_sec, 3.25);
+
+        // Sanitizing setters: bad input clamps/falls back at once.
+        clip.set_start_sec(-9.0);
+        assert_eq!(clip.start_sec, 0.0);
+        clip.set_start_sec(f64::NAN);
+        assert_eq!(clip.start_sec, 0.0);
+        clip.set_duration_sec(0.0);
+        assert_eq!(clip.duration_sec, MIN_CLIP_DURATION_SEC);
+        clip.set_duration_sec(f64::INFINITY);
+        assert_eq!(clip.duration_sec, DEFAULT_DURATION_SEC);
+
+        // Plain trim: editing one field never moves the other (no
+        // end-preservation or ripple logic lives in these setters).
+        clip.set_start_sec(4.0);
+        assert_eq!(clip.duration_sec, DEFAULT_DURATION_SEC);
+        clip.set_duration_sec(9.0);
+        assert_eq!(clip.start_sec, 4.0);
+    }
+
+    #[test]
+    fn timing_round_trips_through_model_clip() {
+        let mut clip = sample_model_clip(); // start 1.0, duration 4.0
+        let mut view = ClipPropsView::from_model_clip(&clip);
+        assert_eq!(view.start_sec, 1.0);
+        assert_eq!(view.duration_sec, 4.0);
+
+        view.set_start_sec(2.5);
+        view.set_duration_sec(3.25);
+        view.apply_to_model_clip(&mut clip);
+
+        assert_eq!(clip.start_time, 2.5);
+        assert_eq!(clip.duration, 3.25);
+        // Plain trim changes nothing else about timing: in/out points
+        // and identity are preserved.
+        assert_eq!(clip.in_point, 0.0);
+        assert_eq!(clip.out_point, 4.0);
+        assert_eq!(clip.id, "clip-1");
+
+        let view2 = ClipPropsView::from_model_clip(&clip);
+        assert_eq!(view2.start_sec, 2.5);
+        assert_eq!(view2.duration_sec, 3.25);
+    }
+
+    #[test]
+    fn timing_apply_repairs_direct_field_writes() {
+        // Even bypassing the setters, `apply_to_model_clip` sanitizes:
+        // direct writes are the other fields' dominant binding style.
+        let mut clip = sample_model_clip();
+        let mut view = ClipPropsView::from_model_clip(&clip);
+
+        view.start_sec = -1.0;
+        view.duration_sec = 0.0;
+        view.apply_to_model_clip(&mut clip);
+        assert_eq!(clip.start_time, 0.0);
+        assert_eq!(clip.duration, MIN_CLIP_DURATION_SEC);
+
+        view.start_sec = f64::INFINITY;
+        view.duration_sec = f64::NAN;
+        view.apply_to_model_clip(&mut clip);
+        assert_eq!(clip.start_time, DEFAULT_START_SEC);
+        assert_eq!(clip.duration, DEFAULT_DURATION_SEC);
+    }
+
+    #[test]
+    fn timing_plain_trim_note_is_honest() {
+        // Exact wording shown under the Timing rows: edits never
+        // claim (or perform) a ripple.
+        assert_eq!(
+            TIMING_PLAIN_TRIM_NOTE,
+            "Trimming does not move neighbouring clips"
+        );
     }
 
     #[test]
@@ -1423,9 +2194,17 @@ mod tests {
         // No name/kind on model::Clip: media_id fallback + Video default.
         assert_eq!(view.name, "media-1");
         assert_eq!(view.kind, ClipKind::Video);
+        // Timing reads straight from the model clip (start 1.0, dur 4.0).
+        assert_eq!(view.start_sec, 1.0);
+        assert_eq!(view.duration_sec, 4.0);
         assert_eq!(view.position_x, 12.5);
         assert_eq!(view.position_y, -7.25);
-        assert_eq!(view.scale_percent, 150.0); // transform.scale.x 1.5 * 100
+        assert_eq!(view.scale_percent, 150.0); // legacy mirror of scale.x 1.5 * 100
+        assert_eq!(view.scale_x_percent, 150.0); // transform.scale.x 1.5 * 100
+        assert_eq!(view.scale_y_percent, 150.0); // transform.scale.y 1.5 * 100
+        // No lock field on model::Transform: neutral view defaults.
+        assert!(!view.lock_aspect);
+        assert_eq!(view.lock_ratio, DEFAULT_LOCK_RATIO);
         assert_eq!(view.rotation_degrees, -30.0);
         // Effective opacity: transform.opacity 0.8 * (blend_opacity 50 / 100).
         assert!((view.opacity - 0.4).abs() < 1e-6, "opacity = {}", view.opacity);
@@ -1459,10 +2238,13 @@ mod tests {
         view.name = "Renamed".to_string();
         view.position_x = 20.0;
         view.position_y = -3.0;
-        view.scale_percent = 200.0;
+        // Legacy uniform edit: both axes (unlocked).
+        view.set_scale_percent(200.0);
         view.rotation_degrees = 45.0;
         view.opacity = 0.2;
         view.volume = 0.75;
+        view.set_start_sec(2.0);
+        view.set_duration_sec(6.0);
 
         view.apply_to_model_clip(&mut clip);
 
@@ -1482,18 +2264,26 @@ mod tests {
         );
         assert_eq!(clip.blend_opacity, Some(50.0));
         assert_eq!(clip.volume, 0.75);
-        // Identity/timing untouched by the adapter.
+        // Identity untouched by the adapter; timing written back as
+        // edited.
         assert_eq!(clip.id, "clip-1");
         assert_eq!(clip.media_id, "media-1");
         assert_eq!(clip.track_id, "track-1");
-        assert_eq!(clip.start_time, 1.0);
-        assert_eq!(clip.duration, 4.0);
+        assert_eq!(clip.start_time, 2.0);
+        assert_eq!(clip.duration, 6.0);
+        // Plain trim: in/out points are not moved by a timing edit.
+        assert_eq!(clip.in_point, 0.0);
+        assert_eq!(clip.out_point, 4.0);
 
         // Model -> view again yields the edited values (round trip).
         let view2 = ClipPropsView::from_model_clip_with_kind(&clip, ClipKind::Video);
+        assert_eq!(view2.start_sec, 2.0);
+        assert_eq!(view2.duration_sec, 6.0);
         assert_eq!(view2.position_x, 20.0);
         assert_eq!(view2.position_y, -3.0);
         assert_eq!(view2.scale_percent, 200.0);
+        assert_eq!(view2.scale_x_percent, 200.0);
+        assert_eq!(view2.scale_y_percent, 200.0);
         assert_eq!(view2.rotation_degrees, 45.0);
         assert!((view2.opacity - 0.2).abs() < 1e-6, "opacity = {}", view2.opacity);
         assert_eq!(view2.volume, 0.75);

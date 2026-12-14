@@ -13,6 +13,24 @@
 //! [`transition_for_clip`] reads one clip's in/out transition out of
 //! that list and [`CutTransition::from_model`] converts it to the view.
 //!
+//! Shared pair windows (T778): per-clip windows computed independently
+//! can differ in length at one cut when the two clip durations differ,
+//! so [`shared_pair_transition_duration`] / [`pair_transition_windows`]
+//! give the A-out and B-in sides ONE shared duration, and
+//! [`transition_for_pair`] resolves the single transition governing a
+//! cut (exact pair first, then edge fallback).
+//!
+//! Per-kind defaults (T872): [`TRANSITION_KIND_INFOS`] gives every
+//! [`TransitionKind`] its own display name (the [`TransitionKind::label`]
+//! strings), default duration and `[min, max]` duration range — all
+//! nested inside the global `0.1..=2.0`s panel range — via
+//! [`kind_info`] / [`default_duration_for`] / [`clamp_duration_for`].
+//! The global [`clamp_duration_sec`] stays for compatibility (the
+//! existing panel / [`CutTransition::new`] / [`CutTransition::sanitize`]
+//! paths keep using it); new code that knows the kind should prefer
+//! the per-kind clamp/defaults, which supersede the global range
+//! wherever they are narrower.
+//!
 //! Source of truth (web / core):
 //! - `packages/core/src/types/effects.ts` — `TRANSITION_TYPES` (the exact
 //!   wire strings mirrored by [`TransitionKind::as_str`]) and
@@ -65,6 +83,12 @@ pub const DEFAULT_DURATION_SEC: f64 = 1.0;
 /// Clamp a duration into `0.1..=2.0` seconds.
 ///
 /// Non-finite input falls back to [`DEFAULT_DURATION_SEC`].
+///
+/// Retained for compatibility: the panel and the existing
+/// [`CutTransition::new`] / [`CutTransition::sanitize`] paths use this
+/// global range. New code that knows the kind should prefer the
+/// per-kind [`clamp_duration_for`], which supersedes this global clamp
+/// wherever a kind's own range is narrower.
 pub fn clamp_duration_sec(duration_sec: f64) -> f64 {
     if duration_sec.is_finite() {
         duration_sec.clamp(MIN_DURATION_SEC, MAX_DURATION_SEC)
@@ -364,6 +388,405 @@ impl std::str::FromStr for TransitionKind {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Per-kind defaults table (T872)
+// ---------------------------------------------------------------------------
+
+/// Per-kind panel defaults for one [`TransitionKind`]: its display name
+/// and its own default / minimum / maximum duration in seconds.
+///
+/// Every range in [`TRANSITION_KIND_INFOS`] is nested inside the global
+/// [`MIN_DURATION_SEC`]..=[`MAX_DURATION_SEC`] panel range, and every
+/// default lies inside its own range, so a per-kind-clamped duration
+/// always also satisfies the global [`clamp_duration_sec`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TransitionKindInfo {
+    /// The kind these defaults belong to.
+    pub kind: TransitionKind,
+    /// Human-readable display name (the [`TransitionKind::label`] string).
+    pub display_name: &'static str,
+    /// Default duration in seconds offered for this kind.
+    pub default_duration_sec: f64,
+    /// Minimum duration in seconds offered for this kind.
+    pub min_duration_sec: f64,
+    /// Maximum duration in seconds offered for this kind.
+    pub max_duration_sec: f64,
+}
+
+/// Per-kind defaults for every [`TransitionKind`], in
+/// `TransitionKind::ALL` / core `TRANSITION_TYPES` order: exactly one
+/// entry per kind.
+///
+/// Display names are the [`TransitionKind::label`] strings. Durations:
+/// `Crossfade` keeps the web fallback default exactly (1s within the
+/// global `0.1..=2.0`s); short punch-in effects (`Flash`, `Glitch`,
+/// dips, `WhipPan`, …) default shorter and cap lower, neutral reveals /
+/// wipes / slides default to 1s across the full global range, and slow
+/// dramatic kinds (`FilmBurn`, `MorphCut`, page turns/peels,
+/// `CubeSpin`, `FilmDissolve`) default longer with a higher floor.
+/// There is no per-kind duration table in web core to mirror (only the
+/// `crossfade` 1s fallback — see the module docs), so these are the
+/// native panel's per-kind choices, all within the global range.
+pub const TRANSITION_KIND_INFOS: &[TransitionKindInfo] = &[
+    TransitionKindInfo {
+        kind: TransitionKind::Crossfade,
+        display_name: "Crossfade",
+        default_duration_sec: 1.0,
+        min_duration_sec: 0.1,
+        max_duration_sec: 2.0,
+    },
+    TransitionKindInfo {
+        kind: TransitionKind::DipToBlack,
+        display_name: "Dip to Black",
+        default_duration_sec: 0.5,
+        min_duration_sec: 0.1,
+        max_duration_sec: 2.0,
+    },
+    TransitionKindInfo {
+        kind: TransitionKind::DipToWhite,
+        display_name: "Dip to White",
+        default_duration_sec: 0.5,
+        min_duration_sec: 0.1,
+        max_duration_sec: 1.5,
+    },
+    TransitionKindInfo {
+        kind: TransitionKind::Wipe,
+        display_name: "Wipe",
+        default_duration_sec: 1.0,
+        min_duration_sec: 0.1,
+        max_duration_sec: 2.0,
+    },
+    TransitionKindInfo {
+        kind: TransitionKind::Slide,
+        display_name: "Slide",
+        default_duration_sec: 1.0,
+        min_duration_sec: 0.1,
+        max_duration_sec: 2.0,
+    },
+    TransitionKindInfo {
+        kind: TransitionKind::Zoom,
+        display_name: "Zoom",
+        default_duration_sec: 1.0,
+        min_duration_sec: 0.1,
+        max_duration_sec: 2.0,
+    },
+    TransitionKindInfo {
+        kind: TransitionKind::Push,
+        display_name: "Push",
+        default_duration_sec: 1.0,
+        min_duration_sec: 0.1,
+        max_duration_sec: 2.0,
+    },
+    TransitionKindInfo {
+        kind: TransitionKind::CircleReveal,
+        display_name: "Circle Reveal",
+        default_duration_sec: 1.0,
+        min_duration_sec: 0.1,
+        max_duration_sec: 2.0,
+    },
+    TransitionKindInfo {
+        kind: TransitionKind::Blur,
+        display_name: "Blur",
+        default_duration_sec: 0.75,
+        min_duration_sec: 0.1,
+        max_duration_sec: 2.0,
+    },
+    TransitionKindInfo {
+        kind: TransitionKind::WhipPan,
+        display_name: "Whip Pan",
+        default_duration_sec: 0.5,
+        min_duration_sec: 0.1,
+        max_duration_sec: 1.5,
+    },
+    TransitionKindInfo {
+        kind: TransitionKind::RadialWipe,
+        display_name: "Radial Wipe",
+        default_duration_sec: 1.0,
+        min_duration_sec: 0.1,
+        max_duration_sec: 2.0,
+    },
+    TransitionKindInfo {
+        kind: TransitionKind::Pixelate,
+        display_name: "Pixelate",
+        default_duration_sec: 0.75,
+        min_duration_sec: 0.1,
+        max_duration_sec: 1.5,
+    },
+    TransitionKindInfo {
+        kind: TransitionKind::Glitch,
+        display_name: "Glitch",
+        default_duration_sec: 0.5,
+        min_duration_sec: 0.1,
+        max_duration_sec: 1.0,
+    },
+    TransitionKindInfo {
+        kind: TransitionKind::Blinds,
+        display_name: "Blinds",
+        default_duration_sec: 1.0,
+        min_duration_sec: 0.1,
+        max_duration_sec: 2.0,
+    },
+    TransitionKindInfo {
+        kind: TransitionKind::DiamondReveal,
+        display_name: "Diamond Reveal",
+        default_duration_sec: 1.0,
+        min_duration_sec: 0.1,
+        max_duration_sec: 2.0,
+    },
+    TransitionKindInfo {
+        kind: TransitionKind::Spin,
+        display_name: "Spin",
+        default_duration_sec: 1.0,
+        min_duration_sec: 0.1,
+        max_duration_sec: 2.0,
+    },
+    TransitionKindInfo {
+        kind: TransitionKind::Flip,
+        display_name: "Flip",
+        default_duration_sec: 1.0,
+        min_duration_sec: 0.1,
+        max_duration_sec: 2.0,
+    },
+    TransitionKindInfo {
+        kind: TransitionKind::SplitReveal,
+        display_name: "Split Reveal",
+        default_duration_sec: 1.0,
+        min_duration_sec: 0.1,
+        max_duration_sec: 2.0,
+    },
+    TransitionKindInfo {
+        kind: TransitionKind::Flash,
+        display_name: "Flash",
+        default_duration_sec: 0.3,
+        min_duration_sec: 0.1,
+        max_duration_sec: 1.0,
+    },
+    TransitionKindInfo {
+        kind: TransitionKind::FilmBurn,
+        display_name: "Film Burn",
+        default_duration_sec: 1.5,
+        min_duration_sec: 0.25,
+        max_duration_sec: 2.0,
+    },
+    TransitionKindInfo {
+        kind: TransitionKind::Mosaic,
+        display_name: "Mosaic",
+        default_duration_sec: 0.75,
+        min_duration_sec: 0.1,
+        max_duration_sec: 1.5,
+    },
+    TransitionKindInfo {
+        kind: TransitionKind::Ripple,
+        display_name: "Ripple",
+        default_duration_sec: 1.0,
+        min_duration_sec: 0.1,
+        max_duration_sec: 2.0,
+    },
+    TransitionKindInfo {
+        kind: TransitionKind::PageTurn,
+        display_name: "Page Turn",
+        default_duration_sec: 1.25,
+        min_duration_sec: 0.25,
+        max_duration_sec: 2.0,
+    },
+    TransitionKindInfo {
+        kind: TransitionKind::ColorSplit,
+        display_name: "Color Split",
+        default_duration_sec: 0.75,
+        min_duration_sec: 0.1,
+        max_duration_sec: 1.5,
+    },
+    TransitionKindInfo {
+        kind: TransitionKind::IrisRound,
+        display_name: "Iris Round",
+        default_duration_sec: 1.0,
+        min_duration_sec: 0.1,
+        max_duration_sec: 2.0,
+    },
+    TransitionKindInfo {
+        kind: TransitionKind::IrisBox,
+        display_name: "Iris Box",
+        default_duration_sec: 1.0,
+        min_duration_sec: 0.1,
+        max_duration_sec: 2.0,
+    },
+    TransitionKindInfo {
+        kind: TransitionKind::IrisCross,
+        display_name: "Iris Cross",
+        default_duration_sec: 1.0,
+        min_duration_sec: 0.1,
+        max_duration_sec: 2.0,
+    },
+    TransitionKindInfo {
+        kind: TransitionKind::IrisDiamond,
+        display_name: "Iris Diamond",
+        default_duration_sec: 1.0,
+        min_duration_sec: 0.1,
+        max_duration_sec: 2.0,
+    },
+    TransitionKindInfo {
+        kind: TransitionKind::BandWipe,
+        display_name: "Band Wipe",
+        default_duration_sec: 1.0,
+        min_duration_sec: 0.1,
+        max_duration_sec: 2.0,
+    },
+    TransitionKindInfo {
+        kind: TransitionKind::BarnDoor,
+        display_name: "Barn Door",
+        default_duration_sec: 1.0,
+        min_duration_sec: 0.1,
+        max_duration_sec: 2.0,
+    },
+    TransitionKindInfo {
+        kind: TransitionKind::ClockWipe,
+        display_name: "Clock Wipe",
+        default_duration_sec: 1.0,
+        min_duration_sec: 0.1,
+        max_duration_sec: 2.0,
+    },
+    TransitionKindInfo {
+        kind: TransitionKind::GradientWipe,
+        display_name: "Gradient Wipe",
+        default_duration_sec: 1.0,
+        min_duration_sec: 0.1,
+        max_duration_sec: 2.0,
+    },
+    TransitionKindInfo {
+        kind: TransitionKind::FilmDissolve,
+        display_name: "Film Dissolve",
+        default_duration_sec: 1.25,
+        min_duration_sec: 0.25,
+        max_duration_sec: 2.0,
+    },
+    TransitionKindInfo {
+        kind: TransitionKind::AdditiveDissolve,
+        display_name: "Additive Dissolve",
+        default_duration_sec: 1.0,
+        min_duration_sec: 0.1,
+        max_duration_sec: 2.0,
+    },
+    TransitionKindInfo {
+        kind: TransitionKind::CubeSpin,
+        display_name: "Cube Spin",
+        default_duration_sec: 1.25,
+        min_duration_sec: 0.25,
+        max_duration_sec: 2.0,
+    },
+    TransitionKindInfo {
+        kind: TransitionKind::CrossZoom,
+        display_name: "Cross Zoom",
+        default_duration_sec: 1.0,
+        min_duration_sec: 0.1,
+        max_duration_sec: 2.0,
+    },
+    TransitionKindInfo {
+        kind: TransitionKind::PagePeel,
+        display_name: "Page Peel",
+        default_duration_sec: 1.25,
+        min_duration_sec: 0.25,
+        max_duration_sec: 2.0,
+    },
+    TransitionKindInfo {
+        kind: TransitionKind::Checkerboard,
+        display_name: "Checkerboard",
+        default_duration_sec: 1.0,
+        min_duration_sec: 0.1,
+        max_duration_sec: 2.0,
+    },
+    TransitionKindInfo {
+        kind: TransitionKind::CheckerWipe,
+        display_name: "Checker Wipe",
+        default_duration_sec: 1.0,
+        min_duration_sec: 0.1,
+        max_duration_sec: 2.0,
+    },
+    TransitionKindInfo {
+        kind: TransitionKind::Inset,
+        display_name: "Inset",
+        default_duration_sec: 1.0,
+        min_duration_sec: 0.1,
+        max_duration_sec: 2.0,
+    },
+    TransitionKindInfo {
+        kind: TransitionKind::Split,
+        display_name: "Split",
+        default_duration_sec: 1.0,
+        min_duration_sec: 0.1,
+        max_duration_sec: 2.0,
+    },
+    TransitionKindInfo {
+        kind: TransitionKind::WedgeWipe,
+        display_name: "Wedge Wipe",
+        default_duration_sec: 1.0,
+        min_duration_sec: 0.1,
+        max_duration_sec: 2.0,
+    },
+    TransitionKindInfo {
+        kind: TransitionKind::RandomBlocks,
+        display_name: "Random Blocks",
+        default_duration_sec: 1.0,
+        min_duration_sec: 0.1,
+        max_duration_sec: 2.0,
+    },
+    TransitionKindInfo {
+        kind: TransitionKind::RandomWipe,
+        display_name: "Random Wipe",
+        default_duration_sec: 1.0,
+        min_duration_sec: 0.1,
+        max_duration_sec: 2.0,
+    },
+    TransitionKindInfo {
+        kind: TransitionKind::FlipOver,
+        display_name: "Flip Over",
+        default_duration_sec: 1.0,
+        min_duration_sec: 0.1,
+        max_duration_sec: 2.0,
+    },
+    TransitionKindInfo {
+        kind: TransitionKind::MorphCut,
+        display_name: "Morph Cut",
+        default_duration_sec: 1.5,
+        min_duration_sec: 0.25,
+        max_duration_sec: 2.0,
+    },
+];
+
+/// The [`TRANSITION_KIND_INFOS`] entry for `kind`.
+///
+/// Total: the table covers every kind (enforced by the module tests),
+/// so this always finds its entry; the `Crossfade` fallback is purely
+/// defensive and unreachable while that coverage holds.
+pub fn kind_info(kind: TransitionKind) -> &'static TransitionKindInfo {
+    TRANSITION_KIND_INFOS
+        .iter()
+        .find(|info| info.kind == kind)
+        .unwrap_or(&TRANSITION_KIND_INFOS[0])
+}
+
+/// The per-kind default duration in seconds for `kind`, from
+/// [`TRANSITION_KIND_INFOS`] (see [`kind_info`]).
+pub fn default_duration_for(kind: TransitionKind) -> f64 {
+    kind_info(kind).default_duration_sec
+}
+
+/// Clamp `duration_sec` into `kind`'s own `[min, max]` range from
+/// [`TRANSITION_KIND_INFOS`] (the per-kind superseding form of
+/// [`clamp_duration_sec`]; every per-kind range is nested inside the
+/// global `0.1..=2.0`s, so the result also passes the global clamp).
+///
+/// Non-finite input falls back to the kind's own
+/// [`TransitionKindInfo::default_duration_sec`] (not the global 1s —
+/// e.g. `Flash` falls back to 0.3s).
+pub fn clamp_duration_for(kind: TransitionKind, duration_sec: f64) -> f64 {
+    let info = kind_info(kind);
+    if duration_sec.is_finite() {
+        duration_sec.clamp(info.min_duration_sec, info.max_duration_sec)
+    } else {
+        info.default_duration_sec
+    }
+}
+
 /// The transition set on one cut: a kind plus a duration in seconds
 /// (`0.1..=2.0` in the panel). The project-file mirror is
 /// [`crate::model::Transition`]; convert with [`Self::to_model`].
@@ -389,10 +812,27 @@ impl Default for CutTransition {
 impl CutTransition {
     /// Create a cut transition, clamping `duration_sec` into `0.1..=2.0`
     /// (non-finite falls back to [`DEFAULT_DURATION_SEC`]).
+    ///
+    /// This keeps the global clamp for compatibility; new code that
+    /// wants a kind's own range should clamp with [`clamp_duration_for`]
+    /// (or start from [`Self::new_with_default`]).
     pub fn new(kind: TransitionKind, duration_sec: f64) -> Self {
         Self {
             kind,
             duration_sec: clamp_duration_sec(duration_sec),
+        }
+    }
+
+    /// Create a cut transition of `kind` at that kind's own default
+    /// duration ([`default_duration_for`], from [`TRANSITION_KIND_INFOS`]).
+    ///
+    /// Additive companion to [`Self::new`]: e.g.
+    /// `new_with_default(Crossfade)` is exactly [`Self::default`]
+    /// (crossfade, 1s), while `new_with_default(Flash)` starts at 0.3s.
+    pub fn new_with_default(kind: TransitionKind) -> Self {
+        Self {
+            kind,
+            duration_sec: default_duration_for(kind),
         }
     }
 
@@ -813,6 +1253,154 @@ pub fn transition_window_for_clip(
         Some(cut) => transition_window_for_cut(clip_start_sec, clip_duration_sec, &cut, edge),
         None => transition_window(clip_start_sec, clip_duration_sec, 0.0, edge),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Shared pair (cut) duration + windows + lookup (T778)
+// ---------------------------------------------------------------------------
+
+/// The ONE transition duration shared by both sides of a cut between
+/// clip A and clip B, in seconds:
+/// `min(effective_transition_duration_sec(clip_a, stored),
+/// effective_transition_duration_sec(clip_b, stored))`.
+///
+/// Reusing the T735 per-clip effective duration on each side means the
+/// shared value is the panel-clamped stored duration additionally
+/// capped at half of *each* clip (`min(clamp(stored), a/2, b/2)`, with
+/// the usual `stored <= 0.0` finite -> `0.0` / non-finite -> 1s rules
+/// from [`effective_transition_duration_sec`]). It is therefore `0.0`
+/// when either clip is degenerate (sanitised duration `0.0`: zero,
+/// negative or non-finite) or the stored duration says "no transition".
+/// On a very short clip it can fall below [`MIN_DURATION_SEC`], exactly
+/// like the per-clip effective duration. Pure.
+pub fn shared_pair_transition_duration(
+    clip_a_duration_sec: f64,
+    clip_b_duration_sec: f64,
+    stored_duration_sec: f64,
+) -> f64 {
+    effective_transition_duration_sec(clip_a_duration_sec, stored_duration_sec).min(
+        effective_transition_duration_sec(clip_b_duration_sec, stored_duration_sec),
+    )
+}
+
+/// The pair windows at one cut: `(a_out_window, b_in_window)` in
+/// timeline seconds, both of length `D =
+/// shared_pair_transition_duration(a_dur, b_dur, stored)`:
+///
+/// - A-out: `(a_end - D, a_end)` with `a_end = a_start + a_dur`
+///   (the last `D` seconds of clip A);
+/// - B-in: `(b_start, b_start + D)` (the first `D` seconds of clip B).
+///
+/// T735's [`transition_window`] computed each side independently,
+/// so at a cut between clips of different durations the two windows
+/// could come out different lengths and a preview could not paint one
+/// shared cut span. Here both sides use the same `D`, so the windows
+/// always have equal length, and each stays inside its own clip
+/// (`D` is at most half of each clip). Positions are anchored
+/// independently — A pinned to A's end, B pinned to B's start — so
+/// only the *duration* is shared: with contiguous clips
+/// (`b_start == a_end`, the usual cut) the windows sit either side of
+/// the shared cut-boundary time (`b_start`, i.e. `a_end`), adjacent
+/// and non-overlapping (`(cut - D, cut)` and `(cut, cut + D)`); with a
+/// gap between the clips the windows are separated by that gap, and
+/// with overlapping clips they may overlap — equal `D` either way,
+/// and painting/progress per side stays with
+/// [`transition_progress_at`] on each window separately.
+///
+/// Starts/durations are sanitised exactly as in [`transition_window`]
+/// (non-finite/negative -> `0.0`, via the same
+/// `sanitize_non_negative_f64` helper), and `D` comes from
+/// [`shared_pair_transition_duration`]. The windows are then built
+/// directly from `D` rather than by calling `transition_window` per
+/// side with `D` as the stored duration: that would re-clamp `D` to
+/// the panel minimum (`0.1`) on the non-limiting side when the other
+/// clip forces `D < 0.1`, breaking the equal-length guarantee. With
+/// `D == 0.0` the windows are empty at the respective clip edges
+/// (`(a_end, a_end)` and `(b_start, b_start)`), matching
+/// `transition_window` for a `0.0` duration. `stored_duration_sec` is
+/// the raw stored scalar (see [`effective_transition_duration_sec`]
+/// for the `<= 0.0` / non-finite rules); a duration already sanitised
+/// by [`transition_for_pair`] is also accepted. Pure.
+pub fn pair_transition_windows(
+    clip_a_start_sec: f64,
+    clip_a_duration_sec: f64,
+    clip_b_start_sec: f64,
+    clip_b_duration_sec: f64,
+    stored_duration_sec: f64,
+) -> ((f64, f64), (f64, f64)) {
+    let clip_a_start_sec = sanitize_non_negative_f64(clip_a_start_sec);
+    let clip_a_duration_sec = sanitize_non_negative_f64(clip_a_duration_sec);
+    let clip_b_start_sec = sanitize_non_negative_f64(clip_b_start_sec);
+    let clip_b_duration_sec = sanitize_non_negative_f64(clip_b_duration_sec);
+    let duration_sec = shared_pair_transition_duration(
+        clip_a_duration_sec,
+        clip_b_duration_sec,
+        stored_duration_sec,
+    );
+    let clip_a_end_sec = clip_a_start_sec + clip_a_duration_sec;
+    (
+        (clip_a_end_sec - duration_sec, clip_a_end_sec),
+        (clip_b_start_sec, clip_b_start_sec + duration_sec),
+    )
+}
+
+/// The single transition governing the cut from clip `clip_a_id` to
+/// clip `clip_b_id`, converted to the panel view. Pure.
+///
+/// Resolution precedence (mirroring T735's [`transition_for_clip`]:
+/// within a tier the first match in list order with a known kind
+/// wins, and matches with an unknown `transition_type` are skipped,
+/// never coerced — so an unknown-kind match falls through to the next
+/// match/tier and the result is `None` only when no known match
+/// remains anywhere):
+///
+/// 1. Exact pair transition: `clip_a_id == a`, `clip_b_id == Some(b)`
+///    and no `edge` (T735's pair shape). This tier wins over edge
+///    transitions even when they appear earlier in the list. A
+///    pair-shaped record carrying an `edge` is not tier 1 (it can
+///    still be found by tier 2/3 below, e.g. `edge == "out"` on A).
+/// 2. A-out fallback: [`transition_for_clip`] for clip A with
+///    [`TransitionEdge::Out`] — so an explicit `"out"` edge on A, or
+///    (inheriting T735's side matching) a no-edge pair starting at A.
+/// 3. B-in fallback: [`transition_for_clip`] for clip B with
+///    [`TransitionEdge::In`] — an explicit `"in"` edge on B, or a
+///    no-edge pair ending at B.
+///
+/// `None` when either id is empty or nothing matches. The returned
+/// duration is panel-sanitised ([`clamp_duration_sec`] via
+/// [`CutTransition::from_model`]) only: this lookup takes no clip
+/// durations, so there is no clip-duration storage cap (the fallback
+/// calls pass a non-finite clip duration, which
+/// [`transition_for_clip`] sanitises to "no cap"); the half-clip /
+/// shared caps are applied later by
+/// [`shared_pair_transition_duration`] / [`pair_transition_windows`]
+/// when painting.
+pub fn transition_for_pair(
+    clip_a_id: &str,
+    clip_b_id: &str,
+    transitions: &[model::Transition],
+) -> Option<CutTransition> {
+    if clip_a_id.is_empty() || clip_b_id.is_empty() {
+        return None;
+    }
+    // Tier 1: exact pair (no edge), first known kind in list order.
+    if let Some(cut) = transitions
+        .iter()
+        .filter(|transition| {
+            transition.edge.is_none()
+                && transition.clip_a_id == clip_a_id
+                && transition.clip_b_id.as_deref() == Some(clip_b_id)
+        })
+        .find_map(CutTransition::from_model)
+    {
+        return Some(cut);
+    }
+    // Tiers 2/3: A-out side first, then B-in side, exactly as
+    // transition_for_clip resolves each side (unknown kinds skipped).
+    // A non-finite clip duration means "no storage cap" there.
+    transition_for_clip(clip_a_id, transitions, TransitionEdge::Out, f64::NAN).or_else(|| {
+        transition_for_clip(clip_b_id, transitions, TransitionEdge::In, f64::NAN)
+    })
 }
 
 /// Per-cut transition state for one track: a transition per cut index
@@ -1902,5 +2490,490 @@ mod tests {
         // End to end: window midpoint progresses to eased 0.5.
         let window = transition_window_for_clip(4.0, 10.0, "b", &transitions, TransitionEdge::In);
         assert_eq!(transition_progress_at(4.375, window), 0.5);
+    }
+
+    // --- shared pair duration / windows / lookup (T778) --------------------
+
+    #[test]
+    fn shared_pair_duration_is_min_of_the_two_effective_durations() {
+        // (clip_a, clip_b, stored, expected) — expected computed via
+        // effective_transition_duration_sec on each side, then min.
+        let cases = [
+            // Spec case: eff(a)=min(1, 5)=1, eff(b)=min(1, 1)=1.
+            (10.0, 2.0, 1.0, 1.0),
+            (2.0, 10.0, 1.0, 1.0),
+            // Spec case: stored 4 clamps to 2.0; eff(a)=min(2, 5)=2,
+            // eff(b)=min(2, 1.5)=1.5 -> shared 1.5.
+            (10.0, 3.0, 4.0, 1.5),
+            (3.0, 10.0, 4.0, 1.5),
+            (10.0, 10.0, 0.5, 0.5),
+            (4.0, 10.0, 99.0, 2.0),
+            (10.0, 1.0, 2.0, 0.5),
+            // Tiny clip: half-clip cap below the panel minimum.
+            (10.0, 0.125, 1.0, 0.0625),
+            (0.125, 10.0, 1.0, 0.0625),
+            // Non-finite stored -> the 1s default, then caps.
+            (10.0, 3.0, f64::NAN, 1.0),
+            (10.0, 3.0, f64::INFINITY, 1.0),
+            (10.0, 3.0, f64::NEG_INFINITY, 1.0),
+            // Explicit no-transition / degenerate clips.
+            (10.0, 3.0, 0.0, 0.0),
+            (10.0, 3.0, -1.0, 0.0),
+            (0.0, 10.0, 1.0, 0.0),
+            (10.0, 0.0, 1.0, 0.0),
+            (-5.0, 10.0, 1.0, 0.0),
+            (f64::NAN, 10.0, 1.0, 0.0),
+            (10.0, f64::NEG_INFINITY, 1.0, 0.0),
+        ];
+        for (clip_a, clip_b, stored, expected) in cases {
+            assert_eq!(
+                shared_pair_transition_duration(clip_a, clip_b, stored),
+                expected,
+                "a={clip_a} b={clip_b} stored={stored}"
+            );
+            assert_eq!(
+                shared_pair_transition_duration(clip_a, clip_b, stored),
+                effective_transition_duration_sec(clip_a, stored)
+                    .min(effective_transition_duration_sec(clip_b, stored)),
+                "min-of-effective a={clip_a} b={clip_b} stored={stored}"
+            );
+        }
+    }
+
+    #[test]
+    fn pair_windows_have_equal_length_at_the_cut_boundary() {
+        // Contiguous clips (b_start == a_end == cut time 10): the
+        // windows sit either side of the boundary. Per-clip T735
+        // windows for stored=1 would both be 1 here, but for
+        // stored=4 on a 10s/3s pair they would differ (2.0 vs 1.5) —
+        // the shared D=1.5 makes both sides 1.5.
+        let (a_window, b_window) = pair_transition_windows(0.0, 10.0, 10.0, 2.0, 1.0);
+        assert_eq!(a_window, (9.0, 10.0));
+        assert_eq!(b_window, (10.0, 11.0));
+        assert_eq!(a_window.1, b_window.0, "adjacent at the cut boundary");
+        assert_eq!(a_window.1 - a_window.0, b_window.1 - b_window.0);
+
+        let (a_window, b_window) = pair_transition_windows(0.0, 10.0, 10.0, 3.0, 4.0);
+        assert_eq!(a_window, (8.5, 10.0));
+        assert_eq!(b_window, (10.0, 11.5));
+        assert_eq!(a_window.1 - a_window.0, 1.5);
+        assert_eq!(b_window.1 - b_window.0, 1.5);
+        assert_eq!(
+            1.5,
+            shared_pair_transition_duration(10.0, 3.0, 4.0),
+            "both windows use the shared duration"
+        );
+
+        // D below the panel minimum (forced by the tiny clip B):
+        // still exactly equal, and B's half-clip cap is honoured.
+        let (a_window, b_window) = pair_transition_windows(0.0, 4.0, 4.0, 0.125, 1.0);
+        assert_eq!(a_window, (3.9375, 4.0));
+        assert_eq!(b_window, (4.0, 4.0625));
+        assert_eq!(a_window.1 - a_window.0, b_window.1 - b_window.0);
+
+        // Non-zero starts, contiguous at t=14.
+        assert_eq!(
+            pair_transition_windows(10.0, 4.0, 14.0, 4.0, 1.0),
+            ((13.0, 14.0), (14.0, 15.0))
+        );
+    }
+
+    #[test]
+    fn pair_windows_positions_are_independent_when_clips_gap_or_overlap() {
+        // Gap: shared D=1, but the windows keep their own anchors —
+        // A ends at 4, B starts at 6, so the gap remains between them.
+        let (a_window, b_window) = pair_transition_windows(0.0, 4.0, 6.0, 4.0, 1.0);
+        assert_eq!(a_window, (3.0, 4.0));
+        assert_eq!(b_window, (6.0, 7.0));
+        assert_eq!(a_window.1 - a_window.0, b_window.1 - b_window.0);
+
+        // Overlap: B starts before A ends; windows may overlap, and
+        // are still equal-length.
+        let (a_window, b_window) = pair_transition_windows(0.0, 10.0, 8.0, 10.0, 1.0);
+        assert_eq!(a_window, (9.0, 10.0));
+        assert_eq!(b_window, (8.0, 9.0));
+        assert_eq!(a_window.1 - a_window.0, b_window.1 - b_window.0);
+    }
+
+    #[test]
+    fn pair_windows_zero_duration_and_degenerate_edges_are_empty_at_edges() {
+        // Stored 0 / negative: no transition, empty at each edge.
+        assert_eq!(
+            pair_transition_windows(0.0, 10.0, 10.0, 5.0, 0.0),
+            ((10.0, 10.0), (10.0, 10.0))
+        );
+        assert_eq!(
+            pair_transition_windows(2.0, 4.0, 9.0, 4.0, -1.0),
+            ((6.0, 6.0), (9.0, 9.0))
+        );
+        // Zero-length clip on either side forces D=0 for both.
+        assert_eq!(
+            pair_transition_windows(3.0, 0.0, 5.0, 4.0, 1.0),
+            ((3.0, 3.0), (5.0, 5.0))
+        );
+        assert_eq!(
+            pair_transition_windows(0.0, 4.0, 7.0, 0.0, 1.0),
+            ((4.0, 4.0), (7.0, 7.0))
+        );
+        // Sanitised like transition_window: NaN start/duration -> 0.
+        assert_eq!(
+            pair_transition_windows(f64::NAN, 4.0, f64::NAN, f64::NAN, 1.0),
+            ((4.0, 4.0), (0.0, 0.0))
+        );
+        assert_eq!(
+            pair_transition_windows(-5.0, 4.0, -1.0, 4.0, 1.0),
+            ((3.0, 4.0), (0.0, 1.0))
+        );
+        // Non-finite stored -> 1s default, half-capped per side.
+        assert_eq!(
+            pair_transition_windows(0.0, 10.0, 10.0, 3.0, f64::NAN),
+            ((9.0, 10.0), (10.0, 11.0))
+        );
+    }
+
+    #[test]
+    fn transition_for_pair_exact_pair_wins_over_earlier_edge_transitions() {
+        // Edge transitions deliberately precede the exact pair in the
+        // list: tier 1 (exact pair) must still win.
+        let transitions = vec![
+            model_transition("t-a-out", "a", None, Some("out"), "zoom", 0.5),
+            model_transition("t-pair", "a", Some("b"), None, "wipe", 0.75),
+            model_transition("t-b-in", "b", None, Some("in"), "slide", 1.25),
+        ];
+        assert_eq!(
+            transition_for_pair("a", "b", &transitions),
+            Some(CutTransition::new(TransitionKind::Wipe, 0.75))
+        );
+        // Directional: querying the reversed pair finds nothing.
+        assert_eq!(transition_for_pair("b", "a", &transitions), None);
+
+        // Within tier 1, the first known-kind pair in list order wins.
+        let duplicates = vec![
+            model_transition("t-pair-1", "a", Some("b"), None, "wipe", 0.75),
+            model_transition("t-pair-2", "a", Some("b"), None, "slide", 1.25),
+        ];
+        assert_eq!(
+            transition_for_pair("a", "b", &duplicates),
+            Some(CutTransition::new(TransitionKind::Wipe, 0.75))
+        );
+
+        // Duration is panel-sanitised only (no clip durations here).
+        let long = vec![model_transition("t-long", "a", Some("b"), None, "zoom", 99.0)];
+        assert_eq!(
+            transition_for_pair("a", "b", &long),
+            Some(CutTransition::new(TransitionKind::Zoom, MAX_DURATION_SEC))
+        );
+    }
+
+    #[test]
+    fn transition_for_pair_edge_fallback_is_a_out_before_b_in() {
+        let transitions = vec![
+            model_transition("t-b-in", "b", None, Some("in"), "slide", 1.25),
+            model_transition("t-a-out", "a", None, Some("out"), "zoom", 0.5),
+        ];
+        // A-out (tier 2) wins over B-in (tier 3) regardless of order.
+        assert_eq!(
+            transition_for_pair("a", "b", &transitions),
+            Some(CutTransition::new(TransitionKind::Zoom, 0.5))
+        );
+        // Each side alone resolves through its own tier.
+        assert_eq!(
+            transition_for_pair("a", "b", &transitions[..1]),
+            Some(CutTransition::new(TransitionKind::Slide, 1.25))
+        );
+        assert_eq!(
+            transition_for_pair("a", "b", &transitions[1..]),
+            Some(CutTransition::new(TransitionKind::Zoom, 0.5))
+        );
+
+        // Inherited T735 side matching: a no-edge pair ending at B is
+        // B's in-transition, and a no-edge pair starting at A is A's
+        // out-transition (tier 2, so it also beats a B-in edge).
+        let pair_into_b = vec![model_transition("t-x-b", "x", Some("b"), None, "wipe", 0.75)];
+        assert_eq!(
+            transition_for_pair("a", "b", &pair_into_b),
+            Some(CutTransition::new(TransitionKind::Wipe, 0.75))
+        );
+        let pair_out_of_a = vec![
+            model_transition("t-a-c", "a", Some("c"), None, "glitch", 1.25),
+            model_transition("t-b-in", "b", None, Some("in"), "slide", 1.25),
+        ];
+        assert_eq!(
+            transition_for_pair("a", "b", &pair_out_of_a),
+            Some(CutTransition::new(TransitionKind::Glitch, 1.25))
+        );
+
+        // A pair-shaped record with an edge is not tier 1, but an
+        // "out" edge on A still resolves it through tier 2.
+        let edge_pair = vec![model_transition(
+            "t-edge-pair",
+            "a",
+            Some("b"),
+            Some("out"),
+            "zoom",
+            0.5,
+        )];
+        assert_eq!(
+            transition_for_pair("a", "b", &edge_pair),
+            Some(CutTransition::new(TransitionKind::Zoom, 0.5))
+        );
+    }
+
+    #[test]
+    fn transition_for_pair_skips_unknown_kinds_and_rejects_empty_ids() {
+        // Unknown kind only -> None, never coerced to a default.
+        let unknown_pair = vec![model_transition("bad", "a", Some("b"), None, "dissolve", 1.0)];
+        assert_eq!(transition_for_pair("a", "b", &unknown_pair), None);
+
+        // Unknown matches are skipped (T735 find_map semantics): an
+        // unknown exact pair falls through to a known A-out edge...
+        let unknown_then_edge = vec![
+            model_transition("bad", "a", Some("b"), None, "dissolve", 1.0),
+            model_transition("t-a-out", "a", None, Some("out"), "zoom", 0.5),
+        ];
+        assert_eq!(
+            transition_for_pair("a", "b", &unknown_then_edge),
+            Some(CutTransition::new(TransitionKind::Zoom, 0.5))
+        );
+        // ...and an unknown A-out falls through to a known B-in.
+        let unknown_a_then_b = vec![
+            model_transition("bad", "a", None, Some("out"), "nope", 1.0),
+            model_transition("t-b-in", "b", None, Some("in"), "slide", 1.25),
+        ];
+        assert_eq!(
+            transition_for_pair("a", "b", &unknown_a_then_b),
+            Some(CutTransition::new(TransitionKind::Slide, 1.25))
+        );
+        let all_unknown = vec![
+            model_transition("bad-1", "a", Some("b"), None, "dissolve", 1.0),
+            model_transition("bad-2", "a", None, Some("out"), "nope", 1.0),
+            model_transition("bad-3", "b", None, Some("in"), "", 1.0),
+        ];
+        assert_eq!(transition_for_pair("a", "b", &all_unknown), None);
+
+        // Empty ids / empty list / no match.
+        let pair = vec![model_transition("t-pair", "a", Some("b"), None, "wipe", 0.75)];
+        assert_eq!(transition_for_pair("", "b", &pair), None);
+        assert_eq!(transition_for_pair("a", "", &pair), None);
+        assert_eq!(transition_for_pair("", "", &pair), None);
+        assert_eq!(transition_for_pair("a", "b", &[]), None);
+        assert_eq!(transition_for_pair("a", "zzz", &pair), None);
+    }
+
+    // --- per-kind defaults table (T872) -------------------------------------
+
+    #[test]
+    fn kind_infos_cover_every_kind_exactly_once_in_all_order() {
+        assert_eq!(TRANSITION_KIND_INFOS.len(), TransitionKind::ALL.len());
+        assert_eq!(TRANSITION_KIND_INFOS.len(), 46);
+
+        // Same order as `TransitionKind::ALL`.
+        let table_kinds: Vec<TransitionKind> =
+            TRANSITION_KIND_INFOS.iter().map(|info| info.kind).collect();
+        let all_kinds: Vec<TransitionKind> = TransitionKind::ALL.iter().copied().collect();
+        assert_eq!(table_kinds, all_kinds);
+
+        // Exactly once each: unique in the table, and every kind present.
+        use std::collections::HashSet;
+        let seen: HashSet<TransitionKind> =
+            TRANSITION_KIND_INFOS.iter().map(|info| info.kind).collect();
+        assert_eq!(seen.len(), TRANSITION_KIND_INFOS.len(), "kinds unique");
+        for kind in TransitionKind::ALL.iter().copied() {
+            assert!(seen.contains(&kind), "{kind:?} present in table");
+            assert_eq!(kind_info(kind).kind, kind, "{kind:?} lookup");
+        }
+    }
+
+    #[test]
+    fn kind_info_defaults_and_ranges_within_global_clamp() {
+        for info in TRANSITION_KIND_INFOS {
+            let kind = info.kind;
+            for value in [info.default_duration_sec, info.min_duration_sec, info.max_duration_sec] {
+                assert!(value.is_finite(), "{kind:?} finite value {value}");
+                assert!(
+                    (MIN_DURATION_SEC..=MAX_DURATION_SEC).contains(&value),
+                    "{kind:?} value {value} within global {}..={}",
+                    MIN_DURATION_SEC,
+                    MAX_DURATION_SEC
+                );
+            }
+            assert!(
+                info.min_duration_sec < info.max_duration_sec,
+                "{kind:?} min below max"
+            );
+            assert!(
+                (info.min_duration_sec..=info.max_duration_sec)
+                    .contains(&info.default_duration_sec),
+                "{kind:?} default {} within [{}, {}]",
+                info.default_duration_sec,
+                info.min_duration_sec,
+                info.max_duration_sec
+            );
+            assert_eq!(default_duration_for(kind), info.default_duration_sec, "{kind:?}");
+            assert_eq!(info.display_name, kind.label(), "{kind:?} reuses label()");
+        }
+
+        // Crossfade keeps the global fallback exactly, so the per-kind
+        // and global clamps agree for it on every sample.
+        let crossfade = kind_info(TransitionKind::Crossfade);
+        assert_eq!(crossfade.default_duration_sec, DEFAULT_DURATION_SEC);
+        assert_eq!(crossfade.min_duration_sec, MIN_DURATION_SEC);
+        assert_eq!(crossfade.max_duration_sec, MAX_DURATION_SEC);
+        for sample in [
+            -1.0,
+            0.0,
+            0.05,
+            0.5,
+            1.0,
+            2.0,
+            99.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            assert_eq!(
+                clamp_duration_for(TransitionKind::Crossfade, sample),
+                clamp_duration_sec(sample),
+                "crossfade sample {sample}"
+            );
+        }
+    }
+
+    #[test]
+    fn kind_info_display_names_are_non_empty_and_unique() {
+        use std::collections::BTreeSet;
+        let mut names = BTreeSet::new();
+        for info in TRANSITION_KIND_INFOS {
+            assert!(
+                !info.display_name.trim().is_empty(),
+                "{:?} display name non-empty",
+                info.kind
+            );
+            assert!(names.insert(info.display_name), "{:?} display name unique", info.kind);
+        }
+        assert_eq!(names.len(), TRANSITION_KIND_INFOS.len());
+        assert_eq!(names.len(), TransitionKind::ALL.len());
+    }
+
+    #[test]
+    fn clamp_duration_for_matrix_below_above_and_non_finite() {
+        // Named sample kinds: the global-default kind, short punch-in
+        // kinds, a raised-floor kind, and a plain standard kind.
+        let samples = [
+            TransitionKind::Crossfade,
+            TransitionKind::Flash,
+            TransitionKind::Glitch,
+            TransitionKind::DipToBlack,
+            TransitionKind::FilmBurn,
+            TransitionKind::MorphCut,
+            TransitionKind::Wipe,
+        ];
+        for kind in samples {
+            let info = kind_info(kind);
+            // Below the per-kind range -> its min; above -> its max.
+            assert_eq!(clamp_duration_for(kind, 0.0), info.min_duration_sec, "{kind:?} below");
+            assert_eq!(
+                clamp_duration_for(kind, info.min_duration_sec - 1.0),
+                info.min_duration_sec,
+                "{kind:?} just below"
+            );
+            assert_eq!(clamp_duration_for(kind, 99.0), info.max_duration_sec, "{kind:?} above");
+            assert_eq!(
+                clamp_duration_for(kind, info.max_duration_sec + 1.0),
+                info.max_duration_sec,
+                "{kind:?} just above"
+            );
+            // Inside the range (default and midpoint) it is unchanged.
+            assert_eq!(
+                clamp_duration_for(kind, info.default_duration_sec),
+                info.default_duration_sec,
+                "{kind:?} default"
+            );
+            let midpoint = (info.min_duration_sec + info.max_duration_sec) / 2.0;
+            assert_eq!(clamp_duration_for(kind, midpoint), midpoint, "{kind:?} midpoint");
+            // Non-finite -> the kind's own default, never the global 1s
+            // unless the kind's default happens to be 1s.
+            for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                assert_eq!(
+                    clamp_duration_for(kind, bad),
+                    info.default_duration_sec,
+                    "{kind:?} non-finite {bad}"
+                );
+            }
+            // Per-kind results always satisfy the global clamp too.
+            for value in [0.0, 99.0, f64::NAN] {
+                let clamped = clamp_duration_for(kind, value);
+                assert_eq!(clamp_duration_sec(clamped), clamped, "{kind:?} value {value}");
+            }
+        }
+
+        // Spot-check the differentiated rows literally.
+        assert_eq!(clamp_duration_for(TransitionKind::Crossfade, 0.0), 0.1);
+        assert_eq!(clamp_duration_for(TransitionKind::Crossfade, 99.0), 2.0);
+        assert_eq!(clamp_duration_for(TransitionKind::Crossfade, f64::NAN), 1.0);
+        assert_eq!(clamp_duration_for(TransitionKind::Flash, 0.0), 0.1);
+        assert_eq!(clamp_duration_for(TransitionKind::Flash, 99.0), 1.0);
+        assert_eq!(clamp_duration_for(TransitionKind::Flash, f64::NAN), 0.3);
+        assert_eq!(clamp_duration_for(TransitionKind::Glitch, 99.0), 1.0);
+        assert_eq!(clamp_duration_for(TransitionKind::Glitch, f64::NAN), 0.5);
+        assert_eq!(clamp_duration_for(TransitionKind::DipToWhite, 99.0), 1.5);
+        // FilmBurn's raised floor binds where the global 0.1 would not.
+        assert_eq!(clamp_duration_for(TransitionKind::FilmBurn, 0.1), 0.25);
+        assert_eq!(clamp_duration_for(TransitionKind::FilmBurn, f64::NAN), 1.5);
+        assert_eq!(clamp_duration_for(TransitionKind::MorphCut, 0.0), 0.25);
+        assert_eq!(clamp_duration_for(TransitionKind::MorphCut, f64::NAN), 1.5);
+
+        // Exhaustively: every kind obeys its own row of the matrix.
+        for info in TRANSITION_KIND_INFOS {
+            let kind = info.kind;
+            assert_eq!(clamp_duration_for(kind, 0.0), info.min_duration_sec, "{kind:?}");
+            assert_eq!(clamp_duration_for(kind, 99.0), info.max_duration_sec, "{kind:?}");
+            assert_eq!(
+                clamp_duration_for(kind, f64::NAN),
+                info.default_duration_sec,
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn new_with_default_uses_the_per_kind_default() {
+        for kind in TransitionKind::ALL.iter().copied() {
+            let cut = CutTransition::new_with_default(kind);
+            assert_eq!(cut.kind, kind, "{kind:?}");
+            assert_eq!(cut.duration_sec, default_duration_for(kind), "{kind:?}");
+            assert_eq!(cut.duration_sec, kind_info(kind).default_duration_sec, "{kind:?}");
+            assert!(
+                (MIN_DURATION_SEC..=MAX_DURATION_SEC).contains(&cut.duration_sec),
+                "{kind:?} within global range"
+            );
+        }
+
+        // Crossfade: exactly the existing default; standard kinds agree
+        // with `new(kind, 1.0)`; short/long kinds use their own default.
+        assert_eq!(
+            CutTransition::new_with_default(TransitionKind::Crossfade),
+            CutTransition::default()
+        );
+        assert_eq!(
+            CutTransition::new_with_default(TransitionKind::Wipe),
+            CutTransition::new(TransitionKind::Wipe, 1.0)
+        );
+        assert_eq!(
+            CutTransition::new_with_default(TransitionKind::Flash).duration_sec,
+            0.3
+        );
+        assert_eq!(
+            CutTransition::new_with_default(TransitionKind::Glitch).duration_sec,
+            0.5
+        );
+        assert_eq!(
+            CutTransition::new_with_default(TransitionKind::FilmBurn).duration_sec,
+            1.5
+        );
+        assert_eq!(
+            CutTransition::new_with_default(TransitionKind::MorphCut).duration_sec,
+            1.5
+        );
     }
 }

@@ -513,6 +513,374 @@ pub fn slide_with_followers_selected(
     slide_with_followers(clips, clip_index, delta_sec)
 }
 
+// ---------------------------------------------------------------------------
+// T794: ripple-delete wrappers + collision-clamped move
+// ---------------------------------------------------------------------------
+//
+// Verified pub signatures in `timeline.rs` (read directly, not assumed):
+//
+// - `pub fn ripple_delete_at(clips: &mut Vec<TimelineClip>, track: usize,
+//   idx: usize) -> bool` — removes `clips[idx]` when its track matches,
+//   shifts following same-track clips left by its duration.
+// - `pub fn ripple_delete_selected(state: &mut TimelineState,
+//   clips: &mut Vec<TimelineClip>) -> bool` — delegates to
+//   `ripple_delete_at`, clears `state.selected`, adjusts an active drag.
+//
+// Because the selected delegate needs `&mut TimelineState`, the primary
+// wrapper [`ripple_delete_selected_ops`] takes that state (matching the
+// delegate exactly) rather than a bare `Option<usize>`: only the state
+// form can clear the caller's selection/drag. A bare-`Option` convenience
+// form is also provided as [`ripple_delete_selected_opt_ops`] for callers
+// holding only an index (it cannot touch any `TimelineState`, so the
+// caller owns clearing/repairing its own selection).
+
+use crate::timeline::TimelineState;
+
+/// Ripple-delete the clip at slice index `index`: delegates to
+/// `crate::timeline::ripple_delete_at` (verified signature:
+/// `(clips: &mut Vec<TimelineClip>, track: usize, idx: usize) -> bool`),
+/// deriving `track` from the addressed clip itself — so, unlike the
+/// delegate's raw form, a track mismatch is impossible here.
+///
+/// The addressed clip is removed and every following same-track clip
+/// (temporal, not slice order: starting at or after the removed clip's
+/// end) shifts left by exactly the removed duration, clamped to
+/// `>= 0.0` by the delegate; preceding clips and other-track clips are
+/// untouched. Returns `true` when a clip was removed, `false` — leaving
+/// `clips` untouched — when `index` is out of range (including an empty
+/// vec). No selection/drag state is involved; see
+/// [`ripple_delete_selected_ops`] for the state-aware form.
+pub fn ripple_delete_at_index_ops(clips: &mut Vec<TimelineClip>, index: usize) -> bool {
+    let Some(clip) = clips.get(index) else {
+        return false;
+    };
+    let track = clip.track;
+    crate::timeline::ripple_delete_at(clips, track, index)
+}
+
+/// Ripple-delete the selected clip, state-aware: delegates directly to
+/// `crate::timeline::ripple_delete_selected` (verified signature:
+/// `(state: &mut TimelineState, clips: &mut Vec<TimelineClip>) -> bool`),
+/// so removal, follower shifting by the removed duration, clearing
+/// `state.selected`, stale-selection clearing and active-drag
+/// adjustment are exactly the delegate's (see that function).
+///
+/// This wrapper deliberately takes the `&mut TimelineState` rather
+/// than the `Option<usize>` used by the other `*_selected` ops in this
+/// module, because the delegate needs the state to clear the selection
+/// (and repair a drag) after removal; a bare index cannot. Returns
+/// `true` when a clip was removed; `false` with no selection, or with
+/// a stale selection (which the delegate clears), removing nothing.
+pub fn ripple_delete_selected_ops(
+    state: &mut TimelineState,
+    clips: &mut Vec<TimelineClip>,
+) -> bool {
+    crate::timeline::ripple_delete_selected(state, clips)
+}
+
+/// [`ripple_delete_at_index_ops`] on a bare selection index, for
+/// callers holding only an `Option<usize>` (e.g. a copied-out
+/// `state.selected`) rather than the `TimelineState` itself: `None`
+/// is a no-op returning `false`; `Some(index)` delegates to
+/// [`ripple_delete_at_index_ops`] unchanged, so a bad index also
+/// returns `false` with `clips` untouched.
+///
+/// Unlike [`ripple_delete_selected_ops`] this cannot clear the
+/// caller's selection or repair an active drag (no state is passed),
+/// so the caller must update its own `TimelineState` after a `true`
+/// result. Prefer [`ripple_delete_selected_ops`] when the state is
+/// available.
+pub fn ripple_delete_selected_opt_ops(
+    clips: &mut Vec<TimelineClip>,
+    selected: Option<usize>,
+) -> bool {
+    let Some(index) = selected else {
+        return false;
+    };
+    ripple_delete_at_index_ops(clips, index)
+}
+
+/// Resolve a collision-clamped target start for the clip at `index`,
+/// **purely** (no clip is mutated): the earliest/latest start the clip
+/// can occupy on its own track without overlapping its temporal
+/// neighbours, with `target_start` clamped into that interval.
+///
+/// Neighbours are defined by sorting the same-track clips by
+/// sanitized start (ties broken by sanitized end, then slice index):
+/// the *prev* is the same-track clip immediately before the subject in
+/// that order, the *next* the one immediately after, regardless of
+/// slice order. Other-track clips never constrain the move. Stored
+/// starts/durations are sanitized as in [`nudge_clip`]
+/// (non-finite/negative counts as `0.0`) and all math is done in
+/// `f64`. The subject's own duration is its sanitized `duration_sec`.
+///
+/// Clamp interval `[lower, upper]` for the resolved start:
+///
+/// - `lower` is the prev clip's end (`prev.start + prev.duration`),
+///   guaranteeing `prev.end <= start`; with no prev, `lower = 0.0`
+///   (the timeline start).
+/// - `upper` is `next.start - duration`, guaranteeing
+///   `start + duration <= next.start`; with no next there is no upper
+///   bound (`+inf`).
+///
+/// A finite target is clamped into `[lower, upper]` (so in a middle
+/// gap a too-far target lands on the nearest gap edge). If the
+/// interval is **empty** (`upper < lower`, i.e. the gap between the
+/// neighbours — or timeline start to next — is smaller than the
+/// subject's duration) there is no overlap-free position, and the
+/// subject's **original** (sanitized) start is returned unchanged,
+/// whatever the target. A single-point interval
+/// (`upper == lower`, duration exactly fills the gap) is not empty:
+/// every target resolves to that point.
+///
+/// Sanitizing / failure cases, mirroring [`nudge_clip`]: a non-finite
+/// `target_start` resolves to the original (sanitized) start; a
+/// negative finite target is clamped up to `lower` (`>= 0.0`). A bad
+/// `index` has no original to fall back on and resolves to `0.0`
+/// (documented sentinel; [`apply_move_clamped`] reports it as `false`
+/// instead of writing that sentinel). Results are capped at
+/// `f32::MAX` via the module helper rather than overflowing.
+pub fn move_clip_clamped(clips: &[TimelineClip], index: usize, target_start: f32) -> f32 {
+    let Some(subject) = clips.get(index) else {
+        return 0.0;
+    };
+    let original_start_sec = sanitize_non_negative(subject.start_sec) as f64;
+    if !target_start.is_finite() {
+        return clamp_non_negative_to_f32(original_start_sec);
+    }
+    let track = subject.track;
+    let duration_sec = sanitize_non_negative(subject.duration_sec) as f64;
+
+    let mut ordered: Vec<(f64, f64, usize)> = clips
+        .iter()
+        .enumerate()
+        .filter(|(_, clip)| clip.track == track)
+        .map(|(i, clip)| {
+            let start_sec = sanitize_non_negative(clip.start_sec) as f64;
+            let end_sec = start_sec + sanitize_non_negative(clip.duration_sec) as f64;
+            (start_sec, end_sec, i)
+        })
+        .collect();
+    ordered.sort_by(|a, b| {
+        a.0.partial_cmp(&b.0)
+            .unwrap_or(core::cmp::Ordering::Equal)
+            .then_with(|| a.1.partial_cmp(&b.1).unwrap_or(core::cmp::Ordering::Equal))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    // The subject is same-track with itself, so it is always present.
+    let Some(position) = ordered.iter().position(|entry| entry.2 == index) else {
+        return clamp_non_negative_to_f32(original_start_sec);
+    };
+    let lower = if position == 0 {
+        0.0
+    } else {
+        ordered[position - 1].1
+    };
+    let upper = match ordered.get(position + 1) {
+        Some(next) => next.0 - duration_sec,
+        None => f64::INFINITY,
+    };
+    if upper < lower {
+        return clamp_non_negative_to_f32(original_start_sec);
+    }
+    clamp_non_negative_to_f32((target_start as f64).clamp(lower, upper))
+}
+
+/// [`move_clip_clamped`]'s mutating counterpart: resolve the clamped
+/// start for the clip at `index` and store it as that clip's
+/// `start_sec`. Only the addressed clip changes (its duration, track
+/// and every other field, plus all other clips, are untouched); the
+/// slice parameter is `&mut [TimelineClip]` like the other ops in
+/// this module, so a `&mut Vec<TimelineClip>` derefs to it.
+///
+/// Returns `true` when the move was applied to an existing clip with
+/// a finite target — including when the resolved start equals the
+/// original (target already there, clamped onto the current
+/// position, or the empty-interval case where [`move_clip_clamped`]
+/// falls back to the original start and the stored start is rewritten
+/// with its sanitized value). Returns `false`, leaving the slice
+/// untouched, when `index` is out of range or `target_start` is
+/// non-finite (`NaN`/±∞), mirroring [`nudge_clip`]'s rejection of a
+/// non-finite argument.
+pub fn apply_move_clamped(clips: &mut [TimelineClip], index: usize, target_start: f32) -> bool {
+    if !target_start.is_finite() || clips.get(index).is_none() {
+        return false;
+    }
+    let resolved = move_clip_clamped(clips, index, target_start);
+    clips[index].start_sec = resolved;
+    true
+}
+
+// ---------------------------------------------------------------------------
+// T880: linked-group move (`move_group_by` / `group_ids` /
+// `move_selected_group`)
+// ---------------------------------------------------------------------------
+//
+// Verified field (read directly in `timeline.rs`, not assumed):
+// `TimelineClip.group_id: Option<String>` — `None` (the
+// `TimelineClip::new` default, also what `with_group_id("")` stores)
+// means ungrouped, and an empty `Some("")` is only reachable by direct
+// assignment and likewise means ungrouped (the same reading as
+// `timeline::linked_indices`: `group_id.as_deref().filter(|id|
+// !id.is_empty())`). Clips sharing a non-empty id form a linked group
+// across tracks (the usual audio/video pair), so moves here ignore
+// track entirely and only ever rewrite `start_sec`.
+//
+// Rigid vs per-clip clamping — the choice made here: the applied
+// delta is computed **once for the whole group**, clamped by the
+// group's minimum sanitized start (`applied = max(delta,
+// -min_start_of_group)`), exactly as [`slide_with_followers`] clamps
+// once by its subject. The rejected alternative — clamping each clip
+// individually so its own start stays `>= 0.0`, as [`nudge_clip`]
+// does for a single clip — would distort the group at the timeline
+// start: a clip already at `0.0` would stay put while its partners
+// moved left, shrinking the gaps between them. Rigid clamping
+// preserves every relative offset (no distortion): a group whose
+// earliest member is at `0.0` asked to move left simply does not
+// move at all, and a group whose earliest member is at `1.0` asked
+// to move left by `5.0` moves left by `1.0` as a unit.
+
+/// Move every clip whose [`TimelineClip::group_id`] equals
+/// `group_id` (a non-empty linked-group id) by `delta_sec` seconds
+/// (negative moves left): each member's `start_sec` becomes
+/// `start_sec + applied`, where `applied` is `delta_sec` clamped
+/// **once for the whole group** by the group's minimum sanitized
+/// start — `applied = max(delta_sec, -min_start_of_group)` — so the
+/// group moves rigidly and no member's start goes below `0.0` (see
+/// the T880 section docs for why this is deliberately *not* the
+/// per-clip clamp [`nudge_clip`] applies to a single clip: that
+/// would distort the group at the timeline start).
+///
+/// Returns the moved count: the number of clips in the group the op
+/// was applied to. Mirroring [`nudge_clip`]'s `true` for a zero
+/// delta and [`slide_with_followers`]' `true` for a delta clamped
+/// to `0.0`, a zero `delta_sec` — or a leftward delta clamped all
+/// the way to an applied `0.0` because the group's earliest member
+/// is already at `0.0` — still returns the full group size even
+/// though no start changes in that case (in fact nothing is
+/// rewritten, so an unsanitised stored start survives verbatim).
+/// Returns `0`, leaving the slice untouched, when `group_id` is
+/// empty (empty-id clips are ungrouped, never a group — see
+/// [`group_ids`]), when no clip carries that id, or when
+/// `delta_sec` is non-finite (`NaN`/±∞), mirroring [`nudge_clip`]'s
+/// rejection of a non-finite argument.
+///
+/// Sanitizing and arithmetic mirror [`nudge_clip`]: stored starts
+/// are sanitized first (non-finite/negative counts as `0.0`, which
+/// also makes such a member the group's minimum at `0.0`), sums are
+/// computed in `f64` and capped at `f32::MAX` via the module helper.
+/// Only `start_sec` of group members changes: durations, tracks,
+/// rates, group ids and every non-member clip (other groups and
+/// ungrouped clips, on any track) are untouched. No ripple,
+/// snapping, collision handling or upper bound — members may land
+/// on other clips (the caller owns that policy, as with
+/// [`nudge_clip`]).
+pub fn move_group_by(clips: &mut [TimelineClip], group_id: &str, delta_sec: f32) -> usize {
+    if group_id.is_empty() || !delta_sec.is_finite() {
+        return 0;
+    }
+    let mut min_start_sec = f64::INFINITY;
+    let mut moved_count: usize = 0;
+    for clip in clips.iter() {
+        if clip.group_id.as_deref() == Some(group_id) {
+            moved_count += 1;
+            let start_sec = sanitize_non_negative(clip.start_sec) as f64;
+            if start_sec < min_start_sec {
+                min_start_sec = start_sec;
+            }
+        }
+    }
+    if moved_count == 0 {
+        return 0;
+    }
+    // One applied delta for the whole group, clamped by the
+    // earliest member so the group moves rigidly (see the docs).
+    let applied_delta_sec = (delta_sec as f64).max(-min_start_sec);
+    if applied_delta_sec == 0.0 {
+        return moved_count;
+    }
+    for clip in clips.iter_mut() {
+        if clip.group_id.as_deref() == Some(group_id) {
+            let start_sec = sanitize_non_negative(clip.start_sec) as f64;
+            clip.start_sec = clamp_non_negative_to_f32(start_sec + applied_delta_sec);
+        }
+    }
+    moved_count
+}
+
+/// The sorted, de-duplicated non-empty group ids present in
+/// `clips`: every distinct `Some(non-empty)`
+/// [`TimelineClip::group_id`] carried by at least one clip, in
+/// ascending `String` order. A singleton id (one clip) is included —
+/// it is still a group id present in the timeline; use
+/// [`move_group_by`] or `crate::timeline::linked_indices` to find
+/// its members.
+///
+/// Ungrouped clips contribute nothing: neither `group_id: None` nor
+/// an empty `Some("")` (only reachable by direct assignment) is
+/// listed, so two ungrouped clips never appear as a shared `""`
+/// group. Pure: `clips` is only read. An empty slice, or a slice
+/// with no grouped clip, yields an empty vec.
+pub fn group_ids(clips: &[TimelineClip]) -> Vec<String> {
+    let mut ids: Vec<String> = clips
+        .iter()
+        .filter_map(|clip| clip.group_id.as_deref().filter(|id| !id.is_empty()))
+        .map(|id| id.to_owned())
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+/// [`move_group_by`] for the group of the selected clip: `selected`
+/// is the positional selection used by `timeline.rs` (an index into
+/// `clips`), taken as a plain `Option<usize>` like
+/// [`nudge_selected`]. The selected clip's non-empty
+/// [`TimelineClip::group_id`] is found and the whole group moves
+/// rigidly via [`move_group_by`], clamped once by the group's
+/// minimum start (see there), returning the group size.
+///
+/// An **ungrouped** selected clip (`group_id: None`, or an empty id
+/// set by direct assignment) has no group to expand, so it moves
+/// **single**, exactly like [`nudge_clip`] on that index, and the
+/// count is `1` — ungrouped clips never link to each other, so no
+/// other clip moves, however many other ungrouped clips exist.
+/// Symmetrically, `None` (no selection) or a stale/out-of-range
+/// `selected` addresses no clip at all and is a no-op returning
+/// `0`; a non-finite `delta_sec` also returns `0` untouched (via
+/// either delegate). See [`move_group_by`] for the zero-delta /
+/// clamped-to-zero counting rule, which the single-clip path
+/// inherits from [`nudge_clip`]'s applied-`true`.
+pub fn move_selected_group(
+    clips: &mut [TimelineClip],
+    selected: Option<usize>,
+    delta_sec: f32,
+) -> usize {
+    let Some(clip_index) = selected else {
+        return 0;
+    };
+    let Some(selected_clip) = clips.get(clip_index) else {
+        return 0;
+    };
+    // Clone the id so the immutable borrow of `clips` ends before
+    // the `&mut` delegation below.
+    let group_id = selected_clip
+        .group_id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .map(|id| id.to_owned());
+    match group_id {
+        Some(group_id) => move_group_by(clips, &group_id, delta_sec),
+        None => {
+            if nudge_clip(clips, clip_index, delta_sec) {
+                1
+            } else {
+                0
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1269,5 +1637,554 @@ mod tests {
 
         assert!(!slide_with_followers_selected(&mut clips, Some(9), 1.0));
         assert!(!slide_with_followers_selected(&mut clips, Some(0), f32::NAN));
+    }
+
+    // --- T794: ripple-delete wrappers ------------------------------------------
+
+    #[test]
+    fn ripple_delete_at_index_ops_shifts_followers_by_removed_duration() {
+        // Slice order is scrambled apart from the deletion index:
+        // following is temporal. Delete idx 2 (track 0, 2..4, dur 2).
+        let mut clips = vec![
+            clip_on(0, 0.0, 2.0),
+            clip_on(0, 9.0, 1.0),        // follower -> 7
+            clip_on(0, 2.0, 2.0),        // removed
+            clip_on(1, 4.0, 3.0),        // other track: untouched
+            clip_on(0, 4.0, 3.0),        // follower -> 2
+        ];
+        let preceding = clips[0].clone();
+        let other_track = clips[3].clone();
+        assert!(ripple_delete_at_index_ops(&mut clips, 2));
+        assert_eq!(clips.len(), 4);
+        assert_eq!(clips[0], preceding);
+        approx(clips[1].start_sec, 7.0);
+        approx(clips[1].duration_sec, 1.0);
+        assert_eq!(clips[2], other_track);
+        approx(clips[3].start_sec, 2.0);
+        approx(clips[3].duration_sec, 3.0);
+    }
+
+    #[test]
+    fn ripple_delete_at_index_ops_false_on_bad_index_and_empty() {
+        let mut clips = vec![clip_on(0, 0.0, 2.0), clip_on(0, 2.0, 2.0)];
+        let before = clips.clone();
+        assert!(!ripple_delete_at_index_ops(&mut clips, 2));
+        assert!(!ripple_delete_at_index_ops(&mut clips, usize::MAX));
+        assert_eq!(clips, before);
+        let mut empty: Vec<TimelineClip> = Vec::new();
+        assert!(!ripple_delete_at_index_ops(&mut empty, 0));
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn ripple_delete_selected_ops_shifts_followers_and_clears_selection() {
+        // Selected: idx 1 (track 0, 2..4). Follower at 10 -> 8 (by the
+        // removed duration 2, gap shrinks but is not snapped shut);
+        // the track-1 clip at the same time is untouched.
+        let mut clips = vec![
+            clip_on(0, 0.0, 2.0),
+            clip_on(0, 2.0, 2.0),
+            clip_on(0, 10.0, 2.0),
+            clip_on(1, 10.0, 2.0),
+            clip_on(0, 14.0, 1.0),
+        ];
+        let mut state = TimelineState::default();
+        state.selected = Some(1);
+        assert!(ripple_delete_selected_ops(&mut state, &mut clips));
+        assert_eq!(clips.len(), 4);
+        approx(clips[0].start_sec, 0.0);
+        approx(clips[1].start_sec, 8.0);
+        approx(clips[1].duration_sec, 2.0);
+        assert_eq!(clips[2].track, 1);
+        approx(clips[2].start_sec, 10.0);
+        approx(clips[3].start_sec, 12.0);
+        assert_eq!(state.selected, None);
+    }
+
+    #[test]
+    fn ripple_delete_selected_ops_no_or_stale_selection_is_false() {
+        let mut clips = vec![clip_on(0, 0.0, 2.0), clip_on(0, 2.0, 2.0)];
+        let before = clips.clone();
+        let mut state = TimelineState::default();
+        // No selection: no-op, selection stays None.
+        assert!(!ripple_delete_selected_ops(&mut state, &mut clips));
+        assert_eq!(clips, before);
+        assert_eq!(state.selected, None);
+        // Stale selection: delegate clears it, removes nothing.
+        state.selected = Some(9);
+        assert!(!ripple_delete_selected_ops(&mut state, &mut clips));
+        assert_eq!(clips, before);
+        assert_eq!(state.selected, None);
+        // Stale selection on an empty timeline likewise.
+        let mut empty: Vec<TimelineClip> = Vec::new();
+        state.selected = Some(0);
+        assert!(!ripple_delete_selected_ops(&mut state, &mut empty));
+        assert_eq!(state.selected, None);
+    }
+
+    #[test]
+    fn ripple_delete_selected_opt_ops_delegates_and_none_is_false() {
+        let mut clips = vec![
+            clip_on(0, 0.0, 2.0),
+            clip_on(0, 2.0, 2.0),
+            clip_on(0, 4.0, 3.0),
+            clip_on(1, 4.0, 3.0),
+        ];
+        let before = clips.clone();
+        assert!(!ripple_delete_selected_opt_ops(&mut clips, None));
+        assert_eq!(clips, before);
+        // Bad index stays false through the delegate.
+        assert!(!ripple_delete_selected_opt_ops(&mut clips, Some(9)));
+        assert_eq!(clips, before);
+
+        assert!(ripple_delete_selected_opt_ops(&mut clips, Some(1)));
+        assert_eq!(clips.len(), 3);
+        approx(clips[0].start_sec, 0.0);
+        approx(clips[1].start_sec, 2.0); // follower 4 -> 2 by removed 2
+        assert_eq!(clips[2].track, 1);
+        approx(clips[2].start_sec, 4.0);
+    }
+
+    // --- T794: move_clip_clamped / apply_move_clamped -------------------------
+
+    #[test]
+    fn move_clip_clamped_middle_gap_clamps_to_nearest_edge() {
+        // Temporally on track 0: P 0..2, S 3..5, N 10..12, so the
+        // subject's interval is [2, 10-2] = [2, 8]. Slice order is
+        // scrambled (subject is index 2) and a track-1 clip spanning
+        // everything must not constrain the move. Pure: no mutation.
+        let clips = vec![
+            clip_on(1, 0.0, 100.0),
+            clip_on(0, 10.0, 2.0),
+            clip_on(0, 3.0, 2.0),
+            clip_on(0, 0.0, 2.0),
+        ];
+        let before = clips.clone();
+        approx(move_clip_clamped(&clips, 2, 4.0), 4.0);
+        approx(move_clip_clamped(&clips, 2, 100.0), 8.0);
+        approx(move_clip_clamped(&clips, 2, 9.0), 8.0);
+        approx(move_clip_clamped(&clips, 2, -5.0), 2.0);
+        approx(move_clip_clamped(&clips, 2, 0.0), 2.0);
+        approx(move_clip_clamped(&clips, 2, 2.0), 2.0);
+        approx(move_clip_clamped(&clips, 2, 8.0), 8.0);
+        assert_eq!(clips, before);
+    }
+
+    #[test]
+    fn move_clip_clamped_no_prev_lower_bound_is_timeline_start() {
+        // Subject first on its track: 5..7 (dur 2), next 10..12, so
+        // the interval is [0, 8] — 0 is the lower bound, not a prev end.
+        let clips = vec![
+            clip_on(0, 5.0, 2.0),
+            clip_on(0, 10.0, 2.0),
+            clip_on(1, 0.0, 3.0),
+        ];
+        approx(move_clip_clamped(&clips, 0, -3.0), 0.0);
+        approx(move_clip_clamped(&clips, 0, 0.0), 0.0);
+        approx(move_clip_clamped(&clips, 0, 4.0), 4.0);
+        approx(move_clip_clamped(&clips, 0, 100.0), 8.0);
+    }
+
+    #[test]
+    fn move_clip_clamped_no_next_has_no_upper_bound() {
+        // Prev 0..2, subject 3..5 (last on track): interval [2, +inf).
+        let clips = vec![clip_on(0, 0.0, 2.0), clip_on(0, 3.0, 2.0)];
+        approx(move_clip_clamped(&clips, 1, -10.0), 2.0);
+        approx(move_clip_clamped(&clips, 1, 3.0), 3.0);
+        approx(move_clip_clamped(&clips, 1, 100.0), 100.0);
+
+        // A lone clip has neither neighbour: interval [0, +inf).
+        let lone = vec![clip_on(0, 5.0, 2.0)];
+        approx(move_clip_clamped(&lone, 0, -1.0), 0.0);
+        approx(move_clip_clamped(&lone, 0, 42.0), 42.0);
+    }
+
+    #[test]
+    fn move_clip_clamped_duration_over_gap_returns_original() {
+        // P 0..2, S 3..9 (dur 6), N 7..9: gap [2, 7] is 5 < 6, the
+        // interval [2, 7-6] = [2, 1] is empty, so every target —
+        // even an in-gap-looking one — resolves to the original 3.
+        let clips = vec![
+            clip_on(0, 0.0, 2.0),
+            clip_on(0, 3.0, 6.0),
+            clip_on(0, 7.0, 2.0),
+        ];
+        for target in [-100.0, 0.0, 3.0, 5.0, 100.0] {
+            approx(move_clip_clamped(&clips, 1, target), 3.0);
+        }
+
+        // Duration exactly filling the gap is NOT empty: P 0..2,
+        // S 3..8 (dur 5), N 7..9 gives the single point [2, 2].
+        let exact = vec![
+            clip_on(0, 0.0, 2.0),
+            clip_on(0, 3.0, 5.0),
+            clip_on(0, 7.0, 2.0),
+        ];
+        approx(move_clip_clamped(&exact, 1, 100.0), 2.0);
+        approx(move_clip_clamped(&exact, 1, -100.0), 2.0);
+        approx(move_clip_clamped(&exact, 1, 2.0), 2.0);
+    }
+
+    #[test]
+    fn move_clip_clamped_non_finite_and_bad_index() {
+        let clips = vec![
+            clip_on(0, 0.0, 2.0),
+            clip_on(0, 3.0, 2.0),
+            clip_on(0, 10.0, 2.0),
+        ];
+        // Non-finite target -> original (sanitized) start.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            approx(move_clip_clamped(&clips, 1, bad), 3.0);
+        }
+        // Bad index -> documented 0.0 sentinel (no original exists).
+        assert_eq!(move_clip_clamped(&clips, 3, 1.0), 0.0);
+        assert_eq!(move_clip_clamped(&clips, usize::MAX, 1.0), 0.0);
+        let empty: Vec<TimelineClip> = Vec::new();
+        assert_eq!(move_clip_clamped(&empty, 0, 1.0), 0.0);
+
+        // Sanitizing, like nudge: an unsanitised stored start counts
+        // as 0.0 — a finite in-interval target resolves normally, a
+        // non-finite target resolves to the sanitized original 0.0.
+        let mut clips = clips.clone();
+        clips[1].start_sec = f32::NAN;
+        approx(move_clip_clamped(&clips, 1, 4.0), 4.0);
+        approx(move_clip_clamped(&clips, 1, f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn apply_move_clamped_sets_resolved_start_on_subject_only() {
+        // P 0..2, S 3..5, N 10..12 on track 0; X on track 1.
+        let mut clips = vec![
+            clip_on(0, 0.0, 2.0),
+            clip_on(0, 3.0, 2.0),
+            clip_on(0, 10.0, 2.0),
+            clip_on(1, 3.0, 2.0),
+        ];
+        let prev = clips[0].clone();
+        let next = clips[2].clone();
+        let other_track = clips[3].clone();
+        assert!(apply_move_clamped(&mut clips, 1, 100.0));
+        approx(clips[1].start_sec, 8.0);
+        approx(clips[1].duration_sec, 2.0);
+        assert_eq!(clips[0], prev);
+        assert_eq!(clips[2], next);
+        assert_eq!(clips[3], other_track);
+
+        assert!(apply_move_clamped(&mut clips, 1, -100.0));
+        approx(clips[1].start_sec, 2.0);
+        assert!(apply_move_clamped(&mut clips, 1, 4.5));
+        approx(clips[1].start_sec, 4.5);
+        assert_eq!(clips[0], prev);
+        assert_eq!(clips[2], next);
+        assert_eq!(clips[3], other_track);
+    }
+
+    #[test]
+    fn apply_move_clamped_false_on_bad_index_or_non_finite_and_untouched() {
+        let mut clips = vec![
+            clip_on(0, 0.0, 2.0),
+            clip_on(0, 3.0, 2.0),
+            clip_on(0, 10.0, 2.0),
+        ];
+        let before = clips.clone();
+        assert!(!apply_move_clamped(&mut clips, 3, 5.0));
+        assert!(!apply_move_clamped(&mut clips, usize::MAX, 5.0));
+        assert_eq!(clips, before);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(!apply_move_clamped(&mut clips, 1, bad), "target {bad}");
+            assert_eq!(clips, before, "target {bad}");
+        }
+        let mut empty: Vec<TimelineClip> = Vec::new();
+        assert!(!apply_move_clamped(&mut empty, 0, 5.0));
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn apply_move_clamped_duration_over_gap_keeps_original_start() {
+        // Empty clamp interval: resolved = original, applied as a
+        // true (no-move) result for a valid index + finite target.
+        let mut clips = vec![
+            clip_on(0, 0.0, 2.0),
+            clip_on(0, 3.0, 6.0),
+            clip_on(0, 7.0, 2.0),
+        ];
+        let before = clips.clone();
+        assert!(apply_move_clamped(&mut clips, 1, 0.0));
+        assert_eq!(clips, before);
+        assert!(apply_move_clamped(&mut clips, 1, 100.0));
+        assert_eq!(clips, before);
+    }
+
+    #[test]
+    fn apply_move_clamped_at_timeline_start_with_no_prev() {
+        // First on its track (5..7) with a next at 10: interval
+        // [0, 8], so a negative target lands exactly on 0.
+        let mut clips = vec![clip_on(0, 5.0, 2.0), clip_on(0, 10.0, 2.0)];
+        assert!(apply_move_clamped(&mut clips, 0, -3.0));
+        assert_eq!(clips[0].start_sec, 0.0);
+        approx(clips[0].duration_sec, 2.0);
+        approx(clips[1].start_sec, 10.0);
+    }
+
+    // --- T880: group move -----------------------------------------------------
+
+    fn grouped_on(
+        track: usize,
+        start_sec: f32,
+        duration_sec: f32,
+        group_id: &str,
+    ) -> TimelineClip {
+        clip_on(track, start_sec, duration_sec).with_group_id(group_id)
+    }
+
+    #[test]
+    fn move_group_by_shifts_whole_group_rigidly_across_tracks() {
+        // Linked A/V-style group "av-1" spans tracks 0 and 1
+        // (starts 2, 2, 6); "other" and an ungrouped clip sit among
+        // them and must not move.
+        let mut clips = vec![
+            grouped_on(0, 2.0, 2.0, "av-1"),
+            grouped_on(1, 2.0, 2.0, "av-1"),
+            grouped_on(0, 6.0, 1.0, "av-1"),
+            grouped_on(1, 20.0, 3.0, "other"),
+            clip_on(0, 9.0, 1.0),
+        ];
+        let other = clips[3].clone();
+        let ungrouped = clips[4].clone();
+        assert_eq!(move_group_by(&mut clips, "av-1", 1.5), 3);
+        approx(clips[0].start_sec, 3.5);
+        approx(clips[1].start_sec, 3.5);
+        approx(clips[2].start_sec, 7.5);
+        // Relative offsets/gaps and durations preserved (rigid).
+        approx(clips[2].start_sec - clips[0].start_sec, 4.0);
+        approx(clips[0].duration_sec, 2.0);
+        approx(clips[2].duration_sec, 1.0);
+        assert_eq!(clips[3], other);
+        assert_eq!(clips[4], ungrouped);
+    }
+
+    #[test]
+    fn move_group_by_clamps_once_by_min_start_and_preserves_gaps() {
+        // Partial clamp: members at 1 and 4, delta -5. The applied
+        // delta clamps once by the minimum start (1) to -1, landing
+        // at 0 and 3. Per-clip clamping (nudge_clip per member)
+        // would land both at 0, distorting the 3s gap to 0.
+        let mut clips = vec![
+            grouped_on(0, 1.0, 2.0, "g"),
+            grouped_on(1, 4.0, 2.0, "g"),
+        ];
+        assert_eq!(move_group_by(&mut clips, "g", -5.0), 2);
+        approx(clips[0].start_sec, 0.0);
+        approx(clips[1].start_sec, 3.0);
+        approx(clips[1].start_sec - clips[0].start_sec, 3.0);
+
+        // Distortion case at the timeline start: earliest member
+        // already at 0, delta -2. Rigid semantics apply max(-2,
+        // -0) = 0 to the whole group, so both members stay at 0
+        // and 5 (gap preserved) instead of per-clip clamping
+        // moving only the second to 3 (gap 5 -> 3). The returned
+        // count is still the group size (applied-to count, as
+        // documented), even though nothing was rewritten.
+        let mut clips = vec![
+            grouped_on(0, 0.0, 2.0, "g"),
+            grouped_on(1, 5.0, 2.0, "g"),
+        ];
+        let before = clips.clone();
+        assert_eq!(move_group_by(&mut clips, "g", -2.0), 2);
+        assert_eq!(clips, before);
+
+        // Landing exactly on zero is not clamped away.
+        let mut clips = vec![
+            grouped_on(0, 2.0, 2.0, "g"),
+            grouped_on(1, 5.0, 2.0, "g"),
+        ];
+        assert_eq!(move_group_by(&mut clips, "g", -2.0), 2);
+        approx(clips[0].start_sec, 0.0);
+        approx(clips[1].start_sec, 3.0);
+    }
+
+    #[test]
+    fn move_group_by_leaves_other_groups_and_unknown_group_untouched() {
+        let mut clips = vec![
+            grouped_on(0, 2.0, 2.0, "av-1"),
+            grouped_on(0, 2.0, 2.0, "other"),
+            grouped_on(1, 4.0, 2.0, "other"),
+            clip_on(1, 2.0, 2.0),
+        ];
+        let before = clips.clone();
+        // Unknown group: nothing addressed, nothing changes.
+        assert_eq!(move_group_by(&mut clips, "nope", 3.0), 0);
+        assert_eq!(clips, before);
+
+        assert_eq!(move_group_by(&mut clips, "av-1", 3.0), 1);
+        approx(clips[0].start_sec, 5.0);
+        // The other group and the ungrouped clip are verbatim.
+        assert_eq!(clips[1], before[1]);
+        assert_eq!(clips[2], before[2]);
+        assert_eq!(clips[3], before[3]);
+
+        // Moving the other group leaves the first group put.
+        let av = clips[0].clone();
+        assert_eq!(move_group_by(&mut clips, "other", -1.0), 2);
+        approx(clips[1].start_sec, 1.0);
+        approx(clips[2].start_sec, 3.0);
+        assert_eq!(clips[0], av);
+        assert_eq!(clips[3], before[3]);
+    }
+
+    #[test]
+    fn move_group_by_empty_group_id_is_zero_no_op() {
+        // An empty argument never addresses a group: not the
+        // "av-1" clip, and not the clip whose empty id was set by
+        // direct assignment (`Some("")` is ungrouped, see
+        // `group_ids`).
+        let mut empty_id = clip_on(0, 3.0, 2.0);
+        empty_id.group_id = Some(String::new());
+        let mut clips = vec![
+            grouped_on(0, 1.0, 2.0, "av-1"),
+            empty_id,
+            clip_on(0, 5.0, 2.0),
+        ];
+        let before = clips.clone();
+        assert_eq!(move_group_by(&mut clips, "", 10.0), 0);
+        assert_eq!(move_group_by(&mut clips, "", -10.0), 0);
+        assert_eq!(clips, before);
+    }
+
+    #[test]
+    fn move_group_by_non_finite_zero_delta_and_sanitizing() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut clips = vec![
+                grouped_on(0, 2.0, 2.0, "g"),
+                grouped_on(1, 5.0, 2.0, "g"),
+            ];
+            let before = clips.clone();
+            assert_eq!(move_group_by(&mut clips, "g", bad), 0, "delta {bad}");
+            assert_eq!(clips, before, "delta {bad}");
+        }
+
+        // Zero delta: applied-to count is the group size, and the
+        // move is verbatim (like nudge_clip's true no-op).
+        let mut clips = vec![
+            grouped_on(0, 2.0, 2.0, "g"),
+            grouped_on(1, 5.0, 2.0, "g"),
+        ];
+        let before = clips.clone();
+        assert_eq!(move_group_by(&mut clips, "g", 0.0), 2);
+        assert_eq!(clips, before);
+
+        // Sanitizing, as in nudge_clip: a stored NaN start counts
+        // as 0.0 for the minimum and the move. Delta +2 rewrites
+        // it to 2.0 and shifts the partner to 7.0.
+        let mut clips = vec![
+            grouped_on(0, 2.0, 2.0, "g"),
+            grouped_on(1, 5.0, 2.0, "g"),
+        ];
+        clips[0].start_sec = f32::NAN;
+        assert_eq!(move_group_by(&mut clips, "g", 2.0), 2);
+        approx(clips[0].start_sec, 2.0);
+        approx(clips[1].start_sec, 7.0);
+
+        // A NaN member is the sanitized minimum (0.0), so a
+        // leftward delta clamps the applied delta to 0.0: count is
+        // the group size and nothing is rewritten (NaN verbatim).
+        let mut clips = vec![
+            grouped_on(0, 2.0, 2.0, "g"),
+            grouped_on(1, 5.0, 2.0, "g"),
+        ];
+        clips[0].start_sec = f32::NAN;
+        assert_eq!(move_group_by(&mut clips, "g", -1.0), 2);
+        assert!(clips[0].start_sec.is_nan());
+        approx(clips[1].start_sec, 5.0);
+    }
+
+    #[test]
+    fn group_ids_sorted_unique_non_empty() {
+        let mut empty_id = clip_on(1, 8.0, 1.0);
+        empty_id.group_id = Some(String::new());
+        let clips = vec![
+            grouped_on(0, 0.0, 1.0, "b-2"),
+            grouped_on(1, 0.0, 1.0, "a-1"),
+            grouped_on(0, 2.0, 1.0, "b-2"),
+            clip_on(0, 3.0, 1.0),
+            empty_id,
+            grouped_on(1, 4.0, 1.0, "c-3"), // singleton id still listed
+            grouped_on(0, 5.0, 1.0, "a-1"),
+        ];
+        let before = clips.clone();
+        assert_eq!(group_ids(&clips), vec!["a-1", "b-2", "c-3"]);
+        // Pure: reading the ids changes nothing.
+        assert_eq!(clips, before);
+
+        let empty: Vec<TimelineClip> = Vec::new();
+        assert_eq!(group_ids(&empty), Vec::<String>::new());
+        let mut ungrouped = vec![clip_on(0, 0.0, 1.0)];
+        ungrouped[0].group_id = Some(String::new());
+        assert_eq!(group_ids(&ungrouped), Vec::<String>::new());
+        assert_eq!(group_ids(&[clip_on(0, 0.0, 1.0)]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn move_selected_group_moves_whole_group_of_selected() {
+        let mut clips = vec![
+            grouped_on(0, 2.0, 2.0, "av-1"),
+            grouped_on(1, 3.0, 2.0, "other"),
+            grouped_on(1, 6.0, 2.0, "av-1"),
+            clip_on(1, 6.0, 2.0),
+        ];
+        let other = clips[1].clone();
+        let ungrouped = clips[3].clone();
+        // Selecting the second member moves the whole group.
+        assert_eq!(move_selected_group(&mut clips, Some(2), -1.0), 2);
+        approx(clips[0].start_sec, 1.0);
+        approx(clips[2].start_sec, 5.0);
+        assert_eq!(clips[1], other);
+        assert_eq!(clips[3], ungrouped);
+
+        // No selection, stale selection, non-finite delta: 0, untouched.
+        let before = clips.clone();
+        assert_eq!(move_selected_group(&mut clips, None, 1.0), 0);
+        assert_eq!(move_selected_group(&mut clips, Some(99), 1.0), 0);
+        assert_eq!(move_selected_group(&mut clips, Some(usize::MAX), 1.0), 0);
+        assert_eq!(move_selected_group(&mut clips, Some(0), f32::NAN), 0);
+        assert_eq!(move_selected_group(&mut clips, Some(0), f32::INFINITY), 0);
+        assert_eq!(clips, before);
+    }
+
+    #[test]
+    fn move_selected_group_ungrouped_moves_single_only() {
+        let mut empty_first = clip_on(0, 9.0, 2.0);
+        empty_first.group_id = Some(String::new());
+        let mut empty_second = clip_on(0, 12.0, 2.0);
+        empty_second.group_id = Some(String::new());
+        let mut clips = vec![
+            grouped_on(0, 2.0, 2.0, "av-1"),
+            clip_on(0, 3.0, 2.0), // ungrouped (None)
+            clip_on(1, 7.0, 2.0), // ungrouped (None): never links
+            empty_first,          // ungrouped (Some(""))
+            empty_second,         // ungrouped (Some("")): never links
+        ];
+        let grouped = clips[0].clone();
+        let other_ungrouped = clips[2].clone();
+        let empty_second_before = clips[4].clone();
+
+        // Ungrouped selected clip moves single: count 1, only it moves.
+        assert_eq!(move_selected_group(&mut clips, Some(1), 1.5), 1);
+        approx(clips[1].start_sec, 4.5);
+        assert_eq!(clips[0], grouped);
+        assert_eq!(clips[2], other_ungrouped);
+
+        // A `Some("")` selected clip is likewise ungrouped: it
+        // moves single and does not drag the other `Some("")` clip.
+        assert_eq!(move_selected_group(&mut clips, Some(3), 1.0), 1);
+        approx(clips[3].start_sec, 10.0);
+        assert_eq!(clips[4], empty_second_before);
+
+        // Single-clip path inherits nudge_clip's counting: clamped
+        // at 0 still counts 1 while staying at 0.
+        let mut lone = vec![clip_on(0, 0.0, 2.0), clip_on(0, 5.0, 2.0)];
+        assert_eq!(move_selected_group(&mut lone, Some(0), -5.0), 1);
+        assert_eq!(lone[0].start_sec, 0.0);
+        approx(lone[1].start_sec, 5.0);
     }
 }

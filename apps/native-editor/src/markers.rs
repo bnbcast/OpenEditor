@@ -42,6 +42,15 @@
 //!
 //! Times are `f64` seconds throughout, matching `model::Marker` and
 //! `preview::TransportState`.
+//!
+//! JSON interchange ([`markers_to_json`] / [`markers_from_json`]): a
+//! pretty JSON array of `{time, label, color}` objects — the serde wire
+//! names of the three panel fields on `model::Marker` (`time`, not the
+//! view's `time_sec`). Import also accepts the wrapped
+//! `{"markers": [...]}` shape (`model::Timeline`'s `markers` field;
+//! `Clip`/`MediaItem` carry the same key). Only the three view fields
+//! cross this boundary: `id`/`duration`/`comment`/… are neither
+//! emitted nor read (as with the fresh-marker [`MarkerView::to_model`]).
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -77,6 +86,34 @@ fn sanitize_sec(sec: f64) -> f64 {
         sec
     } else {
         0.0
+    }
+}
+
+/// Validated time for the sorted-list operations ([`add_marker`] /
+/// [`move_marker`] / [`markers_between`]): `Some` (normalized through
+/// [`sanitize_sec`], so `-0.0` becomes `0.0`) only when `sec` is finite
+/// and `>= 0.0`; non-finite or negative input is rejected (`None`) rather
+/// than silently coerced to `0.0`.
+fn valid_time_sec(sec: f64) -> Option<f64> {
+    if sec.is_finite() && sec >= 0.0 {
+        Some(sanitize_sec(sec))
+    } else {
+        None
+    }
+}
+
+/// Sanitize a marker color: a valid `#rrggbb` / `rrggbb` hex value
+/// (validated by [`crate::collab::color32_from_hex`], surrounding
+/// whitespace tolerated) is normalized to lowercase `#rrggbb`; anything
+/// else (short/long forms, non-hex text, empty) falls back to
+/// [`DEFAULT_MARKER_COLOR`].
+fn sanitize_marker_color(color: &str) -> String {
+    let trimmed = color.trim();
+    if crate::collab::color32_from_hex(trimmed).is_some() {
+        let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+        format!("#{}", hex.to_ascii_lowercase())
+    } else {
+        DEFAULT_MARKER_COLOR.to_string()
     }
 }
 
@@ -228,6 +265,168 @@ pub fn views_from_model(markers: &[model::Marker]) -> Vec<MarkerView> {
 }
 
 // ---------------------------------------------------------------------------
+// JSON interchange: {time, label, color} objects
+// ---------------------------------------------------------------------------
+
+/// Wire shape of one marker for [`markers_to_json`]: field names/declaration
+/// order mirror `model::Marker`'s serde names for the three panel fields
+/// (`time`/`label`/`color` — `model::Marker` is
+/// `#[serde(rename_all = "camelCase")]`, which leaves these single-word
+/// names unchanged), *not* [`MarkerView`]'s `time_sec`.
+#[derive(Serialize)]
+struct MarkerJsonEntry<'a> {
+    time: f64,
+    label: &'a str,
+    color: &'a str,
+}
+
+/// Serialize `markers` as a pretty JSON array of
+/// `{time, label, color}` objects — the wire names of `model::Marker`'s
+/// panel fields (see `MarkerJsonEntry`), in slice order (no sorting;
+/// call [`sort_markers`] first if a sorted export is wanted).
+///
+/// Fields are emitted as stored: no trimming/sanitizing happens on
+/// export, so [`markers_from_json`] of the result yields the sanitized
+/// form of `markers` (see its docs) — exactly `markers` itself when
+/// every entry is already sanitized (finite `>= 0.0` time, trimmed
+/// non-blank label, lowercase `#rrggbb` color). A non-finite `time_sec`
+/// serializes as JSON `null` (serde_json cannot represent it) and is
+/// therefore dropped on import. Only the three view fields cross this
+/// boundary; `id`/`duration`/`comment`/… of a model marker are not
+/// emitted (cf. the lossy fresh-marker [`MarkerView::to_model`]).
+/// Infallible: serialization of strings/floats cannot fail here; an
+/// (unreachable) error falls back to `"[]"`.
+pub fn markers_to_json(markers: &[MarkerView]) -> String {
+    let entries: Vec<MarkerJsonEntry<'_>> = markers
+        .iter()
+        .map(|marker| MarkerJsonEntry {
+            time: marker.time_sec,
+            label: &marker.label,
+            color: &marker.color,
+        })
+        .collect();
+    serde_json::to_string_pretty(&entries).unwrap_or_else(|_| "[]".to_string())
+}
+
+/// Parse markers from JSON (see [`markers_to_json`] for the wire shape),
+/// sanitizing each entry; equivalent to
+/// [`markers_from_json_with_report`] with the skipped count discarded.
+///
+/// Accepted top-level shapes:
+///
+/// - a bare array: `[{"time": 1.5, "label": "Intro", "color": "#ef4444"}]`
+/// - the wrapped object `{"markers": [...]}` — the shape of
+///   `model::Timeline.markers` (likewise `Clip.markers` /
+///   `MediaItem.markers` in the model). Sibling keys beside `markers`
+///   are ignored.
+///
+/// `Err` is returned *only* for malformed JSON or a top level that is
+/// neither of the shapes above (including a `markers` value that is
+/// present but not an array); individually invalid entries inside an
+/// array are skipped, not errors (see [`markers_from_json_with_report`]
+/// for the per-entry rules). Input order is preserved (no sorting).
+pub fn markers_from_json(json: &str) -> Result<Vec<MarkerView>, String> {
+    Ok(markers_from_json_with_report(json)?.0)
+}
+
+/// Like [`markers_from_json`], but also returns the number of skipped
+/// entries: `Ok((markers, skipped))`.
+///
+/// Per-entry sanitization (input order preserved, never sorted):
+///
+/// - the entry must be a JSON object, otherwise it is skipped;
+/// - `time` (the model wire name; `time_sec` is *not* recognized) must
+///   be a JSON number passing `valid_time_sec` — finite and
+///   `>= 0.0`, normalized so `-0.0` becomes `0.0`; a missing,
+///   non-number, negative, or non-finite `time` skips the entry;
+/// - `label`: a missing/`null`/blank (empty or whitespace-only) string
+///   falls back to [`default_label_for_count`] of the number of markers
+///   accepted so far (mirroring [`add_marker`]); a present string is
+///   trimmed; a non-string, non-`null` label skips the entry;
+/// - `color`: sanitized by `sanitize_marker_color` — a valid
+///   `#rrggbb`/`rrggbb` string is normalized to lowercase `#rrggbb`,
+///   anything else (including a missing/`null` color) falls back to
+///   [`DEFAULT_MARKER_COLOR`] rather than skipping; a non-string,
+///   non-`null` color skips the entry.
+///
+/// Any other keys (e.g. a full model marker's `id`, `duration`,
+/// `comment`, `kind`, `author`, `status`, `replies`, `createdAt`, or
+/// unknown future keys) are ignored, so model-marker objects can be
+/// fed in directly and only the three panel fields are extracted.
+pub fn markers_from_json_with_report(
+    json: &str,
+) -> Result<(Vec<MarkerView>, usize), String> {
+    let value: serde_json::Value =
+        serde_json::from_str(json).map_err(|err| format!("invalid markers JSON: {err}"))?;
+    let array = match &value {
+        serde_json::Value::Array(array) => array,
+        serde_json::Value::Object(object) => match object.get("markers") {
+            Some(serde_json::Value::Array(array)) => array,
+            Some(_) => {
+                return Err(
+                    "invalid markers JSON: \"markers\" value is not an array".to_string(),
+                );
+            }
+            None => {
+                return Err(
+                    "invalid markers JSON: expected an array or an object with a \"markers\" array"
+                        .to_string(),
+                );
+            }
+        },
+        _ => {
+            return Err(
+                "invalid markers JSON: expected an array or an object with a \"markers\" array"
+                    .to_string(),
+            );
+        }
+    };
+    let mut markers: Vec<MarkerView> = Vec::new();
+    let mut skipped: usize = 0;
+    for entry in array {
+        match marker_view_from_json_value(entry, markers.len()) {
+            Some(marker) => markers.push(marker),
+            None => skipped += 1,
+        }
+    }
+    Ok((markers, skipped))
+}
+
+/// One JSON entry → sanitized [`MarkerView`], or `None` when the entry
+/// must be skipped (see [`markers_from_json_with_report`]).
+/// `accepted_count` is the number of markers accepted so far, used for
+/// the default label of a blank/missing label.
+fn marker_view_from_json_value(
+    entry: &serde_json::Value,
+    accepted_count: usize,
+) -> Option<MarkerView> {
+    let object = entry.as_object()?;
+    let time_sec = valid_time_sec(object.get("time")?.as_f64()?)?;
+    let label = match object.get("label") {
+        None | Some(serde_json::Value::Null) => default_label_for_count(accepted_count),
+        Some(serde_json::Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                default_label_for_count(accepted_count)
+            } else {
+                trimmed.to_string()
+            }
+        }
+        Some(_) => return None,
+    };
+    let color = match object.get("color") {
+        None | Some(serde_json::Value::Null) => sanitize_marker_color(""),
+        Some(serde_json::Value::String(raw)) => sanitize_marker_color(raw),
+        Some(_) => return None,
+    };
+    Some(MarkerView {
+        time_sec,
+        label,
+        color,
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Pure helpers: seek, sort, add-at-playhead clamping, delete
 // ---------------------------------------------------------------------------
 
@@ -330,6 +529,131 @@ pub fn delete_marker(markers: &mut Vec<MarkerView>, index: usize) -> Option<Mark
     } else {
         None
     }
+}
+
+// ---------------------------------------------------------------------------
+// Sorted list operations: add / remove / move / rename / range query
+// ---------------------------------------------------------------------------
+
+/// Add a marker to `markers`, keeping the list sorted by `time_sec`, and
+/// return the new marker's index.
+///
+/// Validation/normalization:
+/// - `time_sec` must be finite and `>= 0.0` (see `valid_time_sec`);
+///   otherwise `None` is returned and `markers` is left unchanged.
+/// - `label` is trimmed; a blank label falls back to
+///   [`default_label_for_count`] of the current count (e.g. `"Marker 1"`),
+///   matching [`add_marker_at_playhead_with_label`].
+/// - `color` is sanitized to lowercase `#rrggbb` (bare `rrggbb` accepted);
+///   invalid values fall back to [`DEFAULT_MARKER_COLOR`]
+///   (`sanitize_marker_color`).
+///
+/// Insertion is stable for equal times: the new marker lands *after* any
+/// existing markers at the same time. The list is sorted first
+/// ([`sort_markers`]), so the result is sorted even if the input was not.
+pub fn add_marker(
+    markers: &mut Vec<MarkerView>,
+    time_sec: f64,
+    label: &str,
+    color: &str,
+) -> Option<usize> {
+    let time_sec = valid_time_sec(time_sec)?;
+    let trimmed = label.trim();
+    let label = if trimmed.is_empty() {
+        default_label_for_count(markers.len())
+    } else {
+        trimmed.to_string()
+    };
+    let marker = MarkerView {
+        time_sec,
+        label,
+        color: sanitize_marker_color(color),
+    };
+    sort_markers(markers);
+    let index = markers
+        .iter()
+        .position(|existing| existing.time_sec > time_sec)
+        .unwrap_or(markers.len());
+    markers.insert(index, marker);
+    Some(index)
+}
+
+/// Remove the marker at `index`, returning it; `None` (list unchanged) when
+/// `index` is out of bounds. The [`MarkersPanelState`] wrapper
+/// ([`MarkersPanelState::remove_marker_at`]) additionally adjusts the
+/// selection; this free operation is the pure list operation (the same
+/// removal as [`delete_marker`]).
+pub fn remove_marker_at(markers: &mut Vec<MarkerView>, index: usize) -> Option<MarkerView> {
+    delete_marker(markers, index)
+}
+
+/// Move the marker at `index` to `new_time_sec`, re-sorting the list, and
+/// return the marker's new index. Placement at the new time is stable for
+/// equals: the moved marker lands *after* any other markers already at
+/// `new_time_sec` (as in [`add_marker`]).
+///
+/// Returns `None` (list unchanged) when `index` is out of bounds or
+/// `new_time_sec` is not finite/`>= 0.0` (see `valid_time_sec`).
+pub fn move_marker(
+    markers: &mut Vec<MarkerView>,
+    index: usize,
+    new_time_sec: f64,
+) -> Option<usize> {
+    let new_time_sec = valid_time_sec(new_time_sec)?;
+    if index >= markers.len() {
+        return None;
+    }
+    let mut marker = markers.remove(index);
+    marker.time_sec = new_time_sec;
+    sort_markers(markers);
+    let new_index = markers
+        .iter()
+        .position(|existing| existing.time_sec > new_time_sec)
+        .unwrap_or(markers.len());
+    markers.insert(new_index, marker);
+    Some(new_index)
+}
+
+/// Rename the marker at `index` to `label` (stored trimmed) and return
+/// `true`. A blank (empty/whitespace-only) label is rejected and an
+/// out-of-bounds `index` fails: both return `false` with the list
+/// unchanged. (Unlike [`add_marker`], a blank rename never falls back to
+/// a default label.)
+pub fn rename_marker(markers: &mut Vec<MarkerView>, index: usize, label: &str) -> bool {
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    match markers.get_mut(index) {
+        Some(marker) => {
+            marker.label = trimmed.to_string();
+            true
+        }
+        None => false,
+    }
+}
+
+/// Cloned markers whose time falls in the half-open range
+/// `[start_sec, end_sec)` — a marker exactly at `start_sec` is included,
+/// a marker exactly at `end_sec` is excluded — sorted ascending by time
+/// (stable for equal times, see [`sort_markers`]); the input slice is not
+/// modified. An invalid bound (non-finite or negative), an empty range
+/// (`end_sec <= start_sec`), or a reversed range yields an empty vec.
+pub fn markers_between(markers: &[MarkerView], start_sec: f64, end_sec: f64) -> Vec<MarkerView> {
+    let (Some(start_sec), Some(end_sec)) = (valid_time_sec(start_sec), valid_time_sec(end_sec))
+    else {
+        return Vec::new();
+    };
+    if end_sec <= start_sec {
+        return Vec::new();
+    }
+    let mut result: Vec<MarkerView> = markers
+        .iter()
+        .filter(|marker| marker.time_sec >= start_sec && marker.time_sec < end_sec)
+        .cloned()
+        .collect();
+    sort_markers(&mut result);
+    result
 }
 
 // ---------------------------------------------------------------------------
@@ -437,12 +761,108 @@ impl MarkersPanelState {
         marker
     }
 
+    /// Add a marker at `time_sec` (see [`add_marker`] for
+    /// validation/normalization) and select it, returning its index. On
+    /// rejection (`None`, unchanged) any stale out-of-bounds selection is
+    /// cleared and a valid selection is preserved.
+    pub fn add_marker(&mut self, time_sec: f64, label: &str, color: &str) -> Option<usize> {
+        let valid_selected = self.selected.filter(|idx| *idx < self.markers.len());
+        match add_marker(&mut self.markers, time_sec, label, color) {
+            Some(index) => {
+                self.selected = Some(index);
+                Some(index)
+            }
+            None => {
+                self.selected = valid_selected;
+                None
+            }
+        }
+    }
+
+    /// Remove the marker at `index` (see [`remove_marker_at`]) and adjust
+    /// the selection: a selection after `index` shifts down by one (same
+    /// marker), a selection on the removed marker moves to the marker
+    /// that took its index or to the new last marker, or `None` when the
+    /// list is empty. An out-of-bounds `index` returns `None`, preserving
+    /// a valid selection and clearing a stale one.
+    pub fn remove_marker_at(&mut self, index: usize) -> Option<MarkerView> {
+        let valid_selected = self.selected.filter(|idx| *idx < self.markers.len());
+        let removed = remove_marker_at(&mut self.markers, index);
+        let Some(removed) = removed else {
+            self.selected = valid_selected;
+            return None;
+        };
+        self.selected = match valid_selected {
+            Some(selected) if index < selected => Some(selected - 1),
+            Some(selected) if index == selected => {
+                if self.markers.is_empty() {
+                    None
+                } else {
+                    Some(selected.min(self.markers.len() - 1))
+                }
+            }
+            other => other,
+        };
+        Some(removed)
+    }
+
+    /// Move the marker at `index` to `new_time_sec` (see [`move_marker`])
+    /// and return its new index. The selection follows its marker: a
+    /// moved selected marker is reselected at its new index, another
+    /// selected marker is tracked by value across the re-sort (as in
+    /// [`Self::sort_markers`]). On rejection (`None`, unchanged) a valid
+    /// selection is preserved and a stale one cleared.
+    pub fn move_marker(&mut self, index: usize, new_time_sec: f64) -> Option<usize> {
+        let valid_selected = self.selected.filter(|idx| *idx < self.markers.len());
+        let selected_view = valid_selected
+            .and_then(|idx| self.markers.get(idx))
+            .cloned();
+        let moved_was_selected = valid_selected == Some(index);
+        match move_marker(&mut self.markers, index, new_time_sec) {
+            Some(new_index) => {
+                self.selected = if moved_was_selected {
+                    Some(new_index)
+                } else {
+                    selected_view
+                        .and_then(|view| self.markers.iter().position(|m| *m == view))
+                };
+                Some(new_index)
+            }
+            None => {
+                self.selected = valid_selected;
+                None
+            }
+        }
+    }
+
+    /// Rename the marker at `index` (see [`rename_marker`]); the index
+    /// (and thus a valid selection in bounds) is unchanged, while a stale
+    /// selection is cleared even when the rename is rejected.
+    pub fn rename_marker(&mut self, index: usize, label: &str) -> bool {
+        let valid_selected = self.selected.filter(|idx| *idx < self.markers.len());
+        let renamed = rename_marker(&mut self.markers, index, label);
+        self.selected = valid_selected;
+        renamed
+    }
+
+    /// Markers in `[start_sec, end_sec)`; see [`markers_between`].
+    pub fn markers_between(&self, start_sec: f64, end_sec: f64) -> Vec<MarkerView> {
+        markers_between(&self.markers, start_sec, end_sec)
+    }
+
     /// Delete the selected marker and return it (`None` when nothing valid
-    /// is selected). Selection moves to the marker that took the deleted
+    /// is selected; a stale out-of-bounds selection is cleared in that
+    /// case). Selection moves to the marker that took the deleted
     /// marker's index, or to the new last marker, or `None` when the list
     /// is empty.
     pub fn delete_selected(&mut self) -> Option<MarkerView> {
-        let idx = self.selected.filter(|idx| *idx < self.markers.len())?;
+        let idx = match self.selected.filter(|idx| *idx < self.markers.len()) {
+            Some(idx) => idx,
+            None => {
+                self.selected = None;
+                return None;
+            }
+        };
         let removed = delete_marker(&mut self.markers, idx)?;
         self.selected = if self.markers.is_empty() {
             None
@@ -478,7 +898,8 @@ impl MarkersPanelState {
 
 /// Render the markers panel: draft + "Add marker at playhead" row, the
 /// sorted marker list (timecode + label + color; clicking a row selects
-/// it), and — for the selected marker — a label edit field plus
+/// it and seeks, each row also has a "Delete" button removing that
+/// marker), and — for the selected marker — a label edit field plus
 /// "Delete marker".
 ///
 /// `playhead_sec`/`duration_sec` are the current transport playhead and
@@ -534,8 +955,22 @@ pub fn render_markers_panel(
                         state.selected == Some(idx),
                     )
                 };
-                if ui.selectable_label(is_selected, label).clicked() {
+                let mut row_clicked = false;
+                let mut row_delete = false;
+                ui.horizontal(|ui| {
+                    row_clicked = ui.selectable_label(is_selected, label).clicked();
+                    row_delete = ui
+                        .small_button("Delete")
+                        .on_hover_text("Delete this marker")
+                        .clicked();
+                });
+                if row_clicked {
                     seek_target = state.click_marker_clamped(idx, duration_sec);
+                }
+                if row_delete {
+                    // Indices after this row shift; stop iterating this frame.
+                    state.remove_marker_at(idx);
+                    break;
                 }
             }
         });
@@ -748,6 +1183,168 @@ mod tests {
         assert_eq!(named.color, DEFAULT_MARKER_COLOR);
     }
 
+    // -- sorted list ops: add / remove / move / rename / between -----------
+
+    #[test]
+    fn add_marker_inserts_sorted_before_between_after_and_after_equals() {
+        // Before everything.
+        let mut markers = vec![view(5.0, "b", "#111111"), view(10.0, "c", "#222222")];
+        assert_eq!(add_marker(&mut markers, 1.0, "a", "#000000"), Some(0));
+        assert_eq!(markers[0].label, "a");
+
+        // Between existing markers.
+        let mut markers = vec![view(1.0, "a", "#111111"), view(10.0, "c", "#222222")];
+        assert_eq!(add_marker(&mut markers, 5.0, "b", "#000000"), Some(1));
+        assert_eq!(markers[1].label, "b");
+
+        // After everything.
+        let mut markers = vec![view(1.0, "a", "#111111"), view(5.0, "b", "#222222")];
+        assert_eq!(add_marker(&mut markers, 9.0, "c", "#000000"), Some(2));
+        assert_eq!(markers[2].label, "c");
+
+        // Equal time: inserted after the existing marker at that time.
+        let mut markers = vec![
+            view(1.0, "a", "#111111"),
+            view(5.0, "orig-at-5", "#222222"),
+            view(9.0, "c", "#333333"),
+        ];
+        assert_eq!(add_marker(&mut markers, 5.0, "new-at-5", "#000000"), Some(2));
+        let labels: Vec<&str> = markers.iter().map(|m| m.label.as_str()).collect();
+        assert_eq!(labels, ["a", "orig-at-5", "new-at-5", "c"]);
+    }
+
+    #[test]
+    fn add_marker_rejects_bad_times_and_normalizes_label_and_color() {
+        let mut markers = vec![view(1.0, "existing", "#111111")];
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+            assert_eq!(add_marker(&mut markers, bad, "x", "#000000"), None, "{bad}");
+            assert_eq!(markers.len(), 1, "rejected add leaves the list unchanged");
+        }
+        // Zero is a valid time and lands first.
+        assert_eq!(add_marker(&mut markers, 0.0, "zero", "#000000"), Some(0));
+        assert_eq!(markers[0].time_sec, 0.0);
+
+        // Label is trimmed; a valid color is normalized to lowercase #rrggbb.
+        let idx = add_marker(&mut markers, 4.0, "  Chapter 1  ", "#ABCDEF").expect("added");
+        assert_eq!(markers[idx].label, "Chapter 1");
+        assert_eq!(markers[idx].color, "#abcdef");
+        // Bare rrggbb (no '#') is accepted and gains the prefix.
+        let idx = add_marker(&mut markers, 6.0, "bare", "00FF00").expect("added");
+        assert_eq!(markers[idx].color, "#00ff00");
+
+        // Blank label falls back to the default for the current count;
+        // an invalid color falls back to DEFAULT_MARKER_COLOR.
+        let expected_label = default_label_for_count(markers.len());
+        let idx = add_marker(&mut markers, 8.0, "   ", "not-a-color").expect("added");
+        assert_eq!(markers[idx].label, expected_label);
+        assert_eq!(markers[idx].color, DEFAULT_MARKER_COLOR);
+        let idx = add_marker(&mut markers, 9.0, "short", "#abc").expect("added");
+        assert_eq!(markers[idx].color, DEFAULT_MARKER_COLOR);
+    }
+
+    #[test]
+    fn remove_marker_at_removes_in_bounds_and_rejects_out_of_bounds() {
+        let mut markers = vec![
+            view(0.0, "a", "#111111"),
+            view(5.0, "b", "#222222"),
+            view(10.0, "c", "#333333"),
+        ];
+        assert_eq!(remove_marker_at(&mut markers, 3), None, "index == len is out of bounds");
+        assert_eq!(remove_marker_at(&mut markers, 99), None);
+        assert_eq!(markers.len(), 3, "failed removal leaves the list unchanged");
+
+        assert_eq!(
+            remove_marker_at(&mut markers, 1),
+            Some(view(5.0, "b", "#222222"))
+        );
+        let labels: Vec<&str> = markers.iter().map(|m| m.label.as_str()).collect();
+        assert_eq!(labels, ["a", "c"]);
+
+        let mut empty: Vec<MarkerView> = Vec::new();
+        assert_eq!(remove_marker_at(&mut empty, 0), None);
+        // The pre-existing delete_marker alias keeps working identically.
+        assert_eq!(delete_marker(&mut markers, 0), Some(view(0.0, "a", "#111111")));
+    }
+
+    #[test]
+    fn move_marker_reindexes_resorts_after_equals_and_rejects_bad_input() {
+        let mut markers = vec![
+            view(0.0, "a", "#111111"),
+            view(5.0, "b", "#222222"),
+            view(10.0, "c", "#333333"),
+            view(15.0, "d", "#444444"),
+        ];
+        // a: 0 -> 12 lands between c (10) and d (15).
+        assert_eq!(move_marker(&mut markers, 0, 12.0), Some(2));
+        let labels: Vec<&str> = markers.iter().map(|m| m.label.as_str()).collect();
+        assert_eq!(labels, ["b", "c", "a", "d"]);
+        assert_eq!(markers[2].time_sec, 12.0);
+
+        // d: 15 -> 5 lands after the existing marker at 5 (stable for equals).
+        assert_eq!(move_marker(&mut markers, 3, 5.0), Some(1));
+        let labels: Vec<&str> = markers.iter().map(|m| m.label.as_str()).collect();
+        assert_eq!(labels, ["b", "d", "c", "a"]);
+
+        // Bad times and out-of-bounds indices are rejected, list unchanged.
+        let snapshot = markers.clone();
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -2.0] {
+            assert_eq!(move_marker(&mut markers, 0, bad), None, "{bad}");
+        }
+        assert_eq!(move_marker(&mut markers, 99, 1.0), None);
+        assert_eq!(move_marker(&mut markers, 4, 1.0), None, "index == len");
+        assert_eq!(markers, snapshot);
+    }
+
+    #[test]
+    fn rename_marker_trims_and_rejects_blank_and_out_of_bounds() {
+        let mut markers = vec![view(0.0, "a", "#111111"), view(5.0, "b", "#222222")];
+        assert!(rename_marker(&mut markers, 1, "  New name  "));
+        assert_eq!(markers[1].label, "New name");
+
+        assert!(!rename_marker(&mut markers, 1, "   "), "blank rejected");
+        assert!(!rename_marker(&mut markers, 1, ""), "empty rejected");
+        assert_eq!(markers[1].label, "New name", "rejected rename unchanged");
+        assert!(!rename_marker(&mut markers, 99, "x"), "out of bounds");
+        assert!(!rename_marker(&mut markers, 2, "x"), "index == len");
+    }
+
+    #[test]
+    fn markers_between_is_start_inclusive_end_exclusive_and_sorted() {
+        // Deliberately unsorted input: the result is sorted by time, stable
+        // for the two markers at 5.0 (input order preserved).
+        let markers = vec![
+            view(9.0, "at-end", "#111111"),
+            view(2.0, "at-start", "#222222"),
+            view(5.0, "first-at-5", "#333333"),
+            view(0.0, "before", "#444444"),
+            view(5.0, "second-at-5", "#555555"),
+            view(12.0, "after", "#666666"),
+        ];
+        let between = markers_between(&markers, 2.0, 9.0);
+        let labels: Vec<&str> = between.iter().map(|m| m.label.as_str()).collect();
+        assert_eq!(labels, ["at-start", "first-at-5", "second-at-5"]);
+
+        // Results are clones: editing one does not touch the input.
+        let mut between = between;
+        between[0].label = "edited".to_string();
+        assert_eq!(
+            markers.iter().find(|m| m.time_sec == 2.0).map(|m| m.label.as_str()),
+            Some("at-start")
+        );
+
+        // Empty / reversed / invalid ranges yield nothing.
+        assert!(markers_between(&markers, 5.0, 5.0).is_empty(), "empty range");
+        assert!(markers_between(&markers, 9.0, 2.0).is_empty(), "reversed range");
+        assert!(markers_between(&markers, f64::NAN, 9.0).is_empty(), "NaN start");
+        assert!(markers_between(&markers, 0.0, f64::INFINITY).is_empty(), "infinite end");
+        assert!(markers_between(&markers, -1.0, 9.0).is_empty(), "negative start");
+        // A range covering everything returns every marker, sorted.
+        let all = markers_between(&markers, 0.0, 13.0);
+        assert_eq!(all.len(), markers.len());
+        assert_eq!(all[0].label, "before");
+        assert_eq!(all[all.len() - 1].label, "after");
+    }
+
     // -- seek on marker click ------------------------------------------------
 
     #[test]
@@ -864,11 +1461,312 @@ mod tests {
         assert_eq!(state.selected_marker().map(|m| m.label.as_str()), Some("later"));
     }
 
+    #[test]
+    fn state_add_marker_selects_new_marker_and_preserves_selection_on_reject() {
+        let mut state = MarkersPanelState {
+            markers: vec![view(5.0, "b", "#222222")],
+            selected: Some(0),
+            ..MarkersPanelState::default()
+        };
+        assert_eq!(state.add_marker(1.0, "a", "#111111"), Some(0));
+        assert_eq!(state.selected, Some(0));
+        assert_eq!(state.selected_marker().map(|m| m.label.as_str()), Some("a"));
+
+        assert_eq!(state.add_marker(f64::NAN, "bad", "#000000"), None);
+        assert_eq!(state.markers.len(), 2, "rejected add unchanged");
+        assert_eq!(state.selected, Some(0), "valid selection preserved");
+
+        assert_eq!(state.add_marker(9.0, "c", "#333333"), Some(2));
+        assert_eq!(state.selected, Some(2));
+    }
+
+    #[test]
+    fn state_remove_marker_at_shifts_clamps_and_clears_selection() {
+        let mut state = MarkersPanelState {
+            markers: vec![
+                view(0.0, "a", "#111111"),
+                view(5.0, "b", "#222222"),
+                view(10.0, "c", "#333333"),
+                view(15.0, "d", "#444444"),
+            ],
+            selected: Some(2), // c
+            ..MarkersPanelState::default()
+        };
+        // Removing before the selection shifts it down, same marker.
+        assert_eq!(state.remove_marker_at(0).map(|m| m.label), Some("a".to_string()));
+        assert_eq!(state.selected, Some(1));
+        assert_eq!(state.selected_marker().map(|m| m.label.as_str()), Some("c"));
+
+        // Removing the selected marker selects the one that takes its place.
+        assert_eq!(state.remove_marker_at(1).map(|m| m.label), Some("c".to_string()));
+        assert_eq!(state.selected, Some(1));
+        assert_eq!(state.selected_marker().map(|m| m.label.as_str()), Some("d"));
+
+        // Removing the selected last marker clamps to the new last marker.
+        assert_eq!(state.remove_marker_at(1).map(|m| m.label), Some("d".to_string()));
+        assert_eq!(state.selected, Some(0));
+        assert_eq!(state.selected_marker().map(|m| m.label.as_str()), Some("b"));
+
+        // Out-of-bounds removal: None, valid selection preserved...
+        assert_eq!(state.remove_marker_at(99), None);
+        assert_eq!(state.selected, Some(0));
+        // ...but a stale selection is cleared.
+        state.selected = Some(99);
+        assert_eq!(state.remove_marker_at(99), None);
+        assert_eq!(state.selected, None);
+
+        // Removing the only marker clears the selection entirely.
+        state.selected = Some(0);
+        assert!(state.remove_marker_at(0).is_some());
+        assert_eq!(state.selected, None);
+    }
+
+    #[test]
+    fn state_move_marker_selection_follows_its_marker() {
+        let mut state = MarkersPanelState {
+            markers: vec![
+                view(0.0, "a", "#111111"),
+                view(5.0, "b", "#222222"),
+                view(10.0, "c", "#333333"),
+            ],
+            selected: Some(0), // a
+            ..MarkersPanelState::default()
+        };
+        // Moving the selected marker reselects it at its new index.
+        assert_eq!(state.move_marker(0, 20.0), Some(2));
+        assert_eq!(state.selected, Some(2));
+        assert_eq!(state.selected_marker().map(|m| m.label.as_str()), Some("a"));
+
+        // Moving another marker keeps the selection on its (shifted) marker.
+        assert_eq!(state.move_marker(0, 25.0), Some(2)); // b to the end
+        assert_eq!(state.selected, Some(1));
+        assert_eq!(state.selected_marker().map(|m| m.label.as_str()), Some("a"));
+
+        // Rejected moves preserve the selection.
+        assert_eq!(state.move_marker(0, f64::NAN), None);
+        assert_eq!(state.move_marker(99, 1.0), None);
+        assert_eq!(state.selected, Some(1));
+    }
+
+    #[test]
+    fn state_rename_and_between_delegate_with_selection_safety() {
+        let mut state = MarkersPanelState {
+            markers: vec![view(0.0, "a", "#111111"), view(5.0, "b", "#222222")],
+            selected: Some(1),
+            ..MarkersPanelState::default()
+        };
+        assert!(state.rename_marker(0, "  a-renamed  "));
+        assert_eq!(state.markers[0].label, "a-renamed");
+        assert_eq!(state.selected, Some(1), "selection index unchanged");
+        assert!(!state.rename_marker(0, "   "), "blank rejected");
+        assert_eq!(state.markers[0].label, "a-renamed");
+        assert!(!state.rename_marker(99, "x"));
+
+        // A stale selection is cleared even by a rejected rename.
+        state.selected = Some(99);
+        assert!(!state.rename_marker(0, " "));
+        assert_eq!(state.selected, None);
+
+        let between = state.markers_between(0.0, 5.0);
+        assert_eq!(between.len(), 1, "start inclusive, end exclusive");
+        assert_eq!(between[0].label, "a-renamed");
+        assert_eq!(between, markers_between(&state.markers, 0.0, 5.0));
+    }
+
+    #[test]
+    fn state_delete_selected_clears_stale_selection() {
+        let mut state = MarkersPanelState {
+            markers: vec![view(0.0, "a", "#111111")],
+            selected: Some(99),
+            ..MarkersPanelState::default()
+        };
+        assert!(state.delete_selected().is_none());
+        assert_eq!(state.selected, None, "stale selection cleared, not left dangling");
+        assert_eq!(state.markers.len(), 1, "nothing removed");
+    }
+
     // -- timecode label -------------------------------------------------------
 
     #[test]
     fn timecode_formats_marker_time() {
         assert_eq!(view(65.5, "hi", "").timecode(), "01:05.5");
         assert_eq!(view(0.0, "hi", "").timecode(), "00:00.0");
+    }
+
+    // -- JSON interchange ------------------------------------------------------
+
+    #[test]
+    fn json_to_json_pretty_array_with_model_wire_names() {
+        // Field names mirror `model::Marker`'s serde names (`time`, not
+        // the view's `time_sec`); no `id`/model-only fields are emitted.
+        let json = markers_to_json(&[view(2.5, "Intro", "#ef4444")]);
+        assert_eq!(
+            json,
+            "[\n  {\n    \"time\": 2.5,\n    \"label\": \"Intro\",\n    \"color\": \"#ef4444\"\n  }\n]"
+        );
+        assert!(!json.contains("time_sec"), "{json}");
+        assert!(!json.contains("\"id\""), "{json}");
+        assert!(json.contains('\n'), "pretty-printed: {json}");
+    }
+
+    #[test]
+    fn json_roundtrip_clean_markers_is_identity_and_preserves_order() {
+        // Deliberately unsorted: export/import preserve slice order.
+        let markers = vec![
+            view(2.5, "Intro", "#ef4444"),
+            view(0.0, "Start", "#3b82f6"),
+            view(12.25, "Chapter 2", "#00ff00"),
+        ];
+        let json = markers_to_json(&markers);
+        assert_eq!(markers_from_json(&json), Ok(markers.clone()));
+        assert_eq!(
+            markers_from_json_with_report(&json),
+            Ok((markers, 0)),
+            "clean round trip skips nothing"
+        );
+        // Empty list round trips through the bare empty array.
+        assert_eq!(markers_to_json(&[]), "[]");
+        assert_eq!(markers_from_json("[]"), Ok(Vec::new()));
+        assert_eq!(markers_from_json_with_report("[]"), Ok((Vec::new(), 0)));
+    }
+
+    #[test]
+    fn json_roundtrip_dirty_markers_yields_sanitized_form() {
+        let dirty = vec![
+            view(1.0, "  Intro  ", "#ABCDEF"),
+            view(2.0, "", "bogus"),
+            view(-1.0, "Bad", "#111111"),
+            view(f64::NAN, "NaN", "#111111"),
+            view(3.0, "Keep", "00FF00"),
+        ];
+        let expected = vec![
+            view(1.0, "Intro", "#abcdef"),
+            view(2.0, "Marker 2", DEFAULT_MARKER_COLOR),
+            view(3.0, "Keep", "#00ff00"),
+        ];
+        let json = markers_to_json(&dirty);
+        // Non-finite times serialize as null and are dropped on import,
+        // like the negative-time entry; the rest is sanitized.
+        assert_eq!(markers_from_json(&json), Ok(expected.clone()));
+        assert_eq!(markers_from_json_with_report(&json), Ok((expected, 2)));
+    }
+
+    #[test]
+    fn json_from_json_sanitization_table_and_skipped_count() {
+        let json = r##"[
+            {"time": 1.5, "label": "  Intro  ", "color": "#ABCDEF"},
+            {"time": 2, "label": "", "color": "not-a-color"},
+            {"time": 3, "color": "00FF00"},
+            {"time": 4, "label": "Bare"},
+            {"time": -1, "label": "negative", "color": "#111111"},
+            {"time": "5", "label": "string-time", "color": "#111111"},
+            {"label": "no-time", "color": "#111111"},
+            "not-an-object",
+            {"time": 5, "label": 42, "color": "#111111"},
+            {"time": 6, "label": "bad-color-type", "color": 123},
+            {"time": 7, "label": "Extra", "color": "#123456", "id": "m-9", "duration": 2.0},
+            {"time": 8, "label": null, "color": null}
+        ]"##;
+        let expected = vec![
+            // Label trimmed; color normalized to lowercase #rrggbb.
+            view(1.5, "Intro", "#abcdef"),
+            // Blank label -> default for accepted count (1); bad color -> default.
+            view(2.0, "Marker 2", DEFAULT_MARKER_COLOR),
+            // Missing label -> default for accepted count (2); bare hex gains '#'.
+            view(3.0, "Marker 3", "#00ff00"),
+            // Missing color -> default.
+            view(4.0, "Bare", DEFAULT_MARKER_COLOR),
+            // Model-only keys (id/duration) ignored.
+            view(7.0, "Extra", "#123456"),
+            // Null label/color behave like missing ones.
+            view(8.0, "Marker 6", DEFAULT_MARKER_COLOR),
+        ];
+        // Skipped: negative time, string time, missing time, non-object,
+        // non-string label, non-string color.
+        assert_eq!(markers_from_json_with_report(json), Ok((expected.clone(), 6)));
+        assert_eq!(markers_from_json(json), Ok(expected));
+    }
+
+    #[test]
+    fn json_from_json_skipped_count_counts_only_invalid_entries() {
+        let json = r##"[
+            {"time": 1, "label": "a", "color": "#111111"},
+            {"time": -2, "label": "b", "color": "#111111"},
+            42,
+            {"time": 3, "label": "c", "color": "#222222"}
+        ]"##;
+        assert_eq!(
+            markers_from_json_with_report(json),
+            Ok((vec![view(1.0, "a", "#111111"), view(3.0, "c", "#222222")], 2))
+        );
+        // `-0.0` is a valid time and normalizes to `0.0`.
+        let parsed = markers_from_json(r##"[{"time": -0.0, "label": "z", "color": "#000000"}]"##)
+            .expect("minus zero parses");
+        assert_eq!(parsed, vec![view(0.0, "z", "#000000")]);
+        assert!(!parsed[0].time_sec.is_sign_negative());
+    }
+
+    #[test]
+    fn json_from_json_malformed_or_non_array_is_err() {
+        for bad in [
+            "",
+            "not json",
+            "[{",
+            "42",
+            "\"hi\"",
+            "null",
+            "true",
+            "{}",
+            "{\"markers\": 42}",
+            "{\"markers\": null}",
+            "{\"other\": []}",
+        ] {
+            assert!(markers_from_json(bad).is_err(), "from_json Err for {bad:?}");
+            assert!(
+                markers_from_json_with_report(bad).is_err(),
+                "with_report Err for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn json_from_json_accepts_bare_array_and_markers_wrapper() {
+        // The wrapper is the `model::Timeline.markers` shape:
+        // `{"markers": [...]}` (sibling keys ignored).
+        let entries = r##"[
+            {"time": 1.5, "label": "Intro", "color": "#ef4444"},
+            {"time": 9, "label": "Outro", "color": "#111111"}
+        ]"##;
+        let bare = entries.to_string();
+        let wrapped = format!(r#"{{"markers": {entries}}}"#);
+        let wrapped_with_siblings =
+            format!(r#"{{"duration": 99, "tracks": [], "markers": {entries}}}"#);
+        let expected = vec![
+            view(1.5, "Intro", "#ef4444"),
+            view(9.0, "Outro", "#111111"),
+        ];
+        assert_eq!(markers_from_json(&bare), Ok(expected.clone()));
+        assert_eq!(markers_from_json(&wrapped), Ok(expected.clone()));
+        assert_eq!(
+            markers_from_json(&wrapped_with_siblings),
+            Ok(expected.clone())
+        );
+        // Full model-marker objects (id/comment/createdAt/...) extract
+        // only the three panel fields, in either top-level shape.
+        let model_objects = r##"{"markers": [
+            {"id": "m-1", "time": 2.5, "label": "Intro", "color": "#ef4444",
+             "comment": "check audio", "kind": "chapter", "createdAt": 123}
+        ]}"##;
+        assert_eq!(
+            markers_from_json(model_objects),
+            Ok(vec![view(2.5, "Intro", "#ef4444")])
+        );
+        // Empty forms of both shapes.
+        assert_eq!(markers_from_json("[]"), Ok(Vec::new()));
+        assert_eq!(markers_from_json(r#"{"markers": []}"#), Ok(Vec::new()));
+        assert_eq!(
+            markers_from_json_with_report(r#"{"markers": []}"#),
+            Ok((Vec::new(), 0))
+        );
     }
 }

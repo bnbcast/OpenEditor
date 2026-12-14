@@ -4,19 +4,33 @@
 //! [`decode_peaks_for_media`] runs `ffmpeg` on a background thread and
 //! sends the result over an [`std::sync::mpsc`] channel; any failure
 //! (spawn, read, non-zero exit) yields an empty `Vec` instead of an error
-//! so callers can simply render nothing until peaks arrive.
+//! so callers can simply render nothing until peaks arrive. The decode
+//! streams ffmpeg's stdout in bounded chunks through an incremental
+//! bucketizer (see `decode_peaks_blocking`): retained memory is
+//! O(buckets + chunk), never the whole decoded file.
 //! [`render_waveform`] paints one centered bar per bucket, coloring bars
 //! before the playhead (`progress01`) differently from those after it.
 //! [`level_at_time`] is the pure bucket lookup behind the live level
 //! meter: the peak magnitude at the playhead's bucket. [`render_meter`]
 //! paints that level as a horizontal bar with green/yellow/red zones
 //! (zone rects computed purely by [`meter_rects`]).
+//!
+//! Computed peaks can be cached in a JSON sidecar next to the media
+//! file ([`peaks_cache_path`], [`PeaksCache`]) so a later session can
+//! skip the decode entirely: [`save_peaks_cache`] writes the sidecar
+//! through `crate::project_io::save_project`'s atomic
+//! temp-sibling-plus-rename save, and [`load_peaks_cache`] /
+//! [`cached_peaks_for_media`] read it back only when it validates
+//! (current version, `peaks.len() == buckets`, finite values).
 
-use std::path::Path;
+use std::ffi::OsString;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
 
 use eframe::egui;
+use serde::{Deserialize, Serialize};
 
 /// Bar color for the already-played portion (`progress01`).
 pub const PLAYED_COLOR: egui::Color32 = egui::Color32::from_rgb(0x34, 0xd3, 0x99);
@@ -38,6 +52,96 @@ pub const METER_RED_START: f32 = 0.9;
 /// Height (points) allocated by [`render_meter`].
 pub const METER_HEIGHT: f32 = 12.0;
 
+/// Exclusive end of bucket `bucket` in the floor partition of
+/// `total_samples` samples into `buckets` contiguous ranges:
+/// `floor((bucket + 1) * total_samples / buckets)`. This is the `end`
+/// half of [`compute_peaks`]'s original `start`/`end` slicing (the next
+/// bucket's `start` is this bucket's `end`), so streaming through
+/// [`PeakAccumulator`] lands every sample in exactly the bucket the
+/// slice-based partition assigned it — including empty buckets when
+/// `buckets > total_samples`, which the accumulator skips as it
+/// advances. Callers must pass `buckets > 0`.
+///
+/// u128 intermediates keep `(bucket + 1) * total_samples` from
+/// overflowing on any target.
+fn bucket_boundary(bucket: usize, total_samples: u64, buckets: usize) -> u64 {
+    ((bucket as u128 + 1) * total_samples as u128 / buckets as u128) as u64
+}
+
+/// Incremental, streaming form of [`compute_peaks`]: fold samples in as
+/// they arrive and read the peaks out at the end, retaining only one
+/// running maximum per bucket — O(`buckets`) memory, no samples kept.
+///
+/// The accumulator is constructed with the *exact* total sample count
+/// the stream will deliver, because the floor partition
+/// (`start = i * n / buckets`) depends on `n`: bucket boundaries cannot
+/// be assigned to early samples until `n` is known. (The decode path
+/// obtains that count from a first streaming probe pass; see
+/// `decode_peaks_blocking`.) Given the correct total,
+/// [`PeakAccumulator::finish`] returns exactly what `compute_peaks`
+/// returns for the concatenation of every chunk pushed, for any chunk
+/// split (see the tests). Samples pushed beyond the promised total
+/// fold into the last bucket; `buckets == 0` retains nothing and
+/// always finishes empty.
+pub(crate) struct PeakAccumulator {
+    peaks: Vec<f32>,
+    total_samples: u64,
+    buckets: usize,
+    /// Bucket the next sample belongs to.
+    bucket: usize,
+    /// Exclusive end index of `bucket` (start of the next bucket).
+    bucket_end: u64,
+    /// Samples seen so far.
+    seen: u64,
+}
+
+impl PeakAccumulator {
+    pub(crate) fn new(total_samples: u64, buckets: usize) -> Self {
+        let bucket_end = if buckets == 0 {
+            0
+        } else {
+            bucket_boundary(0, total_samples, buckets)
+        };
+        Self {
+            peaks: vec![0.0_f32; buckets],
+            total_samples,
+            buckets,
+            bucket: 0,
+            bucket_end,
+            seen: 0,
+        }
+    }
+
+    /// Advances past every bucket that ends at or before `index`
+    /// (skipping empty buckets, whose start equals their end).
+    fn advance_to(&mut self, index: u64) {
+        while self.bucket + 1 < self.buckets && index >= self.bucket_end {
+            self.bucket += 1;
+            self.bucket_end = bucket_boundary(self.bucket, self.total_samples, self.buckets);
+        }
+    }
+
+    pub(crate) fn push_samples(&mut self, samples: &[f32]) {
+        if self.buckets == 0 {
+            self.seen += samples.len() as u64;
+            return;
+        }
+        for &sample in samples {
+            let index = self.seen;
+            self.seen += 1;
+            self.advance_to(index);
+            // `f32::max` against the 0.0 seed drops NaN samples, exactly
+            // as the slice-based partition did.
+            let peak = &mut self.peaks[self.bucket];
+            *peak = peak.max(sample.abs());
+        }
+    }
+
+    pub(crate) fn finish(self) -> Vec<f32> {
+        self.peaks
+    }
+}
+
 /// Splits `samples` into `buckets` contiguous ranges and returns the
 /// maximum absolute value in each range.
 ///
@@ -47,26 +151,129 @@ pub const METER_HEIGHT: f32 = 12.0;
 /// (`start = i * len / buckets`), so some buckets are empty (0.0) and
 /// every sample still lands in exactly one bucket. `NaN` samples never
 /// raise a peak (`f32::max` against the 0.0 seed drops them).
+///
+/// Implemented by feeding the slice through `PeakAccumulator` in one
+/// push, so the pure and streaming paths share a single implementation
+/// of the bucket math and cannot drift apart.
 pub fn compute_peaks(samples: &[f32], buckets: usize) -> Vec<f32> {
     if buckets == 0 {
         return Vec::new();
     }
-    let n = samples.len();
-    let mut peaks = vec![0.0_f32; buckets];
-    if n == 0 {
-        return peaks;
+    let mut accumulator = PeakAccumulator::new(samples.len() as u64, buckets);
+    accumulator.push_samples(samples);
+    accumulator.finish()
+}
+
+/// Current on-disk version of a [`PeaksCache`] sidecar. Bump when the
+/// JSON shape changes incompatibly; [`load_peaks_cache`] accepts only
+/// this version.
+pub const PEAKS_CACHE_VERSION: u32 = 1;
+
+/// On-disk peaks sidecar for one media file: the bucketized peaks from
+/// [`compute_peaks`] / [`decode_peaks_for_media`], so reopening a
+/// project can render its waveform without decoding the media again.
+///
+/// Invariants of a *loadable* cache (enforced by [`load_peaks_cache`],
+/// not by construction): `version == PEAKS_CACHE_VERSION`,
+/// `buckets > 0`, `peaks.len() == buckets`, and every peak finite.
+/// [`save_peaks_cache`] writes the value as given; a cache violating
+/// the invariants simply will not load back.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PeaksCache {
+    /// Sidecar format version; currently [`PEAKS_CACHE_VERSION`].
+    pub version: u32,
+    /// Number of buckets the peaks were computed at.
+    pub buckets: usize,
+    /// One peak magnitude per bucket (`peaks.len() == buckets`).
+    pub peaks: Vec<f32>,
+}
+
+/// Sidecar cache path for `media_path`: `".peaks.json"` appended to the
+/// *full* file name, in the same directory — `clip.wav` ->
+/// `clip.wav.peaks.json`, `archive.tar.gz` ->
+/// `archive.tar.gz.peaks.json`, extensionless `clip` ->
+/// `clip.peaks.json`.
+///
+/// This deliberately does NOT use `Path::with_extension`, which would
+/// replace the final extension wholesale (`clip.wav` ->
+/// `clip.peaks.json`, `archive.tar.gz` -> `archive.tar.peaks.json`)
+/// and could collide with the sidecar of a different media file. The
+/// append-to-full-name style matches `crate::project_io`'s
+/// `backup_path_for` (`<path>.bak`).
+pub fn peaks_cache_path(media_path: &Path) -> PathBuf {
+    let mut os_path = media_path.as_os_str().to_owned();
+    os_path.push(".peaks.json");
+    PathBuf::from(os_path)
+}
+
+/// Saves `cache` as pretty-printed JSON to `path` (see
+/// [`peaks_cache_path`] for the conventional sidecar location).
+///
+/// Delegates to `crate::project_io::save_project` — converting the
+/// cache with `serde_json::to_value` first — so the write inherits
+/// that save's atomicity exactly: serialize before touching the
+/// filesystem, write + flush + sync a uniquely named temp sibling in
+/// the destination directory, then rename over `path` (including the
+/// Windows rename-replace fallback and creation of missing parent
+/// directories). As with project saves, overwriting an existing
+/// non-empty sidecar first leaves a rolling `<path>.bak` of its
+/// previous content.
+///
+/// The cache is written as given (no validation here); see
+/// [`PeaksCache`] for the invariants [`load_peaks_cache`] requires.
+/// Peaks produced by [`compute_peaks`] are always finite magnitudes,
+/// which is the input this is meant for — a non-finite peak would be
+/// serialized by `serde_json` as `null` and the result would not
+/// load back.
+///
+/// # Errors
+///
+/// Returns `Err(String)` (the mapped `Display` of the underlying
+/// serialization / `crate::project_io::ProjectIoError`) on any
+/// serialization or filesystem failure; a failed save leaves any
+/// previous file at `path` intact.
+pub fn save_peaks_cache(path: &Path, cache: &PeaksCache) -> Result<(), String> {
+    let value = serde_json::to_value(cache).map_err(|err| err.to_string())?;
+    crate::project_io::save_project(path, &value).map_err(|err| err.to_string())
+}
+
+/// Loads and validates the peaks cache at `path`.
+///
+/// Returns `None` — never panics, never a partial result — when the
+/// file is missing/unreadable, is not a [`PeaksCache`] JSON document,
+/// or fails validation (`version != PEAKS_CACHE_VERSION`,
+/// `buckets == 0`, `peaks.len() != buckets`, or any non-finite peak).
+/// A corrupt or stale sidecar is indistinguishable from no sidecar,
+/// so callers can simply fall back to decoding.
+pub fn load_peaks_cache(path: &Path) -> Option<PeaksCache> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let cache: PeaksCache = serde_json::from_str(&text).ok()?;
+    if cache.version != PEAKS_CACHE_VERSION
+        || cache.buckets == 0
+        || cache.peaks.len() != cache.buckets
+        || !cache.peaks.iter().all(|peak| peak.is_finite())
+    {
+        return None;
     }
-    for (i, peak) in peaks.iter_mut().enumerate() {
-        // u128 intermediates keep `i * n` from overflowing on any target.
-        let start = (i as u128 * n as u128 / buckets as u128) as usize;
-        let end = ((i as u128 + 1) * n as u128 / buckets as u128) as usize;
-        let mut max = 0.0_f32;
-        for &sample in &samples[start..end] {
-            max = max.max(sample.abs());
-        }
-        *peak = max;
+    Some(cache)
+}
+
+/// The cached peaks for `media_path` at exactly `buckets` buckets, if a
+/// valid sidecar exists at [`peaks_cache_path`]: loads the cache and
+/// requires its bucket count to match `buckets` (peaks computed at a
+/// different resolution cannot be resampled without redoing the
+/// bucketization, so a mismatch is a miss, not a conversion).
+///
+/// `buckets == 0` is always a miss.
+pub fn cached_peaks_for_media(media_path: &Path, buckets: usize) -> Option<Vec<f32>> {
+    if buckets == 0 {
+        return None;
     }
-    peaks
+    let cache = load_peaks_cache(&peaks_cache_path(media_path))?;
+    if cache.buckets != buckets {
+        return None;
+    }
+    Some(cache.peaks)
 }
 
 /// Clamps `value` to `0.0..=1.0`; `NaN` counts as `0.0`, `+inf` saturates
@@ -99,8 +306,10 @@ pub fn level_at_time(peaks: &[f32], playhead01: f32) -> f32 {
 }
 
 /// Decodes `path` to mono 8 kHz `f32le` samples with
-/// `ffmpeg -v error -i <path> -ac 1 -ar 8000 -f f32le -`, reads all of
-/// stdout, buckets the peaks, and sends them on a channel.
+/// `ffmpeg -v error -protocol_whitelist file,pipe -i <path> -ac 1
+/// -ar 8000 -f f32le -`, streaming
+/// stdout through the bucketizer in bounded chunks (never retaining
+/// the whole decoded stream), and sends the peaks on a channel.
 ///
 /// Runs on a spawned thread; the returned receiver yields exactly one
 /// `Vec` (or disconnects if the send itself fails because the caller
@@ -128,15 +337,86 @@ pub fn decode_peaks_for_media(
 }
 
 /// Synchronous decode behind [`decode_peaks_for_media`]; empty on error.
+///
+/// Streaming, in two passes over the ffmpeg pipe. The floor partition
+/// behind [`compute_peaks`] depends on the total sample count `n`
+/// (`start = i * n / buckets`), which a single streaming pass cannot
+/// know until EOF — samples arriving early cannot be assigned to
+/// buckets yet. So:
+///
+/// 1. Probe pass: stream-decode once, counting complete samples and
+///    retaining nothing. This is an *exact* count of what the same
+///    decode delivers (unlike a container-duration estimate, which
+///    sample-rate conversion / priming can skew by a few samples and
+///    would move bucket boundaries).
+/// 2. Peak pass: stream-decode again, folding samples into a
+///    [`PeakAccumulator`] built with the probed count, which yields
+///    exactly [`compute_peaks`]'s peaks for the decoded samples.
+///
+/// Memory is O(`buckets` + chunk): a 64 KiB read buffer, a reusable
+/// ≤64 KiB decoded-sample scratch, a <4-byte carry, and the `buckets`
+/// running maxima. The previous implementation buffered all of stdout
+/// (`Vec<u8>`) and then transcoded it into a second full `Vec<f32>` —
+/// at mono 8 kHz `f32le` (32 KB/s) a 1 h file held ~115 MB twice over
+/// (~230 MB total, plus the ffmpeg child). The cost of streaming is a
+/// second decode of the (audio-only, downmixed) input on this
+/// background thread; the result is deterministic for an unchanged
+/// file, and if the peak pass delivers a different sample count than
+/// the probe (file changed between passes), the partition can no
+/// longer be trusted and an empty `Vec` is returned, like any other
+/// decode error. A successful decode of an empty/short stream still
+/// yields `buckets` zeros, as before.
 fn decode_peaks_blocking(path: &Path, buckets: usize) -> Vec<f32> {
     if buckets == 0 {
         return Vec::new();
     }
+    let total_samples = match stream_decoded_samples(path, &mut |_| {}) {
+        Some(total) => total,
+        None => return Vec::new(),
+    };
+    if total_samples == 0 {
+        return vec![0.0_f32; buckets];
+    }
+    let mut accumulator = PeakAccumulator::new(total_samples, buckets);
+    let seen = stream_decoded_samples(path, &mut |samples| {
+        accumulator.push_samples(samples);
+    });
+    match seen {
+        Some(seen) if seen == total_samples => accumulator.finish(),
+        _ => Vec::new(),
+    }
+}
+
+/// Size of each stdout read from the ffmpeg pipe.
+const DECODE_CHUNK_BYTES: usize = 64 * 1024;
+
+/// argv for the waveform decode of `path`: mono 8 kHz `f32le` on
+/// stdout. `-protocol_whitelist file,pipe` precedes `-i` (T850/F1) so
+/// a crafted project path cannot make ffmpeg fetch a network URL.
+fn decode_args(path: &Path) -> Vec<OsString> {
+    vec![
+        OsString::from("-v"),
+        OsString::from("error"),
+        OsString::from("-protocol_whitelist"),
+        OsString::from("file,pipe"),
+        OsString::from("-i"),
+        path.as_os_str().to_os_string(),
+        OsString::from("-ac"),
+        OsString::from("1"),
+        OsString::from("-ar"),
+        OsString::from("8000"),
+        OsString::from("-f"),
+        OsString::from("f32le"),
+        OsString::from("-"),
+    ]
+}
+
+/// Spawns `ffmpeg` decoding `path` to mono 8 kHz `f32le` on stdout
+/// (see [`decode_args`]), or `None` if it cannot be spawned.
+fn spawn_ffmpeg_f32le(path: &Path) -> Option<std::process::Child> {
     let mut command = Command::new("ffmpeg");
     command
-        .args(["-v", "error", "-i"])
-        .arg(path)
-        .args(["-ac", "1", "-ar", "8000", "-f", "f32le", "-"])
+        .args(decode_args(path))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -147,21 +427,120 @@ fn decode_peaks_blocking(path: &Path, buckets: usize) -> Vec<f32> {
         // a console-less GUI process must not flash a terminal.
         command.creation_flags(0x0800_0000);
     }
-    let output = match command.output() {
-        Ok(output) if output.status.success() => output,
-        _ => return Vec::new(),
-    };
-    let samples = samples_from_f32le(&output.stdout);
-    compute_peaks(&samples, buckets)
+    command.spawn().ok()
 }
 
-/// Interprets `bytes` as little-endian `f32`s; a trailing partial sample
-/// (fewer than 4 bytes, e.g. from a truncated stream) is dropped.
-fn samples_from_f32le(bytes: &[u8]) -> Vec<f32> {
-    bytes
-        .chunks_exact(4)
-        .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
-        .collect()
+/// Incremental little-endian `f32` decoder for a byte stream delivered
+/// in arbitrary chunks: pipe reads need not align to sample boundaries,
+/// so a trailing partial sample (<4 bytes) is carried into the next
+/// chunk. Complete samples are passed to `sink` (in a reusable scratch
+/// buffer, drained by the next call). [`F32LeChunkDecoder::finish`]
+/// drops a trailing partial sample at end-of-stream, matching the old
+/// whole-buffer `chunks_exact(4)` conversion. Retained state is the
+/// <4-byte carry plus the scratch chunk.
+struct F32LeChunkDecoder {
+    carry: [u8; 4],
+    carry_len: usize,
+    scratch: Vec<f32>,
+}
+
+impl F32LeChunkDecoder {
+    fn new() -> Self {
+        Self {
+            carry: [0; 4],
+            carry_len: 0,
+            scratch: Vec::new(),
+        }
+    }
+
+    /// Decodes `bytes`, handing every complete sample to `sink`.
+    /// Returns how many complete samples were handed over.
+    fn push(&mut self, mut bytes: &[u8], sink: &mut dyn FnMut(&[f32])) -> usize {
+        self.scratch.clear();
+        if self.carry_len > 0 {
+            // Top up the partial sample carried over from the last chunk.
+            let take = (4 - self.carry_len).min(bytes.len());
+            self.carry[self.carry_len..self.carry_len + take].copy_from_slice(&bytes[..take]);
+            self.carry_len += take;
+            bytes = &bytes[take..];
+            if self.carry_len == 4 {
+                self.scratch.push(f32::from_le_bytes(self.carry));
+                self.carry_len = 0;
+            } else {
+                // `bytes` ran out mid-sample; still partial, nothing decoded.
+                return 0;
+            }
+        }
+        let complete = bytes.len() / 4 * 4;
+        let (body, rest) = bytes.split_at(complete);
+        for chunk in body.chunks_exact(4) {
+            self.scratch
+                .push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+        self.carry[..rest.len()].copy_from_slice(rest);
+        self.carry_len = rest.len();
+        let count = self.scratch.len();
+        if count > 0 {
+            sink(&self.scratch);
+        }
+        count
+    }
+
+    /// End-of-stream: drop any trailing partial sample.
+    fn finish(&mut self) {
+        self.carry_len = 0;
+    }
+}
+
+/// Streams one full ffmpeg decode of `path`, feeding every complete
+/// `f32le` sample to `sink` in ≤[`DECODE_CHUNK_BYTES`] reads, and
+/// returns the total number of complete samples seen. Returns `None`
+/// on any failure — spawn failure, read error, or non-zero exit —
+/// discarding whatever was already fed to `sink` (callers treat the
+/// whole decode as failed, as the old `command.output()` path did).
+///
+/// A single `read` may return fewer bytes than the buffer (a short
+/// read); that is not EOF, so the loop runs until `read` returns
+/// `Ok(0)`, and the chunk decoder carries partial samples across
+/// reads of any size. stderr is `Stdio::null()`, so reading stdout to
+/// EOF before `wait` cannot deadlock on a filled stderr pipe.
+fn stream_decoded_samples(path: &Path, sink: &mut dyn FnMut(&[f32])) -> Option<u64> {
+    let mut child = spawn_ffmpeg_f32le(path)?;
+    let mut stdout = match child.stdout.take() {
+        Some(stdout) => stdout,
+        None => {
+            let _ = child.wait();
+            return None;
+        }
+    };
+    let mut decoder = F32LeChunkDecoder::new();
+    let mut buffer = vec![0_u8; DECODE_CHUNK_BYTES];
+    let mut total: u64 = 0;
+    let mut read_failed = false;
+    loop {
+        match stdout.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += decoder.push(&buffer[..n], sink) as u64;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                read_failed = true;
+                break;
+            }
+        }
+    }
+    decoder.finish();
+    drop(stdout);
+    if read_failed {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+    match child.wait() {
+        Ok(status) if status.success() => Some(total),
+        _ => None,
+    }
 }
 
 /// Paints one vertically centered bar per peak across the available
@@ -352,8 +731,135 @@ mod tests {
         let mut bytes = 0.5_f32.to_le_bytes().to_vec();
         bytes.extend_from_slice(&(-0.25_f32).to_le_bytes());
         bytes.extend_from_slice(&[0xAA, 0xBB]); // partial third sample
-        assert_eq!(samples_from_f32le(&bytes), vec![0.5, -0.25]);
-        assert!(samples_from_f32le(&[]).is_empty());
+        let mut decoder = F32LeChunkDecoder::new();
+        let mut samples = Vec::new();
+        decoder.push(&bytes, &mut |chunk| samples.extend_from_slice(chunk));
+        decoder.finish();
+        assert_eq!(samples, vec![0.5, -0.25]);
+
+        let mut decoder = F32LeChunkDecoder::new();
+        let mut samples = Vec::new();
+        decoder.push(&[], &mut |chunk| samples.extend_from_slice(chunk));
+        decoder.finish();
+        assert!(samples.is_empty());
+    }
+
+    #[test]
+    fn peak_accumulator_matches_compute_peaks_for_odd_splits() {
+        // Deterministic non-trivial samples: varying magnitudes, signs,
+        // and exact zeros, none of them aligned to any bucket boundary.
+        let samples: Vec<f32> = (0..257)
+            .map(|i| (((i * 37 + 11) % 101) as f32 - 50.0) / 50.0)
+            .collect();
+        // 300 > 257 also exercises empty buckets (buckets > samples).
+        for buckets in [1usize, 2, 3, 4, 7, 10, 128, 300] {
+            let expected = compute_peaks(&samples, buckets);
+
+            // One sample at a time.
+            let mut accumulator = PeakAccumulator::new(samples.len() as u64, buckets);
+            for sample in &samples {
+                accumulator.push_samples(std::slice::from_ref(sample));
+            }
+            assert_eq!(
+                accumulator.finish(),
+                expected,
+                "1-sample chunks, buckets={buckets}"
+            );
+
+            // Rotating odd chunk sizes.
+            let mut accumulator = PeakAccumulator::new(samples.len() as u64, buckets);
+            let sizes = [1usize, 3, 2, 5, 7, 11, 1, 4];
+            let mut start = 0;
+            let mut step = 0;
+            while start < samples.len() {
+                let end = (start + sizes[step % sizes.len()]).min(samples.len());
+                accumulator.push_samples(&samples[start..end]);
+                start = end;
+                step += 1;
+            }
+            assert_eq!(
+                accumulator.finish(),
+                expected,
+                "odd chunks, buckets={buckets}"
+            );
+        }
+    }
+
+    #[test]
+    fn peak_accumulator_edges() {
+        // No buckets: nothing retained, finishes empty.
+        let mut accumulator = PeakAccumulator::new(2, 0);
+        accumulator.push_samples(&[1.0, -1.0]);
+        assert!(accumulator.finish().is_empty());
+
+        // No samples promised or pushed: one zero per bucket.
+        assert_eq!(PeakAccumulator::new(0, 4).finish(), vec![0.0; 4]);
+
+        // More buckets than samples, fed one at a time: empty buckets
+        // stay zero and each sample lands in its floor-partition bucket.
+        let mut accumulator = PeakAccumulator::new(2, 4);
+        accumulator.push_samples(&[0.5]);
+        accumulator.push_samples(&[-0.25]);
+        assert_eq!(accumulator.finish(), vec![0.0, 0.5, 0.0, 0.25]);
+
+        // NaN never raises a peak, even split across pushes.
+        let mut accumulator = PeakAccumulator::new(2, 1);
+        accumulator.push_samples(&[f32::NAN]);
+        accumulator.push_samples(&[0.5]);
+        assert_eq!(accumulator.finish(), vec![0.5]);
+    }
+
+    #[test]
+    fn f32le_chunk_decoder_handles_odd_byte_splits() {
+        let values = [0.5_f32, -0.25, 0.0, 1.0, -1.0, 0.125];
+        let mut bytes = Vec::new();
+        for value in values {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        bytes.extend_from_slice(&[0xAA, 0xBB, 0xCC]); // trailing partial sample
+
+        // Every chunk size from whole-buffer down to 1 byte at a time
+        // (1-byte chunks force the <4-byte carry across every sample).
+        for chunk_size in 1..=bytes.len() {
+            let mut decoder = F32LeChunkDecoder::new();
+            let mut decoded = Vec::new();
+            for chunk in bytes.chunks(chunk_size) {
+                decoder.push(chunk, &mut |samples| decoded.extend_from_slice(samples));
+            }
+            decoder.finish();
+            assert_eq!(decoded, values.to_vec(), "chunk_size={chunk_size}");
+        }
+    }
+
+    #[test]
+    fn decode_args_put_protocol_whitelist_before_input() {
+        // T850/F1: exact argv, with the whitelist pair before `-i`.
+        let args = decode_args(Path::new("clip.wav"));
+        let expected: Vec<OsString> = [
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-i",
+            "clip.wav",
+            "-ac",
+            "1",
+            "-ar",
+            "8000",
+            "-f",
+            "f32le",
+            "-",
+        ]
+        .iter()
+        .map(|s| OsString::from(*s))
+        .collect();
+        assert_eq!(args, expected);
+        let wl = args
+            .iter()
+            .position(|a| a == "-protocol_whitelist")
+            .expect("protocol whitelist present");
+        let i = args.iter().position(|a| a == "-i").expect("-i present");
+        assert!(wl < i);
     }
 
     #[test]
@@ -508,5 +1014,197 @@ mod tests {
         assert_eq!(segments.len(), 2);
         assert_eq!(segments[1].1, METER_YELLOW_COLOR);
         assert_close(segments[1].0.max.x, rect.min.x + rect.width() * 0.85);
+    }
+
+    /// Unique empty directory under the OS temp dir for one test (the
+    /// crate has no `tempdir`-style dev-dependency; same pattern as
+    /// `project_io`'s tests).
+    fn peaks_cache_temp_dir(tag: &str) -> PathBuf {
+        let unique = format!(
+            "openreel-native-editor-{tag}-peaks-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        );
+        let dir = std::env::temp_dir().join(unique);
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn peaks_cache_path_appends_peaks_json_to_full_file_name() {
+        // ".peaks.json" is appended to the whole file name (the
+        // project_io `<path>.bak` style), never substituted for the
+        // final extension.
+        let cases: Vec<(PathBuf, PathBuf)> = vec![
+            (
+                PathBuf::from("clip.wav"),
+                PathBuf::from("clip.wav.peaks.json"),
+            ),
+            (
+                PathBuf::from("archive.tar.gz"),
+                PathBuf::from("archive.tar.gz.peaks.json"),
+            ),
+            (PathBuf::from("noext"), PathBuf::from("noext.peaks.json")),
+            (PathBuf::from(".hidden"), PathBuf::from(".hidden.peaks.json")),
+            (
+                PathBuf::from("media").join("clip.mp3"),
+                PathBuf::from("media").join("clip.mp3.peaks.json"),
+            ),
+            (
+                PathBuf::from("media").join("sub").join("clip.WAV"),
+                PathBuf::from("media").join("sub").join("clip.WAV.peaks.json"),
+            ),
+        ];
+        for (media_path, expected) in &cases {
+            assert_eq!(
+                peaks_cache_path(media_path),
+                *expected,
+                "media_path={media_path:?}"
+            );
+            // Sibling: same parent directory as the media file.
+            assert_eq!(
+                peaks_cache_path(media_path).parent(),
+                media_path.parent(),
+                "media_path={media_path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn peaks_cache_save_load_round_trip_exact_floats() {
+        let dir = peaks_cache_temp_dir("roundtrip");
+        let media_path = dir.join("clip.wav");
+        let cache_path = peaks_cache_path(&media_path);
+        assert_eq!(cache_path, dir.join("clip.wav.peaks.json"));
+
+        // 0.1 and 1/3 are not exact binary fractions, but the JSON
+        // round-trip (f32 -> f64 Value -> ryu text -> f64 -> f32) is:
+        // every value must come back bit-for-bit.
+        let peaks = vec![0.0_f32, 0.1, 0.25, 1.0_f32 / 3.0, 0.999, 1.0];
+        let cache = PeaksCache {
+            version: PEAKS_CACHE_VERSION,
+            buckets: peaks.len(),
+            peaks: peaks.clone(),
+        };
+        assert_eq!(cache.version, 1);
+
+        save_peaks_cache(&cache_path, &cache).unwrap();
+        assert!(cache_path.exists());
+        // The delegated atomic save leaves no temp litter (and no
+        // `.bak` for a brand-new file).
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+
+        let loaded = load_peaks_cache(&cache_path).expect("saved cache must load");
+        assert_eq!(loaded, cache);
+        assert_eq!(loaded.peaks, peaks);
+        for (actual, expected) in loaded.peaks.iter().zip(&peaks) {
+            assert_eq!(
+                actual.to_bits(),
+                expected.to_bits(),
+                "{actual} != {expected} bit-for-bit"
+            );
+        }
+
+        // The media-level lookup finds it at the saved resolution.
+        assert_eq!(cached_peaks_for_media(&media_path, 6), Some(peaks));
+
+        // Overwriting through the same delegated save replaces the
+        // content (the Windows rename-replace fallback included).
+        let updated = PeaksCache {
+            version: PEAKS_CACHE_VERSION,
+            buckets: 6,
+            peaks: vec![0.5; 6],
+        };
+        save_peaks_cache(&cache_path, &updated).unwrap();
+        assert_eq!(load_peaks_cache(&cache_path), Some(updated.clone()));
+        assert_eq!(cached_peaks_for_media(&media_path, 6), Some(updated.peaks));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_peaks_cache_rejects_corrupt_and_invalid_files() {
+        let dir = peaks_cache_temp_dir("corrupt");
+
+        // Control: a hand-written valid document loads.
+        let good_path = dir.join("good.peaks.json");
+        std::fs::write(
+            &good_path,
+            r#"{"version":1,"buckets":2,"peaks":[0.5,0.25]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            load_peaks_cache(&good_path),
+            Some(PeaksCache {
+                version: 1,
+                buckets: 2,
+                peaks: vec![0.5, 0.25],
+            })
+        );
+
+        // Missing file.
+        assert!(load_peaks_cache(&dir.join("missing.peaks.json")).is_none());
+
+        let cases: &[(&str, &str)] = &[
+            ("garbage", "not json {"),
+            ("empty", ""),
+            ("empty_object", "{}"),
+            ("missing_peaks", r#"{"version":1,"buckets":1}"#),
+            ("wrong_version", r#"{"version":2,"buckets":2,"peaks":[0.5,0.25]}"#),
+            ("version_zero", r#"{"version":0,"buckets":1,"peaks":[0.5]}"#),
+            ("buckets_zero", r#"{"version":1,"buckets":0,"peaks":[]}"#),
+            ("short_peaks", r#"{"version":1,"buckets":3,"peaks":[0.5,0.25]}"#),
+            ("long_peaks", r#"{"version":1,"buckets":1,"peaks":[0.5,0.25]}"#),
+            ("overflow_peak", r#"{"version":1,"buckets":2,"peaks":[0.5,1e999]}"#),
+            ("null_peak", r#"{"version":1,"buckets":2,"peaks":[0.5,null]}"#),
+            ("string_peak", r#"{"version":1,"buckets":2,"peaks":[0.5,"loud"]}"#),
+            ("nan_literal", r#"{"version":1,"buckets":1,"peaks":[NaN]}"#),
+        ];
+        for (name, contents) in cases {
+            let path = dir.join(format!("{name}.peaks.json"));
+            std::fs::write(&path, contents).unwrap();
+            assert!(
+                load_peaks_cache(&path).is_none(),
+                "case {name} must not load: {contents}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_peaks_for_media_requires_matching_buckets() {
+        let dir = peaks_cache_temp_dir("buckets");
+        let media_path = dir.join("clip.wav");
+        let peaks = vec![0.0_f32, 0.5, 0.25, 1.0];
+        let cache = PeaksCache {
+            version: PEAKS_CACHE_VERSION,
+            buckets: peaks.len(),
+            peaks: peaks.clone(),
+        };
+        save_peaks_cache(&peaks_cache_path(&media_path), &cache).unwrap();
+
+        assert_eq!(cached_peaks_for_media(&media_path, 4), Some(peaks));
+        // Any other resolution is a miss, including zero.
+        for buckets in [0_usize, 1, 3, 5, 8] {
+            assert!(
+                cached_peaks_for_media(&media_path, buckets).is_none(),
+                "buckets={buckets} must miss a 4-bucket cache"
+            );
+        }
+        // No sidecar next to this media file.
+        assert!(cached_peaks_for_media(&dir.join("other.wav"), 4).is_none());
+
+        // A corrupted sidecar is a miss at every resolution.
+        std::fs::write(peaks_cache_path(&media_path), b"garbage").unwrap();
+        assert!(cached_peaks_for_media(&media_path, 4).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

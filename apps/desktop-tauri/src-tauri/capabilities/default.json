@@ -13,7 +13,20 @@
     "core:window:allow-toggle-maximize",
     "core:window:allow-is-maximized",
     "dialog:default",
-    "shell:allow-open",
-    "shell:allow-execute"
+    {
+      "identifier": "shell:allow-execute",
+      "allow": [
+        {
+          "name": "ffmpeg",
+          "sidecar": true,
+          "args": true
+        },
+        {
+          "name": "binaries/ffmpeg",
+          "sidecar": true,
+          "args": true
+        }
+      ]
+    }
   ]
 }

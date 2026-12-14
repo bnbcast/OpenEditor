@@ -12,16 +12,21 @@ and released, how it differs from the Electron build, and how to roll it back.
 > release mechanics only. For the canonical Electron build, see
 > `docs/BUILDING.md` and `apps/desktop/DISTRIBUTION.md`.
 >
-> Scaffold and bridge (static counts, T100/T125): **195 registered commands**
-> (T100 recount of the single `generate_handler!` in `src/lib.rs` against
-> `#[tauri::command]` definitions). The frontend bridge covers **163/163**
-> `window.openreel` names by shape; the T125 invoke-name audit breaks the
-> bridge names down as **134 matched** to a registered command and
-> **14 unavailable-shaped** (`invokeOrUnavailable(...)` → structured
-> `unavailable: <name>`, no registered backend), with **61 registered
-> commands backend-only** (not invoked from `tauri-bridge.ts`; some are
-> reached via sibling shims — see Parity status). Shape presence is not a
-> working backend.
+> Scaffold and bridge (static counts, T801/T843 recount at HEAD `5dacf27`
+> — Tauri tree unchanged from `59fb03c`, the T801 basis): **210 registered
+> commands**, matching **210/210** defined `#[tauri::command]`s (0
+> registered-but-undefined, 0 defined-but-not-registered; regex parse of
+> the single `generate_handler!` in `src/lib.rs`, skipping intervening
+> `#[allow(...)]` lines between attribute and `fn`, plus literal
+> first-arg `inv`/`invokeOrUnavailable` sites in `tauri-bridge.ts` — see
+> Parity status). The frontend bridge covers **163/163** `window.openreel`
+> names by shape; the invoke-name audit finds **154 unique** bridge
+> command names (162 call sites), **154/154 matched** to a registered
+> command and **0 with no registered backend** (all 34
+> `invokeOrUnavailable` names are now registered), with **56 registered
+> commands not invoked from `tauri-bridge.ts`** — 9 of those are invoked
+> elsewhere in `apps/web/src`, leaving **47 JS-uncalled** (see Parity
+> status for the tiers). Shape presence is not a working backend.
 >
 > CI and memory: `tauri-check` is now proven green on the committed tree —
 > run 8 (`6fa67f0`) **SUCCESS, all steps**, and run 9 (`6c1558c`)
@@ -267,30 +272,31 @@ no local Cargo build was run for this audit (Cargo is absent locally by
 design, see above), and several modules say so in their headers.
 
 Bridge shape coverage: **158/163** callable `window.openreel` methods have a
-shim entry (T29); the remaining 5 plus the `invokeOrUnavailable` names cited
-below are shape-present without a registered Rust backend — do not read
-158/163 as 158 working Rust commands.
+shim entry (T29); the remaining 5 are shape-present without a registered
+Rust backend — do not read 158/163 as 158 working Rust commands.
 
-Command inventory at snapshot (T245 recount, 2026-12-14, scripted grep of
-`#[tauri::command]` per file under `src-tauri/src/` vs the single
-`generate_handler!` in `src/lib.rs`): **211 defined occurrences** (210
-unique fn names; `cloud_fetch` is the only duplicate name — functional
-`commands::cloud::cloud_fetch` registered, dead stub
-`commands::system::cloud_fetch` deliberately not). **206 are registered**
-(206 handler entries, no duplicates, **0 registered-but-undefined**,
-0 orphan module files — every on-disk command module is declared in
-`commands/mod.rs`, including `media_ops`). Defined-but-not-registered
-(5 paths / 4 unique names, plus the dead `system::cloud_fetch` stub
-whose name *is* registered via `cloud::`): `linked_comp_post`,
-`plughost_cancel`, `plughost_unblock`, and `plughost_live_set`; some
-modules additionally carry not-yet-`#[tauri::command]` helper fns (see
-the `mcp` row).
-Integration waves were still landing during the audit (registered count
-moved 160 → 180 → 195 → 206 on 2026-12-14 alone, and the
-defined-not-registered list above is new since T60), so re-run the grep
-before quoting these numbers. The old “only `ping` is registered”
-scaffold note is obsolete, plus the `dialog`, `shell`, and
-`single-instance` plugins.
+Command inventory at snapshot (T801/T843 recount, 2026-12-14, basis HEAD
+`59fb03c`, re-verified at HEAD `5dacf27` — the Tauri tree is unchanged
+between them; regex parse of the single `generate_handler!` list in
+`src/lib.rs` vs `#[tauri::command]` definitions under `src-tauri/src/`,
+searching forward past intervening attribute lines such as
+`#[allow(clippy::too_many_arguments)]` between the attribute and `fn` —
+a next-line parser misses 7 commands that way): **210 defined
+occurrences / 210 unique fn names, and 210 registered** (210 handler
+entries, no duplicates, **0 registered-but-undefined** and **0
+defined-but-not-registered**). Raw text search finds 212
+`#[tauri::command]` strings; the 2 extra are doc-comment mentions
+(`lib.rs`, `export_args.rs` header), not definitions. The dead
+`commands::system::cloud_fetch` stub is a plain (non-command) fn, so it
+is not a duplicate definition; the functional
+`commands::cloud::cloud_fetch` is the registered one. 0 orphan module
+files — every on-disk command module is declared in `commands/mod.rs`,
+including `media_ops`; some modules additionally carry
+not-yet-`#[tauri::command]` helper fns (see the `mcp` row).
+Re-run the recount before quoting these numbers — counts moved
+repeatedly during 2026-12-14 as integration waves landed. The old
+“only `ping` is registered” scaffold note is obsolete, plus the
+`dialog`, `shell`, and `single-instance` plugins.
 
 > **Post-T100 wiring update (2026-12-14, T60 + T245 recount):** since the
 > T100 recount below, `export_probe.rs` (9 registered), `mcp_files.rs`
@@ -301,31 +307,35 @@ scaffold note is obsolete, plus the `dialog`, `shell`, and
 > (T68), `microphone_open_settings` (`services.rs`, now 14 registered),
 > the 8 `media_ops` commands, and `mcp_ready` (`mcp.rs`, now 4 registered)
 > have all landed in `lib.rs`. Conversely `linked_comp_post`,
-> `plughost_cancel`/`plughost_unblock`, and `plughost_live_set` are
-> defined in Rust but **not yet registered** — see the inventory above.
+> `plughost_cancel`/`plughost_unblock`, and `plughost_live_set` were
+> defined in Rust but not yet registered at that snapshot; all four are
+> now registered — see the updated inventory above (`linked_comp_post`
+> at `lib.rs:404`, called via `invokeOrUnavailable` in the bridge).
 > Re-grep before quoting any count in the two T100 paragraphs / inventory
 > above; this snapshot is dated 2026-12-14 and these counts were still
 > moving on that day.
 
-Bridge recount (T245, same methodology, `apps/web/src/desktop/tauri-bridge.ts`
-only): 162 `inv`/`invokeOrUnavailable` call sites, 154 unique command
-names. Plain `inv(...)` — 128 sites / 120 unique, 119 matched to registered
-commands, 1 with no registered backend. `invokeOrUnavailable(...)` —
-34 sites / 34 unique, 31 matched, 3 with no registered backend.
-**4 unique names with no registered backend** (T100's 14 minus the
-`media_*`/`mcp_ready`/`microphone_open_settings` registrations; all 4
-are *defined* as a `#[tauri::command]` somewhere but none is registered
-in `lib.rs`): `linked_comp_post`, `plughost_cancel`, `plughost_live_set`,
-`plughost_unblock`. 150 of 154 unique bridge names match a registered
-command; 56 registered commands are not invoked from `tauri-bridge.ts`
-(several are reached from sibling shims, e.g. `plughost_live_open`/`send`
-via `plughost-tauri-live.ts`, `asset_allow_file` via `tauri-asset.ts`, or
-are backend-only). The inv/`invokeOrUnavailable` split moved since T100
-(recorded there as 97/59, 134 matched / 14 unmatched) because registered
-names flipped from `invokeOrUnavailable` to plain `inv(...)` (the
-T41/T63/T197-era flips) and the remaining registrations landed. This
-invoke-name metric is separate from the T29 158/163 shape-coverage count
-above; neither implies runtime verification.
+Bridge recount (T801/T843, same methodology, HEAD `5dacf27` as above,
+`apps/web/src/desktop/tauri-bridge.ts` only): 162
+`inv`/`invokeOrUnavailable` call sites, 154 unique command names. Plain
+`inv(...)` — 128 sites / 120 unique, **120 matched** to registered
+commands, **0 with no registered backend**. `invokeOrUnavailable(...)` —
+34 sites / 34 unique, **34 matched**, **0 with no registered backend**
+(the wrapper is now transparent on success for every name it carries;
+it only shapes the not-found error). **154/154 unique bridge names match
+a registered command; 0 missing.** 56 registered commands are not
+invoked from `tauri-bridge.ts`; 9 of those are invoked elsewhere in
+`apps/web/src` (`asset_allow_directory`/`asset_allow_file` via
+`tauri-asset.ts`, `plughost_live_open`/`plughost_live_send` via
+`plughost-tauri-live.ts`, `menu_set_labels` via `DesktopApp.tsx`,
+`export_build_args`/`export_segments_complete_segment`/`fs_copy_file`
+via the Tauri export/segment backends, and `segment_worker_open` via
+`parallel-segment-export.ts`), leaving **47 registered commands with no
+JS invoke site in `apps/web/src`** (JS-uncalled, final tier). The
+inv/`invokeOrUnavailable` split no longer indicates a missing backend —
+every name on both wrappers is registered. This invoke-name metric is
+separate from the T29 158/163 shape-coverage count above; neither
+implies runtime verification.
 
 | Namespace (T1 §, methods) | Electron (`apps/desktop`) | Tauri status | Rust file(s) / notes |
 | --- | --- | --- | --- |
@@ -340,14 +350,14 @@ above; neither implies runtime verification.
 | `win` (§1.9, 4) | Done | **Implemented** | `commands/window.rs` (10 registered; minimize/toggle-maximize/close/is-maximized, +drag/title/focus extras). |
 | `media` (§1.10, 9) | Done | **Implemented** (degraded in part) | `commands/media_ops.rs` (8 registered: `media_generate_proxy`, `media_transcode`, `media_extract_audio_wav`, `media_develop_raw_still`, `media_fetch_url`, `media_native_probe`/`native_frame`/`native_stats` — all listed in `lib.rs` at snapshot). Header caveats: `media_fetch_url`/`media_native_frame` byte bodies need bridge `Uint8Array` conversion; native frame is one-shot-per-miss (not Electron's persistent decode streams); RAW stills fall back to ffmpeg off macOS. Exception (unchanged): `probeAudioStreams` rides `probe_media` (bridge comment) — not `media.*` parity. |
 | `plugins` (§1.11, 4) | Done | **Implemented** | `commands/plugins.rs` (7 registered: `plugins_list`/`put`/`remove`/`reveal_folder` + `list_info`/`set_enabled`/`open_folder` extras). |
-| `plughost` (§1.12, 14+1) | Done | **Stub/degraded** | `commands/plughost.rs` (9 defined, all 9 registered incl. `plughost_probe`/`plughost_unblock`/`plughost_cancel`: helper-path/scan/describe/render/ui-spawn/ui-kill) + `plughost_live.rs` (5 defined, all 5 registered incl. `plughost_live_set`) — registration verified against `lib.rs` on the current tree (the T245 inventory recount above is stale on this point; re-grep before quoting it). Cancel remains a between-blocks flag and live-set merges direct params only (no lane automation, no in-flight interruption). Bridge mapping fixed (T472, in tree `2e8a104`+`18d2363`, CI run 11+ pending at writing): `plughost.render` nests Electron's flat `{jobId, pluginId, …}` under `request` (jobId reachable via either slot), converts `Float32Array` channels to `number[][]` for `Vec<Vec<f32>>`, and maps Rust `{available, ok, kind?, channels}` onto Electron's `RenderOutcome` — failure (including missing helper) becomes `{ok: false, kind, message}` with no result, so dry echoed channels can never be mistaken for a successful render. Remaining gaps in headers: no scan-probing/blocklist parity, no render progress, UI stdout events not forwarded, Windows helper UI is a stub (inert); live path is one-plugin-per-session. Missing helper ⇒ structured bypass (by design), but that is not parity. |
+| `plughost` (§1.12, 14+1) | Done | **Stub/degraded** | `commands/plughost.rs` (9 defined, all 9 registered incl. `plughost_probe`/`plughost_unblock`/`plughost_cancel`: helper-path/scan/describe/render/ui-spawn/ui-kill) + `plughost_live.rs` (5 defined, all 5 registered incl. `plughost_live_set`) — registration verified against `lib.rs` on the current tree (see the T801/T843 inventory recount above). Cancel remains a between-blocks flag and live-set merges direct params only (no lane automation, no in-flight interruption). Bridge mapping fixed (T472, in tree `2e8a104`+`18d2363`, CI run 11+ pending at writing): `plughost.render` nests Electron's flat `{jobId, pluginId, …}` under `request` (jobId reachable via either slot), converts `Float32Array` channels to `number[][]` for `Vec<Vec<f32>>`, and maps Rust `{available, ok, kind?, channels}` onto Electron's `RenderOutcome` — failure (including missing helper) becomes `{ok: false, kind, message}` with no result, so dry echoed channels can never be mistaken for a successful render. Remaining gaps in headers: no scan-probing/blocklist parity, no render progress, UI stdout events not forwarded, Windows helper UI is a stub (inert); live path is one-plugin-per-session. Missing helper ⇒ structured bypass (by design), but that is not parity. |
 | `aurora` (§1.13, 7) | Done | **Stub/degraded** | `commands/aurora.rs` (6 registered) is a parity stub by its own header: `aurora_probe` → `{available:false}`, all render/session commands reject `AuroraUnavailable`, no session event streams, no native renderer bundled (`resources: []`). Safe only because callers fall back to the JS renderer. Bridge Error normalization (in tree `2e8a104`+`18d2363`, CI run 11+ pending at writing): `startSequenceSession` normalizes the structured `AuroraUnavailable` rejection to an `Error` carrying `message`/`code`/`reason` (Electron `Error(string)` shape, so queue callers surface the unavailable reason instead of a generic failure) — deliberately not a resolve-decline, since that caller requires `{sessionId}` and would hang awaiting events from a session that never started. |
 | `cloud` (§1.14, 1) | Done | **Implemented** | `commands/cloud.rs::cloud_fetch` (1, registered; functional BYOK proxy replacing the dead `system.rs` stub). Caveat inherited from `services.rs`: keys resolve OS-keyring-first (`keyring` 3.6.3, Windows Credential Manager/DPAPI, gated by `keychain-index.json`); pre-existing legacy plaintext in `openreel-keys.json` is a read-only fallback/migration source only — `set` fails closed on keyring error, so no new plaintext is written (see `keychain`). |
 | `crash` (§1.15, 1) | Done | **Implemented** | `commands/system.rs::crash_report` registered (local-only log; `install_crash_hook` called in `lib.rs` setup). Matches the fork’s local-only Electron behaviour; no network collector. |
 | `updater` (§1.16, 3) | Done (disabled) | **Stub/degraded** | `commands/system.rs` (3 registered) is hard-disabled by design: status always `disabled`, download/install always error, `onStatus` is a frontend no-op — mirrors Electron `updatesEnabled=false`; there is no Tauri updater feed. |
 | `lifecycle` (§1.17, 2) | Done | **Implemented** | `commands/window.rs::lifecycle_reply`/`lifecycle_flush_reply` registered; builder-wide close guard + quit routing wired in `lib.rs` (`on_window_event`, `ExitRequested`). |
 | `exportSegments` (§1.18, 8) | Done | **Stub/degraded** | `commands/export_segments.rs` (9 registered session-store cmds incl. `export_segments_join` (T76) and caller-reported `export_segments_complete_segment` (T251)) + `segments.rs` (4 spawn/join/cancel/plan-check) + `windows_aux.rs::segment_worker_open`. Gaps in header: `start` now opens worker windows best-effort (T102); no encoder probing/`resolveExportArgs`; simplified tiling (no clip/history cuts); join gates on completion for planned sessions but verifies no per-segment frame counts. T448 (in tree `2e8a104`+`18d2363`, CI run 11+ pending at writing) adds the Electron `buildAssembleArgs` join extras that apply here — validated `start.chaptersMetadata` muxed as chapters, `-tag:v hvc1` for HEVC, `-video_track_timescale` pinned to the frame grid, and the session WAV re-encoded (AAC clamped 32..512k, `pcm_s24le` for ProRes) instead of stream-copied PCM (plus the T447 refusal of an expected-but-unfinished WAV) — but not Dolby/smart-audio copy, caption inputs, or start timecode, and non-ProRes segments still go through the concat demuxer rather than Electron's byte-append (boundary drift unverified); the separate `segments::segment_join` remains concat-demuxer video-only (no audio/chapters/tag/timescale args; MXF OP-Atom unsupported). |
-| `linkedComp` (§1.19, 3) | Done | **Stub/degraded** | `commands/windows_aux.rs`: `linkedcomp_open`/`linkedcomp_close` registered; `linked_comp_post` is now defined there (hub relay + envelope validation) but **not yet registered** in `lib.rs` (bridge fire-and-forget via `invokeOrUnavailable`, caught). |
+| `linkedComp` (§1.19, 3) | Done | **Stub/degraded** | `commands/windows_aux.rs`: `linkedcomp_open`/`linkedcomp_close` registered; `linked_comp_post` defined there (hub relay + envelope validation) is now **registered** in `lib.rs:404` and called by the bridge fire-and-forget via `invokeOrUnavailable` (caught, `tauri-bridge.ts:1856`). |
 | `renderCache` (§1.20, 13) | Done | **Implemented** | `commands/render_cache.rs` (12 registered: consolidated `rendercache_get_settings`/`set_settings`/`dir`/`stats`/`clear` plus `render_cache_open`/`put`/`get`/`delete`/`list`/`stat`/`pick_scratch`, covering all 13 preload methods at snapshot). |
 | `rigging` (§1.21, 2) | Done | **Implemented** (degraded in part) | `commands/rigging.rs` (4 registered incl. aliases `rigging_probe`/`rigging_rig`): probe + headless Blender rig, structured failures. Failure envelopes refined (in tree `2e8a104`+`18d2363`, CI run 11+ pending at writing): an https model URL now fails pre-flight — before the Blender probe, with case-insensitive scheme checks — with the structured `MODEL_DOWNLOAD_FAILED` envelope instead of being masked by `BACKEND_UNAVAILABLE` on a stock install (and the probe now lists the attempted Blender candidates). Gaps unchanged: https model URLs still fail (std-only HTTP, no TLS — pass a local path or `file://` URL); bundled Blender is gitignored/not bundled by `tauri.conf.json` (integrator must bundle it). |
 | `keychain` (§1.22, 3) | Done | **Implemented** (degraded in part) | `commands/services.rs` (14 cmds registered; `keychain_get`/`set`/`delete` + extras) — OS keyring primary via `keyring` 3.6.3 (Windows Credential Manager/DPAPI via the `windows-native` feature, service `OpenEditor`), gated by `keychain-index.json` (ids only); legacy `openreel-keys.json` is read/migration-only and `set` fails closed on keyring error (index insert rolled back, no plaintext write, error returned), matching Electron `safeStorage` refusal. Electron-stored keys do not carry over. Re-verified not regressed against the current tree (in tree `2e8a104`+`18d2363`, CI run 11+ pending at writing): `keychain_set_locked` still rolls back the index insert and returns `Err` on keyring failure with no plaintext write (fail-closed test present in `services.rs`). |
@@ -413,10 +423,11 @@ Checked against current code:
 - [x] **Media braces — FIXED on `main`.** The brace/syntax errors in
   `commands/media.rs` are fixed on `main` and are no longer a
   first-compile blocker for that file.
-- [x] **Handler completeness 195/195 (T90/T125) — CHECKED.** The single
-  `generate_handler!` in `src/lib.rs` lists 195 registered commands and
-  every one is defined (T90 wiring, T125 invoke-name audit; 0
-  registered-but-undefined at the T100 recount). Re-run the grep before
+- [x] **Handler completeness 210/210 (T801/T843 recount, HEAD `5dacf27`)
+  — CHECKED.** The single `generate_handler!` in `src/lib.rs` lists 210
+  registered commands and every one is defined (0 registered-but-undefined,
+  0 defined-but-not-registered; regex parse skipping intervening
+  `#[allow(...)]` lines — see Parity status). Re-run the recount before
   tagging in case a later wave drifts the count.
 - [x] **Renderer `tsc` errors, runs 1–3 — FIXED, verified green in
   runs 8–9.** Run 1's 25 errors and run 2's remaining 8 (segment test,
@@ -462,10 +473,11 @@ Pending, in order — commit post-`6c1558c` fixes → run 10
   `ci-logs/memory-electron-baseline.json`). The Tauri exe has not yet
   been built green (run `49192091818` in progress at writing) or
   memory-measured.
-- [ ] **Registration drift guard:** re-run the T100 grep before tagging —
-  counts moved repeatedly during 2026-12-14 (160 → 180 → 195 registered)
-  as modules were wired; a half-landed wave can reintroduce
-  registered-but-undefined or orphan-module compile failures.
+- [ ] **Registration drift guard:** re-run the recount before tagging —
+  counts moved repeatedly during 2026-12-14 as modules were wired (210
+  registered at the T801/T843 recount, HEAD `5dacf27`); a half-landed
+  wave can reintroduce registered-but-undefined or orphan-module
+  compile failures.
 
 ## Memory rationale and measurement protocol
 

@@ -9,6 +9,10 @@
 //!   is atomic: the JSON is fully written (and flushed to disk) to a temp
 //!   sibling in the destination directory, then renamed over the target, so
 //!   a crash or write failure mid-save never corrupts the previous file.
+//!   Before that rename, an existing non-empty target is copied to its
+//!   rolling backup ([`backup_path_for`], `<path>.bak`, replaced on every
+//!   overwriting save), so a crash mid-save still leaves the previous save
+//!   available via [`load_backup`].
 //! * Typed-model load/save ([`load_project_model`],
 //!   [`save_project_model`]) over `crate::model::ProjectFile`, plus
 //!   [`default_project_file`] building a minimal new project from a
@@ -22,6 +26,11 @@
 //!   and [`autosave_path_for`] (the canonical autosave sibling path;
 //!   `autosave.rs` owns only scheduling state and defines no path
 //!   convention, so this module is the single source for it).
+//! * Non-mutating validation ([`validate_project_file`] /
+//!   [`validate_project_path`]) reporting structural problems as
+//!   errors and recoverable oddities as warnings in a
+//!   [`ProjectValidation`] report; inspecting a project never
+//!   modifies it.
 //!
 //! # Threading caveat (blocking dialogs)
 //!
@@ -59,7 +68,7 @@
 //! typed model would reject, and treat [`ProjectModel::value`] as the
 //! source of truth there.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -246,6 +255,14 @@ fn ensure_project_extension(path: &Path) -> PathBuf {
 
 /// Load and parse the project file at `path` (any of the accepted project
 /// extensions; content is parsed as JSON regardless of extension).
+///
+/// This raw `Value` loader is deliberately version-agnostic: it does
+/// NOT run [`model::ensure_current_schema`], so files written by a
+/// newer schema version can still be inspected and recovered (e.g.
+/// via [`load_backup`]) by tooling that only needs the raw document.
+/// Only the typed loader ([`load_project_model`]) enforces the
+/// current schema version, because it must interpret the document
+/// as the current typed model.
 pub fn load_project(path: impl AsRef<Path>) -> Result<ProjectModel> {
     let path = path.as_ref().to_path_buf();
     let text = fs::read_to_string(&path)?;
@@ -253,12 +270,55 @@ pub fn load_project(path: impl AsRef<Path>) -> Result<ProjectModel> {
     Ok(ProjectModel::from_value(path, value))
 }
 
+/// Rolling-backup sibling path for `path`: `".bak"` appended to the
+/// *full* file name — `movie.oreel` -> `movie.oreel.bak`, `w5.openreel.json`
+/// -> `w5.openreel.json.bak`, extensionless `movie` -> `movie.bak`.
+///
+/// This deliberately does NOT use `Path::with_extension`, which would
+/// replace the final extension wholesale (`movie.oreel` -> `movie.bak`,
+/// `w5.openreel.json` -> `w5.openreel.bak`) and could collide with a
+/// different project's backup. Appending to the whole path string puts
+/// `.bak` after the full file name regardless of its extensions.
+pub fn backup_path_for(path: &Path) -> PathBuf {
+    let mut os_path = path.as_os_str().to_owned();
+    os_path.push(".bak");
+    PathBuf::from(os_path)
+}
+
+/// Load the rolling backup ([`backup_path_for`]) for `path`: a thin
+/// wrapper over [`load_project`] for recovery UX (e.g. after a save went
+/// wrong, reopen the `<path>.bak` left by the previous overwriting save).
+/// The returned model's `path` is the backup path itself. Errors are the
+/// usual [`ProjectIoError`]s (missing backup -> [`ProjectIoError::Io`]).
+pub fn load_backup(path: &Path) -> Result<ProjectModel> {
+    load_project(backup_path_for(path))
+}
+
 /// Save `value` as pretty-printed JSON to `path`, atomically: serialize
 /// first, write + flush + `sync_all` a uniquely-named temp sibling in the
 /// same directory, then rename it over `path` (with a backup-and-restore
 /// fallback on Windows, where `rename` refuses to overwrite). The previous
-/// file is left intact if any step fails, and no temp/backup files are
-/// left behind on success. Missing parent directories are created.
+/// file is left intact if any step fails, and no temp files are left
+/// behind on success. Missing parent directories are created.
+///
+/// # Rolling backup
+///
+/// When the save overwrites an existing non-empty target file, the
+/// current target is first copied to [`backup_path_for`] (`<path>.bak`,
+/// replacing any previous `.bak`) *after* the temp sibling is written
+/// and synced but *before* the rename over `path` — so a crash at any
+/// point in the rename still leaves the previous save in the `.bak`.
+/// This also precedes the Windows rename-replace fallback, which thus
+/// swaps via its own unique backup sibling only after the rolling `.bak`
+/// is already in place. A brand-new save (no existing target, or an
+/// existing but empty target) creates no `.bak`.
+///
+/// Failure policy: a backup failure is FATAL — the save aborts with
+/// [`ProjectIoError::Io`], the temp sibling is cleaned up, and the
+/// existing target is left untouched. Deliberately not best-effort: the
+/// `.bak` is the only recovery copy of the file being overwritten, so
+/// silently proceeding without it would lose the safety this save is
+/// supposed to guarantee (see the `backup_existing_target` helper).
 ///
 /// The given `path` is used exactly as-is (no extension munging); callers
 /// wanting the dialog behaviour should go through [`save_project_dialog`].
@@ -288,6 +348,19 @@ pub fn save_project(path: impl AsRef<Path>, value: &Value) -> Result<()> {
         return Err(err.into());
     }
 
+    // Rolling backup, before any rename: copy the current (non-empty)
+    // target over `<path>.bak` now that the new content is safely synced
+    // in the temp sibling, so a crash during the rename below leaves the
+    // previous save recoverable from the `.bak`. Placing this before the
+    // `rename` match means the Windows rename-replace fallback (which
+    // swaps via its own unique backup sibling) is also backup-first. A
+    // backup failure aborts the save with the temp cleaned up and the
+    // target untouched (see the doc comment on this function).
+    if let Err(err) = backup_existing_target(path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(err);
+    }
+
     match fs::rename(&temp_path, path) {
         Ok(()) => sync_parent_dir(&parent),
         Err(first_err) if !path.exists() => {
@@ -296,23 +369,24 @@ pub fn save_project(path: impl AsRef<Path>, value: &Value) -> Result<()> {
         }
         Err(_) => {
             // Windows `rename` will not overwrite an existing destination.
-            // Swap via a backup sibling instead, restoring the original if
-            // the second rename fails. There is a brief window where the
-            // destination does not exist, which is unavoidable without
-            // MoveFileEx(REPLACE_EXISTING); the original content survives
-            // in the backup until the swap completes.
-            let backup_path = unique_sibling(path, "bak");
-            if let Err(err) = fs::rename(path, &backup_path) {
+            // Swap via a unique backup sibling instead (distinct from the
+            // rolling `.bak` written above, which is already in place),
+            // restoring the original if the second rename fails. There is a
+            // brief window where the destination does not exist, which is
+            // unavoidable without MoveFileEx(REPLACE_EXISTING); the original
+            // content survives in the backup until the swap completes.
+            let swap_path = unique_sibling(path, "bak");
+            if let Err(err) = fs::rename(path, &swap_path) {
                 let _ = fs::remove_file(&temp_path);
                 return Err(err.into());
             }
             match fs::rename(&temp_path, path) {
                 Ok(()) => {
-                    let _ = fs::remove_file(&backup_path);
+                    let _ = fs::remove_file(&swap_path);
                     sync_parent_dir(&parent);
                 }
                 Err(err) => {
-                    let _ = fs::rename(&backup_path, path);
+                    let _ = fs::rename(&swap_path, path);
                     let _ = fs::remove_file(&temp_path);
                     return Err(err.into());
                 }
@@ -331,8 +405,47 @@ pub fn save_project(path: impl AsRef<Path>, value: &Value) -> Result<()> {
 /// the envelope parse error is returned as [`ProjectIoError::Json`]
 /// (the envelope is the primary on-disk format, so its diagnostic is
 /// the more useful one).
+///
+/// Envelope documents — detected exactly as `project_root` detects
+/// them (no top-level `mediaLibrary`, and a top-level `"project"`
+/// object) — are gated through [`model::ensure_current_schema`]
+/// *before* the typed parse:
+/// an envelope whose version is not [`model::SCHEMA_VERSION`] (newer,
+/// older, or missing/invalid) fails as [`ProjectIoError::Json`] with
+/// the `unsupported schema version ...` message instead of being
+/// silently accepted by the version-agnostic `ProjectFile`
+/// deserialization. Bare `Project` documents are exempt: they carry
+/// no version, so the gate would reject them, and they keep the
+/// wrap-at-current behaviour above. Bytes that do not parse as JSON
+/// skip the gate (it needs a parsed `Value`) and fail in the typed
+/// parse exactly as before. The raw loader ([`load_project`]) is
+/// not gated; see its docs for why.
 pub fn load_project_model(path: impl AsRef<Path>) -> Result<model::ProjectFile> {
     let bytes = fs::read(path)?;
+
+    // Schema gate (envelopes only; see above). Detection copies
+    // `project_root`'s envelope test exactly (lines above): no
+    // top-level `mediaLibrary`, and `"project"` present as an
+    // object. A rejection stops the load here (no bare-`Project`
+    // fallback, whose error would hide the version diagnostic); a
+    // pass re-serializes the gated value (currently always the
+    // input unchanged) so the typed parse below sees exactly what
+    // the gate approved. Non-JSON and bare documents fall through
+    // untouched.
+    let gated_bytes = match serde_json::from_slice::<Value>(&bytes) {
+        Ok(value)
+            if value.get("mediaLibrary").is_none()
+                && value.get("project").is_some_and(Value::is_object) =>
+        {
+            use serde::ser::Error as _;
+            let value = model::ensure_current_schema(value).map_err(|err| {
+                ProjectIoError::Json(serde_json::Error::custom(err))
+            })?;
+            Some(serde_json::to_vec(&value)?)
+        }
+        _ => None,
+    };
+    let bytes = gated_bytes.unwrap_or(bytes);
     match serde_json::from_slice::<model::ProjectFile>(&bytes) {
         Ok(file) => Ok(file),
         Err(envelope_err) => match serde_json::from_slice::<model::Project>(&bytes) {
@@ -363,9 +476,11 @@ pub fn save_project_model(path: impl AsRef<Path>, file: &model::ProjectFile) -> 
 /// a unique temp sibling in the destination directory and rename it
 /// over `path` (with the Windows backup-and-restore fallback) — so a
 /// failed Save As never disturbs an existing file at `path` and leaves
-/// no temp/backup litter on success. `path` is used exactly as given
-/// (no extension munging; see [`save_project`]); missing parent
-/// directories are created.
+/// no temp litter on success. When overwriting an existing non-empty
+/// file at `path`, the rolling [`backup_path_for`] `.bak` of its previous
+/// content is intentionally left behind (see [`save_project`]). `path` is
+/// used exactly as given (no extension munging; see [`save_project`]);
+/// missing parent directories are created.
 ///
 /// This is the `String`-error convenience form for UI callers that
 /// want to show the failure directly: filesystem/serialization
@@ -405,6 +520,247 @@ pub fn project_display_name(file: &model::ProjectFile) -> String {
     } else {
         trimmed.to_owned()
     }
+}
+
+/// Report produced by [`validate_project_file`] /
+/// [`validate_project_path`]: every problem found, split by severity.
+/// Validation never mutates the project it inspects (it takes
+/// `&ProjectFile`), and a project with only warnings is still valid.
+///
+/// Severity policy, applied consistently by the checks below:
+///
+/// * **Errors** are structural impossibilities — states the typed
+///   model cannot meaningfully render or resolve: non-positive
+///   composition size / frame rate, duplicate track ids, clips whose
+///   `media_id` is absent from the media library, clips with a
+///   non-positive or non-finite duration, and clips placed before
+///   the timeline origin (negative or non-finite `start_time`).
+/// * **Warnings** are oddities a reader can recover from or that are
+///   resolved at playback: clips overlapping on the same track, and
+///   a `timeline.duration` that falls short of the latest clip end
+///   (the stored duration is a derived value, so a stale one does
+///   not make the project unusable).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProjectValidation {
+    /// Structural problems (see the severity policy above); empty
+    /// means the project is usable.
+    pub errors: Vec<String>,
+    /// Recoverable oddities that do not invalidate the project.
+    pub warnings: Vec<String>,
+}
+
+impl ProjectValidation {
+    /// Whether the project is usable: no errors were found.
+    /// Warnings alone do not invalidate a project.
+    pub fn is_valid(&self) -> bool {
+        self.errors.is_empty()
+    }
+}
+
+/// Validate a typed project without mutating it, reporting every
+/// problem found (see [`ProjectValidation`] for the severity policy).
+///
+/// Checks, all over the main timeline (`project.timeline`; nested
+/// `sequences` timelines are out of scope):
+///
+/// * **Error** — `settings.width` / `settings.height` not `> 0`.
+/// * **Error** — `settings.frame_rate` not finite or not `> 0`.
+/// * **Error** — a track id used by more than one track (one error
+///   per duplicated id, naming the tracks involved).
+/// * **Error** — a clip whose `media_id` is not the id of any item
+///   in `media_library.items`.
+/// * **Error** — a clip whose `duration` is not finite or not `> 0`.
+/// * **Error** — a clip whose `start_time` is not finite or `< 0`:
+///   the timeline has no time before its origin, so such a placement
+///   is structurally impossible (unlike the warning-level oddities
+///   below, it cannot be recovered by re-deriving a stored value).
+/// * **Warning** — clips overlapping on the same track (one warning
+///   per clip that starts before the latest end of an earlier clip
+///   on its track; clips that merely touch end-to-start do not
+///   overlap). The warning carries the track id/name and both clip
+///   ids. Only clips with a finite, non-negative start and a finite,
+///   positive duration participate (the others already drew errors).
+/// * **Warning** — `timeline.duration` is shorter than the maximum
+///   end (`start_time + duration`) over all participating clips
+///   above, or is `NaN`. The warning reports both values.
+///
+/// Every message names the project, track, clip, or media ids (and
+/// track names) involved, plus the offending value where relevant.
+pub fn validate_project_file(file: &model::ProjectFile) -> ProjectValidation {
+    let project = &file.project;
+    let mut validation = ProjectValidation::default();
+    let project_label = format!("project \"{}\" (id \"{}\")", project.name, project.id);
+
+    let settings = &project.settings;
+    if settings.width <= 0 {
+        validation.errors.push(format!(
+            "{project_label}: settings.width must be > 0, got {}",
+            settings.width
+        ));
+    }
+    if settings.height <= 0 {
+        validation.errors.push(format!(
+            "{project_label}: settings.height must be > 0, got {}",
+            settings.height
+        ));
+    }
+    if !settings.frame_rate.is_finite() || settings.frame_rate <= 0.0 {
+        validation.errors.push(format!(
+            "{project_label}: settings.frame_rate must be > 0 and finite, got {}",
+            settings.frame_rate
+        ));
+    }
+
+    // Duplicate track ids: one error per duplicated id, naming the
+    // tracks sharing it. `BTreeMap` keeps the reports sorted by id.
+    let mut track_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for track in &project.timeline.tracks {
+        *track_counts.entry(track.id.as_str()).or_default() += 1;
+    }
+    for (track_id, count) in &track_counts {
+        if *count > 1 {
+            let names: Vec<String> = project
+                .timeline
+                .tracks
+                .iter()
+                .filter(|track| track.id == *track_id)
+                .map(|track| format!("\"{}\"", track.name))
+                .collect();
+            validation.errors.push(format!(
+                "{project_label}: timeline: duplicate track id \"{track_id}\" appears {count} \
+                 times (tracks {})",
+                names.join(", ")
+            ));
+        }
+    }
+
+    let media_ids: HashSet<&str> = project
+        .media_library
+        .items
+        .iter()
+        .map(|item| item.id.as_str())
+        .collect();
+
+    // Maximum clip end over clips that can be placed on the timeline
+    // at all (finite, non-negative start; finite, positive duration;
+    // finite end). Invalid clips already produced errors above and
+    // must not also skew the timeline-duration warning.
+    let mut max_clip_end: Option<f64> = None;
+
+    for track in &project.timeline.tracks {
+        let track_label = format!("track \"{}\" (id \"{}\")", track.name, track.id);
+        for clip in &track.clips {
+            let clip_label = format!("clip \"{}\"", clip.id);
+            if !media_ids.contains(clip.media_id.as_str()) {
+                validation.errors.push(format!(
+                    "{project_label}: {track_label}: {clip_label}: references missing \
+                     media_id \"{}\" (not found in media library)",
+                    clip.media_id
+                ));
+            }
+            let duration_ok = clip.duration.is_finite() && clip.duration > 0.0;
+            if !duration_ok {
+                validation.errors.push(format!(
+                    "{project_label}: {track_label}: {clip_label}: duration must be > 0 \
+                     and finite, got {}",
+                    clip.duration
+                ));
+            }
+            let start_ok = clip.start_time.is_finite() && clip.start_time >= 0.0;
+            if !start_ok {
+                validation.errors.push(format!(
+                    "{project_label}: {track_label}: {clip_label}: start_time must be \
+                     >= 0 and finite, got {}",
+                    clip.start_time
+                ));
+            }
+            if start_ok && duration_ok {
+                let end = clip.start_time + clip.duration;
+                if end.is_finite() {
+                    max_clip_end = Some(max_clip_end.map_or(end, |max| max.max(end)));
+                }
+            }
+        }
+
+        // Overlaps within this track: walk placeable clips in start
+        // order and warn on each clip that starts before the latest
+        // end seen so far (tracked alongside the clip owning it, so
+        // a long clip overlapping several later ones is reported
+        // against each). End-to-start touching is not an overlap.
+        let mut placeable: Vec<&model::Clip> = track
+            .clips
+            .iter()
+            .filter(|clip| {
+                clip.start_time.is_finite()
+                    && clip.start_time >= 0.0
+                    && clip.duration.is_finite()
+                    && clip.duration > 0.0
+                    && (clip.start_time + clip.duration).is_finite()
+            })
+            .collect();
+        placeable.sort_by(|a, b| {
+            a.start_time
+                .partial_cmp(&b.start_time)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let mut latest_end: Option<f64> = None;
+        let mut latest_clip: Option<&model::Clip> = None;
+        for clip in placeable {
+            let end = clip.start_time + clip.duration;
+            if let (Some(previous_end), Some(previous_clip)) = (latest_end, latest_clip) {
+                if clip.start_time < previous_end {
+                    validation.warnings.push(format!(
+                        "{project_label}: {track_label}: clip \"{}\" (start_time {}, \
+                         duration {}) overlaps clip \"{}\" (start_time {}, duration {}) \
+                         on the same track",
+                        clip.id,
+                        clip.start_time,
+                        clip.duration,
+                        previous_clip.id,
+                        previous_clip.start_time,
+                        previous_clip.duration,
+                    ));
+                }
+            }
+            if latest_end.is_none_or(|max| end > max) {
+                latest_end = Some(end);
+                latest_clip = Some(clip);
+            }
+        }
+    }
+
+    if let Some(max_end) = max_clip_end {
+        let timeline_duration = project.timeline.duration;
+        if timeline_duration.is_nan() {
+            validation.warnings.push(format!(
+                "{project_label}: timeline: duration is NaN, but clips end at \
+                 {max_end} (maximum clip end)"
+            ));
+        } else if timeline_duration < max_end {
+            validation.warnings.push(format!(
+                "{project_label}: timeline: duration {timeline_duration} is less than \
+                 the maximum clip end {max_end}"
+            ));
+        }
+    }
+
+    validation
+}
+
+/// Load the project at `path` as a typed
+/// [`model::ProjectFile`] (see [`load_project_file`]) and
+/// [`validate_project_file`] it, without modifying the file or the
+/// loaded model in any persistent way.
+///
+/// A load failure (missing file, invalid JSON, unsupported schema
+/// version, ...) is an `Err` carrying the loader's message; a
+/// successfully loaded but invalid project is an `Ok` report whose
+/// [`ProjectValidation::errors`] describe the problems — validation
+/// findings are data, not load errors.
+pub fn validate_project_path(path: &Path) -> std::result::Result<ProjectValidation, String> {
+    let file = load_project_file(path)?;
+    Ok(validate_project_file(&file))
 }
 
 /// Canonical autosave sibling path for `project_path`:
@@ -573,6 +929,39 @@ fn epoch_millis_now() -> i64 {
         .unwrap_or(0)
 }
 
+/// Copy the current target at `path` to its rolling backup
+/// ([`backup_path_for`]), replacing any previous `.bak`.
+///
+/// No-ops (without creating a `.bak`) when `path` does not exist yet or
+/// exists but is empty — an empty file holds no save worth recovering.
+/// Any other failure (unstat-able existing target, copy failure, sync
+/// failure) is returned as [`ProjectIoError::Io`] so the caller aborts
+/// the save before touching the target: proceeding without the backup
+/// would overwrite the only other copy of the previous save.
+/// `fs::copy` truncates/replaces an existing `.bak` destination.
+fn backup_existing_target(path: &Path) -> Result<()> {
+    let metadata = match fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.into()),
+    };
+    if metadata.len() == 0 {
+        return Ok(());
+    }
+    let backup_path = backup_path_for(path);
+    fs::copy(path, &backup_path)?;
+    // Flush the copy to disk (and, best-effort on Unix, its directory
+    // entry) so the `.bak` is there to recover from even if the machine
+    // — not just the process — dies during the rename that follows.
+    fs::File::open(&backup_path)?.sync_all()?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            sync_parent_dir(parent);
+        }
+    }
+    Ok(())
+}
+
 /// Write all bytes to `file`, flush, and sync it to disk.
 fn write_and_sync(file: &mut fs::File, bytes: &[u8]) -> io::Result<()> {
     file.write_all(bytes)?;
@@ -703,7 +1092,8 @@ mod tests {
 
         // Second save over the same path exercises the replace-existing
         // path (the Windows rename fallback); content must be the new
-        // value, still with no litter.
+        // value, still with no temp litter — the one extra entry is the
+        // intentional rolling `.bak` of the first save.
         let value2 = json!({
             "project": {
                 "name": "T505 Sample v2",
@@ -711,7 +1101,7 @@ mod tests {
             }
         });
         save_project(&path, &value2).unwrap();
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2); // target + rolling `.bak`
         let loaded2 = load_project(&path).unwrap();
         assert_eq!(loaded2.value, value2);
         assert_eq!(loaded2.name.as_deref(), Some("T505 Sample v2"));
@@ -833,6 +1223,85 @@ mod tests {
     }
 
     #[test]
+    fn load_project_model_rejects_newer_envelope_version() {
+        let dir = temp_test_dir("t837-newer-version");
+
+        // Envelope at a future version: the typed loader must reject
+        // it via `ensure_current_schema` BEFORE the typed parse,
+        // which would otherwise happily accept any `version` string.
+        let mut file = default_project_file(NewProjectSpec::horizontal());
+        file.version = "9.0.0".to_string();
+        let path = dir.join("future.oreel");
+        fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+
+        let err = load_project_model(&path).unwrap_err();
+        assert!(
+            matches!(&err, ProjectIoError::Json(_)),
+            "unsupported envelope must fail as ProjectIoError::Json, got: {err:?}"
+        );
+        let message = err.to_string();
+        assert!(
+            message.contains("unsupported") && message.contains("9.0.0"),
+            "unexpected error: {message}"
+        );
+        // The String-error wrapper surfaces the same rejection.
+        let wrapped = load_project_file(&path).unwrap_err();
+        assert!(
+            wrapped.contains("unsupported"),
+            "unexpected error: {wrapped}"
+        );
+
+        // The raw Value loader stays version-agnostic by design (see
+        // `load_project` docs): it still reads the future file fine.
+        let raw = load_project(&path).unwrap();
+        assert_eq!(raw.value["version"].as_str(), Some("9.0.0"));
+        assert_eq!(raw.name.as_deref(), Some("Untitled Project"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_project_model_loads_current_envelope_version() {
+        let dir = temp_test_dir("t837-current-version");
+
+        // Envelope at the current schema version passes the gate
+        // unchanged and loads exactly (the w5 fixture above covers
+        // the same pass-through at 1.2.0 through real file bytes).
+        let file = default_project_file(NewProjectSpec::horizontal());
+        assert_eq!(file.version, model::SCHEMA_VERSION);
+        let path = dir.join("current.oreel");
+        fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+        assert_eq!(load_project_model(&path).unwrap(), file);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_project_model_wraps_bare_project_without_version_gate() {
+        let dir = temp_test_dir("t837-bare-no-gate");
+
+        // Bare `Project` document (no envelope, hence no version):
+        // the gate must NOT run (it would reject the missing
+        // version); the document is wrapped at the current schema
+        // version with its content unchanged.
+        let bare = default_project_file(NewProjectSpec::horizontal()).project;
+        let bare_bytes = serde_json::to_vec(&bare).unwrap();
+        // Pin the fixture shape: neither envelope key is present, so
+        // the gate's `"project"` detection does not fire.
+        let bare_value: Value = serde_json::from_slice(&bare_bytes).unwrap();
+        assert!(bare_value.get("project").is_none());
+        assert!(bare_value.get("version").is_none());
+
+        let path = dir.join("bare.json");
+        fs::write(&path, &bare_bytes).unwrap();
+        let loaded = load_project_model(&path).unwrap();
+        assert_eq!(loaded.version, model::SCHEMA_VERSION);
+        assert_eq!(loaded.project, bare);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn save_project_as_round_trips_and_load_project_file_matches_typed_loader() {
         let dir = temp_test_dir("t733-save-as");
 
@@ -851,11 +1320,12 @@ mod tests {
         assert_eq!(load_project_model(&path).unwrap(), file);
 
         // Saving As over an existing file replaces it atomically
-        // (existing-file rename path), still with no litter.
+        // (existing-file rename path), still with no temp litter — the
+        // one extra entry is the intentional rolling `.bak`.
         let mut updated = file.clone();
         updated.project.name = "Save As Sample v2".to_string();
         assert_eq!(save_project_as(&updated, &path).unwrap(), path);
-        assert_eq!(fs::read_dir(&dest_dir).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(&dest_dir).unwrap().count(), 2); // target + rolling `.bak`
         assert_eq!(load_project_file(&path).unwrap(), updated);
 
         // The String-error wrapper surfaces failures as text (the
@@ -865,6 +1335,101 @@ mod tests {
             err.contains("project file I/O error"),
             "unexpected load error: {err}"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rolling_backup_on_overwrite_preserves_previous_save() {
+        // Naming: `.bak` appended to the FULL file name, never a
+        // `with_extension` replacement of the final extension.
+        let dir_prefix = Path::new("some").join("dir");
+        assert_eq!(
+            backup_path_for(&dir_prefix.join("movie.oreel")),
+            dir_prefix.join("movie.oreel.bak")
+        );
+        assert_eq!(
+            backup_path_for(&dir_prefix.join("w5.openreel.json")),
+            dir_prefix.join("w5.openreel.json.bak")
+        );
+        assert_eq!(
+            backup_path_for(&dir_prefix.join("movie")),
+            dir_prefix.join("movie.bak")
+        );
+        assert_eq!(
+            backup_path_for(Path::new("movie.oreel")),
+            PathBuf::from("movie.oreel.bak")
+        );
+
+        let dir = temp_test_dir("t768-rolling-bak");
+        let path = dir.join("movie.oreel");
+        let bak = backup_path_for(&path);
+        let v1 = json!({ "project": { "name": "First", "timeline": { "duration": 1 } } });
+        let v2 = json!({ "project": { "name": "Second", "timeline": { "duration": 2 } } });
+        let v3 = json!({ "project": { "name": "Third", "timeline": { "duration": 3 } } });
+
+        // First save: no existing target, so no backup is created.
+        save_project(&path, &v1).unwrap();
+        assert!(!bak.exists(), "first save must not create a .bak");
+
+        // Second save: `.bak` holds the FIRST save's content, and
+        // `load_backup` round-trips it (path points at the `.bak`).
+        save_project(&path, &v2).unwrap();
+        assert!(bak.exists());
+        assert_eq!(load_project(&bak).unwrap().value, v1);
+        let recovered = load_backup(&path).unwrap();
+        assert_eq!(recovered.value, v1);
+        assert_eq!(recovered.name.as_deref(), Some("First"));
+        assert_eq!(recovered.path.as_path(), bak.as_path());
+        assert_eq!(load_project(&path).unwrap().value, v2);
+
+        // Third save: the `.bak` rolls forward to the SECOND save.
+        save_project(&path, &v3).unwrap();
+        assert_eq!(load_backup(&path).unwrap().value, v2);
+        assert_eq!(load_project(&path).unwrap().value, v3);
+
+        // Extensionless target: backup is `<name>.bak` beside it, with
+        // the same first-save/second-save behaviour.
+        let bare = dir.join("movie");
+        let bare_bak = backup_path_for(&bare);
+        assert_eq!(bare_bak, dir.join("movie.bak"));
+        save_project(&bare, &v1).unwrap();
+        assert!(!bare_bak.exists());
+        save_project(&bare, &v2).unwrap();
+        assert_eq!(load_backup(&bare).unwrap().value, v1);
+        assert_eq!(load_project(&bare).unwrap().value, v2);
+
+        // Existing but EMPTY target: nothing worth recovering, so the
+        // save creates no `.bak`.
+        let empty_path = dir.join("empty.oreel");
+        fs::write(&empty_path, b"").unwrap();
+        save_project(&empty_path, &v1).unwrap();
+        assert!(!backup_path_for(&empty_path).exists());
+        assert_eq!(load_project(&empty_path).unwrap().value, v1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_failure_aborts_save_and_leaves_target_intact() {
+        let dir = temp_test_dir("t768-bak-failure");
+        let path = dir.join("movie.oreel");
+        let v1 = json!({ "project": { "name": "First", "timeline": { "duration": 1 } } });
+        let v2 = json!({ "project": { "name": "Second", "timeline": { "duration": 2 } } });
+        save_project(&path, &v1).unwrap();
+
+        // Block the rolling backup by occupying `<path>.bak` with a
+        // directory: the copy must fail, the save must abort as an Io
+        // error, and the existing target must be left untouched with no
+        // temp litter (only the target and the blocking directory).
+        fs::create_dir(backup_path_for(&path)).unwrap();
+        let result = save_project(&path, &v2);
+        assert!(
+            matches!(result, Err(ProjectIoError::Io(_))),
+            "backup failure must abort with ProjectIoError::Io"
+        );
+        assert_eq!(load_project(&path).unwrap().value, v1);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -922,5 +1487,467 @@ mod tests {
             autosave_path_for(Path::new("movie.oreel")),
             PathBuf::from("movie.autosave.oreel")
         );
+    }
+
+    // --- validate_project_file / validate_project_path (T877) ---
+
+    /// Minimal typed media item for validation fixtures (fields
+    /// spelled out like `app::model_media_item`; the metadata is the
+    /// all-default `MediaMetadata`, which validation does not read).
+    fn validation_media_item(id: &str) -> model::MediaItem {
+        use std::collections::BTreeMap;
+
+        model::MediaItem {
+            id: id.to_string(),
+            name: format!("{id}.mov"),
+            media_type: model::MediaType::Video,
+            file_handle: None,
+            blob: None,
+            metadata: model::MediaMetadata::default(),
+            thumbnail_url: None,
+            waveform_data: None,
+            channel_preset: None,
+            channel_layout: None,
+            filmstrip_thumbnails: None,
+            is_placeholder: None,
+            original_url: None,
+            native_source: None,
+            source_file: None,
+            copied_from: None,
+            is_pending: None,
+            kieai_error: None,
+            kieai_task_id: None,
+            markers: None,
+            color_interpretation: None,
+            interpretation: None,
+            vr_properties: None,
+            thumbnail_pixel_aspect: None,
+            raw: None,
+            bin_id: None,
+            label: None,
+            comment: None,
+            description: None,
+            scene: None,
+            shot: None,
+            take: None,
+            good_take: None,
+            keywords: None,
+            log_comment: None,
+            reel: None,
+            xmp_source: None,
+            imported_at: None,
+            subclip: None,
+            proxy: None,
+            extra: BTreeMap::new(),
+        }
+    }
+
+    /// Minimal typed clip for validation fixtures (fields spelled out
+    /// like `inspector::sample_model_clip`; validation reads only
+    /// `id` / `media_id` / `start_time` / `duration`).
+    fn validation_clip(
+        id: &str,
+        media_id: &str,
+        track_id: &str,
+        start_time: f64,
+        duration: f64,
+    ) -> model::Clip {
+        use std::collections::BTreeMap;
+
+        model::Clip {
+            id: id.to_string(),
+            media_id: media_id.to_string(),
+            track_id: track_id.to_string(),
+            start_time,
+            duration,
+            in_point: 0.0,
+            out_point: duration,
+            effects: Vec::new(),
+            audio_effects: Vec::new(),
+            transform: model::Transform {
+                position: model::Point { x: 0.5, y: 0.5 },
+                scale: model::Point { x: 1.0, y: 1.0 },
+                rotation: 0.0,
+                anchor: model::Point { x: 0.5, y: 0.5 },
+                opacity: 1.0,
+                border_radius: None,
+                fit_mode: None,
+                rotate_3d: None,
+                perspective: None,
+                transform_style: None,
+                crop: None,
+                extra: BTreeMap::new(),
+            },
+            blend_mode: None,
+            blend_opacity: None,
+            color_grading: None,
+            volume: 1.0,
+            surround_pan: None,
+            channel_map: None,
+            fade: None,
+            automation: None,
+            keyframes: Vec::new(),
+            speed: None,
+            reversed: None,
+            smooth_slow_mo: None,
+            time_interpolation: None,
+            interpolation_quality: None,
+            stabilization: None,
+            emphasis_animation: None,
+            chroma_key: None,
+            object_removal: None,
+            speed_keyframes: None,
+            freeze_frames: None,
+            pitch_correction: None,
+            color_interpretation: None,
+            ocio_input_space: None,
+            audio_type: None,
+            audio_track_index: None,
+            label: None,
+            markers: None,
+            metadata: None,
+            group_id: None,
+            extra: BTreeMap::new(),
+        }
+    }
+
+    /// Push a clip onto `file`'s track at `track_index` and return
+    /// that track's id. The timeline duration is lifted clear of any
+    /// clip end so the stale-duration warning stays out of fixtures
+    /// that are not about it (those tests override it afterwards).
+    fn push_validation_clip(
+        file: &mut ProjectFile,
+        track_index: usize,
+        clip_id: &str,
+        media_id: &str,
+        start_time: f64,
+        duration: f64,
+    ) -> String {
+        let track_id = file.project.timeline.tracks[track_index].id.clone();
+        file.project.timeline.tracks[track_index]
+            .clips
+            .push(validation_clip(
+                clip_id,
+                media_id,
+                &track_id,
+                start_time,
+                duration,
+            ));
+        file.project.timeline.duration = 3600.0;
+        track_id
+    }
+
+    fn push_validation_media(file: &mut ProjectFile, media_id: &str) {
+        file.project
+            .media_library
+            .items
+            .push(validation_media_item(media_id));
+    }
+
+    /// Whether some message contains every needle.
+    fn validation_has(messages: &[String], needles: &[&str]) -> bool {
+        messages
+            .iter()
+            .any(|message| needles.iter().all(|needle| message.contains(needle)))
+    }
+
+    #[test]
+    fn validate_default_project_file_has_no_errors_and_does_not_mutate() {
+        let file = default_project_file(NewProjectSpec::horizontal());
+        let before = file.clone();
+
+        let validation = validate_project_file(&file);
+        assert!(
+            validation.errors.is_empty(),
+            "default project must be valid, got: {:?}",
+            validation.errors
+        );
+        assert!(validation.is_valid());
+        assert!(
+            validation.warnings.is_empty(),
+            "default project has no clips, so no warnings either: {:?}",
+            validation.warnings
+        );
+        // Validation is read-only.
+        assert_eq!(file, before);
+
+        // `is_valid` is exactly "no errors": warnings alone pass.
+        assert!(ProjectValidation::default().is_valid());
+        assert!(
+            ProjectValidation {
+                errors: Vec::new(),
+                warnings: vec!["oddity".to_string()],
+            }
+            .is_valid()
+        );
+        assert!(
+            !ProjectValidation {
+                errors: vec!["broken".to_string()],
+                warnings: Vec::new(),
+            }
+            .is_valid()
+        );
+    }
+
+    #[test]
+    fn validate_settings_width_height_and_frame_rate_must_be_positive() {
+        // Width 0: one error naming the project and the bad value.
+        let mut file = default_project_file(NewProjectSpec::horizontal());
+        file.project.settings.width = 0;
+        let validation = validate_project_file(&file);
+        assert_eq!(validation.errors.len(), 1, "{:?}", validation.errors);
+        assert!(validation_has(
+            &validation.errors,
+            &[
+                "settings.width",
+                "got 0",
+                "Untitled Project",
+                file.project.id.as_str(),
+            ],
+        ));
+        assert!(!validation.is_valid());
+
+        // Height below zero: same shape.
+        let mut file = default_project_file(NewProjectSpec::horizontal());
+        file.project.settings.height = -5;
+        let validation = validate_project_file(&file);
+        assert_eq!(validation.errors.len(), 1, "{:?}", validation.errors);
+        assert!(validation_has(&validation.errors, &["settings.height", "got -5"]));
+        assert!(!validation.is_valid());
+
+        // Frame rate: zero, negative, NaN, and infinite all fail.
+        for bad_frame_rate in [0.0, -30.0, f64::NAN, f64::INFINITY] {
+            let mut file = default_project_file(NewProjectSpec::horizontal());
+            file.project.settings.frame_rate = bad_frame_rate;
+            let validation = validate_project_file(&file);
+            assert!(
+                validation_has(&validation.errors, &["settings.frame_rate"]),
+                "frame_rate {bad_frame_rate} must be an error, got: {:?}",
+                validation.errors
+            );
+            assert!(!validation.is_valid());
+        }
+    }
+
+    #[test]
+    fn validate_duplicate_track_ids_is_an_error() {
+        let mut file = default_project_file(NewProjectSpec::horizontal());
+        let duplicated_id = file.project.timeline.tracks[0].id.clone();
+        // Point the audio track at the video track's id.
+        file.project.timeline.tracks[1].id = duplicated_id.clone();
+
+        let validation = validate_project_file(&file);
+        assert_eq!(validation.errors.len(), 1, "{:?}", validation.errors);
+        assert!(validation_has(
+            &validation.errors,
+            &[
+                "duplicate track id",
+                duplicated_id.as_str(),
+                "Video 1",
+                "Audio 1",
+            ],
+        ));
+        assert!(!validation.is_valid());
+    }
+
+    #[test]
+    fn validate_clip_referencing_missing_media_is_an_error() {
+        // The default media library is empty, so any media_id dangles.
+        let mut file = default_project_file(NewProjectSpec::horizontal());
+        let track_id = push_validation_clip(&mut file, 0, "clip-orphan", "media-absent", 0.0, 2.0);
+
+        let validation = validate_project_file(&file);
+        assert_eq!(validation.errors.len(), 1, "{:?}", validation.errors);
+        assert!(validation_has(
+            &validation.errors,
+            &[
+                "clip-orphan",
+                "media-absent",
+                "Video 1",
+                track_id.as_str(),
+            ],
+        ));
+        assert!(!validation.is_valid());
+
+        // Adding the referenced item to the library resolves it:
+        // the media check is a lookup, not a blanket rejection.
+        push_validation_media(&mut file, "media-absent");
+        let validation = validate_project_file(&file);
+        assert!(
+            validation.errors.is_empty(),
+            "referenced media resolves the error: {:?}",
+            validation.errors
+        );
+        assert!(validation.is_valid());
+    }
+
+    #[test]
+    fn validate_clip_duration_must_be_positive_and_finite() {
+        for bad_duration in [0.0, -2.0, f64::NAN, f64::INFINITY] {
+            let mut file = default_project_file(NewProjectSpec::horizontal());
+            push_validation_media(&mut file, "media-1");
+            push_validation_clip(&mut file, 0, "clip-bad-duration", "media-1", 0.0, bad_duration);
+
+            let validation = validate_project_file(&file);
+            assert_eq!(
+                validation.errors.len(),
+                1,
+                "duration {bad_duration}: {:?}",
+                validation.errors
+            );
+            assert!(validation_has(&validation.errors, &["clip-bad-duration", "duration"]));
+            assert!(!validation.is_valid());
+        }
+    }
+
+    #[test]
+    fn validate_clip_negative_or_nonfinite_start_is_an_error() {
+        // Per the documented severity policy a clip placed before
+        // the timeline origin (or nowhere finite at all) is a
+        // structural impossibility, hence an error — unlike the
+        // warning-level overlap / stale-duration oddities.
+        for bad_start in [-1.0, f64::NAN, f64::INFINITY] {
+            let mut file = default_project_file(NewProjectSpec::horizontal());
+            push_validation_media(&mut file, "media-1");
+            push_validation_clip(&mut file, 0, "clip-bad-start", "media-1", bad_start, 2.0);
+
+            let validation = validate_project_file(&file);
+            assert_eq!(
+                validation.errors.len(),
+                1,
+                "start_time {bad_start}: {:?}",
+                validation.errors
+            );
+            assert!(validation_has(&validation.errors, &["clip-bad-start", "start_time"]));
+            assert!(!validation.is_valid());
+            assert!(
+                validation.warnings.is_empty(),
+                "unplaceable clips must not also skew the warnings: {:?}",
+                validation.warnings
+            );
+        }
+    }
+
+    #[test]
+    fn validate_overlapping_clips_on_same_track_warn_with_track_id() {
+        let mut file = default_project_file(NewProjectSpec::horizontal());
+        push_validation_media(&mut file, "media-1");
+        let track_id = push_validation_clip(&mut file, 0, "clip-a", "media-1", 0.0, 5.0);
+        push_validation_clip(&mut file, 0, "clip-b", "media-1", 3.0, 5.0);
+
+        let validation = validate_project_file(&file);
+        assert!(
+            validation.errors.is_empty(),
+            "overlap is a warning, not an error: {:?}",
+            validation.errors
+        );
+        assert!(validation.is_valid());
+        assert_eq!(validation.warnings.len(), 1, "{:?}", validation.warnings);
+        assert!(validation_has(
+            &validation.warnings,
+            &["overlaps", "clip-a", "clip-b", "Video 1", track_id.as_str()],
+        ));
+
+        // Touching end-to-start is not an overlap.
+        let mut file = default_project_file(NewProjectSpec::horizontal());
+        push_validation_media(&mut file, "media-1");
+        push_validation_clip(&mut file, 0, "clip-a", "media-1", 0.0, 5.0);
+        push_validation_clip(&mut file, 0, "clip-b", "media-1", 5.0, 2.0);
+        let validation = validate_project_file(&file);
+        assert!(
+            validation.warnings.is_empty(),
+            "end-to-start touching must not warn: {:?}",
+            validation.warnings
+        );
+
+        // Overlapping in time on *different* tracks is fine.
+        let mut file = default_project_file(NewProjectSpec::horizontal());
+        push_validation_media(&mut file, "media-1");
+        push_validation_clip(&mut file, 0, "clip-a", "media-1", 0.0, 5.0);
+        push_validation_clip(&mut file, 1, "clip-b", "media-1", 3.0, 5.0);
+        let validation = validate_project_file(&file);
+        assert!(
+            validation.warnings.is_empty(),
+            "cross-track overlap must not warn: {:?}",
+            validation.warnings
+        );
+    }
+
+    #[test]
+    fn validate_timeline_duration_shorter_than_max_clip_end_warns() {
+        let mut file = default_project_file(NewProjectSpec::horizontal());
+        push_validation_media(&mut file, "media-1");
+        push_validation_clip(&mut file, 0, "clip-a", "media-1", 0.0, 5.0);
+        // Override the fixture's generous duration: stored 3s, but
+        // the clip ends at 5s.
+        file.project.timeline.duration = 3.0;
+
+        let validation = validate_project_file(&file);
+        assert!(
+            validation.errors.is_empty(),
+            "stale timeline duration is a warning: {:?}",
+            validation.errors
+        );
+        assert!(validation.is_valid());
+        assert_eq!(validation.warnings.len(), 1, "{:?}", validation.warnings);
+        assert!(validation_has(
+            &validation.warnings,
+            &["timeline", "duration 3", "maximum clip end 5"],
+        ));
+
+        // Exactly covering the latest clip end is fine.
+        file.project.timeline.duration = 5.0;
+        let validation = validate_project_file(&file);
+        assert!(
+            validation.warnings.is_empty(),
+            "duration == max clip end must not warn: {:?}",
+            validation.warnings
+        );
+
+        // A NaN stored duration warns instead of silently passing
+        // the `<` comparison (which is always false for NaN).
+        file.project.timeline.duration = f64::NAN;
+        let validation = validate_project_file(&file);
+        assert!(validation_has(&validation.warnings, &["timeline", "NaN"]));
+    }
+
+    #[test]
+    fn validate_project_path_loads_then_validates_and_load_failure_is_err() {
+        let dir = temp_test_dir("t877-validate-path");
+
+        // A valid file on disk validates clean.
+        let file = default_project_file(NewProjectSpec::horizontal());
+        let path = dir.join("valid.oreel");
+        save_project_model(&path, &file).unwrap();
+        let validation = validate_project_path(&path).unwrap();
+        assert!(
+            validation.errors.is_empty(),
+            "saved default project must validate: {:?}",
+            validation.errors
+        );
+        assert!(validation.is_valid());
+
+        // A loadable but invalid file is an `Ok` report carrying
+        // errors — validation findings are data, not load errors.
+        let mut broken = default_project_file(NewProjectSpec::horizontal());
+        broken.project.settings.width = 0;
+        let broken_path = dir.join("broken.oreel");
+        save_project_model(&broken_path, &broken).unwrap();
+        let validation = validate_project_path(&broken_path).unwrap();
+        assert!(!validation.is_valid());
+        assert!(validation_has(&validation.errors, &["settings.width"]));
+
+        // Load failures (missing file, unparseable content) are
+        // `Err`, never an Ok report.
+        let missing_err = validate_project_path(&dir.join("missing.oreel")).unwrap_err();
+        assert!(
+            missing_err.contains("project file I/O error"),
+            "unexpected load error: {missing_err}"
+        );
+        let bad_path = dir.join("bad.oreel");
+        fs::write(&bad_path, b"not json").unwrap();
+        assert!(validate_project_path(&bad_path).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

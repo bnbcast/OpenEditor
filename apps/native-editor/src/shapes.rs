@@ -50,6 +50,20 @@
 //! and star are painted; `mesh-*` kinds fall back to a filled/stroked
 //! rect placeholder (there is no 2D primitive for them).
 //!
+//! Persistence bridge: [`overlay_clip_to_model`] /
+//! [`model_to_overlay_clip`] map [`ShapeOverlayClip`] to/from the
+//! project-file [`model::ShapeClip`] (`Project.shape_clips`). This
+//! defines the transform-to-`rect_frac` mapping left as a TODO by the
+//! app integrator: `transform.position` is the rect centre,
+//! `transform.scale` is the rect size (picture fractions), and
+//! `transform.anchor` is the point of the box sitting on the
+//! position. Unknown model `shape_type`s preview as
+//! [`ShapeKind::Rect`] (the T723 app fallback;
+//! [`model_to_overlay_clip_strict`] returns `None` instead).
+//! Everything the overlay cannot represent (points, keyframes,
+//! effects, `extent`, rotation, ...) is dropped on import or
+//! regenerated on export — see the mapper docs.
+//!
 //! ```ignore
 //! // Next to the text overlay call in `app.rs`, over the same
 //! // resolved picture rect:
@@ -525,8 +539,9 @@ fn default_overlay_stroke_width_px() -> f32 {
 /// A shape clip as the preview overlay sees it: placement, kind,
 /// picture-normalized rect, and fill/stroke style. Distinct from
 /// [`ShapeClipView`] (placement before an id exists, no picture rect
-/// or colours) and from `model::ShapeClip` (the project-file mirror);
-/// the integrator maps between them. Colours are RGBA `[f32; 4]` with
+/// or colours) and from `model::ShapeClip` (the project-file mirror;
+/// bridge: [`overlay_clip_to_model`] / [`model_to_overlay_clip`]).
+/// Colours are RGBA `[f32; 4]` with
 /// linear 0..=1 channels (straight alpha), like `text_clip` styles,
 /// and are converted (clamped) at paint time via
 /// `text_clip::color32_from_rgba`.
@@ -644,6 +659,390 @@ impl ShapeOverlayClip {
         let start = self.clamped_start_sec();
         time_sec >= start && time_sec < start + self.duration_sec
     }
+
+    /// Convert to a project-file [`model::ShapeClip`] on track
+    /// `track_id`. Method form of [`overlay_clip_to_model`]; pure —
+    /// `self` is sanitised on a copy, never mutated.
+    pub fn to_model(&self, track_id: &str) -> model::ShapeClip {
+        overlay_clip_to_model(self, track_id)
+    }
+
+    /// Preview clip from a project-file [`model::ShapeClip`].
+    /// Method form of [`model_to_overlay_clip`]; pure.
+    pub fn from_model(clip: &model::ShapeClip) -> Self {
+        model_to_overlay_clip(clip)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Overlay-clip state ops
+// ---------------------------------------------------------------------------
+//
+// Free functions over the caller-owned `Vec<ShapeOverlayClip>` — there
+// is no panel state struct (`render_shapes_panel` is stateless and
+// returns [`ShapesAction::Add`]; the caller owns the clips vec). The
+// integrator handler is:
+//
+// ```ignore
+// if let ShapesAction::Add(kind) = render_shapes_panel(ui) {
+//     add_shape_clip(clips, kind, playhead_sec, DEFAULT_DURATION_SEC);
+// }
+// // Persisting to `Project.shape_clips` stays integrator-owned:
+// // overlay_clip_to_model(&clips[index], track_id).
+// ```
+
+/// Next `"shape-N"` id for `clips`: `"shape-{max+1}"` where `max` is
+/// the largest numeric suffix among ids of the exact form
+/// `"shape-<usize>"` (`"shape-1"` when none match — empty list, or
+/// only foreign/non-numeric ids such as `"custom"` or `"shape-abc"`).
+/// This is max-plus-one parsing, not `text_clip::next_text_clip_id`'s
+/// smallest-unused rule: `[shape-1, shape-9]` yields `"shape-10"`,
+/// never a gap-filling `"shape-2"`. Pure.
+pub fn next_shape_id(clips: &[ShapeOverlayClip]) -> String {
+    let max_suffix = clips
+        .iter()
+        .filter_map(|clip| {
+            clip.id
+                .strip_prefix("shape-")
+                .and_then(|suffix| suffix.parse::<usize>().ok())
+        })
+        .max()
+        .unwrap_or(0);
+    format!("shape-{}", max_suffix.saturating_add(1))
+}
+
+/// Append a new preview clip of `kind` at `at_sec` lasting
+/// `duration_sec`, and return its index (always the new last element).
+/// The id is [`next_shape_id`]; rect/fill/stroke/width are the
+/// [`ShapeOverlayClip::default`] values (centred `[0.25, 0.25, 0.5,
+/// 0.5]` rect, core default fill/stroke, width 2); times are sanitized
+/// by [`ShapeOverlayClip::new`] (non-finite/negative start -> 0,
+/// non-finite/non-positive duration -> [`DEFAULT_DURATION_SEC`]).
+pub fn add_shape_clip(
+    clips: &mut Vec<ShapeOverlayClip>,
+    kind: ShapeKind,
+    at_sec: f64,
+    duration_sec: f64,
+) -> Option<usize> {
+    let defaults = ShapeOverlayClip::default();
+    let clip = ShapeOverlayClip::new(
+        next_shape_id(clips),
+        at_sec,
+        duration_sec,
+        kind,
+        defaults.rect_frac,
+        defaults.fill_rgba,
+        defaults.stroke_rgba,
+        defaults.stroke_width_px,
+    );
+    clips.push(clip);
+    Some(clips.len() - 1)
+}
+
+/// Append a clone of `clips[index]` with a fresh [`next_shape_id`] id
+/// (all other fields, timing included, copied verbatim) and return
+/// the new clip's index. `None` when `index` is out of range (no
+/// mutation).
+pub fn duplicate_shape_clip(
+    clips: &mut Vec<ShapeOverlayClip>,
+    index: usize,
+) -> Option<usize> {
+    let mut copy = clips.get(index)?.clone();
+    copy.id = next_shape_id(clips);
+    clips.push(copy);
+    Some(clips.len() - 1)
+}
+
+/// Remove `clips[index]`, returning the removed clip (later clips
+/// shift down). `None` when `index` is out of range (no mutation).
+pub fn remove_shape_clip(
+    clips: &mut Vec<ShapeOverlayClip>,
+    index: usize,
+) -> Option<ShapeOverlayClip> {
+    if index >= clips.len() {
+        return None;
+    }
+    Some(clips.remove(index))
+}
+
+// ---------------------------------------------------------------------------
+// Persistence bridge: ShapeOverlayClip <-> model::ShapeClip
+// ---------------------------------------------------------------------------
+
+/// `value` when finite, else `fallback` (sanitizer for imported
+/// model numbers, which can carry `NaN`/infinities from crafted or
+/// legacy project data).
+fn finite_or(value: f64, fallback: f64) -> f64 {
+    if value.is_finite() {
+        value
+    } else {
+        fallback
+    }
+}
+
+/// Alpha channel as a model opacity: finite values clamped to
+/// `0..=1`, non-finite becomes opaque (`1.0`).
+fn sanitize_alpha(alpha: f32) -> f64 {
+    if alpha.is_finite() {
+        alpha.clamp(0.0, 1.0) as f64
+    } else {
+        1.0
+    }
+}
+
+/// Sanitized `[x, y, w, h]` rect for the bridge (both directions):
+/// any non-finite component falls back to the corresponding
+/// [`ShapeOverlayClip::default`] component, and a non-finite or
+/// non-positive width/height likewise. Finite negative origins and
+/// finite oversize values are kept — [`shape_rect`] clamps them at
+/// paint time.
+fn sanitize_rect_frac(rect: [f32; 4]) -> [f32; 4] {
+    let default = default_overlay_rect_frac();
+    let origin = |value: f32, fallback: f32| if value.is_finite() { value } else { fallback };
+    let size = |value: f32, fallback: f32| {
+        if value.is_finite() && value > 0.0 {
+            value
+        } else {
+            fallback
+        }
+    };
+    [
+        origin(rect[0], default[0]),
+        origin(rect[1], default[1]),
+        size(rect[2], default[2]),
+        size(rect[3], default[3]),
+    ]
+}
+
+/// One RGB channel as a byte: finite values clamped to `0..=1` and
+/// scaled by 255 (rounded); non-finite becomes 0 — the same rule as
+/// `text_clip::color32_from_rgba`'s private channel helper.
+fn channel_to_u8(value: f32) -> u8 {
+    let value = if value.is_finite() { value } else { 0.0 };
+    (value.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+/// RGB channels as a core `#rrggbb` hex colour (alpha travels
+/// separately as the style `opacity`). Quantised to 8 bits per
+/// channel — the model's colour representation.
+fn rgba_to_hex_color(rgba: [f32; 4]) -> String {
+    format!(
+        "#{:02x}{:02x}{:02x}",
+        channel_to_u8(rgba[0]),
+        channel_to_u8(rgba[1]),
+        channel_to_u8(rgba[2])
+    )
+}
+
+/// Parse `#rrggbb` / `rrggbb` into linear RGBA `[f32; 4]` with
+/// alpha 1 — the same six-digit-only rule as the app integrator's
+/// copy (`app.rs::parse_hex_color`). Three-digit, eight-digit,
+/// named and `rgb()` colours are `None` (callers keep defaults),
+/// as is any non-ASCII text: `len()` is a byte count, so a
+/// 6-byte string like `"€€"` has no char boundaries at 2/4 and
+/// the `[0..2]`-style slices below would panic without the
+/// `is_ascii` guard (mirrors `collab::color32_from_hex`).
+fn parse_hex_color(text: &str) -> Option<[f32; 4]> {
+    let hex = text.trim().trim_start_matches('#');
+    if hex.len() != 6 || !hex.is_ascii() {
+        return None;
+    }
+    let channel = |pair: &str| u8::from_str_radix(pair, 16).ok().map(|v| v as f32 / 255.0);
+    Some([
+        channel(&hex[0..2])?,
+        channel(&hex[2..4])?,
+        channel(&hex[4..6])?,
+        1.0,
+    ])
+}
+
+/// The `fill`/`stroke` section of a model style as RGBA, when it
+/// carries the solid shape this bridge writes: a string `color`
+/// parseable by [`parse_hex_color`]. A finite `opacity` replaces
+/// the alpha (clamped `0..=1`); gradient fills, missing/non-string
+/// colours and unparseable strings are `None`. Pure.
+fn style_section_rgba(style: &Value, section: &str) -> Option<[f32; 4]> {
+    let section = style.get(section)?;
+    let mut rgba = parse_hex_color(section.get("color")?.as_str()?)?;
+    if let Some(opacity) = section.get("opacity").and_then(Value::as_f64) {
+        rgba[3] = finite_or(opacity, 1.0).clamp(0.0, 1.0) as f32;
+    }
+    Some(rgba)
+}
+
+/// Core `ShapeStyle` value for an overlay clip: solid fill and
+/// stroke from its RGBA colours (hex + clamped `opacity`) and its
+/// stroke width ([`sanitize_stroke_width_px`]). Same shape as
+/// [`default_shape_style`], with the clip's own values. Pure.
+fn overlay_style_value(clip: &ShapeOverlayClip) -> Value {
+    serde_json::json!({
+        "fill": {
+            "type": "solid",
+            "color": rgba_to_hex_color(clip.fill_rgba),
+            "opacity": sanitize_alpha(clip.fill_rgba[3]),
+        },
+        "stroke": {
+            "color": rgba_to_hex_color(clip.stroke_rgba),
+            "width": f64::from(sanitize_stroke_width_px(clip.stroke_width_px)),
+            "opacity": sanitize_alpha(clip.stroke_rgba[3]),
+        },
+    })
+}
+
+/// Picture-normalized `[x, y, w, h]` from a model transform, under
+/// the bridge semantics: `scale` is the box size (picture
+/// fractions), `position` is where the box's `anchor` point sits,
+/// so `x = position.x - scale.x * anchor.x` (same for y). Every
+/// input is sanitized on import: a non-finite/non-positive scale
+/// component becomes the default rect component (`0.5`), a
+/// non-finite position/anchor component becomes `0.5`, and the
+/// result passes through [`sanitize_rect_frac`]. Pure.
+fn rect_frac_from_transform(transform: &model::Transform) -> [f32; 4] {
+    let default = default_overlay_rect_frac();
+    let width = if transform.scale.x.is_finite() && transform.scale.x > 0.0 {
+        transform.scale.x
+    } else {
+        default[2] as f64
+    };
+    let height = if transform.scale.y.is_finite() && transform.scale.y > 0.0 {
+        transform.scale.y
+    } else {
+        default[3] as f64
+    };
+    let x = finite_or(transform.position.x, 0.5) - width * finite_or(transform.anchor.x, 0.5);
+    let y = finite_or(transform.position.y, 0.5) - height * finite_or(transform.anchor.y, 0.5);
+    sanitize_rect_frac([
+        x as f32,
+        y as f32,
+        width as f32,
+        height as f32,
+    ])
+}
+
+/// Convert a preview [`ShapeOverlayClip`] to a project-file
+/// [`model::ShapeClip`] (`Project.shape_clips` entry) on track
+/// `track_id`. Pure: the clip is sanitized on a copy, never
+/// mutated. This is the write half of the persistence bridge; see
+/// [`model_to_overlay_clip`] for the (lossy) read half.
+///
+/// Mapping:
+/// - `id` from the clip, `track_id` from the argument,
+///   `clip_type = "shape"`, `shape_type = kind.as_str()` (the model
+///   kind is an open `String` union, not an enum — all fifteen
+///   [`ShapeKind`] wire strings map 1:1, nothing is unsupported).
+/// - Times via [`ShapeClipView::new`]'s sanitizers (start clamped
+///   `>= 0`, non-finite -> 0; duration non-finite/non-positive ->
+///   [`DEFAULT_DURATION_SEC`]).
+/// - `style` from the clip's fill/stroke RGBA and stroke width
+///   (see [`overlay_style_value`]); colours are quantised to
+///   `#rrggbb` + `opacity`, so arbitrary `f32` channels round-trip
+///   only to the nearest 1/255 step.
+/// - `transform`: the rect (sanitized by [`sanitize_rect_frac`]) as
+///   centre `position = (x + w/2, y + h/2)`, size
+///   `scale = (w, h)`, `anchor = (0.5, 0.5)`; rotation 0, opacity 1,
+///   and the `mesh-*` `rotate3d` tilt all follow
+///   [`ShapeClipView::to_model`]'s defaults, reached by delegating
+///   to it — so `polygon`/`path` also regain their default point
+///   lists (and `closed`) exactly as a panel insert would.
+/// - Everything else is empty/`None`: `keyframes`, `effects`,
+///   `blend_mode`/`blend_opacity`, `emphasis_animation`,
+///   `metadata`, `path_data`, `extent`, `extra`. The overlay has no
+///   counterpart for any of them.
+pub fn overlay_clip_to_model(clip: &ShapeOverlayClip, track_id: &str) -> model::ShapeClip {
+    let mut model =
+        ShapeClipView::new(clip.kind, clip.start_sec, clip.duration_sec)
+            .to_model(&clip.id, track_id);
+    model.style = overlay_style_value(clip);
+    let rect = sanitize_rect_frac(clip.rect_frac);
+    model.transform.position = model::Point {
+        x: f64::from(rect[0]) + f64::from(rect[2]) / 2.0,
+        y: f64::from(rect[1]) + f64::from(rect[3]) / 2.0,
+    };
+    model.transform.scale = model::Point {
+        x: f64::from(rect[2]),
+        y: f64::from(rect[3]),
+    };
+    model.transform.anchor = model::Point { x: 0.5, y: 0.5 };
+    model
+}
+
+/// Convert a project-file [`model::ShapeClip`] back to the preview
+/// [`ShapeOverlayClip`] the painter sees. Pure; everything is
+/// sanitized on import (see below).
+///
+/// Mapping:
+/// - `id` copied; `track_id` has no overlay counterpart and is
+///   dropped. `clip_type` is not consulted (the `shape_clips` list
+///   is already typed).
+/// - Kind: `ShapeKind::from_wire_str(&clip.shape_type)`, with an
+///   unknown wire string falling back to [`ShapeKind::Rect`] — the
+///   T723 preview convention (an unrecognised future shape still
+///   paints, as a rect placeholder like the `mesh-*` kinds), *not*
+///   the strict `None` of [`ShapeKind::from_wire_str`] itself. Use
+///   [`model_to_overlay_clip_strict`] when the clip may be re-saved
+///   and an unknown kind must not be rewritten to `"rectangle"`.
+/// - Times via [`ShapeOverlayClip::new`]'s sanitizers (start
+///   clamped `>= 0`, non-finite -> 0; duration
+///   non-finite/non-positive -> [`DEFAULT_DURATION_SEC`]) — raw
+///   model times never reach the overlay.
+/// - Rect from the transform under the bridge semantics of
+///   [`rect_frac_from_transform`]. Note what that means for legacy
+///   data: a clip written by [`ShapeClipView::to_model`] (default
+///   `scale = (1, 1)`, `extent = None`, written before this bridge
+///   defined the mapping) imports as a full-frame rect
+///   `[0, 0, 1, 1]`. That conversion is intentionally not changed;
+///   only clips written through this bridge round-trip their rect.
+/// - Colours/width from the opaque `style` value when it carries
+///   the solid shape: `fill.color` / `stroke.color` as `#rrggbb`
+///   hex (with `opacity` as alpha) and `stroke.width` through
+///   [`sanitize_stroke_width_px`]. Gradient fills, missing or
+///   unparseable colours and missing/invalid widths keep the
+///   overlay defaults (core default fill/stroke, width 2).
+/// - Dropped (no overlay counterpart): `transform` rotation,
+///   opacity, `rotate3d`, border radius, fit mode, perspective,
+///   crop and `extra`; `extent`; `points` / `path_data` / `closed`;
+///   `keyframes`, `effects`, blend fields, `emphasis_animation`,
+///   `metadata`, `extra`.
+pub fn model_to_overlay_clip(clip: &model::ShapeClip) -> ShapeOverlayClip {
+    let kind = ShapeKind::from_wire_str(&clip.shape_type).unwrap_or(ShapeKind::Rect);
+    let fill_rgba = style_section_rgba(&clip.style, "fill").unwrap_or_else(default_overlay_fill_rgba);
+    let stroke_rgba =
+        style_section_rgba(&clip.style, "stroke").unwrap_or_else(default_overlay_stroke_rgba);
+    let stroke_width_px = clip
+        .style
+        .get("stroke")
+        .and_then(|stroke| stroke.get("width"))
+        .and_then(Value::as_f64)
+        .map(|width| sanitize_stroke_width_px(width as f32))
+        .unwrap_or_else(|| DEFAULT_STROKE_WIDTH as f32);
+    ShapeOverlayClip::new(
+        clip.id.clone(),
+        clip.start_time,
+        clip.duration,
+        kind,
+        rect_frac_from_transform(&clip.transform),
+        fill_rgba,
+        stroke_rgba,
+        stroke_width_px,
+    )
+}
+
+/// Strict form of [`model_to_overlay_clip`]: `None` when
+/// `shape_type` is not one of the fifteen core wire strings
+/// ([`ShapeKind::from_wire_str`] is `None` — unknown kinds are
+/// never coerced here). Use on any path that writes the model back,
+/// so an unknown future kind is preserved/skipped instead of being
+/// re-saved as `"rectangle"`. Pure.
+pub fn model_to_overlay_clip_strict(clip: &model::ShapeClip) -> Option<ShapeOverlayClip> {
+    let _known = ShapeKind::from_wire_str(&clip.shape_type)?;
+    Some(model_to_overlay_clip(clip))
+}
+
+/// Preview clips for a slice of persistence-model shape clips, in
+/// slice order (unknown kinds fall back to `Rect`, as in
+/// [`model_to_overlay_clip`]). Pure.
+pub fn overlay_clips_from_model(clips: &[model::ShapeClip]) -> Vec<ShapeOverlayClip> {
+    clips.iter().map(model_to_overlay_clip).collect()
 }
 
 /// The clips visible at `time_sec`, in slice order. Pure.
@@ -1398,5 +1797,414 @@ mod tests {
                 render_shape_overlay(ui.painter(), Rect::ZERO, &clips, 2.5);
             });
         });
+    }
+
+    // --- persistence bridge (overlay <-> model::ShapeClip) -----------------
+
+    #[test]
+    fn overlay_model_bridge_round_trips_every_kind() {
+        for kind in SHAPE_KINDS {
+            let overlay = ShapeOverlayClip::new(
+                "shape-1",
+                2.0,
+                3.0,
+                kind,
+                [0.25, 0.25, 0.5, 0.5],
+                [59.0 / 255.0, 130.0 / 255.0, 246.0 / 255.0, 1.0],
+                [29.0 / 255.0, 78.0 / 255.0, 216.0 / 255.0, 1.0],
+                2.0,
+            );
+            let model = overlay_clip_to_model(&overlay, "track-gfx");
+            assert_eq!(model.id, "shape-1", "{kind:?}");
+            assert_eq!(model.track_id, "track-gfx", "{kind:?}");
+            assert_eq!(model.clip_type, "shape", "{kind:?}");
+            assert_eq!(model.shape_type, kind.as_str(), "{kind:?}");
+            assert_eq!(model.start_time, 2.0, "{kind:?}");
+            assert_eq!(model.duration, 3.0, "{kind:?}");
+            assert_eq!(
+                model.style["fill"]["color"],
+                serde_json::json!("#3b82f6"),
+                "{kind:?}"
+            );
+            assert_eq!(
+                model.style["stroke"]["color"],
+                serde_json::json!("#1d4ed8"),
+                "{kind:?}"
+            );
+            assert_eq!(model.style["stroke"]["width"].as_f64(), Some(2.0), "{kind:?}");
+            // Bridge transform semantics: centre + size + anchor.
+            assert_eq!(model.transform.position, model::Point { x: 0.5, y: 0.5 }, "{kind:?}");
+            assert_eq!(model.transform.scale, model::Point { x: 0.5, y: 0.5 }, "{kind:?}");
+            assert_eq!(model.transform.anchor, model::Point { x: 0.5, y: 0.5 }, "{kind:?}");
+            assert_eq!(model.extent, None, "{kind:?}");
+
+            // Delegated creation defaults survive the bridge write.
+            match kind {
+                ShapeKind::Polygon => {
+                    assert_eq!(model.closed, Some(true), "{kind:?}");
+                    assert_eq!(
+                        model.points.as_ref().expect("polygon points").as_array().expect("points array").len(),
+                        6,
+                        "{kind:?}"
+                    );
+                }
+                ShapeKind::Path => {
+                    assert_eq!(
+                        model.points.as_ref().expect("path points").as_array().expect("points array").len(),
+                        2,
+                        "{kind:?}"
+                    );
+                }
+                _ if kind.is_mesh() => {
+                    assert_eq!(
+                        model.transform.rotate_3d,
+                        Some(model::Point3 { x: -18.0, y: 28.0, z: 0.0 }),
+                        "{kind:?}"
+                    );
+                }
+                _ => {}
+            }
+
+            // Full round-trip: model -> overlay is the overlay again.
+            // (Byte-quantised colours and binary-fraction rect are
+            // exact by construction.)
+            assert_eq!(model_to_overlay_clip(&model), overlay, "{kind:?}");
+            assert_eq!(model_to_overlay_clip_strict(&model), Some(overlay), "{kind:?}");
+            // Method forms agree with the free functions.
+            assert_eq!(ShapeOverlayClip::from_model(&model), overlay, "{kind:?}");
+            assert_eq!(overlay.to_model("track-gfx"), model, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn overlay_model_bridge_preserves_custom_rect_alpha_and_width() {
+        let overlay = ShapeOverlayClip::new(
+            "custom",
+            1.0,
+            4.0,
+            ShapeKind::Star,
+            [0.125, 0.375, 0.25, 0.5],
+            [1.0, 0.0, 0.0, 0.5],
+            [0.0, 1.0, 0.0, 0.25],
+            3.5,
+        );
+        let model = overlay_clip_to_model(&overlay, "track-gfx");
+        // Centre (0.125 + 0.25/2, 0.375 + 0.5/2), size (0.25, 0.5).
+        assert_eq!(model.transform.position, model::Point { x: 0.25, y: 0.625 });
+        assert_eq!(model.transform.scale, model::Point { x: 0.25, y: 0.5 });
+        assert_eq!(model.style["fill"]["color"], serde_json::json!("#ff0000"));
+        assert_eq!(model.style["fill"]["opacity"].as_f64(), Some(0.5));
+        assert_eq!(model.style["stroke"]["color"], serde_json::json!("#00ff00"));
+        assert_eq!(model.style["stroke"]["opacity"].as_f64(), Some(0.25));
+        assert_eq!(model.style["stroke"]["width"].as_f64(), Some(3.5));
+        assert_eq!(model_to_overlay_clip(&model), overlay);
+
+        // A finite negative origin is stored as-is (paint clamps it).
+        let mut offscreen = overlay.clone();
+        offscreen.rect_frac = [-0.25, 0.75, 0.5, 0.5];
+        let model = overlay_clip_to_model(&offscreen, "track-gfx");
+        assert_eq!(model.transform.position, model::Point { x: 0.0, y: 1.0 });
+        assert_eq!(model_to_overlay_clip(&model).rect_frac, offscreen.rect_frac);
+    }
+
+    #[test]
+    fn model_to_overlay_unknown_kind_falls_back_to_rect() {
+        // The model kind is an open String union: spellings the
+        // closed ShapeKind list rejects (from_wire_str -> None)
+        // preview as Rect (T723 app convention), never dropped.
+        for wire in ["rect", "speech-bubble", "Rectangle", ""] {
+            let mut model = make_shape_clip(ShapeKind::Circle, 1.0).to_model("u1", "track-gfx");
+            model.shape_type = wire.to_string();
+            let overlay = model_to_overlay_clip(&model);
+            assert_eq!(overlay.kind, ShapeKind::Rect, "{wire:?}");
+            assert_eq!(overlay.id, "u1", "{wire:?}");
+            assert_eq!(overlay.start_sec, 1.0, "{wire:?}");
+            // Strict form refuses to coerce the unknown kind.
+            assert_eq!(model_to_overlay_clip_strict(&model), None, "{wire:?}");
+        }
+    }
+
+    #[test]
+    fn model_to_overlay_sanitizes_on_import() {
+        let mut model = make_shape_clip(ShapeKind::Triangle, 0.0).to_model("bad", "track-gfx");
+        model.start_time = -2.0;
+        model.duration = f64::NAN;
+        model.transform.position = model::Point { x: f64::NAN, y: f64::INFINITY };
+        model.transform.scale = model::Point { x: 0.0, y: -1.0 };
+        model.transform.anchor = model::Point { x: f64::NAN, y: f64::INFINITY };
+        model.style = serde_json::json!({
+            "fill": {"type": "gradient", "color": "#gggggg"},
+            "stroke": {"color": "not-a-color", "width": 0},
+        });
+        let overlay = model_to_overlay_clip(&model);
+        assert_eq!(overlay.start_sec, 0.0);
+        assert_eq!(overlay.duration_sec, DEFAULT_DURATION_SEC);
+        // Fallbacks: centre (0.5, 0.5), size (0.5, 0.5), anchor (0.5, 0.5).
+        assert_eq!(overlay.rect_frac, [0.25, 0.25, 0.5, 0.5]);
+        // Unparseable/gradient colours and width 0 keep overlay defaults.
+        assert_eq!(overlay.fill_rgba, default_overlay_fill_rgba());
+        assert_eq!(overlay.stroke_rgba, default_overlay_stroke_rgba());
+        assert_eq!(overlay.stroke_width_px, DEFAULT_STROKE_WIDTH as f32);
+        assert_eq!(overlay.kind, ShapeKind::Triangle);
+    }
+
+    #[test]
+    fn model_to_overlay_reads_style_hex_opacity_width_and_anchor() {
+        let mut model = make_shape_clip(ShapeKind::Star, 0.0).to_model("s", "track-gfx");
+        model.style = serde_json::json!({
+            "fill": {"type": "solid", "color": "#ff8000", "opacity": 0.5},
+            "stroke": {"color": "00ff00", "width": 4, "opacity": 0.25},
+        });
+        model.transform.position = model::Point { x: 0.25, y: 0.75 };
+        model.transform.scale = model::Point { x: 0.5, y: 0.25 };
+        model.transform.anchor = model::Point { x: 0.5, y: 0.5 };
+        let overlay = model_to_overlay_clip(&model);
+        assert_eq!(overlay.rect_frac, [0.0, 0.625, 0.5, 0.25]);
+        assert_eq!(overlay.fill_rgba, [1.0, 128.0 / 255.0, 0.0, 0.5]);
+        assert_eq!(overlay.stroke_rgba, [0.0, 1.0, 0.0, 0.25]);
+        assert_eq!(overlay.stroke_width_px, 4.0);
+
+        // Non-centred anchor: the box origin is position - anchor * size.
+        model.transform.anchor = model::Point { x: 0.0, y: 0.0 };
+        assert_eq!(model_to_overlay_clip(&model).rect_frac, [0.25, 0.75, 0.5, 0.25]);
+    }
+
+    #[test]
+    fn parse_hex_color_rejects_six_byte_non_ascii_without_panicking() {
+        // T854/T818: `len()` is a byte count, so these are all
+        // exactly 6 bytes after the `#` strip and passed the old
+        // len-only guard — for all but `"ééé"` the char boundaries
+        // do not fall at 2/4, so slicing `[0..2]` / `[2..4]` /
+        // `[4..6]` panicked before the `is_ascii` guard (`"ééé"`
+        // is boundary-aligned and merely failed the radix parse).
+        // Reachable from a project file via
+        // `style.fill.color` / `style.stroke.color`.
+        for bad in ["€€", "😀ab", "a€bc", "1€ab", "#€€", "ééé"] {
+            assert_eq!(bad.trim_start_matches('#').len(), 6, "{bad:?} is 6 bytes");
+            assert_eq!(parse_hex_color(bad), None, "{bad:?}");
+        }
+        // Mixed string with a byte length other than 6 (8 bytes
+        // here): already caught by the len guard.
+        assert_eq!(parse_hex_color("12€456"), None);
+        // Valid six-digit colours are unchanged.
+        assert_eq!(
+            parse_hex_color("#3b82f6"),
+            Some([59.0 / 255.0, 130.0 / 255.0, 246.0 / 255.0, 1.0])
+        );
+        assert_eq!(
+            parse_hex_color("ff8000"),
+            Some([1.0, 128.0 / 255.0, 0.0, 1.0])
+        );
+        // Caller path: project-file style colours fall back to
+        // the overlay defaults instead of panicking on import.
+        let mut model = make_shape_clip(ShapeKind::Rect, 0.0).to_model("bad-hex", "track-gfx");
+        model.style = serde_json::json!({
+            "fill": {"type": "solid", "color": "€€"},
+            "stroke": {"color": "😀ab", "width": 4},
+        });
+        let overlay = model_to_overlay_clip(&model);
+        assert_eq!(overlay.fill_rgba, default_overlay_fill_rgba());
+        assert_eq!(overlay.stroke_rgba, default_overlay_stroke_rgba());
+    }
+
+    #[test]
+    fn overlay_to_model_sanitizes_times_rect_width_and_color_channels() {
+        let mut raw = ShapeOverlayClip::new(
+            "raw",
+            f64::NAN,
+            -1.0,
+            ShapeKind::Line,
+            [f32::NAN, 0.875, -2.0, 0.25],
+            [2.0, -1.0, 0.5, f32::NAN],
+            [0.0, 0.0, 0.0, 1.0],
+            f32::NAN,
+        );
+        raw.start_sec = f64::INFINITY;
+        let model = overlay_clip_to_model(&raw, "track-gfx");
+        assert_eq!(model.start_time, 0.0);
+        assert_eq!(model.duration, DEFAULT_DURATION_SEC);
+        // Rect sanitized: x -> default 0.25, w -> default 0.5; centre
+        // (0.25 + 0.5/2, 0.875 + 0.25/2), size (0.5, 0.25).
+        assert_eq!(model.transform.position, model::Point { x: 0.5, y: 1.0 });
+        assert_eq!(model.transform.scale, model::Point { x: 0.5, y: 0.25 });
+        // Channels clamped (2 -> ff, -1 -> 00, 0.5 -> 80); NaN alpha opaque.
+        assert_eq!(model.style["fill"]["color"], serde_json::json!("#ff0080"));
+        assert_eq!(model.style["fill"]["opacity"].as_f64(), Some(1.0));
+        assert_eq!(model.style["stroke"]["width"].as_f64(), Some(DEFAULT_STROKE_WIDTH));
+        // Pure: the input was not mutated.
+        assert!(raw.start_sec.is_infinite());
+    }
+
+    #[test]
+    fn overlay_clips_from_model_preserves_order_and_fallback() {
+        let mut unknown = make_shape_clip(ShapeKind::Circle, 0.0).to_model("b", "track-gfx");
+        unknown.shape_type = "future-kind".to_string();
+        let models = vec![
+            make_shape_clip(ShapeKind::Star, 1.0).to_model("a", "track-gfx"),
+            unknown,
+            make_shape_clip(ShapeKind::MeshTorus, 2.0).to_model("c", "track-gfx"),
+        ];
+        let overlays = overlay_clips_from_model(&models);
+        assert_eq!(overlays.len(), 3);
+        assert_eq!(overlays[0].id, "a");
+        assert_eq!(overlays[0].kind, ShapeKind::Star);
+        assert_eq!(overlays[1].id, "b");
+        assert_eq!(overlays[1].kind, ShapeKind::Rect);
+        assert_eq!(overlays[2].id, "c");
+        assert_eq!(overlays[2].kind, ShapeKind::MeshTorus);
+        assert!(overlay_clips_from_model(&[]).is_empty());
+    }
+
+    #[test]
+    fn overlay_clip_serde_round_trips_and_rejects_unknown_kind() {
+        // ShapeOverlayClip already derives serde with a default for
+        // every field (T723) — the bridge adds no JSON seam of its
+        // own because Project.shape_clips persists the model type.
+        let clip = ShapeOverlayClip::new(
+            "serde",
+            1.5,
+            2.5,
+            ShapeKind::MeshCone,
+            [0.125, 0.25, 0.5, 0.375],
+            [1.0, 0.5, 0.25, 0.75],
+            [0.0, 0.25, 1.0, 1.0],
+            3.25,
+        );
+        let json = serde_json::to_string(&clip).unwrap();
+        assert!(json.contains("\"kind\":\"mesh-cone\""), "{json}");
+        let back: ShapeOverlayClip = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, clip);
+        // Serde stays strict (unlike the model import fallback): an
+        // unknown wire kind fails the whole value, per the derived
+        // ShapeKind enum — no silent Rect coercion at this layer.
+        assert!(serde_json::from_str::<ShapeOverlayClip>(r#"{"kind":"rect"}"#).is_err());
+    }
+
+    // --- overlay-clip state ops ----------------------------------------------
+
+    fn clip_with_id(id: &str) -> ShapeOverlayClip {
+        let mut clip = ShapeOverlayClip::default();
+        clip.id = id.to_string();
+        clip
+    }
+
+    #[test]
+    fn next_shape_id_is_max_suffix_plus_one() {
+        assert_eq!(next_shape_id(&[]), "shape-1");
+        assert_eq!(next_shape_id(&[clip_with_id("shape-1")]), "shape-2");
+        // Max+1, not smallest-unused: a gap at shape-2 is not filled.
+        let clips = vec![clip_with_id("shape-1"), clip_with_id("shape-9")];
+        assert_eq!(next_shape_id(&clips), "shape-10");
+        // Non-matching ids are ignored.
+        let foreign = vec![
+            clip_with_id("custom"),
+            clip_with_id("shape-abc"),
+            clip_with_id("other-99"),
+            clip_with_id("shape-"),
+            clip_with_id(""),
+        ];
+        assert_eq!(next_shape_id(&foreign), "shape-1");
+        assert_eq!(next_shape_id(&[clip_with_id("shape-0")]), "shape-1");
+    }
+
+    #[test]
+    fn add_shape_clip_appends_defaults_and_returns_index() {
+        let mut clips = vec![clip_with_id("shape-9")];
+        let index =
+            add_shape_clip(&mut clips, ShapeKind::Star, 2.5, 3.0).expect("add returns index");
+        assert_eq!(index, 1);
+        assert_eq!(clips.len(), 2);
+        let clip = &clips[index];
+        assert_eq!(clip.id, "shape-10");
+        assert_eq!(clip.kind, ShapeKind::Star);
+        assert_eq!(clip.start_sec, 2.5);
+        assert_eq!(clip.duration_sec, 3.0);
+        // Defaults from ShapeOverlayClip::default(), via ::new.
+        let defaults = ShapeOverlayClip::default();
+        assert_eq!(clip.rect_frac, defaults.rect_frac);
+        assert_eq!(clip.rect_frac, [0.25, 0.25, 0.5, 0.5]);
+        assert_eq!(clip.fill_rgba, defaults.fill_rgba);
+        assert_eq!(clip.stroke_rgba, defaults.stroke_rgba);
+        assert_eq!(clip.stroke_width_px, defaults.stroke_width_px);
+        // Sequencing from empty.
+        let mut fresh: Vec<ShapeOverlayClip> = Vec::new();
+        assert_eq!(
+            add_shape_clip(&mut fresh, ShapeKind::Rect, 0.0, 1.0),
+            Some(0)
+        );
+        assert_eq!(fresh[0].id, "shape-1");
+        assert_eq!(
+            add_shape_clip(&mut fresh, ShapeKind::Circle, 0.0, 1.0),
+            Some(1)
+        );
+        assert_eq!(fresh[1].id, "shape-2");
+    }
+
+    #[test]
+    fn add_shape_clip_sanitizes_nan_times_via_new() {
+        let mut clips = Vec::new();
+        let index = add_shape_clip(&mut clips, ShapeKind::Circle, f64::NAN, f64::NAN)
+            .expect("add returns index");
+        assert_eq!(clips[index].start_sec, 0.0);
+        assert_eq!(clips[index].duration_sec, DEFAULT_DURATION_SEC);
+        // Negative start / non-positive duration sanitize the same way.
+        let index =
+            add_shape_clip(&mut clips, ShapeKind::Line, -4.0, 0.0).expect("add returns index");
+        assert_eq!(clips[index].start_sec, 0.0);
+        assert_eq!(clips[index].duration_sec, DEFAULT_DURATION_SEC);
+    }
+
+    #[test]
+    fn duplicate_shape_clip_clones_content_with_fresh_id() {
+        let original = ShapeOverlayClip::new(
+            "shape-3",
+            1.5,
+            2.5,
+            ShapeKind::Triangle,
+            [0.125, 0.25, 0.5, 0.375],
+            [1.0, 0.5, 0.25, 0.75],
+            [0.0, 0.25, 1.0, 1.0],
+            3.25,
+        );
+        let mut clips = vec![original.clone()];
+        let index = duplicate_shape_clip(&mut clips, 0).expect("duplicate in range");
+        assert_eq!(index, 1);
+        assert_eq!(clips.len(), 2);
+        let copy = &clips[index];
+        assert_ne!(copy.id, original.id);
+        assert_eq!(copy.id, "shape-4");
+        // Everything but the id is the original, timing included.
+        assert_eq!(copy.start_sec, original.start_sec);
+        assert_eq!(copy.duration_sec, original.duration_sec);
+        assert_eq!(copy.kind, original.kind);
+        assert_eq!(copy.rect_frac, original.rect_frac);
+        assert_eq!(copy.fill_rgba, original.fill_rgba);
+        assert_eq!(copy.stroke_rgba, original.stroke_rgba);
+        assert_eq!(copy.stroke_width_px, original.stroke_width_px);
+        assert_eq!(clips[0], original, "source untouched");
+        // Out of range: None, no mutation.
+        assert_eq!(duplicate_shape_clip(&mut clips, 2), None);
+        assert_eq!(duplicate_shape_clip(&mut clips, usize::MAX), None);
+        assert_eq!(clips.len(), 2);
+    }
+
+    #[test]
+    fn remove_shape_clip_returns_removed_and_rejects_oob() {
+        let mut clips = vec![
+            clip_with_id("shape-1"),
+            clip_with_id("shape-2"),
+            clip_with_id("shape-3"),
+        ];
+        let removed = remove_shape_clip(&mut clips, 1).expect("remove in range");
+        assert_eq!(removed.id, "shape-2");
+        assert_eq!(clips.len(), 2);
+        assert_eq!(clips[0].id, "shape-1");
+        assert_eq!(clips[1].id, "shape-3", "later clips shift down");
+        // OOB (== len, huge, and on an empty vec): None, no mutation.
+        assert_eq!(remove_shape_clip(&mut clips, 2), None);
+        assert_eq!(remove_shape_clip(&mut clips, usize::MAX), None);
+        assert_eq!(clips.len(), 2);
+        let mut empty: Vec<ShapeOverlayClip> = Vec::new();
+        assert_eq!(remove_shape_clip(&mut empty, 0), None);
     }
 }

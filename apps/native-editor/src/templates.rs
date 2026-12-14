@@ -49,6 +49,24 @@
 //! }
 //! ```
 //!
+//! Searching/filtering is pure: [`filter_templates`] matches a
+//! trimmed, Unicode-lowercased substring against the name,
+//! description, id and each tag (a blank query matches all),
+//! optionally restricted to a [`TemplateCategory`], preserving
+//! input order; [`search_templates`] is the [`BUILTIN_TEMPLATES`]
+//! convenience. The gallery above filters by pill only; for a
+//! search box use [`show_templates_gallery_with_search`], passing
+//! a caller-owned `String` to hold the query (see its docs for why
+//! the query is not a [`TemplatesState`] field).
+//!
+//! List/detail UI can also use the owned [`TemplateSummary`] projection
+//! ([`summary_for`] / [`summaries_for`]: id, name, duration in seconds,
+//! the spec's single gallery [`TemplateCategory`], media-placeholder
+//! count via [`TemplateSpec::media_placeholder_count`], and text-slot
+//! count), the exact multi-line [`template_detail_text`] for a detail
+//! pane, and [`templates_matching_media_count`] to filter
+//! [`BUILTIN_TEMPLATES`] by a minimum media-placeholder count.
+//!
 //! Applying a template (see [`apply_template`]) consumes a base
 //! [`model::ProjectFile`], sets the project settings width/height from
 //! the template's aspect (the web template `settings` dimensions, via
@@ -721,11 +739,168 @@ pub fn category_counts() -> [(TemplateCategory, usize); 5] {
     counts
 }
 
+/// Templates from `templates` matching `query` and `category`,
+/// in input order.
+///
+/// `query` is trimmed and Unicode-lowercased (via
+/// `str::to_lowercase`), then matched as a single substring
+/// (internal spaces are preserved, so `"youtube intro"` only
+/// matches text containing that phrase) against each template's
+/// name, description and id, and against each tag individually
+/// (also lowercased, so `"short"` matches the `"shorts"` tag). A
+/// blank query (empty or all whitespace) matches every template,
+/// subject to `category`. Matching is case-insensitive for the
+/// full Unicode range, not just ASCII.
+///
+/// `category` restricts the result with
+/// `TemplateCategory::matches` semantics: `None` and
+/// `Some(TemplateCategory::All)` both match every category, and
+/// any other value requires an exact category match.
+///
+/// The order of `templates` is preserved (stable input order —
+/// deliberately no relevance ranking, so for
+/// [`BUILTIN_TEMPLATES`] the result stays in web order).
+pub fn filter_templates<'a>(
+    templates: &'a [TemplateSpec],
+    query: &str,
+    category: Option<TemplateCategory>,
+) -> Vec<&'a TemplateSpec> {
+    let needle = query.trim().to_lowercase();
+    templates
+        .iter()
+        .filter(|template| {
+            let category_ok = match category {
+                None => true,
+                Some(filter) => filter.matches(template.category),
+            };
+            category_ok
+                && (needle.is_empty()
+                    || template.name.to_lowercase().contains(&needle)
+                    || template.description.to_lowercase().contains(&needle)
+                    || template.id.to_lowercase().contains(&needle)
+                    || template
+                        .tags
+                        .iter()
+                        .any(|tag| tag.to_lowercase().contains(&needle)))
+        })
+        .collect()
+}
+
+/// Built-in templates matching `query`, with no category
+/// restriction: convenience wrapper around
+/// `filter_templates(BUILTIN_TEMPLATES, query, None)` (see
+/// [`filter_templates`] for the matching rules). Results stay in
+/// [`BUILTIN_TEMPLATES`] order.
+pub fn search_templates(query: &str) -> Vec<&'static TemplateSpec> {
+    filter_templates(BUILTIN_TEMPLATES, query, None)
+}
+
 /// Templates matching `filter`, in [`BUILTIN_TEMPLATES`] order.
+/// Equivalent to `filter_templates(BUILTIN_TEMPLATES, "",
+/// Some(filter))`.
 pub fn filtered_templates(filter: TemplateCategory) -> Vec<&'static TemplateSpec> {
+    filter_templates(BUILTIN_TEMPLATES, "", Some(filter))
+}
+
+// ---------------------------------------------------------------------------
+// Template summaries and detail text
+// ---------------------------------------------------------------------------
+
+/// Owned, UI-facing summary of a [`TemplateSpec`]: the identity, duration,
+/// gallery category and slot counts a list or detail pane needs, without
+/// borrowing the spec's static data. Built by [`summary_for`] (or in bulk
+/// with [`summaries_for`]).
+///
+/// `TemplateSpec` carries a single [`TemplateCategory`] (never
+/// [`TemplateCategory::All`] for the built-ins), so the summary's category
+/// is that one value rather than a list.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TemplateSummary {
+    /// Web template id, e.g. `"builtin-slideshow"`.
+    pub id: String,
+    /// Display name, e.g. `"Photo Slideshow"`.
+    pub name: String,
+    /// Timeline duration in seconds (`f64::from(spec.duration_secs)`).
+    pub duration_sec: f64,
+    /// Gallery pill category of the spec (its single `category` field).
+    pub category: TemplateCategory,
+    /// Media (non-copy) placeholder slots, from
+    /// [`TemplateSpec::media_placeholder_count`]: 5 for the slideshow,
+    /// 0 for every all-text built-in.
+    pub media_placeholders: usize,
+    /// Number of text/copy slots (`spec.text_slots.len()`): 1 for the
+    /// slideshow (its caption), the full editable count for the
+    /// all-text built-ins.
+    pub text_slots: usize,
+}
+
+/// Summary of `spec`; see [`TemplateSummary`]. The media count comes from
+/// [`TemplateSpec::media_placeholder_count`] and the text count is
+/// `spec.text_slots.len()`, so `media_placeholders + text_slots` is the
+/// spec's `placeholder_count` unless a custom spec's copy slots outnumber
+/// its editable count (in which case the media count saturates at 0).
+pub fn summary_for(spec: &TemplateSpec) -> TemplateSummary {
+    TemplateSummary {
+        id: spec.id.to_string(),
+        name: spec.name.to_string(),
+        duration_sec: f64::from(spec.duration_secs),
+        category: spec.category,
+        media_placeholders: spec.media_placeholder_count(),
+        text_slots: spec.text_slots.len(),
+    }
+}
+
+/// Summaries for `templates`, in input order: `templates.iter().map(summary_for)`.
+/// An empty slice yields an empty vec.
+pub fn summaries_for(templates: &[TemplateSpec]) -> Vec<TemplateSummary> {
+    templates.iter().map(summary_for).collect()
+}
+
+/// `m:ss` duration label (minutes unpadded, seconds zero-padded to two
+/// digits): `0:00`, `0:30`, `1:00`, `1:05`, `10:00`. This is deliberately
+/// not [`TemplateSpec::duration_label`] (`"30s"` / `"1m"`) nor
+/// `crate::preview::format_timecode` (`"00:30.0"`); it is the detail-text
+/// format documented on [`template_detail_text`].
+fn format_duration_m_ss(duration_secs: u32) -> String {
+    format!("{}:{:02}", duration_secs / 60, duration_secs % 60)
+}
+
+/// Human-readable multi-line detail text for `spec`, for a detail pane or
+/// tooltip. The format is exact (lines joined by `\n`, no trailing
+/// newline), with the duration in `m:ss` (see `format_duration_m_ss`),
+/// the slot counts from [`summary_for`], and the description verbatim:
+///
+/// ```text
+/// Photo Slideshow
+/// Duration: 0:30
+/// Media placeholders: 5
+/// Text slots: 1
+/// Description: 30-second slideshow with 5 image slots
+/// ```
+///
+/// The count labels are kept verbatim for every count, including 1
+/// (`"Text slots: 1"`).
+pub fn template_detail_text(spec: &TemplateSpec) -> String {
+    let summary = summary_for(spec);
+    format!(
+        "{}\nDuration: {}\nMedia placeholders: {}\nText slots: {}\nDescription: {}",
+        summary.name,
+        format_duration_m_ss(spec.duration_secs),
+        summary.media_placeholders,
+        summary.text_slots,
+        spec.description
+    )
+}
+
+/// Built-in templates whose media-placeholder count
+/// ([`TemplateSpec::media_placeholder_count`]) is at least `min_media`,
+/// in [`BUILTIN_TEMPLATES`] order. `templates_matching_media_count(0)`
+/// matches every built-in; `1` matches only the slideshow (the sole
+/// built-in with media slots, 5 of them).
+pub fn templates_matching_media_count(min_media: usize) -> Vec<&'static TemplateSpec> {
     BUILTIN_TEMPLATES
         .iter()
-        .filter(|template| filter.matches(template.category))
+        .filter(|template| template.media_placeholder_count() >= min_media)
         .collect()
 }
 
@@ -1113,6 +1288,12 @@ impl TemplatesAction {
 }
 
 /// Gallery UI state: just the active category pill.
+///
+/// There is deliberately no search-query field here: a `String`
+/// query would drop the `Copy` derive, which existing callers
+/// rely on when copying the state in and out of layout closures.
+/// Search state is a caller-owned `String` passed to
+/// [`show_templates_gallery_with_search`] instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TemplatesState {
     /// Active pill filter; [`TemplateCategory::All`] shows everything.
@@ -1137,7 +1318,9 @@ impl TemplatesState {
         self.filter = filter;
     }
 
-    /// How many templates the active pill selects (from the data).
+    /// How many templates the active pill selects (from the data,
+    /// ignoring any search query — this state holds none; see the
+    /// struct docs).
     pub fn filtered_count(&self) -> usize {
         count_for(self.filter)
     }
@@ -1146,6 +1329,16 @@ impl TemplatesState {
     /// [`show_templates_gallery`].
     pub fn show_gallery(&mut self, ui: &mut Ui) -> TemplatesAction {
         show_templates_gallery(ui, self)
+    }
+
+    /// Render the gallery with a search box into `ui`; method form
+    /// of [`show_templates_gallery_with_search`].
+    pub fn show_gallery_with_search(
+        &mut self,
+        ui: &mut Ui,
+        search_query: &mut String,
+    ) -> TemplatesAction {
+        show_templates_gallery_with_search(ui, self, search_query)
     }
 }
 
@@ -1267,7 +1460,40 @@ pub fn paint_diagonal_gradient(
 /// update `state.filter` directly.
 ///
 /// Column count adapts to the available width (230pt per card, 1..=4).
+/// This variant has no search box; see
+/// [`show_templates_gallery_with_search`].
 pub fn show_templates_gallery(ui: &mut Ui, state: &mut TemplatesState) -> TemplatesAction {
+    show_templates_gallery_inner(ui, state, None)
+}
+
+/// Like [`show_templates_gallery`], plus a search box under the
+/// pill row: the grid shows only templates matching both the
+/// active pill (`state.filter`) and `search_query` (see
+/// [`filter_templates`] for the matching rules, applied this
+/// frame, including a "Clear" button that empties the query).
+///
+/// The query is a caller-owned `String` held next to
+/// `state` (persists across frames, survives pill changes), not a
+/// [`TemplatesState`] field: adding it there would drop that
+/// struct's `Copy` derive, which existing callers rely on.
+/// `show_templates_gallery` keeps delegating here with no query
+/// buffer, so existing callers are unchanged.
+pub fn show_templates_gallery_with_search(
+    ui: &mut Ui,
+    state: &mut TemplatesState,
+    search_query: &mut String,
+) -> TemplatesAction {
+    show_templates_gallery_inner(ui, state, Some(search_query))
+}
+
+/// Shared gallery rendering behind [`show_templates_gallery`] and
+/// [`show_templates_gallery_with_search`]; `search_query` is
+/// `Some` only for the latter.
+fn show_templates_gallery_inner(
+    ui: &mut Ui,
+    state: &mut TemplatesState,
+    mut search_query: Option<&mut String>,
+) -> TemplatesAction {
     let mut pending_filter: Option<TemplateCategory> = None;
     let mut pending_id: Option<&'static str> = None;
 
@@ -1285,9 +1511,34 @@ pub fn show_templates_gallery(ui: &mut Ui, state: &mut TemplatesState) -> Templa
     });
     ui.add_space(8.0);
 
-    let filtered = filtered_templates(state.filter);
+    // Optional search box. The query is snapshotted (cloned) after
+    // the edit widget runs, so the grid below filters by this
+    // frame's text — edits and Clear apply immediately — without
+    // holding the `&mut String` borrow across the grid.
+    let mut query_string = String::new();
+    if let Some(query) = &mut search_query {
+        ui.horizontal(|ui| {
+            ui.label("Search:");
+            ui.add(
+                egui::TextEdit::singleline(&mut **query)
+                    .hint_text("Search by name, tag or description…")
+                    .desired_width(240.0),
+            );
+            if !query.is_empty() && ui.button("Clear").clicked() {
+                query.clear();
+            }
+        });
+        ui.add_space(6.0);
+        query_string = (**query).clone();
+    }
+
+    let filtered = filter_templates(BUILTIN_TEMPLATES, &query_string, Some(state.filter));
     if filtered.is_empty() {
-        ui.label("No templates in this category.");
+        if query_string.trim().is_empty() {
+            ui.label("No templates in this category.");
+        } else {
+            ui.label("No templates match your search.");
+        }
     } else {
         let available_width = ui.available_width().max(180.0);
         let columns = ((available_width / CARD_MIN_WIDTH) as usize).clamp(1, 4);
@@ -1406,6 +1657,23 @@ pub fn show_templates_gallery_panel(
     egui::CentralPanel::default().show(ctx, |ui| {
         egui::ScrollArea::vertical().show(ui, |ui| {
             action = show_templates_gallery(ui, state);
+        });
+    });
+    action
+}
+
+/// [`show_templates_gallery_panel`] with the search box: thin
+/// wrapper around [`show_templates_gallery_with_search`] (see its
+/// docs for the caller-owned `search_query`).
+pub fn show_templates_gallery_panel_with_search(
+    ctx: &egui::Context,
+    state: &mut TemplatesState,
+    search_query: &mut String,
+) -> TemplatesAction {
+    let mut action = TemplatesAction::None;
+    egui::CentralPanel::default().show(ctx, |ui| {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            action = show_templates_gallery_with_search(ui, state, search_query);
         });
     });
     action
@@ -1549,6 +1817,251 @@ mod tests {
             .map(|template| template.name)
             .collect();
         assert_eq!(names, ["Instagram Reel", "Quote Card", "Countdown Timer"]);
+    }
+
+    // -- query filtering (filter_templates / search_templates) ------------------
+
+    fn filtered_ids<'a>(templates: &[&'a TemplateSpec]) -> Vec<&'a str> {
+        templates.iter().map(|template| template.id).collect()
+    }
+
+    #[test]
+    fn filter_templates_matches_name_description_tag_and_id() {
+        // Name substring (including a multi-word phrase, matched as
+        // one substring against the lowercased name).
+        assert_eq!(
+            filtered_ids(&filter_templates(BUILTIN_TEMPLATES, "lower third", None)),
+            ["builtin-lower-third"]
+        );
+        assert_eq!(
+            filtered_ids(&filter_templates(BUILTIN_TEMPLATES, "youtube intro", None)),
+            ["builtin-youtube-intro"]
+        );
+        assert_eq!(
+            filtered_ids(&filter_templates(BUILTIN_TEMPLATES, "promo", None)),
+            ["builtin-tiktok-promo", "builtin-product-promo"]
+        );
+        // Description-only terms (absent from every name/id/tag).
+        assert_eq!(
+            filtered_ids(&filter_templates(BUILTIN_TEMPLATES, "logo", None)),
+            ["builtin-youtube-intro"]
+        );
+        assert_eq!(
+            filtered_ids(&filter_templates(BUILTIN_TEMPLATES, "call-to-action", None)),
+            ["builtin-tiktok-promo"]
+        );
+        // Tag-only terms (absent from every name/description/id).
+        assert_eq!(
+            filtered_ids(&filter_templates(BUILTIN_TEMPLATES, "ecommerce", None)),
+            ["builtin-product-promo"]
+        );
+        assert_eq!(
+            filtered_ids(&filter_templates(BUILTIN_TEMPLATES, "memories", None)),
+            ["builtin-slideshow"]
+        );
+        // Id-only terms (absent from every name/description/tag).
+        assert_eq!(
+            filtered_ids(&filter_templates(BUILTIN_TEMPLATES, "builtin-quote-card", None)),
+            ["builtin-quote-card"]
+        );
+        assert_eq!(
+            filtered_ids(&filter_templates(BUILTIN_TEMPLATES, "builtin-product", None)),
+            ["builtin-product-promo"]
+        );
+    }
+
+    #[test]
+    fn filter_templates_is_case_insensitive_trimmed_and_blank_is_all() {
+        let youtube = ["builtin-youtube-intro", "builtin-youtube-shorts"];
+        assert_eq!(
+            filtered_ids(&filter_templates(BUILTIN_TEMPLATES, "YOUTUBE", None)),
+            youtube
+        );
+        assert_eq!(
+            filtered_ids(&filter_templates(BUILTIN_TEMPLATES, "yOuTuBe", None)),
+            youtube
+        );
+        // Surrounding whitespace is trimmed before matching.
+        assert_eq!(
+            filtered_ids(&filter_templates(BUILTIN_TEMPLATES, "  promo\t", None)),
+            ["builtin-tiktok-promo", "builtin-product-promo"]
+        );
+        assert_eq!(
+            filtered_ids(&filter_templates(BUILTIN_TEMPLATES, "PrOmO", None)),
+            ["builtin-tiktok-promo", "builtin-product-promo"]
+        );
+        // Blank (empty or whitespace-only) queries match everything,
+        // in BUILTIN_TEMPLATES order.
+        let all_ids: Vec<&str> = BUILTIN_TEMPLATES.iter().map(|template| template.id).collect();
+        assert_eq!(all_ids.len(), 9);
+        assert_eq!(
+            filtered_ids(&filter_templates(BUILTIN_TEMPLATES, "", None)),
+            all_ids
+        );
+        assert_eq!(
+            filtered_ids(&filter_templates(BUILTIN_TEMPLATES, "  \t ", None)),
+            all_ids
+        );
+    }
+
+    #[test]
+    fn filter_templates_no_match_and_empty_input_are_empty() {
+        assert!(filter_templates(BUILTIN_TEMPLATES, "zzzqqq", None).is_empty());
+        assert!(
+            filter_templates(BUILTIN_TEMPLATES, "zzzqqq", Some(TemplateCategory::TikTok))
+                .is_empty()
+        );
+        assert!(filter_templates(&[], "promo", None).is_empty());
+        assert!(filter_templates(&[], "", None).is_empty());
+    }
+
+    #[test]
+    fn filter_templates_category_combinations() {
+        let promos = ["builtin-tiktok-promo", "builtin-product-promo"];
+        // None and Some(All) are both "no category restriction".
+        assert_eq!(
+            filtered_ids(&filter_templates(BUILTIN_TEMPLATES, "promo", None)),
+            promos
+        );
+        assert_eq!(
+            filtered_ids(&filter_templates(
+                BUILTIN_TEMPLATES,
+                "promo",
+                Some(TemplateCategory::All)
+            )),
+            promos
+        );
+        // Query + matching category keeps the hits; a different
+        // category drops them all.
+        assert_eq!(
+            filtered_ids(&filter_templates(
+                BUILTIN_TEMPLATES,
+                "promo",
+                Some(TemplateCategory::TikTok)
+            )),
+            promos
+        );
+        assert!(filter_templates(
+            BUILTIN_TEMPLATES,
+            "promo",
+            Some(TemplateCategory::YouTube)
+        )
+        .is_empty());
+        assert_eq!(
+            filtered_ids(&filter_templates(
+                BUILTIN_TEMPLATES,
+                "youtube",
+                Some(TemplateCategory::YouTube)
+            )),
+            ["builtin-youtube-intro", "builtin-youtube-shorts"]
+        );
+        assert!(filter_templates(
+            BUILTIN_TEMPLATES,
+            "youtube",
+            Some(TemplateCategory::TikTok)
+        )
+        .is_empty());
+        assert_eq!(
+            filtered_ids(&filter_templates(
+                BUILTIN_TEMPLATES,
+                "vertical",
+                Some(TemplateCategory::TikTok)
+            )),
+            ["builtin-tiktok-promo"]
+        );
+        assert_eq!(
+            filtered_ids(&filter_templates(
+                BUILTIN_TEMPLATES,
+                "vertical",
+                Some(TemplateCategory::Instagram)
+            )),
+            ["builtin-instagram-reel"]
+        );
+        // Blank query + category is exactly the pill filter.
+        assert_eq!(
+            filtered_ids(&filter_templates(
+                BUILTIN_TEMPLATES,
+                "",
+                Some(TemplateCategory::Instagram)
+            )),
+            [
+                "builtin-instagram-reel",
+                "builtin-quote-card",
+                "builtin-countdown"
+            ]
+        );
+        for category in TemplateCategory::CATEGORIES {
+            assert_eq!(
+                filtered_ids(&filter_templates(BUILTIN_TEMPLATES, "  ", Some(category))),
+                filtered_ids(&filtered_templates(category)),
+                "{category:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn filter_templates_preserves_input_order() {
+        // Stable builtin order, never relevance order: "vertical"
+        // hits a TikTok promo, an Instagram reel and a YouTube
+        // short (via description/tags), returned in builtin order.
+        assert_eq!(
+            filtered_ids(&filter_templates(BUILTIN_TEMPLATES, "vertical", None)),
+            [
+                "builtin-tiktok-promo",
+                "builtin-instagram-reel",
+                "builtin-youtube-shorts"
+            ]
+        );
+        // The preserved order is the caller's slice order, not a
+        // builtin re-sort: a reversed slice filters reversed.
+        let mut reversed: Vec<TemplateSpec> = BUILTIN_TEMPLATES.to_vec();
+        reversed.reverse();
+        assert_eq!(
+            filtered_ids(&filter_templates(&reversed, "youtube", None)),
+            ["builtin-youtube-shorts", "builtin-youtube-intro"]
+        );
+    }
+
+    #[test]
+    fn search_templates_is_filter_templates_over_the_builtins() {
+        assert_eq!(
+            filtered_ids(&search_templates("promo")),
+            filtered_ids(&filter_templates(BUILTIN_TEMPLATES, "promo", None))
+        );
+        assert_eq!(
+            filtered_ids(&search_templates("promo")),
+            ["builtin-tiktok-promo", "builtin-product-promo"]
+        );
+        // Case-insensitive tag match through the convenience fn.
+        assert_eq!(
+            filtered_ids(&search_templates("ECOMMERCE")),
+            ["builtin-product-promo"]
+        );
+        assert_eq!(search_templates("").len(), BUILTIN_TEMPLATES.len());
+        assert_eq!(search_templates("   ").len(), BUILTIN_TEMPLATES.len());
+        assert!(search_templates("zzzqqq").is_empty());
+    }
+
+    #[test]
+    fn filter_templates_unicode_lowercases_query_and_fields() {
+        let mut custom = *spec("builtin-quote-card");
+        custom.id = "custom-apfel";
+        custom.name = "Äpfel Promo";
+        custom.description = "Plain description";
+        custom.tags = &["plain"];
+        custom.category = TemplateCategory::General;
+        let templates = [custom];
+
+        // Full Unicode lowercasing (not ASCII-only): "Ä" folds to "ä".
+        assert_eq!(
+            filtered_ids(&filter_templates(&templates, "äpfel", None)),
+            ["custom-apfel"]
+        );
+        assert_eq!(
+            filtered_ids(&filter_templates(&templates, "ÄPFEL", None)),
+            ["custom-apfel"]
+        );
+        assert!(filter_templates(&templates, "birne", None).is_empty());
     }
 
     #[test]
@@ -2317,5 +2830,150 @@ mod tests {
                 "builtin-lower-third-text-title"
             ]
         );
+    }
+
+    // -- template summaries and detail text ------------------------------------
+
+    #[test]
+    fn summary_for_slideshow_has_five_media_and_one_text_slot() {
+        let summary = summary_for(spec("builtin-slideshow"));
+        assert_eq!(summary.id, "builtin-slideshow");
+        assert_eq!(summary.name, "Photo Slideshow");
+        assert_eq!(summary.duration_sec, 30.0);
+        assert_eq!(summary.category, TemplateCategory::General);
+        // 6 editable = 5 photo media slots + the caption copy slot.
+        assert_eq!(summary.media_placeholders, 5);
+        assert_eq!(summary.text_slots, 1);
+        assert_eq!(
+            summary.media_placeholders + summary.text_slots,
+            spec("builtin-slideshow").placeholder_count
+        );
+    }
+
+    #[test]
+    fn summary_for_all_text_builtin_has_zero_media_slots() {
+        let summary = summary_for(spec("builtin-lower-third"));
+        assert_eq!(summary.id, "builtin-lower-third");
+        assert_eq!(summary.name, "Lower Third");
+        assert_eq!(summary.duration_sec, 5.0);
+        assert_eq!(summary.category, TemplateCategory::General);
+        assert_eq!(summary.media_placeholders, 0);
+        assert_eq!(summary.text_slots, 2);
+
+        // Every other built-in is likewise all-text.
+        for template in BUILTIN_TEMPLATES.iter().filter(|t| t.id != "builtin-slideshow") {
+            let summary = summary_for(template);
+            assert_eq!(summary.media_placeholders, 0, "{}", template.id);
+            assert_eq!(summary.category, template.category, "{}", template.id);
+            assert_eq!(
+                summary.duration_sec,
+                f64::from(template.duration_secs),
+                "{}",
+                template.id
+            );
+        }
+    }
+
+    #[test]
+    fn summaries_for_preserves_order_and_handles_empty_input() {
+        let summaries = summaries_for(BUILTIN_TEMPLATES);
+        assert_eq!(summaries.len(), BUILTIN_TEMPLATES.len());
+        for (summary, template) in summaries.iter().zip(BUILTIN_TEMPLATES.iter()) {
+            assert_eq!(summary, &summary_for(template), "{}", template.id);
+        }
+        assert_eq!(summaries[0].id, "builtin-youtube-intro");
+        assert_eq!(summaries[3].id, "builtin-slideshow");
+        assert_eq!(summaries[3].media_placeholders, 5);
+
+        // Input order is the caller's slice order, not builtin order.
+        let subset = [*spec("builtin-countdown"), *spec("builtin-slideshow")];
+        let subset_ids: Vec<&str> = summaries_for(&subset)
+            .iter()
+            .map(|summary| summary.id.as_str())
+            .collect();
+        assert_eq!(subset_ids, ["builtin-countdown", "builtin-slideshow"]);
+
+        assert!(summaries_for(&[]).is_empty());
+    }
+
+    #[test]
+    fn template_detail_text_is_the_documented_multiline_format() {
+        // Exact format (see `template_detail_text` docs): name, `m:ss`
+        // duration, both slot counts, then the verbatim description.
+        assert_eq!(
+            template_detail_text(spec("builtin-slideshow")),
+            "Photo Slideshow\n\
+             Duration: 0:30\n\
+             Media placeholders: 5\n\
+             Text slots: 1\n\
+             Description: 30-second slideshow with 5 image slots"
+        );
+        // An all-text builtin: zero media, both slots are copy slots.
+        let lower_third = template_detail_text(spec("builtin-lower-third"));
+        assert_eq!(
+            lower_third,
+            "Lower Third\n\
+             Duration: 0:05\n\
+             Media placeholders: 0\n\
+             Text slots: 2\n\
+             Description: Professional name & title overlay for interviews"
+        );
+        // The required pieces are all present for UI use.
+        for (id, duration) in [
+            ("builtin-youtube-intro", "Duration: 0:10"),
+            ("builtin-youtube-shorts", "Duration: 1:00"),
+        ] {
+            let template = spec(id);
+            let detail = template_detail_text(template);
+            assert!(detail.contains(template.name), "{id}: {detail}");
+            assert!(detail.contains(duration), "{id}: {detail}");
+            assert!(
+                detail.contains(&format!(
+                    "Media placeholders: {}",
+                    template.media_placeholder_count()
+                )),
+                "{id}: {detail}"
+            );
+            assert!(
+                detail.contains(&format!("Text slots: {}", template.text_slots.len())),
+                "{id}: {detail}"
+            );
+            assert!(detail.contains(template.description), "{id}: {detail}");
+            assert!(!detail.ends_with('\n'), "{id}");
+        }
+    }
+
+    #[test]
+    fn duration_m_ss_format_pads_seconds_only() {
+        assert_eq!(format_duration_m_ss(0), "0:00");
+        assert_eq!(format_duration_m_ss(5), "0:05");
+        assert_eq!(format_duration_m_ss(59), "0:59");
+        assert_eq!(format_duration_m_ss(60), "1:00");
+        assert_eq!(format_duration_m_ss(65), "1:05");
+        assert_eq!(format_duration_m_ss(600), "10:00");
+    }
+
+    #[test]
+    fn templates_matching_media_count_filters_the_builtins() {
+        // 0 matches everything (all built-ins have >= 0 media slots),
+        // in builtin order.
+        assert_eq!(
+            filtered_ids(&templates_matching_media_count(0)),
+            filtered_ids(&search_templates(""))
+        );
+        assert_eq!(templates_matching_media_count(0).len(), BUILTIN_TEMPLATES.len());
+
+        // The slideshow is the only builtin with media slots (5 photos).
+        assert_eq!(
+            filtered_ids(&templates_matching_media_count(1)),
+            ["builtin-slideshow"]
+        );
+        assert_eq!(
+            filtered_ids(&templates_matching_media_count(5)),
+            ["builtin-slideshow"]
+        );
+        // Past the slideshow's count nothing matches.
+        assert!(templates_matching_media_count(6).is_empty());
+        assert!(templates_matching_media_count(usize::MAX).is_empty());
     }
 }

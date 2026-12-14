@@ -33,13 +33,40 @@
 //! Search semantics (query is trimmed + lower-cased before matching):
 //! - empty query = no filter: every cue is visible, nothing is highlighted;
 //! - a cue matches when the query is a substring of its text, of any of its
-//!   word texts, or of its speaker name (case-insensitive);
+//!   word texts, or of its speaker name (case-insensitive) — this legacy
+//!   substring path ([`cue_matches_search`]) is kept unchanged for
+//!   compatibility;
 //! - the panel shows only matching cues while a query is active and
 //!   highlights matching words (plus the cue header) inside them.
+//!
+//! Phrase-accurate word search ([`search_transcript_words`]) mirrors the
+//! web token matcher (`searchTranscript` in
+//! `packages/core/src/captions/transcript.ts`): tokens are normalized by
+//! stripping every char that is not alphanumeric or `'`, Unicode-lower-cased,
+//! then a multi-token query must equal a run of consecutive word tokens and
+//! a lone token matches by substring — so `"quick brown"` matches
+//! `"quick, brown"`. The panel's visible set is the union of the legacy
+//! substring/speaker matches and the phrase matches. Deliberate narrowing
+//! vs web: web searches a flat word list, so its phrases can span cue
+//! boundaries; native matches are cue-anchored ([`TranscriptMatch`]), so a
+//! phrase split across two cues never matches natively. Match cycling
+//! (`next_match` / `prev_match`, wrap-around) is held in the panel
+//! state's `match_cursor` field (the `current_match()` accessor
+//! returns the match it points at), invalidated whenever the query or
+//! cues change via the setters and [`apply_transcription`].
 //!
 //! [`matching_cue_count`] counts the visible set (all cues for an empty
 //! query); [`highlighted_cue_count`] counts only cues highlighted by a
 //! non-empty query, so the two differ exactly for the empty query.
+//!
+//! Speaker-run grouping (T774): [`speaker_runs`] merges consecutive cues
+//! (in slice order — it does **not** sort; callers pass cues as stored)
+//! sharing the same sanitized speaker (`None`/empty/blank speakers group
+//! together as `None`) into [`SpeakerRun`]s carrying the cue range,
+//! sanitized span, and word count, for display/search grouping. The
+//! panel render still lists cues flat; grouping-aware display is left
+//! to the integrator using [`TranscriptPanelState::runs`] /
+//! [`run_index_for_cue`].
 //!
 //! Wire-up (integrator owns transport/file IO): hold a
 //! [`TranscriptPanelState`] seeded via [`TranscriptPanelState::from_model`]
@@ -67,10 +94,16 @@
 //! milliseconds, VTT starts with a `WEBVTT` header and wraps the speaker in
 //! a `<v Speaker>` voice tag (text escaped, `-->` neutralized). Deliberate
 //! narrowing vs the TS exporter: cue settings and styles are not carried by
-//! this view, so VTT cues emit timing + text (+ voice tag) only.
+//! this view, so VTT cues emit timing + text (+ voice tag) only. The
+//! plain-text builder ([`build_txt`]) mirrors the web timed plain-text
+//! import layout (`[HH:MM:SS] Speaker: text` in
+//! `packages/core/src/captions/plain-transcript.ts` — web ships that
+//! parser, no TXT exporter) with optional timestamp/speaker flags, using
+//! the same selectable-cue selection and speaker/text sanitizers as SRT.
 
 use std::cmp::Ordering;
 use std::fmt;
+use std::ops::Range;
 
 use egui::Ui;
 
@@ -102,6 +135,34 @@ fn text_matches_normalized(haystack: &str, normalized_query: &str) -> bool {
     !normalized_query.is_empty() && haystack.to_lowercase().contains(normalized_query)
 }
 
+/// Normalize one search token the way the web matcher's `normalize`
+/// (`packages/core/src/captions/transcript.ts:158-161`, with its
+/// `matchCase = false` default) does: drop every char that is not a
+/// Unicode letter/number or `'`, then Unicode-lower-case. Rust's
+/// `char::is_alphanumeric` (Alphabetic + numeric) is the std stand-in for
+/// `\p{L}\p{N}`. Examples: `"Hello,"` -> `"hello"`, `"well-known"` ->
+/// `"wellknown"` (stripping concatenates), `"don't"` -> `"don't"`
+/// (apostrophes are kept). Pure.
+pub fn normalize_search_token(token: &str) -> String {
+    token
+        .chars()
+        .filter(|c| c.is_alphanumeric() || *c == '\'')
+        .collect::<String>()
+        .to_lowercase()
+}
+
+/// Query tokens for the phrase matcher: whitespace-split, each token
+/// through [`normalize_search_token`], empty results dropped — so an
+/// empty, whitespace-only, or punctuation-only query yields no tokens.
+/// Pure.
+fn search_query_tokens(query: &str) -> Vec<String> {
+    query
+        .split_whitespace()
+        .map(normalize_search_token)
+        .filter(|token| !token.is_empty())
+        .collect()
+}
+
 /// Split `sec` into `(hours, minutes, seconds, milliseconds)` from the
 /// total millisecond count, rounded to the nearest millisecond so carries
 /// (e.g. 59.9999s -> 60.000s) land in the next unit. Non-finite/negative
@@ -128,6 +189,14 @@ pub fn format_srt_timestamp(sec: f64) -> String {
 pub fn format_vtt_timestamp(sec: f64) -> String {
     let (h, m, s, ms) = split_timestamp(sec);
     format!("{h:02}:{m:02}:{s:02}.{ms:03}")
+}
+
+/// Plain-text timestamp `HH:MM:SS` (whole seconds) for `sec`. Derived from
+/// the same `split_timestamp` helper as the SRT/VTT formatters, with the
+/// millisecond field dropped. Pure.
+fn format_txt_timestamp(sec: f64) -> String {
+    let (h, m, s, _ms) = split_timestamp(sec);
+    format!("{h:02}:{m:02}:{s:02}")
 }
 
 /// Cue payload cleanup shared by both exporters: drop blank (whitespace-
@@ -450,6 +519,11 @@ pub fn sort_cues(cues: &mut [TranscriptCueView]) {
 
 /// Whether `cue` matches `query` (see [`TranscriptCueView::matches_search`]).
 /// Pure.
+///
+/// Legacy substring semantics, kept unchanged for compatibility: the panel
+/// still uses this path for speaker-name matches and partial-word cue
+/// filtering. Phrase-accurate matching is [`search_transcript_words`]; the
+/// panel's visible set is the union of the two.
 pub fn cue_matches_search(cue: &TranscriptCueView, query: &str) -> bool {
     let normalized = normalize_search_query(query);
     if normalized.is_empty() {
@@ -502,8 +576,283 @@ pub fn matching_word_count(cues: &[TranscriptCueView], query: &str) -> usize {
     cues.iter().map(|cue| cue.word_match_count(query)).sum()
 }
 
+/// One phrase-accurate search hit from [`search_transcript_words`]:
+/// `cue_index` indexes the searched cue slice, and `word_range`
+/// (`start..end`, end exclusive) indexes that cue's word tokens — its
+/// `words` vec when non-empty, otherwise the whitespace tokens of its
+/// `text` (the same fallback [`cue_word_count`] uses for speaker runs).
+/// A match never spans two cues, so both indices always name real token
+/// positions in the one anchored cue. Unlike the web matcher's flat
+/// `wordStart`/`wordEnd`, there is no cross-cue representation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TranscriptMatch {
+    pub cue_index: usize,
+    pub word_range: Range<usize>,
+}
+
+impl TranscriptMatch {
+    /// Faithful constructor: indices are stored as given.
+    pub fn new(cue_index: usize, word_range: Range<usize>) -> Self {
+        Self {
+            cue_index,
+            word_range,
+        }
+    }
+
+    /// Whether `word_index` (into the anchored cue's word tokens) lies in
+    /// this match's `word_range`. Pure.
+    pub fn contains_word(&self, word_index: usize) -> bool {
+        self.word_range.contains(&word_index)
+    }
+
+    /// Number of word tokens in this match (`end - start`, saturating for
+    /// a hand-built reversed range). Pure.
+    pub fn word_count(&self) -> usize {
+        self.word_range.end.saturating_sub(self.word_range.start)
+    }
+}
+
+/// Normalized word tokens of one cue for phrase search: one token per
+/// `words` entry when the vec is non-empty (each entry normalized whole,
+/// mirroring the web haystack `words.map(normalize)`), otherwise one token
+/// per whitespace-split `text` token. Entries that normalize to `""`
+/// (punctuation only) keep their position, exactly like the web haystack,
+/// so they block a phrase run instead of being silently skipped. Pure.
+fn cue_word_tokens(cue: &TranscriptCueView) -> Vec<String> {
+    if cue.words.is_empty() {
+        cue.text
+            .split_whitespace()
+            .map(normalize_search_token)
+            .collect()
+    } else {
+        cue.words
+            .iter()
+            .map(|word| normalize_search_token(&word.text))
+            .collect()
+    }
+}
+
+/// Phrase-accurate word search over `cues`, mirroring the web token
+/// matcher `searchTranscript` in
+/// `packages/core/src/captions/transcript.ts:170-200` (with its default
+/// case-insensitive folding):
+///
+/// - Query tokens: whitespace-split, each through
+///   [`normalize_search_token`], empties dropped. An empty,
+///   whitespace-only, or punctuation-only query yields no tokens and
+///   therefore **no matches** (web returns `[]` the same way). Note this
+///   intentionally differs from the legacy substring path, where `"!!!"`
+///   is a literal needle.
+/// - A **lone** token matches a word token by substring (`"tran"` finds
+///   `"transcript"`); a **multi-token** query must equal a run of
+///   consecutive word tokens exactly, punctuation-insensitively
+///   (`"quick brown"` finds `"quick, brown"`).
+/// - Hits are **non-overlapping**: after a hit the scan advances past the
+///   matched tokens, so `"a a"` in `"a a a"` counts once.
+/// - **Within-cue only**: each cue is scanned independently and a
+///   [`TranscriptMatch`] anchors to the cue it started in. Web searches
+///   one flat word list, so a web phrase *can* span cue boundaries; that
+///   is a deliberate, documented narrowing here because the native match
+///   type is cue-anchored and a cross-cue hit could not be represented
+///   without a misleading out-of-range `word_range`.
+/// - Speaker names are **not** searched here (web's matcher ignores them
+///   too); the legacy [`cue_matches_search`] path still covers speakers.
+///
+/// Word tokens come from each cue's `words` vec, falling back to
+/// whitespace-split `text` tokens when `words` is empty (see
+/// [`TranscriptMatch`]). Matches are returned in cue order, then word
+/// order. Pure.
+pub fn search_transcript_words(
+    cues: &[TranscriptCueView],
+    query: &str,
+) -> Vec<TranscriptMatch> {
+    let needle = search_query_tokens(query);
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let mut matches = Vec::new();
+    for (cue_index, cue) in cues.iter().enumerate() {
+        let hay = cue_word_tokens(cue);
+        if hay.len() < needle.len() {
+            continue;
+        }
+        let mut start = 0;
+        while start + needle.len() <= hay.len() {
+            let hit = if needle.len() == 1 {
+                hay[start].contains(needle[0].as_str())
+            } else {
+                hay[start..start + needle.len()]
+                    .iter()
+                    .zip(&needle)
+                    .all(|(here, target)| here == target)
+            };
+            if hit {
+                matches.push(TranscriptMatch {
+                    cue_index,
+                    word_range: start..start + needle.len(),
+                });
+                start += needle.len();
+            } else {
+                start += 1;
+            }
+        }
+    }
+    matches
+}
+
 // ---------------------------------------------------------------------------
-// Export: pure SRT / WebVTT string builders
+// Speaker runs: consecutive same-speaker grouping for display/search (T774)
+// ---------------------------------------------------------------------------
+
+/// One maximal run of consecutive cues spoken by the same (sanitized)
+/// speaker, as produced by [`speaker_runs`].
+///
+/// `cue_range` indexes the slice passed to [`speaker_runs`] (`start..end`,
+/// end exclusive); runs partition that slice in order. `start_sec` /
+/// `end_sec` are the sanitized span over the run's cues (minimum sanitized
+/// cue start / maximum sanitized cue end — for cues in time order this is
+/// simply the first cue's start and the last cue's end). `word_count` is
+/// the sum over the run's cues of their word counts: the `words` vec
+/// length when present (real timings or the synthetic words from
+/// [`TranscriptCueView::from_model`]), falling back to the cue text's
+/// whitespace-token count when `words` is empty (e.g. a cue built with
+/// [`TranscriptCueView::new`] and no words).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpeakerRun {
+    /// Sanitized speaker for the whole run; `None` for anonymous speech
+    /// (`None`/empty/blank cue speakers all group here).
+    pub speaker: Option<String>,
+    /// `start..end` (end exclusive) indices into the cue slice the runs
+    /// were built from.
+    pub cue_range: Range<usize>,
+    /// Sanitized start of the run: minimum `sanitize_sec` cue start.
+    pub start_sec: f64,
+    /// Sanitized end of the run: maximum `sanitize_sec` cue end.
+    pub end_sec: f64,
+    /// Total words in the run (see the struct docs for the source).
+    pub word_count: usize,
+}
+
+impl SpeakerRun {
+    /// Number of cues in this run (`end - start`, saturating for a
+    /// hand-built reversed range). Pure.
+    pub fn cue_count(&self) -> usize {
+        self.cue_range.end.saturating_sub(self.cue_range.start)
+    }
+
+    /// Whether `cue_index` lies in this run's `cue_range`. Pure.
+    pub fn contains_cue(&self, cue_index: usize) -> bool {
+        self.cue_range.start <= cue_index && cue_index < self.cue_range.end
+    }
+
+    /// Run duration in seconds (`end_sec - start_sec`; stored values).
+    pub fn duration_sec(&self) -> f64 {
+        self.end_sec - self.start_sec
+    }
+}
+
+/// Words contributed by one cue to a run's `word_count`: `cue.words.len()`
+/// when the vec is non-empty (real timings or the synthetic words from
+/// [`TranscriptCueView::from_model`]), otherwise the cue text's
+/// whitespace-token count — the same tokens `from_model` would synthesize
+/// words from, so a cue built via [`TranscriptCueView::new`] with text but
+/// no words still counts its spoken words. Blank text with no words
+/// counts 0. Pure.
+fn cue_word_count(cue: &TranscriptCueView) -> usize {
+    if cue.words.is_empty() {
+        cue.text.split_whitespace().count()
+    } else {
+        cue.words.len()
+    }
+}
+
+/// Sanitized speaker used for grouping one cue: `cue.speaker` through
+/// `sanitized_speaker_name`, so `None`, empty, and whitespace-only
+/// speakers all become `None` (and group together). Pure.
+fn cue_sanitized_speaker(cue: &TranscriptCueView) -> Option<String> {
+    cue.speaker.as_deref().and_then(sanitized_speaker_name)
+}
+
+/// Group `cues` into maximal consecutive same-speaker [`SpeakerRun`]s,
+/// for display/search grouping.
+///
+/// Semantics:
+/// - **Slice order is preserved; cues are NOT sorted.** Runs follow the
+///   order cues are stored in `cues`, and each run's `cue_range` indexes
+///   that slice. Callers wanting time order pass time-sorted cues (as
+///   [`TranscriptPanelState::new`] / [`TranscriptPanelState::from_model`]
+///   already store them). A speaker returning later starts a new run:
+///   `A A B A` yields 3 runs.
+/// - Speakers are compared after sanitizing with
+///   `sanitized_speaker_name` (trimmed; `\r`/`\n` flattened to spaces):
+///   `" Ada "` and `"Ada"` group together, while comparison is
+///   case-sensitive (`"ada"` != `"Ada"`). Cues with no speaker (`None`),
+///   a blank speaker, or an empty string all sanitize to `None`, group
+///   together, and are labeled `None` on the run.
+/// - `start_sec`/`end_sec` are the sanitized span over the run's cues
+///   (minimum cue start, maximum cue end via `sanitize_sec`); for
+///   time-ordered cues this is the first cue's start through the last
+///   cue's end.
+/// - `word_count` sums the per-cue word count over the run: words-vec
+///   length when present (real or synthetic), else the text token count.
+///
+/// Empty input yields no runs. Pure; does not mutate or reorder `cues`,
+/// and does not affect SRT/VTT export or seek targets.
+pub fn speaker_runs(cues: &[TranscriptCueView]) -> Vec<SpeakerRun> {
+    let mut runs: Vec<SpeakerRun> = Vec::new();
+    for (index, cue) in cues.iter().enumerate() {
+        let speaker = cue_sanitized_speaker(cue);
+        let start_sec = sanitize_sec(cue.start_sec);
+        let end_sec = sanitize_sec(cue.end_sec);
+        let word_count = cue_word_count(cue);
+        if let Some(last) = runs.last_mut() {
+            if last.speaker == speaker {
+                last.cue_range.end = index + 1;
+                if start_sec < last.start_sec {
+                    last.start_sec = start_sec;
+                }
+                if end_sec > last.end_sec {
+                    last.end_sec = end_sec;
+                }
+                last.word_count += word_count;
+                continue;
+            }
+        }
+        runs.push(SpeakerRun {
+            speaker,
+            cue_range: index..index + 1,
+            start_sec,
+            end_sec,
+            word_count,
+        });
+    }
+    runs
+}
+
+/// Index into `runs` of the run containing `cue_index`, or `None` when
+/// no run contains it (empty `runs`, `cue_index` past the last run's
+/// end, before the first run's start, or in a gap between hand-built
+/// ranges).
+///
+/// Binary search (`partition_point` on `cue_range.start`), so `runs`
+/// must be ordered by `cue_range.start` ascending — as [`speaker_runs`]
+/// yields: contiguous, non-empty ranges partitioning the cue slice in
+/// order. Runs produced by `speaker_runs` therefore resolve every cue
+/// index in bounds and `None` exactly for out-of-bounds indices. Pure.
+pub fn run_index_for_cue(runs: &[SpeakerRun], cue_index: usize) -> Option<usize> {
+    let candidate = runs.partition_point(|run| run.cue_range.start <= cue_index);
+    if candidate == 0 {
+        return None;
+    }
+    let run_index = candidate - 1;
+    match runs.get(run_index) {
+        Some(run) if run.contains_cue(cue_index) => Some(run_index),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Export: pure SRT / WebVTT / plain-text string builders
 // ---------------------------------------------------------------------------
 
 /// Cues eligible for export, sorted by (sanitized) start then end:
@@ -618,6 +967,76 @@ pub fn build_vtt(cues: &[TranscriptCueView]) -> String {
 /// Build a WebVTT document directly from persistence-model subtitles. Pure.
 pub fn build_vtt_from_model(subtitles: &[model::Subtitle]) -> String {
     build_vtt(&views_from_model(subtitles))
+}
+
+/// Build a plain-text transcript from `cues`: one entry per selectable cue
+/// (same selection/sort as [`build_srt`] via `selectable_cues` — blank
+/// text and cues whose sanitized end is not after their start are
+/// skipped), each line terminated by `\n`; an empty selection yields `""`.
+///
+/// Line shape by flags:
+///
+/// - `include_timestamps && include_speakers`: `[HH:MM:SS] Speaker: text`
+/// - `include_timestamps` only: `[HH:MM:SS] text`
+/// - `include_speakers` only: `Speaker: text`
+/// - neither: `text`
+///
+/// The timestamp is the cue's (sanitized) start as whole-second
+/// `HH:MM:SS` in brackets, matching the leading layout the web timed
+/// plain-text import parser accepts (`[00:01:02] …` in
+/// `packages/core/src/captions/plain-transcript.ts`; web ships that
+/// parser only, no TXT exporter, so this output is shaped to round-trip
+/// through it). The speaker prefix uses the same sanitizer as the SRT
+/// builder (trimmed; `\r`/`\n` flattened to spaces, so a speaker name
+/// stays on the cue's single prefix line); a speaker blank after
+/// sanitizing gets no prefix even when `include_speakers` is set. Cue
+/// text goes through `collapse_blank_lines` like SRT/VTT (blank lines
+/// dropped; remaining internal line breaks preserved after the prefix).
+///
+/// Word-timing deliberation: the cue's `text` is always used — never a
+/// `words` join — even for cues with measured `words`
+/// (`has_word_timing: true`). The cue text is the canonical payload the
+/// SRT/VTT builders emit; word joins can differ in punctuation/spacing
+/// and may be synthetic evenly-spaced timings (see
+/// [`TranscriptCueView::from_model`]). Pure; writes no files.
+pub fn build_txt(
+    cues: &[TranscriptCueView],
+    include_timestamps: bool,
+    include_speakers: bool,
+) -> String {
+    let mut out = String::new();
+    for cue in selectable_cues(cues) {
+        let body = collapse_blank_lines(&cue.text);
+        if include_timestamps {
+            out.push_str(&format!("[{}] ", format_txt_timestamp(cue.start_sec)));
+        }
+        if include_speakers {
+            if let Some(speaker) = cue
+                .speaker
+                .as_deref()
+                .and_then(sanitized_speaker_name)
+            {
+                out.push_str(&format!("{speaker}: "));
+            }
+        }
+        out.push_str(&body);
+        out.push('\n');
+    }
+    out
+}
+
+/// Build a plain-text transcript directly from persistence-model
+/// subtitles. See [`build_txt`]. Pure.
+pub fn build_txt_from_model(
+    subtitles: &[model::Subtitle],
+    include_timestamps: bool,
+    include_speakers: bool,
+) -> String {
+    build_txt(
+        &views_from_model(subtitles),
+        include_timestamps,
+        include_speakers,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -926,7 +1345,8 @@ pub fn segments_to_cues(segments: &[TranscriptSegment]) -> Vec<TranscriptCueView
 /// Selection safety: appending + sorting shifts cue indices, so when
 /// at least one cue is added the word selection is cleared (a stale
 /// `(cue_index, word_index)` could otherwise point at a different
-/// word) and any previous transcribe error is cleared while a
+/// word), the search-match cursor/cache are invalidated for the same
+/// reason, and any previous transcribe error is cleared while a
 /// `transcribe_message` records the added count. When nothing is
 /// added, state — including the selection and any status message — is
 /// left untouched. New cue ids are de-duplicated against the cues
@@ -954,6 +1374,7 @@ pub fn apply_transcription(
     state.cues.extend(mapped);
     sort_cues(&mut state.cues);
     state.selected_word = None;
+    state.invalidate_search_matches();
     state.transcribe_error = None;
     state.transcribe_message = Some(format!("Added {added} transcribed cue(s)."));
     added
@@ -963,7 +1384,9 @@ pub fn apply_transcription(
 // Panel state
 // ---------------------------------------------------------------------------
 
-/// State for the transcript panel: the cue views, the raw search text, and
+/// State for the transcript panel: the cue views, the raw search text, the
+/// phrase-match cursor/cache (invalidated on query/cues change, see
+/// [`Self::set_search_text`] / [`apply_transcription`]), and
 /// the last clicked word as `(cue_index, word_index)` into `cues`, plus
 /// the transcription settings/status from the T688 backend seam
 /// (`whisper_model_path` / `whisper_language` / `transcribe_message` /
@@ -976,6 +1399,21 @@ pub struct TranscriptPanelState {
     /// Raw search field text (normalization happens on use, see
     /// [`normalize_search_query`]).
     pub search_text: String,
+    /// Cursor into the current phrase matches: `Some(i)` indexes
+    /// [`Self::search_matches`] (the match [`Self::current_match`] returns).
+    /// `None` until `next_match`/`prev_match` runs, and reset to `None`
+    /// whenever the query or cues change through the setters /
+    /// [`apply_transcription`].
+    pub match_cursor: Option<usize>,
+    /// Cached phrase matches for `cached_matches_query`, refreshed by
+    /// `next_match`/`prev_match` and the panel render; cleared on
+    /// invalidation. [`Self::search_matches`] always recomputes fresh, so
+    /// this cache is a convenience snapshot, never the authority.
+    pub cached_matches: Vec<TranscriptMatch>,
+    /// Raw `search_text` snapshot `cached_matches` were computed for;
+    /// a mismatch on refresh means the query changed behind the setters'
+    /// back (direct field edit) and also resets the cursor.
+    pub cached_matches_query: String,
     /// The word most recently clicked, if any. Kept across searches; the
     /// panel highlights it whenever its cue is visible.
     pub selected_word: Option<(usize, usize)>,
@@ -1004,6 +1442,9 @@ impl TranscriptPanelState {
         Self {
             cues,
             search_text: String::new(),
+            match_cursor: None,
+            cached_matches: Vec::new(),
+            cached_matches_query: String::new(),
             selected_word: None,
             whisper_model_path: None,
             whisper_language: None,
@@ -1018,6 +1459,9 @@ impl TranscriptPanelState {
         Self {
             cues,
             search_text: String::new(),
+            match_cursor: None,
+            cached_matches: Vec::new(),
+            cached_matches_query: String::new(),
             selected_word: None,
             whisper_model_path: None,
             whisper_language: None,
@@ -1031,20 +1475,162 @@ impl TranscriptPanelState {
         normalize_search_query(&self.search_text).is_empty()
     }
 
-    /// Replace the search text (raw; matching normalizes on use).
+    /// Replace the search text (raw; matching normalizes on use). Any
+    /// phrase-match cursor/cache is invalidated: a cursor into the old
+    /// query's matches must never carry over to the new query. Pure
+    /// state update.
     pub fn set_search_text(&mut self, text: impl Into<String>) {
         self.search_text = text.into();
+        self.invalidate_search_matches();
     }
 
-    /// Clear the search field (all cues visible again, nothing highlighted).
+    /// Clear the search field (all cues visible again, nothing highlighted;
+    /// the match cursor resets to `None` and there are no matches).
     pub fn clear_search(&mut self) {
         self.search_text.clear();
+        self.invalidate_search_matches();
+    }
+
+    /// Drop the phrase-match cursor and cache. Called whenever the query
+    /// or the cues change through a setter, so a stale cursor can never
+    /// index the new match list. (Cues replaced by direct field assignment
+    /// are not seen here; `current_match()` still bounds-checks against a
+    /// fresh match list and reports `None` instead of a stale hit.)
+    fn invalidate_search_matches(&mut self) {
+        self.match_cursor = None;
+        self.cached_matches.clear();
+        self.cached_matches_query.clear();
+    }
+
+    /// Recompute the phrase matches for the current search text, store
+    /// them in the cache, and validate the cursor (reset when the query
+    /// changed since the cache snapshot, or the cursor fell out of
+    /// bounds). Returns the fresh matches. Pure state update.
+    fn refresh_match_cache(&mut self) -> Vec<TranscriptMatch> {
+        let matches = search_transcript_words(&self.cues, &self.search_text);
+        if self.cached_matches_query != self.search_text {
+            self.match_cursor = None;
+        }
+        if self
+            .match_cursor
+            .is_some_and(|index| index >= matches.len())
+        {
+            self.match_cursor = None;
+        }
+        self.cached_matches = matches.clone();
+        self.cached_matches_query = self.search_text.clone();
+        matches
+    }
+
+    /// Phrase-accurate matches for the current search text (see
+    /// [`search_transcript_words`]); empty for an empty/punctuation-only
+    /// query. Recomputed fresh on each call — the panel is small, and
+    /// this keeps the result correct even if `cues`/`search_text` were
+    /// assigned directly. Pure.
+    pub fn search_matches(&self) -> Vec<TranscriptMatch> {
+        search_transcript_words(&self.cues, &self.search_text)
+    }
+
+    /// The match the cursor currently points at, or `None` when no match
+    /// has been stepped to yet (or the cursor is stale/out of bounds).
+    /// Pure; does not move the cursor.
+    pub fn current_match(&self) -> Option<TranscriptMatch> {
+        let index = self.match_cursor?;
+        self.search_matches().get(index).copied()
+    }
+
+    /// Advance the match cursor to the next phrase match (wrap-around:
+    /// past the last match comes the first again) and return it. From no
+    /// cursor (`None`) this selects the first match. With no matches the
+    /// cursor stays/resets to `None` and this returns `None`. Pure state
+    /// update; does not change the word selection or seek.
+    pub fn next_match(&mut self) -> Option<TranscriptMatch> {
+        self.step_search_match(true)
+    }
+
+    /// Move the match cursor to the previous phrase match (wrap-around:
+    /// before the first match comes the last again) and return it. From
+    /// no cursor (`None`) this selects the last match. With no matches
+    /// the cursor stays/resets to `None` and this returns `None`. Pure
+    /// state update; does not change the word selection or seek.
+    pub fn prev_match(&mut self) -> Option<TranscriptMatch> {
+        self.step_search_match(false)
+    }
+
+    /// Shared wrap-around step behind `next_match`/`prev_match`.
+    fn step_search_match(&mut self, forward: bool) -> Option<TranscriptMatch> {
+        let matches = self.refresh_match_cache();
+        if matches.is_empty() {
+            self.match_cursor = None;
+            return None;
+        }
+        let index = match self.match_cursor {
+            Some(current) if forward => (current + 1) % matches.len(),
+            Some(current) => (current + matches.len() - 1) % matches.len(),
+            None if forward => 0,
+            None => matches.len() - 1,
+        };
+        self.match_cursor = Some(index);
+        matches.get(index).copied()
+    }
+
+    /// Total-count label, preserving the panel's existing display
+    /// semantics exactly: `"{N} cues"` for an empty search, otherwise
+    /// `"{M} of {N} cues match"` with `M` the legacy highlighted-cue
+    /// count ([`Self::highlighted_cue_count`]). Pure.
+    pub fn match_count_text(&self) -> String {
+        if self.is_search_empty() {
+            format!("{} cues", self.cues.len())
+        } else {
+            format!(
+                "{} of {} cues match",
+                self.highlighted_cue_count(),
+                self.cues.len()
+            )
+        }
+    }
+
+    /// Cursor-position label `"{k} / {n}"` over the phrase matches:
+    /// `k` is the 1-based cursor position, or `0` when no match has been
+    /// stepped to (or the query has no matches); `n` is the phrase-match
+    /// count. Mirrors the web panel's `current/total` readout
+    /// (`TranscriptPanel.tsx:597-599`, spaced here). Pure.
+    pub fn match_position_text(&self) -> String {
+        let total = self.search_matches().len();
+        let shown = match self.match_cursor {
+            Some(index) if index < total => index + 1,
+            _ => 0,
+        };
+        format!("{shown} / {total}")
     }
 
     /// Indices of the cues visible under the current search: all cues for
-    /// an empty search, otherwise the matching ones.
+    /// an empty search, otherwise the union (in cue order) of the legacy
+    /// substring/speaker matches ([`matching_cue_indices`]) and the cues
+    /// holding a phrase-accurate match ([`search_transcript_words`]).
+    /// The union only ever *adds* cues the legacy path missed — e.g. a
+    /// punctuation-insensitive phrase hit — so every legacy-visible cue
+    /// stays visible. Pure.
     pub fn visible_cue_indices(&self) -> Vec<usize> {
-        matching_cue_indices(&self.cues, &self.search_text)
+        let legacy = matching_cue_indices(&self.cues, &self.search_text);
+        if self.is_search_empty() {
+            return legacy;
+        }
+        let mut phrase_cues: Vec<usize> = Vec::new();
+        for hit in self.search_matches() {
+            if !phrase_cues.contains(&hit.cue_index) {
+                phrase_cues.push(hit.cue_index);
+            }
+        }
+        if phrase_cues.is_empty() {
+            return legacy;
+        }
+        self.cues
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| legacy.contains(index) || phrase_cues.contains(index))
+            .map(|(index, _)| index)
+            .collect()
     }
 
     /// Number of visible cues under the current search (all cues when the
@@ -1061,6 +1647,15 @@ impl TranscriptPanelState {
     /// Total number of words matching the current search (0 when empty).
     pub fn matching_word_count(&self) -> usize {
         matching_word_count(&self.cues, &self.search_text)
+    }
+
+    /// Speaker runs over all of this state's cues, in stored cue order
+    /// (the search filter does not affect grouping, mirroring export);
+    /// see [`speaker_runs`] for the grouping semantics. Recomputed on
+    /// each call — the panel is small, and this keeps `runs` always in
+    /// sync with `cues` after edits/transcription. Pure.
+    pub fn runs(&self) -> Vec<SpeakerRun> {
+        speaker_runs(&self.cues)
     }
 
     /// The selected word view, if a word was clicked and its indices are
@@ -1124,6 +1719,12 @@ impl TranscriptPanelState {
     /// filter does not affect export). See [`build_vtt`].
     pub fn build_vtt(&self) -> String {
         build_vtt(&self.cues)
+    }
+
+    /// Plain-text transcript for the state's cues (all of them; the
+    /// search filter does not affect export). See [`build_txt`].
+    pub fn build_txt(&self, include_timestamps: bool, include_speakers: bool) -> String {
+        build_txt(&self.cues, include_timestamps, include_speakers)
     }
 
     /// Set the Whisper model path setting (trimmed; blank becomes
@@ -1198,12 +1799,16 @@ impl TranscriptPanelState {
 /// then a scrollable list of cues (timecode range + speaker header, words
 /// below as clickable labels). While the search is non-empty only matching
 /// cues are shown, matching words and cue headers are highlighted, and the
-/// count reads "M of N cues match". Clicking a word selects it and returns
+/// count reads "M of N cues match". Enter in the search field steps to the
+/// next phrase match and Shift+Enter to the previous one (wrap-around;
+/// Prev/Next buttons do the same), showing a "k / n" position label; a
+/// step highlights the matched words, returns the match's first-word seek
+/// target, and scrolls that word to the center of the list. Clicking a word selects it and returns
 /// its start time in seconds for the caller to seek to; clicking a cue
 /// header returns the cue's (sanitized) start time (see
 /// [`TranscriptCueView::seek_target`] / [`TranscriptPanelState::click_cue`])
 /// without changing the word selection. Returns `None` when neither a
-/// word nor a cue header was clicked this frame. The Transcribe button
+/// word/cue click nor a match step happened this frame. The Transcribe button
 /// attempts a transcription through [`NotWiredTranscriber`] and shows
 /// the resulting status/error from state; it never fabricates cues.
 pub fn render_transcript_panel(
@@ -1212,28 +1817,66 @@ pub fn render_transcript_panel(
 ) -> Option<f64> {
     let mut pending_click: Option<(usize, usize)> = None;
     let mut pending_header_click: Option<usize> = None;
+    let mut pending_seek_from_match: Option<f64> = None;
+    let mut scroll_to_current_match = false;
 
     ui.heading("Transcript");
 
+    let has_matches = !state.search_matches().is_empty();
+    let search_before = state.search_text.clone();
     ui.horizontal(|ui| {
         ui.label("Search:");
-        ui.add(
+        let search_response = ui.add(
             egui::TextEdit::singleline(&mut state.search_text).hint_text("Filter transcript"),
         );
+        // The TextEdit binds `search_text` directly, bypassing
+        // `set_search_text`; a changed value invalidates the match cursor.
+        if state.search_text != search_before {
+            state.invalidate_search_matches();
+        }
+        // Enter = next match, Shift+Enter = prev (mirrors the web panel),
+        // via the same lost-focus + Enter pattern as the ai_chat prompt.
+        let mut match_step: Option<bool> = None;
+        if search_response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            match_step = Some(!ui.input(|i| i.modifiers.shift));
+        }
+        if ui
+            .add_enabled(has_matches, egui::Button::new("Prev"))
+            .clicked()
+        {
+            match_step = Some(false);
+        }
+        if ui
+            .add_enabled(has_matches, egui::Button::new("Next"))
+            .clicked()
+        {
+            match_step = Some(true);
+        }
+        if let Some(forward) = match_step {
+            let stepped = if forward {
+                state.next_match()
+            } else {
+                state.prev_match()
+            };
+            if let Some(hit) = stepped {
+                // Seek to the match's first word (cue start when the hit
+                // came from the text-token fallback) and scroll it into
+                // view below, like the web panel's jump-to-match.
+                pending_seek_from_match = state
+                    .seek_target_for_word(hit.cue_index, hit.word_range.start)
+                    .or_else(|| state.seek_target_for_cue(hit.cue_index));
+                scroll_to_current_match = true;
+            }
+        }
+        if !state.is_search_empty() {
+            ui.label(state.match_position_text());
+        }
         if !state.is_search_empty() && ui.button("Clear").clicked() {
             state.clear_search();
         }
     });
 
-    if state.is_search_empty() {
-        ui.label(format!("{} cues", state.cues.len()));
-    } else {
-        ui.label(format!(
-            "{} of {} cues match",
-            state.highlighted_cue_count(),
-            state.cues.len()
-        ));
-    }
+    ui.label(state.match_count_text());
 
     // T688: minimal Transcribe row. The panel has no WAV picker yet
     // (file IO is the integrator's job, per the module docs), so the
@@ -1260,6 +1903,15 @@ pub fn render_transcript_panel(
 
     let query = normalize_search_query(&state.search_text);
     let visible = state.visible_cue_indices();
+    // Phrase matches drive word highlighting below (a multi-word query
+    // highlights zero words through the legacy whole-query-per-word path).
+    // Refresh the cache snapshot for this frame's query/cues.
+    let phrase_matches = state.search_matches();
+    state.cached_matches = phrase_matches.clone();
+    state.cached_matches_query = state.search_text.clone();
+    let active_match = state
+        .match_cursor
+        .and_then(|index| phrase_matches.get(index).copied());
 
     egui::ScrollArea::vertical()
         .max_height(220.0)
@@ -1299,13 +1951,29 @@ pub fn render_transcript_panel(
                 }
                 ui.horizontal_wrapped(|ui| {
                     for (word_index, word) in cue.words.iter().enumerate() {
+                        // Highlight = legacy whole-query word match, the
+                        // clicked selection, or membership in a phrase
+                        // match (which includes the current match's range).
+                        let in_phrase_match = phrase_matches.iter().any(|hit| {
+                            hit.cue_index == *cue_index && hit.contains_word(word_index)
+                        });
                         let highlighted = word.matches(&query)
-                            || state.selected_word == Some((*cue_index, word_index));
-                        if ui
-                            .selectable_label(highlighted, word.text.as_str())
-                            .clicked()
-                            && pending_click.is_none()
-                        {
+                            || state.selected_word == Some((*cue_index, word_index))
+                            || in_phrase_match;
+                        let word_response =
+                            ui.selectable_label(highlighted, word.text.as_str());
+                        // On a jump this frame, scroll the current
+                        // match's first word to the center of the list.
+                        if scroll_to_current_match {
+                            if let Some(hit) = &active_match {
+                                if hit.cue_index == *cue_index
+                                    && hit.word_range.start == word_index
+                                {
+                                    word_response.scroll_to_me(Some(egui::Align::Center));
+                                }
+                            }
+                        }
+                        if word_response.clicked() && pending_click.is_none() {
                             pending_click = Some((*cue_index, word_index));
                         }
                     }
@@ -1318,7 +1986,8 @@ pub fn render_transcript_panel(
     } else if let Some(cue_index) = pending_header_click {
         state.click_cue(cue_index)
     } else {
-        None
+        // Enter/Button jump this frame: seek to the match's first word.
+        pending_seek_from_match
     }
 }
 
@@ -1619,6 +2288,294 @@ mod tests {
         assert_eq!(state.highlighted_cue_count(), 0);
     }
 
+    // -- phrase-accurate word search (web token-matcher mirror) ----------------
+
+    fn tm(cue_index: usize, start: usize, end: usize) -> TranscriptMatch {
+        TranscriptMatch::new(cue_index, start..end)
+    }
+
+    #[test]
+    fn phrase_search_matches_consecutive_word_tokens() {
+        let cues = search_fixture();
+        assert_eq!(
+            search_transcript_words(&cues, "hello world"),
+            vec![tm(0, 0, 2)]
+        );
+        assert_eq!(
+            search_transcript_words(&cues, "hello world")[0].word_count(),
+            2
+        );
+        // Word order matters: the reversed phrase is not consecutive.
+        assert!(search_transcript_words(&cues, "world hello").is_empty());
+        // Lone token: substring inside a word, like web.
+        assert_eq!(search_transcript_words(&cues, "hello"), vec![tm(0, 0, 1)]);
+        assert_eq!(
+            search_transcript_words(&cues, "world"),
+            vec![tm(0, 1, 2), tm(1, 1, 2)]
+        );
+        assert!(search_transcript_words(&cues, "zzz").is_empty());
+    }
+
+    #[test]
+    fn phrase_search_is_within_cue_only_documented_divergence_from_web() {
+        // Web searches a flat word list (`transcript.ts:181-183`), so its
+        // phrase can span cues ("World" ends cue 0, "goodbye" starts
+        // cue 1). Native matches are cue-anchored, so this never matches.
+        let cues = search_fixture();
+        assert!(search_transcript_words(&cues, "world goodbye").is_empty());
+    }
+
+    #[test]
+    fn phrase_search_tokens_are_punctuation_insensitive() {
+        let cues = vec![TranscriptCueView::new(
+            "p",
+            0.0,
+            3.0,
+            "Hello, brave world!",
+            None,
+            vec![
+                view_word("Hello,", 0.0, 1.0),
+                view_word("brave", 1.0, 2.0),
+                view_word("world!", 2.0, 3.0),
+            ],
+        )];
+        assert_eq!(
+            search_transcript_words(&cues, "hello brave world"),
+            vec![tm(0, 0, 3)]
+        );
+        assert_eq!(search_transcript_words(&cues, "HELLO"), vec![tm(0, 0, 1)]);
+
+        // Stripping concatenates: "well-known" is one token "wellknown",
+        // so the two-token query "well known" does not match it.
+        let hyphen = vec![TranscriptCueView::new(
+            "h",
+            0.0,
+            2.0,
+            "well-known thing",
+            None,
+            vec![view_word("well-known", 0.0, 1.0), view_word("thing", 1.0, 2.0)],
+        )];
+        assert_eq!(
+            search_transcript_words(&hyphen, "wellknown thing"),
+            vec![tm(0, 0, 2)]
+        );
+        assert!(search_transcript_words(&hyphen, "well known").is_empty());
+
+        // Apostrophes survive normalization (web keeps `'`).
+        let contraction = vec![TranscriptCueView::new(
+            "d",
+            0.0,
+            2.0,
+            "don't stop",
+            None,
+            vec![view_word("don't", 0.0, 1.0), view_word("stop", 1.0, 2.0)],
+        )];
+        assert_eq!(
+            search_transcript_words(&contraction, "don't stop"),
+            vec![tm(0, 0, 2)]
+        );
+        assert!(search_transcript_words(&contraction, "dont stop").is_empty());
+    }
+
+    #[test]
+    fn search_token_normalization_and_unicode_case_folding() {
+        assert_eq!(normalize_search_token("HÉLLO,"), "héllo");
+        assert_eq!(normalize_search_token("don't"), "don't");
+        assert_eq!(normalize_search_token("well-known"), "wellknown");
+        assert_eq!(normalize_search_token("!!!"), "");
+
+        let cues = vec![TranscriptCueView::new(
+            "u",
+            0.0,
+            2.0,
+            "CAFÉ NAÏVE",
+            None,
+            vec![view_word("CAFÉ", 0.0, 1.0), view_word("NAÏVE", 1.0, 2.0)],
+        )];
+        assert_eq!(
+            search_transcript_words(&cues, "café naïve"),
+            vec![tm(0, 0, 2)]
+        );
+        // Lone-token substring is folded too.
+        assert_eq!(search_transcript_words(&cues, "CAF"), vec![tm(0, 0, 1)]);
+    }
+
+    #[test]
+    fn phrase_search_is_non_overlapping_and_multi_token_is_exact() {
+        // Web advances past a hit: "a a" in "a a a" counts once.
+        let cues = vec![TranscriptCueView::new(
+            "a",
+            0.0,
+            3.0,
+            "a a a",
+            None,
+            vec![
+                view_word("a", 0.0, 1.0),
+                view_word("a", 1.0, 2.0),
+                view_word("a", 2.0, 3.0),
+            ],
+        )];
+        assert_eq!(search_transcript_words(&cues, "a a"), vec![tm(0, 0, 2)]);
+        assert_eq!(
+            search_transcript_words(&cues, "a"),
+            vec![tm(0, 0, 1), tm(0, 1, 2), tm(0, 2, 3)]
+        );
+
+        // Multi-token queries compare whole tokens, not substrings;
+        // only a lone token searches inside a word.
+        let cues = vec![TranscriptCueView::new(
+            "t",
+            0.0,
+            1.0,
+            "transcript",
+            None,
+            vec![view_word("transcript", 0.0, 1.0)],
+        )];
+        assert!(search_transcript_words(&cues, "tran script").is_empty());
+        assert_eq!(search_transcript_words(&cues, "tran"), vec![tm(0, 0, 1)]);
+    }
+
+    #[test]
+    fn phrase_search_falls_back_to_text_tokens_without_words() {
+        // No words vec (e.g. `TranscriptCueView::new` with text only):
+        // token positions are the text's whitespace tokens, mirroring
+        // the speaker-run word-count fallback.
+        let cues = vec![TranscriptCueView::new(
+            "f",
+            0.0,
+            4.0,
+            "Hello, brave new world",
+            None,
+            vec![],
+        )];
+        assert_eq!(
+            search_transcript_words(&cues, "brave new"),
+            vec![tm(0, 1, 3)]
+        );
+        assert_eq!(
+            search_transcript_words(&cues, "hello brave new world"),
+            vec![tm(0, 0, 4)]
+        );
+        let blank = vec![TranscriptCueView::new("b", 0.0, 1.0, "  ", None, vec![])];
+        assert!(search_transcript_words(&blank, "hello").is_empty());
+    }
+
+    #[test]
+    fn phrase_search_empty_or_punctuation_only_query_has_no_matches() {
+        let cues = search_fixture();
+        for query in ["", "   ", "!!!", " , "] {
+            assert!(
+                search_transcript_words(&cues, query).is_empty(),
+                "query {query:?} yields no tokens"
+            );
+        }
+    }
+
+    #[test]
+    fn match_cycling_wraps_and_reports_position_and_count_text() {
+        let mut state = TranscriptPanelState::new(search_fixture());
+        // Existing total-count display semantics are preserved.
+        assert_eq!(state.match_count_text(), "3 cues");
+        state.set_search_text("world");
+        assert_eq!(state.match_count_text(), "2 of 3 cues match");
+
+        // No cursor until stepped; field and accessor agree.
+        assert_eq!(state.match_cursor, None);
+        assert_eq!(state.current_match(), None);
+        assert_eq!(state.match_position_text(), "0 / 2");
+
+        assert_eq!(state.next_match(), Some(tm(0, 1, 2)));
+        assert_eq!(state.match_cursor, Some(0));
+        assert_eq!(state.current_match(), Some(tm(0, 1, 2)));
+        assert_eq!(state.match_position_text(), "1 / 2");
+        assert_eq!(state.next_match(), Some(tm(1, 1, 2)));
+        assert_eq!(state.match_position_text(), "2 / 2");
+        // Wrap-around in both directions.
+        assert_eq!(state.next_match(), Some(tm(0, 1, 2)));
+        assert_eq!(state.prev_match(), Some(tm(1, 1, 2)));
+        assert_eq!(state.prev_match(), Some(tm(0, 1, 2)));
+
+        // Prev from no cursor selects the last match.
+        let mut fresh = TranscriptPanelState::new(search_fixture());
+        fresh.set_search_text("world");
+        assert_eq!(fresh.prev_match(), Some(tm(1, 1, 2)));
+        assert_eq!(fresh.match_position_text(), "2 / 2");
+    }
+
+    #[test]
+    fn match_cursor_is_none_and_cycling_empty_for_empty_query() {
+        let mut state = TranscriptPanelState::new(search_fixture());
+        assert!(state.search_matches().is_empty());
+        assert_eq!(state.next_match(), None);
+        assert_eq!(state.prev_match(), None);
+        assert_eq!(state.match_cursor, None);
+        assert_eq!(state.current_match(), None);
+        assert_eq!(state.match_position_text(), "0 / 0");
+    }
+
+    #[test]
+    fn match_cursor_invalidated_on_query_and_cues_change() {
+        let mut state = TranscriptPanelState::new(search_fixture());
+        state.set_search_text("world");
+        assert_eq!(state.next_match(), Some(tm(0, 1, 2)));
+        assert_eq!(state.cached_matches, state.search_matches());
+        assert_eq!(state.cached_matches_query, "world");
+
+        // Query change: cursor and cache reset, cycling restarts.
+        state.set_search_text("hello");
+        assert_eq!(state.match_cursor, None);
+        assert_eq!(state.current_match(), None);
+        assert!(state.cached_matches.is_empty());
+        assert_eq!(state.next_match(), Some(tm(0, 0, 1)));
+
+        // Clearing the search: no cursor, no matches.
+        state.clear_search();
+        assert_eq!(state.match_cursor, None);
+        assert_eq!(state.current_match(), None);
+        assert_eq!(state.next_match(), None);
+
+        // Cues change via transcription: cursor/cache invalidated.
+        state.set_search_text("world");
+        assert!(state.next_match().is_some());
+        let added = apply_transcription(&mut state, &[segment(8.0, 9.0, "world again", None)]);
+        assert_eq!(added, 1);
+        assert_eq!(state.match_cursor, None);
+        assert_eq!(state.current_match(), None);
+        assert!(state.cached_matches.is_empty());
+    }
+
+    #[test]
+    fn visible_cues_union_legacy_and_phrase_matches() {
+        let cues = vec![
+            TranscriptCueView::new(
+                "q",
+                0.0,
+                2.0,
+                "quick, brown",
+                None,
+                vec![view_word("quick,", 0.0, 1.0), view_word("brown", 1.0, 2.0)],
+            ),
+            TranscriptCueView::new(
+                "s",
+                2.0,
+                4.0,
+                "other",
+                Some("Ada".to_string()),
+                vec![view_word("other", 2.0, 4.0)],
+            ),
+        ];
+        // Legacy substring misses the punctuation-insensitive phrase ...
+        assert!(!cue_matches_search(&cues[0], "quick brown"));
+        let mut state = TranscriptPanelState::new(cues);
+        // ... but the panel-visible union includes the phrase cue.
+        state.set_search_text("quick brown");
+        assert_eq!(state.visible_cue_indices(), vec![0]);
+        assert_eq!(state.search_matches(), vec![tm(0, 0, 2)]);
+        // Legacy speaker search still works through the same union.
+        state.set_search_text("ada");
+        assert_eq!(state.visible_cue_indices(), vec![1]);
+    }
+
     #[test]
     fn state_from_model_converts_and_sorts() {
         let late = model_subtitle("sub-2", 20.0, 22.0, "later", None, None);
@@ -1789,6 +2746,126 @@ mod tests {
             "WEBVTT\n\n1\n00:00:01.000 --> 00:00:02.000\nfirst\nblock\n\n\
              2\n00:00:03.000 --> 00:00:04.000\nsecond\n"
         );
+    }
+
+    // -- TXT builder --------------------------------------------------------------
+
+    #[test]
+    fn build_txt_flag_matrix_exact_strings() {
+        let cues = vec![
+            TranscriptCueView::new(
+                "b",
+                3661.0,
+                3663.0,
+                "World",
+                Some("Bob".to_string()),
+                vec![],
+            ),
+            TranscriptCueView::new(
+                "a",
+                0.5,
+                1.5,
+                "Hello",
+                Some("Ada".to_string()),
+                vec![],
+            ),
+        ];
+        assert_eq!(
+            build_txt(&cues, true, true),
+            "[00:00:00] Ada: Hello\n[01:01:01] Bob: World\n"
+        );
+        assert_eq!(
+            build_txt(&cues, true, false),
+            "[00:00:00] Hello\n[01:01:01] World\n"
+        );
+        assert_eq!(build_txt(&cues, false, true), "Ada: Hello\nBob: World\n");
+        assert_eq!(build_txt(&cues, false, false), "Hello\nWorld\n");
+    }
+
+    #[test]
+    fn build_txt_skips_blank_and_degenerate_cues_and_empty_is_empty() {
+        let cues = vec![
+            TranscriptCueView::new("blank", 0.0, 1.0, "   ", None, vec![]),
+            TranscriptCueView::new("backwards", 3.0, 3.0, "nope", None, vec![]),
+            TranscriptCueView::new("kept", 1.0, 2.0, "kept\n\npara", None, vec![]),
+        ];
+        // Same selectable-cue rule (and blank-line collapse) as SRT.
+        assert_eq!(build_txt(&cues, false, false), "kept\npara\n");
+        assert_eq!(build_txt(&cues, true, false), "[00:00:01] kept\npara\n");
+        assert_eq!(build_txt(&[], true, true), "");
+        assert_eq!(build_txt(&[], false, false), "");
+        assert_eq!(build_txt(&cues[..2], true, true), "");
+    }
+
+    #[test]
+    fn build_txt_speaker_prefix_is_trimmed_and_single_line() {
+        let with_speaker = |speaker: &str| {
+            vec![TranscriptCueView::new(
+                "a",
+                0.0,
+                1.0,
+                "hello",
+                Some(speaker.to_string()),
+                vec![],
+            )]
+        };
+        assert_eq!(
+            build_txt(&with_speaker(" Ada\n\nBob "), false, true),
+            "Ada  Bob: hello\n"
+        );
+        assert_eq!(
+            build_txt(&with_speaker("  Ada  "), true, true),
+            "[00:00:00] Ada: hello\n"
+        );
+        assert_eq!(
+            build_txt(&with_speaker("Ada\rBob"), false, true),
+            "Ada Bob: hello\n"
+        );
+        // Blank after sanitizing: no prefix, even when speakers are asked for.
+        assert_eq!(
+            build_txt(&with_speaker("\n\r\n "), true, true),
+            "[00:00:00] hello\n"
+        );
+        // Speakers off: the name never appears.
+        assert_eq!(build_txt(&with_speaker("Ada"), true, false), "[00:00:00] hello\n");
+    }
+
+    #[test]
+    fn build_txt_uses_cue_text_not_word_join() {
+        // Word-timed cue whose words would join differently: TXT (like
+        // SRT/VTT) emits the canonical cue text, not the words.
+        let cues = vec![TranscriptCueView::new(
+            "a",
+            0.0,
+            2.0,
+            "cue text",
+            None,
+            vec![
+                TranscriptWordView::new("wrong", 0.0, 1.0),
+                TranscriptWordView::new("join", 1.0, 2.0),
+            ],
+        )];
+        assert!(cues[0].has_word_timing);
+        assert_eq!(build_txt(&cues, false, false), "cue text\n");
+        assert_eq!(build_txt(&cues, true, false), "[00:00:00] cue text\n");
+    }
+
+    #[test]
+    fn build_txt_from_model_matches_state_builder() {
+        let subtitles = vec![
+            model_subtitle("sub-2", 2.0, 4.0, "Second", Some("Bob"), None),
+            model_subtitle("sub-1", 0.5, 1.5, "First", Some("Ada"), None),
+        ];
+        let state = TranscriptPanelState::from_model(&subtitles);
+        assert_eq!(
+            build_txt_from_model(&subtitles, true, true),
+            state.build_txt(true, true)
+        );
+        assert_eq!(
+            state.build_txt(true, true),
+            "[00:00:00] Ada: First\n[00:00:02] Bob: Second\n"
+        );
+        assert_eq!(state.build_txt(false, false), "First\nSecond\n");
     }
 
     // -- builders from the model + state ------------------------------------------
@@ -2128,5 +3205,266 @@ mod tests {
             state.transcribe_message,
             Some("Added 1 transcribed cue(s).".to_string())
         );
+    }
+
+    // -- T774: speaker runs ---------------------------------------------------
+
+    fn run_cue(
+        id: &str,
+        start_sec: f64,
+        end_sec: f64,
+        speaker: Option<&str>,
+        words: &[&str],
+    ) -> TranscriptCueView {
+        TranscriptCueView::new(
+            id,
+            start_sec,
+            end_sec,
+            words.join(" "),
+            speaker.map(str::to_string),
+            words
+                .iter()
+                .enumerate()
+                .map(|(index, text)| view_word(text, start_sec + index as f64, end_sec))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn speaker_runs_group_consecutive_aaba_into_three_runs() {
+        // " Ada " sanitizes to "Ada", so it merges with the first cue.
+        let cues = vec![
+            run_cue("a1", 0.0, 2.0, Some("Ada"), &["hello", "world"]),
+            run_cue("a2", 2.0, 4.0, Some(" Ada "), &["again"]),
+            run_cue("b1", 4.0, 6.0, Some("Bob"), &["hey", "you", "there"]),
+            run_cue("a3", 6.0, 7.0, Some("Ada"), &["back"]),
+        ];
+        let runs = speaker_runs(&cues);
+        assert_eq!(
+            runs,
+            vec![
+                SpeakerRun {
+                    speaker: Some("Ada".to_string()),
+                    cue_range: 0..2,
+                    start_sec: 0.0,
+                    end_sec: 4.0,
+                    word_count: 3,
+                },
+                SpeakerRun {
+                    speaker: Some("Bob".to_string()),
+                    cue_range: 2..3,
+                    start_sec: 4.0,
+                    end_sec: 6.0,
+                    word_count: 3,
+                },
+                SpeakerRun {
+                    speaker: Some("Ada".to_string()),
+                    cue_range: 3..4,
+                    start_sec: 6.0,
+                    end_sec: 7.0,
+                    word_count: 1,
+                },
+            ]
+        );
+        assert_eq!(runs[0].cue_count(), 2);
+        assert_eq!(runs[0].duration_sec(), 4.0);
+        assert!(runs[0].contains_cue(0));
+        assert!(runs[0].contains_cue(1));
+        assert!(!runs[0].contains_cue(2));
+    }
+
+    #[test]
+    fn speaker_runs_group_none_empty_and_blank_speakers_together() {
+        let cues = vec![
+            run_cue("n1", 0.0, 1.0, None, &["x"]),
+            run_cue("n2", 1.0, 2.0, Some(""), &["y", "z"]),
+            run_cue("n3", 2.0, 3.0, Some("   "), &["w"]),
+            run_cue("n4", 3.0, 4.0, Some("\n\r"), &[]),
+            run_cue("a1", 4.0, 5.0, Some("Ada"), &["a"]),
+        ];
+        let runs = speaker_runs(&cues);
+        assert_eq!(runs.len(), 2);
+        // All anonymous spellings sanitize to None and form one run.
+        assert_eq!(runs[0].speaker, None);
+        assert_eq!(runs[0].cue_range, 0..4);
+        assert_eq!((runs[0].start_sec, runs[0].end_sec), (0.0, 4.0));
+        assert_eq!(runs[0].word_count, 1 + 2 + 1 + 0);
+        assert_eq!(runs[1].speaker, Some("Ada".to_string()));
+        assert_eq!(runs[1].cue_range, 4..5);
+    }
+
+    #[test]
+    fn speaker_runs_empty_and_single_cue() {
+        assert_eq!(speaker_runs(&[]), Vec::<SpeakerRun>::new());
+
+        let runs = speaker_runs(&[run_cue("only", 1.5, 2.5, Some("Ada"), &["only"])]);
+        assert_eq!(
+            runs,
+            vec![SpeakerRun {
+                speaker: Some("Ada".to_string()),
+                cue_range: 0..1,
+                start_sec: 1.5,
+                end_sec: 2.5,
+                word_count: 1,
+            }]
+        );
+    }
+
+    #[test]
+    fn speaker_runs_word_count_from_words_synthetic_and_text_fallback() {
+        // Words present: the words vec length wins over the text tokens.
+        let real = TranscriptCueView::new(
+            "real",
+            0.0,
+            1.0,
+            "one two three four",
+            Some("Ada".to_string()),
+            vec![view_word("one", 0.0, 0.5), view_word("two", 0.5, 1.0)],
+        );
+        // No model words: from_model synthesizes 3 words from the text.
+        let synthetic = TranscriptCueView::from_model(&model_subtitle(
+            "synthetic",
+            1.0,
+            2.0,
+            "three tokens here",
+            Some("Ada"),
+            None,
+        ));
+        assert!(!synthetic.has_word_timing);
+        assert_eq!(synthetic.words.len(), 3);
+        // No words vec at all: fall back to the text's token count.
+        let fallback = TranscriptCueView::new(
+            "fallback",
+            2.0,
+            3.0,
+            "four token text here",
+            Some(" Ada ".to_string()),
+            vec![],
+        );
+        // Blank text, no words: contributes 0.
+        let blank = TranscriptCueView::new(
+            "blank",
+            3.0,
+            4.0,
+            "   ",
+            Some("Ada".to_string()),
+            vec![],
+        );
+
+        let runs = speaker_runs(&[real, synthetic, fallback, blank]);
+        assert_eq!(runs.len(), 1, "all four sanitize to speaker Ada");
+        assert_eq!(runs[0].cue_range, 0..4);
+        assert_eq!(runs[0].word_count, 2 + 3 + 4 + 0);
+    }
+
+    #[test]
+    fn speaker_runs_preserves_slice_order_without_sorting() {
+        // Stored out of time order on purpose: runs follow slice order.
+        let cues = vec![
+            run_cue("late-bob", 10.0, 11.0, Some("Bob"), &["later"]),
+            run_cue("early-ada", 0.0, 1.0, Some("Ada"), &["earlier"]),
+            run_cue("ada-again", 1.0, 2.0, Some("Ada"), &["again"]),
+        ];
+        let runs = speaker_runs(&cues);
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].speaker, Some("Bob".to_string()));
+        assert_eq!(runs[0].cue_range, 0..1);
+        assert_eq!((runs[0].start_sec, runs[0].end_sec), (10.0, 11.0));
+        assert_eq!(runs[1].speaker, Some("Ada".to_string()));
+        assert_eq!(runs[1].cue_range, 1..3);
+    }
+
+    #[test]
+    fn speaker_runs_speaker_comparison_is_case_sensitive_after_sanitizing() {
+        let cues = vec![
+            run_cue("a1", 0.0, 1.0, Some("Ada"), &["x"]),
+            run_cue("a2", 1.0, 2.0, Some("ada"), &["y"]),
+            run_cue("a3", 2.0, 3.0, Some(" Ada\n"), &["z"]),
+        ];
+        let runs = speaker_runs(&cues);
+        assert_eq!(runs.len(), 3);
+        assert_eq!(runs[0].speaker, Some("Ada".to_string()));
+        assert_eq!(runs[1].speaker, Some("ada".to_string()));
+        assert_eq!(runs[2].speaker, Some("Ada".to_string()));
+    }
+
+    #[test]
+    fn speaker_runs_sanitizes_span_times() {
+        let cues = vec![
+            run_cue("bad-start", -5.0, 1.0, Some("Ada"), &["x"]),
+            run_cue("bad-end", 1.0, f64::NAN, Some("Ada"), &["y"]),
+        ];
+        let runs = speaker_runs(&cues);
+        assert_eq!(runs.len(), 1);
+        // sanitize_sec: negative start -> 0.0; NaN end -> 0.0, so the
+        // run end is the maximum sanitized end (1.0 from the first cue).
+        assert_eq!(runs[0].start_sec, 0.0);
+        assert_eq!(runs[0].end_sec, 1.0);
+    }
+
+    #[test]
+    fn run_index_for_cue_boundaries_and_out_of_bounds() {
+        let cues = vec![
+            run_cue("a1", 0.0, 1.0, Some("Ada"), &["x"]),
+            run_cue("a2", 1.0, 2.0, Some("Ada"), &["y"]),
+            run_cue("b1", 2.0, 3.0, Some("Bob"), &["z"]),
+            run_cue("a3", 3.0, 4.0, Some("Ada"), &["w"]),
+        ];
+        let runs = speaker_runs(&cues);
+        assert_eq!(run_index_for_cue(&runs, 0), Some(0));
+        assert_eq!(run_index_for_cue(&runs, 1), Some(0));
+        assert_eq!(run_index_for_cue(&runs, 2), Some(1));
+        assert_eq!(run_index_for_cue(&runs, 3), Some(2));
+        // First index past the last cue, and far out of bounds.
+        assert_eq!(run_index_for_cue(&runs, 4), None);
+        assert_eq!(run_index_for_cue(&runs, 99), None);
+        assert_eq!(run_index_for_cue(&[], 0), None);
+
+        // Hand-built gappy ranges: indices in the gap resolve to None.
+        let gappy = vec![
+            SpeakerRun {
+                speaker: None,
+                cue_range: 0..2,
+                start_sec: 0.0,
+                end_sec: 1.0,
+                word_count: 0,
+            },
+            SpeakerRun {
+                speaker: None,
+                cue_range: 5..6,
+                start_sec: 2.0,
+                end_sec: 3.0,
+                word_count: 0,
+            },
+        ];
+        assert_eq!(run_index_for_cue(&gappy, 1), Some(0));
+        assert_eq!(run_index_for_cue(&gappy, 2), None);
+        assert_eq!(run_index_for_cue(&gappy, 4), None);
+        assert_eq!(run_index_for_cue(&gappy, 5), Some(1));
+        assert_eq!(run_index_for_cue(&gappy, 6), None);
+    }
+
+    #[test]
+    fn panel_state_runs_delegates_and_ignores_search() {
+        assert!(TranscriptPanelState::default().runs().is_empty());
+
+        let mut state = TranscriptPanelState::new(vec![
+            run_cue("a1", 0.0, 1.0, Some("Ada"), &["one"]),
+            run_cue("a2", 1.0, 2.0, Some("Ada"), &["two", "three"]),
+            run_cue("n1", 2.0, 3.0, None, &["four"]),
+        ]);
+        let runs = state.runs();
+        assert_eq!(runs, speaker_runs(&state.cues));
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].cue_range, 0..2);
+        assert_eq!(runs[0].word_count, 3);
+        assert_eq!(runs[1].speaker, None);
+        assert_eq!(runs[1].cue_range, 2..3);
+        assert_eq!(runs[1].word_count, 1);
+
+        // Like export, grouping covers all cues regardless of search.
+        state.set_search_text("nomatch");
+        assert_eq!(state.matching_cue_count(), 0);
+        assert_eq!(state.runs(), runs);
     }
 }

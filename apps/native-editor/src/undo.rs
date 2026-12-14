@@ -29,7 +29,10 @@
 //! - [`CommandStack::execute`] calls `redo()` once to apply the command
 //!   for the first time ("redo" = "apply / re-apply"), then pushes it on
 //!   the undo stack, clears the redo stack, and evicts the oldest undo
-//!   entries while over capacity (default [`DEFAULT_CAPACITY`] = 200).
+//!   entries while over the history cap (default
+//!   [`DEFAULT_MAX_HISTORY`] = 200; a cap of 0 means unbounded — see
+//!   [`CommandStack::with_capacity`]). A [`CompoundCommand`] counts as
+//!   ONE history entry regardless of how many children it groups.
 //!   Callers therefore do NOT pre-apply the mutation themselves:
 //!
 //!   ```text
@@ -45,6 +48,13 @@
 //!   [`Undoable::redo`] is infallible, a child that can fail midway
 //!   overrides [`Undoable::redo_checked`]; [`CompoundCommand::execute`]
 //!   then rolls back the already-applied prefix and returns the error.
+//! - Whole-list snapshots: [`SnapshotCommand<T>`] mirrors
+//!   [`MoveClipCommand`] for operations recorded as complete
+//!   before/after `Vec<T>` snapshots (e.g. recording a finished trim
+//!   drag, or a bulk edit, on release). It stores clones of both
+//!   lists and applies them via [`ApplySnapshotFn`] (default
+//!   [`replace_all`]); see its docs for when to prefer it over the
+//!   fine-grained [`MoveClipCommand`].
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -78,7 +88,14 @@ pub trait Undoable {
 
 /// Default maximum number of entries retained on the undo stack. The
 /// oldest entries beyond the cap are dropped and can no longer be undone.
-pub const DEFAULT_CAPACITY: usize = 200;
+/// A [`CompoundCommand`] counts as one entry. The value `0` is not the
+/// default: as a configured cap it means "unbounded" (see
+/// [`CommandStack::with_capacity`]), it never means a default of 0.
+pub const DEFAULT_MAX_HISTORY: usize = 200;
+
+/// Backwards-compatible alias for [`DEFAULT_MAX_HISTORY`], retained for
+/// callers written against the former `capacity` naming of the same cap.
+pub const DEFAULT_CAPACITY: usize = DEFAULT_MAX_HISTORY;
 
 /// Shared handle to a clip vector, owned jointly by the caller (which
 /// renders/edits the timeline) and any [`MoveClipCommand`] targeting it.
@@ -88,34 +105,65 @@ pub type SharedClips<C> = Rc<RefCell<Vec<C>>>;
 /// A plain `fn` pointer (not a closure) so commands stay closure-free.
 pub type ApplyMoveFn<C> = fn(&mut Vec<C>, &str, f64);
 
+/// Applies a whole-vector snapshot to a live vector: makes `target`
+/// reflect `snapshot` (the default does this by wholesale
+/// replacement — see [`replace_all`]). A plain `fn` pointer (not a
+/// closure) so [`SnapshotCommand`] stays closure-free, exactly like
+/// [`ApplyMoveFn`] for [`MoveClipCommand`].
+///
+/// `ptr_arg` note: this alias intentionally mirrors [`ApplyMoveFn`]'s
+/// `&mut Vec` parameter instead of using a slice type alone. The
+/// target must be a `&mut Vec<T>` because applying a snapshot can
+/// change the vector's length (clear + extend), which `&mut [T]`
+/// cannot do; and diverging from `ApplyMoveFn` just for the new alias
+/// would split one pattern into two. Any `clippy::ptr_arg`-driven
+/// cleanup of these fn-pointer aliases is therefore deferred as a
+/// joint change to both aliases (with their call sites), not a fix
+/// applied to `ApplySnapshotFn` in isolation.
+pub type ApplySnapshotFn<T> = fn(&mut Vec<T>, &[T]);
+
 /// Undo/redo history. `undo` holds applied commands (most recent last);
 /// `redo` holds undone commands (most recently undone last).
+///
+/// Both stacks are plain `Vec`s (see `trim_undo` for why the resulting
+/// O(n) front-eviction is accepted). History is bounded by
+/// `max_history`: [`new`](Self::new)/[`Default`] use
+/// [`DEFAULT_MAX_HISTORY`], [`with_capacity`](Self::with_capacity)
+/// configures it at construction, and
+/// [`set_max_history`](Self::set_max_history) changes it in place.
 pub struct CommandStack {
     undo: Vec<Box<dyn Undoable>>,
     redo: Vec<Box<dyn Undoable>>,
-    capacity: usize,
+    max_history: usize,
 }
 
 impl CommandStack {
-    /// Empty stack retaining at most [`DEFAULT_CAPACITY`] undo entries.
+    /// Empty stack retaining at most [`DEFAULT_MAX_HISTORY`] undo entries.
     pub fn new() -> Self {
-        Self::with_capacity(DEFAULT_CAPACITY)
+        Self::with_capacity(DEFAULT_MAX_HISTORY)
     }
 
-    /// Empty stack retaining at most `capacity` undo entries. A capacity
-    /// of 0 disables retention: `execute` still applies the command, but
-    /// it is immediately evicted and can never be undone.
-    pub fn with_capacity(capacity: usize) -> Self {
+    /// Empty stack retaining at most `max_history` undo entries.
+    ///
+    /// `max_history == 0` means **unbounded**: entries are never evicted
+    /// (the opt-out for callers that want to manage history lifetime
+    /// themselves, e.g. via [`clear`](Self::clear)). This is a deliberate
+    /// change from the former `capacity` semantics, where 0 retained
+    /// nothing; no caller in this crate used `with_capacity(0)`.
+    /// A [`CompoundCommand`] counts as one entry against the cap.
+    pub fn with_capacity(max_history: usize) -> Self {
         Self {
             undo: Vec::new(),
             redo: Vec::new(),
-            capacity,
+            max_history,
         }
     }
 
     /// Apply `cmd` (via its `redo`), push it onto the undo stack, clear
     /// the redo stack (a new branch invalidates the undone future), and
-    /// drop the oldest undo entries beyond capacity.
+    /// drop the oldest undo entries beyond `max_history` (no dropping
+    /// when `max_history == 0`, i.e. unbounded). `cmd` counts as one
+    /// entry even when it is a [`CompoundCommand`].
     pub fn execute(&mut self, mut cmd: Box<dyn Undoable>) {
         cmd.redo();
         self.redo.clear();
@@ -162,19 +210,65 @@ impl CommandStack {
         self.redo.clear();
     }
 
-    /// Number of commands currently undoable.
+    /// Number of commands currently undoable. A [`CompoundCommand`]
+    /// counts as one, however many children it groups.
     pub fn undo_len(&self) -> usize {
         self.undo.len()
     }
 
-    /// Number of commands currently redoable.
+    /// Number of commands currently redoable. A [`CompoundCommand`]
+    /// counts as one, however many children it groups.
     pub fn redo_len(&self) -> usize {
         self.redo.len()
     }
 
-    /// Maximum undo entries retained (see [`DEFAULT_CAPACITY`]).
+    /// Maximum undo entries retained (`0` = unbounded; see
+    /// [`with_capacity`](Self::with_capacity) and
+    /// [`DEFAULT_MAX_HISTORY`]).
+    pub fn max_history(&self) -> usize {
+        self.max_history
+    }
+
+    /// Change the maximum number of undo entries retained.
+    ///
+    /// Semantics:
+    ///
+    /// - `max_history == 0` means unbounded (never evict).
+    /// - If the undo stack is now over the cap, the OLDEST entries are
+    ///   evicted immediately (front of the stack first), as in
+    ///   [`execute`](Self::execute)'s trimming. Already-applied state is
+    ///   not reverted; evicted entries simply can no longer be undone.
+    ///   Entries evicted earlier are never resurrected by growing the cap.
+    /// - Changing the cap to a *different* value clears the redo stack:
+    ///   redo entries were undone under the old cap and may logically
+    ///   follow undo entries the change evicted, so the redo branch may
+    ///   no longer be consistent — dropping it is the conservative
+    ///   choice. Setting the cap to its current value is not a change:
+    ///   the redo stack is preserved (and trimming is a no-op, since the
+    ///   existing paths already maintain the invariant).
+    /// - Growing the cap never evicts undo entries; setting the cap to 0
+    ///   evicts nothing (0 is unbounded, not a literal cap of zero).
+    pub fn set_max_history(&mut self, max_history: usize) {
+        if max_history != self.max_history {
+            self.redo.clear();
+        }
+        self.max_history = max_history;
+        self.trim_undo();
+    }
+
+    /// Backwards-compatible alias for [`max_history`](Self::max_history):
+    /// maximum undo entries retained (see [`DEFAULT_MAX_HISTORY`]).
+    /// Note the accompanying change of meaning for 0 documented on
+    /// [`with_capacity`](Self::with_capacity): 0 now means unbounded.
     pub fn capacity(&self) -> usize {
-        self.capacity
+        self.max_history()
+    }
+
+    /// Backwards-compatible alias for
+    /// [`set_max_history`](Self::set_max_history), with identical
+    /// semantics (including redo clearing on change and 0 = unbounded).
+    pub fn set_capacity(&mut self, max_history: usize) {
+        self.set_max_history(max_history);
     }
 
     /// Label of the command [`undo`](Self::undo) would revert next.
@@ -187,9 +281,17 @@ impl CommandStack {
         self.redo.last().map(|cmd| cmd.label())
     }
 
-    /// Evict the oldest undo entries (front of the vec) beyond capacity.
+    /// Evict the oldest undo entries (front of the vec) beyond
+    /// `max_history`. No-op when `max_history == 0` (unbounded).
+    ///
+    /// The container stays a `Vec`, so each `remove(0)` shifts the tail
+    /// in O(n). That is accepted deliberately: when capped, n is bounded
+    /// by the cap (200 by default), eviction happens at most once per
+    /// `execute`/`redo` in steady state, and when unbounded nothing is
+    /// evicted at all — so the cost is trivial either way and switching
+    /// to a `VecDeque` would be churn without API benefit.
     fn trim_undo(&mut self) {
-        while self.undo.len() > self.capacity {
+        while self.max_history > 0 && self.undo.len() > self.max_history {
             self.undo.remove(0);
         }
     }
@@ -308,6 +410,140 @@ impl MoveClipCommand<Clip> {
 
 /// Convenience alias for the common demo-clip instantiation.
 pub type ClipMoveCommand = MoveClipCommand<Clip>;
+
+/// Default [`ApplySnapshotFn`]: replace `target`'s contents wholesale
+/// with a clone of `snapshot` (clear, then extend). The length may
+/// change in either direction, including to or from empty. Idempotent:
+/// applying the same snapshot twice yields the same vector.
+pub fn replace_all<T: Clone>(target: &mut Vec<T>, snapshot: &[T]) {
+    target.clear();
+    target.extend(snapshot.iter().cloned());
+}
+
+/// Whole-vector snapshot command: `redo` applies the `after`
+/// snapshot and `undo` applies the `before` snapshot to the shared
+/// target vector, via the supplied [`ApplySnapshotFn`]. Mirrors
+/// [`MoveClipCommand`] (shared handle + fn-pointer apply + absolute
+/// before/after values, no borrowed state, no closures), but at
+/// whole-list granularity instead of one clip's `start`.
+///
+/// # When to use this vs [`MoveClipCommand`]
+///
+/// - Use a snapshot for whole-list operations whose natural recorded
+///   form is the complete list before and after: e.g. the
+///   trim-release snapshot (a trim drag live-applies, unrecorded,
+///   while dragging; on release, record `before` = the list as the
+///   drag started and `after` = the list as it ended, so the finished
+///   trim becomes undoable), or bulk edits such as clearing,
+///   reordering, filtering, or replacing the whole list.
+/// - Prefer [`MoveClipCommand`] for fine-grained single-clip moves:
+///   it touches only one clip's `start`, so undoing it preserves any
+///   other changes to the list. A snapshot undo/redo overwrites the
+///   entire vector, so it discards intervening changes to the list
+///   that are not part of the recorded history (under normal stack
+///   LIFO discipline recorded intervening commands are undone first,
+///   but unrecorded live edits would be clobbered). It also costs
+///   O(n) clones of `T` per snapshot.
+/// - Use [`SnapshotCommand::new`] with a custom apply fn when the
+///   live vector is not a plain copy of the snapshot (e.g. the
+///   snapshot must be projected, reindexed, or otherwise translated
+///   into the live list); use [`SnapshotCommand::with_replace`] /
+///   [`snapshot_command`] when the live list is exactly the snapshot.
+///
+/// Both snapshots are cloned at construction, so later mutation of
+/// the caller's source slices does not affect the command. Applying
+/// a snapshot is an absolute assignment (with the default
+/// [`replace_all`] apply fn), so `undo`/`redo` stay correct even if
+/// the target was touched in between — the snapshot simply wins.
+/// Like `MoveClipCommand::with_apply`, the apply fn receives the
+/// locked vector and must not access the same shared handle
+/// re-entrantly (that would panic on the `RefCell` borrow).
+pub struct SnapshotCommand<T> where T: Clone {
+    /// Label shown for this command (see [`Undoable::label`]).
+    pub label: String,
+    /// Whole list before the operation (cloned at construction);
+    /// applied by `undo`.
+    pub before: Vec<T>,
+    /// Whole list after the operation (cloned at construction);
+    /// applied by `redo`.
+    pub after: Vec<T>,
+    target: SharedClips<T>,
+    apply: ApplySnapshotFn<T>,
+}
+
+impl<T: Clone> SnapshotCommand<T> {
+    /// Snapshot command over `target` using a custom `apply` fn
+    /// (mirrors `MoveClipCommand::with_apply`): `apply` receives the
+    /// locked target vector and the snapshot slice (`after` on redo,
+    /// `before` on undo) and must make the target reflect that
+    /// snapshot. It must not access the same [`SharedClips`] handle
+    /// re-entrantly (that would panic on the `RefCell` borrow).
+    ///
+    /// `before` and `after` are cloned (`to_vec`), so the command
+    /// owns its snapshots outright.
+    pub fn new(
+        target: SharedClips<T>,
+        label: impl Into<String>,
+        before: &[T],
+        after: &[T],
+        apply: ApplySnapshotFn<T>,
+    ) -> Self {
+        Self {
+            label: label.into(),
+            before: before.to_vec(),
+            after: after.to_vec(),
+            target,
+            apply,
+        }
+    }
+
+    /// Snapshot command over `target` using the default
+    /// [`replace_all`] apply fn: the live vector is replaced
+    /// wholesale with a clone of the snapshot.
+    pub fn with_replace(
+        target: SharedClips<T>,
+        label: impl Into<String>,
+        before: &[T],
+        after: &[T],
+    ) -> Self {
+        Self::new(target, label, before, after, replace_all)
+    }
+
+    /// The shared target vector this command mutates.
+    pub fn target(&self) -> &SharedClips<T> {
+        &self.target
+    }
+
+    fn apply_snapshot(&self, snapshot: &[T]) {
+        (self.apply)(&mut self.target.borrow_mut(), snapshot);
+    }
+}
+
+impl<T: Clone> Undoable for SnapshotCommand<T> {
+    fn undo(&mut self) {
+        self.apply_snapshot(&self.before);
+    }
+
+    fn redo(&mut self) {
+        self.apply_snapshot(&self.after);
+    }
+
+    fn label(&self) -> &str {
+        &self.label
+    }
+}
+
+/// Whole-vector snapshot command over `target` using [`replace_all`].
+/// Equivalent to [`SnapshotCommand::with_replace`] (the free-function
+/// counterpart, mirroring [`compound`]).
+pub fn snapshot_command<T: Clone>(
+    target: SharedClips<T>,
+    label: impl Into<String>,
+    before: &[T],
+    after: &[T],
+) -> SnapshotCommand<T> {
+    SnapshotCommand::with_replace(target, label, before, after)
+}
 
 /// Failure reported by [`CompoundCommand::execute`] when a child signals
 /// an error via [`Undoable::redo_checked`]. The already-applied prefix
@@ -584,6 +820,13 @@ mod tests {
         let mut stack = CommandStack::new();
         assert_eq!(stack.capacity(), DEFAULT_CAPACITY);
         assert_eq!(DEFAULT_CAPACITY, 200);
+        assert_eq!(stack.max_history(), DEFAULT_MAX_HISTORY);
+        assert_eq!(DEFAULT_MAX_HISTORY, 200);
+        assert_eq!(
+            CommandStack::default().max_history(),
+            DEFAULT_MAX_HISTORY,
+            "Default must use the same bounded history as new()"
+        );
 
         // 201 moves of +1s each: 0->1, 1->2, ..., 200->201.
         for i in 1..=201 {
@@ -614,6 +857,181 @@ mod tests {
         while stack.undo() {}
         // Retained commands are #3..#5; oldest retained from_start is 2.0.
         assert_eq!(start_of(&clips, "c1"), 2.0);
+    }
+
+    #[test]
+    fn max_history_cap_three_of_five_undo_x3_then_empty() {
+        let clips = demo_clips();
+        let mut stack = CommandStack::with_capacity(3);
+        assert_eq!(stack.max_history(), 3);
+        assert_eq!(stack.capacity(), 3, "capacity() is the legacy alias");
+
+        for i in 1..=5 {
+            stack.execute(move_c1(&clips, (i - 1) as f64, i as f64));
+        }
+        assert_eq!(start_of(&clips, "c1"), 5.0);
+        assert_eq!(stack.undo_len(), 3, "commands #1 and #2 must be evicted");
+
+        // Exactly the three newest commands (#5, #4, #3) can be undone.
+        assert!(stack.undo());
+        assert_eq!(start_of(&clips, "c1"), 4.0);
+        assert!(stack.undo());
+        assert_eq!(start_of(&clips, "c1"), 3.0);
+        assert!(stack.undo());
+        assert_eq!(start_of(&clips, "c1"), 2.0);
+        assert!(!stack.undo(), "fourth undo: oldest entries are gone");
+        assert_eq!(start_of(&clips, "c1"), 2.0);
+        assert!(!stack.can_undo());
+        assert_eq!(stack.undo_len(), 0);
+        assert_eq!(stack.redo_len(), 3);
+    }
+
+    #[test]
+    fn set_max_history_shrink_evicts_oldest_and_clears_redo() {
+        let clips = demo_clips();
+        let mut stack = CommandStack::new();
+        for i in 1..=4 {
+            stack.execute(move_c1(&clips, (i - 1) as f64, i as f64));
+        }
+        assert!(stack.undo()); // undo #4 (3->4); redo stack now holds #4.
+        assert_eq!(start_of(&clips, "c1"), 3.0);
+        assert_eq!(stack.undo_len(), 3);
+        assert_eq!(stack.redo_len(), 1);
+
+        stack.set_max_history(2);
+        assert_eq!(stack.max_history(), 2);
+        assert_eq!(stack.capacity(), 2, "legacy alias reflects the new cap");
+        assert_eq!(stack.undo_len(), 2, "oldest undo entry evicted at once");
+        assert_eq!(stack.redo_len(), 0, "changing the cap clears redo");
+        assert!(!stack.can_redo());
+        assert!(!stack.redo(), "cleared redo must not re-apply");
+        assert_eq!(start_of(&clips, "c1"), 3.0, "set_max_history reverts nothing");
+
+        // Retained entries are #3 (2->3) and #2 (1->2); #1 is gone.
+        assert!(stack.undo());
+        assert_eq!(start_of(&clips, "c1"), 2.0);
+        assert!(stack.undo());
+        assert_eq!(start_of(&clips, "c1"), 1.0);
+        assert!(!stack.undo());
+        assert_eq!(start_of(&clips, "c1"), 1.0);
+    }
+
+    #[test]
+    fn set_max_history_growth_evicts_nothing_and_change_clears_redo() {
+        let clips = demo_clips();
+        let mut stack = CommandStack::new();
+        stack.execute(move_c1(&clips, 0.0, 10.0));
+        stack.execute(move_c1(&clips, 10.0, 20.0));
+        assert!(stack.undo());
+        assert_eq!(start_of(&clips, "c1"), 10.0);
+        assert_eq!(stack.redo_len(), 1);
+
+        // Setting the cap to its current value is not a change.
+        stack.set_max_history(DEFAULT_MAX_HISTORY);
+        assert_eq!(stack.redo_len(), 1, "same-value set preserves redo");
+        assert!(stack.redo());
+        assert_eq!(start_of(&clips, "c1"), 20.0);
+
+        // Growing is a change: redo is cleared, undo entries survive.
+        assert!(stack.undo());
+        assert_eq!(stack.redo_len(), 1);
+        stack.set_max_history(DEFAULT_MAX_HISTORY + 1);
+        assert_eq!(stack.max_history(), DEFAULT_MAX_HISTORY + 1);
+        assert_eq!(stack.undo_len(), 1, "growing must not evict");
+        assert_eq!(stack.redo_len(), 0, "a changed cap clears redo");
+        assert!(!stack.can_redo());
+        assert!(stack.undo());
+        assert_eq!(start_of(&clips, "c1"), 0.0);
+    }
+
+    #[test]
+    fn zero_max_history_is_unbounded() {
+        // Construction with 0: nothing is ever evicted (not even at the
+        // point where the default cap of 200 would have dropped #1).
+        let clips = demo_clips();
+        let mut stack = CommandStack::with_capacity(0);
+        assert_eq!(stack.max_history(), 0);
+        for i in 1..=205 {
+            stack.execute(move_c1(&clips, (i - 1) as f64, i as f64));
+        }
+        assert_eq!(start_of(&clips, "c1"), 205.0);
+        assert_eq!(stack.undo_len(), 205, "0 = unbounded, never evicts");
+        while stack.undo() {}
+        assert_eq!(start_of(&clips, "c1"), 0.0, "all the way back to the start");
+
+        // Switching an existing capped stack to 0 must not evict what is
+        // already retained (0 is unbounded, not a literal cap of zero),
+        // and must disable eviction from then on.
+        let clips = demo_clips();
+        let mut capped = CommandStack::with_capacity(2);
+        for i in 1..=3 {
+            capped.execute(move_c1(&clips, (i - 1) as f64, i as f64));
+        }
+        assert_eq!(capped.undo_len(), 2);
+        capped.set_capacity(0); // legacy alias, identical semantics
+        assert_eq!(capped.max_history(), 0);
+        assert_eq!(capped.undo_len(), 2, "switching to unbounded evicts nothing");
+        for i in 4..=6 {
+            capped.execute(move_c1(&clips, (i - 1) as f64, i as f64));
+        }
+        assert_eq!(capped.undo_len(), 5, "no eviction while unbounded");
+        while capped.undo() {}
+        // #1 fell to the old cap of 2; oldest retained is #2 (1->2).
+        assert_eq!(start_of(&clips, "c1"), 1.0);
+    }
+
+    #[test]
+    fn compound_counts_as_single_entry_under_cap() {
+        let log = new_log();
+        let mut stack = CommandStack::with_capacity(2);
+
+        stack.execute(Box::new(compound(
+            "g1",
+            vec![recording("a", &log), recording("b", &log)],
+        )));
+        stack.execute(Box::new(compound(
+            "g2",
+            vec![recording("c", &log), recording("d", &log)],
+        )));
+        assert_eq!(stack.undo_len(), 2, "one entry per compound, not per child");
+        stack.execute(Box::new(compound(
+            "g3",
+            vec![recording("e", &log), recording("f", &log)],
+        )));
+        assert_eq!(stack.undo_len(), 2, "cap counts compounds, so g1 is evicted whole");
+        assert_eq!(stack.peek_undo_label(), Some("g3"));
+        assert_eq!(
+            entries(&log),
+            [
+                "redo:a", "redo:b", "redo:c", "redo:d", "redo:e", "redo:f",
+            ]
+        );
+
+        // Two undos (one per retained compound) then empty: children of
+        // the evicted g1 are never undone.
+        assert!(stack.undo()); // g3, reversed
+        assert!(stack.undo()); // g2, reversed
+        assert!(!stack.undo(), "g1 was evicted as a single oldest entry");
+        assert_eq!(
+            entries(&log),
+            [
+                "redo:a", "redo:b", "redo:c", "redo:d", "redo:e", "redo:f", //
+                "undo:f", "undo:e", "undo:d", "undo:c",
+            ]
+        );
+
+        // Redo likewise walks compounds, one entry at a time.
+        assert!(stack.redo());
+        assert!(stack.redo());
+        assert!(!stack.redo());
+        assert_eq!(
+            entries(&log),
+            [
+                "redo:a", "redo:b", "redo:c", "redo:d", "redo:e", "redo:f", //
+                "undo:f", "undo:e", "undo:d", "undo:c", //
+                "redo:e", "redo:f", "redo:c", "redo:d",
+            ]
+        );
     }
 
     #[test]
@@ -683,6 +1101,130 @@ mod tests {
         assert_eq!(markers.borrow()[0].pos, 3.0);
         assert!(stack.redo());
         assert_eq!(markers.borrow()[0].pos, 42.0);
+    }
+
+    // --- SnapshotCommand tests --------------------------------------------
+
+    /// Fake `ApplySnapshotFn` for `Vec<i32>`: records each call by
+    /// encoding the snapshot it received into the target itself,
+    /// scaled by 10, instead of replacing verbatim. A plain fn
+    /// pointer cannot capture a log (unlike the `Recording` test
+    /// double for `Undoable`), so distinct before/after inputs show
+    /// exactly which snapshot each apply call received.
+    fn recording_apply(target: &mut Vec<i32>, snapshot: &[i32]) {
+        target.clear();
+        target.extend(snapshot.iter().map(|value| value * 10));
+    }
+
+    #[test]
+    fn snapshot_new_with_custom_apply_records_snapshot_per_direction() {
+        let target: SharedClips<i32> = Rc::new(RefCell::new(vec![1, 2]));
+        let mut before = vec![1, 2];
+        let mut after = vec![3, 4, 5];
+        let mut cmd = SnapshotCommand::new(
+            target.clone(),
+            "scale snapshot",
+            &before,
+            &after,
+            recording_apply,
+        );
+        assert_eq!(cmd.label(), "scale snapshot");
+        assert!(Rc::ptr_eq(cmd.target(), &target));
+        // Construction clones both snapshots: mutating the source
+        // vecs afterwards must not leak into the command.
+        before.push(99);
+        after.push(99);
+        assert_eq!(cmd.before, [1, 2]);
+        assert_eq!(cmd.after, [3, 4, 5]);
+
+        // redo applies `after` through the custom fn (scaled)...
+        cmd.redo();
+        assert_eq!(*target.borrow(), [30, 40, 50]);
+        // ...and undo applies `before` through the same fn.
+        cmd.undo();
+        assert_eq!(*target.borrow(), [10, 20]);
+        // Re-applying is absolute/idempotent.
+        cmd.redo();
+        assert_eq!(*target.borrow(), [30, 40, 50]);
+    }
+
+    #[test]
+    fn snapshot_with_replace_end_to_end_via_stack() {
+        // Trim-release shape: the live list is mutated unrecorded
+        // during the drag; on release the snapshot command records
+        // the finished trim so it becomes undoable.
+        let target: SharedClips<i32> = Rc::new(RefCell::new(vec![1, 2, 3]));
+        let before = vec![1, 2, 3];
+        let mut after = vec![1, 2]; // the trim dropped the last item
+        let cmd = SnapshotCommand::with_replace(
+            target.clone(),
+            "Trim release",
+            &before,
+            &after,
+        );
+        // with_replace also clones: source mutation cannot leak in.
+        after.push(99);
+
+        let mut stack = CommandStack::new();
+        stack.execute(Box::new(cmd));
+        assert_eq!(*target.borrow(), [1, 2], "execute applies `after`");
+        assert_eq!(stack.peek_undo_label(), Some("Trim release"));
+        assert!(stack.can_undo() && !stack.can_redo());
+
+        assert!(stack.undo());
+        assert_eq!(
+            *target.borrow(),
+            [1, 2, 3],
+            "undo restores `before` whole"
+        );
+        assert_eq!(stack.peek_redo_label(), Some("Trim release"));
+
+        assert!(stack.redo());
+        assert_eq!(*target.borrow(), [1, 2], "redo re-applies `after` whole");
+
+        assert!(stack.undo());
+        assert_eq!(*target.borrow(), [1, 2, 3]);
+        assert!(!stack.can_undo());
+    }
+
+    #[test]
+    fn snapshot_command_free_fn_clears_to_empty_and_back() {
+        let target: SharedClips<i32> = Rc::new(RefCell::new(vec![7, 8]));
+        let before: &[i32] = &[7, 8];
+        let after: &[i32] = &[];
+        let mut stack = CommandStack::new();
+        stack.execute(Box::new(snapshot_command(
+            target.clone(),
+            "Clear all",
+            before,
+            after,
+        )));
+        assert!(
+            target.borrow().is_empty(),
+            "empty snapshot clears the list"
+        );
+        assert_eq!(stack.peek_undo_label(), Some("Clear all"));
+
+        assert!(stack.undo());
+        assert_eq!(*target.borrow(), [7, 8]);
+
+        assert!(stack.redo());
+        assert!(target.borrow().is_empty());
+    }
+
+    #[test]
+    fn replace_all_replaces_wholesale_including_length_changes() {
+        let mut target = vec![1, 2, 3];
+        replace_all(&mut target, &[9]);
+        assert_eq!(target, [9]);
+        replace_all(&mut target, &[4, 5, 6, 7]);
+        assert_eq!(target, [4, 5, 6, 7]);
+        replace_all(&mut target, &[]);
+        assert!(target.is_empty());
+        // Idempotent: the same snapshot again, the same result.
+        replace_all(&mut target, &[4, 5]);
+        replace_all(&mut target, &[4, 5]);
+        assert_eq!(target, [4, 5]);
     }
 
     // --- CompoundCommand test doubles -------------------------------------

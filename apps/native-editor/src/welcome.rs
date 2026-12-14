@@ -38,11 +38,30 @@
 //! in `new_project_from_welcome` (placeholder clips/media only —
 //! real web template content is not instantiated).
 //!
+//! Crash-recovery prompting (T842) is welcome-side state only:
+//! [`WelcomeState::check_recovery`] asks
+//! [`crate::autosave::recovery_decision`] (against the sibling path
+//! from [`crate::project_io::autosave_path_for`]) and stores an
+//! offer in [`WelcomeState::recovery`]. `show_welcome*` renders a
+//! dismissible banner for an offer; its Recover button calls
+//! [`WelcomeState::accept_recovery`] and stashes the autosave path
+//! in the pending slot drained by
+//! [`WelcomeState::take_recovery_accept`]. `WelcomeAction` is
+//! deliberately unchanged (its application match in
+//! [`apply_welcome_action`] is exhaustive), so the app shell polls
+//! `take_recovery_accept` after each `show_welcome_panel` call and
+//! owns loading the autosave; see
+//! [`WelcomeState::take_recovery_accept`].
+//!
 //! Recent projects are found by scanning a directory: the directory
 //! named by the `OPENREEL_PROJECTS_DIR` environment variable when set,
 //! otherwise `<home>/Documents/OpenEditor`, for `*.oreel` files
 //! (matched case-insensitively, files only), newest modification
-//! first. A missing/unreadable directory scans as empty.
+//! first (projects with no reported modification time sort last,
+//! ties broken by path). The scanned list is de-duplicated by plain
+//! [`Path`] equality (the newest copy of a path wins) and
+//! capped at [`MAX_RECENT_PROJECTS`] entries. A missing/unreadable
+//! directory scans as empty.
 //!
 //! Recents management ([`remove_recent_project`] /
 //! [`touch_recent_project`]) operates on the in-memory list owned by
@@ -51,7 +70,16 @@
 //! a row for this session — it never deletes the project file, and
 //! a rescan ([`WelcomeState::refresh`]) lists the file again while
 //! it remains on disk. Persisting dismissals or ordering across
-//! sessions is left to the caller.
+//! sessions is left to the caller. Removal never grows the list;
+//! touching an entry moves it to the front and truncates the list
+//! back to [`MAX_RECENT_PROJECTS`], dropping any tail beyond the cap.
+//!
+//! Recents filtering (T875) is view-only state on [`WelcomeState`]:
+//! the search field bound to [`WelcomeState::recents_query`] renders
+//! only the rows from [`filtered_recent_indices`], so selection and
+//! row actions keep indexing the *full* `recent` list (see
+//! [`filter_recents`] for the match rules); filtering never mutates
+//! the list or the selection.
 //!
 //! Recent-project thumbnails (T566) use a sidecar convention: for a
 //! project at `<dir>/foo.oreel` the cached thumbnail is
@@ -72,11 +100,14 @@
 //! and the sibling [`crate::templates`] gallery, and deliberately
 //! avoids version-specific egui APIs.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
 
+use crate::autosave;
+use crate::project_io;
 use crate::templates;
 
 /// Templates gallery types used by the welcome screen's Templates
@@ -88,6 +119,13 @@ pub const PROJECTS_DIR_ENV: &str = "OPENREEL_PROJECTS_DIR";
 
 /// Project file extension scanned for in the projects directory.
 pub const PROJECT_EXTENSION: &str = "oreel";
+
+/// Maximum number of recent projects kept in the welcome list.
+/// [`scan_recent_projects_in_dir`] truncates to this cap after
+/// sorting (newest first) and de-duplicating by path, and
+/// [`touch_recent_project`] truncates back to it after moving an
+/// entry to the front.
+pub const MAX_RECENT_PROJECTS: usize = 10;
 
 /// Suffix appended to a project path to form its thumbnail sidecar:
 /// `foo.oreel` -> `foo.oreel.thumb.png`, next to the `.oreel` file.
@@ -118,6 +156,27 @@ pub const THUMB_PLACEHOLDER_TEXT: &str = "[thumb]";
 /// Text shown instead of the recent-projects list when it is empty.
 pub const EMPTY_RECENT_TEXT: &str =
     "No recent projects yet. Create a new project to get started.";
+
+/// Text shown instead of the recent-projects list when the list is
+/// non-empty but the [`WelcomeState::recents_query`] search matches
+/// no recent project (see [`filter_recents`]).
+pub const NO_MATCHING_RECENT_TEXT: &str = "No recent projects match your search.";
+
+/// Hint text of the recents search field in the welcome panel's
+/// recent-projects header (bound to [`WelcomeState::recents_query`]).
+pub const RECENTS_SEARCH_HINT_TEXT: &str = "Search recents";
+
+/// Heading of the crash-recovery banner shown when
+/// [`WelcomeState::recovery`] holds a [`RecoveryPrompt::Offer`].
+pub const RECOVERY_BANNER_TEXT: &str = "Recovered autosave available";
+
+/// Label of the recovery banner's accept button (see
+/// [`WelcomeState::accept_recovery`]).
+pub const RECOVERY_RECOVER_TEXT: &str = "Recover";
+
+/// Label of the recovery banner's dismiss button (see
+/// [`WelcomeState::dismiss_recovery`]).
+pub const RECOVERY_DISMISS_TEXT: &str = "Dismiss";
 
 // ---------------------------------------------------------------------
 // Screen state
@@ -581,8 +640,10 @@ pub struct RecentProject {
 }
 
 impl RecentProject {
-    /// Modification time used for sorting (`UNIX_EPOCH` when unknown,
-    /// so undated projects sort last in newest-first order).
+    /// Modification time, or `UNIX_EPOCH` when unknown. Sorting
+    /// ([`sort_recents`] / [`sort_recent_projects`]) does not rely
+    /// on this fallback: it treats `None` explicitly, so undated
+    /// projects sort last even behind pre-epoch timestamps.
     pub fn modified_or_epoch(&self) -> SystemTime {
         self.modified.unwrap_or(UNIX_EPOCH)
     }
@@ -624,20 +685,69 @@ impl RecentProject {
     }
 }
 
-/// Sort newest-first; equal times fall back to name, then path, so
-/// the order is deterministic.
+/// Sort newest-first by modification time (descending). Projects
+/// with a reported time always precede projects whose `modified` is
+/// `None` (missing/unreadable on disk): `None` sorts last explicitly
+/// rather than via an `UNIX_EPOCH` fallback, so even a pre-epoch
+/// timestamp still ranks ahead of an undated project. Equal times
+/// (including two `None`s) fall back to path, then name, so the
+/// order is deterministic. This is ordering only — it neither
+/// de-duplicates nor caps; see [`sort_recents`] for the full
+/// pipeline [`scan_recent_projects_in_dir`] applies.
 pub fn sort_recent_projects(projects: &mut [RecentProject]) {
     projects.sort_by(|a, b| {
-        b.modified_or_epoch()
-            .cmp(&a.modified_or_epoch())
-            .then_with(|| a.name.cmp(&b.name))
+        let by_modified = match (a.modified, b.modified) {
+            (Some(a_time), Some(b_time)) => b_time.cmp(&a_time),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        };
+        by_modified
             .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.name.cmp(&b.name))
     });
 }
 
+/// Remove every later entry whose path duplicates an earlier one,
+/// keeping the first occurrence in the list's current order and
+/// preserving the relative order of the survivors. Returns how many
+/// entries were removed. Matching is plain [`Path`] equality — the
+/// same rule as [`remove_recent_project`] / [`touch_recent_project`]:
+/// no canonicalisation or case-folding, so differently-spelled
+/// paths to the same file (relative vs. absolute, `.`/`..` segments,
+/// differing case) are *not* de-duplicated. Callers that sort first
+/// (see [`sort_recents`]) therefore keep the newest copy of a path.
+pub fn dedupe_recent_projects(projects: &mut Vec<RecentProject>) -> usize {
+    let before = projects.len();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    projects.retain(|project| seen.insert(project.path.clone()));
+    before - projects.len()
+}
+
+/// Canonical ordering for a displayed recent-projects list: sort
+/// newest-first (see [`sort_recent_projects`]), de-duplicate by
+/// path keeping the first — i.e. newest, after the sort — copy of
+/// each path (see [`dedupe_recent_projects`]), then truncate to
+/// [`MAX_RECENT_PROJECTS`] entries, dropping the oldest tail.
+/// De-duplication runs before truncation so duplicate copies do
+/// not waste a capped slot. Pure: no filesystem access, so it can
+/// be tested with hand-built [`RecentProject`] literals;
+/// [`scan_recent_projects_in_dir`] feeds its results through here.
+pub fn sort_recents(projects: &mut Vec<RecentProject>) {
+    sort_recent_projects(projects);
+    dedupe_recent_projects(projects);
+    projects.truncate(MAX_RECENT_PROJECTS);
+}
+
 /// Scan `dir` for `*.oreel` files (case-insensitive, files only),
-/// newest first. A missing or unreadable directory yields an empty
-/// list rather than an error.
+/// newest first. Each file's modification time comes from the
+/// metadata already read off its directory entry (`None` when the
+/// filesystem does not report one, which sorts last). The result
+/// goes through [`sort_recents`]: de-duplicated by plain [`Path`]
+/// equality (a directory scan normally yields each path once, so
+/// this is defensive) and capped at [`MAX_RECENT_PROJECTS`]. A
+/// missing or unreadable directory yields an empty list rather
+/// than an error.
 pub fn scan_recent_projects_in_dir(dir: &Path) -> Vec<RecentProject> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -672,7 +782,7 @@ pub fn scan_recent_projects_in_dir(dir: &Path) -> Vec<RecentProject> {
         });
     }
 
-    sort_recent_projects(&mut projects);
+    sort_recents(&mut projects);
     projects
 }
 
@@ -685,7 +795,7 @@ pub fn scan_recent_projects_in_dir(dir: &Path) -> Vec<RecentProject> {
 /// (e.g. [`RecentProject::path`]) rather than a differently-spelled
 /// equivalent (relative vs. absolute, `.`/`..` segments, differing
 /// case). All matches are removed (not just the first), so a path
-/// with duplicate entries — which a scan never produces — is
+/// with duplicate entries — which a scan de-duplicates away — is
 /// dismissed completely.
 ///
 /// This only edits the in-memory list: the project file is never
@@ -709,6 +819,13 @@ pub fn remove_recent_project(list: &mut Vec<RecentProject>, path: &Path) -> bool
 /// path not yet listed, simply inserts at the front. Matching is
 /// by plain [`Path`] equality, as in [`remove_recent_project`].
 ///
+/// The list is then truncated to [`MAX_RECENT_PROJECTS`] entries,
+/// dropping any tail beyond the cap — including excess left behind
+/// by a hand-built list that was already over the cap — so a touch
+/// can never grow the displayed list past the cap. (Touching an
+/// already-listed path at the cap keeps the length unchanged;
+/// touching a new path into a full list evicts the oldest entry.)
+///
 /// Like removal, this only reorders the in-memory list; persisting
 /// the new order (e.g. after a project was opened successfully) is
 /// the caller's job. The welcome UI itself does not call this:
@@ -719,6 +836,65 @@ pub fn remove_recent_project(list: &mut Vec<RecentProject>, path: &Path) -> bool
 pub fn touch_recent_project(list: &mut Vec<RecentProject>, entry: RecentProject) {
     list.retain(|project| project.path != entry.path);
     list.insert(0, entry);
+    list.truncate(MAX_RECENT_PROJECTS);
+}
+
+/// Whether `project` matches the already-trimmed, already-lowercased
+/// non-empty `needle`: a substring match against the project
+/// [`RecentProject::name`], the file name of [`RecentProject::path`],
+/// or the full path string, each lowercased first (see
+/// [`filter_recents`]). The three haystacks are checked separately
+/// because a hand-built entry's `name` need not equal its path's
+/// file name.
+fn recent_matches_query(project: &RecentProject, needle: &str) -> bool {
+    if project.name.to_lowercase().contains(needle) {
+        return true;
+    }
+    if let Some(file_name) = project.path.file_name() {
+        if file_name.to_string_lossy().to_lowercase().contains(needle) {
+            return true;
+        }
+    }
+    project.path.to_string_lossy().to_lowercase().contains(needle)
+}
+
+/// Indices into `recents` of the projects matching `query` (see
+/// [`filter_recents`] for the match rules), in list order. This is
+/// the mapping the welcome panel renders through: a visible row's
+/// position in the returned `Vec` is *not* its identity — the index
+/// itself is, so [`WelcomeState::selected`] and the row actions,
+/// which index the full list, keep their meaning when a filter is
+/// active. A blank (after trimming) query matches every project, so
+/// the result is `0..recents.len()`.
+pub fn filtered_recent_indices(recents: &[RecentProject], query: &str) -> Vec<usize> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return (0..recents.len()).collect();
+    }
+    recents
+        .iter()
+        .enumerate()
+        .filter_map(|(index, project)| recent_matches_query(project, &needle).then_some(index))
+        .collect()
+}
+
+/// Clone the projects in `recents` matching `query`, in list order:
+/// a trimmed, lowercased substring match against each project's
+/// [`RecentProject::name`], the file name of its
+/// [`RecentProject::path`], or its full path string (so a directory
+/// component such as `"archive"` finds projects under it even when
+/// neither the name nor the file name contains the query). Matching
+/// is case-insensitive but is otherwise a plain substring test — no
+/// tokenising — and a blank (after trimming) query matches every
+/// project. Pure and view-only: `recents` is never mutated, and the
+/// selection semantics of [`WelcomeState::selected`] are unaffected
+/// (see [`filtered_recent_indices`] for the index-preserving form
+/// the panel renders through).
+pub fn filter_recents(recents: &[RecentProject], query: &str) -> Vec<RecentProject> {
+    filtered_recent_indices(recents, query)
+        .into_iter()
+        .map(|index| recents[index].clone())
+        .collect()
 }
 
 /// The projects directory: `$OPENREEL_PROJECTS_DIR` when set and
@@ -967,19 +1143,119 @@ fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
 // Welcome screen state and UI
 // ---------------------------------------------------------------------
 
+/// Whether the welcome screen currently has a recoverable autosave
+/// to offer for some project (T842). Set by
+/// [`WelcomeState::check_recovery`] from
+/// [`autosave::recovery_decision`] (canonical sibling path via
+/// [`project_io::autosave_path_for`]); cleared by
+/// [`WelcomeState::dismiss_recovery`] /
+/// [`WelcomeState::accept_recovery`]. Pure state: loading the
+/// autosave on acceptance is the app shell's job.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum RecoveryPrompt {
+    /// No recovery on offer: no autosave, the project is newer than
+    /// (or as new as) its autosave, or the offer was settled.
+    #[default]
+    None,
+    /// A strictly newer autosave (or the only surviving copy, when
+    /// the project file itself is missing) is available for
+    /// `project_path`.
+    Offer {
+        /// Project the autosave belongs to.
+        project_path: PathBuf,
+        /// Autosave file to load on recovery (the
+        /// [`project_io::autosave_path_for`] sibling of
+        /// `project_path`).
+        autosave_path: PathBuf,
+        /// Autosave mtime, epoch milliseconds, as reported by
+        /// [`autosave::RecoveryDecision::Prompt`].
+        autosave_mtime: u64,
+    },
+}
+
+impl RecoveryPrompt {
+    pub fn is_offer(&self) -> bool {
+        matches!(self, Self::Offer { .. })
+    }
+
+    /// Autosave path of an offer, if any.
+    pub fn autosave_path(&self) -> Option<&Path> {
+        match self {
+            Self::Offer { autosave_path, .. } => Some(autosave_path),
+            Self::None => None,
+        }
+    }
+}
+
+/// Map an [`autosave::RecoveryDecision`] for `project_path` onto the
+/// welcome-side [`RecoveryPrompt`]: `Prompt` becomes
+/// [`RecoveryPrompt::Offer`] (its `project_mtime` is dropped — the
+/// offer only carries the autosave mtime), and every other decision
+/// (`UseProject` / `NoAutosave`) becomes [`RecoveryPrompt::None`].
+/// Pure: the filesystem read lives in
+/// [`WelcomeState::check_recovery`].
+pub fn recovery_prompt_for_decision(
+    project_path: &Path,
+    decision: autosave::RecoveryDecision,
+) -> RecoveryPrompt {
+    match decision {
+        autosave::RecoveryDecision::Prompt {
+            autosave_path,
+            autosave_mtime,
+            ..
+        } => RecoveryPrompt::Offer {
+            project_path: project_path.to_path_buf(),
+            autosave_path,
+            autosave_mtime,
+        },
+        autosave::RecoveryDecision::UseProject | autosave::RecoveryDecision::NoAutosave => {
+            RecoveryPrompt::None
+        }
+    }
+}
+
 /// State owned by the welcome screen: the scanned recent projects,
-/// the directory they were scanned from, the selected row, and the
-/// templates gallery's filter pill.
+/// the recents search query filtering them (see
+/// [`WelcomeState::visible_recents`]), the directory they were
+/// scanned from, the selected row, the templates gallery's filter
+/// pill, and the crash-recovery offer (plus its pending accepted
+/// path, see [`WelcomeState::take_recovery_accept`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WelcomeState {
-    /// Recent projects, newest first (see [`scan_recent_projects_in_dir`]).
+    /// Recent projects, newest first, de-duplicated by path and
+    /// capped at [`MAX_RECENT_PROJECTS`] (see
+    /// [`scan_recent_projects_in_dir`] / [`sort_recents`]).
+    /// [`Self::touch_recent_project`] keeps the cap; hand-built
+    /// assignments are the caller's responsibility until the next
+    /// refresh/touch.
     pub recent: Vec<RecentProject>,
+    /// Recents search query (T875): the welcome panel's search field
+    /// is bound to this string, and the rendered rows are the
+    /// [`Self::visible_recents`] subset of `recent` (see
+    /// [`filter_recents`] for the match rules). View-only: changing
+    /// it never mutates `recent` or [`Self::selected`], which keeps
+    /// indexing the full list — so the selection may point at a row
+    /// the current query hides, and the panel's Open button still
+    /// opens that (unchanged-semantics) selection. `""` (the
+    /// default, set by [`Self::with_dir`]) shows every row.
+    pub recents_query: String,
     /// Directory `recent` was scanned from; [`Self::refresh`] rescans it.
     pub projects_dir: PathBuf,
     /// Index into `recent` of the highlighted row, if any.
     pub selected: Option<usize>,
     /// Templates gallery state (the active category pill).
     pub templates_state: TemplatesState,
+    /// Crash-recovery offer for a project (see [`RecoveryPrompt`]);
+    /// [`Self::check_recovery`] (re)sets it, the banner in
+    /// `show_welcome*` renders an offer, and
+    /// [`Self::dismiss_recovery`] / [`Self::accept_recovery`] settle it.
+    pub recovery: RecoveryPrompt,
+    /// Autosave path accepted via the recovery banner's Recover
+    /// button and not yet collected by the app shell; drained by
+    /// [`Self::take_recovery_accept`]. Direct
+    /// [`Self::accept_recovery`] calls return the path immediately
+    /// and do not fill this slot.
+    pub pending_recovery_accept: Option<PathBuf>,
 }
 
 impl WelcomeState {
@@ -996,9 +1272,12 @@ impl WelcomeState {
         let selected = if recent.is_empty() { None } else { Some(0) };
         Self {
             recent,
+            recents_query: String::new(),
             projects_dir,
             selected,
             templates_state: TemplatesState::new(),
+            recovery: RecoveryPrompt::None,
+            pending_recovery_accept: None,
         }
     }
 
@@ -1025,6 +1304,24 @@ impl WelcomeState {
         } else {
             false
         }
+    }
+
+    /// The recent projects matching [`Self::recents_query`] (cloned,
+    /// in list order; see [`filter_recents`]). The full list stays in
+    /// [`Self::recent`] — this is the view the welcome panel renders.
+    pub fn visible_recents(&self) -> Vec<RecentProject> {
+        filter_recents(&self.recent, &self.recents_query)
+    }
+
+    /// Indices into [`Self::recent`] of the [`Self::visible_recents`]
+    /// rows (see [`filtered_recent_indices`]). The panel iterates
+    /// these so each rendered row's click/Open/Remove acts on its
+    /// original full-list index: [`Self::selected`] (and therefore
+    /// [`Self::selected_project`] and the bottom Open button) keeps
+    /// indexing the full list with the query active, and a row's
+    /// position within the filtered view is never used as an index.
+    pub fn visible_recent_indices(&self) -> Vec<usize> {
+        filtered_recent_indices(&self.recent, &self.recents_query)
     }
 
     /// Remove the recent project(s) at `path` from [`Self::recent`]
@@ -1057,13 +1354,92 @@ impl WelcomeState {
 
     /// Move `entry` to the front of [`Self::recent`] (see
     /// [`touch_recent_project`] for the dedupe rules), following the
-    /// selection to its project's new index. A missing selection
-    /// stays missing; select row 0 explicitly if wanted.
+    /// selection to its project's new index. The list is truncated
+    /// to [`MAX_RECENT_PROJECTS`] by the touch, so if that evicts
+    /// the selected project off the tail the selection becomes
+    /// `None` rather than pointing at a different row. A missing
+    /// selection stays missing; select row 0 explicitly if wanted.
     pub fn touch_recent_project(&mut self, entry: RecentProject) {
         let selected_path = self.selected_project().map(|project| project.path.clone());
         touch_recent_project(&mut self.recent, entry);
         self.selected = selected_path
             .and_then(|path| self.recent.iter().position(|project| project.path == path));
+    }
+
+    /// (Re)check whether `project_path` has a recoverable autosave
+    /// and store the outcome in [`Self::recovery`]: the autosave
+    /// sibling path comes from [`project_io::autosave_path_for`] and
+    /// the decision from [`autosave::recovery_decision`] (see
+    /// [`recovery_prompt_for_decision`] for the mapping): a `Prompt`
+    /// (autosave strictly newer, or present while the project file
+    /// is missing — the autosave is then the only copy) becomes
+    /// [`RecoveryPrompt::Offer`]; `UseProject` (older/equal
+    /// autosave) and `NoAutosave` become [`RecoveryPrompt::None`],
+    /// replacing any previous offer.
+    ///
+    /// Best-effort and non-panicking: filesystem errors degrade
+    /// inside `recovery_decision` exactly as documented there.
+    /// Call this when the project/scan changes (e.g. after
+    /// [`Self::refresh`] or a selection change), not once per
+    /// frame: re-checking would resurrect an offer the user just
+    /// dismissed via [`Self::dismiss_recovery`].
+    pub fn check_recovery(&mut self, project_path: &Path) {
+        let autosave_path = project_io::autosave_path_for(project_path);
+        let decision = autosave::recovery_decision(project_path, &autosave_path);
+        self.recovery = recovery_prompt_for_decision(project_path, decision);
+    }
+
+    /// Whether [`Self::recovery`] currently holds an offer.
+    pub fn has_recovery_offer(&self) -> bool {
+        self.recovery.is_offer()
+    }
+
+    /// Dismiss the current recovery offer, if any: [`Self::recovery`]
+    /// becomes [`RecoveryPrompt::None`] (idempotent). The autosave
+    /// file itself is never deleted or modified, and a still-pending
+    /// [`Self::pending_recovery_accept`] from an earlier Recover
+    /// click is left for [`Self::take_recovery_accept`] to drain.
+    pub fn dismiss_recovery(&mut self) {
+        self.recovery = RecoveryPrompt::None;
+    }
+
+    /// Accept the current recovery offer: clears [`Self::recovery`]
+    /// and returns the autosave path for the caller (app shell) to
+    /// load, or `None` when there was no offer. Does not fill
+    /// [`Self::pending_recovery_accept`] — direct callers get the
+    /// path from this return value; the welcome banner stashes it
+    /// there instead (see [`Self::take_recovery_accept`]) because
+    /// [`show_welcome_with_thumb_loader`] reports through
+    /// [`WelcomeAction`], which is unchanged.
+    pub fn accept_recovery(&mut self) -> Option<PathBuf> {
+        match std::mem::take(&mut self.recovery) {
+            RecoveryPrompt::Offer { autosave_path, .. } => Some(autosave_path),
+            RecoveryPrompt::None => None,
+        }
+    }
+
+    /// Drain an autosave path stashed by the recovery banner's
+    /// Recover button ([`Self::pending_recovery_accept`]), returning
+    /// it exactly once. The app shell polls this after each
+    /// `show_welcome_panel` call (the banner never loads a file
+    /// itself) and owns loading the autosave — e.g. via its existing
+    /// open-project hook, since an autosave is the same `.oreel`
+    /// envelope written by `project_io::save_project_model`, or via
+    /// [`autosave::load_autosave_project`] for the typed model:
+    ///
+    /// ```ignore
+    /// let action = welcome::show_welcome_panel(ctx, &mut self.welcome);
+    /// if let Some(autosave_path) = self.welcome.take_recovery_accept() {
+    ///     if !self.open_project_path(autosave_path) {
+    ///         self.screen = welcome::AppScreen::Welcome;
+    ///         self.welcome.refresh();
+    ///     }
+    /// } else {
+    ///     self.handle_welcome_action(action);
+    /// }
+    /// ```
+    pub fn take_recovery_accept(&mut self) -> Option<PathBuf> {
+        self.pending_recovery_accept.take()
     }
 }
 
@@ -1138,7 +1514,22 @@ pub fn show_welcome(ui: &mut egui::Ui, state: &mut WelcomeState) -> WelcomeActio
 /// that row from `state.recent` for this session (via
 /// [`WelcomeState::remove_recent_project`], applied after the
 /// layout closure like the other deferred state changes); the
-/// project file itself is not deleted.
+/// project file itself is not deleted. When
+/// [`WelcomeState::recovery`] holds a [`RecoveryPrompt::Offer`], a
+/// banner ([`RECOVERY_BANNER_TEXT`], the autosave path, and
+/// Recover / Dismiss buttons) is rendered at the top of the panel:
+/// Dismiss calls [`WelcomeState::dismiss_recovery`] after the
+/// layout closure, and Recover calls
+/// [`WelcomeState::accept_recovery`], stashing the returned path
+/// for [`WelcomeState::take_recovery_accept`] (the banner never
+/// loads a file itself; [`WelcomeAction`] is unchanged). The
+/// recent-projects header carries a search field bound to
+/// [`WelcomeState::recents_query`] (T875): only rows matching the
+/// query (see [`filter_recents`]) are rendered, iterated through
+/// [`WelcomeState::visible_recent_indices`] so selection and the
+/// row Open/Remove buttons keep acting on full-list indices, and a
+/// non-empty list with no matches shows
+/// [`NO_MATCHING_RECENT_TEXT`] instead of the rows.
 pub fn show_welcome_with_thumb_loader(
     ui: &mut egui::Ui,
     state: &mut WelcomeState,
@@ -1165,6 +1556,8 @@ pub fn show_welcome_with_thumb_loader(
     let mut open_path: Option<PathBuf> = None;
     let mut refresh_requested = false;
     let mut remove_path: Option<PathBuf> = None;
+    let mut recovery_accept_requested = false;
+    let mut recovery_dismiss_requested = false;
 
     ui.vertical_centered(|ui| {
         ui.add_space(24.0);
@@ -1174,6 +1567,25 @@ pub fn show_welcome_with_thumb_loader(
                 .strong(),
         );
         ui.label("Create a new project, start from a template, or open a recent one.");
+
+        // Crash-recovery offer banner (T842), at the top of the
+        // panel. Deferred like the other state changes: the buttons
+        // only record the click here; accept/dismiss are applied
+        // after the layout closure below.
+        if let RecoveryPrompt::Offer { autosave_path, .. } = &state.recovery {
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new(RECOVERY_BANNER_TEXT).strong());
+            ui.label(autosave_path.display().to_string());
+            ui.horizontal(|ui| {
+                if ui.button(RECOVERY_RECOVER_TEXT).clicked() {
+                    recovery_accept_requested = true;
+                }
+                if ui.button(RECOVERY_DISMISS_TEXT).clicked() {
+                    recovery_dismiss_requested = true;
+                }
+            });
+            ui.add_space(8.0);
+        }
         ui.add_space(16.0);
 
         ui.label(egui::RichText::new("New project").size(18.0).strong());
@@ -1213,14 +1625,30 @@ pub fn show_welcome_with_thumb_loader(
             if ui.button("Refresh").clicked() {
                 refresh_requested = true;
             }
+            // Recents search (T875), in the section header: bound
+            // directly to the query the rows below filter through.
+            ui.add(
+                egui::TextEdit::singleline(&mut state.recents_query)
+                    .hint_text(RECENTS_SEARCH_HINT_TEXT)
+                    .desired_width(220.0),
+            );
         });
         ui.add_space(8.0);
 
+        // Render through full-list indices (see
+        // `WelcomeState::visible_recent_indices`), so `clicked_row`,
+        // the row Open/Remove buttons and the thumb-texture lookup
+        // (resolved over the full list above) all keep their
+        // original-index meaning under an active filter.
+        let visible_indices = state.visible_recent_indices();
         if state.recent.is_empty() {
             ui.label(EMPTY_RECENT_TEXT);
+        } else if visible_indices.is_empty() {
+            ui.label(NO_MATCHING_RECENT_TEXT);
         } else {
             let selected_index = state.selected;
-            for (index, project) in state.recent.iter().enumerate() {
+            for index in visible_indices {
+                let project = &state.recent[index];
                 ui.horizontal(|ui| {
                     let texture = thumb_textures
                         .get(index)
@@ -1263,6 +1691,20 @@ pub fn show_welcome_with_thumb_loader(
 
     // Persist the gallery's pill selection (see the copy note above).
     state.templates_state = templates_state;
+
+    // Recovery banner (T842): dismiss clears the offer; accept
+    // clears it through `accept_recovery` and stashes the returned
+    // autosave path in the pending slot for the app shell to drain
+    // via `take_recovery_accept` (`WelcomeAction` is unchanged, so
+    // the returned action stays `None` for a Recover click).
+    if recovery_dismiss_requested {
+        state.dismiss_recovery();
+    }
+    if recovery_accept_requested {
+        if let Some(path) = state.accept_recovery() {
+            state.pending_recovery_accept = Some(path);
+        }
+    }
 
     if refresh_requested {
         state.refresh();
@@ -1479,9 +1921,188 @@ mod tests {
         ];
         sort_recent_projects(&mut projects);
         let names: Vec<&str> = projects.iter().map(|p| p.name.as_str()).collect();
-        // a/c tie at t=30 -> name order; undated sorts last (epoch).
+        // a/c tie at t=30 -> path order (here name == path); the
+        // undated project sorts last.
         assert_eq!(names, ["a.oreel", "c.oreel", "b.oreel", "z.oreel"]);
         assert_eq!(projects[3].modified_label(), "unknown");
+    }
+
+    // -- recents sort / dedupe / cap (T770) ------------------------------
+
+    #[test]
+    fn sort_recents_newest_first_none_last_with_path_tiebreak() {
+        // `name` deliberately disagrees with `path` on the tied pair:
+        // the tiebreak is path ("a.oreel" before "z.oreel"), not name
+        // ("aaa.oreel" would come first by name).
+        let mut projects = vec![
+            RecentProject {
+                name: "aaa.oreel".to_string(),
+                path: PathBuf::from("z.oreel"),
+                modified: Some(at(30)),
+            },
+            recent("m.oreel", None),
+            RecentProject {
+                name: "zzz.oreel".to_string(),
+                path: PathBuf::from("a.oreel"),
+                modified: Some(at(30)),
+            },
+            recent("b.oreel", Some(at(10))),
+            // Pre-epoch but reported: still ahead of the undated entry,
+            // because `None` sorts last explicitly (not via an epoch
+            // fallback, which would rank the undated entry first here).
+            recent("pre.oreel", Some(UNIX_EPOCH - Duration::from_secs(1))),
+        ];
+        sort_recents(&mut projects);
+
+        let paths: Vec<&str> = projects
+            .iter()
+            .map(|p| p.path.to_str().expect("utf8 fixture path"))
+            .collect();
+        assert_eq!(
+            paths,
+            ["a.oreel", "z.oreel", "b.oreel", "pre.oreel", "m.oreel"]
+        );
+        assert_eq!(projects.last().map(|p| p.modified), Some(None));
+        assert_eq!(projects.len(), 5, "below the cap: nothing dropped");
+    }
+
+    #[test]
+    fn sort_recents_dedupes_by_path_keeping_newest() {
+        // Three copies of one path at different times: after sorting,
+        // the newest copy is first and is the survivor.
+        let mut projects = vec![
+            recent("dup.oreel", Some(at(10))),
+            recent("other.oreel", Some(at(20))),
+            recent("dup.oreel", Some(at(50))),
+            recent("dup.oreel", Some(at(30))),
+        ];
+        sort_recents(&mut projects);
+        assert_eq!(
+            projects,
+            vec![
+                recent("dup.oreel", Some(at(50))),
+                recent("other.oreel", Some(at(20))),
+            ]
+        );
+
+        // `dedupe_recent_projects` alone keeps the first occurrence
+        // in the current order (callers sort first to keep newest)
+        // and reports how many entries it removed.
+        let mut list = vec![
+            recent("dup.oreel", Some(at(10))),
+            recent("dup.oreel", Some(at(50))),
+            recent("x.oreel", None),
+        ];
+        assert_eq!(dedupe_recent_projects(&mut list), 1);
+        assert_eq!(
+            list,
+            vec![recent("dup.oreel", Some(at(10))), recent("x.oreel", None)]
+        );
+        assert_eq!(dedupe_recent_projects(&mut list), 0);
+    }
+
+    #[test]
+    fn sort_recents_caps_at_max_recent_projects_after_dedupe() {
+        assert_eq!(MAX_RECENT_PROJECTS, 10);
+        let mut projects: Vec<RecentProject> = (0..15)
+            .map(|i| recent(&format!("p{i:02}.oreel"), Some(at(i))))
+            .collect();
+        // An older duplicate of the newest path must not consume a
+        // capped slot: de-duplication runs before truncation.
+        projects.push(recent("p14.oreel", Some(at(1))));
+
+        sort_recents(&mut projects);
+
+        assert_eq!(projects.len(), MAX_RECENT_PROJECTS);
+        // Newest ten survive (p14 down to p05); p00..=p04 are dropped.
+        assert_eq!(projects[0], recent("p14.oreel", Some(at(14))));
+        assert_eq!(
+            projects.last().map(|p| (p.name.as_str(), p.modified)),
+            Some(("p05.oreel", Some(at(5))))
+        );
+        let unique: std::collections::HashSet<&Path> =
+            projects.iter().map(|p| p.path.as_path()).collect();
+        assert_eq!(unique.len(), projects.len(), "no duplicate paths");
+    }
+
+    #[test]
+    fn scan_recent_projects_caps_at_max_recent_projects() {
+        let dir = temp_fixture_dir("scan-cap");
+        for i in 0..(MAX_RECENT_PROJECTS + 3) {
+            std::fs::write(dir.join(format!("p{i:02}.oreel")), b"{}")
+                .expect("write fixture file");
+        }
+
+        let projects = scan_recent_projects_in_dir(&dir);
+        assert_eq!(projects.len(), MAX_RECENT_PROJECTS);
+        let unique: std::collections::HashSet<&Path> =
+            projects.iter().map(|p| p.path.as_path()).collect();
+        assert_eq!(unique.len(), projects.len(), "no duplicate paths");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn touch_recent_project_truncates_to_max_recent_projects() {
+        let mut list: Vec<RecentProject> = (0..MAX_RECENT_PROJECTS)
+            .map(|i| recent(&format!("p{i:02}.oreel"), Some(at(100 - i as u64))))
+            .collect();
+
+        // Touching the tail entry of a full list: length unchanged,
+        // survivor order otherwise preserved.
+        touch_recent_project(&mut list, recent("p09.oreel", Some(at(200))));
+        assert_eq!(list.len(), MAX_RECENT_PROJECTS);
+        assert_eq!(list[0], recent("p09.oreel", Some(at(200))));
+        assert_eq!(list.last().map(|p| p.name.as_str()), Some("p08.oreel"));
+
+        // Touching a new path into a full list evicts the oldest tail.
+        touch_recent_project(&mut list, recent("new.oreel", Some(at(300))));
+        assert_eq!(list.len(), MAX_RECENT_PROJECTS);
+        assert_eq!(list[0].name, "new.oreel");
+        assert!(
+            list.iter().all(|p| p.path != Path::new("p08.oreel")),
+            "tail entry beyond the cap is dropped"
+        );
+
+        // Even a hand-built over-cap list is truncated by a touch.
+        let mut over_cap: Vec<RecentProject> = (0..MAX_RECENT_PROJECTS + 2)
+            .map(|i| recent(&format!("p{i:02}.oreel"), Some(at(100 - i as u64))))
+            .collect();
+        touch_recent_project(&mut over_cap, recent("p00.oreel", Some(at(200))));
+        assert_eq!(over_cap.len(), MAX_RECENT_PROJECTS);
+        assert_eq!(over_cap[0].name, "p00.oreel");
+    }
+
+    #[test]
+    fn welcome_state_touch_truncates_to_cap_and_clears_evicted_selection() {
+        let dir = temp_fixture_dir("touch-cap-state");
+        let mut state = WelcomeState::with_dir(&dir);
+        state.recent = (0..MAX_RECENT_PROJECTS)
+            .map(|i| recent(&format!("p{i:02}.oreel"), Some(at(100 - i as u64))))
+            .collect();
+
+        // The selected tail row is evicted when a new entry is
+        // touched into the full list: selection clears to `None`
+        // instead of silently pointing at a different project.
+        state.selected = Some(MAX_RECENT_PROJECTS - 1);
+        state.touch_recent_project(recent("new.oreel", Some(at(200))));
+        assert_eq!(state.recent.len(), MAX_RECENT_PROJECTS);
+        assert_eq!(state.recent[0].name, "new.oreel");
+        assert!(
+            state.recent.iter().all(|p| p.path != Path::new("p09.oreel")),
+            "evicted tail entry is gone"
+        );
+        assert_eq!(state.selected, None);
+
+        // Touching the selected project itself keeps it (at the
+        // front) and the selection follows it there.
+        state.selected = Some(1);
+        let entry = state.recent[1].clone();
+        state.touch_recent_project(entry);
+        assert_eq!(state.recent.len(), MAX_RECENT_PROJECTS);
+        assert_eq!(state.selected, Some(0));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // -- recent-project management (T725) ------------------------------
@@ -1588,6 +2209,201 @@ mod tests {
         assert!(state.remove_recent_project(Path::new("b.oreel")));
         assert_eq!(state.selected, None);
         assert!(state.recent.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -- recents filter (T875) -----------------------------------------
+    //
+    // Mapping decision: filtering is view-only. The panel renders
+    // `filtered_recent_indices` (full-list indices) instead of
+    // positions in the filtered view, so `selected`, the row
+    // Open/Remove buttons and `selected_project` keep indexing the
+    // full `recent` list; a query that hides the selected row does
+    // not move or clear the selection (see
+    // `welcome_state_visible_recents_preserves_full_list_and_selection`).
+
+    /// Three projects whose match sources differ on purpose:
+    /// `[0]` matches `"film"` only via `name`, `[1]` matches
+    /// `"beta"` only via its path's file name, and `[2]` matches
+    /// `"archive"` only via a directory component of its full path.
+    fn filter_fixture() -> Vec<RecentProject> {
+        vec![
+            RecentProject {
+                name: "My Film.oreel".to_string(),
+                path: PathBuf::from("projects/alpha.oreel"),
+                modified: Some(at(30)),
+            },
+            RecentProject {
+                name: "b.oreel".to_string(),
+                path: PathBuf::from("projects/Beta Reel.oreel"),
+                modified: Some(at(20)),
+            },
+            RecentProject {
+                name: "c.oreel".to_string(),
+                path: PathBuf::from("archive/Gamma.oreel"),
+                modified: Some(at(10)),
+            },
+        ]
+    }
+
+    #[test]
+    fn filter_recents_substring_case_trim_and_blank_query() {
+        let list = filter_fixture();
+
+        // Blank/whitespace-only queries match everything, cloned:
+        // mutating a returned entry does not touch the source list.
+        for query in ["", "   ", "\t"] {
+            let cloned = filter_recents(&list, query);
+            assert_eq!(cloned, list, "blank query {query:?} returns all");
+        }
+        let mut cloned = filter_recents(&list, "");
+        cloned[0].name = "changed.oreel".to_string();
+        assert_eq!(list[0].name, "My Film.oreel", "results are clones");
+
+        // Trimmed, case-insensitive substring match on the name.
+        assert_eq!(filter_recents(&list, "  film "), list[0..1].to_vec());
+        assert_eq!(filter_recents(&list, "FILM"), list[0..1].to_vec());
+        assert_eq!(filter_recents(&list, "my fi"), list[0..1].to_vec());
+
+        // No match at all -> empty, and an empty source stays empty.
+        assert!(filter_recents(&list, "no-such-project").is_empty());
+        assert!(filter_recents(&[], "film").is_empty());
+        assert!(filter_recents(&[], "").is_empty());
+    }
+
+    #[test]
+    fn filter_recents_matches_file_name_and_full_path() {
+        let list = filter_fixture();
+
+        // File name of the path (`Beta Reel.oreel`), which the
+        // hand-built `name` (`b.oreel`) does not contain.
+        assert_eq!(filter_recents(&list, "beta reel"), list[1..2].to_vec());
+        assert_eq!(filter_recents(&list, "BETA"), list[1..2].to_vec());
+
+        // Directory components only present in the full path string.
+        assert_eq!(filter_recents(&list, "archive"), list[2..3].to_vec());
+        assert_eq!(filter_recents(&list, "projects"), list[0..2].to_vec());
+
+        // A query hitting every entry via the shared extension.
+        assert_eq!(filter_recents(&list, "OREEL"), list);
+    }
+
+    #[test]
+    fn filtered_recent_indices_maps_to_original_positions() {
+        let list = filter_fixture();
+
+        assert_eq!(filtered_recent_indices(&list, ""), [0, 1, 2]);
+        assert_eq!(filtered_recent_indices(&list, "  film "), [0]);
+        assert_eq!(filtered_recent_indices(&list, "BETA"), [1]);
+        assert_eq!(filtered_recent_indices(&list, "archive"), [2]);
+        assert_eq!(filtered_recent_indices(&list, "projects"), [0, 1]);
+        assert_eq!(filtered_recent_indices(&list, "nope"), Vec::<usize>::new());
+        assert_eq!(filtered_recent_indices(&[], "film"), Vec::<usize>::new());
+
+        // The two forms agree for every query shape: `filter_recents`
+        // is exactly the indexed subset, in original (ascending)
+        // order — so a rendered row can always recover its
+        // full-list index via `filtered_recent_indices`.
+        for query in ["", "film", "BETA", "archive", "projects", "oreel", "nope"] {
+            let indices = filtered_recent_indices(&list, query);
+            let filtered = filter_recents(&list, query);
+            assert_eq!(filtered.len(), indices.len(), "{query}");
+            for (project, &index) in filtered.iter().zip(&indices) {
+                assert_eq!(project, &list[index], "{query} via index {index}");
+            }
+            assert!(
+                indices.windows(2).all(|pair| pair[0] < pair[1]),
+                "{query}: indices ascending, got {indices:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn welcome_state_visible_recents_preserves_full_list_and_selection() {
+        let dir = temp_fixture_dir("filter-state");
+        let fixture = filter_fixture();
+        let mut state = WelcomeState::with_dir(&dir);
+        assert_eq!(state.recents_query, "", "default query is blank");
+
+        state.recent = fixture.clone();
+        assert_eq!(state.visible_recents(), fixture, "blank query shows all");
+        assert_eq!(state.visible_recent_indices(), [0, 1, 2]);
+
+        // Selecting the last row, then filtering it out of view:
+        // the full list and the (full-list) selection are untouched.
+        state.selected = Some(2);
+        state.recents_query = "film".to_string();
+        assert_eq!(state.visible_recents(), fixture[0..1].to_vec());
+        assert_eq!(state.visible_recent_indices(), [0]);
+        assert_eq!(state.recent, fixture, "filtering never mutates the list");
+        assert_eq!(state.selected, Some(2), "hidden selection is preserved");
+        assert_eq!(state.selected_project(), Some(&fixture[2]));
+
+        // The panel's row-click mapping: take the original index
+        // from `visible_recent_indices` and `select` it — the
+        // selection lands on that project in the full list, not on
+        // the row at the same position in the filtered view.
+        assert!(state.select(state.visible_recent_indices()[0]));
+        assert_eq!(state.selected, Some(0));
+        assert_eq!(state.selected_project(), Some(&fixture[0]));
+
+        state.recents_query = "archive".to_string();
+        assert_eq!(state.visible_recent_indices(), [2]);
+        assert!(state.select(state.visible_recent_indices()[0]));
+        assert_eq!(state.selected, Some(2));
+        assert_eq!(state.selected_project(), Some(&fixture[2]));
+
+        // Clearing the query restores every row, selection intact.
+        state.recents_query.clear();
+        assert_eq!(state.visible_recents(), fixture);
+        assert_eq!(state.selected, Some(2));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_smoke_welcome_with_filtered_and_unmatched_recents() {
+        let dir = temp_fixture_dir("filter-render");
+        let mut state = WelcomeState::with_dir(&dir);
+        state.recent = filter_fixture();
+        state.selected = Some(2);
+        let ctx = egui::Context::default();
+        // Sentinel: proves each `run` actually produced its action.
+        let sentinel = WelcomeAction::NewProject(NewProjectSpec::VERTICAL);
+
+        // No-match query: the `NO_MATCHING_RECENT_TEXT` branch
+        // renders, nothing is clicked, the query field round-trips
+        // and the full list/selection are preserved.
+        state.recents_query = "no-such-project".to_string();
+        let mut action = sentinel.clone();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            action = show_welcome_panel(ctx, &mut state);
+        });
+        assert_eq!(action, WelcomeAction::None);
+        assert_eq!(state.recents_query, "no-such-project");
+        assert_eq!(state.recent.len(), 3);
+        assert_eq!(state.selected, Some(2));
+
+        // Matching query: the single filtered row renders.
+        state.recents_query = "film".to_string();
+        let mut action = sentinel.clone();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            action = show_welcome_panel(ctx, &mut state);
+        });
+        assert_eq!(action, WelcomeAction::None);
+        assert_eq!(state.visible_recent_indices(), [0]);
+        assert_eq!(state.selected, Some(2), "selection survives rendering");
+
+        // Blank query: the full list renders again.
+        state.recents_query = String::new();
+        let mut action = sentinel;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            action = show_welcome_panel(ctx, &mut state);
+        });
+        assert_eq!(action, WelcomeAction::None);
+        assert_eq!(state.visible_recent_indices(), [0, 1, 2]);
+        assert_eq!(state.selected, Some(2));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1986,6 +2802,196 @@ mod tests {
             calls.borrow().is_empty(),
             "stale sidecar must not reach the loader"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -- crash-recovery prompt (T842) ------------------------------
+
+    /// Hand-built offer, exactly as `check_recovery` would store one
+    /// for `movie.oreel` with an autosave stamped at 1234ms.
+    fn recovery_offer() -> RecoveryPrompt {
+        RecoveryPrompt::Offer {
+            project_path: PathBuf::from("movie.oreel"),
+            autosave_path: PathBuf::from("movie.autosave.oreel"),
+            autosave_mtime: 1234,
+        }
+    }
+
+    #[test]
+    fn recovery_prompt_for_decision_maps_prompt_only_to_offer() {
+        // Mock-mtime decisions (the pure core in `autosave.rs` maps
+        // mtimes to kinds: see `recovery_decision_from_mtimes`);
+        // here the equivalent decisions are hand-built, so no
+        // filesystem is touched.
+        assert_eq!(
+            crate::autosave::recovery_decision_from_mtimes(Some(20), Some(10)),
+            crate::autosave::RecoveryKind::NewerAutosave
+        );
+        assert_eq!(
+            crate::autosave::recovery_decision_from_mtimes(Some(10), Some(20)),
+            crate::autosave::RecoveryKind::ProjectNewerOrEqual
+        );
+        assert_eq!(
+            crate::autosave::recovery_decision_from_mtimes(None, Some(10)),
+            crate::autosave::RecoveryKind::NoAutosave
+        );
+
+        // Prompt -> Offer; the project's mtime (incl. the
+        // autosave-only `0` sentinel) is dropped, the autosave
+        // path/mtime are carried verbatim.
+        let expected = RecoveryPrompt::Offer {
+            project_path: PathBuf::from("movie.oreel"),
+            autosave_path: PathBuf::from("movie.autosave.oreel"),
+            autosave_mtime: 20,
+        };
+        assert_eq!(
+            recovery_prompt_for_decision(
+                Path::new("movie.oreel"),
+                crate::autosave::RecoveryDecision::Prompt {
+                    autosave_path: PathBuf::from("movie.autosave.oreel"),
+                    autosave_mtime: 20,
+                    project_mtime: 10,
+                },
+            ),
+            expected
+        );
+        assert_eq!(
+            recovery_prompt_for_decision(
+                Path::new("movie.oreel"),
+                crate::autosave::RecoveryDecision::Prompt {
+                    autosave_path: PathBuf::from("movie.autosave.oreel"),
+                    autosave_mtime: 20,
+                    project_mtime: 0,
+                },
+            ),
+            expected,
+            "autosave-only (missing project) still offers"
+        );
+
+        // Every other decision -> None.
+        assert_eq!(
+            recovery_prompt_for_decision(
+                Path::new("movie.oreel"),
+                crate::autosave::RecoveryDecision::UseProject,
+            ),
+            RecoveryPrompt::None
+        );
+        assert_eq!(
+            recovery_prompt_for_decision(
+                Path::new("movie.oreel"),
+                crate::autosave::RecoveryDecision::NoAutosave,
+            ),
+            RecoveryPrompt::None
+        );
+
+        // Enum helpers + default.
+        assert!(expected.is_offer());
+        assert_eq!(
+            expected.autosave_path(),
+            Some(Path::new("movie.autosave.oreel"))
+        );
+        assert!(!RecoveryPrompt::None.is_offer());
+        assert_eq!(RecoveryPrompt::None.autosave_path(), None);
+        assert_eq!(RecoveryPrompt::default(), RecoveryPrompt::None);
+    }
+
+    #[test]
+    fn recovery_dismiss_and_accept_clear_offer_without_fs() {
+        let dir = temp_fixture_dir("recovery-state");
+        let mut state = WelcomeState::with_dir(&dir);
+        assert_eq!(state.recovery, RecoveryPrompt::None);
+        assert!(!state.has_recovery_offer());
+        assert_eq!(state.pending_recovery_accept, None);
+        assert_eq!(state.take_recovery_accept(), None);
+
+        // Dismiss clears a hand-set offer; dismissing `None` is a
+        // no-op and accepting `None` returns nothing.
+        state.recovery = recovery_offer();
+        assert!(state.has_recovery_offer());
+        state.dismiss_recovery();
+        assert_eq!(state.recovery, RecoveryPrompt::None);
+        state.dismiss_recovery();
+        assert_eq!(state.accept_recovery(), None);
+        assert_eq!(state.recovery, RecoveryPrompt::None);
+
+        // Accept returns the autosave path exactly once and clears;
+        // the direct return does not also stash a pending accept
+        // (only the banner's Recover button does that).
+        state.recovery = recovery_offer();
+        assert_eq!(
+            state.accept_recovery(),
+            Some(PathBuf::from("movie.autosave.oreel"))
+        );
+        assert_eq!(state.recovery, RecoveryPrompt::None);
+        assert_eq!(state.accept_recovery(), None);
+        assert_eq!(state.take_recovery_accept(), None);
+
+        // The pending slot drained by the app poll empties exactly
+        // once.
+        state.pending_recovery_accept = Some(PathBuf::from("movie.autosave.oreel"));
+        assert_eq!(
+            state.take_recovery_accept(),
+            Some(PathBuf::from("movie.autosave.oreel"))
+        );
+        assert_eq!(state.take_recovery_accept(), None);
+        assert_eq!(state.pending_recovery_accept, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_recovery_maps_newer_older_and_missing_autosaves() {
+        let dir = temp_fixture_dir("recovery-check");
+        let project = dir.join("movie.oreel");
+        let autosave_path = crate::project_io::autosave_path_for(&project);
+        assert_eq!(autosave_path, dir.join("movie.autosave.oreel"));
+
+        let mut state = WelcomeState::with_dir(&dir);
+
+        // Missing autosave (neither file yet): `None`, and a stale
+        // hand-set offer is replaced rather than kept.
+        state.recovery = recovery_offer();
+        state.check_recovery(&project);
+        assert_eq!(state.recovery, RecoveryPrompt::None);
+
+        // Older autosave: write the autosave first, then the
+        // project. The sleeps mirror the thumbnail-staleness test
+        // so write order survives filesystem timestamp granularity.
+        std::fs::write(&autosave_path, b"{}").expect("write autosave fixture");
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&project, b"{}").expect("write project fixture");
+        state.recovery = recovery_offer();
+        state.check_recovery(&project);
+        assert_eq!(
+            state.recovery,
+            RecoveryPrompt::None,
+            "project newer than autosave: UseProject -> None"
+        );
+
+        // Newer autosave: rewrite it after the project.
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&autosave_path, b"{\"recovered\": true}")
+            .expect("rewrite autosave fixture");
+        state.check_recovery(&project);
+        match &state.recovery {
+            RecoveryPrompt::Offer {
+                project_path,
+                autosave_path: offered_path,
+                autosave_mtime,
+            } => {
+                assert_eq!(project_path, &project);
+                assert_eq!(offered_path, &autosave_path);
+                assert!(*autosave_mtime > 0, "offer carries the autosave mtime");
+            }
+            other => panic!("newer autosave must offer recovery, got {other:?}"),
+        }
+        assert!(state.has_recovery_offer());
+
+        // Accepting through the state machine returns the canonical
+        // autosave sibling and clears the offer.
+        assert_eq!(state.accept_recovery(), Some(autosave_path.clone()));
+        assert_eq!(state.recovery, RecoveryPrompt::None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

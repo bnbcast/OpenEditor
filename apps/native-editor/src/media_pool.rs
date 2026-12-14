@@ -3,8 +3,10 @@
 //!
 //! [`MediaPool`] is runtime UI state, not project JSON: its [`MediaItem`]
 //! is a panel-local type (distinct from the serialized `model::MediaItem`)
-//! holding a local path, classified [`MediaKind`], probed duration, and a
-//! thumbnail handle that stays `None` until thumbnail generation lands.
+//! holding a local path, classified [`MediaKind`], probed
+//! duration/dimensions/stream flags, and a thumbnail handle that stays
+//! `None` (no producer wires a thumbnail sidecar into it yet; see
+//! [`thumbnail_cache_path_for_media`]).
 //! [`media_item_to_timeline_clip`] converts an item to a
 //! [`timeline::TimelineClip`] and [`add_media_to_timeline`] appends it
 //! at the end of a track, for the integrator to call on
@@ -37,23 +39,27 @@
 //! [`MediaPool::add_dropped_files`] (which filters via
 //! [`dropped_paths`]); the pool panel itself needs no changes.
 //!
-//! Durations come from a background thread per item running
+//! Probe results come from a background thread per item running
 //! `ffprobe`/`ffmpeg -i <path>`; stderr is parsed by `editor-core`
 //! (`editor_core::probe::parse_ffmpeg_probe`, via
-//! [`probe_duration_from_stderr`]). Honest gap: editor-core (T651/M2)
-//! exposes only pure text parsers -- it has no process-spawn or
-//! path-based probe entry point -- so spawning the probe program
-//! stays here in [`probe_duration_with_program`] and editor-core owns
-//! the parsing; the pre-wiring local parser ([`parse_duration_secs`])
-//! remains as the fallback when editor-core yields no duration. No
-//! timeout is enforced on the probe child (it runs off the UI thread,
-//! and `-i` header reads are short-lived); a failed/absent duration
-//! leaves `duration_sec: None` (never panics, never blocks the UI).
+//! [`probe_from_stderr`]) and the whole `MediaProbe` is retained
+//! through the probe channel ([`ProbeResult::probe`]), then mapped
+//! onto the item by [`apply_media_probe`] (duration, dimensions, and
+//! stream flags). Honest gap: editor-core (T651/M2) exposes only pure
+//! text parsers -- it has no process-spawn or path-based probe entry
+//! point -- so spawning the probe program stays here in
+//! [`probe_with_program`] and editor-core owns the parsing; the
+//! pre-wiring local parser ([`parse_duration_secs`]) remains as the
+//! fallback when editor-core yields no duration. No timeout is
+//! enforced on the probe child (it runs off the UI thread, and `-i`
+//! header reads are short-lived); a failed probe leaves the probed
+//! fields at `None` (never panics, never blocks the UI).
 
 use crate::timeline;
 use editor_core::probe::MediaProbe;
 use eframe::egui;
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -134,9 +140,63 @@ pub fn classify_extension(ext: &str) -> MediaKind {
     }
 }
 
+/// Whether `path` looks like a URL (or otherwise non-local-location)
+/// instead of a local filesystem path (T850/F1).
+///
+/// Case-insensitive prefixes: `http://`, `https://`, `ftp://`,
+/// `ftps://`, `file://`, `rtmp://`, `rtmps://`, and `data:`, plus a
+/// leading `//` (protocol-relative, `//host/...` style). Leading
+/// whitespace is ignored for the check. A crafted project file can
+/// otherwise smuggle e.g. `https://attacker.example/clip.mp4` into a
+/// media path, where ffmpeg would fetch it on probe/preview/export.
+///
+/// Deliberate decisions:
+/// - A leading `//` IS rejected as URL-like, even though POSIX also
+///   allows it as a local path prefix: in a project-supplied string
+///   `//host/file` reads protocol-relative, and ffmpeg would treat
+///   it as a network location.
+/// - A leading `\\` (Windows UNC, `\\server\share\file`) is NOT
+///   rejected: it is a local-file path that the OS resolves (SMB),
+///   and ffmpeg's `file` protocol handles it through the OS. The
+///   `-protocol_whitelist file,...` on every spawn still permits it
+///   at the OS level -- the guard targets URL protocols, not a UNC
+///   share the user explicitly picked. Plain drive paths (`C:\...`,
+///   `C:/...`) are likewise local and pass.
+///
+/// Pure: inspects the string only, touches no filesystem.
+pub fn is_url_like_path(path: &str) -> bool {
+    let trimmed = path.trim_start();
+    // Windows UNC (`\\server\share`): local file via the OS, keep.
+    if trimmed.starts_with(r"\\") {
+        return false;
+    }
+    // Protocol-relative / host-style leading `//`: reject (see docs).
+    if trimmed.starts_with("//") {
+        return true;
+    }
+    const PREFIXES: &[&str] = &[
+        "http://", "https://", "ftp://", "ftps://", "file://", "rtmp://", "rtmps://", "data:",
+    ];
+    PREFIXES.iter().any(|prefix| {
+        trimmed
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    })
+}
+
 /// Classify a path by its extension; see [`classify_extension`]. A path
 /// with no (or a non-UTF-8) extension is [`MediaKind::Unknown`].
+///
+/// URL-like paths (see [`is_url_like_path`]) are always
+/// [`MediaKind::Unknown`] regardless of extension, so a crafted
+/// project path such as `https://attacker.example/clip.mp4` never
+/// classifies as importable/probeable media (T850/F1); local paths
+/// (`C:\...`, relative, with spaces, UNC `\\server\share\...`) are
+/// classified by extension exactly as before.
 pub fn classify_path(path: &Path) -> MediaKind {
+    if is_url_like_path(&path.to_string_lossy()) {
+        return MediaKind::Unknown;
+    }
     path.extension()
         .and_then(|ext| ext.to_str())
         .map(classify_extension)
@@ -151,7 +211,8 @@ pub fn classify_path(path: &Path) -> MediaKind {
 /// file dialog): non-empty and its extension classifies to a known
 /// video/audio/image kind (see [`classify_path`], case-insensitive).
 /// Unsupported extensions and extensionless paths (dropped folders
-/// included) are rejected.
+/// included) are rejected. URL-like paths are rejected too (T850/F1),
+/// inherited through `classify_path`'s [`is_url_like_path`] guard.
 pub fn is_supported_media_path(path: &Path) -> bool {
     !path.as_os_str().is_empty() && classify_path(path) != MediaKind::Unknown
 }
@@ -229,7 +290,11 @@ pub fn media_id_for_path(path: &Path) -> MediaId {
 
 /// One file in the media pool. `thumb` is an `egui::TextureHandle` slot
 /// reserved for a later thumbnail pass; it is always `None` for now (no
-/// producer fills it), so the panel shows a placeholder instead.
+/// producer fills it), so the panel shows a placeholder instead. The
+/// on-disk thumbnail sidecar convention and its (playerless) generator
+/// live alongside this type; see [`thumbnail_cache_path_for_media`] --
+/// generating a sidecar does not fill this slot, which needs an
+/// `egui::Context` texture upload by the app shell.
 pub struct MediaItem {
     pub id: MediaId,
     pub path: PathBuf,
@@ -244,6 +309,18 @@ pub struct MediaItem {
     /// `None` until probing finishes (or forever, if probing fails or
     /// the kind needs no probe).
     pub duration_sec: Option<f64>,
+    /// Probed frame width in pixels; `None` until probing finishes, for
+    /// media without a video stream, or when the probe reports a zero
+    /// (or unrepresentably large) dimension (see [`apply_media_probe`]).
+    pub width: Option<u32>,
+    /// Probed frame height in pixels; same `None` cases as [`Self::width`].
+    pub height: Option<u32>,
+    /// Whether the probed media carries a video stream; `None` until
+    /// probing finishes (distinguishing "unknown" from probed-false).
+    pub has_video: Option<bool>,
+    /// Whether the probed media carries an audio stream; `None` until
+    /// probing finishes (distinguishing "unknown" from probed-false).
+    pub has_audio: Option<bool>,
     pub thumb: Option<egui::TextureHandle>,
     /// User-assigned tags (trimmed, non-empty, deduped
     /// ASCII-case-insensitively; see [`sanitize_tags`],
@@ -261,6 +338,10 @@ impl fmt::Debug for MediaItem {
             .field("name", &self.name)
             .field("kind", &self.kind)
             .field("duration_sec", &self.duration_sec)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("has_video", &self.has_video)
+            .field("has_audio", &self.has_audio)
             .field("tags", &self.tags)
             .field("thumb_present", &self.thumb.is_some())
             .finish()
@@ -277,6 +358,10 @@ impl PartialEq for MediaItem {
             && self.name == other.name
             && self.kind == other.kind
             && self.duration_sec == other.duration_sec
+            && self.width == other.width
+            && self.height == other.height
+            && self.has_video == other.has_video
+            && self.has_audio == other.has_audio
             && self.tags == other.tags
             && self.thumb.as_ref().map(|t| t.id()) == other.thumb.as_ref().map(|t| t.id())
     }
@@ -291,6 +376,10 @@ impl Clone for MediaItem {
             name: self.name.clone(),
             kind: self.kind,
             duration_sec: self.duration_sec,
+            width: self.width,
+            height: self.height,
+            has_video: self.has_video,
+            has_audio: self.has_audio,
             thumb: self.thumb.clone(),
             tags: self.tags.clone(),
         }
@@ -313,6 +402,10 @@ impl MediaItem {
             name,
             kind: classify_path(&path),
             duration_sec: None,
+            width: None,
+            height: None,
+            has_video: None,
+            has_audio: None,
             thumb: None,
             tags: Vec::new(),
         }
@@ -321,6 +414,25 @@ impl MediaItem {
     /// Alias for [`Self::new`].
     pub fn from_path(path: impl AsRef<Path>) -> Self {
         Self::new(path)
+    }
+
+    /// Probed display aspect ratio (`width / height`) when both
+    /// dimensions are known and positive; `None` otherwise (unprobed,
+    /// audio/still media, or a zero dimension set directly). Pure.
+    pub fn aspect_ratio(&self) -> Option<f32> {
+        let (width, height) = (self.width?, self.height?);
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let ratio = width as f32 / height as f32;
+        (ratio.is_finite() && ratio > 0.0).then_some(ratio)
+    }
+
+    /// Whether probing found audio but no video
+    /// (`has_video == Some(false) && has_audio == Some(true)`); `false`
+    /// while either stream flag is still unknown. Pure.
+    pub fn is_audio_only(&self) -> bool {
+        self.has_video == Some(false) && self.has_audio == Some(true)
     }
 
     /// Builder form of [`Self::add_tag`]: replace this item's tags
@@ -409,6 +521,198 @@ pub fn effective_source_path(item: &MediaItem, use_proxy: bool) -> &Path {
 }
 
 // ---------------------------------------------------------------------------
+// Media thumbnail sidecar (T903)
+// ---------------------------------------------------------------------------
+//
+// Field survey (read before extending): the pool [`MediaItem`] has
+// exactly one thumbnail-ish field, `thumb: Option<egui::TextureHandle>`
+// (always `None` today; the panel only labels the slot), plus the
+// unrelated `proxy_path`. The serialized `crate::model::MediaItem` is a
+// different type and *does* carry `thumbnail_url: Option<Value>` (an
+// opaque web value, defaulted on deserialize): the pool type has no
+// such field, and this sidecar convention neither reads nor writes it --
+// mapping a sidecar onto `thumbnail_url` is a project-conversion
+// decision for whoever writes that conversion.
+//
+// Encoder verdict (T903): `apps/native-editor/Cargo.toml` direct
+// dependencies are `rfd`, `serde`, `serde_json`, `egui`, `eframe`,
+// `wgpu`, and `editor-core` -- there is no direct `image`/`png` crate
+// (a transitive dep of egui/eframe would not be nameable from this
+// crate anyway), and adding one is out of scope for this change. So
+// [`generate_thumbnail_sidecar`] cannot encode a real PNG yet: it
+// writes a headerless raw RGBA sidecar at the canonical path below,
+// and [`load_thumbnail_rgba`] is its only reader. When a PNG encoder
+// dependency lands, the writer, this format note, and the loader must
+// change together (the path itself need not change).
+
+/// Suffix appended to a media path to form its thumbnail sidecar: the
+/// full media file name plus this suffix, in the same directory
+/// (`clip.mp4` -> `clip.mp4.thumb.png`). This intentionally mirrors
+/// `crate::welcome::THUMB_SUFFIX` exactly (same welcome-screen
+/// convention for project thumbnails); the two constants must stay
+/// equal -- a test asserts both the value and that
+/// [`thumbnail_cache_path_for_media`] agrees with
+/// `crate::welcome::thumb_cache_path` path-for-path.
+pub const MEDIA_THUMB_SUFFIX: &str = ".thumb.png";
+
+/// Canonical thumbnail sidecar path for `media_path` (the one pool
+/// thumbnail-path entry point; there is deliberately no second
+/// `thumbnail_sidecar_path` alias, since cache-path and sidecar-path
+/// are the same concept here).
+///
+/// Convention, followed exactly from `crate::welcome::thumb_cache_path`:
+/// the full media path with [`MEDIA_THUMB_SUFFIX`] appended to the
+/// whole file name -- sibling to the media, never a cache directory,
+/// and the extension is *appended*, not replaced, so the mapping is
+/// collision-free for any file name, with or without an extension
+/// (`a.b.C.MP4` -> `a.b.C.MP4.thumb.png`, `clip` -> `clip.thumb.png`).
+/// The algorithm is duplicated inline rather than delegated because
+/// `welcome.rs` is not editable in this change; keep the two in sync
+/// (see [`MEDIA_THUMB_SUFFIX`]).
+///
+/// WARNING (format mismatch, encoder verdict above): despite the
+/// `.png` suffix inherited from the welcome convention, a sidecar
+/// written by [`generate_thumbnail_sidecar`] today contains
+/// *headerless raw RGBA8 pixels*, not a PNG. Do not feed it to a PNG
+/// decoder; read it only via [`load_thumbnail_rgba`] with the exact
+/// dimensions used at generation time.
+pub fn thumbnail_cache_path_for_media(media_path: &Path) -> PathBuf {
+    let mut path = media_path.as_os_str().to_os_string();
+    path.push(MEDIA_THUMB_SUFFIX);
+    PathBuf::from(path)
+}
+
+/// Height paired with `width` for a generated thumbnail: a 16:9 frame,
+/// `floor(width * 9 / 16)`, clamped to at least 1 (so `320 -> 180`,
+/// matching `crate::welcome::THUMB_WIDTH` x `THUMB_HEIGHT`). Pure.
+///
+/// [`generate_thumbnail_sidecar`] takes only a width, and the preview
+/// grab scales to the exact widthxheight it is given, so non-16:9
+/// sources are *distorted* to 16:9 rather than letterboxed. Readers
+/// must pair the generation width with this height (or the exact
+/// height generation used) to load a sidecar back.
+pub fn thumbnail_height_for_width(width: u32) -> u32 {
+    // `width * 9` fits in `u64` for every `u32` width, and the result
+    // (`<= (u32::MAX * 9) / 16`) always fits back in `u32`; the
+    // `try_from` fallback is defensive only.
+    let height = u64::from(width) * 9 / 16;
+    u32::try_from(height).unwrap_or(u32::MAX).max(1)
+}
+
+/// Whether a thumbnail sidecar file exists for `media_path` (see
+/// [`thumbnail_cache_path_for_media`]): the sidecar path exists as a
+/// regular file. A directory (or anything else non-file) at the
+/// sidecar path counts as absent. Like the welcome check this is
+/// existence only -- it says nothing about the sidecar's contents or
+/// dimensions; validate those via [`load_thumbnail_rgba`].
+pub fn has_thumbnail_sidecar(media_path: &Path) -> bool {
+    std::fs::metadata(thumbnail_cache_path_for_media(media_path))
+        .is_ok_and(|metadata| metadata.is_file())
+}
+
+/// Load a thumbnail sidecar written by [`generate_thumbnail_sidecar`]:
+/// the headerless raw RGBA8 file at `sidecar_path` (pass
+/// [`thumbnail_cache_path_for_media`] of the media), row-major,
+/// top-to-bottom, no padding -- exactly what the preview grab
+/// returns. The file stores no dimensions, so `width`/`height` must
+/// be the exact pair used at generation time (e.g. the generation
+/// width plus [`thumbnail_height_for_width`]).
+///
+/// Returns the pixel bytes only when the file reads successfully and
+/// is exactly `width * height * 4` bytes; a missing/unreadable file,
+/// a zero or overflowing dimension pair, or any size mismatch
+/// (truncated, stale, or generated at other dimensions) yields `None`.
+pub fn load_thumbnail_rgba(sidecar_path: &Path, width: u32, height: u32) -> Option<Vec<u8>> {
+    let expected = width.checked_mul(height)?.checked_mul(4)?;
+    if expected == 0 {
+        return None;
+    }
+    let bytes = std::fs::read(sidecar_path).ok()?;
+    (bytes.len() == expected).then_some(bytes)
+}
+
+/// Grab one frame of `media_path` at `at_sec` and write it as a raw
+/// RGBA thumbnail sidecar (see the format warning on
+/// [`thumbnail_cache_path_for_media`]: headerless RGBA8 despite the
+/// `.png` suffix, because this crate has no direct PNG-encoder
+/// dependency). Returns the sidecar path written.
+///
+/// Frame size: `max_w` wide and [`thumbnail_height_for_width`]`(max_w)`
+/// tall (16:9, matching the welcome screen's recommended 320x180), so
+/// sources of another aspect ratio are distorted to 16:9 by the
+/// grab's exact scale. Blocking (one ffmpeg spawn via
+/// `crate::preview::grab_frame_rgba_with` at
+/// `crate::preview::ffmpeg_path()`, with that grab's own timeout):
+/// call from a worker thread, never the UI thread. Does not touch any
+/// [`MediaItem`]: filling `MediaItem::thumb` needs an
+/// `egui::Context` texture upload, which the app shell owns (it can
+/// gate on [`has_thumbnail_sidecar`] and read via
+/// [`load_thumbnail_rgba`]).
+///
+/// Errors (all before any spawn, except where noted): empty media
+/// path; URL-like media path (see [`is_url_like_path`], T850/F1 --
+/// defense in depth alongside the grab's protocol whitelist);
+/// `max_w == 0`; `at_sec` negative or non-finite; dimensions whose
+/// RGBA size overflows. Failures from ffmpeg itself (missing binary,
+/// missing/undecodable media, a media file with no video stream)
+/// propagate as `Err`, as do sidecar write failures. An existing
+/// sidecar is overwritten in place (not atomically): failures before
+/// the write leave it untouched, but a write that itself fails may
+/// leave it truncated -- [`load_thumbnail_rgba`]'s exact-size check
+/// is what keeps a truncated sidecar from being used.
+pub fn generate_thumbnail_sidecar(
+    media_path: &Path,
+    at_sec: f64,
+    max_w: u32,
+) -> Result<PathBuf, String> {
+    if media_path.as_os_str().is_empty() {
+        return Err("thumbnail media path must not be empty".to_string());
+    }
+    if is_url_like_path(&media_path.to_string_lossy()) {
+        return Err(format!(
+            "refusing to grab a thumbnail from URL-like media path {}",
+            media_path.display()
+        ));
+    }
+    if max_w == 0 {
+        return Err("thumbnail width must be > 0".to_string());
+    }
+    if !at_sec.is_finite() || at_sec < 0.0 {
+        return Err(format!(
+            "thumbnail time must be finite and >= 0, got {at_sec}"
+        ));
+    }
+    let max_h = thumbnail_height_for_width(max_w);
+    let expected = max_w
+        .checked_mul(max_h)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| {
+            format!("thumbnail dimensions {max_w}x{max_h} overflow the RGBA size")
+        })?;
+    let ffmpeg = crate::preview::ffmpeg_path();
+    let rgba =
+        crate::preview::grab_frame_rgba_with(&ffmpeg, media_path, at_sec, max_w, max_h)?;
+    // The grab already guarantees exactly `expected` bytes or an
+    // `Err`; re-check so a future grab change cannot silently write a
+    // sidecar [`load_thumbnail_rgba`] would reject as truncated.
+    if rgba.len() != expected {
+        return Err(format!(
+            "ffmpeg produced {} bytes for a {max_w}x{max_h} RGBA thumbnail, \
+             expected {expected}",
+            rgba.len()
+        ));
+    }
+    let out_path = thumbnail_cache_path_for_media(media_path);
+    std::fs::write(&out_path, &rgba).map_err(|error| {
+        format!(
+            "writing thumbnail sidecar {} failed: {error}",
+            out_path.display()
+        )
+    })?;
+    Ok(out_path)
+}
+
+// ---------------------------------------------------------------------------
 // Duration probing (pure parser + background-thread spawn)
 // ---------------------------------------------------------------------------
 
@@ -440,36 +744,70 @@ pub fn parse_duration_secs(stderr: &str) -> Option<f64> {
 
 /// Map an `editor-core` [`MediaProbe`] onto the duration a pooled item
 /// carries: its `duration` when finite and non-negative, else `None`.
-/// Pure: the only [`MediaItem`] field a probe result feeds today is
-/// `duration_sec` (see [`apply_media_probe`]); the probe's width /
-/// codec / stream fields have no pooled field yet.
+/// Pure. (The rest of the probe-to-item mapping -- dimensions and
+/// stream flags -- lives in [`apply_media_probe`].)
 pub fn duration_from_probe(probe: &MediaProbe) -> Option<f64> {
     probe
         .duration
         .filter(|duration| duration.is_finite() && *duration >= 0.0)
 }
 
-/// Apply an `editor-core` [`MediaProbe`] to `item`: a usable probed
-/// duration (see [`duration_from_probe`]) replaces
-/// `item.duration_sec`; an absent/unusable one leaves the item
-/// untouched (the previous stub behavior: `duration_sec` stays `None`,
-/// or keeps its earlier value). Pure and never panics.
+/// Sanitize one probed dimension (`editor-core` reports `u64`) for
+/// [`MediaItem`]'s `u32` fields: missing, zero, or too-large-for-`u32`
+/// values become `None`. Pure.
+fn sanitized_dimension(dimension: Option<u64>) -> Option<u32> {
+    dimension
+        .filter(|dimension| *dimension > 0)
+        .and_then(|dimension| u32::try_from(dimension).ok())
+}
+
+/// Apply an `editor-core` [`MediaProbe`] to `item`. Duration keeps its
+/// earlier behavior: a usable probed duration (see
+/// [`duration_from_probe`]) replaces `item.duration_sec`; an
+/// absent/unusable one leaves it untouched (keeps its earlier value).
+/// The dimension/stream fields are set from the probe on every apply:
+/// `width`/`height` take the sanitized probe dimension (missing, zero,
+/// or overflowing `u32` becomes `None`), and
+/// `has_video`/`has_audio` become
+/// `Some(probe.has_video)` / `Some(probe.has_audio)`. Pure and never
+/// panics.
 pub fn apply_media_probe(item: &mut MediaItem, probe: &MediaProbe) {
     if let Some(duration_sec) = duration_from_probe(probe) {
         item.duration_sec = Some(duration_sec);
     }
+    item.width = sanitized_dimension(probe.width);
+    item.height = sanitized_dimension(probe.height);
+    item.has_video = Some(probe.has_video);
+    item.has_audio = Some(probe.has_audio);
+}
+
+/// Parse the whole probe out of `ffprobe`/`ffmpeg -i` stderr via
+/// `editor-core` (`editor_core::probe::parse_ffmpeg_probe`, pure text
+/// in/out -- editor-core has no process-spawn or path-based entry
+/// point, so running the program stays in [`probe_with_program`]).
+/// Falls back to the pre-wiring local [`parse_duration_secs`] for the
+/// duration only when editor-core yields no usable duration (the
+/// fallback value is written into the returned probe), so duration
+/// behavior on unparseable stderr is unchanged. Unparseable stderr
+/// yields the default probe (no duration/dimensions/streams).
+pub fn probe_from_stderr(stderr: &str) -> MediaProbe {
+    let mut probe = editor_core::probe::parse_ffmpeg_probe(stderr);
+    if duration_from_probe(&probe).is_none() {
+        if let Some(duration) = parse_duration_secs(stderr) {
+            probe.duration = Some(duration);
+        }
+    }
+    probe
 }
 
 /// Parse a probe duration out of `ffprobe`/`ffmpeg -i` stderr via
-/// `editor-core` (`editor_core::probe::parse_ffmpeg_probe`, pure text
-/// in/out -- editor-core has no process-spawn or path-based entry
-/// point, so running the program stays in
-/// [`probe_duration_with_program`]). Falls back to the pre-wiring
-/// local [`parse_duration_secs`] when editor-core yields no usable
-/// duration, so behavior on unparseable stderr is unchanged (`None`).
+/// `editor-core` (see [`probe_from_stderr`], which retains the whole
+/// probe; this keeps the duration-only view). Falls back to the
+/// pre-wiring local [`parse_duration_secs`] when editor-core yields
+/// no usable duration, so behavior on unparseable stderr is unchanged
+/// (`None`).
 pub fn probe_duration_from_stderr(stderr: &str) -> Option<f64> {
-    let probe = editor_core::probe::parse_ffmpeg_probe(stderr);
-    duration_from_probe(&probe).or_else(|| parse_duration_secs(stderr))
+    duration_from_probe(&probe_from_stderr(stderr))
 }
 
 /// Probe program candidates, in order: `OPENREEL_FFPROBE`,
@@ -500,24 +838,64 @@ pub fn duration_probe_programs() -> Vec<String> {
     programs
 }
 
-/// Run one probe program against `path` (when `path` is a local file)
-/// and parse its stderr via `editor-core` (see
-/// [`probe_duration_from_stderr`]; spawning stays here because
-/// editor-core is pure-text only). Blocking; call only from a worker
+/// argv for one probe of `path`: `-hide_banner` plus
+/// `-protocol_whitelist file,pipe` before `-i <path>` (T850/F1), so
+/// ffprobe/ffmpeg can only open local-file/pipe inputs, never a
+/// network URL from a crafted project path. Shared by
+/// [`probe_with_program`] (and therefore [`probe_duration_with_program`]
+/// and the [`spawn_probe_thread`] background probes, which both go
+/// through it).
+fn build_probe_args(path: &Path) -> Vec<OsString> {
+    vec![
+        OsString::from("-hide_banner"),
+        OsString::from("-protocol_whitelist"),
+        OsString::from("file,pipe"),
+        OsString::from("-i"),
+        path.as_os_str().to_os_string(),
+    ]
+}
+
+/// Run one probe program against `path` (when `path` is a local file),
+/// parse its stderr via `editor-core` (see [`probe_from_stderr`];
+/// spawning stays here because editor-core is pure-text only), and
+/// retain the whole [`MediaProbe`]. Blocking; call only from a worker
 /// thread. The exit status is ignored (`ffmpeg -i` with no output
-/// means an error exit by design); a missing program or an
-/// unparseable/absent Duration line yields `None`.
-pub fn probe_duration_with_program(program: &str, path: &Path) -> Option<f64> {
+/// means an error exit by design). Returns `None` for a missing
+/// program or when the output carries no usable signal at all (no
+/// usable duration, no sanitized dimension, and no video/audio
+/// stream), so callers trying several programs in order move on to
+/// the next candidate instead of settling for a garbage parse -- the
+/// same fallback role the duration-only probe's `None` played.
+pub fn probe_with_program(program: &str, path: &Path) -> Option<MediaProbe> {
     let output = Command::new(program)
-        .arg("-hide_banner")
-        .arg("-i")
-        .arg(path)
+        .args(build_probe_args(path))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .output()
         .ok()?;
-    probe_duration_from_stderr(&String::from_utf8_lossy(&output.stderr))
+    let probe = probe_from_stderr(&String::from_utf8_lossy(&output.stderr));
+    let usable = duration_from_probe(&probe).is_some()
+        || sanitized_dimension(probe.width).is_some()
+        || sanitized_dimension(probe.height).is_some()
+        || probe.has_video
+        || probe.has_audio;
+    usable.then_some(probe)
+}
+
+/// Run one probe program against `path` and keep only its duration
+/// (see [`probe_with_program`]; behavior unchanged: a missing program
+/// or an unparseable/absent Duration line yields `None`).
+pub fn probe_duration_with_program(program: &str, path: &Path) -> Option<f64> {
+    probe_with_program(program, path).and_then(|probe| duration_from_probe(&probe))
+}
+
+/// Blocking whole-probe probe trying [`duration_probe_programs`] in
+/// order (see [`probe_with_program`]).
+pub fn probe_blocking(path: &Path) -> Option<MediaProbe> {
+    duration_probe_programs()
+        .iter()
+        .find_map(|program| probe_with_program(program, path))
 }
 
 /// Blocking duration probe trying [`duration_probe_programs`] in order.
@@ -527,17 +905,21 @@ pub fn probe_duration_blocking(path: &Path) -> Option<f64> {
         .find_map(|program| probe_duration_with_program(program, path))
 }
 
-/// Result of one background duration probe (`None` = probe failed).
-#[derive(Debug, Clone, PartialEq)]
+/// Result of one background probe (`probe: None` = probe failed).
+/// Carries the whole editor-core [`MediaProbe`] (duration,
+/// dimensions, and stream flags) instead of a pre-extracted duration,
+/// so [`MediaPool::poll_probe_results`] can map it onto the item via
+/// [`apply_media_probe`]. No `PartialEq`: `MediaProbe` has none.
+#[derive(Debug, Clone)]
 pub struct ProbeResult {
     pub id: MediaId,
     pub path: PathBuf,
-    pub duration_sec: Option<f64>,
+    pub probe: Option<MediaProbe>,
 }
 
 /// Spawn a named background thread that probes `programs` in order for
 /// `id`/`path` and reports exactly one [`ProbeResult`] on `tx` (a
-/// thread-spawn failure reports `duration_sec: None` instead).
+/// thread-spawn failure reports `probe: None` instead).
 fn spawn_probe_thread(
     tx: Sender<ProbeResult>,
     id: MediaId,
@@ -549,20 +931,20 @@ fn spawn_probe_thread(
     let spawned = std::thread::Builder::new()
         .name("media-pool-probe".to_string())
         .spawn(move || {
-            let duration_sec = programs
+            let probe = programs
                 .iter()
-                .find_map(|program| probe_duration_with_program(program, &thread_path));
+                .find_map(|program| probe_with_program(program, &thread_path));
             let _ = thread_tx.send(ProbeResult {
                 id,
                 path: thread_path,
-                duration_sec,
+                probe,
             });
         });
     if spawned.is_err() {
         let _ = tx.send(ProbeResult {
             id,
             path,
-            duration_sec: None,
+            probe: None,
         });
     }
 }
@@ -710,11 +1092,19 @@ impl MediaPool {
 
     /// Add paths (e.g. from a file dialog), returning the ids of the
     /// *newly added* items in input order. Duplicates of pooled paths
-    /// are skipped. Does not start probes — [`Self::show_panel`] and
-    /// [`Self::import_via_dialog`] request them.
+    /// are skipped, as are URL-like paths (T850/F1; see
+    /// [`is_url_like_path`] -- an OS picker cannot produce one, but an
+    /// injected/project-supplied list could). Does not start probes —
+    /// [`Self::show_panel`] and [`Self::import_via_dialog`] request them.
+    /// ([`Self::add_path`] keeps its id-returning shape for project
+    /// seeding: a URL-like path there classifies
+    /// [`MediaKind::Unknown`], so it is never probed or decoded.)
     pub fn add_paths<I: IntoIterator<Item = PathBuf>>(&mut self, paths: I) -> Vec<MediaId> {
         let mut added = Vec::new();
         for path in paths {
+            if is_url_like_path(&path.to_string_lossy()) {
+                continue;
+            }
             let id = media_id_for_path(&path);
             if self.items.iter().any(|item| item.id == id) {
                 continue;
@@ -901,9 +1291,9 @@ impl MediaPool {
         for result in results {
             self.probe_pending.remove(&result.id);
             self.probe_done.insert(result.id);
-            if let Some(duration_sec) = result.duration_sec {
+            if let Some(probe) = result.probe.as_ref() {
                 if let Some(item) = self.items.iter_mut().find(|item| item.id == result.id) {
-                    item.duration_sec = Some(duration_sec);
+                    apply_media_probe(item, probe);
                 }
             }
         }
@@ -1109,6 +1499,109 @@ mod tests {
     }
 
     #[test]
+    fn classify_rejects_url_like_paths_regardless_of_extension() {
+        // T850/F1: a crafted project path must never classify as
+        // importable media just because it ends in a media extension.
+        for url in [
+            "https://attacker.example/clip.mp4",
+            "http://attacker.example/clip.mp4",
+            "HTTP://attacker.example/clip.MP4",
+            "HtTpS://attacker.example/song.mp3",
+            "ftp://attacker.example/clip.mov",
+            "ftps://attacker.example/clip.mov",
+            "file:///tmp/clip.mp4",
+            "FILE://host/clip.mp4",
+            "rtmp://attacker.example/live.mp4",
+            "rtmps://attacker.example/live.mp4",
+            "data:video/mp4;base64,AAAA",
+            "DATA:text/plain,hi",
+            "//evil.example/clip.mp4",
+            "  https://attacker.example/clip.mp4",
+        ] {
+            assert!(is_url_like_path(url), "{url}");
+            assert_eq!(classify_path(Path::new(url)), MediaKind::Unknown, "{url}");
+            assert!(!is_supported_media_path(Path::new(url)), "{url}");
+        }
+    }
+
+    #[test]
+    fn classify_keeps_normal_local_paths_unchanged() {
+        // T850/F1 regression table: local paths (Windows drive,
+        // relative, spaces, UNC) are not URL-like and classify as before.
+        for (path, kind) in [
+            (r"C:\media\clip.mp4", MediaKind::Video),
+            ("C:/media/clip.mp4", MediaKind::Video),
+            (r"media\my clip.mp4", MediaKind::Video),
+            ("my clips/song one.mp3", MediaKind::Audio),
+            ("./clip.mov", MediaKind::Video),
+            ("/media/clip.mp4", MediaKind::Video),
+            // UNC kept deliberately: OS-resolved local file (see
+            // `is_url_like_path` docs), classifies by extension.
+            (r"\\server\share\clip.mp4", MediaKind::Video),
+            (r"\\server\share\song.mp3", MediaKind::Audio),
+        ] {
+            assert!(!is_url_like_path(path), "{path}");
+            assert_eq!(classify_path(Path::new(path)), kind, "{path}");
+            assert!(is_supported_media_path(Path::new(path)), "{path}");
+        }
+        // Non-URL lookalikes that stay local.
+        assert!(!is_url_like_path("http-clip.mp4"));
+        assert!(!is_url_like_path("data/clip.mp4"));
+        assert!(!is_url_like_path(""));
+    }
+
+    #[test]
+    fn probe_args_put_protocol_whitelist_before_input() {
+        // T850/F1: exact probe argv; the whitelist pair precedes `-i`.
+        // This builder backs probe_with_program /
+        // probe_duration_with_program / spawn_probe_thread.
+        let args = build_probe_args(Path::new("clip.mp4"));
+        let expected: Vec<OsString> = [
+            "-hide_banner",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-i",
+            "clip.mp4",
+        ]
+        .iter()
+        .map(|s| OsString::from(*s))
+        .collect();
+        assert_eq!(args, expected);
+        let wl = args
+            .iter()
+            .position(|a| a == "-protocol_whitelist")
+            .expect("protocol whitelist present");
+        let i = args.iter().position(|a| a == "-i").expect("-i present");
+        assert!(wl < i);
+    }
+
+    #[test]
+    fn pool_add_paths_rejects_url_like_but_keeps_local() {
+        let mut pool = MediaPool::new();
+        let added = pool.add_paths([
+            PathBuf::from("https://attacker.example/clip.mp4"),
+            PathBuf::from("//evil.example/clip.mp4"),
+            PathBuf::from("/media/clip.mp4"),
+            PathBuf::from(r"C:\media\song.mp3"),
+        ]);
+        assert_eq!(added.len(), 2);
+        assert_eq!(pool.len(), 2);
+        assert_eq!(pool.items()[0].kind, MediaKind::Video);
+        // A URL added via the id-returning add_path (project seeding)
+        // classifies Unknown, so request_probes never probes it.
+        for item in pool.items.iter_mut() {
+            item.duration_sec = Some(1.0); // locals already probed
+        }
+        let id = pool.add_path("https://attacker.example/clip.mp4");
+        assert_eq!(pool.get(id).map(|item| item.kind), Some(MediaKind::Unknown));
+        assert_eq!(
+            pool.request_probes_with(&["definitely-missing-probe-xyz".to_string()]),
+            0
+        );
+        assert!(!pool.probe_pending.contains(&id));
+    }
+
+    #[test]
     fn parse_duration_from_synthetic_ffmpeg_stderr() {
         let stderr = "ffmpeg version 6.1 Copyright (c) 2000-2023 the FFmpeg developers\n\
             built with gcc 13 (Debian 13.2.0-7)\n\
@@ -1149,21 +1642,127 @@ mod tests {
         // pub fields, so no filesystem/probe thread is involved.
         let mut probe = MediaProbe::default();
         probe.duration = Some(12.5);
-        // Width has no pooled field today: mapping ignores it.
         probe.width = Some(1920);
+        probe.height = Some(1080);
+        probe.has_video = true;
+        probe.has_audio = true;
         assert_eq!(duration_from_probe(&probe), Some(12.5));
 
         let mut item = MediaItem::new("/media/clip.mp4");
         apply_media_probe(&mut item, &probe);
         assert_eq!(item.duration_sec, Some(12.5));
-        // Every other pooled field is untouched by probe mapping.
+        assert_eq!(item.width, Some(1920));
+        assert_eq!(item.height, Some(1080));
+        assert_eq!(item.has_video, Some(true));
+        assert_eq!(item.has_audio, Some(true));
+        let ratio = item.aspect_ratio().expect("1920x1080 has an aspect ratio");
+        assert!((ratio - 1920.0 / 1080.0).abs() < 1e-6, "got {ratio}");
+        assert!(!item.is_audio_only());
+        // Every non-probe pooled field is untouched by probe mapping.
         assert_eq!(item.kind, MediaKind::Video);
         assert_eq!(item.name, "clip.mp4");
         assert_eq!(item.path, PathBuf::from("/media/clip.mp4"));
     }
 
     #[test]
-    fn editor_core_probe_without_usable_duration_leaves_item_unchanged() {
+    fn apply_media_probe_sanitizes_zero_and_overflow_dimensions() {
+        // Zero dimensions sanitize to None, clearing any earlier value;
+        // stream flags are set from the probe (audio-only here).
+        let mut probe = MediaProbe::default();
+        probe.duration = Some(7.25);
+        probe.width = Some(0);
+        probe.height = Some(0);
+        probe.has_video = false;
+        probe.has_audio = true;
+
+        let mut item = MediaItem::new("/media/song.mp3");
+        item.width = Some(1920);
+        item.height = Some(1080);
+        item.has_video = Some(true);
+        item.has_audio = Some(false);
+        apply_media_probe(&mut item, &probe);
+        assert_eq!(item.duration_sec, Some(7.25));
+        assert_eq!(item.width, None);
+        assert_eq!(item.height, None);
+        assert_eq!(item.has_video, Some(false));
+        assert_eq!(item.has_audio, Some(true));
+        assert_eq!(item.aspect_ratio(), None);
+        assert!(item.is_audio_only());
+        // Clone carries the probed fields and stays equal.
+        assert_eq!(item.clone(), item);
+
+        // Dimensions too large for u32 also sanitize to None.
+        let mut probe = MediaProbe::default();
+        probe.width = Some(u64::from(u32::MAX) + 1);
+        probe.height = Some(1080);
+        probe.has_video = true;
+        probe.has_audio = false;
+        let mut item = MediaItem::new("/media/clip.mp4");
+        apply_media_probe(&mut item, &probe);
+        assert_eq!(item.width, None);
+        assert_eq!(item.height, Some(1080));
+        assert_eq!(item.has_video, Some(true));
+        assert_eq!(item.has_audio, Some(false));
+        assert!(!item.is_audio_only());
+
+        // The new fields participate in equality.
+        let mut other = MediaItem::new("/media/clip.mp4");
+        other.height = Some(1080);
+        assert_ne!(other, item);
+    }
+
+    #[test]
+    fn aspect_ratio_and_is_audio_only_cases() {
+        let item = MediaItem::new("/media/clip.mp4");
+        // Unprobed: no ratio, never audio-only.
+        assert_eq!(item.aspect_ratio(), None);
+        assert!(!item.is_audio_only());
+
+        // One dimension alone (or a directly-set zero) yields no ratio.
+        let mut item = MediaItem::new("/media/clip.mp4");
+        item.width = Some(1920);
+        assert_eq!(item.aspect_ratio(), None);
+        item.width = Some(0);
+        item.height = Some(1080);
+        assert_eq!(item.aspect_ratio(), None);
+        item.width = Some(1920);
+        item.height = Some(0);
+        assert_eq!(item.aspect_ratio(), None);
+
+        item.height = Some(1080);
+        let ratio = item.aspect_ratio().expect("1920x1080 ratio");
+        assert!((ratio - 1920.0 / 1080.0).abs() < 1e-6, "got {ratio}");
+        item.width = Some(1000);
+        item.height = Some(1000);
+        assert_eq!(item.aspect_ratio(), Some(1.0));
+        item.width = Some(720);
+        item.height = Some(480);
+        assert_eq!(item.aspect_ratio(), Some(1.5));
+
+        // is_audio_only: exactly has_video==Some(false) &&
+        // has_audio==Some(true); unknown flags never count.
+        for (has_video, has_audio, expected) in [
+            (Some(false), Some(true), true),
+            (Some(true), Some(true), false),
+            (Some(false), Some(false), false),
+            (Some(true), Some(false), false),
+            (None, Some(true), false),
+            (Some(false), None, false),
+            (None, None, false),
+        ] {
+            let mut item = MediaItem::new("/media/clip.mp4");
+            item.has_video = has_video;
+            item.has_audio = has_audio;
+            assert_eq!(
+                item.is_audio_only(),
+                expected,
+                "has_video={has_video:?} has_audio={has_audio:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn editor_core_probe_without_usable_duration_leaves_duration_unchanged() {
         for duration in [None, Some(-1.0), Some(f64::NAN), Some(f64::INFINITY)] {
             let mut probe = MediaProbe::default();
             probe.duration = duration;
@@ -1175,8 +1774,10 @@ mod tests {
                 "duration {duration:?} must not map onto the item"
             );
         }
-        // An existing duration is likewise preserved on a failed probe
-        // (fallback stub behavior: probe failure never clears it).
+        // An existing duration is likewise preserved when the probe has
+        // no usable duration (duration mapping never clears it; the
+        // dimension/stream fields are set from the probe regardless --
+        // see `apply_media_probe`).
         let mut item = MediaItem::new("/media/clip.mp4");
         item.duration_sec = Some(3.0);
         apply_media_probe(&mut item, &MediaProbe::default());
@@ -1206,6 +1807,64 @@ mod tests {
             ),
             None
         );
+        // The whole-probe program path likewise yields None there
+        // (`MediaProbe` has no `PartialEq`, so no `assert_eq!` on it).
+        assert!(
+            probe_with_program(
+                "definitely-missing-probe-xyz",
+                Path::new("/nonexistent/clip.mp4"),
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn probe_from_stderr_retains_whole_probe() {
+        // Same 83.45s video sample as the duration test, plus an audio
+        // stream: the whole probe (not just duration) is retained.
+        let stderr = "Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'clip.mp4':\n\
+              Duration: 00:01:23.45, start: 0.000000, bitrate: 1234 kb/s\n\
+              Stream #0:0(und): Video: h264 (High), yuv420p(progressive), \
+            1920x1080 [SAR 1:1 DAR 16:9], 25 fps\n\
+              Stream #0:1(und): Audio: aac (LC), 48000 Hz, stereo, fltp, 128 kb/s\n";
+        let probe = probe_from_stderr(stderr);
+        let duration = probe.duration.expect("duration retained");
+        assert!((duration - 83.45).abs() < 1e-9, "got {duration}");
+        assert_eq!(probe.width, Some(1920));
+        assert_eq!(probe.height, Some(1080));
+        assert!(probe.has_video);
+        assert!(probe.has_audio);
+        // And it maps onto an item in one apply.
+        let mut item = MediaItem::new("/media/clip.mp4");
+        apply_media_probe(&mut item, &probe);
+        assert_eq!(item.duration_sec, Some(duration));
+        assert_eq!(item.width, Some(1920));
+        assert_eq!(item.height, Some(1080));
+        assert_eq!(item.has_video, Some(true));
+        assert_eq!(item.has_audio, Some(true));
+
+        // Audio-only stderr: no dimensions, audio flag only.
+        let stderr = "Input #0, mp3, from 'song.mp3':\n\
+              Duration: 00:03:00.00, start: 0.025056, bitrate: 128 kb/s\n\
+              Stream #0:0: Audio: mp3, 44100 Hz, stereo, fltp, 128 kb/s\n";
+        let probe = probe_from_stderr(stderr);
+        assert_eq!(probe.duration, Some(180.0));
+        assert_eq!(probe.width, None);
+        assert_eq!(probe.height, None);
+        assert!(!probe.has_video);
+        assert!(probe.has_audio);
+        let mut item = MediaItem::new("/media/song.mp3");
+        apply_media_probe(&mut item, &probe);
+        assert!(item.is_audio_only());
+        assert_eq!(item.aspect_ratio(), None);
+
+        // Garbage stderr yields the default probe (duration view: None).
+        let probe = probe_from_stderr("");
+        assert_eq!(probe.duration, None);
+        assert_eq!(probe.width, None);
+        assert_eq!(probe.height, None);
+        assert!(!probe.has_video);
+        assert!(!probe.has_audio);
     }
 
     #[test]
@@ -1236,6 +1895,10 @@ mod tests {
         assert_eq!(item.name, "My Clip.MP4");
         assert_eq!(item.kind, MediaKind::Video);
         assert_eq!(item.duration_sec, None);
+        assert_eq!(item.width, None);
+        assert_eq!(item.height, None);
+        assert_eq!(item.has_video, None);
+        assert_eq!(item.has_audio, None);
         assert!(item.thumb.is_none());
     }
 
@@ -1327,28 +1990,55 @@ mod tests {
         let (tx, rx) = channel::<ProbeResult>();
         pool.probe_rx = Some(rx);
         pool.probe_pending.insert(id);
+        // The channel now carries the whole probe, not just a duration.
+        let mut probe = MediaProbe::default();
+        probe.duration = Some(12.5);
+        probe.width = Some(1920);
+        probe.height = Some(1080);
+        probe.has_video = true;
+        probe.has_audio = true;
         tx.send(ProbeResult {
             id,
             path: PathBuf::from("/media/clip.mp4"),
-            duration_sec: Some(12.5),
+            probe: Some(probe),
         })
         .expect("send probe result");
         assert_eq!(pool.poll_probe_results(), 1);
-        assert_eq!(pool.get(id).and_then(|item| item.duration_sec), Some(12.5));
+        let item = pool.get(id).expect("probed item still pooled");
+        assert_eq!(item.duration_sec, Some(12.5));
+        assert_eq!(item.width, Some(1920));
+        assert_eq!(item.height, Some(1080));
+        assert_eq!(item.has_video, Some(true));
+        assert_eq!(item.has_audio, Some(true));
         assert_eq!(pool.probe_pending_count(), 0);
         assert!(pool.probe_done.contains(&id));
         // A second poll is a no-op.
         assert_eq!(pool.poll_probe_results(), 0);
         // A result for an unknown id (e.g. a removed item) is consumed
         // but changes nothing.
+        let mut probe = MediaProbe::default();
+        probe.duration = Some(1.0);
         tx.send(ProbeResult {
             id: MediaId(999),
             path: PathBuf::from("/media/gone.mp4"),
-            duration_sec: Some(1.0),
+            probe: Some(probe),
         })
         .expect("send unknown-id result");
         assert_eq!(pool.poll_probe_results(), 1);
         assert_eq!(pool.get(id).and_then(|item| item.duration_sec), Some(12.5));
+        assert_eq!(pool.get(id).and_then(|item| item.width), Some(1920));
+        // A failed probe (probe: None) is consumed and changes nothing.
+        tx.send(ProbeResult {
+            id,
+            path: PathBuf::from("/media/clip.mp4"),
+            probe: None,
+        })
+        .expect("send failed-probe result");
+        assert_eq!(pool.poll_probe_results(), 1);
+        let item = pool.get(id).expect("item still pooled");
+        assert_eq!(item.duration_sec, Some(12.5));
+        assert_eq!(item.width, Some(1920));
+        assert_eq!(item.has_audio, Some(true));
     }
 
     #[test]
@@ -1370,7 +2060,12 @@ mod tests {
         }
         assert_eq!(pool.probe_pending_count(), 0, "probe thread never reported");
         assert!(pool.probe_done.contains(&id));
-        assert_eq!(pool.get(id).and_then(|item| item.duration_sec), None);
+        let item = pool.get(id).expect("failed-probe item still pooled");
+        assert_eq!(item.duration_sec, None);
+        assert_eq!(item.width, None);
+        assert_eq!(item.height, None);
+        assert_eq!(item.has_video, None);
+        assert_eq!(item.has_audio, None);
         // Images are never probed.
         pool.add_path("/media/photo.png");
         assert_eq!(
@@ -1499,6 +2194,11 @@ mod tests {
         assert!(!is_supported_media_path(Path::new("/media/noext")));
         assert!(!is_supported_media_path(Path::new("")));
         assert!(!is_supported_media_path(Path::new("/media/folder")));
+        // T850/F1: URL-like paths inherit rejection through classify_path.
+        assert!(!is_supported_media_path(Path::new(
+            "https://attacker.example/clip.mp4"
+        )));
+        assert!(!is_supported_media_path(Path::new("//evil.example/clip.mp4")));
     }
 
     #[test]
@@ -1540,6 +2240,9 @@ mod tests {
             dropped_file(None),
             dropped_file(Some("/media/clip.mp4")),
             dropped_file(Some("/media/photo.png")),
+            // T850/F1: URL-like drops inherit rejection via classify_path.
+            dropped_file(Some("https://attacker.example/clip.mp4")),
+            dropped_file(Some("//evil.example/song.mp3")),
         ];
         assert_eq!(
             dropped_paths(&dropped),
@@ -1774,5 +2477,161 @@ mod tests {
         assert!(!pool.retag_item(MediaId(999), &["x".to_string()]));
         assert!(!pool.add_tag(MediaId(999), "x"));
         assert!(!pool.remove_tag(MediaId(999), "x"));
+    }
+
+    // -- media thumbnail sidecar (T903) ------------------------------
+
+    /// Unique empty directory under the OS temp dir for one test
+    /// (same pattern as `welcome.rs::temp_fixture_dir`).
+    fn thumb_temp_dir(tag: &str) -> PathBuf {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "openeditor-media-pool-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create thumb temp fixture dir");
+        dir
+    }
+
+    #[test]
+    fn thumbnail_cache_path_for_media_follows_welcome_convention() {
+        // T903: sibling sidecar, suffix appended to the *whole* file
+        // name (never replacing the extension), exactly like
+        // `welcome::thumb_cache_path` for projects.
+        let dir = PathBuf::from("media");
+        for (media, expected) in [
+            (
+                dir.join("my-clip.mp4"),
+                dir.join("my-clip.mp4.thumb.png"),
+            ),
+            (
+                dir.join("a.b.C.MP4"),
+                dir.join("a.b.C.MP4.thumb.png"),
+            ),
+            (
+                dir.join("song one.mp3"),
+                dir.join("song one.mp3.thumb.png"),
+            ),
+            (dir.join("noext"), dir.join("noext.thumb.png")),
+        ] {
+            assert_eq!(
+                thumbnail_cache_path_for_media(&media),
+                expected,
+                "{media:?}"
+            );
+            // The pool convention and the welcome convention must
+            // never drift apart.
+            assert_eq!(
+                thumbnail_cache_path_for_media(&media),
+                crate::welcome::thumb_cache_path(&media),
+                "{media:?}"
+            );
+        }
+        assert_eq!(
+            thumbnail_cache_path_for_media(Path::new("clip")),
+            PathBuf::from("clip.thumb.png")
+        );
+        assert_eq!(MEDIA_THUMB_SUFFIX, ".thumb.png");
+        assert_eq!(MEDIA_THUMB_SUFFIX, crate::welcome::THUMB_SUFFIX);
+    }
+
+    #[test]
+    fn thumbnail_height_for_width_cases() {
+        // 16:9, floor, minimum 1; 320x180 matches the welcome
+        // screen's recommended thumbnail size.
+        for (width, expected) in [
+            (320, 180),
+            (1920, 1080),
+            (800, 450),
+            (16, 9),
+            (100, 56),
+            (1, 1),
+            (0, 1),
+        ] {
+            assert_eq!(thumbnail_height_for_width(width), expected, "{width}");
+        }
+        assert_eq!(crate::welcome::THUMB_WIDTH, 320);
+        assert_eq!(
+            thumbnail_height_for_width(crate::welcome::THUMB_WIDTH),
+            crate::welcome::THUMB_HEIGHT
+        );
+    }
+
+    #[test]
+    fn has_thumbnail_sidecar_and_load_thumbnail_rgba_with_synthetic_files() {
+        // Synthetic raw-RGBA sidecar bytes only: no ffmpeg is spawned
+        // and no real media is decoded in this test.
+        let dir = thumb_temp_dir("sidecar");
+        let media = dir.join("clip.mp4");
+        std::fs::write(&media, b"not a real video").expect("write media fixture");
+        let sidecar = thumbnail_cache_path_for_media(&media);
+        assert_eq!(sidecar, dir.join("clip.mp4.thumb.png"));
+
+        // Missing sidecar: has_ is false and loading is None, for
+        // either a plausible or an unknown media path.
+        assert!(!has_thumbnail_sidecar(&media));
+        assert_eq!(load_thumbnail_rgba(&sidecar, 2, 1), None);
+        assert!(!has_thumbnail_sidecar(&dir.join("gone.mp4")));
+
+        // A 2x1 raw RGBA sidecar (8 bytes) round-trips when the
+        // caller passes the exact dimensions used at generation.
+        let pixels: Vec<u8> = vec![10, 20, 30, 40, 50, 60, 70, 80];
+        std::fs::write(&sidecar, &pixels).expect("write synthetic sidecar");
+        assert!(has_thumbnail_sidecar(&media));
+        assert_eq!(load_thumbnail_rgba(&sidecar, 2, 1), Some(pixels.clone()));
+
+        // Any other dimensions are a size mismatch: None, no panic.
+        assert_eq!(load_thumbnail_rgba(&sidecar, 1, 1), None);
+        assert_eq!(load_thumbnail_rgba(&sidecar, 2, 2), None);
+        assert_eq!(load_thumbnail_rgba(&sidecar, 0, 1), None);
+        assert_eq!(load_thumbnail_rgba(&sidecar, 2, 0), None);
+        assert_eq!(load_thumbnail_rgba(&sidecar, u32::MAX, u32::MAX), None);
+
+        // A truncated file is not a valid sidecar for those
+        // dimensions, even though has_ (existence only) stays true.
+        std::fs::write(&sidecar, &pixels[..4]).expect("truncate synthetic sidecar");
+        assert!(has_thumbnail_sidecar(&media));
+        assert_eq!(load_thumbnail_rgba(&sidecar, 2, 1), None);
+
+        // A directory at the sidecar path is not a usable sidecar.
+        std::fs::remove_file(&sidecar).expect("remove synthetic sidecar");
+        std::fs::create_dir(&sidecar).expect("create sidecar-named dir");
+        assert!(!has_thumbnail_sidecar(&media));
+        assert_eq!(load_thumbnail_rgba(&sidecar, 2, 1), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn generate_thumbnail_sidecar_rejects_invalid_args_without_spawning() {
+        // Every case below returns before the ffmpeg spawn, so this
+        // test needs no ffmpeg and no real media file. (The success
+        // path is deliberately not exercised here: it would spawn
+        // ffmpeg.)
+        let clip = Path::new("/media/clip.mp4");
+        assert!(generate_thumbnail_sidecar(Path::new(""), 0.0, 320).is_err());
+        assert!(generate_thumbnail_sidecar(
+            Path::new("https://attacker.example/clip.mp4"),
+            0.0,
+            320,
+        )
+        .is_err());
+        assert!(
+            generate_thumbnail_sidecar(Path::new("//evil.example/clip.mp4"), 0.0, 320).is_err()
+        );
+        assert!(generate_thumbnail_sidecar(clip, 0.0, 0).is_err());
+        assert!(generate_thumbnail_sidecar(clip, -1.0, 320).is_err());
+        assert!(generate_thumbnail_sidecar(clip, f64::NAN, 320).is_err());
+        assert!(generate_thumbnail_sidecar(clip, f64::INFINITY, 320).is_err());
+        // Absurd width: the RGBA size overflows before any spawn.
+        assert!(generate_thumbnail_sidecar(clip, 0.0, u32::MAX).is_err());
+
+        let err = generate_thumbnail_sidecar(clip, 0.0, 0).expect_err("zero width");
+        assert!(err.contains("> 0"), "unexpected error: {err}");
     }
 }

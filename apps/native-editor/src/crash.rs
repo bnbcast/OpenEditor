@@ -2,16 +2,43 @@
 //!
 //! [`install_crash_hook`] (called once, first thing in `main`) replaces
 //! the process panic hook with one that appends a timestamped entry —
-//! panic message, location and a captured backtrace — to
+//! panic message, panicking thread name, location and a forcibly
+//! captured backtrace — to
 //! `%APPDATA%/OpenEditorNative/crashes/crash.log`, then chains the
 //! previously installed hook so the default stderr report still happens.
 //! Logging is strictly best-effort: creating the directory or appending
-//! may fail silently (`let _ = ...`), and nothing in the hook panics, so
-//! a broken/unwritable crash dir can never mask the original panic.
+//! may fail silently (`let _ = ...`), and the whole format+append
+//! stretch runs inside `catch_unwind` (T847/H3) with the previous hook
+//! invoked unconditionally afterwards, so a broken/unwritable crash
+//! dir — or any panic inside the writer itself — can never mask the
+//! original panic or suppress the chained report.
 //!
 //! Path and entry formatting are pure functions ([`crash_log_path`],
-//! [`format_crash_entry`]) over caller-supplied values, so they are unit
-//! testable without mutating process environment or installing a hook.
+//! [`format_crash_entry`], [`format_crash_entry_with_thread`]) over
+//! caller-supplied values, so they are unit testable without mutating
+//! process environment or installing a hook.
+//!
+//! Rotation policy (T821): the log is bounded. Before each append the
+//! writer stats the file; if `size + entry_len` would exceed
+//! [`MAX_CRASH_LOG_BYTES`] (1 MiB), the log is renamed to
+//! `crash.log.1`, replacing any previous backup (the single generation
+//! counted by [`CRASH_LOG_BACKUP_COUNT`]), and the new entry starts a
+//! fresh `crash.log`. Rotation is best-effort like the append itself:
+//! stat/rename failures (missing file, permissions, a directory in the
+//! log's place) skip rotation and the append is still attempted, so a
+//! crash is never lost because rotation failed. A single entry larger
+//! than the cap is written whole to the fresh log (never truncated);
+//! the next append then rotates it away. Concurrent writers can race
+//! the stat/rename; a lost race only degrades to appending to the
+//! existing file.
+//!
+//! Support bundle (T893): [`export_crash_bundle`] assembles a single
+//! shareable text file from the current crash log plus its `.1`
+//! backup (when present), under a small header (title, generated
+//! timestamp, log path and size). A missing log still produces a
+//! bundle carrying a `no crash log recorded` placeholder; unreadable
+//! logs/backups and other IO failures are returned as `Err(String)`
+//! rather than panicking, so callers can surface them in UI.
 
 use std::backtrace::Backtrace;
 use std::io::Write;
@@ -27,6 +54,17 @@ pub const CRASH_DIR_NAME: &str = "crashes";
 /// Crash log file name inside [`CRASH_DIR_NAME`].
 pub const CRASH_LOG_FILE_NAME: &str = "crash.log";
 
+/// Maximum crash-log size in bytes (1 MiB) before rotation; see the
+/// rotation policy in the module docs.
+pub const MAX_CRASH_LOG_BYTES: u64 = 1_048_576;
+
+/// Number of rotated backup generations kept: exactly one, at
+/// `crash.log.1`. Each new rotation replaces the previous backup.
+pub const CRASH_LOG_BACKUP_COUNT: u32 = 1;
+
+/// Suffix appended to the log file name for its single rotated backup.
+const CRASH_LOG_BACKUP_SUFFIX: &str = ".1";
+
 /// Environment variable naming the roving app-data directory on Windows.
 const APPDATA_ENV: &str = "APPDATA";
 /// Environment variable naming the XDG config directory (non-Windows).
@@ -41,6 +79,8 @@ static INSTALLED: AtomicBool = AtomicBool::new(false);
 ///
 /// The previous hook (usually the std default) is chained after the log
 /// append, so panics are still reported to stderr exactly as before.
+/// The format+append stretch is `catch_unwind`-guarded and the
+/// previous hook runs unconditionally afterwards (T847/H3).
 pub fn install_crash_hook() {
     if INSTALLED.swap(true, Ordering::SeqCst) {
         return;
@@ -48,30 +88,46 @@ pub fn install_crash_hook() {
     let previous = std::panic::take_hook();
     let path = crash_log_path(|key| std::env::var(key).ok());
     std::panic::set_hook(Box::new(move |info| {
-        let message = if let Some(text) = info.payload().downcast_ref::<&str>() {
-            (*text).to_owned()
-        } else if let Some(text) = info.payload().downcast_ref::<String>() {
-            text.clone()
-        } else {
-            // Non-string payload (e.g. `panic_any`): keep the full
-            // default rendering rather than losing the message.
-            info.to_string()
-        };
-        let location = info
-            .location()
-            .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()));
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default();
-        let entry = format_crash_entry(
-            &format_unix_timestamp_utc(now.as_secs(), now.subsec_millis()),
-            &message,
-            location.as_deref(),
-            &Backtrace::capture().to_string(),
-        );
-        // Best effort only: a failed append must never panic inside the
-        // panic hook or stop the previous hook from running.
-        let _ = append_crash_entry(&path, &entry);
+        // T847/H3 self-guard: `catch_unwind` around the whole
+        // format+append stretch (legal here: the hook runs during the
+        // panicking thread's unwind, and catching inside the hook
+        // stops a writer panic from double-panicking / aborting or
+        // recursing into this hook). `previous(info)` below is
+        // outside and unconditional, so it runs even if the writer
+        // panics. Best-effort `let _ =` semantics are kept inside.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let message = if let Some(text) = info.payload().downcast_ref::<&str>() {
+                (*text).to_owned()
+            } else if let Some(text) = info.payload().downcast_ref::<String>() {
+                text.clone()
+            } else {
+                // Non-string payload (e.g. `panic_any`): keep the full
+                // default rendering rather than losing the message.
+                info.to_string()
+            };
+            let location = info
+                .location()
+                .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()));
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            let entry = format_crash_entry_with_thread(
+                &format_unix_timestamp_utc(now.as_secs(), now.subsec_millis()),
+                &current_thread_name(),
+                &message,
+                location.as_deref(),
+                // T847/H2: `force_capture()`, not `capture()` —
+                // `capture()` is a no-op when neither
+                // `RUST_BACKTRACE` nor `RUST_LIB_BACKTRACE` is set
+                // (the normal end-user launch), while
+                // `force_capture()` always captures. The cost is
+                // paid only on the panic path, in a dying thread.
+                &Backtrace::force_capture().to_string(),
+            );
+            // Best effort only: a failed append must never panic
+            // inside the panic hook (and is now also caught above).
+            let _ = append_crash_entry(&path, &entry);
+        }));
         previous(info);
     }));
 }
@@ -108,25 +164,47 @@ where
     PathBuf::from(".config").join(tail())
 }
 
-/// Format one crash-log entry. Pure: the caller supplies the timestamp
-/// string, panic message, optional `file:line:column` location and
+/// Format one crash-log entry, including the panicking thread's
+/// name. Pure: the caller supplies the timestamp string, thread
+/// name, panic message, optional `file:line:column` location and
 /// backtrace text. The result always ends with exactly one `\n`.
+///
+/// Layout (T847/H1; the first two lines are unchanged from the
+/// pre-thread format, so message-on-line-2 log readers still work):
+///
+/// ```text
+/// --- crash <timestamp> ---
+/// <message>
+/// thread: <name>
+/// location: <file:line:column>   (only when non-blank)
+/// backtrace:                      (only when non-blank)
+/// <backtrace>
+/// ```
 ///
 /// - Blank `timestamp`/`message` fall back to `unknown-time` /
 ///   `(unknown panic message)`; surrounding whitespace is trimmed.
+/// - `thread_name` is sanitized to a single line (control chars —
+///   including newlines — become spaces, whitespace runs collapse,
+///   ends are trimmed); a blank result falls back to `<unnamed>`
+///   (see `sanitize_thread_name`).
 /// - `location` is emitted only when non-blank after trimming.
-/// - `backtrace` is emitted (trimmed) only when non-blank; captures may
-///   be unavailable depending on build/`RUST_BACKTRACE`, in which case
-///   whatever `Backtrace` rendered is recorded verbatim.
-pub fn format_crash_entry(
+/// - `backtrace` is emitted (trimmed) only when non-blank. The hook
+///   now passes a `Backtrace::force_capture()` rendering, so this is
+///   no longer gated on `RUST_BACKTRACE`; whatever `Backtrace`
+///   rendered (possibly empty on unsupported platforms) is still
+///   recorded verbatim by this pure formatter.
+pub fn format_crash_entry_with_thread(
     timestamp: &str,
+    thread_name: &str,
     message: &str,
     location: Option<&str>,
     backtrace: &str,
 ) -> String {
     let timestamp = non_blank(timestamp, "unknown-time");
     let message = non_blank(message, "(unknown panic message)");
+    let thread_name = sanitize_thread_name(thread_name);
     let mut entry = format!("--- crash {timestamp} ---\n{message}\n");
+    entry.push_str(&format!("thread: {thread_name}\n"));
     if let Some(location) = location.map(str::trim).filter(|value| !value.is_empty()) {
         entry.push_str(&format!("location: {location}\n"));
     }
@@ -139,6 +217,60 @@ pub fn format_crash_entry(
     entry
 }
 
+/// Format one crash-log entry, delegating to
+/// [`format_crash_entry_with_thread`] with the current thread's
+/// name (`current_thread_name`).
+///
+/// Signature preserved verbatim (T847 additive design): grep found
+/// no external callers of this function (`crash.rs` internals/tests
+/// only; external users are `crash_log_path` in `about.rs` and
+/// `install_crash_hook` in `main.rs`), but keeping it avoids any
+/// breakage and keeps non-hook callers on the same format. Its
+/// output now carries a `thread:` line naming the calling thread
+/// (`<unnamed>` when the thread has no name).
+pub fn format_crash_entry(
+    timestamp: &str,
+    message: &str,
+    location: Option<&str>,
+    backtrace: &str,
+) -> String {
+    format_crash_entry_with_thread(
+        timestamp,
+        &current_thread_name(),
+        message,
+        location,
+        backtrace,
+    )
+}
+
+/// Current thread's name, sanitized for single-line embedding:
+/// `std::thread::current().name().unwrap_or("<unnamed>")`, then
+/// `sanitize_thread_name` (blank also becomes `<unnamed>`).
+fn current_thread_name() -> String {
+    sanitize_thread_name(std::thread::current().name().unwrap_or("<unnamed>"))
+}
+
+/// Sanitize a thread name for the `thread:` log line: control
+/// characters (including `\n`/`\r`/`\t`) become spaces, whitespace
+/// runs collapse to single spaces and ends are trimmed, so the
+/// result is always exactly one physical line with no log-line
+/// injection. Empty/blank input becomes `<unnamed>`.
+fn sanitize_thread_name(raw: &str) -> String {
+    let single_line: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let cleaned = single_line
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if cleaned.is_empty() {
+        "<unnamed>".to_owned()
+    } else {
+        cleaned
+    }
+}
+
 fn non_blank<'a>(value: &'a str, fallback: &'a str) -> &'a str {
     let trimmed = value.trim();
     if trimmed.is_empty() {
@@ -148,7 +280,46 @@ fn non_blank<'a>(value: &'a str, fallback: &'a str) -> &'a str {
     }
 }
 
-/// Append `entry` to `path`, creating parent directories first.
+/// Path of `path`'s single rotated backup (`<path>.1`).
+fn crash_log_backup_path(path: &Path) -> PathBuf {
+    let mut backup = path.as_os_str().to_owned();
+    backup.push(CRASH_LOG_BACKUP_SUFFIX);
+    PathBuf::from(backup)
+}
+
+/// Rotate the crash log at `path` to its `crash.log.1` backup when
+/// appending `incoming_len` bytes would take it past
+/// [`MAX_CRASH_LOG_BYTES`]; returns `true` iff the log was renamed.
+///
+/// Pure-ish filesystem helper (no environment/clock access), so it is
+/// testable outside the panic hook. Returns `false` without rotating
+/// when the file is missing/unreadable, is not a regular file (e.g. a
+/// directory sits at the log path), or the append fits under the cap
+/// (`size + incoming_len <= MAX_CRASH_LOG_BYTES`, saturating). An
+/// existing backup is removed first so the rename replaces it even on
+/// platforms whose rename will not overwrite (Windows). All errors are
+/// swallowed: this never panics, keeping it safe to call from the
+/// panic hook via `append_crash_entry`.
+pub fn rotate_crash_log_if_needed(path: &Path, incoming_len: u64) -> bool {
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(_) => return false,
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    if metadata.len().saturating_add(incoming_len) <= MAX_CRASH_LOG_BYTES {
+        return false;
+    }
+    let backup = crash_log_backup_path(path);
+    let _ = std::fs::remove_file(&backup);
+    std::fs::rename(path, &backup).is_ok()
+}
+
+/// Append `entry` to `path`, creating parent directories first and
+/// rotating the existing log first when this entry would exceed
+/// [`MAX_CRASH_LOG_BYTES`]. Rotation's outcome is ignored: a failed
+/// rotation still attempts the append rather than losing the crash.
 /// Errors are returned for the caller to ignore (best effort).
 fn append_crash_entry(path: &Path, entry: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
@@ -156,6 +327,10 @@ fn append_crash_entry(path: &Path, entry: &str) -> std::io::Result<()> {
             std::fs::create_dir_all(parent)?;
         }
     }
+    // The caller has already formatted the entry (the hook does so
+    // before calling), so its length here is the exact byte count
+    // about to be written — no second formatting pass is needed.
+    let _ = rotate_crash_log_if_needed(path, entry.len() as u64);
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -163,10 +338,10 @@ fn append_crash_entry(path: &Path, entry: &str) -> std::io::Result<()> {
     file.write_all(entry.as_bytes())
 }
 
-/// Format Unix epoch seconds + milliseconds as UTC
-/// `YYYY-MM-DDTHH:MM:SS.mmmZ` (no chrono dependency, so this is a small
-/// civil-from-days conversion). `millis` is taken modulo 1000.
-fn format_unix_timestamp_utc(epoch_secs: u64, millis: u32) -> String {
+/// Civil calendar fields `(year, month, day, hour, minute, second)`
+/// for Unix epoch seconds, in UTC (no chrono dependency, so this is a
+/// small civil-from-days conversion).
+fn civil_from_unix_secs(epoch_secs: u64) -> (i64, u32, u32, u64, u64, u64) {
     let days = (epoch_secs / 86_400) as i64;
     let secs_of_day = epoch_secs % 86_400;
     let (hour, minute, second) = (
@@ -190,10 +365,127 @@ fn format_unix_timestamp_utc(epoch_secs: u64, millis: u32) -> String {
         year += 1;
     }
 
+    (year, month as u32, day as u32, hour, minute, second)
+}
+
+/// Format Unix epoch seconds + milliseconds as UTC
+/// `YYYY-MM-DDTHH:MM:SS.mmmZ`. `millis` is taken modulo 1000.
+fn format_unix_timestamp_utc(epoch_secs: u64, millis: u32) -> String {
+    let (year, month, day, hour, minute, second) = civil_from_unix_secs(epoch_secs);
     format!(
         "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{:03}Z",
         millis % 1000
     )
+}
+
+/// File name for a crash support bundle generated at `unix_secs`:
+/// `openeditor-crash-YYYYMMDD-HHMMSS.txt` (UTC). Pure: derived only
+/// from the civil conversion shared with `format_unix_timestamp_utc`,
+/// so the name contains nothing but that fixed prefix, digits,
+/// `-` separators and `.txt` — safe to embed in a path on any
+/// filesystem without further sanitization.
+pub fn crash_bundle_file_name(unix_secs: u64) -> String {
+    let (year, month, day, hour, minute, second) = civil_from_unix_secs(unix_secs);
+    format!(
+        "openeditor-crash-{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}.txt"
+    )
+}
+
+/// Assemble a shareable crash support bundle from the log at
+/// `log_path` and write it into `dest_dir` (created with
+/// `create_dir_all` when missing), returning the bundle path
+/// (`dest_dir` joined with [`crash_bundle_file_name`] for now).
+///
+/// Layout:
+///
+/// ```text
+/// OpenEditor Native crash bundle
+/// generated: <YYYY-MM-DDTHH:MM:SS.mmmZ>
+/// log path: <log_path display>
+/// log size: <bytes> bytes
+/// --- crash log ---
+/// <crash log content, verbatim>
+/// --- crash log backup (.1) ---     (only when a backup exists)
+/// <backup content, verbatim>
+/// ```
+///
+/// A missing log is not an error: the bundle is still written with
+/// header + a `no crash log recorded` placeholder line (and
+/// `log size: 0 bytes`), which is itself useful diagnostics. A
+/// missing backup simply omits its section; a present backup is
+/// included regardless of whether the current log exists. A log
+/// section whose content does not end in `\n` gets one appended so
+/// the next separator can never merge into its last line; the log
+/// bytes themselves are otherwise copied verbatim (read and written
+/// as bytes, so non-UTF-8 content survives).
+///
+/// Never panics: destination creation, an unreadable log/backup
+/// (any read error other than `NotFound`), and write failures all
+/// return `Err(String)` naming the path and source error. A clock
+/// reading before the Unix epoch falls back to the epoch, as in the
+/// panic hook.
+pub fn export_crash_bundle(log_path: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dest_dir).map_err(|e| {
+        format!("creating crash bundle directory {}: {e}", dest_dir.display())
+    })?;
+
+    let log_content = match std::fs::read(log_path) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(format!("reading crash log {}: {e}", log_path.display()));
+        }
+    };
+
+    let backup_path = crash_log_backup_path(log_path);
+    let backup_content = match std::fs::read(&backup_path) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(format!("reading crash log backup {}: {e}", backup_path.display()));
+        }
+    };
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let generated = format_unix_timestamp_utc(now.as_secs(), now.subsec_millis());
+    let log_size = log_content.as_ref().map_or(0, |bytes| bytes.len());
+
+    let mut bundle = Vec::new();
+    bundle.extend_from_slice(
+        format!(
+            "OpenEditor Native crash bundle\n\
+             generated: {generated}\n\
+             log path: {}\n\
+             log size: {log_size} bytes\n",
+            log_path.display()
+        )
+        .as_bytes(),
+    );
+    bundle.extend_from_slice(b"--- crash log ---\n");
+    match &log_content {
+        Some(bytes) => {
+            bundle.extend_from_slice(bytes);
+            if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+                bundle.push(b'\n');
+            }
+        }
+        None => bundle.extend_from_slice(b"no crash log recorded\n"),
+    }
+    if let Some(bytes) = &backup_content {
+        bundle.extend_from_slice(b"--- crash log backup (.1) ---\n");
+        bundle.extend_from_slice(bytes);
+        if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+            bundle.push(b'\n');
+        }
+    }
+
+    let dest_path = dest_dir.join(crash_bundle_file_name(now.as_secs()));
+    std::fs::write(&dest_path, &bundle).map_err(|e| {
+        format!("writing crash bundle {}: {e}", dest_path.display())
+    })?;
+    Ok(dest_path)
 }
 
 #[cfg(test)]
@@ -263,6 +555,12 @@ mod tests {
         );
     }
 
+    // The three `format_entry_*` tests below exercise the old
+    // delegating `format_crash_entry`, whose thread name comes from
+    // `current_thread_name()`. libtest runs each test on an unnamed
+    // thread, so the added (T847) `thread:` line reads
+    // `thread: <unnamed>` here; explicit-name coverage lives in the
+    // `format_with_thread_*` tests that follow.
     #[test]
     fn format_entry_with_location_and_backtrace() {
         assert_eq!(
@@ -274,6 +572,7 @@ mod tests {
             ),
             "--- crash 2026-12-14T01:02:03.004Z ---\n\
              boom\n\
+             thread: <unnamed>\n\
              location: src/app.rs:10:5\n\
              backtrace:\n\
              0: foo\n\
@@ -283,7 +582,7 @@ mod tests {
 
     #[test]
     fn format_entry_omits_blank_location_and_backtrace() {
-        let expected = "--- crash 2026-12-14T01:02:03.004Z ---\nboom\n";
+        let expected = "--- crash 2026-12-14T01:02:03.004Z ---\nboom\nthread: <unnamed>\n";
         assert_eq!(
             format_crash_entry("2026-12-14T01:02:03.004Z", "boom", None, ""),
             expected
@@ -298,11 +597,82 @@ mod tests {
     fn format_entry_trims_and_fills_blanks() {
         assert_eq!(
             format_crash_entry("  t  ", "  boom  ", Some("  src/main.rs:1:1  "), "  bt  "),
-            "--- crash t ---\nboom\nlocation: src/main.rs:1:1\nbacktrace:\nbt\n"
+            "--- crash t ---\nboom\nthread: <unnamed>\nlocation: src/main.rs:1:1\nbacktrace:\nbt\n"
         );
         assert_eq!(
             format_crash_entry("", "   ", None, ""),
-            "--- crash unknown-time ---\n(unknown panic message)\n"
+            "--- crash unknown-time ---\n(unknown panic message)\nthread: <unnamed>\n"
+        );
+    }
+
+    #[test]
+    fn format_with_thread_records_named_thread() {
+        assert_eq!(
+            format_crash_entry_with_thread(
+                "2026-12-14T01:02:03.004Z",
+                "openreel-preview-grab",
+                "boom",
+                Some("src/app.rs:10:5"),
+                "0: foo",
+            ),
+            "--- crash 2026-12-14T01:02:03.004Z ---\n\
+             boom\n\
+             thread: openreel-preview-grab\n\
+             location: src/app.rs:10:5\n\
+             backtrace:\n\
+             0: foo\n"
+        );
+        // Explicit unnamed / blank names (incl. control-only) fall
+        // back to `<unnamed>`; the line is always present.
+        for blank in ["<unnamed>", "", "   ", "\n\t"] {
+            assert_eq!(
+                format_crash_entry_with_thread("t", blank, "boom", None, ""),
+                "--- crash t ---\nboom\nthread: <unnamed>\n",
+                "blank thread name {blank:?} must become <unnamed>"
+            );
+        }
+    }
+
+    #[test]
+    fn format_with_thread_sanitizes_newlines_and_controls_to_one_line() {
+        // CR/LF, tab and a stray control char must not forge extra
+        // log lines or fields: they collapse to single spaces.
+        assert_eq!(
+            format_crash_entry_with_thread(
+                "t",
+                "  worker\r\ninjected\x07line\tnext\x00end  ",
+                "boom",
+                None,
+                "",
+            ),
+            "--- crash t ---\nboom\nthread: worker injected line next end\n"
+        );
+        // The helper itself: same single-line guarantee, blank -> fallback.
+        assert_eq!(sanitize_thread_name("a\n b\tc\x01d"), "a b c d");
+        assert_eq!(sanitize_thread_name(""), "<unnamed>");
+        assert_eq!(sanitize_thread_name(" \r\n "), "<unnamed>");
+        assert_eq!(sanitize_thread_name("<unnamed>"), "<unnamed>");
+    }
+
+    #[test]
+    fn format_entry_old_fn_delegates_with_current_thread_name() {
+        assert_eq!(
+            format_crash_entry("t", "boom", Some("src/main.rs:1:1"), "bt"),
+            format_crash_entry_with_thread(
+                "t",
+                &current_thread_name(),
+                "boom",
+                Some("src/main.rs:1:1"),
+                "bt",
+            )
+        );
+        // Whatever the harness names this thread, the hook-observed
+        // name must be a non-empty single line with no controls.
+        let name = current_thread_name();
+        assert!(!name.is_empty(), "current thread name falls back when blank");
+        assert!(
+            !name.chars().any(|c| c.is_control()),
+            "current thread name is sanitized single-line: {name:?}"
         );
     }
 
@@ -343,6 +713,340 @@ mod tests {
             "first\nsecond\n",
             "entries append rather than replace"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn unique_temp_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!(
+            "openreel-crash-test-{tag}-{}-{nanos}",
+            std::process::id()
+        ))
+    }
+
+    fn backup_path(path: &Path) -> PathBuf {
+        let mut backup = path.as_os_str().to_owned();
+        backup.push(".1");
+        PathBuf::from(backup)
+    }
+
+    #[test]
+    fn rotate_under_cap_leaves_file_and_creates_no_backup() {
+        let dir = unique_temp_dir("under-cap");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join(CRASH_LOG_FILE_NAME);
+        std::fs::write(&path, "old\n").expect("seed crash log");
+
+        // Small append fits comfortably.
+        assert!(!rotate_crash_log_if_needed(&path, 1));
+        // Exactly at the cap (4 + MAX - 4 == MAX) still fits: rotation
+        // triggers only when the cap would be exceeded.
+        assert!(!rotate_crash_log_if_needed(&path, MAX_CRASH_LOG_BYTES - 4));
+        assert!(
+            !backup_path(&path).exists(),
+            "no .1 backup when under the cap"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("crash log remains"),
+            "old\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotate_over_cap_renames_log_to_dot1_and_returns_true() {
+        let dir = unique_temp_dir("over-cap");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join(CRASH_LOG_FILE_NAME);
+        std::fs::write(&path, "old\n").expect("seed crash log");
+
+        // 4 + (MAX - 3) == MAX + 1: one byte over the cap.
+        assert!(rotate_crash_log_if_needed(&path, MAX_CRASH_LOG_BYTES - 3));
+        assert!(!path.exists(), "log moved aside until next append");
+        assert_eq!(
+            std::fs::read_to_string(backup_path(&path)).expect("backup written"),
+            "old\n",
+            "previous log content preserved in .1"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_over_cap_rotates_old_log_to_backup_and_starts_fresh() {
+        let dir = unique_temp_dir("append-over-cap");
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("crashes").join(CRASH_LOG_FILE_NAME);
+        std::fs::create_dir_all(path.parent().expect("log parent")).expect("create dirs");
+        let filler_len = (MAX_CRASH_LOG_BYTES - 4) as usize;
+        std::fs::write(&path, vec![b'x'; filler_len]).expect("seed near-cap log");
+
+        // 5-byte entry: MAX - 4 + 5 > MAX, so the append rotates first.
+        append_crash_entry(&path, "new!\n").expect("append rotates then writes");
+        assert_eq!(
+            std::fs::read_to_string(backup_path(&path)).expect("backup written"),
+            "x".repeat(filler_len),
+            "old content rotated into .1"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("fresh log written"),
+            "new!\n",
+            "new entry lands in a fresh log"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn second_rotation_replaces_previous_backup() {
+        let dir = unique_temp_dir("second-rotation");
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("crashes").join(CRASH_LOG_FILE_NAME);
+        std::fs::create_dir_all(path.parent().expect("log parent")).expect("create dirs");
+        let filler_len = (MAX_CRASH_LOG_BYTES - 4) as usize;
+
+        // First rotation: 'x' generation becomes .1.
+        std::fs::write(&path, vec![b'x'; filler_len]).expect("seed first generation");
+        append_crash_entry(&path, "new!\n").expect("first rotating append");
+
+        // Second generation fills the fresh log, then rotates again.
+        std::fs::write(&path, vec![b'y'; filler_len]).expect("seed second generation");
+        append_crash_entry(&path, "third\n").expect("second rotating append");
+
+        assert_eq!(
+            std::fs::read_to_string(backup_path(&path)).expect("backup written"),
+            "y".repeat(filler_len),
+            ".1 replaced by second generation (no first-generation bytes)"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("fresh log written"),
+            "third\n",
+            "new entry lands in a fresh log"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotate_missing_file_is_noop_without_creating_anything() {
+        let dir = unique_temp_dir("missing-file");
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join(CRASH_LOG_FILE_NAME);
+
+        // Even an over-cap incoming length cannot rotate a missing file.
+        assert!(!rotate_crash_log_if_needed(&path, MAX_CRASH_LOG_BYTES + 1));
+        assert!(!path.exists(), "rotation creates no log");
+        assert!(!backup_path(&path).exists(), "rotation creates no backup");
+        // A missing parent directory likewise errors nowhere.
+        let nested = dir.join("nope").join(CRASH_LOG_FILE_NAME);
+        assert!(!rotate_crash_log_if_needed(&nested, MAX_CRASH_LOG_BYTES + 1));
+    }
+
+    #[test]
+    fn rotate_dir_as_file_returns_false_without_panicking() {
+        let dir = unique_temp_dir("dir-as-file");
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join(CRASH_LOG_FILE_NAME);
+        std::fs::create_dir_all(&path).expect("directory in the log's place");
+
+        // Over-cap incoming: the is-file guard, not the size check,
+        // must be what keeps this from renaming the directory.
+        assert!(!rotate_crash_log_if_needed(&path, MAX_CRASH_LOG_BYTES + 1));
+        assert!(path.is_dir(), "directory left untouched");
+        assert!(
+            !backup_path(&path).exists(),
+            "no backup created from a directory"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn crash_bundle_file_name_formats_epoch_and_known_dates() {
+        assert_eq!(
+            crash_bundle_file_name(0),
+            "openeditor-crash-19700101-000000.txt"
+        );
+        // 1_709_208_000 = 2024-02-29T12:00:00Z (leap day; same known
+        // value as the `unix_timestamp_*` test above).
+        assert_eq!(
+            crash_bundle_file_name(1_709_208_000),
+            "openeditor-crash-20240229-120000.txt"
+        );
+        // 1_700_000_000 = 2023-11-14T22:13:20Z.
+        assert_eq!(
+            crash_bundle_file_name(1_700_000_000),
+            "openeditor-crash-20231114-221320.txt"
+        );
+    }
+
+    #[test]
+    fn export_bundle_assembles_header_log_and_backup_verbatim() {
+        let dir = unique_temp_dir("bundle-full");
+        let _ = std::fs::remove_dir_all(&dir);
+        let log_path = dir.join("crashes").join(CRASH_LOG_FILE_NAME);
+        std::fs::create_dir_all(log_path.parent().expect("log parent"))
+            .expect("create log dir");
+        let current = "--- crash 2024-02-29T12:00:00.000Z ---\ncurrent-marker boom\n";
+        let older = "older-backup-marker\n";
+        std::fs::write(&log_path, current).expect("seed current log");
+        std::fs::write(backup_path(&log_path), older).expect("seed .1 backup");
+        let dest_dir = dir.join("support-bundle");
+
+        let bundle_path = export_crash_bundle(&log_path, &dest_dir).expect("bundle exported");
+        assert_eq!(bundle_path.parent(), Some(dest_dir.as_path()));
+        let file_name = bundle_path
+            .file_name()
+            .expect("bundle has a file name")
+            .to_string_lossy();
+        assert!(
+            file_name.starts_with("openeditor-crash-") && file_name.ends_with(".txt"),
+            "bundle file name follows crash_bundle_file_name: {file_name}"
+        );
+        assert!(bundle_path.is_file(), "bundle file written");
+
+        let contents = std::fs::read_to_string(&bundle_path).expect("bundle readable as text");
+        assert!(
+            contents.starts_with("OpenEditor Native crash bundle\n"),
+            "bundle starts with the header title: {contents:?}"
+        );
+        assert!(
+            contents.contains("\ngenerated: "),
+            "header carries a generated timestamp: {contents:?}"
+        );
+        assert!(
+            contents.contains(&format!("log path: {}\n", log_path.display())),
+            "header carries the log path: {contents:?}"
+        );
+        assert!(
+            contents.contains(&format!("log size: {} bytes\n", current.len())),
+            "header carries the current log size: {contents:?}"
+        );
+        assert!(
+            contents.contains(current),
+            "current log content verbatim: {contents:?}"
+        );
+        assert!(
+            contents.contains("--- crash log backup (.1) ---"),
+            "backup separator header present: {contents:?}"
+        );
+        assert!(
+            contents.contains(older),
+            "backup content verbatim: {contents:?}"
+        );
+        let current_at = contents.find(current).expect("current log present");
+        let backup_sep_at = contents
+            .find("--- crash log backup (.1) ---")
+            .expect("backup separator present");
+        let backup_at = contents.find(older).expect("backup present");
+        assert!(
+            current_at < backup_sep_at && backup_sep_at < backup_at,
+            "order is header, log, backup separator, backup: {contents:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_bundle_missing_log_writes_placeholder_and_still_includes_backup() {
+        let dir = unique_temp_dir("bundle-missing-log");
+        let _ = std::fs::remove_dir_all(&dir);
+        let log_path = dir.join("crashes").join(CRASH_LOG_FILE_NAME);
+        std::fs::create_dir_all(log_path.parent().expect("log parent"))
+            .expect("create log dir");
+        // Only the rotated backup exists; the current log is missing.
+        let older = "older-backup-marker without a current log\n";
+        std::fs::write(backup_path(&log_path), older).expect("seed .1 backup only");
+        let dest_dir = dir.join("out");
+
+        let bundle_path = export_crash_bundle(&log_path, &dest_dir)
+            .expect("missing log still produces a bundle");
+        assert!(bundle_path.is_file(), "bundle file written");
+
+        let contents = std::fs::read_to_string(&bundle_path).expect("bundle readable as text");
+        assert!(
+            contents.starts_with("OpenEditor Native crash bundle\n"),
+            "bundle starts with the header title: {contents:?}"
+        );
+        assert!(
+            contents.contains("no crash log recorded\n"),
+            "missing log gets the placeholder note: {contents:?}"
+        );
+        assert!(
+            contents.contains(&format!("log path: {}\n", log_path.display())),
+            "header still carries the log path: {contents:?}"
+        );
+        assert!(
+            contents.contains("log size: 0 bytes\n"),
+            "missing log reports size 0: {contents:?}"
+        );
+        assert!(
+            contents.contains(older),
+            "present backup still included: {contents:?}"
+        );
+        let placeholder_at = contents
+            .find("no crash log recorded")
+            .expect("placeholder present");
+        let backup_at = contents.find(older).expect("backup present");
+        assert!(
+            placeholder_at < backup_at,
+            "placeholder precedes the backup section: {contents:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_bundle_creates_nested_dest_dir() {
+        let dir = unique_temp_dir("bundle-nested-dest");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let log_path = dir.join(CRASH_LOG_FILE_NAME);
+        std::fs::write(&log_path, "nested-marker\n").expect("seed crash log");
+        let dest_dir = dir.join("a").join("b").join("c");
+        assert!(!dest_dir.exists(), "nested dest does not exist yet");
+
+        let bundle_path = export_crash_bundle(&log_path, &dest_dir).expect("bundle exported");
+        assert!(dest_dir.is_dir(), "export created the nested dest dir");
+        assert_eq!(bundle_path.parent(), Some(dest_dir.as_path()));
+        assert!(bundle_path.is_file(), "bundle written inside the nested dest");
+        let contents = std::fs::read_to_string(&bundle_path).expect("bundle readable as text");
+        assert!(
+            contents.contains("nested-marker\n"),
+            "log content present in nested-dest bundle: {contents:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_bundle_unreadable_log_returns_err_without_panicking() {
+        let dir = unique_temp_dir("bundle-unreadable");
+        let _ = std::fs::remove_dir_all(&dir);
+        // A directory in the log's place is unreadable as a log file
+        // (and is not `NotFound`), so it must surface as `Err`, not
+        // as the missing-log placeholder.
+        let log_path = dir.join(CRASH_LOG_FILE_NAME);
+        std::fs::create_dir_all(&log_path).expect("directory in the log's place");
+        let dest_dir = dir.join("out");
+
+        let err = export_crash_bundle(&log_path, &dest_dir)
+            .expect_err("directory as log must be an error, not a bundle");
+        assert!(
+            err.contains(&log_path.display().to_string()),
+            "error names the unreadable log path: {err}"
+        );
+        if dest_dir.is_dir() {
+            assert_eq!(
+                std::fs::read_dir(&dest_dir)
+                    .expect("dest dir readable")
+                    .count(),
+                0,
+                "no bundle file written on unreadable log"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -25,6 +25,17 @@
 //!   `Ctrl`/`Cmd+Shift+S` save-as, `Ctrl`/`Cmd+E` export, `Ctrl`/`Cmd+Z`
 //!   undo, and `Ctrl`/`Cmd+Shift+Z` / `Ctrl`/`Cmd+Y` redo. `Alt` never
 //!   matches there either.
+//! - This help window itself (T793, D7): plain `?` opens it and plain
+//!   `Escape` closes it, via the pure classifiers
+//!   [`help_open_key_pressed`] / [`help_close_key_pressed`] polled by
+//!   `app` in `update` before the help window renders, gated by
+//!   [`should_block_help_key`] so typing `?` (or pressing `Escape`) in a
+//!   text field never toggles the panel. Shift is deliberately ignored
+//!   for `?`: on many layouts `?` *is* `Shift+/`, and egui's
+//!   `Key::Questionmark` already accounts for the layout — requiring
+//!   Shift either way would break one family of layouts. The `Escape`
+//!   close reuses the existing `Escape` row's key label (below), so it
+//!   has no separate row — a second `Escape` row would duplicate it.
 //! - Scoped widget-local handlers (listed with their scope): `Escape`
 //!   cancels a voiceover countdown/recording (voiceover panel only) and
 //!   `Enter` sends the AI-chat draft (AI chat panel only).
@@ -38,16 +49,28 @@
 //! from `crate::i18n`). Key labels and action descriptions are passed
 //! through `t`; dictionary misses fall back to the source string, so
 //! single-letter/symbol keys normally pass through unchanged.
+//!
+//! Filtering (T895): [`filter_shortcuts`] is the pure row filter
+//! (trimmed, case-insensitive substring over the combined
+//! `key action` text; a blank query returns every row), and
+//! [`ShortcutsHelpState`] carries the window's `open` flag plus the
+//! search-box `query` between frames. [`render_shortcuts_help_window_with`]
+//! is the stateful entry point rendering the search box; the older
+//! `&mut bool` entries remain as compatibility shims showing the full
+//! unfiltered list, since a bare flag has nowhere to keep typed text.
 
-use egui::{Context, RichText, Window};
+use egui::{Context, RichText, TextEdit, Window};
 
 /// `(key, action)` rows shown in the help window, in display order.
 ///
 /// Transport rows mirror `transport::handle_shortcuts`, timeline rows
 /// mirror `timeline::apply_timeline_editing_key_presses`, app-level rows
-/// mirror `app::app_shortcut_for`/`handle_app_shortcuts`, and the last
-/// two are scoped handlers whose labels name their panel. See the module
-/// docs for the modifier-exact and gating rules behind these rows.
+/// mirror `app::app_shortcut_for`/`handle_app_shortcuts` plus the `?`
+/// help opener ([`help_open_key_pressed`], polled in `app::update`; its
+/// plain-`Escape` close shares the scoped `Escape` row's key label, so
+/// it has no row of its own), and the last two are scoped handlers whose
+/// labels name their panel. See the module docs for the modifier-exact
+/// and gating rules behind these rows.
 pub static SHORTCUTS: &[(&str, &str)] = &[
     ("Space", "Play / pause"),
     ("J", "Shuttle reverse"),
@@ -76,6 +99,7 @@ pub static SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl/Cmd+Z", "Undo"),
     ("Ctrl/Cmd+Shift+Z", "Redo"),
     ("Ctrl/Cmd+Y", "Redo"),
+    ("?", "Open shortcuts help"),
     (
         "Escape",
         "Cancel voiceover countdown/recording (voiceover panel only)",
@@ -83,11 +107,117 @@ pub static SHORTCUTS: &[(&str, &str)] = &[
     ("Enter", "Send AI chat message (AI chat panel only)"),
 ];
 
+/// Persistent state for the shortcuts help window (T895): whether the
+/// window is open, plus the search-box text filtering the displayed
+/// rows via [`filter_shortcuts`].
+///
+/// There was previously no local state struct — the app owned a bare
+/// `shortcuts_open: bool` and passed `&mut bool` to
+/// [`render_shortcuts_help_with`]. That entry point remains as a
+/// compatibility shim (full list, no search box: a `&mut bool` cannot
+/// retain a query between frames); the app should hold one of these
+/// and call [`render_shortcuts_help_window_with`] so typed queries
+/// persist.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ShortcutsHelpState {
+    /// Whether the help window is showing (its close box binds here).
+    pub open: bool,
+    /// Raw search-box text; blank (after trimming) shows every row.
+    pub query: String,
+}
+
+/// Rows of [`SHORTCUTS`] matching `query` (T895), in display order.
+///
+/// The query is trimmed and lowercased, then matched as a substring of
+/// each row's combined `"{key} {action}"` text (also lowercased), so
+/// matching is case-insensitive and can hit the key label (`"ctrl"`),
+/// the action (`"redo"`), or text spanning the join. A blank query
+/// returns every row; a query matching nothing returns an empty vec
+/// (the panel renders its "No shortcuts match" label).
+pub fn filter_shortcuts(query: &str) -> Vec<(&'static str, &'static str)> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return SHORTCUTS.to_vec();
+    }
+    SHORTCUTS
+        .iter()
+        .copied()
+        .filter(|(key, action)| format!("{key} {action}").to_lowercase().contains(&needle))
+        .collect()
+}
+
+/// Whether a key press should open this help window (T793, D7): plain
+/// `?` — `egui::Key::Questionmark` with no `Ctrl`/`Alt`/`Cmd` (`command`
+/// or `mac_cmd`).
+///
+/// Shift is deliberately *not* required in either direction. On many
+/// layouts `?` is `Shift+/`, so egui reports `Key::Questionmark` with
+/// `shift == true`; on layouts where `?` is an unshifted key it reports
+/// the same `Key::Questionmark` with `shift == false`. egui's key
+/// already accounts for the layout, so requiring — or forbidding —
+/// Shift would break one family of layouts. Only the
+/// `ctrl`/`alt`/`command`/`mac_cmd` modifiers disqualify the press
+/// (mirroring the transport/app chord rules, where those combos belong
+/// to other handlers and must not fall through to plain-key actions).
+///
+/// Pure classifier: the caller (`app::update`, via the integrator
+/// snippet) polls it per key-press event and sets its
+/// `shortcuts_open` flag; gate the poll with [`should_block_help_key`]
+/// so typing `?` into a text field does not open the panel.
+pub fn help_open_key_pressed(key: egui::Key, modifiers: egui::Modifiers) -> bool {
+    key == egui::Key::Questionmark
+        && !modifiers.ctrl
+        && !modifiers.alt
+        && !modifiers.command
+        && !modifiers.mac_cmd
+}
+
+/// Whether a key press should close this help window (T793, D7): plain
+/// `Escape` — `egui::Key::Escape` with no `Ctrl`/`Alt`/`Cmd` (`command`
+/// or `mac_cmd`), mirroring the voiceover panel's Esc-cancel precedent
+/// (`voiceover.rs`: `key_pressed(Key::Escape)` cancels the
+/// countdown/recording) but with the app-level modifier guard the
+/// transport/app chords use, so a modified Escape never closes the
+/// panel. Shift is ignored, as in [`help_open_key_pressed`]'s rule.
+///
+/// Pure classifier for the same `app::update` poll as
+/// [`help_open_key_pressed`]; gate it with [`should_block_help_key`]
+/// too. The panel has no separate `Escape` row in [`SHORTCUTS`]: its
+/// key label would duplicate the scoped voiceover-`Escape` row (the
+/// uniqueness the tests enforce), and the module docs describe the
+/// close binding instead.
+pub fn help_close_key_pressed(key: egui::Key, modifiers: egui::Modifiers) -> bool {
+    key == egui::Key::Escape
+        && !modifiers.ctrl
+        && !modifiers.alt
+        && !modifiers.command
+        && !modifiers.mac_cmd
+}
+
+/// Whether the `?`/`Escape` help keys must be suppressed for this frame
+/// (T793, D7): exactly [`Context::wants_keyboard_input`].
+///
+/// This is the text-field gate the other shortcut handlers apply
+/// (`transport::handle_shortcuts`, `app::handle_app_shortcuts`): while
+/// a text field (or other keyboard-input widget) has focus, `?` is
+/// ordinary typed text and `Escape` belongs to the field, so neither
+/// may open/close this panel. Kept as a named wrapper so the
+/// integrator's `app::update` poll reads as one documented gate.
+pub fn should_block_help_key(ctx: &egui::Context) -> bool {
+    ctx.wants_keyboard_input()
+}
+
 /// Show the shortcuts help window with raw English strings.
 ///
 /// `open` is bound to the window's close box: while it is `false` this
 /// is a no-op, and closing the window (close box or the Close button)
 /// sets it to `false`.
+///
+/// Compatibility shim (T895): a bare `&mut bool` has nowhere to keep
+/// the search query between frames, so this entry renders the full
+/// unfiltered list with no search box. Prefer
+/// [`render_shortcuts_help_window`] with a [`ShortcutsHelpState`] so
+/// the filter persists.
 pub fn render_shortcuts_help(ctx: &Context, open: &mut bool) {
     render_shortcuts_help_with(ctx, open, &|key: &str| key.to_owned());
 }
@@ -96,8 +226,54 @@ pub fn render_shortcuts_help(ctx: &Context, open: &mut bool) {
 ///
 /// `t` maps an English source string to its translation (e.g.
 /// `&|key| i18n.t(key, &[])`); pass `&|key| key.to_owned()` for raw
-/// English. See [`render_shortcuts_help`] for the `open` behaviour.
+/// English. See [`render_shortcuts_help`] for the `open` behaviour —
+/// and for why this `&mut bool` shim has no search box (T895): use
+/// [`render_shortcuts_help_window_with`] with a [`ShortcutsHelpState`]
+/// for the filtered panel.
 pub fn render_shortcuts_help_with(ctx: &Context, open: &mut bool, t: &dyn Fn(&str) -> String) {
+    render_shortcuts_help_inner(ctx, open, None, t);
+}
+
+/// Show the shortcuts help window with raw English strings, keeping
+/// the search query in `state` (T895).
+///
+/// `state.open` drives the window's close box exactly like the `open`
+/// flag of [`render_shortcuts_help`]; `state.query` backs the search
+/// box at the top of the panel and filters the rows via
+/// [`filter_shortcuts`] (a blank query shows every row; a query with
+/// no matches shows a "No shortcuts match" label). The caller owns
+/// `state` (e.g. a field on the app struct) so typed text persists
+/// across frames.
+pub fn render_shortcuts_help_window(ctx: &Context, state: &mut ShortcutsHelpState) {
+    render_shortcuts_help_window_with(ctx, state, &|key: &str| key.to_owned());
+}
+
+/// Show the shortcuts help window, translating displayed strings with
+/// `t`, keeping the search query in `state.query` (T895).
+///
+/// `t` maps an English source string to its translation (e.g.
+/// `&|key| i18n.t(key, &[])`); pass `&|key| key.to_owned()` for raw
+/// English. See [`render_shortcuts_help_window`] for the state and
+/// query behaviour.
+pub fn render_shortcuts_help_window_with(
+    ctx: &Context,
+    state: &mut ShortcutsHelpState,
+    t: &dyn Fn(&str) -> String,
+) {
+    let ShortcutsHelpState { open, query } = state;
+    render_shortcuts_help_inner(ctx, open, Some(query), t);
+}
+
+/// Shared rendering behind the `&mut bool` shims and the stateful
+/// [`render_shortcuts_help_window_with`]; `query` is `Some` only for
+/// the latter, which is the only path showing the search box (a shim
+/// has nowhere persistent to store the typed text).
+fn render_shortcuts_help_inner(
+    ctx: &Context,
+    open: &mut bool,
+    mut query: Option<&mut String>,
+    t: &dyn Fn(&str) -> String,
+) {
     if !*open {
         return;
     }
@@ -110,6 +286,29 @@ pub fn render_shortcuts_help_with(ctx: &Context, open: &mut bool, t: &dyn Fn(&st
         .open(open)
         .default_width(380.0)
         .show(ctx, |ui| {
+            // Search box at the panel top (T895). The query is
+            // snapshotted (cloned) after the edit widget runs, so the
+            // grid below filters by this frame's text — edits and
+            // Clear apply immediately — without holding the
+            // `&mut String` borrow across the grid.
+            let mut query_string = String::new();
+            if let Some(query) = &mut query {
+                ui.horizontal(|ui| {
+                    ui.label(t("Search:"));
+                    ui.add(
+                        TextEdit::singleline(&mut **query)
+                            .hint_text(t("Filter shortcuts"))
+                            .desired_width(200.0),
+                    );
+                    if !query.is_empty() && ui.button(t("Clear")).clicked() {
+                        query.clear();
+                    }
+                });
+                ui.add_space(4.0);
+                query_string = (**query).clone();
+            }
+            let filtered = filter_shortcuts(&query_string);
+
             egui::Grid::new("shortcuts_help_grid")
                 .num_columns(2)
                 .spacing([16.0, 4.0])
@@ -117,7 +316,11 @@ pub fn render_shortcuts_help_with(ctx: &Context, open: &mut bool, t: &dyn Fn(&st
                     ui.label(RichText::new(t("Shortcut")).strong());
                     ui.label(RichText::new(t("Action")).strong());
                     ui.end_row();
-                    for (key, action) in SHORTCUTS {
+                    if filtered.is_empty() {
+                        ui.label(t("No shortcuts match"));
+                        ui.end_row();
+                    }
+                    for &(key, action) in &filtered {
                         ui.monospace(t(key));
                         ui.label(t(action));
                         ui.end_row();
@@ -161,8 +364,9 @@ mod tests {
     fn shortcuts_list_is_non_empty_and_well_formed() {
         assert!(!SHORTCUTS.is_empty());
         // 13 transport (incl. Shift+L / Shift+arrows) + 4 timeline
-        // editing + 7 app-level (incl. both Redo chords) + 2 scoped.
-        assert_eq!(SHORTCUTS.len(), 26);
+        // editing + 8 app-level (7 file/edit chords incl. both Redo
+        // chords, + the T793 `?` help opener) + 2 scoped.
+        assert_eq!(SHORTCUTS.len(), 27);
         for (key, action) in SHORTCUTS {
             assert!(!key.trim().is_empty(), "empty key label");
             assert!(!action.trim().is_empty(), "empty action for key {key:?}");
@@ -217,7 +421,10 @@ mod tests {
             assert!(has_key(key), "missing timeline shortcut {key:?}");
         }
         // app.rs app-level chords (T750): Open/Save/SaveAs/Export and
-        // Undo/Redo (both Ctrl/Cmd+Shift+Z and Ctrl/Cmd+Y forms).
+        // Undo/Redo (both Ctrl/Cmd+Shift+Z and Ctrl/Cmd+Y forms), plus
+        // the T793 `?` help opener (polled in `app::update` via
+        // `help_open_key_pressed`; its plain-Escape close has no row of
+        // its own — see `help_key_classifiers_truth_table`).
         for key in [
             "Ctrl/Cmd+O",
             "Ctrl/Cmd+S",
@@ -226,6 +433,7 @@ mod tests {
             "Ctrl/Cmd+Z",
             "Ctrl/Cmd+Shift+Z",
             "Ctrl/Cmd+Y",
+            "?",
         ] {
             assert!(has_key(key), "missing app shortcut {key:?}");
         }
@@ -246,6 +454,89 @@ mod tests {
     }
 
     #[test]
+    fn help_key_classifiers_truth_table() {
+        use egui::{Key, Modifiers};
+
+        // Modifier variants, spelled the `transport`/`app` test way.
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::NONE
+        };
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+        let alt = Modifiers {
+            alt: true,
+            ..Modifiers::NONE
+        };
+        let command = Modifiers {
+            command: true,
+            ..Modifiers::NONE
+        };
+        let mac_cmd = Modifiers {
+            mac_cmd: true,
+            ..Modifiers::NONE
+        };
+
+        // Open: plain `?`, with or without Shift (on many layouts `?`
+        // IS Shift+/ and egui reports Questionmark either way — Shift
+        // must decide nothing), and only that.
+        assert!(help_open_key_pressed(Key::Questionmark, Modifiers::NONE));
+        assert!(help_open_key_pressed(Key::Questionmark, shift));
+        assert!(!help_open_key_pressed(Key::Questionmark, ctrl));
+        assert!(!help_open_key_pressed(Key::Questionmark, alt));
+        assert!(!help_open_key_pressed(Key::Questionmark, command));
+        assert!(!help_open_key_pressed(Key::Questionmark, mac_cmd));
+        // Bare `/` is a different egui key, and the classifiers are
+        // disjoint.
+        assert!(!help_open_key_pressed(Key::Slash, Modifiers::NONE));
+        assert!(!help_open_key_pressed(Key::Escape, Modifiers::NONE));
+        assert!(!help_open_key_pressed(Key::F1, Modifiers::NONE));
+
+        // Close: plain Escape (voiceover Esc precedent) only.
+        assert!(help_close_key_pressed(Key::Escape, Modifiers::NONE));
+        assert!(!help_close_key_pressed(Key::Escape, ctrl));
+        assert!(!help_close_key_pressed(Key::Escape, alt));
+        assert!(!help_close_key_pressed(Key::Escape, command));
+        assert!(!help_close_key_pressed(Key::Escape, mac_cmd));
+        assert!(!help_close_key_pressed(Key::Questionmark, Modifiers::NONE));
+
+        // F-keys (and other plain keys) open/close nothing.
+        for key in [Key::F1, Key::F5, Key::F12] {
+            assert!(!help_open_key_pressed(key, Modifiers::NONE), "{key:?}");
+            assert!(!help_close_key_pressed(key, Modifiers::NONE), "{key:?}");
+            assert!(!help_open_key_pressed(key, shift), "{key:?}");
+            assert!(!help_close_key_pressed(key, shift), "{key:?}");
+        }
+
+        // The `?` row advertises exactly the open action, and the
+        // Escape close reuses the single scoped `Escape` row's label —
+        // no second Escape row (see module docs).
+        let question_action = SHORTCUTS
+            .iter()
+            .find(|(k, _)| *k == "?")
+            .map(|(_, action)| *action)
+            .expect("missing `?` help-opener row");
+        assert_eq!(question_action, "Open shortcuts help");
+        assert_eq!(
+            SHORTCUTS.iter().filter(|(k, _)| *k == "Escape").count(),
+            1,
+            "help-close Escape must not duplicate the scoped Escape row"
+        );
+    }
+
+    #[test]
+    fn should_block_help_key_is_false_without_text_input_focus() {
+        // No widget focused: the gate reports the plain
+        // `wants_keyboard_input` result the integrator polls it for.
+        let ctx = Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            assert!(!should_block_help_key(ctx));
+        });
+    }
+
+    #[test]
     fn render_closed_window_is_a_noop_and_open_window_renders() {
         let ctx = Context::default();
 
@@ -260,5 +551,110 @@ mod tests {
             render_shortcuts_help_with(ctx, &mut open, &|key: &str| key.to_owned());
         });
         assert!(open, "rendering without a close click keeps the window open");
+    }
+
+    #[test]
+    fn filter_shortcuts_blank_query_returns_all_rows() {
+        // Blank/whitespace-only queries show the full list, order intact
+        // (`SHORTCUTS` itself is unchanged: still 27 rows, asserted by
+        // `shortcuts_list_is_non_empty_and_well_formed`).
+        for query in ["", "   ", "\t\n"] {
+            let filtered = filter_shortcuts(query);
+            assert_eq!(filtered.len(), SHORTCUTS.len(), "blank query {query:?}");
+            assert_eq!(filtered, SHORTCUTS.to_vec(), "blank query {query:?}");
+        }
+    }
+
+    #[test]
+    fn filter_shortcuts_matches_key_substring_case_insensitively() {
+        // Every Ctrl/Cmd chord row, matched on the key label, in
+        // display order, whatever the query's case.
+        let expected_keys = [
+            "Ctrl/Cmd+D",
+            "Ctrl/Cmd+B",
+            "Ctrl/Cmd+O",
+            "Ctrl/Cmd+S",
+            "Ctrl/Cmd+Shift+S",
+            "Ctrl/Cmd+E",
+            "Ctrl/Cmd+Z",
+            "Ctrl/Cmd+Shift+Z",
+            "Ctrl/Cmd+Y",
+        ];
+        for query in ["ctrl", "CTRL", "Ctrl"] {
+            let filtered = filter_shortcuts(query);
+            let keys: Vec<&str> = filtered.iter().map(|(key, _)| *key).collect();
+            assert_eq!(keys, expected_keys, "query {query:?}");
+        }
+    }
+
+    #[test]
+    fn filter_shortcuts_matches_action_substring_case_insensitively() {
+        // Both Redo chords, in display order; query case and
+        // surrounding whitespace do not matter.
+        let expected: Vec<(&'static str, &'static str)> =
+            vec![("Ctrl/Cmd+Shift+Z", "Redo"), ("Ctrl/Cmd+Y", "Redo")];
+        for query in ["redo", "REDO", "Redo", "  redo  "] {
+            assert_eq!(filter_shortcuts(query), expected, "query {query:?}");
+        }
+        // Single-row action hit.
+        assert_eq!(
+            filter_shortcuts("play / pause"),
+            vec![("Space", "Play / pause")]
+        );
+        // Key+action combined haystack: the join space lets a query
+        // span the `Ctrl/Cmd+D` key label into its `Duplicate...` action.
+        assert_eq!(
+            filter_shortcuts("d duplicate"),
+            vec![("Ctrl/Cmd+D", "Duplicate selected clip")]
+        );
+    }
+
+    #[test]
+    fn filter_shortcuts_no_match_is_empty() {
+        assert!(filter_shortcuts("zzzz-not-a-shortcut").is_empty());
+        assert!(filter_shortcuts("ctrl+alt+shift+meta").is_empty());
+    }
+
+    #[test]
+    fn shortcuts_help_state_defaults_to_closed_with_empty_query() {
+        let state = ShortcutsHelpState::default();
+        assert!(!state.open);
+        assert_eq!(state.query, "");
+    }
+
+    #[test]
+    fn render_stateful_window_keeps_open_and_query() {
+        let ctx = Context::default();
+
+        let mut state = ShortcutsHelpState {
+            open: true,
+            query: "redo".to_owned(),
+        };
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            render_shortcuts_help_window_with(ctx, &mut state, &|key: &str| key.to_owned());
+        });
+        assert!(
+            state.open,
+            "rendering without a close click keeps the window open"
+        );
+        assert_eq!(state.query, "redo", "rendering must not clear the query");
+
+        // A matching-nothing query renders (no panic) and is kept too.
+        let mut no_match = ShortcutsHelpState {
+            open: true,
+            query: "zzzz-not-a-shortcut".to_owned(),
+        };
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            render_shortcuts_help_window(ctx, &mut no_match);
+        });
+        assert!(no_match.open);
+        assert_eq!(no_match.query, "zzzz-not-a-shortcut");
+
+        let mut closed = ShortcutsHelpState::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            render_shortcuts_help_window(ctx, &mut closed);
+        });
+        assert!(!closed.open, "closed help window must stay closed");
+        assert_eq!(closed.query, "");
     }
 }

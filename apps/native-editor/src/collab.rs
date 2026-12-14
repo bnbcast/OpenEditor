@@ -35,6 +35,15 @@
 //! preserves its `Clone`/`PartialEq`/`Eq`/`Serialize` derives and
 //! serde layout, so existing panel-only wiring is unaffected.
 //!
+//! Remote playhead lines should be rendered from the smoothed
+//! values (T885), not the raw latest targets: after
+//! [`CollabSession::pump`] ingests `PresenceUpdated` events (which
+//! observe new targets into [`SmoothedPlayheads`]), call
+//! [`CollabSession::tick_peer_playheads`] once per frame with the
+//! frame `dt` and draw a line at each returned `(name, current_sec)`.
+//! The raw target remains available via
+//! [`CollabSession::peer_playhead_sec`].
+//!
 //! Wire-up (integrator owns a [`PresenceState`] in app state):
 //!
 //! ```ignore
@@ -938,6 +947,127 @@ impl CollabTransport for WebSocketTransport {
     }
 }
 
+// -- SmoothedPlayheads (T885): display smoothing for remote playheads --
+
+/// Exponential smoothing time constant, in seconds, for remote
+/// playhead display (see [`SmoothedPlayheads::tick`]).
+pub const SMOOTH_TAU_SEC: f64 = 0.15;
+
+/// Snap threshold, in seconds: when a smoothed value is within
+/// this distance of its target it snaps exactly onto the target
+/// instead of creeping asymptotically.
+pub const SNAP_THRESHOLD_SEC: f64 = 0.05;
+
+/// Alias for [`SNAP_THRESHOLD_SEC`].
+pub const SNAP_THRESHOLD: f64 = SNAP_THRESHOLD_SEC;
+
+/// Smoothed display positions for remote peers' playheads.
+///
+/// Each peer name maps to `(current, target)`: `target` is the
+/// latest observed playhead (the raw value also recorded in
+/// `CollabSession::peer_playheads`), and `current` is the value to
+/// draw, advanced toward `target` by [`Self::tick`]. Keys are
+/// sanitized names (see `sanitize_presence_name`), matching the
+/// peer-playhead map in [`CollabSession`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SmoothedPlayheads {
+    pub values: HashMap<String, (f64, f64)>,
+}
+
+impl SmoothedPlayheads {
+    /// Empty: no peers tracked.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record `target_sec` as `name`'s latest playhead. A
+    /// non-finite or negative target is ignored (no entry created,
+    /// existing target unchanged). The first valid observation for
+    /// a name seeds `current == target`, so a peer joining at, say,
+    /// 90s does not sweep in from 0; later observations only move
+    /// the target and leave `current` for [`Self::tick`] to advance.
+    pub fn observe(&mut self, name: &str, target_sec: f64) {
+        if !target_sec.is_finite() || target_sec < 0.0 {
+            return;
+        }
+        let key = sanitize_presence_name(name);
+        match self.values.entry(key) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert((target_sec, target_sec));
+            }
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                entry.get_mut().1 = target_sec;
+            }
+        }
+    }
+
+    /// Advance every `current` toward its `target` by `dt_sec`
+    /// seconds and return the advanced `(name, current)` values,
+    /// sorted by name (every tracked peer, so callers can redraw
+    /// static lines too).
+    ///
+    /// Per peer: if `|target - current|` is within
+    /// [`SNAP_THRESHOLD_SEC`], the value snaps exactly onto the
+    /// target; otherwise it moves exponentially,
+    /// `current += diff * (1 - exp(-dt / tau))`, where tau is
+    /// [`SMOOTH_TAU_SEC`].
+    /// A `dt_sec` that is non-finite or `<= 0.0` is a no-op
+    /// returning an empty vec.
+    pub fn tick(&mut self, dt_sec: f64) -> Vec<(String, f64)> {
+        if !dt_sec.is_finite() || dt_sec <= 0.0 {
+            return Vec::new();
+        }
+        let factor = (1.0 - (-dt_sec / SMOOTH_TAU_SEC).exp()).clamp(0.0, 1.0);
+        let mut advanced = Vec::with_capacity(self.values.len());
+        for (name, (current, target)) in &mut self.values {
+            let diff = *target - *current;
+            if diff.abs() <= SNAP_THRESHOLD_SEC {
+                *current = *target;
+            } else {
+                *current += diff * factor;
+            }
+            advanced.push((name.clone(), *current));
+        }
+        advanced.sort_by(|a, b| a.0.cmp(&b.0));
+        advanced
+    }
+
+    /// Smoothed display position for `name`, if tracked.
+    pub fn get(&self, name: &str) -> Option<f64> {
+        self.values
+            .get(&sanitize_presence_name(name))
+            .map(|(current, _)| *current)
+    }
+
+    /// Latest observed target for `name`, if tracked (the value
+    /// `current` is moving toward; cf. [`Self::get`]).
+    pub fn target(&self, name: &str) -> Option<f64> {
+        self.values
+            .get(&sanitize_presence_name(name))
+            .map(|(_, target)| *target)
+    }
+
+    /// Stop tracking `name`; returns whether an entry was present.
+    pub fn remove(&mut self, name: &str) -> bool {
+        self.values.remove(&sanitize_presence_name(name)).is_some()
+    }
+
+    /// Stop tracking every peer.
+    pub fn clear(&mut self) {
+        self.values.clear();
+    }
+
+    /// Number of peers currently tracked.
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    /// Whether no peer is currently tracked.
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+}
+
 // -- CollabSession: transport + PresenceState, kept in sync ---------
 
 /// Owns a [`CollabTransport`] and the [`PresenceState`] the panel
@@ -956,6 +1086,12 @@ impl CollabTransport for WebSocketTransport {
 /// * [`Self::pump`] drains the transport and applies each
 ///   [`CollabEvent`] to the participant list in order (see
 ///   [`Self::apply_event`]), returning the drained events.
+/// * Remote playheads are also observed into a
+///   [`SmoothedPlayheads`] map on every remote `PresenceUpdated`;
+///   [`Self::tick_peer_playheads`] advances the smoothed display
+///   values (see that method for the integrator/rendering note).
+///   A remote leave removes the smoothed entry, and disconnect
+///   clears the whole map, mirroring `peer_playheads`.
 /// * [`Self::disconnect`] disconnects the transport and drops the
 ///   remote participants/playheads from the state (the local
 ///   participant and server URL are kept, per
@@ -970,6 +1106,7 @@ pub struct CollabSession {
     pub state: PresenceState,
     local_playhead_sec: f64,
     peer_playheads: BTreeMap<String, f64>,
+    smoothed: SmoothedPlayheads,
 }
 
 impl CollabSession {
@@ -981,6 +1118,7 @@ impl CollabSession {
             state: PresenceState::default(),
             local_playhead_sec: 0.0,
             peer_playheads: BTreeMap::new(),
+            smoothed: SmoothedPlayheads::new(),
         }
     }
 
@@ -1075,6 +1213,7 @@ impl CollabSession {
         self.state.disconnect();
         self.state.participants.retain(|participant| participant.is_self);
         self.peer_playheads.clear();
+        self.smoothed.clear();
     }
 
     /// The local playhead pushed by [`Self::sync_from_state`]
@@ -1140,7 +1279,9 @@ impl CollabSession {
     ///   can never demote the local user).
     /// * `PresenceUpdated`: update the named participant's colour,
     ///   adding them as a remote participant if unknown, and record
-    ///   their playhead (see [`Self::peer_playhead_sec`]).
+    ///   their playhead (see [`Self::peer_playhead_sec`]; a remote
+    ///   update also observes the smoothed target, see
+    ///   [`SmoothedPlayheads`]).
     /// * `ParticipantLeft`: remove the named remote participant(s)
     ///   and their playhead. The local (`is_self`) participant is
     ///   never removed by a remote leave.
@@ -1187,6 +1328,7 @@ impl CollabSession {
                     }
                 };
                 if !is_self {
+                    self.smoothed.observe(&update.name, update.playhead_sec);
                     self.peer_playheads.insert(update.name, update.playhead_sec);
                 }
             }
@@ -1199,6 +1341,7 @@ impl CollabSession {
                     .participants
                     .retain(|p| p.is_self || sanitize_presence_name(&p.name) != key);
                 if !self_left {
+                    self.smoothed.remove(&key);
                     self.peer_playheads.remove(&key);
                 }
             }
@@ -1222,6 +1365,31 @@ impl CollabSession {
     pub fn peer_playheads(&self) -> &BTreeMap<String, f64> {
         &self.peer_playheads
     }
+
+    /// Advance the smoothed remote-playhead display values by
+    /// `dt_sec` seconds (see [`SmoothedPlayheads::tick`]) and
+    /// return the advanced `(name, current_sec)` values, sorted by
+    /// name. Integrator note: call [`Self::pump`] first (it
+    /// observes new targets from `PresenceUpdated`), then call
+    /// this once per frame and render each remote playhead line
+    /// from the returned values rather than the raw
+    /// [`Self::peer_playheads`] targets. An invalid `dt_sec`
+    /// (non-finite or `<= 0.0`) returns an empty vec, unchanged.
+    pub fn tick_peer_playheads(&mut self, dt_sec: f64) -> Vec<(String, f64)> {
+        self.smoothed.tick(dt_sec)
+    }
+
+    /// Smoothed display playhead for the named peer, if tracked
+    /// (the last value advanced by [`Self::tick_peer_playheads`],
+    /// or the first observed target before any tick).
+    pub fn smoothed_peer_playhead_sec(&self, name: &str) -> Option<f64> {
+        self.smoothed.get(name)
+    }
+
+    /// The smoothed-playhead map itself (current/target per peer).
+    pub fn smoothed_playheads(&self) -> &SmoothedPlayheads {
+        &self.smoothed
+    }
 }
 
 impl Default for CollabSession {
@@ -1240,6 +1408,7 @@ impl fmt::Debug for CollabSession {
             .field("connected", &self.transport.is_connected())
             .field("local_playhead_sec", &self.local_playhead_sec)
             .field("peer_playheads", &self.peer_playheads)
+            .field("smoothed", &self.smoothed)
             .finish()
     }
 }
@@ -2223,5 +2392,238 @@ mod tests {
             Some("Ada Lovelace"),
             "disconnect keeps the local participant"
         );
+    }
+
+    // -- smoothed peer playheads (T885) ----------------------------------------
+
+    #[test]
+    fn smoothed_first_observe_seeds_current_and_converges_exponentially() {
+        assert_eq!(SMOOTH_TAU_SEC, 0.15);
+        assert_eq!(SNAP_THRESHOLD_SEC, 0.05);
+        assert_eq!(SNAP_THRESHOLD, SNAP_THRESHOLD_SEC);
+
+        let mut smoothed = SmoothedPlayheads::new();
+        assert!(smoothed.is_empty());
+        assert_eq!(smoothed.get("Ada Lovelace"), None);
+        assert_eq!(smoothed.tick(SMOOTH_TAU_SEC), vec![]);
+
+        // First observation seeds current == target (no sweep from 0).
+        smoothed.observe("Ada Lovelace", 0.0);
+        assert_eq!(smoothed.get("Ada Lovelace"), Some(0.0));
+        assert_eq!(smoothed.target("Ada Lovelace"), Some(0.0));
+        assert_eq!(smoothed.len(), 1);
+
+        // A later observation moves only the target.
+        smoothed.observe("Ada Lovelace", 10.0);
+        assert_eq!(smoothed.get("Ada Lovelace"), Some(0.0));
+        assert_eq!(smoothed.target("Ada Lovelace"), Some(10.0));
+
+        // Each tau-sized tick multiplies the residual by exp(-1):
+        // after n steps current = 10 * (1 - exp(-n)).
+        for expected in [6.321205588285577, 8.646647167633873, 9.50212931632136] {
+            let advanced = smoothed.tick(SMOOTH_TAU_SEC);
+            assert_eq!(advanced.len(), 1);
+            assert_eq!(advanced[0].0, "Ada Lovelace");
+            assert!(
+                (advanced[0].1 - expected).abs() < 1e-9,
+                "tick value {} != hand-computed {expected}",
+                advanced[0].1
+            );
+            let current = smoothed.get("Ada Lovelace").expect("tracked");
+            assert!((current - expected).abs() < 1e-9);
+        }
+        assert_eq!(smoothed.target("Ada Lovelace"), Some(10.0));
+    }
+
+    #[test]
+    fn smoothed_snap_threshold_and_eventual_snap() {
+        let mut smoothed = SmoothedPlayheads::new();
+
+        // Boundary: diff exactly == threshold snaps on any valid tick.
+        smoothed.observe("Ada Lovelace", 0.0);
+        smoothed.observe("Ada Lovelace", SNAP_THRESHOLD_SEC);
+        assert_eq!(
+            smoothed.tick(0.016),
+            vec![("Ada Lovelace".to_string(), SNAP_THRESHOLD_SEC)]
+        );
+        assert_eq!(smoothed.get("Ada Lovelace"), Some(0.05));
+
+        // Just inside the threshold also snaps.
+        smoothed.observe("Grace Hopper", 1.0);
+        smoothed.observe("Grace Hopper", 1.04);
+        smoothed.tick(0.016);
+        assert_eq!(smoothed.get("Grace Hopper"), Some(1.04));
+
+        // Just outside: a tiny tick creeps by
+        // 0.06 * (1 - exp(-0.001 / 0.15)) ~ 0.00039867, not a snap.
+        smoothed.observe("Alan Turing", 0.0);
+        smoothed.observe("Alan Turing", 0.06);
+        let advanced = smoothed.tick(0.001);
+        let alan = advanced
+            .iter()
+            .find(|(name, _)| name == "Alan Turing")
+            .map(|(_, value)| *value)
+            .expect("Alan tracked");
+        assert!((alan - 0.0003986696246979338).abs() < 1e-12, "got {alan}");
+        assert!(alan > 0.0 && alan < 0.01);
+
+        // Repeated ticks eventually cross the threshold and snap exactly.
+        for _ in 0..100 {
+            smoothed.tick(0.05);
+        }
+        assert_eq!(smoothed.get("Alan Turing"), Some(0.06));
+        assert_eq!(smoothed.get("Grace Hopper"), Some(1.04));
+    }
+
+    #[test]
+    fn smoothed_invalid_dt_and_invalid_observe_are_noops() {
+        let mut smoothed = SmoothedPlayheads::new();
+        smoothed.observe("Ada Lovelace", 0.0);
+        smoothed.observe("Ada Lovelace", 10.0);
+
+        for dt in [-1.0, 0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(smoothed.tick(dt), vec![], "dt={dt} must be a no-op");
+            assert_eq!(smoothed.get("Ada Lovelace"), Some(0.0), "dt={dt}");
+        }
+
+        // Non-finite/negative targets are ignored, for existing and
+        // new names alike.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -5.0] {
+            smoothed.observe("Ada Lovelace", bad);
+            smoothed.observe("New Peer", bad);
+        }
+        assert_eq!(smoothed.get("Ada Lovelace"), Some(0.0));
+        assert_eq!(smoothed.target("Ada Lovelace"), Some(10.0));
+        assert_eq!(smoothed.get("New Peer"), None);
+        assert_eq!(smoothed.len(), 1);
+
+        // A valid tick still advances toward the untouched target.
+        let advanced = smoothed.tick(SMOOTH_TAU_SEC);
+        assert_eq!(advanced.len(), 1);
+        assert!((advanced[0].1 - 6.321205588285577).abs() < 1e-9);
+    }
+
+    #[test]
+    fn smoothed_remove_clear_and_name_sanitizing() {
+        let mut smoothed = SmoothedPlayheads::new();
+        smoothed.observe("Ada Lovelace", 2.0);
+        smoothed.observe("Grace Hopper", 3.0);
+        smoothed.observe("Alan Turing", 4.0);
+        assert_eq!(smoothed.len(), 3);
+
+        // Names are sanitized like peer keys: padding is trimmed.
+        smoothed.observe("  Grace Hopper  ", 9.0);
+        assert_eq!(smoothed.target("Grace Hopper"), Some(9.0));
+        assert_eq!(smoothed.get(" Grace Hopper "), Some(3.0));
+
+        assert!(smoothed.remove("Ada Lovelace"));
+        assert_eq!(smoothed.get("Ada Lovelace"), None);
+        assert_eq!(smoothed.target("Ada Lovelace"), None);
+        assert!(!smoothed.remove("Ada Lovelace"), "second remove is a no-op");
+        assert!(!smoothed.remove("Nobody Here"));
+        assert_eq!(smoothed.len(), 2);
+
+        // Tick returns every tracked peer, sorted by name.
+        let names: Vec<String> = smoothed
+            .tick(0.016)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(names, vec!["Alan Turing".to_string(), "Grace Hopper".to_string()]);
+
+        smoothed.clear();
+        assert!(smoothed.is_empty());
+        assert_eq!(smoothed.len(), 0);
+        assert_eq!(smoothed.get("Grace Hopper"), None);
+        assert_eq!(smoothed.tick(SMOOTH_TAU_SEC), vec![]);
+    }
+
+    #[test]
+    fn session_loopback_smoothed_playheads_observe_and_tick() {
+        let url = "loopback://t885-smoothed-session";
+        let (a_transport, b_transport) = loopback_pair(url);
+        let mut a = CollabSession::from_transport(a_transport);
+        a.state
+            .add_participant(Participant::with_default_color("Ada Lovelace", true));
+        a.set_local_playhead_sec(2.0);
+        let mut b = CollabSession::from_transport(b_transport);
+        b.state
+            .add_participant(Participant::with_default_color("Grace Hopper", true));
+
+        assert_eq!(a.connect(url), Ok(()));
+        assert_eq!(b.connect(url), Ok(()));
+
+        // B's connect snapshot observes Ada at 2.0: the first
+        // observation seeds the smoothed current at the target.
+        b.pump();
+        assert_eq!(b.peer_playhead_sec("Ada Lovelace"), Some(2.0));
+        assert_eq!(b.smoothed_peer_playhead_sec("Ada Lovelace"), Some(2.0));
+        assert_eq!(
+            b.smoothed_peer_playhead_sec("Grace Hopper"),
+            None,
+            "no self-echo, so self is never smoothed"
+        );
+        a.pump();
+        assert_eq!(a.smoothed_peer_playhead_sec("Grace Hopper"), Some(0.0));
+
+        // Ada's raw playhead jumps to 12.0; the smoothed value
+        // stays at 2.0 until ticked.
+        a.sync_from_state_with_playhead(12.0);
+        let ada_color = default_color_for_name("Ada Lovelace");
+        assert_eq!(
+            b.pump(),
+            vec![CollabEvent::PresenceUpdated(presence(
+                "Ada Lovelace",
+                ada_color,
+                12.0
+            ))]
+        );
+        assert_eq!(b.peer_playhead_sec("Ada Lovelace"), Some(12.0));
+        assert_eq!(b.smoothed_peer_playhead_sec("Ada Lovelace"), Some(2.0));
+
+        // One tau tick: 2 + (12-2) * (1 - exp(-1)) = 8.321205588285576.
+        let advanced = b.tick_peer_playheads(SMOOTH_TAU_SEC);
+        assert_eq!(advanced.len(), 1);
+        assert_eq!(advanced[0].0, "Ada Lovelace");
+        assert!(
+            (advanced[0].1 - 8.321205588285576).abs() < 1e-9,
+            "got {}",
+            advanced[0].1
+        );
+        let current = b
+            .smoothed_peer_playhead_sec("Ada Lovelace")
+            .expect("Ada tracked");
+        assert!((current - 8.321205588285576).abs() < 1e-9);
+        assert_eq!(b.peer_playhead_sec("Ada Lovelace"), Some(12.0), "raw target unchanged");
+
+        // Invalid dt through the session is an empty no-op.
+        assert_eq!(b.tick_peer_playheads(-1.0), vec![]);
+        let after_bad_dt = b
+            .smoothed_peer_playhead_sec("Ada Lovelace")
+            .expect("Ada tracked");
+        assert!((after_bad_dt - 8.321205588285576).abs() < 1e-9);
+
+        // Presence naming the local user records neither a raw nor
+        // a smoothed peer playhead.
+        b.apply_event(&CollabEvent::PresenceUpdated(presence(
+            "Grace Hopper",
+            "#12a594",
+            99.0,
+        )));
+        assert_eq!(b.smoothed_peer_playhead_sec("Grace Hopper"), None);
+        assert_eq!(b.peer_playhead_sec("Grace Hopper"), None);
+
+        // Disconnect clears B's smoothed map; A receiving the leave
+        // drops Grace's smoothed entry.
+        b.disconnect();
+        assert_eq!(b.smoothed_peer_playhead_sec("Ada Lovelace"), None);
+        assert_eq!(b.peer_playhead_sec("Ada Lovelace"), None);
+        assert_eq!(
+            a.pump(),
+            vec![CollabEvent::ParticipantLeft("Grace Hopper".to_string())]
+        );
+        assert_eq!(a.smoothed_peer_playhead_sec("Grace Hopper"), None);
+        assert_eq!(a.tick_peer_playheads(SMOOTH_TAU_SEC), vec![]);
+        a.disconnect();
     }
 }

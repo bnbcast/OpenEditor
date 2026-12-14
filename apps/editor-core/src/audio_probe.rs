@@ -77,6 +77,46 @@ pub fn channel_count(text: &str) -> u32 {
     0
 }
 
+/// Canonical layout label for a channel count:
+///
+/// | channels | label     |
+/// |----------|-----------|
+/// | 0        | `"unknown"` |
+/// | 1        | `"mono"`    |
+/// | 2        | `"stereo"`  |
+/// | 3        | `"2.1"`     |
+/// | 4        | `"3.1"`     |
+/// | 5        | `"4.0"`     |
+/// | 6        | `"5.1"`     |
+/// | 7        | `"6.1"`     |
+/// | 8        | `"7.1"`     |
+/// | _ (≥ 9)  | `"custom"`  |
+///
+/// The count alone is lossy for some widths (3 channels may be `2.1` or
+/// `3.0`, 4 may be `quad`/`4.0`, 5 may be `5.0`); the labels above are the
+/// canonical ones chosen for each count. Counts above 8 have no canonical
+/// label here and report `"custom"` rather than guessing a layout.
+pub fn channel_layout_label(channels: u32) -> &'static str {
+    match channels {
+        0 => "unknown",
+        1 => "mono",
+        2 => "stereo",
+        3 => "2.1",
+        4 => "3.1",
+        5 => "4.0",
+        6 => "5.1",
+        7 => "6.1",
+        8 => "7.1",
+        _ => "custom",
+    }
+}
+
+/// Whether a channel count is a surround layout: 6 or more channels
+/// (i.e. `5.1` and up, including `"custom"` counts above 8).
+pub fn is_surround(channels: u32) -> bool {
+    channels >= 6
+}
+
 /// `"128 kb/s"` search in the remainder of an `Audio:` stream line.
 fn parse_stream_bitrate_kbps(line: &str) -> Option<u64> {
     let bytes = line.as_bytes();
@@ -104,6 +144,18 @@ pub struct ParsedAudioStream {
     pub channels: u32,
     pub sample_format: String,
     pub bitrate_kbps: Option<u64>,
+}
+
+/// Layout label for a parsed stream.
+///
+/// `ParsedAudioStream` carries no layout-string field (parsing reduces the
+/// layout text to `channels` via [`channel_count`]), so the label is
+/// derived solely from `stream.channels` through [`channel_layout_label`];
+/// codec, profile, and sample format never influence it. Deriving from the
+/// count also sanitizes the result: only the canonical labels documented on
+/// [`channel_layout_label`] (or `"unknown"` / `"custom"`) can be returned.
+pub fn layout_label_for_stream(stream: &ParsedAudioStream) -> String {
+    channel_layout_label(stream.channels).to_string()
 }
 
 /// Manual port of Electron's stream regex:
@@ -195,5 +247,97 @@ mod tests {
         assert_eq!(channel_count("5.1"), 6);
         assert_eq!(channel_count("mono"), 1);
         assert_eq!(channel_count("weird"), 0);
+    }
+
+    #[test]
+    fn channel_layout_label_table_all_branches() {
+        let table: [(u32, &str); 11] = [
+            (0, "unknown"),
+            (1, "mono"),
+            (2, "stereo"),
+            (3, "2.1"),
+            (4, "3.1"),
+            (5, "4.0"),
+            (6, "5.1"),
+            (7, "6.1"),
+            (8, "7.1"),
+            (9, "custom"),
+            (u32::MAX, "custom"),
+        ];
+        for (channels, label) in table {
+            assert_eq!(channel_layout_label(channels), label, "channels={channels}");
+        }
+    }
+
+    #[test]
+    fn is_surround_boundary() {
+        assert!(!is_surround(0));
+        assert!(!is_surround(1));
+        assert!(!is_surround(2));
+        assert!(!is_surround(5));
+        assert!(is_surround(6));
+        assert!(is_surround(7));
+        assert!(is_surround(8));
+        // Above the canonical table the label is "custom", but the count
+        // is still surround by the >= 6 rule.
+        assert!(is_surround(9));
+        assert!(is_surround(u32::MAX));
+    }
+
+    fn stream_with_channels(channels: u32) -> ParsedAudioStream {
+        ParsedAudioStream {
+            codec: "aac".to_string(),
+            profile: Some("LC".to_string()),
+            sample_rate: 48000,
+            channels,
+            sample_format: "fltp".to_string(),
+            bitrate_kbps: Some(128),
+        }
+    }
+
+    #[test]
+    fn layout_label_for_stream_uses_channels() {
+        // Precedence: `channels` is the stream's only layout source, so it
+        // alone decides the label regardless of codec/profile/format.
+        assert_eq!(layout_label_for_stream(&stream_with_channels(0)), "unknown");
+        assert_eq!(layout_label_for_stream(&stream_with_channels(1)), "mono");
+        assert_eq!(layout_label_for_stream(&stream_with_channels(2)), "stereo");
+        assert_eq!(layout_label_for_stream(&stream_with_channels(6)), "5.1");
+        assert_eq!(layout_label_for_stream(&stream_with_channels(8)), "7.1");
+        assert_eq!(layout_label_for_stream(&stream_with_channels(12)), "custom");
+
+        let misleading = ParsedAudioStream {
+            codec: "stereo".to_string(),
+            profile: Some("mono".to_string()),
+            sample_format: "5.1".to_string(),
+            ..stream_with_channels(6)
+        };
+        assert_eq!(layout_label_for_stream(&misleading), "5.1");
+    }
+
+    #[test]
+    fn layout_label_for_stream_matches_parsed_lines() {
+        let surround = parse_audio_stream_line(
+            "  Stream #0:1: Audio: ac3, 48000 Hz, 5.1, fltp, 640 kb/s",
+        )
+        .expect("5.1 stream");
+        assert_eq!(surround.channels, 6);
+        assert_eq!(layout_label_for_stream(&surround), "5.1");
+        assert!(is_surround(surround.channels));
+
+        let stereo = parse_audio_stream_line(
+            "  Stream #0:0: Audio: pcm_s16le, 44100 Hz, 2 channels, s16, 1411 kb/s",
+        )
+        .expect("pcm stream");
+        assert_eq!(layout_label_for_stream(&stereo), "stereo");
+        assert!(!is_surround(stereo.channels));
+
+        // Unrecognized layout text parses to 0 channels -> "unknown".
+        let weird = parse_audio_stream_line(
+            "  Stream #0:2: Audio: aac, 48000 Hz, weird, fltp, 128 kb/s",
+        )
+        .expect("weird-layout stream");
+        assert_eq!(weird.channels, 0);
+        assert_eq!(layout_label_for_stream(&weird), "unknown");
     }
 }

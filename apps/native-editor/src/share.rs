@@ -15,6 +15,26 @@
 //! returns the server-issued URL; the panel and [`ShareState`] stay
 //! unchanged. Until then, treat the generated link as a UI placeholder.
 //!
+//! Role/expiry layer (T784, pure + URL-compatible): [`ShareState::role`]
+//! is [`ShareRole::Viewer`] by default and only [`ShareRole::Editor`]
+//! changes a generated URL, by appending `?role=editor` (or
+//! `&role=editor` when the link already has a query). A viewer link is
+//! byte-identical to the pre-T784 bare link, so existing URLs/links
+//! keep working unchanged. [`ShareState::expires_at_unix`] is `None`
+//! ("never expires") by default; a past value is kept (not cleared) so
+//! [`expiry_label`] can display it as expired. See
+//! [`build_share_link_with_role`], [`is_expired_link`], and
+//! [`format_unix_date`].
+//!
+//! Reverse parsing (T886, pure): [`parse_share_link`] inverts
+//! [`build_share_link_with_role`] -- it splits a built (or legacy
+//! bare) link at its last `/p/` segment boundary into a
+//! [`ParsedShareLink`] `{ base_url, project_id, role }`, reading the
+//! role back from the `role` query parameter and discarding any
+//! fragment. See [`parse_share_link`] for the exact semantics,
+//! including the canonical-base rule for links built from a base
+//! that already ended in `/p`.
+//!
 //! Wire-up: hold a [`ShareState`] in app state and render the panel
 //! each frame, either inline with [`show_share_panel`] /
 //! [`ShareState::show_panel`] or as a window with
@@ -37,6 +57,68 @@ use egui::{Button, Context, TextEdit, Ui, Window};
 /// Base URL used by [`default_share_link`] / the panel's default
 /// Generate behaviour. [`build_share_link`] appends `/p/{id}` to it.
 pub const DEFAULT_BASE_URL: &str = "https://app.openreel.video";
+
+// ---------------------------------------------------------------------------
+// Role
+// ---------------------------------------------------------------------------
+
+/// Access role carried by a share link (T784).
+///
+/// `Viewer` is the default and is URL-compatible with links generated
+/// before this layer existed: it adds nothing to the URL (see
+/// [`build_share_link_with_role`]). Only `Editor` is encoded, as the
+/// `role=editor` query parameter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShareRole {
+    /// Read-only share (default). Produces the bare legacy link.
+    #[default]
+    Viewer,
+    /// Editable share. Encoded as `?role=editor` / `&role=editor`.
+    Editor,
+}
+
+impl ShareRole {
+    /// Exact wire string used in the `role` query parameter:
+    /// `"viewer"` or `"editor"` (lowercase).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Viewer => "viewer",
+            Self::Editor => "editor",
+        }
+    }
+
+    /// Human-readable panel label: `"Viewer"` or `"Editor"`.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Viewer => "Viewer",
+            Self::Editor => "Editor",
+        }
+    }
+
+    /// Parse a wire/role string leniently: surrounding whitespace and
+    /// case are ignored, so `"editor"`, `"Editor"`, and `" EDITOR "`
+    /// are [`Self::Editor`]. *Any* other value -- `"viewer"`, `""`, or
+    /// an unknown string -- is [`Self::Viewer`]. This fail-safe default
+    /// is deliberate: an unrecognised role in a pasted/configured link
+    /// must never accidentally grant edit access.
+    pub fn from_str(s: &str) -> Self {
+        if s.trim().eq_ignore_ascii_case("editor") {
+            Self::Editor
+        } else {
+            Self::Viewer
+        }
+    }
+
+    /// Every role, in panel order (Viewer first).
+    pub const ALL: &'static [ShareRole; 2] = &[Self::Viewer, Self::Editor];
+}
+
+impl std::fmt::Display for ShareRole {
+    /// Formats as the wire string, like [`ShareRole::as_str`].
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Pure link building
@@ -133,6 +215,25 @@ fn base_has_p_path_segment(base: &str) -> bool {
     path == "p" || path.ends_with("/p")
 }
 
+/// Append `role=<role>` to `link` as a query parameter, for
+/// [`ShareRole::Editor`] only: `?role=editor` when the link has no
+/// query yet, `&role=editor` when it already contains `?`. A fragment
+/// (`#...`), if present, stays last (the parameter is inserted before
+/// it). [`ShareRole::Viewer`] -- and blank links -- are returned
+/// unchanged, so viewer links are byte-identical to the legacy bare
+/// link.
+fn append_role_query(link: &str, role: ShareRole) -> String {
+    if role == ShareRole::Viewer || link.trim().is_empty() {
+        return link.to_string();
+    }
+    let (main, fragment) = match link.find('#') {
+        Some(idx) => (&link[..idx], &link[idx..]),
+        None => (link, ""),
+    };
+    let separator = if main.contains('?') { "&" } else { "?" };
+    format!("{main}{separator}role={}{fragment}", role.as_str())
+}
+
 /// Join `base_url` and `project_id` into a share link: `{base}/p/{id}`.
 ///
 /// Pure: no I/O, no globals. The base is trimmed of surrounding
@@ -144,7 +245,29 @@ fn base_has_p_path_segment(base: &str) -> bool {
 /// empty base yields the relative `/p/{id}`. (Callers that *store* a
 /// generated link should use the guarded state/panel layer, which
 /// refuses empty ids instead of storing that bare base.)
+///
+/// This is the legacy viewer-only form: it delegates to
+/// [`build_share_link_with_role`] with [`ShareRole::Viewer`], so its
+/// output is byte-identical to the pre-T784 link for every input.
 pub fn build_share_link(base_url: &str, project_id: &str) -> String {
+    build_share_link_with_role(base_url, project_id, ShareRole::Viewer)
+}
+
+/// Like [`build_share_link`], plus an access role (T784).
+///
+/// Compatibility guarantee: for [`ShareRole::Viewer`] (the default)
+/// the result is *exactly* [`build_share_link`]'s bare
+/// `{base}/p/{id}` -- no query parameter is added, so links/tests
+/// pinned before the role layer are unchanged byte-for-byte. For
+/// [`ShareRole::Editor`] the bare link gains `role=editor` as a query
+/// parameter: `?role=editor` if the built link has no `?` yet,
+/// `&role=editor` if the base already brought a query (see
+/// `append_role_query` for the fragment rule).
+///
+/// An id that sanitizes to empty still yields the trimmed base alone,
+/// *without* a role parameter: there is no share target for the role
+/// to describe.
+pub fn build_share_link_with_role(base_url: &str, project_id: &str, role: ShareRole) -> String {
     let base = base_url
         .trim()
         .trim_end_matches(|c: char| c == '/' || c.is_whitespace());
@@ -152,14 +275,14 @@ pub fn build_share_link(base_url: &str, project_id: &str) -> String {
     if id.is_empty() {
         return base.to_string();
     }
-    if base.is_empty() {
-        return format!("/p/{id}");
-    }
-    if base_has_p_path_segment(base) {
+    let bare = if base.is_empty() {
+        format!("/p/{id}")
+    } else if base_has_p_path_segment(base) {
         format!("{base}/{id}")
     } else {
         format!("{base}/p/{id}")
-    }
+    };
+    append_role_query(&bare, role)
 }
 
 /// The panel's default link builder: the local placeholder
@@ -168,13 +291,298 @@ pub fn default_share_link(project_id: &str) -> String {
     build_share_link(DEFAULT_BASE_URL, project_id)
 }
 
+/// [`default_share_link`] with an explicit role; see
+/// [`build_share_link_with_role`]. Viewer yields the bare placeholder.
+pub fn default_share_link_with_role(project_id: &str, role: ShareRole) -> String {
+    build_share_link_with_role(DEFAULT_BASE_URL, project_id, role)
+}
+
+// ---------------------------------------------------------------------------
+// Parsing (reverse of building, T886)
+// ---------------------------------------------------------------------------
+
+/// A share link broken back into its parts by [`parse_share_link`]
+/// (T886). See that function for the exact splitting rules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedShareLink {
+    /// Canonical base URL: the part before the last `/p/` segment
+    /// boundary in the fragment-stripped link, e.g. `https://x.test`
+    /// for `https://x.test/p/{id}`. For a link built from a base that
+    /// already ended in `/p` (the builder's reuse case) that trailing
+    /// `/p` segment is *dropped*, so this is the base without it; for
+    /// the empty-base relative link `/p/{id}` it is `""`. A base that
+    /// itself carried a query (builder quirk, see [`parse_share_link`])
+    /// keeps that query here, e.g. `https://x.test?x=1`.
+    pub base_url: String,
+    /// Project id segment after the `/p/` boundary, normalized
+    /// through [`sanitize_project_id`] (after percent-decoding, so a
+    /// builder-encoded segment round-trips instead of
+    /// double-encoding). Guaranteed non-empty when a link parses.
+    pub project_id: String,
+    /// Role read from the `role` query parameter
+    /// ([`ShareRole::Viewer`] when absent); see [`parse_share_link`].
+    pub role: ShareRole,
+}
+
+/// Percent-decode `%XX` escapes in a path segment (inverse of
+/// `percent_encode_path_segment`): valid hex escapes become bytes,
+/// anything else (including a dangling/invalid `%`) passes through
+/// verbatim. Bytes are decoded as lossy UTF-8. `+` is *not* a space
+/// -- this is a path segment, not a query string.
+fn percent_decode_path_segment(input: &str) -> String {
+    fn hex_value(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            if let (Some(high), Some(low)) =
+                (hex_value(bytes[index + 1]), hex_value(bytes[index + 2]))
+            {
+                out.push((high << 4) | low);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Normalize a raw id segment from a link: percent-decode it (the
+/// inverse of the builder's encoding, so `a%20b` round-trips to the
+/// sanitized id `a%20b` instead of double-encoding to `a%2520b`),
+/// then run it through [`sanitize_project_id`]. `None` when nothing
+/// survives sanitizing (empty / whitespace-only segment).
+fn parsed_project_id(raw_segment: &str) -> Option<String> {
+    let id = sanitize_project_id(&percent_decode_path_segment(raw_segment));
+    if id.is_empty() {
+        None
+    } else {
+        Some(id)
+    }
+}
+
+/// Role encoded in `main`'s query (fragment already stripped):
+/// exact parameter parsing -- split at the first `?`, split the
+/// query on `&`, and take the *first* parameter whose key is
+/// exactly `"role"` (lowercase; `xrole=` does not count). Its value
+/// goes through the lenient [`ShareRole::from_str`], so the
+/// builder's lowercase `editor` parses as [`ShareRole::Editor`],
+/// other casings (`EDITOR`, `Editor`) are accepted too, and any
+/// other value (including `viewer`) fails safe to
+/// [`ShareRole::Viewer`]. No `role` parameter also means Viewer.
+fn role_from_link_query(main: &str) -> ShareRole {
+    let Some(query_start) = main.find('?') else {
+        return ShareRole::Viewer;
+    };
+    let query = &main[query_start + 1..];
+    for param in query.split('&') {
+        if param.is_empty() {
+            continue;
+        }
+        let (key, value) = match param.split_once('=') {
+            Some((key, value)) => (key, value),
+            None => (param, ""),
+        };
+        if key == "role" {
+            return ShareRole::from_str(value);
+        }
+    }
+    ShareRole::Viewer
+}
+
+/// Parse a share link built by [`build_share_link_with_role`] (or a
+/// legacy bare link from [`build_share_link`]) back into its
+/// [`ParsedShareLink`] parts (T886): the reverse of building.
+///
+/// Semantics, in order:
+///
+/// * Surrounding whitespace is trimmed. The fragment (everything
+///   from the first `#`) is then discarded, so a `role=` or `/p/`
+///   inside a fragment is ignored and a role *before* `#` is found.
+/// * Trailing `/` characters are trimmed pre-parse (from the path),
+///   so `.../p/{id}/` and `.../p/{id}/?role=editor` parse.
+/// * Role: exact query-parameter parsing (see `role_from_link_query`):
+///   first `role` parameter wins, its value is case-insensitive
+///   ([`ShareRole::from_str`]); absent or unrecognized means
+///   [`ShareRole::Viewer`].
+/// * Path: the part before the first `?` must contain a `/p/`
+///   segment boundary. The *last* `/p/` in that path is the
+///   boundary -- this inverts `base_has_p_path_segment`, including
+///   its authority rule (`https://p/p/{id}` parses with base
+///   `https://p`, not host-as-segment). The tail after the boundary
+///   is the id segment and must contain no further `/`; it is
+///   percent-decoded then sanitized via [`sanitize_project_id`]
+///   (empty result -> `None`). The base is everything before the
+///   boundary: scheme + host (`https://x.test`), a scheme-less
+///   `example.test`, a deeper path (`https://x.test/help`), or `""`
+///   for the root-relative `/p/{id}`.
+/// * Builder query-base quirk: when the proper path has no `/p/`
+///   at all, the last `/p/` of the whole fragment-stripped link is
+///   used instead. That is the form the builder produces from a
+///   base that already carried a query -- `?x=1` is part of the
+///   base, so the built link is `{base}/p/{id}&role=editor` with
+///   `/p/{id}` *after* the `?` -- and the parse inverts it (the id
+///   then ends at the `?`/`&` separator the builder appended the
+///   role with). A proper path that *does* contain `/p/` is
+///   authoritative: a `/p/` inside its query is never treated as
+///   the segment boundary.
+///
+/// Round-trip: for a base without a `#` fragment and an id that
+/// sanitizes non-empty, `parse_share_link(build_share_link_with_role(base, id, role))`
+/// yields `role`, `sanitize_project_id(id)`, and the canonical
+/// base -- the builder-trimmed base, except that a base already
+/// ending in `/p` loses that segment (it is indistinguishable in
+/// the built link from a base without it). An id sanitizing to
+/// empty builds the bare base (no `/p/{id}`), which parses to
+/// `None`. Garbage -- empty input, no `/p/` boundary, a further
+/// `/` after the id, or an empty sanitized id -- is `None`.
+pub fn parse_share_link(url: &str) -> Option<ParsedShareLink> {
+    let url = url.trim();
+    if url.is_empty() {
+        return None;
+    }
+    // Fragment stripped first: nothing from the first `#` onwards
+    // participates in role extraction or `/p/` detection.
+    let main = url.split('#').next().unwrap_or("");
+    if main.is_empty() {
+        return None;
+    }
+    let role = role_from_link_query(main);
+
+    // Proper path interpretation: the path (before the first `?`)
+    // carries the last `/p/` boundary, with trailing slashes
+    // pre-trimmed. When it does, this interpretation is
+    // authoritative -- even when the id then proves invalid.
+    let path = main.split('?').next().unwrap_or(main);
+    let path = path.trim_end_matches('/');
+    if path.contains("/p/") {
+        let boundary = path.rfind("/p/")?;
+        let raw_id = &path[boundary + "/p/".len()..];
+        if raw_id.contains('/') {
+            return None;
+        }
+        return Some(ParsedShareLink {
+            base_url: path[..boundary].to_string(),
+            project_id: parsed_project_id(raw_id)?,
+            role,
+        });
+    }
+
+    // Builder query-base fallback (see the doc comment): the base
+    // carried its own `?`, so `/p/{id}` sits after it in the built
+    // link and only exists in the whole fragment-stripped string.
+    // The id segment ends at the next `?`/`&` (the role separator
+    // the builder appended); a trailing `/` on it is trimmed.
+    let main = main.trim_end_matches('/');
+    let boundary = main.rfind("/p/")?;
+    let raw_tail = &main[boundary + "/p/".len()..];
+    let id_end = raw_tail.find(['?', '&']).unwrap_or(raw_tail.len());
+    let raw_id = raw_tail[..id_end].trim_end_matches('/');
+    if raw_id.contains('/') {
+        return None;
+    }
+    Some(ParsedShareLink {
+        base_url: main[..boundary].to_string(),
+        project_id: parsed_project_id(raw_id)?,
+        role,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Expiry (pure)
+// ---------------------------------------------------------------------------
+
+/// Sanitize a text expiry (e.g. from a text field or a pasted link
+/// parameter) into `expires_at_unix` form (T784): `None`, blank, or
+/// unparseable input (non-numeric, fractional, overflowing `i64`)
+/// becomes `None` ("never expires"); a parseable integer is kept
+/// verbatim -- *even when it is in the past*. Keeping a past value is
+/// deliberate: it lets [`expiry_label`] display "Expired" instead of
+/// silently pretending the link never expires. Surrounding whitespace
+/// and a leading `+`/`-` follow `i64` parsing after trimming.
+pub fn sanitize_expires_at_unix(raw: Option<&str>) -> Option<i64> {
+    let raw = raw?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    raw.parse::<i64>().ok()
+}
+
+/// Whether the link described by `state` is expired at `now_unix`
+/// (Unix epoch seconds) (T784).
+///
+/// Boundary: the link is expired *at* its expiry instant, i.e.
+/// `now_unix >= expires_at_unix`. `expires_at_unix == None` ("never
+/// expires") is never expired.
+pub fn is_expired_link(state: &ShareState, now_unix: i64) -> bool {
+    match state.expires_at_unix {
+        Some(expires_at) => now_unix >= expires_at,
+        None => false,
+    }
+}
+
+/// Panel label for `state`'s expiry at `now_unix` (T784): `"Never
+/// expires"` when unset, `"Expired"` when [`is_expired_link`] holds,
+/// otherwise `"Expires YYYY-MM-DD"` via [`format_unix_date`].
+pub fn expiry_label(state: &ShareState, now_unix: i64) -> String {
+    match state.expires_at_unix {
+        None => "Never expires".to_string(),
+        Some(expires_at) if now_unix >= expires_at => "Expired".to_string(),
+        Some(expires_at) => format!("Expires {}", format_unix_date(expires_at)),
+    }
+}
+
+/// Format Unix epoch seconds as a UTC `YYYY-MM-DD` calendar date
+/// (T784; no chrono dependency).
+///
+/// Small adaptation of the civil-from-days conversion in
+/// `crash.rs::format_unix_timestamp_utc` (Howard Hinnant's algorithm),
+/// generalised to signed input: the day number uses Euclidean
+/// division (`div_euclid`), so negative timestamps floor into the
+/// previous day (`-1` -> `1969-12-31`) instead of truncating toward
+/// zero, and the era uses `div_euclid` so `[0, 146096]` day-of-era
+/// ranges hold for dates before the epoch too. Leap years follow the
+/// Gregorian rules encoded by the algorithm (2000 and 2024 are leap
+/// years; 1900 and 2100 are not). Years outside `0..=9999` are printed
+/// with as many digits as needed (the `{:04}` padding is a minimum).
+pub fn format_unix_date(epoch_secs: i64) -> String {
+    let days = epoch_secs.div_euclid(86_400);
+    // Civil-from-days (Howard Hinnant's algorithm); eras are
+    // 400-year cycles of 146097 days starting 0000-03-01-based epochs
+    // shifted by 719468 days (0000-03-01 to 1970-01-01).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097; // [0, 146096]
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let day = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    if month <= 2 {
+        year += 1;
+    }
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
 // ---------------------------------------------------------------------------
 // Panel state + UI
 // ---------------------------------------------------------------------------
 
 /// State for the share panel: the last generated link, if any, whether
-/// it has been copied to the clipboard since, and the project id it was
-/// generated for.
+/// it has been copied to the clipboard since, the project id it was
+/// generated for, its access [`role`](Self::role), and its optional
+/// expiry ([`expires_at_unix`](Self::expires_at_unix), T784).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ShareState {
     /// The generated share link (`None` until Generate is clicked).
@@ -182,6 +590,26 @@ pub struct ShareState {
     /// `true` after the Copy button copied [`Self::link`] to the
     /// clipboard; reset to `false` whenever a new link is generated.
     pub copied: bool,
+    /// Access role for the next generated link (T784). Default
+    /// [`ShareRole::Viewer`], which keeps generated links byte-identical
+    /// to the legacy bare link; [`ShareRole::Editor`] appends
+    /// `role=editor` when a link is generated (see `set_link`). Set via
+    /// [`Self::set_role`]/the panel selector (assigning this field
+    /// directly also works, but does not invalidate a stale link the
+    /// way `set_role` does). Cleared back to Viewer by [`Self::reset`],
+    /// including when the panel drops a link generated for another
+    /// project.
+    pub role: ShareRole,
+    /// Expiry of the shared link as Unix epoch seconds, or `None` for
+    /// "never expires" (T784, the default). A past value is kept as-is
+    /// (not auto-cleared) so [`expiry_label`] shows "Expired";
+    /// [`is_expired_link`] decides expiry (`now >= expires_at`). Set
+    /// via [`Self::set_expires_at_unix`],
+    /// [`Self::set_expires_at_str`], or directly. Cleared to `None` by
+    /// [`Self::reset`]. Expiry is display/state only: it is *not*
+    /// encoded into the generated URL, so it cannot change the
+    /// viewer-compatibility guarantee.
+    pub expires_at_unix: Option<i64>,
     /// The (raw) project id passed to [`Self::generate`] /
     /// [`Self::generate_with`] when [`Self::link`] was produced, or
     /// `None` when there is no generated link -- including when a
@@ -204,14 +632,71 @@ impl ShareState {
     /// clear [`Self::copied`] (a previously copied link is no longer
     /// the current one).
     fn set_link(&mut self, link: String, project_id: &str) -> &str {
-        self.link = Some(link);
+        // T784: the role is applied here, the single funnel for both
+        // generate paths, so the default builder, the panel's injected
+        // builder, and direct generate_with calls all behave alike:
+        // Viewer stores the builder's string byte-for-byte; Editor
+        // appends role=editor (?/& join, see append_role_query). A
+        // custom builder wanting full control of the query should stay
+        // with Viewer (or expect the extra parameter).
+        self.link = Some(append_role_query(&link, self.role));
         self.generated_for_project_id = Some(project_id.to_owned());
         self.copied = false;
         self.link.as_deref().unwrap_or_default()
     }
 
+    /// Set the access role for links generated from now on (T784).
+    ///
+    /// Changing the role invalidates any link generated under the old
+    /// role (it is cleared, with `copied`/`generated_for_project_id`,
+    /// so a stale viewer/editor link is never shown as the new role's
+    /// link); re-setting the *same* role is a no-op and keeps the
+    /// current link. [`Self::expires_at_unix`] is independent and is
+    /// left untouched.
+    pub fn set_role(&mut self, role: ShareRole) {
+        if role == self.role {
+            return;
+        }
+        self.role = role;
+        self.link = None;
+        self.copied = false;
+        self.generated_for_project_id = None;
+    }
+
+    /// Set the link expiry from a typed value (T784): `Some(t)` is
+    /// stored verbatim -- even when `t` is in the past, so
+    /// [`expiry_label`] can show "Expired" rather than silently
+    /// clearing it -- and `None` clears the expiry ("never expires").
+    pub fn set_expires_at_unix(&mut self, expires_at_unix: Option<i64>) {
+        self.expires_at_unix = expires_at_unix;
+    }
+
+    /// Set the link expiry from text (T784), sanitized via
+    /// [`sanitize_expires_at_unix`]: `None`/blank/unparseable input
+    /// clears the expiry, a parseable integer (even in the past) is
+    /// kept.
+    pub fn set_expires_at_str(&mut self, raw: Option<&str>) {
+        self.expires_at_unix = sanitize_expires_at_unix(raw);
+    }
+
+    /// Whether this state's link is expired at `now_unix`; see
+    /// [`is_expired_link`] (expired when `now_unix >= expires_at`,
+    /// never when unset).
+    pub fn is_expired(&self, now_unix: i64) -> bool {
+        is_expired_link(self, now_unix)
+    }
+
+    /// Expiry label for the panel; see [`expiry_label`].
+    pub fn expiry_label(&self, now_unix: i64) -> String {
+        expiry_label(self, now_unix)
+    }
+
     /// Generate a link with the default local placeholder builder
     /// ([`default_share_link`]). Returns the stored link.
+    ///
+    /// With [`ShareRole::Viewer`] (default) the stored link is the bare
+    /// placeholder, byte-identical to pre-T784 links; with
+    /// [`ShareRole::Editor`] it gains `?role=editor`.
     ///
     /// If `project_id` sanitizes to empty there is nothing to share:
     /// the builder is not called, any previous link is cleared, and
@@ -226,7 +711,10 @@ impl ShareState {
 
     /// Generate a link via the injected `generate` closure, which maps
     /// the project id to a share URL (e.g. a future cloud upload). The
-    /// returned string is stored verbatim. Returns the stored link.
+    /// returned string is stored verbatim for [`ShareRole::Viewer`]
+    /// (the default); for [`ShareRole::Editor`] `role=editor` is
+    /// appended as a query parameter (see `append_role_query`).
+    /// Returns the stored link.
     ///
     /// If `project_id` sanitizes to empty the closure is not called,
     /// any previous link is cleared, and `""` is returned.
@@ -279,13 +767,18 @@ impl ShareState {
         }
     }
 
-    /// Forget the generated link, the copied flag, and the project id
-    /// the link was generated for. (The panel calls this automatically
-    /// when a generated link's project no longer matches; manual
-    /// callers may call it on any project change.)
+    /// Forget the generated link, the copied flag, the project id the
+    /// link was generated for, and (T784) the role/expiry selections:
+    /// the state returns to [`ShareState::default()`] (Viewer, never
+    /// expires). (The panel calls this automatically when a generated
+    /// link's project no longer matches, so a role/expiry chosen for
+    /// the previous project must be re-selected for the new one;
+    /// manual callers may call it on any project change.)
     pub fn reset(&mut self) {
         self.link = None;
         self.copied = false;
+        self.role = ShareRole::Viewer;
+        self.expires_at_unix = None;
         self.generated_for_project_id = None;
     }
 
@@ -307,6 +800,15 @@ impl ShareState {
     /// different project is cleared before rendering (see
     /// `clear_if_generated_for_other_project`), so the previous
     /// project's link is never shown under "Share this project".
+    ///
+    /// T784: a Viewer/Editor role selector (via [`Self::set_role`], so
+    /// changing it drops a stale link) and an [`expiry_label`] line
+    /// (computed against the current system time at render) are shown
+    /// above the Generate button. Picking Editor makes the next
+    /// generated link carry `role=editor`; Viewer keeps the bare
+    /// legacy link. Expiry itself is set programmatically
+    /// ([`Self::set_expires_at_unix`]/[`Self::set_expires_at_str`]);
+    /// the panel only displays it.
     pub fn show_panel_with(
         &mut self,
         ui: &mut Ui,
@@ -316,6 +818,33 @@ impl ShareState {
         self.clear_if_generated_for_other_project(project_id);
 
         ui.label("Share this project");
+
+        // Role selector (T784): Viewer/Editor selectable labels.
+        // Edit a copy local to this frame, then go through set_role
+        // so a changed role invalidates a stale link while an
+        // untouched selector leaves the state exactly as-is. (Labels
+        // rather than a ComboBox: no popup/widget-id state to collide
+        // when the panel is rendered more than once in a frame.)
+        let mut role = self.role;
+        ui.horizontal(|ui| {
+            ui.label("Role:");
+            for candidate in ShareRole::ALL {
+                if ui
+                    .selectable_label(role == *candidate, candidate.label())
+                    .clicked()
+                {
+                    role = *candidate;
+                }
+            }
+        });
+        self.set_role(role);
+
+        // Expiry display (T784): pure label logic, current time here.
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+            .unwrap_or(0);
+        ui.label(self.expiry_label(now_unix));
 
         let can_generate = can_generate_link(project_id);
         if ui
@@ -521,6 +1050,196 @@ mod tests {
         );
     }
 
+    // -- role (T784) -------------------------------------------------------
+
+    #[test]
+    fn share_role_as_str_label_and_lenient_from_str() {
+        assert_eq!(ShareRole::Viewer.as_str(), "viewer");
+        assert_eq!(ShareRole::Editor.as_str(), "editor");
+        assert_eq!(ShareRole::Viewer.label(), "Viewer");
+        assert_eq!(ShareRole::Editor.label(), "Editor");
+        assert_eq!(ShareRole::Editor.to_string(), "editor");
+
+        assert_eq!(ShareRole::from_str("editor"), ShareRole::Editor);
+        assert_eq!(ShareRole::from_str("Editor"), ShareRole::Editor);
+        assert_eq!(ShareRole::from_str("  EDITOR\t"), ShareRole::Editor);
+        assert_eq!(ShareRole::from_str(ShareRole::Editor.as_str()), ShareRole::Editor);
+        // Everything else fails safe to Viewer (documented).
+        assert_eq!(ShareRole::from_str("viewer"), ShareRole::Viewer);
+        assert_eq!(ShareRole::from_str("Viewer"), ShareRole::Viewer);
+        assert_eq!(ShareRole::from_str(""), ShareRole::Viewer);
+        assert_eq!(ShareRole::from_str("admin"), ShareRole::Viewer);
+        assert_eq!(ShareRole::from_str("editors"), ShareRole::Viewer);
+        assert_eq!(ShareRole::from_str("editor "), ShareRole::Editor);
+    }
+
+    #[test]
+    fn viewer_role_link_is_byte_identical_to_legacy_link() {
+        // The exact strings pinned by the pre-T784 tests above must not
+        // gain a query parameter for Viewer (compat guarantee).
+        for (base, id) in [
+            ("https://app.openreel.video", "abc123"),
+            ("https://example.test", "proj-1"),
+            ("https://app.openreel.video/", "abc123"),
+            ("  https://app.openreel.video/  ", "  abc123  "),
+            ("https://example.test/p", "abc"),
+            ("https://example.test/help", "abc"),
+            ("https://p", "abc"),
+            ("https://example.test", "a b/c"),
+            ("https://example.test/", ""),
+            ("https://example.test", "  / "),
+            ("", "abc"),
+            ("", ""),
+            ("https://example.test?x=1", "abc"),
+        ] {
+            assert_eq!(
+                build_share_link_with_role(base, id, ShareRole::Viewer),
+                build_share_link(base, id),
+                "viewer must match legacy for base={base:?} id={id:?}"
+            );
+            assert!(
+                !build_share_link_with_role(base, id, ShareRole::Viewer)
+                    .contains("role="),
+                "viewer link must not carry a role param: {base:?} {id:?}"
+            );
+        }
+        // Pinned legacy strings, spelled out.
+        assert_eq!(
+            build_share_link_with_role("https://app.openreel.video", "abc123", ShareRole::Viewer),
+            "https://app.openreel.video/p/abc123"
+        );
+        assert_eq!(
+            default_share_link_with_role("proj1", ShareRole::Viewer),
+            "https://app.openreel.video/p/proj1"
+        );
+    }
+
+    #[test]
+    fn editor_role_appends_role_query_param() {
+        assert_eq!(
+            build_share_link_with_role("https://app.openreel.video", "abc123", ShareRole::Editor),
+            "https://app.openreel.video/p/abc123?role=editor"
+        );
+        assert_eq!(
+            build_share_link_with_role("https://example.test/p", "abc", ShareRole::Editor),
+            "https://example.test/p/abc?role=editor"
+        );
+        // Empty base: relative link gets the parameter too.
+        assert_eq!(
+            build_share_link_with_role("", "abc", ShareRole::Editor),
+            "/p/abc?role=editor"
+        );
+        // The id is still sanitized/percent-encoded before appending.
+        assert_eq!(
+            build_share_link_with_role("https://example.test", "a b/c", ShareRole::Editor),
+            "https://example.test/p/a%20b%2Fc?role=editor"
+        );
+        assert_eq!(
+            default_share_link_with_role("proj1", ShareRole::Editor),
+            "https://app.openreel.video/p/proj1?role=editor"
+        );
+    }
+
+    #[test]
+    fn editor_role_join_uses_ampersand_when_link_already_has_query() {
+        // Base already has a query: separator is '&', not a second '?'.
+        // (The bare legacy join puts /p/{id} after the base verbatim;
+        // viewer output for this base is pinned in the test above.)
+        assert_eq!(
+            build_share_link_with_role("https://example.test?x=1", "abc", ShareRole::Editor),
+            "https://example.test?x=1/p/abc&role=editor"
+        );
+        // A fragment stays last: the parameter goes before '#'.
+        assert_eq!(
+            append_role_query("https://example.test/p/abc#frag", ShareRole::Editor),
+            "https://example.test/p/abc?role=editor#frag"
+        );
+        assert_eq!(
+            append_role_query("https://example.test/p/abc?x=1#frag", ShareRole::Editor),
+            "https://example.test/p/abc?x=1&role=editor#frag"
+        );
+        // Viewer and blank links are never touched.
+        assert_eq!(
+            append_role_query("https://example.test/p/abc?x=1", ShareRole::Viewer),
+            "https://example.test/p/abc?x=1"
+        );
+    }
+
+    #[test]
+    fn editor_role_is_not_appended_without_a_project_id() {
+        // Empty (sanitized) id: trimmed base alone, no dangling query.
+        assert_eq!(
+            build_share_link_with_role("https://example.test/", "", ShareRole::Editor),
+            "https://example.test"
+        );
+        assert_eq!(
+            build_share_link_with_role("https://example.test", "  / ", ShareRole::Editor),
+            "https://example.test"
+        );
+        assert_eq!(build_share_link_with_role("", "", ShareRole::Editor), "");
+    }
+
+    #[test]
+    fn generate_applies_role_only_for_editor() {
+        // Viewer (default): byte-identical legacy placeholder link.
+        let mut state = ShareState::default();
+        assert_eq!(state.generate("proj1"), "https://app.openreel.video/p/proj1");
+
+        // Editor via generate(): role=editor appended.
+        let mut state = ShareState::default();
+        state.set_role(ShareRole::Editor);
+        assert_eq!(
+            state.generate("proj1"),
+            "https://app.openreel.video/p/proj1?role=editor"
+        );
+        assert_eq!(
+            state.link.as_deref(),
+            Some("https://app.openreel.video/p/proj1?role=editor")
+        );
+
+        // Editor via the injected builder: builder output gains the
+        // parameter with the correct separator.
+        let mut state = ShareState::default();
+        state.set_role(ShareRole::Editor);
+        assert_eq!(
+            state.generate_with("proj1", &|id: &str| {
+                format!("https://example.test/s/{id}?v=2")
+            }),
+            "https://example.test/s/proj1?v=2&role=editor"
+        );
+
+        // Viewer via the injected builder: stored verbatim.
+        let mut state = ShareState::default();
+        assert_eq!(
+            state.generate_with("proj1", &|id: &str| {
+                format!("https://example.test/s/{id}?v=2")
+            }),
+            "https://example.test/s/proj1?v=2"
+        );
+    }
+
+    #[test]
+    fn set_role_invalidates_stale_link_only_on_change() {
+        let mut state = ShareState::default();
+        state.generate("proj1");
+        state.copied = true;
+
+        // Same role: no-op, link and copied flag survive.
+        state.set_role(ShareRole::Viewer);
+        assert!(state.has_link());
+        assert!(state.copied);
+        assert_eq!(state.generated_for_project_id.as_deref(), Some("proj1"));
+
+        // Changed role: stale link dropped, expiry untouched.
+        state.set_expires_at_unix(Some(1_700_000_000));
+        state.set_role(ShareRole::Editor);
+        assert_eq!(state.role, ShareRole::Editor);
+        assert_eq!(state.link, None);
+        assert!(!state.copied);
+        assert_eq!(state.generated_for_project_id, None);
+        assert_eq!(state.expires_at_unix, Some(1_700_000_000));
+    }
+
     // -- id sanitizing -----------------------------------------------------
 
     #[test]
@@ -579,6 +1298,10 @@ mod tests {
         assert_eq!(state.link, None);
         assert!(!state.copied);
         assert_eq!(state.generated_for_project_id, None);
+        // T784 defaults: Viewer role (bare legacy links), no expiry.
+        assert_eq!(state.role, ShareRole::Viewer);
+        assert_eq!(state.role, ShareRole::default());
+        assert_eq!(state.expires_at_unix, None);
         assert!(!state.has_link());
         assert_eq!(ShareState::new(), state);
     }
@@ -589,6 +1312,8 @@ mod tests {
         let mut state = ShareState {
             link: Some("https://old.test/p/x".to_string()),
             copied: true,
+            role: ShareRole::Viewer,
+            expires_at_unix: None,
             generated_for_project_id: Some("old-project".to_string()),
         };
 
@@ -703,10 +1428,425 @@ mod tests {
         let mut state = ShareState {
             link: Some("https://example.test/p/abc".to_string()),
             copied: true,
+            role: ShareRole::Viewer,
+            expires_at_unix: None,
             generated_for_project_id: Some("abc".to_string()),
         };
         state.reset();
         assert_eq!(state, ShareState::default());
+    }
+
+    #[test]
+    fn reset_also_clears_role_and_expiry() {
+        // T784: reset returns to the full default (Viewer, never
+        // expires), so equality-with-default assertions elsewhere
+        // (empty-id generate, project-change clearing) keep holding.
+        let mut state = ShareState::default();
+        state.set_role(ShareRole::Editor);
+        state.set_expires_at_unix(Some(1_700_000_000));
+        state.generate("proj1");
+        state.reset();
+        assert_eq!(state, ShareState::default());
+        assert_eq!(state.role, ShareRole::Viewer);
+        assert_eq!(state.expires_at_unix, None);
+    }
+
+    // -- expiry (T784) -----------------------------------------------------
+
+    #[test]
+    fn expiry_setters_sanitize_text_but_keep_past_values() {
+        let mut state = ShareState::default();
+
+        // Typed setter: stored verbatim, past values included.
+        state.set_expires_at_unix(Some(42));
+        assert_eq!(state.expires_at_unix, Some(42));
+        state.set_expires_at_unix(None);
+        assert_eq!(state.expires_at_unix, None);
+
+        // Text setter: parseable integers kept (even past/negative).
+        state.set_expires_at_str(Some(" 1700000000 "));
+        assert_eq!(state.expires_at_unix, Some(1_700_000_000));
+        state.set_expires_at_str(Some("42"));
+        assert_eq!(state.expires_at_unix, Some(42), "past expiry is kept");
+        state.set_expires_at_str(Some("-86400"));
+        assert_eq!(state.expires_at_unix, Some(-86_400));
+
+        // Blank/invalid text clears to "never expires".
+        for raw in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("soon"),
+            Some("1.5"),
+            Some("99999999999999999999999"),
+        ] {
+            state.set_expires_at_unix(Some(42));
+            state.set_expires_at_str(raw);
+            assert_eq!(state.expires_at_unix, None, "raw={raw:?} must clear");
+        }
+
+        // The pure sanitizer agrees.
+        assert_eq!(sanitize_expires_at_unix(Some("+7")), Some(7));
+        assert_eq!(sanitize_expires_at_unix(None), None);
+    }
+
+    #[test]
+    fn is_expired_link_boundary_is_now_greater_or_equal() {
+        let mut state = ShareState::default();
+        // Never-expire default: no instant is expired.
+        assert!(!is_expired_link(&state, 0));
+        assert!(!is_expired_link(&state, i64::MAX));
+        assert!(!state.is_expired(1_700_000_000));
+
+        state.set_expires_at_unix(Some(1_700_000_000));
+        assert!(!is_expired_link(&state, 1_699_999_999), "one second before");
+        // Boundary (defined): expired AT the expiry instant.
+        assert!(is_expired_link(&state, 1_700_000_000), "now == expires_at");
+        assert!(is_expired_link(&state, 1_700_000_001), "one second after");
+        assert!(state.is_expired(1_700_000_000));
+    }
+
+    #[test]
+    fn expiry_label_states() {
+        let mut state = ShareState::default();
+        assert_eq!(expiry_label(&state, 1_700_000_000), "Never expires");
+        assert_eq!(state.expiry_label(1_700_000_000), "Never expires");
+
+        state.set_expires_at_unix(Some(1_700_000_000)); // 2023-11-14
+        assert_eq!(expiry_label(&state, 1_699_999_999), "Expires 2023-11-14");
+        assert_eq!(expiry_label(&state, 1_700_000_000), "Expired");
+        assert_eq!(expiry_label(&state, 1_700_000_001), "Expired");
+        assert_eq!(state.expiry_label(0), "Expires 2023-11-14");
+    }
+
+    #[test]
+    fn format_unix_date_known_epochs_and_leap_years() {
+        assert_eq!(format_unix_date(0), "1970-01-01");
+        assert_eq!(format_unix_date(86_400), "1970-01-02");
+        // Time-of-day never shifts the calendar date.
+        assert_eq!(format_unix_date(1_700_000_000), "2023-11-14");
+        // Leap day (same epochs pinned in crash.rs tests).
+        assert_eq!(format_unix_date(1_709_208_000), "2024-02-29");
+        assert_eq!(format_unix_date(951_782_400), "2000-02-29");
+        assert_eq!(format_unix_date(951_868_800), "2000-03-01");
+        // Gregorian century rule: 1900 is NOT a leap year, so the day
+        // after 1900-02-28 is 1900-03-01.
+        assert_eq!(format_unix_date(-2_203_891_200), "1900-03-01");
+        assert_eq!(format_unix_date(-2_203_891_200 - 86_400), "1900-02-28");
+        // Negative timestamps floor into the previous day.
+        assert_eq!(format_unix_date(-1), "1969-12-31");
+        assert_eq!(format_unix_date(-86_400), "1969-12-31");
+        assert_eq!(format_unix_date(-86_401), "1969-12-30");
+        // Last second of the epoch day still belongs to it.
+        assert_eq!(format_unix_date(86_399), "1970-01-01");
+    }
+
+    // -- parsing share links (T886) ------------------------------------------
+
+    #[test]
+    fn parse_share_link_roundtrips_builder_links() {
+        // (base, id, role, expected parsed base, expected parsed id).
+        // The expected id is sanitize_project_id(id) spelled out; the
+        // expected base is the canonical part before the last `/p/`
+        // boundary -- the builder-trimmed base, except that a base
+        // already ending in `/p` (builder reuse) loses that segment.
+        // Rows include the T663 edge cases and a query-carrying base.
+        let cases: &[(&str, &str, ShareRole, &str, &str)] = &[
+            ("https://app.openreel.video", "abc123", ShareRole::Viewer, "https://app.openreel.video", "abc123"),
+            ("https://example.test", "proj-1", ShareRole::Editor, "https://example.test", "proj-1"),
+            ("https://example.test///", "abc", ShareRole::Viewer, "https://example.test", "abc"),
+            ("  https://example.test/  ", "  abc  ", ShareRole::Editor, "https://example.test", "abc"),
+            ("https://example.test/p", "abc", ShareRole::Viewer, "https://example.test", "abc"),
+            ("https://example.test/p/", "abc", ShareRole::Editor, "https://example.test", "abc"),
+            ("https://example.test/help", "abc", ShareRole::Viewer, "https://example.test/help", "abc"),
+            ("https://p", "abc", ShareRole::Viewer, "https://p", "abc"),
+            ("https://p", "abc", ShareRole::Editor, "https://p", "abc"),
+            ("//p", "abc", ShareRole::Viewer, "//p", "abc"),
+            ("https://p/p", "abc", ShareRole::Viewer, "https://p", "abc"),
+            ("example.test", "abc", ShareRole::Editor, "example.test", "abc"),
+            ("example.test/p", "abc", ShareRole::Viewer, "example.test", "abc"),
+            ("", "abc", ShareRole::Viewer, "", "abc"),
+            ("", "abc", ShareRole::Editor, "", "abc"),
+            ("https://example.test", "a b/c", ShareRole::Viewer, "https://example.test", "a%20b%2Fc"),
+            ("https://example.test", "a b/c", ShareRole::Editor, "https://example.test", "a%20b%2Fc"),
+            ("https://example.test", "..", ShareRole::Viewer, "https://example.test", "%2E%2E"),
+            ("https://example.test/p/abc", "def", ShareRole::Viewer, "https://example.test/p/abc", "def"),
+            ("https://example.test:8080/app", "abc123", ShareRole::Editor, "https://example.test:8080/app", "abc123"),
+            // Query-carrying base: the built link puts /p/{id} after
+            // the `?x=1` (and `&role=editor` after that); the parser's
+            // builder-quirk fallback inverts exactly that form.
+            ("https://example.test?x=1", "abc", ShareRole::Viewer, "https://example.test?x=1", "abc"),
+            ("https://example.test?x=1", "abc", ShareRole::Editor, "https://example.test?x=1", "abc"),
+        ];
+        for &(base, id, role, expected_base, expected_id) in cases {
+            assert_eq!(
+                expected_id.to_string(),
+                sanitize_project_id(id),
+                "table id must be the sanitized form for id={id:?}"
+            );
+            let link = build_share_link_with_role(base, id, role);
+            assert_eq!(
+                parse_share_link(&link),
+                Some(ParsedShareLink {
+                    base_url: expected_base.to_string(),
+                    project_id: expected_id.to_string(),
+                    role,
+                }),
+                "roundtrip via built link {link:?} for base={base:?} id={id:?} role={role:?}"
+            );
+        }
+        // The https://p authority case pinned explicitly (T663):
+        // host `p` is not a path segment, in either direction.
+        assert_eq!(build_share_link("https://p", "abc"), "https://p/p/abc");
+        assert_eq!(
+            parse_share_link("https://p/p/abc"),
+            Some(ParsedShareLink {
+                base_url: "https://p".to_string(),
+                project_id: "abc".to_string(),
+                role: ShareRole::Viewer,
+            })
+        );
+        // Query-carrying base pinned explicitly: role appended with
+        // `&`, and the parser still finds it (and the id).
+        assert_eq!(
+            build_share_link_with_role("https://example.test?x=1", "abc", ShareRole::Editor),
+            "https://example.test?x=1/p/abc&role=editor"
+        );
+        assert_eq!(
+            parse_share_link("https://example.test?x=1/p/abc&role=editor"),
+            Some(ParsedShareLink {
+                base_url: "https://example.test?x=1".to_string(),
+                project_id: "abc".to_string(),
+                role: ShareRole::Editor,
+            })
+        );
+    }
+
+    #[test]
+    fn parse_share_link_splits_at_the_last_p_segment() {
+        assert_eq!(
+            parse_share_link("https://example.test/p/abc"),
+            Some(ParsedShareLink {
+                base_url: "https://example.test".to_string(),
+                project_id: "abc".to_string(),
+                role: ShareRole::Viewer,
+            })
+        );
+        // Scheme-less relative links are accepted (the builder
+        // accepts such bases too).
+        assert_eq!(
+            parse_share_link("example.test/p/abc"),
+            Some(ParsedShareLink {
+                base_url: "example.test".to_string(),
+                project_id: "abc".to_string(),
+                role: ShareRole::Viewer,
+            })
+        );
+        // Root-relative: empty base.
+        assert_eq!(
+            parse_share_link("/p/abc"),
+            Some(ParsedShareLink {
+                base_url: String::new(),
+                project_id: "abc".to_string(),
+                role: ShareRole::Viewer,
+            })
+        );
+        // Last boundary wins when `/p/` appears more than once.
+        assert_eq!(
+            parse_share_link("https://example.test/p/abc/p/def"),
+            Some(ParsedShareLink {
+                base_url: "https://example.test/p/abc".to_string(),
+                project_id: "def".to_string(),
+                role: ShareRole::Viewer,
+            })
+        );
+        // Surrounding whitespace is trimmed.
+        assert_eq!(
+            parse_share_link("  https://example.test/p/abc  "),
+            Some(ParsedShareLink {
+                base_url: "https://example.test".to_string(),
+                project_id: "abc".to_string(),
+                role: ShareRole::Viewer,
+            })
+        );
+        // A proper path `/p/` is authoritative: a `/p/` inside the
+        // query value is not re-interpreted as the segment boundary.
+        assert_eq!(
+            parse_share_link("https://example.test/p/abc?next=/p/evil"),
+            Some(ParsedShareLink {
+                base_url: "https://example.test".to_string(),
+                project_id: "abc".to_string(),
+                role: ShareRole::Viewer,
+            })
+        );
+    }
+
+    #[test]
+    fn parse_share_link_role_is_exact_param_with_case_insensitive_value() {
+        // The builder emits lowercase `role=editor`; the parser is
+        // documented to accept the value case-insensitively (via
+        // ShareRole::from_str) but requires the exact `role` key.
+        for link in [
+            "https://example.test/p/abc?role=editor",
+            "https://example.test/p/abc?x=1&role=editor",
+            "https://example.test/p/abc?role=editor&x=1",
+            "https://example.test/p/abc?role=EDITOR",
+            "https://example.test/p/abc?role=Editor",
+            "https://example.test/p/abc?role= EDITOR &x=1",
+            "https://example.test/p/abc?x=1&role=editor&y=2",
+            // First `role` parameter wins.
+            "https://example.test/p/abc?role=editor&role=viewer",
+        ] {
+            assert_eq!(
+                parse_share_link(link).map(|parsed| parsed.role),
+                Some(ShareRole::Editor),
+                "editor expected for {link:?}"
+            );
+        }
+        for link in [
+            "https://example.test/p/abc",
+            "https://example.test/p/abc?role=viewer",
+            "https://example.test/p/abc?role=editors",
+            "https://example.test/p/abc?role=",
+            "https://example.test/p/abc?role",
+            // Exact key: `xrole=` is a different parameter.
+            "https://example.test/p/abc?xrole=editor",
+            // First `role` parameter wins.
+            "https://example.test/p/abc?role=viewer&role=editor",
+        ] {
+            assert_eq!(
+                parse_share_link(link).map(|parsed| parsed.role),
+                Some(ShareRole::Viewer),
+                "viewer expected for {link:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_share_link_strips_fragment_before_role_and_path() {
+        // Role before `#` is found; the fragment itself is ignored.
+        assert_eq!(
+            parse_share_link("https://example.test/p/abc?role=editor#frag"),
+            Some(ParsedShareLink {
+                base_url: "https://example.test".to_string(),
+                project_id: "abc".to_string(),
+                role: ShareRole::Editor,
+            })
+        );
+        assert_eq!(
+            parse_share_link("https://example.test/p/abc#frag"),
+            Some(ParsedShareLink {
+                base_url: "https://example.test".to_string(),
+                project_id: "abc".to_string(),
+                role: ShareRole::Viewer,
+            })
+        );
+        // A role or `/p/` that only exists inside the fragment is
+        // not seen at all.
+        for (link, role) in [
+            ("https://example.test/p/abc#?role=editor", ShareRole::Viewer),
+            ("https://example.test/p/abc?role=editor#frag/p/evil", ShareRole::Editor),
+        ] {
+            assert_eq!(
+                parse_share_link(link),
+                Some(ParsedShareLink {
+                    base_url: "https://example.test".to_string(),
+                    project_id: "abc".to_string(),
+                    role,
+                }),
+                "fragment handling for {link:?}"
+            );
+        }
+        // The builder's own fragment placement round-trips: the
+        // role parameter is inserted before `#`, the parser reads
+        // it back from before `#`.
+        assert_eq!(
+            parse_share_link(&append_role_query(
+                "https://example.test/p/abc#frag",
+                ShareRole::Editor
+            )),
+            Some(ParsedShareLink {
+                base_url: "https://example.test".to_string(),
+                project_id: "abc".to_string(),
+                role: ShareRole::Editor,
+            })
+        );
+    }
+
+    #[test]
+    fn parse_share_link_trims_trailing_slash_and_normalizes_id() {
+        // Trailing slashes after the id are trimmed pre-parse,
+        // including one sitting between the id and the query.
+        for (link, role) in [
+            ("https://example.test/p/abc/", ShareRole::Viewer),
+            ("https://example.test/p/abc///", ShareRole::Viewer),
+            ("https://example.test/p/abc/?role=editor", ShareRole::Editor),
+            ("https://example.test?x=1/p/abc/", ShareRole::Viewer),
+            ("https://example.test?x=1/p/abc/&role=editor", ShareRole::Editor),
+        ] {
+            let parsed =
+                parse_share_link(link).unwrap_or_else(|| panic!("must parse {:?}", link));
+            assert_eq!(parsed.project_id, "abc", "id for {link:?}");
+            assert_eq!(parsed.role, role, "role for {link:?}");
+        }
+        // Builder-encoded segments round-trip to the sanitized id
+        // (no double-encoding of `%`); raw unencoded ids are
+        // sanitized the usual way. An encoded slash is id *content*,
+        // not a further path segment.
+        for (link, expected_id) in [
+            ("https://example.test/p/my%20project", "my%20project"),
+            ("https://example.test/p/my project", "my%20project"),
+            ("https://example.test/p/%2E%2E", "%2E%2E"),
+            ("https://example.test/p/a%2Fb", "a%2Fb"),
+        ] {
+            assert_eq!(
+                parse_share_link(link).map(|parsed| parsed.project_id),
+                Some(expected_id.to_string()),
+                "id normalization for {link:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_share_link_rejects_garbage_and_empty_ids() {
+        for link in [
+            "",
+            "   ",
+            "/",
+            "#frag",
+            "?role=editor",
+            "https://example.test",
+            "https://example.test/",
+            // `/p` segment with no id after it.
+            "https://example.test/p",
+            "https://example.test/p/",
+            "https://example.test/p//",
+            "https://example.test/p?role=editor",
+            // No `/p/` boundary at all (and the segment is
+            // case-sensitive: the builder emits lowercase `p`).
+            "https://example.test/help/abc",
+            "https://example.test/P/abc",
+            // A further path segment after the id.
+            "https://example.test/p/abc/def",
+            // Id segment that sanitizes to empty (encoded space).
+            "https://example.test/p/%20",
+        ] {
+            assert_eq!(parse_share_link(link), None, "must reject {link:?}");
+        }
+        // An id that sanitizes to empty builds the bare base --
+        // no `/p/{id}` to parse back.
+        assert_eq!(
+            parse_share_link(&build_share_link_with_role(
+                "https://example.test",
+                "",
+                ShareRole::Editor
+            )),
+            None
+        );
+        assert_eq!(
+            parse_share_link(&build_share_link("https://example.test", "  / ")),
+            None
+        );
     }
 
     // -- panel rendering (headless smoke) ----------------------------------

@@ -59,6 +59,19 @@
 //! `Interpolation` and are preserved untouched by
 //! [`KeyframeView::apply_to_model`].
 //!
+//! Easing curves (T775): [`EasingCurve`] is the panel-local evaluation
+//! vocabulary ([`ease`] / [`interpolate_value`] / [`value_at`]) — six
+//! curves including `Hold`. It is **not** stored on a keyframe view
+//! (views carry no easing) and the model conversion stays lossy:
+//! [`EasingCurve::to_interpolation`] maps `Hold` back to
+//! [`Interpolation::Hold`] and every other curve to
+//! [`Interpolation::Linear`], because the model `easing` strings this
+//! panel writes are only `"linear"`/`"hold"` (see
+//! [`EasingCurve::from_interpolation`]). A chosen non-linear curve
+//! therefore affects in-memory evaluation via
+//! [`KeyframesPanelState::chosen_curve`] but collapses to `"linear"`
+//! when written through [`KeyframesPanelState::to_models`].
+//!
 //! State only: the panel mutates a [`KeyframesPanelState`] in place — it
 //! does not touch the project or the selected clip's `keyframes`. Seed it
 //! with [`KeyframesPanelState::from_clip`] (re-seed with
@@ -94,6 +107,14 @@
 //! [`delete_keyframe_at`] / [`add_keyframe_at`]. The integrator owns that
 //! vec (e.g. `timeline_clips[i].keyframe_secs`) and applies the returned
 //! seek target (`selected_row_timeline_sec` / row click) itself.
+//!
+//! Clipboard-style ops on the same bare secs vec (T869):
+//! [`copy_keyframes_in_range`] copies a clip-local range rebased to `0`
+//! at the (sanitized) range start, [`paste_keyframes_at`] pastes such
+//! offsets at a destination time via per-item [`add_keyframe_at`]
+//! inserts, and [`shift_keyframes_dropping_negative`] shifts every
+//! entry by a delta, dropping entries that would go negative. All are
+//! pure list operations on the integrator-owned vec.
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -240,6 +261,212 @@ impl std::fmt::Display for Interpolation {
     /// Formats as the model wire string, like [`Self::as_str`].
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Easing curves (panel-local evaluation; model conversion is lossy)
+// ---------------------------------------------------------------------------
+
+/// Easing curve used to evaluate a segment between two keyframes
+/// ([`ease`], [`interpolate_value`], [`value_at`]).
+///
+/// This is a panel-local evaluation vocabulary, wider than the model:
+/// [`Interpolation`] (and the `model::Keyframe.easing` strings this
+/// panel writes) has only `Linear`/`Hold`, so the mapping in
+/// [`Self::to_interpolation`] is **lossy** — `Hold` maps back to
+/// [`Interpolation::Hold`] and every other curve (`SmoothStep`,
+/// `EaseInQuad`, `EaseOutQuad`, `EaseInOutCubic`, plain `Linear`)
+/// maps to [`Interpolation::Linear`]. Converting a model keyframe
+/// back with [`Self::from_interpolation`] can therefore only ever
+/// yield `Linear`/`Hold`; the non-linear curves exist only in
+/// memory (e.g. [`KeyframesPanelState::chosen_curve`]) and evaluating
+/// with them does not persist their identity into the model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum EasingCurve {
+    /// `t` — straight interpolation (the default).
+    #[default]
+    Linear,
+    /// `3t² − 2t³` (smoothstep): slow at both ends, `0.5 → 0.5`.
+    SmoothStep,
+    /// `t²`: slow start, `0.5 → 0.25`.
+    EaseInQuad,
+    /// `1 − (1−t)²`: fast start, `0.5 → 0.75`.
+    EaseOutQuad,
+    /// `4t³` below `t = 0.5`, `1 − (−2t+2)³/2` from `0.5` on: slow at
+    /// both ends, `0.5 → 0.5`.
+    EaseInOutCubic,
+    /// Step: `0` for every `t < 1`, `1` at `t >= 1` (see [`ease`]).
+    Hold,
+}
+
+impl EasingCurve {
+    /// Every curve, in panel display order.
+    pub const ALL: [Self; 6] = [
+        Self::Linear,
+        Self::SmoothStep,
+        Self::EaseInQuad,
+        Self::EaseOutQuad,
+        Self::EaseInOutCubic,
+        Self::Hold,
+    ];
+
+    /// Display label. (Not a model wire string — the model only
+    /// writes `"linear"`/`"hold"` via [`Interpolation`].)
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Linear => "Linear",
+            Self::SmoothStep => "SmoothStep",
+            Self::EaseInQuad => "EaseInQuad",
+            Self::EaseOutQuad => "EaseOutQuad",
+            Self::EaseInOutCubic => "EaseInOutCubic",
+            Self::Hold => "Hold",
+        }
+    }
+
+    /// Curve for a model [`Interpolation`]: `Linear → Linear`,
+    /// `Hold → Hold`. This direction is exact — but it is also all
+    /// the model can express, so a keyframe stored through
+    /// [`Self::to_interpolation`] never reads back as a non-linear
+    /// curve (see the type docs on the lossy round trip).
+    pub fn from_interpolation(interpolation: Interpolation) -> Self {
+        match interpolation {
+            Interpolation::Linear => Self::Linear,
+            Interpolation::Hold => Self::Hold,
+        }
+    }
+
+    /// Model [`Interpolation`] for this curve: `Hold → Hold`, and
+    /// **every other curve → `Linear`**. Lossy by necessity — the
+    /// model `easing` strings this panel writes are only
+    /// `"linear"`/`"hold"`, so `SmoothStep`/`EaseInQuad`/
+    /// `EaseOutQuad`/`EaseInOutCubic` collapse to plain linear when
+    /// persisted (e.g. via [`KeyframesPanelState::to_models`]) even
+    /// though they evaluate distinctly in memory via [`ease`].
+    pub fn to_interpolation(self) -> Interpolation {
+        match self {
+            Self::Hold => Interpolation::Hold,
+            Self::Linear
+            | Self::SmoothStep
+            | Self::EaseInQuad
+            | Self::EaseOutQuad
+            | Self::EaseInOutCubic => Interpolation::Linear,
+        }
+    }
+
+    /// Eased progress for segment parameter `t`; see [`ease`].
+    pub fn ease(self, t: f32) -> f32 {
+        ease(self, t)
+    }
+
+    /// Interpolated value between `from`/`to`; see
+    /// [`interpolate_value`].
+    pub fn interpolate_value(self, from: f32, to: f32, t: f32) -> f32 {
+        interpolate_value(self, from, to, t)
+    }
+}
+
+impl Interpolation {
+    /// [`EasingCurve`] for this interpolation; see
+    /// [`EasingCurve::from_interpolation`] (exact in this direction).
+    pub fn to_easing_curve(self) -> EasingCurve {
+        EasingCurve::from_interpolation(self)
+    }
+
+    /// [`Interpolation`] for a curve; lossy ([`EasingCurve::to_interpolation`]):
+    /// every non-`Hold` curve maps to [`Self::Linear`].
+    pub fn from_easing_curve(curve: EasingCurve) -> Self {
+        curve.to_interpolation()
+    }
+}
+
+impl std::fmt::Display for EasingCurve {
+    /// Formats as the display [`Self::label`].
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+/// Segment parameter for [`ease`]: non-finite becomes `0.0` (not
+/// clamped to an endpoint — `+∞` eases from the start, like `NaN`),
+/// finite values clamp to `0.0..=1.0`.
+fn sanitize_ease_t(t: f32) -> f32 {
+    if t.is_finite() {
+        t.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// `f32` value for evaluation: non-finite becomes `0.0`.
+fn sanitize_f32_value(value: f32) -> f32 {
+    if value.is_finite() {
+        value
+    } else {
+        0.0
+    }
+}
+
+/// Eased progress of `curve` at segment parameter `t`.
+///
+/// `t` is sanitized first (see `sanitize_ease_t`: non-finite → `0.0`,
+/// otherwise clamped to `0..=1`). Endpoints are exact for every
+/// curve: `ease(curve, 0) == 0` and `ease(curve, 1) == 1` — including
+/// [`EasingCurve::Hold`], whose documented step is `0` for every
+/// `t < 1` and `1` at `t >= 1` (i.e. it holds the previous keyframe's
+/// value for the whole segment and jumps at the next keyframe).
+/// Formulas: Linear `t`; SmoothStep `3t²−2t³`; EaseInQuad `t²`;
+/// EaseOutQuad `1−(1−t)²`; EaseInOutCubic `4t³` for `t < 0.5` else
+/// `1−(−2t+2)³/2`. Pure.
+pub fn ease(curve: EasingCurve, t: f32) -> f32 {
+    let t = sanitize_ease_t(t);
+    // Exact endpoints for every curve (Hold's step lands on 1 here).
+    if t == 0.0 {
+        return 0.0;
+    }
+    if t == 1.0 {
+        return 1.0;
+    }
+    match curve {
+        EasingCurve::Linear => t,
+        EasingCurve::SmoothStep => t * t * (3.0 - 2.0 * t),
+        EasingCurve::EaseInQuad => t * t,
+        EasingCurve::EaseOutQuad => 1.0 - (1.0 - t) * (1.0 - t),
+        EasingCurve::EaseInOutCubic => {
+            if t < 0.5 {
+                4.0 * t * t * t
+            } else {
+                let u = -2.0 * t + 2.0;
+                1.0 - (u * u * u) / 2.0
+            }
+        }
+        // `t < 1` here (the endpoint returned above): still holding.
+        EasingCurve::Hold => 0.0,
+    }
+}
+
+/// Value interpolated from `from` to `to` by `curve` at `t`:
+/// `from + (to − from) · ease(curve, t)`.
+///
+/// Non-finite `from`/`to` sanitize to `0.0` (each independently);
+/// `t` is sanitized by [`ease`]. The eased endpoints are exact:
+/// `t == 0` (or any `t` easing to `0`, e.g. [`EasingCurve::Hold`]
+/// below `1`) returns the sanitized `from`, and `t` easing to `1`
+/// returns the sanitized `to`. The interior blends in `f64` so the
+/// `to − from` difference cannot overflow `f32` when the endpoints
+/// are large opposite-signed values. Pure.
+pub fn interpolate_value(curve: EasingCurve, from: f32, to: f32, t: f32) -> f32 {
+    let from = sanitize_f32_value(from);
+    let to = sanitize_f32_value(to);
+    let eased = ease(curve, t);
+    if eased == 0.0 {
+        from
+    } else if eased == 1.0 {
+        to
+    } else {
+        let value =
+            f64::from(from) + (f64::from(to) - f64::from(from)) * f64::from(eased);
+        sanitize_f32_value(value as f32)
     }
 }
 
@@ -555,6 +782,97 @@ pub fn views_from_clip(clip: &model::Clip) -> Vec<KeyframeView> {
     views
 }
 
+/// `f64` view value read as the `f32` this module evaluates in:
+/// non-finite (including values that overflow `f32` on cast) → `0.0`.
+fn f32_value_or_zero(value: f64) -> f32 {
+    sanitize_f32_value(value as f32)
+}
+
+/// Interpolated value of `property` at clip-local `at_sec` among
+/// `keyframes`, using `curve` for whichever segment contains the
+/// time. `None` when no keyframe carries the property.
+///
+/// Filtering matches the property's **primary** channel
+/// ([`KeyframeProperty::wire_str`]) exactly — for
+/// [`KeyframeProperty::Scale`] that is `"scale.x"` only (consistent
+/// with [`KeyframeProperty::current_value`]); `"scale.y"` keys are
+/// not read here, since this fn returns one scalar and the engine
+/// evaluates the scale axes separately. Matching keyframes are
+/// sorted by `at_sec` on a copy (the input slice is not mutated).
+/// A non-finite `at_sec` sanitizes to `0.0` (finite negative times
+/// are kept, so keys before `0` still bracket normally).
+///
+/// Before the first matching keyframe the value is that keyframe's,
+/// at/after the last it is the last keyframe's (a single matching
+/// keyframe therefore answers its own value at every time). Between
+/// two keyframes the segment parameter
+/// `(at_sec − prev.at_sec) / (next.at_sec − prev.at_sec)` is eased
+/// with `curve` via [`interpolate_value`] — with
+/// [`EasingCurve::Hold`] that is the previous keyframe's value until
+/// the next keyframe's time. Views carry no per-key easing, so the
+/// one caller-supplied `curve` applies to every segment; duplicate
+/// times resolve to the later keyframe at that instant (positive-
+/// span segment search), and a query no positive-span segment
+/// contains (only possible with degenerate/non-finite key times)
+/// falls back to the last matching value.
+///
+/// [`KeyframeView::value`] is `f64` but the result is `f32` per the
+/// evaluation vocabulary above: values cast via `f32_value_or_zero`
+/// (non-finite after cast → `0.0`). Pure.
+pub fn value_at(
+    keyframes: &[KeyframeView],
+    property: KeyframeProperty,
+    at_sec: f64,
+    curve: EasingCurve,
+) -> Option<f32> {
+    let channel = property.wire_str();
+    let mut matching: Vec<&KeyframeView> = keyframes
+        .iter()
+        .filter(|view| view.property == channel)
+        .collect();
+    if matching.is_empty() {
+        return None;
+    }
+    // Stable sort on the copy, same ordering rule as sort_keyframes:
+    // non-finite times compare equal and fall through in input order.
+    matching.sort_by(|a, b| {
+        a.at_sec
+            .partial_cmp(&b.at_sec)
+            .unwrap_or(Ordering::Equal)
+    });
+    let query = if at_sec.is_finite() { at_sec } else { 0.0 };
+    let first = matching[0];
+    let last = matching[matching.len() - 1];
+    if query <= first.at_sec {
+        return Some(f32_value_or_zero(first.value));
+    }
+    if query >= last.at_sec {
+        return Some(f32_value_or_zero(last.value));
+    }
+    for segment in matching.windows(2) {
+        let (prev, next) = (segment[0], segment[1]);
+        if query >= prev.at_sec && query < next.at_sec {
+            let span = next.at_sec - prev.at_sec;
+            // The window condition implies a positive span for finite
+            // times; guard anyway so degenerate times never divide.
+            let t = if span.is_finite() && span > 0.0 {
+                ((query - prev.at_sec) / span) as f32
+            } else {
+                0.0
+            };
+            return Some(interpolate_value(
+                curve,
+                f32_value_or_zero(prev.value),
+                f32_value_or_zero(next.value),
+                t,
+            ));
+        }
+    }
+    // Unreachable for finite sorted times strictly between first and
+    // last; only degenerate/non-finite key times land here.
+    Some(f32_value_or_zero(last.value))
+}
+
 // ---------------------------------------------------------------------------
 // Pure helpers: time conversion, sorting, add-at-playhead, delete
 // ---------------------------------------------------------------------------
@@ -843,13 +1161,167 @@ pub fn delete_keyframe_at(keyframe_secs: &mut Vec<f32>, index: usize) -> Option<
 }
 
 // ---------------------------------------------------------------------------
+// Clipboard-style ops on `keyframe_secs` (T869)
+// ---------------------------------------------------------------------------
+
+/// Copy the clip-local keyframe times in the inclusive range
+/// `[start, end]` (seconds) out of `secs`, **rebased to `0` at the
+/// range start**: each copied time `t` is returned as
+/// `t - sanitized_start`, so a keyframe exactly at the range start
+/// copies as `0.0` and the result is ready to paste at a destination
+/// with [`paste_keyframes_at`] (which adds the destination time back).
+///
+/// Bounds are sanitized like the captions trim range
+/// (`sanitized_trim_range` in `captions.rs`): a non-finite bound makes
+/// the range invalid and copies nothing (empty vec — a `NaN`/`±∞`
+/// bound is never silently coerced to `0.0` or to "the end"), a finite
+/// negative bound sanitizes to `0.0` (`sanitize_sec_f32`), and a
+/// sanitized `end` before the sanitized `start` copies nothing.
+/// Equal sanitized bounds are a valid point range (unlike caption
+/// trim, a single instant is a meaningful keyframe time here).
+///
+/// Only finite stored entries inside the inclusive range are copied;
+/// non-finite and out-of-range entries are skipped. Duplicates are
+/// kept — one copied time per stored entry, matching the timeline's
+/// stored-verbatim rule — and the result is sorted ascending
+/// regardless of the stored order. The input slice is untouched.
+/// Pure.
+pub fn copy_keyframes_in_range(secs: &[f32], start: f32, end: f32) -> Vec<f32> {
+    if !start.is_finite() || !end.is_finite() {
+        return Vec::new();
+    }
+    let range_start = sanitize_sec_f32(start);
+    let range_end = sanitize_sec_f32(end);
+    if range_end < range_start {
+        return Vec::new();
+    }
+    let mut copied: Vec<f32> = secs
+        .iter()
+        .filter_map(|&sec| {
+            if sec.is_finite() && sec >= range_start && sec <= range_end {
+                Some(sec - range_start)
+            } else {
+                None
+            }
+        })
+        .collect();
+    copied.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+    copied
+}
+
+/// Paste clipboard `pasted` offsets (as produced by
+/// [`copy_keyframes_in_range`], i.e. `0`-based) into the
+/// integrator-owned `secs` vec at clip-local destination `at_sec`,
+/// returning how many entries were actually inserted.
+///
+/// Each offset `o` targets `o + at_sec` and is inserted with
+/// [`add_keyframe_at`] per item, in `pasted` slice order. **Chosen
+/// ordering semantics** (versus appending everything and then sorting
+/// the whole vec): there is no whole-vec sort or reorder — existing
+/// entries are never moved relative to each other, and each new entry
+/// lands at [`add_keyframe_at`]'s insert position (the first finite
+/// stored entry greater than the target). A sorted vec therefore
+/// stays sorted, consistent with the T720 add; an unsorted verbatim
+/// vec (the timeline's storage convention, T702) keeps its stored
+/// order apart from those insertions and is *not* made fully sorted.
+///
+/// Validation and dedupe are delegated entirely to
+/// [`add_keyframe_at`] applied to the *result* `o + at_sec`: a result
+/// that is non-finite (a non-finite offset/destination, or a sum
+/// overflowing to infinity), negative, or within
+/// [`KEYFRAME_SECS_EPS`] of an existing finite entry — including an
+/// entry inserted earlier in this same paste — is skipped and not
+/// counted. The offset and `at_sec` are not separately validated, so
+/// e.g. a negative offset whose sum is still `>= 0.0` lands normally,
+/// while `paste_keyframes_at(secs, &[0.0, 2.0], -1.0)` skips the
+/// `-1.0` result and inserts only `1.0`.
+///
+/// There is deliberately **no duration check** (like
+/// [`add_keyframe_at`], this op cannot know the clip's length); the
+/// caller gates the destination to `0.0..=duration` if wanted. Pure
+/// list operation on the caller's vec.
+pub fn paste_keyframes_at(secs: &mut Vec<f32>, pasted: &[f32], at_sec: f32) -> usize {
+    let mut inserted = 0;
+    for &offset in pasted {
+        if add_keyframe_at(secs, offset + at_sec).is_some() {
+            inserted += 1;
+        }
+    }
+    inserted
+}
+
+/// Shift every entry of `secs` by `delta` seconds, **dropping** the
+/// entries that would go negative, and return
+/// `(shifted, dropped)`: how many finite entries were kept at their
+/// shifted times, and how many finite entries were removed because
+/// `sec + delta < 0.0`. A result landing exactly on `0.0` is kept
+/// (and counted as shifted). This is clamp-*drop*, not
+/// clamp-to-zero: unlike `captions::shift_cues` (which clamps each
+/// cue's applied delta so its start lands on `0.0` and its duration
+/// survives), a bare keyframe time has no duration to preserve, so a
+/// negative result removes the keyframe outright.
+///
+/// The surviving order is the original stored order — the vec is
+/// never re-sorted (mirroring `captions::shift_cues` and the
+/// timeline's unsorted-verbatim storage, T702).
+///
+/// Mirroring `captions::shift_cues` sanitizing:
+///
+/// * A non-finite or zero `delta` (including `-0.0`) is a no-op:
+///   `(0, 0)` with `secs` untouched — in particular no entries are
+///   dropped on a zero shift, however negative a stored entry is.
+/// * A non-finite stored entry is retained verbatim and counted as
+///   neither shifted nor dropped (the captions "skip" rule; this op
+///   does not purge invalid entries other ops store verbatim).
+/// * A finite entry whose shifted result overflows to a non-finite
+///   value is likewise retained at its original time and counted as
+///   neither (the captions overflow skip).
+///
+/// An empty vec yields `(0, 0)`. Pure list operation on the caller's
+/// vec; no duration check (a shifted-past-the-end entry is kept —
+/// display filtering against the clip duration is the caller's /
+/// rows' job, as with [`add_keyframe_at`]).
+pub fn shift_keyframes_dropping_negative(secs: &mut Vec<f32>, delta: f32) -> (usize, usize) {
+    if !delta.is_finite() || delta == 0.0 {
+        return (0, 0);
+    }
+    let mut shifted = 0;
+    let mut dropped = 0;
+    let mut kept: Vec<f32> = Vec::with_capacity(secs.len());
+    for &sec in secs.iter() {
+        if !sec.is_finite() {
+            kept.push(sec);
+            continue;
+        }
+        let result = sec + delta;
+        if !result.is_finite() {
+            // Overflow (finite + finite): retain the original time,
+            // count neither — the captions overflow skip.
+            kept.push(sec);
+            continue;
+        }
+        if result < 0.0 {
+            dropped += 1;
+            continue;
+        }
+        kept.push(result);
+        shifted += 1;
+    }
+    *secs = kept;
+    (shifted, dropped)
+}
+
+// ---------------------------------------------------------------------------
 // Panel state
 // ---------------------------------------------------------------------------
 
 /// State for the keyframes panel prototype: the selected clip's keyframe
 /// list (views, sorted), the selected row, the property chosen for the
-/// next add, and the interpolation new keyframes will carry when
-/// converted to models. The list is seeded from the selected clip with
+/// next add, the interpolation new keyframes will carry when
+/// converted to models, and the easing curve chosen for evaluating
+/// them ([`Self::chosen_curve`], kept in sync with the interpolation
+/// by [`Self::set_chosen_curve`] / [`Self::set_interpolation`]). The
+/// list is seeded from the selected clip with
 /// [`Self::from_clip`] / [`Self::sync_from_clip`]; the panel does not
 /// re-read the clip every frame, so unapplied adds/deletes/edits here
 /// are not discarded implicitly.
@@ -868,6 +1340,18 @@ pub struct KeyframesPanelState {
     /// [`KeyframeView::apply_to_model_with_interpolation`] per existing
     /// keyframe to change a stored easing.
     pub interpolation: Interpolation,
+    /// Easing curve chosen for evaluating keyframes ([`value_at`]
+    /// with this panel's list). Defaults to [`EasingCurve::Linear`].
+    /// Keep it in sync with [`Self::interpolation`] via
+    /// [`Self::set_chosen_curve`] / [`Self::set_interpolation`] —
+    /// direct field assignment (as some callers/tests do) bypasses
+    /// the sync, leaving `interpolation` authoritative for model
+    /// conversion ([`Self::to_models`]) until a setter runs. Note
+    /// the sync is lossy in the curve→interpolation direction: only
+    /// [`EasingCurve::Hold`] maps to [`Interpolation::Hold`], every
+    /// other curve maps to [`Interpolation::Linear`] (see
+    /// [`EasingCurve::to_interpolation`]).
+    pub chosen_curve: EasingCurve,
     /// Timeline-clip bridge rows (T720): sorted bare keyframe times
     /// for the clip seeded by [`Self::set_from_clip`] (see
     /// [`keyframe_rows_for_clip`]). Independent of `keyframes` above —
@@ -915,7 +1399,8 @@ impl KeyframesPanelState {
     }
 
     /// Replace the list with `clip`'s keyframes (e.g. after the selected
-    /// clip changed), keeping the chosen property and interpolation.
+    /// clip changed), keeping the chosen property, interpolation and
+    /// chosen curve.
     /// The selection is kept only if still in bounds. The timeline-secs
     /// bridge rows ([`Self::clip_rows`]) belonged to the previously
     /// seeded clip, so they are cleared rather than left showing
@@ -931,6 +1416,28 @@ impl KeyframesPanelState {
         }
         self.clip_rows.clear();
         self.selected_row_index = None;
+    }
+
+    /// Choose the easing curve for evaluation and sync
+    /// [`Self::interpolation`] to it: [`EasingCurve::Hold`] →
+    /// [`Interpolation::Hold`], every other curve →
+    /// [`Interpolation::Linear`] (lossy — see
+    /// [`EasingCurve::to_interpolation`]). Prefer this over assigning
+    /// [`Self::chosen_curve`] directly.
+    pub fn set_chosen_curve(&mut self, curve: EasingCurve) {
+        self.chosen_curve = curve;
+        self.interpolation = curve.to_interpolation();
+    }
+
+    /// Choose the model interpolation and sync [`Self::chosen_curve`]
+    /// to it: [`Interpolation::Linear`] resets the curve to
+    /// [`EasingCurve::Linear`] (discarding any non-linear curve
+    /// previously chosen), [`Interpolation::Hold`] →
+    /// [`EasingCurve::Hold`]. Prefer this over assigning
+    /// [`Self::interpolation`] directly when the curve matters.
+    pub fn set_interpolation(&mut self, interpolation: Interpolation) {
+        self.interpolation = interpolation;
+        self.chosen_curve = EasingCurve::from_interpolation(interpolation);
     }
 
     /// Number of keyframes currently in the panel list.
@@ -1293,17 +1800,37 @@ pub fn render_keyframes_panel(
         }
     });
 
-    // Interpolation for newly added keyframes (state only).
-    ui.horizontal(|ui| {
-        ui.label("Interpolation:");
-        for interpolation in Interpolation::ALL {
-            ui.selectable_value(
-                &mut state.interpolation,
-                interpolation,
-                interpolation.label(),
-            );
+    // Interpolation for newly added keyframes (state only). Routed
+    // through a temp + the setter so picking Linear also resets
+    // `chosen_curve` (and Hold picks the Hold curve).
+    {
+        let mut interpolation = state.interpolation;
+        ui.horizontal(|ui| {
+            ui.label("Interpolation:");
+            for choice in Interpolation::ALL {
+                ui.selectable_value(&mut interpolation, choice, choice.label());
+            }
+        });
+        if interpolation != state.interpolation {
+            state.set_interpolation(interpolation);
         }
-    });
+    }
+
+    // Easing curve for evaluating keyframes (state only, T775).
+    // Picking a curve syncs the interpolation above (lossy: only
+    // Hold maps to Hold, everything else to Linear).
+    {
+        let mut curve = state.chosen_curve;
+        ui.horizontal(|ui| {
+            ui.label("Easing:");
+            for choice in EasingCurve::ALL {
+                ui.selectable_value(&mut curve, choice, choice.label());
+            }
+        });
+        if curve != state.chosen_curve {
+            state.set_chosen_curve(curve);
+        }
+    }
 
     // Add-at-playhead button, gated like the web panel: playhead inside
     // the clip and no keyframe yet for the primary channel there.
@@ -2272,6 +2799,215 @@ mod tests {
         assert_eq!(delete_keyframe_at(&mut Vec::<f32>::new(), 0), None);
     }
 
+    // -- clipboard-style ops on `keyframe_secs` (T869) -------------------------
+
+    #[test]
+    fn copy_keyframes_in_range_inclusive_boundaries_rebase_and_sort() {
+        // Deliberately unsorted, with a duplicate: the copy is sorted
+        // and duplicates are kept (one per stored entry).
+        let secs = [2.5, 1.0, 0.75, 2.0, 1.5, 1.0];
+        // Both endpoints are inclusive; just-outside entries (0.75,
+        // 2.5) are excluded. Results are rebased to 0 at start (1.0):
+        // 1.0 -> 0.0, 1.5 -> 0.5, 2.0 -> 1.0.
+        assert_eq!(
+            copy_keyframes_in_range(&secs, 1.0, 2.0),
+            vec![0.0, 0.0, 0.5, 1.0]
+        );
+        // The source slice is untouched.
+        assert_eq!(secs, [2.5, 1.0, 0.75, 2.0, 1.5, 1.0]);
+        // A later/earlier start rebases against that start.
+        assert_eq!(copy_keyframes_in_range(&[0.5, 1.0], 0.5, 1.0), vec![0.0, 0.5]);
+        assert_eq!(copy_keyframes_in_range(&[0.5, 1.0], 0.0, 1.0), vec![0.5, 1.0]);
+    }
+
+    #[test]
+    fn copy_keyframes_in_range_sanitizes_bounds_and_skips_invalid() {
+        let secs = [0.0, 0.5, 1.0, 1.5, f32::NAN, f32::INFINITY, -1.0];
+        // Finite negative bounds sanitize to 0.0 (and rebase against
+        // the sanitized start); invalid stored entries are skipped.
+        assert_eq!(
+            copy_keyframes_in_range(&secs, -5.0, 1.0),
+            vec![0.0, 0.5, 1.0]
+        );
+        // Equal bounds are a valid point range: only an exact hit
+        // copies, rebased to 0.0.
+        assert_eq!(copy_keyframes_in_range(&secs, 0.5, 0.5), vec![0.0]);
+        // Sanitized end before start: nothing copies.
+        assert!(copy_keyframes_in_range(&secs, 2.0, 1.0).is_empty());
+        // A non-finite bound makes the range invalid: nothing copies
+        // (never coerced to 0.0, never treated as "to the end").
+        for (start, end) in [
+            (f32::NAN, 2.0),
+            (0.0, f32::NAN),
+            (f32::NEG_INFINITY, 2.0),
+            (0.0, f32::INFINITY),
+        ] {
+            assert!(
+                copy_keyframes_in_range(&secs, start, end).is_empty(),
+                "non-finite bound ({start}, {end}) copies nothing"
+            );
+        }
+        // Range with no stored entries in it, and the empty input.
+        assert!(copy_keyframes_in_range(&[3.0], 0.0, 1.0).is_empty());
+        assert!(copy_keyframes_in_range(&[], 0.0, 1.0).is_empty());
+    }
+
+    #[test]
+    fn paste_keyframes_at_offsets_inserts_sorted_and_dedupes() {
+        let mut secs = vec![0.5, 3.0];
+        // Offsets land at 2.0 and 1.0; the repeated 0.0 offset is
+        // deduped against the entry inserted earlier in this paste.
+        assert_eq!(paste_keyframes_at(&mut secs, &[1.0, 0.0, 0.0], 1.0), 2);
+        assert_eq!(secs, vec![0.5, 1.0, 2.0, 3.0], "inserted in sorted order");
+
+        // Exact and within-eps landings on an existing entry dedupe.
+        assert_eq!(paste_keyframes_at(&mut secs, &[0.0], 1.0), 0);
+        assert_eq!(paste_keyframes_at(&mut secs, &[0.0], 1.00005), 0);
+        assert_eq!(secs, vec![0.5, 1.0, 2.0, 3.0]);
+
+        // Just outside the eps inserts (sorted, before 2.0).
+        assert_eq!(paste_keyframes_at(&mut secs, &[0.0], 1.001), 1);
+        assert_eq!(secs, vec![0.5, 1.0, 1.001, 2.0, 3.0]);
+    }
+
+    #[test]
+    fn paste_keyframes_at_skips_invalid_results() {
+        let mut secs = vec![1.0];
+        // NaN/inf offsets and the negative result (-5.0 + 1.0) are
+        // skipped; only 0.5 + 1.0 = 1.5 lands.
+        assert_eq!(
+            paste_keyframes_at(
+                &mut secs,
+                &[f32::NAN, f32::INFINITY, -5.0, 0.5],
+                1.0
+            ),
+            1
+        );
+        assert_eq!(secs, vec![1.0, 1.5]);
+
+        // Only the *result* is validated (delegated to
+        // add_keyframe_at): at -1.0 the -1.0 result is skipped while
+        // the 1.0 result still lands; likewise a negative offset
+        // whose sum is valid lands.
+        let mut secs = vec![4.0];
+        assert_eq!(paste_keyframes_at(&mut secs, &[0.0, 2.0], -1.0), 1);
+        assert_eq!(secs, vec![1.0, 4.0]);
+        assert_eq!(paste_keyframes_at(&mut secs, &[-0.5], 2.0), 1);
+        assert_eq!(secs, vec![1.0, 1.5, 4.0]);
+
+        // Non-finite destination / overflowing sums insert nothing.
+        assert_eq!(paste_keyframes_at(&mut secs, &[0.0, 1.0], f32::NAN), 0);
+        assert_eq!(
+            paste_keyframes_at(&mut secs, &[f32::MAX], f32::MAX),
+            0,
+            "MAX + MAX overflows to a skipped non-finite result"
+        );
+        assert_eq!(secs, vec![1.0, 1.5, 4.0]);
+    }
+
+    #[test]
+    fn paste_keyframes_at_empty_inputs_and_unsorted_existing_vec() {
+        // Empty clipboard: nothing inserted, vec untouched.
+        let mut secs = vec![1.0];
+        assert_eq!(paste_keyframes_at(&mut secs, &[], 5.0), 0);
+        assert_eq!(secs, vec![1.0]);
+
+        // Empty destination: every valid offset inserts, sorted.
+        let mut secs: Vec<f32> = Vec::new();
+        assert_eq!(paste_keyframes_at(&mut secs, &[1.0, 0.0], 2.0), 2);
+        assert_eq!(secs, vec![2.0, 3.0]);
+
+        // Unsorted verbatim storage (T702) is never re-sorted as a
+        // whole: the new entry lands at add_keyframe_at's scan
+        // position (first finite entry > 1.0 is the stored 2.0 at
+        // index 0), existing entries keep their relative order.
+        let mut secs = vec![2.0, 0.5];
+        assert_eq!(paste_keyframes_at(&mut secs, &[0.0], 1.0), 1);
+        assert_eq!(secs, vec![1.0, 2.0, 0.5]);
+    }
+
+    #[test]
+    fn shift_keyframes_dropping_negative_counts_and_preserves_order() {
+        // Positive shift: everything shifts, nothing drops, and the
+        // stored (unsorted) order is preserved — never re-sorted.
+        let mut secs = vec![2.0, 0.5];
+        assert_eq!(shift_keyframes_dropping_negative(&mut secs, 1.0), (2, 0));
+        assert_eq!(secs, vec![3.0, 1.5]);
+
+        // Negative shift: 0.5 - 1.0 < 0 drops; a result landing
+        // exactly on 0.0 is kept and counted as shifted.
+        let mut secs = vec![0.5, 1.0, 2.0];
+        assert_eq!(shift_keyframes_dropping_negative(&mut secs, -1.0), (2, 1));
+        assert_eq!(secs, vec![0.0, 1.0]);
+
+        // Everything drops.
+        let mut secs = vec![0.5];
+        assert_eq!(shift_keyframes_dropping_negative(&mut secs, -1.0), (0, 1));
+        assert!(secs.is_empty());
+
+        // A finite negative stored entry is judged by its result:
+        // shifting into range counts as shifted, staying negative
+        // drops.
+        let mut secs = vec![-1.0, 1.0];
+        assert_eq!(shift_keyframes_dropping_negative(&mut secs, 2.0), (2, 0));
+        assert_eq!(secs, vec![1.0, 3.0]);
+        let mut secs = vec![-1.0];
+        assert_eq!(shift_keyframes_dropping_negative(&mut secs, 0.5), (0, 1));
+        assert!(secs.is_empty());
+    }
+
+    #[test]
+    fn shift_keyframes_dropping_negative_invalid_delta_and_entries() {
+        // Zero / non-finite delta: no-op, even a negative stored
+        // entry is not dropped (the captions shift guard).
+        for delta in [0.0, -0.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut secs = vec![0.5, -1.0];
+            assert_eq!(
+                shift_keyframes_dropping_negative(&mut secs, delta),
+                (0, 0),
+                "delta {delta} is a no-op"
+            );
+            assert_eq!(secs, vec![0.5, -1.0]);
+        }
+
+        // Non-finite stored entries are retained verbatim and count
+        // as neither shifted nor dropped; the finite entry shifts.
+        let mut secs = vec![f32::NAN, 1.0, f32::INFINITY];
+        assert_eq!(shift_keyframes_dropping_negative(&mut secs, 1.0), (1, 0));
+        assert_eq!(secs.len(), 3);
+        assert!(secs[0].is_nan(), "NaN entry retained verbatim");
+        assert_eq!(secs[1], 2.0);
+        assert_eq!(secs[2], f32::INFINITY);
+
+        // A finite entry whose result overflows is retained at its
+        // original time and counts as neither.
+        let mut secs = vec![f32::MAX];
+        assert_eq!(
+            shift_keyframes_dropping_negative(&mut secs, f32::MAX),
+            (0, 0)
+        );
+        assert_eq!(secs, vec![f32::MAX]);
+
+        // Empty input, valid or invalid delta alike.
+        let mut secs: Vec<f32> = Vec::new();
+        assert_eq!(shift_keyframes_dropping_negative(&mut secs, 1.0), (0, 0));
+        assert_eq!(shift_keyframes_dropping_negative(&mut secs, f32::NAN), (0, 0));
+        assert!(secs.is_empty());
+    }
+
+    #[test]
+    fn copy_then_paste_round_trip_lands_rebased() {
+        let source = [0.5, 1.0, 1.5, 2.5];
+        let copied = copy_keyframes_in_range(&source, 1.0, 2.0);
+        assert_eq!(copied, vec![0.0, 0.5, 1.0]);
+        // Pasting the rebased copy at 2.0 lands the original pattern
+        // (relative spacing preserved) anchored at the destination.
+        let mut dest = vec![4.0];
+        assert_eq!(paste_keyframes_at(&mut dest, &copied, 2.0), 3);
+        assert_eq!(dest, vec![2.0, 2.5, 3.0, 4.0]);
+        assert_eq!(source, [0.5, 1.0, 1.5, 2.5], "copy source untouched");
+    }
+
     #[test]
     fn set_from_clip_clamps_selection_and_selection_getters_are_safe() {
         let mut state = KeyframesPanelState::default();
@@ -2386,5 +3122,281 @@ mod tests {
         state.refresh_clip_rows(&secs);
         assert_eq!(state.clip_rows, vec![KeyframeRow::new(0.5, 10.5, 0)]);
         assert_eq!(state.selected_row_index, Some(0), "clamped to last row");
+    }
+
+    // -- easing curves (T775) --------------------------------------------------
+
+    #[test]
+    fn easing_curve_endpoints_are_exact_for_every_curve() {
+        assert_eq!(EasingCurve::ALL.len(), 6);
+        assert_eq!(EasingCurve::default(), EasingCurve::Linear);
+        for curve in EasingCurve::ALL {
+            assert_eq!(ease(curve, 0.0), 0.0, "{curve:?} at 0");
+            assert_eq!(ease(curve, 1.0), 1.0, "{curve:?} at 1");
+            assert_eq!(curve.ease(0.0), 0.0, "{curve:?} method at 0");
+            assert_eq!(curve.ease(1.0), 1.0, "{curve:?} method at 1");
+        }
+    }
+
+    #[test]
+    fn easing_curve_midpoints_match_the_formulas() {
+        // All inputs/outputs are exact binary fractions.
+        assert_eq!(ease(EasingCurve::Linear, 0.5), 0.5);
+        assert_eq!(ease(EasingCurve::SmoothStep, 0.5), 0.5);
+        assert_eq!(ease(EasingCurve::EaseInQuad, 0.5), 0.25);
+        assert_eq!(ease(EasingCurve::EaseOutQuad, 0.5), 0.75);
+        assert_eq!(ease(EasingCurve::EaseInOutCubic, 0.5), 0.5);
+
+        // Quarter points pin the shapes, not just the midpoints.
+        assert_eq!(ease(EasingCurve::SmoothStep, 0.25), 0.15625);
+        assert_eq!(ease(EasingCurve::EaseInOutCubic, 0.25), 0.0625);
+        assert_eq!(ease(EasingCurve::EaseInOutCubic, 0.75), 0.9375);
+        assert_eq!(ease(EasingCurve::EaseInQuad, 0.25), 0.0625);
+        assert_eq!(ease(EasingCurve::EaseOutQuad, 0.25), 0.4375);
+    }
+
+    #[test]
+    fn easing_curve_hold_is_a_step_at_one() {
+        assert_eq!(ease(EasingCurve::Hold, 0.0), 0.0);
+        assert_eq!(ease(EasingCurve::Hold, 0.5), 0.0);
+        assert_eq!(ease(EasingCurve::Hold, 0.999), 0.0);
+        assert_eq!(ease(EasingCurve::Hold, 1.0), 1.0);
+    }
+
+    #[test]
+    fn easing_curve_sanitizes_t_clamps_and_non_finite_to_zero() {
+        for curve in EasingCurve::ALL {
+            assert_eq!(ease(curve, -0.5), 0.0, "{curve:?} below range clamps");
+            assert_eq!(ease(curve, f32::NAN), 0.0, "{curve:?} NaN -> 0");
+            assert_eq!(
+                ease(curve, f32::NEG_INFINITY),
+                0.0,
+                "{curve:?} -inf -> 0"
+            );
+            // Non-finite -> 0 takes precedence over clamping: +inf
+            // eases from the start, it does not clamp to the end.
+            assert_eq!(
+                ease(curve, f32::INFINITY),
+                0.0,
+                "{curve:?} +inf sanitizes to 0, not clamped to 1"
+            );
+        }
+        // Finite past-the-end clamps to the exact end.
+        assert_eq!(ease(EasingCurve::Linear, 2.0), 1.0);
+        assert_eq!(ease(EasingCurve::Hold, 2.0), 1.0);
+    }
+
+    #[test]
+    fn easing_curve_interpolation_mapping_is_lossy_except_hold() {
+        // Interpolation -> curve is exact.
+        assert_eq!(
+            EasingCurve::from_interpolation(Interpolation::Linear),
+            EasingCurve::Linear
+        );
+        assert_eq!(
+            EasingCurve::from_interpolation(Interpolation::Hold),
+            EasingCurve::Hold
+        );
+        assert_eq!(
+            Interpolation::Linear.to_easing_curve(),
+            EasingCurve::Linear
+        );
+        assert_eq!(Interpolation::Hold.to_easing_curve(), EasingCurve::Hold);
+
+        // Curve -> interpolation: Hold survives, everything else
+        // collapses to Linear (the model only writes linear/hold).
+        assert_eq!(EasingCurve::Hold.to_interpolation(), Interpolation::Hold);
+        for curve in [
+            EasingCurve::Linear,
+            EasingCurve::SmoothStep,
+            EasingCurve::EaseInQuad,
+            EasingCurve::EaseOutQuad,
+            EasingCurve::EaseInOutCubic,
+        ] {
+            assert_eq!(
+                curve.to_interpolation(),
+                Interpolation::Linear,
+                "{curve:?} collapses to Linear in the model"
+            );
+            assert_eq!(Interpolation::from_easing_curve(curve), Interpolation::Linear);
+        }
+        assert_eq!(
+            Interpolation::from_easing_curve(EasingCurve::Hold),
+            Interpolation::Hold
+        );
+        // Round trip back to a curve loses the non-linear identity.
+        assert_eq!(
+            EasingCurve::from_interpolation(EasingCurve::EaseInQuad.to_interpolation()),
+            EasingCurve::Linear
+        );
+    }
+
+    #[test]
+    fn interpolate_value_blends_endpoints_and_sanitizes() {
+        assert_eq!(interpolate_value(EasingCurve::Linear, 10.0, 20.0, 0.5), 15.0);
+        assert_eq!(
+            interpolate_value(EasingCurve::EaseInQuad, 10.0, 20.0, 0.5),
+            12.5
+        );
+        assert_eq!(
+            interpolate_value(EasingCurve::EaseOutQuad, 10.0, 20.0, 0.5),
+            17.5
+        );
+        // Exact endpoints for every curve, Hold included.
+        for curve in EasingCurve::ALL {
+            assert_eq!(interpolate_value(curve, 3.0, 7.0, 0.0), 3.0, "{curve:?} t=0");
+            assert_eq!(interpolate_value(curve, 3.0, 7.0, 1.0), 7.0, "{curve:?} t=1");
+        }
+        // Hold: `from` for the whole segment, `to` only at t >= 1.
+        assert_eq!(interpolate_value(EasingCurve::Hold, 3.0, 7.0, 0.999), 3.0);
+        assert_eq!(EasingCurve::Hold.interpolate_value(3.0, 7.0, 0.5), 3.0);
+
+        // Non-finite endpoints sanitize to 0 independently.
+        assert_eq!(
+            interpolate_value(EasingCurve::Linear, f32::NAN, 10.0, 0.5),
+            5.0
+        );
+        assert_eq!(
+            interpolate_value(EasingCurve::Linear, 10.0, f32::INFINITY, 0.5),
+            5.0
+        );
+        assert_eq!(
+            interpolate_value(EasingCurve::Linear, f32::NAN, f32::NAN, 0.5),
+            0.0
+        );
+        // Non-finite t eases as 0 -> the sanitized `from`.
+        assert_eq!(
+            interpolate_value(EasingCurve::Linear, 4.0, 8.0, f32::NAN),
+            4.0
+        );
+    }
+
+    #[test]
+    fn value_at_segments_boundaries_and_property_filter() {
+        // Deliberately unsorted; volume is a separate single-key channel.
+        let keys = vec![
+            view(2.0, "opacity", 10.0),
+            view(0.0, "opacity", 0.0),
+            view(1.0, "volume", 99.0),
+            view(4.0, "opacity", 20.0),
+        ];
+        // Before first / at first / at last / after last.
+        assert_eq!(value_at(&keys, KeyframeProperty::Opacity, -1.0, EasingCurve::Linear), Some(0.0));
+        assert_eq!(value_at(&keys, KeyframeProperty::Opacity, 0.0, EasingCurve::Linear), Some(0.0));
+        assert_eq!(value_at(&keys, KeyframeProperty::Opacity, 2.0, EasingCurve::Linear), Some(10.0));
+        assert_eq!(value_at(&keys, KeyframeProperty::Opacity, 4.0, EasingCurve::Linear), Some(20.0));
+        assert_eq!(value_at(&keys, KeyframeProperty::Opacity, 99.0, EasingCurve::Linear), Some(20.0));
+
+        // Segment midpoints under different curves (input order intact).
+        assert_eq!(value_at(&keys, KeyframeProperty::Opacity, 1.0, EasingCurve::Linear), Some(5.0));
+        assert_eq!(value_at(&keys, KeyframeProperty::Opacity, 3.0, EasingCurve::Linear), Some(15.0));
+        assert_eq!(
+            value_at(&keys, KeyframeProperty::Opacity, 1.0, EasingCurve::EaseInQuad),
+            Some(2.5)
+        );
+        assert_eq!(
+            value_at(&keys, KeyframeProperty::Opacity, 3.0, EasingCurve::EaseInQuad),
+            Some(12.5)
+        );
+        assert_eq!(
+            value_at(&keys, KeyframeProperty::Opacity, 1.0, EasingCurve::SmoothStep),
+            Some(5.0)
+        );
+
+        // Hold keeps the previous key's value until the next key.
+        assert_eq!(value_at(&keys, KeyframeProperty::Opacity, 1.0, EasingCurve::Hold), Some(0.0));
+        assert_eq!(value_at(&keys, KeyframeProperty::Opacity, 1.999, EasingCurve::Hold), Some(0.0));
+        assert_eq!(value_at(&keys, KeyframeProperty::Opacity, 3.5, EasingCurve::Hold), Some(10.0));
+
+        // Property filter: volume has a single key (its value everywhere);
+        // a property with no keys is None.
+        assert_eq!(value_at(&keys, KeyframeProperty::Volume, 0.0, EasingCurve::Linear), Some(99.0));
+        assert_eq!(value_at(&keys, KeyframeProperty::Volume, 100.0, EasingCurve::Linear), Some(99.0));
+        assert_eq!(value_at(&keys, KeyframeProperty::PositionX, 1.0, EasingCurve::Linear), None);
+
+        // Non-finite query sanitizes to t=0 -> first value.
+        assert_eq!(
+            value_at(&keys, KeyframeProperty::Opacity, f64::NAN, EasingCurve::Linear),
+            Some(0.0)
+        );
+        // value_at sorts a copy: the caller's slice is untouched.
+        assert_eq!(keys[0], view(2.0, "opacity", 10.0));
+    }
+
+    #[test]
+    fn value_at_empty_and_single_keyframes() {
+        assert_eq!(
+            value_at(&[], KeyframeProperty::Opacity, 0.0, EasingCurve::Linear),
+            None
+        );
+        let single = vec![view(1.5, "opacity", 0.25)];
+        for at in [-10.0, 1.5, 42.0] {
+            assert_eq!(
+                value_at(&single, KeyframeProperty::Opacity, at, EasingCurve::EaseInOutCubic),
+                Some(0.25),
+                "single key answers at {at}"
+            );
+        }
+        assert_eq!(
+            value_at(&single, KeyframeProperty::Volume, 1.5, EasingCurve::Linear),
+            None,
+            "different property on a non-empty list is still None"
+        );
+    }
+
+    #[test]
+    fn value_at_scale_reads_primary_channel_only() {
+        // Scale evaluates its primary "scale.x" channel; "scale.y" keys
+        // are a separate scalar the engine reads independently.
+        let keys = vec![
+            view(0.0, "scale.x", 1.0),
+            view(0.0, "scale.y", 100.0),
+            view(2.0, "scale.x", 3.0),
+            view(2.0, "scale.y", 200.0),
+        ];
+        assert_eq!(
+            value_at(&keys, KeyframeProperty::Scale, 1.0, EasingCurve::Linear),
+            Some(2.0),
+            "midpoint of scale.x 1->3, scale.y ignored"
+        );
+    }
+
+    #[test]
+    fn panel_chosen_curve_and_interpolation_setters_stay_in_sync() {
+        let mut state = KeyframesPanelState::default();
+        assert_eq!(state.chosen_curve, EasingCurve::Linear);
+        assert_eq!(state.interpolation, Interpolation::Linear);
+
+        // Curve -> interpolation: only Hold carries over (lossy).
+        state.set_chosen_curve(EasingCurve::SmoothStep);
+        assert_eq!(state.chosen_curve, EasingCurve::SmoothStep);
+        assert_eq!(state.interpolation, Interpolation::Linear);
+        state.set_chosen_curve(EasingCurve::EaseInQuad);
+        assert_eq!(state.chosen_curve, EasingCurve::EaseInQuad);
+        assert_eq!(state.interpolation, Interpolation::Linear);
+        state.set_chosen_curve(EasingCurve::Hold);
+        assert_eq!(state.chosen_curve, EasingCurve::Hold);
+        assert_eq!(state.interpolation, Interpolation::Hold);
+
+        // Interpolation -> curve: Linear resets any curve to Linear.
+        state.set_interpolation(Interpolation::Linear);
+        assert_eq!(state.chosen_curve, EasingCurve::Linear);
+        assert_eq!(state.interpolation, Interpolation::Linear);
+        state.set_chosen_curve(EasingCurve::EaseOutQuad);
+        state.set_interpolation(Interpolation::Linear);
+        assert_eq!(
+            state.chosen_curve,
+            EasingCurve::Linear,
+            "setting Linear resets a non-linear curve"
+        );
+        state.set_interpolation(Interpolation::Hold);
+        assert_eq!(state.chosen_curve, EasingCurve::Hold);
+        assert_eq!(state.interpolation, Interpolation::Hold);
+
+        // A clip re-seed keeps both choices.
+        state.set_chosen_curve(EasingCurve::SmoothStep);
+        state.sync_from_clip(&sample_clip());
+        assert_eq!(state.chosen_curve, EasingCurve::SmoothStep);
+        assert_eq!(state.interpolation, Interpolation::Linear);
     }
 }

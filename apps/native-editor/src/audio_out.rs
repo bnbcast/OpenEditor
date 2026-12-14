@@ -10,8 +10,14 @@
 //! [`build_ffplay_args`] produces, in order:
 //!
 //! ```text
-//! -hide_banner -loglevel error -ss <start> -volume <0..=100> -autoexit <file>
+//! -hide_banner -loglevel error -ss <start> -volume <0..=100> -autoexit
+//! -protocol_whitelist file <file>
 //! ```
+//!
+//! `-protocol_whitelist file` precedes the input file (T850/F1):
+//! ffplay can only open it as a local file, never a network URL from
+//! a crafted project path. (`pipe` is not included: ffplay's stdin
+//! here carries only the pause/quit control bytes, not media.)
 //!
 //! `-ss` is `start_sec` formatted with `%.6f` (six fractional digits),
 //! `-volume` is the sanitized `0.0..=1.0` config volume mapped onto
@@ -267,7 +273,8 @@ fn ffplay_program_from<F: Fn(&str) -> Option<OsString>>(get: F) -> OsString {
 /// Build the exact ffplay argv for `cfg`:
 ///
 /// ```text
-/// -hide_banner -loglevel error -ss <start> -volume <0..=100> -autoexit <file>
+/// -hide_banner -loglevel error -ss <start> -volume <0..=100> -autoexit
+/// -protocol_whitelist file <file>
 /// ```
 ///
 /// `start` is the sanitized `start_sec` formatted with `%.6f`; the
@@ -286,6 +293,10 @@ pub fn build_ffplay_args(cfg: &AudioPreviewConfig) -> Vec<OsString> {
         OsString::from("-volume"),
         OsString::from(ffplay_volume_0_100(cfg.volume).to_string()),
         OsString::from("-autoexit"),
+        // T850/F1: local-file inputs only, before the input file
+        // (ffplay's positional input; there is no `-i`).
+        OsString::from("-protocol_whitelist"),
+        OsString::from("file"),
         cfg.source.as_os_str().to_os_string(),
     ]
 }
@@ -588,6 +599,9 @@ mod tests {
             "-volume",
             volume,
             "-autoexit",
+            // T850/F1: inserted whitelist pair (golden otherwise unchanged).
+            "-protocol_whitelist",
+            "file",
             source,
         ]
         .iter()
@@ -645,8 +659,17 @@ mod tests {
     fn args_keep_source_with_spaces_as_one_element() {
         let cfg = config("my clips/take 1.wav", 2.0, 0.5);
         let args = build_ffplay_args(&cfg);
-        assert_eq!(args.len(), 9);
-        assert_eq!(args[8], OsString::from("my clips/take 1.wav"));
+        // 11 elements: the T850/F1 whitelist pair precedes the source.
+        assert_eq!(args.len(), 11);
+        assert_eq!(args[8], OsString::from("-protocol_whitelist"));
+        assert_eq!(args[9], OsString::from("file"));
+        assert_eq!(args[10], OsString::from("my clips/take 1.wav"));
+        // The whitelist is immediately before the (positional) input.
+        let wl = args
+            .iter()
+            .position(|a| a == "-protocol_whitelist")
+            .expect("protocol whitelist present");
+        assert!(wl < 10, "{args:?}");
     }
 
     #[test]

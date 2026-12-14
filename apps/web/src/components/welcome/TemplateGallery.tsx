@@ -117,8 +117,9 @@ export function TemplateGallery({ onTemplateApplied }: Props) {
       (entry) =>
         (category === "all" || entry.socialCategory === category) &&
         (!search ||
-          [entry.name, entry.description, ...entry.tags].some((text) =>
-            text.toLowerCase().includes(search),
+          [entry.name, entry.description, entry.id, ...entry.tags].some(
+            (text) =>
+              text.toLowerCase().includes(search),
           )),
     );
   }, [entries, category, query]);

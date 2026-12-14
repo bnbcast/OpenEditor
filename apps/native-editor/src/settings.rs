@@ -31,12 +31,18 @@
 //! [`Settings::load`] / [`Settings::load_from_path`] are infallible by
 //! design: a missing file, an unreadable file, or corrupt JSON all
 //! yield [`Settings::default`] instead of an error, so startup never
-//! fails because of a broken settings file. Individual missing fields
+//! fails because of a broken settings file. When an existing
+//! non-empty (not empty/whitespace-only) file fails to parse, it is
+//! first copied best-effort to `<full file name>.corrupt.bak` (see
+//! [`corrupt_backup_path`]) so the broken content survives for
+//! inspection/recovery; missing or empty/whitespace-only files are
+//! not backed up. [`Settings::load_from_path_report`] exposes
+//! whether that recovery happened. Individual missing fields
 //! in otherwise-valid JSON take their per-field defaults, and the
 //! loaded value is run through [`Settings::sanitize_all`] (the
 //! `language` is normalized to a supported locale code — unknown codes
-//! fall back to `"en"` — and the export/voiceover preferences are
-//! trimmed, clamped, and validated; see that method).
+//! fall back to `"en"` — and the export/voiceover/window preferences
+//! are trimmed, clamped, and validated; see that method).
 
 use std::path::{Path, PathBuf};
 
@@ -49,6 +55,11 @@ pub const CONFIG_DIR_ENV: &str = "OPENREEL_CONFIG_DIR";
 
 /// Settings file name inside the config directory.
 pub const SETTINGS_FILE_NAME: &str = "settings.json";
+
+/// Suffix appended to the full settings file name for the corrupt-file
+/// backup (see [`corrupt_backup_path`]): `settings.json` is backed up
+/// to `settings.json.corrupt.bak`.
+pub const CORRUPT_BACKUP_SUFFIX: &str = ".corrupt.bak";
 
 /// Per-app directory appended to `%APPDATA%` / `$XDG_CONFIG_HOME`.
 pub const APP_DIR_NAME: &str = "OpenEditor";
@@ -105,6 +116,37 @@ pub const MAX_VOICEOVER_COUNTDOWN_SEC: f32 = 5.0;
 /// [`clamp_voiceover_countdown_sec`]).
 pub const DEFAULT_VOICEOVER_COUNTDOWN_SEC: f32 = 3.0;
 
+/// Default persisted window width, pixels. Matches the `1440.0`
+/// inner size hardcoded in the `app.rs` viewport builders
+/// (`LaunchAttempt::options`, `run_native_with_app`) until the
+/// integrator wires these fields into `NativeOptions`.
+pub const DEFAULT_WINDOW_WIDTH: f32 = 1440.0;
+
+/// Default persisted window height, pixels. Matches the `900.0`
+/// inner size hardcoded in the `app.rs` viewport builders (see
+/// [`DEFAULT_WINDOW_WIDTH`]).
+pub const DEFAULT_WINDOW_HEIGHT: f32 = 900.0;
+
+/// Minimum persisted window width, pixels. Below this the editor's
+/// side panels + timeline are unusable, so a restored `0`/tiny
+/// width (corrupt or hand-edited JSON) comes back at this floor
+/// instead of an unusable sliver.
+pub const MIN_WINDOW_WIDTH: f32 = 640.0;
+
+/// Maximum persisted window width, pixels: 8K UHD (`7680x4320`),
+/// the widest real display width. Anything larger (corrupt /
+/// hand-edited JSON) clamps down to this rather than restoring an
+/// off-screen window.
+pub const MAX_WINDOW_WIDTH: f32 = 7680.0;
+
+/// Minimum persisted window height, pixels (see
+/// [`MIN_WINDOW_WIDTH`]).
+pub const MIN_WINDOW_HEIGHT: f32 = 480.0;
+
+/// Maximum persisted window height, pixels: 8K UHD (`7680x4320`),
+/// the tallest real display height (see [`MAX_WINDOW_WIDTH`]).
+pub const MAX_WINDOW_HEIGHT: f32 = 4320.0;
+
 fn default_language() -> String {
     DEFAULT_LANGUAGE.to_string()
 }
@@ -123,6 +165,14 @@ fn default_export_format() -> String {
 
 fn default_voiceover_countdown_sec() -> f32 {
     DEFAULT_VOICEOVER_COUNTDOWN_SEC
+}
+
+fn default_window_width() -> f32 {
+    DEFAULT_WINDOW_WIDTH
+}
+
+fn default_window_height() -> f32 {
+    DEFAULT_WINDOW_HEIGHT
 }
 
 /// User preferences persisted between sessions.
@@ -183,6 +233,37 @@ pub struct Settings {
     /// voiceover (speaker-bleed guard). Default `true`.
     #[serde(default = "default_true")]
     pub voiceover_muted_while_recording: bool,
+    /// Persisted window width, pixels, clamped
+    /// `640..=7680` ([`MIN_WINDOW_WIDTH`]..=[`MAX_WINDOW_WIDTH`],
+    /// missing -> [`DEFAULT_WINDOW_WIDTH`]); non-finite -> default.
+    /// Parsed via `f64` on load so an out-of-range JSON number
+    /// clamps instead of failing/overflowing; see
+    /// [`Settings::set_window_size`].
+    #[serde(
+        default = "default_window_width",
+        deserialize_with = "deserialize_window_width"
+    )]
+    pub window_width: f32,
+    /// Persisted window height, pixels, clamped
+    /// `480..=4320` ([`MIN_WINDOW_HEIGHT`]..=[`MAX_WINDOW_HEIGHT`],
+    /// missing -> [`DEFAULT_WINDOW_HEIGHT`]); non-finite -> default.
+    /// See `window_width`.
+    #[serde(
+        default = "default_window_height",
+        deserialize_with = "deserialize_window_height"
+    )]
+    pub window_height: f32,
+    /// Whether the window was last maximized. Default `false`;
+    /// the integrator applies it (with the size above) when
+    /// building the viewport.
+    #[serde(default)]
+    pub window_maximized: bool,
+    /// Last directory picked in the open dialog; `None` = none
+    /// remembered yet. Trimmed by [`Settings::sanitize_all`] /
+    /// [`Settings::set_last_open_dir`] (blank -> `None`), like
+    /// `last_export_dir`.
+    #[serde(default)]
+    pub last_open_dir: Option<String>,
 }
 
 impl Default for Settings {
@@ -199,13 +280,40 @@ impl Default for Settings {
             voiceover_device: None,
             voiceover_countdown_sec: DEFAULT_VOICEOVER_COUNTDOWN_SEC,
             voiceover_muted_while_recording: true,
+            window_width: DEFAULT_WINDOW_WIDTH,
+            window_height: DEFAULT_WINDOW_HEIGHT,
+            window_maximized: false,
+            last_open_dir: None,
         }
     }
+}
+
+/// Outcome of [`Settings::load_from_path_report`]: the settings that
+/// were loaded (or the defaults), plus whether loading recovered
+/// from a corrupt file by backing it up.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SettingsLoadReport {
+    /// Loaded and sanitized settings, or [`Settings::default`] when
+    /// the file was missing, unreadable, empty/whitespace-only, or
+    /// corrupt.
+    pub settings: Settings,
+    /// `true` only when an existing file with non-whitespace content
+    /// failed to parse, so defaults were returned (and a backup was
+    /// attempted). Missing, empty/whitespace-only, and valid files
+    /// are `false`.
+    pub recovered_from_corrupt: bool,
+    /// Destination of the corrupt-file backup
+    /// ([`corrupt_backup_path`]) when the backup copy succeeded;
+    /// `None` in every other case, including a recovery whose
+    /// best-effort copy failed.
+    pub backup_path: Option<PathBuf>,
 }
 
 impl Settings {
     /// Load from the default location ([`settings_path`]); missing or
     /// corrupt files yield [`Settings::default`], never an error.
+    /// A corrupt existing file is backed up best-effort first (see
+    /// [`Settings::load_from_path`]).
     pub fn load() -> Self {
         Self::load_from_path(&settings_path())
     }
@@ -214,17 +322,65 @@ impl Settings {
     /// loaded value is sanitized via [`Settings::sanitize_all`],
     /// which normalizes `language` and cleans the export/voiceover
     /// preferences).
+    ///
+    /// If the file exists with non-whitespace content but fails to
+    /// parse, it is first copied best-effort to
+    /// [`corrupt_backup_path`] (overwriting any previous backup) via
+    /// [`backup_corrupt_settings`]; missing, empty, and
+    /// whitespace-only files are not backed up. Use
+    /// [`Settings::load_from_path_report`] to observe whether this
+    /// recovery happened.
     pub fn load_from_path(path: &Path) -> Self {
-        let text = match std::fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(_) => return Self::default(),
+        Self::load_from_path_report(path).settings
+    }
+
+    /// Like [`Settings::load_from_path`], but also report whether a
+    /// corrupt existing file was recovered from (defaults returned
+    /// after a best-effort backup copy). Stateless: the report is
+    /// derived purely from this load, no globals are kept.
+    pub fn load_from_path_report(path: &Path) -> SettingsLoadReport {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                return SettingsLoadReport {
+                    settings: Self::default(),
+                    recovered_from_corrupt: false,
+                    backup_path: None,
+                };
+            }
         };
-        match serde_json::from_str::<Settings>(&text) {
+        match serde_json::from_slice::<Settings>(&bytes) {
             Ok(mut settings) => {
                 settings.sanitize_all();
-                settings
+                SettingsLoadReport {
+                    settings,
+                    recovered_from_corrupt: false,
+                    backup_path: None,
+                }
             }
-            Err(_) => Self::default(),
+            Err(_) => {
+                // Empty/whitespace-only files carry no data to
+                // preserve: defaults without a backup (or a
+                // "recovered" flag). Any other parse failure backs
+                // the file up best-effort before falling back.
+                if bytes.iter().all(|&byte| byte.is_ascii_whitespace()) {
+                    return SettingsLoadReport {
+                        settings: Self::default(),
+                        recovered_from_corrupt: false,
+                        backup_path: None,
+                    };
+                }
+                let backup_path = if backup_corrupt_settings(path) {
+                    Some(corrupt_backup_path(path))
+                } else {
+                    None
+                };
+                SettingsLoadReport {
+                    settings: Self::default(),
+                    recovered_from_corrupt: true,
+                    backup_path,
+                }
+            }
         }
     }
 
@@ -279,18 +435,23 @@ impl Settings {
     }
 
     /// Clean every field in place: normalize `language`, trim
-    /// `last_export_dir` / `voiceover_device` (blank -> `None`),
-    /// clamp `export_quality` to `0..=100`, validate
-    /// `export_format` against [`EXPORT_FORMATS`] (else `"mp4"`),
-    /// and clamp `voiceover_countdown_sec` to `0.0..=5.0` with
-    /// non-finite -> `0.0` ([`clamp_voiceover_countdown_sec`]).
-    /// `voiceover_muted_while_recording` is a plain `bool` and needs
-    /// no sanitizing. Called by [`Settings::load_from_path`] on every
-    /// successful parse; setters below apply the same rules so direct
-    /// assignment is the only way to hold an unsanitized value.
+    /// `last_export_dir` / `voiceover_device` / `last_open_dir`
+    /// (blank -> `None`), clamp `export_quality` to `0..=100`,
+    /// validate `export_format` against [`EXPORT_FORMATS`] (else
+    /// `"mp4"`), clamp `voiceover_countdown_sec` to `0.0..=5.0` with
+    /// non-finite -> `0.0` ([`clamp_voiceover_countdown_sec`]), and
+    /// clamp `window_width` / `window_height` to
+    /// `640..=7680` / `480..=4320` with non-finite -> the defaults
+    /// ([`clamp_window_width`] / [`clamp_window_height`]).
+    /// `voiceover_muted_while_recording` and `window_maximized` are
+    /// plain `bool`s and need no sanitizing. Called by
+    /// [`Settings::load_from_path`] on every successful parse;
+    /// setters below apply the same rules so direct assignment is
+    /// the only way to hold an unsanitized value.
     pub fn sanitize_all(&mut self) {
         let last_export_dir = trimmed_option(self.last_export_dir.as_deref());
         let voiceover_device = trimmed_option(self.voiceover_device.as_deref());
+        let last_open_dir = trimmed_option(self.last_open_dir.as_deref());
         self.language = normalize_language(&self.language).to_string();
         self.last_export_dir = last_export_dir;
         self.export_quality = clamp_export_quality(i64::from(self.export_quality));
@@ -298,6 +459,9 @@ impl Settings {
         self.voiceover_device = voiceover_device;
         self.voiceover_countdown_sec =
             clamp_voiceover_countdown_sec(self.voiceover_countdown_sec);
+        self.window_width = clamp_window_width(self.window_width);
+        self.window_height = clamp_window_height(self.window_height);
+        self.last_open_dir = last_open_dir;
     }
 
     /// Set the last export directory: trimmed, blank/`None` -> `None`.
@@ -333,6 +497,27 @@ impl Settings {
     /// Set whether playback is muted while recording a voiceover.
     pub fn set_voiceover_muted_while_recording(&mut self, muted: bool) {
         self.voiceover_muted_while_recording = muted;
+    }
+
+    /// Set the persisted window size in pixels, sanitizing the pair:
+    /// width clamped `640..=7680`, height `480..=4320`, each
+    /// non-finite dimension -> its default (`1440.0` / `900.0`)
+    /// (see [`clamp_window_width`] / [`clamp_window_height`]).
+    pub fn set_window_size(&mut self, width: f32, height: f32) {
+        self.window_width = clamp_window_width(width);
+        self.window_height = clamp_window_height(height);
+    }
+
+    /// Set whether the window was last maximized (persisted only;
+    /// the `app.rs` integrator applies it at startup).
+    pub fn set_window_maximized(&mut self, maximized: bool) {
+        self.window_maximized = maximized;
+    }
+
+    /// Set the last open-dialog directory: trimmed, blank/`None` ->
+    /// `None` (like [`Settings::set_last_export_dir`]).
+    pub fn set_last_open_dir(&mut self, dir: Option<&str>) {
+        self.last_open_dir = trimmed_option(dir);
     }
 }
 
@@ -388,6 +573,53 @@ pub fn clamp_voiceover_countdown_sec(value: f32) -> f32 {
     }
 }
 
+/// Clamp a persisted window width to
+/// [`MIN_WINDOW_WIDTH`]..=[`MAX_WINDOW_WIDTH`]; non-finite ->
+/// [`DEFAULT_WINDOW_WIDTH`]. Unlike the voiceover countdown (where
+/// non-finite -> `0.0`), a restored window size must always be
+/// usable, so the fall-back is the default size, not a bound.
+pub fn clamp_window_width(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH)
+    } else {
+        DEFAULT_WINDOW_WIDTH
+    }
+}
+
+/// Clamp a persisted window height to
+/// [`MIN_WINDOW_HEIGHT`]..=[`MAX_WINDOW_HEIGHT`]; non-finite ->
+/// [`DEFAULT_WINDOW_HEIGHT`] (see [`clamp_window_width`]).
+pub fn clamp_window_height(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT)
+    } else {
+        DEFAULT_WINDOW_HEIGHT
+    }
+}
+
+/// `f64` twin of [`clamp_window_width`] for deserialization:
+/// clamping in the wider type first means a huge-but-finite JSON
+/// number (e.g. `1e30`) clamps to [`MAX_WINDOW_WIDTH`] instead of
+/// overflowing to infinity in an `f32` cast before the clamp could
+/// see it. Non-finite -> [`DEFAULT_WINDOW_WIDTH`].
+fn clamp_window_width_f64(value: f64) -> f32 {
+    if value.is_finite() {
+        value.clamp(f64::from(MIN_WINDOW_WIDTH), f64::from(MAX_WINDOW_WIDTH)) as f32
+    } else {
+        DEFAULT_WINDOW_WIDTH
+    }
+}
+
+/// `f64` twin of [`clamp_window_height`] (see
+/// [`clamp_window_width_f64`]).
+fn clamp_window_height_f64(value: f64) -> f32 {
+    if value.is_finite() {
+        value.clamp(f64::from(MIN_WINDOW_HEIGHT), f64::from(MAX_WINDOW_HEIGHT)) as f32
+    } else {
+        DEFAULT_WINDOW_HEIGHT
+    }
+}
+
 /// Serde `deserialize_with` for `export_quality`: parse as `i64` and
 /// clamp, so JSON `999` -> `100` (a plain `u8` field would fail the
 /// whole file as corrupt on overflow). Missing field is handled by
@@ -419,6 +651,30 @@ where
 {
     let raw = f32::deserialize(deserializer)?;
     Ok(clamp_voiceover_countdown_sec(raw))
+}
+
+/// Serde `deserialize_with` for `window_width`: parse as `f64` and
+/// clamp in that wider type (the `export_quality` widening pattern,
+/// applied to floats), so JSON `999999` -> `7680.0` (and `0` ->
+/// `640.0`) instead of failing the whole file or overflowing an
+/// `f32` before the clamp. Missing field is handled by the
+/// `default` attribute, not here.
+fn deserialize_window_width<'de, D>(deserializer: D) -> Result<f32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = f64::deserialize(deserializer)?;
+    Ok(clamp_window_width_f64(raw))
+}
+
+/// Serde `deserialize_with` for `window_height` (see
+/// [`deserialize_window_width`]).
+fn deserialize_window_height<'de, D>(deserializer: D) -> Result<f32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = f64::deserialize(deserializer)?;
+    Ok(clamp_window_height_f64(raw))
 }
 
 /// Normalize a user/system locale string to a supported code:
@@ -468,6 +724,37 @@ pub fn config_dir() -> PathBuf {
 /// Default settings file location: `config_dir()/settings.json`.
 pub fn settings_path() -> PathBuf {
     config_dir().join(SETTINGS_FILE_NAME)
+}
+
+/// Backup location for a corrupt settings file at `path`: the suffix
+/// [`CORRUPT_BACKUP_SUFFIX`] appended to the *full* file name, not
+/// replacing its extension — `settings.json` ->
+/// `settings.json.corrupt.bak` (same directory as `path`).
+pub fn corrupt_backup_path(path: &Path) -> PathBuf {
+    let mut backed_up = path.as_os_str().to_os_string();
+    backed_up.push(CORRUPT_BACKUP_SUFFIX);
+    PathBuf::from(backed_up)
+}
+
+/// Best-effort copy of the (presumably corrupt) settings file at
+/// `path` to [`corrupt_backup_path`], overwriting any previous
+/// backup. Returns `true` on success and `false` on any error
+/// (missing/unreadable source, unwritable destination, ...);
+/// never panics.
+pub fn backup_corrupt_settings(path: &Path) -> bool {
+    let backup_path = corrupt_backup_path(path);
+    if std::fs::copy(path, &backup_path).is_ok() {
+        return true;
+    }
+    // `fs::copy` overwrites on Unix but can refuse an existing
+    // destination on Windows; if the source is still there, drop a
+    // stale backup and retry once. A missing source leaves any
+    // previous backup untouched.
+    if std::fs::metadata(path).is_err() {
+        return false;
+    }
+    let _ = std::fs::remove_file(&backup_path);
+    std::fs::copy(path, &backup_path).is_ok()
 }
 
 /// Pure core of [`config_dir`] over already-read env values (empty or
@@ -627,6 +914,13 @@ mod tests {
         );
         assert_eq!(settings.voiceover_countdown_sec, 3.0);
         assert!(settings.voiceover_muted_while_recording);
+        // Window-state defaults match the app.rs viewport (1440x900).
+        assert_eq!(settings.window_width, DEFAULT_WINDOW_WIDTH);
+        assert_eq!(settings.window_width, 1440.0);
+        assert_eq!(settings.window_height, DEFAULT_WINDOW_HEIGHT);
+        assert_eq!(settings.window_height, 900.0);
+        assert!(!settings.window_maximized);
+        assert_eq!(settings.last_open_dir, None);
     }
 
     #[test]
@@ -643,6 +937,10 @@ mod tests {
             voiceover_device: Some("USB Mic".to_string()),
             voiceover_countdown_sec: 1.5,
             voiceover_muted_while_recording: false,
+            window_width: 1600.5,
+            window_height: 950.25,
+            window_maximized: true,
+            last_open_dir: Some("/tmp/projects".to_string()),
         };
 
         expected
@@ -660,6 +958,13 @@ mod tests {
         assert!(text.contains("\"voiceover_countdown_sec\": 1.5"), "json: {text}");
         assert!(
             text.contains("\"voiceover_muted_while_recording\": false"),
+            "json: {text}"
+        );
+        assert!(text.contains("\"window_width\": 1600.5"), "json: {text}");
+        assert!(text.contains("\"window_height\": 950.25"), "json: {text}");
+        assert!(text.contains("\"window_maximized\": true"), "json: {text}");
+        assert!(
+            text.contains("\"last_open_dir\": \"/tmp/projects\""),
             "json: {text}"
         );
 
@@ -688,6 +993,151 @@ mod tests {
         std::fs::write(&path, r#"{"language": 3, "theme_dark": "yes"}"#)
             .expect("write wrong-typed file");
         assert_eq!(Settings::load_from_path(&path), Settings::default());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_backup_path_appends_suffix_to_full_name() {
+        assert_eq!(
+            corrupt_backup_path(Path::new(SETTINGS_FILE_NAME)),
+            PathBuf::from("settings.json.corrupt.bak")
+        );
+        assert_eq!(
+            corrupt_backup_path(Path::new("nested").join(SETTINGS_FILE_NAME)),
+            PathBuf::from("nested").join("settings.json.corrupt.bak")
+        );
+        // Appended to the full name, not an extension replacement.
+        assert_eq!(
+            corrupt_backup_path(Path::new("settings")),
+            PathBuf::from("settings.corrupt.bak")
+        );
+        assert_eq!(CORRUPT_BACKUP_SUFFIX, ".corrupt.bak");
+    }
+
+    #[test]
+    fn corrupt_file_is_backed_up_with_report_and_overwrites_on_second_corruption() {
+        let dir = temp_dir("corrupt-backup");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join(SETTINGS_FILE_NAME);
+        let backup = corrupt_backup_path(&path);
+        assert_eq!(backup, dir.join("settings.json.corrupt.bak"));
+
+        std::fs::write(&path, "{ not json !!!").expect("write corrupt file");
+        assert_eq!(Settings::load_from_path(&path), Settings::default());
+        assert!(backup.is_file(), "backup written: {}", backup.display());
+        assert_eq!(
+            std::fs::read_to_string(&backup).expect("read backup"),
+            "{ not json !!!"
+        );
+        // The original corrupt file is left in place.
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read original"),
+            "{ not json !!!"
+        );
+
+        // Report form: a second, different corruption overwrites the
+        // previous backup (rather than appending to it).
+        std::fs::write(&path, r#"{"language": 3}"#).expect("write second corrupt file");
+        let report = Settings::load_from_path_report(&path);
+        assert_eq!(report.settings, Settings::default());
+        assert!(report.recovered_from_corrupt);
+        assert_eq!(report.backup_path, Some(backup.clone()));
+        assert_eq!(
+            std::fs::read_to_string(&backup).expect("read overwritten backup"),
+            r#"{"language": 3}"#
+        );
+
+        // Non-UTF-8 bytes are corrupt too (the file is read as bytes,
+        // not text); they are backed up byte-for-byte.
+        let garbage: [u8; 3] = [0xff, 0xfe, 0x00];
+        std::fs::write(&path, garbage).expect("write non-UTF-8 file");
+        let report = Settings::load_from_path_report(&path);
+        assert_eq!(report.settings, Settings::default());
+        assert!(report.recovered_from_corrupt);
+        assert_eq!(report.backup_path, Some(backup.clone()));
+        assert_eq!(
+            std::fs::read(&backup).expect("read non-UTF-8 backup"),
+            garbage.to_vec()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn valid_missing_and_empty_files_leave_no_backup() {
+        // Missing: the parent directory does not even exist.
+        let missing_dir = temp_dir("missing-no-backup");
+        let missing_path = missing_dir.join(SETTINGS_FILE_NAME);
+        let report = Settings::load_from_path_report(&missing_path);
+        assert_eq!(report.settings, Settings::default());
+        assert!(!report.recovered_from_corrupt);
+        assert_eq!(report.backup_path, None);
+        assert!(!corrupt_backup_path(&missing_path).exists());
+        assert_eq!(Settings::load_from_path(&missing_path), Settings::default());
+        assert!(!corrupt_backup_path(&missing_path).exists());
+
+        // Valid file loads (sanitized) with no backup.
+        let dir = temp_dir("valid-no-backup");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join(SETTINGS_FILE_NAME);
+        std::fs::write(&path, r#"{"theme_dark": false}"#).expect("write valid file");
+        let report = Settings::load_from_path_report(&path);
+        assert!(!report.settings.theme_dark);
+        assert!(!report.recovered_from_corrupt);
+        assert_eq!(report.backup_path, None);
+        assert!(!corrupt_backup_path(&path).exists());
+
+        // Empty and whitespace-only files: defaults, no backup.
+        for contents in ["", "  \n\t\r\n "] {
+            std::fs::write(&path, contents).expect("write empty-ish file");
+            let report = Settings::load_from_path_report(&path);
+            assert_eq!(report.settings, Settings::default());
+            assert!(!report.recovered_from_corrupt, "contents: {contents:?}");
+            assert_eq!(report.backup_path, None);
+            assert!(
+                !corrupt_backup_path(&path).exists(),
+                "contents: {contents:?}"
+            );
+            assert_eq!(Settings::load_from_path(&path), Settings::default());
+            assert!(!corrupt_backup_path(&path).exists());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_corrupt_settings_is_best_effort_and_overwrites() {
+        let dir = temp_dir("backup-direct");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join(SETTINGS_FILE_NAME);
+        let backup = corrupt_backup_path(&path);
+
+        // Missing source: false, no panic, no backup created.
+        assert!(!backup_corrupt_settings(&path));
+        assert!(!backup.exists());
+
+        std::fs::write(&path, "corrupt v1").expect("write v1");
+        assert!(backup_corrupt_settings(&path));
+        assert_eq!(
+            std::fs::read_to_string(&backup).expect("read backup v1"),
+            "corrupt v1"
+        );
+
+        // A second backup overwrites (does not append to) the first.
+        std::fs::write(&path, "v2").expect("write v2");
+        assert!(backup_corrupt_settings(&path));
+        assert_eq!(
+            std::fs::read_to_string(&backup).expect("read backup v2"),
+            "v2"
+        );
+
+        // A destination that cannot be replaced (a directory) is a
+        // plain false, still no panic.
+        let blocked = corrupt_backup_path(&dir);
+        std::fs::create_dir_all(&blocked).expect("create blocking backup dir");
+        assert!(!backup_corrupt_settings(&dir));
+        let _ = std::fs::remove_dir(&blocked);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -809,6 +1259,13 @@ mod tests {
             text.contains("\"voiceover_muted_while_recording\": true"),
             "json: {text}"
         );
+        assert!(text.contains("\"window_width\": 1440.0"), "json: {text}");
+        assert!(text.contains("\"window_height\": 900.0"), "json: {text}");
+        assert!(
+            text.contains("\"window_maximized\": false"),
+            "json: {text}"
+        );
+        assert!(text.contains("\"last_open_dir\": null"), "json: {text}");
         let parsed: Settings =
             serde_json::from_str(&text).expect("default JSON parses back");
         assert_eq!(parsed, Settings::default());
@@ -839,6 +1296,10 @@ mod tests {
             DEFAULT_VOICEOVER_COUNTDOWN_SEC
         );
         assert!(loaded.voiceover_muted_while_recording);
+        assert_eq!(loaded.window_width, DEFAULT_WINDOW_WIDTH);
+        assert_eq!(loaded.window_height, DEFAULT_WINDOW_HEIGHT);
+        assert!(!loaded.window_maximized);
+        assert_eq!(loaded.last_open_dir, None);
 
         // Empty object is the extreme legacy case: all defaults.
         std::fs::write(&path, "{}").expect("write empty file");
@@ -965,24 +1426,34 @@ mod tests {
         settings.set_voiceover_device(None);
         assert_eq!(settings.voiceover_device, None);
 
+        settings.set_last_open_dir(Some("  /tmp/projects  "));
+        assert_eq!(settings.last_open_dir.as_deref(), Some("/tmp/projects"));
+        settings.set_last_open_dir(Some("   "));
+        assert_eq!(settings.last_open_dir, None);
+        settings.set_last_open_dir(None);
+        assert_eq!(settings.last_open_dir, None);
+
         // Direct assignment + sanitize_all, then the loaded-JSON path.
         settings.last_export_dir = Some("  ".to_string());
         settings.voiceover_device = Some(" ".to_string());
+        settings.last_open_dir = Some(" ".to_string());
         settings.sanitize_all();
         assert_eq!(settings.last_export_dir, None);
         assert_eq!(settings.voiceover_device, None);
+        assert_eq!(settings.last_open_dir, None);
 
         let dir = temp_dir("blank");
         std::fs::create_dir_all(&dir).expect("create temp dir");
         let path = dir.join(SETTINGS_FILE_NAME);
         std::fs::write(
             &path,
-            r#"{"last_export_dir": "  /tmp/x  ", "voiceover_device": "   "}"#,
+            r#"{"last_export_dir": "  /tmp/x  ", "voiceover_device": "   ", "last_open_dir": "  /tmp/open  "}"#,
         )
         .expect("write blank-padded file");
         let loaded = Settings::load_from_path(&path);
         assert_eq!(loaded.last_export_dir.as_deref(), Some("/tmp/x"));
         assert_eq!(loaded.voiceover_device, None);
+        assert_eq!(loaded.last_open_dir.as_deref(), Some("/tmp/open"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -995,5 +1466,90 @@ mod tests {
         assert!(!settings.voiceover_muted_while_recording);
         settings.set_voiceover_muted_while_recording(true);
         assert!(settings.voiceover_muted_while_recording);
+    }
+
+    #[test]
+    fn window_size_clamps_in_setter_sanitize_and_loaded_json() {
+        // Bounds: width 640..=7680, height 480..=4320 (8K UHD max);
+        // non-finite -> defaults 1440/900, finite out-of-range -> bound.
+        assert_eq!(clamp_window_width(f32::NAN), DEFAULT_WINDOW_WIDTH);
+        assert_eq!(clamp_window_height(f32::INFINITY), DEFAULT_WINDOW_HEIGHT);
+        assert_eq!(clamp_window_width(0.0), MIN_WINDOW_WIDTH);
+        assert_eq!(clamp_window_height(0.0), MIN_WINDOW_HEIGHT);
+        assert_eq!(clamp_window_width(999_999.0), MAX_WINDOW_WIDTH);
+        assert_eq!(clamp_window_height(999_999.0), MAX_WINDOW_HEIGHT);
+
+        let mut settings = Settings::default();
+        settings.set_window_size(0.0, 0.0);
+        assert_eq!(settings.window_width, MIN_WINDOW_WIDTH);
+        assert_eq!(settings.window_height, MIN_WINDOW_HEIGHT);
+        settings.set_window_size(999_999.0, 999_999.0);
+        assert_eq!(settings.window_width, MAX_WINDOW_WIDTH);
+        assert_eq!(settings.window_height, MAX_WINDOW_HEIGHT);
+        settings.set_window_size(1024.0, 768.0);
+        assert_eq!(settings.window_width, 1024.0);
+        assert_eq!(settings.window_height, 768.0);
+        // NaN/inf cannot arrive via strict JSON, so non-finite is
+        // exercised through the setter (and sanitize_all below).
+        settings.set_window_size(f32::NAN, f32::INFINITY);
+        assert_eq!(settings.window_width, DEFAULT_WINDOW_WIDTH);
+        assert_eq!(settings.window_height, DEFAULT_WINDOW_HEIGHT);
+        settings.set_window_size(f32::NEG_INFINITY, -5.0);
+        assert_eq!(settings.window_width, DEFAULT_WINDOW_WIDTH);
+        assert_eq!(settings.window_height, MIN_WINDOW_HEIGHT);
+        // Direct assignment bypasses the setter; sanitize_all fixes it.
+        settings.window_width = f32::NAN;
+        settings.window_height = 1e30;
+        settings.sanitize_all();
+        assert_eq!(settings.window_width, DEFAULT_WINDOW_WIDTH);
+        assert_eq!(settings.window_height, MAX_WINDOW_HEIGHT);
+
+        let dir = temp_dir("window-size");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join(SETTINGS_FILE_NAME);
+        // Huge via JSON must clamp on load, not fail the whole file
+        // as corrupt (deserialize_with parses f64 before clamping).
+        std::fs::write(
+            &path,
+            r#"{"window_width": 999999, "window_height": 1e30}"#,
+        )
+        .expect("write huge file");
+        let loaded = Settings::load_from_path(&path);
+        assert_eq!(loaded.window_width, MAX_WINDOW_WIDTH);
+        assert_eq!(loaded.window_height, MAX_WINDOW_HEIGHT);
+        std::fs::write(&path, r#"{"window_width": 0, "window_height": -12.5}"#)
+            .expect("write zero file");
+        let loaded = Settings::load_from_path(&path);
+        assert_eq!(loaded.window_width, MIN_WINDOW_WIDTH);
+        assert_eq!(loaded.window_height, MIN_WINDOW_HEIGHT);
+        // In-range values (including integer JSON) pass through.
+        std::fs::write(&path, r#"{"window_width": 1280, "window_height": 720.5}"#)
+            .expect("write in-range file");
+        let loaded = Settings::load_from_path(&path);
+        assert_eq!(loaded.window_width, 1280.0);
+        assert_eq!(loaded.window_height, 720.5);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn window_maximized_setter_and_loaded_json() {
+        let mut settings = Settings::default();
+        assert!(!settings.window_maximized);
+        settings.set_window_maximized(true);
+        assert!(settings.window_maximized);
+        settings.set_window_maximized(false);
+        assert!(!settings.window_maximized);
+
+        let dir = temp_dir("window-maximized");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join(SETTINGS_FILE_NAME);
+        std::fs::write(&path, r#"{"window_maximized": true}"#).expect("write maximized file");
+        assert!(Settings::load_from_path(&path).window_maximized);
+        std::fs::write(&path, r#"{"window_maximized": false}"#)
+            .expect("write unmaximized file");
+        assert!(!Settings::load_from_path(&path).window_maximized);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

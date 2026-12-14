@@ -44,6 +44,42 @@
 //! [`EffectState`] has no raw/custom filter-string field, so there is
 //! deliberately no passthrough helper for one.
 //!
+//! Presets ([`EFFECT_PRESETS`]): a small starter library of
+//! single-purpose [`EffectState`] values (see [`apply_preset`] /
+//! [`preset_by_name`]), offered as a picker row in
+//! [`render_effects_panel`]. There is deliberately no "Warm" preset:
+//! there is no warmth/hue field, so every name describes only the
+//! brightness/contrast/saturation/blur actually set. This overlaps
+//! conceptually with the richer `color::LOOK_PRESETS` library (30
+//! looks): e.g. `Vivid` mirrors Vibrant's contrast `15` / saturation
+//! `40` slice and `Mono` mirrors B&W Classic's saturation `-100`, but
+//! these are simplified effects-panel starter presets with unspecified
+//! fields left neutral. Note `color::apply_preset` takes a
+//! `color::LookPreset` while this module's namesake [`apply_preset`]
+//! takes an [`EffectPreset`] — qualify call sites accordingly.
+//!
+//! Standalone JSON persistence ([`effects_to_json`] /
+//! [`effects_from_json`], plus the thin [`save_effects_to_path`] /
+//! [`load_effects_from_path`] file wrappers): a pretty-printed JSON
+//! array of objects with exactly the keys `brightness`, `contrast`,
+//! `saturation`, `blur_px` (numbers in the slider units above) and
+//! `enabled` (bool). This is a *standalone* format for persisting a
+//! bare `&[EffectState]` slice — it is deliberately NOT the
+//! project-file wire format of `Clip.effects` (`crate::model::Clip`),
+//! which is a `Vec` of generic `Effect` entries
+//! (`{id, type, params, enabled}`, e.g. a `"brightness"` effect
+//! carrying `params.value`), not [`EffectState`]-shaped records; no
+//! such mapping exists today, so an integrator wanting project files
+//! must translate explicitly. [`EffectState`] derives no serde traits
+//! (only `Clone`/`Debug`/`PartialEq`), so these helpers build/parse
+//! `serde_json::Value` manually rather than adding a derive: missing
+//! keys fall back to the neutral [`EffectState::default`] values,
+//! unknown keys are ignored, wrong-typed values are an `Err` naming
+//! the entry index, and every loaded entry is
+//! [`EffectState::sanitize`]d. Saving sanitizes a copy of each state
+//! (the input is never mutated), so non-finite values serialize as
+//! neutral `0` rather than failing.
+//!
 //! Export wiring gap (honest status): no export builder accepts this
 //! chain today. `editor-core`'s `build_args` hardcodes
 //! `-vf scale=out_color_matrix=bt709:out_range=tv` and reads no
@@ -63,6 +99,7 @@
 //! ```
 
 use egui::{Slider, Ui};
+use std::path::Path;
 
 /// Minimum brightness / contrast / saturation slider value.
 pub const MIN_ADJUSTMENT: f32 = -100.0;
@@ -185,6 +222,186 @@ impl EffectState {
     }
 }
 
+/// One named starter preset: a display name, a one-line description of
+/// the adjustments it actually makes, and the [`EffectState`] values to
+/// apply (see [`EFFECT_PRESETS`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct EffectPreset {
+    /// Display / lookup name, e.g. `"Vivid"`, `"Soft Blur"`.
+    pub name: &'static str,
+    /// What the preset changes, in terms of the real fields only
+    /// (there is no warmth/hue field to claim).
+    pub description: &'static str,
+    /// The adjustments to copy into a state on apply. Every built-in
+    /// preset is already in range for each field
+    /// (brightness/contrast/saturation `-100..=100`, `blur_px`
+    /// `0..=100`) and `enabled: true`; [`apply_preset`] sanitizes the
+    /// copy regardless, mirroring `color::LookPreset::to_effect_state`.
+    pub state: EffectState,
+}
+
+/// Built-in starter effect presets (8), in panel display order.
+///
+/// Each sets only the fields its name implies and leaves the rest
+/// neutral (`0`); every state is `enabled: true` and in range:
+///
+/// | preset | brightness | contrast | saturation | blur_px |
+/// |--------|-----------:|---------:|-----------:|--------:|
+/// | Vivid | 0 | +15 | +40 | 0 |
+/// | Muted | 0 | 0 | −30 | 0 |
+/// | Mono | 0 | 0 | −100 | 0 |
+/// | Soft Blur | 0 | 0 | 0 | 6 |
+/// | Bright | +25 | 0 | 0 | 0 |
+/// | Dark Moody | −20 | +10 | 0 | 0 |
+/// | Faded | +10 | −20 | −20 | 0 |
+/// | Neutral | 0 | 0 | 0 | 0 |
+///
+/// `Mono` is greyscale the existing way — saturation `-100` maps to
+/// ffmpeg `eq` `saturation=0` (see [`build_eq_filter`]); no `hue=` or
+/// grayscale filter token is ever emitted. There is no "Warm" preset:
+/// [`EffectState`] has no warmth/hue field, so warm-sounding looks are
+/// deliberately not invented here.
+///
+/// Overlap with `color.rs`: the 30-look `color::LOOK_PRESETS` library
+/// is the richer source of truth for named looks (its `Vibrant` has
+/// the same contrast `15` / saturation `40` slice as `Vivid`, its
+/// `Muted` desaturates further, and its `B&W Classic` uses the same
+/// saturation `-100` as `Mono`; `Faded` rounds `Faded Film`'s
+/// `+8`/`-18`/`-20` to `+10`/`-20`/`-20`). These are the simplified,
+/// effects-panel starter presets required here; an integrator wanting
+/// one preset catalogue should source these names from `color.rs`
+/// rather than extend both lists in parallel.
+pub const EFFECT_PRESETS: &[EffectPreset] = &[
+    EffectPreset {
+        name: "Vivid",
+        description: "More saturation and contrast",
+        state: EffectState {
+            brightness: 0.0,
+            contrast: 15.0,
+            saturation: 40.0,
+            blur_px: 0.0,
+            enabled: true,
+        },
+    },
+    EffectPreset {
+        name: "Muted",
+        description: "Less saturation for a softer palette",
+        state: EffectState {
+            brightness: 0.0,
+            contrast: 0.0,
+            saturation: -30.0,
+            blur_px: 0.0,
+            enabled: true,
+        },
+    },
+    EffectPreset {
+        name: "Mono",
+        description: "Black and white (saturation -100)",
+        state: EffectState {
+            brightness: 0.0,
+            contrast: 0.0,
+            saturation: -100.0,
+            blur_px: 0.0,
+            enabled: true,
+        },
+    },
+    EffectPreset {
+        name: "Soft Blur",
+        description: "Gaussian blur (sigma 6 px)",
+        state: EffectState {
+            brightness: 0.0,
+            contrast: 0.0,
+            saturation: 0.0,
+            blur_px: 6.0,
+            enabled: true,
+        },
+    },
+    EffectPreset {
+        name: "Bright",
+        description: "Brighter image (+25 brightness)",
+        state: EffectState {
+            brightness: 25.0,
+            contrast: 0.0,
+            saturation: 0.0,
+            blur_px: 0.0,
+            enabled: true,
+        },
+    },
+    EffectPreset {
+        name: "Dark Moody",
+        description: "Darker, slightly higher contrast",
+        state: EffectState {
+            brightness: -20.0,
+            contrast: 10.0,
+            saturation: 0.0,
+            blur_px: 0.0,
+            enabled: true,
+        },
+    },
+    EffectPreset {
+        name: "Faded",
+        description: "Washed-out, low-contrast look",
+        state: EffectState {
+            brightness: 10.0,
+            contrast: -20.0,
+            saturation: -20.0,
+            blur_px: 0.0,
+            enabled: true,
+        },
+    },
+    EffectPreset {
+        name: "Neutral",
+        description: "No adjustments (all values neutral)",
+        state: EffectState {
+            brightness: 0.0,
+            contrast: 0.0,
+            saturation: 0.0,
+            blur_px: 0.0,
+            enabled: true,
+        },
+    },
+];
+
+/// The built-in preset called `name`, if any.
+///
+/// Lookup trims surrounding whitespace and ignores ASCII case, so
+/// `"vivid"`, `"VIVID"` and `"  Vivid  "` all find `Vivid` (and
+/// `"soft blur"` finds `Soft Blur`); empty/whitespace-only input and
+/// unknown names (including `"Warm"` — there is no warmth preset)
+/// return `None`.
+pub fn preset_by_name(name: &str) -> Option<&'static EffectPreset> {
+    let needle = name.trim();
+    if needle.is_empty() {
+        return None;
+    }
+    EFFECT_PRESETS
+        .iter()
+        .find(|preset| preset.name.eq_ignore_ascii_case(needle))
+}
+
+/// Names of every built-in preset, in [`EFFECT_PRESETS`] (panel
+/// display) order.
+pub fn preset_names() -> Vec<&'static str> {
+    EFFECT_PRESETS.iter().map(|preset| preset.name).collect()
+}
+
+/// Apply `preset` to `state` in place.
+///
+/// Overwrite semantics (no merging, mirroring
+/// `color::apply_preset`): every field of `state` is replaced with
+/// the preset's — a preset with `blur_px: 0` clears any previously
+/// applied blur, and fields the preset leaves neutral reset to `0` —
+/// then `enabled` is forced to `true` (so a preset clicked while the
+/// effects are toggled off still takes effect, like the built-in
+/// presets whose states are all `enabled: true`), and the result is
+/// sanitized into the field ranges. Pure preset data in, mutated
+/// state out; no rendering or export wiring.
+pub fn apply_preset(state: &mut EffectState, preset: &EffectPreset) {
+    *state = preset.state.clone();
+    state.enabled = true;
+    state.sanitize();
+}
+
 /// Format a finite ffmpeg numeric value compactly: up to 4 decimal
 /// places, trailing zeros (and a bare dot) trimmed, `-0` normalised to
 /// `0`. E.g. `0.25`, `1.2`, `0.7`, `2`, `-1`.
@@ -293,11 +510,164 @@ pub fn ffmpeg_filter_chain(effects: &[EffectState]) -> Option<String> {
     }
 }
 
+/// Serialize `effects` as a pretty-printed standalone JSON array.
+///
+/// Each entry is an object with exactly the keys `brightness`,
+/// `contrast`, `saturation`, `blur_px` (numbers, in the slider units
+/// documented at the top of this module) and `enabled` (bool), e.g.
+/// `[{"brightness": 25.0, "contrast": 0.0, "saturation": 0.0,
+/// "blur_px": 0.0, "enabled": true}]` (key order in the output is
+/// whatever `serde_json` emits and is not part of the format). An
+/// empty slice serializes as `"[]"`. This is the standalone format
+/// described in the module docs, NOT the `model::Clip.effects`
+/// project-file wire format.
+///
+/// Each state is sanitized on a copy first (the slice is never
+/// mutated), so out-of-range values are clamped and non-finite
+/// values become neutral `0` instead of failing to serialize; a
+/// round trip through [`effects_from_json`] therefore preserves
+/// every in-range state exactly — including disabled and fully
+/// neutral ones — and clamps the rest. Infallible by construction:
+/// serialization of this plain `Value` tree cannot fail, and any
+/// unexpected error degrades to `"[]"`.
+pub fn effects_to_json(effects: &[EffectState]) -> String {
+    let entries: Vec<serde_json::Value> = effects
+        .iter()
+        .map(|state| {
+            let mut clean = state.clone();
+            clean.sanitize();
+            serde_json::json!({
+                "brightness": f64::from(clean.brightness),
+                "contrast": f64::from(clean.contrast),
+                "saturation": f64::from(clean.saturation),
+                "blur_px": f64::from(clean.blur_px),
+                "enabled": clean.enabled,
+            })
+        })
+        .collect();
+    serde_json::to_string_pretty(&serde_json::Value::Array(entries))
+        .unwrap_or_else(|_| "[]".to_string())
+}
+
+/// Short name for a JSON value's type, for error messages.
+fn json_type_name(value: &serde_json::Value) -> &'static str {
+    match value {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "boolean",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Object(_) => "object",
+    }
+}
+
+/// Read the optional numeric field `field` of one entry: `Ok(None)`
+/// when the key is absent, `Err` (naming `index` and `field`) when it
+/// is present but not a JSON number.
+fn effects_number_field(
+    object: &serde_json::Map<String, serde_json::Value>,
+    index: usize,
+    field: &str,
+) -> Result<Option<f32>, String> {
+    match object.get(field) {
+        None => Ok(None),
+        Some(value) => value.as_f64().map(|n| Some(n as f32)).ok_or_else(|| {
+            format!(
+                "effects[{index}].{field}: expected a number, found {}",
+                json_type_name(value)
+            )
+        }),
+    }
+}
+
+/// Parse a standalone effects JSON array (see [`effects_to_json`] for
+/// the format) back into effect states.
+///
+/// The top level must be a JSON array and each entry a JSON object;
+/// anything else, malformed JSON, a non-number numeric field
+/// (`brightness` / `contrast` / `saturation` / `blur_px`) or a
+/// non-boolean `enabled` is an `Err` naming the offending entry
+/// index (`effects[<i>]...`). Missing fields fall back to the
+/// neutral defaults of [`EffectState::default`] (`0` for every
+/// numeric field, `enabled: true`), unknown keys are ignored, and
+/// every entry is [`EffectState::sanitize`]d before it is returned,
+/// so out-of-range values are clamped into range (e.g. `999` ->
+/// `100`, a negative `blur_px` -> `0`) while `enabled` is preserved.
+pub fn effects_from_json(json: &str) -> Result<Vec<EffectState>, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| format!("invalid effects JSON: {e}"))?;
+    let entries = value.as_array().ok_or_else(|| {
+        format!(
+            "invalid effects JSON: expected a top-level array of effect objects, found {}",
+            json_type_name(&value)
+        )
+    })?;
+    let mut effects = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        let object = entry.as_object().ok_or_else(|| {
+            format!(
+                "effects[{index}]: expected an object, found {}",
+                json_type_name(entry)
+            )
+        })?;
+        let mut state = EffectState::default();
+        state.brightness =
+            effects_number_field(object, index, "brightness")?.unwrap_or(0.0);
+        state.contrast = effects_number_field(object, index, "contrast")?.unwrap_or(0.0);
+        state.saturation =
+            effects_number_field(object, index, "saturation")?.unwrap_or(0.0);
+        state.blur_px = effects_number_field(object, index, "blur_px")?.unwrap_or(0.0);
+        if let Some(enabled) = object.get("enabled") {
+            state.enabled = enabled.as_bool().ok_or_else(|| {
+                format!(
+                    "effects[{index}].enabled: expected a boolean, found {}",
+                    json_type_name(enabled)
+                )
+            })?;
+        }
+        state.sanitize();
+        effects.push(state);
+    }
+    Ok(effects)
+}
+
+/// Write `effects` to `path` as pretty standalone JSON (see
+/// [`effects_to_json`]).
+///
+/// Thin wrapper: a direct `fs::write` of exactly the
+/// [`effects_to_json`] output (creating/truncating the file). The
+/// parent directory is NOT created — the caller owns ensuring it
+/// exists, so a missing parent is an `Err`.
+pub fn save_effects_to_path(path: &Path, effects: &[EffectState]) -> Result<(), String> {
+    let json = effects_to_json(effects);
+    std::fs::write(path, json).map_err(|e| {
+        format!("failed to write effects to {}: {e}", path.display())
+    })
+}
+
+/// Read effects previously written by [`save_effects_to_path`].
+///
+/// Thin wrapper: `fs::read_to_string` plus [`effects_from_json`], so
+/// read/parse failures and entry errors (which name the entry index)
+/// are `Err`s describing `path`. A missing file is an `Err`, not an
+/// empty/default state.
+pub fn load_effects_from_path(path: &Path) -> Result<Vec<EffectState>, String> {
+    let json = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read effects from {}: {e}", path.display()))?;
+    effects_from_json(&json)
+        .map_err(|e| format!("invalid effects in {}: {e}", path.display()))
+}
+
 /// Render the effects controls into an existing `ui`: an enable
-/// checkbox, one slider per adjustment (with its value shown), and a
-/// Reset button restoring the defaults. Sliders are greyed out while
-/// disabled. Mutates `state` in place (state only, no side effects);
-/// values are sanitized before and after the widgets run.
+/// checkbox, a preset picker row (one `selectable_label` per entry of
+/// [`EFFECT_PRESETS`], applying it on click via [`apply_preset`]; the
+/// currently matching preset is highlighted and each label carries the
+/// preset's description as hover text), one slider per adjustment
+/// (with its value shown), and a Reset button restoring the defaults.
+/// Sliders are greyed out while disabled, but the preset row stays
+/// clickable (applying a preset re-enables the state). Mutates `state`
+/// in place (state only, no side effects); values are sanitized before
+/// and after the widgets run.
 pub fn render_effects_panel(ui: &mut Ui, state: &mut EffectState) {
     state.sanitize();
 
@@ -306,6 +676,35 @@ pub fn render_effects_panel(ui: &mut Ui, state: &mut EffectState) {
     ui.checkbox(&mut state.enabled, "Enabled");
     ui.add_space(4.0);
 
+    ui.label("Presets");
+    // The currently applied preset (for highlighting), resolved
+    // before the row so no borrow of `state` is held across it; the
+    // click is likewise deferred until after the row (the same
+    // pattern as `color::render_color_panel`).
+    let active_name: Option<&'static str> = EFFECT_PRESETS
+        .iter()
+        .find(|preset| state.enabled && *state == preset.state)
+        .map(|preset| preset.name);
+    let mut clicked: Option<&'static EffectPreset> = None;
+    ui.horizontal_wrapped(|ui| {
+        for preset in EFFECT_PRESETS {
+            if ui
+                .selectable_label(active_name == Some(preset.name), preset.name)
+                .on_hover_text(preset.description)
+                .clicked()
+                && clicked.is_none()
+            {
+                clicked = Some(preset);
+            }
+        }
+    });
+    if let Some(preset) = clicked {
+        apply_preset(state, preset);
+    }
+    ui.add_space(4.0);
+
+    // Read after the picker so a just-applied preset (which enables
+    // the state) activates the sliders in this same frame.
     let enabled = state.enabled;
     ui.add_enabled(
         enabled,
@@ -652,5 +1051,341 @@ mod tests {
         for token in ["hue=", "negate", "colorchannelmixer=", "vignette=", "boxblur="] {
             assert!(!chain.contains(token), "{token} in {chain}");
         }
+    }
+
+    // --- preset library (EFFECT_PRESETS) -----------------------------------
+
+    #[test]
+    fn presets_count_names_unique_described_and_in_range() {
+        assert_eq!(EFFECT_PRESETS.len(), 8);
+        assert_eq!(
+            preset_names(),
+            vec![
+                "Vivid",
+                "Muted",
+                "Mono",
+                "Soft Blur",
+                "Bright",
+                "Dark Moody",
+                "Faded",
+                "Neutral",
+            ]
+        );
+        // Names unique (case-insensitively, matching `preset_by_name`)
+        // and every preset carries a non-empty description.
+        for (index, preset) in EFFECT_PRESETS.iter().enumerate() {
+            assert!(!preset.name.trim().is_empty(), "preset #{index} name");
+            assert!(
+                !preset.description.trim().is_empty(),
+                "{} description",
+                preset.name
+            );
+            for other in &EFFECT_PRESETS[index + 1..] {
+                assert!(
+                    !preset.name.eq_ignore_ascii_case(other.name),
+                    "duplicate preset names {} / {}",
+                    preset.name,
+                    other.name
+                );
+            }
+        }
+        // Presets must already be in range: sanitizing a clone changes
+        // nothing (this also rejects non-finite values, which
+        // `sanitize` would rewrite to neutral `0.0`).
+        for preset in EFFECT_PRESETS {
+            let mut clean = preset.state.clone();
+            clean.sanitize();
+            assert_eq!(clean, preset.state, "{} not in range", preset.name);
+            assert!(preset.state.enabled, "{} enabled", preset.name);
+            assert!(
+                (MIN_ADJUSTMENT..=MAX_ADJUSTMENT).contains(&preset.state.brightness),
+                "{} brightness",
+                preset.name
+            );
+            assert!(
+                (MIN_ADJUSTMENT..=MAX_ADJUSTMENT).contains(&preset.state.contrast),
+                "{} contrast",
+                preset.name
+            );
+            assert!(
+                (MIN_ADJUSTMENT..=MAX_ADJUSTMENT).contains(&preset.state.saturation),
+                "{} saturation",
+                preset.name
+            );
+            assert!(
+                (MIN_BLUR_PX..=MAX_BLUR_PX).contains(&preset.state.blur_px),
+                "{} blur_px",
+                preset.name
+            );
+        }
+    }
+
+    #[test]
+    fn presets_have_the_specified_values() {
+        // (name, brightness, contrast, saturation, blur_px): only the
+        // named fields differ from neutral; there is no Warm preset
+        // because there is no warmth/hue field.
+        let expected: [(&str, f32, f32, f32, f32); 8] = [
+            ("Vivid", 0.0, 15.0, 40.0, 0.0),
+            ("Muted", 0.0, 0.0, -30.0, 0.0),
+            ("Mono", 0.0, 0.0, -100.0, 0.0),
+            ("Soft Blur", 0.0, 0.0, 0.0, 6.0),
+            ("Bright", 25.0, 0.0, 0.0, 0.0),
+            ("Dark Moody", -20.0, 10.0, 0.0, 0.0),
+            ("Faded", 10.0, -20.0, -20.0, 0.0),
+            ("Neutral", 0.0, 0.0, 0.0, 0.0),
+        ];
+        for (name, brightness, contrast, saturation, blur_px) in expected {
+            let preset = preset_by_name(name).expect("built-in preset");
+            assert_eq!(
+                preset.state,
+                state(brightness, contrast, saturation, blur_px),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn preset_by_name_is_case_insensitive_and_trims() {
+        for query in ["Vivid", "vivid", "VIVID", "  Vivid  ", "\tvIvId\n"] {
+            assert_eq!(
+                preset_by_name(query).map(|preset| preset.name),
+                Some("Vivid"),
+                "{query:?}"
+            );
+        }
+        assert_eq!(
+            preset_by_name("  soft blur ").map(|preset| preset.name),
+            Some("Soft Blur")
+        );
+        assert_eq!(
+            preset_by_name("DARK MOODY").map(|preset| preset.name),
+            Some("Dark Moody")
+        );
+        // The returned reference is the built-in entry itself.
+        assert_eq!(preset_by_name("mono"), EFFECT_PRESETS.get(2));
+    }
+
+    #[test]
+    fn preset_by_name_misses_unknown_empty_and_warm() {
+        for query in ["", "   ", "vividd", "Vivid!", "Warm", "warm"] {
+            assert_eq!(preset_by_name(query), None, "{query:?}");
+        }
+    }
+
+    #[test]
+    fn apply_preset_overwrites_all_fields_and_enables() {
+        let mut s = state(77.0, -66.0, 55.0, 44.0);
+        s.enabled = false;
+        let vivid = preset_by_name("Vivid").expect("built-in preset");
+        apply_preset(&mut s, vivid);
+        // Wholesale replacement: blur cleared (the previous blur of
+        // 44 does not merge), every field equals the preset's, and the
+        // previously disabled state is enabled again.
+        assert_eq!(s, vivid.state);
+        assert_eq!(s.blur_px, 0.0);
+        assert!(s.enabled);
+
+        // Every built-in preset lands exactly on its own state when
+        // applied to a dirty, disabled starting state.
+        for preset in EFFECT_PRESETS {
+            let mut dirty = state(90.0, -80.0, 70.0, 33.0);
+            dirty.enabled = false;
+            apply_preset(&mut dirty, preset);
+            assert_eq!(dirty, preset.state, "{}", preset.name);
+        }
+    }
+
+    #[test]
+    fn apply_preset_forces_enabled_and_sanitizes_custom_preset() {
+        let custom = EffectPreset {
+            name: "Custom",
+            description: "Out-of-range test preset",
+            state: EffectState {
+                brightness: 150.0,
+                contrast: -150.0,
+                saturation: 999.0,
+                blur_px: 250.0,
+                enabled: false,
+            },
+        };
+        let mut s = EffectState::default();
+        apply_preset(&mut s, &custom);
+        assert_eq!(s, state(100.0, -100.0, 100.0, 100.0));
+        assert!(s.enabled);
+    }
+
+    #[test]
+    fn neutral_preset_is_the_identity() {
+        let neutral = preset_by_name("Neutral").expect("built-in preset");
+        assert_eq!(neutral.state, EffectState::default());
+        let mut s = state(80.0, -40.0, 25.0, 12.0);
+        s.enabled = false;
+        apply_preset(&mut s, neutral);
+        assert_eq!(s, EffectState::default());
+        // A neutral (but enabled) state contributes no filter segment.
+        assert_eq!(ffmpeg_filter_chain(&[neutral.state.clone()]), None);
+    }
+
+    #[test]
+    fn mono_preset_chain_yields_saturation_zero_token() {
+        let mono = preset_by_name("Mono").expect("built-in preset");
+        let chain = ffmpeg_filter_chain(&[mono.state.clone()]).expect("non-neutral");
+        assert!(chain.contains("saturation=0"), "{chain}");
+        assert_eq!(chain, "eq=saturation=0");
+        assert!(!chain.contains("hue="), "{chain}");
+    }
+
+    // --- standalone JSON persistence (effects_to_json / effects_from_json) --
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!(
+            "openreel-effects-test-{tag}-{}-{nanos}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn json_roundtrip_preserves_disabled_neutral_and_values() {
+        let mut disabled = state(-50.0, 12.5, -25.0, 2.5);
+        disabled.enabled = false;
+        let states = vec![
+            EffectState::default(),
+            disabled,
+            state(33.5, -20.0, 40.0, 0.0),
+        ];
+        let json = effects_to_json(&states);
+        // Pretty output carrying exactly the standalone keys.
+        assert!(json.contains('\n'), "pretty JSON expected:\n{json}");
+        for key in ["brightness", "contrast", "saturation", "blur_px", "enabled"] {
+            assert!(json.contains(&format!("\"{key}\"")), "{key} in {json}");
+        }
+        assert!(json.contains("\"enabled\": false"), "{json}");
+        // In-range states (neutral and disabled included) round-trip
+        // exactly.
+        assert_eq!(effects_from_json(&json), Ok(states));
+    }
+
+    #[test]
+    fn json_empty_array_roundtrips() {
+        assert_eq!(effects_to_json(&[]), "[]");
+        assert_eq!(effects_from_json("[]"), Ok(Vec::new()));
+        assert_eq!(effects_from_json("  [  ]\n"), Ok(Vec::new()));
+        assert_eq!(
+            effects_from_json(&effects_to_json(&[])),
+            Ok(Vec::new())
+        );
+    }
+
+    #[test]
+    fn json_partial_entries_default_to_neutral() {
+        let parsed = effects_from_json(
+            r#"[{"brightness": 25}, {"enabled": false}, {}, {"blur_px": 4, "unknown": [1, 2]}]"#,
+        )
+        .expect("partial entries parse");
+        let mut disabled_default = EffectState::default();
+        disabled_default.enabled = false;
+        assert_eq!(
+            parsed,
+            vec![
+                state(25.0, 0.0, 0.0, 0.0),
+                disabled_default,
+                EffectState::default(),
+                // Unknown keys are ignored; everything else neutral.
+                state(0.0, 0.0, 0.0, 4.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn json_bad_json_and_non_array_are_err() {
+        for bad in ["", "{ not json !!!", "[{\"brightness\": 1},]", "tru"] {
+            assert!(effects_from_json(bad).is_err(), "{bad:?}");
+        }
+        // Well-formed JSON of the wrong top-level shape is also Err.
+        for bad in ["{}", "42", "\"effects\"", "null"] {
+            let err = effects_from_json(bad).expect_err("non-array must fail");
+            assert!(err.contains("array"), "{bad:?} -> {err}");
+        }
+    }
+
+    #[test]
+    fn json_wrong_field_types_err_naming_the_index() {
+        let err = effects_from_json(r#"[{"brightness": "high"}]"#)
+            .expect_err("string brightness must fail");
+        assert!(err.contains("effects[0]"), "{err}");
+        assert!(err.contains("brightness"), "{err}");
+
+        let err = effects_from_json(
+            r#"[{"brightness": 1}, {"blur_px": true}]"#,
+        )
+        .expect_err("boolean blur_px must fail");
+        assert!(err.contains("effects[1]"), "{err}");
+        assert!(err.contains("blur_px"), "{err}");
+
+        let err = effects_from_json(r#"[{"enabled": "yes"}]"#)
+            .expect_err("string enabled must fail");
+        assert!(err.contains("effects[0].enabled"), "{err}");
+
+        // A present-but-null numeric field is a wrong type, not
+        // "missing".
+        let err = effects_from_json(r#"[{"contrast": null}]"#)
+            .expect_err("null contrast must fail");
+        assert!(err.contains("effects[0].contrast"), "{err}");
+
+        // A non-object entry fails at its own index.
+        let err = effects_from_json(r#"[{"brightness": 1}, 42]"#)
+            .expect_err("non-object entry must fail");
+        assert!(err.contains("effects[1]"), "{err}");
+    }
+
+    #[test]
+    fn json_load_sanitizes_out_of_range_values() {
+        let parsed = effects_from_json(
+            r#"[{"brightness": 999, "contrast": -999, "saturation": 999, "blur_px": 999, "enabled": false}, {"blur_px": -5}]"#,
+        )
+        .expect("out-of-range numbers parse and clamp");
+        let mut clamped = state(100.0, -100.0, 100.0, 100.0);
+        clamped.enabled = false;
+        assert_eq!(parsed, vec![clamped, EffectState::default()]);
+
+        // Saving sanitizes a copy too: 999 persists as the clamped
+        // value, and the caller's slice is left untouched.
+        let dirty = state(999.0, 0.0, 0.0, 999.0);
+        let reparsed = effects_from_json(&effects_to_json(&[dirty.clone()]))
+            .expect("saved JSON parses");
+        assert_eq!(reparsed, vec![state(100.0, 0.0, 0.0, 100.0)]);
+        assert_eq!(dirty.brightness, 999.0, "input untouched");
+        assert_eq!(dirty.blur_px, 999.0, "input untouched");
+    }
+
+    #[test]
+    fn json_path_roundtrip_and_missing_parent_is_err() {
+        let dir = temp_dir("path-roundtrip");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("effects.json");
+
+        let mut disabled = state(-10.0, 0.0, 50.0, 3.0);
+        disabled.enabled = false;
+        let states = vec![EffectState::default(), disabled];
+        save_effects_to_path(&path, &states).expect("save effects");
+        let text = std::fs::read_to_string(&path).expect("effects file written");
+        assert_eq!(text, effects_to_json(&states));
+        assert_eq!(load_effects_from_path(&path), Ok(states));
+
+        // The caller owns the parent dir: saving into a missing one
+        // fails instead of creating it.
+        let orphan = dir.join("no-such-subdir").join("effects.json");
+        assert!(save_effects_to_path(&orphan, &[]).is_err());
+        assert!(!orphan.exists());
+
+        // A missing file is an Err, not a silent default.
+        assert!(load_effects_from_path(&dir.join("absent.json")).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

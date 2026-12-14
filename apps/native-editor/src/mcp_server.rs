@@ -40,8 +40,15 @@
 //! - binds `127.0.0.1:0` (loopback only, ephemeral port); `start_native_mcp`
 //!   returns `None` gracefully if the bind or `local_addr` lookup fails.
 //! - `POST /mcp` only (405 otherwise), `Authorization: Bearer <token>`
-//!   checked with a constant-time compare (401 otherwise). The checks run
-//!   in desktop-tauri order: method, then bearer token, then path (404).
+//!   checked with a constant-time compare (401 otherwise). Headers are
+//!   parsed and the checks run in desktop-tauri order — method, then
+//!   bearer token, then path (404) — *before* the request body is read,
+//!   so an unauthenticated caller cannot force a body read/allocation
+//!   (audit F4). Chunked-encoding and body-size checks run next (still
+//!   before the body read). The whole request (headers + body) also has
+//!   an overall read deadline (`TOTAL_READ_TIMEOUT`), not just the
+//!   per-read socket timeout, so a slow-drip peer cannot pin a
+//!   connection thread indefinitely.
 //! - endpoint descriptor written atomically (temp file + rename, mode 0600
 //!   on unix) to `~/.openreel/mcp-endpoint.json` as `{url, port, token}` —
 //!   the same file the stdio shim reads; `OPENREEL_MCP_ENDPOINT_FILE`
@@ -53,8 +60,12 @@
 //! `tools/call`; anything else is `-32601` (unknown notifications are
 //! dropped with 202). Batch arrays are handled sequentially, as in
 //! desktop-tauri. `tools/call` is served in-process from the
-//! [`NativeMcpState`] snapshot: `get_app_state`, `get_timeline_state`
-//! and `get_selected_clip` are read-only reports. `seek` validates and
+//! [`NativeMcpState`] snapshot: `get_app_state`, `get_timeline_state`,
+//! `get_selected_clip`, `get_project_info`, `get_playback_state` and
+//! `list_pending_actions` are read-only reports (`list_pending_actions`
+//! peeks at the snapshot's queued actions without draining them;
+//! draining remains the app-side [`NativeMcpState::take_pending_actions`]
+//! consumption point). `seek` validates and
 //! clamps its target, then queues a [`PendingAction::Seek`] into the
 //! live state (connection threads re-take the shared `Mutex` briefly
 //! for this; snapshot clones are read views and are never mutated).
@@ -73,14 +84,21 @@
 //! JSON-RPC errors, matching the desktop bridge's `thrownToToolResult`
 //! convention).
 //!
-//! Token caveat: the bearer token is 32 bytes hex-encoded (64 lowercase
-//! hex chars) derived from a non-cryptographic xorshift64* hash of the
-//! current time in nanoseconds, the pid and a process counter — the same
-//! fallback desktop-tauri `mcp.rs` uses where no std CSPRNG exists. It is
-//! NOT cryptographically secure: the seed space is small and guessable by
-//! a same-user attacker who knows roughly when the app started. Loopback
-//! binding plus the 0600 endpoint file are the mitigations. TODO: replace
-//! with the `getrandom` crate (32 bytes, hex) on all platforms.
+//! Token entropy caveat (audit F1): the bearer token is 32 bytes
+//! hex-encoded (64 lowercase hex chars, same shape as before). On Unix
+//! the bytes are read directly from `/dev/urandom`. Where that is
+//! unavailable (non-Unix platforms, or the read fails) the fallback
+//! hashes `(counter, time-nanos, pid, heap address, block index)` with a
+//! *fresh* `std::collections::hash_map::RandomState` per 8-byte block.
+//! Honest basis: that fallback's security relies entirely on std's
+//! internal OS seeding of `RandomState`'s SipHash keys (getrandom /
+//! BCRYPT etc. inside std, per platform) — *not* on our seed mixing,
+//! whose inputs (nanos/pid/counter/address) are guessable and add no
+//! relied-upon entropy. `RandomState` is a hashing key source, not a
+//! general-purpose CSPRNG API, so the `/dev/urandom` path is preferred
+//! where available; no new crate dependency (e.g. `getrandom`) is taken.
+//! Loopback binding plus the 0600 endpoint file remain the mitigations
+//! against same-user attackers, who can read the endpoint file anyway.
 //!
 //! Gaps vs desktop-tauri `mcp.rs` (intentional, tracked for follow-up):
 //! - No renderer bridge: desktop-tauri forwards every `tools/call` to the
@@ -90,9 +108,11 @@
 //!   499-tool registry arrives in later waves; `tools/list` here serves
 //!   whatever names/descriptions the app has registered in
 //!   [`NativeMcpState::tools`] (default: `get_app_state`,
-//!   `get_timeline_state`, `get_selected_clip`, `seek`), with the same
-//!   permissive generic `inputSchema` as desktop-tauri's static listing.
-//!   No `annotations` / `_meta`.
+//!   `get_timeline_state`, `get_selected_clip`, `seek`,
+//!   `get_project_info`, `get_playback_state`, `list_pending_actions`),
+//!   with the same permissive generic `inputSchema` as desktop-tauri's
+//!   static listing. Entries carry MCP `annotations` hints (see
+//!   [`NativeToolAnnotations`]); still no `_meta`.
 //! - No token rotation, status query, or stop function (desktop-tauri
 //!   `mcp_rotate_token` / `mcp_get_status` / `stop_mcp_server`): the token
 //!   and listener live for the process; calling `start_native_mcp` twice
@@ -106,9 +126,10 @@
 //!   (400), clients must send `Content-Length` — all as in desktop-tauri.
 //! - Body cap mirrors Electron/desktop-tauri: 4 MiB.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{hash_map::RandomState, HashMap, VecDeque};
 use std::env;
 use std::fs;
+use std::hash::{BuildHasher, Hasher};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -116,7 +137,7 @@ use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
@@ -134,6 +155,15 @@ const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Overall deadline for reading one whole request (headers + body),
+/// counted from `handle_connection` entry (audit F4). The per-read
+/// socket timeout above resets on every successful read, so without
+/// this a peer dripping one byte every <30 s could pin the connection
+/// thread (and its buffers) indefinitely; with it, cumulative reads
+/// are bounded and expiry drops the connection silently — the same
+/// outcome as a per-read timeout / peer close, with no new response
+/// shape invented.
+const TOTAL_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 static TOKEN_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -147,11 +177,54 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 // Shared state
 // ---------------------------------------------------------------------------
 
+/// MCP `ToolDefinition.annotations` hints (2025-11-25), serialized by
+/// [`tools_list_value`] as `readOnlyHint` / `destructiveHint` /
+/// `idempotentHint` / `openWorldHint` — spellings mirror the in-repo
+/// `McpToolAnnotations` interface in `packages/agent/src/mcp-tools.ts`.
+/// All hints are advisory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeToolAnnotations {
+    pub read_only_hint: bool,
+    pub destructive_hint: bool,
+    pub idempotent_hint: bool,
+    pub open_world_hint: bool,
+}
+
+impl NativeToolAnnotations {
+    /// Read-only report (`get_*`, `list_pending_actions`): repeating it
+    /// changes nothing, and it touches neither the local project nor
+    /// anything outside it.
+    pub const READ_ONLY: Self = Self {
+        read_only_hint: true,
+        destructive_hint: false,
+        idempotent_hint: true,
+        open_world_hint: false,
+    };
+    /// Non-read-only but non-destructive and idempotent (`seek`:
+    /// seeking to the same target twice yields the same result).
+    pub const IDEMPOTENT: Self = Self {
+        read_only_hint: false,
+        destructive_hint: false,
+        idempotent_hint: true,
+        open_world_hint: false,
+    };
+    /// Conservative default for tools registered without declared
+    /// annotations ([`NativeToolInfo::new`]): claim neither read-only,
+    /// idempotent nor non-destructive for undeclared behaviour.
+    pub const UNKNOWN: Self = Self {
+        read_only_hint: false,
+        destructive_hint: true,
+        idempotent_hint: false,
+        open_world_hint: false,
+    };
+}
+
 /// One entry in the `tools/list` registry served by this host.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NativeToolInfo {
     pub name: String,
     pub description: String,
+    pub annotations: NativeToolAnnotations,
 }
 
 impl NativeToolInfo {
@@ -159,41 +232,83 @@ impl NativeToolInfo {
         Self {
             name: name.into(),
             description: description.into(),
+            annotations: NativeToolAnnotations::UNKNOWN,
+        }
+    }
+
+    pub fn new_with_annotations(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        annotations: NativeToolAnnotations,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            description: description.into(),
+            annotations,
         }
     }
 }
 
 /// Tool names/descriptions registered by default: the tools this minimal
 /// host actually implements in-process. Later waves replace/extend this
-/// with the full editor tool registry.
+/// with the full editor tool registry. Each entry also declares its MCP
+/// `annotations` (see [`NativeToolAnnotations`]); `seek` is the only
+/// non-read-only default tool.
 pub fn default_tools() -> Vec<NativeToolInfo> {
     vec![
-        NativeToolInfo::new(
+        NativeToolInfo::new_with_annotations(
             "get_app_state",
             "Report what the native editor is doing right now, without needing \
              its window: appVersion, route, projectOpen/projectName, \
              playheadSec, durationSec and selectedClipLabel. Read-only; \
              works with no project open.",
+            NativeToolAnnotations::READ_ONLY,
         ),
-        NativeToolInfo::new(
+        NativeToolInfo::new_with_annotations(
             "get_timeline_state",
             "Report the timeline position from the native editor snapshot: \
              playheadSec and durationSec. Read-only; durationSec is 0 when \
              no timeline duration has been reported.",
+            NativeToolAnnotations::READ_ONLY,
         ),
-        NativeToolInfo::new(
+        NativeToolInfo::new_with_annotations(
             "get_selected_clip",
             "Report the currently selected clip from the native editor \
              snapshot: selected (bool) and selectedClipLabel (null when \
              nothing is selected). Read-only.",
+            NativeToolAnnotations::READ_ONLY,
         ),
-        NativeToolInfo::new(
+        NativeToolInfo::new_with_annotations(
             "seek",
             "Queue a seek of the native editor playhead: pass \
              positionSec (seconds). The target is clamped to \
              [0, durationSec] when a duration is known, queued for the \
              editor to apply, and reported as targetSec with queued \
              true (applied is false until the editor drains it).",
+            NativeToolAnnotations::IDEMPOTENT,
+        ),
+        NativeToolInfo::new_with_annotations(
+            "get_project_info",
+            "Report the current project from the native editor snapshot: \
+             projectName (null when no project is open) and route. \
+             Read-only.",
+            NativeToolAnnotations::READ_ONLY,
+        ),
+        NativeToolInfo::new_with_annotations(
+            "get_playback_state",
+            "Report playback position from the native editor snapshot: \
+             playheadSec, durationSec, positionRatio \
+             (playheadSec/durationSec, 0 when duration is 0 or unknown), \
+             atEnd and remainingSec. Read-only.",
+            NativeToolAnnotations::READ_ONLY,
+        ),
+        NativeToolInfo::new_with_annotations(
+            "list_pending_actions",
+            "Peek at the MCP mutation actions queued for the editor \
+             (count and actions: seek with positionSec, selectClip with \
+             label) without draining the queue. Read-only; the editor \
+             drains and applies them app-side.",
+            NativeToolAnnotations::READ_ONLY,
         ),
     ]
 }
@@ -237,7 +352,8 @@ pub struct NativeMcpState {
     /// shared `Mutex`, so queuing (connection threads) and draining
     /// (app thread) are serialized by that lock.
     pub pending: VecDeque<PendingAction>,
-    /// Registry served by `tools/list` (`name` + `description` per tool).
+    /// Registry served by `tools/list` (`name` + `description` +
+    /// `annotations` per tool).
     pub tools: Vec<NativeToolInfo>,
 }
 
@@ -258,14 +374,19 @@ impl NativeMcpState {
     /// Register (or update the description of) a tool in the `tools/list`
     /// registry. Registration alone does not implement the tool: only the
     /// default tools (`get_app_state`, `get_timeline_state`,
-    /// `get_selected_clip`, `seek`) have handlers in this minimal host.
+    /// `get_selected_clip`, `seek`, `get_project_info`,
+    /// `get_playback_state`, `list_pending_actions`) have handlers in
+    /// this minimal host. Re-registering an existing name updates only
+    /// its description (its annotations are kept); a newly registered
+    /// tool gets the conservative [`NativeToolAnnotations::UNKNOWN`]
+    /// annotations until declared otherwise.
     pub fn register_tool(&mut self, name: impl Into<String>, description: impl Into<String>) {
         let name = name.into();
         let description = description.into();
         if let Some(existing) = self.tools.iter_mut().find(|tool| tool.name == name) {
             existing.description = description;
         } else {
-            self.tools.push(NativeToolInfo { name, description });
+            self.tools.push(NativeToolInfo::new(name, description));
         }
     }
 
@@ -347,29 +468,72 @@ impl Default for NativeMcpState {
 // Token generation
 // ---------------------------------------------------------------------------
 
-/// 64-char lowercase hex token (32 bytes hex-encoded), like the desktop
-/// `randomBytes(32).toString("hex")`.
-///
-/// NOT cryptographically secure: xorshift64* seeded from `nanos ^ pid ^
-/// counter` (see the module docs). Split out as a pure function of its
-/// seed material so tests can pin determinism/sensitivity without clocks.
-fn token_from_material(nanos: u64, pid: u32, counter: u64) -> String {
-    let mut x = nanos
-        ^ (pid as u64).rotate_left(32)
-        ^ counter.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    if x == 0 {
-        x = 0x2545_F491_4F6C_DD1D;
-    }
+/// 64-char lowercase hex encoding of 32 token bytes — the same token
+/// shape/length as the previous xorshift64* generator (which emitted
+/// four `{:016x}` u64s), so endpoint-file consumers and the (unchanged)
+/// constant-time compare path are unaffected. Pure function of its
+/// input so tests can pin the encoding without any entropy source.
+fn token_from_entropy(bytes: &[u8; 32]) -> String {
     let mut hex = String::with_capacity(64);
-    for _ in 0..4 {
-        // xorshift64*
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        let value = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
-        hex.push_str(&format!("{value:016x}"));
+    for byte in bytes {
+        hex.push_str(&format!("{byte:02x}"));
     }
     hex
+}
+
+/// Unix entropy source: 32 bytes from `/dev/urandom` via a plain
+/// `fs::File` + `read_exact` (std-only, safe code — no FFI).
+#[cfg(unix)]
+fn read_urandom_bytes() -> Option<[u8; 32]> {
+    let mut file = fs::File::open("/dev/urandom").ok()?;
+    let mut bytes = [0u8; 32];
+    file.read_exact(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+/// Fallback entropy on all platforms (the primary source on non-Unix):
+/// 32 bytes produced by hashing the given material in four 8-byte
+/// blocks, each with a *fresh* `RandomState`.
+///
+/// SECURITY BASIS — read before "simplifying": `counter`, `nanos`,
+/// `pid` and the heap address below are guessable / low-entropy and
+/// are *not* what makes this secure; they only diversify the hash
+/// inputs. The entropy comes from std's internal OS seeding of
+/// `RandomState`'s SipHash keys (std draws them from the OS — e.g.
+/// getrandom on Linux, BCrypt-backed randomness on Windows — per its
+/// platform `rand` plumbing). `RandomState` is documented by std as a
+/// DoS-resistant hasher-key source rather than a general CSPRNG API,
+/// which is exactly why `/dev/urandom` (Unix) is preferred and this is
+/// only the no-new-dependency fallback. Split out from
+/// [`token_entropy_bytes`] so its inputs are explicit.
+fn token_bytes_from_random_state(counter: u64, nanos: u64, pid: u32) -> [u8; 32] {
+    // Kept alive for the whole loop so the hashed heap address is the
+    // address of a live allocation (diversification only, see above).
+    let salt = Box::new([counter, nanos, u64::from(pid)]);
+    let heap_addr = std::ptr::addr_of!(*salt) as usize;
+    let mut out = [0u8; 32];
+    for (block, chunk) in out.chunks_mut(8).enumerate() {
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u64(counter);
+        hasher.write_u64(nanos);
+        hasher.write_u32(pid);
+        hasher.write_u64(block as u64);
+        hasher.write_u64(heap_addr as u64);
+        chunk.copy_from_slice(&hasher.finish().to_be_bytes());
+    }
+    out
+}
+
+/// 32 token bytes: `/dev/urandom` on Unix when available, otherwise
+/// the `RandomState` fallback (see [`token_bytes_from_random_state`]).
+fn token_entropy_bytes(counter: u64, nanos: u64, pid: u32) -> [u8; 32] {
+    #[cfg(unix)]
+    {
+        if let Some(bytes) = read_urandom_bytes() {
+            return bytes;
+        }
+    }
+    token_bytes_from_random_state(counter, nanos, pid)
 }
 
 fn generate_token() -> String {
@@ -378,7 +542,7 @@ fn generate_token() -> String {
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
     let counter = TOKEN_COUNTER.fetch_add(1, Ordering::Relaxed);
-    token_from_material(nanos, process::id(), counter)
+    token_from_entropy(&token_entropy_bytes(counter, nanos, process::id()))
 }
 
 // ---------------------------------------------------------------------------
@@ -478,6 +642,10 @@ pub fn start_native_mcp(state: Arc<Mutex<NativeMcpState>>) -> Option<(u16, Strin
 }
 
 fn accept_loop(listener: TcpListener, state: Arc<Mutex<NativeMcpState>>, token: String) {
+    // Deferred (audit F4 remainder): still one unbounded thread per
+    // connection — no pool/semaphore cap yet. The overall read
+    // deadline bounds how long each such thread can be pinned by a
+    // slow peer, but connection-count bounding is follow-up work.
     loop {
         match listener.accept() {
             Ok((stream, _peer)) => {
@@ -497,19 +665,40 @@ fn accept_loop(listener: TcpListener, state: Arc<Mutex<NativeMcpState>>, token: 
 // HTTP connection handling (std-only, Content-Length framing)
 // ---------------------------------------------------------------------------
 
-struct HttpRequest {
+/// Everything needed to authenticate/route a request, parsed from the
+/// header block alone — before any body byte is *read* (bytes that
+/// happened to arrive in the same TCP reads as the headers are carried
+/// in `buffered_body_prefix` so no already-read body data is lost).
+struct HttpHeaders {
     method: String,
     path: String,
     headers: HashMap<String, String>,
-    body: Vec<u8>,
+    /// Parsed `Content-Length` (0 if missing/unparsable, as before);
+    /// the 4 MiB cap check on it runs in [`read_http_body`], after auth.
+    content_length: usize,
+    /// `Transfer-Encoding` contains `chunked` (rejected with 400 after
+    /// auth, before the body phase; previously also 400, pre-auth).
+    chunked: bool,
+    /// Body bytes already buffered past the header delimiter.
+    buffered_body_prefix: Vec<u8>,
 }
 
-enum ReadOutcome {
-    Request(HttpRequest),
-    /// Peer went away / read error before a complete request arrived.
+enum HeaderOutcome {
+    Headers(HttpHeaders),
+    /// Peer went away / read error / overall deadline expiry before a
+    /// complete header block arrived.
     Closed,
-    TooLarge,
     BadRequest(&'static str),
+}
+
+enum BodyOutcome {
+    Body(Vec<u8>),
+    /// Peer went away / read error / overall deadline expiry before
+    /// `content_length` bytes arrived.
+    Closed,
+    /// Declared `Content-Length` exceeds [`MAX_BODY_BYTES`] (checked
+    /// before any body read, after authentication).
+    TooLarge,
 }
 
 fn find_header_end(buf: &[u8]) -> Option<(usize, usize)> {
@@ -522,7 +711,29 @@ fn find_header_end(buf: &[u8]) -> Option<(usize, usize)> {
     }
 }
 
-fn read_http_request(stream: &mut TcpStream) -> ReadOutcome {
+/// Arm the per-read socket timeout for the time left until `deadline`
+/// and report whether any time remains. `false` means the overall
+/// [`TOTAL_READ_TIMEOUT`] deadline has expired: callers drop the
+/// connection (same silent outcome as a read timeout / peer close).
+/// Setting the socket timeout to the remaining time (rather than only
+/// checking between reads) is what makes the deadline a real bound on
+/// a blocking read, not just on drip-feed iterations.
+fn arm_read_deadline(stream: &mut TcpStream, deadline: Instant) -> bool {
+    let now = Instant::now();
+    if now >= deadline {
+        return false;
+    }
+    let remaining = deadline.duration_since(now);
+    let _ = stream.set_read_timeout(Some(remaining.min(READ_TIMEOUT)));
+    true
+}
+
+/// Phase 1 of request reading: read and parse *only* the header block
+/// (64 KiB cap preserved verbatim from the old combined reader), so
+/// `handle_connection` can verify method/token/path before any body
+/// read. Bytes that arrived past the header delimiter in the same TCP
+/// reads are returned as `buffered_body_prefix` for phase 2.
+fn read_http_headers(stream: &mut TcpStream, deadline: Instant) -> HeaderOutcome {
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 8192];
     let (header_end, delimiter_len) = loop {
@@ -530,10 +741,13 @@ fn read_http_request(stream: &mut TcpStream) -> ReadOutcome {
             break found;
         }
         if buf.len() > MAX_HEADER_BYTES {
-            return ReadOutcome::BadRequest("Request headers too large");
+            return HeaderOutcome::BadRequest("Request headers too large");
+        }
+        if !arm_read_deadline(stream, deadline) {
+            return HeaderOutcome::Closed;
         }
         match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => return ReadOutcome::Closed,
+            Ok(0) | Err(_) => return HeaderOutcome::Closed,
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
         }
     };
@@ -552,37 +766,58 @@ fn read_http_request(stream: &mut TcpStream) -> ReadOutcome {
         }
     }
 
-    if headers
+    let chunked = headers
         .get("transfer-encoding")
         .map(|v| v.to_ascii_lowercase().contains("chunked"))
-        .unwrap_or(false)
-    {
-        return ReadOutcome::BadRequest("chunked transfer encoding not supported; send Content-Length");
-    }
+        .unwrap_or(false);
 
+    // Missing/unparsable Content-Length defaults to 0, as before
+    // (fail-closed via the empty-body 400 in `handle_connection`).
     let content_length: usize = headers
         .get("content-length")
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
-    if content_length > MAX_BODY_BYTES {
-        return ReadOutcome::TooLarge;
-    }
 
-    let mut body = buf[header_end + delimiter_len..].to_vec();
+    HeaderOutcome::Headers(HttpHeaders {
+        method,
+        path,
+        headers,
+        content_length,
+        chunked,
+        buffered_body_prefix: buf[header_end + delimiter_len..].to_vec(),
+    })
+}
+
+/// Phase 2 of request reading (post-auth only): enforce the 4 MiB cap
+/// on the declared length, then read exactly `content_length` bytes —
+/// counting against the cap as we go (each read is limited to the
+/// bytes still needed, so the buffer can never overshoot the declared
+/// length, let alone the cap) — under the same overall deadline that
+/// phase 1 started. `buffered` is phase 1's already-read prefix.
+fn read_http_body(
+    stream: &mut TcpStream,
+    buffered: Vec<u8>,
+    content_length: usize,
+    deadline: Instant,
+) -> BodyOutcome {
+    if content_length > MAX_BODY_BYTES {
+        return BodyOutcome::TooLarge;
+    }
+    let mut body = buffered;
+    body.truncate(content_length);
+    let mut chunk = [0u8; 8192];
     while body.len() < content_length {
-        match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => return ReadOutcome::Closed,
+        if !arm_read_deadline(stream, deadline) {
+            return BodyOutcome::Closed;
+        }
+        let want = (content_length - body.len()).min(chunk.len());
+        match stream.read(&mut chunk[..want]) {
+            Ok(0) | Err(_) => return BodyOutcome::Closed,
             Ok(n) => body.extend_from_slice(&chunk[..n]),
         }
     }
     body.truncate(content_length);
-
-    ReadOutcome::Request(HttpRequest {
-        method,
-        path,
-        headers,
-        body,
-    })
+    BodyOutcome::Body(body)
 }
 
 fn status_text(status: u16) -> &'static str {
@@ -653,42 +888,83 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<NativeMcpState>>, t
     let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
     let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
     let _ = stream.set_nodelay(true);
+    // Overall deadline spanning BOTH read phases (Instant start +
+    // TOTAL_READ_TIMEOUT); `arm_read_deadline` re-arms the per-read
+    // socket timeout to the remaining time before every read.
+    let deadline = Instant::now() + TOTAL_READ_TIMEOUT;
 
-    let request = match read_http_request(&mut stream) {
-        ReadOutcome::Request(request) => request,
-        ReadOutcome::Closed => return,
-        ReadOutcome::TooLarge => {
-            write_json(&mut stream, 413, &json!({"error": "Request body too large"}));
-            return;
-        }
-        ReadOutcome::BadRequest(message) => {
+    // Phase 1: headers only. Method → token → path are then checked
+    // BEFORE any body byte is read (audit F4; Electron ordering).
+    // This is safe for framing here because the server speaks exactly
+    // one request per connection (`Connection: close` on every
+    // response, stream dropped on return): there is no keep-alive
+    // reuse to desynchronise. Responding without consuming a body the
+    // client may already have sent can at worst RST the closing
+    // socket after our response bytes — legitimate shim clients send
+    // their whole (small) body up front and it is typically already
+    // sitting in `buffered_body_prefix`.
+    let headers = match read_http_headers(&mut stream, deadline) {
+        HeaderOutcome::Headers(headers) => headers,
+        HeaderOutcome::Closed => return,
+        HeaderOutcome::BadRequest(message) => {
             write_json(&mut stream, 400, &json!({"error": message}));
             return;
         }
     };
 
-    if request.method != "POST" {
+    if headers.method != "POST" {
         write_json(&mut stream, 405, &json!({"error": "Method not allowed"}));
         return;
     }
 
-    if !token_matches(bearer_token(&request.headers), &token) {
+    if !token_matches(bearer_token(&headers.headers), &token) {
         write_json(&mut stream, 401, &json!({"error": "Unauthorized"}));
         return;
     }
 
-    let path = request.path.split('?').next().unwrap_or("");
+    let path = headers.path.split('?').next().unwrap_or("");
     if path != MCP_PROTOCOL_PATH {
         write_json(&mut stream, 404, &json!({"error": "Not found"}));
         return;
     }
 
-    if request.body.is_empty() {
+    // Framing checks that need only headers, still before the body
+    // read. Precedence change vs the old combined reader (documented):
+    // chunked/oversize used to win over 405/401/404; for authenticated
+    // well-formed requests the 400/413 outcomes are unchanged, while
+    // unauthenticated/wrong-method/wrong-path requests now get their
+    // 405/401/404 without the framing error masking it.
+    if headers.chunked {
+        write_json(
+            &mut stream,
+            400,
+            &json!({"error": "chunked transfer encoding not supported; send Content-Length"}),
+        );
+        return;
+    }
+
+    // Phase 2: body, capped at MAX_BODY_BYTES (counting, inside
+    // `read_http_body`) and bounded by the same overall deadline.
+    let body = match read_http_body(
+        &mut stream,
+        headers.buffered_body_prefix,
+        headers.content_length,
+        deadline,
+    ) {
+        BodyOutcome::Body(body) => body,
+        BodyOutcome::Closed => return,
+        BodyOutcome::TooLarge => {
+            write_json(&mut stream, 413, &json!({"error": "Request body too large"}));
+            return;
+        }
+    };
+
+    if body.is_empty() {
         write_json(&mut stream, 400, &json!({"error": "Empty request body"}));
         return;
     }
 
-    let text = String::from_utf8_lossy(&request.body);
+    let text = String::from_utf8_lossy(&body);
     let parsed: Value = match serde_json::from_str(&text) {
         Ok(value) => value,
         Err(error) => {
@@ -784,7 +1060,9 @@ fn handle_rpc_message(
                 "instructions": "OpenEditor native is a desktop video editor you can drive \
                     over MCP. Start with get_app_state (app, route, project and playhead). \
                     This minimal native host also implements get_timeline_state, \
-                    get_selected_clip and seek (queues the clamped target for \
+                    get_selected_clip, get_project_info, get_playback_state, \
+                    list_pending_actions (read-only peek at queued actions; \
+                    draining is app-side) and seek (queues the clamped target for \
                     the editor to apply; applied:false, queued:true). The full tool registry \
                     arrives in later waves.",
             }),
@@ -823,9 +1101,12 @@ fn handle_rpc_message(
 }
 
 /// `tools/list` registry serialization: one `{name, description,
-/// inputSchema}` object per registered tool, in registry order. The
-/// schema is the permissive generic desktop-tauri uses for its static
-/// listing; real per-tool schemas arrive with the tool registry.
+/// inputSchema, annotations}` object per registered tool, in registry
+/// order. The schema is the permissive generic desktop-tauri uses for
+/// its static listing; real per-tool schemas arrive with the tool
+/// registry. `name`/`description`/`inputSchema` are unchanged by the
+/// annotations addition; the `annotations` object carries the four
+/// MCP 2025-11-25 hints from the tool's [`NativeToolAnnotations`].
 pub fn tools_list_value(tools: &[NativeToolInfo]) -> Value {
     Value::Array(
         tools
@@ -835,6 +1116,12 @@ pub fn tools_list_value(tools: &[NativeToolInfo]) -> Value {
                     "name": tool.name,
                     "description": tool.description,
                     "inputSchema": {"type": "object", "additionalProperties": true},
+                    "annotations": {
+                        "readOnlyHint": tool.annotations.read_only_hint,
+                        "destructiveHint": tool.annotations.destructive_hint,
+                        "idempotentHint": tool.annotations.idempotent_hint,
+                        "openWorldHint": tool.annotations.open_world_hint,
+                    },
                 })
             })
             .collect(),
@@ -879,6 +1166,73 @@ pub fn selected_clip_snapshot(state: &NativeMcpState) -> Value {
     json!({
         "selected": state.selected_clip_label.is_some(),
         "selectedClipLabel": state.selected_clip_label,
+    })
+}
+
+/// `get_project_info` snapshot object: the open project's name (`null`
+/// when no project is open, mirroring `get_app_state`'s `projectName`)
+/// and the current route, from the mirrored
+/// [`NativeMcpState::project_name`] / [`NativeMcpState::route`] fields.
+pub fn project_info_snapshot(state: &NativeMcpState) -> Value {
+    json!({
+        "projectName": state.project_name,
+        "route": state.route,
+    })
+}
+
+/// `get_playback_state` snapshot object: playhead/duration plus derived
+/// playback fields from the mirrored
+/// [`NativeMcpState::playhead_sec`] / [`NativeMcpState::duration_sec`]
+/// pair. `positionRatio` is `playheadSec / durationSec`, guarded to
+/// `0.0` when the duration is `0` (or otherwise not a positive finite
+/// number, i.e. unknown). `remainingSec` is `durationSec - playheadSec`
+/// clamped at `0.0` (`0.0` when the duration is unknown), and `atEnd`
+/// is true only when a known duration has been reached.
+pub fn playback_state_snapshot(state: &NativeMcpState) -> Value {
+    let has_duration = state.duration_sec.is_finite() && state.duration_sec > 0.0;
+    let position_ratio = if has_duration {
+        state.playhead_sec / state.duration_sec
+    } else {
+        0.0
+    };
+    let remaining_sec = if has_duration {
+        (state.duration_sec - state.playhead_sec).max(0.0)
+    } else {
+        0.0
+    };
+    let at_end = has_duration && state.playhead_sec >= state.duration_sec;
+    json!({
+        "playheadSec": state.playhead_sec,
+        "durationSec": state.duration_sec,
+        "positionRatio": position_ratio,
+        "atEnd": at_end,
+        "remainingSec": remaining_sec,
+    })
+}
+
+/// `list_pending_actions` snapshot object: a peek at the FIFO queue in
+/// the state snapshot (`count` plus each action as
+/// `{kind: "seek", positionSec}` or `{kind: "selectClip", label}`, in
+/// queue order). This never drains: it only reads the snapshot clone's
+/// copy of the deque, leaving the live queue intact for the app-side
+/// drain ([`NativeMcpState::take_pending_actions`] in `update_mcp`,
+/// the sole consumption point).
+pub fn pending_actions_snapshot(state: &NativeMcpState) -> Value {
+    let actions: Vec<Value> = state
+        .pending
+        .iter()
+        .map(|action| match action {
+            PendingAction::Seek { position_sec } => {
+                json!({"kind": "seek", "positionSec": position_sec})
+            }
+            PendingAction::SelectClip { label } => {
+                json!({"kind": "selectClip", "label": label})
+            }
+        })
+        .collect();
+    json!({
+        "count": state.pending_action_count(),
+        "actions": actions,
     })
 }
 
@@ -939,8 +1293,11 @@ fn make_tool_error(code: &str, message: &str, hint: &str) -> Value {
 }
 
 /// In-process `tools/call` dispatch over the state snapshot. The read
-/// tools (`get_app_state`, `get_timeline_state`, `get_selected_clip`)
-/// report snapshot fields only. `seek` validates and clamps its
+/// tools (`get_app_state`, `get_timeline_state`, `get_selected_clip`,
+/// `get_project_info`, `get_playback_state`, `list_pending_actions`)
+/// report snapshot fields only; `list_pending_actions` peeks at the
+/// snapshot's pending copy and never drains it (draining remains the
+/// app-side consumption point). `seek` validates and clamps its
 /// `positionSec` argument and, when `pending_sink` is wired (the
 /// production path), queues a `PendingAction::Seek` into the live
 /// state — still `applied: false` (the playhead has not moved; the app
@@ -960,6 +1317,12 @@ fn call_tool(
         "get_app_state" => make_tool_ok(app_state_snapshot(state)),
         "get_timeline_state" => make_tool_ok(timeline_state_snapshot(state)),
         "get_selected_clip" => make_tool_ok(selected_clip_snapshot(state)),
+        "get_project_info" => make_tool_ok(project_info_snapshot(state)),
+        "get_playback_state" => make_tool_ok(playback_state_snapshot(state)),
+        // Peek only: reads the snapshot clone's pending copy (the
+        // production handler snapshots per request, so it already
+        // includes queued actions); never takes/drains the live queue.
+        "list_pending_actions" => make_tool_ok(pending_actions_snapshot(state)),
         "seek" => match seek_requested_sec(arguments) {
             Some(requested_sec) => {
                 // Queue into the live state when a sink is wired (the
@@ -1009,7 +1372,7 @@ fn call_tool(
         _ if state.tools.iter().any(|tool| tool.name == name) => make_tool_error(
             "UNSUPPORTED",
             &format!("Tool `{name}` is registered but not implemented in the minimal native host yet"),
-            "This minimal native MCP host implements get_app_state, get_timeline_state, get_selected_clip and seek only; the full tool registry arrives in later waves.",
+            "This minimal native MCP host implements get_app_state, get_timeline_state, get_selected_clip, seek, get_project_info, get_playback_state and list_pending_actions only; the full tool registry arrives in later waves.",
         ),
         _ => make_tool_error(
             "NOT_FOUND",
@@ -1033,7 +1396,14 @@ mod tests {
             selected_clip_label: Some("Intro clip".to_string()),
             pending: VecDeque::new(),
             tools: vec![
-                NativeToolInfo::new("get_app_state", "Report app state"),
+                // Annotations addition: the fixture's read-only getter
+                // declares READ_ONLY, like `default_tools()`; the
+                // unimplemented tool keeps `new`'s conservative defaults.
+                NativeToolInfo::new_with_annotations(
+                    "get_app_state",
+                    "Report app state",
+                    NativeToolAnnotations::READ_ONLY,
+                ),
                 NativeToolInfo::new("future_tool", "Not implemented yet"),
             ],
         }
@@ -1050,21 +1420,185 @@ mod tests {
     }
 
     #[test]
-    fn token_from_material_is_deterministic_and_counter_sensitive() {
+    fn token_from_entropy_hex_encodes_32_bytes() {
+        // Known vector: encoding is a pure function of the entropy
+        // bytes (same 64-char lowercase-hex shape as the old generator).
+        let bytes: [u8; 32] = std::array::from_fn(|i| i as u8);
         assert_eq!(
-            token_from_material(1_700_000_000_000_000_000, 4242, 7),
-            token_from_material(1_700_000_000_000_000_000, 4242, 7)
+            token_from_entropy(&bytes),
+            "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
         );
+        assert_eq!(token_from_entropy(&[0u8; 32]).len(), 64);
+        assert_ne!(token_from_entropy(&[0u8; 32]), token_from_entropy(&[1u8; 32]));
+    }
+
+    #[test]
+    fn random_state_fallback_varies_and_is_not_the_old_seeded_prng() {
+        // The fallback must not be a deterministic xorshift-style
+        // function of guessable inputs alone: across successive calls
+        // (counter incremented as `generate_token` does, a fresh
+        // OS-seeded `RandomState` per block inside std) the outputs
+        // must differ. (Probabilistic sanity: a 256-bit collision is
+        // not a concern. Deliberately not asserted for identical
+        // repeated inputs — std need not guarantee that case.)
+        let a = token_bytes_from_random_state(7, 1_700_000_000_000_000_000, 4242);
+        let b = token_bytes_from_random_state(8, 1_700_000_000_000_000_000, 4242);
+        assert_ne!(a, b);
         assert_ne!(
-            token_from_material(1_700_000_000_000_000_000, 4242, 7),
-            token_from_material(1_700_000_000_000_000_000, 4242, 8)
+            token_from_entropy(&a),
+            token_from_entropy(&[0u8; 32]),
+            "fallback output must not be the all-zero token"
         );
-        assert_eq!(token_from_material(0, 0, 0).len(), 64);
     }
 
     #[test]
     fn successive_generated_tokens_differ() {
-        assert_ne!(generate_token(), generate_token());
+        // Length/format preserved across a loop, and tokens are
+        // pairwise distinct (probabilistic sanity for OS entropy:
+        // /dev/urandom where available, RandomState fallback else).
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..16 {
+            let token = generate_token();
+            assert_eq!(token.len(), 64);
+            assert!(
+                token.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+                "token must be lowercase hex: {token}"
+            );
+            assert!(seen.insert(token), "generated tokens must differ");
+        }
+    }
+
+    /// Drive one real loopback connection through `handle_connection`:
+    /// the handler runs on the accepted side in a spawned thread, the
+    /// client sends `request` verbatim and stays OPEN (header-only
+    /// requests therefore prove whether the server waits for a body),
+    /// then reads until the server closes (`Connection: close`).
+    fn exchange_one(request: &str, expected_token: &str) -> String {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind test listener");
+        let port = listener.local_addr().expect("listener port").port();
+        let state = Arc::new(Mutex::new(sample_state()));
+        let expected = expected_token.to_string();
+        let server = thread::spawn(move || {
+            let (stream, _peer) = listener.accept().expect("accept test client");
+            handle_connection(stream, state, expected);
+        });
+        let mut client = TcpStream::connect(("127.0.0.1", port)).expect("connect test client");
+        // Bound the failure mode: if the server wrongly waits for a
+        // body that never arrives, the test fails in ~5 s rather than
+        // at the server's 10 s total read deadline.
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("client read timeout");
+        client.write_all(request.as_bytes()).expect("send request");
+        client.flush().expect("flush request");
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).expect("read response");
+        server.join().expect("server thread");
+        String::from_utf8_lossy(&response).into_owned()
+    }
+
+    #[test]
+    fn bad_token_gets_401_without_reading_body() {
+        // Headers only: declare a 1 MiB body but send none of it and
+        // keep the socket open. Under the old ordering the server
+        // tried to read the body first and never answered here; now
+        // the 401 arrives with no body read at all.
+        let response = exchange_one(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer wrong-token\r\nContent-Length: 1048576\r\n\r\n",
+            &"a".repeat(64),
+        );
+        assert!(response.starts_with("HTTP/1.1 401"), "response: {response}");
+        assert!(
+            response.contains("{\"error\":\"Unauthorized\"}"),
+            "response: {response}"
+        );
+    }
+
+    #[test]
+    fn bad_token_with_oversized_declared_body_gets_401_before_413() {
+        // Auth precedes even the declared-size check: an unauthenticated
+        // oversized request gets the same 401 as any other bad token,
+        // without any body being read. (MAX_BODY_BYTES + 1 declared.)
+        let response = exchange_one(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer wrong-token\r\nContent-Length: 4194305\r\n\r\n",
+            &"a".repeat(64),
+        );
+        assert!(response.starts_with("HTTP/1.1 401"), "response: {response}");
+        assert!(
+            response.contains("{\"error\":\"Unauthorized\"}"),
+            "response: {response}"
+        );
+    }
+
+    #[test]
+    fn valid_token_with_oversized_declared_body_gets_413_without_body() {
+        // The 4 MiB cap is unchanged for authenticated requests and is
+        // still enforced from the header alone, before any body read.
+        let response = exchange_one(
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nContent-Length: 4194305\r\n\r\n",
+                "a".repeat(64)
+            ),
+            &"a".repeat(64),
+        );
+        assert!(response.starts_with("HTTP/1.1 413"), "response: {response}");
+        assert!(
+            response.contains("{\"error\":\"Request body too large\"}"),
+            "response: {response}"
+        );
+    }
+
+    #[test]
+    fn valid_token_full_request_still_dispatches_after_reorder() {
+        // Regression for the split reader: body bytes buffered past
+        // the header delimiter plus the phase-2 read reassemble the
+        // payload and dispatch proceeds normally (ping → 200).
+        let token = "a".repeat(64);
+        let body = json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}).to_string();
+        let response = exchange_one(
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                token,
+                body.len(),
+                body
+            ),
+            &token,
+        );
+        assert!(response.starts_with("HTTP/1.1 200"), "response: {response}");
+        assert!(response.contains("\"result\":{}"), "response: {response}");
+    }
+
+    #[test]
+    fn expired_deadline_closes_header_and_body_reads_without_blocking() {
+        // Total-deadline enforcement: an already-expired deadline must
+        // fail both read phases immediately even though the peer is
+        // open and silent (no 10 s wait in the test).
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind test listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let _client = TcpStream::connect(addr).expect("connect test client");
+        let (mut server_side, _peer) = listener.accept().expect("accept test client");
+        let deadline = Instant::now();
+        assert!(matches!(
+            read_http_headers(&mut server_side, deadline),
+            HeaderOutcome::Closed
+        ));
+        assert!(matches!(
+            read_http_body(&mut server_side, Vec::new(), 16, deadline),
+            BodyOutcome::Closed
+        ));
+    }
+
+    #[test]
+    fn bearer_parsing_and_constant_time_token_match() {
+        let mut headers: HashMap<String, String> = HashMap::new();
+        headers.insert("authorization".to_string(), "Bearer abc123".to_string());
+        assert_eq!(bearer_token(&headers), Some("abc123"));
+        assert!(token_matches(bearer_token(&headers), "abc123"));
+        assert!(!token_matches(bearer_token(&headers), "abc124"));
+        assert!(!token_matches(bearer_token(&headers), "abc1234"));
+        assert!(!token_matches(None, "abc123"));
+        // Empty expected token fails closed (unchanged behaviour).
+        assert!(!token_matches(Some("abc123"), ""));
     }
 
     #[test]
@@ -1079,10 +1613,98 @@ mod tests {
         assert_eq!(first["description"], json!("Report app state"));
         assert_eq!(first["inputSchema"]["type"], json!("object"));
         assert_eq!(first["inputSchema"]["additionalProperties"], json!(true));
+        // Annotations addition (additive only): name/description/
+        // inputSchema above are byte-identical to before; the fixture's
+        // read-only getter now also carries its annotations object.
+        assert_eq!(
+            first["annotations"],
+            json!({
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false,
+            })
+        );
 
         let wire = listed.to_string();
         assert!(wire.contains("\"name\":\"get_app_state\""), "wire: {wire}");
         assert!(wire.contains("\"inputSchema\""), "wire: {wire}");
+        assert!(wire.contains("\"readOnlyHint\":true"), "wire: {wire}");
+    }
+
+    #[test]
+    fn default_tools_carry_mcp_annotations() {
+        // Annotations addition: every default tool carries the four MCP
+        // 2025-11-25 hints; `seek` is the only non-read-only one.
+        // Field spellings mirror `packages/agent/src/mcp-tools.ts`
+        // (`McpToolAnnotations`); desktop-tauri `mcp.rs` has none to mirror.
+        let tools = default_tools();
+        assert_eq!(tools.len(), 7);
+
+        // Struct level, looping over `default_tools()`: every read-only
+        // tool has `readOnlyHint` true; `seek` does not.
+        for tool in &tools {
+            if tool.name == "seek" {
+                assert!(!tool.annotations.read_only_hint, "seek must not be read-only");
+            } else {
+                assert!(tool.annotations.read_only_hint, "{} must be read-only", tool.name);
+            }
+            assert!(
+                !tool.annotations.destructive_hint,
+                "{} must not be destructive",
+                tool.name
+            );
+            assert!(tool.annotations.idempotent_hint, "{} must be idempotent", tool.name);
+            assert!(
+                !tool.annotations.open_world_hint,
+                "{} must not be open-world",
+                tool.name
+            );
+        }
+
+        // Wire level (`tools/list` shape): exact annotations per tool,
+        // with name/inputSchema unchanged (tool count unaffected).
+        let listed = tools_list_value(&tools);
+        let array = listed.as_array().expect("tools/list result is an array");
+        assert_eq!(array.len(), 7);
+        let read_only = json!({
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false,
+        });
+        let seek_annotations = json!({
+            "readOnlyHint": false,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false,
+        });
+        for (tool, listed_tool) in tools.iter().zip(array.iter()) {
+            assert_eq!(listed_tool["name"], json!(tool.name));
+            assert_eq!(listed_tool["description"], json!(tool.description));
+            assert_eq!(listed_tool["inputSchema"]["type"], json!("object"));
+            assert_eq!(
+                listed_tool["inputSchema"]["additionalProperties"],
+                json!(true)
+            );
+            let expected = if tool.name == "seek" {
+                &seek_annotations
+            } else {
+                &read_only
+            };
+            assert_eq!(
+                &listed_tool["annotations"], expected,
+                "{} annotations",
+                tool.name
+            );
+            // Exactly the four hints: no `title` or other keys added.
+            assert_eq!(
+                listed_tool["annotations"].as_object().expect("annotations").len(),
+                4,
+                "{} annotations must have exactly four hints",
+                tool.name
+            );
+        }
     }
 
     #[test]
@@ -1095,7 +1717,10 @@ mod tests {
                 "get_app_state",
                 "get_timeline_state",
                 "get_selected_clip",
-                "seek"
+                "seek",
+                "get_project_info",
+                "get_playback_state",
+                "list_pending_actions"
             ]
         );
         assert_eq!(state.route, "welcome");
@@ -1111,11 +1736,11 @@ mod tests {
     fn register_tool_upserts_by_name() {
         let mut state = NativeMcpState::default();
         state.register_tool("get_app_state", "updated");
-        assert_eq!(state.tools.len(), 4);
+        assert_eq!(state.tools.len(), 7);
         assert_eq!(state.tools[0].description, "updated");
         state.register_tool("other_tool", "other");
-        assert_eq!(state.tools.len(), 5);
-        assert_eq!(state.tools[4].name, "other_tool");
+        assert_eq!(state.tools.len(), 8);
+        assert_eq!(state.tools[7].name, "other_tool");
     }
 
     #[test]
@@ -1182,7 +1807,10 @@ mod tests {
                 "get_app_state",
                 "get_timeline_state",
                 "get_selected_clip",
-                "seek"
+                "seek",
+                "get_project_info",
+                "get_playback_state",
+                "list_pending_actions"
             ]
         );
         // Every listed tool keeps the permissive generic inputSchema.
@@ -1237,6 +1865,210 @@ mod tests {
         assert_eq!(result["isError"], json!(false));
         assert_eq!(result["structuredContent"]["selected"], json!(false));
         assert_eq!(result["structuredContent"]["selectedClipLabel"], Value::Null);
+    }
+
+    #[test]
+    fn get_project_info_tool_call_returns_project_name_and_route() {
+        let state = sample_state();
+        let message = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "get_project_info", "arguments": {}},
+        });
+        let reply = handle_rpc_message(&message, &state, None).expect("tools/call replies");
+        let result = &reply["result"];
+        assert_eq!(result["isError"], json!(false));
+        assert_eq!(result["structuredContent"]["projectName"], json!("Demo"));
+        assert_eq!(result["structuredContent"]["route"], json!("editor"));
+        let text = result["content"][0]["text"].as_str().expect("text content");
+        assert!(text.contains("\"projectName\": \"Demo\""), "text: {text}");
+        assert!(text.contains("\"route\": \"editor\""), "text: {text}");
+
+        // No project open: name is null (mirrors get_app_state), route stays.
+        let unopened = NativeMcpState {
+            project_name: None,
+            ..sample_state()
+        };
+        let reply = handle_rpc_message(&message, &unopened, None).expect("tools/call replies");
+        let result = &reply["result"];
+        assert_eq!(result["isError"], json!(false));
+        assert_eq!(result["structuredContent"]["projectName"], Value::Null);
+        assert_eq!(result["structuredContent"]["route"], json!("editor"));
+    }
+
+    #[test]
+    fn get_playback_state_tool_call_returns_ratio_remaining_and_at_end() {
+        let state = sample_state(); // playhead 12.5 of 30.0
+        let message = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "get_playback_state", "arguments": {}},
+        });
+        let reply = handle_rpc_message(&message, &state, None).expect("tools/call replies");
+        let result = &reply["result"];
+        assert_eq!(result["isError"], json!(false));
+        let structured = &result["structuredContent"];
+        assert_eq!(structured["playheadSec"], json!(12.5));
+        assert_eq!(structured["durationSec"], json!(30.0));
+        let ratio = structured["positionRatio"].as_f64().expect("positionRatio");
+        assert!(
+            (ratio - (12.5 / 30.0)).abs() < 1e-12,
+            "positionRatio: {ratio}"
+        );
+        assert_eq!(structured["atEnd"], json!(false));
+        assert_eq!(structured["remainingSec"], json!(17.5));
+        let text = result["content"][0]["text"].as_str().expect("text content");
+        assert!(text.contains("\"remainingSec\": 17.5"), "text: {text}");
+
+        // At the very end of a known duration.
+        let at_end_state = NativeMcpState {
+            playhead_sec: 30.0,
+            ..sample_state()
+        };
+        let reply =
+            handle_rpc_message(&message, &at_end_state, None).expect("tools/call replies");
+        let structured = &reply["result"]["structuredContent"];
+        assert_eq!(structured["positionRatio"], json!(1.0));
+        assert_eq!(structured["atEnd"], json!(true));
+        assert_eq!(structured["remainingSec"], json!(0.0));
+    }
+
+    #[test]
+    fn get_playback_state_duration_zero_guards_ratio() {
+        let message = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "get_playback_state", "arguments": {}},
+        });
+
+        // Unknown duration (0): no division by zero, nothing remaining/at end.
+        let state = NativeMcpState {
+            playhead_sec: 0.0,
+            duration_sec: 0.0,
+            ..sample_state()
+        };
+        let reply = handle_rpc_message(&message, &state, None).expect("tools/call replies");
+        let structured = &reply["result"]["structuredContent"];
+        assert_eq!(structured["playheadSec"], json!(0.0));
+        assert_eq!(structured["durationSec"], json!(0.0));
+        assert_eq!(structured["positionRatio"], json!(0.0));
+        assert_eq!(structured["atEnd"], json!(false));
+        assert_eq!(structured["remainingSec"], json!(0.0));
+
+        // A nonzero playhead with unknown duration still reports 0.0.
+        let state = NativeMcpState {
+            playhead_sec: 5.0,
+            duration_sec: 0.0,
+            ..sample_state()
+        };
+        let reply = handle_rpc_message(&message, &state, None).expect("tools/call replies");
+        let structured = &reply["result"]["structuredContent"];
+        assert_eq!(structured["positionRatio"], json!(0.0));
+        assert_eq!(structured["atEnd"], json!(false));
+        assert_eq!(structured["remainingSec"], json!(0.0));
+    }
+
+    #[test]
+    fn list_pending_actions_peeks_snapshot_without_draining() {
+        let mut state = sample_state();
+        assert_eq!(state.queue_seek(20.0), Some(20.0));
+        assert!(state.queue_select_clip("Outro clip"));
+        assert_eq!(state.pending_action_count(), 2);
+
+        let message = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "list_pending_actions", "arguments": {}},
+        });
+        let reply = handle_rpc_message(&message, &state, None).expect("tools/call replies");
+        let result = &reply["result"];
+        assert_eq!(result["isError"], json!(false));
+        let structured = &result["structuredContent"];
+        assert_eq!(structured["count"], json!(2));
+        assert_eq!(
+            structured["actions"],
+            json!([
+                {"kind": "seek", "positionSec": 20.0},
+                {"kind": "selectClip", "label": "Outro clip"},
+            ])
+        );
+
+        // Peek, not take: the snapshot queue is unchanged afterwards.
+        assert_eq!(state.pending_action_count(), 2);
+        assert_eq!(
+            state.pending[0],
+            PendingAction::Seek { position_sec: 20.0 }
+        );
+        assert_eq!(
+            state.pending[1],
+            PendingAction::SelectClip {
+                label: "Outro clip".to_string(),
+            }
+        );
+
+        // Empty queue peeks as count 0 with no actions.
+        let empty = sample_state();
+        let reply = handle_rpc_message(&message, &empty, None).expect("tools/call replies");
+        let structured = &reply["result"]["structuredContent"];
+        assert_eq!(structured["count"], json!(0));
+        assert_eq!(structured["actions"], json!([]));
+    }
+
+    #[test]
+    fn list_pending_actions_peek_does_not_drain_live_sink() {
+        // Mirror the T731 live-sink pattern: actions are queued into the
+        // live state, then (as in `handle_connection`) a fresh snapshot
+        // clone is taken for dispatch with the live Mutex as sink.
+        let live = Mutex::new(sample_state());
+        {
+            let mut guard = lock(&live);
+            assert_eq!(guard.queue_seek(20.0), Some(20.0));
+            assert!(guard.queue_select_clip("Outro clip"));
+            assert_eq!(guard.pending_action_count(), 2);
+        }
+        let snapshot = lock(&live).clone();
+
+        let message = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "list_pending_actions", "arguments": {}},
+        });
+        for _ in 0..2 {
+            let reply =
+                handle_rpc_message(&message, &snapshot, Some(&live)).expect("tools/call replies");
+            let result = &reply["result"];
+            assert_eq!(result["isError"], json!(false));
+            let structured = &result["structuredContent"];
+            assert_eq!(structured["count"], json!(2));
+            assert_eq!(
+                structured["actions"],
+                json!([
+                    {"kind": "seek", "positionSec": 20.0},
+                    {"kind": "selectClip", "label": "Outro clip"},
+                ])
+            );
+            // The peek leaves the live queue untouched, every time.
+            assert_eq!(lock(&live).pending_action_count(), 2);
+        }
+
+        // Draining remains app-side: the queued actions are still there
+        // for `take_pending_actions` afterwards, in FIFO order.
+        let drained = lock(&live).take_pending_actions();
+        assert_eq!(
+            drained,
+            vec![
+                PendingAction::Seek { position_sec: 20.0 },
+                PendingAction::SelectClip {
+                    label: "Outro clip".to_string(),
+                },
+            ]
+        );
+        assert!(lock(&live).pending.is_empty());
     }
 
     #[test]
@@ -1434,7 +2266,10 @@ mod tests {
                 "get_app_state",
                 "get_timeline_state",
                 "get_selected_clip",
-                "seek"
+                "seek",
+                "get_project_info",
+                "get_playback_state",
+                "list_pending_actions"
             ]
         );
         for tool in tools {

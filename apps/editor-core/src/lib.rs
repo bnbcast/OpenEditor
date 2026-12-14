@@ -16,5 +16,9 @@ pub mod decode_args;
 /// Default-path ffmpeg argv builder (pure `Value -> Vec<String>`).
 pub mod export_args;
 
+/// Canonical ffmpeg-family program resolution (`find_program`) and the
+/// shared `stderr_tail` helper (T844).
+pub mod ffmpeg;
+
 /// Pure ffmpeg-probe stderr parsers (`parse_ffmpeg_probe` et al.).
 pub mod probe;

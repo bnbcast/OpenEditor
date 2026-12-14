@@ -20,9 +20,9 @@ on:
     inputs:
       release:
         description: >
-          Create/update a DRAFT GitHub release for this tag. Only takes
-          effect when dispatching from a native-v* tag ref; no-op (with a
-          warning) from a branch.
+          Create/update a DRAFT GitHub release for this tag. Requires a
+          native-v* tag ref; release=true from a branch fails fast before
+          building ("release=true requires a native-v* tag ref").
         required: false
         default: false
         type: boolean
@@ -50,13 +50,26 @@ jobs:
         with:
           persist-credentials: false
 
-      # Tag/version guard (tag pushes only; skipped on workflow_dispatch):
+      # Manual-release guard (fail fast, before any build): a dispatch with
+      # inputs.release=true is only valid from a native-v* tag ref. From a
+      # branch there is no tag to version-check or draft against, so fail
+      # here instead of building unchecked and only warning at job end.
+      - name: Require tag ref for manual release dispatch
+        if: ${{ inputs.release == true && github.ref_type != 'tag' }}
+        shell: pwsh
+        run: |
+          Write-Host "::error::release=true requires a native-v* tag ref (current ref '$env:GITHUB_REF_NAME' is not a tag) - dispatch from a native-v* tag to cut a release."
+          exit 1
+
+      # Tag/version guard (any event on a tag ref - tag push or dispatch
+      # from a native-v* tag, with or without inputs.release - so a
+      # manual-dispatch release from a tag is checked too, not just push):
       # parse the native-vX.Y.Z tag and fail fast if it does not match the
       # version in apps/native-editor/Cargo.toml ([package] version).
       # Simplified vs tauri-desktop.yml, which also checks tauri.conf.json
       # and two package.json files that do not apply to the native crate.
       - name: Verify native version matches tag
-        if: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
+        if: ${{ github.ref_type == 'tag' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -99,10 +112,14 @@ jobs:
         with:
           targets: x86_64-pc-windows-msvc
 
-      # Key on Cargo.toml + Cargo.lock (mirrors native-check.yml, which uses
-      # the same cache for the same crate). Cargo.lock alone is not enough:
-      # no lock is committed yet (hashFiles of missing files is empty, so the
-      # key would never change when dependencies in Cargo.toml change).
+      # Key on Cargo.toml + Cargo.lock for BOTH crates (mirrors
+      # native-check.yml, which hashes the same 4 files and shares this
+      # cache prefix). apps/native-editor/Cargo.lock IS committed;
+      # apps/editor-core/Cargo.lock is not (yet) - listing it is harmless
+      # today (hashFiles of a missing file is empty) and auto-widens the
+      # key the day it is committed. Including editor-core/Cargo.toml
+      # catches path-dependency manifest edits made without regenerating
+      # the native lock.
       - name: Cache Cargo registry and target
         uses: actions/cache@v4
         with:
@@ -110,12 +127,14 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             apps/native-editor/target
-          key: ${{ runner.os }}-cargo-x86_64-pc-windows-msvc-native-editor-${{ hashFiles('apps/native-editor/Cargo.lock', 'apps/native-editor/Cargo.toml') }}
+          key: ${{ runner.os }}-cargo-x86_64-pc-windows-msvc-native-editor-${{ hashFiles('apps/native-editor/Cargo.lock', 'apps/native-editor/Cargo.toml', 'apps/editor-core/Cargo.lock', 'apps/editor-core/Cargo.toml') }}
           restore-keys: |
             ${{ runner.os }}-cargo-x86_64-pc-windows-msvc-native-editor-
 
-      # Plain cargo build (no --locked): there is no committed Cargo.lock
-      # to lock against yet (same rationale as native-check.yml).
+      # Plain cargo build (no --locked), deliberately: apps/native-editor/
+      # Cargo.lock IS committed, but apps/editor-core/Cargo.lock is not and
+      # dx12 resolution can update the native lock during CI resolution, so
+      # --locked would fail today (same rationale as native-check.yml).
       - name: Build native exe (release)
         run: cargo build --release --manifest-path apps/native-editor/Cargo.toml
 
@@ -191,6 +210,28 @@ jobs:
           "VK_ICD_FILENAMES=$($icd.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "WGPU_BACKEND=vulkan" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           Write-Host "Set VK_ICD_FILENAMES=$($icd.FullName) and WGPU_BACKEND=vulkan for subsequent steps"
+          # Success marker for the following summary step: with
+          # continue-on-error the step conclusion stays green on failure, so
+          # the summary step keys off this file instead of step outcome.
+          New-Item -ItemType File -Force -Path (Join-Path $env:RUNNER_TEMP 'mesa-ok') | Out-Null
+          Write-Host "MESA_STATUS=ok"
+
+      # Mesa tripwire (non-gating): the Mesa step above is continue-on-error,
+      # so a permanently broken download/extraction would otherwise stay
+      # silent while smoke passes via a fallback backend. Missing marker =>
+      # warn visibly (annotation + step summary); never fail the job here.
+      - name: Warn if Mesa install failed (smoke without Lavapipe)
+        if: always()
+        shell: pwsh
+        run: |
+          $mesaMarker = Join-Path $env:RUNNER_TEMP 'mesa-ok'
+          if (Test-Path $mesaMarker) {
+            Write-Host "MESA_STATUS=ok (marker present: $mesaMarker; VK_ICD_FILENAMES set for smoke)"
+            @("## Mesa software Vulkan (smoke only)", "", "- Mesa: ok (Lavapipe ICD configured for smoke)") | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
+          } else {
+            Write-Host "::warning::Mesa install failed - smoke runs without Lavapipe (see Mesa step log)"
+            @("## Mesa software Vulkan (smoke only)", "", "- Mesa: FAILED - smoke runs without Lavapipe (see Mesa step log above)") | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
+          }
 
       # Smoke launch of the raw built exe. windows-latest only — process/
       # window-title polling only, deliberately no screenshot harness.
@@ -242,9 +283,16 @@ jobs:
               $current = Get-Process -Id $proc.Id -ErrorAction SilentlyContinue
               if (-not $current) { break }
               if (-not [string]::IsNullOrWhiteSpace($current.MainWindowTitle)) {
-                $sawWindow = $true
+                # Remember the latest title for diagnostics, but only count
+                # OUR window: app titles are "OpenEditor Native",
+                # "<project> - OpenEditor Native", optionally + " *" when
+                # dirty (app.rs window_title()), so substring-match; a
+                # differently-titled window keeps polling until deadline.
                 $title = $current.MainWindowTitle
-                break
+                if ($title -like '*OpenEditor Native*') {
+                  $sawWindow = $true
+                  break
+                }
               }
               Start-Sleep -Milliseconds 500
             }
@@ -256,7 +304,11 @@ jobs:
             if ($proc.HasExited) {
               $failure = "built exe exited early with exit code $($proc.ExitCode) before showing a window"
             } elseif (-not $sawWindow) {
-              $failure = "built exe process $($proc.Id) still alive after 30s but no window (MainWindowTitle empty)"
+              $failure = if ([string]::IsNullOrWhiteSpace($title)) {
+                "built exe process $($proc.Id) still alive after 30s but no window (MainWindowTitle empty)"
+              } else {
+                "built exe process $($proc.Id) still alive after 30s but no 'OpenEditor Native' window (last MainWindowTitle='$title')"
+              }
             }
           }
           if (-not $failure -and $sawWindow) {

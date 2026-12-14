@@ -49,13 +49,24 @@
 //! the child is killed and reaped promptly. Because a cancelled job can
 //! also be removed by `clear_finished` while its thread is still
 //! running, the write-back tolerates the job having disappeared.
+//!
+//! Queue persistence (MIGRATION 3.10.5: [`queue_to_json`] /
+//! [`queue_from_json`] / [`save_queue_to_path`] / [`load_queue_from_path`])
+//! stores queue STATE only -- each job's id, label, settings and state,
+//! plus the `next_id` counter -- never runners, threads, or cancel flags.
+//! A job saved mid-encode ([`JobState::Running`]) is restored as
+//! [`JobState::Queued`] (see [`queue_from_json`]): an interrupted encode
+//! restarts from the first frame and is never resumed mid-encode.
+//! Terminal jobs (`Done` / `Failed` / `Cancelled`) restore exactly as
+//! saved.
 
 use crate::export::{
     assembled_command, build_ffmpeg_args, check_output_file, expected_rgba_frame_bytes,
-    ffmpeg_program, parse_ffmpeg_progress_line, validate_rgba_frame_len, ExportProgress,
-    ExportSettings, VideoInputSpec,
+    ffmpeg_program, parse_ffmpeg_progress_line, validate_rgba_frame_len, ExportFormat,
+    ExportProgress, ExportSettings, VideoInputSpec,
 };
-use std::collections::VecDeque;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fmt;
 use std::io::{Read, Write};
@@ -366,6 +377,319 @@ fn lock_queue(queue: &Mutex<ExportQueue>) -> MutexGuard<'_, ExportQueue> {
     queue.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+// Queue persistence (MIGRATION 3.10.5): queue STATE only -- jobs (id,
+// label, settings, state) plus the `next_id` allocator counter. Runners,
+// threads, cancel flags, and the `Arc<Mutex<...>>` wrapper the app holds
+// are transient runtime objects and are never serialized; a restored
+// queue is a plain `ExportQueue` the caller wraps again.
+//
+// DTO decision: `ExportSettings` / `ExportFormat` (`crate::export`, not
+// editable from here) carry no serde derives, and deriving on
+// `ExportJob` / `ExportQueue` would require them, so persistence goes
+// through the local shadow DTOs below (`ExportSettingsSnapshot`,
+// `JobStateSnapshot`, `ExportJobSnapshot`, plus the private
+// `ExportQueueSnapshot` envelope), mapped both ways. No derives are
+// added to the live types: the on-disk format stays stable even if the
+// in-memory shapes evolve, and incompatible format changes bump
+// `EXPORT_QUEUE_SNAPSHOT_VERSION`.
+
+/// Version of the persisted export-queue snapshot written by
+/// [`queue_to_json`] / [`save_queue_to_path`] and required by
+/// [`queue_from_json`] / [`load_queue_from_path`]. Bump when the DTO
+/// shape changes incompatibly; loaders reject any other version.
+pub const EXPORT_QUEUE_SNAPSHOT_VERSION: u32 = 1;
+
+/// Persisted shadow of [`ExportSettings`]: every field copied verbatim,
+/// except `output_path` (a lossy UTF-8 string, the same convention as
+/// [`editor_core_ctx_for_settings`]) and `format` (the
+/// [`ExportFormat::as_str`] name, currently only `"mp4"`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExportSettingsSnapshot {
+    /// Lossy UTF-8 form of `ExportSettings::output_path`.
+    pub output_path: String,
+    /// Frame width in pixels.
+    pub width: u32,
+    /// Frame height in pixels.
+    pub height: u32,
+    /// Frames per second.
+    pub fps: f64,
+    /// Video bitrate in kbit/s.
+    pub video_bitrate_kbps: u32,
+    /// Audio bitrate in kbit/s (`0` = ffmpeg default; see
+    /// [`ExportSettings`]).
+    pub audio_bitrate_kbps: u32,
+    /// Container name (currently only `"mp4"`).
+    pub format: String,
+}
+
+impl ExportSettingsSnapshot {
+    /// Snapshot every field of `settings` (`output_path` lossily, via
+    /// `to_string_lossy`, matching [`editor_core_ctx_for_settings`]).
+    pub fn from_settings(settings: &ExportSettings) -> Self {
+        Self {
+            output_path: settings.output_path.to_string_lossy().into_owned(),
+            width: settings.width,
+            height: settings.height,
+            fps: settings.fps,
+            video_bitrate_kbps: settings.video_bitrate_kbps,
+            audio_bitrate_kbps: settings.audio_bitrate_kbps,
+            format: settings.format.as_str().to_string(),
+        }
+    }
+
+    /// The live settings for this snapshot. Errs on an unknown
+    /// `format` name (anything but `"mp4"` today) instead of guessing
+    /// a container.
+    pub fn to_settings(&self) -> Result<ExportSettings, String> {
+        let format = match self.format.as_str() {
+            "mp4" => ExportFormat::Mp4,
+            other => {
+                return Err(format!(
+                    "unsupported export format \"{other}\" in persisted export queue \
+                     (only \"mp4\" is supported)"
+                ));
+            }
+        };
+        Ok(ExportSettings {
+            output_path: PathBuf::from(&self.output_path),
+            width: self.width,
+            height: self.height,
+            fps: self.fps,
+            video_bitrate_kbps: self.video_bitrate_kbps,
+            audio_bitrate_kbps: self.audio_bitrate_kbps,
+            format,
+        })
+    }
+}
+
+/// Persisted shadow of [`JobState`] (`Done.path` as a lossy UTF-8
+/// string). The JSON shape is serde's externally-tagged enum form:
+/// `"Queued"`, `{"Running": {"progress01": ...}}`, etc.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum JobStateSnapshot {
+    /// Waiting its turn in the queue.
+    Queued,
+    /// Mid-encode at save time; restored as [`JobState::Queued`] (see
+    /// [`JobStateSnapshot::to_state`]).
+    Running {
+        /// Fraction complete at save time, clamped to `0.0..=1.0`.
+        progress01: f32,
+    },
+    /// Finished successfully at save time.
+    Done {
+        /// Lossy UTF-8 form of the produced output path.
+        path: String,
+    },
+    /// The runner returned an error.
+    Failed {
+        /// Human-readable failure message from the runner.
+        error: String,
+    },
+    /// Cancelled while queued or running.
+    Cancelled,
+}
+
+impl JobStateSnapshot {
+    /// Snapshot `state` faithfully (a running job stays `Running` in
+    /// the file, with its progress clamped like
+    /// [`ExportQueue::set_progress`]); the restart-as-queued recovery
+    /// is a load-side decision in [`JobStateSnapshot::to_state`].
+    pub fn from_state(state: &JobState) -> Self {
+        match state {
+            JobState::Queued => Self::Queued,
+            JobState::Running { progress01 } => Self::Running {
+                progress01: clamp_progress01(*progress01),
+            },
+            JobState::Done { path } => Self::Done {
+                path: path.to_string_lossy().into_owned(),
+            },
+            JobState::Failed { error } => Self::Failed {
+                error: error.clone(),
+            },
+            JobState::Cancelled => Self::Cancelled,
+        }
+    }
+
+    /// The live state for a restored job.
+    ///
+    /// Restore semantics: `Running` becomes [`JobState::Queued`] -- an
+    /// interrupted encode RESTARTS from the first frame when the job
+    /// runs again; it never resumes mid-encode (a pipe encode has no
+    /// resumable state, and the runner overwrites the partial output
+    /// with `-y`). Queued and the terminal states (`Done` / `Failed` /
+    /// `Cancelled`) restore exactly as saved.
+    pub fn to_state(&self) -> JobState {
+        match self {
+            Self::Queued | Self::Running { .. } => JobState::Queued,
+            Self::Done { path } => JobState::Done {
+                path: PathBuf::from(path),
+            },
+            Self::Failed { error } => JobState::Failed {
+                error: error.clone(),
+            },
+            Self::Cancelled => JobState::Cancelled,
+        }
+    }
+}
+
+/// Persisted shadow of one [`ExportJob`]: id, label, settings snapshot,
+/// and state snapshot. Mapped both ways by
+/// [`ExportJobSnapshot::from_job`] / [`ExportJobSnapshot::to_job`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExportJobSnapshot {
+    /// Queue-allocated identity (the `u64` inside [`ExportJobId`]).
+    pub id: u64,
+    /// Display label, verbatim.
+    pub label: String,
+    /// Settings snapshot (see [`ExportSettingsSnapshot`]).
+    pub settings: ExportSettingsSnapshot,
+    /// State snapshot (see [`JobStateSnapshot`]).
+    pub state: JobStateSnapshot,
+}
+
+impl ExportJobSnapshot {
+    /// Snapshot `job` (the source job is not mutated).
+    pub fn from_job(job: &ExportJob) -> Self {
+        Self {
+            id: job.id.0,
+            label: job.label.clone(),
+            settings: ExportSettingsSnapshot::from_settings(&job.settings),
+            state: JobStateSnapshot::from_state(&job.state),
+        }
+    }
+
+    /// The live job for this snapshot, with restore semantics applied
+    /// (see [`JobStateSnapshot::to_state`]). Errs only when the
+    /// settings snapshot is invalid (unknown container format).
+    pub fn to_job(&self) -> Result<ExportJob, String> {
+        Ok(ExportJob {
+            id: ExportJobId(self.id),
+            settings: self.settings.to_settings()?,
+            label: self.label.clone(),
+            state: self.state.to_state(),
+        })
+    }
+}
+
+/// Versioned envelope around the job snapshots: the persisted form of
+/// one [`ExportQueue`] (jobs plus the `next_id` counter). Private --
+/// callers use [`queue_to_json`] / [`queue_from_json`] /
+/// [`save_queue_to_path`] / [`load_queue_from_path`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct ExportQueueSnapshot {
+    /// Snapshot format version ([`EXPORT_QUEUE_SNAPSHOT_VERSION`]).
+    version: u32,
+    /// The queue's monotonic id allocator counter at save time.
+    next_id: u64,
+    /// Job snapshots in queue order.
+    jobs: Vec<ExportJobSnapshot>,
+}
+
+impl ExportQueueSnapshot {
+    fn from_queue(queue: &ExportQueue) -> Self {
+        Self {
+            version: EXPORT_QUEUE_SNAPSHOT_VERSION,
+            next_id: queue.next_id,
+            jobs: queue.jobs.iter().map(ExportJobSnapshot::from_job).collect(),
+        }
+    }
+
+    fn to_queue(&self) -> Result<ExportQueue, String> {
+        if self.version != EXPORT_QUEUE_SNAPSHOT_VERSION {
+            return Err(format!(
+                "unsupported export queue snapshot version {} (expected {})",
+                self.version, EXPORT_QUEUE_SNAPSHOT_VERSION
+            ));
+        }
+        let mut seen_ids = HashSet::new();
+        let mut max_id = 0u64;
+        let mut jobs = Vec::with_capacity(self.jobs.len());
+        for snapshot in &self.jobs {
+            if !seen_ids.insert(snapshot.id) {
+                return Err(format!(
+                    "duplicate export job id {} in persisted export queue",
+                    snapshot.id
+                ));
+            }
+            max_id = max_id.max(snapshot.id);
+            jobs.push(snapshot.to_job()?);
+        }
+        // Ids are never reused, even across a reload: resume the
+        // counter past both the persisted value (covers jobs cleared
+        // before saving) and every restored id (covers hand-edited
+        // snapshots), and never below 1.
+        let next_id = self.next_id.max(1).max(max_id.saturating_add(1));
+        Ok(ExportQueue { jobs, next_id })
+    }
+}
+
+/// Serialize queue STATE (jobs with settings/label/state, plus the
+/// `next_id` counter) to a JSON string; see the persistence notes at
+/// the head of this section. A job that is [`JobState::Running`] at
+/// save time is written as running (the file records reality) and is
+/// restored as [`JobState::Queued`] by [`queue_from_json`]. Does not
+/// mutate `queue`. Paths are persisted lossily (UTF-8 via
+/// `to_string_lossy`, like [`editor_core_ctx_for_settings`]).
+pub fn queue_to_json(queue: &ExportQueue) -> String {
+    let snapshot = ExportQueueSnapshot::from_queue(queue);
+    serde_json::to_string_pretty(&snapshot)
+        .expect("export queue snapshot serialization cannot fail (plain-data DTO)")
+}
+
+/// Parse a snapshot written by [`queue_to_json`] back into an
+/// [`ExportQueue`].
+///
+/// Restore semantics: a job saved mid-encode ([`JobState::Running`])
+/// comes back [`JobState::Queued`] -- an interrupted encode restarts
+/// from the first frame when it runs again and is NEVER resumed
+/// mid-encode (a pipe encode has no resumable state; the runner
+/// overwrites any partial output). Queued jobs stay queued and
+/// terminal jobs (`Done` with its path, `Failed` with its error
+/// message, `Cancelled`) are preserved exactly as saved. The id
+/// counter resumes past the persisted value and every restored id, so
+/// ids are never reused after a reload.
+///
+/// Invalid JSON, a missing/unknown snapshot `version`, duplicate job
+/// ids, or an unknown settings format are `Err`s -- never panics and
+/// never a silently emptied queue. The caller wraps the result in
+/// `Arc<Mutex<...>>` again as its app layer requires.
+pub fn queue_from_json(json: &str) -> Result<ExportQueue, String> {
+    let snapshot: ExportQueueSnapshot =
+        serde_json::from_str(json).map_err(|error| format!("invalid export queue JSON: {error}"))?;
+    snapshot.to_queue()
+}
+
+/// Atomically save queue STATE to `path` as pretty JSON, delegating to
+/// [`crate::project_io::save_project`]: the snapshot is serialized to a
+/// `serde_json::Value` first, then written/flushed/synced to a temp
+/// sibling and renamed over `path` (with a rolling `<path>.bak` backup
+/// of any previous non-empty save, and missing parent directories
+/// created). A crash or write failure mid-save leaves the previous
+/// file intact. Restore semantics are [`queue_from_json`]'s (running
+/// jobs reload as queued; terminal jobs preserved).
+pub fn save_queue_to_path(queue: &ExportQueue, path: impl AsRef<Path>) -> Result<(), String> {
+    let path = path.as_ref();
+    let snapshot = ExportQueueSnapshot::from_queue(queue);
+    let value = serde_json::to_value(&snapshot)
+        .map_err(|error| format!("failed to serialize export queue: {error}"))?;
+    crate::project_io::save_project(path, &value)
+        .map_err(|error| format!("failed to save export queue to '{}': {error}", path.display()))?;
+    Ok(())
+}
+
+/// Load queue STATE previously written by [`save_queue_to_path`]: read
+/// the file and parse it with [`queue_from_json`] (same restore
+/// semantics: running jobs reload as queued and restart from the
+/// first frame; terminal jobs preserved). A missing/unreadable file
+/// or invalid snapshot content is an `Err` naming the path.
+pub fn load_queue_from_path(path: impl AsRef<Path>) -> Result<ExportQueue, String> {
+    let path = path.as_ref();
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| format!("failed to read export queue from '{}': {error}", path.display()))?;
+    queue_from_json(&text)
+        .map_err(|error| format!("invalid export queue in '{}': {error}", path.display()))
+}
+
 /// Run the next queued job on a background thread.
 ///
 /// The claim happens synchronously on the calling thread: the first
@@ -453,12 +777,33 @@ const EXPORT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// `Vec<String>`. The native bitrate builder
 /// (`crate::export::build_ffmpeg_args`) remains the validated path for
 /// the dialog's own pipe runner.
+///
+/// This is the no-effects form: it delegates to
+/// [`editor_core_ctx_for_settings_with_effects`] with an empty slice, so
+/// its ctx carries no `videoFilter` key (exactly as before T846).
 pub fn editor_core_ctx_for_settings(
     settings: &ExportSettings,
     wav_path: Option<&Path>,
     total_frames: u64,
 ) -> serde_json::Value {
-    serde_json::json!({
+    editor_core_ctx_for_settings_with_effects(settings, wav_path, total_frames, &[])
+}
+
+/// Effects-aware variant of [`editor_core_ctx_for_settings`]: identical
+/// ctx, plus a single `videoFilter` key when
+/// [`crate::effects::ffmpeg_filter_chain`] returns `Some(chain)` for
+/// `effects` (the chain as one string value; editor-core validates it
+/// and appends it after its pinned `scale=` segment inside the single
+/// `-vf` argv element -- T763). Empty/disabled/neutral `effects` yield
+/// `None` there, so the key is absent and the ctx is exactly the
+/// [`editor_core_ctx_for_settings`] output.
+pub fn editor_core_ctx_for_settings_with_effects(
+    settings: &ExportSettings,
+    wav_path: Option<&Path>,
+    total_frames: u64,
+    effects: &[crate::effects::EffectState],
+) -> serde_json::Value {
+    let mut ctx = serde_json::json!({
         "settings": {
             "codec": "h264",
             "format": "mp4",
@@ -474,7 +819,13 @@ pub fn editor_core_ctx_for_settings(
         "frameRate": settings.fps,
         "totalFrames": total_frames,
         "audioWavPath": wav_path.map(|path| path.to_string_lossy().into_owned()),
-    })
+    });
+    if let Some(chain) = crate::effects::ffmpeg_filter_chain(effects) {
+        if let Some(object) = ctx.as_object_mut() {
+            object.insert("videoFilter".to_string(), serde_json::Value::String(chain));
+        }
+    }
+    ctx
 }
 
 /// The ffmpeg argv for one queued export, built by
@@ -487,7 +838,23 @@ pub fn build_editor_core_ffmpeg_args(
     wav_path: Option<&Path>,
     total_frames: u64,
 ) -> Result<Vec<OsString>, String> {
-    let ctx = editor_core_ctx_for_settings(settings, wav_path, total_frames);
+    build_editor_core_ffmpeg_args_with_effects(settings, wav_path, total_frames, &[])
+}
+
+/// Effects-aware variant of [`build_editor_core_ffmpeg_args`]: the ctx
+/// comes from [`editor_core_ctx_for_settings_with_effects`], so a
+/// non-empty effects chain reaches the spawned argv as
+/// `-vf scale=out_color_matrix=bt709:out_range=tv,<chain>` (one `-vf`
+/// element, via editor-core's T763 `videoFilter` handling). Empty/
+/// disabled/neutral `effects` spawn exactly the
+/// [`build_editor_core_ffmpeg_args`] argv.
+pub fn build_editor_core_ffmpeg_args_with_effects(
+    settings: &ExportSettings,
+    wav_path: Option<&Path>,
+    total_frames: u64,
+    effects: &[crate::effects::EffectState],
+) -> Result<Vec<OsString>, String> {
+    let ctx = editor_core_ctx_for_settings_with_effects(settings, wav_path, total_frames, effects);
     editor_core::export_args::build_args(&ctx)
         .map(|args| args.into_iter().map(OsString::from).collect())
         .map_err(|error| format!("editor-core export_args rejected export settings: {error}"))
@@ -538,32 +905,69 @@ impl ExportRunnerConfig {
 /// [`ExportSettings`] job, feed it frames, stream progress, and support
 /// cancellation by killing the child.
 ///
-/// The argv comes from [`build_editor_core_ffmpeg_args`] (always the
-/// rawvideo `pipe:0` shape), so a run *requires* a frame provider;
+/// The argv comes from [`build_editor_core_ffmpeg_args_with_effects`]
+/// (always the rawvideo `pipe:0` shape; the no-effects argv is exactly
+/// [`build_editor_core_ffmpeg_args`]), so a run *requires* a frame provider;
 /// without one [`ExportRunner::run`]'s internal path fails pre-spawn
 /// with [`FRAME_PROVIDER_NOT_WIRED_ERROR`]. Cloneable wrapper around the
 /// config plus the shared cancel flag: keep an `Arc<ExportRunner>` from
 /// [`run_next_in_background_with_runner`] (or the dialog helper) to call
 /// [`ExportRunner::cancel`] from the UI thread -- the poll loop sees it
 /// within 50 ms, kills ffmpeg, reaps it, and the job lands `Cancelled`.
+///
+/// Effects live on the runner itself (see [`ExportRunner::set_effects`]),
+/// not on [`ExportRunnerConfig`]: config struct literals exist outside
+/// this module (`export_dialog.rs`'s confirm path and the tests here),
+/// so adding a field there would break them. The runner's fields are
+/// private and it is built via [`ExportRunner::new`], so an interior
+/// effects field (default empty) breaks no literal anywhere.
 #[derive(Debug, Clone)]
 pub struct ExportRunner {
     config: ExportRunnerConfig,
     cancel: Arc<AtomicBool>,
+    effects: Vec<crate::effects::EffectState>,
 }
 
 impl ExportRunner {
-    /// A runner with `config` and a cleared cancel flag.
+    /// A runner with `config`, a cleared cancel flag, and no effects
+    /// (the spawned argv is then exactly the pre-T846 one).
     pub fn new(config: ExportRunnerConfig) -> Self {
         Self {
             config,
             cancel: Arc::new(AtomicBool::new(false)),
+            effects: Vec::new(),
         }
     }
 
     /// The configuration this runner was built with.
     pub fn config(&self) -> &ExportRunnerConfig {
         &self.config
+    }
+
+    /// Set the effects this runner applies to every export it runs: the
+    /// slice is threaded into the editor-core ctx as `videoFilter`
+    /// (see [`editor_core_ctx_for_settings_with_effects`]) when the
+    /// encode argv is built in the runner's execute path. Call before
+    /// wrapping the runner in an `Arc` / handing it to
+    /// [`run_next_in_background_with_runner`] (or use the
+    /// [`ExportRunner::with_effects`] builder); an empty, disabled or
+    /// neutral slice leaves the argv unchanged.
+    pub fn set_effects(&mut self, effects: Vec<crate::effects::EffectState>) {
+        self.effects = effects;
+    }
+
+    /// Builder form of [`ExportRunner::set_effects`], so the effects can
+    /// be supplied inline while constructing the (soon to be shared)
+    /// runner: `Arc::new(ExportRunner::new(config).with_effects(effects))`.
+    pub fn with_effects(mut self, effects: Vec<crate::effects::EffectState>) -> Self {
+        self.set_effects(effects);
+        self
+    }
+
+    /// The effects configured via [`ExportRunner::set_effects`] /
+    /// [`ExportRunner::with_effects`] (empty by default).
+    pub fn effects(&self) -> &[crate::effects::EffectState] {
+        &self.effects
     }
 
     /// Ask the encode loop to stop: the child is killed and reaped at
@@ -624,15 +1028,18 @@ impl ExportRunner {
         // Settings validation first, with the native builder's named
         // errors (the same ones the dialog shows), discarded argv and
         // all: editor-core's builder does not check even dimensions.
+        // Validation only -- unchanged by effects; the spawned argv
+        // below is editor-core's, built from the effects-aware ctx.
         build_ffmpeg_args(
             settings,
             &VideoInputSpec::Pipe,
             self.config.wav_path.as_deref(),
         )?;
-        let args = build_editor_core_ffmpeg_args(
+        let args = build_editor_core_ffmpeg_args_with_effects(
             settings,
             self.config.wav_path.as_deref(),
             self.config.total_frames,
+            &self.effects,
         )?;
         if self.is_cancelled() {
             return Err(EXPORT_CANCELLED_ERROR.to_string());
@@ -964,6 +1371,21 @@ mod tests {
 
     fn settings(output: &str) -> ExportSettings {
         ExportSettings::new(output)
+    }
+
+    fn effect_state(
+        brightness: f32,
+        contrast: f32,
+        saturation: f32,
+        blur_px: f32,
+    ) -> crate::effects::EffectState {
+        crate::effects::EffectState {
+            brightness,
+            contrast,
+            saturation,
+            blur_px,
+            enabled: true,
+        }
     }
 
     fn shared(queue: ExportQueue) -> Arc<Mutex<ExportQueue>> {
@@ -1300,6 +1722,155 @@ mod tests {
     }
 
     #[test]
+    fn editor_core_ctx_with_effects_contains_exact_video_filter_chain() {
+        let s = settings("render/final.mp4");
+        let effects = [
+            effect_state(25.0, 20.0, -30.0, 4.0),
+            effect_state(0.0, 0.0, 50.0, 0.0),
+        ];
+        let ctx = editor_core_ctx_for_settings_with_effects(
+            &s,
+            Some(Path::new("mix down.wav")),
+            48,
+            &effects,
+        );
+        // Singleton string value: the exact joined chain (one key, one
+        // string -- no array, no second key spelling).
+        assert_eq!(
+            ctx["videoFilter"],
+            serde_json::json!(
+                "eq=brightness=0.25:contrast=1.2:saturation=0.7,gblur=sigma=4,eq=saturation=1.5"
+            )
+        );
+        assert_eq!(
+            ctx["videoFilter"].as_str(),
+            Some("eq=brightness=0.25:contrast=1.2:saturation=0.7,gblur=sigma=4,eq=saturation=1.5")
+        );
+        // Every other key is exactly the old builder's output.
+        let mut expected = editor_core_ctx_for_settings(&s, Some(Path::new("mix down.wav")), 48);
+        expected["videoFilter"] = ctx["videoFilter"].clone();
+        assert_eq!(ctx, expected);
+    }
+
+    #[test]
+    fn editor_core_ctx_with_empty_or_inert_effects_matches_old_builder() {
+        let s = settings("render/final.mp4");
+        let baseline = editor_core_ctx_for_settings(&s, Some(Path::new("mix.wav")), 48);
+        assert!(
+            baseline.get("videoFilter").is_none(),
+            "old builder must stay key-free: {baseline}"
+        );
+        let mut disabled = effect_state(25.0, 20.0, -30.0, 4.0);
+        disabled.enabled = false;
+        let cases: Vec<Vec<crate::effects::EffectState>> = vec![
+            Vec::new(),
+            vec![crate::effects::EffectState::default()],
+            vec![effect_state(0.0, 0.0, 0.0, 0.0)],
+            vec![disabled.clone()],
+            vec![disabled, crate::effects::EffectState::default()],
+        ];
+        for effects in &cases {
+            let ctx = editor_core_ctx_for_settings_with_effects(
+                &s,
+                Some(Path::new("mix.wav")),
+                48,
+                effects,
+            );
+            assert!(
+                ctx.get("videoFilter").is_none(),
+                "inert effects must not add the key: {ctx}"
+            );
+            assert_eq!(ctx, baseline, "empty/inert effects: {effects:?}");
+        }
+    }
+
+    #[test]
+    fn editor_core_args_with_effects_append_chain_after_pinned_scale() {
+        let s = settings("render/final.mp4");
+        let baseline =
+            build_editor_core_ffmpeg_args(&s, None, 48).expect("baseline editor-core args");
+        let effects = [
+            effect_state(25.0, 20.0, -30.0, 4.0),
+            effect_state(0.0, 0.0, 50.0, 0.0),
+        ];
+        let args = build_editor_core_ffmpeg_args_with_effects(&s, None, 48, &effects)
+            .expect("effects editor-core args");
+        let a: Vec<String> = args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        let expected_vf = "scale=out_color_matrix=bt709:out_range=tv,eq=brightness=0.25:contrast=1.2:saturation=0.7,gblur=sigma=4,eq=saturation=1.5";
+        assert!(
+            a.windows(2).any(|w| w[0] == "-vf" && w[1] == expected_vf),
+            "{}",
+            a.join(" ")
+        );
+        assert_eq!(a.iter().filter(|arg| arg.as_str() == "-vf").count(), 1);
+        // Only the `-vf` value differs from the no-effects argv.
+        assert_eq!(args.len(), baseline.len());
+        for (got, expected) in args.iter().zip(baseline.iter()) {
+            if expected.to_str() == Some("scale=out_color_matrix=bt709:out_range=tv") {
+                assert_eq!(got.to_str(), Some(expected_vf));
+            } else {
+                assert_eq!(got, expected);
+            }
+        }
+        // Empty effects spawn exactly the baseline argv.
+        assert_eq!(
+            build_editor_core_ffmpeg_args_with_effects(&s, None, 48, &[]).expect("empty effects"),
+            baseline
+        );
+    }
+
+    #[test]
+    fn runner_effects_default_empty_setter_and_builder_store() {
+        // Per chosen design (T846): effects live on ExportRunner, not
+        // ExportRunnerConfig (config literals exist in export_dialog.rs
+        // and below, and must keep compiling unchanged).
+        let config = ExportRunnerConfig::new(2, 1.0);
+        let mut runner = ExportRunner::new(config.clone());
+        assert!(runner.effects().is_empty(), "default runner has no effects");
+        assert_eq!(runner.config(), &config);
+
+        let effects = vec![effect_state(25.0, 20.0, -30.0, 4.0)];
+        runner.set_effects(effects.clone());
+        assert_eq!(runner.effects(), effects.as_slice());
+
+        let built = ExportRunner::new(config.clone()).with_effects(effects.clone());
+        assert_eq!(built.effects(), effects.as_slice());
+        assert_eq!(built.config(), &config);
+
+        // Re-setting replaces (and empty clears back to the default argv).
+        let mut runner = ExportRunner::new(config).with_effects(effects);
+        runner.set_effects(Vec::new());
+        assert!(runner.effects().is_empty());
+    }
+
+    #[test]
+    fn runner_with_effects_cancelled_short_circuits_before_provider() {
+        use std::sync::atomic::AtomicU64;
+
+        // Effects must not change the pre-spawn discipline: validation
+        // and the (effects-aware) argv build succeed, then the cancel
+        // flag stops the run before any spawn/provider call.
+        let calls = Arc::new(AtomicU64::new(0));
+        let provider_calls = Arc::clone(&calls);
+        let mut runner = ExportRunner::new(ExportRunnerConfig::new(2, 1.0));
+        runner.set_effects(vec![effect_state(25.0, 0.0, 0.0, 0.0)]);
+        runner.cancel();
+
+        let err = runner
+            .run(
+                &settings("render/final.mp4"),
+                move |_index: u64| -> Result<Vec<u8>, String> {
+                    provider_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(Vec::new())
+                },
+                |_progress: ExportProgress| {},
+            )
+            .expect_err("a pre-cancelled runner must not encode");
+        assert_eq!(err, EXPORT_CANCELLED_ERROR);
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "provider must not be called");
+    }
+
+    #[test]
     fn runner_cancel_flag_short_circuits_before_spawn_and_provider() {
         use std::sync::atomic::AtomicU64;
 
@@ -1400,5 +1971,218 @@ mod tests {
             }
         );
         queue.finish_as_cancelled(ExportJobId(999));
+    }
+
+    /// Unique empty directory under the OS temp dir for one test (the
+    /// `project_io.rs` test pattern).
+    fn persistence_temp_dir(tag: &str) -> PathBuf {
+        let unique = format!(
+            "openreel-native-editor-export-queue-{tag}-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        );
+        let dir = std::env::temp_dir().join(unique);
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn queue_persistence_roundtrip_preserves_queued_terminal_settings_and_ids() {
+        let mut queue = ExportQueue::new();
+        let queued = queue.enqueue(settings("render/final cut.mp4"), "Final cut");
+        // Non-default settings fields must survive verbatim, not reset
+        // to ExportSettings::default().
+        queue.jobs[0].settings.width = 1280;
+        queue.jobs[0].settings.height = 720;
+        queue.jobs[0].settings.fps = 29.97;
+        queue.jobs[0].settings.video_bitrate_kbps = 8000;
+        queue.jobs[0].settings.audio_bitrate_kbps = 128;
+        let running = queue.enqueue(settings("render/running.mp4"), "Running render");
+        let done = queue.enqueue(settings("render/done.mp4"), "Done render");
+        let failed = queue.enqueue(settings("render/failed.mp4"), "Failed render");
+        let cancelled = queue.enqueue(settings("render/cancelled.mp4"), "Cancelled render");
+        queue.jobs[1].state = JobState::Running { progress01: 0.75 };
+        queue.jobs[2].state = JobState::Done {
+            path: PathBuf::from("render/done.mp4"),
+        };
+        queue.jobs[3].state = JobState::Failed {
+            error: "encode exploded".to_string(),
+        };
+        queue.jobs[4].state = JobState::Cancelled;
+
+        let expected_settings: Vec<ExportSettings> =
+            queue.jobs.iter().map(|job| job.settings.clone()).collect();
+        let json = queue_to_json(&queue);
+
+        let value: serde_json::Value =
+            serde_json::from_str(&json).expect("queue_to_json emits valid JSON");
+        assert_eq!(value["version"], serde_json::json!(EXPORT_QUEUE_SNAPSHOT_VERSION));
+        assert_eq!(value["jobs"].as_array().expect("jobs array").len(), 5);
+
+        let restored = queue_from_json(&json).expect("snapshot loads");
+        assert_eq!(restored.len(), 5);
+        let ids: Vec<ExportJobId> = restored.jobs.iter().map(|job| job.id).collect();
+        assert_eq!(ids, vec![queued, running, done, failed, cancelled]);
+        for (job, expected) in restored.jobs.iter().zip(&expected_settings) {
+            assert_eq!(&job.settings, expected);
+        }
+        assert_eq!(restored.get(queued).unwrap().label, "Final cut");
+        assert_eq!(restored.get(queued).unwrap().state, JobState::Queued);
+        // Interrupted encode: Running restarts queued, never resumes.
+        assert_eq!(restored.get(running).unwrap().state, JobState::Queued);
+        // Terminal jobs are preserved exactly as-is.
+        assert_eq!(
+            restored.get(done).unwrap().state,
+            JobState::Done {
+                path: PathBuf::from("render/done.mp4")
+            }
+        );
+        assert_eq!(
+            restored.get(failed).unwrap().state,
+            JobState::Failed {
+                error: "encode exploded".to_string()
+            }
+        );
+        assert_eq!(restored.get(cancelled).unwrap().state, JobState::Cancelled);
+
+        // Serializing must not mutate the source queue.
+        assert_eq!(
+            queue.get(running).unwrap().state,
+            JobState::Running { progress01: 0.75 }
+        );
+
+        // The id counter survives the reload: no id is ever reused.
+        let mut restored = restored;
+        let later = restored.enqueue(settings("render/later.mp4"), "Later");
+        assert_eq!(later, ExportJobId(6));
+    }
+
+    #[test]
+    fn queue_persistence_running_job_restarts_queued_and_never_resumes() {
+        let mut queue = ExportQueue::new();
+        let running = queue.enqueue(settings("render/mid-encode.mp4"), "Mid encode");
+        queue.jobs[0].state = JobState::Running { progress01: 0.6 };
+
+        // The file records reality (still Running at save time)...
+        let json = queue_to_json(&queue);
+        assert!(json.contains("Running"), "{json}");
+
+        // ...but the restored job restarts from the front of the line.
+        let restored = queue_from_json(&json).expect("snapshot loads");
+        assert_eq!(restored.get(running).unwrap().state, JobState::Queued);
+        assert_eq!(restored.next_queued().map(|job| job.id), Some(running));
+    }
+
+    #[test]
+    fn queue_persistence_empty_and_cleared_queues_roundtrip_without_reusing_ids() {
+        let restored =
+            queue_from_json(&queue_to_json(&ExportQueue::new())).expect("empty queue loads");
+        assert!(restored.is_empty());
+        let mut restored = restored;
+        assert_eq!(restored.enqueue(settings("a.mp4"), "a"), ExportJobId(1));
+
+        // A queue emptied by clear_finished still carries its counter:
+        // reloading must not hand out an old id again.
+        let mut queue = ExportQueue::new();
+        queue.enqueue(settings("a.mp4"), "a");
+        queue.enqueue(settings("b.mp4"), "b");
+        queue.jobs[0].state = JobState::Done {
+            path: PathBuf::from("a.mp4"),
+        };
+        queue.jobs[1].state = JobState::Cancelled;
+        assert_eq!(queue.clear_finished(), 2);
+
+        let mut restored =
+            queue_from_json(&queue_to_json(&queue)).expect("cleared queue loads");
+        assert!(restored.is_empty());
+        assert_eq!(restored.enqueue(settings("c.mp4"), "c"), ExportJobId(3));
+    }
+
+    #[test]
+    fn queue_persistence_invalid_snapshots_are_errors_not_panics() {
+        for bad in ["", "not json", "{}", "[]", "{\"version\":1}"] {
+            let err = queue_from_json(bad).expect_err("invalid snapshot must fail");
+            assert!(
+                err.contains("invalid export queue JSON"),
+                "{bad:?} -> {err}"
+            );
+        }
+
+        let future = "{\"version\":99,\"next_id\":1,\"jobs\":[]}";
+        let err = queue_from_json(future).expect_err("future version rejected");
+        assert!(err.contains("unsupported export queue snapshot version 99"), "{err}");
+
+        let job =
+            "{\"id\":1,\"label\":\"a\",\"settings\":{\"output_path\":\"a.mp4\",\"width\":1920,\
+             \"height\":1080,\"fps\":30.0,\"video_bitrate_kbps\":5000,\
+             \"audio_bitrate_kbps\":192,\"format\":\"mp4\"},\"state\":\"Queued\"}";
+        let duplicate = format!(
+            "{{\"version\":1,\"next_id\":3,\"jobs\":[{job},{job}]}}"
+        );
+        let err = queue_from_json(&duplicate).expect_err("duplicate ids rejected");
+        assert!(err.contains("duplicate export job id 1"), "{err}");
+
+        let bad_format = format!(
+            "{{\"version\":1,\"next_id\":2,\"jobs\":[{}]}}",
+            job.replace("\"mp4\"", "\"webm\"")
+        );
+        let err = queue_from_json(&bad_format).expect_err("unknown format rejected");
+        assert!(err.contains("unsupported export format \"webm\""), "{err}");
+
+        // A missing save file is a named Err, not a panic or empty queue.
+        let missing = std::env::temp_dir().join(format!(
+            "openreel-export-queue-missing-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let err = load_queue_from_path(&missing).expect_err("missing file must fail");
+        assert!(err.contains("failed to read export queue"), "{err}");
+    }
+
+    #[test]
+    fn queue_persistence_save_and_load_roundtrip_via_atomic_path_helper() {
+        let dir = persistence_temp_dir("path-roundtrip");
+        // Nested path: the delegated save creates missing parents.
+        let path = dir.join("nested").join("export-queue.json");
+
+        let mut queue = ExportQueue::new();
+        let running = queue.enqueue(settings("render/mid-encode.mp4"), "Mid encode");
+        queue.jobs[0].settings.fps = 24.0;
+        queue.jobs[0].state = JobState::Running { progress01: 0.4 };
+
+        save_queue_to_path(&queue, &path).expect("queue saves atomically");
+        assert!(path.is_file());
+        let text = std::fs::read_to_string(&path).expect("saved file reads back");
+        assert!(text.contains("Mid encode"), "{text}");
+
+        let restored = load_queue_from_path(&path).expect("queue loads from path");
+        assert_eq!(
+            restored.get(running).unwrap().state,
+            JobState::Queued,
+            "interrupted encode restarts queued"
+        );
+        assert_eq!(restored.get(running).unwrap().settings.fps, 24.0);
+
+        // Overwriting reuses project_io's rolling backup: the previous
+        // save stays recoverable at <path>.bak.
+        assert!(queue.cancel(running));
+        save_queue_to_path(&queue, &path).expect("queue overwrites");
+        assert!(
+            crate::project_io::backup_path_for(&path).is_file(),
+            "project_io rolling backup written on overwrite"
+        );
+        let restored = load_queue_from_path(&path).expect("overwritten queue loads");
+        assert_eq!(restored.get(running).unwrap().state, JobState::Cancelled);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

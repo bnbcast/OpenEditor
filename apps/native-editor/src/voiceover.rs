@@ -454,6 +454,149 @@ pub fn punch_plan(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Punch-crossing detector (T882): pure per-frame edge detector over a
+// [`PunchPlan`]. T657 defined the plan but no transport coupling
+// represented punch auto-stop in the state machine; this tracker is
+// the polling seam for it -- the integrator feeds each frame's
+// playhead and reacts to the crossing (see [`is_auto_stop`]). It never
+// touches the transport, the lifecycle state, or any device itself.
+// ---------------------------------------------------------------------------
+
+/// One punch-boundary crossing reported by
+/// [`PunchCrossingTracker::observe`] for a single tick. At most one
+/// crossing is reported per tick (see the priority order there).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PunchCrossing {
+    /// Playhead moved from before `record_from_sec` to at/after it.
+    /// Fires for punched and unpunched plans alike (an unpunched plan's
+    /// `record_from_sec` is the playhead at plan time).
+    EnteredPunch,
+    /// Playhead moved from at/after the punch-Out (`stop_at_sec`) back
+    /// to before it (a seek back across the stop point). Only possible
+    /// on a punched plan; reported even when the seek lands before
+    /// `record_from_sec` too (the stop crossing is the one tick edge).
+    ExitedPunch,
+    /// Playhead moved from before the punch-Out to at/after it: the
+    /// punch auto-stop point. This is the only auto-stop crossing
+    /// (see [`is_auto_stop`]). When a single tick jumps over the whole
+    /// punch (both `EnteredPunch` edges hold), this wins.
+    ReachedPunchOut,
+}
+
+/// Whether a [`PunchCrossing`] observation means "auto-stop the take
+/// now": only [`PunchCrossing::ReachedPunchOut`] does.
+pub fn is_auto_stop(crossing: Option<PunchCrossing>) -> bool {
+    matches!(crossing, Some(PunchCrossing::ReachedPunchOut))
+}
+
+/// Stateful edge detector over a [`PunchPlan`]: feed it the playhead
+/// once per frame ([`Self::observe`]) and it reports the tick on
+/// which a punch boundary is crossed. Pure and transport-free; all
+/// state is the last observed playhead plus the installed plan.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PunchCrossingTracker {
+    /// Last finite playhead observed (already sanitized), if any.
+    prev_playhead: Option<f64>,
+    /// Installed plan (sanitized on [`Self::set_plan`]); `None` = no
+    /// detection (observations only track `prev_playhead`).
+    plan: Option<PunchPlan>,
+}
+
+impl PunchCrossingTracker {
+    /// Empty tracker: no plan and no previous playhead, so the first
+    /// finite [`Self::observe`] only establishes the baseline.
+    pub fn new() -> Self {
+        Self {
+            prev_playhead: None,
+            plan: None,
+        }
+    }
+
+    /// Install / replace the plan (`None` clears it). The stored plan
+    /// is sanitized ([`PunchPlan::sanitized`]): a non-finite
+    /// `record_from_sec` becomes `0.0` and a stop at/before `0` (or
+    /// non-finite) becomes `None` (unpunched).
+    ///
+    /// `prev_playhead` is deliberately **kept**: a plan change mid-play
+    /// is evaluated on the next [`Self::observe`] against the new
+    /// thresholds using the last observed playhead as `prev`. So
+    /// installing a plan when the playhead is already inside the new
+    /// punch reports no spurious `EnteredPunch`, while a new
+    /// threshold lying between the last sample and the next one
+    /// registers as a crossing on that next tick.
+    pub fn set_plan(&mut self, plan: Option<PunchPlan>) {
+        self.plan = plan.map(|plan| plan.sanitized());
+    }
+
+    /// Feed this frame's playhead and report the boundary crossed
+    /// since the previous finite sample, if any.
+    ///
+    /// Semantics:
+    ///
+    /// - A non-finite `playhead_sec` returns `None` and changes **no**
+    ///   state (`prev_playhead` and the plan are untouched), so a
+    ///   garbage frame can neither fire nor swallow a crossing. A
+    ///   finite negative playhead instead sanitizes to `0.0` (the
+    ///   module convention, see `sanitize_seconds`) and is processed.
+    /// - The first finite sample after [`Self::new`] / [`Self::reset`]
+    ///   is a baseline: it is recorded and returns `None`, even if it
+    ///   is already inside or beyond the punch -- an edge detector
+    ///   needs a previous sample to define a crossing.
+    /// - Every finite sample updates `prev_playhead` (crossing or
+    ///   not), including samples taken while no plan is installed;
+    ///   with no plan the result is always `None`.
+    /// - Otherwise, with `prev` = previous sample and `now` = this
+    ///   one, at most one crossing is reported, checked in this order:
+    ///   1. `prev < stop && now >= stop` (punched plans only) ->
+    ///      [`PunchCrossing::ReachedPunchOut`];
+    ///   2. `prev >= stop && now < stop` (punched plans only) ->
+    ///      [`PunchCrossing::ExitedPunch`];
+    ///   3. `prev < record_from_sec && now >= record_from_sec` ->
+    ///      [`PunchCrossing::EnteredPunch`].
+    ///
+    ///   Checking the stop edges first makes the stop win when both
+    ///   edges hold in one tick -- e.g. a seek jump from before the
+    ///   punch to beyond its Out reports `ReachedPunchOut`, not
+    ///   `EnteredPunch`, so the integrator's auto-stop still triggers.
+    pub fn observe(&mut self, playhead_sec: f64) -> Option<PunchCrossing> {
+        if !playhead_sec.is_finite() {
+            return None;
+        }
+        let now = sanitize_seconds(playhead_sec);
+        // Record `now` as the previous sample for the next tick even
+        // when this tick is a baseline, has no plan, or crosses.
+        let prev = match self.prev_playhead.replace(now) {
+            Some(prev) => prev,
+            None => return None,
+        };
+        let plan = self.plan.as_ref()?;
+        if let Some(stop_at_sec) = plan.stop_at_sec {
+            let stop_at_sec = sanitize_seconds(stop_at_sec);
+            if prev < stop_at_sec && now >= stop_at_sec {
+                return Some(PunchCrossing::ReachedPunchOut);
+            }
+            if prev >= stop_at_sec && now < stop_at_sec {
+                return Some(PunchCrossing::ExitedPunch);
+            }
+        }
+        let record_from_sec = sanitize_seconds(plan.record_from_sec);
+        if prev < record_from_sec && now >= record_from_sec {
+            return Some(PunchCrossing::EnteredPunch);
+        }
+        None
+    }
+
+    /// Clear both the previous playhead and the plan (back to
+    /// [`Self::new`]): the next finite [`Self::observe`] is a fresh
+    /// baseline returning `None`, and detection stays off until
+    /// [`Self::set_plan`] installs a plan again. Use between takes /
+    /// transport resets so a stale plan cannot auto-stop a later one.
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+}
+
 /// Web `RecordPlanInput` (loop marks = punch marks).
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecordPlanInput {
@@ -682,6 +825,192 @@ impl RecordedTake {
             }),
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Take naming / track choice / listing (T796)
+//
+// Deferred T657 transliterations of `takeName` / `nextTakeNumber` /
+// `chooseTakeTrack` / `listVoiceOverTakes` from web
+// `voiceover-logic.ts`. Adaptations, because the native shapes differ:
+// `RecordedTake.path` is a file path (not a bare media name) and carries
+// no track/clip/start-time, so numbering is parsed from the file stem
+// and accepts both the web name and the native `...take-<n>` stem, and
+// [`choose_take_track`] / [`sorted_takes`] are the simplified pure
+// cores specified for the integrator (see their docs).
+// ---------------------------------------------------------------------------
+
+/// Extension used by [`take_file_name`] when the caller passes a blank
+/// one. The web recorder always has a real extension (from the chosen
+/// mime type, `voiceover-recorder.ts:353-354`); native WAV capture is
+/// the default here.
+pub const DEFAULT_TAKE_EXTENSION: &str = "wav";
+/// Web take-name prefix (`voiceover-logic.ts:140`, `TAKE_NAME`).
+const TAKE_NAME_PREFIX: &str = "Voice Over Take ";
+
+/// Web `takeName` (`voiceover-logic.ts:143-145`): `"Voice Over Take {n}"`,
+/// no extension (the recorder composes the file name separately, see
+/// [`take_file_name`]).
+pub fn take_name(number: usize) -> String {
+    format!("{TAKE_NAME_PREFIX}{number}")
+}
+
+/// Web `parseTakeNumber` (`voiceover-logic.ts:148-151`), transliterated:
+/// the trimmed name must match `^Voice Over Take (\d+)(?:\.\w+)?$`
+/// (`voiceover-logic.ts:140`) exactly -- so a prefixed name such as
+/// `"My Voice Over Take 7"` is `None` (web golden,
+/// `voiceover-logic.test.ts:91-93`). Overflow also yields `None`.
+pub fn parse_take_number(name: &str) -> Option<usize> {
+    let rest = name.trim().strip_prefix(TAKE_NAME_PREFIX)?;
+    let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits_len == 0 {
+        return None;
+    }
+    let (digits, suffix) = rest.split_at(digits_len);
+    if !suffix.is_empty() {
+        let ext = suffix.strip_prefix('.')?;
+        if ext.is_empty()
+            || !ext
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return None;
+        }
+    }
+    digits.parse::<usize>().ok()
+}
+
+/// Native fallback number parse for a file stem: a trailing
+/// `take-<digits>` (case-insensitive, whole remainder digits), where
+/// the character before `take` (if any) is not a letter, so
+/// `"voiceover-take-10"` / `"take-1"` parse but `"intake-9"` does not.
+fn native_take_number_from_stem(stem: &str) -> Option<usize> {
+    let lower = stem.to_ascii_lowercase();
+    let idx = lower.rfind("take-")?;
+    if idx > 0 && lower.as_bytes()[idx - 1].is_ascii_alphabetic() {
+        return None;
+    }
+    let suffix = &lower[idx + "take-".len()..];
+    if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    suffix.parse::<usize>().ok()
+}
+
+/// Take number carried by a take file path: the file stem (extension
+/// stripped) parsed web-exactly first, then via the native
+/// `take-<n>` fallback. Unparseable stems yield `None`.
+fn take_number_from_path(path: &str) -> Option<usize> {
+    let path = path.trim();
+    if path.is_empty() {
+        return None;
+    }
+    let stem = Path::new(path)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or(path)
+        .trim();
+    parse_take_number(stem).or_else(|| native_take_number_from_stem(stem))
+}
+
+/// Next free take number, `max(existing) + 1`, default `1` (gaps are
+/// not reused). Native counterpart of web `nextTakeNumber`
+/// (`voiceover-logic.ts:159-166`: scan every name, `highest + 1`,
+/// starting from 0), adapted to [`RecordedTake`]s: each take's file
+/// stem is parsed ([`take_number_from_path`], accepting both the web
+/// `"Voice Over Take <n>[.ext]"` stem and native `"...take-<n>"`
+/// stems such as `"voiceover-take-10.wav"`), unparseable paths are
+/// ignored, and a take numbered 0 therefore still yields 1 next.
+pub fn next_take_number(existing: &[RecordedTake]) -> usize {
+    existing
+        .iter()
+        .filter_map(|take| take_number_from_path(&take.path))
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1)
+}
+
+/// File name for take `number`: web recorder composition
+/// `` `${takeName(n)}.${extension}` `` (`voiceover-recorder.ts:353-354`,
+/// with `takeName` at `voiceover-logic.ts:143-145`), i.e.
+/// `"Voice Over Take {n}.{ext}"`. `ext` is trimmed and leading dots
+/// are stripped; a blank extension falls back to
+/// [`DEFAULT_TAKE_EXTENSION`] (`"wav"`, the native default -- the web
+/// side always carries a real extension). The number is formatted
+/// as given (callers pass [`next_take_number`]'s result, never 0).
+pub fn take_file_name(number: usize, ext: &str) -> String {
+    let ext = ext.trim().trim_start_matches('.');
+    let ext = if ext.is_empty() {
+        DEFAULT_TAKE_EXTENSION
+    } else {
+        ext
+    };
+    format!("{}.{}", take_name(number), ext)
+}
+
+/// Choose the existing track index a new take should land on.
+///
+/// Simplified native core of web `chooseTakeTrack`
+/// (`voiceover-logic.ts:208-222`), which returns the preferred track
+/// when usable and otherwise a *new* `"Voice Over"` track. Here tracks
+/// are owned elsewhere, so `None` means **the caller creates a new
+/// track** (named [`VOICE_OVER_TRACK_NAME`] /
+/// `"Voice Over 2"`/... per web `nextVoiceTrackName`,
+/// `voiceover-logic.ts:194-202`) and uses its index. The web failure
+/// reasons (`requested` for no target, `unavailable` for a
+/// missing/non-audio/locked target, `occupied` for a clash,
+/// `voiceover-logic.ts:215-220`) all collapse to this fallthrough.
+///
+/// `track_is_audio[i]` must be `true` only for tracks a take may be
+/// recorded onto (audio per the caller's model; fold locked/occupied
+/// ineligibility into `false` -- occupancy/locking are not encoded
+/// in this slice). Precedence:
+///
+/// 1. `preferred`, when in range and audio;
+/// 2. `existing_voiceover_track` (an existing Voice Over track), when
+///    in range and audio;
+/// 3. the **last** audio track;
+/// 4. `None` (caller creates a new Voice Over track).
+pub fn choose_take_track(
+    track_is_audio: &[bool],
+    preferred: Option<usize>,
+    existing_voiceover_track: Option<usize>,
+) -> Option<usize> {
+    let usable = |index: Option<usize>| {
+        index.filter(|&i| track_is_audio.get(i).copied().unwrap_or(false))
+    };
+    if let Some(index) = usable(preferred) {
+        return Some(index);
+    }
+    if let Some(index) = usable(existing_voiceover_track) {
+        return Some(index);
+    }
+    track_is_audio.iter().rposition(|&is_audio| is_audio)
+}
+
+/// Takes listed by path: clones de-duplicated by exact `path` (the
+/// **first** occurrence in input order wins, keeping its
+/// duration/device), then sorted ascending by `path` (plain string
+/// order over the full stored path). The input slice is untouched.
+///
+/// Native analog of web `listVoiceOverTakes`
+/// (`voiceover-logic.ts:236-262`), adapted: web filters to voice-over
+/// media names, strips extensions, and orders legacy recordings (by
+/// start time) before numbered takes (ascending number); a
+/// [`RecordedTake`] is already a finished take, so nothing is
+/// filtered or renamed here, and it carries no start time to order
+/// by -- path order is the deterministic listing instead.
+pub fn sorted_takes(takes: &[RecordedTake]) -> Vec<RecordedTake> {
+    use std::collections::HashSet;
+
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut deduped: Vec<RecordedTake> = takes
+        .iter()
+        .filter(|take| seen.insert(take.path.as_str()))
+        .cloned()
+        .collect();
+    deduped.sort_by(|a, b| a.path.cmp(&b.path));
+    deduped
 }
 
 /// Backend-agnostic capture seam (shapes per the capture audit §4 so
@@ -1239,6 +1568,15 @@ pub struct VoiceoverPanelState {
     /// Timeline duration bounding the punch plan; `0.0` (or invalid)
     /// means unknown/unbounded (see [`punch_plan`]).
     pub timeline_duration_sec: f64,
+    /// Per-frame punch-boundary detector (see
+    /// [`PunchCrossingTracker`]). The integrator installs the take's
+    /// plan via `punch_crossing_tracker.set_plan(...)` and polls
+    /// [`Self::observe_playhead`] each frame. Polling alone never
+    /// changes the lifecycle state: on
+    /// [`PunchCrossing::ReachedPunchOut`] (see [`is_auto_stop`]) the
+    /// integrator stops the backend and dispatches the existing
+    /// Stop/`BeginSaving` path itself.
+    pub punch_crossing_tracker: PunchCrossingTracker,
 }
 
 impl Default for VoiceoverPanelState {
@@ -1255,6 +1593,7 @@ impl Default for VoiceoverPanelState {
             punch_in_sec: None,
             punch_out_sec: None,
             timeline_duration_sec: 0.0,
+            punch_crossing_tracker: PunchCrossingTracker::new(),
         }
     }
 }
@@ -1498,6 +1837,29 @@ impl VoiceoverPanelState {
     pub fn tick(&mut self, dt_sec: f64, sampler: &dyn Fn(f64) -> f32) {
         self.apply(VoiceoverEvent::Tick { dt_sec });
         self.mic_level = mic_level_for_state(&self.state, sampler);
+    }
+
+    /// Poll this frame's playhead for a punch crossing, delegating to
+    /// [`PunchCrossingTracker::observe`] on
+    /// [`Self::punch_crossing_tracker`] (see that method for the exact
+    /// semantics, including non-finite samples being ignored).
+    ///
+    /// This only observes: it does not update [`Self::playhead_sec`]
+    /// (the integrator owns that field) and it never changes the
+    /// lifecycle state. Integrator transport wiring: install the
+    /// take's plan with
+    /// `panel.punch_crossing_tracker.set_plan(Some(plan))` when the
+    /// take starts, call this once per frame with the transport
+    /// playhead while recording, and when the result is
+    /// [`PunchCrossing::ReachedPunchOut`] ([`is_auto_stop`]) stop the
+    /// capture backend and dispatch the existing panel stop path --
+    /// [`Self::stop`] (legacy) or [`Self::begin_saving`] (two-step) --
+    /// with the backend's written file. Skipping frames is safe for
+    /// edge detection (a jump over the whole punch still reports
+    /// `ReachedPunchOut`), but the playhead passed must be the real
+    /// transport position after any seek.
+    pub fn observe_playhead(&mut self, playhead_sec: f64) -> Option<PunchCrossing> {
+        self.punch_crossing_tracker.observe(playhead_sec)
     }
 
     pub fn is_idle(&self) -> bool {
@@ -3005,5 +3367,404 @@ mod tests {
         assert!(saving_panel.is_saving());
         assert_eq!(saving_panel.mic_level, 0.0);
         assert_eq!(saving_panel.latest_take(), None, "not recorded until Saved");
+    }
+
+    // --- T796: take naming / numbering / track choice / listing ----------
+
+    fn recorded_take(path: &str, duration_sec: f64) -> RecordedTake {
+        RecordedTake::new(path, duration_sec, None)
+    }
+
+    fn recorded_takes(paths: &[&str]) -> Vec<RecordedTake> {
+        paths
+            .iter()
+            .map(|&path| recorded_take(path, 1.0))
+            .collect()
+    }
+
+    #[test]
+    fn take_number_parsing_matches_web_goldens_and_native_stems() {
+        // Web goldens (voiceover-logic.test.ts:88-94).
+        assert_eq!(parse_take_number("Voice Over Take 12.webm"), Some(12));
+        assert_eq!(parse_take_number("Voice Over Take 7"), Some(7));
+        assert_eq!(parse_take_number("My Voice Over Take 7"), None);
+        assert_eq!(parse_take_number("  Voice Over Take 3.wav  "), Some(3));
+        assert_eq!(parse_take_number("Music.mp3"), None);
+        assert_eq!(parse_take_number("Voice Over Take "), None);
+        assert_eq!(parse_take_number("Voice Over Take 7extra"), None);
+        assert_eq!(parse_take_number("Voice Over Take 7."), None);
+
+        // nextTakeNumber goldens over media names (test.ts:88-89), plus
+        // the native `take-<n>` file-stem forms.
+        assert_eq!(next_take_number(&[]), 1);
+        assert_eq!(
+            next_take_number(&recorded_takes(&[
+                "Music.mp3",
+                "Voice Over Take 1.webm",
+                "Voice Over Take 4.webm",
+                "Voice Over Take 2.webm",
+            ])),
+            5,
+            "web golden: highest existing + 1"
+        );
+        assert_eq!(
+            next_take_number(&recorded_takes(&["takes/take-1.wav"])),
+            2
+        );
+        // Gaps: max + 1, not count + 1.
+        assert_eq!(
+            next_take_number(&recorded_takes(&[
+                "take-1.wav",
+                "voiceover-take-10.wav",
+                "take-3.wav",
+            ])),
+            11
+        );
+        assert_eq!(
+            next_take_number(&recorded_takes(&["take-99/take-2.wav"])),
+            3,
+            "only the file stem counts, not directory numbers"
+        );
+        // Unparseable stems are ignored (incl. `intake-`, no trailing
+        // digits, and a merely-prefixed web name).
+        assert_eq!(
+            next_take_number(&recorded_takes(&[
+                "Music.mp3",
+                "take-x.wav",
+                "take.wav",
+                "take-.wav",
+                "intake-99.wav",
+                "My Voice Over Take 7.webm",
+            ])),
+            1
+        );
+        assert_eq!(
+            next_take_number(&recorded_takes(&["take-0.wav"])),
+            1,
+            "number 0 still yields 1 next"
+        );
+    }
+
+    #[test]
+    fn take_file_name_mirrors_web_recorder_composition() {
+        assert_eq!(take_name(3), "Voice Over Take 3", "web golden (test.ts:90)");
+        assert_eq!(take_file_name(3, "wav"), "Voice Over Take 3.wav");
+        assert_eq!(take_file_name(10, ".webm"), "Voice Over Take 10.webm");
+        assert_eq!(take_file_name(10, "  .webm  "), "Voice Over Take 10.webm");
+        // Blank ext falls back to the documented native default.
+        assert_eq!(take_file_name(1, ""), "Voice Over Take 1.wav");
+        assert_eq!(take_file_name(1, "  "), "Voice Over Take 1.wav");
+        assert_eq!(DEFAULT_TAKE_EXTENSION, "wav");
+        // Round-trip: a generated name numbers the next take after it.
+        assert_eq!(
+            next_take_number(&[recorded_take(
+                &take_file_name(10, "wav"),
+                1.0
+            )]),
+            11
+        );
+    }
+
+    #[test]
+    fn choose_take_track_precedence_matrix() {
+        // Preferred (in-range audio) wins over everything.
+        assert_eq!(
+            choose_take_track(&[true, true, true], Some(0), Some(2)),
+            Some(0)
+        );
+        // Preferred out of range -> existing Voice Over track.
+        assert_eq!(
+            choose_take_track(&[true, true, true], Some(9), Some(1)),
+            Some(1)
+        );
+        assert_eq!(
+            choose_take_track(&[true, true, true], None, Some(1)),
+            Some(1),
+            "no preferred -> existing Voice Over track"
+        );
+        // Preferred non-audio -> existing Voice Over track.
+        assert_eq!(
+            choose_take_track(&[false, true, true], Some(0), Some(2)),
+            Some(2)
+        );
+        // Both invalid/non-audio -> LAST audio track.
+        assert_eq!(
+            choose_take_track(&[true, false, true], Some(1), Some(1)),
+            Some(2)
+        );
+        assert_eq!(
+            choose_take_track(&[false, true, true, false], None, None),
+            Some(2),
+            "no preferred/Voice Over track -> last audio track"
+        );
+        assert_eq!(
+            choose_take_track(&[true], None, Some(7)),
+            Some(0),
+            "Voice Over index out of range -> last audio track"
+        );
+        // No usable audio track -> None: the caller creates a new
+        // Voice Over track (web `chooseTakeTrack` "new" placement).
+        assert_eq!(choose_take_track(&[false, false], Some(0), Some(1)), None);
+        assert_eq!(choose_take_track(&[], Some(0), Some(0)), None);
+        assert_eq!(choose_take_track(&[false], None, None), None);
+    }
+
+    #[test]
+    fn sorted_takes_sorts_by_path_and_dedupes_keeping_first() {
+        let input = vec![
+            recorded_take("b.wav", 2.0),
+            recorded_take("a.wav", 1.0),
+            recorded_take("b.wav", 99.0),
+            recorded_take("dir/c.wav", 3.0),
+            recorded_take("a.wav", 88.0),
+        ];
+        let sorted = sorted_takes(&input);
+        let paths: Vec<&str> = sorted.iter().map(|take| take.path.as_str()).collect();
+        assert_eq!(paths, vec!["a.wav", "b.wav", "dir/c.wav"]);
+        // Dedupe keeps the FIRST occurrence in input order.
+        assert_eq!(sorted[0].duration_sec, 1.0, "first a.wav wins");
+        assert_eq!(sorted[1].duration_sec, 2.0, "first b.wav wins");
+        assert_eq!(sorted[2].duration_sec, 3.0);
+        // Pure: the input slice is untouched (results are clones).
+        assert_eq!(input.len(), 5);
+        assert_eq!(input[0].path, "b.wav");
+
+        assert!(sorted_takes(&[]).is_empty());
+        let single = vec![recorded_take("only.wav", 4.0)];
+        assert_eq!(sorted_takes(&single), single);
+
+        // No name filtering (unlike web listVoiceOverTakes): every
+        // RecordedTake is already a take, listed by path.
+        let mixed = recorded_takes(&["z.wav", "Music.mp3", "a.wav"]);
+        let paths: Vec<&str> = sorted_takes(&mixed)
+            .iter()
+            .map(|take| take.path.as_str())
+            .collect();
+        assert_eq!(paths, vec!["Music.mp3", "a.wav", "z.wav"]);
+    }
+
+    // --- T882: punch-crossing tracker -----------------------------------
+
+    fn punch_tracker(record_from_sec: f64, stop_at_sec: Option<f64>) -> PunchCrossingTracker {
+        let mut tracker = PunchCrossingTracker::new();
+        tracker.set_plan(Some(PunchPlan {
+            record_from_sec,
+            stop_at_sec,
+        }));
+        tracker
+    }
+
+    #[test]
+    fn punch_crossing_forward_enter_then_reached_out() {
+        let mut tracker = punch_tracker(5.0, Some(8.0));
+        // First finite sample is only the baseline (previous sample).
+        assert_eq!(tracker.observe(4.0), None, "baseline before punch");
+        assert_eq!(tracker.observe(4.9), None);
+        assert_eq!(
+            tracker.observe(5.0),
+            Some(PunchCrossing::EnteredPunch),
+            "exactly at In counts as entered"
+        );
+        assert_eq!(tracker.observe(6.0), None, "inside: no repeat");
+        assert_eq!(
+            tracker.observe(8.0),
+            Some(PunchCrossing::ReachedPunchOut),
+            "exactly at Out counts as reached"
+        );
+        assert_eq!(tracker.observe(9.0), None, "beyond Out: no repeat");
+
+        // First sample already beyond Out is a baseline, not a crossing.
+        let mut late_start = punch_tracker(5.0, Some(8.0));
+        assert_eq!(late_start.observe(9.0), None);
+        assert_eq!(late_start.observe(9.5), None);
+
+        // Unpunched plan: Entered can fire, Reached/Exited never do.
+        let mut unpunched = punch_tracker(5.0, None);
+        assert_eq!(unpunched.observe(4.0), None);
+        assert_eq!(unpunched.observe(5.5), Some(PunchCrossing::EnteredPunch));
+        assert_eq!(unpunched.observe(99.0), None);
+    }
+
+    #[test]
+    fn punch_crossing_seek_jump_over_both_stop_wins() {
+        let mut tracker = punch_tracker(5.0, Some(8.0));
+        assert_eq!(tracker.observe(1.0), None, "baseline before punch");
+        // One tick crosses In and Out: stop wins so auto-stop fires.
+        assert_eq!(
+            tracker.observe(10.0),
+            Some(PunchCrossing::ReachedPunchOut),
+            "jump over the whole punch reports ReachedPunchOut, not EnteredPunch"
+        );
+        assert_eq!(tracker.observe(11.0), None, "no repeat after the jump");
+    }
+
+    #[test]
+    fn punch_crossing_backward_exit_over_stop() {
+        let mut tracker = punch_tracker(5.0, Some(8.0));
+        assert_eq!(tracker.observe(9.0), None, "baseline beyond Out");
+        assert_eq!(
+            tracker.observe(7.0),
+            Some(PunchCrossing::ExitedPunch),
+            "seek back across Out, landing inside the punch"
+        );
+        assert_eq!(tracker.observe(6.0), None, "still inside: no repeat");
+        assert_eq!(
+            tracker.observe(10.0),
+            Some(PunchCrossing::ReachedPunchOut),
+            "forward across Out again"
+        );
+        assert_eq!(
+            tracker.observe(1.0),
+            Some(PunchCrossing::ExitedPunch),
+            "jump back over the whole punch reports the single ExitedPunch edge"
+        );
+        assert_eq!(tracker.observe(0.5), None);
+    }
+
+    #[test]
+    fn punch_crossing_no_plan_tracks_prev_but_never_fires() {
+        let mut tracker = PunchCrossingTracker::new();
+        for playhead in [0.0, 5.0, 8.0, 100.0, 0.0] {
+            assert_eq!(
+                tracker.observe(playhead),
+                None,
+                "no plan installed at {playhead}"
+            );
+        }
+        // Even a backward move that would cross a stop never fires
+        // while unplanned; prev is still tracked (proven in the
+        // mid-play test below).
+        assert_eq!(tracker.observe(3.0), None);
+    }
+
+    #[test]
+    fn punch_crossing_plan_set_mid_play_uses_kept_prev() {
+        let mut tracker = PunchCrossingTracker::new();
+        assert_eq!(tracker.observe(2.0), None, "baseline, no plan");
+        assert_eq!(tracker.observe(4.0), None, "still no plan; prev = 4");
+        tracker.set_plan(Some(PunchPlan {
+            record_from_sec: 5.0,
+            stop_at_sec: Some(8.0),
+        }));
+        assert_eq!(tracker.observe(4.5), None, "prev 4 and now 4.5 both < In");
+        assert_eq!(
+            tracker.observe(5.0),
+            Some(PunchCrossing::EnteredPunch),
+            "kept prev is compared against the newly installed plan"
+        );
+        // Replacing the plan mid-play evaluates the next tick against
+        // the NEW thresholds (old In at 5 already passed by prev = 5).
+        tracker.set_plan(Some(PunchPlan {
+            record_from_sec: 6.5,
+            stop_at_sec: Some(9.0),
+        }));
+        assert_eq!(tracker.observe(6.0), None, "6.0 < new In 6.5");
+        assert_eq!(tracker.observe(6.5), Some(PunchCrossing::EnteredPunch));
+        assert_eq!(
+            tracker.observe(9.0),
+            Some(PunchCrossing::ReachedPunchOut),
+            "new Out at 9"
+        );
+        // Clearing the plan stops firing but keeps tracking prev, so
+        // re-installing compares against the last unplanned sample.
+        tracker.set_plan(None);
+        assert_eq!(tracker.observe(1.0), None, "no plan: prev = 1");
+        tracker.set_plan(Some(PunchPlan {
+            record_from_sec: 5.0,
+            stop_at_sec: Some(8.0),
+        }));
+        assert_eq!(tracker.observe(4.0), None, "prev 1 -> 4: still before In");
+        assert_eq!(tracker.observe(5.0), Some(PunchCrossing::EnteredPunch));
+
+        // Installing a plan while already inside it fires nothing
+        // spurious: prev is already at/after the new In.
+        let mut inside = PunchCrossingTracker::new();
+        assert_eq!(inside.observe(6.0), None, "baseline, no plan");
+        inside.set_plan(Some(PunchPlan {
+            record_from_sec: 5.0,
+            stop_at_sec: Some(8.0),
+        }));
+        assert_eq!(inside.observe(7.0), None, "already inside the new punch");
+        assert_eq!(inside.observe(8.0), Some(PunchCrossing::ReachedPunchOut));
+    }
+
+    #[test]
+    fn punch_crossing_non_finite_playhead_ignored_without_state_change() {
+        let mut tracker = punch_tracker(5.0, Some(8.0));
+        assert_eq!(tracker.observe(4.0), None, "baseline; prev = 4");
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                tracker.observe(bad),
+                None,
+                "non-finite {bad} is ignored"
+            );
+        }
+        assert_eq!(
+            tracker.observe(5.0),
+            Some(PunchCrossing::EnteredPunch),
+            "prev is still 4: the bad samples changed nothing"
+        );
+        // A finite negative is NOT ignored: it sanitizes to 0.0 and
+        // becomes the new prev sample (re-entering then fires again).
+        assert_eq!(tracker.observe(6.0), None, "inside the punch");
+        assert_eq!(tracker.observe(-2.0), None, "sanitized to 0; prev = 0");
+        assert_eq!(tracker.observe(5.5), Some(PunchCrossing::EnteredPunch));
+    }
+
+    #[test]
+    fn punch_crossing_reset_clears_prev_and_plan() {
+        let mut tracker = punch_tracker(5.0, Some(8.0));
+        assert_eq!(tracker.observe(4.0), None);
+        assert_eq!(tracker.observe(6.0), Some(PunchCrossing::EnteredPunch));
+
+        tracker.reset();
+        // Would be ReachedPunchOut if prev (= 6) and plan were kept.
+        assert_eq!(tracker.observe(9.0), None, "post-reset baseline");
+        // Would be ExitedPunch if the plan had survived reset.
+        assert_eq!(tracker.observe(7.0), None, "plan cleared by reset");
+
+        // Re-arming after reset works from the tracked prev (= 7).
+        tracker.set_plan(Some(PunchPlan {
+            record_from_sec: 5.0,
+            stop_at_sec: Some(8.0),
+        }));
+        assert_eq!(
+            tracker.observe(9.0),
+            Some(PunchCrossing::ReachedPunchOut),
+            "prev 7 kept across set_plan after reset"
+        );
+    }
+
+    #[test]
+    fn is_auto_stop_only_for_reached_punch_out() {
+        assert!(is_auto_stop(Some(PunchCrossing::ReachedPunchOut)));
+        assert!(!is_auto_stop(Some(PunchCrossing::EnteredPunch)));
+        assert!(!is_auto_stop(Some(PunchCrossing::ExitedPunch)));
+        assert!(!is_auto_stop(None));
+    }
+
+    #[test]
+    fn panel_observe_playhead_delegates_to_tracker() {
+        let mut panel = VoiceoverPanelState::default();
+        assert_eq!(
+            panel.punch_crossing_tracker,
+            PunchCrossingTracker::new(),
+            "field initialized in the Default constructor"
+        );
+        panel.punch_crossing_tracker.set_plan(Some(PunchPlan {
+            record_from_sec: 5.0,
+            stop_at_sec: Some(8.0),
+        }));
+        assert_eq!(panel.observe_playhead(4.0), None, "baseline");
+        assert_eq!(
+            panel.observe_playhead(5.0),
+            Some(PunchCrossing::EnteredPunch)
+        );
+        let crossing = panel.observe_playhead(8.0);
+        assert_eq!(crossing, Some(PunchCrossing::ReachedPunchOut));
+        assert!(is_auto_stop(crossing), "integrator auto-stop signal");
+        assert_eq!(panel.observe_playhead(f64::NAN), None, "non-finite ignored");
+        // Observing never drives the lifecycle state machine.
+        assert!(panel.is_idle());
     }
 }

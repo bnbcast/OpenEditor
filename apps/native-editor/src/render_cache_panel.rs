@@ -22,6 +22,11 @@
 //! overflowing. Recursion depth follows directory nesting, which for
 //! a render cache (`<project>/<frame>` files) is shallow.
 //!
+//! Extension breakdown ([`extension_breakdown`] /
+//! [`largest_extensions_label`]): the same walk grouped by lowercase
+//! file extension (files with no extension group under `""`), with
+//! saturating per-extension sums, sorted largest first.
+//!
 //! Clearing ([`clear_cache_contents`]): removes the *contents* of the
 //! cache directory (files and subdirectories), keeping the directory
 //! itself. The `dry_run` parameter is explicit by design: tests (and
@@ -42,12 +47,16 @@
 //! `RENDER_CACHE_MIN_CAP_BYTES` / `RENDER_CACHE_DEFAULT_CAP_BYTES` /
 //! `RENDER_CACHE_MAX_CAP_BYTES` in
 //! `apps/desktop/src/shared/render-cache.ts` and the Tauri
-//! `rendercache_set_cap` handling). Nothing here persists the limit or
-//! evicts over-limit frames: persistence (e.g. alongside
-//! `crate::settings::Settings`) and LRU eviction stay with the
-//! integrator, exactly as the web panel delegates storage to its
-//! backend. The panel only edits and reports the value, and flags
-//! when the cached size exceeds it.
+//! `rendercache_set_cap` handling). Nothing here persists the limit:
+//! persistence (e.g. alongside `crate::settings::Settings`) stays
+//! with the integrator, exactly as the web panel delegates storage
+//! to its backend. The panel edits and reports the value, flags
+//! when the cached size exceeds it, and can evict the oldest files
+//! to fit it: [`plan_eviction`] purely selects files (oldest mtime
+//! first) without deleting anything, [`execute_eviction`] deletes
+//! only those planned regular files, and
+//! [`RenderCachePanelState::plan_and_maybe_evict`] wires the two
+//! together for the panel's Evict button.
 //!
 //! Wire-up (embed in any settings surface):
 //!
@@ -257,6 +266,136 @@ pub fn format_bytes(bytes: u64) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// Extension breakdown (pure, recursive, symlink-guarded)
+// ---------------------------------------------------------------------------
+
+/// Regular-file bytes and count for one file extension in a cache
+/// tree, as grouped by [`extension_breakdown`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ExtensionStats {
+    /// Lowercase extension without the dot (e.g. `"mp4"`); `""` for
+    /// files with no extension.
+    pub extension: String,
+    /// Sum of regular-file lengths with this extension, saturating
+    /// at `u64::MAX` (mirroring [`CacheStats::bytes`]).
+    pub bytes: u64,
+    /// Number of regular files with this extension (symlinks
+    /// excluded), saturating at `u64::MAX`.
+    pub files: u64,
+}
+
+/// Per-extension breakdown of `dir`: a recursive walk mirroring
+/// [`collect_stats`]' symlink policy exactly — every node is
+/// inspected with `symlink_metadata`, a symlinked file contributes
+/// nothing (0 / skipped), a symlinked directory (including a
+/// symlinked `dir` itself) is not descended into, and missing or
+/// unreadable entries contribute nothing, so a missing `dir` yields
+/// an empty vec. A regular file as `dir` itself reports its own
+/// single-file group, as in [`dir_stats`].
+///
+/// Files are grouped by lowercase extension ([`Path::extension`],
+/// so `clip.MP4` and `clip.mp4` share a group); files with no
+/// extension group under `""`. Byte and file sums saturate instead
+/// of overflowing, mirroring `dir_stats` style. The result is
+/// sorted by bytes descending, then extension ascending as the
+/// tiebreak.
+pub fn extension_breakdown(dir: &Path) -> Vec<ExtensionStats> {
+    let mut by_extension: std::collections::HashMap<String, ExtensionStats> =
+        std::collections::HashMap::new();
+    collect_extension_stats(dir, &mut by_extension);
+    let mut stats: Vec<ExtensionStats> = by_extension.into_values().collect();
+    stats.sort_by(|a, b| {
+        b.bytes
+            .cmp(&a.bytes)
+            .then_with(|| a.extension.cmp(&b.extension))
+    });
+    stats
+}
+
+/// Recursive breakdown walk mirroring [`collect_stats`]: every node
+/// is inspected with `symlink_metadata`, symlinks (file or
+/// directory, root included) are skipped without touching their
+/// targets, regular files are grouped by lowercase extension with
+/// saturating sums, and missing/unreadable entries contribute
+/// nothing.
+fn collect_extension_stats(
+    path: &Path,
+    by_extension: &mut std::collections::HashMap<String, ExtensionStats>,
+) {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    let file_type = metadata.file_type();
+    if file_type.is_symlink() {
+        return;
+    }
+    if file_type.is_file() {
+        let extension = path
+            .extension()
+            .map(|extension| extension.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        match by_extension.get_mut(&extension) {
+            Some(group) => {
+                group.bytes = group.bytes.saturating_add(metadata.len());
+                group.files = group.files.saturating_add(1);
+            }
+            None => {
+                let key = extension.clone();
+                by_extension.insert(
+                    key,
+                    ExtensionStats {
+                        extension,
+                        bytes: metadata.len(),
+                        files: 1,
+                    },
+                );
+            }
+        }
+        return;
+    }
+    if file_type.is_dir() {
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return;
+        };
+        // Erroneous entries (and entries that vanish mid-walk) are
+        // skipped, matching `collect_stats`.
+        for entry in entries.flatten() {
+            collect_extension_stats(&entry.path(), by_extension);
+        }
+    }
+    // Anything else (sockets, devices, fifos) contributes nothing.
+}
+
+/// Label for the largest entries of an [`extension_breakdown`]:
+/// one line per extension, e.g. `"mp4: 1.2 GiB (34)"`, joined by
+/// newlines. Takes the first `max_rows` entries in slice order
+/// (the breakdown's bytes-descending order — this fn does not
+/// re-sort), so `max_rows == 0` (or an empty slice) yields `""`.
+/// The no-extension group (`""`) is labelled `(no extension)`.
+pub fn largest_extensions_label(stats: &[ExtensionStats], max_rows: usize) -> String {
+    if max_rows == 0 {
+        return String::new();
+    }
+    stats
+        .iter()
+        .take(max_rows)
+        .map(|stat| {
+            let name = if stat.extension.is_empty() {
+                "(no extension)"
+            } else {
+                stat.extension.as_str()
+            };
+            format!(
+                "{name}: {} ({})",
+                format_bytes(stat.bytes),
+                stat.files
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+// ---------------------------------------------------------------------------
 // Size limit
 // ---------------------------------------------------------------------------
 
@@ -418,6 +557,271 @@ fn remove_entry(path: &Path, file_type: std::fs::FileType) -> std::io::Result<()
 }
 
 // ---------------------------------------------------------------------------
+// Eviction planning and execution
+// ---------------------------------------------------------------------------
+
+/// Files [`plan_eviction`] selected for deletion to bring a cache
+/// directory within its size limit. Planning never deletes or writes
+/// anything; [`execute_eviction`] acts on a plan.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CacheEvictionPlan {
+    /// Regular files to delete, oldest first (see [`plan_eviction`]
+    /// for the exact ordering). Empty when the cache already fits.
+    pub paths_to_delete: Vec<PathBuf>,
+    /// Bytes the selected files occupied when the plan was made:
+    /// the current total minus [`projected_bytes_after`](Self::projected_bytes_after),
+    /// saturating.
+    pub bytes_to_free: u64,
+    /// Total regular-file bytes that would remain under the limit if
+    /// every selected file were deleted. Equals the current total
+    /// when nothing is selected (including for a missing directory,
+    /// where it is `0`).
+    pub projected_bytes_after: u64,
+    /// Whether the current total exceeded the limit when the plan
+    /// was made. `false` for an under-limit (empty) plan.
+    pub over_limit: bool,
+}
+
+/// Outcome of [`execute_eviction`]: what it removed — or, with
+/// `dry_run`, would remove — and how many planned paths it could
+/// not remove.
+///
+/// This is deliberately a distinct type from [`ClearReport`]:
+/// a clear report's `bytes`/`files` describe the whole tree before
+/// clearing and it carries no error count, whereas an eviction
+/// report counts only the planned files it actually removed and
+/// how many planned paths failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EvictionReport {
+    /// Bytes of the planned regular files removed (or, for a dry
+    /// run, that executing the plan now would remove), measured by
+    /// statting each planned file. In the usual plan-then-execute
+    /// flow with no intervening change this equals
+    /// [`CacheEvictionPlan::bytes_to_free`] for a fully successful
+    /// run (or a dry run).
+    pub bytes: u64,
+    /// Planned regular files actually removed (or, for a dry run,
+    /// removable right now).
+    pub files: usize,
+    /// Planned paths that could not be removed: missing, no longer
+    /// a regular file (a directory or symlink swapped in after
+    /// planning is never deleted), unreadable, or failed to remove.
+    /// Best-effort: execution continues past each failure, and the
+    /// report is returned `Ok` so callers can see this count.
+    pub errors: usize,
+    /// Whether this report describes a preview (`dry_run = true`)
+    /// rather than deletions that happened.
+    pub dry_run: bool,
+}
+
+/// One regular file found by the eviction walk: its path, size, and
+/// modification time split into seconds/subsecond nanoseconds since
+/// the Unix epoch (pre-epoch or unreadable times collapse to
+/// `(0, 0)`, i.e. oldest, so they are evicted first).
+#[derive(Debug)]
+struct EvictionCandidate {
+    path: PathBuf,
+    size: u64,
+    mtime_secs: u64,
+    mtime_nanos: u32,
+}
+
+/// Plan evicting `dir`'s oldest regular files until the remaining
+/// total fits within `limit_bytes`. Pure: walks the tree (reading
+/// sizes and mtimes) and deletes nothing.
+///
+/// The walk mirrors [`dir_stats`]'s symlink policy exactly:
+/// inspected with `symlink_metadata`, symlinked files contribute
+/// nothing and are never selected, symlinked directories (including
+/// a symlinked `dir` itself) are not descended into, and missing or
+/// unreadable entries contribute zero — so a missing `dir` yields
+/// an empty, zero plan.
+///
+/// If the total is `<= limit_bytes` the plan is empty
+/// (`bytes_to_free == 0`, `projected_bytes_after == total`,
+/// `over_limit == false`). Otherwise candidates are ordered
+/// oldest-first deterministically — mtime ascending, then size
+/// descending, then path ascending — and accumulated in that order
+/// until the projected remaining bytes are `<= limit_bytes`.
+/// `limit_bytes` is used verbatim (no clamping; the panel state's
+/// clamp lives in [`RenderCachePanelState::set_limit_bytes`]).
+///
+/// `now_unix` (seconds since the Unix epoch, as supplied by the
+/// caller) is part of the signature so callers pass one clock for
+/// the planning operation and future age-based policies can use it
+/// without an API change; the current oldest-first policy compares
+/// mtimes only relatively and does not otherwise depend on the
+/// wall clock, so the value does not affect the selection.
+pub fn plan_eviction(dir: &Path, limit_bytes: u64, now_unix: u64) -> CacheEvictionPlan {
+    let _ = now_unix;
+    let mut candidates = Vec::new();
+    collect_eviction_candidates(dir, &mut candidates);
+    build_eviction_plan(candidates, limit_bytes)
+}
+
+/// Sort `candidates` oldest-first and accumulate until the projected
+/// remainder fits `limit_bytes` (see [`plan_eviction`]). Split out
+/// from the walk so the ordering is testable with fabricated mtimes,
+/// which the standard library cannot set on real files.
+fn build_eviction_plan(
+    mut candidates: Vec<EvictionCandidate>,
+    limit_bytes: u64,
+) -> CacheEvictionPlan {
+    let mut total: u64 = 0;
+    for candidate in &candidates {
+        total = total.saturating_add(candidate.size);
+    }
+    if total <= limit_bytes {
+        return CacheEvictionPlan {
+            paths_to_delete: Vec::new(),
+            bytes_to_free: 0,
+            projected_bytes_after: total,
+            over_limit: false,
+        };
+    }
+    candidates.sort_by(|a, b| {
+        a.mtime_secs
+            .cmp(&b.mtime_secs)
+            .then_with(|| a.mtime_nanos.cmp(&b.mtime_nanos))
+            .then_with(|| b.size.cmp(&a.size))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    let mut projected_bytes_after = total;
+    let mut bytes_to_free: u64 = 0;
+    let mut paths_to_delete = Vec::new();
+    for candidate in candidates {
+        if projected_bytes_after <= limit_bytes {
+            break;
+        }
+        projected_bytes_after = projected_bytes_after.saturating_sub(candidate.size);
+        bytes_to_free = bytes_to_free.saturating_add(candidate.size);
+        paths_to_delete.push(candidate.path);
+    }
+    CacheEvictionPlan {
+        paths_to_delete,
+        bytes_to_free,
+        projected_bytes_after,
+        over_limit: true,
+    }
+}
+
+/// Recursive eviction walk mirroring [`collect_stats`]: every node
+/// is inspected with `symlink_metadata`, symlinks (file or
+/// directory, root included) are skipped without touching their
+/// targets, regular files are collected with their mtime, and
+/// missing/unreadable entries contribute nothing.
+fn collect_eviction_candidates(path: &Path, candidates: &mut Vec<EvictionCandidate>) {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    let file_type = metadata.file_type();
+    if file_type.is_symlink() {
+        return;
+    }
+    if file_type.is_file() {
+        let (mtime_secs, mtime_nanos) = mtime_parts(&metadata);
+        candidates.push(EvictionCandidate {
+            path: path.to_path_buf(),
+            size: metadata.len(),
+            mtime_secs,
+            mtime_nanos,
+        });
+        return;
+    }
+    if file_type.is_dir() {
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            collect_eviction_candidates(&entry.path(), candidates);
+        }
+    }
+    // Anything else (sockets, devices, fifos) is never a candidate.
+}
+
+/// Modification time as `(seconds, subsecond nanoseconds)` since
+/// the Unix epoch; pre-epoch times and unreadable timestamps
+/// collapse to `(0, 0)` (oldest, evicted first).
+fn mtime_parts(metadata: &std::fs::Metadata) -> (u64, u32) {
+    match metadata.modified() {
+        Ok(modified) => match modified.duration_since(std::time::UNIX_EPOCH) {
+            Ok(elapsed) => (elapsed.as_secs(), elapsed.subsec_nanos()),
+            Err(_) => (0, 0),
+        },
+        Err(_) => (0, 0),
+    }
+}
+
+/// Current time in whole seconds since the Unix epoch (`0` if the
+/// system clock is before the epoch), for [`plan_eviction`]'s
+/// `now_unix` parameter.
+fn current_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+/// Delete exactly the regular files in `plan.paths_to_delete`, or —
+/// with `dry_run = true` — only report what executing the plan now
+/// would remove.
+///
+/// Only planned paths are ever touched: files outside the plan are
+/// left intact however large the cache has grown since planning.
+/// Each planned path is re-inspected with `symlink_metadata` first
+/// and only removed when it is still a regular file; directories
+/// and symlinks are never deleted here (a symlink is neither
+/// followed nor unlinked) and count as errors, as do missing paths.
+///
+/// Best-effort, mirroring [`clear_cache_contents`]'s continue-past-
+/// failures shape but without discarding the outcome: every planned
+/// path is attempted, failures are counted in
+/// [`EvictionReport::errors`], and the report is returned `Ok` even
+/// when `errors > 0`, so partial progress stays visible to the
+/// caller. This function therefore has no failing precondition and
+/// returns `Err` only if a future precondition is added.
+pub fn execute_eviction(
+    plan: &CacheEvictionPlan,
+    dry_run: bool,
+) -> std::io::Result<EvictionReport> {
+    let mut report = EvictionReport {
+        bytes: 0,
+        files: 0,
+        errors: 0,
+        dry_run,
+    };
+    for path in &plan.paths_to_delete {
+        let metadata = match std::fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(_) => {
+                report.errors += 1;
+                continue;
+            }
+        };
+        let file_type = metadata.file_type();
+        if file_type.is_symlink() || !file_type.is_file() {
+            // Never delete directories, and never unlink (let alone
+            // follow) a symlink that was swapped in after planning.
+            report.errors += 1;
+            continue;
+        }
+        if dry_run {
+            report.bytes = report.bytes.saturating_add(metadata.len());
+            report.files += 1;
+            continue;
+        }
+        match std::fs::remove_file(path) {
+            Ok(()) => {
+                report.bytes = report.bytes.saturating_add(metadata.len());
+                report.files += 1;
+            }
+            Err(_) => report.errors += 1,
+        }
+    }
+    Ok(report)
+}
+
+// ---------------------------------------------------------------------------
 // Panel state
 // ---------------------------------------------------------------------------
 
@@ -425,7 +829,19 @@ fn remove_entry(path: &Path, file_type: std::fs::FileType) -> std::io::Result<()
 /// the cache directory, a cached size snapshot for the size label
 /// (recomputed by [`refresh_size`](Self::refresh_size) rather than on
 /// every frame — a real cache walk is not free), the editable size
-/// limit, and the outcome of the last clear for display.
+/// limit, and the outcome of the last clear or eviction for display.
+///
+/// The snapshot is lazy (T848): constructors do **not** walk the cache
+/// directory, so building this state at startup costs no filesystem
+/// scan for a panel that may never open. `size_bytes`/`file_count`
+/// stay `None` ("unknown", see [`is_scanned`](Self::is_scanned))
+/// until [`ensure_scanned`](Self::ensure_scanned) — called at the top
+/// of [`render_cache_panel`] — or an explicit
+/// [`refresh_size`](Self::refresh_size) populates them. The cached
+/// extension breakdown (`extension_stats`) follows the same
+/// snapshot lifecycle, so the panel UI labels from it instead of
+/// walking per frame; [`extension_breakdown`](Self::extension_breakdown)
+/// bypasses the snapshot with an explicit walk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenderCachePanelState {
     /// Directory whose contents the Clear button removes.
@@ -435,13 +851,23 @@ pub struct RenderCachePanelState {
     /// [`set_limit_bytes`](Self::set_limit_bytes).
     pub limit_bytes: u64,
     /// Cached [`dir_size_bytes`] snapshot shown by the size label;
-    /// stale until [`refresh_size`](Self::refresh_size) runs.
-    pub size_bytes: u64,
-    /// Cached file count matching [`size_bytes`](Self::size_bytes).
-    pub file_count: u64,
-    /// Confirmation of the last successful clear, if any.
+    /// `None` until the first scan (see the type docs), stale
+    /// thereafter until [`refresh_size`](Self::refresh_size) runs.
+    pub size_bytes: Option<u64>,
+    /// Cached file count matching [`size_bytes`](Self::size_bytes);
+    /// `None` alongside an unscanned `size_bytes`.
+    pub file_count: Option<u64>,
+    /// Cached [`extension_breakdown`] snapshot matching
+    /// [`size_bytes`](Self::size_bytes), shown by the panel's
+    /// breakdown labels; `None` until the first scan, stale
+    /// thereafter until [`refresh_size`](Self::refresh_size) runs
+    /// (a successful clear resets it to `Some(vec![])`).
+    /// [`extension_breakdown`](Self::extension_breakdown) does not
+    /// read or populate this cache — it always walks explicitly.
+    pub extension_stats: Option<Vec<ExtensionStats>>,
+    /// Confirmation of the last successful clear or eviction, if any.
     pub last_message: Option<String>,
-    /// Error of the last failed clear, if any.
+    /// Error of the last failed clear or eviction, if any.
     pub last_error: Option<String>,
 }
 
@@ -449,24 +875,29 @@ pub struct RenderCachePanelState {
 pub type RenderCacheState = RenderCachePanelState;
 
 impl RenderCachePanelState {
-    /// A state for `dir` with the [`DEFAULT_LIMIT_BYTES`] limit,
-    /// scanning the directory once for its initial size snapshot
-    /// (a missing directory scans as zero).
+    /// A state for `dir` with the [`DEFAULT_LIMIT_BYTES`] limit.
+    ///
+    /// Lazy (T848): construction performs **no** stat/walk of `dir` —
+    /// `size_bytes`/`file_count` start `None` (unknown). The first
+    /// scan happens via [`ensure_scanned`](Self::ensure_scanned)
+    /// (automatic on the first panel render), an explicit
+    /// [`refresh_size`](Self::refresh_size), a clear, or an eviction.
+    /// This keeps app startup free of a recursive cache walk for a
+    /// panel that is typically closed.
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        let dir = dir.into();
-        let stats = dir_stats(&dir);
         Self {
-            dir,
+            dir: dir.into(),
             limit_bytes: DEFAULT_LIMIT_BYTES,
-            size_bytes: stats.bytes,
-            file_count: stats.files,
+            size_bytes: None,
+            file_count: None,
+            extension_stats: None,
             last_message: None,
             last_error: None,
         }
     }
 
     /// [`new`](Self::new) with a custom limit, clamped via
-    /// [`clamp_limit_bytes`].
+    /// [`clamp_limit_bytes`]. Equally lazy: no directory walk.
     pub fn with_limit_bytes(dir: impl Into<PathBuf>, limit_bytes: u64) -> Self {
         let mut state = Self::new(dir);
         state.set_limit_bytes(limit_bytes);
@@ -474,25 +905,76 @@ impl RenderCachePanelState {
     }
 
     /// A state for the resolved default directory
-    /// ([`render_cache_dir`]).
+    /// ([`render_cache_dir`]). Lazy like [`new`](Self::new): resolving
+    /// the path reads environment variables only, and the directory
+    /// is not stat-ed or walked until the first scan.
     pub fn with_default_dir() -> Self {
         Self::new(render_cache_dir())
     }
 
+    /// Whether the size snapshot has been populated by a scan
+    /// ([`ensure_scanned`](Self::ensure_scanned) /
+    /// [`refresh_size`](Self::refresh_size) / a clear / an eviction).
+    /// `false` on a freshly constructed state: the size is unknown,
+    /// not zero.
+    pub fn is_scanned(&self) -> bool {
+        self.size_bytes.is_some() && self.file_count.is_some()
+    }
+
+    /// Populate the size snapshot on first use and return the cached
+    /// size in bytes. A no-op (returns the cached snapshot) once
+    /// scanned — use [`refresh_size`](Self::refresh_size) to force a
+    /// rescan. Called at the top of [`render_cache_panel`], so the
+    /// panel's first render performs the one lazy walk instead of
+    /// the constructor.
+    pub fn ensure_scanned(&mut self) -> u64 {
+        if self.is_scanned() {
+            self.size_bytes.unwrap_or(0)
+        } else {
+            self.refresh_size()
+        }
+    }
+
     /// Recompute the cached size snapshot from disk and return it.
-    /// Called on construction, after a clear, and by the panel's
-    /// Refresh button — deliberately not once per frame.
+    /// Called by [`ensure_scanned`](Self::ensure_scanned) on first
+    /// use, after a clear or eviction, and by the panel's Refresh
+    /// button — deliberately not once per frame.
     pub fn refresh_size(&mut self) -> u64 {
         let stats = dir_stats(&self.dir);
-        self.size_bytes = stats.bytes;
-        self.file_count = stats.files;
-        self.size_bytes
+        self.size_bytes = Some(stats.bytes);
+        self.file_count = Some(stats.files);
+        stats.bytes
+    }
+
+    /// Per-extension breakdown of this state's directory, delegating
+    /// to the free `extension_breakdown` fn (the method/free-fn name
+    /// sharing is fine in Rust — bare `extension_breakdown(..)`
+    /// here resolves to the free fn, not this method).
+    ///
+    /// T848 note: this is an explicit walk on every call, regardless
+    /// of the scanned flag — it neither requires nor populates the
+    /// cached size snapshot (`size_bytes`/`file_count` are left
+    /// untouched, scanned or not), so callers needing the snapshot
+    /// refreshed should still use [`ensure_scanned`](Self::ensure_scanned)
+    /// / [`refresh_size`](Self::refresh_size).
+    pub fn extension_breakdown(&self) -> Vec<ExtensionStats> {
+        extension_breakdown(&self.dir)
     }
 
     /// Size-label text, e.g. `"12 B (3 files)"` / `"1.0 KiB (1 file)"`.
+    /// Takes `&self`, so it cannot scan: before the first scan it
+    /// honestly reports `"unknown"` rather than a misleading `0 B`.
+    /// The panel render path scans first (see
+    /// [`ensure_scanned`](Self::ensure_scanned)), so panel users
+    /// never see the unknown state.
     pub fn size_label(&self) -> String {
-        let noun = if self.file_count == 1 { "file" } else { "files" };
-        format!("{} ({} {noun})", format_bytes(self.size_bytes), self.file_count)
+        match (self.size_bytes, self.file_count) {
+            (Some(bytes), Some(files)) => {
+                let noun = if files == 1 { "file" } else { "files" };
+                format!("{} ({files} {noun})", format_bytes(bytes))
+            }
+            _ => "unknown".to_string(),
+        }
     }
 
     /// Store `limit_bytes` clamped to the shared range and return
@@ -519,9 +1001,12 @@ impl RenderCachePanelState {
 
     /// Whether the cached size exceeds the limit, for the panel's
     /// over-limit warning. Based on the cached snapshot, so refresh
-    /// first when an up-to-the-minute answer matters.
+    /// first when an up-to-the-minute answer matters. An unscanned
+    /// state (unknown size) is **not** over the limit: unknown is not
+    /// evidence of excess, and this `&self` method cannot scan to
+    /// find out.
     pub fn over_limit(&self) -> bool {
-        self.size_bytes > self.limit_bytes
+        matches!(self.size_bytes, Some(bytes) if bytes > self.limit_bytes)
     }
 
     /// Really clear the cache contents (`dry_run = false`): on
@@ -532,8 +1017,8 @@ impl RenderCachePanelState {
     pub fn clear(&mut self) -> Result<ClearReport, String> {
         match clear_cache_contents(&self.dir, false) {
             Ok(report) => {
-                self.size_bytes = 0;
-                self.file_count = 0;
+                self.size_bytes = Some(0);
+                self.file_count = Some(0);
                 self.last_error = None;
                 self.last_message = Some(format!(
                     "Cleared {} from the render cache.",
@@ -550,11 +1035,86 @@ impl RenderCachePanelState {
             }
         }
     }
+
+    /// Plan evicting the oldest files to fit the cached size within
+    /// this state's `limit_bytes`, then execute that plan: a real
+    /// run (`dry_run = false`) deletes only the planned regular
+    /// files; a dry run deletes nothing. The cached size snapshot
+    /// is refreshed from disk either way (a dry run therefore
+    /// leaves it describing the un-evicted cache).
+    ///
+    /// On full success `last_error` is cleared and `last_message`
+    /// describes the outcome — the eviction, the dry-run preview,
+    /// or that the cache is already within its limit. If any
+    /// planned file could not be removed, the snapshot is still
+    /// refreshed, `last_message` is cleared, `last_error` records
+    /// the partial failure, and `Err` is returned with that same
+    /// message (mirroring [`clear`](Self::clear)'s error shape; the
+    /// per-file progress remains visible on disk and in the
+    /// refreshed snapshot). The limit and directory are untouched.
+    pub fn plan_and_maybe_evict(&mut self, dry_run: bool) -> Result<EvictionReport, String> {
+        let plan = plan_eviction(&self.dir, self.limit_bytes, current_unix_secs());
+        let was_over_limit = plan.over_limit;
+        let projected_bytes_after = plan.projected_bytes_after;
+        match execute_eviction(&plan, dry_run) {
+            Ok(report) if report.errors > 0 => {
+                self.refresh_size();
+                let message = if dry_run {
+                    format!(
+                        "Dry run: would evict {} file(s) ({}), but {} planned file(s) could not be removed.",
+                        report.files,
+                        format_bytes(report.bytes),
+                        report.errors
+                    )
+                } else {
+                    format!(
+                        "Evicted {} file(s) ({}), but {} file(s) could not be removed.",
+                        report.files,
+                        format_bytes(report.bytes),
+                        report.errors
+                    )
+                };
+                self.last_message = None;
+                self.last_error = Some(message.clone());
+                Err(message)
+            }
+            Ok(report) => {
+                let refreshed_bytes = self.refresh_size();
+                self.last_error = None;
+                self.last_message = Some(if !was_over_limit {
+                    "Render cache is within its size limit; nothing to evict.".to_string()
+                } else if dry_run {
+                    format!(
+                        "Dry run: would evict {} file(s) ({}) to bring the render cache to {}.",
+                        report.files,
+                        format_bytes(report.bytes),
+                        format_bytes(projected_bytes_after)
+                    )
+                } else {
+                    format!(
+                        "Evicted {} file(s) ({}); render cache is now {}.",
+                        report.files,
+                        format_bytes(report.bytes),
+                        format_bytes(refreshed_bytes)
+                    )
+                });
+                Ok(report)
+            }
+            Err(error) => {
+                let message = error.to_string();
+                self.refresh_size();
+                self.last_message = None;
+                self.last_error = Some(message.clone());
+                Err(message)
+            }
+        }
+    }
 }
 
 impl Default for RenderCachePanelState {
     /// [`with_default_dir`](Self::with_default_dir): the resolved
-    /// cache directory, default limit, and a fresh size scan.
+    /// cache directory and default limit, with no size scan (lazy,
+    /// T848 — the first render or explicit refresh scans).
     fn default() -> Self {
         Self::with_default_dir()
     }
@@ -565,11 +1125,24 @@ impl Default for RenderCachePanelState {
 // ---------------------------------------------------------------------------
 
 /// Render the render-cache panel into `ui`: location, size label
-/// (with a Refresh button, since the snapshot is cached), an editable
-/// GiB size-limit field, the over-limit warning, and the Clear button
-/// (which really clears; see [`RenderCachePanelState::clear`]). The
-/// outcome of the last clear is shown under the button.
+/// (with a Refresh button, since the snapshot is cached), the
+/// largest-extensions breakdown lines under the size (when scanned;
+/// top five, via [`largest_extensions_label`] over
+/// [`RenderCachePanelState::extension_breakdown`]), an editable
+/// GiB size-limit field, the over-limit warning, the Clear button
+/// (which really clears; see [`RenderCachePanelState::clear`]), and
+/// the Evict button (which evicts the oldest files to fit the limit;
+/// see [`RenderCachePanelState::plan_and_maybe_evict`]). The outcome
+/// of the last clear or eviction is shown under the buttons.
+///
+/// Lazy scan (T848): the first render calls
+/// [`RenderCachePanelState::ensure_scanned`] before reading the size
+/// label or the over-limit flag, so the one directory walk happens
+/// when the panel is actually shown — never at construction/startup,
+/// and never again per frame ([`render_render_cache_panel`] inherits
+/// this by delegating here).
 pub fn render_cache_panel(ui: &mut Ui, state: &mut RenderCachePanelState) {
+    state.ensure_scanned();
     ui.label(RichText::new("Render cache").strong());
     ui.label(format!("Location: {}", state.dir.display()));
 
@@ -579,6 +1152,19 @@ pub fn render_cache_panel(ui: &mut Ui, state: &mut RenderCachePanelState) {
             state.refresh_size();
         }
     });
+
+    // Largest extensions under the size, only once scanned (the
+    // ensure_scanned above makes that the usual case here). Explicit
+    // walk via the panel method; an empty/missing cache yields no
+    // lines.
+    if state.is_scanned() {
+        let label = largest_extensions_label(&state.extension_breakdown(), 5);
+        if !label.is_empty() {
+            for line in label.lines() {
+                ui.label(line);
+            }
+        }
+    }
 
     ui.horizontal(|ui| {
         ui.label("Size limit (GiB):");
@@ -593,9 +1179,14 @@ pub fn render_cache_panel(ui: &mut Ui, state: &mut RenderCachePanelState) {
         ui.label(RichText::new("Cache is over its size limit.").color(Color32::RED));
     }
 
-    if ui.button("Clear cache").clicked() {
-        let _ = state.clear();
-    }
+    ui.horizontal(|ui| {
+        if ui.button("Clear cache").clicked() {
+            let _ = state.clear();
+        }
+        if ui.button("Evict to size limit").clicked() {
+            let _ = state.plan_and_maybe_evict(false);
+        }
+    });
 
     if let Some(message) = &state.last_message {
         ui.label(message.as_str());
@@ -958,8 +1549,19 @@ mod tests {
         assert_eq!(state.dir, cache);
         assert_eq!(state.limit_bytes, DEFAULT_LIMIT_BYTES);
         assert_eq!(state.limit_gib(), 20);
-        assert_eq!(state.size_bytes, 7);
-        assert_eq!(state.file_count, 2);
+        // T848: construction is lazy — no scan yet, size unknown
+        // (not zero), and unknown is not over the limit.
+        assert!(!state.is_scanned());
+        assert_eq!(state.size_bytes, None);
+        assert_eq!(state.file_count, None);
+        assert_eq!(state.size_label(), "unknown");
+        assert!(!state.over_limit());
+        // First explicit scan populates the snapshot (the panel render
+        // path does this automatically via ensure_scanned).
+        state.ensure_scanned();
+        assert!(state.is_scanned());
+        assert_eq!(state.size_bytes, Some(7));
+        assert_eq!(state.file_count, Some(2));
         assert_eq!(state.size_label(), "7 B (2 files)");
         assert!(!state.over_limit());
         assert_eq!(state.last_message, None);
@@ -968,25 +1570,27 @@ mod tests {
         // The snapshot is cached: new files are invisible until refresh,
         // and a shrunk limit is clamped and can flag over-limit.
         write_file(&cache.join("c.txt"), b"h");
-        assert_eq!(state.size_bytes, 7, "stale snapshot until refresh");
+        assert_eq!(state.size_bytes, Some(7), "stale snapshot until refresh");
         assert_eq!(state.refresh_size(), 8);
         assert_eq!(state.size_label(), "8 B (3 files)");
         assert_eq!(state.set_limit_bytes(0), MIN_LIMIT_BYTES);
         assert_eq!(state.set_limit_gib(50), 50 * GIB_BYTES);
         assert_eq!(state.limit_gib(), 50);
-        state.size_bytes = MAX_LIMIT_BYTES + 1;
+        state.size_bytes = Some(MAX_LIMIT_BYTES + 1);
         assert!(state.over_limit());
         state.refresh_size();
 
-        // A custom-limit constructor clamps the same way.
+        // A custom-limit constructor clamps the same way (and is lazy too).
         let custom = RenderCachePanelState::with_limit_bytes(&cache, 1);
         assert_eq!(custom.limit_bytes, MIN_LIMIT_BYTES);
+        assert!(!custom.is_scanned());
+        assert_eq!(custom.size_bytes, None);
 
         let report = state.clear().expect("state clear");
         assert!(!report.dry_run);
         assert_eq!(report.bytes, 8);
-        assert_eq!(state.size_bytes, 0);
-        assert_eq!(state.file_count, 0);
+        assert_eq!(state.size_bytes, Some(0));
+        assert_eq!(state.file_count, Some(0));
         assert_eq!(state.size_label(), "0 B (0 files)");
         assert_eq!(state.last_message.as_deref(), Some("Cleared 8 B from the render cache."));
         assert_eq!(state.last_error, None);
@@ -1000,7 +1604,381 @@ mod tests {
         assert!(state.clear().is_err());
         assert!(state.last_error.is_some());
         assert_eq!(state.last_message, None);
-        assert_eq!(state.size_bytes, 1, "snapshot refreshed to the blocking file");
+        assert_eq!(state.size_bytes, Some(1), "snapshot refreshed to the blocking file");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn constructors_are_lazy_until_ensure_scanned() {
+        // T848: no constructor may walk the directory — the populated
+        // tempdir's size stays unknown until an explicit first scan.
+        let base = temp_dir("lazy");
+        let cache = base.join("cache");
+        write_file(&cache.join("a.txt"), b"abc"); // 3
+        write_file(&cache.join("sub").join("b.bin"), b"defg"); // 4
+
+        let mut state = RenderCachePanelState::new(&cache);
+        assert!(!state.is_scanned());
+        assert_eq!(state.size_bytes, None);
+        assert_eq!(state.file_count, None);
+        assert_eq!(state.size_label(), "unknown");
+        // Unknown is not over the limit, even under a tiny limit...
+        state.limit_bytes = 1;
+        assert!(!state.over_limit(), "unscanned size cannot be over");
+
+        // ...but the first ensure_scanned populates and now flags it.
+        assert_eq!(state.ensure_scanned(), 7);
+        assert!(state.is_scanned());
+        assert_eq!(state.size_bytes, Some(7));
+        assert_eq!(state.file_count, Some(2));
+        assert!(state.over_limit());
+
+        // ensure_scanned is cached: new files stay invisible to it
+        // (no per-call rescan) until an explicit refresh.
+        write_file(&cache.join("c.txt"), b"h");
+        assert_eq!(state.ensure_scanned(), 7, "cached snapshot, no rescan");
+        assert_eq!(state.size_bytes, Some(7));
+        assert_eq!(state.refresh_size(), 8);
+        assert_eq!(state.size_label(), "8 B (3 files)");
+
+        // with_limit_bytes and Default take the same lazy path
+        // (Default delegates to with_default_dir -> new).
+        let custom = RenderCachePanelState::with_limit_bytes(&cache, 0);
+        assert_eq!(custom.limit_bytes, MIN_LIMIT_BYTES);
+        assert!(!custom.is_scanned());
+        assert_eq!(custom.size_bytes, None);
+        let defaulted = RenderCachePanelState::default();
+        assert_eq!(defaulted.dir, render_cache_dir());
+        assert!(!defaulted.is_scanned());
+        assert_eq!(defaulted.size_bytes, None);
+
+        // A missing directory is likewise unscanned at construction,
+        // then scans as a real zero (distinct from unknown).
+        let missing = RenderCachePanelState::new(base.join("nope"));
+        assert!(!missing.is_scanned());
+        let mut missing = missing;
+        assert_eq!(missing.ensure_scanned(), 0);
+        assert_eq!(missing.size_bytes, Some(0));
+        assert_eq!(missing.file_count, Some(0));
+        assert_eq!(missing.size_label(), "0 B (0 files)");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn clear_on_unscanned_state_populates_zero_snapshot() {
+        // T848: clearing needs no prior scan — the clear itself
+        // walks/reports, and the success snapshot becomes Some(0).
+        let base = temp_dir("lazy-clear");
+        let cache = base.join("cache");
+        write_file(&cache.join("a.txt"), b"abc");
+
+        let mut state = RenderCachePanelState::new(&cache);
+        assert!(!state.is_scanned());
+        let report = state.clear().expect("clear unscanned state");
+        assert_eq!(report.bytes, 3);
+        assert!(state.is_scanned());
+        assert_eq!(state.size_bytes, Some(0));
+        assert_eq!(state.file_count, Some(0));
+        assert_eq!(state.size_label(), "0 B (0 files)");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn eviction_plan_under_limit_is_empty_and_missing_dir_is_zero() {
+        let base = temp_dir("evict-under");
+        let cache = base.join("cache");
+        write_file(&cache.join("a.txt"), b"abc"); // 3
+        write_file(&cache.join("sub").join("b.bin"), b"defg"); // 4
+
+        for limit in [7_u64, 100] {
+            let plan = plan_eviction(&cache, limit, 1_700_000_000);
+            assert_eq!(
+                plan,
+                CacheEvictionPlan {
+                    paths_to_delete: Vec::new(),
+                    bytes_to_free: 0,
+                    projected_bytes_after: 7,
+                    over_limit: false,
+                },
+                "at/under the limit nothing is selected (limit {limit})"
+            );
+        }
+        // Planning is pure: nothing was deleted.
+        assert!(cache.join("a.txt").exists());
+        assert!(cache.join("sub").join("b.bin").exists());
+
+        // A missing directory plans as an empty, zero plan.
+        assert_eq!(
+            plan_eviction(&base.join("nope").join("deeper"), 10, 1_700_000_000),
+            CacheEvictionPlan::default()
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn eviction_plan_over_limit_selects_oldest_first_exact_paths() {
+        let base = temp_dir("evict-oldest");
+        let cache = base.join("cache");
+        // Created oldest-to-newest (and named alphabetically, so the
+        // expectation also holds on filesystems with coarse mtime
+        // granularity where the three writes share one timestamp):
+        // evicting two of the three 10-byte files fits a 10-byte limit.
+        write_file(&cache.join("a-oldest.frm"), b"aaaaaaaaaa");
+        write_file(&cache.join("b-middle.frm"), b"bbbbbbbbbb");
+        write_file(&cache.join("sub").join("c-newest.frm"), b"cccccccccc");
+
+        let plan = plan_eviction(&cache, 10, 1_700_000_000);
+        assert_eq!(
+            plan.paths_to_delete,
+            vec![cache.join("a-oldest.frm"), cache.join("b-middle.frm")],
+            "oldest first, stopping as soon as the projection fits"
+        );
+        assert_eq!(plan.bytes_to_free, 20);
+        assert_eq!(plan.projected_bytes_after, 10);
+        assert!(plan.over_limit);
+        // Planning alone deletes nothing.
+        assert!(cache.join("a-oldest.frm").exists());
+        assert!(cache.join("b-middle.frm").exists());
+        assert!(cache.join("sub").join("c-newest.frm").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn eviction_plan_sorts_by_mtime_then_size_desc_then_path() {
+        // The standard library cannot set file mtimes, so the
+        // ordering core is exercised directly with fabricated
+        // timestamps (the walk feeding it is covered by the
+        // tempdir tests).
+        let base = temp_dir("evict-sort");
+        let candidate =
+            |name: &str, size: u64, mtime_secs: u64, mtime_nanos: u32| EvictionCandidate {
+                path: base.join(name),
+                size,
+                mtime_secs,
+                mtime_nanos,
+            };
+        let plan = build_eviction_plan(
+            vec![
+                candidate("a-newest.frm", 100, 300, 0),
+                candidate("a-old-small.frm", 5, 100, 0),
+                candidate("z-old-big.frm", 50, 100, 0),
+                candidate("m-old-big.frm", 50, 100, 0),
+                candidate("b-newer-nanos.frm", 7, 100, 1),
+            ],
+            107,
+        );
+        // Total 212. Order: mtime asc (100-nanos0 group, then
+        // 100-nanos1, then 300); within one mtime, size desc —
+        // the two 50-byte files before the 5-byte one despite its
+        // alphabetically-first path — then path asc (m before z).
+        // Accumulating 50 + 50 stays over the limit until the
+        // small 5-byte file brings the projection to exactly 107.
+        assert_eq!(
+            plan.paths_to_delete,
+            vec![
+                base.join("m-old-big.frm"),
+                base.join("z-old-big.frm"),
+                base.join("a-old-small.frm"),
+            ]
+        );
+        assert_eq!(plan.bytes_to_free, 105);
+        assert_eq!(plan.projected_bytes_after, 107);
+        assert!(plan.over_limit);
+    }
+
+    #[test]
+    fn execute_eviction_dry_run_deletes_nothing() {
+        let base = temp_dir("evict-dry");
+        let cache = base.join("cache");
+        write_file(&cache.join("a.frm"), b"aaaaaaaaaa");
+        write_file(&cache.join("b.frm"), b"bbbbbbbbbb");
+        write_file(&cache.join("c.frm"), b"cccccccccc");
+
+        let plan = plan_eviction(&cache, 10, 1_700_000_000);
+        let report = execute_eviction(&plan, true).expect("dry-run eviction");
+        assert_eq!(
+            report,
+            EvictionReport { bytes: 20, files: 2, errors: 0, dry_run: true }
+        );
+        assert_eq!(report.bytes, plan.bytes_to_free);
+        assert!(cache.join("a.frm").exists(), "dry run must not delete");
+        assert!(cache.join("b.frm").exists(), "dry run must not delete");
+        assert!(cache.join("c.frm").exists());
+        assert_eq!(dir_size_bytes(&cache), 30);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn execute_eviction_deletes_only_planned_files() {
+        let base = temp_dir("evict-execute");
+        let cache = base.join("cache");
+        write_file(&cache.join("a.frm"), b"aaaaaaaaaa");
+        write_file(&cache.join("b.frm"), b"bbbbbbbbbb");
+        write_file(&cache.join("sub").join("c.frm"), b"cccccccccc");
+
+        let plan = plan_eviction(&cache, 10, 1_700_000_000);
+        assert_eq!(plan.paths_to_delete.len(), 2);
+        // A file appearing after planning is outside the plan and
+        // must survive execution untouched.
+        write_file(&cache.join("late.frm"), b"late");
+
+        let report = execute_eviction(&plan, false).expect("real eviction");
+        assert_eq!(
+            report,
+            EvictionReport { bytes: 20, files: 2, errors: 0, dry_run: false }
+        );
+        assert!(!cache.join("a.frm").exists(), "planned file deleted");
+        assert!(!cache.join("b.frm").exists(), "planned file deleted");
+        assert!(cache.join("sub").join("c.frm").exists(), "unplanned newest file intact");
+        assert!(cache.join("late.frm").exists(), "post-plan file intact");
+        assert!(cache.is_dir());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn eviction_plan_and_execute_exclude_symlinks() {
+        let base = temp_dir("evict-links");
+        let cache = base.join("cache");
+        let outside = base.join("outside");
+        write_file(&cache.join("a-real.frm"), b"aaaaaaaaaa"); // 10, oldest real file
+        write_file(&cache.join("b-real.frm"), b"bbbbbbbbbb"); // 10
+        write_file(&outside.join("target.txt"), &[b't'; 100]); // 100, outside
+        write_file(&outside.join("inner").join("deep.txt"), &[b'd'; 50]); // 50, outside
+
+        let file_link = try_symlink_file(&outside.join("target.txt"), &cache.join("a-link.frm"));
+        let dir_link = try_symlink_dir(&outside, &cache.join("a-linkdir"));
+
+        // Only the two real files count (20 bytes); fitting 10 bytes
+        // evicts just the oldest real file. Neither link is selected.
+        let plan = plan_eviction(&cache, 10, 1_700_000_000);
+        assert_eq!(plan.paths_to_delete, vec![cache.join("a-real.frm")]);
+        assert_eq!(plan.bytes_to_free, 10);
+        assert_eq!(plan.projected_bytes_after, 10);
+        assert!(plan.over_limit);
+        if dir_link {
+            // A symlinked plan root is not descended into either.
+            assert_eq!(
+                plan_eviction(&cache.join("a-linkdir"), 0, 1_700_000_000),
+                CacheEvictionPlan::default()
+            );
+        }
+
+        let report = execute_eviction(&plan, false).expect("eviction with links present");
+        assert_eq!(report, EvictionReport { bytes: 10, files: 1, errors: 0, dry_run: false });
+        assert!(!cache.join("a-real.frm").exists());
+        assert!(cache.join("b-real.frm").exists());
+        assert!(outside.join("target.txt").exists(), "link targets are never touched");
+        assert!(outside.join("inner").join("deep.txt").exists());
+        if file_link {
+            assert!(
+                std::fs::symlink_metadata(cache.join("a-link.frm")).is_ok(),
+                "the unplanned link itself is left alone"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn execute_eviction_counts_missing_dirs_and_links_as_errors_without_deleting_them() {
+        let base = temp_dir("evict-guards");
+        let cache = base.join("cache");
+        let outside = base.join("outside");
+        write_file(&cache.join("real.frm"), b"real"); // 4 bytes, the one deletable path
+        write_file(&cache.join("keep-dir").join("inner.txt"), b"keep");
+        write_file(&outside.join("target.txt"), b"keep me");
+        let file_link = try_symlink_file(&outside.join("target.txt"), &cache.join("link.frm"));
+
+        // Hand-built plan mixing a real file with a missing path, a
+        // directory, and a symlink (a missing path when link
+        // creation is unavailable, so the error count is the same).
+        let plan = CacheEvictionPlan {
+            paths_to_delete: vec![
+                cache.join("real.frm"),
+                cache.join("missing.frm"),
+                cache.join("keep-dir"),
+                cache.join("link.frm"),
+            ],
+            bytes_to_free: 999,
+            projected_bytes_after: 0,
+            over_limit: true,
+        };
+        let report = execute_eviction(&plan, false).expect("guarded eviction reports, not fails");
+        assert_eq!(report.bytes, 4, "only the real file's bytes were freed");
+        assert_eq!(report.files, 1);
+        assert_eq!(report.errors, 3, "missing + directory + symlink/missing link");
+        assert!(!report.dry_run);
+        assert!(!cache.join("real.frm").exists());
+        assert!(cache.join("keep-dir").join("inner.txt").exists(), "directories are never deleted");
+        assert!(outside.join("target.txt").exists(), "symlink targets are never touched");
+        if file_link {
+            assert!(
+                std::fs::symlink_metadata(cache.join("link.frm")).is_ok(),
+                "planned symlinks are refused, not unlinked"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn panel_plan_and_maybe_evict_dry_real_and_under_limit() {
+        let base = temp_dir("evict-panel");
+        let cache = base.join("cache");
+        write_file(&cache.join("a.frm"), b"aaaaaaaaaa");
+        write_file(&cache.join("b.frm"), b"bbbbbbbbbb");
+        write_file(&cache.join("c.frm"), b"cccccccccc");
+
+        let mut state = RenderCachePanelState::new(&cache);
+        // Direct field set (as elsewhere in these tests) to use a
+        // tempdir-scale limit instead of the clamped GiB range.
+        state.limit_bytes = 10;
+        // T848: the constructor no longer scans, so populate the
+        // snapshot explicitly (plan_and_maybe_evict would refresh it
+        // anyway, but this assertion is about the scanned snapshot).
+        state.ensure_scanned();
+        assert_eq!(state.size_bytes, Some(30));
+
+        // Dry run: preview in last_message, nothing deleted, the
+        // refreshed snapshot still describes the full cache.
+        let dry = state.plan_and_maybe_evict(true).expect("dry-run evict");
+        assert_eq!(dry, EvictionReport { bytes: 20, files: 2, errors: 0, dry_run: true });
+        assert_eq!(
+            state.last_message.as_deref(),
+            Some("Dry run: would evict 2 file(s) (20 B) to bring the render cache to 10 B.")
+        );
+        assert_eq!(state.last_error, None);
+        assert_eq!(state.size_bytes, Some(30));
+        assert!(cache.join("a.frm").exists() && cache.join("b.frm").exists());
+
+        // Real run: the two oldest files go, the snapshot refreshes.
+        let real = state.plan_and_maybe_evict(false).expect("real evict");
+        assert_eq!(real, EvictionReport { bytes: 20, files: 2, errors: 0, dry_run: false });
+        assert_eq!(
+            state.last_message.as_deref(),
+            Some("Evicted 2 file(s) (20 B); render cache is now 10 B.")
+        );
+        assert_eq!(state.last_error, None);
+        assert_eq!(state.size_bytes, Some(10));
+        assert_eq!(state.file_count, Some(1));
+        assert!(!cache.join("a.frm").exists() && !cache.join("b.frm").exists());
+        assert!(cache.join("c.frm").exists());
+
+        // Now within the limit: a no-op with an explanatory message.
+        let noop = state.plan_and_maybe_evict(false).expect("under-limit evict");
+        assert_eq!(noop, EvictionReport { bytes: 0, files: 0, errors: 0, dry_run: false });
+        assert_eq!(
+            state.last_message.as_deref(),
+            Some("Render cache is within its size limit; nothing to evict.")
+        );
+        assert!(cache.join("c.frm").exists());
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -1020,9 +1998,166 @@ mod tests {
                 render_render_cache_panel(ui, &mut state);
             });
         });
-        // Rendering alone never clears or deletes.
+        // Rendering alone never clears or deletes. (T848: the first
+        // render performs the lazy scan, so the snapshot is populated
+        // by render time even though construction did not scan.)
         assert!(cache.join("a.frm").exists());
-        assert_eq!(state.size_bytes, 3);
+        assert!(state.is_scanned());
+        assert_eq!(state.size_bytes, Some(3));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn extension_breakdown_groups_counts_sums_and_sorts() {
+        let base = temp_dir("ext-mixed");
+        let cache = base.join("cache");
+        write_file(&cache.join("a.mp4"), b"aaaaaaaaaa"); // 10
+        write_file(&cache.join("sub").join("b.MP4"), b"bbbbb"); // 5, uppercase folds into mp4
+        write_file(&cache.join("c.png"), b"ccccccc"); // 7
+        write_file(&cache.join("d.txt"), b"ddd"); // 3
+        write_file(&cache.join("sub").join("deep").join("e.txt"), b"eee"); // 3, txt totals 6/2
+        write_file(&cache.join("f.bin"), b"ffffff"); // 6, ties txt on bytes
+
+        // Bytes descending; the bin/txt tie at 6 bytes breaks by
+        // extension ascending (bin before txt).
+        assert_eq!(
+            extension_breakdown(&cache),
+            vec![
+                ExtensionStats { extension: "mp4".to_string(), bytes: 15, files: 2 },
+                ExtensionStats { extension: "png".to_string(), bytes: 7, files: 1 },
+                ExtensionStats { extension: "bin".to_string(), bytes: 6, files: 1 },
+                ExtensionStats { extension: "txt".to_string(), bytes: 6, files: 2 },
+            ]
+        );
+        // The grouped sums agree with the plain dir_stats walk.
+        let stats = dir_stats(&cache);
+        assert_eq!(stats.bytes, 34);
+        assert_eq!(stats.files, 6);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn extension_breakdown_groups_no_extension_files_under_empty() {
+        let base = temp_dir("ext-noext");
+        let cache = base.join("cache");
+        write_file(&cache.join("README"), b"abcd"); // 4, no extension
+        write_file(&cache.join("sub").join("LICENSE"), b"ef"); // 2, no extension
+        write_file(&cache.join("note.txt"), b"g"); // 1
+
+        assert_eq!(
+            extension_breakdown(&cache),
+            vec![
+                ExtensionStats { extension: String::new(), bytes: 6, files: 2 },
+                ExtensionStats { extension: "txt".to_string(), bytes: 1, files: 1 },
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn extension_breakdown_excludes_symlinked_files_and_dirs() {
+        let base = temp_dir("ext-links");
+        let cache = base.join("cache");
+        let outside = base.join("outside");
+        write_file(&cache.join("real.mp4"), b"abc"); // 3 bytes, the only counted file
+        write_file(&outside.join("target.mp4"), b"target-bytes"); // 12 bytes, outside the cache
+        write_file(&outside.join("inner").join("deep.txt"), b"deep-bytes!!"); // 12 more
+
+        let file_link = try_symlink_file(&outside.join("target.mp4"), &cache.join("link.mp4"));
+        let dir_link = try_symlink_dir(&outside, &cache.join("linkdir"));
+
+        // Mirror dir_size_does_not_follow_symlinks: the only
+        // possible group is the real file's, whether or not link
+        // creation worked on this host.
+        assert_eq!(
+            extension_breakdown(&cache),
+            vec![ExtensionStats { extension: "mp4".to_string(), bytes: 3, files: 1 }],
+            "only the real file counts (links: file={file_link}, dir={dir_link})"
+        );
+        if file_link {
+            // Even as the root, a symlinked file is skipped (0).
+            assert!(extension_breakdown(&cache.join("link.mp4")).is_empty());
+        }
+        if dir_link {
+            // A symlinked directory root is not descended into.
+            assert!(extension_breakdown(&cache.join("linkdir")).is_empty());
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn extension_breakdown_missing_and_empty_dir_is_empty_and_file_root_groups() {
+        let base = temp_dir("ext-empty");
+        let cache = base.join("cache");
+        std::fs::create_dir_all(&cache).expect("create empty cache dir");
+
+        assert!(extension_breakdown(&cache).is_empty(), "empty dir");
+        // Missing paths (and a missing parent chain) contribute nothing.
+        assert!(extension_breakdown(&base.join("nope")).is_empty());
+        assert!(extension_breakdown(&base.join("nope").join("deeper")).is_empty());
+        // A regular file as the root reports its own group,
+        // lowercased, mirroring dir_stats' file-root rule.
+        let lone = base.join("lone.FRM");
+        write_file(&lone, b"1234567");
+        assert_eq!(
+            extension_breakdown(&lone),
+            vec![ExtensionStats { extension: "frm".to_string(), bytes: 7, files: 1 }]
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn largest_extensions_label_formats_and_truncates() {
+        let stats = vec![
+            ExtensionStats { extension: "mp4".to_string(), bytes: 1_288_490_189, files: 34 },
+            ExtensionStats { extension: "png".to_string(), bytes: 2048, files: 2 },
+            ExtensionStats { extension: String::new(), bytes: 3, files: 1 },
+            ExtensionStats { extension: "txt".to_string(), bytes: 512, files: 1 },
+        ];
+
+        assert_eq!(
+            largest_extensions_label(&stats, 10),
+            "mp4: 1.2 GiB (34)\npng: 2.0 KiB (2)\n(no extension): 3 B (1)\ntxt: 512 B (1)"
+        );
+        // Truncation keeps the first max_rows lines, in slice order.
+        assert_eq!(
+            largest_extensions_label(&stats, 2),
+            "mp4: 1.2 GiB (34)\npng: 2.0 KiB (2)"
+        );
+        assert_eq!(largest_extensions_label(&stats, 1), "mp4: 1.2 GiB (34)");
+        // Zero rows (and an empty slice) label as "".
+        assert_eq!(largest_extensions_label(&stats, 0), "");
+        assert_eq!(largest_extensions_label(&[], 5), "");
+        assert_eq!(largest_extensions_label(&[], 0), "");
+    }
+
+    #[test]
+    fn panel_extension_breakdown_walks_regardless_of_scan_state() {
+        // T848: the panel method is an explicit walk delegating to
+        // the free fn — it works on an unscanned state and does not
+        // populate the cached size snapshot.
+        let base = temp_dir("ext-panel");
+        let cache = base.join("cache");
+        write_file(&cache.join("a.mp4"), b"abc"); // 3
+        write_file(&cache.join("sub").join("b.png"), b"de"); // 2
+
+        let state = RenderCachePanelState::new(&cache);
+        assert!(!state.is_scanned());
+        let expected = vec![
+            ExtensionStats { extension: "mp4".to_string(), bytes: 3, files: 1 },
+            ExtensionStats { extension: "png".to_string(), bytes: 2, files: 1 },
+        ];
+        assert_eq!(state.extension_breakdown(), expected);
+        assert_eq!(state.extension_breakdown(), extension_breakdown(&cache));
+        // The explicit walk leaves the lazy snapshot untouched.
+        assert!(!state.is_scanned());
+        assert_eq!(state.size_bytes, None);
+        assert_eq!(state.file_count, None);
 
         let _ = std::fs::remove_dir_all(&base);
     }

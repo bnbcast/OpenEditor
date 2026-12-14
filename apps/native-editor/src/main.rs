@@ -2,24 +2,183 @@
 //!
 //! The app itself (`NativeEditorApp`, layout, run helpers) lives in the
 //! library (`openreel_native_editor::app`); this binary only adapts the
-//! optional preview-spike CLI arguments inherited from the T502 spike:
+//! command line:
 //!
 //! ```text
+//! cargo run -p openreel-native-editor -- [--version | --help] [project-path]
 //! cargo run -p openreel-native-editor -- <media-path> <width> <height> [duration-sec] [fps]
 //! ```
 //!
-//! With no (valid) arguments the full editor starts on the welcome
-//! screen. ffmpeg is looked up via `OPENREEL_FFMPEG` (see
-//! `preview::ffmpeg_path`).
+//! CLI seam (T797): `CliArgs` / `parse_cli_args` / `parse_cli_args_os` /
+//! `cli_args_from_env` below parse `--version`/`-V`, `--help`/`-h`, the
+//! `--` separator, and the first positional argument. `--version` and
+//! `--help` exit before any GUI launches. The project path is parsed
+//! and logged but NOT yet passed to the app (see the TODO at the
+//! fallback launch in `main`): `app.rs` is owned by another agent, so
+//! the integrator threads it through there.
+//!
+//! The classifier (T896: `is_preview_invocation` /
+//! `classify_launch_mode` / `effective_project_path`) then
+//! disambiguates the two documented forms above, whose first
+//! positional coincides: it is a preview media path only when a
+//! valid `<width> <height>` tail follows in the raw argv, and a
+//! project path otherwise.
+//!
+//! With no (valid) preview-spike arguments the full editor starts on
+//! the welcome screen via the wgpu->glow fallback in `app.rs`.
+//! ffmpeg is looked up via `OPENREEL_FFMPEG` (see `preview::ffmpeg_path`).
 
 use openreel_native_editor::app::{
     run_native_with_app, run_native_with_fallback, NativeEditorApp,
 };
 use std::env;
+use std::ffi::OsString;
+use std::path::PathBuf;
 
-fn main() -> eframe::Result<()> {
-    openreel_native_editor::crash::install_crash_hook();
-    let mut args = env::args().skip(1);
+/// Command-line arguments parsed from `argv` (T797 seam; see the
+/// module docs). Pure data: `main` decides what each field does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliArgs {
+    /// First positional argument (the project path), kept byte-exact
+    /// as a `PathBuf` from the original `OsString`. `None` when no
+    /// positional was given. Additional positionals are ignored
+    /// (first wins). This alone does NOT distinguish a project from
+    /// a preview media path: use [`effective_project_path`] /
+    /// [`classify_launch_mode`], which consult the raw argv tail.
+    pub project_path: Option<PathBuf>,
+    /// `--version` or `-V` was given.
+    pub print_version: bool,
+    /// `--help` or `-h` was given.
+    pub show_help: bool,
+}
+
+/// Core CLI parser over `OsString` arguments (argv0 included).
+///
+/// Semantics:
+/// - The first item (argv0) is always skipped, whatever it contains;
+///   an empty iterator yields all defaults.
+/// - `--version` / `-V` set `print_version`; `--help` / `-h` set
+///   `show_help`. Matching is exact (no bundling like `-hV`, no
+///   `--version=x` forms) and is done on a lossy view of the token,
+///   so non-UTF-8 tokens can never match a flag.
+/// - `--` stops flag parsing: every later token is positional, even
+///   `--version` (a second `--` is itself a positional).
+/// - Unknown flags (tokens starting with `-`, longer than one byte)
+///   are ignored and do NOT consume the following token. A lone `-`
+///   is a positional.
+/// - The first positional wins as `project_path`, preserved exactly
+///   (no lossy conversion); further positionals are ignored. Flags
+///   after a positional are still parsed (unless after `--`).
+///
+/// The parser only records flags: when both `--version` and `--help`
+/// are given both fields are set, and `main` applies its precedence
+/// (version first, then help).
+pub fn parse_cli_args_os<I: IntoIterator<Item = OsString>>(args: I) -> CliArgs {
+    #[derive(Clone, Copy)]
+    enum ArgKind {
+        Separator,
+        Version,
+        Help,
+        UnknownFlag,
+        Positional,
+    }
+
+    let argv: Vec<OsString> = args.into_iter().collect();
+    let mut cli = CliArgs {
+        project_path: None,
+        print_version: false,
+        show_help: false,
+    };
+    let mut flags_ended = false;
+    for arg in argv.into_iter().skip(1) {
+        if !flags_ended {
+            // Classify on a lossy view in an inner scope so the borrow
+            // ends before `arg` is moved into `project_path` below.
+            let kind = {
+                let lossy = arg.to_string_lossy();
+                match &*lossy {
+                    "--" => ArgKind::Separator,
+                    "--version" | "-V" => ArgKind::Version,
+                    "--help" | "-h" => ArgKind::Help,
+                    text if text.len() > 1 && text.starts_with('-') => ArgKind::UnknownFlag,
+                    _ => ArgKind::Positional,
+                }
+            };
+            match kind {
+                ArgKind::Separator => flags_ended = true,
+                ArgKind::Version => cli.print_version = true,
+                ArgKind::Help => cli.show_help = true,
+                ArgKind::UnknownFlag => {}
+                ArgKind::Positional => {
+                    if cli.project_path.is_none() {
+                        cli.project_path = Some(PathBuf::from(arg));
+                    }
+                }
+            }
+            continue;
+        }
+        if cli.project_path.is_none() {
+            cli.project_path = Some(PathBuf::from(arg));
+        }
+    }
+    cli
+}
+
+/// Convenience wrapper over [`parse_cli_args_os`] for `String`
+/// arguments: converts each item to `OsString` (exact for valid
+/// UTF-8) and delegates, so both entry points share one semantics.
+#[allow(dead_code)] // used by the parser tests; the env path uses the OsString core
+pub fn parse_cli_args<I: Iterator<Item = String>>(args: I) -> CliArgs {
+    parse_cli_args_os(args.map(|arg| OsString::from(arg)))
+}
+
+/// Parse the process arguments via `std::env::args_os`, keeping any
+/// non-UTF-8 positional path byte-exact (never panics, unlike
+/// `std::env::args`).
+pub fn cli_args_from_env() -> CliArgs {
+    parse_cli_args_os(env::args_os())
+}
+
+/// Launch mode resolved from the raw argv (T896): the first
+/// positional is a preview media path only when followed by a valid
+/// preview tail, otherwise it (if any) is the editor project path.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CliLaunchMode {
+    /// Preview-spike launch: `<media-path> <width> <height>
+    /// [duration-sec] [fps]` exactly as parsed by the original
+    /// preview branch in `main` (`width`/`height` are the `f64`
+    /// parses truncated via `as u32`; missing/invalid
+    /// `duration`/`fps` default to `0.0`).
+    Preview {
+        path: String,
+        width: u32,
+        height: u32,
+        duration: f64,
+        fps: f64,
+    },
+    /// Full-editor launch. `project_path` is `None` for no
+    /// positional and whenever `--version`/`--help` was given (see
+    /// [`classify_launch_mode`]).
+    Editor {
+        project_path: Option<PathBuf>,
+    },
+}
+
+/// Extract a preview launch from `args` (argv0 included), if the
+/// raw tail is a preview invocation. This is the original
+/// preview-branch tail-parse, moved verbatim onto a slice (only the
+/// argv source changed from `env::args_os()` to `args`): argv0 is
+/// skipped, the next token is the media path whatever it contains,
+/// and the following two tokens are parsed as `f64` (missing or
+/// unparsable -> `0.0`) and truncated with `as u32`; both must be
+/// `> 0`. `duration`/`fps` are then parsed the same way. No
+/// trimming, flag handling, or positional re-interpretation is
+/// added.
+fn preview_launch_mode(args: &[OsString]) -> Option<CliLaunchMode> {
+    let mut args = args
+        .iter()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned());
     if let Some(path) = args.next() {
         let parse = |slot: Option<String>| slot.and_then(|s| s.parse::<f64>().ok());
         let width = parse(args.next()).unwrap_or(0.0) as u32;
@@ -27,14 +186,462 @@ fn main() -> eframe::Result<()> {
         if width > 0 && height > 0 {
             let duration = parse(args.next()).unwrap_or(0.0);
             let fps = parse(args.next()).unwrap_or(0.0);
+            return Some(CliLaunchMode::Preview {
+                path,
+                width,
+                height,
+                duration,
+                fps,
+            });
+        }
+    }
+    None
+}
+
+/// Whether `args` (argv0 included) is a preview-spike invocation,
+/// under exactly the original preview-branch predicate: see
+/// `preview_launch_mode`. In particular the media path's contents
+/// and any trailing tokens beyond `[fps]` do not affect the
+/// result, and a lone project path (no valid dimensions after it)
+/// is not a preview invocation.
+pub fn is_preview_invocation(args: &[OsString]) -> bool {
+    preview_launch_mode(args).is_some()
+}
+
+/// The project path to actually open for parsed `cli` + raw
+/// `args` (argv0 included): `cli.project_path`, except `None`
+/// when the invocation is a preview invocation (its first
+/// positional is a media path, not a project) or when
+/// `--version`/`--help` was given (those exit before any launch).
+pub fn effective_project_path(cli: &CliArgs, args: &[OsString]) -> Option<PathBuf> {
+    if cli.print_version || cli.show_help || is_preview_invocation(args) {
+        None
+    } else {
+        cli.project_path.clone()
+    }
+}
+
+/// Resolve the launch mode for parsed `cli` + raw `args` (argv0
+/// included) in the same precedence `main` has always applied:
+/// `--version`/`--help` first (reported as inert `Editor { None }`
+/// -- the enum has no exit variants, and `main` returns on those
+/// flags before consulting the mode), then a valid preview tail
+/// (`Preview`), otherwise the full editor with
+/// [`effective_project_path`] as its project.
+pub fn classify_launch_mode(cli: &CliArgs, args: &[OsString]) -> CliLaunchMode {
+    if cli.print_version || cli.show_help {
+        return CliLaunchMode::Editor {
+            project_path: None,
+        };
+    }
+    match preview_launch_mode(args) {
+        Some(mode) => mode,
+        None => CliLaunchMode::Editor {
+            project_path: effective_project_path(cli, args),
+        },
+    }
+}
+
+fn main() -> eframe::Result<()> {
+    openreel_native_editor::crash::install_crash_hook();
+
+    let cli = cli_args_from_env();
+    // `--version` takes precedence over `--help` when both are given
+    // (the parser records both; `main` decides). Both exit before
+    // any GUI launch, with the `Result` return type unchanged.
+    if cli.print_version {
+        println!("openeditor-native {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    if cli.show_help {
+        println!("Usage: openeditor-native [OPTIONS] [PROJECT_PATH]");
+        println!("       openeditor-native <media-path> <width> <height> [duration-sec] [fps]  (preview spike)");
+        println!();
+        println!("Options:");
+        println!("  -h, --help       Print help and exit");
+        println!("  -V, --version    Print version and exit");
+        println!();
+        println!("Arguments:");
+        println!("  [PROJECT_PATH]   Project file to open at startup (app wiring follows)");
+        return Ok(());
+    }
+
+    // Resolve the launch mode once from the raw argv (T896). The
+    // preview predicate inside the classifier is the original
+    // preview-branch tail-parse moved verbatim (see
+    // `preview_launch_mode`), so a valid preview launch below is
+    // unchanged; what changes is that the first positional is now
+    // only ever treated as a project in `Editor` mode.
+    let raw_args: Vec<OsString> = env::args_os().collect();
+    let mode = classify_launch_mode(&cli, &raw_args);
+    match mode {
+        CliLaunchMode::Preview {
+            path,
+            width,
+            height,
+            duration,
+            fps,
+        } => {
             return run_native_with_app(NativeEditorApp::with_preview_source(
                 path, width, height, duration, fps,
             ));
         }
-        eprintln!(
-            "preview spike: usage: <media-path> <width> <height> [duration-sec] [fps] \
-             (probe dimensions are required; starting the full editor)"
-        );
+        CliLaunchMode::Editor { project_path } => {
+            // Fall-through warning preserved from the original
+            // preview branch: it fired for any first raw token
+            // whose following width/height did not both parse
+            // `> 0` (including a lone project path), then fell
+            // through to the full editor. In `Editor` mode that
+            // condition is exactly "a first raw token exists".
+            if raw_args.get(1).is_some() {
+                eprintln!(
+                    "preview spike: usage: <media-path> <width> <height> [duration-sec] [fps] \
+                     (probe dimensions are required; starting the full editor)"
+                );
+            }
+            // Logged on the full-editor path only, and only for an
+            // `Editor` project: a preview launch returned above, and
+            // its first positional is a media path, not a project.
+            if let Some(path) = &project_path {
+                eprintln!(
+                    "openeditor-native: opening {} (app wiring follows)",
+                    path.display()
+                );
+                // TODO(T797 integrator): `project_path` is
+                // deliberately not passed to the app yet (`app.rs` is
+                // owned by another agent). Exact wiring point: thread
+                // `Option<PathBuf>` through `run_native_with_fallback`
+                // and `launch_native` in `app.rs` so each attempt's
+                // freshly built AppCreator closure clones it and,
+                // after `NativeEditorApp::new(cc)`, calls the
+                // module-private `open_project_path(path)` when `Some`
+                // (the initial open; `false` leaves the welcome screen
+                // up with an "Open failed" status). The closure is
+                // `FnOnce` and rebuilt per attempt, so clone the path
+                // into every attempt. Pass this classifier's
+                // `project_path` (equivalently
+                // `effective_project_path(&cli, &raw_args)`), never
+                // raw `cli.project_path`: the preview-spike form's
+                // first positional is a media path.
+            }
+        }
     }
     run_native_with_fallback()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_strs(args: &[&str]) -> CliArgs {
+        parse_cli_args(args.iter().map(|arg| arg.to_string()))
+    }
+
+    fn os_args(args: &[&str]) -> Vec<OsString> {
+        args.iter().map(|arg| OsString::from(*arg)).collect()
+    }
+
+    fn classify_strs(args: &[&str]) -> CliLaunchMode {
+        let raw = os_args(args);
+        let cli = parse_cli_args_os(raw.iter().cloned());
+        classify_launch_mode(&cli, &raw)
+    }
+
+    fn defaults() -> CliArgs {
+        CliArgs {
+            project_path: None,
+            print_version: false,
+            show_help: false,
+        }
+    }
+
+    #[test]
+    fn empty_and_argv0_only_are_defaults() {
+        assert_eq!(parse_cli_args(std::iter::empty::<String>()), defaults());
+        assert_eq!(parse_strs(&["openeditor-native"]), defaults());
+        // argv0 is skipped even when it looks like a flag.
+        assert_eq!(parse_strs(&["--version"]), defaults());
+    }
+
+    #[test]
+    fn version_flags() {
+        for flag in ["--version", "-V"] {
+            let cli = parse_strs(&["openeditor-native", flag]);
+            assert!(cli.print_version, "{flag} should set print_version");
+            assert!(!cli.show_help);
+            assert_eq!(cli.project_path, None);
+        }
+        // The parser records a following positional too; `main`'s
+        // version-first precedence is what discards it.
+        let cli = parse_strs(&["openeditor-native", "--version", "proj.oreel"]);
+        assert!(cli.print_version);
+        assert_eq!(cli.project_path, Some(PathBuf::from("proj.oreel")));
+    }
+
+    #[test]
+    fn help_flags() {
+        for flag in ["--help", "-h"] {
+            let cli = parse_strs(&["openeditor-native", flag]);
+            assert!(cli.show_help, "{flag} should set show_help");
+            assert!(!cli.print_version);
+            assert_eq!(cli.project_path, None);
+        }
+    }
+
+    #[test]
+    fn both_flags_are_recorded() {
+        let cli = parse_strs(&["openeditor-native", "-h", "-V"]);
+        assert!(cli.show_help);
+        assert!(cli.print_version);
+    }
+
+    #[test]
+    fn first_positional_wins() {
+        let cli = parse_strs(&["openeditor-native", "first.oreel", "second.oreel"]);
+        assert_eq!(cli.project_path, Some(PathBuf::from("first.oreel")));
+        assert!(!cli.print_version && !cli.show_help);
+    }
+
+    #[test]
+    fn flags_after_positional_are_still_parsed() {
+        let cli = parse_strs(&["openeditor-native", "proj.oreel", "--version"]);
+        assert_eq!(cli.project_path, Some(PathBuf::from("proj.oreel")));
+        assert!(cli.print_version);
+    }
+
+    #[test]
+    fn unknown_flags_are_ignored_and_do_not_consume_next() {
+        // Exact-match only: neither bundling nor `--flag=value` forms
+        // are recognised, and the following token stays positional.
+        for args in [
+            ["openeditor-native", "--bogus", "proj.oreel"],
+            ["openeditor-native", "-hV", "proj.oreel"],
+            ["openeditor-native", "--version=x", "proj.oreel"],
+        ] {
+            let cli = parse_strs(&args);
+            assert_eq!(cli.project_path, Some(PathBuf::from("proj.oreel")));
+            assert!(!cli.print_version && !cli.show_help);
+        }
+        assert_eq!(parse_strs(&["openeditor-native", "--bogus"]), defaults());
+    }
+
+    #[test]
+    fn double_dash_stops_flag_parsing() {
+        let cli = parse_strs(&["openeditor-native", "--", "--version"]);
+        assert_eq!(cli.project_path, Some(PathBuf::from("--version")));
+        assert!(!cli.print_version);
+
+        let cli = parse_strs(&["openeditor-native", "--", "-h", "later.oreel"]);
+        assert_eq!(cli.project_path, Some(PathBuf::from("-h")));
+        assert!(!cli.show_help);
+    }
+
+    #[test]
+    fn double_dash_after_positional() {
+        let cli = parse_strs(&["openeditor-native", "proj.oreel", "--", "--help"]);
+        assert_eq!(cli.project_path, Some(PathBuf::from("proj.oreel")));
+        assert!(!cli.show_help);
+    }
+
+    #[test]
+    fn single_dash_is_positional() {
+        let cli = parse_strs(&["openeditor-native", "-"]);
+        assert_eq!(cli.project_path, Some(PathBuf::from("-")));
+        assert!(!cli.print_version && !cli.show_help);
+    }
+
+    #[test]
+    fn string_and_os_parsers_agree() {
+        let from_strings = parse_strs(&["openeditor-native", "--help", "proj.oreel"]);
+        let from_os = parse_cli_args_os(vec![
+            OsString::from("openeditor-native"),
+            OsString::from("--help"),
+            OsString::from("proj.oreel"),
+        ]);
+        assert_eq!(from_strings, from_os);
+    }
+
+    #[test]
+    fn is_preview_invocation_matches_original_tail_parse() {
+        let cases: &[(&[&str], bool)] = &[
+            (&[], false),
+            (&["openeditor-native"], false),
+            (&["openeditor-native", "media.mp4"], false),
+            (&["openeditor-native", "media.mp4", "640"], false),
+            (&["openeditor-native", "media.mp4", "640", "480"], true),
+            (&["openeditor-native", "media.mp4", "640", "480", "1.5", "30"], true),
+            // Trailing tokens beyond [fps] are ignored.
+            (
+                &["openeditor-native", "media.mp4", "640", "480", "1.5", "30", "extra"],
+                true,
+            ),
+            // Missing/unparsable/zero dimensions are not preview.
+            (&["openeditor-native", "media.mp4", "0", "480"], false),
+            (&["openeditor-native", "media.mp4", "640", "0"], false),
+            (&["openeditor-native", "media.mp4", "abc", "480"], false),
+            (&["openeditor-native", "media.mp4", "640", "xyz"], false),
+            // The f64 -> u32 truncation is part of the predicate.
+            (&["openeditor-native", "media.mp4", "640.9", "480.9"], true),
+            (&["openeditor-native", "media.mp4", "0.9", "480"], false),
+            (&["openeditor-native", "media.mp4", "-640", "480"], false),
+            // argv0 is always skipped, whatever it contains.
+            (&["--version", "media.mp4", "640", "480"], true),
+            (&["openeditor-native", "proj.oreel"], false),
+        ];
+        for &(args, expected) in cases {
+            assert_eq!(is_preview_invocation(&os_args(args)), expected, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn classify_launch_mode_table() {
+        // Documented preview form, with and without the optional tail;
+        // missing/invalid duration/fps default to 0.0 as before.
+        assert_eq!(
+            classify_strs(&["openeditor-native", "media.mp4", "640", "480"]),
+            CliLaunchMode::Preview {
+                path: "media.mp4".to_string(),
+                width: 640,
+                height: 480,
+                duration: 0.0,
+                fps: 0.0,
+            }
+        );
+        assert_eq!(
+            classify_strs(&["openeditor-native", "media.mp4", "640", "480", "1.5", "30"]),
+            CliLaunchMode::Preview {
+                path: "media.mp4".to_string(),
+                width: 640,
+                height: 480,
+                duration: 1.5,
+                fps: 30.0,
+            }
+        );
+        assert_eq!(
+            classify_strs(&["openeditor-native", "media.mp4", "640.9", "480.9", "abc", "xyz"]),
+            CliLaunchMode::Preview {
+                path: "media.mp4".to_string(),
+                width: 640,
+                height: 480,
+                duration: 0.0,
+                fps: 0.0,
+            }
+        );
+        // Documented editor forms.
+        assert_eq!(
+            classify_strs(&["openeditor-native", "proj.oreel"]),
+            CliLaunchMode::Editor {
+                project_path: Some(PathBuf::from("proj.oreel")),
+            }
+        );
+        assert_eq!(
+            classify_strs(&["openeditor-native", "--", "proj.oreel"]),
+            CliLaunchMode::Editor {
+                project_path: Some(PathBuf::from("proj.oreel")),
+            }
+        );
+        assert_eq!(
+            classify_strs(&["openeditor-native"]),
+            CliLaunchMode::Editor { project_path: None }
+        );
+        assert_eq!(
+            classify_strs(&[]),
+            CliLaunchMode::Editor { project_path: None }
+        );
+        // Ambiguous overlap of the documented forms: a project-shaped
+        // first token followed by valid dimensions IS a preview
+        // invocation (its first token is the media path), not a project.
+        assert_eq!(
+            classify_strs(&["openeditor-native", "proj.oreel", "640", "480"]),
+            CliLaunchMode::Preview {
+                path: "proj.oreel".to_string(),
+                width: 640,
+                height: 480,
+                duration: 0.0,
+                fps: 0.0,
+            }
+        );
+        // First token with missing/invalid dimensions falls back to
+        // the editor with that token as project, as before.
+        assert_eq!(
+            classify_strs(&["openeditor-native", "proj.oreel", "640"]),
+            CliLaunchMode::Editor {
+                project_path: Some(PathBuf::from("proj.oreel")),
+            }
+        );
+        assert_eq!(
+            classify_strs(&["openeditor-native", "media.mp4", "0", "480"]),
+            CliLaunchMode::Editor {
+                project_path: Some(PathBuf::from("media.mp4")),
+            }
+        );
+        // Version/help precedence (main exits on them before the mode
+        // is consulted): inert Editor(None), even for a preview tail.
+        assert_eq!(
+            classify_strs(&["openeditor-native", "--version", "proj.oreel"]),
+            CliLaunchMode::Editor { project_path: None }
+        );
+        assert_eq!(
+            classify_strs(&["openeditor-native", "--help"]),
+            CliLaunchMode::Editor { project_path: None }
+        );
+        assert_eq!(
+            classify_strs(&["openeditor-native", "media.mp4", "640", "480", "--version"]),
+            CliLaunchMode::Editor { project_path: None }
+        );
+    }
+
+    #[test]
+    fn effective_project_path_suppresses_preview_and_flags() {
+        let effective = |args: &[&str]| {
+            let raw = os_args(args);
+            let cli = parse_cli_args_os(raw.iter().cloned());
+            effective_project_path(&cli, &raw)
+        };
+        // Editor project passes through; no positional stays None.
+        assert_eq!(
+            effective(&["openeditor-native", "proj.oreel"]),
+            Some(PathBuf::from("proj.oreel"))
+        );
+        assert_eq!(effective(&["openeditor-native"]), None);
+        assert_eq!(effective(&[]), None);
+        // Invalid preview tail: first positional is a project, as before.
+        assert_eq!(
+            effective(&["openeditor-native", "proj.oreel", "640"]),
+            Some(PathBuf::from("proj.oreel"))
+        );
+        // Preview-shaped tail: CliArgs still records the first
+        // positional, but effectively it is a media path, never a project.
+        let raw = os_args(&["openeditor-native", "proj.oreel", "640", "480"]);
+        let cli = parse_cli_args_os(raw.iter().cloned());
+        assert_eq!(cli.project_path, Some(PathBuf::from("proj.oreel")));
+        assert_eq!(effective_project_path(&cli, &raw), None);
+        // Version/help suppress the project too.
+        assert_eq!(
+            effective(&["openeditor-native", "--version", "proj.oreel"]),
+            None
+        );
+        assert_eq!(
+            effective(&["openeditor-native", "--help", "proj.oreel"]),
+            None
+        );
+        assert_eq!(
+            effective(&["openeditor-native", "media.mp4", "640", "480", "--version"]),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_positional_is_preserved_exactly() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let raw = OsString::from_vec(vec![0xff, b'p']);
+        let cli = parse_cli_args_os(vec![OsString::from("openeditor-native"), raw.clone()]);
+        assert_eq!(
+            cli.project_path.map(|path| path.into_os_string()),
+            Some(raw)
+        );
+        assert!(!cli.print_version && !cli.show_help);
+    }
 }

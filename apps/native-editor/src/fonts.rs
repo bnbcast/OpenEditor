@@ -3,10 +3,12 @@
 //! egui's built-in fonts are Latin-oriented, so CJK text (notably the
 //! `zh-CN` locale shipped in `packages/i18n`) can render as missing-glyph
 //! ("tofu") boxes. This module registers one system CJK font with the
-//! egui [`egui::Context`] as a *fallback* for
-//! [`egui::FontFamily::Proportional`] — appended at the end of the
-//! family list, so the built-in Latin fonts stay primary and the system
-//! font only supplies glyphs the built-ins lack.
+//! egui [`egui::Context`] as a *fallback* for both
+//! [`egui::FontFamily::Proportional`] and
+//! [`egui::FontFamily::Monospace`] — appended at the end of each family
+//! list, so the built-in fonts stay primary and the system font only
+//! supplies glyphs the built-ins lack (e.g. CJK file names shown in
+//! monospace contexts; ASCII timecode is unaffected).
 //!
 //! # Candidate order
 //!
@@ -34,10 +36,26 @@
 //! its bytes with egui 0.29's `FontData::from_owned(Vec<u8>)` into a
 //! fresh [`egui::FontDefinitions`] (face index 0 — the regular face of
 //! `.ttc` collections such as YaHei/PingFang), appends
-//! [`SYSTEM_FONT_NAME`] to the `Proportional` fallback list, and applies
-//! it via `Context::set_fonts`. Only the one font is loaded (no
+//! [`SYSTEM_FONT_NAME`] last to both the `Proportional` and
+//! `Monospace` fallback lists, and applies it via
+//! `Context::set_fonts`. Only the one font is loaded (no
 //! per-script selection), so e.g. Hangul coverage on a Chinese-locale
 //! Windows install depends on that single font's glyphs.
+//!
+//! # Availability vs loading
+//!
+//! [`available_system_fonts`], [`first_available_font`], and
+//! [`describe_font_candidates`] are existence-level diagnostics only:
+//! a candidate counts when `fs::metadata` reports a non-empty regular
+//! file (`is_file() && len() > 0`, mirroring the empty-files-skipped
+//! rule in loading). They perform no read, font parsing, or
+//! [`egui::FontData`] construction. "Available" therefore does not
+//! imply "loadable": [`try_load_fonts`] additionally reads the bytes
+//! (`fs::read`, skipping unreadable files) and registers them via
+//! `FontData::from_owned`, so a non-empty but corrupt / non-font file
+//! (or one that becomes unreadable between the metadata check and the
+//! read) can be listed as available yet fail or be skipped at load
+//! time.
 
 use std::path::{Path, PathBuf};
 
@@ -48,7 +66,8 @@ use std::path::{Path, PathBuf};
 pub const FONT_PATH_ENV: &str = "OPENREEL_FONT_PATH";
 
 /// Key under which the loaded system font is registered in
-/// `FontDefinitions::font_data` / the `Proportional` family list.
+/// `FontDefinitions::font_data` and appended to the `Proportional` /
+/// `Monospace` family lists.
 pub const SYSTEM_FONT_NAME: &str = "openreel-system-cjk";
 
 /// Platform system-font guesses, in preference order. Exactly one list
@@ -125,6 +144,86 @@ fn system_font_paths() -> Vec<PathBuf> {
         .collect()
 }
 
+/// Every [`candidate_font_paths`] entry that currently exists as a
+/// non-empty regular file, deduplicated in candidate order (first
+/// occurrence wins).
+///
+/// This is an existence-level check only — `std::fs::metadata`
+/// reporting `is_file()` with `len() > 0` (mirroring how
+/// [`try_load_fonts`] skips empty files). No bytes are read and no
+/// font parsing / [`egui::FontData`] construction happens, so
+/// "available" is weaker than "loadable": a non-empty corrupt or
+/// non-font file, or a file that `fs::read` then fails on (e.g.
+/// permissions change between the metadata call and the read), is
+/// listed here but skipped or fails in [`try_load_fonts`], which
+/// additionally reads the bytes and registers them via
+/// `FontData::from_owned`.
+pub fn available_system_fonts() -> Vec<PathBuf> {
+    available_system_fonts_with(&candidate_font_paths(), is_nonempty_file)
+}
+
+/// The first entry of [`available_system_fonts`], if any.
+///
+/// Existence-level only, like [`available_system_fonts`]: the result
+/// is the first candidate present as a non-empty regular file, with
+/// no read or font parsing. It is *not* necessarily the font
+/// [`try_load_fonts`] loads — that function takes the first READABLE
+/// candidate and registers its bytes with `FontData::from_owned`, so
+/// a corrupt/non-font file (or one unreadable at read time) can be
+/// reported here yet skipped or fail when actually loaded.
+pub fn first_available_font() -> Option<PathBuf> {
+    available_system_fonts().into_iter().next()
+}
+
+/// Every [`candidate_font_paths`] entry paired with whether it is
+/// available (exists as a non-empty regular file, per
+/// [`available_system_fonts`]), in candidate order — for diagnostics
+/// UI. `false` covers missing paths, directories, empty files, and
+/// metadata errors; `true` does not guarantee the file is readable or
+/// a valid font (see [`available_system_fonts`]).
+pub fn describe_font_candidates() -> Vec<(PathBuf, bool)> {
+    describe_font_candidates_with(&candidate_font_paths(), is_nonempty_file)
+}
+
+/// Pure core of [`available_system_fonts`] over already-read
+/// candidates plus an injected existence predicate, so the filtering,
+/// ordering, and dedup rules are testable without touching the
+/// filesystem (or mutating process environment). Duplicates collapse
+/// to their first occurrence, as in [`candidate_font_paths`].
+fn available_system_fonts_with<F: Fn(&Path) -> bool>(
+    candidates: &[PathBuf],
+    exists_nonempty: F,
+) -> Vec<PathBuf> {
+    let mut available: Vec<PathBuf> = Vec::new();
+    for candidate in candidates {
+        if !available.contains(candidate) && exists_nonempty(candidate.as_path()) {
+            available.push(candidate.clone());
+        }
+    }
+    available
+}
+
+/// Pure core of [`describe_font_candidates`]: each candidate paired
+/// with the injected predicate's verdict, in order.
+fn describe_font_candidates_with<F: Fn(&Path) -> bool>(
+    candidates: &[PathBuf],
+    exists_nonempty: F,
+) -> Vec<(PathBuf, bool)> {
+    candidates
+        .iter()
+        .map(|candidate| (candidate.clone(), exists_nonempty(candidate.as_path())))
+        .collect()
+}
+
+/// Existence-level availability: `path` is a regular file with
+/// non-zero length, per `fs::metadata`. Mirrors `read_first_font`'s
+/// rule that empty files are skipped, without reading any bytes.
+fn is_nonempty_file(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|metadata| metadata.is_file() && metadata.len() > 0)
+        .unwrap_or(false)
+}
+
 /// First existing candidate that `read` successfully returns non-empty
 /// bytes for, paired with those bytes. Candidates that do not exist,
 /// fail to read, or are empty are skipped, in order. This is the pure
@@ -147,10 +246,23 @@ fn read_first_font<E: Fn(&Path) -> bool, R: Fn(&Path) -> Option<Vec<u8>>>(
     None
 }
 
+/// Append [`SYSTEM_FONT_NAME`] as the last fallback of both the
+/// `Proportional` and `Monospace` families (in that order), unless
+/// already present. Appending last keeps built-ins primary; for
+/// `Monospace` it only supplies glyphs the built-in mono fonts lack.
+fn append_system_font_fallback(fonts: &mut egui::FontDefinitions) {
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        let list = fonts.families.entry(family).or_default();
+        if !list.iter().any(|name| name == SYSTEM_FONT_NAME) {
+            list.push(SYSTEM_FONT_NAME.to_owned());
+        }
+    }
+}
+
 /// `FontDefinitions::default()` plus `font_bytes` registered as
-/// [`SYSTEM_FONT_NAME`] and appended as the last `Proportional`
-/// fallback (never inserted at the front, so built-in fonts keep
-/// priority for the glyphs they cover). Face index 0, per
+/// [`SYSTEM_FONT_NAME`] and appended as the last `Proportional` and
+/// `Monospace` fallback (never inserted at the front, so built-in fonts
+/// keep priority for the glyphs they cover). Face index 0, per
 /// `FontData::from_owned`: the regular face of `.ttc` collections.
 fn font_definitions_with(font_bytes: Vec<u8>) -> egui::FontDefinitions {
     let mut fonts = egui::FontDefinitions::default();
@@ -158,18 +270,13 @@ fn font_definitions_with(font_bytes: Vec<u8>) -> egui::FontDefinitions {
         SYSTEM_FONT_NAME.to_owned(),
         egui::FontData::from_owned(font_bytes),
     );
-    let proportional = fonts
-        .families
-        .entry(egui::FontFamily::Proportional)
-        .or_default();
-    if !proportional.iter().any(|name| name == SYSTEM_FONT_NAME) {
-        proportional.push(SYSTEM_FONT_NAME.to_owned());
-    }
+    append_system_font_fallback(&mut fonts);
     fonts
 }
 
 /// Load the first available system CJK font (see
-/// [`candidate_font_paths`]) into `ctx` as a `Proportional` fallback.
+/// [`candidate_font_paths`]) into `ctx` as `Proportional` and
+/// `Monospace` fallbacks.
 ///
 /// Returns the path that was loaded, or `None` when no candidate
 /// exists / could be read (in which case `ctx` is left untouched and
@@ -267,11 +374,16 @@ mod tests {
     }
 
     #[test]
-    fn font_definitions_with_appends_proportional_fallback() {
+    fn font_definitions_with_appends_system_fallback_to_both_families() {
         let baseline = egui::FontDefinitions::default();
         let baseline_proportional = baseline
             .families
             .get(&egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        let baseline_monospace = baseline
+            .families
+            .get(&egui::FontFamily::Monospace)
             .cloned()
             .unwrap_or_default();
 
@@ -291,10 +403,175 @@ mod tests {
         assert_eq!(proportional.len(), baseline_proportional.len() + 1);
         assert_eq!(proportional.last().map(String::as_str), Some(SYSTEM_FONT_NAME));
 
-        // Other families untouched.
+        // Monospace was previously untouched; now appended last in both,
+        // with the built-in prefix preserved.
+        let monospace = fonts.families.get(&egui::FontFamily::Monospace).unwrap();
         assert_eq!(
-            fonts.families.get(&egui::FontFamily::Monospace),
-            baseline.families.get(&egui::FontFamily::Monospace)
+            &monospace[..baseline_monospace.len()],
+            baseline_monospace.as_slice()
         );
+        assert_eq!(monospace.len(), baseline_monospace.len() + 1);
+        assert_eq!(monospace.last().map(String::as_str), Some(SYSTEM_FONT_NAME));
+    }
+
+    #[test]
+    fn append_system_font_fallback_preserves_custom_families_and_dedupes() {
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.families.insert(egui::FontFamily::Proportional, vec!["custom-prop".to_owned()]);
+        // System font already present mid-list in Monospace: not duplicated/moved.
+        fonts.families.insert(
+            egui::FontFamily::Monospace,
+            vec!["custom-mono".to_owned(), SYSTEM_FONT_NAME.to_owned()],
+        );
+
+        append_system_font_fallback(&mut fonts);
+        append_system_font_fallback(&mut fonts); // dedupe-guarded: no-op
+
+        let proportional = fonts.families.get(&egui::FontFamily::Proportional).unwrap();
+        assert_eq!(*proportional, vec!["custom-prop".to_owned(), SYSTEM_FONT_NAME.to_owned()]);
+        let monospace = fonts.families.get(&egui::FontFamily::Monospace).unwrap();
+        assert_eq!(*monospace, vec!["custom-mono".to_owned(), SYSTEM_FONT_NAME.to_owned()]);
+    }
+
+    // NOTE: no test below mutates `FONT_PATH_ENV` — like the tests
+    // above, env-dependent ordering is exercised through the pure
+    // `candidate_font_paths_with` core, so tests stay parallel-safe.
+
+    #[test]
+    fn available_dedupes_and_preserves_order_with_override_first() {
+        // Env override duplicating a system guess: `candidate_font_paths`
+        // already dedupes it to the front; `available_..._with` dedupes too.
+        let system = paths(&["/fonts/a.ttc", "/fonts/b.ttc", "/fonts/c.ttc"]);
+        let candidates = candidate_font_paths_with(Some("/fonts/b.ttc"), &system);
+        assert_eq!(
+            candidates,
+            paths(&["/fonts/b.ttc", "/fonts/a.ttc", "/fonts/c.ttc"])
+        );
+
+        let available = available_system_fonts_with(&candidates, |p| {
+            p == Path::new("/fonts/a.ttc") || p == Path::new("/fonts/b.ttc")
+        });
+        // Override (b) stays first, (c) filtered out as missing/empty.
+        assert_eq!(available, paths(&["/fonts/b.ttc", "/fonts/a.ttc"]));
+        assert_eq!(
+            available.iter().next().map(PathBuf::as_path),
+            Some(Path::new("/fonts/b.ttc"))
+        );
+
+        // Raw duplicate candidates collapse to their first occurrence.
+        let dupes = paths(&[
+            "/fonts/b.ttc",
+            "/fonts/a.ttc",
+            "/fonts/b.ttc",
+            "/fonts/c.ttc",
+            "/fonts/a.ttc",
+        ]);
+        assert_eq!(
+            available_system_fonts_with(&dupes, |p| p != Path::new("/fonts/c.ttc")),
+            paths(&["/fonts/b.ttc", "/fonts/a.ttc"])
+        );
+    }
+
+    #[test]
+    fn available_and_describe_handle_blank_override_and_empty_candidates() {
+        let system = paths(&["/fonts/a.ttc", "/fonts/b.ttc"]);
+        for blank in [None, Some(""), Some("   "), Some("\t\n")] {
+            let candidates = candidate_font_paths_with(blank, &system);
+            assert_eq!(candidates, system);
+            assert_eq!(available_system_fonts_with(&candidates, |_| true), system);
+        }
+        assert_eq!(available_system_fonts_with(&[], |_| true), Vec::<PathBuf>::new());
+        assert_eq!(
+            available_system_fonts_with(&system, |_| false),
+            Vec::<PathBuf>::new()
+        );
+        assert_eq!(
+            describe_font_candidates_with(&[], |_| true),
+            Vec::<(PathBuf, bool)>::new()
+        );
+    }
+
+    #[test]
+    fn describe_reports_each_candidate_in_order() {
+        // Override duplicate collapses (via `candidate_font_paths_with`)
+        // and is described once, first.
+        let system = paths(&["/fonts/a.ttc", "/fonts/b.ttc"]);
+        let candidates = candidate_font_paths_with(Some("/fonts/b.ttc"), &system);
+        assert_eq!(
+            describe_font_candidates_with(&candidates, |p| p == Path::new("/fonts/b.ttc")),
+            vec![
+                (PathBuf::from("/fonts/b.ttc"), true),
+                (PathBuf::from("/fonts/a.ttc"), false),
+            ]
+        );
+
+        let candidates = paths(&["/fonts/a.ttc", "/fonts/b.ttc", "/fonts/c.ttc"]);
+        assert_eq!(
+            describe_font_candidates_with(&candidates, |p| p != Path::new("/fonts/b.ttc")),
+            vec![
+                (PathBuf::from("/fonts/a.ttc"), true),
+                (PathBuf::from("/fonts/b.ttc"), false),
+                (PathBuf::from("/fonts/c.ttc"), true),
+            ]
+        );
+    }
+
+    #[test]
+    fn available_describe_and_first_agree_with_candidates_on_disk() {
+        // No env mutation (and no assumption about which fonts exist on
+        // this machine): invariants must hold for whatever
+        // `candidate_font_paths()` returns here.
+        let candidates = candidate_font_paths();
+        let available = available_system_fonts();
+        let described = describe_font_candidates();
+
+        assert_eq!(
+            described.iter().map(|(path, _)| path).collect::<Vec<_>>(),
+            candidates.iter().collect::<Vec<_>>()
+        );
+        for (path, is_available) in &described {
+            assert_eq!(*is_available, is_nonempty_file(path));
+        }
+        assert_eq!(
+            available,
+            described
+                .iter()
+                .filter(|entry| entry.1)
+                .map(|entry| entry.0.clone())
+                .collect::<Vec<_>>()
+        );
+        // Subsequence of candidates (order preserved), deduplicated,
+        // and every entry really is a non-empty regular file.
+        assert_eq!(
+            available,
+            candidates
+                .iter()
+                .filter(|candidate| available.contains(*candidate))
+                .cloned()
+                .collect::<Vec<_>>()
+        );
+        let unique: HashSet<&PathBuf> = available.iter().collect();
+        assert_eq!(unique.len(), available.len());
+        assert!(available.iter().all(|path| is_nonempty_file(path)));
+        assert_eq!(first_available_font(), available.first().cloned());
+    }
+
+    #[test]
+    fn is_nonempty_file_distinguishes_missing_empty_and_nonempty() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!(
+            "openreel-fonts-test-{}-nonempty.ttc",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        assert!(!is_nonempty_file(&path)); // missing
+        std::fs::write(&path, b"").unwrap();
+        assert!(!is_nonempty_file(&path)); // present but empty (len == 0)
+        std::fs::write(&path, [1, 2, 3]).unwrap();
+        assert!(is_nonempty_file(&path)); // present and non-empty
+        assert!(!is_nonempty_file(&dir)); // directory, not a regular file
+
+        let _ = std::fs::remove_file(&path);
     }
 }

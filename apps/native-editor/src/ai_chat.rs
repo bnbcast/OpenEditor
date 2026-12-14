@@ -51,6 +51,22 @@
 //! dependencies). [`NotWiredAiBackend`] is the honest placeholder
 //! backend until then.
 //!
+//! Message ops (additive, pure state transitions): editing the last
+//! user turn ([`edit_last_user_message`]) or regenerating its reply
+//! ([`regenerate_last_reply`]) truncates the conversation at that
+//! turn, and [`clear_conversation`] reuses [`ChatState::new_chat`] to
+//! start over while keeping the connection settings. Neither edit
+//! nor regenerate calls a backend: the caller pairs them with
+//! [`run_reply`] to stream the fresh reply (documented per op).
+//!
+//! Conversation export (additive, pure): [`export_conversation_markdown`]
+//! serialises `messages` verbatim — including [`ChatRole::Error`]
+//! messages, unlike [`run_reply`]'s history snapshot — and
+//! [`export_conversation_plain`] renders the `Label: text` form. The
+//! panel header's "Export MD" button copies the markdown form to the
+//! clipboard (`ui.ctx().copy_text`, as in the captions panel); the
+//! export functions themselves perform no I/O.
+//!
 //! This module depends only on `eframe::egui` (plus `std`) and avoids
 //! version-specific APIs (the crate targets egui 0.29; see
 //! `Cargo.toml`).
@@ -243,6 +259,14 @@ pub struct ChatState {
     /// failures are recorded as a [`ChatRole::Error`] message instead.
     /// `None` when the last attempt succeeded or none was made.
     pub ai_error: Option<String>,
+    /// Panel staging flag: `true` while the composer `draft` holds an
+    /// in-progress edit of the last user message (set by the panel's
+    /// Edit button; the panel's Send then applies
+    /// `edit_last_user_message` instead of appending a new turn).
+    /// A successful `edit_last_user_message`, `new_chat`, and
+    /// `clear_conversation` clear it; `regenerate_last_reply` leaves
+    /// it (the last user text it stages is unchanged).
+    pub editing_last_user: bool,
 }
 
 impl Default for ChatState {
@@ -255,6 +279,7 @@ impl Default for ChatState {
             model: DEFAULT_MODEL.to_string(),
             api_key_set: false,
             ai_error: None,
+            editing_last_user: false,
         }
     }
 }
@@ -355,13 +380,48 @@ impl ChatState {
         true
     }
 
-    /// Start a new conversation: clears `messages`, `draft`, and
-    /// `ai_error`, keeping the connection selection
-    /// (`provider`/`model`/`api_key_set`).
+    /// Start a new conversation: clears `messages`, `draft`,
+    /// `ai_error`, and `editing_last_user`, keeping the connection
+    /// selection (`provider`/`model`/`api_key_set`).
     pub fn new_chat(&mut self) {
         self.messages.clear();
         self.draft.clear();
         self.ai_error = None;
+        self.editing_last_user = false;
+    }
+
+    /// Clear the conversation, keeping the connection settings.
+    /// Method form of `clear_conversation`, which reuses
+    /// [`ChatState::new_chat`] verbatim (no duplicated reset logic).
+    pub fn clear_conversation(&mut self) {
+        self.new_chat();
+    }
+
+    /// Method form of `edit_last_user_message` (see it for the
+    /// truncation/regeneration semantics).
+    pub fn edit_last_user_message(&mut self, new_text: &str) -> bool {
+        edit_last_user_message(self, new_text)
+    }
+
+    /// Method form of `regenerate_last_reply` (see it for the
+    /// truncation semantics and the required `run_reply` pairing).
+    pub fn regenerate_last_reply(&mut self) -> bool {
+        regenerate_last_reply(self)
+    }
+
+    /// Method form of `message_count_by_role`.
+    pub fn message_count_by_role(&self) -> (usize, usize, usize) {
+        message_count_by_role(self)
+    }
+
+    /// Method form of `export_conversation_markdown`.
+    pub fn export_conversation_markdown(&self) -> String {
+        export_conversation_markdown(self)
+    }
+
+    /// Method form of `export_conversation_plain`.
+    pub fn export_conversation_plain(&self) -> String {
+        export_conversation_plain(self)
     }
 
     /// The most recent message, if any.
@@ -373,6 +433,191 @@ impl ChatState {
     pub fn show(&mut self, ui: &mut Ui) {
         show_ai_chat(ui, self);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Message operations (pure state transitions; no backend calls)
+// ---------------------------------------------------------------------------
+
+/// Replace the last [`ChatRole::User`] message's text with
+/// `new_text` (trimmed) and remove every message after it.
+///
+/// Regeneration semantics: replies that followed the old text —
+/// assistant or error messages generated in response to it — are
+/// discarded with the tail rather than left orphaned after the
+/// edited turn, so the conversation ends at the edited user turn.
+/// This calls no backend and appends no new reply: pair it with
+/// [`run_reply`] to generate the fresh reply (the caller owns the
+/// [`AiBackend`]), e.g.:
+///
+/// ```ignore
+/// if edit_last_user_message(&mut state, "revised ask") {
+///     let _ = run_reply(&mut state, &backend);
+/// }
+/// ```
+///
+/// On success `ai_error` and the panel's `editing_last_user`
+/// staging flag are cleared (a staged edit is now stale); `draft`
+/// is deliberately left untouched. Blank `new_text`, or a
+/// conversation with no user message, returns `false` and changes
+/// nothing (including `ai_error`/`editing_last_user`).
+pub fn edit_last_user_message(state: &mut ChatState, new_text: &str) -> bool {
+    let trimmed = new_text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let index = match state.messages.iter().rposition(|m| m.is_user()) {
+        Some(index) => index,
+        None => return false,
+    };
+    state.messages[index].text = trimmed.to_string();
+    state.messages.truncate(index + 1);
+    state.ai_error = None;
+    state.editing_last_user = false;
+    true
+}
+
+/// Discard everything after the last [`ChatRole::User`] message,
+/// keeping that user turn (and all earlier history) intact.
+///
+/// By construction the removed tail can only contain
+/// [`ChatRole::Assistant`]/[`ChatRole::Error`] messages — the
+/// replies (successful or mid-stream-failed) to the last user
+/// turn — so this drops the reply/replies a regeneration should
+/// replace while preserving the prompt it regenerates from.
+///
+/// This does **not** call a backend and appends nothing: it only
+/// prepares the state. The caller must pair it with [`run_reply`]
+/// to stream the fresh reply:
+///
+/// ```ignore
+/// if regenerate_last_reply(&mut state) {
+///     let _ = run_reply(&mut state, &backend);
+/// }
+/// ```
+///
+/// Returns `false` (changing nothing) when there is no user
+/// message. Returns `true` whenever a user message exists — even
+/// when it is already last and nothing is removed (idempotent, so
+/// the caller can still run its reply). On success `ai_error` is
+/// cleared (it described the discarded reply; `run_reply` also
+/// clears it when the new attempt starts); `draft` and
+/// `editing_last_user` are left untouched, since the last user
+/// text they refer to is unchanged.
+pub fn regenerate_last_reply(state: &mut ChatState) -> bool {
+    let index = match state.messages.iter().rposition(|m| m.is_user()) {
+        Some(index) => index,
+        None => return false,
+    };
+    state.messages.truncate(index + 1);
+    state.ai_error = None;
+    true
+}
+
+/// Clear the whole conversation. Reuse of [`ChatState::new_chat`]:
+/// clears `messages`, `draft`, `ai_error`, and `editing_last_user`
+/// while preserving the non-message connection fields
+/// (`provider`/`model`/`api_key_set`) verbatim — there is no
+/// second reset implementation to drift from `new_chat`.
+pub fn clear_conversation(state: &mut ChatState) {
+    state.new_chat();
+}
+
+/// Count messages by role as `(user, assistant, error)`, in that
+/// order. Pure: never mutates `state`.
+pub fn message_count_by_role(state: &ChatState) -> (usize, usize, usize) {
+    let mut counts = (0usize, 0usize, 0usize);
+    for message in &state.messages {
+        match message.role {
+            ChatRole::User => counts.0 += 1,
+            ChatRole::Assistant => counts.1 += 1,
+            ChatRole::Error => counts.2 += 1,
+        }
+    }
+    counts
+}
+
+// ---------------------------------------------------------------------------
+// Conversation export (pure serialisation; no I/O)
+// ---------------------------------------------------------------------------
+
+/// Canonical role name for a markdown export heading: `"User"`,
+/// `"Assistant"`, or `"Error"`.
+///
+/// This is deliberately a match rather than [`ChatRole::label`]: the
+/// panel label for a user turn is `"You"`, while the markdown
+/// transcript's headings use the canonical role names.
+fn export_markdown_role_label(role: ChatRole) -> &'static str {
+    match role {
+        ChatRole::User => "User",
+        ChatRole::Assistant => "Assistant",
+        ChatRole::Error => "Error",
+    }
+}
+
+/// Serialise the conversation as markdown.
+///
+/// Format (messages in stored order, oldest first):
+///
+/// - a `# AI Conversation` header line;
+/// - per message, a `## {Role}` heading (`User` / `Assistant` /
+///   `Error` — see `export_markdown_role_label`) followed by the
+///   message body;
+/// - blank lines between the header, headings, and bodies, and a
+///   trailing newline at the end of the output.
+///
+/// An empty conversation is exactly `"# AI Conversation\n"`.
+///
+/// Body text is inserted **verbatim**: no trimming, escaping, or
+/// markdown sanitisation. Text containing markdown characters (e.g.
+/// `#`, `*`, `[`, backticks, `|`) therefore passes through unescaped
+/// and will be interpreted as markdown by a renderer — that
+/// passthrough is intentional (the export is a faithful transcript,
+/// not a sanitised rendering; cf. the plain form, which is likewise
+/// as-is). The terminating newline is appended after the verbatim
+/// text, so a text that itself ends with `\n` yields an additional
+/// blank line.
+///
+/// [`ChatRole::Error`] messages are included with their text under a
+/// `## Error` heading: unlike [`run_reply`]'s history snapshot (which
+/// excludes them from provider input), an export is a record for the
+/// user, so local failures stay visible in it. Only `messages` are
+/// exported — the `ai_error` field is not a message and is not
+/// included. Pure: never mutates `state`.
+pub fn export_conversation_markdown(state: &ChatState) -> String {
+    let mut out = String::from("# AI Conversation\n");
+    for message in &state.messages {
+        out.push_str(&format!(
+            "\n## {}\n\n{}\n",
+            export_markdown_role_label(message.role),
+            message.text
+        ));
+    }
+    out
+}
+
+/// Serialise the conversation as plain text: one entry per message,
+/// oldest first, as `"{Label}: {text}\n"` where `{Label}` is
+/// [`ChatRole::label`] (`You` / `Assistant` / `Error`).
+///
+/// Text is inserted as-is (no trimming or escaping, so markdown
+/// characters pass through literally) with only the terminating
+/// `\n` appended after it. Newlines inside a message text are
+/// preserved verbatim, so a multi-line message spans several
+/// physical lines with the label prefix on its first line only;
+/// there are no blank separator lines and no header. An empty
+/// conversation is the empty string.
+///
+/// [`ChatRole::Error`] messages are included (`"Error: ..."`) for
+/// the same reason as in [`export_conversation_markdown`]: the
+/// export is the user's record of the conversation. Pure: never
+/// mutates `state`.
+pub fn export_conversation_plain(state: &ChatState) -> String {
+    let mut out = String::new();
+    for message in &state.messages {
+        out.push_str(&format!("{}: {}\n", message.role.label(), message.text));
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -615,9 +860,21 @@ pub fn run_reply(state: &mut AiChatState, backend: &dyn AiBackend) -> Result<(),
 // ---------------------------------------------------------------------------
 
 /// Render the AI chat panel into `ui`: header (provider/model + key
-/// status), the scrolling conversation, the suggestion chips (clicking
-/// one fills the draft), and the composer (single-line draft field,
-/// Enter or the Send button submits via [`ChatState::send`]).
+/// status, plus — on a non-empty conversation — an "Export MD"
+/// button copying [`export_conversation_markdown`] to the clipboard
+/// and "New chat"), the scrolling conversation, the suggestion chips
+/// (clicking one fills the draft), and the composer (single-line
+/// draft field, Enter or the Send button submits via
+/// [`ChatState::send`]).
+///
+/// The last user turn carries an `Edit` button staging it into the
+/// draft (composer Send then saves via `edit_last_user_message`,
+/// labelled "Save edit", with a "Cancel edit" escape), and a
+/// trailing assistant reply carries a `Regenerate` button
+/// (truncation via `regenerate_last_reply`). Neither button calls a
+/// backend — the panel has no `AiBackend` wired yet, so once the
+/// integrator wires one, the panel must follow a saved edit /
+/// regenerate with `run_reply` (see those ops for the pairing).
 ///
 /// Clicks discovered while rendering are applied to `state` after the
 /// widgets that produced them, so borrows never overlap.
@@ -625,10 +882,19 @@ pub fn show_ai_chat(ui: &mut Ui, state: &mut ChatState) {
     let mut clear_requested = false;
     let mut pending_fill: Option<String> = None;
     let mut send_requested = false;
+    let mut edit_requested = false;
+    let mut regenerate_requested = false;
+    let mut cancel_edit_requested = false;
 
     ui.horizontal(|ui| {
         ui.heading("Assistant");
         if !state.messages.is_empty() {
+            // Copy-to-clipboard export (captions-panel pattern): the
+            // pure markdown serialisation goes to the clipboard;
+            // saving to a file remains the caller's job.
+            if ui.button("Export MD").clicked() {
+                ui.ctx().copy_text(export_conversation_markdown(state));
+            }
             if ui.button("New chat").clicked() {
                 clear_requested = true;
             }
@@ -650,6 +916,10 @@ pub fn show_ai_chat(ui: &mut Ui, state: &mut ChatState) {
     // Cap the log at half the remaining height so the chips + composer
     // below always stay visible (the captions panel uses the same
     // bounded-ScrollArea pattern).
+    // Per-message action targets, computed before the immutable
+    // borrow of `state.messages` inside the scroll area.
+    let last_user_index = state.messages.iter().rposition(|m| m.is_user());
+    let last_index = state.messages.len().checked_sub(1);
     let log_height = (ui.available_height() * 0.5).max(80.0);
     egui::ScrollArea::vertical()
         .max_height(log_height)
@@ -662,8 +932,23 @@ pub fn show_ai_chat(ui: &mut Ui, state: &mut ChatState) {
                 );
                 ui.add_space(8.0);
             }
-            for message in &state.messages {
-                ui.label(RichText::new(message.role.label()).strong());
+            for (index, message) in state.messages.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(message.role.label()).strong());
+                    // Actions only where unambiguous: Edit on the
+                    // last user turn, Regenerate on a trailing
+                    // assistant reply. Clicks are applied after the
+                    // render loop (see below), never mid-borrow.
+                    if Some(index) == last_user_index && ui.button("Edit").clicked() {
+                        edit_requested = true;
+                    }
+                    if Some(index) == last_index
+                        && message.is_assistant()
+                        && ui.button("Regenerate").clicked()
+                    {
+                        regenerate_requested = true;
+                    }
+                });
                 ui.label(message.text.as_str());
                 ui.add_space(6.0);
             }
@@ -678,8 +963,15 @@ pub fn show_ai_chat(ui: &mut Ui, state: &mut ChatState) {
     }
 
     ui.separator();
+    if state.editing_last_user {
+        ui.label(
+            "Editing your last message — saving replaces it and removes every reply after it.",
+        );
+    }
     ui.horizontal(|ui| {
-        let width = (ui.available_width() - 76.0).max(80.0);
+        // Leave room for the wider Save/Cancel pair while editing.
+        let reserved = if state.editing_last_user { 170.0 } else { 76.0 };
+        let width = (ui.available_width() - reserved).max(80.0);
         let response = ui.add(
             egui::TextEdit::singleline(&mut state.draft)
                 .hint_text("Describe an edit…")
@@ -688,11 +980,19 @@ pub fn show_ai_chat(ui: &mut Ui, state: &mut ChatState) {
         if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
             send_requested = true;
         }
+        let send_label = if state.editing_last_user {
+            "Save edit"
+        } else {
+            "Send"
+        };
         if ui
-            .add_enabled(state.can_send(), egui::Button::new("Send"))
+            .add_enabled(state.can_send(), egui::Button::new(send_label))
             .clicked()
         {
             send_requested = true;
+        }
+        if state.editing_last_user && ui.button("Cancel edit").clicked() {
+            cancel_edit_requested = true;
         }
     });
 
@@ -700,10 +1000,46 @@ pub fn show_ai_chat(ui: &mut Ui, state: &mut ChatState) {
         state.new_chat();
     }
     if let Some(text) = pending_fill {
-        state.apply_suggestion_text(&text);
+        // A chip stages a *new* message, so it abandons any staged
+        // edit of the last user turn.
+        if state.apply_suggestion_text(&text) {
+            state.editing_last_user = false;
+        }
+    }
+    if edit_requested && !state.editing_last_user {
+        // Stage the last user turn in the draft; nothing changes
+        // until Save applies `edit_last_user_message`. Recompute
+        // the index: only the draft mutated during this render.
+        // Skipped while already editing so a second Edit click
+        // cannot clobber edits typed into the draft.
+        if let Some(index) = state.messages.iter().rposition(|m| m.is_user()) {
+            state.draft = state.messages[index].text.clone();
+            state.editing_last_user = true;
+        }
+    }
+    if regenerate_requested {
+        // Truncation only — no backend is wired into the panel yet,
+        // so a wired panel must follow this with `run_reply` (see
+        // `regenerate_last_reply` for the required pairing).
+        regenerate_last_reply(state);
+    }
+    if cancel_edit_requested {
+        state.editing_last_user = false;
+        state.draft.clear();
     }
     if send_requested {
-        state.send();
+        if state.editing_last_user {
+            // The pure op deliberately leaves the draft alone, so
+            // the panel (borrowing it as the edit buffer) clears
+            // the staging itself on success; on failure (blank)
+            // flag+draft stay so the edit can be corrected.
+            let staged = state.draft.clone();
+            if edit_last_user_message(state, &staged) {
+                state.draft.clear();
+            }
+        } else {
+            state.send();
+        }
     }
 }
 
@@ -1326,5 +1662,398 @@ mod tests {
         state.new_chat();
         assert_eq!(state.ai_error, None);
         assert!(state.messages.is_empty());
+    }
+
+    // -- message ops: edit / regenerate / clear / counts --------------------
+
+    #[test]
+    fn edit_last_user_message_replaces_last_user_and_truncates_tail() {
+        let mut state = state_with(vec![
+            ChatMsg::user("first"),
+            ChatMsg::assistant("a1"),
+            ChatMsg::error("e1"),
+            ChatMsg::user("second"),
+            ChatMsg::assistant("a2"),
+            ChatMsg::error("e2"),
+        ]);
+        state.draft = "typing untouched".to_string();
+        state.ai_error = Some("stale".to_string());
+        state.editing_last_user = true;
+
+        assert!(edit_last_user_message(&mut state, "  second revised  "));
+
+        // Only the last user turn changed (trimmed); its whole tail
+        // (assistant *and* error) is gone, earlier history intact.
+        assert_eq!(
+            state.messages,
+            vec![
+                ChatMsg::user("first"),
+                ChatMsg::assistant("a1"),
+                ChatMsg::error("e1"),
+                ChatMsg::user("second revised"),
+            ]
+        );
+        assert_eq!(
+            state.draft, "typing untouched",
+            "edit leaves the draft alone"
+        );
+        assert_eq!(state.ai_error, None);
+        assert!(!state.editing_last_user);
+
+        // Method form edits the (new) last user turn the same way.
+        assert!(state.edit_last_user_message("second final"));
+        assert_eq!(state.messages.len(), 4);
+        assert_eq!(state.messages[3], ChatMsg::user("second final"));
+    }
+
+    #[test]
+    fn edit_last_user_message_rejects_blank_and_no_user_without_changes() {
+        for blank in ["", "   ", "\n\t"] {
+            let mut state = state_with(vec![ChatMsg::user("hi"), ChatMsg::assistant("reply")]);
+            state.draft = "keep draft".to_string();
+            state.ai_error = Some("keep error".to_string());
+            state.editing_last_user = true;
+            let before = state.clone();
+
+            assert!(
+                !edit_last_user_message(&mut state, blank),
+                "blank {blank:?} must be rejected"
+            );
+            assert_eq!(state, before, "blank edit must change nothing");
+        }
+
+        for messages in [
+            vec![],
+            vec![ChatMsg::assistant("a")],
+            vec![ChatMsg::assistant("a"), ChatMsg::error("e")],
+        ] {
+            let mut state = state_with(messages);
+            state.ai_error = Some("keep error".to_string());
+            let before = state.clone();
+
+            assert!(!edit_last_user_message(&mut state, "new text"));
+            assert_eq!(state, before, "no-user edit must change nothing");
+        }
+    }
+
+    #[test]
+    fn regenerate_last_reply_keeps_last_user_and_removes_assistant_and_error_tail() {
+        let mut state = state_with(vec![
+            ChatMsg::user("first"),
+            ChatMsg::assistant("a1"),
+            ChatMsg::error("e1"),
+            ChatMsg::user("second"),
+            ChatMsg::assistant("a2"),
+            ChatMsg::error("e2"),
+        ]);
+        state.draft = "keep draft".to_string();
+        state.ai_error = Some("stale".to_string());
+
+        assert!(regenerate_last_reply(&mut state));
+
+        // Everything up to and including the last user turn survives
+        // (including the earlier error); only its assistant+error
+        // tail is removed.
+        assert_eq!(
+            state.messages,
+            vec![
+                ChatMsg::user("first"),
+                ChatMsg::assistant("a1"),
+                ChatMsg::error("e1"),
+                ChatMsg::user("second"),
+            ]
+        );
+        assert_eq!(state.draft, "keep draft");
+        assert_eq!(state.ai_error, None);
+
+        // Already ending at the user turn: still `true` (idempotent
+        // preparation for `run_reply`), removes nothing. Method form.
+        assert!(state.regenerate_last_reply());
+        assert_eq!(state.messages.len(), 4);
+        assert_eq!(state.last_message(), Some(&ChatMsg::user("second")));
+    }
+
+    #[test]
+    fn regenerate_last_reply_without_user_message_is_false() {
+        for messages in [
+            vec![],
+            vec![ChatMsg::assistant("a")],
+            vec![ChatMsg::error("e"), ChatMsg::assistant("a")],
+        ] {
+            let mut state = state_with(messages);
+            state.ai_error = Some("keep error".to_string());
+            let before = state.clone();
+
+            assert!(!regenerate_last_reply(&mut state));
+            assert_eq!(state, before, "no-user regenerate must change nothing");
+        }
+    }
+
+    #[test]
+    fn message_count_by_role_counts_each_role_without_mutating() {
+        assert_eq!(message_count_by_role(&ChatState::default()), (0, 0, 0));
+        assert_eq!(ChatState::default().message_count_by_role(), (0, 0, 0));
+
+        let state = state_with(vec![
+            ChatMsg::user("u1"),
+            ChatMsg::assistant("a1"),
+            ChatMsg::error("e1"),
+            ChatMsg::user("u2"),
+            ChatMsg::user("u3"),
+            ChatMsg::assistant("a2"),
+        ]);
+        let before = state.clone();
+
+        // (user, assistant, error), in that order.
+        assert_eq!(message_count_by_role(&state), (3, 2, 1));
+        assert_eq!(state.message_count_by_role(), (3, 2, 1));
+        assert_eq!(state, before, "counting is pure");
+    }
+
+    #[test]
+    fn clear_conversation_preserves_connection_settings_sentinels() {
+        // Distinctive non-default connection values: resetting to
+        // `ChatState::default()` instead of preserving the fields
+        // would fail every assertion below.
+        let mut state = ChatState::new();
+        state.provider = "sentinel-provider".to_string();
+        state.model = "sentinel-model".to_string();
+        state.api_key_set = true;
+        state.messages = vec![ChatMsg::user("hi"), ChatMsg::assistant("reply")];
+        state.draft = "draft".to_string();
+        state.ai_error = Some("boom".to_string());
+        state.editing_last_user = true;
+
+        clear_conversation(&mut state);
+
+        assert!(state.messages.is_empty());
+        assert_eq!(state.draft, "");
+        assert_eq!(state.ai_error, None);
+        assert!(!state.editing_last_user);
+        assert_eq!(state.provider, "sentinel-provider");
+        assert_eq!(state.model, "sentinel-model");
+        assert!(state.api_key_set);
+
+        // Method form (reuse of `new_chat`) preserves them likewise.
+        let mut state = ChatState::new();
+        state.provider = "other-provider".to_string();
+        state.model = "other-model".to_string();
+        state.api_key_set = true;
+        state.messages = vec![ChatMsg::error("e")];
+        state.draft = "draft".to_string();
+        state.ai_error = Some("boom".to_string());
+        state.editing_last_user = true;
+
+        state.clear_conversation();
+
+        assert!(state.messages.is_empty());
+        assert_eq!(state.draft, "");
+        assert_eq!(state.ai_error, None);
+        assert!(!state.editing_last_user);
+        assert_eq!(state.provider, "other-provider");
+        assert_eq!(state.model, "other-model");
+        assert!(state.api_key_set);
+    }
+
+    #[test]
+    fn edit_and_regenerate_pair_with_run_reply_for_fresh_replies() {
+        // Edit + run_reply: the stale reply is gone from both the
+        // conversation and the history handed to the backend.
+        let mut state = state_with(vec![
+            ChatMsg::user("old ask"),
+            ChatMsg::assistant("stale answer"),
+        ]);
+        assert!(edit_last_user_message(&mut state, "new ask"));
+        let backend = FakeBackend::ok(vec![
+            AiChunk::Text("fresh".to_string()),
+            AiChunk::Done,
+        ]);
+        assert_eq!(run_reply(&mut state, &backend), Ok(()));
+        assert_eq!(
+            state.messages,
+            vec![ChatMsg::user("new ask"), ChatMsg::assistant("fresh")]
+        );
+        assert_eq!(backend.seen_history(), vec![ChatMsg::user("new ask")]);
+
+        // Regenerate + run_reply: same pairing, prompt kept verbatim.
+        let mut state = state_with(vec![
+            ChatMsg::user("ask"),
+            ChatMsg::assistant("stale"),
+            ChatMsg::error("boom"),
+        ]);
+        assert!(regenerate_last_reply(&mut state));
+        let backend = FakeBackend::ok(vec![
+            AiChunk::Text("regen".to_string()),
+            AiChunk::Done,
+        ]);
+        assert_eq!(run_reply(&mut state, &backend), Ok(()));
+        assert_eq!(
+            state.messages,
+            vec![ChatMsg::user("ask"), ChatMsg::assistant("regen")]
+        );
+        assert_eq!(backend.seen_history(), vec![ChatMsg::user("ask")]);
+    }
+
+    // -- conversation export: markdown / plain ------------------------------
+
+    #[test]
+    fn export_markdown_mixed_roles_including_error_golden() {
+        let state = state_with(vec![
+            ChatMsg::user("Make it vertical"),
+            ChatMsg::assistant("Done — 9:16 export queued."),
+            ChatMsg::error("No API key is set."),
+            ChatMsg::user("Thanks"),
+        ]);
+        let before = state.clone();
+
+        // Header, `## User`/`## Assistant`/`## Error` headings (error
+        // messages are included with their text, unlike `run_reply`'s
+        // provider history), blank-line separators, trailing newline.
+        // The `AiChatState` alias is the same type (T719).
+        let alias: &AiChatState = &state;
+        assert_eq!(
+            export_conversation_markdown(alias),
+            "# AI Conversation\n\
+             \n\
+             ## User\n\
+             \n\
+             Make it vertical\n\
+             \n\
+             ## Assistant\n\
+             \n\
+             Done — 9:16 export queued.\n\
+             \n\
+             ## Error\n\
+             \n\
+             No API key is set.\n\
+             \n\
+             ## User\n\
+             \n\
+             Thanks\n"
+        );
+        // Method form agrees with the free function.
+        assert_eq!(
+            state.export_conversation_markdown(),
+            export_conversation_markdown(&state)
+        );
+        assert_eq!(state, before, "export is pure");
+    }
+
+    #[test]
+    fn export_markdown_empty_conversation_is_header_only() {
+        assert_eq!(
+            export_conversation_markdown(&ChatState::default()),
+            "# AI Conversation\n"
+        );
+        assert_eq!(
+            export_conversation_markdown(&configured()),
+            "# AI Conversation\n"
+        );
+        assert_eq!(
+            ChatState::default().export_conversation_markdown(),
+            "# AI Conversation\n"
+        );
+    }
+
+    #[test]
+    fn export_markdown_text_passes_through_unescaped() {
+        // Documented passthrough: no trimming or escaping, so markdown
+        // characters in a body (including a `#` at a line start and a
+        // literal backslash) survive verbatim in the export.
+        let state = state_with(vec![
+            ChatMsg::user("# Title *em* [x](y) `code` | pipe \\ slash"),
+            ChatMsg::assistant("**bold**\n#not-a-real-heading\n- [ ] unchecked"),
+        ]);
+
+        assert_eq!(
+            export_conversation_markdown(&state),
+            "# AI Conversation\n\
+             \n\
+             ## User\n\
+             \n\
+             # Title *em* [x](y) `code` | pipe \\ slash\n\
+             \n\
+             ## Assistant\n\
+             \n\
+             **bold**\n\
+             #not-a-real-heading\n\
+             - [ ] unchecked\n"
+        );
+    }
+
+    #[test]
+    fn export_plain_mixed_roles_golden() {
+        let state = state_with(vec![
+            ChatMsg::user("Make it vertical"),
+            ChatMsg::assistant("Done."),
+            ChatMsg::error("No API key is set."),
+        ]);
+        let before = state.clone();
+
+        // One `{label}: {text}\n` entry per message (`You`, not the
+        // markdown heading's `User`), errors included, no header.
+        assert_eq!(
+            export_conversation_plain(&state),
+            "You: Make it vertical\nAssistant: Done.\nError: No API key is set.\n"
+        );
+        assert_eq!(
+            state.export_conversation_plain(),
+            export_conversation_plain(&state)
+        );
+        assert_eq!(state, before, "export is pure");
+    }
+
+    #[test]
+    fn export_plain_empty_and_newlines_preserved() {
+        // Empty conversation: empty string (no header in plain form).
+        assert_eq!(export_conversation_plain(&ChatState::default()), "");
+        assert_eq!(configured().export_conversation_plain(), "");
+
+        // Text newlines are preserved as-is: the label prefix appears
+        // only on the message's first line; no escaping or trimming.
+        let state = state_with(vec![
+            ChatMsg::user("line one\nline two"),
+            ChatMsg::assistant("# raw *markdown* stays"),
+            ChatMsg::error("boom\nsecond line"),
+        ]);
+        assert_eq!(
+            export_conversation_plain(&state),
+            "You: line one\nline two\n\
+             Assistant: # raw *markdown* stays\n\
+             Error: boom\nsecond line\n"
+        );
+    }
+
+    #[test]
+    fn export_includes_local_error_from_send_without_key() {
+        // The missing-key error appended by `send` is a message, so
+        // both exports carry it (and never grow an assistant reply).
+        let mut state = ChatState::new();
+        state.draft = "Make it vertical".to_string();
+        assert!(state.send());
+
+        assert_eq!(
+            export_conversation_markdown(&state),
+            format!(
+                "# AI Conversation\n\n## User\n\nMake it vertical\n\n## Error\n\n{MISSING_API_KEY_MESSAGE}\n"
+            )
+        );
+        assert_eq!(
+            export_conversation_plain(&state),
+            format!("You: Make it vertical\nError: {MISSING_API_KEY_MESSAGE}\n")
+        );
+    }
+
+    #[test]
+    fn export_terminating_newline_follows_verbatim_text() {
+        // The appended terminator comes after the verbatim text: a
+        // text already ending in `\n` yields a blank line. Documented
+        // passthrough, not trimming.
+        let state = state_with(vec![ChatMsg::user("hi\n")]);
+        assert_eq!(
+            export_conversation_markdown(&state),
+            "# AI Conversation\n\n## User\n\nhi\n\n"
+        );
+        assert_eq!(export_conversation_plain(&state), "You: hi\n\n");
     }
 }
