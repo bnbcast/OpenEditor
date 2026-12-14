@@ -2293,6 +2293,22 @@ pub struct ExportClipSpec {
     pub width: u32,
     /// Clip frame height in pixels (must be positive).
     pub height: u32,
+    /// Playback rate for this segment (source seconds per timeline
+    /// second; finite and `> 0`, default `1.0` at construction sites).
+    /// `1.0` is byte-identical legacy behaviour in
+    /// [`build_concat_export_args`] (no speed chain emitted); any
+    /// other rate adds `setpts=PTS/<speed>,fps=<fps>` to the
+    /// per-input chain. The project extractor populates this from
+    /// the web SpeedEngine semantics (T2433): constant-rate clips
+    /// carry their sanitized `Clip.speed`, and speed-ramped clips
+    /// are pre-segmented into constant-rate specs here.
+    pub speed: f64,
+    /// Project frame rate in fps (threaded from
+    /// `ProjectSettings.frame_rate` by the extractor). Emitted as
+    /// the `fps=` normalisation target only when `speed != 1.0`;
+    /// ignored (and unvalidated) at `1.0`, so legacy specs stay
+    /// byte-identical whatever value they carry there.
+    pub fps: f64,
     /// Two-pass vidstab settings when this clip requests
     /// stabilization, else `None` (the unstabilized majority; the
     /// concat builders ignore this field entirely). Populated by
@@ -2594,6 +2610,12 @@ pub fn xfade_join_filter(
 ///   regular files and no stdin pipe carries media here.
 /// - Per-input chain: `[i:v]trim=start=<in>:end=<out>,setpts=PTS-STARTPTS,
 ///   scale=<W>:<H>:flags=lanczos[v{i}]`, where `W`/`H` are the *first*
+///   When a clip's `speed != 1.0` (T2433), the chain gains
+///   `,setpts=PTS/<speed>,fps=<fps>` between the `setpts` normalise
+///   and the `scale=`: the rate rescale plays the segment faster/
+///   slower and `fps=` (the spec's project frame rate) normalises
+///   it for `concat`. At `speed == 1.0` nothing is emitted and the
+///   argv is byte-identical to the pre-speed shape above.
 ///   clip's dimensions (ffmpeg `concat` requires one size/format for all
 ///   segments), joined by `;` and finished with
 ///   `[v0]...[v{n-1}]concat=n=N:v=1:a=0[v]` -- the [`concat_video_filter_complex`]
@@ -2619,8 +2641,9 @@ pub fn xfade_join_filter(
 ///
 /// Errors (named, with the clip index where one applies): empty `clips`
 /// or empty `output`; an empty `source`; a non-finite or negative
-/// `in_sec`/`out_sec`/`timeline_start`; `out_sec <= in_sec`; or a zero
-/// `width`/`height`. Pure: no filesystem, process, or environment access
+/// `in_sec`/`out_sec`/`timeline_start`; `out_sec <= in_sec`; a zero
+/// `width`/`height`; a non-finite or non-positive `speed`; or a
+/// non-finite/non-positive `fps` when `speed != 1.0`. Pure: no filesystem, process, or environment access
 /// (spawn it via [`run_concat_stage`], which verifies the output with
 /// [`check_output_file`]).
 pub fn build_concat_export_args(
@@ -2663,6 +2686,22 @@ pub fn build_concat_export_args(
         if clip.height == 0 {
             return Err(format!("clips[{index}].height must be positive"));
         }
+        // Speed (T2433): finite and positive always (a zero/negative/
+        // non-finite rate cannot be rendered); `fps` is validated
+        // only when it will actually be emitted (`speed != 1.0`), so
+        // a legacy `1.0` spec carrying any fps value stays valid.
+        if !clip.speed.is_finite() || clip.speed <= 0.0 {
+            return Err(format!(
+                "clips[{index}].speed must be finite and > 0 (got {})",
+                clip.speed
+            ));
+        }
+        if clip.speed != 1.0 && (!clip.fps.is_finite() || clip.fps <= 0.0) {
+            return Err(format!(
+                "clips[{index}].fps must be finite and > 0 when speed != 1 (got {})",
+                clip.fps
+            ));
+        }
     }
 
     // Scale target: the first clip's dimensions, for every input.
@@ -2678,8 +2717,24 @@ pub fn build_concat_export_args(
         } else {
             format!("v{index}")
         };
+        // Speed chain (T2433): only when `speed != 1.0`, so `1.0`
+        // argv stays byte-identical to the legacy goldens. The rate
+        // rescale (`setpts=PTS/<r>`: `r > 1` compresses timestamps,
+        // playing faster) comes first, then `fps=` normalises the
+        // segment to the project frame rate for `concat` (which
+        // requires one rate/size for all segments). Numbers use the
+        // module's shortest-decimal formatter (integers bare).
+        let speed_chain = if clip.speed == 1.0 {
+            String::new()
+        } else {
+            format!(
+                ",setpts=PTS/{},fps={}",
+                format_concat_sec(clip.speed),
+                format_concat_sec(clip.fps)
+            )
+        };
         graph.push_str(&format!(
-            "[{index}:v]trim=start={}:end={},setpts=PTS-STARTPTS,scale={target_width}:{target_height}:flags=lanczos[{label}]",
+            "[{index}:v]trim=start={}:end={},setpts=PTS-STARTPTS{speed_chain},scale={target_width}:{target_height}:flags=lanczos[{label}]",
             format_concat_sec(clip.in_sec),
             format_concat_sec(clip.out_sec)
         ));
@@ -5561,6 +5616,639 @@ fn extractor_effect_is_supported(effect: &model::Effect) -> bool {
     crate::effects::effect_state_from_model(effect).is_some()
 }
 
+/// Web SpeedEngine speed bounds (`speed-engine.ts` `SPEED_MIN` /
+/// `SPEED_MAX`): sanitized rates clamp into `0.1..=20.0` after the
+/// reject check below.
+const EXPORT_SPEED_MIN: f64 = 0.1;
+const EXPORT_SPEED_MAX: f64 = 20.0;
+
+/// Duration-vs-integral agreement tolerance (seconds) for the
+/// speed-span reject in [`export_speed_segments`] (T2433 binding
+/// decision: reject when `|clip.duration - ∫ds/rate(s)| > 1e-3`,
+/// never clamp -- the K7 reject-never-clamp precedent).
+const EXPORT_SPEED_DURATION_TOL_SEC: f64 = 1e-3;
+
+/// Sanitize one web-domain playback rate: `Some(clamped)` for a
+/// finite positive rate clamped to the web `0.1..=20.0` range
+/// (`SpeedEngine.clampSpeed`), `None` for a non-finite or
+/// non-positive rate (the extractor rejects those by name rather
+/// than clamping them into a silently different playback).
+fn sanitize_web_export_rate(rate: f64) -> Option<f64> {
+    if rate.is_finite() && rate > 0.0 {
+        Some(rate.clamp(EXPORT_SPEED_MIN, EXPORT_SPEED_MAX))
+    } else {
+        None
+    }
+}
+
+/// One sanitized speed-ramp key in SOURCE domain (T2433): `time` is
+/// seconds relative to the clip's source-span start (`in_point`),
+/// matching web `SpeedEngine` (`originalDuration = outPoint -
+/// inPoint`, key times fed to `getSpeedAtSourceTime` in that
+/// relative domain). Deliberately NOT `crate::speed`'s
+/// timeline-domain model, whose `segment_boundaries` must not be
+/// reused for export.
+#[derive(Debug, Clone)]
+struct ExportSpeedKey {
+    time: f64,
+    speed: f64,
+    easing: String,
+}
+
+/// One constant-rate export segment of a (possibly ramped) clip:
+/// absolute source `[in_sec, out_sec]` played at `speed`, occupying
+/// `timeline_duration == (out_sec - in_sec) / speed` (up to the
+/// numeric-integration rounding the rate was derived from).
+#[derive(Debug, Clone)]
+struct ExportSpeedSegment {
+    in_sec: f64,
+    out_sec: f64,
+    speed: f64,
+    timeline_duration: f64,
+}
+
+/// Cubic-bezier easing solver, ported from web
+/// `easing-functions.ts` `cubicBezier` (Newton-Raphson with a
+/// bisection fallback; the fallback loop is bounded at 64
+/// iterations where the web loop is unbounded -- same `1e-6`
+/// tolerance, so results agree).
+fn export_speed_cubic_bezier(t: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
+    let cx = 3.0 * x1;
+    let bx = 3.0 * (x2 - x1) - cx;
+    let ax = 1.0 - cx - bx;
+    let cy = 3.0 * y1;
+    let by = 3.0 * (y2 - y1) - cy;
+    let ay = 1.0 - cy - by;
+    let sample_x = |u: f64| ((ax * u + bx) * u + cx) * u;
+    let sample_y = |u: f64| ((ay * u + by) * u + cy) * u;
+    let deriv_x = |u: f64| (3.0 * ax * u + 2.0 * bx) * u + cx;
+    let mut u = t;
+    for _ in 0..8 {
+        let err = sample_x(u) - t;
+        if err.abs() < 1e-6 {
+            return sample_y(u);
+        }
+        let slope = deriv_x(u);
+        if slope.abs() < 1e-6 {
+            break;
+        }
+        u -= err / slope;
+    }
+    let mut lo = 0.0;
+    let mut hi = 1.0;
+    u = t;
+    for _ in 0..64 {
+        let x = sample_x(u);
+        if (x - t).abs() < 1e-6 {
+            break;
+        }
+        if t > x {
+            lo = u;
+        } else {
+            hi = u;
+        }
+        u = (lo + hi) * 0.5;
+    }
+    sample_y(u)
+}
+
+fn export_speed_bounce_out(t: f64) -> f64 {
+    const N1: f64 = 7.5625;
+    const D1: f64 = 2.75;
+    if t < 1.0 / D1 {
+        N1 * t * t
+    } else if t < 2.0 / D1 {
+        let u = t - 1.5 / D1;
+        N1 * u * u + 0.75
+    } else if t < 2.5 / D1 {
+        let u = t - 2.25 / D1;
+        N1 * u * u + 0.9375
+    } else {
+        let u = t - 2.625 / D1;
+        N1 * u * u + 0.984375
+    }
+}
+
+fn export_speed_elastic_in(t: f64) -> f64 {
+    const C4: f64 = (2.0 * std::f64::consts::PI) / 3.0;
+    if t == 0.0 {
+        0.0
+    } else if t == 1.0 {
+        1.0
+    } else {
+        -(2f64.powf(10.0 * t - 10.0)) * ((t * 10.0 - 10.75) * C4).sin()
+    }
+}
+
+fn export_speed_elastic_out(t: f64) -> f64 {
+    const C4: f64 = (2.0 * std::f64::consts::PI) / 3.0;
+    if t == 0.0 {
+        0.0
+    } else if t == 1.0 {
+        1.0
+    } else {
+        (2f64.powf(-10.0 * t)) * ((t * 10.0 - 0.75) * C4).sin() + 1.0
+    }
+}
+
+fn export_speed_elastic_in_out(t: f64) -> f64 {
+    const C5: f64 = (2.0 * std::f64::consts::PI) / 4.5;
+    if t == 0.0 {
+        0.0
+    } else if t == 1.0 {
+        1.0
+    } else if t < 0.5 {
+        -((2f64.powf(20.0 * t - 10.0)) * ((20.0 * t - 11.125) * C5).sin()) / 2.0
+    } else {
+        ((2f64.powf(-20.0 * t + 10.0)) * ((20.0 * t - 11.125) * C5).sin()) / 2.0 + 1.0
+    }
+}
+
+/// Easing application ported from web `AnimationEngine.applyEasing`
+/// + `EASING_FUNCTIONS` (`animation-engine.ts` /
+/// `animation/easing-functions.ts`), for every `EasingType` name the
+/// model can carry. `SpeedEngine.getSpeedAtSourceTime` shapes each
+/// key interval with its START key's easing, which is how the
+/// caller uses this. `"bezier"` carries no handles on a
+/// `SpeedKeyframe` (the model has none), so it takes the web
+/// default curve `(0.25, 0.1, 0.25, 1.0)` -- the same curve the
+/// `"ease"` table entry uses. An unknown easing name falls back to
+/// linear, exactly like `AnimationEngine.applyEasing`'s default
+/// branch (documented divergence-free: web renders it linear too).
+fn export_speed_easing(t: f64, easing: &str) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    const C1: f64 = 1.70158;
+    const C2: f64 = C1 * 1.525;
+    const C3: f64 = C1 + 1.0;
+    match easing {
+        "linear" => t,
+        "ease" | "bezier" => export_speed_cubic_bezier(t, 0.25, 0.1, 0.25, 1.0),
+        "ease-in" | "easeInQuad" => t * t,
+        "ease-out" | "easeOutQuad" => 1.0 - (1.0 - t) * (1.0 - t),
+        "ease-in-out" | "easeInOutQuad" => {
+            if t < 0.5 {
+                2.0 * t * t
+            } else {
+                1.0 - ((-2.0 * t + 2.0).powi(2)) / 2.0
+            }
+        }
+        "hold" => {
+            if t >= 1.0 {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        "smoothstep" => t * t * (3.0 - 2.0 * t),
+        "smootherstep" => t * t * t * (t * (t * 6.0 - 15.0) + 10.0),
+        "snappy" => export_speed_cubic_bezier(t, 0.19, 1.0, 0.22, 1.0),
+        "smooth" => export_speed_cubic_bezier(t, 0.4, 0.0, 0.2, 1.0),
+        "easeInCubic" => t * t * t,
+        "easeOutCubic" => 1.0 - (1.0 - t).powi(3),
+        "easeInOutCubic" => {
+            if t < 0.5 {
+                4.0 * t * t * t
+            } else {
+                1.0 - ((-2.0 * t + 2.0).powi(3)) / 2.0
+            }
+        }
+        "easeInQuart" => t.powi(4),
+        "easeOutQuart" => 1.0 - (1.0 - t).powi(4),
+        "easeInOutQuart" => {
+            if t < 0.5 {
+                8.0 * t * t * t * t
+            } else {
+                1.0 - ((-2.0 * t + 2.0).powi(4)) / 2.0
+            }
+        }
+        "easeInQuint" => t.powi(5),
+        "easeOutQuint" => 1.0 - (1.0 - t).powi(5),
+        "easeInOutQuint" => {
+            if t < 0.5 {
+                16.0 * t.powi(5)
+            } else {
+                1.0 - ((-2.0 * t + 2.0).powi(5)) / 2.0
+            }
+        }
+        "easeInSine" => 1.0 - ((t * std::f64::consts::FRAC_PI_2).cos()),
+        "easeOutSine" => (t * std::f64::consts::FRAC_PI_2).sin(),
+        "easeInOutSine" => -((std::f64::consts::PI * t).cos() - 1.0) / 2.0,
+        "easeInExpo" => {
+            if t == 0.0 {
+                0.0
+            } else {
+                2f64.powf(10.0 * t - 10.0)
+            }
+        }
+        "easeOutExpo" => {
+            if t == 1.0 {
+                1.0
+            } else {
+                1.0 - 2f64.powf(-10.0 * t)
+            }
+        }
+        "easeInOutExpo" => {
+            if t == 0.0 {
+                0.0
+            } else if t == 1.0 {
+                1.0
+            } else if t < 0.5 {
+                2f64.powf(20.0 * t - 10.0) / 2.0
+            } else {
+                (2.0 - 2f64.powf(-20.0 * t + 10.0)) / 2.0
+            }
+        }
+        "easeInCirc" => 1.0 - (1.0 - t * t).sqrt(),
+        "easeOutCirc" => (1.0 - (t - 1.0).powi(2)).sqrt(),
+        "easeInOutCirc" => {
+            if t < 0.5 {
+                (1.0 - (1.0 - (2.0 * t).powi(2)).sqrt()) / 2.0
+            } else {
+                ((1.0 - (-2.0 * t + 2.0).powi(2)).sqrt() + 1.0) / 2.0
+            }
+        }
+        "easeInBack" => C3 * t.powi(3) - C1 * t * t,
+        "easeOutBack" => 1.0 + C3 * (t - 1.0).powi(3) + C1 * (t - 1.0).powi(2),
+        "easeInOutBack" => {
+            if t < 0.5 {
+                ((2.0 * t).powi(2) * (((C2 + 1.0) * 2.0 * t) - C2)) / 2.0
+            } else {
+                (((2.0 * t - 2.0).powi(2)) * (((C2 + 1.0) * (2.0 * t - 2.0)) + C2) + 2.0) / 2.0
+            }
+        }
+        "easeInBackStrong" => {
+            const OVERSHOOT: f64 = 2.70158;
+            (OVERSHOOT + 1.0) * t.powi(3) - OVERSHOOT * t * t
+        }
+        "easeOutBackStrong" => {
+            const OVERSHOOT: f64 = 2.70158;
+            1.0 + (OVERSHOOT + 1.0) * (t - 1.0).powi(3) + OVERSHOOT * (t - 1.0).powi(2)
+        }
+        "easeInOutBackStrong" => {
+            const OVERSHOOT: f64 = 2.70158 * 1.525;
+            if t < 0.5 {
+                ((2.0 * t).powi(2) * (((OVERSHOOT + 1.0) * 2.0 * t) - OVERSHOOT)) / 2.0
+            } else {
+                (((2.0 * t - 2.0).powi(2)) * (((OVERSHOOT + 1.0) * (2.0 * t - 2.0)) + OVERSHOOT) + 2.0) / 2.0
+            }
+        }
+        "easeInElastic" => export_speed_elastic_in(t),
+        "easeOutElastic" => export_speed_elastic_out(t),
+        "easeInOutElastic" => export_speed_elastic_in_out(t),
+        "easeInElasticSoft" => t + (export_speed_elastic_in(t) - t) * 0.65,
+        "easeOutElasticSoft" => t + (export_speed_elastic_out(t) - t) * 0.65,
+        "easeInOutElasticSoft" => t + (export_speed_elastic_in_out(t) - t) * 0.65,
+        "easeInBounce" => 1.0 - export_speed_bounce_out(1.0 - t),
+        "easeOutBounce" => export_speed_bounce_out(t),
+        "easeInOutBounce" => {
+            if t < 0.5 {
+                (1.0 - export_speed_bounce_out(1.0 - 2.0 * t)) / 2.0
+            } else {
+                (1.0 + export_speed_bounce_out(2.0 * t - 1.0)) / 2.0
+            }
+        }
+        "easeInBounceSmall" => t + (1.0 - export_speed_bounce_out(1.0 - t) - t) * 0.82,
+        "easeOutBounceSmall" => t + (export_speed_bounce_out(t) - t) * 0.82,
+        "easeInOutBounceSmall" => {
+            let bounced = if t < 0.5 {
+                (1.0 - export_speed_bounce_out(1.0 - 2.0 * t)) / 2.0
+            } else {
+                (1.0 + export_speed_bounce_out(2.0 * t - 1.0)) / 2.0
+            };
+            t + (bounced - t) * 0.82
+        }
+        // Unknown easing name: linear (web `applyEasing` fallback).
+        _ => t,
+    }
+}
+
+/// Rate at relative source time `s` (seconds from the span start),
+/// ported from `SpeedEngine.getSpeedAtSourceTime`: no keys -> the
+/// constant base rate; before/at the first key -> the first key's
+/// rate; at/after the last key -> the last key's rate; between keys
+/// -> `r1 + (r2 - r1) * easing(progress)` shaped by the START key's
+/// easing. `keys` must be sorted ascending and deduped (see
+/// [`sanitize_export_speed_keys`]).
+fn export_speed_rate_at(keys: &[ExportSpeedKey], base_rate: f64, s: f64) -> f64 {
+    if keys.is_empty() {
+        return base_rate;
+    }
+    if s <= keys[0].time {
+        return keys[0].speed;
+    }
+    let last = &keys[keys.len() - 1];
+    if s >= last.time {
+        return last.speed;
+    }
+    for pair in keys.windows(2) {
+        let (a, b) = (&pair[0], &pair[1]);
+        if s >= a.time && s <= b.time {
+            let span = b.time - a.time;
+            let progress = if span > 0.0 { (s - a.time) / span } else { 0.0 };
+            let eased = export_speed_easing(progress, &a.easing);
+            return a.speed + (b.speed - a.speed) * eased;
+        }
+    }
+    base_rate
+}
+
+/// Numeric `∫[a, b] ds / rate(s)` over relative source times by
+/// Simpson's rule (8 panels) on [`export_speed_rate_at`] -- the
+/// local port of web's numeric playback-time integration
+/// (`SpeedEngine.integratePlaybackTime`). A non-positive or
+/// non-finite sampled rate (only reachable through an easing
+/// overshoot interpolating a key interval through zero) rejects by
+/// name instead of integrating through a singularity.
+fn export_speed_integral_inv_rate(
+    clip_id: &str,
+    keys: &[ExportSpeedKey],
+    base_rate: f64,
+    a: f64,
+    b: f64,
+) -> Result<f64, String> {
+    if b <= a {
+        return Ok(0.0);
+    }
+    const PANELS: usize = 8;
+    let h = (b - a) / PANELS as f64;
+    let mut sum = 0.0;
+    for i in 0..=PANELS {
+        let s = a + h * i as f64;
+        let rate = export_speed_rate_at(keys, base_rate, s);
+        if !rate.is_finite() || rate <= 0.0 {
+            return Err(format!(
+                "stage 'extract': clip {clip_id}: speed rate {rate} at source \
+                 time {s}s must be finite and > 0 (speed ramp cannot be \
+                 integrated)"
+            ));
+        }
+        let weight = if i == 0 || i == PANELS {
+            1.0
+        } else if i % 2 == 1 {
+            4.0
+        } else {
+            2.0
+        };
+        sum += weight / rate;
+    }
+    Ok(sum * h / 3.0)
+}
+
+/// Sanitize a clip's model `speed_keyframes` into sorted
+/// source-domain keys: keys with a negative or non-finite `time`
+/// are dropped; a surviving key whose `speed` is non-finite or
+/// `<= 0` rejects by name; surviving rates clamp to the web
+/// `0.1..=20.0` range. Sorting is stable with keep-first dedupe of
+/// exact duplicate times (mirroring `crate::speed::sanitize_speed_keys`
+/// ordering, on the model's own fields).
+fn sanitize_export_speed_keys(clip: &model::Clip) -> Result<Vec<ExportSpeedKey>, String> {
+    let Some(raw_keys) = &clip.speed_keyframes else {
+        return Ok(Vec::new());
+    };
+    let mut keys: Vec<ExportSpeedKey> = Vec::with_capacity(raw_keys.len());
+    for key in raw_keys {
+        if !key.time.is_finite() || key.time < 0.0 {
+            continue;
+        }
+        let Some(speed) = sanitize_web_export_rate(key.speed) else {
+            return Err(format!(
+                "stage 'extract': clip {}: speed_keyframe {} at {}s: speed {} \
+                 must be finite and > 0 (web SpeedEngine range \
+                 {EXPORT_SPEED_MIN}..={EXPORT_SPEED_MAX})",
+                clip.id, key.id, key.time, key.speed
+            ));
+        };
+        keys.push(ExportSpeedKey {
+            time: key.time,
+            speed,
+            easing: key.easing.clone(),
+        });
+    }
+    keys.sort_by(|a, b| a.time.total_cmp(&b.time));
+    let mut deduped: Vec<ExportSpeedKey> = Vec::with_capacity(keys.len());
+    for key in keys {
+        if matches!(deduped.last(), Some(prev) if prev.time == key.time) {
+            continue;
+        }
+        deduped.push(key);
+    }
+    Ok(deduped)
+}
+
+/// Segment one clip into constant-rate export segments under the
+/// web SpeedEngine semantics (T2433). The source span is
+/// `out_point - in_point` when `out_point` is finite and greater
+/// than `in_point`; without a ramp an unusable `out_point` falls
+/// back to `duration * base_rate` (the old `in + duration` shape at
+/// rate 1), while a ramped clip without a usable `out_point`
+/// rejects (its span cannot be recovered from the timeline
+/// duration alone). The integral `∫ds/rate(s)` over the span must
+/// agree with `clip.duration` within `1e-3`s or the clip rejects by
+/// name -- never clamped (K7 precedent, binding decision b).
+///
+/// No keys: a single segment at the sanitized base rate. With keys:
+/// boundaries are the span ends plus every key time clipped into
+/// the span; each key interval is subdivided into pieces of at
+/// most `0.1`s of source, and each piece's constant rate is
+/// `Δs / ∫ds/rate(s)` over that piece (Simpson integration), so
+/// `Σ (out - in) / speed == ∫ds/rate(s) == clip.duration` (within
+/// the `1e-3` agreement tolerance) by construction.
+fn export_speed_segments(
+    clip: &model::Clip,
+    base_rate: f64,
+    keys: &[ExportSpeedKey],
+) -> Result<Vec<ExportSpeedSegment>, String> {
+    let clip_id = clip.id.as_str();
+    let duration = clip.duration;
+    let span = if clip.out_point.is_finite() && clip.out_point > clip.in_point {
+        clip.out_point - clip.in_point
+    } else if !keys.is_empty() {
+        return Err(format!(
+            "stage 'extract': clip {clip_id}: speed-ramped clip requires a \
+             valid out_point > in_point to determine its source span \
+             (got in_point {}, out_point {})",
+            clip.in_point, clip.out_point
+        ));
+    } else {
+        duration * base_rate
+    };
+    if !span.is_finite() || span <= 0.0 {
+        return Err(format!(
+            "stage 'extract': clip {clip_id}: source span (out_point - \
+             in_point) must be finite and > 0 (got {span})"
+        ));
+    }
+    let span_end = clip.in_point + span;
+    if !span_end.is_finite() {
+        return Err(format!(
+            "stage 'extract': clip {clip_id}: source range (in_point + span) \
+             must be finite (got {span_end})"
+        ));
+    }
+    if keys.is_empty() {
+        let integral = span / base_rate;
+        if (integral - duration).abs() > EXPORT_SPEED_DURATION_TOL_SEC {
+            return Err(format!(
+                "stage 'extract': clip {clip_id}: duration {duration} diverges \
+                 from the speed integral {integral} (source span {span}s at \
+                 speed {base_rate}) by more than {EXPORT_SPEED_DURATION_TOL_SEC}s; \
+                 trim the clip or fix its speed, then export again"
+            ));
+        }
+        return Ok(vec![ExportSpeedSegment {
+            in_sec: clip.in_point,
+            out_sec: span_end,
+            speed: base_rate,
+            timeline_duration: integral,
+        }]);
+    }
+    // Boundaries: span ends plus key times clipped into the span,
+    // sorted and deduped; each interval subdivided to <= 0.1s.
+    let mut bounds: Vec<f64> = vec![0.0, span];
+    for key in keys {
+        if key.time > 0.0 && key.time < span {
+            bounds.push(key.time);
+        }
+    }
+    bounds.sort_by(|a, b| a.total_cmp(b));
+    bounds.dedup_by(|a, b| *a == *b);
+    let mut segments: Vec<ExportSpeedSegment> = Vec::new();
+    let mut total_integral = 0.0;
+    for pair in bounds.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if b <= a {
+            continue;
+        }
+        let pieces = ((b - a) / 0.1).ceil().max(1.0) as usize;
+        for piece in 0..pieces {
+            let s0 = a + (b - a) * (piece as f64 / pieces as f64);
+            let s1 = if piece + 1 == pieces {
+                b
+            } else {
+                a + (b - a) * ((piece + 1) as f64 / pieces as f64)
+            };
+            let integral =
+                export_speed_integral_inv_rate(clip_id, keys, base_rate, s0, s1)?;
+            if !integral.is_finite() || integral <= 0.0 {
+                return Err(format!(
+                    "stage 'extract': clip {clip_id}: speed integral over \
+                     source [{s0}, {s1}]s must be finite and > 0 (got {integral})"
+                ));
+            }
+            let rate = (s1 - s0) / integral;
+            if !rate.is_finite() || rate <= 0.0 {
+                return Err(format!(
+                    "stage 'extract': clip {clip_id}: speed rate {rate} over \
+                     source [{s0}, {s1}]s must be finite and > 0"
+                ));
+            }
+            total_integral += integral;
+            segments.push(ExportSpeedSegment {
+                in_sec: clip.in_point + s0,
+                out_sec: clip.in_point + s1,
+                speed: rate,
+                timeline_duration: integral,
+            });
+        }
+    }
+    if (total_integral - duration).abs() > EXPORT_SPEED_DURATION_TOL_SEC {
+        return Err(format!(
+            "stage 'extract': clip {clip_id}: duration {duration} diverges \
+             from the speed integral {total_integral} (source span {span}s \
+             under its speed ramp) by more than \
+             {EXPORT_SPEED_DURATION_TOL_SEC}s; trim the clip or fix its \
+             speed ramp, then export again"
+        ));
+    }
+    Ok(segments)
+}
+
+/// Pre-split ramped clips in a cloned project into per-segment
+/// constant-speed clips for the delegated audio extractor (T2433
+/// §4): each segment becomes a clip with `speed = rate_i`,
+/// `speed_keyframes = None`, its own source `in/out_point` and a
+/// timeline `duration`/`start_time` advanced by the segment's
+/// timeline length, so `crate::audio_mixdown` (which reads only the
+/// base speed) renders exactly the ramped audio. Fades are
+/// timeline-domain: only the first segment keeps `fade_in` and only
+/// the last keeps `fade_out` (fade origin rides the first segment).
+/// Clips with freeze frames, an unusable base rate, or a ramp
+/// [`export_speed_segments`] rejects are left unsplit -- the
+/// delegation has no error channel, so freeze/broken ramps on
+/// non-video tracks keep the extractor's base-speed behaviour; the
+/// chosen video track's ramps were already validated with a named
+/// reject before this point.
+fn presplit_ramped_clips_for_audio(project: &mut model::Project) {
+    for track in &mut project.timeline.tracks {
+        let clips = std::mem::take(&mut track.clips);
+        let mut out: Vec<model::Clip> = Vec::with_capacity(clips.len());
+        for clip in clips {
+            let has_ramp = clip
+                .speed_keyframes
+                .as_ref()
+                .is_some_and(|keys| !keys.is_empty());
+            let has_freeze = clip
+                .freeze_frames
+                .as_ref()
+                .is_some_and(|frames| !frames.is_empty());
+            if !has_ramp || has_freeze {
+                out.push(clip);
+                continue;
+            }
+            let base_rate = match sanitize_web_export_rate(clip.speed.unwrap_or(1.0)) {
+                Some(rate) => rate,
+                None => {
+                    out.push(clip);
+                    continue;
+                }
+            };
+            let keys = match sanitize_export_speed_keys(&clip) {
+                Ok(keys) if !keys.is_empty() => keys,
+                _ => {
+                    out.push(clip);
+                    continue;
+                }
+            };
+            let segments = match export_speed_segments(&clip, base_rate, &keys) {
+                Ok(segments) => segments,
+                Err(_) => {
+                    out.push(clip);
+                    continue;
+                }
+            };
+            let count = segments.len();
+            let mut cursor = clip.start_time;
+            for (index, segment) in segments.iter().enumerate() {
+                let mut seg_clip = clip.clone();
+                seg_clip.id = format!("{}-seg{index}", clip.id);
+                seg_clip.start_time = cursor;
+                seg_clip.duration = segment.timeline_duration;
+                seg_clip.in_point = segment.in_sec;
+                seg_clip.out_point = segment.out_sec;
+                seg_clip.speed = Some(segment.speed);
+                seg_clip.speed_keyframes = None;
+                if let Some(fade) = &clip.fade {
+                    let first = index == 0;
+                    let last = index + 1 == count;
+                    if (first && fade.fade_in > 0.0) || (last && fade.fade_out > 0.0) {
+                        seg_clip.fade = Some(model::ClipFade {
+                            fade_in: if first { fade.fade_in } else { 0.0 },
+                            fade_out: if last { fade.fade_out } else { 0.0 },
+                            origin: if first { fade.origin.clone() } else { None },
+                            extra: fade.extra.clone(),
+                        });
+                    } else {
+                        seg_clip.fade = None;
+                    }
+                }
+                cursor += segment.timeline_duration;
+                out.push(seg_clip);
+            }
+        }
+        track.clips = out;
+    }
+}
+
 /// Trim extracted [`crate::audio_mixdown::MixdownClip`]s to the
 /// half-open timeline range `[range_start, range_end)` (range-aware
 /// extraction, T1723): the post-extraction counterpart of the video
@@ -5666,19 +6354,19 @@ fn trim_mixdown_clips_to_range(
 ///
 /// Validation scope: the chosen visible video track is validated
 /// exactly as in the base extractor -- every clip on it, including
-/// clips the range will drop (speed `!= 1`, unsupported features,
+/// clips the range will drop (invalid speed/ramp, unsupported features,
 /// unresolvable media, the past-media-end guard on the *untrimmed*
 /// span, and the project-level rejects) -- and trimming happens on
 /// the validated specs afterwards. A range therefore never exempts
 /// an out-of-range clip from the track's own validation; it only
 /// slices the resulting specs.
 ///
-/// Video trimming: clips whose timeline span `[start_time,
-/// start_time + (out_sec - in_sec) / speed_rate)` overlaps the
+/// Video trimming: segments whose timeline span `[timeline_start,
+/// timeline_start + (out_sec - in_sec) / speed)` overlaps the
 /// half-open clamped range `[start, clamped_end)` are kept (boundary
-/// touches do not overlap), where `speed_rate` is the clip's `speed`
-/// (`None` = 1; kept clips already passed the `!= 1` reject, so this
-/// is 1 within tolerance -- the math is written generally, mirroring
+/// touches do not overlap), where `speed` is each segment's own
+/// constant rate (T2433: a speed-ramped clip contributes many
+/// segment specs, each trimmed at its own rate, mirroring
 /// [`crate::audio_mixdown::MixdownClip::effective_duration_sec`]).
 /// Each kept spec is trimmed to the intersection:
 /// `in_sec += (intersect_start - clip_start) * speed_rate`,
@@ -5767,14 +6455,20 @@ pub fn export_specs_from_project(
 /// -- a gap or overlap between consecutive clips is an `Err` naming
 /// both clip indices, because the concat builder butt-joins in slice
 /// order and cannot represent either. Per clip: `source` from
-/// `media_paths`, `in_sec` = `in_point`, `out_sec` =
-/// `in_point + effective_duration()`, `timeline_start` = `start_time`,
-/// and `width`/`height` = the `width`/`height` parameters for EVERY
-/// clip (dialog-authoritative output size; zero/odd is an `Err`), so
-/// the builder stretches every clip to the output dimensions (the
-/// documented P0 aspect behaviour, spec §14.1). P0 rejects, naming
-/// the clip and feature: `speed` ≠ 1 (±1e-6; `None` = 1), `reversed`,
-/// keyframes / speed keyframes / freeze frames, enabled effects
+/// `media_paths`, and one or more segment specs (T2433 speed
+/// segmentation, see [`export_speed_segments`]): `in_sec`/`out_sec`
+/// are the segment's absolute source bounds, `timeline_start` is
+/// cumulative from `start_time`, `speed` is the segment rate and
+/// `fps` is `settings.frame_rate`. At rate 1 with no ramp this is
+/// exactly the old single-spec mapping (`in_point` ..
+/// `in_point + duration`). `width`/`height` = the `width`/`height`
+/// parameters for EVERY clip (dialog-authoritative output size;
+/// zero/odd is an `Err`), so the builder stretches every clip to
+/// the output dimensions (the documented P0 aspect behaviour, spec
+/// §14.1). P0 rejects, naming the clip and feature: a non-finite/
+/// non-positive base or ramp-key `speed`, a ramped clip without a
+/// usable `out_point`, `|clip.duration - ∫ds/rate(s)| > 1e-3`,
+/// `reversed`, keyframes / freeze frames, enabled effects
 /// whose kind the export filter chain cannot render (supported
 /// enabled effects pass -- the runner threads them globally, see
 /// [`extractor_effect_is_supported`]), enabled stabilization
@@ -5785,9 +6479,8 @@ pub fn export_specs_from_project(
 /// non-identity transform or a crop, non-`normal` blend mode,
 /// color grading / chroma key / time interpolation /
 /// object removal, image media, track transitions, visible
-/// text/shape/svg/sticker clip collections, an `out_point` diverging
-/// from `in_point + duration` by > 1e-3 (when `out_point > in_point`),
-/// a source range (`in_point + effective_duration()`) exceeding the
+/// text/shape/svg/sticker clip collections,
+/// a source range (`in_point + source span`) exceeding the
 /// media item's known `metadata.duration` by > 1e-3 (K7-CLAMP §8:
 /// tolerance `1e-3`, mirroring `TOL_SEC` -- a clip trimmed exactly to
 /// the container duration passes, only genuinely past-end spans are
@@ -5818,7 +6511,10 @@ pub fn export_specs_from_project(
 /// are not applied, and audio clips are not window-clamped to the
 /// returned duration (the reused extractor takes no window). The one
 /// §4.3 project-level reject applied here is `sample_rate != 48000`
-/// (the mixdown builder pins 48 kHz). A project with no audible
+/// (the mixdown builder pins 48 kHz). Ramped clips are pre-split
+/// into constant-speed segment clips on the clone before
+/// delegation (T2433 §4, [`presplit_ramped_clips_for_audio`]) since
+/// the delegated extractor ignores `speed_keyframes`. A project with no audible
 /// audio clips yields an empty audio vec (video-only export).
 ///
 /// Duration (§4.1): `max(timeline.duration, timeline.max_clip_end())`
@@ -6004,14 +6700,22 @@ fn export_specs_from_project_core(
                 clip.in_point
             ));
         }
-        if let Some(speed) = clip.speed {
-            if !speed.is_finite() || (speed - 1.0).abs() > 1e-6 {
-                return Err(format!(
-                    "stage 'extract': clip {clip_id}: speed {speed} is not supported \
-                     yet (cuts-only P0 requires speed 1)"
-                ));
-            }
-        }
+        // Speed (T2433): the web SpeedEngine semantics are
+        // authoritative for shared projects. The base rate rejects
+        // when non-finite/non-positive and clamps to the web
+        // `0.1..=20.0` range; ramp keys sanitize the same way (see
+        // `sanitize_export_speed_keys`). Segmentation + the
+        // duration-vs-integral reject happen below once the source
+        // is resolved (`export_speed_segments`).
+        let base_rate_raw = clip.speed.unwrap_or(1.0);
+        let Some(base_rate) = sanitize_web_export_rate(base_rate_raw) else {
+            return Err(format!(
+                "stage 'extract': clip {clip_id}: speed {base_rate_raw} must \
+                 be finite and > 0 (web SpeedEngine range \
+                 {EXPORT_SPEED_MIN}..={EXPORT_SPEED_MAX})"
+            ));
+        };
+        let speed_keys = sanitize_export_speed_keys(clip)?;
         if clip.reversed == Some(true) {
             return Err(format!(
                 "stage 'extract': clip {clip_id}: reversed playback is not supported \
@@ -6022,16 +6726,6 @@ fn export_specs_from_project_core(
             return Err(format!(
                 "stage 'extract': clip {clip_id}: keyframes are not supported yet \
                  (cuts-only P0)"
-            ));
-        }
-        if clip
-            .speed_keyframes
-            .as_ref()
-            .is_some_and(|keyframes| !keyframes.is_empty())
-        {
-            return Err(format!(
-                "stage 'extract': clip {clip_id}: speed_keyframes are not supported \
-                 yet (cuts-only P0)"
             ));
         }
         if clip
@@ -6166,22 +6860,20 @@ fn export_specs_from_project_core(
                 clip.media_id
             ));
         }
-        let in_sec = clip.in_point;
-        let out_sec = in_sec + duration;
+        // Speed segmentation (T2433): source span from
+        // `out_point - in_point` (constant clips without a usable
+        // `out_point` fall back to `duration * rate`), numeric
+        // `∫ds/rate(s)` agreement with `clip.duration` reject at
+        // `1e-3` (never clamp), one constant-rate spec per segment.
+        // At rate 1 with no ramp this is exactly the old
+        // `in_point .. in_point + duration` mapping (the integral
+        // check subsumes the old out_point-divergence reject).
+        let speed_segments = export_speed_segments(clip, base_rate, &speed_keys)?;
+        let out_sec = speed_segments.last().map_or(f64::NAN, |seg| seg.out_sec);
         if !out_sec.is_finite() {
             return Err(format!(
-                "stage 'extract': clip {clip_id}: out_sec (in_point + duration) must \
-                 be finite (got {out_sec})"
-            ));
-        }
-        if clip.out_point.is_finite()
-            && clip.out_point > in_sec
-            && (clip.out_point - out_sec).abs() > TOL_SEC
-        {
-            return Err(format!(
-                "stage 'extract': clip {clip_id}: out_point {} diverges from \
-                 in_point + duration ({out_sec})",
-                clip.out_point
+                "stage 'extract': clip {clip_id}: out_sec (in_point + source \
+                 span) must be finite (got {out_sec})"
             ));
         }
         // K7-CLAMP §8 extract-time guard (native path): without it a
@@ -6198,31 +6890,46 @@ fn export_specs_from_project_core(
             if out_sec > bound_sec + TOL_SEC {
                 return Err(format!(
                     "stage 'extract': clip {clip_id}: source range exceeds media \
-                     duration (in_point + duration = {out_sec}s exceeds media \
+                     duration (in_point + source span = {out_sec}s exceeds media \
                      duration {bound_sec}s); trim the clip to the media, then \
                      export again"
                 ));
             }
         }
-        mapped.push((
-            clip,
-            ExportClipSpec {
-                source,
-                in_sec,
-                out_sec,
-                // Negative-but-within-tolerance starts clamp to the
-                // builder's non-negative domain; contiguity below
-                // judges the raw start_time.
-                timeline_start: clip.start_time.max(0.0),
-                width,
-                height,
-                stabilization,
-            },
-        ));
+        // One spec per speed segment, timeline starts cumulative
+        // from the clip's start (negative-but-within-tolerance
+        // starts clamp to the builder's non-negative domain;
+        // contiguity below judges the raw start_time). Every
+        // segment carries the clip's stabilization settings and
+        // source so the stage-'stabilize' whole-source rewrite and
+        // the concat trim see identical inputs per segment.
+        let mut cursor = clip.start_time.max(0.0);
+        for segment in &speed_segments {
+            mapped.push((
+                clip,
+                ExportClipSpec {
+                    source: source.clone(),
+                    in_sec: segment.in_sec,
+                    out_sec: segment.out_sec,
+                    timeline_start: cursor,
+                    width,
+                    height,
+                    speed: segment.speed,
+                    fps: project.settings.frame_rate,
+                    stabilization,
+                },
+            ));
+            cursor += segment.timeline_duration;
+        }
     }
 
-    // Timeline order: sort the chosen track's clips by start_time.
-    mapped.sort_by(|a, b| a.0.start_time.total_cmp(&b.0.start_time));
+    // Timeline order: sort the chosen track's clips by start_time,
+    // keeping a clip's segments in their generated order.
+    mapped.sort_by(|a, b| {
+        a.0.start_time
+            .total_cmp(&b.0.start_time)
+            .then_with(|| a.1.timeline_start.total_cmp(&b.1.timeline_start))
+    });
 
     // Branch on the range (T1723): with no range, the contiguity and
     // duration passes below are the original full-file ones verbatim
@@ -6256,22 +6963,22 @@ fn export_specs_from_project_core(
         }
         effective_range = Some((range_start, range_end));
 
-        // Trim each validated spec to its intersection with the
-        // half-open clamped range `[range_start, range_end)`. The
-        // clip's timeline span ends at
-        // `start_time + (out_sec - in_sec) / speed_rate` (the
-        // inverse of the source-span math, mirroring
-        // `MixdownClip::effective_duration_sec`); `speed_rate` is
-        // the clip's validated speed (`None` = 1, and anything else
-        // already passed the `!= 1` reject above, so this is 1
-        // within tolerance -- written generally regardless).
-        // Boundary touches (`clip_end == range_start` or
-        // `clip_start == range_end`) have an empty intersection and
-        // drop, as do clips wholly outside the range.
+        // Trim each validated SEGMENT spec to its intersection with
+        // the half-open clamped range `[range_start, range_end)`.
+        // The segment's timeline span is
+        // `[timeline_start, timeline_start + (out_sec - in_sec) /
+        // speed]` where `speed` is the segment's own constant rate
+        // (T2433; a ramped clip contributes many specs here, each
+        // trimmed at its own rate -- the source offset is the
+        // timeline offset times that rate, mirroring
+        // `MixdownClip::effective_duration_sec`). Boundary touches
+        // (`clip_end == range_start` or `clip_start == range_end`)
+        // have an empty intersection and drop, as do segments
+        // wholly outside the range.
         let mut kept: Vec<(&model::Clip, ExportClipSpec)> = Vec::new();
         for (clip, spec) in &mapped {
-            let speed_rate = clip.speed.unwrap_or(1.0);
-            let clip_start = clip.start_time;
+            let speed_rate = spec.speed;
+            let clip_start = spec.timeline_start;
             let clip_end = clip_start + (spec.out_sec - spec.in_sec) / speed_rate;
             let intersect_start = clip_start.max(range_start);
             let intersect_end = clip_end.min(range_end);
@@ -6291,6 +6998,8 @@ fn export_specs_from_project_core(
                     timeline_start: intersect_start - range_start,
                     width: spec.width,
                     height: spec.height,
+                    speed: spec.speed,
+                    fps: spec.fps,
                     stabilization: spec.stabilization,
                 },
             ));
@@ -6334,7 +7043,8 @@ fn export_specs_from_project_core(
                 continue;
             }
             let (prev_clip, prev_spec) = &kept[index - 1];
-            let prev_end = prev_spec.timeline_start + (prev_spec.out_sec - prev_spec.in_sec);
+            let prev_end = prev_spec.timeline_start
+                + (prev_spec.out_sec - prev_spec.in_sec) / prev_spec.speed;
             let delta = spec.timeline_start - prev_end;
             if delta > TOL_SEC {
                 return Err(format!(
@@ -6380,7 +7090,8 @@ fn export_specs_from_project_core(
                 continue;
             }
             let (prev_clip, prev_spec) = &mapped[index - 1];
-            let prev_end = prev_spec.timeline_start + (prev_spec.out_sec - prev_spec.in_sec);
+            let prev_end = prev_spec.timeline_start
+                + (prev_spec.out_sec - prev_spec.in_sec) / prev_spec.speed;
             let delta = spec.timeline_start - prev_end;
             if delta > TOL_SEC {
                 return Err(format!(
@@ -6457,6 +7168,15 @@ fn export_specs_from_project_core(
     // suppressing others in the delegated audibility pass, as §4.3
     // requires. Fully-typed projects delegate on the original
     // project with no clone.
+    //
+    // T2433 §4 extension: the delegated extractor reads only the
+    // base `Clip.speed` and ignores `speed_keyframes`, so any
+    // ramped clip (any track) also forces the clone, pre-split by
+    // `presplit_ramped_clips_for_audio` into per-segment
+    // constant-speed clips (fades only on the first/last segment)
+    // before delegation -- otherwise ramped audio would play at the
+    // base rate while the picture ramps. Unramped projects keep the
+    // no-clone delegation byte-identical.
     let needs_capability_filter = project.timeline.tracks.iter().any(|track| {
         track.track_type != model::TrackType::Audio
             && track
@@ -6470,13 +7190,25 @@ fn export_specs_from_project_core(
                         .all(|item| item.id != clip.media_id)
                 })
     });
-    let audio_clips = if needs_capability_filter {
+    let needs_audio_presplit = project.timeline.tracks.iter().any(|track| {
+        track.clips.iter().any(|clip| {
+            clip.speed_keyframes
+                .as_ref()
+                .is_some_and(|keys| !keys.is_empty())
+        })
+    });
+    let audio_clips = if needs_capability_filter || needs_audio_presplit {
         let mut filtered = project.clone();
-        for track in &mut filtered.timeline.tracks {
-            let track_type = track.track_type;
-            track
-                .clips
-                .retain(|clip| extractor_audio_clip_capable(project, track_type, clip));
+        if needs_capability_filter {
+            for track in &mut filtered.timeline.tracks {
+                let track_type = track.track_type;
+                track
+                    .clips
+                    .retain(|clip| extractor_audio_clip_capable(project, track_type, clip));
+            }
+        }
+        if needs_audio_presplit {
+            presplit_ramped_clips_for_audio(&mut filtered);
         }
         crate::audio_mixdown::mixdown_clips_from_project(&filtered, media_paths)
     } else {
@@ -10682,6 +11414,8 @@ mod tests {
             timeline_start,
             width,
             height,
+            speed: 1.0,
+            fps: 30.0,
             stabilization: None,
         }
     }
@@ -10950,6 +11684,94 @@ mod tests {
         let err = build_concat_export_args(&clips, Path::new("joined.mp4"))
             .expect_err("zero height must fail");
         assert!(err.contains("clips[0]") && err.contains("height"), "{err}");
+    }
+
+    #[test]
+    fn build_concat_export_args_speed_chain_golden_and_1x_byte_identical() {
+        // T2433: `speed != 1.0` gains `setpts=PTS/<r>,fps=<fps>`
+        // between the setpts normalise and the scale, formatted
+        // with the module's shortest-decimal rule (2, 0.5, 30, 29.97).
+        let mut fast = concat_clip("a.mp4", 0.0, 2.0, 0.0, 1920, 1080);
+        fast.speed = 2.0;
+        fast.fps = 30.0;
+        let mut slow = concat_clip("b.mp4", 1.0, 3.0, 1.0, 1280, 720);
+        slow.speed = 0.5;
+        slow.fps = 29.97;
+        // Default helper spec: speed 1.0, fps 30.0 -- its chain must
+        // stay byte-identical to the legacy shape (no speed chain).
+        let normal = concat_clip("c.mp4", 0.0, 1.0, 1.5, 640, 360);
+        let clips = [fast, slow, normal];
+        let args =
+            build_concat_export_args(&clips, Path::new("joined.mp4")).expect("speed clips build");
+        let a = str_args(&args);
+        assert!(
+            pair(
+                &a,
+                "-filter_complex",
+                "[0:v]trim=start=0:end=2,setpts=PTS-STARTPTS,setpts=PTS/2,fps=30,scale=1920:1080:flags=lanczos[v0];[1:v]trim=start=1:end=3,setpts=PTS-STARTPTS,setpts=PTS/0.5,fps=29.97,scale=1920:1080:flags=lanczos[v1];[2:v]trim=start=0:end=1,setpts=PTS-STARTPTS,scale=1920:1080:flags=lanczos[v2];[v0][v1][v2]concat=n=3:v=1:a=0[v]"
+            ),
+            "{}",
+            a.join(" ")
+        );
+
+        // Single sped clip: no concat node, chain labels [v] directly.
+        let mut only = concat_clip("only.mp4", 0.5, 1.5, 0.0, 640, 360);
+        only.speed = 2.0;
+        only.fps = 30.0;
+        let args = build_concat_export_args(&[only], Path::new("single.mp4"))
+            .expect("one sped clip builds");
+        let a = str_args(&args);
+        assert!(
+            pair(
+                &a,
+                "-filter_complex",
+                "[0:v]trim=start=0.5:end=1.5,setpts=PTS-STARTPTS,setpts=PTS/2,fps=30,scale=640:360:flags=lanczos[v]"
+            ),
+            "{}",
+            a.join(" ")
+        );
+        assert!(!a.iter().any(|x| x.contains("concat=")), "{}", a.join(" "));
+    }
+
+    #[test]
+    fn build_concat_export_args_speed_and_fps_rejects_name_clip_index() {
+        let valid = || {
+            vec![
+                concat_clip("a.mp4", 0.0, 2.0, 0.0, 1920, 1080),
+                concat_clip("b.mp4", 1.0, 3.0, 2.0, 1280, 720),
+            ]
+        };
+
+        // Non-finite / non-positive speed rejects naming the clip.
+        for bad_speed in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let mut clips = valid();
+            clips[1].speed = bad_speed;
+            let err = build_concat_export_args(&clips, Path::new("joined.mp4"))
+                .expect_err("bad speed must fail");
+            assert!(
+                err.contains("clips[1]") && err.contains("speed"),
+                "speed={bad_speed}: {err}"
+            );
+        }
+
+        // fps is validated only when emitted (speed != 1.0).
+        for bad_fps in [0.0, -30.0, f64::NAN, f64::INFINITY] {
+            let mut clips = valid();
+            clips[1].speed = 2.0;
+            clips[1].fps = bad_fps;
+            let err = build_concat_export_args(&clips, Path::new("joined.mp4"))
+                .expect_err("bad fps at speed != 1 must fail");
+            assert!(
+                err.contains("clips[1]") && err.contains("fps"),
+                "fps={bad_fps}: {err}"
+            );
+        }
+
+        // The same invalid fps at speed 1.0 is never emitted and
+        // never validated: the legacy argv builds unchanged.
+        let mut clips = valid();
+        clips[1].fps = f64::NAN;
+        assert!(build_concat_export_args(&clips, Path::new("joined.mp4")).is_ok());
     }
 
     // --- concat caption burn-in: build_concat_export_args_with_burnin --
@@ -11922,6 +12744,8 @@ mod tests {
                     timeline_start: 0.0,
                     width: 1280,
                     height: 720,
+                    speed: 1.0,
+                    fps: 30.0,
                     stabilization: None,
                 },
                 ExportClipSpec {
@@ -11931,6 +12755,8 @@ mod tests {
                     timeline_start: 2.5,
                     width: 1280,
                     height: 720,
+                    speed: 1.0,
+                    fps: 30.0,
                     stabilization: None,
                 },
             ]
@@ -12136,13 +12962,26 @@ mod tests {
 
     #[test]
     fn export_specs_speed_reversed_and_effect_rejected() {
-        // clip-a is stored second on the video track.
+        // T2433 behavior change (intentional): constant speed != 1
+        // no longer rejects. clip-a (stored second) at speed 2 with
+        // a consistent source span (out = in + duration * speed =
+        // 0.5 + 5.0) extracts as ONE constant-rate segment carrying
+        // `speed: 2.0, fps: 30.0`; the old test asserted the pre-
+        // T2433 `speed != 1` reject. (An inconsistent span still
+        // rejects -- see the speed-integral reject test below.)
         let mut value = export_spec_fx_base();
         value["timeline"]["tracks"][0]["clips"][1]["speed"] = serde_json::json!(2.0);
+        value["timeline"]["tracks"][0]["clips"][1]["outPoint"] = serde_json::json!(5.5);
         let project = export_spec_fx_parse(value);
-        let err = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
-            .expect_err("video speed != 1 must fail");
-        assert!(err.contains("clip-a") && err.contains("speed"), "{err}");
+        let (video, _, _) = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+            .expect("consistent constant speed 2 must extract");
+        assert_eq!(video.len(), 2);
+        assert_eq!(video[0].in_sec, 0.5);
+        assert_eq!(video[0].out_sec, 5.5);
+        assert_eq!(video[0].speed, 2.0);
+        assert_eq!(video[0].fps, 30.0);
+        assert_eq!(video[1].speed, 1.0);
+        assert!(build_concat_export_args(&video, Path::new("joined.mp4")).is_ok());
 
         let mut value = export_spec_fx_base();
         value["timeline"]["tracks"][0]["clips"][1]["reversed"] = serde_json::json!(true);
@@ -12419,6 +13258,262 @@ mod tests {
         assert_eq!(audio[0].source_out_sec, 4.0);
     }
 
+    // --- speed segmentation: web SpeedEngine semantics (T2433) ---
+
+    #[test]
+    fn export_specs_speed_ramp_segments_match_web_integral() {
+        // T2432 spec case: keys {0s, 1x, linear}, {2s, 2x, linear}
+        // over a 4s source span. Web integral:
+        // Int_0^2 ds/(1+s/2) + Int_2^4 ds/2 = 2 ln 2 + 1.
+        let expected_duration = 1.0 + 2.0 * 2f64.ln();
+        let mut value = export_spec_fx_base();
+        // clip-a (stored second): source span 1.0..5.0.
+        let clip_a = &mut value["timeline"]["tracks"][0]["clips"][1];
+        clip_a["inPoint"] = serde_json::json!(1.0);
+        clip_a["outPoint"] = serde_json::json!(5.0);
+        clip_a["duration"] = serde_json::json!(expected_duration);
+        clip_a["speedKeyframes"] = serde_json::json!([
+            {"id": "k1", "time": 0.0, "speed": 1.0, "easing": "linear"},
+            {"id": "k2", "time": 2.0, "speed": 2.0, "easing": "linear"}
+        ]);
+        // clip-b (stored first) starts where clip-a ends.
+        value["timeline"]["tracks"][0]["clips"][0]["startTime"] =
+            serde_json::json!(expected_duration);
+        let project = export_spec_fx_parse(value);
+        let (video, _, _) = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+            .expect("ramped clip extracts");
+        assert!(video.len() >= 3, "ramp segments + clip-b: {}", video.len());
+        let (ramp, rest) = video.split_at(video.len() - 1);
+        assert_eq!(rest[0].source, PathBuf::from("media/m-b.mp4"));
+        assert_eq!(rest[0].speed, 1.0);
+        // Source coverage is contiguous 1.0..5.0 at <= 0.1s pieces.
+        assert_eq!(ramp[0].in_sec, 1.0);
+        assert_eq!(ramp.last().expect("ramp segment").out_sec, 5.0);
+        for window in ramp.windows(2) {
+            assert_eq!(window[0].out_sec, window[1].in_sec);
+            assert!(window[0].out_sec - window[0].in_sec <= 0.1 + 1e-12);
+            let prev_end = window[0].timeline_start
+                + (window[0].out_sec - window[0].in_sec) / window[0].speed;
+            assert!(
+                (window[1].timeline_start - prev_end).abs() < 1e-9,
+                "segment timeline contiguity: {:?}",
+                window[1]
+            );
+        }
+        // Segment rates reproduce the clip duration (T2432 check).
+        let total: f64 = ramp
+            .iter()
+            .map(|spec| (spec.out_sec - spec.in_sec) / spec.speed)
+            .sum();
+        assert!(
+            (total - expected_duration).abs() <= 1e-3,
+            "total {total} vs duration {expected_duration}"
+        );
+        assert!(
+            (total - expected_duration).abs() < 1e-6,
+            "total {total} vs duration {expected_duration}"
+        );
+        // Rate shape: starts just above 1x, ends pinned at 2x after
+        // the last key.
+        assert!(ramp[0].speed > 1.0 && ramp[0].speed < 1.1, "{}", ramp[0].speed);
+        assert_eq!(ramp.last().expect("ramp segment").speed, 2.0);
+        for spec in ramp {
+            assert_eq!(spec.fps, 30.0);
+            assert!(spec.speed.is_finite() && spec.speed > 0.0);
+        }
+        assert!(build_concat_export_args(&video, Path::new("joined.mp4")).is_ok());
+    }
+
+    #[test]
+    fn export_specs_speed_ramp_start_key_easing_shapes_integral() {
+        // Start-key easing shapes the interval (web
+        // getSpeedAtSourceTime): with ease-in on the first key,
+        // rate(s) = 1 + (s/2)^2 on [0, 2], so the integral is
+        // 2 * atan(1) + 1 = pi/2 + 1. A linear read of the same
+        // keys integrates to 1 + 2 ln 2 -- far outside 1e-3 -- so
+        // acceptance at the eased duration proves the easing is
+        // applied. An unknown easing name falls back to linear
+        // (web applyEasing default), accepting at the linear
+        // duration instead.
+        for (easing, duration) in [
+            ("ease-in", 1.0 + std::f64::consts::FRAC_PI_2),
+            ("bogus-easing", 1.0 + 2.0 * 2f64.ln()),
+        ] {
+            let mut value = export_spec_fx_base();
+            // clip-a (stored second): source span 0.0..4.0.
+            let clip_a = &mut value["timeline"]["tracks"][0]["clips"][1];
+            clip_a["inPoint"] = serde_json::json!(0.0);
+            clip_a["outPoint"] = serde_json::json!(4.0);
+            clip_a["duration"] = serde_json::json!(duration);
+            clip_a["speedKeyframes"] = serde_json::json!([
+                {"id": "k1", "time": 0.0, "speed": 1.0, "easing": easing},
+                {"id": "k2", "time": 2.0, "speed": 2.0, "easing": "linear"}
+            ]);
+            // clip-b (stored first) starts where clip-a ends.
+            value["timeline"]["tracks"][0]["clips"][0]["startTime"] =
+                serde_json::json!(duration);
+            let project = export_spec_fx_parse(value);
+            let (video, _, _) =
+                export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                    .unwrap_or_else(|err| panic!("easing {easing} must extract: {err}"));
+            let (ramp, _) = video.split_at(video.len() - 1);
+            let total: f64 = ramp
+                .iter()
+                .map(|spec| (spec.out_sec - spec.in_sec) / spec.speed)
+                .sum();
+            assert!(
+                (total - duration).abs() < 1e-6,
+                "easing {easing}: total {total} vs duration {duration}"
+            );
+        }
+    }
+
+    #[test]
+    fn export_specs_speed_rejects_bad_rates_and_duration_mismatch() {
+        // Constant speed with an inconsistent span: fixture
+        // outPoint = in + duration (span 2.5s) at speed 2
+        // integrates to 1.25s != duration 2.5s -> reject, never
+        // clamp (T2433 binding decision b).
+        let mut value = export_spec_fx_base();
+        value["timeline"]["tracks"][0]["clips"][1]["speed"] = serde_json::json!(2.0);
+        let project = export_spec_fx_parse(value);
+        let err = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+            .expect_err("constant-speed duration mismatch must fail");
+        assert!(err.starts_with("stage 'extract':"), "{err}");
+        assert_eq!(err.matches("stage 'extract':").count(), 1, "{err}");
+        assert!(
+            err.contains("clip-a") && err.contains("speed integral"),
+            "{err}"
+        );
+
+        // Ramp whose integral (2.386s) disagrees with duration 3.0.
+        let mut value = export_spec_fx_base();
+        let clip_a = &mut value["timeline"]["tracks"][0]["clips"][1];
+        clip_a["inPoint"] = serde_json::json!(0.0);
+        clip_a["outPoint"] = serde_json::json!(4.0);
+        clip_a["duration"] = serde_json::json!(3.0);
+        clip_a["speedKeyframes"] = serde_json::json!([
+            {"id": "k1", "time": 0.0, "speed": 1.0, "easing": "linear"},
+            {"id": "k2", "time": 2.0, "speed": 2.0, "easing": "linear"}
+        ]);
+        let project = export_spec_fx_parse(value);
+        let err = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+            .expect_err("ramp duration mismatch must fail");
+        assert!(
+            err.contains("clip-a") && err.contains("speed integral"),
+            "{err}"
+        );
+
+        // Zero / negative ramp-key speeds reject by name.
+        for bad in [0.0, -1.0] {
+            let mut value = export_spec_fx_base();
+            let clip_a = &mut value["timeline"]["tracks"][0]["clips"][1];
+            clip_a["speedKeyframes"] = serde_json::json!([
+                {"id": "kbad", "time": 0.0, "speed": bad, "easing": "linear"}
+            ]);
+            let project = export_spec_fx_parse(value);
+            let err = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect_err("bad ramp key speed must fail");
+            assert!(
+                err.contains("clip-a")
+                    && err.contains("speed_keyframe")
+                    && err.contains("must be finite and > 0"),
+                "bad={bad}: {err}"
+            );
+        }
+
+        // Non-finite key speeds and a non-finite/zero base speed
+        // reject the same way (struct mutation -- JSON cannot
+        // carry NaN/inf).
+        let mut project = export_spec_fx_parse(export_spec_fx_base());
+        let set_clip_a = |project: &mut model::Project, mutate: &dyn Fn(&mut model::Clip)| {
+            for track in &mut project.timeline.tracks {
+                for clip in &mut track.clips {
+                    if clip.id == "clip-a" {
+                        mutate(clip);
+                    }
+                }
+            }
+        };
+        for bad in [f64::NAN, f64::INFINITY] {
+            set_clip_a(&mut project, &|clip: &mut model::Clip| {
+                clip.speed_keyframes = Some(vec![model::SpeedKeyframe {
+                    id: "kbad".to_string(),
+                    time: 0.0,
+                    speed: bad,
+                    easing: "linear".to_string(),
+                    extra: Default::default(),
+                }]);
+            });
+            let err = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect_err("non-finite ramp key speed must fail");
+            assert!(
+                err.contains("clip-a") && err.contains("speed_keyframe"),
+                "bad={bad}: {err}"
+            );
+        }
+        set_clip_a(&mut project, &|clip: &mut model::Clip| {
+            clip.speed_keyframes = None;
+            clip.speed = Some(0.0);
+        });
+        let err = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+            .expect_err("zero base speed must fail");
+        assert!(
+            err.contains("clip-a") && err.contains("speed") && err.contains("must be finite"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn export_specs_ramped_audio_clip_presplits_with_edge_fades_only() {
+        // T2433 §4: a ramped clip feeding the delegated audio
+        // extractor is pre-split on the clone into constant-speed
+        // segment clips, fades only on the first/last segment.
+        let expected_duration = 1.0 + 2.0 * 2f64.ln();
+        let mut value = export_spec_fx_base();
+        let audio = &mut value["timeline"]["tracks"][1]["clips"][0];
+        audio["inPoint"] = serde_json::json!(0.0);
+        audio["outPoint"] = serde_json::json!(4.0);
+        audio["duration"] = serde_json::json!(expected_duration);
+        audio["speedKeyframes"] = serde_json::json!([
+            {"id": "k1", "time": 0.0, "speed": 1.0, "easing": "linear"},
+            {"id": "k2", "time": 2.0, "speed": 2.0, "easing": "linear"}
+        ]);
+        audio["fade"] = serde_json::json!({"fadeIn": 0.4, "fadeOut": 0.6});
+        let project = export_spec_fx_parse(value);
+        let (video, audio, _) =
+            export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("ramped audio clip extracts");
+        assert_eq!(video.len(), 2);
+        assert!(audio.len() >= 2, "audio segments: {}", audio.len());
+        // Fades ride only the edge segments.
+        assert!((audio[0].fade_in_sec - 0.4).abs() < 1e-9, "{}", audio[0].fade_in_sec);
+        assert_eq!(audio[0].fade_out_sec, 0.0);
+        assert_eq!(audio[1].fade_in_sec, 0.0);
+        assert_eq!(audio[1].fade_out_sec, 0.0);
+        let last = audio.last().expect("last audio segment");
+        assert_eq!(last.fade_in_sec, 0.0);
+        assert!((last.fade_out_sec - 0.6).abs() < 1e-9, "{}", last.fade_out_sec);
+        // The segments tile the source span and the timeline
+        // duration at their constant rates.
+        assert_eq!(audio[0].source_in_sec, 0.0);
+        assert_eq!(last.source_out_sec, 4.0);
+        let total: f64 = audio.iter().map(|clip| clip.effective_duration_sec()).sum();
+        assert!(
+            (total - expected_duration).abs() <= 1e-3,
+            "audio total {total} vs duration {expected_duration}"
+        );
+        for window in audio.windows(2) {
+            for clip in window {
+                assert!(clip.speed.is_finite() && clip.speed > 0.0, "{clip:?}");
+            }
+            let gap = window[1].timeline_start_sec
+                - window[0].timeline_start_sec
+                - window[0].effective_duration_sec();
+            assert!(gap.abs() < 1e-6, "audio contiguity gap {gap}");
+        }
+    }
+
     // --- ranged extraction: export_specs_from_project_ranged (T1723) --
 
     #[test]
@@ -12492,6 +13587,8 @@ mod tests {
                     timeline_start: 0.0,
                     width: 1280,
                     height: 720,
+                    speed: 1.0,
+                    fps: 30.0,
                     stabilization: None,
                 },
                 ExportClipSpec {
@@ -12501,6 +13598,8 @@ mod tests {
                     timeline_start: 1.5,
                     width: 1280,
                     height: 720,
+                    speed: 1.0,
+                    fps: 30.0,
                     stabilization: None,
                 },
             ]
@@ -12542,6 +13641,8 @@ mod tests {
                 timeline_start: 0.0,
                 width: 1280,
                 height: 720,
+                speed: 1.0,
+                fps: 30.0,
                 stabilization: None,
             }]
         );
@@ -12570,6 +13671,8 @@ mod tests {
                 timeline_start: 0.0,
                 width: 1280,
                 height: 720,
+                speed: 1.0,
+                fps: 30.0,
                 stabilization: None,
             }]
         );
@@ -12599,6 +13702,8 @@ mod tests {
                 timeline_start: 0.0,
                 width: 1280,
                 height: 720,
+                speed: 1.0,
+                fps: 30.0,
                 stabilization: None,
             }]
         );
@@ -12721,9 +13826,11 @@ mod tests {
     #[test]
     fn export_specs_ranged_outside_clip_still_validated() {
         // The chosen track is validated whole before trimming: a
-        // speed-2 clip before the range still rejects the ranged
-        // export (the range slices validated specs, it does not
-        // exempt out-of-range clips from validation).
+        // clip before the range whose speed-2 span is inconsistent
+        // with its duration (fixture outPoint left at in+duration,
+        // so ∫ds/rate = 1.25 != duration 2.5) still rejects the
+        // ranged export (the range slices validated specs, it does
+        // not exempt out-of-range clips from validation).
         let mut value = export_spec_fx_base();
         value["timeline"]["tracks"][0]["clips"][1]["speed"] = serde_json::json!(2.0);
         let project = export_spec_fx_parse(value);
@@ -12772,6 +13879,8 @@ mod tests {
                 timeline_start: 0.0,
                 width: 1280,
                 height: 720,
+                speed: 1.0,
+                fps: 30.0,
                 stabilization: None,
             }]
         );
@@ -12822,6 +13931,8 @@ mod tests {
                 timeline_start: 0.0,
                 width: 1280,
                 height: 720,
+                speed: 1.0,
+                fps: 30.0,
                 stabilization: None,
             }]
         );

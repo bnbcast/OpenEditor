@@ -7265,6 +7265,8 @@ mod tests {
             timeline_start: 0.0,
             width: 1280,
             height: 720,
+            speed: 1.0,
+            fps: 30.0,
             stabilization: None,
         }
     }
