@@ -1,0 +1,279 @@
+name: Native Desktop (Rust)
+
+# Fork workflow: builds the native desktop app (apps/native-editor) for Windows.
+# - workflow_dispatch: build + upload workflow artifact (no publish), unless
+#   inputs.release=true AND the dispatch ref is a native-v* tag (see below)
+# - native-v* tag: build + upload to a DRAFT GitHub release (review, then
+#   publish manually). No publish happens automatically.
+# Builds UNSIGNED: no code-signing secrets are wired up here.
+# Assumes the native app scaffold at apps/native-editor (Cargo.toml with a
+# [[bin]]/package producing openeditor-native.exe via a plain cargo build —
+# no Tauri bundling, frontend build, or sidecar staging, unlike
+# tauri-desktop.yml).
+# Manual `gh release` steps, mirroring tauri-desktop.yml, for
+# artifact/checksum control.
+
+on:
+  push:
+    tags: ["native-v*"]
+  workflow_dispatch:
+    inputs:
+      release:
+        description: >
+          Create/update a DRAFT GitHub release for this tag. Only takes
+          effect when dispatching from a native-v* tag ref; no-op (with a
+          warning) from a branch.
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: native-desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: Build native (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    # contents: write is only needed by the draft-release steps on tag
+    # pushes; checkout uses persist-credentials: false. (tauri-desktop.yml
+    # grants its build job the same.)
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # Tag/version guard (tag pushes only; skipped on workflow_dispatch):
+      # parse the native-vX.Y.Z tag and fail fast if it does not match the
+      # version in apps/native-editor/Cargo.toml ([package] version).
+      # Simplified vs tauri-desktop.yml, which also checks tauri.conf.json
+      # and two package.json files that do not apply to the native crate.
+      - name: Verify native version matches tag
+        if: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -notmatch '^native-v(\d+\.\d+\.\d+)$') {
+            Write-Host "::error::Tag '$tag' does not match expected format native-vX.Y.Z (e.g. native-v2.0.1) - cannot verify the native version against it."
+            exit 1
+          }
+          $tagVersion = $Matches[1]
+          Write-Host "Tag '$tag' version: $tagVersion"
+
+          $cargoVersion = $null
+          $inPackageSection = $false
+          foreach ($line in Get-Content 'apps/native-editor/Cargo.toml') {
+            if ($line -match '^\s*\[package\]\s*(#.*)?$') {
+              $inPackageSection = $true
+              continue
+            }
+            if ($inPackageSection -and $line -match '^\s*\[') {
+              $inPackageSection = $false
+            }
+            if ($inPackageSection -and $line -match '^\s*version\s*=\s*"([^"]+)"') {
+              $cargoVersion = $Matches[1]
+              break
+            }
+          }
+
+          Write-Host "apps/native-editor/Cargo.toml ([package] version) = $cargoVersion"
+          if ([string]::IsNullOrWhiteSpace([string]$cargoVersion)) {
+            Write-Host "::error::Version mismatch for tag '$tag': apps/native-editor/Cargo.toml ([package] version) could not be determined. Set it to '$tagVersion' and re-tag."
+            exit 1
+          } elseif ($cargoVersion -ne $tagVersion) {
+            Write-Host "::error::Version mismatch for tag '$tag': apps/native-editor/Cargo.toml ([package] version) version '$cargoVersion' != tag version '$tagVersion'. Bump Cargo.toml to '$tagVersion' and re-tag."
+            exit 1
+          }
+          Write-Host "Native version matches tag '$tag' ($tagVersion)."
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      # Key on Cargo.toml + Cargo.lock (mirrors native-check.yml, which uses
+      # the same cache for the same crate). Cargo.lock alone is not enough:
+      # no lock is committed yet (hashFiles of missing files is empty, so the
+      # key would never change when dependencies in Cargo.toml change).
+      - name: Cache Cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            apps/native-editor/target
+          key: ${{ runner.os }}-cargo-x86_64-pc-windows-msvc-native-editor-${{ hashFiles('apps/native-editor/Cargo.lock', 'apps/native-editor/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-x86_64-pc-windows-msvc-native-editor-
+
+      # Plain cargo build (no --locked): there is no committed Cargo.lock
+      # to lock against yet (same rationale as native-check.yml).
+      - name: Build native exe (release)
+        run: cargo build --release --manifest-path apps/native-editor/Cargo.toml
+
+      # Smoke launch of the raw built exe. windows-latest only — process/
+      # window-title polling only, deliberately no screenshot harness.
+      # Adapted from tauri-desktop.yml's smoke block; the differences are
+      # the exe discovery (recursive search for openeditor-native.exe under
+      # target/release, excluding deps/, instead of a flat glob excluding
+      # bundle/ and the ffmpeg sidecar) and the summary heading.
+      - name: Smoke launch built exe (process/title only, no screenshot)
+        shell: powershell
+        timeout-minutes: 2
+        run: |
+          $ErrorActionPreference = "Stop"
+          $releaseDir = "apps/native-editor/target/release"
+          # The native crate produces openeditor-native.exe directly under
+          # target/release/. Discover it recursively under $releaseDir,
+          # excluding deps/ (stale/dependency copies of the binary live
+          # there, e.g. build-script artefacts). Prefer the shallowest
+          # match so the direct target/release exe wins if several exist.
+          if (-not (Test-Path $releaseDir)) {
+            Write-Host "::error::native exe openeditor-native.exe not found under $releaseDir (release dir does not exist)"
+            exit 1
+          }
+          $candidates = Get-ChildItem -Path $releaseDir -Filter "openeditor-native.exe" -Recurse -File |
+            Where-Object { $_.FullName -notmatch "\\deps\\" }
+          $exeItem = $candidates | Sort-Object { $_.FullName.Length } | Select-Object -First 1
+          if (-not $exeItem) {
+            Write-Host "::error::native exe openeditor-native.exe not found under $releaseDir (excluding deps/, candidates: $($candidates.Name -join ', '))"
+            exit 1
+          }
+          $exe = $exeItem.FullName
+          Write-Host "Smoke launching $exe"
+          $proc = Start-Process -FilePath $exe -PassThru
+          Write-Host "Started process Id=$($proc.Id)"
+          $failure = $null
+          $sawWindow = $false
+          $title = ""
+          $workingSet64 = $null
+          $deadline = (Get-Date).AddSeconds(30)
+          try {
+            while ((Get-Date) -lt $deadline) {
+              $current = Get-Process -Id $proc.Id -ErrorAction SilentlyContinue
+              if (-not $current) { break }
+              if (-not [string]::IsNullOrWhiteSpace($current.MainWindowTitle)) {
+                $sawWindow = $true
+                $title = $current.MainWindowTitle
+                break
+              }
+              Start-Sleep -Milliseconds 500
+            }
+          } catch {
+            $failure = "polling failed: $($_.Exception.Message)"
+          }
+          if (-not $failure) {
+            $proc.Refresh()
+            if ($proc.HasExited) {
+              $failure = "built exe exited early with exit code $($proc.ExitCode) before showing a window"
+            } elseif (-not $sawWindow) {
+              $failure = "built exe process $($proc.Id) still alive after 30s but no window (MainWindowTitle empty)"
+            }
+          }
+          if (-not $failure -and $sawWindow) {
+            $current = Get-Process -Id $proc.Id -ErrorAction Stop
+            $workingSet64 = $current.WorkingSet64
+            Write-Host "Smoke launch OK: MainWindowTitle='$title' WorkingSet64=$workingSet64 bytes ($([math]::Round($workingSet64 / 1MB, 2)) MiB)"
+          }
+          $workingSetText = if ($null -ne $workingSet64) { "$workingSet64 bytes ($([math]::Round($workingSet64 / 1MB, 2)) MiB)" } else { "n/a (no window)" }
+          $summaryLines = @(
+            "## Native exe smoke launch",
+            "",
+            "- exe: $exe",
+            "- process Id: $($proc.Id)",
+            "- MainWindowTitle: $title",
+            "- WorkingSet64: $workingSetText",
+            "- Result: $(if ($failure) { 'FAIL' } else { 'PASS' })"
+          )
+          if ($failure) { $summaryLines += "- Failure: $failure" }
+          $summaryLines | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
+          $proc.Refresh()
+          if (-not $proc.HasExited) {
+            Write-Host "Stopping smoke-launched process Id=$($proc.Id)"
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            try { Wait-Process -Id $proc.Id -Timeout 10 -ErrorAction SilentlyContinue } catch {}
+          }
+          if ($failure) {
+            Write-Host "::error::$failure"
+            exit 1
+          }
+          Write-Host "Smoke launch passed: window title '$title', WorkingSet64=$workingSet64 bytes"
+
+      # Stage flat copies + checksums (mirrors tauri-desktop.yml) so the
+      # release assets and SHA256SUMS.txt agree on bare filenames.
+      - name: Stage artifacts with SHA256 checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle="apps/native-editor/target/release"
+          mkdir -p native-artifacts
+          shopt -s nullglob
+          # Raw app exe only: prefer the direct target/release copy; fall
+          # back to a recursive find excluding deps/ (cf. smoke step).
+          raw_exe=""
+          if [ -s "$bundle/openeditor-native.exe" ]; then
+            raw_exe="$bundle/openeditor-native.exe"
+          else
+            raw_exe="$(find "$bundle" -name "openeditor-native.exe" -type f -not -path "*/deps/*" | sort | head -n 1)"
+          fi
+          test -n "$raw_exe" && test -s "$raw_exe" || { echo "::error::no native exe openeditor-native.exe under $bundle (excluding deps/)"; exit 1; }
+          cp -v "$raw_exe" native-artifacts/
+          (
+            cd native-artifacts
+            shopt -s nullglob
+            staged=(*.exe)
+            test "${#staged[@]}" -gt 0
+            sha256sum "${staged[@]}" > SHA256SUMS.txt
+          )
+          ls -lh native-artifacts
+          cat native-artifacts/SHA256SUMS.txt
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-windows-x64
+          if-no-files-found: error
+          retention-days: 7
+          path: |
+            native-artifacts/openeditor-native.exe
+            native-artifacts/SHA256SUMS.txt
+
+      - name: Note on manual release request
+        if: ${{ inputs.release == true && github.ref_type != 'tag' }}
+        shell: bash
+        run: echo "::warning::inputs.release=true but ref $GITHUB_REF_NAME is not a tag — draft release creation skipped. Dispatch from a native-v* tag to cut a release."
+
+      # Draft-only, manual `gh` flow mirroring tauri-desktop.yml
+      # (no softprops/action-gh-release). Tag pushes always draft; manual
+      # dispatch drafts only with inputs.release on a tag ref.
+      - name: Create draft release for this tag
+        if: ${{ (github.event_name == 'push' || inputs.release == true) && github.ref_type == 'tag' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          if ! gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes
+          fi
+          test "$(gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
+
+      - name: Upload artifacts to draft release
+        if: ${{ (github.event_name == 'push' || inputs.release == true) && github.ref_type == 'tag' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(native-artifacts/*)
+          test "${#files[@]}" -gt 0
+          gh release upload "$GITHUB_REF_NAME" "${files[@]}" -R "$GITHUB_REPOSITORY" --clobber

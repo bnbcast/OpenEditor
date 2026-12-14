@@ -1,0 +1,817 @@
+//! Serial ffmpeg export engine (native, T513): build the ffmpeg argv for a
+//! whole-file MP4 export, spawn ffmpeg with it, and surface progress parsed
+//! from ffmpeg's stderr.
+//!
+//! The argv conventions mirror the Tauri export path
+//! (`apps/desktop-tauri/src-tauri/src/commands/export_args.rs`): `-y` first,
+//! SDR BT.709 colour pipeline, `-c:v libx264`, `-pix_fmt yuv420p`,
+//! `-preset fast` (the `balanced` default), `-c:a aac` with the audio
+//! bitrate clamped to 32..=512 kbps, `-movflags +faststart` (muxer inferred
+//! from the `.mp4` output path, so no `-f` is emitted), and
+//! `-progress pipe:2 -nostats` last-but-one. Two deliberate differences from
+//! `export_args.rs`: rate control is the explicit `-b:v <kbps>k` bitrate from
+//! [`ExportSettings`] instead of constant-quality CRF, and arguments are
+//! `OsString`s passed straight to `Command::args` -- there is no shell
+//! anywhere in this path, so paths containing spaces or shell metacharacters
+//! stay single argv elements exactly as given.
+//!
+//! Inputs: [`VideoInputSpec::Pipe`] reproduces the Tauri rawvideo pipe input
+//! (`-f rawvideo -pix_fmt rgba -s WxH -r FPS -thread_queue_size N
+//! -i pipe:0`) and [`VideoInputSpec::PngSequence`] encodes a rendered PNG
+//! image sequence (`-framerate FPS -i <pattern>`, e.g. `frame-%06d.png`).
+//! An optional mixdown WAV ([`build_ffmpeg_args`] `wav_path`) joins as the
+//! second input and is encoded to AAC; without it the export is video-only.
+//!
+//! Scope / TODO (no full pipeline is claimed here): [`run_export`] spawns
+//! ffmpeg, closes its stdin immediately, drains stderr to the progress
+//! callback, and reports the exit status. Closing stdin *is* the frame
+//! feeding placeholder -- with [`VideoInputSpec::Pipe`] nothing writes raw
+//! frames yet, so a real ffmpeg run gets EOF and fails rather than producing
+//! a video. When the native compositor can deliver frames, feed them by
+//! moving the stderr reader onto its own thread (the way
+//! `export_pipe.rs::spawn_line_reader` does in the Tauri crate) so frame
+//! writes on the calling thread cannot deadlock against a full stderr pipe,
+//! write one raw RGBA frame per step to the child's stdin, then drop stdin
+//! to signal EOF. [`VideoInputSpec::PngSequence`] is usable today only for
+//! PNG files a caller has already rendered; this module does not render
+//! frames or write those files.
+
+use std::collections::VecDeque;
+use std::env;
+use std::ffi::{OsStr, OsString};
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
+
+/// Container for a serial export. Only MP4 exists today (mirroring the
+/// `export_args.rs` default path); the enum keeps the settings explicit so
+/// other containers can be refused honestly instead of guessed later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExportFormat {
+    #[default]
+    Mp4,
+}
+
+impl ExportFormat {
+    /// Lowercase container name (`"mp4"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ExportFormat::Mp4 => "mp4",
+        }
+    }
+
+    /// File extension implied by the container (`"mp4"`). ffmpeg infers the
+    /// muxer from the output path, so `output_path` should carry it.
+    pub fn extension(self) -> &'static str {
+        self.as_str()
+    }
+}
+
+/// Settings for one serial MP4 export.
+///
+/// Defaults ([`ExportSettings::default`] / [`ExportSettings::new`]) mirror
+/// `DEFAULT_VIDEO_SETTINGS` in `packages/core/src/export/types.ts`:
+/// 1920x1080, 30 fps, 5000 kbps video, 192 kbps audio, MP4.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExportSettings {
+    /// Output `.mp4` path, passed to ffmpeg verbatim as the last argument.
+    pub output_path: PathBuf,
+    /// Frame width in pixels (must be positive and even: `yuv420p`).
+    pub width: u32,
+    /// Frame height in pixels (must be positive and even: `yuv420p`).
+    pub height: u32,
+    /// Frames per second (must be finite and > 0; fractions like 29.97 are
+    /// passed through in shortest-decimal form, as in `export_args.rs`).
+    pub fps: f64,
+    /// Video bitrate in kbit/s, emitted as `-b:v <n>k` (must be > 0).
+    pub video_bitrate_kbps: u32,
+    /// Audio bitrate in kbit/s for the AAC track, emitted as `-b:a <n>k`
+    /// clamped to 32..=512 when a WAV is present. `0` omits `-b:a` and lets
+    /// ffmpeg pick the AAC default (mirroring `export_args.rs`).
+    pub audio_bitrate_kbps: u32,
+    /// Output container (MP4 only).
+    pub format: ExportFormat,
+}
+
+impl Default for ExportSettings {
+    fn default() -> Self {
+        Self {
+            output_path: PathBuf::from("output.mp4"),
+            width: 1920,
+            height: 1080,
+            fps: 30.0,
+            video_bitrate_kbps: 5000,
+            audio_bitrate_kbps: 192,
+            format: ExportFormat::Mp4,
+        }
+    }
+}
+
+impl ExportSettings {
+    /// Settings with the defaults above and the given output path.
+    pub fn new(output_path: impl Into<PathBuf>) -> Self {
+        Self {
+            output_path: output_path.into(),
+            ..Self::default()
+        }
+    }
+}
+
+/// Where the video frames come from.
+///
+/// - [`VideoInputSpec::Pipe`]: raw RGBA frames on ffmpeg's stdin
+///   (`pipe:0`), exactly like the Tauri frame pipe. Nothing feeds frames
+///   yet (see the module TODO), so this variant builds the right argv but
+///   [`run_export`] currently closes stdin empty.
+/// - [`VideoInputSpec::PngSequence`]: a printf-style image2 pattern such as
+///   `frames/frame-%06d.png` naming PNGs the caller has already rendered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VideoInputSpec {
+    /// Raw RGBA pipe input on stdin (`pipe:0`) at `settings.width` x
+    /// `settings.height` and `settings.fps`.
+    Pipe,
+    /// PNG sequence pattern (image2 input), used verbatim as one argv
+    /// element after `-i`.
+    PngSequence(PathBuf),
+}
+
+/// One line of ffmpeg stderr, with whatever progress fields could be parsed
+/// from it. Lines without `frame=`/`fps=` carry `None`s and just the raw
+/// text. [`run_export`] invokes its callback once per stderr line with this
+/// struct, so callers that only care about progress can ignore lines where
+/// both fields are `None`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExportProgress {
+    /// Value of `frame=` on this line, if present and parseable.
+    pub frame: Option<u64>,
+    /// Value of `fps=` on this line, if present and parseable.
+    pub fps: Option<f64>,
+    /// The stderr line itself, without its trailing newline.
+    pub raw_line: String,
+}
+
+/// Parse `frame=` / `fps=` out of one ffmpeg stderr line.
+///
+/// Handles both ffmpeg shapes: `-progress` blocks (`frame=42`, `fps=29.97`)
+/// and stats lines (`frame=  182 fps= 29 ...`), including the space ffmpeg
+/// puts after `fps=` (and `frame=`) before the number in stats output. A
+/// key only matches at the start of the line or after whitespace, so e.g.
+/// `stream_0_0_q=` values are never mistaken for progress.
+pub fn parse_progress_line(line: &str) -> ExportProgress {
+    ExportProgress {
+        frame: extract_u64_after_key(line, "frame="),
+        fps: extract_f64_after_key(line, "fps="),
+        raw_line: line.to_string(),
+    }
+}
+
+/// Find `key` at a token boundary (start of line or after whitespace) and
+/// parse the numeric run (after optional whitespace) that follows it.
+fn extract_number_after_key<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let bytes = line.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = line[start..].find(key) {
+        let at = start + rel;
+        let boundary_ok = at == 0 || bytes[at - 1].is_ascii_whitespace();
+        if boundary_ok {
+            let rest = line[at + key.len()..].trim_start();
+            let end = rest
+                .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
+                .unwrap_or(rest.len());
+            let number = &rest[..end];
+            // `-`/`./alone is not a number; let the caller's parse fail.
+            if number.is_empty() {
+                return None;
+            }
+            return Some(number);
+        }
+        start = at + key.len();
+    }
+    None
+}
+
+fn extract_u64_after_key(line: &str, key: &str) -> Option<u64> {
+    extract_number_after_key(line, key).and_then(|n| n.parse::<u64>().ok())
+}
+
+fn extract_f64_after_key(line: &str, key: &str) -> Option<f64> {
+    extract_number_after_key(line, key).and_then(|n| n.parse::<f64>().ok())
+}
+
+/// `String(frameRate)` the Electron/`export_args.rs` way: integers without a
+/// decimal point, other rates in shortest round-trip form (30, 29.97).
+fn format_frame_rate(rate: f64) -> String {
+    if rate.fract() == 0.0 && rate.abs() <= 9_007_199_254_740_992.0 {
+        format!("{}", rate as i64)
+    } else {
+        format!("{}", rate)
+    }
+}
+
+/// `export-job.ts::threadQueueSize` (via `export_args.rs`): raw RGBA packets
+/// buffered for the pipe input, bounded by a 512 MiB budget, clamped 4..=64.
+fn thread_queue_size(width: u32, height: u32) -> u64 {
+    let frame_bytes = ((width as u128) * (height as u128) * 4).max(1);
+    let by_budget = (512u128 * 1024 * 1024) / frame_bytes;
+    by_budget.clamp(4, 64) as u64
+}
+
+/// `export_args.rs::clampAudioBitrateKbps`: AAC bitrate clamped to 32..=512.
+fn clamp_audio_bitrate_kbps(kbps: u32) -> u32 {
+    kbps.clamp(32, 512)
+}
+
+fn push(args: &mut Vec<OsString>, arg: impl Into<OsString>) {
+    args.push(arg.into());
+}
+
+fn push_pair(args: &mut Vec<OsString>, flag: &str, value: impl Into<OsString>) {
+    push(args, flag);
+    push(args, value);
+}
+
+/// Build the ffmpeg argv (without the program name) for one serial export.
+///
+/// Pure: no filesystem, process, or environment access, and every path
+/// (`output_path`, PNG pattern, `wav_path`) is copied into the argv as a
+/// single `OsString` element -- there is no shell and no quoting/escaping
+/// step to get wrong.
+///
+/// Example (1920x1080@30, 5000 kbps video, 192 kbps audio, PNG sequence):
+/// `-y -framerate 30 -i frame-%06d.png -i mixdown.wav
+///  -vf scale=out_color_matrix=bt709:out_range=tv
+///  -colorspace bt709 -color_primaries bt709 -color_trc bt709
+///  -color_range tv -c:v libx264 -threads 0 -b:v 5000k -preset fast
+///  -pix_fmt yuv420p -c:a aac -b:a 192k -movflags +faststart
+///  -progress pipe:2 -nostats <output.mp4>`
+pub fn build_ffmpeg_args(
+    settings: &ExportSettings,
+    input: &VideoInputSpec,
+    wav_path: Option<&Path>,
+) -> Result<Vec<OsString>, String> {
+    // --- Validation: named errors up front instead of an ffmpeg failure
+    // midway (or, worse, a guessed argv).
+    if settings.output_path.as_os_str().is_empty() {
+        return Err("settings.output_path must not be empty".to_string());
+    }
+    if settings.width == 0 {
+        return Err("settings.width must be positive".to_string());
+    }
+    if settings.height == 0 {
+        return Err("settings.height must be positive".to_string());
+    }
+    if settings.width % 2 != 0 || settings.height % 2 != 0 {
+        return Err(format!(
+            "settings.width/height must be even for yuv420p (got {}x{})",
+            settings.width, settings.height
+        ));
+    }
+    if !settings.fps.is_finite() || settings.fps <= 0.0 {
+        return Err(format!(
+            "settings.fps must be a positive finite number (got {})",
+            settings.fps
+        ));
+    }
+    if settings.video_bitrate_kbps == 0 {
+        return Err("settings.video_bitrate_kbps must be positive".to_string());
+    }
+    // MP4 is the only container; the match keeps that true by construction
+    // if a variant is ever added without argv support.
+    match settings.format {
+        ExportFormat::Mp4 => {}
+    }
+    if let VideoInputSpec::PngSequence(pattern) = input {
+        if pattern.as_os_str().is_empty() {
+            return Err("png sequence pattern must not be empty".to_string());
+        }
+    }
+    if let Some(wav) = wav_path {
+        if wav.as_os_str().is_empty() {
+            return Err("wav_path must not be empty when present".to_string());
+        }
+    }
+
+    let fps = format_frame_rate(settings.fps);
+    let mut args: Vec<OsString> = Vec::new();
+
+    // Overwrite prompt safety: stdin is never a TTY answer (pipe input) and
+    // output is replaced unconditionally, as in `export_args.rs`.
+    push(&mut args, "-y");
+
+    // --- Video input (input 0).
+    match input {
+        VideoInputSpec::Pipe => {
+            // Raw RGBA pipe input, verbatim from `export_args.rs`.
+            push_pair(&mut args, "-f", "rawvideo");
+            push_pair(&mut args, "-pix_fmt", "rgba");
+            push_pair(
+                &mut args,
+                "-s",
+                format!("{}x{}", settings.width, settings.height),
+            );
+            push_pair(&mut args, "-r", fps.clone());
+            push_pair(
+                &mut args,
+                "-thread_queue_size",
+                thread_queue_size(settings.width, settings.height).to_string(),
+            );
+            push_pair(&mut args, "-i", "pipe:0");
+        }
+        VideoInputSpec::PngSequence(pattern) => {
+            // image2 input; numbering (`%06d`, start frame) is the caller's,
+            // encoded in the pattern itself.
+            push_pair(&mut args, "-framerate", fps.clone());
+            push_pair(&mut args, "-i", pattern.clone().into_os_string());
+        }
+    }
+
+    // --- Optional mixdown WAV (input 1 when present).
+    if let Some(wav) = wav_path {
+        push_pair(&mut args, "-i", wav.as_os_str().to_os_string());
+    }
+
+    // SDR colour pipeline, verbatim from `export_args.rs`: the canvas is
+    // sRGB, players read untagged HD as BT.709, and ffmpeg's RGB->YUV
+    // default is BT.601.
+    push_pair(
+        &mut args,
+        "-vf",
+        "scale=out_color_matrix=bt709:out_range=tv",
+    );
+    push_pair(&mut args, "-colorspace", "bt709");
+    push_pair(&mut args, "-color_primaries", "bt709");
+    push_pair(&mut args, "-color_trc", "bt709");
+    push_pair(&mut args, "-color_range", "tv");
+
+    // Software encode: libx264 at the requested bitrate, balanced preset,
+    // yuv420p -- the `export_args.rs` defaults, with `-b:v` in place of CRF.
+    push_pair(&mut args, "-c:v", "libx264");
+    push_pair(&mut args, "-threads", "0");
+    push_pair(
+        &mut args,
+        "-b:v",
+        format!("{}k", settings.video_bitrate_kbps),
+    );
+    push_pair(&mut args, "-preset", "fast");
+    push_pair(&mut args, "-pix_fmt", "yuv420p");
+
+    // Audio (only with a WAV input; emitting `-c:a` for a video-only export
+    // would be a no-op for ffmpeg, so it is kept honest like `export_args.rs`).
+    if wav_path.is_some() {
+        push_pair(&mut args, "-c:a", "aac");
+        if settings.audio_bitrate_kbps > 0 {
+            push_pair(
+                &mut args,
+                "-b:a",
+                format!("{}k", clamp_audio_bitrate_kbps(settings.audio_bitrate_kbps)),
+            );
+        }
+    }
+
+    // MP4 muxer inferred from the output extension; faststart moves the
+    // moov atom to the front for web playback. `-progress pipe:2` sends
+    // machine-readable progress to stderr (parsed by `run_export`).
+    push_pair(&mut args, "-movflags", "+faststart");
+    push_pair(&mut args, "-progress", "pipe:2");
+    push(&mut args, "-nostats");
+    push(&mut args, settings.output_path.as_os_str().to_os_string());
+
+    Ok(args)
+}
+
+/// Resolve the ffmpeg program to spawn: `$OPENREEL_FFMPEG`, else the legacy
+/// `$OPENREEL_FFMPEG_PATH` used across the repo, else plain `ffmpeg` (found
+/// on `PATH` by the OS). Empty/whitespace-only values are ignored.
+pub fn ffmpeg_program() -> OsString {
+    ffmpeg_program_from(|key| env::var_os(key))
+}
+
+fn ffmpeg_program_from<F: Fn(&str) -> Option<OsString>>(get: F) -> OsString {
+    for key in ["OPENREEL_FFMPEG", "OPENREEL_FFMPEG_PATH"] {
+        if let Some(value) = get(key) {
+            let blank = value.to_str().is_some_and(|s| s.trim().is_empty());
+            if !value.is_empty() && !blank {
+                return value;
+            }
+        }
+    }
+    OsString::from("ffmpeg")
+}
+
+/// Spawn ffmpeg with `args`, drain its stderr to `on_progress`, and wait for
+/// it to exit.
+///
+/// Stdin is piped and immediately dropped (see the module TODO: this is the
+/// frame-feeding placeholder -- it gives a real ffmpeg immediate EOF on the
+/// pipe instead of a hang). Stdout is discarded (`Stdio::null()`); all
+/// diagnostics and `-progress` output arrive on stderr, which is read line
+/// by line on this thread until EOF, then the child is waited on. Reading
+/// stderr to EOF before `wait` cannot deadlock against ffmpeg: EOF happens
+/// when the child exits and closes the pipe. The last 20 stderr lines are
+/// kept and included in the error on a non-zero (or signalled) exit.
+///
+/// `on_progress` is called once per stderr line and must not panic; a panic
+/// would unwind past the child without waiting for it.
+pub fn run_export<F>(
+    settings: &ExportSettings,
+    input: &VideoInputSpec,
+    wav_path: Option<&Path>,
+    mut on_progress: F,
+) -> Result<ExitStatus, String>
+where
+    F: FnMut(ExportProgress),
+{
+    let args = build_ffmpeg_args(settings, input, wav_path)?;
+    let program = ffmpeg_program();
+    spawn_and_wait(&program, &args, &mut on_progress)
+}
+
+/// Core of [`run_export`] with the program already resolved: spawn, drain
+/// stderr into the callback, wait, and map a non-success exit (or a spawn /
+/// wait failure) to an error carrying the stderr tail.
+fn spawn_and_wait<F>(
+    program: &OsStr,
+    args: &[OsString],
+    on_progress: &mut F,
+) -> Result<ExitStatus, String>
+where
+    F: FnMut(ExportProgress),
+{
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            format!(
+                "failed to spawn ffmpeg program '{}': {e}",
+                program.to_string_lossy()
+            )
+        })?;
+
+    // Frame-feeding placeholder (module TODO): close stdin now so ffmpeg
+    // sees EOF instead of waiting on a pipe nobody writes to. Dropping the
+    // handle is also what a finished `export_pipe.rs` job does via
+    // `export_end_input`.
+    drop(child.stdin.take());
+
+    let Some(stderr) = child.stderr.take() else {
+        // Stdio::piped() above guarantees a handle; if that ever changes,
+        // waiting is still correct, just without progress.
+        return match child.wait() {
+            Ok(status) if status.success() => Ok(status),
+            Ok(status) => Err(format!("ffmpeg exited with {status}")),
+            Err(e) => Err(format!("failed to wait for ffmpeg: {e}")),
+        };
+    };
+
+    let mut reader = BufReader::new(stderr);
+    let mut tail: VecDeque<String> = VecDeque::with_capacity(20);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let owned = line.trim_end_matches(&['\n', '\r'][..]).to_string();
+                tail.push_back(owned.clone());
+                if tail.len() > 20 {
+                    tail.pop_front();
+                }
+                on_progress(parse_progress_line(&owned));
+            }
+        }
+    }
+
+    let status = child
+        .wait()
+        .map_err(|e| format!("failed to wait for ffmpeg: {e}"))?;
+    if status.success() {
+        Ok(status)
+    } else if tail.is_empty() {
+        Err(format!("ffmpeg exited with {status} (no stderr output)"))
+    } else {
+        Err(format!(
+            "ffmpeg exited with {status}:\n{}",
+            tail.into_iter().collect::<Vec<_>>().join("\n")
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings() -> ExportSettings {
+        ExportSettings {
+            output_path: PathBuf::from("/tmp/out.mp4"),
+            width: 1920,
+            height: 1080,
+            fps: 30.0,
+            video_bitrate_kbps: 5000,
+            audio_bitrate_kbps: 192,
+            format: ExportFormat::Mp4,
+        }
+    }
+
+    fn str_args(args: &[OsString]) -> Vec<String> {
+        args.iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn pair(args: &[String], flag: &str, value: &str) -> bool {
+        args.windows(2).any(|w| w[0] == flag && w[1] == value)
+    }
+
+    #[test]
+    fn default_args_match_export_args_conventions_with_audio() {
+        let args = build_ffmpeg_args(
+            &settings(),
+            &VideoInputSpec::PngSequence(PathBuf::from("frame-%06d.png")),
+            Some(Path::new("/tmp/audio.wav")),
+        )
+        .expect("default settings build");
+        let a = str_args(&args);
+
+        assert_eq!(a.first().map(String::as_str), Some("-y"));
+        // PNG sequence input, then the WAV as the second input.
+        assert!(pair(&a, "-framerate", "30"));
+        assert!(pair(&a, "-i", "frame-%06d.png"));
+        assert!(pair(&a, "-i", "/tmp/audio.wav"));
+        // SDR colour pipeline (export_args.rs COLOR_PIPELINE_ARGS, verbatim).
+        assert!(pair(&a, "-vf", "scale=out_color_matrix=bt709:out_range=tv"));
+        assert!(pair(&a, "-colorspace", "bt709"));
+        assert!(pair(&a, "-color_primaries", "bt709"));
+        assert!(pair(&a, "-color_trc", "bt709"));
+        assert!(pair(&a, "-color_range", "tv"));
+        // Encode: libx264 at the requested bitrate, balanced preset.
+        assert!(pair(&a, "-c:v", "libx264"));
+        assert!(pair(&a, "-threads", "0"));
+        assert!(pair(&a, "-b:v", "5000k"));
+        assert!(pair(&a, "-preset", "fast"));
+        assert!(pair(&a, "-pix_fmt", "yuv420p"));
+        // Audio, faststart, progress, output last.
+        assert!(pair(&a, "-c:a", "aac"));
+        assert!(pair(&a, "-b:a", "192k"));
+        assert!(pair(&a, "-movflags", "+faststart"));
+        assert!(pair(&a, "-progress", "pipe:2"));
+        assert!(a.iter().any(|x| x == "-nostats"));
+        assert_eq!(a.last().map(String::as_str), Some("/tmp/out.mp4"));
+    }
+
+    #[test]
+    fn pipe_input_args_match_export_args_rawvideo_shape() {
+        let args = build_ffmpeg_args(&settings(), &VideoInputSpec::Pipe, None)
+            .expect("pipe settings build");
+        let a = str_args(&args);
+
+        assert_eq!(a.first().map(String::as_str), Some("-y"));
+        assert!(pair(&a, "-f", "rawvideo"));
+        assert!(pair(&a, "-pix_fmt", "rgba"));
+        assert!(pair(&a, "-s", "1920x1080"));
+        assert!(pair(&a, "-r", "30"));
+        assert!(pair(&a, "-thread_queue_size", "64"));
+        assert!(pair(&a, "-i", "pipe:0"));
+        assert!(!a.iter().any(|x| x == "-framerate"), "{}", a.join(" "));
+    }
+
+    #[test]
+    fn no_wav_means_video_only_but_keeps_x264_and_faststart() {
+        let args = build_ffmpeg_args(
+            &settings(),
+            &VideoInputSpec::PngSequence(PathBuf::from("frame-%06d.png")),
+            None,
+        )
+        .expect("video-only settings build");
+        let a = str_args(&args);
+
+        assert!(pair(&a, "-c:v", "libx264"));
+        assert!(pair(&a, "-movflags", "+faststart"));
+        assert!(!a.iter().any(|x| x == "-c:a"), "{}", a.join(" "));
+        assert!(!a.iter().any(|x| x == "aac"), "{}", a.join(" "));
+        assert!(!a.iter().any(|x| x == "-b:a"), "{}", a.join(" "));
+    }
+
+    #[test]
+    fn audio_bitrate_is_clamped_and_zero_omits_b_a() {
+        let mut s = settings();
+        s.audio_bitrate_kbps = 1000;
+        let args = build_ffmpeg_args(
+            &s,
+            &VideoInputSpec::PngSequence(PathBuf::from("f-%04d.png")),
+            Some(Path::new("/tmp/a.wav")),
+        )
+        .expect("clamped settings build");
+        assert!(pair(&str_args(&args), "-b:a", "512k"));
+
+        s.audio_bitrate_kbps = 0;
+        let args = build_ffmpeg_args(
+            &s,
+            &VideoInputSpec::PngSequence(PathBuf::from("f-%04d.png")),
+            Some(Path::new("/tmp/a.wav")),
+        )
+        .expect("zero-audio-bitrate settings build");
+        let a = str_args(&args);
+        // AAC still selected, but the bitrate flag is omitted (ffmpeg default).
+        assert!(pair(&a, "-c:a", "aac"));
+        assert!(!a.iter().any(|x| x == "-b:a"), "{}", a.join(" "));
+    }
+
+    #[test]
+    fn paths_are_single_osstring_args_no_shell_no_quoting() {
+        // Spaces, shell metacharacters, a quote and non-ASCII must survive
+        // as exactly one argv element each: args go to Command::args, never
+        // through a shell or a joined command string.
+        let output = PathBuf::from(r"C:\tmp\my video & stuff; $(rm -rf x) 'q' é.mp4");
+        let wav = PathBuf::from(r"C:\tmp\a u d i o & more.wav");
+        let pattern = PathBuf::from(r"C:\tmp\frames dir\frame-%06d.png");
+        let mut s = settings();
+        s.output_path = output.clone();
+
+        let args = build_ffmpeg_args(
+            &s,
+            &VideoInputSpec::PngSequence(pattern.clone()),
+            Some(wav.as_path()),
+        )
+        .expect("metacharacter paths build");
+
+        // Each path is present verbatim as one whole element...
+        assert!(args.iter().any(|a| a == &output.as_os_str().to_os_string()));
+        assert!(args.iter().any(|a| a == &wav.as_os_str().to_os_string()));
+        assert!(
+            args.iter()
+                .any(|a| a == &pattern.as_os_str().to_os_string())
+        );
+        // ...unquoted (no element is the path wrapped in quotes)...
+        let quoted = format!("\"{}\"", output.display());
+        assert!(!args.iter().any(|a| a.to_string_lossy() == quoted));
+        // ...unsplit (no element is a fragment of a split path)...
+        assert!(!args.iter().any(|a| a.to_string_lossy() == "my"));
+        // ...and the output path is still the last argument, whole.
+        assert_eq!(args.last().unwrap(), &output.clone().into_os_string());
+    }
+
+    #[test]
+    fn invalid_settings_are_rejected_with_named_errors() {
+        let png = VideoInputSpec::PngSequence(PathBuf::from("f-%04d.png"));
+
+        let mut s = settings();
+        s.width = 0;
+        let err = build_ffmpeg_args(&s, &png, None).expect_err("width 0 must fail");
+        assert!(err.contains("width"), "{err}");
+
+        let mut s = settings();
+        s.height = 1081;
+        let err = build_ffmpeg_args(&s, &png, None).expect_err("odd height must fail");
+        assert!(err.contains("even"), "{err}");
+
+        let mut s = settings();
+        s.fps = 0.0;
+        let err = build_ffmpeg_args(&s, &png, None).expect_err("fps 0 must fail");
+        assert!(err.contains("fps"), "{err}");
+
+        let mut s = settings();
+        s.fps = f64::NAN;
+        let err = build_ffmpeg_args(&s, &png, None).expect_err("NaN fps must fail");
+        assert!(err.contains("fps"), "{err}");
+
+        let mut s = settings();
+        s.video_bitrate_kbps = 0;
+        let err = build_ffmpeg_args(&s, &png, None).expect_err("0 kbps must fail");
+        assert!(err.contains("video_bitrate_kbps"), "{err}");
+
+        let mut s = settings();
+        s.output_path = PathBuf::new();
+        let err = build_ffmpeg_args(&s, &png, None).expect_err("empty output must fail");
+        assert!(err.contains("output_path"), "{err}");
+
+        let err = build_ffmpeg_args(
+            &settings(),
+            &VideoInputSpec::PngSequence(PathBuf::new()),
+            None,
+        )
+        .expect_err("empty pattern must fail");
+        assert!(err.contains("png"), "{err}");
+
+        let err = build_ffmpeg_args(&settings(), &png, Some(Path::new("")))
+            .expect_err("empty wav path must fail");
+        assert!(err.contains("wav_path"), "{err}");
+    }
+
+    #[test]
+    fn fractional_fps_uses_shortest_decimal_form() {
+        let mut s = settings();
+        s.fps = 29.97;
+        let args = build_ffmpeg_args(&s, &VideoInputSpec::Pipe, None)
+            .expect("29.97 settings build");
+        assert!(pair(&str_args(&args), "-r", "29.97"));
+
+        s.fps = 23.976;
+        let args = build_ffmpeg_args(&s, &VideoInputSpec::Pipe, None)
+            .expect("23.976 settings build");
+        assert!(pair(&str_args(&args), "-r", "23.976"));
+    }
+
+    #[test]
+    fn defaults_match_core_video_settings() {
+        let s = ExportSettings::new("custom.mp4");
+        assert_eq!(s.output_path, PathBuf::from("custom.mp4"));
+        assert_eq!(s.width, 1920);
+        assert_eq!(s.height, 1080);
+        assert_eq!(s.fps, 30.0);
+        assert_eq!(s.video_bitrate_kbps, 5000);
+        assert_eq!(s.audio_bitrate_kbps, 192);
+        assert_eq!(s.format, ExportFormat::Mp4);
+        assert_eq!(ExportFormat::Mp4.extension(), "mp4");
+    }
+
+    #[test]
+    fn progress_parser_reads_frame_and_fps_from_both_ffmpeg_shapes() {
+        // `-progress pipe:2` block lines.
+        let p = parse_progress_line("frame=42");
+        assert_eq!(p.frame, Some(42));
+        assert_eq!(p.fps, None);
+        assert_eq!(p.raw_line, "frame=42");
+
+        let p = parse_progress_line("fps=29.97");
+        assert_eq!(p.fps, Some(29.97));
+
+        // Stats line: values carry leading spaces and other keys surround them.
+        let p = parse_progress_line(
+            "frame=  182 fps= 29 q=28.0 size=     512KiB time=00:00:06.03 bitrate= 695.4kbits/s speed=1.02x",
+        );
+        assert_eq!(p.frame, Some(182));
+        assert_eq!(p.fps, Some(29.0));
+
+        let p = parse_progress_line("fps= 25.00");
+        assert_eq!(p.fps, Some(25.0));
+
+        // `out_time_ms=` numbers must not leak into the frame field, and keys
+        // merely containing the name do not match at a non-boundary.
+        let p = parse_progress_line("stream_0_0_q=42");
+        assert_eq!(p.frame, None);
+    }
+
+    #[test]
+    fn progress_parser_tolerates_lines_without_progress() {
+        let p = parse_progress_line("Input #0, image2, from 'frame-%06d.png':");
+        assert_eq!(p.frame, None);
+        assert_eq!(p.fps, None);
+        assert_eq!(p.raw_line, "Input #0, image2, from 'frame-%06d.png':");
+
+        let p = parse_progress_line("progress=end");
+        assert_eq!(p.frame, None);
+        assert_eq!(p.fps, None);
+    }
+
+    #[test]
+    fn ffmpeg_program_env_precedence() {
+        let from = |openreel: Option<&str>, legacy: Option<&str>| {
+            ffmpeg_program_from(|key| match key {
+                "OPENREEL_FFMPEG" => openreel.map(OsString::from),
+                "OPENREEL_FFMPEG_PATH" => legacy.map(OsString::from),
+                _ => None,
+            })
+        };
+
+        assert_eq!(from(Some("/opt/ffmpeg-a"), Some("/opt/ffmpeg-b")), "/opt/ffmpeg-a");
+        assert_eq!(from(Some(""), Some("/opt/ffmpeg-b")), "/opt/ffmpeg-b");
+        assert_eq!(from(Some("   "), None), OsString::from("ffmpeg"));
+        assert_eq!(from(None, None), OsString::from("ffmpeg"));
+        assert_eq!(from(None, Some("/opt/ffmpeg-b")), "/opt/ffmpeg-b");
+    }
+
+    #[test]
+    fn thread_queue_size_matches_export_args() {
+        // export_args.rs tests: 64 @1080p, 16 @4K, 4 @8K.
+        assert_eq!(thread_queue_size(1920, 1080), 64);
+        assert_eq!(thread_queue_size(3840, 2160), 16);
+        assert_eq!(thread_queue_size(7680, 4320), 4);
+    }
+
+    #[test]
+    fn spawn_failure_is_an_error_not_a_panic() {
+        let program = OsString::from("openreel-t513-no-such-ffmpeg-program");
+        let mut lines = 0usize;
+        let err = spawn_and_wait(&program, &[], &mut |_p: ExportProgress| {
+            lines += 1;
+        })
+        .expect_err("spawning a missing program must fail");
+        assert!(err.contains("failed to spawn"), "{err}");
+        assert!(err.contains("openreel-t513-no-such-ffmpeg-program"), "{err}");
+        assert_eq!(lines, 0);
+    }
+
+    #[test]
+    fn run_export_rejects_invalid_settings_before_spawning() {
+        // Width 0 fails argv building, so no ffmpeg is ever spawned (and the
+        // test needs no ffmpeg installed).
+        let mut s = settings();
+        s.width = 0;
+        let err = run_export(&s, &VideoInputSpec::Pipe, None, |_p: ExportProgress| {})
+            .expect_err("invalid settings must fail before spawn");
+        assert!(err.contains("width"), "{err}");
+    }
+}

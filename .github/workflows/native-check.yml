@@ -1,0 +1,94 @@
+name: Native Check (Rust)
+
+# Fast compile+test gate for the native editor crate
+# (apps/native-editor): `cargo test` + report-only `cargo clippy` on
+# windows-latest. Runs on push to main when native-editor files change,
+# plus manual workflow_dispatch. Setup below deliberately mirrors the
+# Rust job in tauri-check.yml (same actions/checkout, Rust toolchain,
+# and Cargo cache pins) so both gates compile the same way.
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "apps/native-editor/**"
+      - ".github/workflows/native-check.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: native-check-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check-windows:
+    name: Cargo test + clippy (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: clippy
+
+      # Includes Cargo.toml: no Cargo.lock is committed yet, so lock-only
+      # hashing would yield an empty hash that never changes (same
+      # rationale as tauri-check.yml).
+      - name: Cache Cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            apps/native-editor/target
+          key: ${{ runner.os }}-cargo-x86_64-pc-windows-msvc-native-editor-${{ hashFiles('apps/native-editor/Cargo.lock', 'apps/native-editor/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-x86_64-pc-windows-msvc-native-editor-
+
+      # Plain `cargo test` (no --offline/--locked): CI may reach the crates
+      # registry, and there is no committed Cargo.lock to lock against yet.
+      # Output is tee'd so the failure artifact below carries the full log.
+      # `set +e` first: the runner's default `bash -e` would otherwise exit
+      # on the failing pipeline before PIPESTATUS can be captured/propagated.
+      - name: Cargo test
+        shell: bash
+        run: |
+          set +e
+          set -o pipefail
+          cargo test --manifest-path apps/native-editor/Cargo.toml 2>&1 | tee native-editor-cargo-test.log
+          status=${PIPESTATUS[0]}
+          echo "cargo test exit code: $status"
+          exit "$status"
+
+      # Report-only: no `-D warnings`, and continue-on-error keeps the gate
+      # green. Clippy warnings surface in the log / annotations but do not
+      # fail the gate; `cargo test` above is the must-pass gate.
+      - name: Cargo clippy (report only)
+        continue-on-error: true
+        shell: bash
+        run: |
+          set +e
+          set -o pipefail
+          cargo clippy --manifest-path apps/native-editor/Cargo.toml --all-targets 2>&1 | tee native-editor-clippy.log
+          status=${PIPESTATUS[0]}
+          echo "cargo clippy exit code: $status"
+          exit "$status"
+
+      - name: Upload cargo logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-cargo-logs
+          if-no-files-found: warn
+          retention-days: 7
+          path: |
+            native-editor-cargo-test.log
+            native-editor-clippy.log

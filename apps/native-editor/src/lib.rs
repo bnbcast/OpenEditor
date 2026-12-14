@@ -1,0 +1,30 @@
+//! OpenEditor native (egui) editor crate.
+//!
+//! Full native rewrite of the web editor (see MIGRATION.md). Integrator
+//! note: parallel spike agents each rewrote this file during the initial
+//! wave; this is the reconciled module list — every .rs file in src/ is
+//! declared exactly once. Keep it that way when adding modules.
+
+#![forbid(unsafe_code)]
+
+pub mod app;
+pub mod export;
+pub mod i18n;
+pub mod inspector;
+pub mod mcp_server;
+pub mod media_pool;
+pub mod model;
+pub mod preview;
+pub mod project_io;
+pub mod settings;
+pub mod text_clip;
+pub mod timeline;
+pub mod transport;
+pub mod undo;
+pub mod waveform;
+pub mod welcome;
+
+pub use project_io::{
+    load_project, open_project_dialog, save_project, save_project_dialog, ProjectIoError,
+    ProjectModel,
+};

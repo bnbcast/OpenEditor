@@ -1,0 +1,867 @@
+//! Media pool panel (T511): import list, duration probing, and
+//! add-to-timeline actions for the native editor.
+//!
+//! [`MediaPool`] is runtime UI state, not project JSON: its [`MediaItem`]
+//! is a panel-local type (distinct from the serialized `model::MediaItem`)
+//! holding a local path, classified [`MediaKind`], probed duration, and a
+//! thumbnail handle that stays `None` until thumbnail generation lands.
+//! The integrator converts the item on [`MediaPoolAction::AddToTimeline`].
+//!
+//! Wire-up: declare `pub mod media_pool;` in `lib.rs`, hold a
+//! `media_pool::MediaPool` in app state, and call [`MediaPool::show_panel`]
+//! inside a panel each frame. It requests duration probes for unprobed
+//! items and polls their results itself, so no extra plumbing is needed:
+//!
+//! ```ignore
+//! egui::SidePanel::left("media_pool").show(ctx, |ui| {
+//!     let actions = self.media_pool.show_panel(ui, &mut pick_files);
+//!     for action in actions {
+//!         match action {
+//!             media_pool::MediaPoolAction::AddToTimeline(id) => { /* ... */ }
+//!         }
+//!     }
+//! });
+//! ```
+//!
+//! File picking is injected as a closure: T505's `project_io` landed
+//! single-file `rfd` dialogs but no media multi-select helper, so pass
+//! a closure mapping `rfd::FileDialog::new().pick_files()` handles to
+//! their `path()`s, or [`pick_files_stub`] (imports nothing) until a
+//! shared picker exists.
+//!
+//! Durations come from a background thread per item running
+//! `ffprobe`/`ffmpeg -i <path>`; stderr is parsed by the pure
+//! [`parse_duration_secs`]. No timeout is enforced on the probe child
+//! (it runs off the UI thread, and `-i` header reads are short-lived).
+
+use eframe::egui;
+use std::collections::HashSet;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{channel, Receiver, Sender};
+
+// ---------------------------------------------------------------------------
+// Media kind classification (pure)
+// ---------------------------------------------------------------------------
+
+/// Video file extensions (lowercase, no leading dot).
+pub const VIDEO_EXTENSIONS: &[&str] = &[
+    "3g2", "3gp", "asf", "avi", "divx", "f4v", "flv", "m2ts", "m4v", "mkv", "mov", "mp4",
+    "mpeg", "mpg", "mts", "mxf", "ogv", "rm", "rmvb", "ts", "vob", "webm", "wmv",
+];
+
+/// Audio file extensions (lowercase, no leading dot).
+pub const AUDIO_EXTENSIONS: &[&str] = &[
+    "aac", "ac3", "aif", "aiff", "amr", "ape", "dts", "ec3", "flac", "m4a", "mid", "midi",
+    "mp3", "oga", "ogg", "opus", "ra", "wav", "wma",
+];
+
+/// Image file extensions (lowercase, no leading dot).
+pub const IMAGE_EXTENSIONS: &[&str] = &[
+    "avif", "bmp", "gif", "heic", "heif", "ico", "jpeg", "jpg", "jxl", "png", "svg", "tif",
+    "tiff", "webp",
+];
+
+/// Kind of a media file, classified from its name extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MediaKind {
+    Video,
+    Audio,
+    Image,
+    Unknown,
+}
+
+impl MediaKind {
+    /// Classify by file extension; see [`classify_extension`].
+    pub fn from_extension(ext: &str) -> Self {
+        classify_extension(ext)
+    }
+
+    /// Classify by path extension; see [`classify_path`].
+    pub fn from_path(path: &Path) -> Self {
+        classify_path(path)
+    }
+
+    /// Whether this kind normally carries a duration worth probing
+    /// (video/audio; stills and unknown files are not probed).
+    pub fn requires_duration_probe(self) -> bool {
+        matches!(self, Self::Video | Self::Audio)
+    }
+
+    /// Human-readable label for display in the panel.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Video => "Video",
+            Self::Audio => "Audio",
+            Self::Image => "Image",
+            Self::Unknown => "Unknown",
+        }
+    }
+}
+
+/// Classify a bare extension (with or without a leading dot,
+/// case-insensitive) into a [`MediaKind`]. Anything unrecognized —
+/// including no extension — is [`MediaKind::Unknown`].
+pub fn classify_extension(ext: &str) -> MediaKind {
+    let normalized = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    if VIDEO_EXTENSIONS.contains(&normalized.as_str()) {
+        MediaKind::Video
+    } else if AUDIO_EXTENSIONS.contains(&normalized.as_str()) {
+        MediaKind::Audio
+    } else if IMAGE_EXTENSIONS.contains(&normalized.as_str()) {
+        MediaKind::Image
+    } else {
+        MediaKind::Unknown
+    }
+}
+
+/// Classify a path by its extension; see [`classify_extension`]. A path
+/// with no (or a non-UTF-8) extension is [`MediaKind::Unknown`].
+pub fn classify_path(path: &Path) -> MediaKind {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .map(classify_extension)
+        .unwrap_or(MediaKind::Unknown)
+}
+
+// ---------------------------------------------------------------------------
+// Media item identity (pure)
+// ---------------------------------------------------------------------------
+
+/// Stable identity of a pooled media file: a hash of its normalized path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct MediaId(pub u64);
+
+impl fmt::Display for MediaId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:016x}", self.0)
+    }
+}
+
+/// Hash a path into a [`MediaId`] (FNV-1a 64 over the normalized path
+/// string: `\` becomes `/`, trailing separators are dropped, and on
+/// Windows the path is lowercased since its filesystem is
+/// case-insensitive). Pure and deterministic across runs/platforms.
+pub fn media_id_for_path(path: &Path) -> MediaId {
+    let mut normalized = path.to_string_lossy().replace('\\', "/");
+    while normalized.len() > 1 && normalized.ends_with('/') {
+        normalized.pop();
+    }
+    if cfg!(windows) {
+        normalized = normalized.to_ascii_lowercase();
+    }
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = FNV_OFFSET;
+    for byte in normalized.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    MediaId(hash)
+}
+
+// ---------------------------------------------------------------------------
+// Media item
+// ---------------------------------------------------------------------------
+
+/// One file in the media pool. `thumb` is an `egui::TextureHandle` slot
+/// reserved for a later thumbnail pass; it is always `None` for now (no
+/// producer fills it), so the panel shows a placeholder instead.
+pub struct MediaItem {
+    pub id: MediaId,
+    pub path: PathBuf,
+    pub name: String,
+    pub kind: MediaKind,
+    /// Container duration in seconds, filled in by the probe thread;
+    /// `None` until probing finishes (or forever, if probing fails or
+    /// the kind needs no probe).
+    pub duration_sec: Option<f64>,
+    pub thumb: Option<egui::TextureHandle>,
+}
+
+// Manual Debug: `egui::TextureHandle` has no `Debug` impl.
+impl fmt::Debug for MediaItem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MediaItem")
+            .field("id", &self.id)
+            .field("path", &self.path)
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("duration_sec", &self.duration_sec)
+            .field("thumb_present", &self.thumb.is_some())
+            .finish()
+    }
+}
+
+// Manual PartialEq: compares thumbnails by texture identity rather than
+// requiring `TextureHandle: PartialEq`.
+impl PartialEq for MediaItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.path == other.path
+            && self.name == other.name
+            && self.kind == other.kind
+            && self.duration_sec == other.duration_sec
+            && self.thumb.as_ref().map(|t| t.id()) == other.thumb.as_ref().map(|t| t.id())
+    }
+}
+
+impl Clone for MediaItem {
+    fn clone(&self) -> Self {
+        Self {
+            id: self.id,
+            path: self.path.clone(),
+            name: self.name.clone(),
+            kind: self.kind,
+            duration_sec: self.duration_sec,
+            thumb: self.thumb.clone(),
+        }
+    }
+}
+
+impl MediaItem {
+    /// Build an item from a path: id/kind/name derive from the path,
+    /// duration and thumbnail start empty.
+    pub fn new(path: impl AsRef<Path>) -> Self {
+        let path = path.as_ref().to_path_buf();
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        Self {
+            id: media_id_for_path(&path),
+            path: path.clone(),
+            name,
+            kind: classify_path(&path),
+            duration_sec: None,
+            thumb: None,
+        }
+    }
+
+    /// Alias for [`Self::new`].
+    pub fn from_path(path: impl AsRef<Path>) -> Self {
+        Self::new(path)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Duration probing (pure parser + background-thread spawn)
+// ---------------------------------------------------------------------------
+
+/// Parse the container duration (seconds) out of `ffmpeg -i` /
+/// `ffprobe -i` stderr, from its `Duration: HH:MM:SS.cc` line. Returns
+/// `None` when there is no such line or the value is not a well-formed
+/// non-negative time (`Duration: N/A`, garbage, negative, ...).
+/// Ported from `parse_duration_secs` in the Tauri `media.rs`.
+pub fn parse_duration_secs(stderr: &str) -> Option<f64> {
+    let pos = stderr.find("Duration:")?;
+    let rest = stderr[pos + "Duration:".len()..].trim_start();
+    let token = rest
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .next()
+        .filter(|token| !token.is_empty())?;
+    let mut parts = token.split(':');
+    let hours: u64 = parts.next()?.parse().ok()?;
+    let minutes: u64 = parts.next()?.parse().ok()?;
+    let seconds: f64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || !seconds.is_finite() || seconds < 0.0 {
+        return None;
+    }
+    Some(hours as f64 * 3600.0 + minutes as f64 * 60.0 + seconds)
+}
+
+/// Probe program candidates, in order: `OPENREEL_FFPROBE`,
+/// `OPENREEL_FFPROBE_PATH`, `OPENREEL_FFMPEG`, `OPENREEL_FFMPEG_PATH`,
+/// `OPENEDITOR_FFMPEG_PATH` (when set and non-empty), then bare
+/// `"ffprobe"` and `"ffmpeg"` on `PATH`.
+pub fn duration_probe_programs() -> Vec<String> {
+    let mut programs: Vec<String> = Vec::new();
+    let mut push = |program: &str| {
+        let program = program.trim();
+        if !program.is_empty() && !programs.iter().any(|p| p == program) {
+            programs.push(program.to_string());
+        }
+    };
+    for key in [
+        "OPENREEL_FFPROBE",
+        "OPENREEL_FFPROBE_PATH",
+        "OPENREEL_FFMPEG",
+        "OPENREEL_FFMPEG_PATH",
+        "OPENEDITOR_FFMPEG_PATH",
+    ] {
+        if let Ok(value) = std::env::var(key) {
+            push(&value);
+        }
+    }
+    push("ffprobe");
+    push("ffmpeg");
+    programs
+}
+
+/// Run one probe program against `path` and parse its stderr. Blocking;
+/// call only from a worker thread. The exit status is ignored (`ffmpeg
+/// -i` with no output means an error exit by design); a missing program
+/// or an unparseable/absent Duration line yields `None`.
+pub fn probe_duration_with_program(program: &str, path: &Path) -> Option<f64> {
+    let output = Command::new(program)
+        .arg("-hide_banner")
+        .arg("-i")
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .ok()?;
+    parse_duration_secs(&String::from_utf8_lossy(&output.stderr))
+}
+
+/// Blocking duration probe trying [`duration_probe_programs`] in order.
+pub fn probe_duration_blocking(path: &Path) -> Option<f64> {
+    duration_probe_programs()
+        .iter()
+        .find_map(|program| probe_duration_with_program(program, path))
+}
+
+/// Result of one background duration probe (`None` = probe failed).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProbeResult {
+    pub id: MediaId,
+    pub path: PathBuf,
+    pub duration_sec: Option<f64>,
+}
+
+/// Spawn a named background thread that probes `programs` in order for
+/// `id`/`path` and reports exactly one [`ProbeResult`] on `tx` (a
+/// thread-spawn failure reports `duration_sec: None` instead).
+fn spawn_probe_thread(
+    tx: Sender<ProbeResult>,
+    id: MediaId,
+    path: PathBuf,
+    programs: Vec<String>,
+) {
+    let thread_path = path.clone();
+    let spawned = std::thread::Builder::new()
+        .name("media-pool-probe".to_string())
+        .spawn(move || {
+            let duration_sec = programs
+                .iter()
+                .find_map(|program| probe_duration_with_program(program, &thread_path));
+            let _ = tx.send(ProbeResult {
+                id,
+                path: thread_path,
+                duration_sec,
+            });
+        });
+    if spawned.is_err() {
+        let _ = tx.send(ProbeResult {
+            id,
+            path,
+            duration_sec: None,
+        });
+    }
+}
+
+/// Format a duration as `MM:SS.cc` (or `H:MM:SS.cc` past an hour).
+/// Non-finite or negative input formats as `--:--`.
+pub fn format_duration(duration_sec: f64) -> String {
+    if !duration_sec.is_finite() || duration_sec < 0.0 {
+        return "--:--".to_string();
+    }
+    let total_cs = (duration_sec * 100.0).round() as u64;
+    let cs = total_cs % 100;
+    let total_s = total_cs / 100;
+    let s = total_s % 60;
+    let total_m = total_s / 60;
+    let m = total_m % 60;
+    let h = total_m / 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}.{cs:02}")
+    } else {
+        format!("{m:02}:{s:02}.{cs:02}")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pool state + panel
+// ---------------------------------------------------------------------------
+
+/// User intent emitted by the media pool panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaPoolAction {
+    /// The user clicked "Add to timeline" for this item.
+    AddToTimeline(MediaId),
+}
+
+/// Placeholder picker for the panel: imports nothing. Use it as the
+/// body of the dialog closure until a real multi-select picker is
+/// wired in.
+pub fn pick_files_stub() -> Vec<PathBuf> {
+    Vec::new()
+}
+
+/// The media pool: imported items plus duration-probe plumbing.
+///
+/// Holds an mpsc receiver fed by per-item probe threads; call
+/// [`Self::poll_probe_results`] each frame (or just use
+/// [`Self::show_panel`], which polls and requests probes itself). Not
+/// `Clone`/`Debug` (it owns the receiver) and intentionally not
+/// serializable — project persistence belongs to the model types.
+#[derive(Default)]
+pub struct MediaPool {
+    items: Vec<MediaItem>,
+    probe_tx: Option<Sender<ProbeResult>>,
+    probe_rx: Option<Receiver<ProbeResult>>,
+    probe_pending: HashSet<MediaId>,
+    /// Ids whose probe has reported back (successfully or not), so a
+    /// failed probe is not retried every frame.
+    probe_done: HashSet<MediaId>,
+}
+
+impl MediaPool {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn items(&self) -> &[MediaItem] {
+        &self.items
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn get(&self, id: MediaId) -> Option<&MediaItem> {
+        self.items.iter().find(|item| item.id == id)
+    }
+
+    /// Add one path, returning its id. Re-adding an already pooled path
+    /// returns the existing id without duplicating the item.
+    pub fn add_path(&mut self, path: impl AsRef<Path>) -> MediaId {
+        let item = MediaItem::new(path);
+        if let Some(existing) = self.items.iter().find(|existing| existing.id == item.id) {
+            return existing.id;
+        }
+        let id = item.id;
+        self.items.push(item);
+        id
+    }
+
+    /// Add paths (e.g. from a file dialog), returning the ids of the
+    /// *newly added* items in input order. Duplicates of pooled paths
+    /// are skipped. Does not start probes — [`Self::show_panel`] and
+    /// [`Self::import_via_dialog`] request them.
+    pub fn add_paths<I: IntoIterator<Item = PathBuf>>(&mut self, paths: I) -> Vec<MediaId> {
+        let mut added = Vec::new();
+        for path in paths {
+            let id = media_id_for_path(&path);
+            if self.items.iter().any(|item| item.id == id) {
+                continue;
+            }
+            self.items.push(MediaItem::new(path));
+            added.push(id);
+        }
+        added
+    }
+
+    /// Import whatever the injected file dialog returns, and request
+    /// duration probes for the new items. Returns the newly added ids.
+    pub fn import_via_dialog(
+        &mut self,
+        pick_files: &mut dyn FnMut() -> Vec<PathBuf>,
+    ) -> Vec<MediaId> {
+        let paths = pick_files();
+        let added = self.add_paths(paths);
+        self.request_probes();
+        added
+    }
+
+    /// Remove an item (and its probe bookkeeping). A late probe result
+    /// for the id is ignored. Returns whether the item was present.
+    pub fn remove(&mut self, id: MediaId) -> bool {
+        let before = self.items.len();
+        self.items.retain(|item| item.id != id);
+        self.probe_pending.remove(&id);
+        self.probe_done.remove(&id);
+        self.items.len() != before
+    }
+
+    /// Drop all items and probe bookkeeping (a late probe result for a
+    /// dropped id is ignored on arrival).
+    pub fn clear(&mut self) {
+        self.items.clear();
+        self.probe_pending.clear();
+        self.probe_done.clear();
+    }
+
+    /// Number of duration probes currently in flight.
+    pub fn probe_pending_count(&self) -> usize {
+        self.probe_pending.len()
+    }
+
+    /// Spawn background probes (via [`duration_probe_programs`]) for
+    /// pooled video/audio items whose duration is still unknown and
+    /// whose probe has not already reported. Returns how many probes
+    /// were started.
+    pub fn request_probes(&mut self) -> usize {
+        self.request_probes_with(&duration_probe_programs())
+    }
+
+    /// [`Self::request_probes`] with explicit probe programs
+    /// (tests pass a bogus program to exercise the failure path).
+    pub fn request_probes_with(&mut self, programs: &[String]) -> usize {
+        let needed: Vec<(MediaId, PathBuf)> = self
+            .items
+            .iter()
+            .filter(|item| {
+                item.kind.requires_duration_probe()
+                    && item.duration_sec.is_none()
+                    && !self.probe_pending.contains(&item.id)
+                    && !self.probe_done.contains(&item.id)
+            })
+            .map(|item| (item.id, item.path.clone()))
+            .collect();
+        if needed.is_empty() {
+            return 0;
+        }
+        if self.probe_rx.is_none() || self.probe_tx.is_none() {
+            let (tx, rx) = channel::<ProbeResult>();
+            self.probe_tx = Some(tx);
+            self.probe_rx = Some(rx);
+        }
+        let Some(tx) = self.probe_tx.clone() else {
+            return 0;
+        };
+        let programs = programs.to_vec();
+        let mut started = 0;
+        for (id, path) in needed {
+            self.probe_pending.insert(id);
+            spawn_probe_thread(tx.clone(), id, path, programs.clone());
+            started += 1;
+        }
+        started
+    }
+
+    /// Drain any completed probe results into the pooled items
+    /// (non-blocking). Returns how many results were applied.
+    pub fn poll_probe_results(&mut self) -> usize {
+        // Collect first: applying results needs `&mut self.items` while
+        // the receiver is borrowed from `self`.
+        let mut results: Vec<ProbeResult> = Vec::new();
+        if let Some(rx) = &self.probe_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(result) => results.push(result),
+                    Err(_) => break,
+                }
+            }
+        }
+        let applied = results.len();
+        for result in results {
+            self.probe_pending.remove(&result.id);
+            self.probe_done.insert(result.id);
+            if let Some(duration_sec) = result.duration_sec {
+                if let Some(item) = self.items.iter_mut().find(|item| item.id == result.id) {
+                    item.duration_sec = Some(duration_sec);
+                }
+            }
+        }
+        applied
+    }
+
+    /// Render the media pool panel into `ui`: an "Import media" button
+    /// (backed by the injected `pick_files` dialog closure), then one
+    /// row per item (kind, name, duration/probing state, thumbnail
+    /// placeholder) with an "Add to timeline" button. Requests probes
+    /// for unprobed items and polls results before drawing. Returns
+    /// the actions clicked this frame (usually empty or one
+    /// [`MediaPoolAction::AddToTimeline`]).
+    pub fn show_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        pick_files: &mut dyn FnMut() -> Vec<PathBuf>,
+    ) -> Vec<MediaPoolAction> {
+        self.request_probes();
+        self.poll_probe_results();
+
+        let mut actions = Vec::new();
+        ui.heading("Media Pool");
+        if ui.button("Import media").clicked() {
+            self.import_via_dialog(pick_files);
+        }
+        ui.separator();
+        if self.items.is_empty() {
+            ui.label("No media imported yet.");
+            return actions;
+        }
+
+        let pending: Vec<MediaId> = self.probe_pending.iter().copied().collect();
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for item in &self.items {
+                ui.horizontal(|ui| {
+                    if item.thumb.is_some() {
+                        // Thumbnail painting lands with generation;
+                        // until then just mark the slot.
+                        ui.label("[thumb]");
+                    }
+                    ui.label(format!("[{}]", item.kind.label()));
+                    ui.label(&item.name);
+                    match item.duration_sec {
+                        Some(duration_sec) => {
+                            ui.label(format_duration(duration_sec));
+                        }
+                        None if pending.contains(&item.id) => {
+                            ui.label("probing…");
+                        }
+                        None => {
+                            ui.label("unknown duration");
+                        }
+                    }
+                    if ui.button("Add to timeline").clicked() {
+                        actions.push(MediaPoolAction::AddToTimeline(item.id));
+                    }
+                });
+            }
+        });
+        actions
+    }
+}
+
+/// Free-function form of [`MediaPool::show_panel`], mirroring the
+/// inspector panel's `render_*` entry point.
+pub fn render_media_pool_panel(
+    ui: &mut egui::Ui,
+    pool: &mut MediaPool,
+    pick_files: &mut dyn FnMut() -> Vec<PathBuf>,
+) -> Vec<MediaPoolAction> {
+    pool.show_panel(ui, pick_files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn classify_extension_cases() {
+        assert_eq!(classify_extension("mp4"), MediaKind::Video);
+        assert_eq!(classify_extension(".MP4"), MediaKind::Video);
+        assert_eq!(classify_extension(" MkV "), MediaKind::Video);
+        assert_eq!(classify_extension("webm"), MediaKind::Video);
+        assert_eq!(classify_extension("mp3"), MediaKind::Audio);
+        assert_eq!(classify_extension(".WAV"), MediaKind::Audio);
+        assert_eq!(classify_extension("flac"), MediaKind::Audio);
+        assert_eq!(classify_extension("png"), MediaKind::Image);
+        assert_eq!(classify_extension("JPEG"), MediaKind::Image);
+        assert_eq!(classify_extension("svg"), MediaKind::Image);
+        assert_eq!(classify_extension("txt"), MediaKind::Unknown);
+        assert_eq!(classify_extension(""), MediaKind::Unknown);
+        assert_eq!(classify_extension("."), MediaKind::Unknown);
+        assert_eq!(MediaKind::from_extension("mov"), MediaKind::Video);
+    }
+
+    #[test]
+    fn classify_path_cases() {
+        assert_eq!(
+            classify_path(Path::new("/media/clip.MP4")),
+            MediaKind::Video
+        );
+        assert_eq!(
+            classify_path(Path::new("/media/song.mp3")),
+            MediaKind::Audio
+        );
+        assert_eq!(
+            classify_path(Path::new("/media/photo.png")),
+            MediaKind::Image
+        );
+        assert_eq!(
+            classify_path(Path::new("/media/archive.tar.gz")),
+            MediaKind::Unknown
+        );
+        assert_eq!(classify_path(Path::new("/media/noext")), MediaKind::Unknown);
+        assert_eq!(
+            MediaKind::from_path(Path::new("a.mov")),
+            MediaKind::Video
+        );
+        assert!(MediaKind::Video.requires_duration_probe());
+        assert!(MediaKind::Audio.requires_duration_probe());
+        assert!(!MediaKind::Image.requires_duration_probe());
+        assert!(!MediaKind::Unknown.requires_duration_probe());
+    }
+
+    #[test]
+    fn parse_duration_from_synthetic_ffmpeg_stderr() {
+        let stderr = "ffmpeg version 6.1 Copyright (c) 2000-2023 the FFmpeg developers\n\
+            built with gcc 13 (Debian 13.2.0-7)\n\
+            Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'clip.mp4':\n\
+              Metadata:\n\
+                major_brand     : isom\n\
+                minor_version   : 512\n\
+              Duration: 00:01:23.45, start: 0.000000, bitrate: 1234 kb/s\n\
+              Stream #0:0[0x1](und): Video: h264 (High) (avc1 / 0x31637661), \
+            yuv420p(progressive), 1920x1080 [SAR 1:1 DAR 16:9], 25 fps, 25 tbr, 12800 tbn (default)\n\
+              Stream #0:1[0x2](und): Audio: aac (LC) (mp4a / 0x6134706D), 48000 Hz, stereo, fltp, 128 kb/s (default)\n\
+            At least one output file must be specified\n";
+        let duration = parse_duration_secs(stderr).expect("duration line parses");
+        assert!((duration - 83.45).abs() < 1e-9, "got {duration}");
+
+        assert_eq!(parse_duration_secs("  Duration: 00:00:00.00, start: 0.0\n"), Some(0.0));
+        assert_eq!(
+            parse_duration_secs("Duration: 02:00:00.50, start: 0.000000\n"),
+            Some(7200.5)
+        );
+        // No trailing comma / end of string still parses.
+        assert_eq!(parse_duration_secs("Duration: 00:00:10.00"), Some(10.0));
+    }
+
+    #[test]
+    fn parse_duration_rejects_missing_and_malformed() {
+        assert_eq!(parse_duration_secs(""), None);
+        assert_eq!(parse_duration_secs("no duration here\n"), None);
+        assert_eq!(parse_duration_secs("Duration: N/A, start: 0.0\n"), None);
+        assert_eq!(parse_duration_secs("Duration: abc, start: 0.0\n"), None);
+        assert_eq!(parse_duration_secs("Duration: 00:99x:10.00\n"), None);
+        assert_eq!(parse_duration_secs("Duration: -01:00:00.00\n"), None);
+    }
+
+    #[test]
+    fn media_id_is_deterministic_and_normalizes_separators() {
+        let a = media_id_for_path(Path::new("/media/clip.mp4"));
+        let b = media_id_for_path(Path::new("/media/clip.mp4"));
+        let c = media_id_for_path(Path::new("/media/other.mp4"));
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        // Backslash separators hash the same as forward slashes.
+        assert_eq!(
+            media_id_for_path(Path::new("media\\clip.mp4")),
+            media_id_for_path(Path::new("media/clip.mp4"))
+        );
+        // Trailing separator does not change identity.
+        assert_eq!(
+            media_id_for_path(Path::new("/media/clip.mp4/")),
+            a
+        );
+    }
+
+    #[test]
+    fn media_item_new_derives_fields_from_path() {
+        let item = MediaItem::new("/media/My Clip.MP4");
+        assert_eq!(item.id, media_id_for_path(Path::new("/media/My Clip.MP4")));
+        assert_eq!(item.path, PathBuf::from("/media/My Clip.MP4"));
+        assert_eq!(item.name, "My Clip.MP4");
+        assert_eq!(item.kind, MediaKind::Video);
+        assert_eq!(item.duration_sec, None);
+        assert!(item.thumb.is_none());
+    }
+
+    #[test]
+    fn pool_import_dedupes_and_looks_up() {
+        let mut pool = MediaPool::new();
+        assert!(pool.is_empty());
+        let added = pool.add_paths([
+            PathBuf::from("/media/a.mp4"),
+            PathBuf::from("/media/b.mp3"),
+            PathBuf::from("/media/a.mp4"),
+        ]);
+        assert_eq!(added.len(), 2);
+        assert_eq!(pool.len(), 2);
+        // Re-adding an existing path returns its id, adds nothing.
+        assert_eq!(pool.add_path("/media/a.mp4"), added[0]);
+        assert_eq!(pool.len(), 2);
+        assert_eq!(pool.get(added[1]).map(|item| item.name.as_str()), Some("b.mp3"));
+        assert_eq!(pool.get(added[1]).map(|item| item.kind), Some(MediaKind::Audio));
+        assert_eq!(pool.get(MediaId(0)), None);
+        assert!(pool.remove(added[0]));
+        assert!(!pool.remove(added[0]));
+        assert_eq!(pool.len(), 1);
+    }
+
+    #[test]
+    fn pool_import_via_dialog_uses_injected_picker() {
+        let mut pool = MediaPool::new();
+        let mut picker = || vec![PathBuf::from("/media/x.png"), PathBuf::from("/media/y.wav")];
+        let added = pool.import_via_dialog(&mut picker);
+        assert_eq!(added.len(), 2);
+        assert_eq!(pool.items()[0].kind, MediaKind::Image);
+        assert_eq!(pool.items()[1].kind, MediaKind::Audio);
+        // The stub picker imports nothing.
+        let mut pool = MediaPool::new();
+        let mut stub = pick_files_stub as fn() -> Vec<PathBuf>;
+        assert!(pool.import_via_dialog(&mut stub).is_empty());
+        assert!(pool.is_empty());
+    }
+
+    #[test]
+    fn pool_poll_applies_probe_results() {
+        let mut pool = MediaPool::new();
+        let id = pool.add_path("/media/clip.mp4");
+        let (tx, rx) = channel::<ProbeResult>();
+        pool.probe_rx = Some(rx);
+        pool.probe_pending.insert(id);
+        tx.send(ProbeResult {
+            id,
+            path: PathBuf::from("/media/clip.mp4"),
+            duration_sec: Some(12.5),
+        })
+        .expect("send probe result");
+        assert_eq!(pool.poll_probe_results(), 1);
+        assert_eq!(pool.get(id).and_then(|item| item.duration_sec), Some(12.5));
+        assert_eq!(pool.probe_pending_count(), 0);
+        assert!(pool.probe_done.contains(&id));
+        // A second poll is a no-op.
+        assert_eq!(pool.poll_probe_results(), 0);
+        // A result for an unknown id (e.g. a removed item) is consumed
+        // but changes nothing.
+        tx.send(ProbeResult {
+            id: MediaId(999),
+            path: PathBuf::from("/media/gone.mp4"),
+            duration_sec: Some(1.0),
+        })
+        .expect("send unknown-id result");
+        assert_eq!(pool.poll_probe_results(), 1);
+        assert_eq!(pool.get(id).and_then(|item| item.duration_sec), Some(12.5));
+    }
+
+    #[test]
+    fn pool_probe_with_bogus_program_reports_failure() {
+        let mut pool = MediaPool::new();
+        let id = pool.add_path("/media/clip.mp4");
+        let started = pool.request_probes_with(&["definitely-missing-probe-xyz".to_string()]);
+        assert_eq!(started, 1);
+        assert_eq!(pool.probe_pending_count(), 1);
+        // A second request does not double-spawn while pending.
+        assert_eq!(
+            pool.request_probes_with(&["definitely-missing-probe-xyz".to_string()]),
+            0
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while pool.probe_pending_count() > 0 && Instant::now() < deadline {
+            pool.poll_probe_results();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(pool.probe_pending_count(), 0, "probe thread never reported");
+        assert!(pool.probe_done.contains(&id));
+        assert_eq!(pool.get(id).and_then(|item| item.duration_sec), None);
+        // Images are never probed.
+        pool.add_path("/media/photo.png");
+        assert_eq!(
+            pool.request_probes_with(&["definitely-missing-probe-xyz".to_string()]),
+            0
+        );
+    }
+
+    #[test]
+    fn format_duration_cases() {
+        assert_eq!(format_duration(0.0), "00:00.00");
+        assert_eq!(format_duration(83.45), "01:23.45");
+        assert_eq!(format_duration(3723.5), "1:02:03.50");
+        assert_eq!(format_duration(59.999), "01:00.00");
+        assert_eq!(format_duration(-1.0), "--:--");
+        assert_eq!(format_duration(f64::NAN), "--:--");
+        assert_eq!(format_duration(f64::INFINITY), "--:--");
+    }
+}

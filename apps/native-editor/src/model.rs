@@ -1,0 +1,1606 @@
+//! Rust model of the OpenReel project file (`.oreel` / `.openreel` JSON).
+//!
+//! Source of truth (TypeScript):
+//! - `packages/core/src/types/project.ts` — `Project`, `ProjectSettings`,
+//!   `Sequence`, `MediaLibrary`, `MediaItem`, `MediaMetadata`, bins.
+//! - `packages/core/src/types/timeline.ts` — `Timeline`, `Track`, `Clip`,
+//!   `Effect`, `Transform`, `Keyframe`, `Subtitle` (captions), `Transition`,
+//!   `Marker`, audio racks/buses.
+//! - `packages/core/src/text/types.ts` — `TextClip`, `TextStyle`.
+//! - `packages/core/src/graphics/types.ts` — `ShapeClip`, `SVGClip`,
+//!   `StickerClip`.
+//! - `packages/core/src/storage/project-serializer.ts` — the on-disk
+//!   envelope (`ProjectFile`, schema `1.2.0`): a `.oreel` file is
+//!   `{version, minimumReaderVersion?, capabilities?, project}`, optionally
+//!   with a `metadata` block. Media `blob`/`fileHandle` are stripped to
+//!   `null` on export, which is why those fields are `Option<Value>` here.
+//!
+//! Mapping notes:
+//! - Field names match the TS JSON exactly via
+//!   `#[serde(rename_all = "camelCase")]` (with explicit renames where the
+//!   camelCase rule would differ, e.g. `rotate3d`, and for the `type` key).
+//! - There is no per-kind clip enum in TS: video/audio/image clips are the
+//!   single unified `Clip` on a track's `clips` list (the kind comes from
+//!   the referenced `MediaItem.type`); text/shape/svg/sticker clips live in
+//!   separate `Project` arrays (`textClips`, `shapeClips`, ...) linked by
+//!   `trackId`; captions are `Subtitle`s on the `Timeline`, not track clips.
+//! - Unknown fields are preserved, not dropped: every struct carries a
+//!   flattened `extra: BTreeMap<String, Value>` (mandated on `Project` and
+//!   `Clip`; applied uniformly here). Deep TS subsystems that are not yet
+//!   ported (colour grading, stabilisation, VR/OCIO settings, motion and
+//!   compound compositions, template instances, saved styles, ...) are
+//!   typed as `serde_json::Value` so they round-trip verbatim until they
+//!   earn a real struct.
+//! - Open-ended TS string unions (effect/transition/easing/blend types,
+//!   labels, roles) are `String`; closed two-to-five-member unions that
+//!   select behaviour (`MediaType`, `TrackType`) are enums.
+//! - TS `number` maps to `f64` for times/rates/ratios and `i64` for counts,
+//!   pixel dimensions and epoch milliseconds, so fixtures re-serialise with
+//!   their original integral/float shape where the TS writer emitted ints.
+//!   A TS `field?: T | null` becomes `Option<T>` with
+//!   `skip_serializing_if = "Option::is_none"`, so an explicit JSON `null`
+//!   re-serialises as an absent key (the TS readers treat the two alike).
+//! - Legacy load-time normalisation in
+//!   `storage/project-serializer.ts` (default text styles, sequence
+//!   ensuring, keyframe/easing rewrites) is NOT ported yet; this model
+//!   targets the current `1.2.0` shape the fixtures use. Key order and
+//!   whitespace are not preserved (struct field order + sorted `extra`).
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// On-disk schema version written by
+/// `packages/core/src/storage/project-serializer.ts` (`SCHEMA_VERSION`).
+pub const SCHEMA_VERSION: &str = "1.2.0";
+
+fn default_one() -> f64 {
+    1.0
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// The `.oreel` file envelope: `{version, project, ...}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectFile {
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimum_reader_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<String>>,
+    pub project: Project,
+    /// Unknown envelope keys (e.g. the optional `metadata` export block).
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `Project` from `types/project.ts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Project {
+    pub id: String,
+    pub name: String,
+    /// Epoch milliseconds.
+    pub created_at: i64,
+    /// Epoch milliseconds.
+    pub modified_at: i64,
+    pub settings: ProjectSettings,
+    pub media_library: MediaLibrary,
+    pub timeline: Timeline,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_clips: Option<Vec<TextClip>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape_clips: Option<Vec<ShapeClip>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub svg_clips: Option<Vec<SVGClip>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sticker_clips: Option<Vec<StickerClip>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequences: Option<Vec<Sequence>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_sequence_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_sequence_ids: Option<Vec<String>>,
+    // Named in TS `Project` but not yet ported to structs; kept verbatim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compound_clips: Option<Vec<Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nested_instances: Option<Vec<Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion_compositions: Option<Vec<Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion_instances: Option<Vec<Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generated_shaders: Option<Vec<Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graphic_instances: Option<Vec<Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bins: Option<Vec<MediaBin>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smart_bins: Option<Vec<SmartBin>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimum_reader_version: Option<String>,
+    /// Unknown project-level keys (e.g. `savedStyles`, `speakers`,
+    /// `adjustmentLayers`, `masks`, `effectPresets`, `creation`, ...) are
+    /// preserved here until ported.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `Sequence` from `types/project.ts`: a named timeline + its own settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Sequence {
+    pub id: String,
+    pub name: String,
+    pub settings: ProjectSettings,
+    pub timeline: Timeline,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_point: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_point: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bin_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_track_ids: Option<BTreeMap<String, String>>,
+    pub created_at: i64,
+    pub modified_at: i64,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `ProjectSettings` (composition settings) from `types/project.ts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectSettings {
+    pub width: i64,
+    pub height: i64,
+    pub frame_rate: f64,
+    pub sample_rate: i64,
+    pub channels: i64,
+    /// `ChannelLayout`: `"stereo" | "5.1"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_layout: Option<String>,
+    /// `WorkingColorSpace`: `"rec709" | "rec2020"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_color_space: Option<String>,
+    /// `"rec2100pq" | "rec2100hlg"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence_color_space: Option<String>,
+    /// `ColorManagementMode`: `"display-referred" | "aces" | "ocio"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_management: Option<String>,
+    /// `AcesSdrOutput`: `"srgb" | "rec709"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aces_output: Option<String>,
+    /// OCIO project settings object; not yet ported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocio: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graphics_white_nits: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_timecode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pixel_aspect_ratio: Option<f64>,
+    /// `FieldOrder`: `"progressive" | "upper" | "lower"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field_order: Option<String>,
+    /// `VrProperties`; not yet ported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vr: Option<Value>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `Timeline` from `types/timeline.ts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Timeline {
+    #[serde(default)]
+    pub tracks: Vec<Track>,
+    /// Caption cues (`Subtitle[]`); captions are not track clips.
+    #[serde(default)]
+    pub subtitles: Vec<Subtitle>,
+    #[serde(default)]
+    pub duration: f64,
+    #[serde(default)]
+    pub markers: Vec<Marker>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beat_markers: Option<Vec<TimelineBeatMarker>>,
+    /// `TimelineBeatAnalysis`; not yet ported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beat_analysis: Option<Value>,
+    /// `"color" | "blur"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_fill_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout_background_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub master_audio_rack: Option<AudioRack>,
+    /// `AudioPluginRack`; not yet ported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub master_plugin_rack: Option<Value>,
+    /// `AudioBus[]`; not yet ported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_buses: Option<Vec<Value>>,
+    /// `MixerSnapshot[]`; not yet ported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mixer_snapshots: Option<Vec<Value>>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `TimelineBeatMarker` from `types/timeline.ts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimelineBeatMarker {
+    pub time: f64,
+    pub strength: f64,
+    pub index: i64,
+    pub is_downbeat: bool,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `Track` from `types/timeline.ts`. `type` is a legacy hint retained for
+/// older readers; new code must resolve behaviour from the clips.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Track {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub track_type: TrackType,
+    /// `"standard"` when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// `"general" | "captions" | "dialogue" | "music" | "effects" | "ambience"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub clips: Vec<Clip>,
+    #[serde(default)]
+    pub transitions: Vec<Transition>,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default)]
+    pub solo: bool,
+    /// Absent means ON; only an explicit `false` opts out (`syncLock`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_lock: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solo_safe: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_rack: Option<AudioRack>,
+    /// `AudioPluginRack`; not yet ported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_rack: Option<Value>,
+    /// Bus id this track outputs to; absent = master.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automation: Option<TrackAutomation>,
+    /// `TrackAutomationMode`: `"off" | "read" | "write" | "touch" | "latch"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automation_mode: Option<String>,
+    /// `AudioSend[]`; not yet ported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sends: Option<Vec<Value>>,
+    /// `SurroundPan`; not yet ported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surround_pan: Option<Value>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `TrackType`: the `Track.type` union from `types/timeline.ts`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TrackType {
+    Video,
+    Audio,
+    Image,
+    Text,
+    Graphics,
+}
+
+/// `TrackAutomation` from `types/timeline.ts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackAutomation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume: Option<Vec<AutomationPoint>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pan: Option<Vec<AutomationPoint>>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `AutomationPoint` from `types/timeline.ts` (timeline seconds).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutomationPoint {
+    pub time: f64,
+    pub value: f64,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `AudioRack` from `types/timeline.ts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioRack {
+    #[serde(default)]
+    pub effects: Vec<AudioRackEffect>,
+    /// Linear bus volume 0..4 (1 = 0 dB).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume: Option<f64>,
+    /// Track pan -1..1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pan: Option<f64>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `AudioRackEffect` from `types/timeline.ts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioRackEffect {
+    pub id: String,
+    /// `AudioRackEffectType` (open rack-effect union, e.g. `"eq"`).
+    #[serde(rename = "type")]
+    pub effect_type: String,
+    /// `Record<string, number | string | boolean>`.
+    #[serde(default)]
+    pub params: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub bypassed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automation: Option<BTreeMap<String, Vec<AutomationPoint>>>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// The unified timeline `Clip` from `types/timeline.ts` (video, audio and
+/// image clips; the kind is resolved via `media_id` -> `MediaItem`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Clip {
+    pub id: String,
+    pub media_id: String,
+    pub track_id: String,
+    pub start_time: f64,
+    pub duration: f64,
+    pub in_point: f64,
+    pub out_point: f64,
+    #[serde(default)]
+    pub effects: Vec<Effect>,
+    #[serde(default)]
+    pub audio_effects: Vec<Effect>,
+    pub transform: Transform,
+    /// `BlendMode` union from `video/types.ts`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blend_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blend_opacity: Option<f64>,
+    /// `ClipColorGrading`; not yet ported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_grading: Option<Value>,
+    #[serde(default = "default_one")]
+    pub volume: f64,
+    /// `SurroundPan`; not yet ported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surround_pan: Option<Value>,
+    /// `ClipChannelMap`; not yet ported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_map: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fade: Option<ClipFade>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automation: Option<ClipAutomation>,
+    #[serde(default)]
+    pub keyframes: Vec<Keyframe>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reversed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smooth_slow_mo: Option<bool>,
+    /// `TimeInterpolation`; not yet ported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_interpolation: Option<Value>,
+    /// `"low" | "medium" | "high"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interpolation_quality: Option<String>,
+    /// Stabilisation settings object; not yet ported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stabilization: Option<Value>,
+    /// `EmphasisAnimation`; not yet ported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emphasis_animation: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chroma_key: Option<ChromaKeySettings>,
+    /// `ObjectRemovalSettings`; not yet ported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_removal: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed_keyframes: Option<Vec<SpeedKeyframe>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freeze_frames: Option<Vec<FreezeFrame>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pitch_correction: Option<bool>,
+    /// `FootageColorPreset`; not yet ported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_interpretation: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocio_input_space: Option<String>,
+    /// `AudioType`: `"dialogue" | "music" | "sfx" | "ambience"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_track_index: Option<i64>,
+    /// `MediaLabelId | null`; an explicit `null` re-serialises as absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Clip markers; `Marker.time` is in source-media seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub markers: Option<Vec<Marker>>,
+    /// `ClipMetadata` (has a TS index signature); kept verbatim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
+    /// Unknown clip keys (newer writers) are preserved here.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// Inline `Clip.automation` object from `types/timeline.ts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipAutomation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume: Option<Vec<AutomationPoint>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pan: Option<Vec<AutomationPoint>>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `ClipFade` from `types/timeline.ts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipFade {
+    pub fade_in: f64,
+    pub fade_out: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<ClipFadeOrigin>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `ClipFade.origin` from `types/timeline.ts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipFadeOrigin {
+    pub offset: f64,
+    pub duration: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fade_in: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fade_out: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out: Option<ClipFadeOut>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `ClipFade.origin.out` from `types/timeline.ts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipFadeOut {
+    pub offset: f64,
+    pub duration: f64,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `ChromaKeySettings` from `types/timeline.ts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChromaKeySettings {
+    pub enabled: bool,
+    pub key_color: Rgb,
+    pub tolerance: f64,
+    pub edge_softness: f64,
+    pub spill_suppression: f64,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `{r, g, b}` colour from `ChromaKeySettings.keyColor`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Rgb {
+    pub r: f64,
+    pub g: f64,
+    pub b: f64,
+}
+
+/// `SpeedKeyframe` from `types/timeline.ts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpeedKeyframe {
+    pub id: String,
+    pub time: f64,
+    pub speed: f64,
+    /// `EasingType` union; kept as its TS string spelling.
+    pub easing: String,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `FreezeFrame` from `types/timeline.ts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FreezeFrame {
+    pub id: String,
+    pub clip_id: String,
+    pub source_time: f64,
+    pub start_time: f64,
+    pub duration: f64,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `Effect` from `types/timeline.ts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Effect {
+    pub id: String,
+    /// Open effect-type union (e.g. `"brightness"`); TS spells it `type`.
+    #[serde(rename = "type")]
+    pub effect_type: String,
+    /// `Record<string, unknown>`.
+    #[serde(default)]
+    pub params: BTreeMap<String, Value>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// `EffectMetadata` (has a TS index signature); kept verbatim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `Transform` from `types/timeline.ts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Transform {
+    pub position: Point,
+    pub scale: Point,
+    pub rotation: f64,
+    pub anchor: Point,
+    pub opacity: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_radius: Option<f64>,
+    /// `FitMode`: `"contain" | "cover" | "stretch" | "none"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fit_mode: Option<String>,
+    #[serde(rename = "rotate3d", default, skip_serializing_if = "Option::is_none")]
+    pub rotate_3d: Option<Point3>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perspective: Option<f64>,
+    /// `"flat" | "preserve-3d"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform_style: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop: Option<Crop>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `{x, y}` point from `Transform` / keyframe handles.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Point {
+    pub x: f64,
+    pub y: f64,
+}
+
+/// `{x, y, z}` from `Transform.rotate3d`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Point3 {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+/// `Transform.crop` from `types/timeline.ts`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Crop {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// `Keyframe` from `types/timeline.ts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Keyframe {
+    pub id: String,
+    pub time: f64,
+    /// Property path, e.g. `"position.x"` or `"effect.nativeplugin:<id>.<key>"`.
+    pub property: String,
+    /// `unknown` in TS: number, colour, point, ... depending on `property`.
+    pub value: Value,
+    /// `EasingType` union; kept as its TS string spelling.
+    pub easing: String,
+    /// Bezier handles (`{in:{x,y}, out:{x,y}}`); not yet ported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bezier_handles: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roving: Option<bool>,
+    /// `"auto-bezier" | "continuous-bezier"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interpolation_in: Option<String>,
+    /// `"auto-bezier" | "continuous-bezier"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interpolation_out: Option<String>,
+    /// `"linear" | "bezier" | "auto-bezier" | "continuous-bezier"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spatial_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spatial_in: Option<Point>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spatial_out: Option<Point>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `Transition` from `types/timeline.ts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Transition {
+    pub id: String,
+    pub clip_a_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip_b_id: Option<String>,
+    /// `"in" | "out"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge: Option<String>,
+    /// `TransitionType` union (e.g. `"crossfade"`); TS spells it `type`.
+    #[serde(rename = "type")]
+    pub transition_type: String,
+    pub duration: f64,
+    /// `Record<string, unknown>`.
+    #[serde(default)]
+    pub params: BTreeMap<String, Value>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `Marker` from `types/timeline.ts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Marker {
+    pub id: String,
+    pub time: f64,
+    pub label: String,
+    pub color: String,
+    /// Seconds; 0 or absent = point marker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+    /// `MarkerKind`: `"comment" | "chapter" | "segmentation" | "web"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Review fields: present on review comments only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    /// `ReviewStatus`: `"open" | "resolved"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replies: Option<Vec<ReviewReply>>,
+    /// Epoch milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<i64>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `ReviewReply` from `types/timeline.ts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewReply {
+    pub id: String,
+    pub author: String,
+    pub text: String,
+    /// Epoch milliseconds.
+    pub created_at: i64,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `Subtitle` (caption cue) from `types/timeline.ts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Subtitle {
+    pub id: String,
+    pub text: String,
+    pub start_time: f64,
+    pub end_time: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<SubtitleStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub words: Option<Vec<SubtitleWord>>,
+    /// `CaptionAnimationStyle` union.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub animation_style: Option<String>,
+    /// Who is speaking (shown in transcript / WebVTT voice tag).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<String>,
+    /// Pre-speaker-profile style snapshot; not yet ported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker_base: Option<Value>,
+    /// BCP-47 language of the cue text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    /// Caption track this cue belongs to; absent = default track.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption_track_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cue_settings: Option<CueSettings>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `SubtitleWord` from `types/timeline.ts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubtitleWord {
+    pub text: String,
+    pub start_time: f64,
+    pub end_time: f64,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `CueSettings` (WebVTT cue settings) from `types/timeline.ts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CueSettings {
+    /// Line number, or % of frame height when `snap_to_lines` is false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snap_to_lines: Option<bool>,
+    /// `"start" | "center" | "end"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_align: Option<String>,
+    /// % of frame width.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<f64>,
+    /// `"line-left" | "center" | "line-right"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_align: Option<String>,
+    /// % of frame width.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<f64>,
+    /// `"start" | "center" | "end" | "left" | "right"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub align: Option<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `SubtitleStyle` from `types/timeline.ts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubtitleStyle {
+    pub font_family: String,
+    pub font_size: f64,
+    pub color: String,
+    pub background_color: String,
+    /// `"top" | "center" | "bottom"`.
+    pub position: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highlight_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upcoming_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke_width: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_blur: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_offset_x: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_offset_y: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub box_padding_x: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub box_padding_y: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub box_radius: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safe_margin: Option<f64>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `MediaLibrary` from `types/project.ts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaLibrary {
+    #[serde(default)]
+    pub items: Vec<MediaItem>,
+    /// `IngestPreset`: `"none" | "proxies" | "copy"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingest_preset: Option<String>,
+    /// `DesktopIngestConfig`; not yet ported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_ingest: Option<Value>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `MediaItem` (media asset) from `types/project.ts`. The web-only
+/// `fileHandle`/`blob`/`waveformData` fields are `null` in exported
+/// `.oreel` JSON and are kept as opaque `Value`s (no `skip`, so an
+/// explicit `null` round-trips as `null`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaItem {
+    pub id: String,
+    pub name: String,
+    #[serde(rename = "type")]
+    pub media_type: MediaType,
+    #[serde(default)]
+    pub file_handle: Option<Value>,
+    #[serde(default)]
+    pub blob: Option<Value>,
+    #[serde(default)]
+    pub metadata: MediaMetadata,
+    #[serde(default)]
+    pub thumbnail_url: Option<Value>,
+    #[serde(default)]
+    pub waveform_data: Option<Value>,
+    /// `ChannelPreset`: `"file" | "mono" | "stereo"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_preset: Option<String>,
+    /// `SourceChannelGroup[]`; not yet ported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_layout: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filmstrip_thumbnails: Option<Vec<FilmstripThumbnail>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_placeholder: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_source: Option<NativeSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_file: Option<SourceFile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copied_from: Option<CopiedFrom>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_pending: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kieai_error: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kieai_task_id: Option<String>,
+    /// Master-clip markers (source-media seconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub markers: Option<Vec<Marker>>,
+    /// `FootageColorPreset`; not yet ported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_interpretation: Option<Value>,
+    /// `FootageInterpretation`; not yet ported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interpretation: Option<Value>,
+    /// `VrProperties`; not yet ported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vr_properties: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail_pixel_aspect: Option<f64>,
+    /// `RawStillInfo`; not yet ported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw: Option<Value>,
+    /// Containing bin id; absent = project root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bin_id: Option<String>,
+    /// `MediaLabelId` palette id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub take: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub good_take: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keywords: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_comment: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reel: Option<String>,
+    /// `"embedded" | "sidecar"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xmp_source: Option<String>,
+    /// Epoch milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subclip: Option<MediaSubclip>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<MediaProxyRef>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `MediaItem.type` union from `types/project.ts`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MediaType {
+    Video,
+    Audio,
+    Image,
+}
+
+/// `FilmstripThumbnail` from `types/project.ts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FilmstripThumbnail {
+    pub timestamp: f64,
+    pub url: String,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `MediaItem.nativeSource` from `types/project.ts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeSource {
+    pub path: String,
+    pub codec: String,
+    pub width: i64,
+    pub height: i64,
+    pub frame_rate: f64,
+    /// Clockwise degrees from file rotation metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<f64>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `MediaItem.sourceFile` from `types/project.ts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceFile {
+    pub name: String,
+    pub size: i64,
+    pub last_modified: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    /// Desktop: absolute path of the file on disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `MediaItem.copiedFrom` from `types/project.ts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CopiedFrom {
+    pub path: String,
+    pub sha256: String,
+    pub copied_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checksum: Option<CopiedChecksum>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `MediaItem.copiedFrom.checksum` from `types/project.ts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CopiedChecksum {
+    /// `IngestChecksumAlgorithm`: `"sha256" | "md5" | "xxh64"`.
+    pub algorithm: String,
+    pub value: String,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `MediaSubclip` from `types/project.ts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaSubclip {
+    pub parent_id: String,
+    pub in_point: f64,
+    pub out_point: f64,
+    pub restrict_trims: bool,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `MediaProxyRef` from `types/project.ts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaProxyRef {
+    /// `MediaProxyStorage`: `"idb" | "path" | "opfs"`.
+    pub storage: String,
+    pub path: String,
+    pub width: i64,
+    pub height: i64,
+    pub codec: String,
+    pub frame_rate: f64,
+    pub duration: f64,
+    pub file_size: i64,
+    /// `"ready" | "offline"`.
+    pub status: String,
+    /// `"low" | "medium" | "high"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
+    /// `DesktopProxyProfile`; not yet ported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_path: Option<String>,
+    /// `"generated" | "attached"`.
+    pub source: String,
+    pub created_at: i64,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `MediaMetadata` from `types/project.ts`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stock_source: Option<StockMediaSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound_library_id: Option<String>,
+    /// `"screen" | "webcam" | "voiceover"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_take: Option<String>,
+    /// Seconds.
+    #[serde(default)]
+    pub duration: f64,
+    #[serde(default)]
+    pub width: i64,
+    #[serde(default)]
+    pub height: i64,
+    #[serde(default)]
+    pub frame_rate: f64,
+    #[serde(default)]
+    pub codec: String,
+    #[serde(default)]
+    pub sample_rate: i64,
+    #[serde(default)]
+    pub channels: i64,
+    #[serde(default)]
+    pub file_size: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_track_count: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_stream_channels: Option<Vec<i64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_video: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_audio: Option<bool>,
+    /// Embedded start timecode in seconds (time of day).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_timecode: Option<f64>,
+    /// Same start timecode as `HH:MM:SS:FF` text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_timecode_text: Option<String>,
+    /// `SourceColorSpace`; not yet ported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_color: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pixel_aspect_ratio: Option<f64>,
+    /// `FieldOrder`: `"progressive" | "upper" | "lower"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field_order: Option<String>,
+    /// `VrProperties`; not yet ported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vr: Option<Value>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `StockMediaSource` from `types/project.ts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StockMediaSource {
+    /// Currently only `"wikimedia-commons"`.
+    pub provider: String,
+    pub id: String,
+    pub title: String,
+    pub creator: String,
+    pub page_url: String,
+    pub license: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license_url: Option<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `MediaBin` from `types/project.ts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaBin {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    /// `MediaLabelId` palette id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `SmartBin` from `types/project.ts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SmartBin {
+    pub id: String,
+    pub name: String,
+    pub query: String,
+    /// Column the search is limited to; `"all"` matches every field.
+    pub column: String,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `TextClip` from `text/types.ts` (text clips are a `Project` array,
+/// linked to tracks by `track_id`; they carry no `media_id`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TextClip {
+    pub id: String,
+    pub track_id: String,
+    pub start_time: f64,
+    pub duration: f64,
+    pub text: String,
+    pub style: TextStyle,
+    pub transform: Transform,
+    /// `TextAnimation`; not yet ported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub animation: Option<Value>,
+    #[serde(default)]
+    pub keyframes: Vec<Keyframe>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effects: Option<Vec<Effect>>,
+    /// `BlendMode` union from `video/types.ts`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blend_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blend_opacity: Option<f64>,
+    /// `EmphasisAnimation`; not yet ported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emphasis_animation: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub behind_subject: Option<bool>,
+    /// `ClipMetadata`; kept verbatim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
+    /// `Text3DSettings`; not yet ported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text3d: Option<Value>,
+    /// `TextScroll`; not yet ported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scroll: Option<Value>,
+    /// `TextRun[]` rich-text runs; not yet ported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runs: Option<Value>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `TextStyle` from `text/types.ts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TextStyle {
+    pub font_family: String,
+    pub font_size: f64,
+    /// `FontWeight`: `100..=900 | "normal" | "bold"` — number or string.
+    #[serde(default)]
+    pub font_weight: Value,
+    /// `"normal" | "italic"`.
+    pub font_style: String,
+    pub color: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke_width: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_blur: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_offset_x: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_offset_y: Option<f64>,
+    /// `TextAlign`: `"left" | "center" | "right" | "justify"`.
+    pub text_align: String,
+    /// `VerticalAlign`: `"top" | "middle" | "bottom"`.
+    pub vertical_align: String,
+    pub line_height: f64,
+    pub letter_spacing: f64,
+    /// `TextDecoration`: `"none" | "underline" | "line-through" | "overline"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_decoration: Option<String>,
+    /// `TextFill` (solid/gradient); not yet ported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill: Option<Value>,
+    /// `TextStroke[]`; not yet ported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strokes: Option<Value>,
+    /// `TextBackgroundBox`; not yet ported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_box: Option<Value>,
+    /// `TextShaderStyle`; not yet ported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shader: Option<Value>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `ShapeClip` from `graphics/types.ts` (`GraphicClip` base fields are
+/// spelled out per graphic kind; TS carries them via extension).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShapeClip {
+    pub id: String,
+    pub track_id: String,
+    pub start_time: f64,
+    pub duration: f64,
+    /// Always `"shape"` (`GraphicClip.type`).
+    #[serde(rename = "type")]
+    pub clip_type: String,
+    /// `ShapeType` union (e.g. `"rectangle"`, `"path"`, `"mesh-cube"`).
+    pub shape_type: String,
+    /// `ShapeStyle` (fill/stroke/shadow/...); not yet ported.
+    pub style: Value,
+    pub transform: Transform,
+    #[serde(default)]
+    pub keyframes: Vec<Keyframe>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effects: Option<Vec<Effect>>,
+    /// `BlendMode` union from `video/types.ts`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blend_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blend_opacity: Option<f64>,
+    /// `EmphasisAnimation`; not yet ported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emphasis_animation: Option<Value>,
+    /// `ClipMetadata`; kept verbatim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
+    /// `Point2D[]` for polygon/path shapes; not yet ported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub points: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_data: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extent: Option<Extent>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `SVGClip` from `graphics/types.ts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SVGClip {
+    pub id: String,
+    pub track_id: String,
+    pub start_time: f64,
+    pub duration: f64,
+    /// Always `"svg"` (`GraphicClip.type`).
+    #[serde(rename = "type")]
+    pub clip_type: String,
+    pub svg_content: String,
+    pub view_box: ViewBox,
+    /// `PreserveAspectRatio` union.
+    pub preserve_aspect_ratio: String,
+    /// `SVGColorStyle`; not yet ported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_style: Option<Value>,
+    /// `GraphicAnimation`; not yet ported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_animation: Option<Value>,
+    /// `GraphicAnimation`; not yet ported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_animation: Option<Value>,
+    pub transform: Transform,
+    #[serde(default)]
+    pub keyframes: Vec<Keyframe>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effects: Option<Vec<Effect>>,
+    /// `BlendMode` union from `video/types.ts`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blend_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blend_opacity: Option<f64>,
+    /// `EmphasisAnimation`; not yet ported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emphasis_animation: Option<Value>,
+    /// `ClipMetadata`; kept verbatim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `StickerClip` from `graphics/types.ts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StickerClip {
+    pub id: String,
+    pub track_id: String,
+    pub start_time: f64,
+    pub duration: f64,
+    /// `"sticker" | "emoji"` (`GraphicClip.type`).
+    #[serde(rename = "type")]
+    pub clip_type: String,
+    pub image_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub transform: Transform,
+    #[serde(default)]
+    pub keyframes: Vec<Keyframe>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effects: Option<Vec<Effect>>,
+    /// `BlendMode` union from `video/types.ts`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blend_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blend_opacity: Option<f64>,
+    /// `EmphasisAnimation`; not yet ported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emphasis_animation: Option<Value>,
+    /// `ClipMetadata`; kept verbatim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `ViewBox` from `graphics/types.ts`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewBox {
+    pub min_x: f64,
+    pub min_y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// `{width, height}` authored size from `ShapeClip.extent`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Extent {
+    pub width: f64,
+    pub height: f64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Real compat fixture (envelope schema 1.2.0: video + audio media,
+    // video/text/audio tracks, effect, transition, audio rack, text clip,
+    // bins). Path is relative to this file: src/ -> crate -> apps/ -> root.
+    const W5_JSON: &str =
+        include_str!("../../../apps/web/src/test/fixtures/compat/w5.openreel.json");
+
+    #[test]
+    fn w5_fixture_round_trips() {
+        let file: ProjectFile =
+            serde_json::from_str(W5_JSON).expect("w5 fixture must parse as ProjectFile");
+
+        // Known key fields on the first parse.
+        assert_eq!(file.version, "1.2.0");
+        assert_eq!(file.project.id, "7556558d-6277-4309-84d6-27ebecf175b3");
+        assert_eq!(file.project.name, "Compat w5");
+        assert_eq!(file.project.settings.width, 1280);
+        assert_eq!(file.project.settings.height, 720);
+        assert_eq!(file.project.settings.frame_rate, 30.0);
+        assert_eq!(file.project.settings.sample_rate, 48000);
+        assert_eq!(file.project.settings.channels, 2);
+
+        let items = &file.project.media_library.items;
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].media_type, MediaType::Video);
+        assert_eq!(items[0].name, "three-scenes.mp4");
+        assert_eq!(items[0].metadata.duration, 6.0);
+        assert_eq!(items[0].metadata.width, 640);
+        assert_eq!(items[0].source_file.as_ref().unwrap().name, "three-scenes.mp4");
+        assert_eq!(items[0].bin_id.as_deref(), Some("bin-a"));
+        assert_eq!(items[1].media_type, MediaType::Audio);
+        assert_eq!(items[1].name, "tone-4s.wav");
+
+        let tracks = &file.project.timeline.tracks;
+        assert_eq!(tracks.len(), 5);
+        let main = tracks.iter().find(|t| t.name == "Main").expect("Main track");
+        assert_eq!(main.track_type, TrackType::Video);
+        assert_eq!(main.clips.len(), 3);
+        let clip1 = &main.clips[0];
+        assert_eq!(clip1.id, "clip-1");
+        assert_eq!(clip1.media_id, "media-scenes");
+        assert_eq!(clip1.start_time, 0.0);
+        assert_eq!(clip1.duration, 2.0);
+        assert_eq!(clip1.transform.opacity, 1.0);
+        let clip2 = &main.clips[1];
+        assert_eq!(clip2.effects.len(), 1);
+        assert_eq!(clip2.effects[0].effect_type, "brightness");
+        assert!(clip2.effects[0].enabled);
+        assert_eq!(
+            clip2.effects[0].params.get("value").and_then(Value::as_f64),
+            Some(0.1)
+        );
+        assert_eq!(main.clips[2].label.as_deref(), Some("rose"));
+        assert_eq!(main.transitions.len(), 1);
+        assert_eq!(main.transitions[0].clip_a_id, "clip-1");
+        assert_eq!(main.transitions[0].transition_type, "crossfade");
+
+        let music = tracks.iter().find(|t| t.name == "Music").expect("Music track");
+        assert_eq!(music.track_type, TrackType::Audio);
+        assert_eq!(music.sync_lock, Some(false));
+        let rack = music.audio_rack.as_ref().expect("music audioRack");
+        assert_eq!(rack.effects[0].effect_type, "eq");
+        assert_eq!(rack.volume, Some(0.9));
+
+        let text_clips = file.project.text_clips.as_ref().expect("textClips");
+        assert_eq!(text_clips.len(), 1);
+        assert_eq!(text_clips[0].text, "Compat title");
+        assert_eq!(text_clips[0].style.font_family, "Inter");
+        assert_eq!(text_clips[0].style.font_weight, Value::String("bold".to_string()));
+
+        assert_eq!(file.project.timeline.duration, 6.0);
+        assert_eq!(file.project.timeline.markers[0].label, "Marker A");
+        assert_eq!(file.project.bins.as_ref().unwrap().len(), 2);
+        assert_eq!(file.project.smart_bins.as_ref().unwrap().len(), 1);
+
+        // Parse -> serialize -> parse must be equal on the typed model
+        // (not byte-equal: key order/whitespace/float spelling may differ).
+        let json = serde_json::to_string(&file).expect("serialize ProjectFile");
+        let reparsed: ProjectFile =
+            serde_json::from_str(&json).expect("re-parse serialized ProjectFile");
+        assert_eq!(reparsed, file);
+        assert_eq!(reparsed.project.name, "Compat w5");
+        assert_eq!(reparsed.project.timeline.tracks.len(), 5);
+
+        // The bare `Project` object (no envelope) round-trips too.
+        let project_json =
+            serde_json::to_string(&file.project).expect("serialize bare Project");
+        let project_reparsed: Project =
+            serde_json::from_str(&project_json).expect("re-parse bare Project");
+        assert_eq!(project_reparsed, file.project);
+    }
+
+    #[test]
+    fn inline_image_caption_and_unknown_fields_round_trip() {
+        // Minimal envelope built from the TS types: an image media item +
+        // image clip (fixtures carry none), a caption cue, and unknown
+        // keys at envelope/project/clip level that must land in `extra`.
+        let json = r##"{
+          "version": "1.2.0",
+          "futureEnvelopeField": "x",
+          "project": {
+            "id": "p-inline",
+            "name": "Inline",
+            "createdAt": 1700000000000,
+            "modifiedAt": 1700000000001,
+            "futureProjectField": {"enabled": true},
+            "settings": {"width": 1920, "height": 1080, "frameRate": 25,
+                         "sampleRate": 48000, "channels": 2},
+            "mediaLibrary": {"items": [{
+              "id": "media-img", "name": "still.png", "type": "image",
+              "fileHandle": null, "blob": null, "thumbnailUrl": null,
+              "waveformData": null,
+              "metadata": {"duration": 0, "width": 800, "height": 600,
+                           "frameRate": 0, "codec": "png", "sampleRate": 0,
+                           "channels": 0, "fileSize": 12345}
+            }]},
+            "timeline": {
+              "duration": 5, "markers": [],
+              "subtitles": [{
+                "id": "cap-1", "text": "Hello captions",
+                "startTime": 0.5, "endTime": 2.5, "speaker": "Ada",
+                "words": [{"text": "Hello", "startTime": 0.5, "endTime": 1.0}],
+                "style": {"fontFamily": "Inter", "fontSize": 42,
+                          "color": "#ffffff", "backgroundColor": "#000000",
+                          "position": "bottom"}
+              }],
+              "tracks": [{
+                "id": "trk-1", "name": "Stills", "type": "image",
+                "clips": [{
+                  "id": "clip-img", "mediaId": "media-img", "trackId": "trk-1",
+                  "startTime": 0, "duration": 5, "inPoint": 0, "outPoint": 5,
+                  "effects": [], "audioEffects": [],
+                  "transform": {"position": {"x": 0.5, "y": 0.5},
+                                "scale": {"x": 1, "y": 1}, "rotation": 0,
+                                "anchor": {"x": 0.5, "y": 0.5}, "opacity": 1},
+                  "volume": 1, "keyframes": [], "futureClipField": 42
+                }],
+                "transitions": [], "locked": false, "hidden": false,
+                "muted": false, "solo": false
+              }]
+            }
+          }
+        }"#;
+
+        let file: ProjectFile =
+            serde_json::from_str(json).expect("inline fixture must parse");
+        assert_eq!(file.extra.get("futureEnvelopeField"), Some(&Value::String("x".to_string())));
+        assert_eq!(
+            file.project.extra.get("futureProjectField"),
+            Some(&serde_json::json!({"enabled": true}))
+        );
+        assert_eq!(file.project.media_library.items[0].media_type, MediaType::Image);
+
+        let track = &file.project.timeline.tracks[0];
+        assert_eq!(track.track_type, TrackType::Image);
+        let clip = &track.clips[0];
+        assert_eq!(clip.media_id, "media-img");
+        assert_eq!(clip.extra.get("futureClipField"), Some(&serde_json::json!(42)));
+
+        let caption = &file.project.timeline.subtitles[0];
+        assert_eq!(caption.text, "Hello captions");
+        assert_eq!(caption.start_time, 0.5);
+        assert_eq!(caption.end_time, 2.5);
+        assert_eq!(caption.speaker.as_deref(), Some("Ada"));
+        assert_eq!(caption.words.as_ref().unwrap()[0].text, "Hello");
+        assert_eq!(caption.style.as_ref().unwrap().position, "bottom");
+
+        let serialized = serde_json::to_string(&file).expect("serialize inline fixture");
+        let reparsed: ProjectFile =
+            serde_json::from_str(&serialized).expect("re-parse inline fixture");
+        assert_eq!(reparsed, file);
+        assert_eq!(reparsed.project.extra.get("futureProjectField").unwrap(), &serde_json::json!({"enabled": true}));
+    }
+}
