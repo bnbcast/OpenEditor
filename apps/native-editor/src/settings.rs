@@ -36,7 +36,8 @@
 //! render-cache keys (`"Render cache"`, `"Enable render cache"`,
 //! `"Render cache directory"`, `"Render cache max size"`), plus the
 //! T1755 keys (`"Autosave interval (s)"`, `"Audio output device"`,
-//! `"Default audio channels"`, `"System default"`, `"Use file"`).
+//! `"Default audio channels"`, `"System default"`, `"Use file"`),
+//! plus the T1843 MCP keys (`"MCP"`, `"MCP allowed roots"`).
 //! Keys not yet in
 //! `en.json` fall back to the source string itself
 //! (`I18n::t` lookup ends at the key), so the window renders the
@@ -582,6 +583,29 @@ pub struct Settings {
     /// [`MIN_RENDER_CACHE_MAX_BYTES`]).
     #[serde(default = "default_true")]
     pub render_cache_enabled: bool,
+    /// MCP allowed root paths (T1843, AUDIT-MCP-313), as plain
+    /// strings like the other path preferences here
+    /// (`whisper_model_path` is an `Option<String>`, trimmed the
+    /// same way; this list is the `Vec<String>` analogue — not
+    /// `PathBuf`, matching those fields). Missing from older
+    /// settings JSON -> empty (no MCP roots allowed). Sanitized
+    /// by [`Settings::sanitize_all`] /
+    /// [`Settings::set_mcp_allowed_roots`] via
+    /// [`sanitize_mcp_allowed_roots`]: each entry is trimmed,
+    /// blank entries are dropped, and duplicates are removed
+    /// keeping first-occurrence order.
+    ///
+    /// Existence is deliberately **not** required at load (or in
+    /// the setters): a root may not exist on this host yet (or
+    /// any more), and rejecting it here would silently discard
+    /// a persisted preference. The lexical guard at use time
+    /// (T1663) decides whether a requested path is actually
+    /// under one of these roots. Persisted preference only:
+    /// the settings window edits it (one root per line), but the
+    /// MCP integrator copies it into the MCP server/guard for
+    /// it to take effect.
+    #[serde(default)]
+    pub mcp_allowed_roots: Vec<String>,
 }
 
 impl Default for Settings {
@@ -618,6 +642,7 @@ impl Default for Settings {
             render_cache_dir: None,
             render_cache_max_bytes: DEFAULT_RENDER_CACHE_MAX_BYTES,
             render_cache_enabled: true,
+            mcp_allowed_roots: Vec::new(),
         }
     }
 }
@@ -802,7 +827,11 @@ impl Settings {
     /// `to_string_lossy().trim()`, blank paths dropped, de-duplicated
     /// keeping first-occurrence order, capped at
     /// [`MAX_PINNED_RECENT_PROJECTS`]; see
-    /// [`sanitize_pinned_recent_projects`]).
+    /// [`sanitize_pinned_recent_projects`]), and sanitize
+    /// `mcp_allowed_roots` (each entry trimmed, blank entries
+    /// dropped, duplicates removed keeping first-occurrence
+    /// order; existence is not checked — the T1663 lexical
+    /// guard decides at use; see [`sanitize_mcp_allowed_roots`]).
     /// `theme_auto` (T1707), `voiceover_muted_while_recording`,
     /// `window_maximized`, and `render_cache_enabled` are
     /// plain `bool`s and need no sanitizing. `onboarding_state` is
@@ -829,6 +858,8 @@ impl Settings {
         let render_cache_dir = trimmed_option(self.render_cache_dir.as_deref());
         let pinned_recent_projects =
             sanitize_pinned_recent_projects(std::mem::take(&mut self.pinned_recent_projects));
+        let mcp_allowed_roots =
+            sanitize_mcp_allowed_roots(std::mem::take(&mut self.mcp_allowed_roots));
         self.language = normalize_language(&self.language).to_string();
         self.autosave_interval_sec = clamp_autosave_interval_sec(
             i64::try_from(self.autosave_interval_sec).unwrap_or(i64::MAX),
@@ -852,6 +883,7 @@ impl Settings {
         self.render_cache_dir = render_cache_dir;
         self.render_cache_max_bytes =
             clamp_render_cache_max_bytes(self.render_cache_max_bytes);
+        self.mcp_allowed_roots = mcp_allowed_roots;
     }
 
     /// Set whether the theme follows the OS/system preference
@@ -1009,6 +1041,40 @@ impl Settings {
     pub fn set_render_cache_enabled(&mut self, enabled: bool) {
         self.render_cache_enabled = enabled;
     }
+
+    /// Set the MCP allowed roots, sanitized like
+    /// [`Settings::sanitize_all`]: each entry trimmed, blank
+    /// entries dropped, duplicates removed keeping
+    /// first-occurrence order (see
+    /// [`sanitize_mcp_allowed_roots`]). Existence is not
+    /// required — the T1663 lexical guard decides at use.
+    pub fn set_mcp_allowed_roots(&mut self, roots: Vec<String>) {
+        self.mcp_allowed_roots = sanitize_mcp_allowed_roots(roots);
+    }
+
+    /// Append one MCP allowed root (trimmed) and return whether
+    /// it was added: `false` for a blank entry or a duplicate
+    /// of an existing root (compared after trimming both sides,
+    /// so a padded duplicate is still a duplicate); `true`
+    /// when the trimmed root was pushed, preserving the
+    /// existing order. Does not clean up pre-existing duplicate
+    /// or blank entries — use [`Settings::set_mcp_allowed_roots`]
+    /// or [`Settings::sanitize_all`] for that.
+    pub fn add_mcp_allowed_root(&mut self, root: &str) -> bool {
+        let trimmed = root.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if self
+            .mcp_allowed_roots
+            .iter()
+            .any(|existing| existing.trim() == trimmed)
+        {
+            return false;
+        }
+        self.mcp_allowed_roots.push(trimmed.to_string());
+        true
+    }
 }
 
 /// Maximum characters kept from an underlying serde error detail by
@@ -1034,6 +1100,25 @@ fn truncate_settings_json_error(message: &str) -> String {
 /// unsanitized direct assignments.
 pub fn settings_to_json_pretty(settings: &Settings) -> Result<String, String> {
     serde_json::to_string_pretty(settings).map_err(|err| err.to_string())
+}
+
+/// Reset `settings` in place to [`Settings::default`] (T1912).
+///
+/// In-memory only: this performs no file I/O and does not save —
+/// the caller persists the reset value afterwards if desired
+/// (e.g. via [`Settings::save`] / [`Settings::save_to_path`]).
+/// Idempotent: resetting an already-default value leaves it
+/// equal to [`Settings::default`].
+pub fn reset_settings_to_defaults(settings: &mut Settings) {
+    *settings = Settings::default();
+}
+
+/// Whether `settings` is exactly [`Settings::default`] (T1912).
+///
+/// `Settings` derives `PartialEq`, so this is a direct equality
+/// check against a fresh default value. Pure: no I/O.
+pub fn settings_equal_defaults(settings: &Settings) -> bool {
+    *settings == Settings::default()
 }
 
 /// Parse settings from JSON text leniently: missing fields take
@@ -1170,6 +1255,33 @@ pub fn sanitize_pinned_recent_projects(paths: Vec<PathBuf>) -> Vec<PathBuf> {
         if sanitized.len() >= MAX_PINNED_RECENT_PROJECTS {
             break;
         }
+    }
+    sanitized
+}
+
+/// Sanitize an MCP allowed-roots list (the `Vec<String>` twin of
+/// `trimmed_option`, and of [`sanitize_pinned_recent_projects`]
+/// without its cap): each entry is trimmed, blank/whitespace-only
+/// entries are dropped, and duplicates are removed keeping the
+/// first occurrence (order preserved). Applied by
+/// [`Settings::sanitize_all`] and
+/// [`Settings::set_mcp_allowed_roots`].
+///
+/// Existence is deliberately **not** checked: a root may not
+/// exist on this host (yet, or any more), so loading must not
+/// discard it — the lexical guard at use time (T1663) decides
+/// whether a requested path is under an allowed root. No
+/// canonicalisation or case-folding either: de-duplication is
+/// plain `String` equality on the trimmed entries, matching
+/// the string path fields (`whisper_model_path` and friends).
+pub fn sanitize_mcp_allowed_roots(roots: Vec<String>) -> Vec<String> {
+    let mut sanitized: Vec<String> = Vec::new();
+    for root in roots {
+        let trimmed = root.trim().to_string();
+        if trimmed.is_empty() || sanitized.contains(&trimmed) {
+            continue;
+        }
+        sanitized.push(trimmed);
     }
     sanitized
 }
@@ -2101,6 +2213,39 @@ fn show_settings_window(
             }
         });
 
+        // --- MCP (T1843, AUDIT-MCP-313) ---
+        ui.separator();
+        ui.label(translate("MCP"));
+
+        // `mcp_allowed_roots` is a `Vec<String>`, so it gets the
+        // Whisper/Render-cache local-seed treatment in list form:
+        // a local `String` seeded with one root per line
+        // (`join("\n")`) and pushed back through
+        // `set_mcp_allowed_roots` only when the edit changed
+        // this frame — the setter parses the lines, trims each,
+        // drops blanks, and dedupes keeping first-occurrence
+        // order, and the clone-compare `changed` below makes
+        // the app.rs wrapper persist via `save()`. A no-input
+        // frame therefore leaves the stored list untouched.
+        // Existence is not checked here or at load; the T1663
+        // lexical guard decides at use (see the field docs).
+        let mut mcp_allowed_roots_text = settings.mcp_allowed_roots.join("\n");
+        ui.label(translate("MCP allowed roots"));
+        let response = ui.add(
+            egui::TextEdit::multiline(&mut mcp_allowed_roots_text)
+                .hint_text("one allowed root per line")
+                .desired_rows(3)
+                .desired_width(ui.available_width()),
+        );
+        if response.changed() {
+            settings.set_mcp_allowed_roots(
+                mcp_allowed_roots_text
+                    .lines()
+                    .map(|line| line.to_string())
+                    .collect(),
+            );
+        }
+
         // --- Render cache (T1655) ---
         ui.separator();
         ui.label(translate("Render cache"));
@@ -2286,6 +2431,8 @@ mod tests {
         );
         assert_eq!(settings.render_cache_max_bytes, 20 * 1024 * 1024 * 1024);
         assert!(settings.render_cache_enabled);
+        // MCP default (T1843): no allowed roots.
+        assert!(settings.mcp_allowed_roots.is_empty());
     }
 
     #[test]
@@ -2316,6 +2463,7 @@ mod tests {
             render_cache_dir: Some("/tmp/render-cache".to_string()),
             render_cache_max_bytes: 10 * 1024 * 1024 * 1024,
             render_cache_enabled: false,
+            mcp_allowed_roots: vec!["/tmp/mcp-a".to_string(), "/tmp/mcp-b".to_string()],
             // `onboarding_state` (T908) added after this literal was
             // written: `..Default` keeps it compiling and pins the
             // expected value to the fresh onboarding default.
@@ -2377,6 +2525,9 @@ mod tests {
             "json: {text}"
         );
         assert!(text.contains("\"render_cache_enabled\": false"), "json: {text}");
+        assert!(text.contains("\"mcp_allowed_roots\""), "json: {text}");
+        assert!(text.contains("\"/tmp/mcp-a\""), "json: {text}");
+        assert!(text.contains("\"/tmp/mcp-b\""), "json: {text}");
 
         let loaded = Settings::load_from_path(&path);
         assert_eq!(loaded, expected);
@@ -2758,6 +2909,7 @@ mod tests {
             "json: {text}"
         );
         assert!(text.contains("\"render_cache_enabled\": true"), "json: {text}");
+        assert!(text.contains("\"mcp_allowed_roots\": []"), "json: {text}");
         assert!(text.contains("\"theme_auto\": false"), "json: {text}");
         let parsed: Settings =
             serde_json::from_str(&text).expect("default JSON parses back");
@@ -2812,6 +2964,8 @@ mod tests {
             DEFAULT_RENDER_CACHE_MAX_BYTES
         );
         assert!(loaded.render_cache_enabled);
+        // Pre-T1843 shape: no `mcp_allowed_roots` key at all -> empty.
+        assert!(loaded.mcp_allowed_roots.is_empty());
 
         // Empty object is the extreme legacy case: all defaults.
         std::fs::write(&path, "{}").expect("write empty file");
@@ -3267,6 +3421,147 @@ mod tests {
     }
 
     #[test]
+    fn mcp_allowed_roots_setter_add_and_sanitize_trim_dedupe_drop_blank() {
+        // T1843 (AUDIT-MCP-313): default empty; the free sanitizer,
+        // the setter, and `sanitize_all` all trim each entry, drop
+        // blanks, and dedupe keeping first-occurrence order.
+        let mut settings = Settings::default();
+        assert!(settings.mcp_allowed_roots.is_empty());
+        assert_eq!(
+            sanitize_mcp_allowed_roots(vec![
+                "  /tmp/a ".to_string(),
+                "".to_string(),
+                "   ".to_string(),
+                "/tmp/a".to_string(),
+                "/tmp/b".to_string(),
+                " /tmp/b ".to_string(),
+            ]),
+            vec!["/tmp/a".to_string(), "/tmp/b".to_string()]
+        );
+
+        settings.set_mcp_allowed_roots(vec![
+            "  /tmp/a  ".to_string(),
+            "".to_string(),
+            "   ".to_string(),
+            "/tmp/a".to_string(),
+            "/tmp/b".to_string(),
+            " /tmp/b ".to_string(),
+        ]);
+        assert_eq!(
+            settings.mcp_allowed_roots,
+            vec!["/tmp/a".to_string(), "/tmp/b".to_string()]
+        );
+
+        // `add_mcp_allowed_root`: trimmed append returns true;
+        // blank and (padded) duplicate returns false, unchanged.
+        assert!(settings.add_mcp_allowed_root("  /tmp/c  "));
+        assert_eq!(
+            settings.mcp_allowed_roots,
+            vec![
+                "/tmp/a".to_string(),
+                "/tmp/b".to_string(),
+                "/tmp/c".to_string()
+            ]
+        );
+        assert!(!settings.add_mcp_allowed_root("/tmp/c"));
+        assert!(!settings.add_mcp_allowed_root("  /tmp/a "));
+        assert!(!settings.add_mcp_allowed_root(""));
+        assert!(!settings.add_mcp_allowed_root("   "));
+        assert_eq!(
+            settings.mcp_allowed_roots,
+            vec![
+                "/tmp/a".to_string(),
+                "/tmp/b".to_string(),
+                "/tmp/c".to_string()
+            ]
+        );
+
+        // Direct assignment bypasses the setters; sanitize_all
+        // applies the same rules and is idempotent. Existence is
+        // not checked: non-existent roots are kept as-is.
+        settings.mcp_allowed_roots = vec![
+            "  /does/not/exist ".to_string(),
+            "".to_string(),
+            "/does/not/exist".to_string(),
+            "/tmp/b".to_string(),
+        ];
+        settings.sanitize_all();
+        assert_eq!(
+            settings.mcp_allowed_roots,
+            vec!["/does/not/exist".to_string(), "/tmp/b".to_string()]
+        );
+        let once = settings.clone();
+        settings.sanitize_all();
+        assert_eq!(settings, once);
+    }
+
+    #[test]
+    fn mcp_allowed_roots_roundtrip_legacy_and_loaded_json_sanitizes() {
+        // Serde roundtrip with roots set via the setter (already
+        // sanitized for the equality check).
+        let mut expected = Settings::default();
+        expected.set_mcp_allowed_roots(vec![
+            "/tmp/mcp-a".to_string(),
+            "/tmp/mcp-b".to_string(),
+        ]);
+        let text =
+            serde_json::to_string_pretty(&expected).expect("MCP settings serialize");
+        assert!(text.contains("\"mcp_allowed_roots\""), "json: {text}");
+        assert!(text.contains("\"/tmp/mcp-a\""), "json: {text}");
+        assert!(text.contains("\"/tmp/mcp-b\""), "json: {text}");
+        let parsed: Settings =
+            serde_json::from_str(&text).expect("MCP settings JSON parses back");
+        assert_eq!(parsed, expected);
+        // The T1788 lenient import path round-trips it too
+        // (sanitize_all is idempotent for sanitized values).
+        let lenient =
+            settings_from_json_lenient(&text).expect("lenient MCP import parses");
+        assert_eq!(lenient, expected);
+
+        // Legacy JSON without the field (and the empty object) ->
+        // empty list, by raw parse and by file load alike.
+        for json in [r#"{"language": "fr"}"#, "{}"] {
+            let legacy: Settings =
+                serde_json::from_str(json).expect("legacy MCP-less JSON parses");
+            assert!(legacy.mcp_allowed_roots.is_empty(), "json: {json}");
+        }
+
+        let dir = temp_dir("mcp-allowed-roots");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join(SETTINGS_FILE_NAME);
+
+        std::fs::write(
+            &path,
+            r#"{"language": "fr", "theme_dark": false}"#,
+        )
+        .expect("write legacy MCP-less file");
+        let loaded = Settings::load_from_path(&path);
+        assert_eq!(loaded.language, "fr");
+        assert!(loaded.mcp_allowed_roots.is_empty());
+
+        // Loaded JSON runs sanitize_all: padding trims, blanks
+        // drop, duplicates collapse to the first occurrence.
+        std::fs::write(
+            &path,
+            r#"{"mcp_allowed_roots": ["  /tmp/a  ", "", "   ", "/tmp/a", "/tmp/b"]}"#,
+        )
+        .expect("write dirty MCP file");
+        let loaded = Settings::load_from_path(&path);
+        assert_eq!(
+            loaded.mcp_allowed_roots,
+            vec!["/tmp/a".to_string(), "/tmp/b".to_string()]
+        );
+        // Same dirty shape through the lenient JSON helper.
+        let lenient = settings_from_json_lenient(
+            r#"{"mcp_allowed_roots": [" /tmp/x ", "/tmp/x", ""]}"#,
+        )
+        .expect("lenient dirty MCP JSON parses");
+        assert_eq!(lenient.mcp_allowed_roots, vec!["/tmp/x".to_string()]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn voiceover_muted_while_recording_setter() {
         let mut settings = Settings::default();
         assert!(settings.voiceover_muted_while_recording);
@@ -3573,6 +3868,7 @@ mod tests {
                 skip_on_startup: true,
                 skipped: false,
                 seen_coach_marks: Vec::new(),
+                persona: None,
             },
             ..Default::default()
         };
@@ -3594,7 +3890,7 @@ mod tests {
     fn settings_window_smoke_renders_new_groups_without_input() {
         // T1202 logical smoke (existing egui harness pattern, cf.
         // about.rs/crop.rs): one headless frame with no input must
-        // render every group (Export/Voiceover/Whisper/Render
+        // render every group (Export/Voiceover/Whisper/MCP/Render
         // cache/Window,
         // including the DragValues, the format combo, the checkbox,
         // the Whisper text edits, the render-cache text edit +
@@ -3623,6 +3919,7 @@ mod tests {
             render_cache_dir: Some("/tmp/render-cache".to_string()),
             render_cache_max_bytes: 10 * 1024 * 1024 * 1024,
             render_cache_enabled: false,
+            mcp_allowed_roots: vec!["/tmp/mcp-a".to_string(), "/tmp/mcp-b".to_string()],
             ..Settings::default()
         };
         let before = settings.clone();
@@ -3636,6 +3933,10 @@ mod tests {
         assert!(open, "rendering without a close click keeps window open");
         assert!(!changed, "no input events must not change settings");
         assert_eq!(settings, before);
+        assert_eq!(
+            settings.mcp_allowed_roots,
+            vec!["/tmp/mcp-a".to_string(), "/tmp/mcp-b".to_string()]
+        );
         assert_eq!(settings.export_format, "mov");
         // T1755 rows render without input: the interval DragValue,
         // the output-device labels (incl. the enumerated summary)
@@ -4562,5 +4863,69 @@ mod tests {
         // An empty patch object preserves the whole base.
         let unchanged = merge_settings_json(&base, "{}").expect("empty patch merges");
         assert_eq!(unchanged, base);
+    }
+
+    #[test]
+    fn reset_settings_to_defaults_restores_default_and_is_idempotent() {
+        // T1912: a dirty value is not the defaults, resetting
+        // restores `Settings::default()` exactly (struct equality
+        // and serialized equality via `settings_to_json_pretty`,
+        // T1788), and resetting again is a no-op. The dirty value
+        // spans scalar, optional, list, and MCP-root (T1843)
+        // fields so the reset is checked across the whole struct.
+        assert!(settings_equal_defaults(&Settings::default()));
+
+        let mut settings = Settings {
+            language: "fr".to_string(),
+            theme_dark: false,
+            theme_auto: true,
+            autosave: false,
+            autosave_interval_sec: 600,
+            last_export_dir: Some("/tmp/exports".to_string()),
+            export_quality: 42,
+            export_format: "mkv".to_string(),
+            voiceover_device: Some("USB Mic".to_string()),
+            audio_output_device: Some("USB Headphones".to_string()),
+            default_audio_channels: Some("mono".to_string()),
+            voiceover_countdown_sec: 1.5,
+            voiceover_muted_while_recording: false,
+            window_width: 800.0,
+            window_height: 600.0,
+            window_maximized: true,
+            last_open_dir: Some("/tmp/projects".to_string()),
+            whisper_model_path: Some("/tmp/ggml-tiny.bin".to_string()),
+            whisper_language: Some("de".to_string()),
+            whisper_cli_path: Some("/opt/whisper-cli".to_string()),
+            pinned_recent_projects: vec![PathBuf::from("/tmp/project.orproj")],
+            render_cache_dir: Some("/tmp/render-cache".to_string()),
+            render_cache_max_bytes: 1024,
+            render_cache_enabled: false,
+            mcp_allowed_roots: vec!["/tmp/mcp-a".to_string()],
+            ..Settings::default()
+        };
+        assert!(!settings_equal_defaults(&settings));
+        assert_ne!(settings, Settings::default());
+
+        reset_settings_to_defaults(&mut settings);
+
+        assert!(settings_equal_defaults(&settings));
+        assert_eq!(settings, Settings::default());
+        assert_eq!(
+            settings_to_json_pretty(&settings).expect("reset settings serialize"),
+            settings_to_json_pretty(&Settings::default())
+                .expect("default settings serialize")
+        );
+        // MCP roots (T1843) are cleared back to the default empty list.
+        assert!(settings.mcp_allowed_roots.is_empty());
+
+        // Idempotent: resetting an already-default value changes nothing.
+        let once = settings.clone();
+        reset_settings_to_defaults(&mut settings);
+        assert_eq!(settings, once);
+        assert!(settings_equal_defaults(&settings));
+        assert_eq!(
+            settings_to_json_pretty(&settings).expect("reset settings serialize"),
+            settings_to_json_pretty(&once).expect("reset settings serialize")
+        );
     }
 }

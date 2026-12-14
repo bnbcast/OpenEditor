@@ -150,6 +150,112 @@ impl MixdownClip {
     }
 }
 
+/// Sanitized `(start, end)` timeline span for one clip, or `None`
+/// when the clip cannot contribute to a duration/span calculation:
+/// `timeline_start_sec` must be finite and `>= 0`, the
+/// speed-adjusted [`MixdownClip::effective_duration_sec`] must be
+/// finite and `> 0` (that method already returns `0.0` for a
+/// non-positive source span or a non-finite/non-positive speed), and
+/// the resulting end (`start + effective_duration_sec()`) must be
+/// finite and `>= 0` (guarding overflow to an infinite end).
+/// `-0.0` is normalised to `0.0`, matching `fmt_sec`.
+fn mixdown_clip_sanitized_span(clip: &MixdownClip) -> Option<(f64, f64)> {
+    let start = clip.timeline_start_sec;
+    if !start.is_finite() || start < 0.0 {
+        return None;
+    }
+    let effective_duration_sec = clip.effective_duration_sec();
+    if !effective_duration_sec.is_finite() || effective_duration_sec <= 0.0 {
+        return None;
+    }
+    let end = start + effective_duration_sec;
+    if !end.is_finite() || end < 0.0 {
+        return None;
+    }
+    Some((
+        if start == 0.0 { 0.0 } else { start },
+        if end == 0.0 { 0.0 } else { end },
+    ))
+}
+
+/// Furthest timeline end across `clips`, in seconds: the maximum of
+/// `timeline_start_sec + effective_duration_sec()` over the clips
+/// that pass the sanitization in `mixdown_clip_sanitized_span`
+/// (finite, non-negative start; finite, positive speed-adjusted
+/// duration; finite, non-negative end). Clips failing any of those
+/// checks are skipped rather than clamped or propagated. This is
+/// the furthest end itself, not the span length: a single clip
+/// starting at 2s and occupying 2s reports `4.0`.
+///
+/// An empty slice, or one in which every clip is skipped, yields
+/// `0.0`. Pure: reads the clips, touches no I/O.
+pub fn mixdown_clips_duration_sec(clips: &[MixdownClip]) -> f64 {
+    clips
+        .iter()
+        .filter_map(mixdown_clip_sanitized_span)
+        .map(|(_start, end)| end)
+        .fold(0.0, f64::max)
+}
+
+/// Overall timeline span of `clips` as `(min_start, max_end)`, in
+/// seconds, over the clips that pass the sanitization in
+/// `mixdown_clip_sanitized_span` (see
+/// [`mixdown_clips_duration_sec`] for the skipped-clip rules; the
+/// second element is exactly that function's result).
+///
+/// An empty slice, or one in which every clip is skipped, yields
+/// `(0.0, 0.0)`. Pure: reads the clips, touches no I/O.
+pub fn mixdown_clips_span(clips: &[MixdownClip]) -> (f64, f64) {
+    let mut span: Option<(f64, f64)> = None;
+    for clip in clips {
+        let Some((start, end)) = mixdown_clip_sanitized_span(clip) else {
+            continue;
+        };
+        span = Some(match span {
+            None => (start, end),
+            Some((min_start, max_end)) => (min_start.min(start), max_end.max(end)),
+        });
+    }
+    span.unwrap_or((0.0, 0.0))
+}
+
+/// Total source-media duration across `clips`, in seconds: the sum
+/// over the clips that pass the sanitization in
+/// `mixdown_clip_sanitized_span` of each clip's raw source span
+/// `source_out_sec - source_in_sec`. Clips failing that sanitization
+/// (non-finite/negative `timeline_start_sec`, a source span or speed
+/// whose speed-adjusted duration is not finite and positive, or a
+/// non-finite timeline end) contribute `0` -- they are skipped,
+/// rather than clamped or propagated.
+///
+/// This is distinct from the timeline duration in
+/// [`mixdown_clips_duration_sec`]: that reports the furthest
+/// speed-adjusted timeline end (`start + (out - in) / speed`), so
+/// placement, overlap, gaps, and `speed` all move it, while this sum
+/// counts every clip's source span in full regardless of overlaps
+/// or gaps and is not scaled by `speed` -- a `2x` clip and a `0.5x`
+/// clip over the same source span each contribute that span here,
+/// even though they occupy different timeline lengths. (`speed`
+/// still has to pass the shared sanitization above; only its
+/// magnitude does not scale the contribution.) Two `0..4` clips at
+/// `2x` therefore total `8.0` here but a timeline duration of `2.0`.
+///
+/// An empty slice, or one in which every clip is skipped, yields
+/// `0.0`. Pure: reads the clips, touches no I/O.
+pub fn mixdown_total_source_duration_sec(clips: &[MixdownClip]) -> f64 {
+    let mut total = 0.0;
+    for clip in clips {
+        if mixdown_clip_sanitized_span(clip).is_none() {
+            continue;
+        }
+        let source_span_sec = clip.source_out_sec - clip.source_in_sec;
+        if source_span_sec.is_finite() && source_span_sec > 0.0 {
+            total += source_span_sec;
+        }
+    }
+    total
+}
+
 /// Decompose an overall playback `speed` into an ffmpeg `atempo` filter
 /// chain: a comma-joined list of `atempo=<factor>` stages, each factor
 /// within ffmpeg's per-instance `0.5..=2.0` range.
@@ -1286,6 +1392,122 @@ pub fn stem_clips_by_track(
     stems
 }
 
+/// Build the on-disk file name for one track's stem from its track
+/// name: `"{sanitized}" + "." + "{sanitized extension}"` (a bare file
+/// name, no directory component — the sanitizer removes path
+/// separators, so joining the result under a stem directory cannot
+/// escape it). Pure: string manipulation only.
+///
+/// Track-name sanitization:
+///
+/// - The name is trimmed, then every maximal run of separator
+///   characters collapses to a single `-`. Separators are whitespace
+///   (so a whitespace run, including tabs/newlines, becomes one `-`),
+///   control characters, and the illegal path characters
+///   `/ \ : * ? " < > |`.
+/// - Separator runs at either edge are dropped (no leading or
+///   trailing `-` from sanitization); an interior `-` typed by the
+///   user is kept verbatim, and the case of surviving characters is
+///   preserved.
+/// - If nothing survives sanitization (empty, whitespace-only, or
+///   separators-only name) the base is `track-{track_index + 1}`
+///   (1-based; the addition saturates at `usize::MAX`).
+///
+/// Extension sanitization: all leading `.`s are stripped, then the
+/// remainder must be non-empty and all alphanumeric (Unicode) to be
+/// kept, lowercased; anything else (empty, a bare `.`, or any
+/// non-alphanumeric character such as the second dot in `tar.gz` or
+/// `@` in `w@v`) falls back to `wav`. The output therefore always
+/// carries exactly one leading dot.
+pub fn stem_filename(track_name: &str, track_index: usize, extension: &str) -> String {
+    let name = sanitize_track_stem(track_name, track_index);
+    format!("{name}.{}", stem_extension(extension))
+}
+
+/// [`stem_filename`]'s track-name sanitizer (see its docs for the
+/// documented rules).
+fn sanitize_track_stem(track_name: &str, track_index: usize) -> String {
+    const ILLEGAL_PATH_CHARS: [char; 9] = ['/', '\\', ':', '*', '?', '"', '<', '>', '|'];
+    let mut sanitized = String::new();
+    let mut in_separator_run = false;
+    for ch in track_name.trim().chars() {
+        if ch.is_whitespace() || ch.is_control() || ILLEGAL_PATH_CHARS.contains(&ch) {
+            // Collapse the run to one `-`; a run at the start (empty
+            // output so far) emits nothing.
+            if !sanitized.is_empty() && !in_separator_run {
+                sanitized.push('-');
+            }
+            in_separator_run = true;
+        } else {
+            sanitized.push(ch);
+            in_separator_run = false;
+        }
+    }
+    // Drop the single `-` a trailing separator run emitted. Popping
+    // an empty string (separators-only name) is a no-op.
+    if in_separator_run {
+        sanitized.pop();
+    }
+    if sanitized.is_empty() {
+        format!("track-{}", track_index.saturating_add(1))
+    } else {
+        sanitized
+    }
+}
+
+/// [`stem_filename`]'s extension sanitizer, without the dot (see its
+/// docs for the documented rules).
+fn stem_extension(extension: &str) -> String {
+    let stripped = extension.trim_start_matches('.');
+    if !stripped.is_empty() && stripped.chars().all(|ch| ch.is_alphanumeric()) {
+        stripped.to_lowercase()
+    } else {
+        "wav".to_string()
+    }
+}
+
+/// Stem file names for a slice of track names, in input order: one
+/// [`stem_filename`] per name (with its slice index as
+/// `track_index`, so empty names fall back to `track-{i + 1}`),
+/// deduplicated against every name already emitted.
+///
+/// The first occurrence of a file name is kept verbatim; each later
+/// collision inserts ` (2)`, ` (3)`, ... before the extension
+/// (`A.wav`, `A (2).wav`, `A (3).wav`), skipping any suffixed
+/// candidate that was already emitted. The suffix is added after
+/// sanitization and is not itself sanitized (its space would not
+/// survive [`stem_filename`]). Collisions are exact string matches
+/// on the final file name, so collisions created by sanitization
+/// itself (`"A/B"` vs `"A-B"`) dedupe too. Pure: string
+/// manipulation only.
+pub fn stem_filenames(names: &[&str], extension: &str) -> Vec<String> {
+    use std::collections::HashSet;
+    let ext = stem_extension(extension);
+    let ext_suffix = format!(".{ext}");
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<String> = Vec::with_capacity(names.len());
+    for (index, name) in names.iter().enumerate() {
+        let candidate = stem_filename(name, index, extension);
+        if seen.insert(candidate.clone()) {
+            out.push(candidate);
+            continue;
+        }
+        // `stem_filename` guarantees the `.{ext}` suffix, so stripping
+        // it cannot fail; fall back to the whole name defensively.
+        let base = candidate.strip_suffix(&ext_suffix).unwrap_or(&candidate);
+        let mut n = 2usize;
+        loop {
+            let retry = format!("{base} ({n}).{ext}");
+            if seen.insert(retry.clone()) {
+                out.push(retry);
+                break;
+            }
+            n += 1;
+        }
+    }
+    out
+}
+
 /// FNV-1a 64 offset basis (fixed forever, so hashes are stable).
 const FNV1A64_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
 /// FNV-1a 64 prime (fixed forever, so hashes are stable).
@@ -1871,6 +2093,178 @@ mod tests {
         clip.speed = 0.5;
         assert_eq!(clip.effective_duration_sec(), 8.0);
         assert_eq!(clip.timeline_end_sec(), 10.0);
+    }
+
+    #[test]
+    fn mixdown_clips_duration_and_span_empty_and_single() {
+        assert_eq!(mixdown_clips_duration_sec(&[]), 0.0);
+        assert_eq!(mixdown_clips_span(&[]), (0.0, 0.0));
+        // base_clip: source 0..4s at timeline 0, realtime.
+        assert_eq!(mixdown_clips_duration_sec(&[base_clip()]), 4.0);
+        assert_eq!(mixdown_clips_span(&[base_clip()]), (0.0, 4.0));
+    }
+
+    #[test]
+    fn mixdown_clips_duration_and_span_use_speed_adjusted_ends() {
+        // First clip is neither the earliest start nor the furthest
+        // end, so both scans must cover the whole slice.
+        let mut late_fast = base_clip();
+        late_fast.timeline_start_sec = 2.0;
+        late_fast.speed = 2.0; // occupies 2s of timeline, ends at 4s
+        let mut early_slow = base_clip();
+        early_slow.source_in_sec = 1.0;
+        early_slow.source_out_sec = 5.0;
+        early_slow.timeline_start_sec = 1.0;
+        early_slow.speed = 0.5; // occupies 8s of timeline, ends at 9s
+        let mut middle = base_clip();
+        middle.timeline_start_sec = 3.0; // ends at 7s
+        let clips = [late_fast, early_slow, middle];
+        // Duration is the furthest end itself, not the span length.
+        assert_eq!(mixdown_clips_duration_sec(&clips), 9.0);
+        assert_eq!(mixdown_clips_span(&clips), (1.0, 9.0));
+    }
+
+    #[test]
+    fn mixdown_clips_duration_and_span_skip_invalid_clips() {
+        // Each mutator breaks exactly one timeline fact of an
+        // otherwise valid base_clip parked at start 10s, so a clip
+        // that wrongly contributed would move the single-clip (and
+        // mixed-slice) results below.
+        let cases: Vec<(&str, Box<dyn Fn(&mut MixdownClip)>)> = vec![
+            (
+                "NaN start",
+                Box::new(|c: &mut MixdownClip| c.timeline_start_sec = f64::NAN),
+            ),
+            (
+                "infinite start",
+                Box::new(|c: &mut MixdownClip| c.timeline_start_sec = f64::INFINITY),
+            ),
+            (
+                "negative start",
+                Box::new(|c: &mut MixdownClip| c.timeline_start_sec = -1.0),
+            ),
+            (
+                "zero-length source span",
+                Box::new(|c: &mut MixdownClip| c.source_out_sec = c.source_in_sec),
+            ),
+            (
+                "reversed source span",
+                Box::new(|c: &mut MixdownClip| c.source_out_sec = -1.0),
+            ),
+            ("NaN speed", Box::new(|c: &mut MixdownClip| c.speed = f64::NAN)),
+            ("zero speed", Box::new(|c: &mut MixdownClip| c.speed = 0.0)),
+            ("negative speed", Box::new(|c: &mut MixdownClip| c.speed = -2.0)),
+            (
+                "overflowing end",
+                Box::new(|c: &mut MixdownClip| {
+                    c.timeline_start_sec = f64::MAX;
+                    c.source_out_sec = 1e293;
+                }),
+            ),
+        ];
+        let mut invalid: Vec<MixdownClip> = Vec::new();
+        for (name, mutate) in &cases {
+            let mut clip = base_clip();
+            clip.timeline_start_sec = 10.0;
+            mutate(&mut clip);
+            assert_eq!(mixdown_clips_duration_sec(&[clip.clone()]), 0.0, "case {name}");
+            assert_eq!(mixdown_clips_span(&[clip.clone()]), (0.0, 0.0), "case {name}");
+            invalid.push(clip);
+        }
+        // All-invalid slice is the empty case.
+        assert_eq!(mixdown_clips_duration_sec(&invalid), 0.0);
+        assert_eq!(mixdown_clips_span(&invalid), (0.0, 0.0));
+        // Invalid clips alongside a valid one are skipped, not fused
+        // into the span (their starts would otherwise widen it).
+        let mut mixed = vec![base_clip()];
+        mixed.extend(invalid);
+        assert_eq!(mixdown_clips_duration_sec(&mixed), 4.0);
+        assert_eq!(mixdown_clips_span(&mixed), (0.0, 4.0));
+    }
+
+    #[test]
+    fn mixdown_total_source_duration_empty_is_zero() {
+        assert_eq!(mixdown_total_source_duration_sec(&[]), 0.0);
+    }
+
+    #[test]
+    fn mixdown_total_source_duration_sums_raw_spans_ignoring_speed() {
+        // Speed does not scale the contribution: every speed over
+        // the base 0..4s span totals the raw 4s source span.
+        for speed in [MIN_SPEED, 0.5, 1.0, 2.0, MAX_SPEED] {
+            let mut clip = base_clip();
+            clip.speed = speed;
+            assert_eq!(
+                mixdown_total_source_duration_sec(&[clip]),
+                4.0,
+                "speed {speed}"
+            );
+        }
+        // Spans sum in full across clips, regardless of timeline
+        // placement or overlap -- unlike the furthest timeline end.
+        let mut fast = base_clip();
+        fast.speed = 2.0; // timeline 0..2, source span 4
+        let mut slow = base_clip();
+        slow.source_in_sec = 1.0;
+        slow.source_out_sec = 5.0;
+        slow.speed = 0.5; // timeline 0..8, source span 4
+        let mut offset = base_clip();
+        offset.source_in_sec = 2.0;
+        offset.source_out_sec = 5.0;
+        offset.timeline_start_sec = 100.0; // timeline 100..103, source span 3
+        let clips = [fast, slow, offset];
+        assert_eq!(mixdown_total_source_duration_sec(&clips), 11.0);
+        assert_eq!(mixdown_clips_duration_sec(&clips), 103.0);
+    }
+
+    #[test]
+    fn mixdown_total_source_duration_skips_invalid_clips() {
+        // Invalid clips contribute 0 under the shared
+        // mixdown_clip_sanitized_span sanitization; a clip parked
+        // at start 10s would otherwise add its 4s raw span.
+        let cases: Vec<(&str, Box<dyn Fn(&mut MixdownClip)>)> = vec![
+            (
+                "NaN start",
+                Box::new(|c: &mut MixdownClip| c.timeline_start_sec = f64::NAN),
+            ),
+            (
+                "negative start",
+                Box::new(|c: &mut MixdownClip| c.timeline_start_sec = -1.0),
+            ),
+            (
+                "zero-length source span",
+                Box::new(|c: &mut MixdownClip| c.source_out_sec = c.source_in_sec),
+            ),
+            (
+                "reversed source span",
+                Box::new(|c: &mut MixdownClip| c.source_out_sec = -1.0),
+            ),
+            ("NaN speed", Box::new(|c: &mut MixdownClip| c.speed = f64::NAN)),
+            ("zero speed", Box::new(|c: &mut MixdownClip| c.speed = 0.0)),
+            (
+                "overflowing end",
+                Box::new(|c: &mut MixdownClip| {
+                    c.timeline_start_sec = f64::MAX;
+                    c.source_out_sec = 1e293;
+                }),
+            ),
+        ];
+        let mut invalid: Vec<MixdownClip> = Vec::new();
+        for (name, mutate) in &cases {
+            let mut clip = base_clip();
+            clip.timeline_start_sec = 10.0;
+            mutate(&mut clip);
+            assert_eq!(
+                mixdown_total_source_duration_sec(&[clip.clone()]),
+                0.0,
+                "case {name}"
+            );
+            invalid.push(clip);
+        }
+        assert_eq!(mixdown_total_source_duration_sec(&invalid), 0.0);
+        let mut mixed = vec![base_clip()];
+        mixed.extend(invalid);
+        assert_eq!(mixdown_total_source_duration_sec(&mixed), 4.0);
     }
 
     #[test]
@@ -3177,6 +3571,88 @@ mod tests {
         assert_eq!(ids, ["t-solo", "t-plain"]);
         assert!(stems.iter().all(|(_id, clips)| clips.len() == 1));
         assert_eq!(mixdown_clips_for_track(&project, 1, &resolver).0.len(), 1);
+    }
+
+    // --- stem filenames -------------------------------------------------------
+
+    #[test]
+    fn stem_filename_sanitizes_name_and_extension_table() {
+        // (track name, track index, extension, expected file name)
+        let cases: Vec<(&str, usize, &str, &str)> = vec![
+            ("Lead Vocal", 0, "wav", "Lead-Vocal.wav"),
+            // Trim + whitespace-run collapse; extension dot stripped
+            // and lowercased.
+            ("  Lead   Vocal  ", 0, ".WAV", "Lead-Vocal.wav"),
+            ("Lead\t\n Vocal", 0, "wav", "Lead-Vocal.wav"),
+            // Every illegal path char becomes a separator.
+            ("a/b\\c:d*e?f\"g<h>i|j", 0, "wav", "a-b-c-d-e-f-g-h-i-j.wav"),
+            ("a\u{1}b", 0, "wav", "a-b.wav"),
+            // A mixed whitespace/illegal run is one separator run.
+            ("a / b", 0, "wav", "a-b.wav"),
+            // Edge separator runs are dropped.
+            ("/Lead/", 0, "wav", "Lead.wav"),
+            // Empty after sanitization -> 1-based track fallback.
+            ("", 0, "wav", "track-1.wav"),
+            ("   ", 2, "wav", "track-3.wav"),
+            ("***", 3, "wav", "track-4.wav"),
+            // Extension table: kept (lowercased) vs `wav` fallback.
+            ("Lead", 0, "FLAC", "Lead.flac"),
+            ("Lead", 0, "..FlAc", "Lead.flac"),
+            ("Lead", 0, "", "Lead.wav"),
+            ("Lead", 0, ".", "Lead.wav"),
+            ("Lead", 0, "tar.gz", "Lead.wav"),
+            ("Lead", 0, "w@v", "Lead.wav"),
+        ];
+        for (name, index, extension, expected) in cases {
+            assert_eq!(
+                stem_filename(name, index, extension),
+                expected,
+                "name={name:?} index={index} extension={extension:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stem_filenames_dedupes_collisions_table() {
+        // (track names, extension, expected file names)
+        let cases: Vec<(Vec<&str>, &str, Vec<&str>)> = vec![
+            (vec![], "wav", vec![]),
+            (vec!["Lead Vocal"], "wav", vec!["Lead-Vocal.wav"]),
+            (
+                vec!["A", "A", "A"],
+                "wav",
+                vec!["A.wav", "A (2).wav", "A (3).wav"],
+            ),
+            // "A (2)" sanitizes to "A-(2)" (its space is a separator),
+            // so the dedupe suffix lands on the third entry instead.
+            (
+                vec!["A", "A (2)", "A"],
+                "wav",
+                vec!["A.wav", "A-(2).wav", "A (2).wav"],
+            ),
+            (
+                vec!["B", "B (2)", "B (2)"],
+                "wav",
+                vec!["B.wav", "B-(2).wav", "B-(2) (2).wav"],
+            ),
+            // Collision created by sanitization itself dedupes too.
+            (
+                vec![" A/B ", "A-B"],
+                ".FLAC",
+                vec!["A-B.flac", "A-B (2).flac"],
+            ),
+            // Empty names fall back per-index, so they never collide.
+            (vec!["", ""], "wav", vec!["track-1.wav", "track-2.wav"]),
+        ];
+        for (names, extension, expected) in cases {
+            let expected: Vec<String> =
+                expected.iter().map(|name| name.to_string()).collect();
+            assert_eq!(
+                stem_filenames(&names, extension),
+                expected,
+                "names={names:?} extension={extension:?}"
+            );
+        }
     }
 
     // --- BWF bext chunk + insertion (Migration 3.10.6, PARTIAL)--------------

@@ -986,6 +986,56 @@ pub fn histogram_from_rgba(rgba: &[u8], width: u32, height: u32) -> Option<RgbaH
     Some(hist)
 }
 
+/// Shadows/midtones/highlights fractions of `bins` (T1904): the share
+/// of the total bin count falling in each third of the bin-index
+/// range, returned as `(shadows, midtones, highlights)`.
+///
+/// `bins` is the actual bin type of [`RgbaHistogram`] /
+/// [`histogram_from_rgba`] (`u32` counts, e.g. `&hist.luma` coerced
+/// from `[u32; 256]`). With `n = bins.len()` the zones are the
+/// following index ranges (integer division): shadows
+/// `0..n / 3`, midtones `n / 3..2 * n / 3`, highlights
+/// `2 * n / 3..n`. For the usual 256 bins that is shadows `0..85`,
+/// midtones `85..170` and highlights `170..256`.
+///
+/// Each fraction is its zone sum over the sum of all bins, so a
+/// non-empty total yields fractions summing to 1. When the total is
+/// `0` — an empty slice or all-zero bins — the result is
+/// `(0.0, 0.0, 0.0)` rather than a division by zero. Zone sums are
+/// accumulated in `u64`, so large `u32` counts cannot overflow them.
+pub fn histogram_zone_fractions(bins: &[u32]) -> (f64, f64, f64) {
+    let shadow_end = bins.len() / 3;
+    let midtone_end = bins.len().saturating_mul(2) / 3;
+    let zone_sum = |zone: &[u32]| -> f64 {
+        zone.iter().map(|&count| u64::from(count)).sum::<u64>() as f64
+    };
+    let shadows = zone_sum(&bins[..shadow_end]);
+    let midtones = zone_sum(&bins[shadow_end..midtone_end]);
+    let highlights = zone_sum(&bins[midtone_end..]);
+    let total = shadows + midtones + highlights;
+    if total == 0.0 {
+        return (0.0, 0.0, 0.0);
+    }
+    (shadows / total, midtones / total, highlights / total)
+}
+
+/// One-line zone summary of `bins` (T1904): exactly
+/// `"Shadows {s:.0}% · Midtones {m:.0}% · Highlights {h:.0}%"`, where
+/// each percentage is the corresponding [`histogram_zone_fractions`]
+/// fraction multiplied by `100` and formatted with `{:.0}` (rounded
+/// to the nearest whole percent; the displayed values can therefore
+/// sum to 99 or 101). An empty or all-zero `bins` yields
+/// `"Shadows 0% · Midtones 0% · Highlights 0%"`.
+pub fn histogram_summary_label(bins: &[u32]) -> String {
+    let (shadows, midtones, highlights) = histogram_zone_fractions(bins);
+    format!(
+        "Shadows {:.0}% · Midtones {:.0}% · Highlights {:.0}%",
+        shadows * 100.0,
+        midtones * 100.0,
+        highlights * 100.0
+    )
+}
+
 /// Pure curve geometry behind [`paint_histogram`]: one point per bin,
 /// `x` spanning `rect` left-to-right for bins `0..=255` and `y` rising
 /// from `rect`'s bottom by `count / max` of its height (`max == 0`
@@ -1369,6 +1419,13 @@ pub const WHITE_BALANCE_DEFAULT_KELVIN: f64 = 6500.0;
 /// factor of `1.0 - WHITE_BALANCE_TINT_STRENGTH * tint` (i.e. `0.75`
 /// for `tint == 1.0`, `1.25` for `tint == -1.0`).
 pub const WHITE_BALANCE_TINT_STRENGTH: f32 = 0.25;
+/// Threshold for [`kelvin_is_warm`]: sanitized kelvin strictly below
+/// this is reported as warm. UI convention choice (documented here
+/// as such, per T1926): a labelling heuristic for UI callers, not a
+/// colourimetric/physical boundary and not derived from a spec —
+/// integrators needing a different cut-off should compare against
+/// their own threshold instead of relying on this one.
+pub const WHITE_BALANCE_WARM_THRESHOLD_KELVIN: f64 = 4500.0;
 
 /// Sanitized kelvin for [`kelvin_to_rgb_gains`]: non-finite values
 /// become [`WHITE_BALANCE_DEFAULT_KELVIN`], finite values clamp to
@@ -1379,6 +1436,33 @@ fn sanitize_white_balance_kelvin(kelvin: f64) -> f64 {
     } else {
         WHITE_BALANCE_DEFAULT_KELVIN
     }
+}
+
+/// Display label for a colour temperature: the sanitized kelvin
+/// (see [`sanitize_white_balance_kelvin`]: non-finite falls back to
+/// [`WHITE_BALANCE_DEFAULT_KELVIN`] = 6500 K, finite clamps to
+/// `1000.0..=40000.0`) rounded to the nearest integer and suffixed
+/// with `K`, e.g. `"6500K"`. Rounding is half away from zero
+/// (`f64::round`): `3200.6 -> "3201K"`, `3200.5 -> "3201K"`,
+/// `3200.4 -> "3200K"`. The WB slider currently formats inline via
+/// egui's `.suffix("K")`; this is the pure helper for non-egui
+/// callers (and tests) that need the same text without egui.
+pub fn kelvin_label(kelvin: f64) -> String {
+    // Sanitized range is finite and positive (1000..=40000), so the
+    // `i64` cast cannot saturate or go negative.
+    format!("{}K", sanitize_white_balance_kelvin(kelvin).round() as i64)
+}
+
+/// Whether a colour temperature counts as warm for UI purposes:
+/// sanitized kelvin (see [`sanitize_white_balance_kelvin`]) strictly
+/// below [`WHITE_BALANCE_WARM_THRESHOLD_KELVIN`] (4500 K). The
+/// threshold is a documented UI convention choice, not a physical
+/// boundary — see that constant. Comparison uses the sanitized
+/// *unrounded* value, so e.g. `4499.6` is warm even though
+/// [`kelvin_label`] rounds it to `"4500K"`, while `4500.0` itself
+/// is not warm. Non-finite input sanitizes to 6500 K, hence not warm.
+pub fn kelvin_is_warm(kelvin: f64) -> bool {
+    sanitize_white_balance_kelvin(kelvin) < WHITE_BALANCE_WARM_THRESHOLD_KELVIN
 }
 
 /// Sanitized tint for [`kelvin_to_rgb_gains`]: non-finite values
@@ -1574,6 +1658,97 @@ pub fn reset_white_balance(state: &mut ColorPanelState) {
 /// values sanitize exactly as in [`kelvin_to_rgb_gains`].
 pub fn apply_white_balance_to_frame(state: &ColorPanelState, rgba: &mut [u8]) {
     apply_white_balance(rgba, state.kelvin, state.tint);
+}
+
+/// Sanitized tint in the `f64` domain of [`apply_white_balance_rgba`] /
+/// [`white_balance_is_identity`]: non-finite values become neutral
+/// (`0.0`), finite values clamp to `-1.0..=1.0` — the same rule as
+/// `sanitize_white_balance_tint` for the `f32` core API, applied
+/// before narrowing to `f32` so a large finite `f64` tint clamps to
+/// `±1.0` instead of overflowing to infinity and then neutralizing.
+fn sanitize_white_balance_tint_f64(tint: f64) -> f64 {
+    if tint.is_finite() {
+        tint.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Whether white balance with (`kelvin`, `tint`) is the nominal
+/// exact identity for [`apply_white_balance_rgba`]: sanitized
+/// `kelvin == 6500` ([`WHITE_BALANCE_DEFAULT_KELVIN`]) **and**
+/// sanitized `tint == 0.0` (see `sanitize_white_balance_tint_f64`).
+///
+/// "Sanitized" matters: non-finite `kelvin` falls back to 6500 K and
+/// non-finite `tint` to `0.0`, so e.g. `(NaN, NaN)` is identity;
+/// finite inputs clamp (`1000..=40000` K / `-1.0..=1.0`) and only an
+/// exact sanitized `6500` / `0.0` counts. This mirrors the
+/// white-balance half of [`grade_is_identity`] (whose `tint` is the
+/// `f32` core type).
+pub fn white_balance_is_identity(kelvin: f64, tint: f64) -> bool {
+    sanitize_white_balance_kelvin(kelvin) == WHITE_BALANCE_DEFAULT_KELVIN
+        && sanitize_white_balance_tint_f64(tint) == 0.0
+}
+
+/// Applies white balance to one packed RGBA frame in place (stride
+/// 4, byte order R, G, B, A; alpha untouched), delegating to
+/// [`apply_white_balance`]: the dimension-checked convenience form
+/// of that function for integrators holding a whole frame plus its
+/// `width` x `height` (the preview/export seam), with `tint` in
+/// `f64` (sanitized in `f64` first, then narrowed to the `f32` core
+/// parameter — see `sanitize_white_balance_tint_f64`).
+///
+/// Returns `false` — without mutating any byte — when `width` or
+/// `height` is `0`, when `width * height * 4` overflows (checked
+/// arithmetic), or when `rgba.len()` is not exactly
+/// `width * height * 4`. (Stricter than
+/// [`histogram_from_rgba`]/[`vectorscope_from_rgba`], which ignore
+/// trailing bytes: this is a whole-frame rewrite, so a length
+/// mismatch is an integrator bug to surface, not to work around.)
+///
+/// Returns `true` on success, including the exact-identity case:
+/// when [`white_balance_is_identity`] holds the buffer is left
+/// byte-for-byte untouched. That shortcut deliberately differs
+/// from standalone [`apply_white_balance`] at 6500 K / tint `0.0`,
+/// which is only identity-*ish* (a `128` grey becomes
+/// `(128, 128, 126)`, since the Helland gains there are
+/// ≈ `(1.004, 1.0, 0.984)` — see [`kelvin_to_rgb_gains`]); it
+/// follows the same pipeline convention as [`apply_color_grade`].
+/// Outside that nominal case the result is exactly
+/// [`apply_white_balance`]'s, and the slice length never changes.
+///
+/// App wiring follow-up (not done here): `app.rs`'s
+/// `central_preview_ui` has no white-balance seam yet — preview
+/// frames go through the ffmpeg effects chain, so the WB sliders
+/// only edit [`ColorPanelState`]. Wiring this in means, at the
+/// preview texture seam, cloning the retained
+/// `PreviewPane::frame_rgba` bytes and calling this function with
+/// `color_wb.kelvin` / `f64::from(color_wb.tint)` before upload
+/// (and the same call on the export path, to keep parity).
+pub fn apply_white_balance_rgba(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    kelvin: f64,
+    tint: f64,
+) -> bool {
+    if width == 0 || height == 0 {
+        return false;
+    }
+    let Some(byte_len) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+    else {
+        return false;
+    };
+    if rgba.len() != byte_len {
+        return false;
+    }
+    if white_balance_is_identity(kelvin, tint) {
+        return true;
+    }
+    apply_white_balance(rgba, kelvin, sanitize_white_balance_tint_f64(tint) as f32);
+    true
 }
 
 /// The white-balance section for the color panel layout: a Kelvin
@@ -3997,6 +4172,76 @@ mod tests {
         assert!(flat.iter().all(|point| point.y == 120.0));
     }
 
+    #[test]
+    fn histogram_zone_fractions_uniform_bins_are_thirds() {
+        // Length divisible by 3: each zone holds exactly one third.
+        let (shadows, midtones, highlights) = histogram_zone_fractions(&[1_u32; 9]);
+        for fraction in [shadows, midtones, highlights] {
+            assert!((fraction - 1.0 / 3.0).abs() < 1e-12, "{fraction}");
+        }
+        assert!((shadows + midtones + highlights - 1.0).abs() < 1e-12);
+        assert_eq!(
+            histogram_summary_label(&[1_u32; 9]),
+            "Shadows 33% · Midtones 33% · Highlights 33%"
+        );
+
+        // The 256-bin form: documented zones hold 85/85/86 uniform bins.
+        assert_eq!(
+            histogram_zone_fractions(&[1_u32; 256]),
+            (85.0 / 256.0, 85.0 / 256.0, 86.0 / 256.0)
+        );
+        assert_eq!(
+            histogram_summary_label(&[1_u32; 256]),
+            "Shadows 33% · Midtones 33% · Highlights 34%"
+        );
+    }
+
+    #[test]
+    fn histogram_zone_fractions_single_spikes_land_in_their_zone() {
+        let spike = |index: usize| {
+            let mut bins = [0_u32; 256];
+            bins[index] = 7;
+            bins
+        };
+        assert_eq!(histogram_zone_fractions(&spike(0)), (1.0, 0.0, 0.0));
+        assert_eq!(histogram_zone_fractions(&spike(128)), (0.0, 1.0, 0.0));
+        assert_eq!(histogram_zone_fractions(&spike(255)), (0.0, 0.0, 1.0));
+        // Boundary convention (see the fn docs): bin 85 starts the
+        // midtones, bin 170 starts the highlights.
+        assert_eq!(histogram_zone_fractions(&spike(84)), (1.0, 0.0, 0.0));
+        assert_eq!(histogram_zone_fractions(&spike(85)), (0.0, 1.0, 0.0));
+        assert_eq!(histogram_zone_fractions(&spike(170)), (0.0, 0.0, 1.0));
+
+        assert_eq!(
+            histogram_summary_label(&spike(0)),
+            "Shadows 100% · Midtones 0% · Highlights 0%"
+        );
+        assert_eq!(
+            histogram_summary_label(&spike(128)),
+            "Shadows 0% · Midtones 100% · Highlights 0%"
+        );
+        assert_eq!(
+            histogram_summary_label(&spike(255)),
+            "Shadows 0% · Midtones 0% · Highlights 100%"
+        );
+    }
+
+    #[test]
+    fn histogram_zone_fractions_empty_and_all_zero_are_zero() {
+        let empty: &[u32] = &[];
+        assert_eq!(histogram_zone_fractions(empty), (0.0, 0.0, 0.0));
+        assert_eq!(histogram_zone_fractions(&[0_u32; 256]), (0.0, 0.0, 0.0));
+        assert_eq!(histogram_zone_fractions(&[0_u32; 3]), (0.0, 0.0, 0.0));
+        assert_eq!(
+            histogram_summary_label(empty),
+            "Shadows 0% · Midtones 0% · Highlights 0%"
+        );
+        assert_eq!(
+            histogram_summary_label(&[0_u32; 256]),
+            "Shadows 0% · Midtones 0% · Highlights 0%"
+        );
+    }
+
     // --- vectorscope -------------------------------------------------------
 
     /// Expected bin of one pixel, computed in the test from the BT.601
@@ -4390,6 +4635,158 @@ mod tests {
         assert_eq!(via_state[3], 40);
         assert_eq!(via_state[7], 220);
         assert_eq!(&via_state[8..], &source[8..]);
+    }
+
+    #[test]
+    fn white_balance_is_identity_uses_sanitized_defaults() {
+        // Nominal daylight neutral; `-0.0` tint is still `== 0.0`.
+        assert!(white_balance_is_identity(6500.0, 0.0));
+        assert!(white_balance_is_identity(WHITE_BALANCE_DEFAULT_KELVIN, -0.0));
+        // Non-finite inputs sanitize to the neutral defaults.
+        assert!(white_balance_is_identity(f64::NAN, f64::NAN));
+        assert!(white_balance_is_identity(f64::INFINITY, f64::NEG_INFINITY));
+        assert!(white_balance_is_identity(f64::NEG_INFINITY, 0.0));
+
+        // Any real departure — or a clamped endpoint — is not identity.
+        assert!(!white_balance_is_identity(3200.0, 0.0));
+        assert!(!white_balance_is_identity(9000.0, 0.0));
+        assert!(!white_balance_is_identity(6500.0, 1.0));
+        assert!(!white_balance_is_identity(6500.0, -0.5));
+        assert!(!white_balance_is_identity(500.0, 0.0)); // clamps to 1000 K
+        assert!(!white_balance_is_identity(1.0e9, 0.0)); // clamps to 40000 K
+        assert!(!white_balance_is_identity(6500.0, 2.0)); // clamps to 1.0
+    }
+
+    #[test]
+    fn kelvin_label_sanitizes_and_rounds_half_away_from_zero() {
+        // (input, expected): nominal/rounding cases first (halves
+        // away from zero via f64::round), then sanitization.
+        let cases: [(f64, &str); 13] = [
+            (6500.0, "6500K"),
+            (3200.6, "3201K"),
+            (3200.5, "3201K"), // half away from zero
+            (3200.4, "3200K"),
+            (1000.0, "1000K"),
+            (40_000.0, "40000K"),
+            (500.0, "1000K"),     // finite clamps to the minimum
+            (999.9, "1000K"),     // clamps to 1000 before rounding
+            (1.0e9, "40000K"),    // finite clamps to the maximum
+            (f64::NAN, "6500K"),  // non-finite falls back to default
+            (f64::INFINITY, "6500K"),
+            (f64::NEG_INFINITY, "6500K"),
+            (4499.6, "4500K"), // label rounds even across the warm cut
+        ];
+        for (input, expected) in cases {
+            assert_eq!(kelvin_label(input), expected, "kelvin {input}");
+        }
+    }
+
+    #[test]
+    fn kelvin_is_warm_uses_sanitized_strict_threshold() {
+        // (input, expected): strict `< 4500` on the sanitized,
+        // unrounded value (WHITE_BALANCE_WARM_THRESHOLD_KELVIN).
+        let cases: [(f64, bool); 11] = [
+            (1000.0, true),
+            (3200.0, true),
+            (4499.9, true),
+            (4499.6, true), // warm even though kelvin_label -> "4500K"
+            (4500.0, false), // threshold itself is not warm
+            (6500.0, false),
+            (40_000.0, false),
+            (500.0, true), // clamps to 1000 K
+            (1.0e9, false), // clamps to 40000 K
+            (f64::NAN, false), // sanitizes to 6500 K
+            (f64::INFINITY, false),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(kelvin_is_warm(input), expected, "kelvin {input}");
+        }
+        assert_eq!(
+            WHITE_BALANCE_WARM_THRESHOLD_KELVIN, 4500.0,
+            "documented UI-convention warm threshold"
+        );
+    }
+
+    #[test]
+    fn apply_white_balance_rgba_identity_is_byte_equal_noop() {
+        // Exact-identity shortcut: at sanitized 6500 K / tint 0 the
+        // frame is returned `true` and untouched byte-for-byte
+        // (unlike standalone apply_white_balance, whose 128 grey
+        // becomes (128, 128, 126) there).
+        let source: [u8; 8] = [128, 128, 128, 255, 10, 20, 30, 40];
+        let mut frame = source;
+        assert!(apply_white_balance_rgba(&mut frame, 2, 1, 6500.0, 0.0));
+        assert_eq!(frame, source);
+        assert_eq!(frame.len(), source.len());
+
+        // Sanitized-to-neutral parameters take the same no-op path.
+        let mut frame = source;
+        assert!(apply_white_balance_rgba(&mut frame, 2, 1, f64::NAN, f64::NAN));
+        assert_eq!(frame, source);
+    }
+
+    #[test]
+    fn apply_white_balance_rgba_strong_kelvin_shifts_channels() {
+        // Low kelvin: red up, blue down (golden values mirror the
+        // apply_white_balance tests: 128 grey at 3200 K -> (178, 128, 86)).
+        let source: [u8; 8] = [128, 128, 128, 255, 64, 64, 64, 200];
+        let mut frame = source;
+        assert!(apply_white_balance_rgba(&mut frame, 2, 1, 3200.0, 0.0));
+        assert_eq!(frame.len(), source.len());
+        assert_ne!(frame, source);
+        assert_eq!(frame, [178, 128, 86, 255, 89, 64, 43, 200]);
+        assert!(frame[0] > source[0], "red rises at low kelvin");
+        assert!(frame[2] < source[2], "blue falls at low kelvin");
+        assert_eq!(frame[1], source[1], "green untouched at tint 0");
+        assert_eq!(frame[3], source[3], "alpha untouched");
+        assert_eq!(frame[7], source[7], "alpha untouched");
+
+        // Non-identity delegation agrees byte-for-byte with the
+        // direct f32 core fn on the same buffer/parameters.
+        let mut via_core = source;
+        apply_white_balance(&mut via_core, 3200.0, 0.0);
+        assert_eq!(frame, via_core);
+
+        // `f64` tint is sanitized before narrowing: 2.0 clamps to
+        // the f32 tint-1.0 magenta case (128 green -> 96), it does
+        // not overflow to infinity/neutral.
+        let mut magenta = [128_u8, 128, 128, 255];
+        assert!(apply_white_balance_rgba(&mut magenta, 1, 1, 6500.0, 2.0));
+        assert_eq!(magenta, [128, 96, 126, 255]);
+    }
+
+    #[test]
+    fn apply_white_balance_rgba_bad_dims_false_and_untouched() {
+        let source: [u8; 8] = [128, 128, 128, 255, 10, 20, 30, 40];
+
+        // Zero dimensions, even with a nominally matching buffer.
+        for (width, height) in [(0, 1), (2, 0), (0, 0)] {
+            let mut frame = source;
+            assert!(!apply_white_balance_rgba(&mut frame, width, height, 3200.0, 0.0));
+            assert_eq!(frame, source, "{width}x{height}");
+        }
+
+        // Length mismatch, both directions (exact-frame contract).
+        let mut short = [128_u8, 128, 128, 255];
+        assert!(!apply_white_balance_rgba(&mut short, 2, 1, 3200.0, 0.0));
+        assert_eq!(short, [128, 128, 128, 255]);
+        let mut long = source;
+        assert!(!apply_white_balance_rgba(&mut long, 1, 1, 3200.0, 0.0));
+        assert_eq!(long, source);
+
+        // Overflowing dimensions are rejected before any mutation.
+        let mut frame = source;
+        assert!(!apply_white_balance_rgba(&mut frame, u32::MAX, u32::MAX, 3200.0, 0.0));
+        assert_eq!(frame, source);
+
+        // Identity parameters do not rescue bad dimensions: the
+        // validation runs first, so this is `false`, not a no-op `true`.
+        let mut frame = source;
+        assert!(!apply_white_balance_rgba(&mut frame, 0, 1, 6500.0, 0.0));
+        assert_eq!(frame, source);
+        let mut frame = source;
+        assert!(!apply_white_balance_rgba(&mut frame, 2, 2, 6500.0, 0.0));
+        assert_eq!(frame, source);
     }
 
     #[test]

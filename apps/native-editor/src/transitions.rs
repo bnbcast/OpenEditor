@@ -48,6 +48,31 @@
 //! missing file loads as empty), sanitised per-kind on save/load
 //! and on apply.
 //!
+//! Inspector transition section (T1835):
+//! [`render_transition_section`] is the collapsible `"Transition"`
+//! section for embedding in an inspector-style UI: the selected
+//! cut's kind label plus a duration drag value bounded by that
+//! kind's own range ([`kind_info`] / [`clamp_transition_duration`],
+//! T1743). It is NOT wired into `inspector.rs` yet — the inspector
+//! holds no [`TransitionsState`] (its view is per-clip) — so the
+//! app, which owns the state, must pass it in when composing the
+//! inspector panel (see [`render_transition_section`]).
+//! [`TransitionsState`] carries no cut-time field (`selected_cut`
+//! is a cut INDEX only), so the section labels the selected cut by
+//! index when one is stored at it and otherwise shows a weak
+//! `"No transition selected"` note.
+//!
+//! Active transitions at a time (T1905):
+//! [`transitions_at_time`] returns the stored cut indices whose
+//! centred window (`|time - cut_time| < duration / 2`, strict)
+//! contains a playhead time, and [`cut_transition_progress_at`]
+//! maps that centred window to raw linear `0.0..=1.0` progress
+//! (`None` outside it). The latter is `cut_`-prefixed because
+//! T735's [`transition_progress_at`] already occupies the plain
+//! name for eased clip-edge progress (clamped, never `None`); Rust
+//! has no overloading and the semantics differ (centred vs
+//! clip-edge, raw `f64` `Option` vs eased `f32`).
+//!
 //! Kind-picker search (T1074): [`filter_transition_kinds`] filters
 //! [`TRANSITION_KIND_INFOS`] by trimmed, case-insensitive substring
 //! against each kind's display name ([`TransitionKind::label`]) and
@@ -2069,6 +2094,131 @@ impl TransitionsState {
 }
 
 // ---------------------------------------------------------------------------
+// Active transitions at a time (T1905)
+// ---------------------------------------------------------------------------
+
+/// Raw linear `0.0..=1.0` progress of `time_sec` through the
+/// transition centred on a cut at `cut_time_sec` whose span is
+/// `duration_sec` (T1905): the closed centred window
+/// `[cut_time_sec - duration_sec / 2, cut_time_sec + duration_sec / 2]`
+/// (cf. the centred span in [`transition_handles`]) maps linearly
+/// to `0.0..=1.0` — `0.0` at the window start, `0.5` at the cut
+/// itself, `1.0` at the window end:
+/// `(time_sec - (cut_time_sec - duration_sec / 2)) / duration_sec`,
+/// clamped to `0.0..=1.0` against rounding at the ends.
+///
+/// `None` when `time_sec` lies outside that closed window, and also
+/// when there is no well-defined window: any input non-finite
+/// (`cut_time_sec`, `duration_sec` or `time_sec`), a non-finite
+/// window bound (overflow at extreme magnitudes), or
+/// `duration_sec <= 0.0` ("no transition" — a zero span has no
+/// interior progress to report, not even at the cut). Endpoints are
+/// inclusive here (`Some(0.0)` / `Some(1.0)`); contrast
+/// [`transitions_at_time`], whose activeness test is the strict
+/// `< duration / 2` form, so a time exactly half a duration from
+/// the cut has progress here but is not reported active there.
+///
+/// `duration_sec` is used as given (finite and positive): no panel
+/// clamp ([`clamp_duration_sec`] / [`clamp_transition_duration`]) is
+/// applied, so pass an already-sanitised duration — stored
+/// [`CutTransition`] durations normally are (see
+/// [`CutTransition::sanitize`]). The result is un-eased linear
+/// progress; apply [`ease_transition`] to it if easing is wanted.
+/// (For the older clip-edge form — eased `f32` progress through a
+/// [`transition_window`], clamped to `0.0..=1.0` and never `None` —
+/// see [`transition_progress_at`]; this centred query is
+/// `cut_`-prefixed precisely because that name is taken and Rust
+/// has no overloading.) Pure.
+pub fn cut_transition_progress_at(
+    cut_time_sec: f64,
+    duration_sec: f64,
+    time_sec: f64,
+) -> Option<f64> {
+    if !cut_time_sec.is_finite()
+        || !duration_sec.is_finite()
+        || duration_sec <= 0.0
+        || !time_sec.is_finite()
+    {
+        return None;
+    }
+    let half_sec = duration_sec / 2.0;
+    let start_sec = cut_time_sec - half_sec;
+    let end_sec = cut_time_sec + half_sec;
+    if !start_sec.is_finite() || !end_sec.is_finite() {
+        return None;
+    }
+    if time_sec < start_sec || time_sec > end_sec {
+        return None;
+    }
+    Some(((time_sec - start_sec) / duration_sec).clamp(0.0, 1.0))
+}
+
+/// Indices of the stored cuts whose centred transition is active at
+/// `time_sec` (T1905): cut `i` is active iff it is stored in
+/// `state.cuts` and
+/// `|time_sec - cut_times[i]| < duration_i / 2` (strict — a time
+/// exactly half of cut `i`'s duration from its cut is NOT active),
+/// where `duration_i` is that cut's stored
+/// [`CutTransition::duration_sec`]. Indices are returned in
+/// ascending order. Pure read: `state` is never mutated.
+///
+/// `cut_times` is a dense parallel slice indexed by cut index:
+/// `cut_times[i]` is the timeline time of cut `i` (the caller
+/// computes it, e.g. from clip ends — [`TransitionsState`] itself
+/// carries no cut times, only the `selected_cut` index and the
+/// sparse `cuts` map). Length mismatch is handled by intersection,
+/// i.e. effectively the minimum of the two sides: only indices
+/// present in BOTH are considered. A stored cut at or past
+/// `cut_times.len()` is ignored (no parallel time to test), and a
+/// `cut_times` entry with no stored cut is ignored (no duration to
+/// test against — the synthesised default from
+/// [`TransitionsState::selected`] is deliberately NOT substituted,
+/// so an unstored cut is never reported active).
+///
+/// Sanitising: a non-finite `time_sec` yields an empty vec. Per
+/// cut, a non-finite `cut_times[i]`, or a non-finite / `<= 0.0`
+/// stored duration, means that cut is never active (skipped; other
+/// cuts are unaffected). Finite positive durations are used as
+/// given with no re-clamp — stored cuts normally already carry
+/// sanitised durations (0.1..=2.0s via
+/// [`TransitionsState::set_cut`] / [`CutTransition::sanitize`]),
+/// while a hand-built out-of-range duration simply defines its own
+/// wider/narrower window, and `0.0` reads as "no transition".
+/// An empty state or empty `cut_times` yields an empty vec.
+///
+/// Boundary note: activeness here is strict (`< duration / 2`),
+/// whereas [`cut_transition_progress_at`] treats its centred
+/// window as closed and reports `0.0`/`1.0` at the endpoints — so
+/// at exactly half a duration from a cut that helper returns
+/// `Some(0.0)`/`Some(1.0)` while this query omits the cut.
+pub fn transitions_at_time(
+    state: &TransitionsState,
+    cut_times: &[f64],
+    time_sec: f64,
+) -> Vec<usize> {
+    if !time_sec.is_finite() {
+        return Vec::new();
+    }
+    let mut active = Vec::new();
+    for (index, cut_time_sec) in cut_times.iter().enumerate() {
+        let Some(cut) = state.get(index) else {
+            continue;
+        };
+        if !cut_time_sec.is_finite() {
+            continue;
+        }
+        let duration_sec = cut.duration_sec;
+        if !duration_sec.is_finite() || duration_sec <= 0.0 {
+            continue;
+        }
+        if (time_sec - cut_time_sec).abs() < duration_sec / 2.0 {
+            active.push(index);
+        }
+    }
+    active
+}
+
+// ---------------------------------------------------------------------------
 // Track transitions write-back / read-back (T986)
 // ---------------------------------------------------------------------------
 
@@ -2805,6 +2955,85 @@ pub fn render_transitions_panel(ui: &mut Ui, state: &mut TransitionsState, cut_c
     }
 
     state.sanitize();
+}
+
+/// Render the inspector `"Transition"` section into `ui` (T1835):
+/// a collapsible `"Transition"` header — the inspector section
+/// heading style (`egui::CollapsingHeader::new(..)
+/// .default_open(true)`, as in `inspector.rs`; the panel above
+/// uses a plain `ui.heading("Transitions")` instead) — containing
+/// the selected cut's kind label and a duration `DragValue`
+/// bounded by the SELECTED kind's own
+/// `[min, max]` range from [`kind_info`] (T1743), mirroring the
+/// panel's duration drag value (speed 0.01, `" s"` suffix).
+///
+/// Selection label: [`TransitionsState`] has NO cut-time field —
+/// `selected_cut` is a cut INDEX (`usize`; cut `i` sits between
+/// clips `i` and `i + 1`) and [`CutTransition`] carries only
+/// kind + duration — so there is no timeline time to format.
+/// When a transition is stored at `selected_cut` the section
+/// shows `"Cut {selected_cut + 1}"` (saturating add); when none
+/// is stored it shows the weak label `"No transition selected"`
+/// rather than presenting the synthesised default returned by
+/// [`TransitionsState::selected`] as if a transition were
+/// selected. (An integrator that knows clip timings can render
+/// its own time label alongside this section.)
+///
+/// Mutation: read-only until the user actually edits the drag
+/// value. The kind/range reads go through
+/// [`TransitionsState::selected`] (pure — inserts nothing) and
+/// the drag value edits a local copy; only on `changed()` is
+/// [`TransitionsState::set_selected_duration`] called, which
+/// inserts the selected cut when absent and clamps via
+/// [`clamp_transition_duration`] (also applied explicitly here;
+/// double-clamping is idempotent). A no-click frame therefore
+/// leaves `state` unchanged (see the headless smoke test).
+///
+/// Inspector wiring follow-up (not done here, by design):
+/// `inspector.rs::render_inspector` holds no
+/// [`TransitionsState`] — verified: no such field or import; its
+/// view is a per-clip props view — so this section cannot be
+/// reached from `render_inspector` alone. The app owns the
+/// state and must pass it in when composing the inspector
+/// panel, e.g.:
+///
+/// ```ignore
+/// // in the app's inspector panel composition, after pointing
+/// // `transitions.selected_cut` at the inspected cut (e.g. via
+/// // `select_cut` / `sync_cut_count`):
+/// crate::transitions::render_transition_section(ui, &mut self.transitions);
+/// ```
+pub fn render_transition_section(ui: &mut Ui, state: &mut TransitionsState) {
+    let _ = egui::CollapsingHeader::new("Transition")
+        .default_open(true)
+        .show(ui, |ui| {
+            let selected = state.selected();
+            if state.get(state.selected_cut).is_some() {
+                ui.label(format!(
+                    "Cut {}",
+                    state.selected_cut.saturating_add(1)
+                ));
+            } else {
+                ui.label(egui::RichText::new("No transition selected").weak());
+            }
+            ui.label(format!("Kind: {}", selected.kind.label()));
+            let info = kind_info(selected.kind);
+            ui.horizontal(|ui| {
+                ui.label("Duration");
+                let mut duration_sec = selected.duration_sec;
+                let response = ui.add(
+                    egui::DragValue::new(&mut duration_sec)
+                        .range(info.min_duration_sec..=info.max_duration_sec)
+                        .speed(0.01)
+                        .suffix(" s"),
+                );
+                if response.changed() {
+                    let clamped =
+                        clamp_transition_duration(selected.kind, duration_sec);
+                    state.set_selected_duration(clamped);
+                }
+            });
+        });
 }
 
 #[cfg(test)]
@@ -5480,5 +5709,49 @@ mod tests {
     fn transition_presets_path_uses_config_file_name() {
         assert!(transition_presets_path().ends_with(TRANSITION_PRESETS_FILE_NAME));
         assert_eq!(presets_path(), transition_presets_path());
+    }
+
+    #[test]
+    fn render_transition_section_smoke_headless_default_state_unchanged() {
+        // Headless egui harness (same pattern as the inspector /
+        // markers section smokes): rendering the section with a
+        // default state (nothing stored, cut 0 selected — the
+        // weak "No transition selected" branch) must not panic,
+        // and with no pointer input the drag value must not be
+        // applied, so the state is left exactly unchanged (in
+        // particular the synthesised default is NOT inserted).
+        let mut state = TransitionsState::default();
+        let before = state.clone();
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_transition_section(ui, &mut state);
+            });
+        });
+        assert_eq!(
+            state, before,
+            "no-click headless render must not mutate state"
+        );
+        assert!(state.is_empty(), "no cut inserted by a no-click render");
+
+        // Stored-cut branch ("Cut N" label): a stored in-range
+        // transition likewise renders without panic and without
+        // mutation on a no-click pass.
+        let mut stored = TransitionsState::default();
+        stored.set_cut(
+            0,
+            CutTransition::new_with_default(TransitionKind::Flash),
+        );
+        let stored_before = stored.clone();
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_transition_section(ui, &mut stored);
+            });
+        });
+        assert_eq!(
+            stored, stored_before,
+            "no-click render of a stored cut must not mutate state"
+        );
     }
 }

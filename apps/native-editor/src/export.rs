@@ -194,6 +194,33 @@ impl ExportFormat {
     }
 }
 
+/// Parse an [`ExportFormat`] from a bare file extension.
+///
+/// Leading dots are trimmed and the remainder is lowercased (ASCII), so
+/// `"mp4"`, `"MKV"` and `".Mp4"` all parse. Matching is explicit per
+/// variant against the lowercase [`ExportFormat::as_str`] values --
+/// `Mp4` -> `"mp4"`, `Mkv` -> `"mkv"` -- because `ExportFormat` has no
+/// const variant list to iterate. Anything else (empty, no extension,
+/// or an unsupported container such as `"avi"`) yields `None`.
+pub fn export_format_from_extension(ext: &str) -> Option<ExportFormat> {
+    let normalized = ext.trim_start_matches('.').to_ascii_lowercase();
+    match normalized.as_str() {
+        "mp4" => Some(ExportFormat::Mp4),
+        "mkv" => Some(ExportFormat::Mkv),
+        _ => None,
+    }
+}
+
+/// Parse an [`ExportFormat`] from a path's extension.
+///
+/// Delegates to [`export_format_from_extension`] with the lossy
+/// [`Path::extension`] of `path`; paths with no extension, and paths
+/// whose extension is unsupported (such as `"avi"`), yield `None`.
+pub fn export_format_for_path(path: &str) -> Option<ExportFormat> {
+    let extension = Path::new(path).extension()?.to_string_lossy();
+    export_format_from_extension(&extension)
+}
+
 /// Settings for one serial export.
 ///
 /// Defaults ([`ExportSettings::default`] / [`ExportSettings::new`]) mirror
@@ -652,6 +679,41 @@ pub fn smart_render_hint(settings: &ExportSettings, sources: &[(u32, u32)]) -> O
     } else {
         None
     }
+}
+
+/// Estimate the encoded media size, in bytes, for an export of
+/// `duration_sec` seconds at the bitrates in `settings`:
+///
+/// `(video_bitrate_kbps * 1000 / 8 + audio_bitrate_kbps * 1000 / 8)
+/// * duration_sec`, rounded up (ceil) to `u64`.
+///
+/// The raw settings bitrates are used as-is (no clamping or default
+/// substitution), and the result saturates at `u64::MAX` for huge
+/// finite durations. A non-finite (`NaN`/infinite) or `<= 0.0`
+/// duration yields `0`. Container/header overhead is NOT included:
+/// this is a media-payload estimate only, so the actual file will be
+/// somewhat larger.
+pub fn estimate_export_size_bytes(settings: &ExportSettings, duration_sec: f64) -> u64 {
+    if !duration_sec.is_finite() || duration_sec <= 0.0 {
+        return 0;
+    }
+    let bytes_per_sec = (settings.video_bitrate_kbps as u64 * 1000 / 8)
+        + (settings.audio_bitrate_kbps as u64 * 1000 / 8);
+    let total = (bytes_per_sec as f64 * duration_sec).ceil();
+    if total >= u64::MAX as f64 {
+        u64::MAX
+    } else {
+        total as u64
+    }
+}
+
+/// Human-readable label for [`estimate_export_size_bytes`]: the byte
+/// estimate formatted as `{:.1} MB` on a 1000-based scale (1 MB =
+/// 1,000,000 bytes; this module has no existing size formatter to
+/// reuse). Zero/invalid durations therefore label as `"0.0 MB"`.
+pub fn estimate_export_size_label(settings: &ExportSettings, duration_sec: f64) -> String {
+    let bytes = estimate_export_size_bytes(settings, duration_sec);
+    format!("{:.1} MB", bytes as f64 / 1_000_000.0)
 }
 
 /// Where the video frames come from.
@@ -5183,8 +5245,9 @@ mod tests {
 
     #[test]
     fn export_format_names_and_default_stays_mp4() {
-        // No `FromStr`/parse fn exists on `ExportFormat` in this module
-        // (parsing lives in the dialog/queue snapshots), so roundtrip
+        // `ExportFormat` itself has no `FromStr` impl; extension parsing
+        // lives in the free [`export_format_from_extension`] /
+        // [`export_format_for_path`] helpers (tested below), so roundtrip
         // here is `as_str`/`extension` agreement for each variant.
         assert_eq!(ExportFormat::Mp4.as_str(), "mp4");
         assert_eq!(ExportFormat::Mp4.extension(), "mp4");
@@ -5197,6 +5260,50 @@ mod tests {
             ExportFormat::Mp4,
             "new() keeps the Mp4 default regardless of path spelling"
         );
+    }
+
+    #[test]
+    fn export_format_from_extension_table() {
+        // Only Mp4/Mkv exist on `ExportFormat`, so unsupported containers
+        // (pinned here: `avi`) parse as `None`.
+        let cases: &[(&str, Option<ExportFormat>)] = &[
+            ("mp4", Some(ExportFormat::Mp4)),
+            ("Mp4", Some(ExportFormat::Mp4)),
+            (".Mp4", Some(ExportFormat::Mp4)),
+            ("mkv", Some(ExportFormat::Mkv)),
+            ("MKV", Some(ExportFormat::Mkv)),
+            (".mkv", Some(ExportFormat::Mkv)),
+            ("", None),
+            (".", None),
+            ("avi", None),
+            ("unknown", None),
+            ("webm", None),
+        ];
+        for &(ext, expected) in cases {
+            assert_eq!(
+                export_format_from_extension(ext),
+                expected,
+                "ext={ext:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn export_format_for_path_table() {
+        let cases: &[(&str, Option<ExportFormat>)] = &[
+            ("video.mp4", Some(ExportFormat::Mp4)),
+            ("video.MKV", Some(ExportFormat::Mkv)),
+            ("out.Mp4", Some(ExportFormat::Mp4)),
+            ("dir/video.mkv", Some(ExportFormat::Mkv)),
+            ("noext", None),
+            ("", None),
+            ("video.", None),
+            ("video.avi", None),
+            ("video.unknown", None),
+        ];
+        for &(path, expected) in cases {
+            assert_eq!(export_format_for_path(path), expected, "path={path:?}");
+        }
     }
 
     #[test]
@@ -7145,6 +7252,53 @@ mod tests {
         assert!(smart_render_eligible(&small, &[(1280, 720), (1280, 720)]));
         assert_eq!(smart_render_hint(&small, &[(1280, 720)]).as_deref(), hint);
         assert!(!smart_render_eligible(&small, &[(1920, 1080)]));
+    }
+
+    #[test]
+    fn estimate_export_size_bytes_golden_and_ceil() {
+        // Golden: (8000*1000/8 + 192*1000/8) * 10
+        //       = (1,000,000 + 24,000) * 10 = 10,240,000 bytes.
+        let mut golden = settings();
+        golden.video_bitrate_kbps = 8000;
+        golden.audio_bitrate_kbps = 192;
+        assert_eq!(estimate_export_size_bytes(&golden, 10.0), 10_240_000);
+        // Fractional results round up: 1 kbps = 125 bytes/s, so
+        // 125 * 1.5 = 187.5 -> 188.
+        let mut tiny = settings();
+        tiny.video_bitrate_kbps = 1;
+        tiny.audio_bitrate_kbps = 0;
+        assert_eq!(estimate_export_size_bytes(&tiny, 1.5), 188);
+    }
+
+    #[test]
+    fn estimate_export_size_bytes_zero_invalid_and_saturating() {
+        let mut golden = settings();
+        golden.video_bitrate_kbps = 8000;
+        golden.audio_bitrate_kbps = 192;
+        for duration in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                estimate_export_size_bytes(&golden, duration),
+                0,
+                "duration={duration:?}"
+            );
+            assert_eq!(estimate_export_size_label(&golden, duration), "0.0 MB");
+        }
+        // Huge finite duration saturates instead of wrapping.
+        assert_eq!(
+            estimate_export_size_bytes(&golden, f64::MAX),
+            u64::MAX
+        );
+    }
+
+    #[test]
+    fn estimate_export_size_label_formats_mb() {
+        // 10,240,000 bytes / 1,000,000 = 10.24 -> "10.2 MB" ({:.1}).
+        let mut golden = settings();
+        golden.video_bitrate_kbps = 8000;
+        golden.audio_bitrate_kbps = 192;
+        assert_eq!(estimate_export_size_label(&golden, 10.0), "10.2 MB");
+        // 1,024,000 * 0.5 = 512,000 bytes -> "0.5 MB".
+        assert_eq!(estimate_export_size_label(&golden, 0.5), "0.5 MB");
     }
 
     #[test]

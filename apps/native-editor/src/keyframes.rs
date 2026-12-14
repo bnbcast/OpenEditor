@@ -133,6 +133,26 @@
 //! the copy, and time collisions are kept (both entries, sorted by
 //! time) rather than deduped.
 //!
+//! Range-query helpers on the full model keyframes (T1884):
+//! [`keyframe_indices_in_range`] returns the slice indices whose
+//! `time` falls in the half-open range `[start_sec, end_sec)` —
+//! mirroring `marker_indices_in_range` in
+//! [`crate::markers`] (T1778) — and [`nearest_keyframe_index`]
+//! returns the index nearest a query time (ties go to the earlier
+//! index). Both scan the whole slice in `O(n)` with no sorted-order
+//! assumption, and neither modifies the slice.
+//!
+//! Model-keyframe time ordering (T1932):
+//! [`sort_model_keyframes_by_time`] stable-sorts a
+//! `Vec<model::Keyframe>` by sanitized `time` only (finite times keep
+//! their value, every non-finite time sorts as `+inf`, i.e. last), and
+//! [`keyframes_are_sorted`] reports whether the sanitized times are
+//! already non-decreasing. The sort's name differs from the existing
+//! [`sort_keyframes`] because that public helper already sorts
+//! `[KeyframeView]`s (by time, then property/value); the private
+//! `(time, property)` model write-back order used by the lane helpers
+//! below is unchanged.
+//!
 //! Lane unification (T1204, `KEYFRAME-LANES-DESIGN.md` §5–§6):
 //! `model::Clip.keyframes` is the canonical store and
 //! `TimelineClip::keyframe_secs` a derived cache — the sorted,
@@ -417,6 +437,40 @@ impl std::fmt::Display for EasingCurve {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.label())
     }
+}
+
+/// Next easing curve after `curve` in declaration (display) order —
+/// [`EasingCurve::ALL`] order: `Linear → SmoothStep → EaseInQuad →
+/// EaseOutQuad → EaseInOutCubic → Hold` — wrapping from
+/// [`EasingCurve::Hold`] back to [`EasingCurve::Linear`]. Inverse of
+/// [`prev_easing`]. Pure.
+pub fn next_easing(curve: EasingCurve) -> EasingCurve {
+    let index = EasingCurve::ALL
+        .iter()
+        .position(|&candidate| candidate == curve)
+        .unwrap_or(0);
+    EasingCurve::ALL[(index + 1) % EasingCurve::ALL.len()]
+}
+
+/// Previous easing curve before `curve` in declaration (display)
+/// order — [`EasingCurve::ALL`] order: `Linear → SmoothStep →
+/// EaseInQuad → EaseOutQuad → EaseInOutCubic → Hold` — wrapping
+/// from [`EasingCurve::Linear`] back to [`EasingCurve::Hold`].
+/// Inverse of [`next_easing`]. Pure.
+pub fn prev_easing(curve: EasingCurve) -> EasingCurve {
+    let index = EasingCurve::ALL
+        .iter()
+        .position(|&candidate| candidate == curve)
+        .unwrap_or(0);
+    EasingCurve::ALL[(index + EasingCurve::ALL.len() - 1) % EasingCurve::ALL.len()]
+}
+
+/// Display label for `curve`; delegates to [`EasingCurve::label`],
+/// so the exact strings are the documented variant labels
+/// (`"Linear"`, `"SmoothStep"`, `"EaseInQuad"`, `"EaseOutQuad"`,
+/// `"EaseInOutCubic"`, `"Hold"`). Pure.
+pub fn easing_label(curve: EasingCurve) -> &'static str {
+    curve.label()
 }
 
 /// Segment parameter for [`ease`]: non-finite becomes `0.0` (not
@@ -2078,6 +2132,179 @@ pub fn paste_keyframes(
         target.sort_by(|a, b| a.time.partial_cmp(&b.time).unwrap_or(Ordering::Equal));
     }
     inserted
+}
+
+// ---------------------------------------------------------------------------
+// Range-query helpers on `model::Keyframe` (T1884)
+// ---------------------------------------------------------------------------
+//
+// Index-returning companions to the bare-secs [`copy_keyframes_in_range`]
+// (which copies and rebases times) and the typed clipboard ops above.
+// These operate directly on a `&[model::Keyframe]` slice (the time
+// field is `time`) and return positions in that slice, so callers can
+// map hits back to selection/panel rows without cloning. Both helpers
+// share one validation rule, [`valid_keyframe_sec`]: a time is usable
+// only when finite and `>= 0.0` (`-0.0` normalizes to `0.0` via
+// [`sanitize_sec`]). Invalid *stored* keyframe times are skipped
+// entirely — never coerced to `0.0` — so a corrupt `NaN`/`-inf` entry
+// cannot spuriously match a range or query starting at `0.0`. Neither
+// helper assumes the slice is sorted by time: both scan every entry
+// (`O(n)`), so they are correct on any stored order.
+
+/// Validated keyframe time for the range-query helpers below: `Some`
+/// (normalized through [`sanitize_sec`], so `-0.0` becomes `0.0`) only
+/// when `sec` is finite and `>= 0.0`; non-finite or negative input is
+/// rejected (`None`) rather than silently coerced to `0.0`. This is the
+/// [`crate::markers::marker_indices_in_range`] companion's
+/// `valid_time_sec` rule, spelled with this file's [`sanitize_sec`].
+fn valid_keyframe_sec(sec: f64) -> Option<f64> {
+    if sec.is_finite() && sec >= 0.0 {
+        Some(sanitize_sec(sec))
+    } else {
+        None
+    }
+}
+
+/// Indices (in ascending slice-index order) of the keyframes whose
+/// time falls in the half-open range `[start_sec, end_sec)`: a
+/// keyframe exactly at `start_sec` is included, a keyframe exactly at
+/// `end_sec` is excluded. This mirrors
+/// [`crate::markers::marker_indices_in_range`] (T1778) and deliberately
+/// differs from the bare-secs [`copy_keyframes_in_range`], whose range
+/// is inclusive at both ends (an equal-bounds point range copies an
+/// exact hit there; here `end_sec == start_sec` is empty).
+///
+/// An invalid bound (non-finite or negative, per
+/// [`valid_keyframe_sec`]), an empty range (`end_sec == start_sec`), or
+/// a swapped range (`end_sec < start_sec`) yields an empty vec.
+/// Keyframes whose stored time is invalid are skipped. The slice is
+/// scanned in full (`O(n)`, no sorted-order assumption) and is not
+/// modified; the returned indices are in slice order, not time order.
+/// Pure.
+pub fn keyframe_indices_in_range(
+    keyframes: &[model::Keyframe],
+    start_sec: f64,
+    end_sec: f64,
+) -> Vec<usize> {
+    let (Some(start_sec), Some(end_sec)) = (
+        valid_keyframe_sec(start_sec),
+        valid_keyframe_sec(end_sec),
+    ) else {
+        return Vec::new();
+    };
+    if end_sec <= start_sec {
+        return Vec::new();
+    }
+    keyframes
+        .iter()
+        .enumerate()
+        .filter_map(|(index, keyframe)| {
+            let time_sec = valid_keyframe_sec(keyframe.time)?;
+            (time_sec >= start_sec && time_sec < end_sec).then_some(index)
+        })
+        .collect()
+}
+
+/// Index of the keyframe nearest to `time_sec`, by absolute distance
+/// `|keyframe_time - time_sec|` over valid times (see the section
+/// docs): the smallest distance wins, and an exact tie goes to the
+/// *earlier* index in slice order (the scan only replaces the best on
+/// a strictly smaller distance). The whole slice is scanned (`O(n)`) —
+/// no sorting assumption is needed.
+///
+/// Returns `None` for an empty slice, a slice with no keyframe at a
+/// valid time, or an invalid query time (non-finite or negative per
+/// [`valid_keyframe_sec`]; `-0.0` is valid and queries `0.0`). Pure.
+pub fn nearest_keyframe_index(
+    keyframes: &[model::Keyframe],
+    time_sec: f64,
+) -> Option<usize> {
+    let query_sec = valid_keyframe_sec(time_sec)?;
+    let mut best: Option<(usize, f64)> = None;
+    for (index, keyframe) in keyframes.iter().enumerate() {
+        let Some(keyframe_sec) = valid_keyframe_sec(keyframe.time) else {
+            continue;
+        };
+        let distance = (keyframe_sec - query_sec).abs();
+        if distance.is_finite()
+            && best.map_or(true, |(_, best_distance)| distance < best_distance)
+        {
+            best = Some((index, distance));
+        }
+    }
+    best.map(|(index, _)| index)
+}
+
+// ---------------------------------------------------------------------------
+// Model-keyframe time ordering (T1932)
+// ---------------------------------------------------------------------------
+//
+// Additive companions to the T1884 range-query helpers above: where
+// those skip invalid stored times (`valid_keyframe_sec`), the ordering
+// helpers below assign every non-finite time the sort key `+inf` so a
+// corrupt entry sinks to the end instead of comparing "equal" to every
+// neighbour (the `(time, property)` private write-back helper and the
+// `[KeyframeView]` [`sort_keyframes`] both use `partial_cmp` with an
+// `Ordering::Equal` fallback, which leaves `NaN` times interleaved).
+// Finite negative times keep their value here (they order before `0`);
+// this is deliberately neither `sanitize_sec` (negative -> `0.0`) nor
+// `valid_keyframe_sec` (negative -> rejected).
+
+/// Sanitized sort key for a stored model-keyframe `time` (T1932): the
+/// time itself when finite, otherwise `f64::INFINITY`. Every non-finite
+/// stored time — `NaN`, `+inf` **and** `-inf` — therefore sorts last
+/// (after every finite time, including a stored finite `f64::MAX`).
+/// The result is never `NaN`, so `partial_cmp` on two keys is always
+/// `Some` (this is the ordering `f64::total_cmp` would give on the
+/// sanitized keys, except `-0.0`/`0.0` stay *equal* here, preserving
+/// the stable input order of zero-valued keys). Pure.
+fn sanitized_keyframe_time(time: f64) -> f64 {
+    if time.is_finite() {
+        time
+    } else {
+        f64::INFINITY
+    }
+}
+
+/// Stable-sort `keyframes` by sanitized `time` ascending (T1932; see
+/// [`sanitized_keyframe_time`] for the key rule): finite times in
+/// value order, then every non-finite time (`NaN`/`±inf`) last in its
+/// original relative order. Equal sanitized times — including
+/// `-0.0` vs `0.0` — keep their original relative order (stable sort;
+/// distinguishable in tests by `id`), and no other field is consulted:
+/// unlike the private `(time, property)` write-back helper and
+/// [`sort_keyframes`] for views, there is no property/value tie-break.
+///
+/// Named `sort_model_keyframes_by_time`, not `sort_keyframes`,
+/// because [`sort_keyframes`] already is the public sort for
+/// `[KeyframeView]`. Only the order changes — stored `time` values
+/// are not rewritten (`NaN` stays `NaN`, it just sorts last).
+/// Pure list operation on the caller's vec.
+pub fn sort_model_keyframes_by_time(keyframes: &mut Vec<model::Keyframe>) {
+    keyframes.sort_by(|a, b| {
+        sanitized_keyframe_time(a.time)
+            .partial_cmp(&sanitized_keyframe_time(b.time))
+            .unwrap()
+    });
+}
+
+/// Whether `keyframes` is already sorted by sanitized `time`
+/// (T1932): `true` when the [`sanitized_keyframe_time`] keys are
+/// non-decreasing, so equal times (in any original order) and a
+/// trailing run of non-finite times all count as sorted, while any
+/// strictly decreasing adjacent pair — finite, or finite after a
+/// non-finite entry — makes it `false`. Empty and single-entry
+/// slices are sorted. Mirrors the ordering of
+/// [`sort_model_keyframes_by_time`]: that fn turns any slice for
+/// which this returns `false` into one for which it returns `true`,
+/// and is a no-op (order-wise) on slices already `true` here. Pure.
+pub fn keyframes_are_sorted(keyframes: &[model::Keyframe]) -> bool {
+    keyframes.windows(2).all(|pair| {
+        sanitized_keyframe_time(pair[0].time)
+            .partial_cmp(&sanitized_keyframe_time(pair[1].time))
+            .unwrap()
+            != Ordering::Greater
+    })
 }
 
 /// Shift every entry of `secs` by `delta` seconds, **dropping** the
@@ -4364,6 +4591,294 @@ mod tests {
         assert_eq!(ids, vec!["minted-0", "minted-1"]);
     }
 
+    // -- range-query helpers on `model::Keyframe` (T1884) --------------------
+
+    #[test]
+    fn keyframe_indices_in_range_table_half_open_invalid_swapped_and_edges() {
+        let kf = |id: &str, time: f64| {
+            model_keyframe(id, time, "position.x", serde_json::json!(0.0), "linear")
+        };
+        // Sorted: indices 0..=5 at times 0, 2, 5, 5, 9, 12.
+        let keyframes = vec![
+            kf("a", 0.0),
+            kf("b", 2.0),
+            kf("c-first", 5.0),
+            kf("c-second", 5.0),
+            kf("d", 9.0),
+            kf("e", 12.0),
+        ];
+        let cases: &[(f64, f64, &[usize])] = &[
+            (2.0, 9.0, &[1, 2, 3]), // start inclusive, end exclusive, both dups
+            (0.0, 13.0, &[0, 1, 2, 3, 4, 5]), // covers everything
+            (0.0, 12.0, &[0, 1, 2, 3, 4]), // keyframe exactly at end excluded
+            (5.0, 6.0, &[2, 3]),             // both keyframes at 5.0
+            (3.0, 5.0, &[]),                 // gap; 5.0 itself excluded
+            (12.0, 13.0, &[5]),              // last keyframe, start-inclusive
+            (13.0, 99.0, &[]),               // past the end
+            (5.0, 5.0, &[]),               // empty range (unlike the inclusive
+            // `copy_keyframes_in_range` point range)
+            (0.0, 0.0, &[]),                 // empty range at zero
+            (9.0, 2.0, &[]),                 // swapped bounds -> empty
+            (f64::NAN, 9.0, &[]),            // invalid bounds -> empty (never
+            (0.0, f64::NAN, &[]),            // sanitized to 0.0 or to "the end")
+            (0.0, f64::INFINITY, &[]),
+            (f64::NEG_INFINITY, 9.0, &[]),
+            (-1.0, 9.0, &[]),
+            (0.0, -1.0, &[]),
+            (-0.0, -0.0, &[]), // both -0.0 bounds valid but range empty
+            (-0.0, 2.0, &[0]), // -0.0 bound is valid, normalized to 0.0
+        ];
+        for &(start, end, expected) in cases {
+            assert_eq!(
+                keyframe_indices_in_range(&keyframes, start, end),
+                expected,
+                "[{start}, {end})"
+            );
+        }
+        // The input slice is untouched.
+        let before = keyframes.clone();
+        assert_eq!(keyframe_indices_in_range(&keyframes, 2.0, 9.0), [1, 2, 3]);
+        assert_eq!(keyframes, before, "input slice untouched");
+
+        assert!(
+            keyframe_indices_in_range(&[], 0.0, 10.0).is_empty(),
+            "empty slice"
+        );
+    }
+
+    #[test]
+    fn keyframe_indices_in_range_skips_invalid_times_and_keeps_slice_order() {
+        let kf = |id: &str, time: f64| {
+            model_keyframe(id, time, "position.x", serde_json::json!(0.0), "linear")
+        };
+        // Invalid stored times are skipped (never sanitized to 0.0);
+        // valid neighbors keep their original indices.
+        let keyframes = vec![
+            kf("nan", f64::NAN),
+            kf("neg", -1.0),
+            kf("zero", 0.0),
+            kf("inf", f64::INFINITY),
+            kf("five", 5.0),
+            kf("neg-inf", f64::NEG_INFINITY),
+        ];
+        assert_eq!(keyframe_indices_in_range(&keyframes, 0.0, 10.0), [2, 4]);
+
+        // Unsorted input: every entry is scanned (no sorted-order
+        // assumption) and indices come back in slice order, not
+        // re-sorted by time.
+        let unsorted = vec![
+            kf("five-a", 5.0),
+            kf("two", 2.0),
+            kf("five-b", 5.0),
+            kf("nine", 9.0),
+        ];
+        assert_eq!(keyframe_indices_in_range(&unsorted, 0.0, 6.0), [0, 1, 2]);
+        assert_eq!(keyframe_indices_in_range(&unsorted, 5.0, 9.0), [0, 2]);
+    }
+
+    #[test]
+    fn nearest_keyframe_index_table_ties_edges_and_unsorted() {
+        let kf = |id: &str, time: f64| {
+            model_keyframe(id, time, "position.x", serde_json::json!(0.0), "linear")
+        };
+        // Sorted: indices 0..=4 at times 0, 2, 5, 9, 12.
+        let keyframes = vec![
+            kf("a", 0.0),
+            kf("b", 2.0),
+            kf("c", 5.0),
+            kf("d", 9.0),
+            kf("e", 12.0),
+        ];
+        let cases: &[(f64, Option<usize>)] = &[
+            (0.0, Some(0)),     // exact first
+            (5.0, Some(2)),     // exact
+            (12.0, Some(4)),    // exact last
+            (4.0, Some(2)),     // dist 1 to 5 beats 2 to 2
+            (6.0, Some(2)),     // dist 1 to 5 beats 3 to 9
+            (11.0, Some(4)),    // dist 1 to 12
+            (100.0, Some(4)),   // past the end -> last
+            (3.5, Some(1)),     // tie 2 vs 5 (1.5 each, binary-exact) -> earlier
+            (7.0, Some(2)),     // tie 5 vs 9 (2 each) -> earlier
+            (1.0, Some(0)),     // tie 0 vs 2 (1 each) -> earlier
+            (10.5, Some(3)),    // tie 9 vs 12 (1.5 each) -> earlier
+            (-0.0, Some(0)),    // -0.0 query is valid, normalizes to 0.0
+        ];
+        for &(query, expected) in cases {
+            assert_eq!(
+                nearest_keyframe_index(&keyframes, query),
+                expected,
+                "query {query}"
+            );
+        }
+
+        // Before the first / after the last on a shifted slice, and a
+        // single-keyframe slice.
+        let shifted = vec![kf("a", 5.0), kf("b", 10.0)];
+        assert_eq!(nearest_keyframe_index(&shifted, 0.0), Some(0));
+        assert_eq!(nearest_keyframe_index(&shifted, 99.0), Some(1));
+        assert_eq!(nearest_keyframe_index(&[kf("only", 3.0)], 0.0), Some(0));
+
+        // Duplicate times: distance ties go to the earlier index.
+        let dups = vec![kf("first", 5.0), kf("second", 5.0), kf("third", 10.0)];
+        assert_eq!(nearest_keyframe_index(&dups, 5.0), Some(0), "exact dup tie");
+        assert_eq!(nearest_keyframe_index(&dups, 6.0), Some(0), "both dups dist 1");
+
+        // Unsorted slice: nearest by distance regardless of order
+        // (whole slice scanned, no sorted-order assumption).
+        let unsorted = vec![kf("a", 10.0), kf("b", 0.0), kf("c", 5.0)];
+        assert_eq!(nearest_keyframe_index(&unsorted, 4.0), Some(2));
+        assert_eq!(nearest_keyframe_index(&unsorted, 9.0), Some(0));
+        assert_eq!(nearest_keyframe_index(&unsorted, 5.0), Some(2), "exact hit wins");
+        let tie = vec![kf("a", 10.0), kf("b", 0.0)];
+        assert_eq!(nearest_keyframe_index(&tie, 5.0), Some(0), "tie -> earlier index");
+    }
+
+    #[test]
+    fn nearest_keyframe_index_invalid_query_empty_and_invalid_times() {
+        let kf = |id: &str, time: f64| {
+            model_keyframe(id, time, "position.x", serde_json::json!(0.0), "linear")
+        };
+        let keyframes = vec![kf("a", 0.0), kf("b", 5.0)];
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+            assert_eq!(nearest_keyframe_index(&keyframes, bad), None, "query {bad}");
+        }
+        assert_eq!(nearest_keyframe_index(&[], 1.0), None, "empty slice");
+
+        // Invalid stored times are skipped, not coerced to 0.0; their
+        // indices are simply never returned.
+        let dirty = vec![kf("nan", f64::NAN), kf("five", 5.0), kf("neg", -2.0)];
+        assert_eq!(nearest_keyframe_index(&dirty, 0.0), Some(1));
+        let all_bad = vec![
+            kf("nan", f64::NAN),
+            kf("neg", -1.0),
+            kf("inf", f64::INFINITY),
+        ];
+        assert_eq!(nearest_keyframe_index(&all_bad, 1.0), None, "no valid times");
+    }
+
+    // -- model-keyframe time ordering (T1932) -------------------------------
+
+    #[test]
+    fn sort_model_keyframes_by_time_shuffled_nan_and_infinities_last_stable() {
+        let kf = |id: &str, time: f64, property: &str| {
+            model_keyframe(id, time, property, serde_json::json!(0.0), "linear")
+        };
+        // Shuffled finite times, a finite negative, equal times at 5.0
+        // whose properties ("volume" before "position.x") would swap
+        // under a property tie-break, and interleaved non-finite times.
+        let mut keyframes = vec![
+            kf("late", 9.0, "opacity"),
+            kf("tie-first", 5.0, "volume"),
+            kf("nan-first", f64::NAN, "opacity"),
+            kf("early", 1.0, "position.x"),
+            kf("tie-second", 5.0, "position.x"),
+            kf("neg-inf", f64::NEG_INFINITY, "position.y"),
+            kf("middle", 2.0, "scale.x"),
+            kf("pos-inf", f64::INFINITY, "volume"),
+            kf("nan-second", f64::NAN, "scale.y"),
+            kf("negative", -2.0, "rotation"),
+        ];
+        assert!(!keyframes_are_sorted(&keyframes), "shuffled input");
+
+        sort_model_keyframes_by_time(&mut keyframes);
+
+        let ids: Vec<&str> = keyframes.iter().map(|keyframe| keyframe.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "negative",     // finite -2.0 keeps its value, sorts first
+                "early",        // 1.0
+                "middle",       // 2.0
+                "tie-first",    // 5.0: original order kept (stable, no
+                "tie-second",   //      property tie-break)
+                "late",         // 9.0
+                "nan-first",    // non-finite -> +inf key, original order
+                "neg-inf",      //      among themselves
+                "pos-inf",
+                "nan-second",
+            ]
+        );
+        assert!(keyframes_are_sorted(&keyframes), "sorted after sort");
+        // Sorting only reorders: stored times are never rewritten.
+        let nan_first = keyframes
+            .iter()
+            .find(|keyframe| keyframe.id == "nan-first")
+            .expect("nan-first present");
+        assert!(nan_first.time.is_nan(), "stored NaN time untouched");
+
+        // Idempotent: a second sort of the sorted vec changes nothing.
+        sort_model_keyframes_by_time(&mut keyframes);
+        let ids_again: Vec<&str> =
+            keyframes.iter().map(|keyframe| keyframe.id.as_str()).collect();
+        assert_eq!(ids_again, ids);
+    }
+
+    #[test]
+    fn sort_model_keyframes_by_time_equal_and_zero_times_keep_original_order() {
+        let kf = |id: &str, time: f64| {
+            model_keyframe(id, time, "position.x", serde_json::json!(0.0), "linear")
+        };
+        // -0.0 and 0.0 are equal sanitized keys, as are exact
+        // duplicates, already in input order here; the sort must be a
+        // stable no-op on the id order.
+        let mut keyframes = vec![
+            kf("neg-zero", -0.0),
+            kf("zero", 0.0),
+            kf("dup-first", 3.0),
+            kf("dup-second", 3.0),
+            kf("dup-third", 3.0),
+        ];
+        assert!(keyframes_are_sorted(&keyframes));
+        sort_model_keyframes_by_time(&mut keyframes);
+        let ids: Vec<&str> = keyframes.iter().map(|keyframe| keyframe.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["neg-zero", "zero", "dup-first", "dup-second", "dup-third"]
+        );
+
+        // Empty and single-entry vecs sort (and are reported sorted)
+        // without panicking, even with a non-finite single time.
+        let mut empty: Vec<model::Keyframe> = Vec::new();
+        sort_model_keyframes_by_time(&mut empty);
+        assert!(empty.is_empty() && keyframes_are_sorted(&empty));
+        let mut single = vec![kf("only-nan", f64::NAN)];
+        sort_model_keyframes_by_time(&mut single);
+        assert_eq!(single.len(), 1);
+        assert!(keyframes_are_sorted(&single));
+    }
+
+    #[test]
+    fn keyframes_are_sorted_uses_sanitized_non_decreasing_times() {
+        let kf = |id: &str, time: f64| {
+            model_keyframe(id, time, "position.x", serde_json::json!(0.0), "linear")
+        };
+        let cases: &[(&[f64], bool)] = &[
+            (&[], true),                              // empty
+            (&[5.0], true),                          // single
+            (&[f64::NAN], true),                     // single non-finite
+            (&[0.0, 2.0, 2.0, 9.0], true),           // equal times non-decreasing
+            (&[2.0, 1.0], false),                    // decreasing pair
+            (&[9.0, 9.0, 1.0], false),               // late decrease
+            (&[-2.0, 0.0], true),                    // finite negative kept
+            (&[-0.0, 0.0], true),                    // -0.0 == 0.0 keys
+            (&[0.0, -0.0], true),                    // either zero order
+            (&[5.0, f64::NAN], true),                // NaN sanitized to +inf: last
+            (&[f64::NAN, 5.0], false),               // finite after NaN decreases
+            (&[5.0, f64::NEG_INFINITY], true),       // -inf also sanitized to +inf
+            (&[f64::NEG_INFINITY, 5.0], false),      // -inf key is +inf, not first
+            (&[f64::NAN, f64::INFINITY, f64::NEG_INFINITY], true), // all +inf keys
+            (&[f64::INFINITY, f64::INFINITY], true), // equal +inf keys
+        ];
+        for (times, expected) in cases {
+            let keyframes: Vec<model::Keyframe> = times
+                .iter()
+                .enumerate()
+                .map(|(index, time)| kf(&format!("k{index}"), *time))
+                .collect();
+            assert_eq!(keyframes_are_sorted(&keyframes), *expected, "times {times:?}");
+        }
+    }
+
     #[test]
     fn set_from_clip_clamps_selection_and_selection_getters_are_safe() {
         // Seed rows (sorted locals 0.5, 1.0, 2.0) with a stale
@@ -4587,6 +5102,67 @@ mod tests {
             EasingCurve::from_interpolation(EasingCurve::EaseInQuad.to_interpolation()),
             EasingCurve::Linear
         );
+    }
+
+    #[test]
+    fn next_easing_cycles_through_all_variants_and_returns_to_start() {
+        // Declaration/display order is exactly EasingCurve::ALL, and
+        // cycling ALL.len() steps from any start returns to it.
+        assert_eq!(EasingCurve::ALL, [
+            EasingCurve::Linear,
+            EasingCurve::SmoothStep,
+            EasingCurve::EaseInQuad,
+            EasingCurve::EaseOutQuad,
+            EasingCurve::EaseInOutCubic,
+            EasingCurve::Hold,
+        ]);
+        let mut visited = Vec::new();
+        let mut curve = EasingCurve::Linear;
+        for _ in 0..EasingCurve::ALL.len() {
+            visited.push(curve);
+            curve = next_easing(curve);
+        }
+        assert_eq!(visited.as_slice(), &EasingCurve::ALL);
+        assert_eq!(curve, EasingCurve::Linear, "full cycle returns to start");
+        // Adjacency and wrap-around at the declaration boundary.
+        assert_eq!(next_easing(EasingCurve::Linear), EasingCurve::SmoothStep);
+        assert_eq!(next_easing(EasingCurve::SmoothStep), EasingCurve::EaseInQuad);
+        assert_eq!(next_easing(EasingCurve::EaseInQuad), EasingCurve::EaseOutQuad);
+        assert_eq!(
+            next_easing(EasingCurve::EaseOutQuad),
+            EasingCurve::EaseInOutCubic
+        );
+        assert_eq!(next_easing(EasingCurve::EaseInOutCubic), EasingCurve::Hold);
+        assert_eq!(next_easing(EasingCurve::Hold), EasingCurve::Linear);
+    }
+
+    #[test]
+    fn prev_easing_is_inverse_of_next_easing_and_wraps() {
+        for curve in EasingCurve::ALL {
+            assert_eq!(prev_easing(next_easing(curve)), curve, "{curve:?} via next");
+            assert_eq!(next_easing(prev_easing(curve)), curve, "{curve:?} via prev");
+        }
+        assert_eq!(prev_easing(EasingCurve::Linear), EasingCurve::Hold);
+        assert_eq!(prev_easing(EasingCurve::Hold), EasingCurve::EaseInOutCubic);
+        // Cycling backwards ALL.len() steps also returns to the start.
+        let mut curve = EasingCurve::Linear;
+        for _ in 0..EasingCurve::ALL.len() {
+            curve = prev_easing(curve);
+        }
+        assert_eq!(curve, EasingCurve::Linear);
+    }
+
+    #[test]
+    fn easing_label_reuses_easing_curve_label_strings() {
+        for curve in EasingCurve::ALL {
+            assert_eq!(easing_label(curve), curve.label(), "{curve:?}");
+        }
+        assert_eq!(easing_label(EasingCurve::Linear), "Linear");
+        assert_eq!(easing_label(EasingCurve::SmoothStep), "SmoothStep");
+        assert_eq!(easing_label(EasingCurve::EaseInQuad), "EaseInQuad");
+        assert_eq!(easing_label(EasingCurve::EaseOutQuad), "EaseOutQuad");
+        assert_eq!(easing_label(EasingCurve::EaseInOutCubic), "EaseInOutCubic");
+        assert_eq!(easing_label(EasingCurve::Hold), "Hold");
     }
 
     #[test]

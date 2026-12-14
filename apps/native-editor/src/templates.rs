@@ -726,6 +726,63 @@ pub fn format_duration_secs(duration_secs: u32) -> String {
     }
 }
 
+/// A duration/start component for timeline math: the value itself when
+/// it is finite and positive, otherwise `0.0`. There is no shared
+/// helper for this in this file, so the check is kept local (the
+/// idiom used elsewhere in the crate). Negative and non-finite
+/// (`NaN`/infinite) components therefore contribute nothing instead
+/// of poisoning the total.
+fn sanitized_non_negative_secs(value: f64) -> f64 {
+    if value.is_finite() && value > 0.0 {
+        value
+    } else {
+        0.0
+    }
+}
+
+/// Total duration of `spec` in seconds: the maximum end over all of
+/// its timed elements. The actual [`TemplateSpec`] fields are the
+/// timeline `duration_secs` (an end at `duration_secs` from `0`) and
+/// each [`TemplateTextSlot`]'s `start_time + duration`; there are no
+/// separate clip entries on the spec. So the result is
+/// `max(duration_secs, max sanitized slot end)`, and a spec with
+/// `duration_secs == 0` and no text slots (or only slots whose
+/// sanitized ends are `0`) yields `0.0`.
+///
+/// Each slot component is sanitized separately (see
+/// `sanitized_non_negative_secs`): a negative or non-finite
+/// `start_time`/`duration` contributes `0.0`, and a slot end that is
+/// itself non-finite after summing is likewise treated as `0.0`.
+/// For the nine built-ins the timeline duration is the largest end,
+/// so this returns `f64::from(spec.duration_secs)`; a custom slot
+/// authored past the timeline duration extends the total.
+pub fn template_total_duration(spec: &TemplateSpec) -> f64 {
+    let mut total = f64::from(spec.duration_secs);
+    for slot in spec.text_slots {
+        let end = sanitized_non_negative_secs(
+            sanitized_non_negative_secs(slot.start_time)
+                + sanitized_non_negative_secs(slot.duration),
+        );
+        if end > total {
+            total = end;
+        }
+    }
+    total
+}
+
+/// [`template_total_duration`] formatted as seconds with one decimal,
+/// trailing `.0` trimmed: `30.0 -> "30s"`, `6.5 -> "6.5s"`,
+/// `0.0 -> "0s"` (the usual `{:.1}` rounding applies). This is
+/// deliberately not [`format_duration_secs`]: that helper takes an
+/// integer `u32` and uses the web `TemplateCard` minutes format
+/// (`60 -> "1m"`), which would both lose a fractional total from a
+/// text slot and stop being a seconds label at a minute.
+pub fn template_total_duration_label(spec: &TemplateSpec) -> String {
+    let formatted = format!("{:.1}", template_total_duration(spec));
+    let trimmed = formatted.strip_suffix(".0").unwrap_or(&formatted);
+    format!("{trimmed}s")
+}
+
 /// Monogram for a template name, mirroring the web `TemplateThumb`
 /// `initialsFor`: the first letters of the first two `[A-Za-z0-9]+`
 /// words of the name, uppercased; a single word contributes one letter,
@@ -845,6 +902,62 @@ pub fn search_templates(query: &str) -> Vec<&'static TemplateSpec> {
 /// Some(filter))`.
 pub fn filtered_templates(filter: TemplateCategory) -> Vec<&'static TemplateSpec> {
     filter_templates(BUILTIN_TEMPLATES, "", Some(filter))
+}
+
+/// Templates from `specs` in `category`, in input order.
+///
+/// This is the slice-parameterised counterpart of
+/// [`filtered_templates`] (which is fixed to [`BUILTIN_TEMPLATES`]):
+/// callers with their own `&[TemplateSpec]` need not go through the
+/// query matcher to select one category. Matching uses
+/// [`TemplateCategory::matches`] semantics, exactly as in
+/// [`filter_templates`] and [`count_for`]: `TemplateCategory::All`
+/// matches every template, and any other category requires an exact
+/// match on `TemplateSpec::category` (the pill enum — not the raw
+/// `source_category` string; use [`gallery_category_for_source`] to
+/// map a source string to a pill first). Equivalent to
+/// `filter_templates(specs, "", Some(category))`. The order of
+/// `specs` is preserved.
+pub fn templates_in_category<'a>(
+    specs: &'a [TemplateSpec],
+    category: TemplateCategory,
+) -> Vec<&'a TemplateSpec> {
+    specs
+        .iter()
+        .filter(|spec| category.matches(spec.category))
+        .collect()
+}
+
+/// Per-category template counts for `specs`: `(category, count)` pairs
+/// in pill order ([`TemplateCategory::CATEGORIES`]: TikTok,
+/// Instagram, YouTube, General — i.e. [`TemplateCategory::ALL_PILLS`]
+/// without the `All` filter), counted from `specs`.
+///
+/// This is the slice-parameterised counterpart of [`category_counts`]
+/// (which is fixed to [`BUILTIN_TEMPLATES`] and always returns all
+/// five pills, including `All` and zero counts). Here, deliberately:
+///
+/// * `All` is never listed — it is a filter value only, and no
+///   built-in template is categorised `All`; and
+/// * categories with a count of zero are omitted, so an empty slice
+///   yields an empty vec and a TikTok-only slice yields just
+///   `[(TikTok, n)]`.
+///
+/// Counts are exact category matches on `TemplateSpec::category`,
+/// so for specs all in real categories (as every built-in is) the
+/// counts sum to `specs.len()`. A custom spec categorised `All`
+/// would be counted in no real category.
+pub fn template_category_counts(specs: &[TemplateSpec]) -> Vec<(TemplateCategory, usize)> {
+    TemplateCategory::CATEGORIES
+        .iter()
+        .filter_map(|category| {
+            let count = specs
+                .iter()
+                .filter(|spec| spec.category == *category)
+                .count();
+            (count > 0).then_some((*category, count))
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -2698,6 +2811,120 @@ mod tests {
         assert_eq!(names, ["Instagram Reel", "Quote Card", "Countdown Timer"]);
     }
 
+    #[test]
+    fn templates_in_category_preserves_input_order_and_matches_builtins() {
+        // Expected ids are computed from the catalog itself (in
+        // BUILTIN_TEMPLATES order) rather than pinned counts, so a
+        // catalog addition does not brittle-fail this test; the exact
+        // catalog contents are pinned by the data-integrity tests.
+        for category in TemplateCategory::CATEGORIES {
+            let expected: Vec<&str> = BUILTIN_TEMPLATES
+                .iter()
+                .filter(|template| template.category == category)
+                .map(|template| template.id)
+                .collect();
+            assert!(!expected.is_empty(), "{category:?} has no built-ins");
+            let actual: Vec<&str> = templates_in_category(BUILTIN_TEMPLATES, category)
+                .iter()
+                .map(|template| template.id)
+                .collect();
+            assert_eq!(actual, expected, "{category:?}");
+        }
+        // `All` is the matches-everything filter (as in `count_for` /
+        // `filtered_templates`), not an empty result.
+        assert_eq!(
+            templates_in_category(BUILTIN_TEMPLATES, TemplateCategory::All).len(),
+            BUILTIN_TEMPLATES.len()
+        );
+        // Arbitrary slice: the caller's input order (here reversed
+        // catalog order) is preserved, not catalog order.
+        let reversed: Vec<TemplateSpec> = BUILTIN_TEMPLATES.iter().rev().copied().collect();
+        let expected: Vec<&str> = reversed
+            .iter()
+            .filter(|template| template.category == TemplateCategory::Instagram)
+            .map(|template| template.id)
+            .collect();
+        let actual: Vec<&str> = templates_in_category(&reversed, TemplateCategory::Instagram)
+            .iter()
+            .map(|template| template.id)
+            .collect();
+        assert_eq!(actual, expected);
+        assert!(templates_in_category(&[], TemplateCategory::TikTok).is_empty());
+    }
+
+    #[test]
+    fn template_category_counts_sums_to_catalog_and_omits_zero_categories() {
+        let counts = template_category_counts(BUILTIN_TEMPLATES);
+        // No `All` entry and no zero-count entries, in pill order:
+        // exactly the real categories the catalog uses.
+        assert!(counts.iter().all(|(_, count)| *count > 0));
+        assert!(!counts
+            .iter()
+            .any(|(category, _)| *category == TemplateCategory::All));
+        let categories: Vec<TemplateCategory> =
+            counts.iter().map(|(category, _)| *category).collect();
+        let expected_categories: Vec<TemplateCategory> = TemplateCategory::CATEGORIES
+            .iter()
+            .copied()
+            .filter(|category| {
+                BUILTIN_TEMPLATES
+                    .iter()
+                    .any(|template| template.category == *category)
+            })
+            .collect();
+        assert_eq!(categories, expected_categories);
+        // Each listed count matches the catalog (computed here, not
+        // pinned), agrees with the by-category selection, and the
+        // counts together cover every built-in.
+        for (category, count) in &counts {
+            let catalog_count = BUILTIN_TEMPLATES
+                .iter()
+                .filter(|template| template.category == *category)
+                .count();
+            assert_eq!(*count, catalog_count, "{category:?}");
+            assert!(*count > 0, "{category:?}");
+            assert_eq!(
+                *count,
+                templates_in_category(BUILTIN_TEMPLATES, *category).len(),
+                "{category:?}"
+            );
+        }
+        assert_eq!(
+            counts.iter().map(|(_, count)| *count).sum::<usize>(),
+            BUILTIN_TEMPLATES.len()
+        );
+        // Every category used by a built-in is present in the counts.
+        for template in BUILTIN_TEMPLATES {
+            assert!(
+                counts
+                    .iter()
+                    .any(|(category, _)| *category == template.category),
+                "{} ({:?}) missing from counts",
+                template.id,
+                template.category
+            );
+        }
+
+        // Empty input: no entries at all (zero counts are omitted,
+        // not listed).
+        assert!(template_category_counts(&[]).is_empty());
+
+        // Custom slice: only represented categories appear, in pill
+        // order regardless of input order (General precedes TikTok in
+        // the input but follows it in pill order), and the
+        // unrepresented categories are omitted rather than zero.
+        let general = *spec("builtin-lower-third");
+        let tiktok = *spec("builtin-tiktok-promo");
+        let custom = vec![general, tiktok, tiktok];
+        assert_eq!(
+            template_category_counts(&custom),
+            [
+                (TemplateCategory::TikTok, 2),
+                (TemplateCategory::General, 1),
+            ]
+        );
+    }
+
     // -- query filtering (filter_templates / search_templates) ------------------
 
     fn filtered_ids<'a>(templates: &[&'a TemplateSpec]) -> Vec<&'a str> {
@@ -3143,6 +3370,128 @@ mod tests {
         assert_eq!(format_duration_secs(120), "2m");
         assert_eq!(spec("builtin-youtube-shorts").duration_label(), "1m");
         assert_eq!(spec("builtin-slideshow").duration_label(), "30s");
+    }
+
+    #[test]
+    fn template_total_duration_is_max_of_timeline_and_slot_ends() {
+        // Built-ins: the timeline duration is the largest end (the
+        // lower-third slots both end at 4.5s of its 5s timeline, the
+        // intro slot ends at 9s of its 10s timeline).
+        assert_eq!(template_total_duration(spec("builtin-lower-third")), 5.0);
+        assert_eq!(template_total_duration(spec("builtin-youtube-intro")), 10.0);
+        assert_eq!(template_total_duration(spec("builtin-slideshow")), 30.0);
+
+        // A custom slot authored past the timeline duration extends
+        // the total: 2.5s + 4.0s = 6.5s over a 5s timeline.
+        let mut custom = *spec("builtin-lower-third");
+        custom.text_slots = Box::leak(
+            Vec::from([
+                TemplateTextSlot {
+                    placeholder_id: "late",
+                    label: "Late",
+                    default_text: "Late",
+                    start_time: 2.5,
+                    duration: 4.0,
+                    position: model::Point { x: 0.5, y: 0.5 },
+                },
+                TemplateTextSlot {
+                    placeholder_id: "early",
+                    label: "Early",
+                    default_text: "Early",
+                    start_time: 0.0,
+                    duration: 1.0,
+                    position: model::Point { x: 0.5, y: 0.5 },
+                },
+            ])
+            .into_boxed_slice(),
+        );
+        assert_eq!(template_total_duration(&custom), 6.5);
+    }
+
+    #[test]
+    fn template_total_duration_empty_spec_and_sanitized_slots() {
+        // Empty spec: no timeline duration and no slots.
+        let mut empty = *spec("builtin-lower-third");
+        empty.duration_secs = 0;
+        empty.text_slots = &[];
+        assert_eq!(template_total_duration(&empty), 0.0);
+
+        // Negative/non-finite components contribute 0.0 each, so the
+        // sanitized ends are 2.0 (NaN start), 4.0 (negative start),
+        // 3.0 (negative duration) and 2.0 (infinite duration); the
+        // maximum is 4.0 rather than a NaN/infinite total.
+        let mut custom = empty;
+        custom.text_slots = Box::leak(
+            Vec::from([
+                TemplateTextSlot {
+                    placeholder_id: "nan-start",
+                    label: "NaN Start",
+                    default_text: "x",
+                    start_time: f64::NAN,
+                    duration: 2.0,
+                    position: model::Point { x: 0.5, y: 0.5 },
+                },
+                TemplateTextSlot {
+                    placeholder_id: "neg-start",
+                    label: "Negative Start",
+                    default_text: "x",
+                    start_time: -3.0,
+                    duration: 4.0,
+                    position: model::Point { x: 0.5, y: 0.5 },
+                },
+                TemplateTextSlot {
+                    placeholder_id: "neg-duration",
+                    label: "Negative Duration",
+                    default_text: "x",
+                    start_time: 3.0,
+                    duration: -5.0,
+                    position: model::Point { x: 0.5, y: 0.5 },
+                },
+                TemplateTextSlot {
+                    placeholder_id: "inf-duration",
+                    label: "Infinite Duration",
+                    default_text: "x",
+                    start_time: 2.0,
+                    duration: f64::INFINITY,
+                    position: model::Point { x: 0.5, y: 0.5 },
+                },
+            ])
+            .into_boxed_slice(),
+        );
+        assert_eq!(template_total_duration(&custom), 4.0);
+    }
+
+    #[test]
+    fn template_total_duration_label_trims_point_zero_and_keeps_fraction() {
+        // `{:.1}` with a trailing `.0` trimmed.
+        assert_eq!(template_total_duration_label(spec("builtin-slideshow")), "30s");
+        assert_eq!(template_total_duration_label(spec("builtin-lower-third")), "5s");
+        // Always seconds, unlike `format_duration_secs` ("1m" at 60).
+        assert_eq!(
+            template_total_duration_label(spec("builtin-youtube-shorts")),
+            "60s"
+        );
+
+        let mut empty = *spec("builtin-lower-third");
+        empty.duration_secs = 0;
+        empty.text_slots = &[];
+        assert_eq!(template_total_duration_label(&empty), "0s");
+
+        // A fractional slot end past the timeline keeps its decimal.
+        let mut custom = empty;
+        custom.text_slots = Box::leak(
+            Vec::from([TemplateTextSlot {
+                placeholder_id: "late",
+                label: "Late",
+                default_text: "Late",
+                start_time: 2.5,
+                duration: 4.0,
+                position: model::Point { x: 0.5, y: 0.5 },
+            }])
+            .into_boxed_slice(),
+        );
+        assert_eq!(template_total_duration(&custom), 6.5);
+        assert_eq!(template_total_duration_label(&custom), "6.5s");
     }
 
     #[test]

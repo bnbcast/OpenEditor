@@ -575,6 +575,83 @@ impl ExportQueue {
     }
 }
 
+/// Per-state job counts for one [`ExportQueue`] (see [`queue_stats`]).
+///
+/// `total` is the number of jobs in the queue (`queue.jobs.len()`), i.e.
+/// the sum of the five per-state counts: every job is in exactly one
+/// [`JobState`], so `queued + running + done + failed + cancelled ==
+/// total` always holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct QueueStats {
+    /// Jobs in [`JobState::Queued`].
+    pub queued: usize,
+    /// Jobs in [`JobState::Running`]: each running job counts once,
+    /// regardless of its `progress01` value.
+    pub running: usize,
+    /// Jobs in [`JobState::Done`].
+    pub done: usize,
+    /// Jobs in [`JobState::Failed`].
+    pub failed: usize,
+    /// Jobs in [`JobState::Cancelled`].
+    pub cancelled: usize,
+    /// Total jobs in the queue, across all states.
+    pub total: usize,
+}
+
+/// Count the jobs in `queue` by [`JobState`] (see [`QueueStats`]).
+///
+/// Pure snapshot query over `queue.jobs`: a [`JobState::Running`] job
+/// counts as one running job regardless of its `progress01`, and
+/// `total` is `queue.jobs.len()`.
+pub fn queue_stats(queue: &ExportQueue) -> QueueStats {
+    let mut stats = QueueStats::default();
+    for job in &queue.jobs {
+        match job.state {
+            JobState::Queued => stats.queued += 1,
+            JobState::Running { .. } => stats.running += 1,
+            JobState::Done { .. } => stats.done += 1,
+            JobState::Failed { .. } => stats.failed += 1,
+            JobState::Cancelled => stats.cancelled += 1,
+        }
+    }
+    stats.total = queue.jobs.len();
+    stats
+}
+
+/// One-line summary label for `queue` (see [`queue_stats`]), composed
+/// exactly as:
+///
+/// `{queued} queued · {running} running · {done} done`
+///
+/// with ` · {failed} failed` appended only when `failed > 0`, and
+/// ` · {cancelled} cancelled` appended only when `cancelled > 0`
+/// (in that order). Segments are joined by ` · ` (space, U+00B7
+/// MIDDLE DOT, space); the always-present queued/running/done
+/// segments appear even at zero, so an empty queue labels as
+/// `0 queued · 0 running · 0 done`.
+pub fn queue_stats_label(queue: &ExportQueue) -> String {
+    let stats = queue_stats(queue);
+    let mut label = format!(
+        "{} queued · {} running · {} done",
+        stats.queued, stats.running, stats.done
+    );
+    if stats.failed > 0 {
+        label.push_str(&format!(" · {} failed", stats.failed));
+    }
+    if stats.cancelled > 0 {
+        label.push_str(&format!(" · {} cancelled", stats.cancelled));
+    }
+    label
+}
+
+/// Number of jobs in `queue` currently in [`JobState::Queued`]
+/// (T1914); convenience delegate to [`queue_stats`]'s `queued`
+/// count, so it always agrees with [`queue_stats`] /
+/// [`queue_stats_label`].
+pub fn queued_count(queue: &ExportQueue) -> usize {
+    queue_stats(queue).queued
+}
+
 /// Re-queue one failed job so a runner claims it again (T1294):
 /// `Failed -> Queued`, in place (queue position, `id`, `settings`
 /// and `label` are preserved verbatim).
@@ -6989,5 +7066,136 @@ mod tests {
             !warning.contains("falling back to single-pass"),
             "the native mux has no single-pass loudnorm fallback: {warning}"
         );
+    }
+
+    #[test]
+    fn queue_stats_empty_queue_is_all_zero() {
+        let queue = ExportQueue::new();
+        assert_eq!(
+            queue_stats(&queue),
+            QueueStats {
+                queued: 0,
+                running: 0,
+                done: 0,
+                failed: 0,
+                cancelled: 0,
+                total: 0,
+            }
+        );
+        // Always-present segments still render at zero; the failed and
+        // cancelled segments are omitted.
+        assert_eq!(queue_stats_label(&queue), "0 queued · 0 running · 0 done");
+    }
+
+    #[test]
+    fn queue_stats_counts_mixed_states_and_label_is_exact() {
+        let mut queue = ExportQueue::new();
+        queue.enqueue(settings("a.mp4"), "a");
+        queue.enqueue(settings("b.mp4"), "b");
+        queue.enqueue(settings("c.mp4"), "c");
+        queue.enqueue(settings("d.mp4"), "d");
+        queue.enqueue(settings("e.mp4"), "e");
+        queue.enqueue(settings("f.mp4"), "f");
+        queue.enqueue(settings("g.mp4"), "g");
+        queue.enqueue(settings("h.mp4"), "h");
+        queue.enqueue(settings("i.mp4"), "i");
+        // Two queued (indices 0, 1 stay Queued); one running (counts 1
+        // whatever its progress); three done; one failed; two cancelled.
+        queue.jobs[2].state = JobState::Running { progress01: 0.75 };
+        queue.jobs[3].state = JobState::Done {
+            path: PathBuf::from("d.mp4"),
+        };
+        queue.jobs[4].state = JobState::Done {
+            path: PathBuf::from("e.mp4"),
+        };
+        queue.jobs[5].state = JobState::Done {
+            path: PathBuf::from("f.mp4"),
+        };
+        queue.jobs[6].state = JobState::Failed {
+            error: "encode exploded".to_string(),
+        };
+        queue.jobs[7].state = JobState::Cancelled;
+        queue.jobs[8].state = JobState::Cancelled;
+
+        assert_eq!(
+            queue_stats(&queue),
+            QueueStats {
+                queued: 2,
+                running: 1,
+                done: 3,
+                failed: 1,
+                cancelled: 2,
+                total: 9,
+            }
+        );
+        assert_eq!(
+            queue_stats_label(&queue),
+            "2 queued · 1 running · 3 done · 1 failed · 2 cancelled"
+        );
+    }
+
+    #[test]
+    fn queue_stats_label_omits_failed_and_cancelled_segments_at_zero() {
+        // Neither failed nor cancelled: both segments omitted.
+        let mut queue = ExportQueue::new();
+        queue.enqueue(settings("a.mp4"), "a");
+        queue.enqueue(settings("b.mp4"), "b");
+        queue.jobs[1].state = JobState::Done {
+            path: PathBuf::from("b.mp4"),
+        };
+        let label = queue_stats_label(&queue);
+        assert_eq!(label, "1 queued · 0 running · 1 done");
+        assert!(!label.contains("failed"), "{label}");
+        assert!(!label.contains("cancelled"), "{label}");
+
+        // Failed present, cancelled at zero: only the cancelled
+        // segment is omitted.
+        let mut queue = ExportQueue::new();
+        queue.enqueue(settings("a.mp4"), "a");
+        queue.jobs[0].state = JobState::Failed {
+            error: "boom".to_string(),
+        };
+        let label = queue_stats_label(&queue);
+        assert_eq!(label, "0 queued · 0 running · 0 done · 1 failed");
+        assert!(!label.contains("cancelled"), "{label}");
+
+        // Cancelled present, failed at zero: only the failed segment
+        // is omitted.
+        let mut queue = ExportQueue::new();
+        queue.enqueue(settings("a.mp4"), "a");
+        queue.jobs[0].state = JobState::Cancelled;
+        let label = queue_stats_label(&queue);
+        assert_eq!(label, "0 queued · 0 running · 0 done · 1 cancelled");
+        assert!(!label.contains("failed"), "{label}");
+    }
+
+    #[test]
+    fn queued_count_is_zero_for_empty_and_counts_only_queued_jobs() {
+        // T1914: `queued_count` delegates to `queue_stats`, so it is
+        // `0` when empty and counts `JobState::Queued` jobs only --
+        // running/terminal jobs never contribute.
+        let empty = ExportQueue::new();
+        assert_eq!(queued_count(&empty), 0);
+        assert_eq!(queued_count(&empty), queue_stats(&empty).queued);
+
+        let mut queue = ExportQueue::new();
+        queue.enqueue(settings("a.mp4"), "a");
+        queue.enqueue(settings("b.mp4"), "b");
+        queue.enqueue(settings("c.mp4"), "c");
+        queue.enqueue(settings("d.mp4"), "d");
+        queue.enqueue(settings("e.mp4"), "e");
+        queue.enqueue(settings("f.mp4"), "f");
+        // Two queued (indices 0, 1 stay Queued); one of each other state.
+        queue.jobs[2].state = JobState::Running { progress01: 0.5 };
+        queue.jobs[3].state = JobState::Done {
+            path: PathBuf::from("d.mp4"),
+        };
+        queue.jobs[4].state = JobState::Failed {
+            error: "boom".to_string(),
+        };
+        queue.jobs[5].state = JobState::Cancelled;
+
+        assert_eq!(queued_count(&queue), 2);
+        assert_eq!(queued_count(&queue), queue_stats(&queue).queued);
     }
 }

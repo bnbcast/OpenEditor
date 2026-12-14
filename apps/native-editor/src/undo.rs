@@ -323,9 +323,48 @@ impl CommandStack {
     }
 
     /// Drop all undo/redo history without reverting any applied changes.
+    ///
+    /// Alias for [`clear_history`](Self::clear_history), retained for
+    /// callers written against the shorter name.
     pub fn clear(&mut self) {
+        self.clear_history();
+    }
+
+    /// Drop all undo/redo history without reverting any applied changes.
+    ///
+    /// The name mirrors `ShareState::clear_history` (T1876) in
+    /// `share.rs`: both empty their history store and nothing else.
+    /// Here that means only this stack's undo and redo vecs are
+    /// emptied — no command is undone/redone, so the applied state
+    /// survives. In particular the shared clips mirror
+    /// ([`SharedClips`]) that commands mutate is NOT touched or
+    /// resynced: a caller that clears history because of a
+    /// structural edit (e.g. removing a clip, which shifts indices)
+    /// must resync its mirror/live list itself, as the app's delete
+    /// path already does (see the index-staleness caveat on
+    /// [`TrimClipCommand`]).
+    pub fn clear_history(&mut self) {
         self.undo.clear();
         self.redo.clear();
+    }
+
+    /// Drop only the redo branch, preserving the undo stack and the
+    /// applied state, and return how many redo entries were removed
+    /// (`0` when there was nothing to redo).
+    ///
+    /// The field semantics match the name: `redo` holds undone
+    /// commands (most recently undone last), so clearing it forgets
+    /// the redoable future while every still-applied command stays
+    /// undoable. Useful after a divergence the stack did not record
+    /// via [`execute`](Self::execute) — which already clears redo
+    /// implicitly — e.g. an unrecorded live edit that invalidates the
+    /// undone future but not the applied past: the caller can drop
+    /// that future explicitly without also losing undo history (use
+    /// [`clear_history`](Self::clear_history) for both stacks).
+    pub fn clear_redo_history(&mut self) -> usize {
+        let removed = self.redo.len();
+        self.redo.clear();
+        removed
     }
 
     /// Number of commands currently undoable. A [`CompoundCommand`]
@@ -338,6 +377,22 @@ impl CommandStack {
     /// counts as one, however many children it groups.
     pub fn redo_len(&self) -> usize {
         self.redo.len()
+    }
+
+    /// Total number of entries retained across both stacks
+    /// (`undo_len + redo_len`): the combined history length a
+    /// history panel would show before any clearing. Pure: only
+    /// reads the existing [`undo_len`](Self::undo_len) /
+    /// [`redo_len`](Self::redo_len) accessors.
+    pub fn history_total_len(&self) -> usize {
+        self.undo_len() + self.redo_len()
+    }
+
+    /// One-line undo/redo state, e.g. `"Undo: 2 · Redo: 1"`, for a
+    /// status or Edit-menu display. Pure: only reads
+    /// [`undo_len`](Self::undo_len) and [`redo_len`](Self::redo_len).
+    pub fn undo_redo_state_label(&self) -> String {
+        format!("Undo: {} · Redo: {}", self.undo_len(), self.redo_len())
     }
 
     /// Maximum undo entries retained (`0` = unbounded; see
@@ -1409,6 +1464,31 @@ mod tests {
     }
 
     #[test]
+    fn undo_redo_state_label_transitions() {
+        let clips = demo_clips();
+        let mut stack = CommandStack::new();
+        assert_eq!(stack.undo_redo_state_label(), "Undo: 0 · Redo: 0");
+
+        stack.execute(move_c1(&clips, 0.0, 10.0));
+        assert_eq!(stack.undo_redo_state_label(), "Undo: 1 · Redo: 0");
+
+        stack.execute(move_c1(&clips, 10.0, 20.0));
+        assert_eq!(stack.undo_redo_state_label(), "Undo: 2 · Redo: 0");
+
+        assert!(stack.undo());
+        assert_eq!(stack.undo_redo_state_label(), "Undo: 1 · Redo: 1");
+
+        assert!(stack.undo());
+        assert_eq!(stack.undo_redo_state_label(), "Undo: 0 · Redo: 2");
+
+        assert!(stack.redo());
+        assert_eq!(stack.undo_redo_state_label(), "Undo: 1 · Redo: 1");
+
+        assert!(stack.redo());
+        assert_eq!(stack.undo_redo_state_label(), "Undo: 2 · Redo: 0");
+    }
+
+    #[test]
     fn redo_cleared_on_new_execute() {
         let clips = demo_clips();
         let mut stack = CommandStack::new();
@@ -1671,6 +1751,60 @@ mod tests {
         assert!(!stack.can_undo() && !stack.can_redo());
         assert_eq!(stack.undo_len() + stack.redo_len(), 0);
         // clear() drops history without reverting the applied state.
+        assert_eq!(start_of(&clips, "c1"), 0.0);
+    }
+
+    #[test]
+    fn clear_history_drops_both_stacks_and_total_len_without_reverting() {
+        let clips = demo_clips();
+        let mut stack = CommandStack::new();
+        stack.execute(move_c1(&clips, 0.0, 10.0));
+        stack.execute(move_c1(&clips, 10.0, 20.0));
+        assert!(stack.undo());
+        assert_eq!(stack.undo_len(), 1);
+        assert_eq!(stack.redo_len(), 1);
+        assert_eq!(stack.history_total_len(), 2);
+
+        stack.clear_history();
+
+        assert_eq!(stack.undo_len(), 0);
+        assert_eq!(stack.redo_len(), 0);
+        assert_eq!(stack.history_total_len(), 0);
+        assert!(!stack.can_undo());
+        assert!(!stack.can_redo());
+        assert!(!stack.undo() && !stack.redo());
+        // Clearing drops history only: applied (post-undo) state stays.
+        assert_eq!(start_of(&clips, "c1"), 10.0);
+    }
+
+    #[test]
+    fn clear_redo_history_after_undo_drops_only_redo_branch() {
+        let clips = demo_clips();
+        let mut stack = CommandStack::new();
+        stack.execute(move_c1(&clips, 0.0, 10.0));
+        stack.execute(move_c1(&clips, 10.0, 20.0));
+        assert!(stack.undo());
+        assert_eq!(start_of(&clips, "c1"), 10.0);
+        assert_eq!((stack.undo_len(), stack.redo_len()), (1, 1));
+        assert_eq!(stack.history_total_len(), 2);
+
+        assert_eq!(stack.clear_redo_history(), 1, "one redo entry removed");
+
+        assert_eq!(stack.redo_len(), 0);
+        assert_eq!(stack.undo_len(), 1, "undo branch survives");
+        assert_eq!(stack.history_total_len(), 1);
+        assert!(stack.can_undo());
+        assert!(!stack.can_redo());
+        assert!(!stack.redo(), "dropped redo must not re-apply");
+        assert_eq!(start_of(&clips, "c1"), 10.0);
+        assert_eq!(
+            stack.clear_redo_history(),
+            0,
+            "second clear removes nothing"
+        );
+
+        // The retained undo entry still walks back normally.
+        assert!(stack.undo());
         assert_eq!(start_of(&clips, "c1"), 0.0);
     }
 

@@ -62,6 +62,13 @@
 //! opt-in way to drop an expired link -- the panel never calls it
 //! automatically.
 //!
+//! Project-scoped share URL (T1840): [`share_url_for_project`] returns
+//! the stored link only when
+//! [`ShareState::generated_for_project_id`] exactly matches the
+//! requested project (and that id is non-blank); a stale link
+//! generated for another project is never returned for the wrong
+//! project. [`share_link_matches_project`] is its boolean delegate.
+//!
 //! Expiry preset picker (T1822): [`EXPIRY_PRESET_OPTIONS`] pins the
 //! panel's selectable next-upload lifetimes in hours -- the same
 //! units as the `expires_hours` field of [`ShareUploadRequest`]
@@ -768,6 +775,43 @@ pub fn clear_expired_link(state: &mut ShareState, now_unix: i64) -> bool {
     true
 }
 
+/// The stored share URL for `project_id`, if any (T1840): `Some(link)`
+/// only when [`ShareState::generated_for_project_id`] is exactly
+/// `Some(project_id)` *and* a non-blank link is currently stored.
+///
+/// The provenance comparison is exact raw equality, with no
+/// trimming/sanitizing normalization, and a blank `project_id` (one
+/// that sanitizes to empty -- `""`, whitespace-only, or slashes-only)
+/// always yields `None`, even if it would otherwise match. A stale
+/// link generated for another project is therefore never returned
+/// for the wrong project: when the ids differ (including the
+/// unknown-provenance case [`ShareState::generated_for_project_id`]
+/// `== None`, e.g. a hand-assigned link) the result is `None` and
+/// callers must not fall back to reading [`ShareState::link`]
+/// directly. The recent-links [`ShareState::history`] is not
+/// consulted either: a historical entry for `project_id` is not
+/// resurrected when the current link is absent. Never mutates state.
+pub fn share_url_for_project(state: &ShareState, project_id: &str) -> Option<String> {
+    if sanitize_project_id(project_id).is_empty() {
+        return None;
+    }
+    if state.generated_for_project_id.as_deref() != Some(project_id) {
+        return None;
+    }
+    state
+        .link
+        .clone()
+        .filter(|link| !link.trim().is_empty())
+}
+
+/// Whether [`share_url_for_project`] would return a link for
+/// `project_id` (T1840): delegates to it, so the exact-provenance,
+/// blank-id, and no-link rules are identical (a stale link generated
+/// for another project never counts as a match).
+pub fn share_link_matches_project(state: &ShareState, project_id: &str) -> bool {
+    share_url_for_project(state, project_id).is_some()
+}
+
 /// Format a remaining lifetime in seconds as a short duration (T1689,
 /// pure): `"Expired"` for `secs <= 0`, otherwise the largest unit
 /// with whole-unit flooring:
@@ -958,6 +1002,59 @@ fn truncate_link_for_display(link: &str, max_chars: usize) -> String {
     }
     let truncated: String = link.chars().take(max_chars).collect();
     format!("{truncated}…")
+}
+
+/// Remove duplicate and blank entries from [`ShareState::history`]
+/// (T1909), returning how many entries were removed.
+///
+/// Deduplication is by [`ShareHistoryEntry::link`] -- the entry's
+/// URL field (the struct has no field literally named `url`; its
+/// fields are `link`, `project_id`, `role`, and `generated_at_unix`)
+/// -- using exact string equality, with no trimming or case
+/// normalization of non-blank links. The *first* occurrence of each
+/// link is kept with its original `project_id`/`role`/
+/// `generated_at_unix`; later duplicates are dropped entirely, so
+/// their differing metadata is discarded. Survivors keep their
+/// original relative order (first-occurrence order is preserved).
+/// Entries whose link is blank (empty or whitespace-only, i.e.
+/// `link.trim().is_empty()`, matching [`ShareState::record_history`]'s
+/// blank check) are also dropped and counted in the return value.
+///
+/// This complements the on-insert dedupe in
+/// [`ShareState::record_history`] (which refreshes and moves a
+/// re-recorded link to the front): it cleans up a history that was
+/// populated directly via the public `history` field, where
+/// duplicates or blanks can exist. Only `state.history` is touched;
+/// the current link, role, expiry, and `copied` flag are unchanged.
+pub fn dedupe_share_history(state: &mut ShareState) -> usize {
+    let original_len = state.history.len();
+    let mut seen: Vec<String> = Vec::with_capacity(original_len);
+    state.history.retain(|entry| {
+        if entry.link.trim().is_empty() {
+            return false;
+        }
+        if seen.iter().any(|link| link == &entry.link) {
+            return false;
+        }
+        seen.push(entry.link.clone());
+        true
+    });
+    original_len - state.history.len()
+}
+
+/// The URLs in [`ShareState::history`] (T1909): each entry's
+/// [`ShareHistoryEntry::link`] cloned, in stored history order
+/// (most recent first for histories built via
+/// [`ShareState::record_history`]). This is a plain projection -- it
+/// neither dedupes nor filters blanks; call
+/// [`dedupe_share_history`] first for a cleaned-up list. Empty when
+/// the history is empty; never mutates state.
+pub fn share_history_urls(state: &ShareState) -> Vec<String> {
+    state
+        .history
+        .iter()
+        .map(|entry| entry.link.clone())
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -3328,6 +3425,83 @@ mod tests {
         assert_eq!(no_expiry, before);
     }
 
+    // -- project-scoped share URL (T1840) ----------------------------------
+
+    #[test]
+    fn share_url_for_project_returns_link_only_for_generating_project() {
+        // Match: the stored link comes back verbatim for the project
+        // it was generated for, and the boolean delegate agrees.
+        let mut state = ShareState::default();
+        state.generate("proj1");
+        let before = state.clone();
+        assert_eq!(
+            share_url_for_project(&state, "proj1"),
+            Some("https://app.openreel.video/p/proj1".to_string())
+        );
+        assert_eq!(share_url_for_project(&state, "proj1"), state.link);
+        assert!(share_link_matches_project(&state, "proj1"));
+
+        // Mismatch: a stale link generated for proj1 is never
+        // returned for another project, even though it is stored.
+        assert_eq!(share_url_for_project(&state, "proj2"), None);
+        assert!(!share_link_matches_project(&state, "proj2"));
+        // No normalization: the raw comparison is exact.
+        assert_eq!(share_url_for_project(&state, " proj1 "), None);
+        assert!(!share_link_matches_project(&state, " proj1 "));
+
+        // Neither helper mutates state.
+        assert_eq!(state, before);
+    }
+
+    #[test]
+    fn share_url_for_project_no_link_or_unknown_provenance_is_none() {
+        // No stored link: `None` even when the recorded provenance
+        // matches -- and a history entry for the project (T1077) is
+        // not resurrected as a fallback.
+        let mut state = ShareState::default();
+        state.generated_for_project_id = Some("proj1".to_string());
+        state.record_history(
+            "https://app.openreel.video/p/proj1",
+            "proj1",
+            ShareRole::Viewer,
+            100,
+        );
+        assert_eq!(state.link, None);
+        assert_eq!(share_url_for_project(&state, "proj1"), None);
+        assert!(!share_link_matches_project(&state, "proj1"));
+
+        // Hand-assigned link with no provenance: never returned.
+        let mut hand_assigned = ShareState::default();
+        hand_assigned.link = Some("https://example.test/p/proj1".to_string());
+        assert_eq!(hand_assigned.generated_for_project_id, None);
+        assert_eq!(share_url_for_project(&hand_assigned, "proj1"), None);
+        assert!(!share_link_matches_project(&hand_assigned, "proj1"));
+    }
+
+    #[test]
+    fn share_url_for_project_blank_project_id_is_none() {
+        let mut state = ShareState::default();
+        state.generate("proj1");
+        for blank in ["", "   ", "///", " / "] {
+            assert_eq!(
+                share_url_for_project(&state, blank),
+                None,
+                "blank id {blank:?}"
+            );
+            assert!(
+                !share_link_matches_project(&state, blank),
+                "blank id {blank:?}"
+            );
+        }
+
+        // Blank wins even when provenance would otherwise match blank.
+        let mut blank_provenance = ShareState::default();
+        blank_provenance.link = Some("https://example.test/p/x".to_string());
+        blank_provenance.generated_for_project_id = Some(String::new());
+        assert_eq!(share_url_for_project(&blank_provenance, ""), None);
+        assert!(!share_link_matches_project(&blank_provenance, ""));
+    }
+
     #[test]
     fn format_unix_date_known_epochs_and_leap_years() {
         assert_eq!(format_unix_date(0), "1970-01-01");
@@ -4345,6 +4519,111 @@ mod tests {
         state.clear_history();
         assert!(state.history().is_empty());
         assert!(state.has_link());
+    }
+
+    /// Fixture-entry builder for the T1909 dedupe/`_urls` tests:
+    /// histories are assigned directly via the public `history`
+    /// field, since `record_history` itself already prevents
+    /// duplicates and blank links.
+    fn share_history_entry(
+        link: &str,
+        project_id: &str,
+        role: ShareRole,
+        generated_at_unix: i64,
+    ) -> ShareHistoryEntry {
+        ShareHistoryEntry {
+            link: link.to_string(),
+            project_id: project_id.to_string(),
+            role,
+            generated_at_unix,
+        }
+    }
+
+    #[test]
+    fn dedupe_share_history_keeps_first_occurrence_drops_blanks_preserving_order() {
+        let mut state = ShareState::default();
+        state.history = vec![
+            share_history_entry("https://example.test/p/a", "a", ShareRole::Viewer, 100),
+            share_history_entry("", "blank", ShareRole::Viewer, 110),
+            share_history_entry("https://example.test/p/b", "b", ShareRole::Editor, 200),
+            // Later duplicate of `a` with different metadata: dropped
+            // entirely (the first occurrence's fields win).
+            share_history_entry("https://example.test/p/a", "a-later", ShareRole::Editor, 300),
+            share_history_entry("   ", "blank-2", ShareRole::Viewer, 120),
+            // Later duplicate of `b`: likewise dropped.
+            share_history_entry("https://example.test/p/b", "b-later", ShareRole::Viewer, 400),
+            share_history_entry("https://example.test/p/c", "c", ShareRole::Viewer, 500),
+        ];
+
+        // 2 later duplicates + 2 blank entries are removed.
+        assert_eq!(dedupe_share_history(&mut state), 4);
+        assert_eq!(
+            state.history,
+            vec![
+                share_history_entry("https://example.test/p/a", "a", ShareRole::Viewer, 100),
+                share_history_entry("https://example.test/p/b", "b", ShareRole::Editor, 200),
+                share_history_entry("https://example.test/p/c", "c", ShareRole::Viewer, 500),
+            ],
+            "first occurrences survive in their original relative order"
+        );
+
+        // Idempotent: a second pass removes nothing.
+        assert_eq!(dedupe_share_history(&mut state), 0);
+        assert_eq!(state.history.len(), 3);
+    }
+
+    #[test]
+    fn dedupe_share_history_noop_for_empty_or_already_unique_history() {
+        let mut empty = ShareState::default();
+        assert_eq!(dedupe_share_history(&mut empty), 0);
+        assert!(empty.history.is_empty());
+
+        let mut unique = ShareState::default();
+        unique.history = vec![
+            share_history_entry("https://example.test/p/b", "b", ShareRole::Editor, 200),
+            share_history_entry("https://example.test/p/a", "a", ShareRole::Viewer, 100),
+        ];
+        let untouched = unique.history.clone();
+        assert_eq!(dedupe_share_history(&mut unique), 0);
+        assert_eq!(unique.history, untouched);
+    }
+
+    #[test]
+    fn share_history_urls_returns_links_in_stored_order() {
+        let mut state = ShareState::default();
+        assert_eq!(share_history_urls(&state), Vec::<String>::new());
+
+        state.history = vec![
+            share_history_entry("https://example.test/p/c", "c", ShareRole::Viewer, 300),
+            share_history_entry("https://example.test/p/b", "b", ShareRole::Editor, 200),
+            share_history_entry("https://example.test/p/a", "a", ShareRole::Viewer, 100),
+        ];
+        assert_eq!(
+            share_history_urls(&state),
+            vec![
+                "https://example.test/p/c".to_string(),
+                "https://example.test/p/b".to_string(),
+                "https://example.test/p/a".to_string(),
+            ],
+            "urls follow the stored history order verbatim"
+        );
+
+        // After dedupe the projection reflects the survivors, in order.
+        state.history.push(share_history_entry(
+            "https://example.test/p/b",
+            "b-later",
+            ShareRole::Viewer,
+            400,
+        ));
+        assert_eq!(dedupe_share_history(&mut state), 1);
+        assert_eq!(
+            share_history_urls(&state),
+            vec![
+                "https://example.test/p/c".to_string(),
+                "https://example.test/p/b".to_string(),
+                "https://example.test/p/a".to_string(),
+            ]
+        );
     }
 
     #[test]

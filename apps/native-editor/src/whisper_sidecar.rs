@@ -99,9 +99,12 @@ pub const WHISPER_CLI_ENV_VAR: &str = "OPENREEL_WHISPER_CLI";
 /// nor the backend names one (see `resolve_model_with`).
 pub const WHISPER_MODEL_ENV_VAR: &str = "OPENREEL_WHISPER_MODEL";
 
-/// Bundled model file name staged by `native-desktop` under
-/// `resources/models/` (WHISPER-STAGING-DESIGN §2/§3.2).
-const BUNDLED_MODEL_FILE: &str = "ggml-tiny.bin";
+/// Default bundled Whisper model file name staged by `native-desktop`
+/// under `resources/models/` beside the exe (WHISPER-STAGING-DESIGN
+/// §2/§3.2; the bundled resolution rung in `bundled_model_candidates`).
+/// Reference this instead of spelling the literal when staging or
+/// looking for the bundled model.
+pub const DEFAULT_WHISPER_MODEL_FILENAME: &str = "ggml-tiny.bin";
 
 /// Exact `Failed` message for a spawn `NotFound` (see the module docs).
 const WHISPER_CLI_NOT_FOUND_MESSAGE: &str = "whisper-cli not found; set OPENREEL_WHISPER_CLI";
@@ -187,9 +190,9 @@ fn bundled_program_candidates(exe_dir: &Path) -> Vec<PathBuf> {
 /// beside the exe (Option 2 flat co-location).
 fn bundled_model_candidates(exe_dir: &Path) -> Vec<PathBuf> {
     vec![
-        exe_dir.join("resources").join("models").join(BUNDLED_MODEL_FILE),
-        exe_dir.join("models").join(BUNDLED_MODEL_FILE),
-        exe_dir.join(BUNDLED_MODEL_FILE),
+        exe_dir.join("resources").join("models").join(DEFAULT_WHISPER_MODEL_FILENAME),
+        exe_dir.join("models").join(DEFAULT_WHISPER_MODEL_FILENAME),
+        exe_dir.join(DEFAULT_WHISPER_MODEL_FILENAME),
     ]
 }
 
@@ -290,6 +293,100 @@ pub fn resolve_program() -> PathBuf {
         &bundled_program_candidates_for_current_exe(),
         |path| path.is_file(),
     )
+}
+
+/// Validate that `path` looks like a ggml Whisper model file and return
+/// its size in bytes.
+///
+/// This is a deliberately tiny header check only, **not** a full parse:
+/// it confirms `path` is an existing regular file, that the file is
+/// non-empty, and that its first four bytes are the ggml magic
+/// `b"ggml"`. It does not parse (or validate) the hparams, vocabulary,
+/// or weights that follow the magic, so a truncated or otherwise
+/// corrupt file carrying the magic still passes here; whisper-cli
+/// remains the authority that rejects such files at spawn time.
+///
+/// Errors name `path` and never panic, including on short reads (a
+/// file shorter than four bytes is an `Err` reporting the hex of the
+/// bytes that were found):
+/// - missing/unreadable path, or a path that is not a regular file:
+///   `Err` naming `path`;
+/// - zero-length file: `Err` naming `path` and saying it is `empty`;
+/// - first four bytes not `b"ggml"` (or fewer bytes available):
+///   `Err` naming `path` and the found header bytes as hex.
+pub fn validate_whisper_model_file(path: &Path) -> Result<u64, String> {
+    use std::io::Read as _;
+
+    let metadata = fs::metadata(path).map_err(|error| {
+        format!(
+            "Whisper model file not found or unreadable: {}: {error}",
+            path.display()
+        )
+    })?;
+    if !metadata.is_file() {
+        return Err(format!(
+            "Whisper model file is not a regular file: {}",
+            path.display()
+        ));
+    }
+    let size = metadata.len();
+    if size == 0 {
+        return Err(format!(
+            "Whisper model file is empty: {}",
+            path.display()
+        ));
+    }
+
+    let mut file = fs::File::open(path).map_err(|error| {
+        format!(
+            "Whisper model file not found or unreadable: {}: {error}",
+            path.display()
+        )
+    })?;
+    // Read up to the 4 magic bytes without panicking on a short read
+    // (e.g. a 1-3 byte file, or one truncated after the metadata
+    // check): accumulate until 4 bytes, end-of-file, or a real error.
+    let mut header = [0u8; 4];
+    let mut read = 0usize;
+    while read < header.len() {
+        match file.read(&mut header[read..]) {
+            Ok(0) => break,
+            Ok(n) => read += n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                return Err(format!(
+                    "Whisper model file could not be read: {}: {error}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    let found_hex: String = header[..read]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    if read < header.len() {
+        return Err(format!(
+            "Whisper model file {} is too short for the ggml magic: \
+             expected 4 bytes (hex 67676d6c, \"ggml\"), found {read} byte(s) (hex: {found_hex})",
+            path.display()
+        ));
+    }
+    if header != *b"ggml" {
+        return Err(format!(
+            "Whisper model file {} does not start with the ggml magic: \
+             expected hex 67676d6c (\"ggml\"), found hex: {found_hex}",
+            path.display()
+        ));
+    }
+    Ok(size)
+}
+
+/// Boolean shortcut for [`validate_whisper_model_file`]: `true` iff
+/// `path` passes that (tiny ggml-header) check. See that function for
+/// exactly what is — and is not — validated.
+pub fn whisper_model_file_ok(path: &Path) -> bool {
+    validate_whisper_model_file(path).is_ok()
 }
 
 /// Unique temp *output prefix* for one run: `openreel-whisper-<pid>-<n>`
@@ -449,12 +546,12 @@ impl WhisperSidecarBackend {
             |path| path.is_file(),
         );
         let Some(model) = candidate else {
-            return Err(TranscribeError::ModelMissing(
+            return Err(TranscribeError::ModelMissing(format!(
                 "no Whisper model configured: set model_path on the request or the \
-                 backend, set OPENREEL_WHISPER_MODEL, or place ggml-tiny.bin in \
-                 resources/models/ beside the app (expected a ggml Whisper model file)"
-                    .to_string(),
-            ));
+                 backend, set OPENREEL_WHISPER_MODEL, or place {} in \
+                 resources/models/ beside the app (expected a ggml Whisper model file)",
+                DEFAULT_WHISPER_MODEL_FILENAME
+            )));
         };
         if model.is_file() {
             Ok(model)
@@ -1479,6 +1576,13 @@ mod tests {
     }
 
     #[test]
+    fn default_whisper_model_filename_is_ggml_tiny_bin() {
+        // T1907: pin the public default; the resolution test above pins
+        // the staged paths independently with the literal name.
+        assert_eq!(DEFAULT_WHISPER_MODEL_FILENAME, "ggml-tiny.bin");
+    }
+
+    #[test]
     fn resolve_model_order_configured_then_env_then_bundled() {
         let candidates = bundled_model_candidates(Path::new("exe-dir"));
         // Configured (request/backend winner) beats env and bundled...
@@ -1953,5 +2057,74 @@ mod tests {
         assert_eq!(parse_srt_timestamp("00:00:00,00"), None);
         assert_eq!(parse_srt_timestamp("00:60:00,000"), None);
         assert_eq!(parse_srt_timestamp("00:00:60,000"), None);
+    }
+
+    /// Temp file with exactly `bytes` as its contents (same unique
+    /// temp naming as `temp_model_file`).
+    fn temp_file_with_contents(bytes: &[u8]) -> PathBuf {
+        let mut path = unique_output_prefix();
+        path.set_extension("bin");
+        fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn validate_whisper_model_file_accepts_ggml_magic_and_payload() {
+        let contents = b"ggmlpayload-bytes";
+        let path = temp_file_with_contents(contents);
+        assert_eq!(
+            validate_whisper_model_file(&path),
+            Ok(contents.len() as u64)
+        );
+        assert!(whisper_model_file_ok(&path));
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn validate_whisper_model_file_rejects_wrong_magic_naming_path_and_hex() {
+        let path = temp_file_with_contents(b"NOPEpayload");
+        let error = validate_whisper_model_file(&path).unwrap_err();
+        assert!(error.contains(&path.display().to_string()), "{error}");
+        // "NOPE" as lowercase hex.
+        assert!(error.contains("4e4f5045"), "{error}");
+        assert!(!whisper_model_file_ok(&path));
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn validate_whisper_model_file_rejects_empty_file() {
+        let path = temp_file_with_contents(b"");
+        let error = validate_whisper_model_file(&path).unwrap_err();
+        assert!(error.contains("empty"), "{error}");
+        assert!(error.contains(&path.display().to_string()), "{error}");
+        assert!(!whisper_model_file_ok(&path));
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn validate_whisper_model_file_rejects_missing_file() {
+        let path = missing_wav_path();
+        let error = validate_whisper_model_file(&path).unwrap_err();
+        assert!(error.contains(&path.display().to_string()), "{error}");
+        assert!(!whisper_model_file_ok(&path));
+    }
+
+    #[test]
+    fn validate_whisper_model_file_rejects_directory() {
+        let path = std::env::temp_dir();
+        let error = validate_whisper_model_file(&path).unwrap_err();
+        assert!(error.contains(&path.display().to_string()), "{error}");
+        assert!(!whisper_model_file_ok(&path));
+    }
+
+    #[test]
+    fn validate_whisper_model_file_rejects_two_byte_file_without_panicking() {
+        let path = temp_file_with_contents(b"gg");
+        let error = validate_whisper_model_file(&path).unwrap_err();
+        assert!(error.contains(&path.display().to_string()), "{error}");
+        // "gg" as lowercase hex.
+        assert!(error.contains("6767"), "{error}");
+        assert!(!whisper_model_file_ok(&path));
+        let _ = fs::remove_file(&path);
     }
 }

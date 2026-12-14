@@ -176,6 +176,17 @@ pub fn cli_args_from_env() -> CliArgs {
     parse_cli_args_os(env::args_os())
 }
 
+/// Version string printed by `--version`.
+///
+/// Exactly `openeditor-native {CARGO_PKG_VERSION}`: the prefix is
+/// the pre-existing `--version` handler output in `main` (also the
+/// program name used by the help text and the `openeditor-native:`
+/// diagnostics in this file), preserved byte-identically when this
+/// helper centralised that output.
+pub fn version_string() -> String {
+    format!("openeditor-native {}", env!("CARGO_PKG_VERSION"))
+}
+
 /// Launch mode resolved from the raw argv (T896): the first
 /// positional is a preview media path only when followed by a valid
 /// preview tail, otherwise it (if any) is the editor project path.
@@ -563,7 +574,7 @@ fn main() -> eframe::Result<()> {
     // (the parser records both; `main` decides). Both exit before
     // any GUI launch, with the `Result` return type unchanged.
     if cli.print_version {
-        println!("openeditor-native {}", env!("CARGO_PKG_VERSION"));
+        println!("{}", version_string());
         return Ok(());
     }
     if cli.show_help {
@@ -766,6 +777,21 @@ mod tests {
         let cli = parse_strs(&["openeditor-native", "--version", "proj.oreel"]);
         assert!(cli.print_version);
         assert_eq!(cli.project_path, Some(PathBuf::from("proj.oreel")));
+    }
+
+    #[test]
+    fn version_string_embeds_package_version() {
+        // Prefix is the pre-existing `--version` output prefix
+        // (`openeditor-native`, as in the help/error strings), so
+        // `--version` output stays byte-identical after
+        // centralising it in `version_string`.
+        let version = version_string();
+        assert!(version.contains(env!("CARGO_PKG_VERSION")), "{version}");
+        assert!(version.starts_with("openeditor-native "), "{version}");
+        assert_eq!(
+            version,
+            format!("openeditor-native {}", env!("CARGO_PKG_VERSION"))
+        );
     }
 
     #[test]

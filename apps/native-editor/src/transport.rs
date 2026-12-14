@@ -448,6 +448,77 @@ pub fn loop_progress_for(playhead: f64, range_in: f64, range_out: f64) -> f32 {
     }
 }
 
+/// Pure seek-bar fraction for a position in seconds (T1851):
+/// `sec / duration_sec` with `sec` clamped to `0.0..=duration_sec`, so
+/// the result is always `0.0..=1.0`.
+///
+/// An invalid duration (`<= 0.0` or non-finite, i.e. unknown) returns
+/// `0.0`: there is no span to be a fraction of. `sec` itself follows
+/// `clamp_time`: NaN and `-inf` read as `0.0`, `+inf` reads as the
+/// duration (fraction `1.0`), and a finite `sec` past either end clamps
+/// to that end. [`sec_at_fraction`] is the inverse for a valid duration.
+pub fn seek_fraction(sec: f64, duration_sec: f64) -> f64 {
+    let duration = sanitize_duration(duration_sec);
+    if duration <= 0.0 {
+        return 0.0;
+    }
+    (clamp_time(sec, duration) / duration).clamp(0.0, 1.0)
+}
+
+/// Pure seconds at a seek-bar fraction (T1851): `fraction * duration_sec`
+/// with `fraction` clamped to `0.0..=1.0`, the inverse of
+/// [`seek_fraction`] for a valid duration.
+///
+/// A non-finite `fraction` (NaN or either infinity, `+inf` included)
+/// returns `0.0` rather than clamping to an end, and an invalid duration
+/// (`<= 0.0` or non-finite) also returns `0.0`.
+pub fn sec_at_fraction(fraction: f64, duration_sec: f64) -> f64 {
+    let duration = sanitize_duration(duration_sec);
+    if duration <= 0.0 || !fraction.is_finite() {
+        return 0.0;
+    }
+    let fraction = fraction.clamp(0.0, 1.0);
+    if fraction == 0.0 {
+        0.0
+    } else {
+        fraction * duration
+    }
+}
+
+/// Pure seek-bar click position to seconds (T1851): the horizontal
+/// fraction `(click_x - bar_rect.min.x) / width` fed through
+/// [`sec_at_fraction`].
+///
+/// Returns `None` when `click_x` lies outside the bar's horizontal
+/// extent `bar_rect.min.x..=bar_rect.max.x` — the edges are inclusive
+/// (left edge -> `0.0`, right edge -> `duration_sec`), but a click
+/// *outside* is rejected, not clamped to the nearer end, so callers
+/// can tell a missed click from an end-of-bar seek. Only the horizontal
+/// extent is consulted (height is irrelevant): callers must have
+/// established the click hit the bar vertically before calling. `None`
+/// is also returned for a degenerate rect (width `<= 0.0` or
+/// non-finite, including a NaN/infinite edge) and for a non-finite
+/// `click_x`. An invalid duration with an in-bar click gives
+/// `Some(0.0)` via [`sec_at_fraction`].
+pub fn seek_bar_click_sec(
+    click_x: f32,
+    bar_rect: egui::Rect,
+    duration_sec: f64,
+) -> Option<f64> {
+    if !click_x.is_finite() {
+        return None;
+    }
+    let width = bar_rect.max.x - bar_rect.min.x;
+    if !width.is_finite() || width <= 0.0 {
+        return None;
+    }
+    if click_x < bar_rect.min.x || click_x > bar_rect.max.x {
+        return None;
+    }
+    let fraction = ((click_x - bar_rect.min.x) / width) as f64;
+    Some(sec_at_fraction(fraction, duration_sec))
+}
+
 /// `mm:ss.s` transport timecode for a time in seconds (T1064),
 /// delegating to [`crate::preview::format_timecode`] — the pub
 /// formatter shared with the preview pane — so transport labels match
@@ -457,6 +528,43 @@ pub fn loop_progress_for(playhead: f64, range_in: f64, range_out: f64) -> f32 {
 /// Shared by [`TransportState::format_loop_range`].
 pub fn format_transport_timecode(sec: f64) -> String {
     crate::preview::format_timecode(sec)
+}
+
+/// `"{cur} / {dur}"` transport timecode label (T1882): the current
+/// playhead and the duration, each rendered by
+/// [`format_transport_timecode`] (`mm:ss.s`), joined by `" / "` — e.g.
+/// `"00:12.0 / 00:34.5"`.
+///
+/// Sanitization reuses this module's boundary helpers without
+/// mutating the inputs: the duration reads through
+/// [`sanitize_duration`] (non-finite, negative, or zero is `0.0`,
+/// i.e. unknown, rendering as `"00:00.0"`), and the playhead reads
+/// through [`clamp_time`] against that sanitized duration (NaN /
+/// `-inf` / negative read as `0.0`; a finite playhead is clamped to
+/// the duration when it is known and left unbounded when it is
+/// unknown; `+inf` reads as the duration, hence `0.0` when unknown).
+/// So a zero/unknown duration keeps a finite playhead — e.g.
+/// `(12.0, 0.0)` renders `"00:12.0 / 00:00.0"` — while a playhead
+/// past a known duration renders clamped to that duration.
+pub fn transport_timecode_label_for(playhead_sec: f64, duration_sec: f64) -> String {
+    let duration = sanitize_duration(duration_sec);
+    let playhead = clamp_time(playhead_sec, duration);
+    format!(
+        "{} / {}",
+        format_transport_timecode(playhead),
+        format_transport_timecode(duration)
+    )
+}
+
+/// `"{cur} / {dur}"` transport timecode label for a [`TransportState`]
+/// (T1882): [`transport_timecode_label_for`] applied to the stored
+/// `playhead_sec` / `duration_sec` fields (sanitized there via
+/// [`sanitize_duration`] / [`clamp_time`]; direct field writes of
+/// invalid values therefore still render sanely, and the state is
+/// not mutated — it takes `&TransportState`). A default/zero-duration
+/// state renders `"00:00.0 / 00:00.0"`.
+pub fn transport_timecode_label(state: &TransportState) -> String {
+    transport_timecode_label_for(state.playhead_sec, state.duration_sec)
 }
 
 /// UI-ready snapshot of the effective loop range (T1064): the
@@ -2749,6 +2857,146 @@ mod tests {
         }
     }
 
+    // --- seek fraction helpers (T1851) ---------------------------------------
+
+    #[test]
+    fn seek_fraction_table() {
+        // (sec, duration_sec, expected)
+        let cases: [(f64, f64, f64); 17] = [
+            (0.0, 10.0, 0.0),             // at the start
+            (2.5, 10.0, 0.25),            // quarter through
+            (5.0, 10.0, 0.5),             // mid-way
+            (10.0, 10.0, 1.0),            // at the end
+            (11.0, 10.0, 1.0),            // past the end (clamped)
+            (-1.0, 10.0, 0.0),            // before the start (clamped)
+            (0.05, 0.1, 0.5),             // small duration
+            (f64::NAN, 10.0, 0.0),        // NaN position: not started
+            (f64::NEG_INFINITY, 10.0, 0.0),
+            (f64::INFINITY, 10.0, 1.0),   // +inf reads as the duration
+            (5.0, 0.0, 0.0),              // unknown duration
+            (0.0, 0.0, 0.0),
+            (5.0, -3.0, 0.0),             // negative duration
+            (5.0, f64::NAN, 0.0),         // non-finite duration
+            (5.0, f64::INFINITY, 0.0),
+            (5.0, f64::NEG_INFINITY, 0.0),
+            (f64::INFINITY, 0.0, 0.0),    // invalid duration wins over +inf sec
+        ];
+        for (sec, duration_sec, expected) in cases {
+            let actual = seek_fraction(sec, duration_sec);
+            approx(actual, expected, 1e-12);
+            assert!(
+                (0.0..=1.0).contains(&actual),
+                "seek_fraction({sec}, {duration_sec}) = {actual} outside 0.0..=1.0"
+            );
+        }
+    }
+
+    #[test]
+    fn sec_at_fraction_table() {
+        // (fraction, duration_sec, expected)
+        let cases: [(f64, f64, f64); 16] = [
+            (0.0, 10.0, 0.0),              // at the start
+            (-0.0, 10.0, 0.0),
+            (0.25, 10.0, 2.5),             // quarter through
+            (0.5, 10.0, 5.0),              // mid-way
+            (1.0, 10.0, 10.0),             // at the end
+            (-0.5, 10.0, 0.0),             // below the range (clamped)
+            (1.5, 10.0, 10.0),             // above the range (clamped)
+            (0.5, 0.1, 0.05),              // small duration
+            (f64::NAN, 10.0, 0.0),         // non-finite fraction: start
+            (f64::INFINITY, 10.0, 0.0),    // +inf is non-finite, not the end
+            (f64::NEG_INFINITY, 10.0, 0.0),
+            (0.5, 0.0, 0.0),               // unknown duration
+            (1.0, 0.0, 0.0),
+            (0.5, -1.0, 0.0),              // negative duration
+            (0.5, f64::NAN, 0.0),          // non-finite duration
+            (0.5, f64::INFINITY, 0.0),
+        ];
+        for (fraction, duration_sec, expected) in cases {
+            approx(sec_at_fraction(fraction, duration_sec), expected, 1e-12);
+        }
+    }
+
+    #[test]
+    fn seek_fraction_round_trips_through_sec_at_fraction() {
+        for sec in [0.0, 0.5, 2.5, 9.999, 10.0] {
+            approx(sec_at_fraction(seek_fraction(sec, 10.0), 10.0), sec, 1e-9);
+        }
+        for fraction in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            approx(seek_fraction(sec_at_fraction(fraction, 8.0), 8.0), fraction, 1e-12);
+        }
+    }
+
+    #[test]
+    fn seek_bar_click_sec_table() {
+        // Bar spanning x = 100.0..=300.0 (offset from the origin, so the
+        // min.x subtraction is exercised), duration 20s.
+        let bar = egui::Rect::from_min_size(egui::pos2(100.0, 20.0), egui::vec2(200.0, 24.0));
+        // (click_x, duration_sec, expected)
+        let cases: [(f32, f64, Option<f64>); 16] = [
+            (100.0, 20.0, Some(0.0)),    // left edge (inclusive)
+            (150.0, 20.0, Some(5.0)),    // quarter across
+            (200.0, 20.0, Some(10.0)),   // mid-bar
+            (300.0, 20.0, Some(20.0)),   // right edge (inclusive)
+            (99.9, 20.0, None),          // just outside left: rejected, not clamped
+            (300.1, 20.0, None),         // just outside right
+            (0.0, 20.0, None),
+            (1000.0, 20.0, None),
+            (f32::NAN, 20.0, None),
+            (f32::INFINITY, 20.0, None),
+            (f32::NEG_INFINITY, 20.0, None),
+            (200.0, 0.0, Some(0.0)),     // unknown duration: in-bar click -> 0
+            (200.0, f64::NAN, Some(0.0)),
+            (200.0, -5.0, Some(0.0)),
+            (100.0, 0.0, Some(0.0)),
+            (50.0, 0.0, None),           // outside stays None even when duration invalid
+        ];
+        for (click_x, duration_sec, expected) in cases {
+            let actual = seek_bar_click_sec(click_x, bar, duration_sec);
+            match (actual, expected) {
+                (Some(actual), Some(expected)) => {
+                    approx(actual, expected, 1e-9);
+                }
+                (None, None) => {}
+                _ => panic!(
+                    "seek_bar_click_sec({click_x}, bar, {duration_sec}): \
+                     expected {expected:?}, got {actual:?}"
+                ),
+            }
+        }
+
+        // Only the horizontal extent is consulted: a zero-height bar
+        // with a valid width still maps an in-bar x.
+        let flat_bar =
+            egui::Rect::from_min_size(egui::pos2(100.0, 20.0), egui::vec2(200.0, 0.0));
+        assert_eq!(seek_bar_click_sec(200.0, flat_bar, 20.0), Some(10.0));
+    }
+
+    #[test]
+    fn seek_bar_click_sec_degenerate_rect_is_none() {
+        let zero_width =
+            egui::Rect::from_min_size(egui::pos2(100.0, 20.0), egui::vec2(0.0, 24.0));
+        assert_eq!(seek_bar_click_sec(100.0, zero_width, 20.0), None);
+
+        // Reversed (negative width), infinite width, and a NaN edge are
+        // all degenerate for the horizontal fraction.
+        let reversed = egui::Rect {
+            min: egui::pos2(300.0, 20.0),
+            max: egui::pos2(100.0, 44.0),
+        };
+        assert_eq!(seek_bar_click_sec(200.0, reversed, 20.0), None);
+        let infinite_width = egui::Rect {
+            min: egui::pos2(100.0, 20.0),
+            max: egui::pos2(f32::INFINITY, 44.0),
+        };
+        assert_eq!(seek_bar_click_sec(200.0, infinite_width, 20.0), None);
+        let nan_edge = egui::Rect {
+            min: egui::pos2(100.0, 20.0),
+            max: egui::pos2(f32::NAN, 44.0),
+        };
+        assert_eq!(seek_bar_click_sec(200.0, nan_edge, 20.0), None);
+    }
+
     #[test]
     fn loop_progress_helpers_follow_enabled_and_effective_range() {
         fn enabled_range_state() -> TransportState {
@@ -3034,6 +3282,73 @@ mod tests {
         // the documented fallback label.
         assert!(!t.toggle_loop());
         assert_eq!(t.format_loop_range(), "Loop off");
+    }
+
+    #[test]
+    fn transport_timecode_label_strings_t1882() {
+        // "{cur} / {dur}" from format_transport_timecode (mm:ss.s),
+        // sanitized via sanitize_duration / clamp_time.
+        let cases: [((f64, f64), &str); 14] = [
+            ((0.0, 60.0), "00:00.0 / 01:00.0"),
+            ((12.0, 34.5), "00:12.0 / 00:34.5"),
+            ((34.5, 34.5), "00:34.5 / 00:34.5"),
+            ((65.5, 600.0), "01:05.5 / 10:00.0"),
+            // Zero (unknown) duration: the duration renders 00:00.0
+            // and a finite playhead is left unbounded, not clamped
+            // to zero.
+            ((12.0, 0.0), "00:12.0 / 00:00.0"),
+            ((0.0, 0.0), "00:00.0 / 00:00.0"),
+            // Invalid durations sanitize to unknown (0.0).
+            ((12.0, -5.0), "00:12.0 / 00:00.0"),
+            ((12.0, f64::NAN), "00:12.0 / 00:00.0"),
+            ((12.0, f64::INFINITY), "00:12.0 / 00:00.0"),
+            // Playhead sanitization / clamping.
+            ((-2.0, 60.0), "00:00.0 / 01:00.0"),
+            ((f64::NAN, 60.0), "00:00.0 / 01:00.0"),
+            ((f64::NEG_INFINITY, 60.0), "00:00.0 / 01:00.0"),
+            ((999.0, 60.0), "01:00.0 / 01:00.0"),
+            ((f64::INFINITY, 60.0), "01:00.0 / 01:00.0"),
+        ];
+        for ((playhead_sec, duration_sec), expected) in cases {
+            assert_eq!(
+                transport_timecode_label_for(playhead_sec, duration_sec),
+                expected,
+                "playhead {playhead_sec}, duration {duration_sec}"
+            );
+        }
+        // +inf with an unknown duration reads as the duration (0.0).
+        assert_eq!(
+            transport_timecode_label_for(f64::INFINITY, 0.0),
+            "00:00.0 / 00:00.0"
+        );
+
+        // State delegate: exactly transport_timecode_label_for over
+        // the stored playhead_sec / duration_sec fields.
+        let mut t = TransportState::new(34.5, 30.0);
+        t.seek_clamped(12.0);
+        assert_eq!(transport_timecode_label(&t), "00:12.0 / 00:34.5");
+        assert_eq!(
+            transport_timecode_label(&t),
+            transport_timecode_label_for(t.playhead_sec, t.duration_sec)
+        );
+        // Default / zero-duration states.
+        assert_eq!(
+            transport_timecode_label(&TransportState::default()),
+            "00:00.0 / 00:00.0"
+        );
+        let mut t = TransportState::new(0.0, 30.0);
+        t.seek_clamped(12.0);
+        assert_eq!(transport_timecode_label(&t), "00:12.0 / 00:00.0");
+        // Direct field writes of invalid values sanitize on read and
+        // are not written back (the label takes &TransportState).
+        t.playhead_sec = f64::NAN;
+        t.duration_sec = -5.0;
+        assert_eq!(transport_timecode_label(&t), "00:00.0 / 00:00.0");
+        assert!(t.playhead_sec.is_nan(), "state left unmutated");
+        assert_eq!(t.duration_sec, -5.0, "state left unmutated");
+        t.playhead_sec = 999.0;
+        t.duration_sec = 60.0;
+        assert_eq!(transport_timecode_label(&t), "01:00.0 / 01:00.0");
     }
 
     // --- loop status label + toolbar row (T1213) ---------------------------

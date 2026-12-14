@@ -87,6 +87,12 @@
 //! and reports only chords bound to more than one row, sorted by
 //! chord.
 //!
+//! Shortcut lookup (T1847): [`shortcut_for_chord`] returns the first
+//! action description bound to a chord (normalized exactly as
+//! [`find_shortcut_conflicts`] normalizes), and
+//! [`shortcut_chords_for_action`] returns the chord labels whose
+//! action description contains a given substring.
+//!
 //! Guided tour (Migration 3.12.5, partial): [`HELP_TOUR_STEPS`] and
 //! [`HelpTourState`] are the pure tour catalog/state (navigation
 //! clamps at both ends; [`HelpTourState::finish`] records the current
@@ -309,6 +315,53 @@ pub fn find_shortcut_conflicts(entries: &[ShortcutEntryType]) -> Vec<ShortcutCon
             chord,
             descriptions,
         })
+        .collect()
+}
+
+/// First action description bound to `chord` in `entries` (T1847),
+/// or `None` when no row matches.
+///
+/// Both `chord` and each entry's chord label are normalized with
+/// the exact rule [`find_shortcut_conflicts`] uses — `trim()` then
+/// `to_lowercase()` (internal spacing such as the `"+ / ="` zoom
+/// label is left as-is) — so `"Ctrl/Cmd+S"`, `"ctrl/cmd+s"` and
+/// `" Ctrl/Cmd+S "` all match the same row. Matching is whole-label
+/// equality after normalization, not substring: `"Ctrl/Cmd+Shift"`
+/// matches nothing even though `"Ctrl/Cmd+Shift+S"` exists. When
+/// several rows share the normalized chord (a conflict in
+/// [`find_shortcut_conflicts`] terms), the first row in input
+/// order wins and later duplicates are ignored.
+pub fn shortcut_for_chord(
+    entries: &[ShortcutEntryType],
+    chord: &str,
+) -> Option<&'static str> {
+    let needle = chord.trim().to_lowercase();
+    entries
+        .iter()
+        .find(|(key, _)| key.trim().to_lowercase() == needle)
+        .map(|(_, action)| *action)
+}
+
+/// Chord labels of the rows in `entries` whose action description
+/// contains `action_substring` (T1847), in input order.
+///
+/// The substring is trimmed and lowercased and each action text is
+/// lowercased, so matching is case-insensitive (with surrounding
+/// whitespace ignored); only the action text is searched, never
+/// the chord labels. One label is returned per matching row, so
+/// duplicate rows yield duplicate labels. A blank (after trimming)
+/// substring is contained in every action, so it returns every
+/// row's chord, mirroring [`filter_shortcuts`]' blank-query rule;
+/// a substring matching nothing returns an empty vec.
+pub fn shortcut_chords_for_action(
+    entries: &[ShortcutEntryType],
+    action_substring: &str,
+) -> Vec<&'static str> {
+    let needle = action_substring.trim().to_lowercase();
+    entries
+        .iter()
+        .filter(|(_, action)| action.to_lowercase().contains(&needle))
+        .map(|(key, _)| *key)
         .collect()
 }
 
@@ -1564,5 +1617,127 @@ mod tests {
             ("Shift+K", "Not a real binding, still a distinct chord"),
         ];
         assert!(find_shortcut_conflicts(&distinct).is_empty());
+    }
+
+    #[test]
+    fn shortcut_for_chord_real_catalog_and_whitespace_case_variants() {
+        // T1847: verified against the real catalog above —
+        // ("Ctrl/Cmd+S", "Save project") is a SHORTCUTS row.
+        assert_eq!(
+            shortcut_for_chord(SHORTCUTS, "Ctrl/Cmd+S"),
+            Some("Save project")
+        );
+        // Same trim + lowercase normalization find_shortcut_conflicts
+        // uses, applied to both the query and each row's label.
+        for chord in ["ctrl/cmd+s", "CTRL/CMD+S", " Ctrl/Cmd+S ", "\tCtrl/Cmd+s\n"] {
+            assert_eq!(
+                shortcut_for_chord(SHORTCUTS, chord),
+                Some("Save project"),
+                "chord {chord:?}"
+            );
+        }
+        // Another real row, for the same variants.
+        assert_eq!(shortcut_for_chord(SHORTCUTS, "space"), Some("Play / pause"));
+        assert_eq!(
+            shortcut_for_chord(SHORTCUTS, " SHIFT+DELETE "),
+            Some(
+                "Ripple-delete selected clip (following same-track clips shift left by its duration)"
+            )
+        );
+    }
+
+    #[test]
+    fn shortcut_for_chord_miss_is_none_and_match_is_not_substring() {
+        // No such chord in the real catalog.
+        assert_eq!(shortcut_for_chord(SHORTCUTS, "Ctrl/Cmd+Q"), None);
+        assert_eq!(shortcut_for_chord(SHORTCUTS, "F1"), None);
+        // Blank queries match no real row (none has a blank label).
+        assert_eq!(shortcut_for_chord(SHORTCUTS, ""), None);
+        assert_eq!(shortcut_for_chord(SHORTCUTS, "   "), None);
+        // Whole-label equality, not substring: prefixes/suffixes of
+        // real chords miss even though a row contains them.
+        assert_eq!(shortcut_for_chord(SHORTCUTS, "Ctrl/Cmd+Shift"), None);
+        assert_eq!(shortcut_for_chord(SHORTCUTS, "Ctrl/Cmd"), None);
+        assert_eq!(shortcut_for_chord(SHORTCUTS, "Shift"), None);
+        // Empty catalog never matches.
+        let empty: &[ShortcutEntryType] = &[];
+        assert_eq!(shortcut_for_chord(empty, "Ctrl/Cmd+S"), None);
+    }
+
+    #[test]
+    fn shortcut_for_chord_first_match_wins_on_duplicate_chords() {
+        // Rows conflicting under find_shortcut_conflicts also collide
+        // here; the first in input order is the documented winner.
+        let entries: [ShortcutEntryType; 3] = [
+            ("Ctrl/Cmd+S", "Save project"),
+            (" ctrl/cmd+s ", "Save again"),
+            ("J", "Shuttle reverse"),
+        ];
+        assert_eq!(shortcut_for_chord(&entries, "CTRL/CMD+S"), Some("Save project"));
+        // A later duplicate is reachable only when it comes first.
+        let reversed: [ShortcutEntryType; 2] = [
+            ("ctrl/cmd+s", "Save again"),
+            ("Ctrl/Cmd+S", "Save project"),
+        ];
+        assert_eq!(shortcut_for_chord(&reversed, "Ctrl/Cmd+S"), Some("Save again"));
+    }
+
+    #[test]
+    fn shortcut_chords_for_action_real_catalog_substring_hits() {
+        // Both Redo chords, in catalog order — the action-substring
+        // counterpart of filter_shortcuts' action hits.
+        let redo = vec!["Ctrl/Cmd+Shift+Z", "Ctrl/Cmd+Y"];
+        for needle in ["redo", "REDO", "Redo", "  redo  "] {
+            assert_eq!(
+                shortcut_chords_for_action(SHORTCUTS, needle),
+                redo,
+                "needle {needle:?}"
+            );
+        }
+        // Substring (not whole-action) matching: "Save project" also
+        // prefixes "Save project as...", so both save rows hit.
+        assert_eq!(
+            shortcut_chords_for_action(SHORTCUTS, "save project"),
+            vec!["Ctrl/Cmd+S", "Ctrl/Cmd+Shift+S"]
+        );
+        assert_eq!(
+            shortcut_chords_for_action(SHORTCUTS, "Play / Pause"),
+            vec!["Space"]
+        );
+        // Action text only: chord-label text that appears in no
+        // action ("ctrl") matches nothing here.
+        assert!(shortcut_chords_for_action(SHORTCUTS, "ctrl").is_empty());
+        assert!(shortcut_chords_for_action(SHORTCUTS, "ctrl/cmd+s").is_empty());
+    }
+
+    #[test]
+    fn shortcut_chords_for_action_miss_blank_and_input_order() {
+        // Misses return an empty vec, not a panic.
+        assert!(shortcut_chords_for_action(SHORTCUTS, "zzzz-not-an-action").is_empty());
+        let empty: &[ShortcutEntryType] = &[];
+        assert!(shortcut_chords_for_action(empty, "redo").is_empty());
+        assert!(shortcut_chords_for_action(empty, "").is_empty());
+
+        // Blank needle: contained in every action, so every chord
+        // in input order (mirrors filter_shortcuts' blank rule).
+        let all_keys: Vec<&'static str> = SHORTCUTS.iter().map(|(key, _)| *key).collect();
+        for needle in ["", "   "] {
+            assert_eq!(
+                shortcut_chords_for_action(SHORTCUTS, needle),
+                all_keys,
+                "blank needle {needle:?}"
+            );
+        }
+
+        // Input order preserved (not sorted), one label per row.
+        let entries: [ShortcutEntryType; 3] = [
+            ("Zed", "Alpha redo"),
+            ("J", "Shuttle reverse"),
+            ("Aye", "redo thing"),
+        ];
+        assert_eq!(
+            shortcut_chords_for_action(&entries, "REDO"),
+            vec!["Zed", "Aye"]
+        );
     }
 }

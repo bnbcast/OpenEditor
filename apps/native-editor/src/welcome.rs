@@ -70,7 +70,9 @@
 //! does not go through `WelcomeAction`, so the app shell polls
 //! `take_recovery_accept` after each `show_welcome_panel` call and
 //! owns loading the autosave; see
-//! [`WelcomeState::take_recovery_accept`].
+//! [`WelcomeState::take_recovery_accept`]. Once loaded, the typed
+//! autosave can be rendered as a one-line banner summary by
+//! [`recovery_summary`] (T1845).
 //!
 //! Recent projects are found by scanning a directory: the directory
 //! named by the `OPENREEL_PROJECTS_DIR` environment variable when set,
@@ -112,6 +114,12 @@
 //! caller. Removal never grows the list; touching an entry moves it
 //! to the front and truncates the list back to
 //! [`MAX_RECENT_PROJECTS`], dropping any tail beyond the cap.
+//! Manual reorder ([`move_recent_project`] /
+//! [`move_recent_project_by_path`]) likewise only moves one row in
+//! that in-memory list to a new index: [`WelcomeState::selected`]
+//! follows the moved/shifted row, [`WelcomeState::pinned`] is
+//! unchanged, and a rescan overwrites the manual order — persisting
+//! it across sessions is the caller's job.
 //!
 //! Pinned recents (T1652) are the persisted exception: paths in
 //! [`WelcomeState::pinned`] (pin order, capped at
@@ -159,16 +167,18 @@
 //!
 //! This module depends only on `std`, `eframe::egui` (which is
 //! present under both the 0.29 and 0.30 scaffold dependency sets),
-//! and the sibling [`crate::templates`] gallery, and deliberately
-//! avoids version-specific egui APIs.
+//! the sibling [`crate::templates`] gallery, and [`crate::model`]
+//! (only for [`recovery_summary`]'s [`model::ProjectFile`]
+//! parameter), and deliberately avoids version-specific egui APIs.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
 
 use crate::autosave;
+use crate::model;
 use crate::project_io;
 use crate::templates;
 
@@ -255,6 +265,10 @@ pub const RECOVERY_RECOVER_TEXT: &str = "Recover";
 /// Label of the recovery banner's dismiss button (see
 /// [`WelcomeState::dismiss_recovery`]).
 pub const RECOVERY_DISMISS_TEXT: &str = "Dismiss";
+
+/// Exact fallback returned by [`recovery_summary`] (T1845) for a
+/// recovered project whose timeline holds no clips in total.
+pub const RECOVERY_NO_CLIPS_TEXT: &str = "No clips yet";
 
 // ---------------------------------------------------------------------
 // Screen state
@@ -1296,7 +1310,10 @@ pub fn filter_recents(recents: &[RecentProject], query: &str) -> Vec<RecentProje
 /// [`WelcomeState::selected`]: the T875 search filter only changes
 /// which rows are rendered, so keyboard navigation moves the
 /// selection through hidden rows too and never consults
-/// [`filtered_recent_indices`].
+/// [`filtered_recent_indices`]. Callers that instead want to step
+/// only through the rendered rows should use
+/// [`move_recents_selection`], which moves over the
+/// pinned-first, filtered view.
 pub fn move_recent_selection(current: Option<usize>, len: usize, delta: i32) -> Option<usize> {
     if len == 0 {
         return None;
@@ -1317,6 +1334,200 @@ pub fn move_recent_selection(current: Option<usize>, len: usize, delta: i32) -> 
         Some(index) => (index as i128 + delta as i128).clamp(0, last),
     };
     Some(next as usize)
+}
+
+/// Move the recents selection by `delta` rendered rows, over the
+/// *visible* rows only: the pinned-first order filtered by
+/// [`WelcomeState::recents_query`] (see
+/// [`WelcomeState::visible_ordered_recent_indices`]). Sets
+/// [`WelcomeState::selected`] to the full-list index of the row
+/// landed on and returns that same value.
+///
+/// Unlike [`move_recent_selection`] — the full-list helper the
+/// welcome panel's T989 keyboard navigation uses, which steps
+/// through hidden rows too — this helper finds the current
+/// full-list [`WelcomeState::selected`] index's *position* in the
+/// visible list, moves that position by `delta`, and maps the
+/// result back through the visible list. So under a filter (or a
+/// non-empty pin list) a `+1` step lands on the next rendered row,
+/// skipping hidden full-list rows, and the returned/stored index
+/// still indexes the full [`WelcomeState::recent`] list.
+///
+/// CLAMP, no wrap: the visible position is clamped into the
+/// visible list, so moving past either rendered end stays on that
+/// end row instead of wrapping to the other end.
+///
+/// No visible entries (an empty `recent`, or a query matching
+/// nothing) always clears the selection:
+/// [`WelcomeState::selected`] becomes `None` and `None` is
+/// returned, whatever `delta` was.
+///
+/// When the current selection has no visible position — no
+/// selection (`None`), a selection the filter hides, or a stale
+/// out-of-bounds index — the direction alone picks an end row:
+/// any positive `delta` selects the first visible row and any
+/// negative `delta` selects the last visible row (however large
+/// the magnitude; it does not then step further into the list).
+/// This mirrors the `None` start of [`move_recent_selection`],
+/// applied to the visible position. A `delta` of `0` is a no-op in
+/// that case: the selection is left exactly as it was (still
+/// `None`, hidden, or stale) and that unchanged value is returned;
+/// with a visible selection, `delta == 0` likewise keeps it. (The
+/// empty-visible case above is the one exception: it clears.)
+///
+/// Pure and view-only apart from `selected`: `recent`, `pinned`
+/// and `recents_query` are never mutated.
+pub fn move_recents_selection(state: &mut WelcomeState, delta: i32) -> Option<usize> {
+    let visible = state.visible_ordered_recent_indices();
+    if visible.is_empty() {
+        state.selected = None;
+        return None;
+    }
+    let current_position = state
+        .selected
+        .and_then(|selected| visible.iter().position(|&index| index == selected));
+    // Reuse the full-list clamp on the *visible position*: `None`
+    // here means no visible position (no/hidden/stale selection),
+    // so the direction picks an end row, exactly as documented.
+    let next_position = match move_recent_selection(current_position, visible.len(), delta) {
+        Some(position) => position,
+        // Only reachable for `delta == 0` with no visible position
+        // (a non-empty list yields a row for every other case):
+        // a zero move is a no-op, so return the untouched selection.
+        None => return state.selected,
+    };
+    let next = visible[next_position];
+    state.selected = Some(next);
+    Some(next)
+}
+
+/// Select the first visible recents row (see
+/// [`WelcomeState::visible_ordered_recent_indices`]: pinned-first,
+/// filtered by [`WelcomeState::recents_query`]): sets
+/// [`WelcomeState::selected`] to that row's full-list index and
+/// returns it. With no visible entries the selection is cleared
+/// to `None` and `None` is returned.
+pub fn select_first_visible(state: &mut WelcomeState) -> Option<usize> {
+    let first = state.visible_ordered_recent_indices().first().copied();
+    state.selected = first;
+    first
+}
+
+/// Select the last visible recents row (see
+/// [`WelcomeState::visible_ordered_recent_indices`]: pinned-first,
+/// filtered by [`WelcomeState::recents_query`]): sets
+/// [`WelcomeState::selected`] to that row's full-list index and
+/// returns it. With no visible entries the selection is cleared
+/// to `None` and `None` is returned.
+pub fn select_last_visible(state: &mut WelcomeState) -> Option<usize> {
+    let last = state.visible_ordered_recent_indices().last().copied();
+    state.selected = last;
+    last
+}
+
+/// Whether [`WelcomeState::selected`] currently points at a
+/// visible row: `true` only when a selection exists and its
+/// full-list index appears in
+/// [`WelcomeState::visible_ordered_recent_indices`] (pinned-first,
+/// filtered by [`WelcomeState::recents_query`]). `false` for no
+/// selection, for a selection the current query hides, and for a
+/// stale out-of-bounds selection. Pure: mutates nothing.
+pub fn recents_selection_is_visible(state: &WelcomeState) -> bool {
+    match state.selected {
+        Some(selected) => state
+            .visible_ordered_recent_indices()
+            .iter()
+            .any(|&index| index == selected),
+        None => false,
+    }
+}
+
+/// Move the entry at `from` in [`WelcomeState::recent`] to index
+/// `to` (T1871 manual reorder): the entry is removed at `from` and
+/// inserted at `to`, so it ends up at `to` and every entry between
+/// the two indices shifts by one toward `from`, preserving the
+/// relative order of all other entries. For example, on
+/// `[a, b, c, d]` moving `0 -> 2` yields `[b, c, a, d]`, and
+/// moving `3 -> 1` yields `[a, d, b, c]`. Pure and in-memory only:
+/// no filesystem access, nothing is truncated, de-duplicated, or
+/// re-sorted, and a later rescan ([`WelcomeState::refresh`] /
+/// [`WelcomeState::poll_scan`]) replaces `recent` wholesale, so
+/// persisting a manual order across scans/sessions is the
+/// caller's job (as for [`touch_recent_project`]).
+///
+/// Returns `true` when the move was applied — and also for the
+/// in-bounds `from == to` no-op, which changes nothing but reports
+/// success because the entry is already at its destination.
+/// Returns `false`, leaving `recent`,
+/// [`WelcomeState::selected`], and [`WelcomeState::pinned`] all
+/// untouched, when either index is out of bounds
+/// (`from >= recent.len()` or `to >= recent.len()`); the bounds
+/// check runs first, so even `0 -> 0` on an empty list is `false`.
+///
+/// Selection remap: [`WelcomeState::selected`] indexes the full
+/// list, so it is remapped to keep pointing at the same project:
+/// `Some(from)` (the moved entry was selected) becomes `Some(to)`;
+/// a selection strictly between the two indices shifts by one
+/// relative to the move (`from < to`: `selected - 1` for
+/// `from < selected <= to`; `to < from`: `selected + 1` for
+/// `to <= selected < from`); any other selection is outside the
+/// shifted range and keeps its index, as does `None`. A stale
+/// out-of-bounds selection is likewise left exactly as it was (it
+/// cannot fall in the in-bounds remap ranges above) rather than
+/// being clamped here.
+///
+/// [`WelcomeState::pinned`] is never mutated: pin membership and
+/// pin order are independent path state, so a moved pinned project
+/// stays pinned in its original pin position and
+/// [`WelcomeState::ordered_recents`] still renders pinned rows
+/// first — only the unpinned rows follow the new `recent` order.
+pub fn move_recent_project(state: &mut WelcomeState, from: usize, to: usize) -> bool {
+    if from >= state.recent.len() || to >= state.recent.len() {
+        return false;
+    }
+    if from == to {
+        return true;
+    }
+    let entry = state.recent.remove(from);
+    state.recent.insert(to, entry);
+    if let Some(selected) = state.selected {
+        state.selected = Some(if selected == from {
+            to
+        } else if from < to && selected > from && selected <= to {
+            selected - 1
+        } else if to < from && selected >= to && selected < from {
+            selected + 1
+        } else {
+            selected
+        });
+    }
+    true
+}
+
+/// Move the first entry in [`WelcomeState::recent`] whose path
+/// equals `path` to index `to` ([`move_recent_project`]): the
+/// by-path twin of the index form, for row actions that carry a
+/// path rather than a full-list index.
+///
+/// Matching is plain [`Path`] equality, as in
+/// [`remove_recent_project`] — no canonicalisation or
+/// case-folding — and with duplicate paths the *first* match is
+/// the one moved (use [`move_recent_project`] directly to move a
+/// later duplicate by index). An unknown path returns `false` and
+/// leaves the state untouched; a known path delegates entirely,
+/// so an out-of-bounds `to` is likewise `false`/untouched, moving
+/// the already-there entry (`to` equals its current index) is the
+/// documented `true` no-op, and the selection/`pinned` semantics
+/// are exactly [`move_recent_project`]'s.
+pub fn move_recent_project_by_path(state: &mut WelcomeState, path: &Path, to: usize) -> bool {
+    let Some(from) = state
+        .recent
+        .iter()
+        .position(|project| project.path.as_path() == path)
+    else {
+        return false;
+    };
+    move_recent_project(state, from, to)
 }
 
 /// The projects directory: `$OPENREEL_PROJECTS_DIR` when set and
@@ -1633,6 +1844,69 @@ pub fn recovery_prompt_for_decision(
         autosave::RecoveryDecision::UseProject | autosave::RecoveryDecision::NoAutosave => {
             RecoveryPrompt::None
         }
+    }
+}
+
+/// One-line summary of a recovered (autosave-loaded) project for
+/// the crash-recovery banner (T1845):
+/// `"{n} clips · {duration} · saved {when}"`, e.g.
+/// `"3 clips · 1m 30s · saved 2024-01-01 00:00:00"`. Pure: the
+/// caller loads the autosave itself (e.g. via
+/// [`autosave::load_autosave_project`], which returns the typed
+/// [`model::ProjectFile`] this takes) and passes the result here.
+///
+/// Adapted to the fields [`model::ProjectFile`] actually carries:
+///
+/// * `n` is the clip count summed over every track of
+///   `project.project.timeline` ([`model::Track::clip_count`]);
+///   `1` renders singular (`"1 clip"`).
+/// * `{duration}` is the stored [`model::Timeline::duration`]
+///   field (seconds; not derived from clip ends), sanitized —
+///   non-finite or negative values become `0` — rounded to whole
+///   seconds and formatted with
+///   [`templates::format_duration_secs`] (`"45s"`, `"1m 30s"`).
+/// * `{when}` is `project.project.modified_at` (epoch
+///   milliseconds) formatted with [`format_mtime`] (UTC
+///   `"YYYY-MM-DD HH:MM:SS"`). A non-positive `modified_at`
+///   counts as unset: the whole `· saved …` segment is then
+///   omitted rather than inventing a date.
+///
+/// Fallback: a project with zero clips in total returns
+/// [`RECOVERY_NO_CLIPS_TEXT`] (`"No clips yet"`) exactly,
+/// whatever its stored duration or `modified_at`.
+pub fn recovery_summary(project: &model::ProjectFile) -> String {
+    let timeline = &project.project.timeline;
+    let clip_count: usize = timeline
+        .tracks
+        .iter()
+        .map(model::Track::clip_count)
+        .sum();
+    if clip_count == 0 {
+        return RECOVERY_NO_CLIPS_TEXT.to_string();
+    }
+    let duration_secs: u32 = if timeline.duration.is_finite() && timeline.duration > 0.0 {
+        timeline.duration.round() as u32
+    } else {
+        0
+    };
+    let clips = if clip_count == 1 {
+        "1 clip".to_string()
+    } else {
+        format!("{clip_count} clips")
+    };
+    let duration = templates::format_duration_secs(duration_secs);
+    let saved = if project.project.modified_at > 0 {
+        UNIX_EPOCH
+            .checked_add(Duration::from_millis(
+                project.project.modified_at as u64,
+            ))
+            .map(|time| format!(" · saved {}", format_mtime(time)))
+    } else {
+        None
+    };
+    match saved {
+        Some(saved) => format!("{clips} · {duration}{saved}"),
+        None => format!("{clips} · {duration}"),
     }
 }
 
@@ -3553,6 +3827,275 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // -- recent-project manual reorder (T1871) -------------------------
+    //
+    // `move_recent_project` / `move_recent_project_by_path` are pure
+    // in-memory remove+insert moves on the full `recent` list: the
+    // moved entry lands exactly at `to`, entries between `from`
+    // and `to` shift by one, `selected` is remapped onto the same
+    // project, and `pinned` (path-only state) is untouched.
+
+    #[test]
+    fn move_recent_project_down_up_exact_order_and_selection_follows() {
+        let dir = temp_fixture_dir("move-recent-order");
+        let mut state = WelcomeState::with_dir(&dir);
+        let fixture = vec![
+            recent("a.oreel", Some(at(40))),
+            recent("b.oreel", Some(at(30))),
+            recent("c.oreel", Some(at(20))),
+            recent("d.oreel", Some(at(10))),
+        ];
+        let names = |state: &WelcomeState| -> Vec<&str> {
+            state.recent.iter().map(|p| p.name.as_str()).collect()
+        };
+
+        // Down, moved row selected: the selection follows it to `to`.
+        state.recent = fixture.clone();
+        state.selected = Some(0);
+        assert!(move_recent_project(&mut state, 0, 2));
+        assert_eq!(
+            names(&state),
+            ["b.oreel", "c.oreel", "a.oreel", "d.oreel"]
+        );
+        assert_eq!(state.selected, Some(2));
+        assert_eq!(
+            state.selected_project().map(|p| p.name.as_str()),
+            Some("a.oreel")
+        );
+
+        // Up, moved row selected: the selection follows it back.
+        assert!(move_recent_project(&mut state, 2, 0));
+        assert_eq!(
+            names(&state),
+            ["a.oreel", "b.oreel", "c.oreel", "d.oreel"]
+        );
+        assert_eq!(state.selected, Some(0));
+        assert_eq!(
+            state.selected_project().map(|p| p.name.as_str()),
+            Some("a.oreel")
+        );
+
+        // Down, selected row between `from` and `to`: it shifts
+        // toward the front (`from < selected <= to` -> `selected - 1`).
+        state.recent = fixture.clone();
+        state.selected = Some(2); // c.oreel
+        assert!(move_recent_project(&mut state, 0, 2));
+        assert_eq!(
+            names(&state),
+            ["b.oreel", "c.oreel", "a.oreel", "d.oreel"]
+        );
+        assert_eq!(state.selected, Some(1));
+        assert_eq!(
+            state.selected_project().map(|p| p.name.as_str()),
+            Some("c.oreel")
+        );
+
+        // Up, selected row between `to` and `from`: it shifts
+        // toward the back (`to <= selected < from` -> `selected + 1`).
+        state.recent = fixture.clone();
+        state.selected = Some(1); // b.oreel
+        assert!(move_recent_project(&mut state, 3, 1));
+        assert_eq!(
+            names(&state),
+            ["a.oreel", "d.oreel", "b.oreel", "c.oreel"]
+        );
+        assert_eq!(state.selected, Some(2));
+        assert_eq!(
+            state.selected_project().map(|p| p.name.as_str()),
+            Some("b.oreel")
+        );
+
+        // Outside the shifted range: index and project are unchanged.
+        state.recent = fixture.clone();
+        state.selected = Some(0); // a.oreel, before `to == 1`
+        assert!(move_recent_project(&mut state, 3, 1));
+        assert_eq!(
+            names(&state),
+            ["a.oreel", "d.oreel", "b.oreel", "c.oreel"]
+        );
+        assert_eq!(state.selected, Some(0));
+
+        // No selection stays `None`; a stale out-of-bounds selection
+        // is left exactly as it was rather than clamped.
+        state.recent = fixture.clone();
+        state.selected = None;
+        assert!(move_recent_project(&mut state, 1, 3));
+        assert_eq!(
+            names(&state),
+            ["a.oreel", "c.oreel", "d.oreel", "b.oreel"]
+        );
+        assert_eq!(state.selected, None);
+        state.selected = Some(99);
+        assert!(move_recent_project(&mut state, 3, 0));
+        assert_eq!(
+            names(&state),
+            ["b.oreel", "a.oreel", "c.oreel", "d.oreel"]
+        );
+        assert_eq!(state.selected, Some(99));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn move_recent_project_oob_untouched_and_same_index_is_true_noop() {
+        let dir = temp_fixture_dir("move-recent-oob");
+        let mut state = WelcomeState::with_dir(&dir);
+        state.recent = vec![
+            recent("a.oreel", Some(at(30))),
+            recent("b.oreel", Some(at(20))),
+            recent("c.oreel", Some(at(10))),
+        ];
+        assert!(state.pin(Path::new("c.oreel")));
+        state.selected = Some(1);
+        let before_recent = state.recent.clone();
+        let before_pinned = state.pinned.clone();
+
+        // Any out-of-bounds index (`>= len`, on either side) is a
+        // `false` miss that leaves list, selection, and pins alone.
+        for (from, to) in [(0, 3), (3, 0), (99, 0), (0, 99), (99, 99)] {
+            assert!(
+                !move_recent_project(&mut state, from, to),
+                "{from} -> {to} is out of bounds"
+            );
+            assert_eq!(state.recent, before_recent);
+            assert_eq!(state.selected, Some(1));
+            assert_eq!(state.pinned, before_pinned);
+        }
+
+        // In bounds, `from == to` is the documented `true` no-op:
+        // success (already at the destination), nothing changes.
+        assert!(move_recent_project(&mut state, 1, 1));
+        assert_eq!(state.recent, before_recent);
+        assert_eq!(state.selected, Some(1));
+        assert_eq!(state.pinned, before_pinned);
+
+        // Empty list: every move is out of bounds — the bounds
+        // check runs before the `from == to` no-op, so `0 -> 0`
+        // is `false` here, not `true`.
+        state.recent.clear();
+        state.selected = None;
+        assert!(!move_recent_project(&mut state, 0, 0));
+        assert!(!move_recent_project(&mut state, 0, 1));
+        assert!(state.recent.is_empty());
+        assert_eq!(state.selected, None);
+        assert_eq!(state.pinned, before_pinned);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn move_recent_project_by_path_moves_and_leaves_pinned_untouched() {
+        let dir = temp_fixture_dir("move-recent-by-path");
+        let mut state = WelcomeState::with_dir(&dir);
+        let fixture = vec![
+            recent("a.oreel", Some(at(40))),
+            recent("b.oreel", Some(at(30))),
+            recent("c.oreel", Some(at(20))),
+            recent("d.oreel", Some(at(10))),
+        ];
+        state.recent = fixture.clone();
+        // Pin order is append order: [c, a]. Reordering `recent`
+        // must never disturb these paths or their order.
+        assert!(state.pin(Path::new("c.oreel")));
+        assert!(state.pin(Path::new("a.oreel")));
+        let before_pinned = state.pinned.clone();
+        let names = |state: &WelcomeState| -> Vec<&str> {
+            state.recent.iter().map(|p| p.name.as_str()).collect()
+        };
+
+        // Unknown path: `false`, state untouched.
+        state.selected = Some(1);
+        assert!(!move_recent_project_by_path(
+            &mut state,
+            Path::new("nope.oreel"),
+            0
+        ));
+        assert_eq!(
+            names(&state),
+            ["a.oreel", "b.oreel", "c.oreel", "d.oreel"]
+        );
+        assert_eq!(state.selected, Some(1));
+        assert_eq!(state.pinned, before_pinned);
+
+        // Known path down to the last index; the selected entry (b
+        // at 1) follows the move, and the pins survive verbatim.
+        assert!(move_recent_project_by_path(
+            &mut state,
+            Path::new("b.oreel"),
+            3
+        ));
+        assert_eq!(
+            names(&state),
+            ["a.oreel", "c.oreel", "d.oreel", "b.oreel"]
+        );
+        assert_eq!(state.selected, Some(3));
+        assert_eq!(
+            state.selected_project().map(|p| p.name.as_str()),
+            Some("b.oreel")
+        );
+        assert_eq!(
+            state.pinned, before_pinned,
+            "pinned paths/order are unchanged by a reorder"
+        );
+        // Display order is still pinned-first in pin order, then
+        // the (new) scan order of the unpinned rows.
+        let ordered_names: Vec<&str> = state
+            .ordered_recents()
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect();
+        assert_eq!(
+            ordered_names,
+            ["c.oreel", "a.oreel", "d.oreel", "b.oreel"]
+        );
+
+        // Already at `to`: the delegating `true` no-op.
+        assert!(move_recent_project_by_path(
+            &mut state,
+            Path::new("b.oreel"),
+            3
+        ));
+        assert_eq!(
+            names(&state),
+            ["a.oreel", "c.oreel", "d.oreel", "b.oreel"]
+        );
+
+        // Out-of-bounds destination: `false`, untouched (delegated).
+        assert!(!move_recent_project_by_path(
+            &mut state,
+            Path::new("b.oreel"),
+            99
+        ));
+        assert_eq!(
+            names(&state),
+            ["a.oreel", "c.oreel", "d.oreel", "b.oreel"]
+        );
+        assert_eq!(state.selected, Some(3));
+        assert_eq!(state.pinned, before_pinned);
+
+        // Up by path with a shifted selection: b (at 1) is between
+        // `to == 1` and d's `from == 3`, so it shifts to 2.
+        state.recent = fixture.clone();
+        state.selected = Some(1); // b.oreel
+        assert!(move_recent_project_by_path(
+            &mut state,
+            Path::new("d.oreel"),
+            1
+        ));
+        assert_eq!(
+            names(&state),
+            ["a.oreel", "d.oreel", "b.oreel", "c.oreel"]
+        );
+        assert_eq!(state.selected, Some(2));
+        assert_eq!(
+            state.selected_project().map(|p| p.name.as_str()),
+            Some("b.oreel")
+        );
+        assert_eq!(state.pinned, before_pinned);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // -- pinned recents (T1652) ----------------------------------------
     //
     // Pins are path-only ordering state on `WelcomeState`: `pin` /
@@ -3996,6 +4539,270 @@ mod tests {
                 "current={current:?} len={len} delta={delta}"
             );
         }
+    }
+
+    // -- recents visible selection (T1826) ------------------------------
+    //
+    // Visible-ordered stepping over `visible_ordered_recent_indices`
+    // (pinned-first, filtered by the recents query), mapping back to
+    // full-list indices in `selected`: see `move_recents_selection`.
+    // CLAMP, no wrap, as in T989 above.
+
+    #[test]
+    fn move_recents_selection_unfiltered_clamps_both_ends_and_none_start() {
+        let dir = temp_fixture_dir("visible-selection-unfiltered");
+        let mut state = WelcomeState::with_dir(&dir);
+        state.recent = filter_fixture();
+        assert_eq!(state.visible_ordered_recent_indices(), [0, 1, 2]);
+        assert!(state.pinned.is_empty());
+        assert_eq!(state.recents_query, "");
+
+        // Ordinary moves; the return value is the new selection.
+        state.selected = Some(0);
+        assert_eq!(move_recents_selection(&mut state, 1), Some(1));
+        assert_eq!(state.selected, Some(1));
+        assert_eq!(move_recents_selection(&mut state, 1), Some(2));
+
+        // Clamp at the last row — never wrap to the first.
+        assert_eq!(move_recents_selection(&mut state, 1), Some(2));
+        assert_eq!(
+            move_recents_selection(&mut state, 99),
+            Some(2),
+            "a large positive delta clamps at the last row"
+        );
+
+        // Back up, then clamp at the first row.
+        assert_eq!(move_recents_selection(&mut state, -1), Some(1));
+        assert_eq!(move_recents_selection(&mut state, -99), Some(0));
+        assert_eq!(
+            move_recents_selection(&mut state, -1),
+            Some(0),
+            "moving up from the first row clamps, never wraps"
+        );
+
+        // From no selection the direction picks an end row.
+        state.selected = None;
+        assert_eq!(move_recents_selection(&mut state, 1), Some(0));
+        state.selected = None;
+        assert_eq!(move_recents_selection(&mut state, -1), Some(2));
+
+        // A zero delta keeps a visible selection, and keeps `None`.
+        state.selected = Some(1);
+        assert_eq!(move_recents_selection(&mut state, 0), Some(1));
+        state.selected = None;
+        assert_eq!(move_recents_selection(&mut state, 0), None);
+        assert_eq!(state.selected, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn move_recents_selection_filtered_and_pinned_maps_to_full_indices() {
+        let dir = temp_fixture_dir("visible-selection-filtered");
+        let mut state = WelcomeState::with_dir(&dir);
+        state.recent = vec![
+            RecentProject {
+                name: "alpha one.oreel".to_string(),
+                path: PathBuf::from("alpha-one.oreel"),
+                modified: Some(at(40)),
+            },
+            RecentProject {
+                name: "beta.oreel".to_string(),
+                path: PathBuf::from("beta.oreel"),
+                modified: Some(at(30)),
+            },
+            RecentProject {
+                name: "alpha two.oreel".to_string(),
+                path: PathBuf::from("alpha-two.oreel"),
+                modified: Some(at(20)),
+            },
+            RecentProject {
+                name: "gamma.oreel".to_string(),
+                path: PathBuf::from("gamma.oreel"),
+                modified: Some(at(10)),
+            },
+        ];
+        // "alpha" renders full-list rows 0 and 2 only.
+        state.recents_query = "alpha".to_string();
+        assert_eq!(state.visible_ordered_recent_indices(), [0, 2]);
+
+        // +1 from visible row 0 lands on full-list row 2, skipping
+        // the hidden row 1 — positions are not identities.
+        state.selected = Some(0);
+        assert_eq!(move_recents_selection(&mut state, 1), Some(2));
+        assert_eq!(
+            state.selected_project().map(|p| p.name.as_str()),
+            Some("alpha two.oreel")
+        );
+        // Clamps at the last *visible* row: no step to hidden row 3
+        // and no wrap back to row 0.
+        assert_eq!(move_recents_selection(&mut state, 1), Some(2));
+        assert_eq!(move_recents_selection(&mut state, 99), Some(2));
+        assert_eq!(move_recents_selection(&mut state, -1), Some(0));
+        assert_eq!(
+            move_recents_selection(&mut state, -1),
+            Some(0),
+            "clamps at the first visible row"
+        );
+
+        // A selection the filter hides has no visible position: the
+        // sign of the delta picks the first/last visible row,
+        // whatever the magnitude.
+        state.selected = Some(1);
+        assert!(!recents_selection_is_visible(&state));
+        assert_eq!(
+            move_recents_selection(&mut state, 1),
+            Some(0),
+            "positive delta from a hidden selection selects the first visible row"
+        );
+        state.selected = Some(3);
+        assert_eq!(
+            move_recents_selection(&mut state, -1),
+            Some(2),
+            "negative delta from a hidden selection selects the last visible row"
+        );
+        state.selected = Some(1);
+        assert_eq!(
+            move_recents_selection(&mut state, 99),
+            Some(0),
+            "a large delta from hidden still lands on the end row, not deeper"
+        );
+        // ... except a zero delta, which is a documented no-op.
+        state.selected = Some(1);
+        assert_eq!(move_recents_selection(&mut state, 0), Some(1));
+        assert_eq!(state.selected, Some(1));
+        assert!(!recents_selection_is_visible(&state));
+
+        // Pinned-first is the order stepped over: with c (full-list
+        // row 2) pinned and a blank query the rendered order is
+        // [2, 0, 1], and moves map back to those full-list indices.
+        state.recent = vec![
+            recent("a.oreel", Some(at(30))),
+            recent("b.oreel", Some(at(20))),
+            recent("c.oreel", Some(at(10))),
+        ];
+        state.recents_query.clear();
+        assert!(state.pin(Path::new("c.oreel")));
+        assert_eq!(state.visible_ordered_recent_indices(), [2, 0, 1]);
+        state.selected = Some(2);
+        assert_eq!(move_recents_selection(&mut state, 1), Some(0));
+        assert_eq!(move_recents_selection(&mut state, 1), Some(1));
+        assert_eq!(
+            move_recents_selection(&mut state, 1),
+            Some(1),
+            "clamps at the last rendered row"
+        );
+        assert_eq!(move_recents_selection(&mut state, -1), Some(0));
+        assert_eq!(move_recents_selection(&mut state, -1), Some(2));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn move_recents_selection_empty_clears_and_stale_picks_visible_end() {
+        let dir = temp_fixture_dir("visible-selection-empty-stale");
+        let mut state = WelcomeState::with_dir(&dir);
+
+        // Empty list: every move clears the selection, even a stale
+        // one, and the first/last helpers agree.
+        state.recent = vec![];
+        state.selected = Some(0);
+        assert_eq!(move_recents_selection(&mut state, 1), None);
+        assert_eq!(state.selected, None);
+        state.selected = Some(0);
+        assert_eq!(move_recents_selection(&mut state, -1), None);
+        assert_eq!(state.selected, None);
+        assert_eq!(select_first_visible(&mut state), None);
+        assert_eq!(select_last_visible(&mut state), None);
+        assert_eq!(state.selected, None);
+        assert!(!recents_selection_is_visible(&state));
+
+        // Non-empty list whose query matches nothing: no visible
+        // entries, so the selection is cleared the same way.
+        state.recent = filter_fixture();
+        state.recents_query = "no-such-project".to_string();
+        assert!(state.visible_ordered_recent_indices().is_empty());
+        state.selected = Some(0);
+        assert_eq!(move_recents_selection(&mut state, -1), None);
+        assert_eq!(state.selected, None);
+        assert!(!recents_selection_is_visible(&state));
+
+        // Stale out-of-bounds selection (blank query again): it has
+        // no visible position, so the delta sign picks an end row.
+        state.recents_query.clear();
+        assert_eq!(state.visible_ordered_recent_indices(), [0, 1, 2]);
+        state.selected = Some(99);
+        assert!(!recents_selection_is_visible(&state));
+        assert_eq!(
+            move_recents_selection(&mut state, 1),
+            Some(0),
+            "positive delta from a stale selection selects the first visible row"
+        );
+        state.selected = Some(99);
+        assert_eq!(
+            move_recents_selection(&mut state, -1),
+            Some(2),
+            "negative delta from a stale selection selects the last visible row"
+        );
+        state.selected = Some(99);
+        assert_eq!(move_recents_selection(&mut state, 99), Some(0));
+        // A zero delta is a no-op and leaves the stale index as-is.
+        state.selected = Some(99);
+        assert_eq!(move_recents_selection(&mut state, 0), Some(99));
+        assert_eq!(state.selected, Some(99));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn select_first_last_visible_and_selection_is_visible() {
+        let dir = temp_fixture_dir("visible-selection-helpers");
+        let fixture = filter_fixture();
+        let mut state = WelcomeState::with_dir(&dir);
+        state.recent = fixture.clone();
+
+        // No selection is never visible.
+        state.selected = None;
+        assert!(!recents_selection_is_visible(&state));
+
+        // "projects" renders full-list rows 0 and 1 (row 2 is under
+        // `archive/`); the helpers select by full-list index.
+        state.recents_query = "projects".to_string();
+        assert_eq!(state.visible_ordered_recent_indices(), [0, 1]);
+        assert_eq!(select_first_visible(&mut state), Some(0));
+        assert_eq!(state.selected, Some(0));
+        assert!(recents_selection_is_visible(&state));
+        assert_eq!(state.selected_project(), Some(&fixture[0]));
+        assert_eq!(select_last_visible(&mut state), Some(1));
+        assert_eq!(state.selected, Some(1));
+        assert!(recents_selection_is_visible(&state));
+        assert_eq!(state.selected_project(), Some(&fixture[1]));
+
+        // A hidden selection is not visible, until a helper (or a
+        // move) puts the selection back on a rendered row.
+        state.selected = Some(2);
+        assert!(!recents_selection_is_visible(&state));
+        assert_eq!(select_first_visible(&mut state), Some(0));
+        assert!(recents_selection_is_visible(&state));
+
+        // First/last follow the pinned-first rendered order, not
+        // scan order: pinning row 2 makes it the first visible row.
+        state.recents_query.clear();
+        assert!(state.pin(Path::new("archive/Gamma.oreel")));
+        assert_eq!(state.visible_ordered_recent_indices(), [2, 0, 1]);
+        assert_eq!(select_first_visible(&mut state), Some(2));
+        assert_eq!(select_last_visible(&mut state), Some(1));
+
+        // No visible rows: both helpers clear the selection.
+        state.recents_query = "no-such-project".to_string();
+        assert_eq!(select_first_visible(&mut state), None);
+        assert_eq!(state.selected, None);
+        assert!(!recents_selection_is_visible(&state));
+        state.selected = Some(0);
+        assert_eq!(select_last_visible(&mut state), None);
+        assert_eq!(state.selected, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -4868,6 +5675,107 @@ mod tests {
         assert_eq!(state.pending_recovery_accept, None);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Minimal [`crate::model::ProjectFile`] fixture for the
+    /// `recovery_summary` tests (T1845), mirroring the JSON-built
+    /// `test_project` in `model.rs`: one track per entry of
+    /// `clips_per_track`, with each clip parsed from the same
+    /// minimal clip JSON the `model.rs` tests use.
+    fn recovery_summary_project(
+        clips_per_track: &[usize],
+        duration: f64,
+        modified_at: i64,
+    ) -> crate::model::ProjectFile {
+        let clip = serde_json::json!({
+            "id": "clip-summary",
+            "mediaId": "media-summary",
+            "trackId": "track-summary",
+            "startTime": 0, "duration": 1, "inPoint": 0, "outPoint": 1,
+            "effects": [], "audioEffects": [],
+            "transform": {
+                "position": {"x": 0.5, "y": 0.5},
+                "scale": {"x": 1, "y": 1}, "rotation": 0,
+                "anchor": {"x": 0.5, "y": 0.5}, "opacity": 1
+            },
+            "volume": 1, "keyframes": []
+        });
+        let tracks: Vec<serde_json::Value> = clips_per_track
+            .iter()
+            .enumerate()
+            .map(|(index, count)| {
+                serde_json::json!({
+                    "id": format!("track-summary-{index}"),
+                    "name": format!("Track {}", index + 1),
+                    "type": "video",
+                    "clips": vec![clip.clone(); *count],
+                    "transitions": [], "locked": false, "hidden": false,
+                    "muted": false, "solo": false
+                })
+            })
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "version": crate::model::SCHEMA_VERSION,
+            "project": {
+                "id": "project-summary", "name": "Summary",
+                "createdAt": 0, "modifiedAt": modified_at,
+                "settings": {"width": 1920, "height": 1080, "frameRate": 30,
+                             "sampleRate": 48000, "channels": 2},
+                "mediaLibrary": {"items": []},
+                "timeline": {"duration": duration, "tracks": tracks}
+            }
+        }))
+        .expect("minimal recovery-summary project JSON must parse")
+    }
+
+    #[test]
+    fn recovery_summary_counts_clips_across_tracks_with_duration_and_saved() {
+        // 2 + 1 clips across two tracks, stored duration 90s,
+        // modified_at = 2024-01-01T00:00:00Z in epoch milliseconds.
+        let project = recovery_summary_project(&[2, 1], 90.0, 1_704_067_200_000);
+        assert_eq!(
+            recovery_summary(&project),
+            "3 clips · 1m 30s · saved 2024-01-01 00:00:00"
+        );
+    }
+
+    #[test]
+    fn recovery_summary_singular_clip_and_sub_minute_duration() {
+        let project = recovery_summary_project(&[1], 45.0, 1_704_067_200_000);
+        assert_eq!(
+            recovery_summary(&project),
+            "1 clip · 45s · saved 2024-01-01 00:00:00"
+        );
+    }
+
+    #[test]
+    fn recovery_summary_zero_clips_is_exact_fallback() {
+        assert_eq!(RECOVERY_NO_CLIPS_TEXT, "No clips yet");
+        // Empty tracks, and no tracks at all, both fall back
+        // exactly even with a stored duration / timestamp present.
+        let empty_tracks = recovery_summary_project(&[0, 0], 90.0, 1_704_067_200_000);
+        assert_eq!(recovery_summary(&empty_tracks), "No clips yet");
+        let no_tracks = recovery_summary_project(&[], 90.0, 1_704_067_200_000);
+        assert_eq!(recovery_summary(&no_tracks), "No clips yet");
+    }
+
+    #[test]
+    fn recovery_summary_omits_saved_segment_without_modified_at() {
+        // modified_at == 0 counts as unset: no invented date.
+        // Duration 12.6s rounds to the nearest second.
+        let project = recovery_summary_project(&[2], 12.6, 0);
+        assert_eq!(recovery_summary(&project), "2 clips · 13s");
+    }
+
+    #[test]
+    fn recovery_summary_sanitizes_non_finite_or_negative_duration() {
+        let mut project = recovery_summary_project(&[1], 30.0, 0);
+        project.project.timeline.duration = f64::NAN;
+        assert_eq!(recovery_summary(&project), "1 clip · 0s");
+        project.project.timeline.duration = -5.0;
+        assert_eq!(recovery_summary(&project), "1 clip · 0s");
+        project.project.timeline.duration = f64::INFINITY;
+        assert_eq!(recovery_summary(&project), "1 clip · 0s");
     }
 
     #[test]

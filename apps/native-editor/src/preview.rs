@@ -103,6 +103,22 @@
 //! every playback frame. Exactly one frame is kept, at full size and
 //! as-is (no downscale): ~33MB at 4K, cleared on source load/clear.
 //!
+//! Pool thumbnail upload (T1828): [`upload_thumbnail_rgba`] uploads a
+//! caller-supplied raw RGBA thumbnail into the pane's separate
+//! [`PreviewPane::thumb_texture()`] slot, reusing the program frame's
+//! [`rgba_to_color_image`] conversion and `TextureOptions::LINEAR`
+//! load/`set` machinery (see `upload_color_image`) without touching
+//! the program frame texture. The app-shell pool wiring (filling the
+//! slot from the media-pool thumbnail cache) is a follow-up; this is
+//! the texture-upload seam only.
+//!
+//! Preview frame label (T1917): [`preview_frame_label`] renders the
+//! retained program frame's dimensions from [`PreviewPane::frame_rgba`]
+//! as exactly `{width}x{height}`, or exactly `No frame` when no frame
+//! is retained. It is dims-only: the pane has no retained-frame
+//! counter field to stamp with a frame number (see that function's
+//! docs).
+//!
 //! Colour scopes panel (T1738; MIGRATION 3.3.8 mount): [`paint_scopes`]
 //! (alias [`render_scopes_panel`]) builds the histogram, waveform, and
 //! vectorscope data from that retained frame via the landed builders in
@@ -2041,6 +2057,16 @@ pub struct PreviewPane {
     source: Option<PreviewSource>,
     texture: Option<TextureHandle>,
     texture_size: [u32; 2],
+    /// Pool-thumbnail texture slot (T1828): a second, independent
+    /// texture slot beside the program-frame `texture` above, so a
+    /// pool thumbnail upload never replaces or clears the on-screen
+    /// preview frame (and vice versa). Written only by
+    /// [`upload_thumbnail_rgba`], read via
+    /// [`Self::thumb_texture()`], and dropped via
+    /// [`Self::clear_thumbnail_texture`]. Caller-owned like `crop`:
+    /// `load_source`/`clear_source` do not clear it — the embedder
+    /// owns the pool thumbnail's lifetime.
+    pub thumb_texture: Option<TextureHandle>,
     /// Raw RGBA of the latest successfully applied (uploaded) frame
     /// — `(buffer, width, height)`, buffer exactly `width*height*4`
     /// bytes — retained for [`Self::frame_rgba`] consumers (colour
@@ -2123,6 +2149,102 @@ pub struct PreviewPane {
     /// `clear_pump_pacing_state`) and on a fresh `start_pump`, so a
     /// restarted pump's rate never blends samples from the old stream.
     pump_frame_times: Vec<Instant>,
+}
+
+/// Upload a pool thumbnail from raw 8-bit RGBA into `pane`'s separate
+/// thumbnail slot ([`PreviewPane::thumb_texture()`]) (T1828).
+///
+/// This reuses the program frame's exact upload machinery
+/// (`PreviewPane::upload_color_image`): conversion via
+/// [`rgba_to_color_image`], the same backend oversize guard
+/// ([`oversized_frame_error`] against `max_texture_side`), the same
+/// `TextureOptions::LINEAR` options, and the same load/`set` pattern
+/// — an existing thumbnail handle is reused via
+/// `TextureHandle::set` (so `texture_name` is only consulted when the
+/// handle is first allocated, mirroring the program frame's fixed
+/// `"openreel-preview-frame"` name), otherwise the thumbnail is
+/// allocated with `ctx.load_texture(texture_name, …)`.
+///
+/// Validation happens before any mutation: zero or overflowing
+/// dimensions (checked `width * height * 4`, via
+/// [`expected_rgba_bytes`]), a buffer shorter than that count, or a
+/// frame over the backend's per-side texture limit all return
+/// `false` with `pane` — the thumbnail slot, the program frame
+/// texture, and the error state alike — left exactly as it was. A
+/// buffer longer than `width * height * 4` is accepted and truncated
+/// to one frame, exactly as [`rgba_to_color_image`] treats the grab
+/// path's output. On success the thumbnail is stored (never the
+/// program frame texture, which is untouched either way) and `true`
+/// is returned. Drop the slot with
+/// [`PreviewPane::clear_thumbnail_texture`].
+pub fn upload_thumbnail_rgba(
+    pane: &mut PreviewPane,
+    ctx: &Context,
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    texture_name: &str,
+) -> bool {
+    // Validate first, mutate never on failure: checked
+    // `width * height * 4` (zero/overflowing dims have no expected
+    // size) and a short buffer are both rejected before any handle
+    // is touched, so a previous thumbnail survives a bad upload.
+    let Some(expected) = expected_rgba_bytes(width, height) else {
+        return false;
+    };
+    if rgba.len() < expected {
+        return false;
+    }
+    // Same conversion as the grab/pump paths (it re-validates the
+    // length above and truncates any trailing bytes).
+    let image = match rgba_to_color_image(rgba, width, height) {
+        Ok(image) => image,
+        Err(_) => return false,
+    };
+    // Same real oversize guard as `upload_color_image`: never hand
+    // egui a texture above the backend's per-side limit.
+    let max_side = ctx.input(|i| i.max_texture_side);
+    if oversized_frame_error(image.size[0], image.size[1], max_side).is_some() {
+        return false;
+    }
+    // Same load/`set` pattern (and `TextureOptions::LINEAR`) as
+    // `upload_color_image`: reuse the managed handle when one
+    // exists, allocate with the caller's name only when it does not.
+    if let Some(handle) = pane.thumb_texture.as_mut() {
+        handle.set(image, TextureOptions::LINEAR);
+    } else {
+        pane.thumb_texture = Some(ctx.load_texture(
+            texture_name,
+            image,
+            TextureOptions::LINEAR,
+        ));
+    }
+    true
+}
+
+/// Exact label for `pane`'s retained program frame (T1917), for a
+/// status readout: exactly `No frame` when no frame is retained
+/// ([`PreviewPane::frame_rgba`] is `None` — nothing applied yet, or
+/// the retain was cleared with the texture on source load/clear or a
+/// failed/oversized grab), and exactly `{width}x{height}` (for
+/// example `2x2`) when one is retained, using the retained buffer's
+/// own dimensions.
+///
+/// Dims only — no frame number is invented: `PreviewPane` has no
+/// retained-frame counter field. Its `next_seq` is a grab sequence
+/// number and `last_grabbed_frame` is the index of the most recently
+/// *spawned* grab (stamped at spawn/reject time, whether or not that
+/// grab later applies); neither stamps the frame
+/// [`PreviewPane::frame_rgba`] actually retains, and pumped frames
+/// retain without either one being set for them, so neither could be
+/// labelled as the retained frame's number honestly. The separate
+/// pool-thumbnail slot ([`upload_thumbnail_rgba`]) likewise does not
+/// affect this label: it describes the retained program frame only.
+pub fn preview_frame_label(pane: &PreviewPane) -> String {
+    match pane.frame_rgba() {
+        Some((_, width, height)) => format!("{width}x{height}"),
+        None => "No frame".to_string(),
+    }
 }
 
 impl PreviewPane {
@@ -2534,6 +2656,21 @@ impl PreviewPane {
 
     pub fn texture_size(&self) -> Vec2 {
         Vec2::new(self.texture_size[0] as f32, self.texture_size[1] as f32)
+    }
+
+    /// The pool thumbnail texture uploaded by
+    /// [`upload_thumbnail_rgba`], if any (T1828). Independent of the
+    /// program frame texture ([`Self::texture`]): uploading or
+    /// clearing one never touches the other.
+    pub fn thumb_texture(&self) -> Option<&TextureHandle> {
+        self.thumb_texture.as_ref()
+    }
+
+    /// Drop the pool thumbnail texture (T1828), leaving the program
+    /// frame texture untouched. Safe to call when no thumbnail is
+    /// uploaded.
+    pub fn clear_thumbnail_texture(&mut self) {
+        self.thumb_texture = None;
     }
 
     /// Raw RGBA of the latest successfully applied frame, for
@@ -5542,6 +5679,198 @@ mod tests {
         let second_id = pane.texture().expect("texture retained").id();
         assert_eq!(first_id, second_id, "handle.set reuses the managed texture");
         assert_eq!(pane.texture_size(), Vec2::new(4.0, 1.0));
+    }
+
+    // --- pool thumbnail upload (T1828) ---------------------------------------
+
+    #[test]
+    fn upload_thumbnail_rgba_rejects_bad_dims_and_short_buffers_without_mutation() {
+        let ctx = Context::default();
+        let max_side = ctx.input(|i| i.max_texture_side);
+        let mut pane = PreviewPane::default();
+        assert!(pane.thumb_texture().is_none(), "no thumbnail initially");
+
+        // (rgba, width, height, why): every row must be rejected
+        // before any handle is touched — zero dims, a short buffer,
+        // checked-multiply overflow, and (mirroring
+        // `upload_color_image`'s guard) a frame over the backend's
+        // per-side texture limit.
+        let cases: Vec<(Vec<u8>, u32, u32, &str)> = vec![
+            (vec![], 0, 1, "zero width"),
+            (vec![0u8; 4], 0, 0, "zero dims"),
+            (vec![0u8; 8], 2, 0, "zero height"),
+            (vec![], 1, 1, "empty buffer"),
+            (vec![0u8; 15], 2, 2, "one byte short of 2x2"),
+            (vec![0u8; 16], u32::MAX, u32::MAX, "overflowing dims"),
+            (vec![0u8; 16], u32::MAX, 1, "huge width, short buffer"),
+            (
+                vec![0u8; (max_side + 1) * 4],
+                (max_side + 1) as u32,
+                1,
+                "over the maximum texture side",
+            ),
+        ];
+
+        // On a fresh pane the slot (and the program frame) stay empty.
+        for (rgba, width, height, why) in &cases {
+            assert!(
+                !upload_thumbnail_rgba(&mut pane, &ctx, rgba, *width, *height, "pool-thumb-bad"),
+                "{why}"
+            );
+            assert!(pane.thumb_texture().is_none(), "{why}: slot untouched");
+            assert!(pane.texture().is_none(), "{why}: program texture untouched");
+        }
+
+        // Preload a valid thumbnail (and a program frame) and prove
+        // the same rejections leave both — and the error state —
+        // exactly as they were.
+        assert!(
+            upload_thumbnail_rgba(&mut pane, &ctx, &[0u8; 16], 2, 2, "pool-thumb"),
+            "setup: valid thumbnail uploads"
+        );
+        let thumb_id = pane.thumb_texture().expect("setup uploads").id();
+        pane.texture = Some(ctx.load_texture(
+            "openreel-preview-frame",
+            small_frame(2, 2),
+            TextureOptions::LINEAR,
+        ));
+        pane.texture_size = [2, 2];
+        let frame_id = pane.texture().expect("setup frame uploads").id();
+        pane.last_error = Some("keep".to_string());
+
+        for (rgba, width, height, why) in &cases {
+            assert!(
+                !upload_thumbnail_rgba(&mut pane, &ctx, rgba, *width, *height, "pool-thumb-bad"),
+                "{why}"
+            );
+            assert_eq!(
+                pane.thumb_texture().expect("previous thumbnail survives").id(),
+                thumb_id,
+                "{why}: thumbnail untouched"
+            );
+            assert_eq!(
+                pane.texture().expect("program frame survives").id(),
+                frame_id,
+                "{why}: program texture untouched"
+            );
+            assert_eq!(pane.texture_size(), Vec2::new(2.0, 2.0), "{why}");
+            assert_eq!(pane.last_error(), Some("keep"), "{why}: no mutation");
+        }
+    }
+
+    #[test]
+    fn upload_thumbnail_rgba_uploads_valid_tiny_rgba_reuses_handle_and_clears() {
+        // Headless `Context::default()` texture creation works
+        // exactly as in `poll_reuses_existing_texture_handle` above,
+        // so this exercises the real load/`set` path.
+        let ctx = Context::default();
+        let mut pane = PreviewPane::default();
+        assert!(pane.thumb_texture().is_none());
+        assert!(pane.thumb_texture.is_none(), "field starts empty");
+
+        let rgba_2x2: Vec<u8> = (0..16).collect();
+        assert!(upload_thumbnail_rgba(
+            &mut pane,
+            &ctx,
+            &rgba_2x2,
+            2,
+            2,
+            "pool-thumb-a"
+        ));
+        let first_id = pane.thumb_texture().expect("thumbnail uploads").id();
+        assert!(pane.texture().is_none(), "program frame untouched");
+        assert_eq!(pane.texture_size(), Vec2::ZERO);
+
+        // A second upload (new dims, new name) reuses the managed
+        // handle via `set`, like the program frame path.
+        assert!(upload_thumbnail_rgba(
+            &mut pane,
+            &ctx,
+            &[9u8, 8, 7, 255],
+            1,
+            1,
+            "pool-thumb-b"
+        ));
+        assert_eq!(
+            pane.thumb_texture().expect("thumbnail retained").id(),
+            first_id,
+            "handle.set reuses the managed thumbnail texture"
+        );
+
+        // Extra trailing bytes are truncated to one frame, exactly
+        // as `rgba_to_color_image` treats grab output.
+        assert!(upload_thumbnail_rgba(
+            &mut pane,
+            &ctx,
+            &[1u8, 2, 3, 255, 99, 99],
+            1,
+            1,
+            "pool-thumb-a"
+        ));
+        assert_eq!(
+            pane.thumb_texture().expect("thumbnail retained").id(),
+            first_id,
+            "truncated upload still reuses the handle"
+        );
+        assert!(pane.texture().is_none(), "program frame still untouched");
+
+        // Clearing drops only the thumbnail; clearing again is a
+        // no-op, and an upload after clearing allocates afresh.
+        pane.clear_thumbnail_texture();
+        assert!(pane.thumb_texture().is_none(), "accessor sees the clear");
+        assert!(pane.thumb_texture.is_none(), "field cleared too");
+        assert!(pane.texture().is_none(), "program frame untouched by clear");
+        pane.clear_thumbnail_texture();
+        assert!(pane.thumb_texture().is_none(), "second clear is a no-op");
+        assert!(upload_thumbnail_rgba(
+            &mut pane,
+            &ctx,
+            &[5u8, 6, 7, 255],
+            1,
+            1,
+            "pool-thumb-c"
+        ));
+        assert!(pane.thumb_texture().is_some(), "upload after clear uploads");
+    }
+
+    // --- preview frame label (T1917) -----------------------------------------
+
+    #[test]
+    fn preview_frame_label_no_frame_then_dims_after_uploaded_tiny_frame() {
+        // Headless `Context::default()` upload style mirrors the T1828
+        // tests above; the frame goes through the applied-grab seam
+        // (`queue_frame_message_with_rgba` + `poll`, as in the T1653
+        // retained-frame test below) because that is the path that
+        // retains a program frame for `frame_rgba()` — a thumbnail
+        // upload alone only fills the separate thumb slot.
+        let ctx = Context::default();
+        let mut pane = PreviewPane::default();
+        assert_eq!(pane.frame_rgba(), None, "setup: nothing retained");
+        assert_eq!(
+            preview_frame_label(&pane),
+            "No frame",
+            "exact label when no frame is retained"
+        );
+
+        let rgba_2x2: Vec<u8> = (0..16).collect();
+        queue_frame_message_with_rgba(&mut pane, 1, rgba_2x2.clone(), 2, 2);
+        pane.poll(&ctx);
+        assert_eq!(
+            pane.frame_rgba(),
+            Some((rgba_2x2.as_slice(), 2, 2)),
+            "setup: tiny frame uploaded and retained"
+        );
+        assert_eq!(
+            preview_frame_label(&pane),
+            "2x2",
+            "exact dims-only label for the retained tiny frame"
+        );
+
+        // A later applied frame replaces the retain and the label.
+        let rgba_1x1 = vec![9u8, 8, 7, 255];
+        queue_frame_message_with_rgba(&mut pane, 2, rgba_1x1.clone(), 1, 1);
+        pane.poll(&ctx);
+        assert_eq!(preview_frame_label(&pane), "1x1");
     }
 
     // --- retained frame RGBA (T1653) -----------------------------------------

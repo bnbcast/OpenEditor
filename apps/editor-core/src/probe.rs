@@ -479,6 +479,127 @@ pub fn format_frame_rate(fps: f64) -> String {
     }
 }
 
+/// Greatest common divisor of two integers by Euclid's algorithm
+/// (T1863): `gcd_u64(48, 36) == 12`, and `gcd_u64(0, n) ==
+/// gcd_u64(n, 0) == n`. `gcd_u64(0, 0) == 0` by falling through the
+/// loop (no positive divisor exists for that pair), so callers must
+/// guard the both-zero case before dividing by the result --
+/// `display_aspect_ratio` returns `"unknown"` before reducing.
+pub fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+/// Display aspect ratio (`"16:9"`, `"64:27"`, `"1:1"`) for a
+/// `width` x `height` frame of sample pixels with pixel aspect
+/// ratio `pixel_aspect_ratio` (T1863; cf. the `sample_aspect_ratio`
+/// `"4:3"` golden, whose display ratio is `"64:27"`).
+///
+/// Effective display width is `width * par`, where `par` is
+/// `pixel_aspect_ratio` unwrapped to `1.0` when `None` and
+/// sanitized to `1.0` unless finite and `> 0` (so `NaN`, infinite,
+/// zero and negative values all mean square pixels). Rounding:
+/// the effective width and the height are both rounded to the
+/// nearest integer (`f64::round`, halves away from zero; the
+/// height is a `u32` so its rounding is the identity) and cast to
+/// `u64` (the cast saturates at `u64::MAX` for huge finite PARs),
+/// then the pair is reduced by `gcd_u64` and formatted `"{w}:{h}"`.
+/// The rounding is lossy for non-integer PARs -- e.g. an effective
+/// width of `2560.5` counts as `2561` -- so do not round-trip the
+/// string back to an exact PAR.
+///
+/// Zero dimensions have no display ratio: `width == 0` or
+/// `height == 0` returns exactly `"unknown"`.
+pub fn display_aspect_ratio(
+    width: u32,
+    height: u32,
+    pixel_aspect_ratio: Option<f64>,
+) -> String {
+    if width == 0 || height == 0 {
+        return "unknown".to_string();
+    }
+    let par = pixel_aspect_ratio
+        .filter(|par| par.is_finite() && *par > 0.0)
+        .unwrap_or(1.0);
+    let w_rounded = (width as f64 * par).round() as u64;
+    let h_rounded = height as u64;
+    let g = gcd_u64(w_rounded, h_rounded);
+    if g == 0 {
+        return "unknown".to_string();
+    }
+    format!("{}:{}", w_rounded / g, h_rounded / g)
+}
+
+/// One-line human-readable summary of a [`MediaProbe`] (T1894):
+/// the present parts joined by `" · "`, in dims / fps / codec
+/// order -- raw stored dimensions `"{w}x{h}"` when both are
+/// present and `> 0` (deliberately *not* the reduced display
+/// aspect ratio of [`display_aspect_ratio`]), then
+/// `"{fps}fps"` via [`format_frame_rate`] when `frame_rate` is
+/// finite and `> 0`, then `video_codec` uppercased when
+/// non-blank. An empty probe (no usable part) yields exactly
+/// `"unknown media"`.
+pub fn probe_summary_label(probe: &MediaProbe) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let (Some(w), Some(h)) = (probe.width, probe.height) {
+        if w > 0 && h > 0 {
+            parts.push(format!("{w}x{h}"));
+        }
+    }
+    if let Some(fps) = probe
+        .frame_rate
+        .filter(|fps| fps.is_finite() && *fps > 0.0)
+    {
+        parts.push(format!("{}fps", format_frame_rate(fps)));
+    }
+    if let Some(codec) = probe
+        .video_codec
+        .as_deref()
+        .map(str::trim)
+        .filter(|codec| !codec.is_empty())
+    {
+        parts.push(codec.to_uppercase());
+    }
+    if parts.is_empty() {
+        "unknown media".to_string()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+/// Number of audio streams in `probe` (T1941): the length of
+/// [`MediaProbe::audio_streams`].
+pub fn audio_stream_count(probe: &MediaProbe) -> usize {
+    probe.audio_streams.len()
+}
+
+/// Whether `probe` has any audio stream (T1941): derived from
+/// [`audio_stream_count`] (`> 0`), not from the stored
+/// [`MediaProbe::has_audio`] field, so hand-built probes whose
+/// field and stream list disagree follow the stream list here.
+pub fn has_audio(probe: &MediaProbe) -> bool {
+    audio_stream_count(probe) > 0
+}
+
+/// Language of the first (primary) audio stream (T1941), taken from
+/// that stream's `tags.language` (metadata block, T1080/T1812),
+/// falling back to its header-derived `language` field when the
+/// tags carry none. Only the first stream is consulted (later
+/// streams are not scanned); returns `None` when there are no
+/// audio streams or the first stream has neither value.
+pub fn primary_audio_language(probe: &MediaProbe) -> Option<&str> {
+    let first = probe.audio_streams.first()?;
+    first
+        .tags
+        .language
+        .as_deref()
+        .or(first.language.as_deref())
+}
+
 /// The `fps`/`tbr` token immediately before `needle` on a video
 /// stream line (`25 fps`, `30000/1001 fps`), gated through
 /// `parse_frame_rate` (T1285) so fraction tokens are accepted and
@@ -3413,6 +3534,155 @@ mod tests {
         assert_eq!(probe.width, Some(1280));
         assert_eq!(probe.height, Some(720));
         assert_eq!(probe.frame_rate, None);
+    }
+
+    // --- display_aspect_ratio / gcd_u64 (T1863) -----------------------------
+    // Appended after the T1812 goldens above (left untouched); the
+    // anamorphic case mirrors the golden SAR 4:3 fixture.
+
+    #[test]
+    fn gcd_u64_euclid_and_zero_pairs() {
+        assert_eq!(gcd_u64(0, 0), 0);
+        assert_eq!(gcd_u64(0, 5), 5);
+        assert_eq!(gcd_u64(5, 0), 5);
+        assert_eq!(gcd_u64(48, 36), 12);
+        assert_eq!(gcd_u64(2560, 1080), 40);
+        assert_eq!(gcd_u64(17, 5), 1);
+    }
+
+    #[test]
+    fn display_aspect_ratio_reduces_and_applies_par() {
+        assert_eq!(display_aspect_ratio(1920, 1080, None), "16:9");
+        // PAR 4:3: w_eff = 1920 * 4/3 = 2560; gcd(2560, 1080) = 40
+        // -> 64:27.
+        assert_eq!(display_aspect_ratio(1920, 1080, Some(4.0 / 3.0)), "64:27");
+        assert_eq!(display_aspect_ratio(1080, 1080, None), "1:1");
+        assert_eq!(display_aspect_ratio(1080, 1080, Some(1.0)), "1:1");
+    }
+
+    #[test]
+    fn display_aspect_ratio_zero_dims_unknown_and_bad_par_is_square() {
+        assert_eq!(display_aspect_ratio(0, 1080, None), "unknown");
+        assert_eq!(display_aspect_ratio(1920, 0, None), "unknown");
+        assert_eq!(display_aspect_ratio(0, 0, Some(4.0 / 3.0)), "unknown");
+        // NaN (and any non-finite / non-positive PAR) falls back to 1.0.
+        assert_eq!(display_aspect_ratio(1920, 1080, Some(f64::NAN)), "16:9");
+        assert_eq!(
+            display_aspect_ratio(1920, 1080, Some(f64::INFINITY)),
+            "16:9"
+        );
+        assert_eq!(display_aspect_ratio(1920, 1080, Some(0.0)), "16:9");
+        assert_eq!(display_aspect_ratio(1920, 1080, Some(-1.0)), "16:9");
+    }
+
+    // --- probe_summary_label (T1894) ----------------------------------------
+
+    #[test]
+    fn probe_summary_label_full_uses_raw_dims_trimmed_fps_and_uppercase_codec() {
+        let mut probe = MediaProbe::default();
+        probe.width = Some(1920);
+        probe.height = Some(1080);
+        // Raw dims, not the PAR-adjusted display ratio ("64:27").
+        probe.pixel_aspect_ratio = Some(4.0 / 3.0);
+        probe.frame_rate = Some(29.97);
+        probe.video_codec = Some("h264".to_string());
+        assert_eq!(
+            probe_summary_label(&probe),
+            "1920x1080 · 29.97fps · H264"
+        );
+    }
+
+    #[test]
+    fn probe_summary_label_dims_only() {
+        let mut probe = MediaProbe::default();
+        probe.width = Some(640);
+        probe.height = Some(480);
+        assert_eq!(probe_summary_label(&probe), "640x480");
+    }
+
+    #[test]
+    fn probe_summary_label_codec_only() {
+        let mut probe = MediaProbe::default();
+        probe.video_codec = Some("hevc".to_string());
+        assert_eq!(probe_summary_label(&probe), "HEVC");
+    }
+
+    #[test]
+    fn probe_summary_label_empty_is_unknown_media() {
+        assert_eq!(
+            probe_summary_label(&MediaProbe::default()),
+            "unknown media"
+        );
+    }
+
+    // --- audio_stream_count / has_audio / primary_audio_language (T1941) ---
+
+    #[test]
+    fn audio_helpers_empty_probe() {
+        let probe = MediaProbe::default();
+        assert_eq!(audio_stream_count(&probe), 0);
+        assert!(!has_audio(&probe));
+        assert_eq!(primary_audio_language(&probe), None);
+    }
+
+    #[test]
+    fn audio_helpers_count_and_primary_language_from_tags() {
+        let mut probe = MediaProbe::default();
+        probe.audio_streams.push(AudioStreamProbe {
+            index: 1,
+            codec: "aac".to_string(),
+            channels: 2,
+            sample_rate: 48_000,
+            language: None,
+            tags: StreamTags {
+                language: Some("eng".to_string()),
+                title: None,
+            },
+        });
+        probe.audio_streams.push(AudioStreamProbe {
+            index: 2,
+            codec: "ac3".to_string(),
+            channels: 6,
+            sample_rate: 48_000,
+            language: Some("fra".to_string()),
+            tags: StreamTags {
+                language: Some("fra".to_string()),
+                title: None,
+            },
+        });
+        assert_eq!(audio_stream_count(&probe), 2);
+        assert!(has_audio(&probe));
+        assert_eq!(primary_audio_language(&probe), Some("eng"));
+    }
+
+    #[test]
+    fn audio_helpers_primary_language_falls_back_to_language_field() {
+        let mut probe = MediaProbe::default();
+        probe.audio_streams.push(AudioStreamProbe {
+            language: Some("deu".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(audio_stream_count(&probe), 1);
+        assert!(has_audio(&probe));
+        assert_eq!(primary_audio_language(&probe), Some("deu"));
+    }
+
+    #[test]
+    fn audio_helpers_primary_language_none_when_first_stream_has_none() {
+        let mut probe = MediaProbe::default();
+        probe.audio_streams.push(AudioStreamProbe::default());
+        probe.audio_streams.push(AudioStreamProbe {
+            language: Some("fra".to_string()),
+            tags: StreamTags {
+                language: Some("fra".to_string()),
+                title: None,
+            },
+            ..Default::default()
+        });
+        assert_eq!(audio_stream_count(&probe), 2);
+        assert!(has_audio(&probe));
+        // Only the first stream is consulted; later streams are not scanned.
+        assert_eq!(primary_audio_language(&probe), None);
     }
 
     // --- run_ffprobe_json / sibling_ffprobe_path (T1448) --------------------

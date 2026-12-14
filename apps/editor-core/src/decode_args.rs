@@ -556,6 +556,323 @@ fn build_channel_remix_args_inner(
     Ok(args)
 }
 
+// --- Silence detection analysis builder/parser -------------------------
+// The builder is pure argv construction only: ffmpeg runs the
+// `silencedetect` audio filter and writes its `silence_start` /
+// `silence_end` reports to stderr, with decoded audio discarded by
+// the null muxer purely so the filter runs to completion; capturing
+// stderr and feeding it to [`parse_silence_detect_stderr`] is the
+// caller's job (there is no spawn here, mirroring the measure-style
+// builders in `crate::audio_probe`).
+
+/// ffmpeg argv analysing `input` for silence at or below
+/// `threshold_db` lasting at least `min_duration_sec` seconds:
+///
+/// `-hide_banner -protocol_whitelist file -i <input>
+/// -af silencedetect=noise=<threshold_db>dB:d=<min_duration_sec>
+/// -f null -`
+///
+/// Exact order, mirroring [`build_audio_wav_args`]: only
+/// `-hide_banner` heads the argv, and `-protocol_whitelist file`
+/// immediately precedes `-i`, narrowed to local files. `-af
+/// silencedetect=...` runs the analysis filter (`noise=` is the
+/// silence threshold in dB, `d=` the minimum silence duration), and
+/// `-f null -` sends the decoded output to the null muxer at stdout,
+/// discarding it purely so ffmpeg runs the filter to completion;
+/// the reports themselves go to stderr, which the caller captures
+/// and parses with [`parse_silence_detect_stderr`] (no spawn and no
+/// output file here). Numbers are rendered by
+/// `crate::audio_probe::fmt_f64` (`{:.4}` with trailing zeros
+/// trimmed, the helper [`build_whisper_wav_args_for_range`] uses for
+/// its seconds), so `-50.0` renders as `-50` and `0.5` as `0.5`.
+///
+/// # Errors
+/// Checked in this order, first failure wins, no argv produced:
+/// 1. `threshold_db` non-finite (`NaN`, `±inf`) or outside
+///    `-90..=0`:
+///    `Err("threshold_db must be finite and in -90..=0, got {threshold_db}")`.
+/// 2. `min_duration_sec` non-finite or `<= 0`:
+///    `Err("min_duration_sec must be finite and > 0, got {min_duration_sec}")`.
+pub fn build_silence_detect_args(
+    input: &str,
+    threshold_db: f64,
+    min_duration_sec: f64,
+) -> Result<Vec<String>, String> {
+    if !threshold_db.is_finite() || !(-90.0..=0.0).contains(&threshold_db) {
+        return Err(format!(
+            "threshold_db must be finite and in -90..=0, got {threshold_db}"
+        ));
+    }
+    if !min_duration_sec.is_finite() || min_duration_sec <= 0.0 {
+        return Err(format!(
+            "min_duration_sec must be finite and > 0, got {min_duration_sec}"
+        ));
+    }
+    let mut args: Vec<String> = ["-hide_banner", "-protocol_whitelist", "file"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    args.extend([
+        "-i".to_string(),
+        input.to_string(),
+        "-af".to_string(),
+        format!(
+            "silencedetect=noise={}dB:d={}",
+            crate::audio_probe::fmt_f64(threshold_db),
+            crate::audio_probe::fmt_f64(min_duration_sec)
+        ),
+        "-f".to_string(),
+        "null".to_string(),
+        "-".to_string(),
+    ]);
+    Ok(args)
+}
+
+/// Parse ffmpeg `silencedetect` reports out of captured stderr text
+/// into `(silence_start, silence_end)` pairs in seconds, in order.
+///
+/// Each report line carries a `silence_start: <secs>` or
+/// `silence_end: <secs>` marker (real ffmpeg prefixes it, e.g.
+/// `[silencedetect @ 0x...] silence_start: 1.250000`, and end lines
+/// append `| silence_duration: <secs>`). Lines without either marker
+/// are ignored, as are markers whose number does not parse as a
+/// finite `f64` (malformed numbers are skipped, never paired, and
+/// do not consume a pending start/end). A valid end pairs with the
+/// pending valid start; a valid end with no pending start is
+/// ignored, a second valid start replaces an unpaired pending
+/// start, and an incomplete trailing start at end of text is
+/// dropped. Pure text parsing: no spawn.
+pub fn parse_silence_detect_stderr(text: &str) -> Vec<(f64, f64)> {
+    fn marked_value(line: &str, marker: &str) -> Option<f64> {
+        let rest = line.split_once(marker)?.1;
+        let token = rest.split_whitespace().next()?;
+        let value: f64 = token.parse().ok()?;
+        value.is_finite().then_some(value)
+    }
+    let mut pairs = Vec::new();
+    let mut pending_start: Option<f64> = None;
+    for line in text.lines() {
+        if let Some(start) = marked_value(line, "silence_start:") {
+            pending_start = Some(start);
+        } else if let Some(end) = marked_value(line, "silence_end:") {
+            if let Some(start) = pending_start.take() {
+                pairs.push((start, end));
+            }
+        }
+    }
+    pairs
+}
+
+// --- Peaks decode builder (T1893) ----------------------------------------
+// Pure argv construction feeding waveform-peaks extraction: mono raw
+// s16le on stdout, which a caller captures and decodes as 2-byte
+// little-endian samples. No spawn here (the timed waveform decode
+// spawn lives in native `waveform.rs`, T1529, whose same-named builder
+// produces a stereo WAV *file* instead -- a different shape in a
+// different crate). [`peaks_sample_count`] is the companion estimate
+// of how many samples that decode yields for a known duration.
+
+/// ffmpeg argv decoding `input` to mono raw little-endian s16 PCM on
+/// stdout at `sample_rate`:
+///
+/// `-hide_banner -protocol_whitelist file -i <input> -vn -ac 1
+/// -ar <sample_rate> -f s16le -`
+///
+/// Exact order, mirroring [`build_audio_wav_args`]: only
+/// `-hide_banner` heads the argv (the decode head's `-loglevel error
+/// -nostdin -noautorotate` are not repeated here), and
+/// `-protocol_whitelist file` immediately precedes `-i`, narrowed to
+/// local files. `-vn` drops video, `-ac 1` downmixes to mono,
+/// `-ar <sample_rate>` resamples to `sample_rate`, and `-f s16le -`
+/// emits headerless raw s16le to stdout (`-` is the final argv
+/// element): 2 bytes per mono sample, little-endian. No `-c:a` is
+/// emitted -- the `s16le` muxer itself selects the `pcm_s16le`
+/// encoder. Pure argv construction: no spawn and no output file.
+///
+/// Bounds chosen: `8000..=192000` is deliberately the same range
+/// [`build_audio_wav_args`] already enforces in this file, rather than
+/// a new peaks-specific range, so a rate accepted here is accepted by
+/// the WAV builders and vice versa. It spans the standard rates
+/// waveform peaks are ever decoded at (8 kHz telephony speech up to
+/// 192 kHz hi-res audio) while rejecting `0` and implausible rates
+/// that almost always mean a caller bug. Out-of-range rates are
+/// rejected rather than clamped (following [`build_audio_wav_args`]):
+/// clamping would silently decode at a rate the caller never asked
+/// for and desynchronise [`peaks_sample_count`].
+///
+/// # Errors
+/// `Err` naming the offending parameter when `sample_rate` is outside
+/// `8000..=192000`:
+/// `Err("sample_rate must be in 8000..=192000, got {sample_rate}")`.
+/// No argv is produced in that case.
+pub fn build_peaks_decode_args(input: &str, sample_rate: u32) -> Result<Vec<String>, String> {
+    if !(8000..=192000).contains(&sample_rate) {
+        return Err(format!(
+            "sample_rate must be in 8000..=192000, got {sample_rate}"
+        ));
+    }
+    let mut args: Vec<String> = ["-hide_banner", "-protocol_whitelist", "file"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    args.extend([
+        "-i".to_string(),
+        input.to_string(),
+        "-vn".to_string(),
+        "-ac".to_string(),
+        "1".to_string(),
+        "-ar".to_string(),
+        sample_rate.to_string(),
+        "-f".to_string(),
+        "s16le".to_string(),
+        "-".to_string(),
+    ]);
+    Ok(args)
+}
+
+/// Expected mono sample count of a [`build_peaks_decode_args`] decode
+/// of `duration_sec` seconds at `sample_rate`:
+/// `round(duration_sec * sample_rate)`, rounding to the nearest
+/// integer with ties away from zero (Rust `f64::round`; valid inputs
+/// are non-negative, so a `.5` product rounds up). This is an
+/// estimate only: probed container durations are themselves rounded,
+/// so a real decode may yield a few samples more or fewer. Callers
+/// sizing a capture buffer from it should not treat it as exact.
+///
+/// Checked: returns `0` for every invalid input -- `duration_sec`
+/// negative or non-finite (`NaN`, `±inf`), `sample_rate` outside the
+/// same `8000..=192000` range [`build_peaks_decode_args`] accepts (a
+/// decode that builder would refuse has no sample count), a
+/// non-finite product, or a rounded product that would not fit in
+/// `u64` (`>= 2^64`). Overflow yields `0` rather than saturating,
+/// wrapping, or panicking, so `0` reads uniformly as
+/// "unknown / no samples"; note a valid but tiny duration can also
+/// round to `0`, and callers that must distinguish the two cases
+/// have to validate the inputs themselves.
+pub fn peaks_sample_count(duration_sec: f64, sample_rate: u32) -> u64 {
+    if !duration_sec.is_finite()
+        || duration_sec < 0.0
+        || !(8000..=192000).contains(&sample_rate)
+    {
+        return 0;
+    }
+    let product = duration_sec * f64::from(sample_rate);
+    if !product.is_finite() {
+        return 0;
+    }
+    let rounded = product.round();
+    // 2^64: the first f64 value that does not fit in a u64. (`as u64`
+    // would saturate there instead of failing, hence the checked
+    // comparison before the cast.)
+    if rounded < 0.0 || rounded >= 18446744073709551616.0 {
+        0
+    } else {
+        rounded as u64
+    }
+}
+
+// --- Loudnorm second-pass builder (T1940) ------------------------------
+// Pure argv construction for the second pass of the two-pass loudnorm
+// flow, mirroring the apply pass in `crate::audio_probe` (whose measure
+// and apply *runners* live there): this crate's scalar-parameter
+// spelling of `audio_probe::build_loudnorm_apply_args`, with the
+// integrated-loudness target taken from the caller instead of
+// hard-coded. No spawn here: running ffmpeg (measured or timed) stays
+// with the `audio_probe` runners.
+
+/// ffmpeg argv applying a measured loudnorm normalization to `input`,
+/// writing `output`:
+/// `-hide_banner -protocol_whitelist file -i <input>
+/// -af loudnorm=I=<target_i>:TP=-1.5:LRA=11:measured_I=<measured_i>
+/// :measured_TP=<measured_tp>:measured_LRA=<measured_lra>
+/// :measured_thresh=<measured_thresh>:offset=<target_i - measured_i>
+/// :linear=true <output>`
+///
+/// Exact order and filter shape mirror
+/// `crate::audio_probe::build_loudnorm_apply_args` /
+/// `crate::audio_probe::loudnorm_apply_filter` verbatim -- only
+/// `-hide_banner` heads the argv, `-protocol_whitelist file`
+/// immediately precedes `-i` (the T858 local-file pattern), there is
+/// no `-y` and no output mux/format flag, so the caller picks the
+/// container by the `output` suffix, and `output` is the final argv
+/// element -- with two adaptations forced by this builder's scalar
+/// signature: `I=` is `target_i` where the `audio_probe` builder
+/// hard-codes its `I=-16` (the `TP=-1.5:LRA=11` targets and
+/// `linear=true` are copied unchanged), and `offset=` is derived as
+/// `target_i - measured_i` where the `audio_probe` builder replays
+/// the first pass's measured `target_offset` -- this signature carries
+/// no separately measured offset, so the gain that takes `measured_i`
+/// to `target_i` is computed here. At `target_i == -16` with a
+/// `target_offset` equal to that derived value the argv is
+/// byte-identical to `crate::audio_probe::build_loudnorm_apply_args`.
+/// Every number (including the derived offset) is rendered by
+/// `crate::audio_probe::fmt_f64` (`{:.4}` with trailing zeros
+/// trimmed), exactly as the `audio_probe` filter renders its numbers.
+/// Pure argv construction: no spawn and no `-y` (the caller owns any
+/// existing-file handling).
+///
+/// # Errors
+/// Checked in signature order, first failure wins, no argv produced:
+/// each of `measured_i`, `measured_tp`, `measured_lra`,
+/// `measured_thresh` and `target_i` non-finite (`NaN`, `±inf`) yields
+/// `Err("{field} must be finite, got {value}")` naming that field. A
+/// derived `offset` that is non-finite (finite extremes of opposite
+/// signs) likewise yields `Err("offset must be finite, got {offset}")`
+/// rather than an unrenderable filter string. No range policy beyond
+/// finiteness is imposed: beyond the measured values themselves, any
+/// loudness-range judgment stays ffmpeg's, as in the `audio_probe`
+/// builder.
+pub fn build_loudnorm_apply_args(
+    input: &str,
+    output: &str,
+    measured_i: f64,
+    measured_tp: f64,
+    measured_lra: f64,
+    measured_thresh: f64,
+    target_i: f64,
+) -> Result<Vec<String>, String> {
+    if !measured_i.is_finite() {
+        return Err(format!("measured_i must be finite, got {measured_i}"));
+    }
+    if !measured_tp.is_finite() {
+        return Err(format!("measured_tp must be finite, got {measured_tp}"));
+    }
+    if !measured_lra.is_finite() {
+        return Err(format!("measured_lra must be finite, got {measured_lra}"));
+    }
+    if !measured_thresh.is_finite() {
+        return Err(format!(
+            "measured_thresh must be finite, got {measured_thresh}"
+        ));
+    }
+    if !target_i.is_finite() {
+        return Err(format!("target_i must be finite, got {target_i}"));
+    }
+    let offset = target_i - measured_i;
+    if !offset.is_finite() {
+        return Err(format!("offset must be finite, got {offset}"));
+    }
+    let filter = format!(
+        "loudnorm=I={}:TP=-1.5:LRA=11:measured_I={}:measured_TP={}:measured_LRA={}:measured_thresh={}:offset={}:linear=true",
+        crate::audio_probe::fmt_f64(target_i),
+        crate::audio_probe::fmt_f64(measured_i),
+        crate::audio_probe::fmt_f64(measured_tp),
+        crate::audio_probe::fmt_f64(measured_lra),
+        crate::audio_probe::fmt_f64(measured_thresh),
+        crate::audio_probe::fmt_f64(offset),
+    );
+    Ok(vec![
+        "-hide_banner".to_string(),
+        "-protocol_whitelist".to_string(),
+        "file".to_string(),
+        "-i".to_string(),
+        input.to_string(),
+        "-af".to_string(),
+        filter,
+        output.to_string(),
+    ])
+}
+
 /// Whole-input whisper WAV extraction, run as a subprocess: decode
 /// `input` to the 16 kHz mono WAV at `output` using `ffmpeg`.
 ///
@@ -1522,6 +1839,412 @@ mod tests {
         assert_eq!(
             build_thumbnail_extract_args("in.mov", "thumb.gif", 1.5, 0),
             Err("width must be in 16..=1920, got 0".to_string())
+        );
+    }
+
+    #[test]
+    fn silence_detect_args_exact_argv() {
+        let args = build_silence_detect_args("in.mov", -50.0, 0.5).unwrap();
+        let expected: Vec<String> = [
+            "-hide_banner",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+            "in.mov",
+            "-af",
+            "silencedetect=noise=-50dB:d=0.5",
+            "-f",
+            "null",
+            "-",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(args, expected);
+        // Whitelist immediately precedes `-i`; the null destination
+        // is last (analysis output goes to stderr, parsed caller-side).
+        let i = args.iter().position(|a| a == "-i").unwrap();
+        assert_eq!(args[i - 2].as_str(), "-protocol_whitelist");
+        assert_eq!(args[i - 1].as_str(), "file");
+        assert_eq!(args.last().unwrap().as_str(), "-");
+    }
+
+    #[test]
+    fn silence_detect_args_boundaries_and_number_formatting() {
+        // Inclusive threshold boundaries and `fmt_f64`-trimmed
+        // rendering (`-50.0` -> `-50`, `1.0` -> `1`).
+        for (threshold, duration, filter) in [
+            (-90.0, 1.0, "silencedetect=noise=-90dB:d=1"),
+            (0.0, 2.5, "silencedetect=noise=0dB:d=2.5"),
+            (-45.25, 0.25, "silencedetect=noise=-45.25dB:d=0.25"),
+            (-0.0, 0.5, "silencedetect=noise=0dB:d=0.5"),
+        ] {
+            let args =
+                build_silence_detect_args("in.mov", threshold, duration).unwrap();
+            assert!(
+                args.iter().any(|a| a == filter),
+                "threshold={threshold} duration={duration}: {args:?}"
+            );
+            assert_eq!(args.last().unwrap().as_str(), "-");
+        }
+    }
+
+    #[test]
+    fn silence_detect_args_rejects_invalid_threshold_and_duration() {
+        for (threshold, expected_err) in [
+            (
+                -91.0,
+                "threshold_db must be finite and in -90..=0, got -91",
+            ),
+            (
+                -90.5,
+                "threshold_db must be finite and in -90..=0, got -90.5",
+            ),
+            (0.5, "threshold_db must be finite and in -90..=0, got 0.5"),
+            (1.0, "threshold_db must be finite and in -90..=0, got 1"),
+            (
+                f64::NAN,
+                "threshold_db must be finite and in -90..=0, got NaN",
+            ),
+            (
+                f64::INFINITY,
+                "threshold_db must be finite and in -90..=0, got inf",
+            ),
+            (
+                f64::NEG_INFINITY,
+                "threshold_db must be finite and in -90..=0, got -inf",
+            ),
+        ] {
+            assert_eq!(
+                build_silence_detect_args("in.mov", threshold, 0.5),
+                Err(expected_err.to_string()),
+                "threshold_db={threshold}"
+            );
+        }
+        for (duration, expected_err) in [
+            (0.0, "min_duration_sec must be finite and > 0, got 0"),
+            (-0.0, "min_duration_sec must be finite and > 0, got -0"),
+            (-1.5, "min_duration_sec must be finite and > 0, got -1.5"),
+            (
+                f64::NAN,
+                "min_duration_sec must be finite and > 0, got NaN",
+            ),
+            (
+                f64::INFINITY,
+                "min_duration_sec must be finite and > 0, got inf",
+            ),
+            (
+                f64::NEG_INFINITY,
+                "min_duration_sec must be finite and > 0, got -inf",
+            ),
+        ] {
+            assert_eq!(
+                build_silence_detect_args("in.mov", -50.0, duration),
+                Err(expected_err.to_string()),
+                "min_duration_sec={duration}"
+            );
+        }
+        // Both invalid: `threshold_db` is reported first.
+        assert_eq!(
+            build_silence_detect_args("in.mov", 1.0, 0.0),
+            Err("threshold_db must be finite and in -90..=0, got 1".to_string())
+        );
+    }
+
+    #[test]
+    fn parse_silence_detect_stderr_pairs_ffmpeg_reports_in_order() {
+        let text = r#"Input #0, mov,mp4, from 'in.mov':
+[silencedetect @ 000001f2a3b0] silence_start: 1.250000
+[silencedetect @ 000001f2a3b0] silence_end: 3.500000 | silence_duration: 2.250000
+[silencedetect @ 000001f2a3b0] silence_start: 10.000000
+[silencedetect @ 000001f2a3b0] silence_end: 11.500000 | silence_duration: 1.500000
+"#;
+        assert_eq!(
+            parse_silence_detect_stderr(text),
+            vec![(1.25, 3.5), (10.0, 11.5)]
+        );
+        // Bare marker lines (no log prefix) parse the same.
+        assert_eq!(
+            parse_silence_detect_stderr("silence_start: 0.5\nsilence_end: 2\n"),
+            vec![(0.5, 2.0)]
+        );
+    }
+
+    #[test]
+    fn parse_silence_detect_stderr_skips_malformed_and_drops_trailing_start() {
+        // The malformed start is skipped (so its following end is a
+        // stray with no pending start and is ignored), unrelated
+        // lines are ignored, and the trailing unpaired start is
+        // dropped.
+        let text = r#"random ffmpeg banner line
+[silencedetect @ 0x1] silence_start: 1.250000
+[silencedetect @ 0x1] silence_end: 3.500000 | silence_duration: 2.250000
+[silencedetect @ 0x1] silence_start: notanumber
+[silencedetect @ 0x1] silence_end: 9.000000
+[silencedetect @ 0x1] silence_start: 10.000000
+[silencedetect @ 0x1] silence_end: 11.500000 | silence_duration: 1.500000
+[silencedetect @ 0x1] silence_start: 12.750000
+"#;
+        assert_eq!(
+            parse_silence_detect_stderr(text),
+            vec![(1.25, 3.5), (10.0, 11.5)]
+        );
+        // A malformed end does not consume the pending start.
+        assert_eq!(
+            parse_silence_detect_stderr(
+                "silence_start: 1\nsilence_end: bogus\nsilence_end: 4\n"
+            ),
+            vec![(1.0, 4.0)]
+        );
+        assert!(parse_silence_detect_stderr("").is_empty());
+        assert!(parse_silence_detect_stderr("no reports here\n").is_empty());
+        // A lone end and a lone trailing start each yield no pair.
+        assert!(parse_silence_detect_stderr("silence_end: 5\n").is_empty());
+        assert!(parse_silence_detect_stderr("silence_start: 5\n").is_empty());
+    }
+
+    #[test]
+    fn peaks_decode_args_exact_argv_mono_s16le_stdout() {
+        let args = build_peaks_decode_args("in.mov", 48000).unwrap();
+        let expected: Vec<String> = [
+            "-hide_banner",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+            "in.mov",
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "48000",
+            "-f",
+            "s16le",
+            "-",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(args, expected);
+        // Whitelist immediately precedes `-i`; stdout `-` is last.
+        // No `-c:a`: the `s16le` muxer selects `pcm_s16le` itself.
+        let i = args.iter().position(|a| a == "-i").unwrap();
+        assert_eq!(args[i - 2].as_str(), "-protocol_whitelist");
+        assert_eq!(args[i - 1].as_str(), "file");
+        assert!(!args.iter().any(|a| a == "-c:a"), "{args:?}");
+        assert_eq!(args.last().unwrap().as_str(), "-");
+    }
+
+    #[test]
+    fn peaks_decode_args_rejects_out_of_range_sample_rate() {
+        for (sample_rate, expected_err) in [
+            (0, "sample_rate must be in 8000..=192000, got 0"),
+            (7999, "sample_rate must be in 8000..=192000, got 7999"),
+            (
+                192001,
+                "sample_rate must be in 8000..=192000, got 192001",
+            ),
+            (
+                u32::MAX,
+                "sample_rate must be in 8000..=192000, got 4294967295",
+            ),
+        ] {
+            assert_eq!(
+                build_peaks_decode_args("in.mov", sample_rate),
+                Err(expected_err.to_string()),
+                "sample_rate={sample_rate}"
+            );
+        }
+        // Inclusive boundaries are accepted (the same range
+        // `build_audio_wav_args` enforces).
+        for sample_rate in [8000, 192000] {
+            let args = build_peaks_decode_args("in.mov", sample_rate).unwrap();
+            let j = joined(&args);
+            assert!(
+                j.contains(&format!("-ac 1 -ar {sample_rate} -f s16le -")),
+                "sample_rate={sample_rate}: {j}"
+            );
+            assert_eq!(args.last().unwrap().as_str(), "-");
+        }
+    }
+
+    #[test]
+    fn peaks_sample_count_rounds_to_nearest() {
+        // Exact products at realistic rates.
+        assert_eq!(peaks_sample_count(1.0, 48000), 48000);
+        assert_eq!(peaks_sample_count(2.5, 16000), 40000);
+        assert_eq!(peaks_sample_count(1.5, 48000), 72000);
+        assert_eq!(peaks_sample_count(3600.0, 48000), 172_800_000);
+        assert_eq!(peaks_sample_count(0.0, 48000), 0);
+        assert_eq!(peaks_sample_count(-0.0, 48000), 0);
+        // Inclusive rate boundaries.
+        assert_eq!(peaks_sample_count(1.0, 8000), 8000);
+        assert_eq!(peaks_sample_count(1.0, 192000), 192000);
+        // Rounding, via binary-exact fractions at 8192 Hz so the
+        // products are exact: 0.25 -> 0, 2.25 -> 2 (nearest, down),
+        // 0.5 -> 1 and 1.5 -> 2 (ties away from zero), 2.75 -> 3 (up).
+        assert_eq!(peaks_sample_count(0.000030517578125, 8192), 0);
+        assert_eq!(peaks_sample_count(0.000274658203125, 8192), 2);
+        assert_eq!(peaks_sample_count(0.00006103515625, 8192), 1);
+        assert_eq!(peaks_sample_count(0.00018310546875, 8192), 2);
+        assert_eq!(peaks_sample_count(0.000335693359375, 8192), 3);
+    }
+
+    #[test]
+    fn peaks_sample_count_invalid_inputs_return_zero() {
+        // Negative or non-finite durations.
+        for duration_sec in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                peaks_sample_count(duration_sec, 48000),
+                0,
+                "duration_sec={duration_sec}"
+            );
+        }
+        // Rates `build_peaks_decode_args` would refuse.
+        for sample_rate in [0, 7999, 192001, u32::MAX] {
+            assert_eq!(
+                peaks_sample_count(1.0, sample_rate),
+                0,
+                "sample_rate={sample_rate}"
+            );
+        }
+    }
+
+    #[test]
+    fn peaks_sample_count_checked_overflow_returns_zero() {
+        // Finite inputs whose rounded product does not fit in u64
+        // (1e18 s at 192 kHz is ~1.9e23 samples): `0`, never a
+        // saturating/wrapping cast and never a panic.
+        assert_eq!(peaks_sample_count(1.0e18, 192000), 0);
+        // A finite duration whose product overflows f64 itself.
+        assert_eq!(peaks_sample_count(f64::MAX, 8000), 0);
+    }
+
+    #[test]
+    fn loudnorm_apply_args_exact_argv() {
+        // Golden computed from `audio_probe::loudnorm_apply_filter`'s
+        // format string with its sample measured values, `I` taken
+        // from `target_i` (-16, `audio_probe`'s hard-coded target, so
+        // it renders trimmed as `-16`) and `offset` derived as
+        // `target_i - measured_i` = -16 - (-23.5) = 7.5, this builder
+        // carrying no replayed `target_offset`.
+        let args =
+            build_loudnorm_apply_args("input.wav", "output.wav", -23.5, -3.25, 7.5, -33.75, -16.0)
+                .unwrap();
+        let expected: Vec<String> = [
+            "-hide_banner",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+            "input.wav",
+            "-af",
+            "loudnorm=I=-16:TP=-1.5:LRA=11:measured_I=-23.5:measured_TP=-3.25:\
+             measured_LRA=7.5:measured_thresh=-33.75:offset=7.5:linear=true",
+            "output.wav",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(args, expected);
+        // Whitelist immediately precedes `-i`; output is last, with no
+        // `-y` or mux/format flags (the `audio_probe` apply shape).
+        let i = args.iter().position(|a| a == "-i").unwrap();
+        assert_eq!(args[i - 2].as_str(), "-protocol_whitelist");
+        assert_eq!(args[i - 1].as_str(), "file");
+        assert!(!args.iter().any(|a| a == "-y"), "{args:?}");
+        assert_eq!(args.last().unwrap().as_str(), "output.wav");
+    }
+
+    #[test]
+    fn loudnorm_apply_args_target_and_derived_offset_map_to_filter_slots() {
+        // Distinct values per slot, so a swapped mapping cannot pass:
+        // `target_i` lands only in `I=`, and `offset` is the derived
+        // `target_i - measured_i` = -14 - (-20.25) = 6.25.
+        let args = build_loudnorm_apply_args("a.wav", "b.wav", -20.25, -2.75, 9.5, -31.25, -14.0)
+            .unwrap();
+        let af = args.iter().position(|a| a == "-af").unwrap();
+        assert_eq!(
+            args[af + 1],
+            "loudnorm=I=-14:TP=-1.5:LRA=11:measured_I=-20.25:measured_TP=-2.75:\
+             measured_LRA=9.5:measured_thresh=-31.25:offset=6.25:linear=true"
+        );
+        // Mirror check: at `audio_probe`'s hard-coded target `I=-16`,
+        // with its `target_offset` set to the same derived value this
+        // builder computes (7.5), the argv is byte-identical to
+        // `crate::audio_probe::build_loudnorm_apply_args`.
+        let stats = crate::audio_probe::LoudnormStats {
+            input_i: -23.5,
+            input_tp: -3.25,
+            input_lra: 7.5,
+            input_thresh: -33.75,
+            target_offset: 7.5,
+        };
+        assert_eq!(
+            build_loudnorm_apply_args("input.wav", "output.wav", -23.5, -3.25, 7.5, -33.75, -16.0)
+                .unwrap(),
+            crate::audio_probe::build_loudnorm_apply_args("input.wav", "output.wav", &stats)
+        );
+    }
+
+    #[test]
+    fn loudnorm_apply_args_rejects_nonfinite_naming_field() {
+        // Each finite check names its own field, in signature order.
+        for (args, expected_err) in [
+            (
+                (f64::NAN, -3.25, 7.5, -33.75, -16.0),
+                "measured_i must be finite, got NaN",
+            ),
+            (
+                (-23.5, f64::INFINITY, 7.5, -33.75, -16.0),
+                "measured_tp must be finite, got inf",
+            ),
+            (
+                (-23.5, -3.25, f64::NEG_INFINITY, -33.75, -16.0),
+                "measured_lra must be finite, got -inf",
+            ),
+            (
+                (-23.5, -3.25, 7.5, f64::NAN, -16.0),
+                "measured_thresh must be finite, got NaN",
+            ),
+            (
+                (-23.5, -3.25, 7.5, -33.75, f64::INFINITY),
+                "target_i must be finite, got inf",
+            ),
+        ] {
+            let (measured_i, measured_tp, measured_lra, measured_thresh, target_i) = args;
+            assert_eq!(
+                build_loudnorm_apply_args(
+                    "in.wav",
+                    "out.wav",
+                    measured_i,
+                    measured_tp,
+                    measured_lra,
+                    measured_thresh,
+                    target_i
+                ),
+                Err(expected_err.to_string()),
+                "measured_i={measured_i} measured_tp={measured_tp} \
+                 measured_lra={measured_lra} measured_thresh={measured_thresh} \
+                 target_i={target_i}"
+            );
+        }
+        // Several fields invalid: the first in signature order wins.
+        assert_eq!(
+            build_loudnorm_apply_args(
+                "in.wav",
+                "out.wav",
+                f64::NAN,
+                f64::INFINITY,
+                f64::NAN,
+                f64::INFINITY,
+                f64::NAN
+            ),
+            Err("measured_i must be finite, got NaN".to_string())
+        );
+        // Finite extremes whose derived offset overflows are rejected
+        // by name rather than rendered as `inf` into the filter.
+        assert_eq!(
+            build_loudnorm_apply_args("in.wav", "out.wav", -f64::MAX, -3.25, 7.5, -33.75, f64::MAX),
+            Err("offset must be finite, got inf".to_string())
         );
     }
 

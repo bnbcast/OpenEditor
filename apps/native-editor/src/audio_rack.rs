@@ -60,6 +60,7 @@
 //! ```
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use egui::{Button, Ui};
 use serde::{Deserialize, Serialize};
@@ -996,6 +997,203 @@ pub fn audio_fx_filter_chain_for_panel_state(state: &AudioRackPanelState) -> Opt
 }
 
 // ---------------------------------------------------------------------------
+// Rack preset persistence (file-map JSON, atomic temp + rename)
+// ---------------------------------------------------------------------------
+
+/// One named, persisted audio rack preset: a name plus the rack view
+/// to restore (see [`save_rack_preset`]).
+///
+/// Persistence is state-only, like the rest of this module: storing a
+/// preset writes [`Self::rack`] (effects, in order, with their params
+/// and enabled toggles, plus bus volume/pan) to a JSON file; it runs
+/// no DSP. Both view types already derive `Serialize`/`Deserialize`,
+/// so the file format below is their plain serde shape.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioRackPreset {
+    /// Preset name, as stored (trimmed on save; see [`save_rack_preset`]).
+    pub name: String,
+    /// The persisted rack.
+    pub rack: AudioRackView,
+}
+
+/// Read the rack-presets file at `path` as a `name -> rack JSON` map:
+/// a missing file (including a missing parent directory) yields an
+/// empty map — the first-run state, not an error — while any other
+/// read failure, invalid JSON, or a non-object top level is an `Err`
+/// naming `path` (the corrupt file is left in place for the caller to
+/// inspect or overwrite). Entry values are *not* validated here:
+/// [`load_rack_preset`] validates the one entry it returns, and
+/// [`save_rack_preset`] preserves untouched entries verbatim (the
+/// `effects.rs` T1742 / named-export-presets file-map shape).
+fn load_rack_presets_map(path: &Path) -> Result<BTreeMap<String, Value>, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(BTreeMap::new())
+        }
+        Err(err) => {
+            return Err(format!(
+                "failed to read audio rack presets from {}: {err}",
+                path.display()
+            ))
+        }
+    };
+    let value: Value = serde_json::from_str(&text).map_err(|err| {
+        format!(
+            "invalid audio rack presets in {}: {err}",
+            path.display()
+        )
+    })?;
+    let Some(map) = value.as_object() else {
+        return Err(format!(
+            "invalid audio rack presets in {}: top level must be a JSON object \
+             mapping preset names to audio racks",
+            path.display()
+        ));
+    };
+    Ok(map
+        .iter()
+        .map(|(name, rack)| (name.clone(), rack.clone()))
+        .collect())
+}
+
+/// Write `map` to `path` as pretty JSON, atomically, mirroring
+/// `effects::save_user_presets` (T1742): parent directories are
+/// created when missing, the write goes to a sibling `.json.tmp`
+/// file (`path.with_extension("json.tmp")`) that is then renamed over
+/// the destination — with the settings-pattern Windows retry (on a
+/// failed rename the destination is removed best-effort and the
+/// rename retried once, and if that also fails the temp file is
+/// removed and the first error returned) — so an interrupted save
+/// cannot leave a half-written presets file at `path`. Failures name
+/// `path` and leave any previous file in place.
+fn write_rack_presets_map_atomically(
+    path: &Path,
+    map: &BTreeMap<String, Value>,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|err| {
+                format!(
+                    "failed to create audio rack presets dir {}: {err}",
+                    parent.display()
+                )
+            })?;
+        }
+    }
+    let mut object = serde_json::Map::new();
+    for (name, rack) in map {
+        object.insert(name.clone(), rack.clone());
+    }
+    let mut json = serde_json::to_string_pretty(&Value::Object(object)).map_err(|err| {
+        format!(
+            "failed to serialize audio rack presets for {}: {err}",
+            path.display()
+        )
+    })?;
+    json.push('\n');
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, &json).map_err(|err| {
+        format!(
+            "failed to write audio rack presets to {}: {err}",
+            path.display()
+        )
+    })?;
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(first_error) => {
+            // Windows `rename` refuses to replace an existing file.
+            let _ = std::fs::remove_file(path);
+            match std::fs::rename(&tmp, path) {
+                Ok(()) => Ok(()),
+                Err(_) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    Err(format!(
+                        "failed to save audio rack presets to {}: {first_error}",
+                        path.display()
+                    ))
+                }
+            }
+        }
+    }
+}
+
+/// Trim a preset `name`, rejecting blank (empty or whitespace-only)
+/// names with an `Err` naming `path`. The trimmed name is the stored
+/// key / lookup key everywhere in this section.
+fn sanitize_rack_preset_name(path: &Path, name: &str) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(format!(
+            "audio rack preset name must not be blank for {}",
+            path.display()
+        ));
+    }
+    Ok(name.to_string())
+}
+
+/// Save `rack` under `name` in the rack-presets file at `path`,
+/// inserting (or overwriting) that one entry and atomically rewriting
+/// the whole file (temp sibling + rename, see
+/// `write_rack_presets_map_atomically`; missing parent dirs are
+/// created). The file is a JSON object mapping preset names to racks
+/// (each rack in its plain [`AudioRackView`] serde shape).
+///
+/// `name` is trimmed: a blank name is an `Err` and nothing is written,
+/// and the trimmed name is the stored key. A missing presets file
+/// starts from an empty map; a malformed existing file is an `Err`
+/// naming `path` rather than being silently clobbered, and any other
+/// entries are preserved verbatim.
+pub fn save_rack_preset(path: &Path, name: &str, rack: &AudioRackView) -> Result<(), String> {
+    let name = sanitize_rack_preset_name(path, name)?;
+    let mut map = load_rack_presets_map(path)?;
+    let rack_json = serde_json::to_value(rack).map_err(|err| {
+        format!(
+            "failed to serialize audio rack preset {name:?} for {}: {err}",
+            path.display()
+        )
+    })?;
+    map.insert(name, rack_json);
+    write_rack_presets_map_atomically(path, &map)
+}
+
+/// Load the rack saved under `name` (trimmed, exactly as
+/// [`save_rack_preset`] stores it) from the rack-presets file at
+/// `path`, as an [`AudioRackPreset`]. A missing file or a missing
+/// name yields `Ok(None)` — no preset by that name yet is a normal
+/// first-run state. A blank `name` is an `Err` (see
+/// `sanitize_rack_preset_name`). Invalid JSON, a non-object top
+/// level, or an entry that is not a valid [`AudioRackView`] is an
+/// `Err` naming `path` (and the preset name, for a bad entry).
+pub fn load_rack_preset(path: &Path, name: &str) -> Result<Option<AudioRackPreset>, String> {
+    let name = sanitize_rack_preset_name(path, name)?;
+    let map = load_rack_presets_map(path)?;
+    let Some(rack_json) = map.get(&name) else {
+        return Ok(None);
+    };
+    let rack: AudioRackView = serde_json::from_value(rack_json.clone()).map_err(|err| {
+        format!(
+            "invalid audio rack preset {name:?} in {}: {err}",
+            path.display()
+        )
+    })?;
+    Ok(Some(AudioRackPreset { name, rack }))
+}
+
+/// Sorted names of every preset stored in the rack-presets file at
+/// `path`. A missing file yields an empty list; a malformed file is
+/// an `Err` naming `path` (see `load_rack_presets_map`). Entry values
+/// are not validated — this only lists keys, so a preset whose rack
+/// is bad still lists its name (loading it via [`load_rack_preset`]
+/// is what reports the bad entry).
+pub fn list_rack_presets(path: &Path) -> Result<Vec<String>, String> {
+    let map = load_rack_presets_map(path)?;
+    let mut names: Vec<String> = map.keys().cloned().collect();
+    names.sort();
+    Ok(names)
+}
+
+// ---------------------------------------------------------------------------
 // Panel rendering (state only — see module docs)
 // ---------------------------------------------------------------------------
 
@@ -1792,5 +1990,157 @@ mod tests {
             single_chain("compressor", &[("threshold", json!("loud"))]).as_deref(),
             Some("acompressor=threshold=-24:ratio=4:attack=3:release=250:knee=20:makeup=0")
         );
+    }
+
+    // --- rack preset persistence -------------------------------------------
+
+    fn rack_preset_temp_dir(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!(
+            "openreel-audio-rack-presets-test-{tag}-{}-{nanos}",
+            std::process::id()
+        ))
+    }
+
+    fn two_effect_preset_rack() -> AudioRackView {
+        AudioRackView {
+            effects: vec![
+                AudioRackEffectView::new(
+                    "fx-eq",
+                    "eq",
+                    true,
+                    BTreeMap::from([
+                        ("lowGain".to_string(), json!(3)),
+                        ("midGain".to_string(), json!(-2)),
+                    ]),
+                ),
+                AudioRackEffectView::new(
+                    "fx-comp",
+                    "compressor",
+                    false,
+                    BTreeMap::from([("threshold".to_string(), json!(-20))]),
+                ),
+            ],
+            volume: Some(1.25),
+            pan: Some(-0.5),
+        }
+    }
+
+    #[test]
+    fn rack_preset_roundtrip_two_effect_rack_in_temp_dir() {
+        let dir = rack_preset_temp_dir("roundtrip");
+        // Nested path: parent dirs do not exist yet; save must create them.
+        let path = dir.join("nested").join("audio-rack-presets.json");
+        let rack = two_effect_preset_rack();
+
+        // Missing file / missing name are first-run Ok(None) / empty list.
+        assert_eq!(load_rack_preset(&path, "My Rack"), Ok(None));
+        assert_eq!(list_rack_presets(&path), Ok(Vec::<String>::new()));
+
+        save_rack_preset(&path, "My Rack", &rack).expect("save rack preset");
+        let text = std::fs::read_to_string(&path).expect("preset file written");
+        assert!(text.contains('\n'), "pretty JSON expected:\n{text}");
+        assert!(text.contains("\"My Rack\""), "{text}");
+        assert!(text.contains("\"effects\""), "{text}");
+        assert!(text.contains("\"compressor\""), "{text}");
+        // No temp sibling is left behind after the atomic rename.
+        assert!(!path.with_extension("json.tmp").exists());
+
+        let loaded = load_rack_preset(&path, "My Rack")
+            .expect("load rack preset")
+            .expect("preset present after save");
+        assert_eq!(
+            loaded,
+            AudioRackPreset {
+                name: "My Rack".to_string(),
+                rack: rack.clone(),
+            }
+        );
+        assert_eq!(loaded.rack.effects.len(), 2);
+        assert_eq!(loaded.rack.volume, Some(1.25));
+        assert_eq!(loaded.rack.pan, Some(-0.5));
+        // Lookup trims surrounding whitespace like save does.
+        assert_eq!(
+            load_rack_preset(&path, "  My Rack  "),
+            Ok(Some(loaded.clone()))
+        );
+        assert_eq!(load_rack_preset(&path, "Absent"), Ok(None));
+        assert_eq!(list_rack_presets(&path), Ok(vec!["My Rack".to_string()]));
+
+        // A second preset preserves the first; listing is sorted.
+        save_rack_preset(&path, "A Empty", &AudioRackView::default())
+            .expect("save second preset");
+        assert_eq!(
+            list_rack_presets(&path),
+            Ok(vec!["A Empty".to_string(), "My Rack".to_string()])
+        );
+        assert_eq!(load_rack_preset(&path, "My Rack"), Ok(Some(loaded)));
+
+        // Overwriting under the same trimmed name replaces, no duplicate.
+        let mut replacement = rack;
+        replacement.volume = Some(0.5);
+        save_rack_preset(&path, " My Rack ", &replacement).expect("overwrite preset");
+        assert_eq!(
+            list_rack_presets(&path),
+            Ok(vec!["A Empty".to_string(), "My Rack".to_string()])
+        );
+        let overwritten = load_rack_preset(&path, "My Rack")
+            .expect("load overwritten preset")
+            .expect("preset still present");
+        assert_eq!(overwritten.name, "My Rack");
+        assert_eq!(overwritten.rack, replacement);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rack_preset_blank_names_err_and_write_nothing() {
+        let dir = rack_preset_temp_dir("blank-name");
+        let path = dir.join("audio-rack-presets.json");
+        for blank in ["", "   "] {
+            let err = save_rack_preset(&path, blank, &AudioRackView::default())
+                .expect_err("blank save must fail");
+            assert!(err.contains("blank"), "{err}");
+            assert!(
+                load_rack_preset(&path, blank).is_err(),
+                "blank load must fail: {blank:?}"
+            );
+        }
+        assert!(!path.exists(), "rejected saves create no file");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rack_preset_malformed_file_errs_without_clobbering() {
+        let dir = rack_preset_temp_dir("malformed");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("audio-rack-presets.json");
+        let path_text = path.display().to_string();
+
+        for contents in ["{ not json !!!", "[]", "42"] {
+            std::fs::write(&path, contents).expect("write malformed presets");
+            let err = load_rack_preset(&path, "x").expect_err("malformed load must fail");
+            assert!(err.contains(&path_text), "{contents:?} -> {err}");
+            let err = list_rack_presets(&path).expect_err("malformed list must fail");
+            assert!(err.contains(&path_text), "{contents:?} -> {err}");
+            // Saving onto a malformed file errors instead of clobbering it.
+            assert!(save_rack_preset(&path, "x", &AudioRackView::default()).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
+        }
+
+        // A well-formed map with a bad rack entry: listing its key
+        // succeeds, loading that entry names the preset and the path.
+        std::fs::write(&path, r#"{"Bad": {"effects": "nope"}}"#)
+            .expect("write bad-entry presets");
+        assert_eq!(list_rack_presets(&path), Ok(vec!["Bad".to_string()]));
+        let err = load_rack_preset(&path, "Bad").expect_err("bad rack entry must fail");
+        assert!(err.contains("\"Bad\""), "{err}");
+        assert!(err.contains(&path_text), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

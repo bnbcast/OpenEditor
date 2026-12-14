@@ -151,6 +151,24 @@ pub const PARTICIPANT_COLOR_PALETTE: [&str; 8] = [
     "#e5484d", "#3e63dd", "#30a46c", "#f76b15", "#8e4ec6", "#12a594", "#d6409f", "#978365",
 ];
 
+/// Fallback display name when a sanitized display name is blank
+/// (see [`sanitize_display_name`]). This is the same `"Unknown"`
+/// value [`Participant::display_name`] and the presence/hello
+/// sanitisers have always used for a blank name.
+pub const UNKNOWN_DISPLAY_NAME: &str = "Unknown";
+
+/// Maximum length (in `char`s) of a sanitized display name (see
+/// [`sanitize_display_name`]). Stricter than
+/// [`MAX_PRESENCE_NAME_CHARS`], which is the (unchanged) cap for
+/// the presence name carried on the wire / used as the identity
+/// key by the transport layer.
+pub const MAX_DISPLAY_NAME_CHARS: usize = 32;
+
+/// Maximum length (in `char`s) of a user-supplied name accepted by
+/// [`is_valid_display_name`], counted on the name as given (before
+/// trimming).
+pub const MAX_VALID_DISPLAY_NAME_CHARS: usize = 128;
+
 /// Maximum length (in `char`s) of a sanitized presence name.
 pub const MAX_PRESENCE_NAME_CHARS: usize = 64;
 
@@ -306,6 +324,84 @@ impl Participant {
             trimmed.to_string()
         }
     }
+}
+
+/// Canonical display form of a participant name:
+///
+/// * surrounding whitespace is trimmed and every internal
+///   whitespace run is collapsed to a single ASCII space
+///   (whitespace is `char::is_whitespace`, so `\t`/`\n`/`\r` runs
+///   collapse like ordinary spaces);
+/// * non-whitespace control characters (`char::is_control`) are
+///   stripped -- they neither appear in the result nor insert a
+///   space, so `"Ad\u{0001}a"` becomes `"Ada"`;
+/// * the result is truncated to [`MAX_DISPLAY_NAME_CHARS`] `char`s
+///   (via `chars().take(..)`, never byte slicing, so multi-byte
+///   text cannot split on a boundary), and a trailing space left
+///   by that truncation is trimmed;
+/// * if nothing remains, [`UNKNOWN_DISPLAY_NAME`] (`"Unknown"`).
+///
+/// This is deliberately stricter than the private presence-name
+/// sanitiser used for the wire/identity key (64 chars, internal
+/// spacing preserved there): the display cap is 32 chars with
+/// collapsed spacing. Those wire rules are unchanged; this helper
+/// is for app/UI display names -- e.g. a follow-up can use it at
+/// seeding sites that currently seed the literal `"Unknown"`.
+/// Pure and never panics on any `&str` (empty, control-only,
+/// over-long, or multi-byte).
+pub fn sanitize_display_name(name: &str) -> String {
+    let mut out = String::new();
+    let mut pending_space = false;
+    for ch in name.chars() {
+        if ch.is_whitespace() {
+            // Leading runs never set the flag (nothing to separate
+            // yet) and a trailing run is dropped with the flag, so
+            // the result is trimmed at both ends.
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        out.push(ch);
+    }
+    if out.is_empty() {
+        return UNKNOWN_DISPLAY_NAME.to_string();
+    }
+    let truncated: String = out.chars().take(MAX_DISPLAY_NAME_CHARS).collect();
+    let truncated = truncated.trim_end();
+    if truncated.is_empty() {
+        UNKNOWN_DISPLAY_NAME.to_string()
+    } else {
+        truncated.to_string()
+    }
+}
+
+/// Whether `name` is acceptable as a user-supplied display name
+/// before sanitization: trimmed non-empty, at most
+/// [`MAX_VALID_DISPLAY_NAME_CHARS`] `char`s as given (counted
+/// before trimming, so heavy padding cannot smuggle an over-long
+/// input past the bound), and containing no control characters
+/// (`char::is_control` -- this includes `\t`/`\n`/`\r`, even though
+/// [`sanitize_display_name`] would collapse them to spaces).
+///
+/// Valid does not mean unchanged by sanitization: surrounding or
+/// repeated internal whitespace is allowed here and collapses
+/// under [`sanitize_display_name`], and a valid name longer than
+/// [`MAX_DISPLAY_NAME_CHARS`] is truncated there. The literal
+/// `"Unknown"` is valid (non-empty, no controls): validity is
+/// deliberately not defined as "sanitized name differs from the
+/// fallback".
+pub fn is_valid_display_name(name: &str) -> bool {
+    !name.trim().is_empty()
+        && name.chars().count() <= MAX_VALID_DISPLAY_NAME_CHARS
+        && !name.chars().any(|c| c.is_control())
 }
 
 /// State for the presence panel: the participants currently in the
@@ -4062,6 +4158,94 @@ mod tests {
         assert!(auto.is_self);
         assert_eq!(auto.color, default_color_for_name("Grace Hopper"));
         assert_eq!(auto.initials(), "GH");
+    }
+
+    // -- display names (T1908): sanitize / validate tables ---------------
+
+    #[test]
+    fn sanitize_display_name_table() {
+        assert_eq!(UNKNOWN_DISPLAY_NAME, "Unknown");
+        assert_eq!(MAX_DISPLAY_NAME_CHARS, 32);
+        let long_a = "a".repeat(40);
+        let long_e = "é".repeat(40);
+        let long_emoji = "😀".repeat(40);
+        // 31 chars + space + word: collapsing gives 33 chars, taking
+        // 32 leaves a trailing space that is trimmed away.
+        let boundary_tail_space = format!("{} B", "a".repeat(31));
+        let cases: Vec<(&str, String)> = vec![
+            ("", UNKNOWN_DISPLAY_NAME.to_string()),
+            ("   ", UNKNOWN_DISPLAY_NAME.to_string()),
+            (" \t\n\r ", UNKNOWN_DISPLAY_NAME.to_string()),
+            ("\u{0000}\u{0007}\u{001b}", UNKNOWN_DISPLAY_NAME.to_string()),
+            ("  Ada  ", "Ada".to_string()),
+            ("Ada   Lovelace", "Ada Lovelace".to_string()),
+            ("Ada\t\n  Lovelace", "Ada Lovelace".to_string()),
+            ("Ad\u{0001}a Lovelace", "Ada Lovelace".to_string()),
+            ("  \u{0000}  Grace \u{0007} Hopper  ", "Grace Hopper".to_string()),
+            ("Élise   Dupont", "Élise Dupont".to_string()),
+            ("😀 😀", "😀 😀".to_string()),
+            (long_a.as_str(), "a".repeat(32)),
+            (long_e.as_str(), "é".repeat(32)),
+            (long_emoji.as_str(), "😀".repeat(32)),
+            (boundary_tail_space.as_str(), "a".repeat(31)),
+        ];
+        for (input, expected) in &cases {
+            let sanitized = sanitize_display_name(input);
+            assert_eq!(sanitized, *expected, "sanitize_display_name({input:?})");
+            assert!(
+                sanitized.chars().count() <= MAX_DISPLAY_NAME_CHARS,
+                "sanitize_display_name({input:?}) exceeds the char cap"
+            );
+            assert_eq!(
+                sanitize_display_name(&sanitized),
+                sanitized,
+                "sanitize_display_name({input:?}) is not idempotent"
+            );
+        }
+        // Multi-byte truncation is by char, not byte: 32 emoji, no
+        // split boundary, no panic.
+        assert_eq!(sanitize_display_name(&long_emoji).chars().count(), 32);
+        assert_eq!(sanitize_display_name(&long_emoji).len(), 32 * 4);
+    }
+
+    #[test]
+    fn is_valid_display_name_table() {
+        assert_eq!(MAX_VALID_DISPLAY_NAME_CHARS, 128);
+        // Heavy padding counts toward the 128-char bound (counted
+        // on the name as given, before trimming).
+        let padded = format!("{}Ada{}", " ".repeat(70), " ".repeat(70));
+        let cases: Vec<(String, bool)> = vec![
+            (String::new(), false),
+            ("   ".to_string(), false),
+            (" \t\n ".to_string(), false),
+            ("Ada".to_string(), true),
+            ("  Ada Lovelace  ".to_string(), true),
+            // The fallback literal itself is a valid user-supplied
+            // name: valid != "sanitized differs from the fallback".
+            (UNKNOWN_DISPLAY_NAME.to_string(), true),
+            // Repeated internal spaces are allowed here; they
+            // collapse under sanitize_display_name.
+            ("Ada   Lovelace".to_string(), true),
+            ("a".repeat(128), true),
+            ("a".repeat(129), false),
+            // The bound is in chars, not bytes.
+            ("é".repeat(128), true),
+            ("é".repeat(129), false),
+            (padded, false),
+            // Any control char (incl. tab/newline) is rejected,
+            // even though sanitize_display_name would clean it.
+            ("Ada\u{0001}".to_string(), false),
+            ("Ada\tLovelace".to_string(), false),
+            ("\nAda".to_string(), false),
+            ("\u{0000}".to_string(), false),
+        ];
+        for (input, expected) in &cases {
+            assert_eq!(
+                is_valid_display_name(input),
+                *expected,
+                "is_valid_display_name({input:?})"
+            );
+        }
     }
 
     // -- state transitions -----------------------------------------------------

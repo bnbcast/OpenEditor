@@ -82,6 +82,20 @@
 //! (`seguiemj`/`emoji` in the file name) get `FONT_SAMPLE_EMOJI`, and
 //! everything else gets `FONT_SAMPLE_LATIN`.
 //!
+//! # Font magic (sfnt) validation
+//!
+//! [`font_magic_kind`] classifies the first four bytes of a font file
+//! against the exact sfnt magic set (`00 01 00 00`, `OTTO`, `ttcf`,
+//! and the legacy `true`/`typ1` tags). [`validate_font_file`] reads
+//! just those four bytes from a path and returns the kind, or an
+//! error naming the path (unreadable, shorter than four bytes, or an
+//! unknown magic — reported as lowercase hex);
+//! [`has_valid_font_magic`] is the boolean form. This is an opt-in
+//! header check only: no font parsing beyond the magic, and the
+//! install/load paths are unchanged (see "Install / user fonts"
+//! below — [`install_font_file`] still performs no content
+//! validation).
+//!
 //! # Load status
 //!
 //! Every [`try_load_fonts`] call records its *final* outcome in a
@@ -269,6 +283,71 @@ fn candidate_font_paths_with_user(
         push(path.clone());
     }
     paths
+}
+
+/// Remove duplicate font paths by lower-cased file name, keeping the
+/// first occurrence and preserving order. Fonts with the same file
+/// name in different directories therefore collide (documented): only
+/// the first is kept, whatever directory or name casing later entries
+/// use. Paths without a file name are instead keyed by their full
+/// lower-cased lossy string, so they only collide with an identical
+/// (modulo case) full path.
+///
+/// Deliberately standalone: [`candidate_font_paths_with_user`] keeps
+/// its inline exact-`PathBuf` dedup instead. Wiring this helper in
+/// would not be behaviour-identical — same-named candidates in
+/// different directories (e.g. alternative distro locations for one
+/// font) and case variants would collapse, losing fallback locations
+/// that the candidate list currently keeps.
+pub fn dedupe_font_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
+    use std::collections::HashSet;
+
+    let mut seen: HashSet<(bool, String)> = HashSet::new();
+    let mut deduped: Vec<PathBuf> = Vec::new();
+    for path in paths {
+        let key = match path.file_name() {
+            Some(file_name) => (true, file_name.to_string_lossy().to_lowercase()),
+            None => (false, path.as_os_str().to_string_lossy().to_lowercase()),
+        };
+        if seen.insert(key) {
+            deduped.push(path.clone());
+        }
+    }
+    deduped
+}
+
+/// Sort key for [`sorted_unique_font_paths`]: the full path as a lossy
+/// string (`path.as_os_str().to_string_lossy()`), taken directly — no
+/// lower-casing and no file-name extraction. Ordering is therefore
+/// case-sensitive `String` order (byte order: e.g. uppercase sorts
+/// before lowercase). Non-UTF-8 components are replaced by the lossy
+/// conversion.
+pub fn font_path_sort_key(path: &Path) -> String {
+    path.as_os_str().to_string_lossy().into_owned()
+}
+
+/// Return `paths` sorted ascending by [`font_path_sort_key`], with
+/// exact duplicates removed.
+///
+/// This is the exact-path complement of [`dedupe_font_paths`], and the
+/// distinction is deliberate:
+///
+/// - [`dedupe_font_paths`] is *name-keyed* (lower-cased file name),
+///   preserves input order, and collapses same-named fonts in
+///   different directories to the first occurrence.
+/// - This function dedupes by exact `PathBuf` equality only, so
+///   same-named fonts in different directories are *both* kept, and
+///   the result is sorted ascending by [`font_path_sort_key`] rather
+///   than in input order.
+pub fn sorted_unique_font_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut sorted: Vec<PathBuf> = paths.to_vec();
+    sorted.sort_by(|a, b| {
+        font_path_sort_key(a)
+            .cmp(&font_path_sort_key(b))
+            .then_with(|| a.cmp(b))
+    });
+    sorted.dedup();
+    sorted
 }
 
 /// Split off a trailing emoji-only last-resort entry
@@ -635,6 +714,86 @@ fn is_installed_font_in(path: &Path, dir: &Path) -> bool {
         Some(file_name) => dir.join(file_name).is_file(),
         None => false,
     }
+}
+
+/// Kind of font described by `bytes`' first four bytes, per the sfnt
+/// magic set — or `None` when `bytes` is shorter than four bytes or
+/// the magic is unknown.
+///
+/// Exactly four kinds are recognized (matching is case-sensitive, and
+/// only the first four bytes are examined — trailing bytes are
+/// ignored):
+///
+/// - `00 01 00 00` → `"TrueType"`
+/// - `OTTO` → `"OpenType"`
+/// - `ttcf` → `"TrueTypeCollection"`
+/// - `true` or `typ1` → `"Legacy"` (the legacy sfnt tags)
+///
+/// A recognized magic is a header check only: it says nothing about
+/// the rest of the file being parseable.
+pub fn font_magic_kind(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() < 4 {
+        return None;
+    }
+    match (bytes[0], bytes[1], bytes[2], bytes[3]) {
+        (0x00, 0x01, 0x00, 0x00) => Some("TrueType"),
+        (b'O', b'T', b'T', b'O') => Some("OpenType"),
+        (b't', b't', b'c', b'f') => Some("TrueTypeCollection"),
+        (b't', b'r', b'u', b'e') | (b't', b'y', b'p', b'1') => Some("Legacy"),
+        _ => None,
+    }
+}
+
+/// Read exactly the first four bytes of `path`. Any failure to open
+/// or read — including a file shorter than four bytes, which
+/// `read_exact` reports as `UnexpectedEof` — is the `io::Error`.
+fn read_font_magic(path: &Path) -> std::io::Result<[u8; 4]> {
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path)?;
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic)?;
+    Ok(magic)
+}
+
+/// Whether the file at `path` starts with a recognized sfnt magic
+/// (see [`font_magic_kind`]). Reads only the first four bytes
+/// (`File::open` + `read_exact`); any I/O error — a missing or
+/// unreadable file, a directory, or a file shorter than four bytes —
+/// is `false`, as is an unknown magic.
+pub fn has_valid_font_magic(path: &Path) -> bool {
+    read_font_magic(path)
+        .map(|magic| font_magic_kind(&magic).is_some())
+        .unwrap_or(false)
+}
+
+/// Validate the sfnt magic at the start of the font file at `path`,
+/// returning its [`font_magic_kind`]. Reads only the first four
+/// bytes; the rest of the file is neither read nor parsed, so a
+/// valid magic does not guarantee the font itself is parseable.
+///
+/// Every failure is an `Err` naming `path`: the file cannot be
+/// opened or read, it is shorter than four bytes, or its magic is
+/// unknown — the unknown case includes the four bytes found, as
+/// lowercase hex.
+pub fn validate_font_file(path: &Path) -> Result<&'static str, String> {
+    let magic = read_font_magic(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::UnexpectedEof {
+            format!(
+                "font file too short: {}: expected at least 4 bytes for an sfnt magic: {error}",
+                path.display()
+            )
+        } else {
+            format!("cannot read font file {}: {error}", path.display())
+        }
+    })?;
+    font_magic_kind(&magic).ok_or_else(|| {
+        let found_hex: String = magic.iter().map(|&byte| format!("{byte:02x}")).collect();
+        format!(
+            "unknown font magic in {}: {found_hex} (expected sfnt magic 00010000, OTTO, ttcf, true, or typ1)",
+            path.display()
+        )
+    })
 }
 
 /// One font file's snapshot stamp: its path plus the size and
@@ -1828,6 +1987,91 @@ mod tests {
     }
 
     #[test]
+    fn font_magic_kind_matches_each_sfnt_magic_and_rejects_short_or_unknown() {
+        // Each recognized sfnt magic, byte-for-byte.
+        assert_eq!(font_magic_kind(&[0x00, 0x01, 0x00, 0x00]), Some("TrueType"));
+        assert_eq!(font_magic_kind(b"OTTO"), Some("OpenType"));
+        assert_eq!(font_magic_kind(b"ttcf"), Some("TrueTypeCollection"));
+        assert_eq!(font_magic_kind(b"true"), Some("Legacy"));
+        assert_eq!(font_magic_kind(b"typ1"), Some("Legacy"));
+        // Only the first four bytes are examined.
+        assert_eq!(
+            font_magic_kind(&[0x00, 0x01, 0x00, 0x00, 0xFF, 0xFF]),
+            Some("TrueType")
+        );
+        assert_eq!(font_magic_kind(b"OTTOextra"), Some("OpenType"));
+
+        // Shorter than four bytes: no kind, whatever the prefix.
+        assert_eq!(font_magic_kind(&[]), None);
+        assert_eq!(font_magic_kind(&[0x00]), None);
+        assert_eq!(font_magic_kind(&[0x00, 0x01, 0x00]), None);
+        assert_eq!(font_magic_kind(b"OTT"), None);
+        assert_eq!(font_magic_kind(b"ttc"), None);
+
+        // Unknown magics, including near-misses and wrong case.
+        assert_eq!(font_magic_kind(b"deadbeef"), None);
+        assert_eq!(font_magic_kind(&[0x00, 0x01, 0x00, 0x01]), None);
+        assert_eq!(font_magic_kind(b"otto"), None);
+        assert_eq!(font_magic_kind(b"TTCF"), None);
+        assert_eq!(font_magic_kind(b"TRUE"), None);
+    }
+
+    #[test]
+    fn validate_font_file_and_has_valid_font_magic_on_real_temp_files() {
+        let root = temp_install_root("magicvalid");
+        std::fs::create_dir_all(&root).unwrap();
+
+        // A real file per recognized kind (trailing bytes ignored).
+        let kinds: [(Vec<u8>, &str); 5] = [
+            (vec![0x00, 0x01, 0x00, 0x00, 0xAA], "TrueType"),
+            (b"OTTOextra".to_vec(), "OpenType"),
+            (b"ttcf".to_vec(), "TrueTypeCollection"),
+            (b"true".to_vec(), "Legacy"),
+            (b"typ1".to_vec(), "Legacy"),
+        ];
+        for (index, (bytes, kind)) in kinds.iter().enumerate() {
+            let path = root.join(format!("Kind{index}.ttf"));
+            std::fs::write(&path, bytes).unwrap();
+            assert!(has_valid_font_magic(&path), "{path:?}");
+            assert_eq!(validate_font_file(&path), Ok(*kind), "{path:?}");
+        }
+
+        // Too short (including empty): `false`, and an error naming
+        // the path.
+        for name in ["Short.ttf", "Empty.ttf"] {
+            let path = root.join(name);
+            let bytes: &[u8] = if name == "Short.ttf" { &[0x00, 0x01] } else { &[] };
+            std::fs::write(&path, bytes).unwrap();
+            assert!(!has_valid_font_magic(&path), "{path:?}");
+            let error = validate_font_file(&path).unwrap_err();
+            assert!(error.contains("short"), "{error}");
+            assert!(error.contains(&path.display().to_string()), "{error}");
+        }
+
+        // Unknown magic: `false`, and the error names the path and
+        // carries the four bytes found as lowercase hex.
+        let garbage = root.join("Garbage.ttf");
+        std::fs::write(&garbage, [0xDE, 0xAD, 0xBE, 0xEF, 0x00]).unwrap();
+        assert!(!has_valid_font_magic(&garbage));
+        let error = validate_font_file(&garbage).unwrap_err();
+        assert!(error.contains(&garbage.display().to_string()), "{error}");
+        assert!(error.contains("deadbeef"), "{error}");
+
+        // Missing file and directory: `false`, and an error naming
+        // the path (an I/O failure, not a magic verdict).
+        let missing = root.join("Missing.ttf");
+        assert!(!has_valid_font_magic(&missing));
+        let error = validate_font_file(&missing).unwrap_err();
+        assert!(error.contains(&missing.display().to_string()), "{error}");
+
+        assert!(!has_valid_font_magic(&root));
+        let error = validate_font_file(&root).unwrap_err();
+        assert!(error.contains(&root.display().to_string()), "{error}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn user_font_paths_in_filters_sorts_and_feeds_available() {
         let root = temp_install_root("listfonts");
         let fonts_dir = root.join("userfonts");
@@ -1909,6 +2153,110 @@ mod tests {
         assert_eq!(
             candidate_font_paths_with_user(None, &[], &user),
             user
+        );
+    }
+
+    #[test]
+    fn dedupe_font_paths_empty_and_preserves_order() {
+        assert_eq!(dedupe_font_paths(&[]), Vec::<PathBuf>::new());
+        let input = paths(&["/fonts/b.ttc", "/fonts/a.ttc", "/fonts/c.ttc"]);
+        assert_eq!(dedupe_font_paths(&input), input);
+    }
+
+    #[test]
+    fn dedupe_font_paths_case_variants_and_same_name_diff_dirs_first_wins() {
+        // Same lower-cased file name: casing and directory are ignored,
+        // the first occurrence (with its original casing/dir) wins.
+        let input = paths(&[
+            "/one/MyFont.ttf",
+            "/two/myfont.TTF",
+            "/fonts/MYFONT.TtF",
+            "/fonts/other.ttf",
+            "/other/Other.TTF",
+            "/fonts/myfont.ttf",
+        ]);
+        assert_eq!(
+            dedupe_font_paths(&input),
+            paths(&["/one/MyFont.ttf", "/fonts/other.ttf"])
+        );
+    }
+
+    #[test]
+    fn dedupe_font_paths_no_filename_paths_keyed_by_full_lowercased_string() {
+        // `/`, `..`, and `` have no file name: they dedupe only against
+        // the same full (lower-cased) string, never against each other.
+        let input = vec![
+            PathBuf::from("/"),
+            PathBuf::from("/"),
+            PathBuf::from(".."),
+            PathBuf::from(".."),
+            PathBuf::from(""),
+            PathBuf::from(""),
+        ];
+        assert_eq!(
+            dedupe_font_paths(&input),
+            vec![PathBuf::from("/"), PathBuf::from(".."), PathBuf::from("")]
+        );
+        // Case variants of the full string collide; a different parent
+        // directory makes a different key, so `/b/..` survives.
+        let input = paths(&["/A/..", "/a/..", "/b/..", "/B/.."]);
+        assert_eq!(dedupe_font_paths(&input), paths(&["/A/..", "/b/.."]));
+    }
+
+    #[test]
+    fn sorted_unique_font_paths_empty_and_sorts_unsorted_input() {
+        assert_eq!(sorted_unique_font_paths(&[]), Vec::<PathBuf>::new());
+        let input = paths(&["/fonts/c.ttc", "/fonts/a.ttc", "/fonts/b.ttc"]);
+        assert_eq!(
+            sorted_unique_font_paths(&input),
+            paths(&["/fonts/a.ttc", "/fonts/b.ttc", "/fonts/c.ttc"])
+        );
+    }
+
+    #[test]
+    fn sorted_unique_font_paths_removes_exact_duplicates() {
+        // Non-adjacent exact duplicates collapse after sorting.
+        let input = paths(&[
+            "/fonts/b.ttc",
+            "/fonts/a.ttc",
+            "/fonts/b.ttc",
+            "/fonts/c.ttc",
+            "/fonts/a.ttc",
+        ]);
+        assert_eq!(
+            sorted_unique_font_paths(&input),
+            paths(&["/fonts/a.ttc", "/fonts/b.ttc", "/fonts/c.ttc"])
+        );
+    }
+
+    #[test]
+    fn sorted_unique_font_paths_keeps_same_name_in_different_dirs() {
+        // Contrast with `dedupe_font_paths` (name-keyed): both
+        // same-named paths survive here, in sorted order, while the
+        // name-keyed dedupe keeps only the first occurrence.
+        let input = paths(&["/two/Same.ttf", "/one/Same.ttf", "/one/Same.ttf"]);
+        assert_eq!(
+            sorted_unique_font_paths(&input),
+            paths(&["/one/Same.ttf", "/two/Same.ttf"])
+        );
+        assert_eq!(dedupe_font_paths(&input), paths(&["/two/Same.ttf"]));
+    }
+
+    #[test]
+    fn font_path_sort_key_is_full_lossy_path_in_case_sensitive_order() {
+        // Direct lossy string: no lower-casing, no file-name-only key.
+        assert_eq!(
+            font_path_sort_key(Path::new("/Fonts/B.ttf")),
+            "/Fonts/B.ttf"
+        );
+        // Case-sensitive `String` order: uppercase sorts before lowercase.
+        assert!(
+            font_path_sort_key(Path::new("/fonts/B.ttf"))
+                < font_path_sort_key(Path::new("/fonts/a.ttf"))
+        );
+        assert_eq!(
+            sorted_unique_font_paths(&paths(&["/fonts/a.ttf", "/fonts/B.ttf"])),
+            paths(&["/fonts/B.ttf", "/fonts/a.ttf"])
         );
     }
 

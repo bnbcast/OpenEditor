@@ -190,6 +190,87 @@ pub fn estimate_output_bytes(settings: &ExportSettings, duration_sec: f64) -> u6
     ((video_bps + audio_bps) * duration_sec / 8.0).round() as u64
 }
 
+/// Duration in seconds of `frames` frames at `fps`: `frames / fps`.
+///
+/// Pure core behind [`export_duration_label`] (and the dialog's own
+/// `total_frames / fps` derivation). An invalid frame rate (non-finite
+/// or `<= 0.0`) yields `0.0`, as does a zero frame count at a valid
+/// rate; no other sanitizing is applied.
+pub fn export_duration_sec(frames: u64, fps: f64) -> f64 {
+    if !fps.is_finite() || fps <= 0.0 {
+        return 0.0;
+    }
+    frames as f64 / fps
+}
+
+/// `mm:ss.s` duration label for `total_frames` frames at `fps`,
+/// delegating the formatting to [`crate::preview::format_timecode`].
+///
+/// The seconds come from [`export_duration_sec`], so an invalid frame
+/// rate (non-finite or `<= 0.0`) sanitizes to `0.0` and labels as
+/// `"00:00.0"` -- the same label as zero frames at a valid rate.
+pub fn export_duration_label(total_frames: u64, fps: f64) -> String {
+    crate::preview::format_timecode(export_duration_sec(total_frames, fps))
+}
+
+/// Frame rate for [`export_settings_summary`], trimmed the
+/// `crate::export` way: whole rates bare (`30`, not `30.0`), other
+/// rates in shortest round-trip form (`29.97`).
+///
+/// This mirrors the `format_frame_rate` rule in `export.rs` (whole
+/// rates whose magnitude fits exactly in an `i64` print as integers,
+/// everything else via `Display`). That helper is module-private in
+/// `export.rs` -- not `pub` -- so it cannot be reused from here via
+/// `crate::export::` (and this change is confined to this file); the
+/// rule is replicated locally instead, including its edge cases
+/// (non-finite rates fall through to `Display`: `"inf"` / `"NaN"`).
+fn format_summary_frame_rate(rate: f64) -> String {
+    if rate.fract() == 0.0 && rate.abs() <= 9_007_199_254_740_992.0 {
+        format!("{}", rate as i64)
+    } else {
+        format!("{rate}")
+    }
+}
+
+/// One-line human-readable summary of `settings`:
+/// `"{width}x{height} @ {fps}fps · {video}kbps video · {audio}kbps audio · {FORMAT}"`
+/// -- e.g. the defaults summarize as
+/// `"1920x1080 @ 30fps · 5000kbps video · 192kbps audio · MP4"`.
+///
+/// Every field is formatted verbatim as stored, with no validation,
+/// clamping or sanitizing (contrast [`settings_to_json_value`], whose
+/// snapshot round-trip *does* sanitize): [`settings_error`] (via
+/// `crate::export::build_ffmpeg_args`) remains the validator. In
+/// particular zero width/height still print as stored (`"0x0 ..."`)
+/// rather than being corrected or rejected, zero bitrates print as
+/// `0kbps` (the audio `0` is *not* replaced by
+/// [`ESTIMATED_DEFAULT_AUDIO_BITRATE_KBPS`] here, unlike
+/// [`estimate_output_bytes`]), and a non-finite fps prints via
+/// `Display` (`"inf"` / `"NaN"`).
+///
+/// Units mirror the dialog's own labels (`"Video bitrate (kbps)"` /
+/// `"Audio bitrate (kbps, 0 = default)"` in [`ExportDialogState::ui`]):
+/// both bitrate fields are already kbit/s
+/// ([`ExportSettings::video_bitrate_kbps`] /
+/// [`ExportSettings::audio_bitrate_kbps`]), so they print verbatim
+/// with the `kbps` suffix and no `/1000` Mbit/s conversion like
+/// [`estimate_video_bitrate_mbps`]. The fps is trimmed via
+/// [`format_summary_frame_rate`] (`30fps`, not `30.0fps`; fractional
+/// rates keep their shortest form, `29.97fps`), and the container is
+/// [`ExportFormat::as_str`] uppercased (`MP4` / `MKV`), matching the
+/// dialog's format selector labels. `output_path` is not included.
+pub fn export_settings_summary(settings: &ExportSettings) -> String {
+    format!(
+        "{}x{} @ {}fps · {}kbps video · {}kbps audio · {}",
+        settings.width,
+        settings.height,
+        format_summary_frame_rate(settings.fps),
+        settings.video_bitrate_kbps,
+        settings.audio_bitrate_kbps,
+        settings.format.as_str().to_uppercase(),
+    )
+}
+
 /// Human-readable byte size: exact bytes below 1 KiB (`"512 B"`),
 /// otherwise the largest binary unit (1024-based, as in
 /// `render_cache_panel::format_bytes`) that keeps the value >= 1,
@@ -301,6 +382,63 @@ fn default_export_file_name_for_format(format: ExportFormat) -> String {
 /// output path.
 pub fn settings_error(settings: &ExportSettings) -> Option<String> {
     build_ffmpeg_args(settings, &VideoInputSpec::Pipe, None).err()
+}
+
+/// Validate `settings.output_path` alone (pure; no filesystem access,
+/// no mutation): a non-empty path whose extension, when it has one,
+/// matches the container in [`ExportSettings::format`].
+///
+/// This complements [`settings_error`] rather than replacing it:
+/// `settings_error` (via `crate::export::build_ffmpeg_args`) already
+/// rejects an empty `output_path` with its own wording
+/// (`"settings.output_path must not be empty"`) and covers dimensions,
+/// fps and bitrate, but it performs *no* check that an existing
+/// extension agrees with `format` -- [`ensure_format_extension`] even
+/// keeps a mismatched existing extension verbatim. This helper adds
+/// exactly that missing path/format agreement check (and its own
+/// documented empty-path error); it does not re-check dimensions, fps
+/// or bitrates.
+///
+/// Rules, in order:
+///
+/// * Empty path (`output_path.as_os_str().is_empty()`; whitespace-only
+///   paths are *not* treated as empty, matching `build_ffmpeg_args`)
+///   yields exactly `Err("output path must not be empty")`.
+/// * No extension (`Path::extension()` is `None`) yields `Ok(())`:
+///   the save dialog appends the format's extension in that case (see
+///   [`ensure_format_extension`] / [`save_export_dialog_for_format`]),
+///   and this pure validator appends nothing itself.
+/// * An existing extension must equal [`ExportFormat::extension`]
+///   for `settings.format` (`"mp4"` for [`ExportFormat::Mp4`],
+///   `"mkv"` for [`ExportFormat::Mkv`] -- today identical to
+///   [`ExportFormat::as_str`]), compared ASCII case-insensitively, so
+///   `"out.MP4"` is accepted for MP4. Any other extension (including
+///   a non-UTF-8 one, compared lossily) is an `Err` naming both the
+///   path and the expected extension/format.
+pub fn validate_output_path(settings: &ExportSettings) -> Result<(), String> {
+    if settings.output_path.as_os_str().is_empty() {
+        return Err("output path must not be empty".to_string());
+    }
+    let expected = settings.format.extension();
+    match settings.output_path.extension() {
+        None => Ok(()),
+        Some(actual) if actual.to_string_lossy().eq_ignore_ascii_case(expected) => Ok(()),
+        Some(actual) => Err(format!(
+            "output path \"{}\" does not match expected \".{}\" extension for {} format (got \".{}\")",
+            settings.output_path.display(),
+            expected,
+            settings.format.as_str(),
+            actual.to_string_lossy(),
+        )),
+    }
+}
+
+/// Whether [`validate_output_path`] accepts `settings`: `true` for a
+/// non-empty path with no extension or with a case-insensitively
+/// matching one (see that helper for the full rules), `false` for an
+/// empty path or a mismatched extension.
+pub fn output_path_matches_format(settings: &ExportSettings) -> bool {
+    validate_output_path(settings).is_ok()
 }
 
 /// Recorded error when caption burn-in is requested but the configured
@@ -2116,6 +2254,57 @@ mod tests {
     }
 
     #[test]
+    fn export_settings_summary_formats_defaults_and_fractional_fps() {
+        // Defaults: whole fps trimmed (`30`, not `30.0`), bitrates
+        // verbatim in the dialog's `kbps` unit, format uppercased.
+        assert_eq!(
+            export_settings_summary(&ExportSettings::default()),
+            "1920x1080 @ 30fps · 5000kbps video · 192kbps audio · MP4"
+        );
+        // Fractional fps keeps its shortest form; MKV uppercases too.
+        let settings = ExportSettings {
+            width: 1280,
+            height: 720,
+            fps: 29.97,
+            video_bitrate_kbps: 8000,
+            audio_bitrate_kbps: 128,
+            format: ExportFormat::Mkv,
+            ..Default::default()
+        };
+        assert_eq!(
+            export_settings_summary(&settings),
+            "1280x720 @ 29.97fps · 8000kbps video · 128kbps audio · MKV"
+        );
+        // Another whole rate trims the same way.
+        let settings = ExportSettings {
+            fps: 24.0,
+            ..Default::default()
+        };
+        assert_eq!(
+            export_settings_summary(&settings),
+            "1920x1080 @ 24fps · 5000kbps video · 192kbps audio · MP4"
+        );
+    }
+
+    #[test]
+    fn export_settings_summary_formats_zero_dims_and_bitrates_verbatim() {
+        // No validation/clamping: encoder-invalid zero dimensions (and
+        // zero bitrates, including the audio-0 ffmpeg-default marker)
+        // still format exactly as stored.
+        let settings = ExportSettings {
+            width: 0,
+            height: 0,
+            video_bitrate_kbps: 0,
+            audio_bitrate_kbps: 0,
+            ..Default::default()
+        };
+        assert_eq!(
+            export_settings_summary(&settings),
+            "0x0 @ 30fps · 0kbps video · 0kbps audio · MP4"
+        );
+    }
+
+    #[test]
     fn estimate_output_bytes_hand_values() {
         // Defaults: 5000 kbps video + 192 kbps audio = 5_192_000 bps.
         let settings = ExportSettings::default();
@@ -2165,6 +2354,30 @@ mod tests {
                 0,
                 "duration={duration}"
             );
+        }
+    }
+
+    #[test]
+    fn export_duration_sec_is_frames_over_fps() {
+        // Zero frames at a valid rate is exactly zero seconds.
+        assert_eq!(export_duration_sec(0, 25.0), 0.0);
+        // 25 fps for 90 s is 2250 frames, and back: 2250 / 25 = 90 s.
+        assert_eq!(export_duration_sec(25 * 90, 25.0), 90.0);
+        assert_eq!(export_duration_sec(90, 30.0), 3.0);
+    }
+
+    #[test]
+    fn export_duration_label_formats_via_timecode() {
+        assert_eq!(export_duration_label(0, 25.0), "00:00.0");
+        // 2250 frames @ 25 fps = 90 s -> 01:30.0.
+        assert_eq!(export_duration_label(25 * 90, 25.0), "01:30.0");
+    }
+
+    #[test]
+    fn export_duration_rejects_bad_fps_with_zero() {
+        for fps in [0.0, -25.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(export_duration_sec(2250, fps), 0.0, "fps={fps}");
+            assert_eq!(export_duration_label(2250, fps), "00:00.0", "fps={fps}");
         }
     }
 
@@ -2298,6 +2511,84 @@ mod tests {
         };
         let err = settings_error(&s).expect("empty output must be reported");
         assert!(err.contains("output_path"), "{err}");
+    }
+
+    #[test]
+    fn validate_output_path_empty_path_is_exact_error() {
+        let s = ExportSettings {
+            output_path: PathBuf::new(),
+            ..Default::default()
+        };
+        assert_eq!(
+            validate_output_path(&s),
+            Err("output path must not be empty".to_string())
+        );
+        assert!(!output_path_matches_format(&s));
+    }
+
+    #[test]
+    fn validate_output_path_matching_extension_ok_case_insensitive() {
+        for (path, format) in [
+            ("out.mp4", ExportFormat::Mp4),
+            ("out.MP4", ExportFormat::Mp4),
+            ("out.Mp4", ExportFormat::Mp4),
+            ("renders/final.mkv", ExportFormat::Mkv),
+            ("renders/final.MKV", ExportFormat::Mkv),
+        ] {
+            let s = ExportSettings {
+                output_path: PathBuf::from(path),
+                format,
+                ..Default::default()
+            };
+            assert_eq!(validate_output_path(&s), Ok(()), "{path}");
+            assert!(output_path_matches_format(&s), "{path}");
+        }
+    }
+
+    #[test]
+    fn validate_output_path_mismatched_extension_is_exact_error() {
+        let s = ExportSettings {
+            output_path: PathBuf::from("out.mkv"),
+            format: ExportFormat::Mp4,
+            ..Default::default()
+        };
+        assert_eq!(
+            validate_output_path(&s),
+            Err(
+                "output path \"out.mkv\" does not match expected \".mp4\" extension \
+                 for mp4 format (got \".mkv\")"
+                    .to_string()
+            )
+        );
+        assert!(!output_path_matches_format(&s));
+
+        let s = ExportSettings {
+            output_path: PathBuf::from("out.mp4"),
+            format: ExportFormat::Mkv,
+            ..Default::default()
+        };
+        assert_eq!(
+            validate_output_path(&s),
+            Err(
+                "output path \"out.mp4\" does not match expected \".mkv\" extension \
+                 for mkv format (got \".mp4\")"
+                    .to_string()
+            )
+        );
+        assert!(!output_path_matches_format(&s));
+    }
+
+    #[test]
+    fn validate_output_path_no_extension_is_ok() {
+        for format in [ExportFormat::Mp4, ExportFormat::Mkv] {
+            let s = ExportSettings {
+                output_path: PathBuf::from("renders/final"),
+                format,
+                ..Default::default()
+            };
+            assert_eq!(validate_output_path(&s), Ok(()), "{format:?}");
+            assert!(output_path_matches_format(&s), "{format:?}");
+        }
     }
 
     #[test]

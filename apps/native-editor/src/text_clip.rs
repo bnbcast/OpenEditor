@@ -666,6 +666,79 @@ impl TextClip {
     }
 }
 
+/// Sanitized `(start, duration)` timing pair for `clip` (T1887): both
+/// fields pass through this module's [`sanitize_sec`] (finite and
+/// `> 0.0` kept, otherwise `0.0`), so a raw literal/deserialized clip
+/// (fields are `pub`, bypassing [`TextClip::new`]) reports the same
+/// span a constructed clip would — except that a non-positive or
+/// non-finite stored `duration` reports `0.0` here, not
+/// [`DEFAULT_DURATION_SEC`]: `new` substitutes the default only when
+/// *constructing*, while this helper purely reports what is stored,
+/// sanitized. Pure.
+pub fn text_clip_span(clip: &TextClip) -> (f64, f64) {
+    (sanitize_sec(clip.start_time), sanitize_sec(clip.duration))
+}
+
+/// Sanitized end time (seconds since the timeline origin) for `clip`
+/// (T1887): the start and duration from [`text_clip_span`] added
+/// together. Finite operands whose sum overflows to `+inf` (e.g.
+/// `1e308 + 1e308`) clamp to `f64::MAX` instead of sanitizing to
+/// `0.0` — the treatment [`find_free_start`] already gives a
+/// non-finite clip end. Pure.
+pub fn text_clip_end_sec(clip: &TextClip) -> f64 {
+    let (start, duration) = text_clip_span(clip);
+    let end = start + duration;
+    if end.is_finite() {
+        end
+    } else {
+        f64::MAX
+    }
+}
+
+/// Compact duration label for `clip` (T1887), in the single documented
+/// format `"{duration}s"`: the sanitized duration from
+/// [`text_clip_span`] rendered with Rust's `Display` for `f64` (no
+/// fixed decimals, no rounding), so whole seconds carry no decimal
+/// point (`30.0` -> `"30s"`, `0.0` -> `"0s"`) and fractional seconds
+/// keep their digits (`2.5` -> `"2.5s"`). A degenerate stored
+/// duration (zero/negative/non-finite, e.g. `NaN` on a raw clip)
+/// sanitizes to `0.0` and labels as `"0s"` (see [`text_clip_span`]
+/// for why this is not the [`TextClip::new`] 5s fallback). Pure.
+pub fn text_clip_duration_label(clip: &TextClip) -> String {
+    format!("{}s", text_clip_span(clip).1)
+}
+
+/// First clip in `clips` whose stored [`TextClip::id`] equals `id`
+/// (T1935), or `None` if there is no such clip. Pure.
+///
+/// The query `id` is trimmed of surrounding whitespace first; a blank
+/// query (empty or whitespace-only after trimming) yields `None`
+/// without matching — not even a clip whose stored `id` is blank.
+/// Comparison against the stored `id` is otherwise exact
+/// (case-sensitive, stored value verbatim). Duplicate ids are not
+/// rejected: the first match in slice order wins, as documented here
+/// and in [`text_clip_index_by_id`], which this delegates to so the
+/// two helpers cannot disagree.
+pub fn text_clip_by_id<'a>(clips: &'a [TextClip], id: &str) -> Option<&'a TextClip> {
+    let index = text_clip_index_by_id(clips, id)?;
+    Some(&clips[index])
+}
+
+/// Index of the first clip in `clips` whose stored [`TextClip::id`]
+/// equals `id` (T1935), or `None` if there is no such clip. Pure.
+///
+/// Same rule as [`text_clip_by_id`]: the query `id` is trimmed, a
+/// blank query yields `None`, comparison against the stored `id` is
+/// otherwise exact (case-sensitive, stored value verbatim), and the
+/// first match in slice order wins when ids are duplicated.
+pub fn text_clip_index_by_id(clips: &[TextClip], id: &str) -> Option<usize> {
+    let id = id.trim();
+    if id.is_empty() {
+        return None;
+    }
+    clips.iter().position(|clip| clip.id == id)
+}
+
 /// The clips visible at `time_sec`, in slice order. Pure.
 pub fn visible_clips(clips: &[TextClip], time_sec: f64) -> Vec<&TextClip> {
     clips
@@ -2360,6 +2433,141 @@ pub fn parse_emphasis_animation(value: &serde_json::Value) -> Option<EmphasisAni
     })
 }
 
+// ---------------------------------------------------------------------------
+// Heuristic text-width / line-count estimation (pure, T1856)
+// ---------------------------------------------------------------------------
+//
+// HEURISTIC ONLY: the two functions below are deliberately simple
+// per-character-factor estimates. They are NOT real font metrics: no font
+// is loaded, shaped, or measured, and no glyph advance, kerning, ligature,
+// hinting, or font-weight/stretch variation is considered. Actual rendered
+// widths come from egui's measured galley paint path elsewhere in this
+// module; use these helpers only for rough layout fallback / pure tests
+// where no painter or font database is available, and expect them to be
+// off by a font-dependent margin.
+
+/// Per-character estimated advance, in em (multiples of the font size),
+/// for [`estimate_text_width_px`]. Wide ranges are checked first, then the
+/// space carve-out, then the remaining ASCII printables; everything else
+/// (controls, non-ASCII outside the wide ranges, …) falls through to the
+/// `0.8em` "other" factor.
+fn estimated_char_em_width(ch: char) -> f64 {
+    let cp = ch as u32;
+    if (0x1100..=0x11FF).contains(&cp)
+        || (0x2E80..=0x9FFF).contains(&cp)
+        || (0xAC00..=0xD7AF).contains(&cp)
+        || (0xF900..=0xFAFF).contains(&cp)
+        || (0xFF00..=0xFF60).contains(&cp)
+    {
+        1.0
+    } else if ch == ' ' {
+        0.3
+    } else if (0x20..=0x7E).contains(&cp) {
+        // ASCII printable; the space (`0x20`) is carved out above at 0.3em.
+        0.55
+    } else {
+        0.8
+    }
+}
+
+/// Estimate the width of `text` at `font_size` (px) with a documented
+/// HEURISTIC — not real font metrics (see the T1856 section note above).
+/// Pure.
+///
+/// The estimate is `font_size * sum(per-char em factors)` with:
+///
+/// - wide CJK ranges (`0x1100..=0x11FF`, `0x2E80..=0x9FFF`,
+///   `0xAC00..=0xD7AF`, `0xF900..=0xFAFF`, `0xFF00..=0xFF60`): `1.0em`
+///   per char;
+/// - space (`' '`): `0.3em`;
+/// - other ASCII printable (`0x20..=0x7E`, space excluded as above):
+///   `0.55em` per char;
+/// - any other char (controls incl. tab/newline, non-ASCII outside the
+///   wide ranges, …): `0.8em` per char.
+///
+/// Sanitization: a non-finite or non-positive `font_size` yields `0.0`
+/// (the documented result — no fallback size is substituted). Empty text
+/// yields `0.0` for any valid font size.
+pub fn estimate_text_width_px(text: &str, font_size: f64) -> f64 {
+    if !font_size.is_finite() || font_size <= 0.0 {
+        return 0.0;
+    }
+    text.chars().map(estimated_char_em_width).sum::<f64>() * font_size
+}
+
+/// Estimate the number of lines `text` wraps to at `font_size` (px) within
+/// `max_width_px`, using [`estimate_text_width_px`]. HEURISTIC ONLY — not
+/// real font metrics / shaped layout (see the T1856 section note above).
+/// Pure.
+///
+/// Greedy word wrap: words are the whitespace-separated runs of
+/// `text.split_whitespace()` (any run of whitespace — spaces, tabs,
+/// newlines — is one separator; an explicit newline is *not* a forced
+/// line break). Words are placed left to right, charging one estimated
+/// space (`0.3em`, via the estimator on `" "`) between words sharing a
+/// line; a word that would overflow `max_width_px` starts a new line
+/// instead.
+///
+/// A single word wider than `max_width_px` is split into
+/// `ceil(word_width / max_width_px)` chunks (documented chunking): it
+/// starts on a fresh line when the current line already holds a word,
+/// occupies that many lines, and its last (partial) chunk remains the
+/// current line, so following words may join it if they fit. Chunk and
+/// fit comparisons use a tiny `1e-9` relative epsilon so exact-fit cases
+/// (an estimated width a hair above an exact multiple of/maximal width
+/// through binary floating point) do not spuriously wrap or gain a chunk.
+///
+/// Sanitization / invariants:
+///
+/// - empty `text` => `0` lines;
+/// - non-empty `text` => at least `1` line, including whitespace-only
+///   text (no words) and invalid-size cases below;
+/// - a non-finite or non-positive `max_width_px` => `1` line for
+///   non-empty text (no usable wrap width; this also avoids infinite
+///   chunking of an over-wide word);
+/// - an invalid `font_size` (non-finite or `<= 0.0`) makes every
+///   estimated width `0.0`, so non-empty text fits on the single line
+///   => `1` (given a usable `max_width_px`).
+pub fn estimate_text_line_count(text: &str, font_size: f64, max_width_px: f64) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    if !max_width_px.is_finite() || max_width_px <= 0.0 {
+        return 1;
+    }
+    let space_width = estimate_text_width_px(" ", font_size);
+    let fit_eps = 1e-9 * max_width_px.max(1.0);
+    let mut lines: usize = 1;
+    let mut current_width: f64 = 0.0;
+    let mut current_has_word = false;
+    for word in text.split_whitespace() {
+        let word_width = estimate_text_width_px(word, font_size);
+        if word_width > max_width_px + fit_eps {
+            // Over-wide word: ceil chunks (see docs). Never 0 chunks here
+            // (word_width > max_width_px), but keep the floor for safety.
+            let chunks = ((word_width / max_width_px) - 1e-9).ceil().max(1.0) as usize;
+            if current_has_word {
+                lines += 1;
+            }
+            lines += chunks - 1;
+            current_width = word_width - (chunks - 1) as f64 * max_width_px;
+            current_has_word = true;
+            continue;
+        }
+        if !current_has_word {
+            current_width = word_width;
+            current_has_word = true;
+        } else if current_width + space_width + word_width <= max_width_px + fit_eps {
+            current_width += space_width + word_width;
+        } else {
+            lines += 1;
+            current_width = word_width;
+            current_has_word = true;
+        }
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2828,6 +3036,148 @@ mod tests {
             runs: Vec::new(),
         }];
         assert!(visible_text_clips(&raw, 0.0).is_empty());
+    }
+
+    // -- timing span / duration label (T1887) -----------------------------------
+
+    #[test]
+    fn text_clip_span_and_end_use_sanitized_stored_times() {
+        let c = clip("a", 2.0, 3.0);
+        assert_eq!(text_clip_span(&c), (2.0, 3.0));
+        assert_eq!(text_clip_end_sec(&c), 5.0);
+
+        // Raw clip (pub fields bypass `new`): a negative start clamps
+        // to 0, as in visibility; the duration is kept verbatim.
+        let raw = TextClip {
+            id: "x".into(),
+            start_time: -2.0,
+            duration: 5.0,
+            style: TextClipStyle::default(),
+            runs: Vec::new(),
+        };
+        assert_eq!(text_clip_span(&raw), (0.0, 5.0));
+        assert_eq!(text_clip_end_sec(&raw), 5.0);
+
+        // Non-finite starts sanitize to 0; the duration still counts.
+        for bad_start in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let raw = TextClip {
+                start_time: bad_start,
+                ..raw.clone()
+            };
+            assert_eq!(text_clip_span(&raw), (0.0, 5.0), "start {bad_start}");
+            assert_eq!(text_clip_end_sec(&raw), 5.0, "start {bad_start}");
+        }
+
+        // Finite operands whose sum overflows clamp to `f64::MAX`
+        // (documented on `text_clip_end_sec`), never back to 0.
+        let huge = TextClip {
+            start_time: 1e308,
+            duration: 1e308,
+            ..clip("huge", 0.0, 1.0)
+        };
+        assert_eq!(text_clip_span(&huge), (1e308, 1e308));
+        assert_eq!(text_clip_end_sec(&huge), f64::MAX);
+    }
+
+    #[test]
+    fn text_clip_span_and_label_degenerate_duration_is_zero() {
+        // `clip()` goes through `TextClip::new`, which substitutes
+        // `DEFAULT_DURATION_SEC` for a bad duration, so build raw
+        // clips (as `zero_or_bad_duration_is_never_visible` does) to
+        // exercise the helpers on the stored field itself: every
+        // degenerate duration reports span 0, an end collapsed to
+        // the sanitized start, and the label "0s".
+        let base = clip("a", 2.0, 3.0);
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let raw = TextClip {
+                duration: bad,
+                ..base.clone()
+            };
+            assert_eq!(text_clip_span(&raw), (2.0, 0.0), "duration {bad}");
+            assert_eq!(text_clip_end_sec(&raw), 2.0, "duration {bad}");
+            assert_eq!(text_clip_duration_label(&raw), "0s", "duration {bad}");
+        }
+    }
+
+    #[test]
+    fn text_clip_duration_label_is_trimmed_seconds() {
+        // Documented format (see `text_clip_duration_label`):
+        // "{duration}s" via `Display` — no fixed decimals, no
+        // rounding; whole seconds lose the decimal point.
+        for (duration, expected) in [
+            (30.0, "30s"),
+            (2.5, "2.5s"),
+            (5.0, "5s"),
+            (1.25, "1.25s"),
+            (0.5, "0.5s"),
+            (0.1, "0.1s"),
+        ] {
+            let c = clip("a", 4.0, duration);
+            assert_eq!(
+                text_clip_duration_label(&c),
+                expected,
+                "duration {duration}"
+            );
+        }
+        // The label depends only on the duration, never the start.
+        assert_eq!(text_clip_duration_label(&clip("a", 100.0, 2.5)), "2.5s");
+        assert_eq!(text_clip_duration_label(&clip("a", 0.0, 2.5)), "2.5s");
+        assert_eq!(text_clip_duration_label(&clip("a", 0.0, 30.0)), "30s");
+    }
+
+    // -- lookup by id (T1935) -----------------------------------------------------
+
+    #[test]
+    fn text_clip_by_id_and_index_find_first_trimmed_match() {
+        let clips = vec![
+            clip("a", 0.0, 5.0),
+            clip("b", 10.0, 5.0),
+            clip("b", 20.0, 5.0), // duplicate id: first match wins
+            clip("c", 30.0, 5.0),
+        ];
+        assert_eq!(text_clip_index_by_id(&clips, "a"), Some(0));
+        assert_eq!(text_clip_by_id(&clips, "a"), Some(&clips[0]));
+        // The query is trimmed before comparison.
+        assert_eq!(text_clip_index_by_id(&clips, " b "), Some(1));
+        assert_eq!(text_clip_by_id(&clips, "\tc\n"), Some(&clips[3]));
+        assert_eq!(text_clip_index_by_id(&clips, "\tc\n"), Some(3));
+        // Duplicates resolve to the first entry in slice order (the
+        // 10s "b", not the 20s one), by reference and by value.
+        let found = text_clip_by_id(&clips, "b").expect("b present");
+        assert!(std::ptr::eq(found, &clips[1]), "first duplicate wins");
+        assert_eq!(found.start_time, 10.0);
+        assert_eq!(text_clip_index_by_id(&clips, "b"), Some(1));
+    }
+
+    #[test]
+    fn text_clip_by_id_and_index_blank_and_missing_are_none() {
+        // Blank-id clips are present to prove a blank query matches
+        // nothing — not even them.
+        let clips = vec![
+            clip("", 0.0, 5.0),
+            clip("   ", 5.0, 5.0),
+            clip("a", 10.0, 5.0),
+        ];
+        for blank in ["", "   ", "\t\n"] {
+            assert_eq!(text_clip_by_id(&clips, blank), None, "query {blank:?}");
+            assert_eq!(
+                text_clip_index_by_id(&clips, blank),
+                None,
+                "query {blank:?}"
+            );
+        }
+        // A missing id, a case mismatch (comparison is exact after
+        // trimming), and an empty slice are all `None`.
+        assert_eq!(text_clip_by_id(&clips, "missing"), None);
+        assert_eq!(text_clip_index_by_id(&clips, "missing"), None);
+        assert_eq!(text_clip_by_id(&clips, "A"), None, "case-sensitive");
+        assert_eq!(text_clip_index_by_id(&clips, "A"), None, "case-sensitive");
+        assert_eq!(text_clip_by_id(&[], "a"), None);
+        assert_eq!(text_clip_index_by_id(&[], "a"), None);
+        // ...while a non-blank query still finds the real clip past
+        // the blank-id entries.
+        assert_eq!(text_clip_index_by_id(&clips, "a"), Some(2));
+        assert_eq!(text_clip_by_id(&clips, " a "), Some(&clips[2]));
     }
 
     // -- placement / overlap logic ------------------------------------------------
@@ -4797,5 +5147,121 @@ mod tests {
                 looping: false,
             })
         );
+    }
+
+    // -- heuristic width / line-count estimation (T1856) --------------------
+    // Every expected value below is the documented em-factor heuristic at
+    // the given font size, not a real font metric (see the T1856 section
+    // note above the estimator). Tolerance is used where the decimal
+    // factor (0.55 / 0.3 / 0.8) is inexact in binary; the 1.0em CJK cases
+    // are exact multiples.
+
+    #[test]
+    fn estimate_text_width_ascii_printable_is_0_55em_per_char() {
+        // 0.55em * 100px = 55px per char, scaling linearly with font size.
+        assert!((estimate_text_width_px("a", 100.0) - 55.0).abs() < 1e-9);
+        assert!((estimate_text_width_px("abcd", 100.0) - 220.0).abs() < 1e-9);
+        // Uppercase, digit, and punctuation are ASCII printable too.
+        assert!((estimate_text_width_px("A1!", 100.0) - 165.0).abs() < 1e-9);
+        assert!((estimate_text_width_px("aa", 10.0) - 11.0).abs() < 1e-9);
+        assert!((estimate_text_width_px("a", 20.0) - 11.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn estimate_text_width_wide_cjk_is_1em_per_char() {
+        // One representative per documented wide range, at 100px = 100px.
+        assert_eq!(estimate_text_width_px("\u{1100}", 100.0), 100.0); // Hangul Jamo
+        assert_eq!(estimate_text_width_px("\u{4E2D}", 100.0), 100.0); // CJK ideograph
+        assert_eq!(estimate_text_width_px("\u{AC00}", 100.0), 100.0); // Hangul syllable
+        assert_eq!(estimate_text_width_px("\u{F900}", 100.0), 100.0); // CJK compat ideograph
+        assert_eq!(estimate_text_width_px("\u{FF01}", 100.0), 100.0); // fullwidth '!'
+        // Multiples scale per char and with the font size.
+        assert_eq!(estimate_text_width_px("\u{4E2D}\u{4E2D}\u{4E2D}", 100.0), 300.0);
+        assert_eq!(estimate_text_width_px("\u{4E2D}", 10.0), 10.0);
+        assert_eq!(estimate_text_width_px("\u{4E2D}", 48.0), 48.0);
+    }
+
+    #[test]
+    fn estimate_text_width_space_is_0_3em_and_other_is_0_8em() {
+        // Space: 0.3em * 100px = 30px.
+        assert!((estimate_text_width_px(" ", 100.0) - 30.0).abs() < 1e-9);
+        // Mixed: 'a' (55) + ' ' (30) + 'a' (55) = 140px at 100px.
+        assert!((estimate_text_width_px("a a", 100.0) - 140.0).abs() < 1e-9);
+        // Other: 'é' (U+00E9) is neither ASCII printable nor wide => 0.8em.
+        assert!((estimate_text_width_px("\u{00E9}", 100.0) - 80.0).abs() < 1e-9);
+        assert!((estimate_text_width_px("\u{00E9}\u{00E9}", 10.0) - 16.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn estimate_text_width_empty_and_invalid_font_size_are_zero() {
+        assert_eq!(estimate_text_width_px("", 100.0), 0.0);
+        assert_eq!(estimate_text_width_px("", 10.0), 0.0);
+        // Documented sanitization: non-finite or non-positive sizes => 0.0.
+        for bad in [0.0, -1.0, -100.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(estimate_text_width_px("abc", bad), 0.0, "font {bad}");
+            assert_eq!(estimate_text_width_px("", bad), 0.0, "font {bad}");
+        }
+    }
+
+    #[test]
+    fn estimate_text_line_count_empty_is_zero_and_nonempty_is_at_least_one() {
+        assert_eq!(estimate_text_line_count("", 10.0, 100.0), 0);
+        assert_eq!(estimate_text_line_count("", 100.0, 25.0), 0);
+        assert_eq!(estimate_text_line_count("", 0.0, 0.0), 0);
+        // Whitespace-only is non-empty text with no words: documented 1.
+        assert_eq!(estimate_text_line_count("   ", 10.0, 100.0), 1);
+        assert_eq!(estimate_text_line_count("a", 10.0, 100.0), 1);
+    }
+
+    #[test]
+    fn estimate_text_line_count_greedy_word_wrap_counts() {
+        // At 10px: ASCII char = 5.5px, space = 3px.
+        // "aa bb" = 11 + 3 + 11 = 25px: an exact fit on one line at 25px.
+        assert_eq!(estimate_text_line_count("aa bb", 10.0, 25.0), 1);
+        assert_eq!(estimate_text_line_count("aa bb", 10.0, 24.0), 2);
+        // "aa bb cc": "aa bb" fills line 1 exactly, "cc" wraps to line 2.
+        assert_eq!(estimate_text_line_count("aa bb cc", 10.0, 25.0), 2);
+        // Greedy packing: "a a" = 5.5+3+5.5 = 14px fits line 1 at 14px,
+        // the third "a" wraps.
+        assert_eq!(estimate_text_line_count("a a a", 10.0, 14.0), 2);
+        // Runs of whitespace collapse to the single charged space.
+        assert_eq!(estimate_text_line_count("aa   bb", 10.0, 25.0), 1);
+        assert_eq!(estimate_text_line_count("  aa bb  ", 10.0, 25.0), 1);
+        // CJK at 10px: char = 10px, space = 3px; word "中文" = 20px fits
+        // 20px exactly, adding "中" (20+3+10) wraps.
+        assert_eq!(estimate_text_line_count("\u{4E2D}\u{4E2D}", 10.0, 20.0), 1);
+        assert_eq!(estimate_text_line_count("\u{4E2D}\u{4E2D} \u{4E2D}", 10.0, 20.0), 2);
+        // Generous width always yields the single line.
+        assert_eq!(estimate_text_line_count("one two three four", 10.0, 10_000.0), 1);
+    }
+
+    #[test]
+    fn estimate_text_line_count_long_word_splits_into_ceil_chunks() {
+        // "aaaa" at 10px = 22px.
+        assert_eq!(estimate_text_line_count("aaaa", 10.0, 22.0), 1); // exact fit
+        assert_eq!(estimate_text_line_count("aaaa", 10.0, 11.0), 2); // ceil(22/11)
+        assert_eq!(estimate_text_line_count("aaaa", 10.0, 8.0), 3); // ceil(22/8)
+        // Exact multiple must not gain a spurious chunk: 44px at 22px = 2.
+        assert_eq!(estimate_text_line_count("aaaaaaaa", 10.0, 22.0), 2);
+        // Documented interaction: the over-wide word starts a fresh line
+        // when the current line holds a word. "aa" (11px) on line 1,
+        // "aaaaaa" (33px) chunks over lines 2-3 at 25px => 3 lines.
+        assert_eq!(estimate_text_line_count("aa aaaaaa", 10.0, 25.0), 3);
+        // The last partial chunk reopens greedy packing: after "aaaa"
+        // (22px) chunks to a 11px remainder at 11px... the next word
+        // cannot join a full chunk line, so "b" takes its own line.
+        assert_eq!(estimate_text_line_count("aaaa b", 10.0, 11.0), 3);
+    }
+
+    #[test]
+    fn estimate_text_line_count_invalid_sizes_count_nonempty_as_one() {
+        // Documented fallback: no usable wrap width => a single line.
+        for bad_max in [0.0, -5.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(estimate_text_line_count("aa bb cc", 10.0, bad_max), 1, "max {bad_max}");
+        }
+        // Invalid font size => zero estimated widths => everything fits.
+        for bad_font in [0.0, -5.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(estimate_text_line_count("aa bb cc", bad_font, 10.0), 1, "font {bad_font}");
+        }
     }
 }

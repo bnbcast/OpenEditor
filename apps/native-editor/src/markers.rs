@@ -50,15 +50,14 @@
 //! Times are `f64` seconds throughout, matching `model::Marker` and
 //! `preview::TransportState`.
 //!
-//! JSON interchange ([`markers_to_json`] / [`markers_from_json`]): a
-//! pretty JSON array of `{time, label, color}` objects — the serde wire
-//! names of the three panel fields on `model::Marker` (`time`, not the
-//! view's `time_sec`). Import also accepts the wrapped
-//! `{"markers": [...]}` shape (`model::Timeline`'s `markers` field;
-//! `Clip`/`MediaItem` carry the same key). Only the three edited
-//! fields cross this boundary: `id`/`duration`/`comment`/… are neither
-//! emitted nor read here (imported views get `id = ""`), even though a
-//! fresh-marker [`MarkerView::to_model`] preserves `id`.
+//! JSON snapshot ([`markers_to_json`] / [`markers_from_json`]): a
+//! pretty JSON array of `{id, time_sec, label, color}` objects — the
+//! actual [`MarkerView`] field names, with `time_sec` kept verbatim
+//! (deliberately *not* translated to `model::Marker`'s wire name
+//! `time`, to avoid translation loss on a snapshot round trip; this is
+//! a view snapshot, not the model wire format). All four view fields
+//! cross this boundary verbatim (no trimming/sanitizing/sorting);
+//! `label` is also the T1852 note text (see [`set_marker_note`]).
 //!
 //! Beat markers (migration 3.4.12 partial): the cadence list operated on
 //! below is the persistence type [`model::TimelineBeatMarker`] (aliased
@@ -388,129 +387,98 @@ pub fn apply_markers_to_project(project: &mut model::Project, markers: &[MarkerV
 }
 
 // ---------------------------------------------------------------------------
-// JSON interchange: {time, label, color} objects
+// JSON snapshot: manual {id, time_sec, label, color} objects
 // ---------------------------------------------------------------------------
 
-/// Wire shape of one marker for [`markers_to_json`]: field names/declaration
-/// order mirror `model::Marker`'s serde names for the three panel fields
-/// (`time`/`label`/`color` — `model::Marker` is
-/// `#[serde(rename_all = "camelCase")]`, which leaves these single-word
-/// names unchanged), *not* [`MarkerView`]'s `time_sec`.
-#[derive(Serialize)]
-struct MarkerJsonEntry<'a> {
-    time: f64,
-    label: &'a str,
-    color: &'a str,
-}
-
 /// Serialize `markers` as a pretty JSON array of
-/// `{time, label, color}` objects — the wire names of `model::Marker`'s
-/// panel fields (see `MarkerJsonEntry`), in slice order (no sorting;
+/// `{id, time_sec, label, color}` objects, in slice order (no sorting;
 /// call [`sort_markers`] first if a sorted export is wanted).
 ///
-/// Fields are emitted as stored: no trimming/sanitizing happens on
-/// export, so [`markers_from_json`] of the result yields the sanitized
-/// form of `markers` (see its docs, with `id` reset to `""`) — exactly
-/// `markers` itself when every entry is already sanitized (finite
-/// `>= 0.0` time, trimmed non-blank label, lowercase `#rrggbb` color)
-/// and has an empty `id`. A non-finite `time_sec`
-/// serializes as JSON `null` (serde_json cannot represent it) and is
-/// therefore dropped on import. Only the three edited view fields
-/// cross this boundary; `id`/`duration`/`comment`/… of a model marker
-/// are not emitted (cf. the lossy fresh-marker
-/// [`MarkerView::to_model`], which preserves `id` but drops the
-/// model-only fields).
-/// Infallible: serialization of strings/floats cannot fail here; an
+/// This is a manual snapshot of [`MarkerView`] (built with
+/// `serde_json::json!`, no derived wire struct): the keys are the
+/// actual view field names. In particular `time_sec` is kept verbatim
+/// — deliberately *not* translated to `model::Marker`'s wire name
+/// `time` — to avoid translation loss on a snapshot round trip; this
+/// is not the model wire format (convert through
+/// [`MarkerView::from_model`] / [`MarkerView::apply_to_model`] for
+/// that). `label` is also the T1852 note text (see
+/// [`set_marker_note`]: the note helpers operate on `label`, there is
+/// no dedicated note field), so notes round trip through `label`.
+///
+/// Fields are emitted verbatim as stored: no trimming/sanitizing
+/// happens on export (and none on import, see [`markers_from_json`]),
+/// so `markers_from_json(&markers_to_json(markers))` is exactly
+/// `markers` for every marker with a valid time (finite, `>= 0.0` —
+/// the `valid_time_sec` rule; `-0.0` normalizes to `0.0` on import).
+/// A non-finite `time_sec` serializes as JSON `null` (the `json!`
+/// macro cannot represent it as a serde_json number) and is therefore
+/// dropped on import, as is a negative time. Infallible:
+/// serialization of strings/floats cannot fail here; an
 /// (unreachable) error falls back to `"[]"`.
 pub fn markers_to_json(markers: &[MarkerView]) -> String {
-    let entries: Vec<MarkerJsonEntry<'_>> = markers
+    let entries: Vec<serde_json::Value> = markers
         .iter()
-        .map(|marker| MarkerJsonEntry {
-            time: marker.time_sec,
-            label: &marker.label,
-            color: &marker.color,
+        .map(|marker| {
+            serde_json::json!({
+                "id": marker.id.as_str(),
+                "time_sec": marker.time_sec,
+                "label": marker.label.as_str(),
+                "color": marker.color.as_str(),
+            })
         })
         .collect();
     serde_json::to_string_pretty(&entries).unwrap_or_else(|_| "[]".to_string())
 }
 
-/// Parse markers from JSON (see [`markers_to_json`] for the wire shape),
-/// sanitizing each entry; equivalent to
+/// Parse a [`MarkerView`] snapshot from JSON (see [`markers_to_json`]
+/// for the shape), tolerantly per item; equivalent to
 /// [`markers_from_json_with_report`] with the skipped count discarded.
 ///
-/// Accepted top-level shapes:
-///
-/// - a bare array: `[{"time": 1.5, "label": "Intro", "color": "#ef4444"}]`
-/// - the wrapped object `{"markers": [...]}` — the shape of
-///   `model::Timeline.markers` (likewise `Clip.markers` /
-///   `MediaItem.markers` in the model). Sibling keys beside `markers`
-///   are ignored.
-///
-/// `Err` is returned *only* for malformed JSON or a top level that is
-/// neither of the shapes above (including a `markers` value that is
-/// present but not an array); individually invalid entries inside an
-/// array are skipped, not errors (see [`markers_from_json_with_report`]
-/// for the per-entry rules). Input order is preserved (no sorting).
-pub fn markers_from_json(json: &str) -> Result<Vec<MarkerView>, String> {
-    Ok(markers_from_json_with_report(json)?.0)
+/// The top level must be a bare array:
+/// `[{"id": "m-1", "time_sec": 1.5, "label": "Intro", "color": "#ef4444"}]`.
+/// `Err` is returned *only* for malformed JSON or a non-array top
+/// level (including a wrapped `{"markers": [...]}` object — that
+/// shape is not a snapshot); individually invalid entries inside the
+/// array are skipped, not errors (see
+/// [`markers_from_json_with_report`] for the per-entry rules). Input
+/// order is preserved (no sorting).
+pub fn markers_from_json(text: &str) -> Result<Vec<MarkerView>, String> {
+    Ok(markers_from_json_with_report(text)?.0)
 }
 
 /// Like [`markers_from_json`], but also returns the number of skipped
 /// entries: `Ok((markers, skipped))`.
 ///
-/// Per-entry sanitization (input order preserved, never sorted):
+/// Per-item tolerant import (input order preserved, never sorted):
 ///
 /// - the entry must be a JSON object, otherwise it is skipped;
-/// - `time` (the model wire name; `time_sec` is *not* recognized) must
-///   be a JSON number passing `valid_time_sec` — finite and
-///   `>= 0.0`, normalized so `-0.0` becomes `0.0`; a missing,
-///   non-number, negative, or non-finite `time` skips the entry;
-/// - `label`: a missing/`null`/blank (empty or whitespace-only) string
-///   falls back to [`default_label_for_count`] of the number of markers
-///   accepted so far (mirroring [`add_marker`]); a present string is
-///   trimmed; a non-string, non-`null` label skips the entry;
-/// - `color`: sanitized by `sanitize_marker_color` — a valid
-///   `#rrggbb`/`rrggbb` string is normalized to lowercase `#rrggbb`,
-///   anything else (including a missing/`null` color) falls back to
-///   [`DEFAULT_MARKER_COLOR`] rather than skipping; a non-string,
-///   non-`null` color skips the entry.
+/// - `time_sec` (kept verbatim from the view field; the model wire
+///   name `time` is *not* recognized) must be a JSON number passing
+///   `valid_time_sec` — finite and `>= 0.0`, normalized so `-0.0`
+///   becomes `0.0`; a missing, non-number, negative, or non-finite
+///   `time_sec` skips the entry (this is the only per-field cause of
+///   skipping);
+/// - `id`/`label`/`color`: a present string is taken verbatim (no
+///   trimming, no color sanitizing, no default label — so a valid
+///   marker snapshot round trips exactly, including a blank label or
+///   a non-canonical color); a missing/`null`/non-string value
+///   defaults to `""` rather than skipping the entry. `label` is also
+///   the T1852 note text (see [`set_marker_note`]).
 ///
-/// Any other keys (e.g. a full model marker's `id`, `duration`,
-/// `comment`, `kind`, `author`, `status`, `replies`, `createdAt`, or
-/// unknown future keys) are ignored, so model-marker objects can be
-/// fed in directly and only the three panel fields are extracted.
+/// Any other keys are ignored. `Err` only for malformed JSON or a
+/// non-array top level.
 pub fn markers_from_json_with_report(
-    json: &str,
+    text: &str,
 ) -> Result<(Vec<MarkerView>, usize), String> {
     let value: serde_json::Value =
-        serde_json::from_str(json).map_err(|err| format!("invalid markers JSON: {err}"))?;
-    let array = match &value {
-        serde_json::Value::Array(array) => array,
-        serde_json::Value::Object(object) => match object.get("markers") {
-            Some(serde_json::Value::Array(array)) => array,
-            Some(_) => {
-                return Err(
-                    "invalid markers JSON: \"markers\" value is not an array".to_string(),
-                );
-            }
-            None => {
-                return Err(
-                    "invalid markers JSON: expected an array or an object with a \"markers\" array"
-                        .to_string(),
-                );
-            }
-        },
-        _ => {
-            return Err(
-                "invalid markers JSON: expected an array or an object with a \"markers\" array"
-                    .to_string(),
-            );
-        }
-    };
+        serde_json::from_str(text).map_err(|err| format!("invalid markers JSON: {err}"))?;
+    let array = value.as_array().ok_or_else(|| {
+        "invalid markers JSON: expected a top-level array".to_string()
+    })?;
     let mut markers: Vec<MarkerView> = Vec::new();
     let mut skipped: usize = 0;
     for entry in array {
-        match marker_view_from_json_value(entry, markers.len()) {
+        match marker_view_from_json_value(entry) {
             Some(marker) => markers.push(marker),
             None => skipped += 1,
         }
@@ -518,39 +486,30 @@ pub fn markers_from_json_with_report(
     Ok((markers, skipped))
 }
 
-/// One JSON entry → sanitized [`MarkerView`], or `None` when the entry
-/// must be skipped (see [`markers_from_json_with_report`]).
-/// `accepted_count` is the number of markers accepted so far, used for
-/// the default label of a blank/missing label.
-fn marker_view_from_json_value(
-    entry: &serde_json::Value,
-    accepted_count: usize,
-) -> Option<MarkerView> {
+/// One snapshot entry → [`MarkerView`], or `None` when the entry must
+/// be skipped (see [`markers_from_json_with_report`]): only a missing/
+/// invalid `time_sec` (or a non-object entry) skips.
+fn marker_view_from_json_value(entry: &serde_json::Value) -> Option<MarkerView> {
     let object = entry.as_object()?;
-    let time_sec = valid_time_sec(object.get("time")?.as_f64()?)?;
-    let label = match object.get("label") {
-        None | Some(serde_json::Value::Null) => default_label_for_count(accepted_count),
-        Some(serde_json::Value::String(raw)) => {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                default_label_for_count(accepted_count)
-            } else {
-                trimmed.to_string()
-            }
-        }
-        Some(_) => return None,
-    };
-    let color = match object.get("color") {
-        None | Some(serde_json::Value::Null) => sanitize_marker_color(""),
-        Some(serde_json::Value::String(raw)) => sanitize_marker_color(raw),
-        Some(_) => return None,
-    };
+    let time_sec = valid_time_sec(object.get("time_sec")?.as_f64()?)?;
     Some(MarkerView {
-        id: String::new(),
+        id: json_string_field_or_empty(object, "id"),
         time_sec,
-        label,
-        color,
+        label: json_string_field_or_empty(object, "label"),
+        color: json_string_field_or_empty(object, "color"),
     })
+}
+
+/// Snapshot string field: the value verbatim when it is a JSON
+/// string, else `""` (missing/`null`/non-string).
+fn json_string_field_or_empty(
+    object: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> String {
+    match object.get(key) {
+        Some(serde_json::Value::String(raw)) => raw.clone(),
+        _ => String::new(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -756,6 +715,46 @@ pub fn rename_marker(markers: &mut Vec<MarkerView>, index: usize, label: &str) -
     match markers.get_mut(index) {
         Some(marker) => {
             marker.label = trimmed.to_string();
+            true
+        }
+        None => false,
+    }
+}
+
+/// Set the note text of the marker at `index`, returning `true`.
+///
+/// `MarkerView` has no dedicated note/comment field — its only
+/// free-text field is `label` (see the struct docs: `model::Marker`'s
+/// `comment` is deliberately not mirrored onto the view), so these
+/// note helpers operate on `label` and no new field is added. The
+/// note is stored trimmed (interior whitespace preserved verbatim);
+/// unlike [`rename_marker`], a blank note is not rejected — it is
+/// stored as `""` (the same state [`clear_marker_note`] produces). An
+/// out-of-bounds `index` returns `false` with the slice unchanged.
+pub fn set_marker_note(markers: &mut [MarkerView], index: usize, note: &str) -> bool {
+    match markers.get_mut(index) {
+        Some(marker) => {
+            marker.label = note.trim().to_string();
+            true
+        }
+        None => false,
+    }
+}
+
+/// The note text of the marker at `index` (its `label` — see
+/// [`set_marker_note`]), or `None` when `index` is out of bounds.
+/// Pure.
+pub fn marker_note(markers: &[MarkerView], index: usize) -> Option<&str> {
+    markers.get(index).map(|marker| marker.label.as_str())
+}
+
+/// Clear the note text of the marker at `index` (its `label` — see
+/// [`set_marker_note`]), setting it to `""`, and return `true`. An
+/// out-of-bounds `index` returns `false` with the slice unchanged.
+pub fn clear_marker_note(markers: &mut [MarkerView], index: usize) -> bool {
+    match markers.get_mut(index) {
+        Some(marker) => {
+            marker.label.clear();
             true
         }
         None => false,
@@ -2133,6 +2132,54 @@ mod tests {
     }
 
     #[test]
+    fn marker_note_helpers_trim_assign_clear_and_reject_out_of_bounds() {
+        // MarkerView's only free-text field is `label`, so the note
+        // helpers read/write it (no dedicated note field is added).
+        let mut markers = vec![view(0.0, "a", "#111111"), view(5.0, "b", "#222222")];
+        assert_eq!(marker_note(&markers, 0), Some("a"));
+        assert_eq!(marker_note(&markers, 1), Some("b"));
+
+        // Trimmed on assignment; interior spacing preserved verbatim.
+        assert!(set_marker_note(&mut markers, 1, "  keep  inner  spaces  "));
+        assert_eq!(markers[1].label, "keep  inner  spaces");
+        assert_eq!(marker_note(&markers, 1), Some("keep  inner  spaces"));
+        // Only the target's text changes.
+        assert_eq!(markers[1].time_sec, 5.0);
+        assert_eq!(markers[1].color, "#222222");
+        assert_eq!(markers[0].label, "a");
+
+        // Unlike rename_marker, a blank note is stored trimmed ("")
+        // rather than rejected.
+        assert!(set_marker_note(&mut markers, 1, "   "));
+        assert_eq!(marker_note(&markers, 1), Some(""));
+        assert!(set_marker_note(&mut markers, 1, ""));
+        assert_eq!(markers[1].label, "");
+
+        // Out-of-bounds writes fail and leave the slice untouched.
+        assert!(set_marker_note(&mut markers, 1, "  note  "));
+        let before = markers.clone();
+        assert!(!set_marker_note(&mut markers, 2, "z"), "index == len");
+        assert!(!set_marker_note(&mut markers, 99, "z"), "out of bounds");
+        assert!(!clear_marker_note(&mut markers, 2), "index == len");
+        assert!(!clear_marker_note(&mut markers, 99), "out of bounds");
+        assert_eq!(markers, before, "failed writes leave the slice unchanged");
+        assert_eq!(marker_note(&markers, 2), None, "index == len reads as None");
+        assert_eq!(marker_note(&markers, 99), None);
+
+        // Clear empties only the target's note and reports success.
+        assert!(clear_marker_note(&mut markers, 1));
+        assert_eq!(marker_note(&markers, 1), Some(""));
+        assert_eq!(markers[0].label, "a", "clear touches only its target");
+
+        // Empty slice: every access is out of bounds.
+        let mut empty: Vec<MarkerView> = Vec::new();
+        assert!(!set_marker_note(&mut empty, 0, "x"));
+        assert!(!clear_marker_note(&mut empty, 0));
+        assert_eq!(marker_note(&empty, 0), None);
+        assert!(empty.is_empty());
+    }
+
+    #[test]
     fn markers_between_is_start_inclusive_end_exclusive_and_sorted() {
         // Deliberately unsorted input: the result is sorted by time, stable
         // for the two markers at 5.0 (input order preserved).
@@ -2633,36 +2680,48 @@ mod tests {
         assert_eq!(view(0.0, "hi", "").timecode(), "00:00.0");
     }
 
-    // -- JSON interchange ------------------------------------------------------
+    // -- JSON snapshot ---------------------------------------------------------
 
     #[test]
-    fn json_to_json_pretty_array_with_model_wire_names() {
-        // Field names mirror `model::Marker`'s serde names (`time`, not
-        // the view's `time_sec`); no `id`/model-only fields are emitted.
-        let json = markers_to_json(&[view(2.5, "Intro", "#ef4444")]);
+    fn json_to_json_pretty_array_with_view_field_names() {
+        // Golden: keys are the actual `MarkerView` field names —
+        // `time_sec` verbatim (not the model wire name `time`) and
+        // `id` included. serde_json's `Map` (no `preserve_order` in
+        // this crate) orders keys alphabetically, hence
+        // color/id/label/time_sec in the pretty output.
+        let json = markers_to_json(&[
+            MarkerView::new_with_id("m-1", 2.5, "Intro", "#ef4444"),
+            view(0.0, "Start", "#3b82f6"),
+        ]);
         assert_eq!(
             json,
-            "[\n  {\n    \"time\": 2.5,\n    \"label\": \"Intro\",\n    \"color\": \"#ef4444\"\n  }\n]"
+            "[\n  {\n    \"color\": \"#ef4444\",\n    \"id\": \"m-1\",\n    \"label\": \"Intro\",\n    \"time_sec\": 2.5\n  },\n  {\n    \"color\": \"#3b82f6\",\n    \"id\": \"\",\n    \"label\": \"Start\",\n    \"time_sec\": 0.0\n  }\n]"
         );
-        assert!(!json.contains("time_sec"), "{json}");
-        assert!(!json.contains("\"id\""), "{json}");
+        assert!(json.contains("\"time_sec\""), "{json}");
+        assert!(!json.contains("\"time\":"), "no translated model key: {json}");
         assert!(json.contains('\n'), "pretty-printed: {json}");
     }
 
     #[test]
-    fn json_roundtrip_clean_markers_is_identity_and_preserves_order() {
-        // Deliberately unsorted: export/import preserve slice order.
+    fn json_roundtrip_valid_markers_is_identity_and_preserves_order() {
+        // Deliberately unsorted, and with values the old sanitizing
+        // import would have rewritten (blank label, padded label,
+        // uppercase/bare color, empty id/color): a snapshot round
+        // trip is verbatim for every marker with a valid time
+        // (finite, >= 0.0). `label` is also the T1852 note text (see
+        // `set_marker_note`), so notes round trip through it.
         let markers = vec![
-            view(2.5, "Intro", "#ef4444"),
-            view(0.0, "Start", "#3b82f6"),
-            view(12.25, "Chapter 2", "#00ff00"),
+            MarkerView::new_with_id("m-1", 2.5, "Intro", "#ef4444"),
+            MarkerView::new_with_id("", 0.0, "", ""),
+            MarkerView::new_with_id("m-3", 12.25, "  padded note  ", "#ABCDEF"),
+            view(3.0, "bare", "00FF00"),
         ];
         let json = markers_to_json(&markers);
         assert_eq!(markers_from_json(&json), Ok(markers.clone()));
         assert_eq!(
             markers_from_json_with_report(&json),
             Ok((markers, 0)),
-            "clean round trip skips nothing"
+            "valid round trip skips nothing"
         );
         // Empty list round trips through the bare empty array.
         assert_eq!(markers_to_json(&[]), "[]");
@@ -2671,83 +2730,92 @@ mod tests {
     }
 
     #[test]
-    fn json_roundtrip_dirty_markers_yields_sanitized_form() {
+    fn json_roundtrip_dirty_markers_drops_invalid_times_verbatim_rest() {
         let dirty = vec![
-            view(1.0, "  Intro  ", "#ABCDEF"),
+            MarkerView::new_with_id("m-1", 1.0, "  Intro  ", "#ABCDEF"),
             view(2.0, "", "bogus"),
             view(-1.0, "Bad", "#111111"),
             view(f64::NAN, "NaN", "#111111"),
-            view(3.0, "Keep", "00FF00"),
+            view(f64::INFINITY, "Inf", "#111111"),
+            MarkerView::new_with_id("m-2", 3.0, "Keep", "00FF00"),
         ];
+        // Only time validity gates the round trip: surviving entries
+        // are verbatim (no trim/default-label/color sanitizing).
         let expected = vec![
-            view(1.0, "Intro", "#abcdef"),
-            view(2.0, "Marker 2", DEFAULT_MARKER_COLOR),
-            view(3.0, "Keep", "#00ff00"),
+            MarkerView::new_with_id("m-1", 1.0, "  Intro  ", "#ABCDEF"),
+            view(2.0, "", "bogus"),
+            MarkerView::new_with_id("m-2", 3.0, "Keep", "00FF00"),
         ];
         let json = markers_to_json(&dirty);
-        // Non-finite times serialize as null and are dropped on import,
-        // like the negative-time entry; the rest is sanitized.
+        // Non-finite times serialize as null (via `json!`) and are
+        // dropped on import, like the negative-time entry.
         assert_eq!(markers_from_json(&json), Ok(expected.clone()));
-        assert_eq!(markers_from_json_with_report(&json), Ok((expected, 2)));
+        assert_eq!(markers_from_json_with_report(&json), Ok((expected, 3)));
     }
 
     #[test]
-    fn json_from_json_sanitization_table_and_skipped_count() {
+    fn json_from_json_tolerant_table_and_skipped_count() {
         let json = r##"[
-            {"time": 1.5, "label": "  Intro  ", "color": "#ABCDEF"},
-            {"time": 2, "label": "", "color": "not-a-color"},
-            {"time": 3, "color": "00FF00"},
-            {"time": 4, "label": "Bare"},
-            {"time": -1, "label": "negative", "color": "#111111"},
-            {"time": "5", "label": "string-time", "color": "#111111"},
-            {"label": "no-time", "color": "#111111"},
+            {"id": "m-1", "time_sec": 1.5, "label": "  Intro  ", "color": "#ABCDEF", "extra": 1},
+            {"time_sec": 2},
+            {"id": 42, "time_sec": 3, "label": null, "color": 123},
+            {"id": "m-4", "time_sec": 4, "label": "", "color": "not-a-color"},
+            {"time_sec": -1, "label": "negative", "color": "#111111"},
+            {"time_sec": "5", "label": "string-time", "color": "#111111"},
+            {"time_sec": null, "label": "null-time", "color": "#111111"},
+            {"label": "no-time_sec", "color": "#111111"},
+            {"time": 6, "label": "legacy-time-key", "color": "#111111"},
             "not-an-object",
-            {"time": 5, "label": 42, "color": "#111111"},
-            {"time": 6, "label": "bad-color-type", "color": 123},
-            {"time": 7, "label": "Extra", "color": "#123456", "id": "m-9", "duration": 2.0},
-            {"time": 8, "label": null, "color": null}
+            42,
+            {"time_sec": 7, "label": "Extra", "color": "#123456", "id": "m-9", "duration": 2.0}
         ]"##;
         let expected = vec![
-            // Label trimmed; color normalized to lowercase #rrggbb.
-            view(1.5, "Intro", "#abcdef"),
-            // Blank label -> default for accepted count (1); bad color -> default.
-            view(2.0, "Marker 2", DEFAULT_MARKER_COLOR),
-            // Missing label -> default for accepted count (2); bare hex gains '#'.
-            view(3.0, "Marker 3", "#00ff00"),
-            // Missing color -> default.
-            view(4.0, "Bare", DEFAULT_MARKER_COLOR),
-            // Model-only keys (id/duration) ignored.
-            view(7.0, "Extra", "#123456"),
-            // Null label/color behave like missing ones.
-            view(8.0, "Marker 6", DEFAULT_MARKER_COLOR),
+            // String fields verbatim (no trim/color sanitizing); unknown keys ignored.
+            MarkerView::new_with_id("m-1", 1.5, "  Intro  ", "#ABCDEF"),
+            // Missing id/label/color default to "" (no default label/color).
+            view(2.0, "", ""),
+            // Non-string/null id/label/color also default to "" — not a skip.
+            view(3.0, "", ""),
+            // Blank label and non-canonical color are kept verbatim.
+            MarkerView::new_with_id("m-4", 4.0, "", "not-a-color"),
+            MarkerView::new_with_id("m-9", 7.0, "Extra", "#123456"),
         ];
-        // Skipped: negative time, string time, missing time, non-object,
-        // non-string label, non-string color.
-        assert_eq!(markers_from_json_with_report(json), Ok((expected.clone(), 6)));
+        // Skipped (missing/invalid `time_sec` only): negative, string,
+        // null, absent, legacy `time` key, and the two non-objects.
+        assert_eq!(markers_from_json_with_report(json), Ok((expected.clone(), 7)));
         assert_eq!(markers_from_json(json), Ok(expected));
     }
 
     #[test]
-    fn json_from_json_skipped_count_counts_only_invalid_entries() {
+    fn json_from_json_skipped_count_counts_only_invalid_time_entries() {
         let json = r##"[
-            {"time": 1, "label": "a", "color": "#111111"},
-            {"time": -2, "label": "b", "color": "#111111"},
+            {"id": "a", "time_sec": 1, "label": "a", "color": "#111111"},
+            {"time_sec": -2, "label": "b", "color": "#111111"},
             42,
-            {"time": 3, "label": "c", "color": "#222222"}
+            {"time_sec": 3, "label": "c", "color": "#222222"}
         ]"##;
         assert_eq!(
             markers_from_json_with_report(json),
-            Ok((vec![view(1.0, "a", "#111111"), view(3.0, "c", "#222222")], 2))
+            Ok((
+                vec![
+                    MarkerView::new_with_id("a", 1.0, "a", "#111111"),
+                    view(3.0, "c", "#222222")
+                ],
+                2
+            ))
         );
         // `-0.0` is a valid time and normalizes to `0.0`.
-        let parsed = markers_from_json(r##"[{"time": -0.0, "label": "z", "color": "#000000"}]"##)
-            .expect("minus zero parses");
+        let parsed =
+            markers_from_json(r##"[{"time_sec": -0.0, "label": "z", "color": "#000000"}]"##)
+                .expect("minus zero parses");
         assert_eq!(parsed, vec![view(0.0, "z", "#000000")]);
         assert!(!parsed[0].time_sec.is_sign_negative());
     }
 
     #[test]
     fn json_from_json_malformed_or_non_array_is_err() {
+        // `Err` only on malformed JSON / non-array top level — which
+        // now includes the wrapped `{"markers": [...]}` object shape.
         for bad in [
             "",
             "not json",
@@ -2757,6 +2825,7 @@ mod tests {
             "null",
             "true",
             "{}",
+            "{\"markers\": []}",
             "{\"markers\": 42}",
             "{\"markers\": null}",
             "{\"other\": []}",
@@ -2770,44 +2839,20 @@ mod tests {
     }
 
     #[test]
-    fn json_from_json_accepts_bare_array_and_markers_wrapper() {
-        // The wrapper is the `model::Timeline.markers` shape:
-        // `{"markers": [...]}` (sibling keys ignored).
-        let entries = r##"[
-            {"time": 1.5, "label": "Intro", "color": "#ef4444"},
-            {"time": 9, "label": "Outro", "color": "#111111"}
+    fn json_from_json_bare_array_full_snapshot_fields() {
+        // Bare array only; all four view fields are read, unknown
+        // keys ignored, order preserved.
+        let json = r##"[
+            {"id": "m-1", "time_sec": 1.5, "label": "Intro", "color": "#ef4444"},
+            {"id": "m-2", "time_sec": 9, "label": "Outro", "color": "#111111", "comment": "x"}
         ]"##;
-        let bare = entries.to_string();
-        let wrapped = format!(r#"{{"markers": {entries}}}"#);
-        let wrapped_with_siblings =
-            format!(r#"{{"duration": 99, "tracks": [], "markers": {entries}}}"#);
         let expected = vec![
-            view(1.5, "Intro", "#ef4444"),
-            view(9.0, "Outro", "#111111"),
+            MarkerView::new_with_id("m-1", 1.5, "Intro", "#ef4444"),
+            MarkerView::new_with_id("m-2", 9.0, "Outro", "#111111"),
         ];
-        assert_eq!(markers_from_json(&bare), Ok(expected.clone()));
-        assert_eq!(markers_from_json(&wrapped), Ok(expected.clone()));
-        assert_eq!(
-            markers_from_json(&wrapped_with_siblings),
-            Ok(expected.clone())
-        );
-        // Full model-marker objects (id/comment/createdAt/...) extract
-        // only the three panel fields, in either top-level shape.
-        let model_objects = r##"{"markers": [
-            {"id": "m-1", "time": 2.5, "label": "Intro", "color": "#ef4444",
-             "comment": "check audio", "kind": "chapter", "createdAt": 123}
-        ]}"##;
-        assert_eq!(
-            markers_from_json(model_objects),
-            Ok(vec![view(2.5, "Intro", "#ef4444")])
-        );
-        // Empty forms of both shapes.
+        assert_eq!(markers_from_json(json), Ok(expected.clone()));
+        assert_eq!(markers_from_json_with_report(json), Ok((expected, 0)));
         assert_eq!(markers_from_json("[]"), Ok(Vec::new()));
-        assert_eq!(markers_from_json(r#"{"markers": []}"#), Ok(Vec::new()));
-        assert_eq!(
-            markers_from_json_with_report(r#"{"markers": []}"#),
-            Ok((Vec::new(), 0))
-        );
     }
 
     // -- beat markers (migration 3.4.12 partial) -----------------------------

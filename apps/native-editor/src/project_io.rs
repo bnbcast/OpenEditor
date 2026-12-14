@@ -31,6 +31,8 @@
 //!   [`save_project_as`] (atomic save to a chosen destination, returning
 //!   the written path), [`load_project_file`] (typed load),
 //!   [`project_display_name`] (trimmed project name, else `"Untitled"`),
+//!   [`project_path_display_name`] (path-derived, delegating to
+//!   [`crate::welcome::recent_display_name`]),
 //!   and [`autosave_path_for`] (the canonical autosave sibling path;
 //!   `autosave.rs` owns only scheduling state and defines no path
 //!   convention, so this module is the single source for it).
@@ -1031,6 +1033,19 @@ pub fn project_display_name(file: &model::ProjectFile) -> String {
     } else {
         trimmed.to_owned()
     }
+}
+
+/// Human-readable display name derived from a project file `path`:
+/// the path-based counterpart to [`project_display_name`] (which
+/// takes a loaded [`model::ProjectFile`] and reads its `name` field).
+///
+/// This function adds no fallback semantics of its own — it delegates
+/// entirely to [`crate::welcome::recent_display_name`]. All trimming,
+/// file-stem derivation (only the trailing extension is removed),
+/// dotfile handling, and the no-file-name fallback are therefore
+/// exactly `welcome`'s, as documented there.
+pub fn project_path_display_name(path: &Path) -> String {
+    crate::welcome::recent_display_name(path)
 }
 
 /// Report produced by [`validate_project_file`] /
@@ -2839,6 +2854,42 @@ mod tests {
                 project_display_name(&file),
                 "Untitled",
                 "blank name {blank:?} must fall back"
+            );
+        }
+    }
+
+    #[test]
+    fn project_path_display_name_delegates_to_welcome_recent_display_name() {
+        // Equivalence table: `project_path_display_name` must match a
+        // direct `crate::welcome::recent_display_name` call on every
+        // path, and the literal anchors pin `welcome`'s documented
+        // semantics (stem trimming, dotfile/root fallbacks).
+        let cases: &[(&str, &str)] = &[
+            ("projects/my-film.oreel", "my-film"),
+            ("projects/my.film.oreel", "my.film"),
+            ("projects/notes.txt", "notes"),
+            ("projects/archive.tar.gz", "archive.tar"),
+            ("projects/no-extension", "no-extension"),
+            ("projects/  padded name.oreel", "padded name"),
+            ("projects/café-日本語.oreel", "café-日本語"),
+            ("projects/🎬 film.oreel", "🎬 film"),
+            (".hidden", ".hidden"),
+            (".hidden.oreel", ".hidden"),
+            (".oreel", ".oreel"),
+            ("/", crate::welcome::UNTITLED_PROJECT_DISPLAY_NAME),
+            ("", crate::welcome::UNTITLED_PROJECT_DISPLAY_NAME),
+        ];
+        for (raw, expected) in cases {
+            let path = Path::new(raw);
+            assert_eq!(
+                project_path_display_name(path),
+                crate::welcome::recent_display_name(path),
+                "path {raw:?} must delegate to welcome::recent_display_name"
+            );
+            assert_eq!(
+                project_path_display_name(path),
+                *expected,
+                "path {raw:?} must match welcome's documented semantics"
             );
         }
     }

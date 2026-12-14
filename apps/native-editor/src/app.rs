@@ -607,6 +607,18 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// Current Unix time in seconds (T1870): the `SystemTime::now()` →
+/// `UNIX_EPOCH` pattern used for share-expiry arithmetic in
+/// [`share_expires_hours`], factored out for the toast queue
+/// ([`crate::crash::ToastQueue::push`] / `render_toasts`, whose
+/// clock is caller-supplied).
+fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 /// One stable `c-…` clientId per app run (T1263 §A3; web parity
 /// `c-${uuid}`). Not a secret; time^pid entropy, std-only.
 fn collab_client_id() -> String {
@@ -620,6 +632,12 @@ fn collab_client_id() -> String {
 /// Web-parity trailing throttle for presence pushes (T1263 §A7,
 /// CollabDesign §6: 100 ms + dedupe; no 250 ms in tree/designs).
 const COLLAB_PRESENCE_MIN_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Seconds an export-terminal toast stays up (AUDIT-LAYOUT-3x,
+/// T1870): long enough to read the output path / failure, short
+/// enough not to linger over the next edit (`status_line` keeps the
+/// same message persistently after the toast expires).
+const EXPORT_TOAST_TTL_SECS: i64 = 8;
 
 /// P0 dev default share base (T1263 §B3; == web dev `OPENREEL_CLOUD_URL`).
 const SHARE_BASE_URL_ENV: &str = "OPENREEL_SHARE_URL";
@@ -1346,7 +1364,21 @@ pub struct NativeEditorApp {
     inspector_seeded_for: Option<(usize, usize, String)>,
     settings_open: bool,
     about_open: bool,
-    shortcuts_open: bool,
+    /// Persistent shortcuts-help state (AUDIT-COLLAB-312, T1870):
+    /// owned here so the search query and guided-tour step survive
+    /// across frames. Replaces the bare `shortcuts_open: bool` that
+    /// fed the `&mut bool` shim in `shortcuts_help`, which recreated
+    /// `HelpTourState` per frame and had nowhere to keep the query;
+    /// `shortcuts_help_state.open` now carries every former bool
+    /// use (Help menu entry, plain-`?` poll, window close box).
+    pub shortcuts_help_state: crate::shortcuts_help::ShortcutsHelpState,
+    /// Transient toast notifications (AUDIT-LAYOUT-3x, T1870):
+    /// pushed via [`Self::push_toast`] from action handlers and
+    /// rendered once per frame from `editor_ui` by
+    /// [`crate::crash::render_toasts`]. `status_line` stays the
+    /// persistent text channel — handlers that toast keep their
+    /// `status_line` assignment (dual surfacing).
+    pub toasts: crate::crash::ToastQueue,
     /// Native voiceover panel state (T669); the cpal capture backend
     /// is held beside it and driven off panel transitions (T1315,
     /// see `voiceover_window`).
@@ -1669,7 +1701,12 @@ impl NativeEditorApp {
             inspector_seeded_for: None,
             settings_open: false,
             about_open: false,
-            shortcuts_open: false,
+            // `ShortcutsHelpState::default()` (closed, blank query,
+            // idle tour) — the type has no `blank()` constructor;
+            // this `blank()` is the app's sole constructor, so the
+            // default seeded here is the only production start.
+            shortcuts_help_state: crate::shortcuts_help::ShortcutsHelpState::default(),
+            toasts: crate::crash::ToastQueue::default(),
             voiceover: crate::voiceover::VoiceoverPanelState::default(),
             voiceover_open: false,
             voiceover_backend: None,
@@ -2312,7 +2349,7 @@ impl NativeEditorApp {
                 });
                 ui.menu_button(self.i18n.t("Help", &[]), |ui| {
                     if ui.button(self.i18n.t("Keyboard Shortcuts", &[])).clicked() {
-                        self.shortcuts_open = true;
+                        self.shortcuts_help_state.open = true;
                     }
                     if ui.button(self.i18n.t("Settings", &[])).clicked() {
                         self.settings_open = true;
@@ -2377,17 +2414,22 @@ impl NativeEditorApp {
         // only `about_open` is set); mirrors the `settings_window`
         // guard. Settings runs before help in `update`, so a locale
         // switch in Settings is picked up by this borrow same-frame.
-        if !self.shortcuts_open {
+        if !self.shortcuts_help_state.open {
             return;
         }
-        // `i18n` and `shortcuts_open` are disjoint fields (edition
-        // 2021), so the closure can borrow `&self.i18n` while
-        // `&mut self.shortcuts_open` is borrowed — no clone needed
-        // (eliminates the 14,538-entry per-frame clone).
+        // `i18n` and `shortcuts_help_state` are disjoint fields
+        // (edition 2021), so the closure can borrow `&self.i18n`
+        // while `&mut self.shortcuts_help_state` is borrowed — no
+        // clone needed (eliminates the 14,538-entry per-frame
+        // clone). The stateful window fn (AUDIT-COLLAB-312, T1870)
+        // replaces the `&mut bool` shim: `state.query` and
+        // `state.tour` now persist across frames instead of the
+        // shim recreating `HelpTourState` (and dropping the query)
+        // every frame.
         let translator = &self.i18n;
-        shortcuts_help::render_shortcuts_help_with(
+        shortcuts_help::render_shortcuts_help_window_with(
             ctx,
-            &mut self.shortcuts_open,
+            &mut self.shortcuts_help_state,
             &|key: &str| translator.t(key, &[]),
         );
     }
@@ -2888,6 +2930,112 @@ impl NativeEditorApp {
             }
             self.mark_dirty();
         }
+    }
+
+    /// Track-header toggle persistence (AUDIT-TIMELINE-34 G1, T1825):
+    /// mirror one `TimelineOutcome::header_toggled` press from the
+    /// timeline widget state into the typed model and the mixer
+    /// panel, so M/S/Lock/Eye are no longer split-brain view state.
+    ///
+    /// Payload mapping (exact, not diff-based): the widget applies
+    /// `toggle_track_header_button` to `TimelineState` BEFORE
+    /// reporting `TrackHeaderPress { track, button }`, so the
+    /// widget's current value for that one button is the new value.
+    /// Only that button's model field is written — `Mute ->
+    /// Track.muted` (from `track_muted`), `Solo -> Track.solo` (from
+    /// `track_soloed`; `solo_safe` is untouched — the header has no
+    /// solo-safe toggle), `Lock -> Track.locked` (from
+    /// `track_locked`), `Eye -> Track.hidden` (from `track_hidden`;
+    /// eye-on = visible = not hidden). The press (not a bare track
+    /// index) is the parameter precisely so unrelated fields are
+    /// never rewritten: an idx-only all-field sync would clobber a
+    /// field whose other writer (e.g. the mixer panel for
+    /// `muted`/`solo`) changed the model after the widget state last
+    /// refreshed.
+    ///
+    /// Indexing: `press.track` is a TIMELINE track index and model
+    /// `tracks[press.track]` is the same index (the
+    /// `tracks.get(clip.track)` precedent at the text-clip apply
+    /// sites). It is NOT a mixer row: mixer rows are audio-only, so
+    /// the mixer mirror below resolves its row through
+    /// `mixer_bindings[row].track_index == press.track` and never
+    /// uses `press.track` as a row index.
+    ///
+    /// Mixer resync is targeted, NOT a wholesale
+    /// `mixer_state_and_bindings_from_tracks` rebuild (that would
+    /// reset the master limiter, the playhead and the T1735
+    /// automation lanes/expanded flags): for Mute/Solo only the
+    /// bound row's `muted`/`soloed` mirrors (and the binding
+    /// snapshot's) are set from the model. Lock/Eye have no
+    /// mixer-panel fields, so they touch no mixer row. A non-audio
+    /// track has no mixer row — its model flags still sync (the
+    /// header exists for every row); the mixer mirror is absent.
+    ///
+    /// Returns `true` and calls `mark_dirty` (after the model write,
+    /// per §0.2) only when the model field actually changed; a
+    /// repeat call with unchanged widget state is a no-op `false`.
+    /// No typed project or an out-of-bounds `press.track` is a no-op
+    /// `false`.
+    pub(crate) fn sync_track_header_to_model(
+        &mut self,
+        press: timeline::TrackHeaderPress,
+    ) -> bool {
+        let track_idx = press.track;
+        // Widget state is authoritative post-toggle for this button:
+        // Mute/Solo read the timeline `track_mixer` mirrors, Lock/Eye
+        // read the `track_locked`/`track_hidden` maps.
+        let new_value = match press.button {
+            timeline::TrackHeaderButton::Mute => self.timeline.track_muted(track_idx),
+            timeline::TrackHeaderButton::Solo => self.timeline.track_soloed(track_idx),
+            timeline::TrackHeaderButton::Lock => self.timeline.track_locked(track_idx),
+            timeline::TrackHeaderButton::Eye => self.timeline.track_hidden(track_idx),
+        };
+        let mut changed = false;
+        let mut model_muted_solo: Option<(bool, bool)> = None;
+        if let Some(f) = self.project_file.as_mut() {
+            if let Some(track) = f.project.timeline.tracks.get_mut(track_idx) {
+                let slot = match press.button {
+                    timeline::TrackHeaderButton::Mute => &mut track.muted,
+                    timeline::TrackHeaderButton::Solo => &mut track.solo,
+                    timeline::TrackHeaderButton::Lock => &mut track.locked,
+                    timeline::TrackHeaderButton::Eye => &mut track.hidden,
+                };
+                if *slot != new_value {
+                    *slot = new_value;
+                    changed = true;
+                }
+                model_muted_solo = Some((track.muted, track.solo));
+            }
+        }
+        if model_muted_solo.is_none() {
+            // No typed project, or `press.track` is out of bounds
+            // for the model tracks: no-op (and no dirty).
+            return false;
+        }
+        if matches!(
+            press.button,
+            timeline::TrackHeaderButton::Mute | timeline::TrackHeaderButton::Solo
+        ) {
+            let (muted, soloed) = model_muted_solo.expect("checked above");
+            if let Some(row) = self
+                .mixer_bindings
+                .iter()
+                .position(|binding| binding.track_index == track_idx)
+            {
+                if let Some(row_state) = self.mixer_state.tracks.get_mut(row) {
+                    row_state.muted = muted;
+                    row_state.soloed = soloed;
+                }
+                if let Some(binding) = self.mixer_bindings.get_mut(row) {
+                    binding.state.muted = muted;
+                    binding.state.soloed = soloed;
+                }
+            }
+        }
+        if changed {
+            self.mark_dirty();
+        }
+        changed
     }
 
     /// History panel (T1727, MIGRATION 3.4.15 partial): toggled
@@ -7559,8 +7707,12 @@ impl NativeEditorApp {
             }
         }
         if let Some(press) = outcome.header_toggled {
-            // View state only (mute/solo/lock/eye live on the timeline
-            // state): describe it, but do not dirty the project.
+            // AUDIT-TIMELINE-34 G1 (T1825): the widget already toggled
+            // its own state; mirror the pressed button into the typed
+            // model (and the mixer row's mute/solo mirrors) so the
+            // toggle persists. `sync_track_header_to_model` marks the
+            // project dirty only on an actual model change.
+            self.sync_track_header_to_model(press);
             self.status_line = format!(
                 "{} {} toggled",
                 timeline::default_track_name(press.track),
@@ -8905,6 +9057,185 @@ mod tests {
             (app.mixer_state.master_gain_db - (-6.020_6)).abs() < 1e-3,
             "master gain synced from timeline volume 0.5, got {}",
             app.mixer_state.master_gain_db
+        );
+    }
+
+    /// Blank app rebuilt from the vertical default project (T1825):
+    /// model `tracks[0]` is Video and `tracks[1]` is Audio, so the
+    /// mixer has exactly one row (row 0) bound to model track 1 —
+    /// the fixture that exposes the audio-only mixer-index trap.
+    fn app_with_header_tracks() -> NativeEditorApp {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state = welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        let file = minimal_project_file(&state);
+        app.project_file = Some(file);
+        app.rebuild_from_project();
+        app
+    }
+
+    fn model_track<'a>(app: &'a NativeEditorApp, idx: usize) -> &'a model::Track {
+        &app.project_file
+            .as_ref()
+            .expect("typed project")
+            .project
+            .timeline
+            .tracks[idx]
+    }
+
+    #[test]
+    fn header_mute_toggle_syncs_model_and_mixer_row_and_dirties() {
+        // AUDIT-TIMELINE-34 G1: the widget toggles its own state
+        // first (as `timeline_ui_readonly` does), then the factored
+        // handler fn mirrors the press into model + mixer row.
+        let mut app = app_with_header_tracks();
+        assert!(!app.dirty, "rebuild starts clean");
+        assert_eq!(app.mixer_bindings.len(), 1);
+        assert_eq!(
+            app.mixer_bindings[0].track_index, 1,
+            "the sole audio-only mixer row maps back to model track 1"
+        );
+        // In-progress mixer edits a wholesale mixer rebuild would
+        // clobber (fader position + expanded automation lane, T1735).
+        app.mixer_state.tracks[0].gain_db = -3.5;
+        app.mixer_state.set_automation_expanded(0, true);
+
+        assert!(app
+            .timeline
+            .toggle_track_header_button(1, timeline::TrackHeaderButton::Mute));
+        let press = timeline::TrackHeaderPress {
+            track: 1,
+            button: timeline::TrackHeaderButton::Mute,
+        };
+        assert!(
+            app.sync_track_header_to_model(press),
+            "first sync changes the model"
+        );
+        assert!(app.dirty, "model change must mark dirty (after the write)");
+        assert!(model_track(&app, 1).muted);
+        assert!(!model_track(&app, 0).muted, "other track untouched");
+        assert!(
+            app.mixer_state.tracks[0].muted,
+            "mixer row 0 mirrors model track 1"
+        );
+        assert_eq!(
+            app.mixer_state.tracks[0].gain_db, -3.5,
+            "targeted resync leaves the fader alone"
+        );
+        assert!(
+            app.mixer_state.automation_expanded_for(0),
+            "targeted resync leaves automation UI state alone"
+        );
+
+        // Idempotent: unchanged widget state again -> no change.
+        app.dirty = false;
+        assert!(!app.sync_track_header_to_model(press));
+        assert!(!app.dirty, "no model change, no dirty");
+
+        // Toggling back off syncs `false` and dirties again.
+        assert!(!app
+            .timeline
+            .toggle_track_header_button(1, timeline::TrackHeaderButton::Mute));
+        assert!(app.sync_track_header_to_model(press));
+        assert!(app.dirty);
+        assert!(!model_track(&app, 1).muted);
+        assert!(!app.mixer_state.tracks[0].muted);
+    }
+
+    #[test]
+    fn header_solo_eye_lock_sync_model_fields() {
+        // AUDIT-TIMELINE-34 G1: Solo/Eye/Lock payload mapping.
+        let mut app = app_with_header_tracks();
+
+        // Solo on the audio track (model idx 1 -> mixer row 0).
+        app.timeline
+            .toggle_track_header_button(1, timeline::TrackHeaderButton::Solo);
+        assert!(app.sync_track_header_to_model(timeline::TrackHeaderPress {
+            track: 1,
+            button: timeline::TrackHeaderButton::Solo,
+        }));
+        assert!(model_track(&app, 1).solo);
+        assert!(app.mixer_state.tracks[0].soloed);
+        assert_eq!(
+            model_track(&app, 1).solo_safe,
+            None,
+            "the header has no solo-safe toggle; it stays untouched"
+        );
+
+        // Eye off -> `hidden` on that model track only.
+        app.dirty = false;
+        app.timeline
+            .toggle_track_header_button(1, timeline::TrackHeaderButton::Eye);
+        assert!(app.sync_track_header_to_model(timeline::TrackHeaderPress {
+            track: 1,
+            button: timeline::TrackHeaderButton::Eye,
+        }));
+        assert!(app.dirty);
+        assert!(model_track(&app, 1).hidden);
+        assert!(!model_track(&app, 0).hidden);
+
+        // Lock -> `locked` (the model field beside the widget map
+        // T1767 gates edits on).
+        app.dirty = false;
+        app.timeline
+            .toggle_track_header_button(1, timeline::TrackHeaderButton::Lock);
+        assert!(app.sync_track_header_to_model(timeline::TrackHeaderPress {
+            track: 1,
+            button: timeline::TrackHeaderButton::Lock,
+        }));
+        assert!(app.dirty);
+        assert!(model_track(&app, 1).locked);
+        assert!(!model_track(&app, 0).locked);
+
+        // Video track 0 has no mixer row: its model flags still
+        // sync, and mixer row 0 (model track 1) must NOT be
+        // mistaken for timeline track 0.
+        app.dirty = false;
+        app.timeline
+            .toggle_track_header_button(0, timeline::TrackHeaderButton::Mute);
+        assert!(app.sync_track_header_to_model(timeline::TrackHeaderPress {
+            track: 0,
+            button: timeline::TrackHeaderButton::Mute,
+        }));
+        assert!(app.dirty);
+        assert!(model_track(&app, 0).muted);
+        assert_eq!(app.mixer_state.tracks.len(), 1);
+        assert!(
+            !app.mixer_state.tracks[0].muted,
+            "mixer row 0 belongs to track 1, not track 0"
+        );
+    }
+
+    #[test]
+    fn header_sync_oob_or_no_project_is_noop() {
+        // AUDIT-TIMELINE-34 G1 bounds: no typed project at all.
+        let mut bare = NativeEditorApp::blank(settings::Settings::default());
+        bare.timeline
+            .toggle_track_header_button(0, timeline::TrackHeaderButton::Mute);
+        assert!(!bare.sync_track_header_to_model(timeline::TrackHeaderPress {
+            track: 0,
+            button: timeline::TrackHeaderButton::Mute,
+        }));
+        assert!(!bare.dirty);
+
+        // Out-of-bounds timeline index against a real project.
+        let mut app = app_with_header_tracks();
+        app.timeline
+            .toggle_track_header_button(99, timeline::TrackHeaderButton::Mute);
+        assert!(!app.sync_track_header_to_model(timeline::TrackHeaderPress {
+            track: 99,
+            button: timeline::TrackHeaderButton::Mute,
+        }));
+        assert!(!app.dirty);
+        assert!(
+            app.project_file
+                .as_ref()
+                .expect("typed project")
+                .project
+                .timeline
+                .tracks
+                .iter()
+                .all(|track| !track.muted && !track.solo && !track.hidden && !track.locked),
+            "OOB sync touches no model track"
         );
     }
 

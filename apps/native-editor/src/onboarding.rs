@@ -68,6 +68,50 @@
 //!   after both genuine completion and `skip()`; use
 //!   [`OnboardingState::is_skipped`] to tell them apart.
 //!
+//! # Personas / PathBand tiles (T1846 data layer; wizard UI follow-up)
+//!
+//! Web **does** define personas, so this catalog mirrors them
+//! verbatim rather than inventing native labels:
+//! `OnboardingPersona = "pro" | "ai" | "learn" | "agent"`
+//! (`apps/web/src/stores/onboarding-store.ts:17`, canonical
+//! `PERSONAS` list at `:75`; persisted `persona?` at `:26`,
+//! sanitized by `pick(r.persona, PERSONAS)` at `:106-107` —
+//! unknown values dropped). [`ONBOARDING_PERSONAS`] lists them in
+//! web PathBand tile order (`PathBand.tsx:29-48`): `ai`
+//! ("Edit with AI"), `learn` ("Learn to edit"), `pro`
+//! ("I already edit"), with tile titles/bodies copied verbatim.
+//! The fourth entry, `agent`, is **not** a PathBand tile on web:
+//! it is the band footer's "Connect an agent" entry
+//! (`PathBand.tsx:211-221`, prompt "Using Claude Code, Cursor or
+//! another agent?"); it is included here because it is a web
+//! `PERSONAS` member. There are no native-invented
+//! creator/educator/business/social personas.
+//!
+//! [`OnboardingState::persona`] persists the chosen id as
+//! `Option<String>` (`#[serde(default)]`, so pre-T1846 JSON loads
+//! as `None` — additive/backward compatible incl. the
+//! `settings.rs` embedding). Only catalog ids (exact, lowercase;
+//! surrounding whitespace trimmed) survive: deserialization,
+//! [`state_from_json`], [`load_state_from_path`] and
+//! [`OnboardingState::sanitized`] all map an unknown id to `None`
+//! (never a serde error — unlike unknown step names).
+//! [`OnboardingState::set_persona`] returns `true` and stores the
+//! canonical id for a known id; for an unknown/empty id it clears
+//! `persona` to `None` and returns `false`. `reset()` clears it
+//! (via `new()`, mirroring web `reset()` at
+//! `onboarding-store.ts:224` forgetting persona).
+//! [`persona_catalog`] aliases [`ONBOARDING_PERSONAS`];
+//! [`persona_by_id`] looks an entry up.
+//!
+//! Wizard UI follow-up (not in T1846): render one tile per
+//! [`ONBOARDING_PERSONAS`] entry on the native `Welcome` step
+//! (the `app.rs` wizard), calling `set_persona(id)` on pick —
+//! the native analogue of web PathBand tile `select()` ->
+//! `setPersona(id)` (`PathBand.tsx:124-133`). Converting a persona
+//! into web `path` routing (`path?: "ai" | "learn"`,
+//! `onboarding-store.ts:18`) is out of scope here; this task is
+//! data layer only, no UI.
+//!
 //! # Integrator wiring (T1120 done; one `sanitize_all` line left)
 //!
 //! `settings.rs` already has the field (T1120), beside the other
@@ -95,6 +139,14 @@
 //! Equivalently `sanitize_loaded_state(&self.onboarding_state)` —
 //! see [`sanitize_loaded_state`]. Idempotent (see
 //! [`OnboardingState::sanitized`]).
+//!
+//! **Integrator must-fix (T1846):** adding `persona` breaks the
+//! exhaustive `OnboardingState { ... }` literal in the
+//! `settings.rs` tests again (fixed for `seen_coach_marks` by
+//! T1721; literal at `settings.rs:3841-3852` as of T1846): add
+//! `persona: None,` after `seen_coach_marks: Vec::new(),`
+//! (`settings.rs:3851`). T1846 is confined to this file and does
+//! not edit `settings.rs`.
 //!
 //! # Coach marks (T1680 data layer; T1746 overlay rendering)
 //!
@@ -237,6 +289,93 @@ fn default_step() -> OnboardingStep {
     OnboardingStep::Welcome
 }
 
+// -- Personas (T1846): pure data layer, no UI ------------------------
+//
+// Web parity is verbatim: the ids are web's `OnboardingPersona`
+// union (`onboarding-store.ts:17`, `PERSONAS` at `:75`) and the
+// first three labels/blurbs are the PathBand tile copy
+// (`PathBand.tsx:29-48`); `agent` copy is the band footer's
+// connect-an-agent entry (`PathBand.tsx:211-221`). No generic
+// creator/educator/business/social labels are invented here —
+// web evidence exists, so the catalog mirrors it exactly. Wizard
+// tiles rendering this catalog are a follow-up (see module docs).
+
+/// One onboarding persona / PathBand-tile choice (pure data; the
+/// wizard tiles rendering it are a follow-up — see module docs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnboardingPersona {
+    /// Stable persona id, exactly as in web's `OnboardingPersona`
+    /// union (`"ai"`, `"learn"`, `"pro"`, `"agent"`); persisted on
+    /// [`OnboardingState::persona`].
+    pub id: &'static str,
+    /// Tile heading, copied from web PathBand ("Edit with AI",
+    /// ...; for `agent`, the footer link text "Connect an agent").
+    pub label: &'static str,
+    /// One-sentence tile body, copied from web PathBand.
+    pub blurb: &'static str,
+}
+
+/// All onboarding personas, in web PathBand tile order (`ai`,
+/// `learn`, `pro`) followed by `agent` (the band footer entry,
+/// not a tile); ids are exactly web's `PERSONAS`
+/// (`onboarding-store.ts:75`).
+pub const ONBOARDING_PERSONAS: &[OnboardingPersona] = &[
+    OnboardingPersona {
+        id: "ai",
+        label: "Edit with AI",
+        blurb: "Describe the video you want. The AI cuts, trims and titles. Undo any step.",
+    },
+    OnboardingPersona {
+        id: "learn",
+        label: "Learn to edit",
+        blurb: "Six short, hands-on lessons on a real project. About 10 minutes.",
+    },
+    OnboardingPersona {
+        id: "pro",
+        label: "I already edit",
+        blurb: "Premiere, Resolve or Final Cut? Keys, import, your layout.",
+    },
+    OnboardingPersona {
+        id: "agent",
+        label: "Connect an agent",
+        blurb: "Using Claude Code, Cursor or another agent?",
+    },
+];
+
+/// The persona catalog: alias for [`ONBOARDING_PERSONAS`] (the
+/// one place wizard code should read it from).
+pub fn persona_catalog() -> &'static [OnboardingPersona] {
+    ONBOARDING_PERSONAS
+}
+
+/// Look a persona up by id in [`ONBOARDING_PERSONAS`]; the id is
+/// trimmed, and unknown (incl. empty) ids return `None`. Ids are
+/// case-sensitive (web ids are lowercase).
+pub fn persona_by_id(id: &str) -> Option<&'static OnboardingPersona> {
+    let id = id.trim();
+    ONBOARDING_PERSONAS.iter().find(|persona| persona.id == id)
+}
+
+/// `persona` sanitizing rules: trim, then keep only catalog ids
+/// (stored in canonical form); unknown / empty ids become `None`.
+fn sanitize_persona(persona: Option<String>) -> Option<String> {
+    persona.and_then(|id| persona_by_id(&id).map(|persona| persona.id.to_string()))
+}
+
+/// `serde(deserialize_with)` for [`OnboardingState::persona`]:
+/// parse, then apply [`sanitize_persona`], so every
+/// deserialization path (including the `settings.rs` embedding)
+/// drops unknown ids to `None` instead of erroring (web
+/// `pick(r.persona, PERSONAS)` parity). Wire shape unchanged
+/// (`"ai"` / `null`).
+fn deserialize_persona<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let persona = Option::<String>::deserialize(deserializer)?;
+    Ok(sanitize_persona(persona))
+}
+
 /// Serializable onboarding progress value (see module docs for the
 /// exact semantics). File persistence goes through
 /// [`save_state_to_path`] / [`load_state_from_path`] below (or
@@ -276,6 +415,16 @@ pub struct OnboardingState {
     /// Non-catalog ids are kept (see [`mark_seen`](Self::mark_seen)).
     #[serde(default, deserialize_with = "deserialize_seen_coach_marks")]
     pub seen_coach_marks: Vec<String>,
+    /// Chosen persona id (see [`ONBOARDING_PERSONAS`]), e.g. `"ai"`.
+    /// `#[serde(default)]` keeps pre-persona JSON loading as
+    /// `None` (additive/backward compatible, incl. the
+    /// `settings.rs` embedding). Deserialization trims the id and
+    /// maps unknown / empty ids to `None` (catalog validation);
+    /// [`sanitized`](Self::sanitized) applies the same rule to
+    /// programmatically assigned values. Use
+    /// [`set_persona`](Self::set_persona) to set it.
+    #[serde(default, deserialize_with = "deserialize_persona")]
+    pub persona: Option<String>,
 }
 
 impl Default for OnboardingState {
@@ -286,7 +435,7 @@ impl Default for OnboardingState {
 
 impl OnboardingState {
     /// Fresh state: at `Welcome`, nothing completed, no skip
-    /// preference, not skipped.
+    /// preference, not skipped, no persona chosen.
     pub fn new() -> Self {
         Self {
             current: OnboardingStep::Welcome,
@@ -294,6 +443,7 @@ impl OnboardingState {
             skip_on_startup: false,
             skipped: false,
             seen_coach_marks: Vec::new(),
+            persona: None,
         }
     }
 
@@ -349,6 +499,26 @@ impl OnboardingState {
         self.skip_on_startup = skip;
     }
 
+    /// Choose a persona by catalog id (see [`persona_by_id`]):
+    /// the id is trimmed and, if known, stored in canonical form
+    /// and `true` returned. An unknown, empty or whitespace-only
+    /// id clears `persona` to `None` and returns `false` (a
+    /// non-catalog id is never stored, and `current` is never
+    /// moved). Direct field assignment bypasses this check;
+    /// [`sanitized`](Self::sanitized) re-validates it.
+    pub fn set_persona(&mut self, id: &str) -> bool {
+        match persona_by_id(id) {
+            Some(persona) => {
+                self.persona = Some(persona.id.to_string());
+                true
+            }
+            None => {
+                self.persona = None;
+                false
+            }
+        }
+    }
+
     /// Mark the current step completed and move to the next step.
     /// At `Done` this is a no-op (terminal step stays current and is
     /// never added to `completed`).
@@ -402,7 +572,9 @@ impl OnboardingState {
     /// not skipped. Preserves the `skip_on_startup` preference (web
     /// `reset()` does not touch the ui-preferences flag); call
     /// `set_skip_on_startup(false)` for a full reset. Also clears
-    /// seen coach marks (rebuilt via [`new`](Self::new)).
+    /// seen coach marks and `persona` (rebuilt via
+    /// [`new`](Self::new); web `reset()` likewise forgets persona,
+    /// `onboarding-store.ts:224`).
     pub fn reset(&mut self) {
         let skip_on_startup = self.skip_on_startup;
         *self = Self::new();
@@ -413,9 +585,11 @@ impl OnboardingState {
     /// (the same rules as deserialization / the JSON helpers):
     /// drop `Done` and dedupe, keeping first-occurrence order. Also
     /// restores the `seen_coach_marks` invariants (trim, drop
-    /// empty, dedupe). No other field is touched, and no other
-    /// clamping is done (unknown step names cannot occur in a
-    /// typed value; steps ahead of `current` are preserved).
+    /// empty, dedupe) and the `persona` invariant (trim; unknown
+    /// id -> `None`, see `sanitize_persona`). No other field is
+    /// touched, and no other clamping is done (unknown step names
+    /// cannot occur in a typed value; steps ahead of `current`
+    /// are preserved).
     /// Idempotent: a valid state is returned unchanged, so a
     /// second call is a no-op.
     ///
@@ -425,6 +599,7 @@ impl OnboardingState {
     pub fn sanitized(mut self) -> Self {
         sanitize_completed(&mut self);
         self.seen_coach_marks = sanitize_seen_coach_marks(std::mem::take(&mut self.seen_coach_marks));
+        self.persona = sanitize_persona(self.persona.take());
         self
     }
 }
@@ -562,6 +737,52 @@ pub const fn coach_marks_for_step(step: OnboardingStep) -> &'static [CoachMark] 
 /// unknown (or empty) ids.
 pub fn coach_mark_by_id(id: &str) -> Option<&'static CoachMark> {
     COACH_MARKS.iter().find(|mark| mark.id == id)
+}
+
+/// All coach marks for `step` not yet recorded seen on `state`, in
+/// [`coach_marks_for_step`] (catalog) order. Combines the T1680
+/// catalog with [`OnboardingState::has_seen`]; the terminal
+/// [`OnboardingStep::Done`] step has no marks, so this is empty.
+pub fn unseen_coach_marks(
+    state: &OnboardingState,
+    step: OnboardingStep,
+) -> Vec<&'static CoachMark> {
+    coach_marks_for_step(step)
+        .iter()
+        .filter(|mark| !state.has_seen(mark.id))
+        .collect()
+}
+
+/// First coach mark for `step` not yet recorded seen on `state`,
+/// in [`coach_marks_for_step`] (catalog) order; `None` when every
+/// mark for the step has been seen (always the case for the
+/// terminal [`OnboardingStep::Done`] step, which has no marks).
+pub fn next_unseen_coach_mark(
+    state: &OnboardingState,
+    step: OnboardingStep,
+) -> Option<&'static CoachMark> {
+    coach_marks_for_step(step)
+        .iter()
+        .find(|mark| !state.has_seen(mark.id))
+}
+
+/// Coach-mark progress as `(seen, total)`: how many unique
+/// catalog ids in [`COACH_MARKS`] are recorded seen on `state`,
+/// over the total number of unique catalog ids. Ids are deduped
+/// across steps (marks recur across steps but count once).
+/// Unknown seen ids (kept in `seen_coach_marks` per
+/// [`OnboardingState::mark_seen`] semantics) do not count: only
+/// catalog ids present in the seen list are counted, so they
+/// cannot inflate `seen` past `total`.
+pub fn onboarding_coach_progress(state: &OnboardingState) -> (usize, usize) {
+    let mut unique_ids: Vec<&'static str> = Vec::new();
+    for mark in COACH_MARKS {
+        if !unique_ids.contains(&mark.id) {
+            unique_ids.push(mark.id);
+        }
+    }
+    let seen = unique_ids.iter().filter(|id| state.has_seen(*id)).count();
+    (seen, unique_ids.len())
 }
 
 /// Standalone seen-coach-marks tracker (same semantics as the
@@ -975,6 +1196,57 @@ pub const fn is_last_step(step: OnboardingStep) -> bool {
     step_index(step) + 1 == step_count()
 }
 
+// -- Wizard pager transitions (T1872) ---------------------------------
+//
+// Free-function pager over [`ONBOARDING_STEPS`] order, distinct from
+// the saturating [`OnboardingStep::next`] / [`next_step_title`] (which
+// map `Done` to itself): here the terminal `Done` has no next step
+// (`None`) and the first step (`Welcome`) has no previous step.
+
+/// The step after `state.current()` in [`ONBOARDING_STEPS`] order
+/// (`Welcome` -> `Format` -> ... -> `Shortcuts` -> `Done`), or `None`
+/// at the terminal `Done`. Pure query: `state` is not mutated (in
+/// particular `completed` is unchanged); use [`advance_onboarding`]
+/// to move and record completion.
+pub fn next_onboarding_step(state: &OnboardingState) -> Option<OnboardingStep> {
+    let position = ONBOARDING_STEPS
+        .iter()
+        .position(|step| *step == state.current())?;
+    ONBOARDING_STEPS.get(position + 1).copied()
+}
+
+/// The step before `state.current()` in [`ONBOARDING_STEPS`] order
+/// (`Done` -> `Shortcuts` -> ... -> `Welcome`), or `None` at the
+/// first step (`Welcome`). Pure query: `state` is not mutated and
+/// `completed` is unchanged (going back does not un-complete a
+/// step); a caller that wants to return to the previous step assigns
+/// `state.current` itself.
+pub fn previous_onboarding_step(state: &OnboardingState) -> Option<OnboardingStep> {
+    let position = ONBOARDING_STEPS
+        .iter()
+        .position(|step| *step == state.current())?;
+    let previous = position.checked_sub(1)?;
+    ONBOARDING_STEPS.get(previous).copied()
+}
+
+/// Advance one step: mark the current step completed and move to the
+/// next step in [`ONBOARDING_STEPS`] order, returning the new current
+/// step (`Some(Done)` when advancing from `Shortcuts`). At the
+/// terminal `Done` this is a no-op returning `None` (`current` and
+/// `completed` unchanged).
+///
+/// There is no separate `mark_completed` helper in this file, so this
+/// delegates to [`OnboardingState::advance`], which pushes the
+/// current step onto `completed` only if not already present (deduped,
+/// `Done` never recorded) and then moves `current` to the next step.
+pub fn advance_onboarding(state: &mut OnboardingState) -> Option<OnboardingStep> {
+    if state.current() == OnboardingStep::Done {
+        return None;
+    }
+    state.advance();
+    Some(state.current())
+}
+
 /// The `completed` sanitizing rules (T908 semantics, unchanged):
 /// drop `Done` (never recorded as completed) and dedupe, keeping
 /// first-occurrence order. Nothing else is clamped or reordered.
@@ -1108,6 +1380,7 @@ mod tests {
         assert!(!state.skip_on_startup);
         assert!(!state.skipped);
         assert!(state.seen_coach_marks.is_empty());
+        assert_eq!(state.persona, None);
         assert!(!state.is_complete());
         assert!(!state.is_skipped());
         assert!(state.should_show_on_startup());
@@ -1502,6 +1775,7 @@ mod tests {
             skip_on_startup: true,
             skipped: false,
             seen_coach_marks: Vec::new(),
+            persona: None,
         };
         let once = dirty.sanitized();
         assert_eq!(once.completed, vec![Welcome, Format]);
@@ -1535,6 +1809,7 @@ mod tests {
             skip_on_startup: false,
             skipped: false,
             seen_coach_marks: Vec::new(),
+            persona: None,
         };
         let cleaned = sanitize_loaded_state(&dirty);
         assert_eq!(cleaned.completed, vec![Welcome]);
@@ -1577,6 +1852,86 @@ mod tests {
         for step in ONBOARDING_STEPS.iter() {
             assert_eq!(next_step_title(*step), step.next().label());
         }
+    }
+
+    #[test]
+    fn t1872_next_and_previous_walk_onboarding_steps_in_order() {
+        // Next/previous follow ONBOARDING_STEPS order for every step;
+        // Done has no next and Welcome has no previous. Both are pure
+        // queries: the state (incl. `completed`) is unchanged.
+        for (index, step) in ONBOARDING_STEPS.iter().enumerate() {
+            let mut state = OnboardingState::new();
+            state.current = *step;
+            let before = state.clone();
+            assert_eq!(
+                next_onboarding_step(&state),
+                ONBOARDING_STEPS.get(index + 1).copied(),
+                "next after {}",
+                step.id()
+            );
+            assert_eq!(
+                previous_onboarding_step(&state),
+                if index == 0 {
+                    None
+                } else {
+                    Some(ONBOARDING_STEPS[index - 1])
+                },
+                "previous before {}",
+                step.id()
+            );
+            assert_eq!(state, before, "queries must not mutate state");
+        }
+
+        // Explicit endpoints.
+        let fresh = OnboardingState::new();
+        assert_eq!(fresh.current(), Welcome);
+        assert_eq!(next_onboarding_step(&fresh), Some(Format));
+        assert_eq!(previous_onboarding_step(&fresh), None);
+        let mut done = OnboardingState::new();
+        done.current = Done;
+        assert_eq!(next_onboarding_step(&done), None);
+        assert_eq!(previous_onboarding_step(&done), Some(Shortcuts));
+    }
+
+    #[test]
+    fn t1872_advance_onboarding_walks_welcome_to_done_and_stays_there() {
+        let mut state = OnboardingState::new();
+        assert_eq!(previous_onboarding_step(&state), None);
+
+        // Walk Welcome -> Format -> Templates -> Shortcuts -> Done,
+        // each call returning the new current step.
+        let mut walked = Vec::new();
+        while let Some(step) = advance_onboarding(&mut state) {
+            walked.push(step);
+        }
+        assert_eq!(walked, vec![Format, Templates, Shortcuts, Done]);
+        assert_eq!(state.current(), Done);
+        assert!(state.is_complete());
+        assert_eq!(state.completed, vec![Welcome, Format, Templates, Shortcuts]);
+        assert!(!state.is_completed(Done));
+
+        // At Done: no next step, previous is Shortcuts, and further
+        // advances are no-ops returning None.
+        assert_eq!(next_onboarding_step(&state), None);
+        assert_eq!(previous_onboarding_step(&state), Some(Shortcuts));
+        let at_done = state.clone();
+        assert_eq!(advance_onboarding(&mut state), None);
+        assert_eq!(state, at_done);
+    }
+
+    #[test]
+    fn t1872_advance_onboarding_marks_completed_deduped() {
+        // Current already recorded completed (direct assignment):
+        // advancing must not duplicate it.
+        let mut state = OnboardingState::new();
+        state.completed = vec![Welcome];
+        assert_eq!(advance_onboarding(&mut state), Some(Format));
+        assert_eq!(state.completed, vec![Welcome]);
+        assert_eq!(state.current(), Format);
+
+        // The next advance records Format exactly once.
+        assert_eq!(advance_onboarding(&mut state), Some(Templates));
+        assert_eq!(state.completed, vec![Welcome, Format]);
     }
 
     #[test]
@@ -1644,6 +1999,7 @@ mod tests {
             skip_on_startup: false,
             skipped: false,
             seen_coach_marks: Vec::new(),
+            persona: None,
         };
         assert_eq!(progress_fraction(&dirty), 0.5);
 
@@ -1655,6 +2011,7 @@ mod tests {
             skip_on_startup: false,
             skipped: false,
             seen_coach_marks: Vec::new(),
+            persona: None,
         };
         assert_eq!(progress_fraction(&overfull), 1.0);
     }
@@ -1944,6 +2301,139 @@ mod tests {
         assert!(!seen.has_seen("timeline_intro"));
     }
 
+    #[test]
+    fn t1827_unseen_and_next_unseen_fresh_then_first_seen_skipped() {
+        let mut state = OnboardingState::new();
+
+        // Fresh state: every mark for every real step is unseen,
+        // in catalog order, and next is the first mark for the step.
+        for step in ONBOARDING_STEPS[..ONBOARDING_STEPS.len() - 1].iter() {
+            let expected: Vec<&str> =
+                coach_marks_for_step(*step).iter().map(|m| m.id).collect();
+            let unseen: Vec<&str> =
+                unseen_coach_marks(&state, *step).iter().map(|m| m.id).collect();
+            assert_eq!(unseen, expected, "step {}", step.id());
+            assert_eq!(
+                next_unseen_coach_mark(&state, *step).map(|m| m.id),
+                expected.first().copied(),
+                "step {}",
+                step.id()
+            );
+        }
+        assert_eq!(
+            next_unseen_coach_mark(&state, Welcome).map(|m| m.id),
+            Some("media_pool_intro")
+        );
+        assert_eq!(onboarding_coach_progress(&state), (0, COACH_MARKS.len()));
+
+        // After marking the first Welcome mark seen, it is skipped:
+        // next/unseen advance to the following catalog marks.
+        state.mark_seen("media_pool_intro");
+        assert_eq!(
+            next_unseen_coach_mark(&state, Welcome).map(|m| m.id),
+            Some("timeline_intro")
+        );
+        let unseen_welcome: Vec<&str> = unseen_coach_marks(&state, Welcome)
+            .iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(
+            unseen_welcome,
+            vec![
+                "timeline_intro",
+                "preview_intro",
+                "inspector_intro",
+                "export_intro",
+                "export_cuts_only",
+            ]
+        );
+        // Format does not contain media_pool_intro, so unaffected.
+        assert_eq!(
+            next_unseen_coach_mark(&state, Format).map(|m| m.id),
+            Some("timeline_intro")
+        );
+        assert_eq!(onboarding_coach_progress(&state), (1, COACH_MARKS.len()));
+
+        // timeline_intro recurs at Welcome and Format: once seen it
+        // is skipped at both steps.
+        state.mark_seen("timeline_intro");
+        assert_eq!(
+            next_unseen_coach_mark(&state, Welcome).map(|m| m.id),
+            Some("preview_intro")
+        );
+        assert_eq!(
+            next_unseen_coach_mark(&state, Format).map(|m| m.id),
+            Some("preview_intro")
+        );
+        assert_eq!(onboarding_coach_progress(&state), (2, COACH_MARKS.len()));
+    }
+
+    #[test]
+    fn t1827_done_step_empty_and_unknown_seen_ids_do_not_count_in_progress() {
+        let mut state = OnboardingState::new();
+
+        // Done has no marks, seen or not.
+        assert_eq!(next_unseen_coach_mark(&state, Done), None);
+        assert!(unseen_coach_marks(&state, Done).is_empty());
+
+        // Unknown ids are recorded seen (T1680 forward compat) but
+        // must not count toward catalog progress nor hide any mark.
+        state.mark_seen("future_renamed_mark");
+        state.mark_seen("  another_unknown_mark  ");
+        assert!(state.has_seen("future_renamed_mark"));
+        assert_eq!(
+            onboarding_coach_progress(&state),
+            (0, COACH_MARKS.len()),
+            "unknown seen ids must not count"
+        );
+        assert_eq!(
+            unseen_coach_marks(&state, Welcome).len(),
+            coach_marks_for_step(Welcome).len()
+        );
+        assert_eq!(
+            next_unseen_coach_mark(&state, Welcome).map(|m| m.id),
+            Some("media_pool_intro")
+        );
+
+        // One real catalog id counts exactly once, however often
+        // (or however messily) it was recorded.
+        state.mark_seen("timeline_intro");
+        state.mark_seen(" timeline_intro ");
+        state.seen_coach_marks.push("timeline_intro".to_string());
+        assert_eq!(onboarding_coach_progress(&state), (1, COACH_MARKS.len()));
+        // timeline_intro recurs across steps but is a single unique
+        // catalog id: progress is 1 of total, not per-step.
+        assert_eq!(
+            next_unseen_coach_mark(&state, Format).map(|m| m.id),
+            Some("preview_intro")
+        );
+        assert_eq!(onboarding_coach_progress(&state).1, COACH_MARKS.len());
+        assert_eq!(onboarding_coach_progress(&state).1, 8);
+
+        // Marking every catalog mark seen completes progress and
+        // empties every step, Done included.
+        for mark in COACH_MARKS {
+            state.mark_seen(mark.id);
+        }
+        assert_eq!(
+            onboarding_coach_progress(&state),
+            (COACH_MARKS.len(), COACH_MARKS.len())
+        );
+        for step in ONBOARDING_STEPS.iter() {
+            assert_eq!(
+                next_unseen_coach_mark(&state, *step),
+                None,
+                "step {}",
+                step.id()
+            );
+            assert!(
+                unseen_coach_marks(&state, *step).is_empty(),
+                "step {}",
+                step.id()
+            );
+        }
+    }
+
     // -- Coach-mark overlay (T1746) ------------------------------------
 
     fn t1746_rect(x: f32, y: f32, w: f32, h: f32) -> egui::Rect {
@@ -2111,5 +2601,187 @@ mod tests {
             action = show_coach_mark(ctx, mark, None, (1, 8));
         });
         assert_eq!(action, CoachOverlayAction::None);
+    }
+
+    // -- Personas (T1846) ------------------------------------------
+
+    #[test]
+    fn t1846_persona_catalog_matches_web_personas_unique_and_lookup() {
+        // Web evidence (verified read-only): `OnboardingPersona =`
+        // `"pro" | "ai" | "learn" | "agent"`
+        // (`apps/web/src/stores/onboarding-store.ts:17`, canonical
+        // `PERSONAS` list at `:75`); PathBand tiles `ai`/`learn`/`pro`
+        // with titles/bodies at `PathBand.tsx:29-48`, and `agent` is
+        // the footer "Connect an agent" entry (`PathBand.tsx:213,219`),
+        // not a tile. No native-invented personas.
+        assert_eq!(ONBOARDING_PERSONAS.len(), 4);
+        let ids: Vec<&str> = ONBOARDING_PERSONAS.iter().map(|p| p.id).collect();
+        assert_eq!(ids, vec!["ai", "learn", "pro", "agent"]);
+        assert_eq!(persona_catalog(), ONBOARDING_PERSONAS);
+
+        let labels: Vec<&str> = ONBOARDING_PERSONAS.iter().map(|p| p.label).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "Edit with AI",
+                "Learn to edit",
+                "I already edit",
+                "Connect an agent"
+            ]
+        );
+        let blurbs: Vec<&str> = ONBOARDING_PERSONAS.iter().map(|p| p.blurb).collect();
+        assert_eq!(
+            blurbs,
+            vec![
+                "Describe the video you want. The AI cuts, trims and titles. Undo any step.",
+                "Six short, hands-on lessons on a real project. About 10 minutes.",
+                "Premiere, Resolve or Final Cut? Keys, import, your layout.",
+                "Using Claude Code, Cursor or another agent?",
+            ]
+        );
+
+        let mut unique: Vec<&str> = Vec::new();
+        for persona in ONBOARDING_PERSONAS {
+            assert!(!persona.id.is_empty());
+            assert!(!persona.label.is_empty(), "{}", persona.id);
+            assert!(!persona.blurb.is_empty(), "{}", persona.id);
+            assert!(!unique.contains(&persona.id), "duplicate id {}", persona.id);
+            unique.push(persona.id);
+            assert_eq!(persona_by_id(persona.id), Some(persona));
+        }
+        // Unknown / invented / wrongly-cased ids are not found.
+        assert_eq!(persona_by_id("creator"), None);
+        assert_eq!(persona_by_id(""), None);
+        assert_eq!(persona_by_id("   "), None);
+        assert_eq!(persona_by_id("PRO"), None);
+        assert_eq!(persona_by_id("pro").map(|p| p.label), Some("I already edit"));
+    }
+
+    #[test]
+    fn t1846_set_persona_known_trimmed_unknown_clears_and_reset_clears() {
+        let mut state = OnboardingState::new();
+        assert_eq!(state.persona, None);
+
+        assert!(state.set_persona("ai"));
+        assert_eq!(state.persona.as_deref(), Some("ai"));
+        assert_eq!(state.current(), Welcome);
+
+        // Surrounding whitespace trimmed; canonical id stored.
+        assert!(state.set_persona("  learn  "));
+        assert_eq!(state.persona.as_deref(), Some("learn"));
+
+        // Unknown / empty / wrongly-cased ids clear to None.
+        assert!(!state.set_persona("bogus"));
+        assert_eq!(state.persona, None);
+        assert!(state.set_persona("pro"));
+        assert!(!state.set_persona(""));
+        assert_eq!(state.persona, None);
+        assert!(!state.set_persona("   "));
+        assert!(!state.set_persona("PRO"));
+        assert_eq!(state.persona, None);
+
+        // reset() clears persona (rebuilt via new()).
+        assert!(state.set_persona("agent"));
+        state.reset();
+        assert_eq!(state.persona, None);
+        assert_eq!(state.current(), Welcome);
+    }
+
+    #[test]
+    fn t1846_persona_sanitize_unknown_to_none_known_kept_idempotent() {
+        // Direct assignment bypasses set_persona/deserialize:
+        // sanitized() (and sanitize_loaded_state) re-validate.
+        let mut dirty = OnboardingState::new();
+        dirty.persona = Some("bogus".to_string());
+        assert_eq!(dirty.clone().sanitized().persona, None);
+
+        let mut dirty = OnboardingState::new();
+        dirty.persona = Some("  pro  ".to_string());
+        let cleaned = dirty.clone().sanitized();
+        assert_eq!(cleaned.persona.as_deref(), Some("pro"));
+        assert_eq!(cleaned.clone().sanitized(), cleaned);
+        assert_eq!(sanitize_loaded_state(&dirty).persona.as_deref(), Some("pro"));
+        // Input untouched.
+        assert_eq!(dirty.persona.as_deref(), Some("  pro  "));
+
+        // Struct-literal path (same shape as the other literals).
+        let literal = OnboardingState {
+            current: Format,
+            completed: vec![Welcome],
+            skip_on_startup: false,
+            skipped: false,
+            seen_coach_marks: Vec::new(),
+            persona: Some("creator".to_string()),
+        };
+        assert_eq!(literal.clone().sanitized().persona, None);
+
+        // Valid persona passes through unchanged (whole state).
+        let mut valid = OnboardingState::new();
+        assert!(valid.set_persona("learn"));
+        assert_eq!(valid.clone().sanitized(), valid);
+        assert_eq!(sanitize_loaded_state(&valid), valid);
+    }
+
+    #[test]
+    fn t1846_persona_serde_legacy_absent_unknown_to_none_and_roundtrip() {
+        // Legacy JSON (pre-T1846, incl. settings.rs embedding)
+        // without the field loads as None.
+        assert_eq!(
+            state_from_json("{}").expect("empty parses").persona,
+            None
+        );
+        assert_eq!(
+            state_from_json("{}").expect("empty parses"),
+            OnboardingState::new()
+        );
+        let legacy =
+            state_from_json(r#"{"current":"Templates","completed":["Welcome"]}"#)
+                .expect("legacy parses");
+        assert_eq!(legacy.persona, None);
+
+        // Unknown persona ids sanitize to None (not a serde
+        // error, unlike unknown step names); null loads as None.
+        assert_eq!(
+            state_from_json(r#"{"persona":"bogus"}"#)
+                .expect("parses")
+                .persona,
+            None
+        );
+        assert_eq!(
+            state_from_json(r#"{"persona":"creator"}"#)
+                .expect("parses")
+                .persona,
+            None
+        );
+        assert_eq!(
+            state_from_json(r#"{"persona":null}"#)
+                .expect("parses")
+                .persona,
+            None
+        );
+        let direct: OnboardingState =
+            serde_json::from_str(r#"{"persona":"bogus"}"#).expect("parses");
+        assert_eq!(direct.persona, None);
+
+        // Known ids survive serde (settings.rs path), trimmed.
+        let direct: OnboardingState =
+            serde_json::from_str(r#"{"persona":"  ai  "}"#).expect("parses");
+        assert_eq!(direct.persona.as_deref(), Some("ai"));
+
+        // Round-trip preserves a chosen persona.
+        let mut state = OnboardingState::new();
+        assert!(state.set_persona("learn"));
+        state.advance();
+        let json = state_to_json(&state);
+        assert!(json.contains("\"persona\": \"learn\""), "json: {json}");
+        assert_eq!(state_from_json(&json).expect("round-trips"), state);
+        let direct_json = serde_json::to_string(&state).expect("serializes");
+        assert!(
+            direct_json.contains("\"persona\":\"learn\""),
+            "json: {direct_json}"
+        );
+        let back: OnboardingState =
+            serde_json::from_str(&direct_json).expect("parses back");
+        assert_eq!(back, state);
     }
 }

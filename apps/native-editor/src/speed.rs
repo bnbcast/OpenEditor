@@ -67,6 +67,20 @@
 //! ramp — or one whose sanitized keys are all `1.0` — has no
 //! blockers and takes the constant-rate path.
 //!
+//! Ramp output duration (T1885) adds [`ramp_effective_duration_sec`]
+//! — `∫[0..source] dt / rate(t)` over the piecewise-linear ramp,
+//! evaluated with the analytic log formula per linear segment (see
+//! its docs for how this source-timeline reading differs from
+//! [`timeline_duration_for_source_span`]) — and
+//! [`ramp_output_duration_label`], its `"{:.2}s"` label with
+//! trailing zeros trimmed.
+//!
+//! Active-key lookup (T1933) adds [`active_speed_key_index`] /
+//! [`active_speed_key_index_sanitized`] — the index of the ramp key
+//! whose segment governs a time, counted in [`sanitize_speed_keys`]
+//! output order — and [`active_speed_key_in_original`], the same
+//! lookup returning a position in the caller's original slice.
+//!
 //! Wire-up in the app crate: hold a [`SpeedState`] field and, inside any
 //! panel/window, call [`render_speed_panel`]:
 //!
@@ -355,6 +369,128 @@ fn rate_at_sorted(keys: &[SpeedKey], t: f64) -> f64 {
     clamp_rate(a.rate + (b.rate - a.rate) * frac)
 }
 
+/// [`sanitize_speed_keys`] with provenance: each surviving key paired
+/// with its index in the input slice. Mirrors `sanitize_speed_keys`
+/// exactly (drop invalid times, clamp rates, stable-sort by time,
+/// keep-first dedupe of exact times), so the key sequence matches
+/// that function's output element for element.
+fn sanitize_speed_keys_with_original_indices(keys: &[SpeedKey]) -> Vec<(usize, SpeedKey)> {
+    let mut sanitized: Vec<(usize, SpeedKey)> = keys
+        .iter()
+        .enumerate()
+        .filter_map(|(index, key)| key.sanitize().map(|sanitized| (index, sanitized)))
+        .collect();
+    sanitized.sort_by(|a, b| {
+        a.1.time_sec
+            .partial_cmp(&b.1.time_sec)
+            .unwrap_or(Ordering::Equal)
+    });
+    let mut out: Vec<(usize, SpeedKey)> = Vec::with_capacity(sanitized.len());
+    for pair in sanitized {
+        if matches!(out.last(), Some(prev) if prev.1.time_sec == pair.1.time_sec) {
+            continue; // keep first at this exact time, as sanitize_speed_keys does
+        }
+        out.push(pair);
+    }
+    out
+}
+
+/// Active-key index in an already-sanitized ramp: the last key with
+/// `time_sec <= t`, clamped below to `0` (the extrapolation head
+/// before the first key). Empty ramp or `NaN` time -> `None`.
+fn active_key_index_in_sanitized(keys: &[SpeedKey], t: f64) -> Option<usize> {
+    if keys.is_empty() || t.is_nan() {
+        return None;
+    }
+    Some(keys.partition_point(|key| key.time_sec <= t).saturating_sub(1))
+}
+
+/// Index of the active speed-ramp key at clip-relative time `t`
+/// (T1933), counted in the **sanitized** key order.
+///
+/// The returned index refers to the `Vec` produced by
+/// [`sanitize_speed_keys`] for the same input slice — *not* to the
+/// position in `keys` as passed, unless `keys` is already sanitized
+/// (sorted, deduped, valid times). Callers use it as
+/// `sanitize_speed_keys(keys)[index]`; because sanitizing is
+/// deterministic, sanitizing the identical slice the identical way
+/// reproduces the same order. For a position in the original slice
+/// use [`active_speed_key_in_original`] instead.
+///
+/// Segments (matching [`rate_at_time`]'s piecewise-linear reading):
+/// sanitized key `i` is active for `t` in `[key_i.time, key_{i+1}.time)`
+/// — the linear-interpolation zone starting at key `i` — and the last
+/// key is active for `[key_last.time, +inf)`. The index is therefore
+/// the last key with `time_sec <= t`, with these documented edges:
+///
+/// * `t` before the first key (including `-inf`) -> `Some(0)`: the
+///   constant-extrapolation head, where `rate_at_time` returns the
+///   first key's rate;
+/// * empty sanitized ramp (empty input, or every key dropped as
+///   invalid) -> `None`;
+/// * `t = NaN` -> `None` (no ordering exists, so no key is active —
+///   unlike `rate_at_time`, which falls back to the default rate);
+/// * `t = +inf` -> `Some(last index)`, the constant tail.
+///
+/// The keys are sanitized on the fly, exactly like every other ramp
+/// helper in this module. Pure: the input slice is not mutated.
+pub fn active_speed_key_index_sanitized(keys: &[SpeedKey], time_sec: f64) -> Option<usize> {
+    let sanitized = sanitize_speed_keys(keys);
+    active_key_index_in_sanitized(&sanitized, time_sec)
+}
+
+/// Index of the active speed-ramp key at clip-relative time `t`
+/// (T1933): the shorter name for [`active_speed_key_index_sanitized`],
+/// with identical semantics — the index counts in
+/// [`sanitize_speed_keys`] output order, not in the input slice
+/// (unless the input was already sanitized). See that function for
+/// the segment definition (`[key_i.time, key_{i+1}.time)`, last key
+/// with `time_sec <= t`, `t` before the first key -> `Some(0)`,
+/// empty sanitized ramp or `NaN` time -> `None`) and for
+/// [`active_speed_key_in_original`] when a position in the caller's
+/// own slice is needed.
+pub fn active_speed_key_index(keys: &[SpeedKey], time_sec: f64) -> Option<usize> {
+    active_speed_key_index_sanitized(keys, time_sec)
+}
+
+/// Index of the active speed-ramp key at clip-relative time `time_sec`
+/// (T1933) as a position in the **original** `keys` slice.
+///
+/// Unlike [`active_speed_key_index`], this needs no precondition: the
+/// input need not be sanitized or sorted. Provenance is tracked
+/// through the same sanitizing [`sanitize_speed_keys`] performs
+/// (invalid times dropped, rates clamped, stable sort by time,
+/// exact-duplicate times keep-first), and the active sanitized key
+/// is mapped back to the original element that produced it. This is
+/// deliberately *not* a search for a raw key equal to the sanitized
+/// `(time_sec, rate)`: clamping can make a sanitized rate coincidentally
+/// equal a different raw key's rate (e.g. raw `99.0` sanitizes to
+/// `4.0`, matching a later raw `4.0` duplicate at the same time),
+/// where the keep-first winner is the earlier element.
+///
+/// Segment and edge semantics match [`active_speed_key_index`]:
+/// key `i` (in sanitized order) is active for `t` in
+/// `[key_i.time, key_{i+1}.time)`; `t` before the first sanitized key
+/// -> the original index of that first key (the extrapolation head);
+/// an empty sanitized ramp (empty or all-invalid input) -> `None`;
+/// `t = NaN` -> `None`. Keys dropped by sanitizing (invalid times,
+/// later exact-duplicate times) are never returned. When `keys` is
+/// already sanitized, the result agrees with
+/// [`active_speed_key_index`].
+pub fn active_speed_key_in_original(keys: &[SpeedKey], time_sec: f64) -> Option<usize> {
+    if time_sec.is_nan() {
+        return None;
+    }
+    let indexed = sanitize_speed_keys_with_original_indices(keys);
+    if indexed.is_empty() {
+        return None;
+    }
+    let active = indexed
+        .partition_point(|(_, key)| key.time_sec <= time_sec)
+        .saturating_sub(1);
+    Some(indexed[active].0)
+}
+
 /// One elementary segment of a ramp: the rate is constant on the outer
 /// tails (`r_start == r_end`) and linear between `r_start` and
 /// `r_end` on interior segments.
@@ -604,6 +740,100 @@ pub fn source_time_at_timeline_time(
         timeline_t
     };
     start + integrate_rate(keys, 0.0, t)
+}
+
+/// Exact integral of `1 / rate` over a stretch of length `dt` on
+/// which the (piecewise-linear) rate runs linearly from `r_lo` to
+/// `r_hi`: `dt / r_lo` when the endpoint rates are equal, otherwise
+/// `dt * (ln(r_hi) - ln(r_lo)) / (r_hi - r_lo)`. The unequal case is
+/// computed in the algebraically equivalent form
+/// `dt / r_lo * ln_1p(x) / x` with `x = (r_hi - r_lo) / r_lo`, which
+/// keeps full precision for near-equal rates (tiny `x`) where the
+/// direct difference of logarithms would cancel. Rates reaching
+/// here are sanitized (`0.1..=4.0`), hence positive and finite.
+fn reciprocal_rate_integral(r_lo: f64, r_hi: f64, dt: f64) -> f64 {
+    if !(dt > 0.0) {
+        return 0.0;
+    }
+    if r_lo == r_hi {
+        dt / r_lo
+    } else {
+        let x = (r_hi - r_lo) / r_lo;
+        dt / r_lo * x.ln_1p() / x
+    }
+}
+
+/// Output (timeline) duration in seconds of `source_duration_sec`
+/// seconds of source media played through the speed ramp `keys`
+/// (T1885): the integral over the source timeline
+/// `∫[0..source] dt / rate(t)`, where `rate(t)` is [`rate_at_time`]
+/// on the sanitized ramp (see [`sanitize_speed_keys`]: invalid-time
+/// keys dropped, rates clamped to `0.1..=4.0`, sorted, exact
+/// duplicate times keep-first).
+///
+/// Method: the elementary segments of the sanitized ramp over
+/// `[0, +inf)` (see `rate_segments(keys, false)` — constant lead-in
+/// at the first key's rate, linear interior pieces between keys,
+/// constant tail at the last key's rate) are clipped to
+/// `[0, source_duration_sec]` and each piece contributes the exact
+/// integral of `1 / rate` over it (see
+/// `reciprocal_rate_integral`): for a linear rate running
+/// `a -> b` over a stretch `dt`, that is
+/// `dt * (ln(b) - ln(a)) / (b - a)` when `a != b`, and `dt / a`
+/// when `a == b`. No sampling approximation is involved: `1 / rate`
+/// is integrated analytically on every linear piece.
+/// Corollaries: an empty ramp is the identity (output ==
+/// `source_duration_sec`); an all-`1.0` ramp likewise; a constant
+/// `2.0×` ramp exactly halves the source duration
+/// (`source / 2`), agreeing with [`effective_duration`] at that
+/// constant rate.
+///
+/// Coordinate reading (read before mixing with the other ramp
+/// helpers): the integration variable `t` runs over *source*
+/// seconds and is plugged straight into [`rate_at_time`], so key
+/// times are read here as source-timeline positions. That differs
+/// from [`timeline_duration_for_source_span`], which reads the
+/// same keys' times as *timeline* positions (the [`SpeedKey`]
+/// documentation) and inverts [`integrate_rate`]; the two agree
+/// for constant ramps (including empty and identity ramps) but
+/// give different values for varying rates. Use this function for
+/// the `∫ dt / rate(t)` source-timeline integral as specified
+/// here, and `timeline_duration_for_source_span` when the keys
+/// are timeline-indexed.
+///
+/// Degenerate input: a non-positive or non-finite
+/// `source_duration_sec` yields `0.0` (mirroring
+/// [`effective_duration`]).
+pub fn ramp_effective_duration_sec(keys: &[SpeedKey], source_duration_sec: f64) -> f64 {
+    if !source_duration_sec.is_finite() || source_duration_sec <= 0.0 {
+        return 0.0;
+    }
+    let sanitized = sanitize_speed_keys(keys);
+    let mut total = 0.0;
+    for segment in rate_segments(&sanitized, false) {
+        let lo = segment.start.max(0.0);
+        let hi = segment.end.min(source_duration_sec);
+        if hi <= lo {
+            continue;
+        }
+        let r_lo = rate_at_sorted(&sanitized, lo);
+        let r_hi = rate_at_sorted(&sanitized, hi);
+        total += reciprocal_rate_integral(r_lo, r_hi, hi - lo);
+    }
+    total
+}
+
+/// [`ramp_effective_duration_sec`] formatted as a seconds label
+/// (T1885): the value formatted `"{:.2}s"` (two decimals, per the
+/// usual rounding), with trailing zeros — and then a trailing
+/// decimal point, if one remains — trimmed: `5.0 -> "5s"`,
+/// `7.5 -> "7.5s"`, `3.75 -> "3.75s"`, `0.0 -> "0s"`. A degenerate
+/// `source_duration_sec` (non-positive or non-finite) therefore
+/// labels as `"0s"`.
+pub fn ramp_output_duration_label(keys: &[SpeedKey], source_duration_sec: f64) -> String {
+    let formatted = format!("{:.2}", ramp_effective_duration_sec(keys, source_duration_sec));
+    let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
+    format!("{trimmed}s")
 }
 
 /// Number of samples in a speed curve drawn by [`curve_points`]:
@@ -1701,6 +1931,165 @@ mod tests {
         assert_eq!(rate_at_time(&raw, 2.0), MIN_RATE);
     }
 
+    // --- active speed key index (T1933) -----------------------------------
+
+    #[test]
+    fn active_speed_key_index_segments_boundaries_and_extrapolation_head() {
+        // Sorted keys at 1s / 3s / 5s: key i is active on
+        // [time_i, time_{i+1}), the last key on [5, +inf).
+        let keys = [sk(1.0, 0.5), sk(3.0, 2.0), sk(5.0, 1.0)];
+        let cases = [
+            (f64::NEG_INFINITY, 0usize), // extrapolation head
+            (-100.0, 0),
+            (0.0, 0),
+            (0.999, 0),
+            (1.0, 0), // exactly at key 0
+            (2.0, 0), // interior of segment 0 (linear zone 0 -> 1)
+            (2.999, 0),
+            (3.0, 1), // exactly at key 1: segment 1 starts here
+            (4.0, 1),
+            (4.999, 1),
+            (5.0, 2), // exactly at the last key
+            (100.0, 2),
+            (f64::INFINITY, 2),
+        ];
+        for (t, expected) in cases {
+            assert_eq!(active_speed_key_index(&keys, t), Some(expected), "t {t}");
+            assert_eq!(
+                active_speed_key_index_sanitized(&keys, t),
+                Some(expected),
+                "t {t} (sanitized-named variant agrees)"
+            );
+        }
+        // Invariant against an independently sanitized copy: the
+        // active key is the last with time <= t (or key 0 in the
+        // extrapolation head), and the next key is strictly after t.
+        let sanitized = sanitize_speed_keys(&keys);
+        for t in [-1.0, 0.0, 1.0, 1.5, 3.0, 4.25, 5.0, 9.0] {
+            let idx = active_speed_key_index(&keys, t).expect("non-empty finite t");
+            assert!(idx == 0 || sanitized[idx].time_sec <= t, "t {t} idx {idx}");
+            assert!(
+                idx + 1 >= sanitized.len() || sanitized[idx + 1].time_sec > t,
+                "t {t} idx {idx}"
+            );
+        }
+        // Single key: active everywhere (except NaN, tested below).
+        let single = [sk(2.0, 3.0)];
+        for t in [f64::NEG_INFINITY, -5.0, 0.0, 2.0, 999.0, f64::INFINITY] {
+            assert_eq!(active_speed_key_index(&single, t), Some(0), "t {t}");
+            assert_eq!(active_speed_key_in_original(&single, t), Some(0), "t {t}");
+        }
+    }
+
+    #[test]
+    fn active_speed_key_index_empty_sanitized_and_nan_time_are_none() {
+        // Empty input, and inputs that sanitize to empty (every key
+        // has a negative / non-finite time): no active key at any t.
+        let invalid = [sk(-1.0, 2.0), sk(f64::NAN, 2.0), sk(f64::INFINITY, 2.0)];
+        let empty: [SpeedKey; 0] = [];
+        for keys in [&empty[..], &invalid[..]] {
+            assert!(sanitize_speed_keys(keys).is_empty());
+            for t in [f64::NEG_INFINITY, -1.0, 0.0, 1.0, f64::INFINITY, f64::NAN] {
+                assert_eq!(active_speed_key_index(keys, t), None, "t {t}");
+                assert_eq!(active_speed_key_index_sanitized(keys, t), None, "t {t}");
+                assert_eq!(active_speed_key_in_original(keys, t), None, "t {t}");
+            }
+        }
+        // NaN time on a non-empty ramp: None from every variant
+        // (no ordering exists), even though rate_at_time falls back
+        // to the default rate there.
+        let keys = [sk(0.0, 1.0), sk(2.0, 3.0)];
+        assert_eq!(active_speed_key_index(&keys, f64::NAN), None);
+        assert_eq!(active_speed_key_index_sanitized(&keys, f64::NAN), None);
+        assert_eq!(active_speed_key_in_original(&keys, f64::NAN), None);
+        assert_eq!(rate_at_time(&keys, f64::NAN), DEFAULT_RATE);
+    }
+
+    #[test]
+    fn active_speed_key_index_counts_in_sanitized_order_for_raw_input() {
+        // Unsorted raw input with an exact-duplicate time and
+        // invalid keys: the index counts in sanitize_speed_keys
+        // output order [1s, 3s, 5s], ignoring the dropped keys.
+        let raw = [
+            sk(5.0, 1.0),
+            sk(f64::NAN, 9.0), // dropped
+            sk(1.0, 0.5),
+            sk(3.0, 2.0),
+            sk(3.0, 4.0), // duplicate time: dropped (keep-first)
+            sk(-2.0, 1.0), // dropped
+        ];
+        assert_eq!(sanitize_speed_keys(&raw).len(), 3);
+        let cases = [
+            (0.0, 0usize),
+            (1.0, 0),
+            (2.5, 0),
+            (3.0, 1),
+            (4.9, 1),
+            (5.0, 2),
+            (50.0, 2),
+        ];
+        for (t, expected) in cases {
+            assert_eq!(active_speed_key_index(&raw, t), Some(expected), "t {t}");
+            assert_eq!(active_speed_key_index_sanitized(&raw, t), Some(expected), "t {t}");
+        }
+    }
+
+    #[test]
+    fn active_speed_key_in_original_maps_sanitized_winner_back_to_input() {
+        // Sanitized order is [1s (orig 1), 2s (orig 3), 3s (orig 0)];
+        // the duplicate 3s key at orig 2 never wins and never shows.
+        let raw = [sk(3.0, 3.0), sk(1.0, 1.0), sk(3.0, 0.5), sk(2.0, 2.0)];
+        let cases = [
+            (f64::NEG_INFINITY, 1usize), // head: original index of first sanitized key
+            (0.0, 1),
+            (1.0, 1),
+            (1.5, 1),
+            (2.0, 3),
+            (2.5, 3),
+            (3.0, 0),
+            (100.0, 0),
+            (f64::INFINITY, 0),
+        ];
+        for (t, expected) in cases {
+            assert_eq!(active_speed_key_in_original(&raw, t), Some(expected), "t {t}");
+        }
+        assert_eq!(active_speed_key_in_original(&raw, f64::NAN), None);
+
+        // -0.0 and 0.0 are the same sanitized time; the first raw
+        // key (orig 0) is the keep-first winner.
+        let neg_zero = [sk(-0.0, 2.0), sk(0.0, 3.0), sk(1.0, 1.0)];
+        assert_eq!(active_speed_key_in_original(&neg_zero, 0.0), Some(0));
+        assert_eq!(active_speed_key_in_original(&neg_zero, 0.5), Some(0));
+        assert_eq!(active_speed_key_in_original(&neg_zero, 1.0), Some(2));
+        assert_eq!(active_speed_key_index(&neg_zero, 0.5), Some(0));
+
+        // Already-sanitized input: original and sanitized indexes agree.
+        let clean = [sk(0.0, 1.0), sk(2.0, 2.0), sk(4.0, 0.5)];
+        for t in [-1.0, 0.0, 1.0, 2.0, 3.5, 4.0, 10.0] {
+            assert_eq!(
+                active_speed_key_in_original(&clean, t),
+                active_speed_key_index(&clean, t),
+                "t {t}"
+            );
+        }
+    }
+
+    #[test]
+    fn active_speed_key_in_original_uses_provenance_not_time_rate_matching() {
+        // The keep-first winner at 1s is orig 0, whose rate 99.0
+        // sanitizes to 4.0 — coincidentally exactly orig 1's raw
+        // (1.0, 4.0). A (time, rate) identity search on the raw
+        // slice would wrongly return 1; provenance returns 0.
+        let raw = [sk(1.0, 99.0), sk(1.0, 4.0), sk(2.0, 1.0)];
+        assert_eq!(sanitize_speed_keys(&raw), vec![sk(1.0, MAX_RATE), sk(2.0, 1.0)]);
+        assert_eq!(active_speed_key_in_original(&raw, 1.0), Some(0));
+        assert_eq!(active_speed_key_in_original(&raw, 1.5), Some(0));
+        assert_eq!(active_speed_key_in_original(&raw, 2.0), Some(2));
+        // The sanitized-index variants agree on the position (0),
+        // which is only coincidentally also the original index here.
+        assert_eq!(active_speed_key_index(&raw, 1.5), Some(0));
+    }
+
     #[test]
     fn integrate_rate_constant_and_identity_ramps() {
         // Empty ramp is the identity: integral = signed length.
@@ -1911,6 +2300,120 @@ mod tests {
             timeline_duration_for_source_span(&[], f64::INFINITY),
             f64::INFINITY
         );
+    }
+
+    // --- ramp effective duration / output label (T1885) --------------------
+
+    #[test]
+    fn ramp_effective_duration_constant_rate_halves_and_doubles() {
+        // Constant 2x halves the source duration exactly (analytic
+        // `dt / a` piece), wherever the lone key sits.
+        let two = [sk(0.0, 2.0)];
+        assert_eq!(ramp_effective_duration_sec(&two, 10.0), 5.0);
+        assert_eq!(ramp_effective_duration_sec(&two, 7.5), 3.75);
+        assert_eq!(ramp_effective_duration_sec(&[sk(2.0, 2.0)], 10.0), 5.0);
+        // Constant 0.5x doubles it; constant rates agree with the
+        // constant-rate `effective_duration` helper.
+        assert_eq!(ramp_effective_duration_sec(&[sk(0.0, 0.5)], 10.0), 20.0);
+        for rate in [0.25, 0.5, 1.0, 1.5, 2.0, 4.0] {
+            approx_tol(
+                ramp_effective_duration_sec(&[sk(0.0, rate)], 10.0),
+                effective_duration(10.0, rate),
+                1e-9,
+            );
+        }
+        // Unsanitized rates clamp on the fly (99 -> 4x): 8s source
+        // at a clamped 4x takes 2s.
+        assert_eq!(ramp_effective_duration_sec(&[sk(0.0, 99.0)], 8.0), 2.0);
+    }
+
+    #[test]
+    fn ramp_effective_duration_identity_and_empty_ramps_are_source() {
+        // Empty ramp (and all-invalid keys, which sanitize to
+        // empty): the identity, output == source.
+        assert_eq!(ramp_effective_duration_sec(&[], 7.5), 7.5);
+        assert_eq!(ramp_effective_duration_sec(&[], 10.0), 10.0);
+        let invalid = [sk(-1.0, 4.0), sk(f64::NAN, 4.0)];
+        assert_eq!(ramp_effective_duration_sec(&invalid, 7.5), 7.5);
+        // Identity ramp: every key at 1.0x, output == source.
+        let identity = [sk(0.0, 1.0), sk(2.0, 1.0), sk(5.0, 1.0)];
+        assert_eq!(ramp_effective_duration_sec(&identity, 7.5), 7.5);
+        assert_eq!(ramp_effective_duration_sec(&identity, 10.0), 10.0);
+        assert_eq!(ramp_effective_duration_sec(&[sk(3.0, 1.0)], 4.25), 4.25);
+    }
+
+    #[test]
+    fn ramp_effective_duration_linear_ramp_uses_analytic_log_formula() {
+        // 1 -> 3 over [0, 2]: rate(t) = 1 + t, so over [0, 1] the
+        // integral of 1/rate is ln(2), over [0, 2] it is ln(3), and
+        // over [0, 4] it is ln(3) plus the 3x tail's 2/3.
+        let up = [sk(0.0, 1.0), sk(2.0, 3.0)];
+        approx_tol(
+            ramp_effective_duration_sec(&up, 1.0),
+            0.6931471805599453, // ln(2)
+            1e-9,
+        );
+        approx_tol(
+            ramp_effective_duration_sec(&up, 2.0),
+            1.0986122886681098, // ln(3)
+            1e-9,
+        );
+        approx_tol(
+            ramp_effective_duration_sec(&up, 4.0),
+            1.7652789553347765, // ln(3) + 2/3
+            1e-9,
+        );
+        // Ramp down 3 -> 1 over [0, 2]: rate(t) = 3 - t, integral
+        // over [0, 2] is likewise ln(3).
+        let down = [sk(0.0, 3.0), sk(2.0, 1.0)];
+        approx_tol(
+            ramp_effective_duration_sec(&down, 2.0),
+            1.0986122886681098, // ln(3)
+            1e-9,
+        );
+        // Constant lead-in before the first key, then a ramp, then
+        // the constant tail: [0,2] at 2x = 1, [2,4] 2->4 contributes
+        // 2 * ln(4/2) / (4-2) = ln(2), [4,6] at 4x = 0.5.
+        let lead = [sk(2.0, 2.0), sk(4.0, 4.0)];
+        approx_tol(
+            ramp_effective_duration_sec(&lead, 6.0),
+            2.1931471805599454, // 1 + ln(2) + 0.5
+            1e-9,
+        );
+    }
+
+    #[test]
+    fn ramp_effective_duration_bad_source_is_zero() {
+        let keys = [sk(0.0, 2.0)];
+        for bad in [0.0, -0.0, -5.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(ramp_effective_duration_sec(&keys, bad), 0.0, "source {bad}");
+            assert_eq!(ramp_effective_duration_sec(&[], bad), 0.0, "source {bad}");
+        }
+    }
+
+    #[test]
+    fn ramp_output_duration_label_trims_trailing_zeros() {
+        // "{:.2}s" with trailing zeros (and a then-trailing '.')
+        // trimmed: integers read bare, fractions keep their digits.
+        assert_eq!(ramp_output_duration_label(&[sk(0.0, 2.0)], 10.0), "5s");
+        assert_eq!(ramp_output_duration_label(&[sk(0.0, 2.0)], 7.5), "3.75s");
+        assert_eq!(ramp_output_duration_label(&[], 7.5), "7.5s");
+        assert_eq!(ramp_output_duration_label(&[], 10.0), "10s");
+        let identity = [sk(0.0, 1.0), sk(2.0, 1.0)];
+        assert_eq!(ramp_output_duration_label(&identity, 10.0), "10s");
+        assert_eq!(ramp_output_duration_label(&[sk(0.0, 0.5)], 10.0), "20s");
+        // Rounding to two decimals happens before trimming:
+        // ln(2) = 0.6931... labels as "0.69s".
+        let up = [sk(0.0, 1.0), sk(2.0, 3.0)];
+        assert_eq!(ramp_output_duration_label(&up, 1.0), "0.69s");
+        // Degenerate sources: the effective duration is 0 -> "0s".
+        for bad in [0.0, -5.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                ramp_output_duration_label(&[sk(0.0, 2.0)], bad),
+                "0s",
+                "source {bad}"
+            );
+        }
     }
 
     // --- speed curve drawing (T1065) ---------------------------------------

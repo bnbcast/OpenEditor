@@ -307,6 +307,30 @@ impl EffectState {
     }
 }
 
+/// Sanitize `state` in place: the free-function form of
+/// [`EffectState::sanitize`] (T1865), for call sites that prefer a
+/// plain function over the method.
+///
+/// Every numeric field is clamped to the range the
+/// [`ffmpeg_filter_chain`] builder documents and maps from (the
+/// builder sanitizes a copy internally via [`build_eq_filter`], so
+/// this helper is for callers mutating a state, not required inside
+/// the builder):
+/// - `brightness`: `-100..=100` ([`MIN_ADJUSTMENT`]..=[`MAX_ADJUSTMENT`];
+///   builder maps `/100` to ffmpeg `eq` `-1..=1`), non-finite -> `0.0`;
+/// - `contrast`: `-100..=100` ([`MIN_ADJUSTMENT`]..=[`MAX_ADJUSTMENT`];
+///   builder maps `1 + /100` to `eq` `0..=2`), non-finite -> `0.0`;
+/// - `saturation`: `-100..=100` ([`MIN_ADJUSTMENT`]..=[`MAX_ADJUSTMENT`];
+///   builder maps `1 + /100` to `eq` `0..=2`), non-finite -> `0.0`;
+/// - `blur_px`: `0..=100` ([`MIN_BLUR_PX`]..=[`MAX_BLUR_PX`]; builder
+///   emits `gblur=sigma=<blur_px>` 1:1), non-finite -> `0.0`.
+///
+/// `enabled` has no invalid value and is left untouched. Idempotent:
+/// sanitizing an already-sanitized state changes nothing.
+pub fn sanitize_effect_state(state: &mut EffectState) {
+    state.sanitize();
+}
+
 /// One named starter preset: a display name, a one-line description of
 /// the adjustments it actually makes, and the [`EffectState`] values to
 /// apply (see [`EFFECT_PRESETS`]).
@@ -796,6 +820,46 @@ pub fn effects_chain_fingerprint(effects: &[EffectState]) -> u64 {
 /// the effects grab (their argv is identical when this is `false`).
 pub fn has_visible_effects(effects: &[EffectState]) -> bool {
     ffmpeg_filter_chain(effects).is_some()
+}
+
+/// Whether the filter chain for the single `state` is active
+/// (T1943): `state.enabled && build_eq_filter(state).is_some()`.
+///
+/// Uses the existing single-state builder [`build_eq_filter`] rather
+/// than the slice builder [`ffmpeg_filter_chain`] — which takes
+/// `&[EffectState]` — so no `state.clone()` in a one-element slice
+/// is needed; the result equals
+/// `ffmpeg_filter_chain(std::slice::from_ref(state)).is_some()`
+/// (the slice form documented on [`effect_chain_is_active_for`]),
+/// because the chain is just the slice's `build_eq_filter`
+/// fragments joined. `false` for a disabled state (even a
+/// non-neutral one) and for an enabled-but-neutral state
+/// (including values that sanitize to neutral), and `true` as
+/// soon as the state emits an `eq=`/`gblur=` fragment. This is
+/// the single-state counterpart for call sites holding the one
+/// state the effects panel edits, where the slice form below (or
+/// its inline `ffmpeg_filter_chain(...).is_some()` spelling, as
+/// used by `export_grab_uses_effects` in `app.rs`) would need a
+/// borrowed one-element slice.
+pub fn effect_chain_is_active(state: &EffectState) -> bool {
+    state.enabled && build_eq_filter(state).is_some()
+}
+
+/// Whether `states` contributes any segment to the filter chain
+/// (T1943): exactly `ffmpeg_filter_chain(states).is_some()`, the
+/// same predicate as [`has_visible_effects`] under the
+/// chain-active name.
+///
+/// `false` for an empty slice, and for all-disabled /
+/// all-neutral slices (including sanitize-to-neutral values);
+/// `true` as soon as one state emits an `eq=`/`gblur=` fragment.
+/// Alias-named for call sites that think in terms of whether the
+/// export chain is active (e.g. choosing the plain preview/export
+/// grab over the effects-aware one, whose argv is identical when
+/// this is `false`); the two names always agree, as both are
+/// defined as `ffmpeg_filter_chain(...).is_some()`.
+pub fn effect_chain_is_active_for(states: &[EffectState]) -> bool {
+    ffmpeg_filter_chain(states).is_some()
 }
 
 /// Combined deterministic preview-request key for simple callers:
@@ -1571,6 +1635,67 @@ pub fn remove_user_preset(presets: &mut Vec<UserEffectPreset>, name: &str) -> bo
     }
 }
 
+/// Trimmed, de-duplicated names of `presets`, sorted for display
+/// (T1896).
+///
+/// This is the user-preset counterpart of [`preset_names`], which only
+/// lists the built-in [`EFFECT_PRESETS`] names (in panel order,
+/// unsorted); it does not merge or shadow built-ins.
+///
+/// Each stored `name` is trimmed and blank/whitespace-only names are
+/// skipped. Names are de-duplicated case-insensitively (ASCII, like
+/// [`preset_by_name`] / [`remove_user_preset`]): the first spelling
+/// encountered in slice order wins — including its trimmed form —
+/// and later near-duplicates are dropped, so a hand-edited slice
+/// holding both `"Beta"` and `"BETA"` yields only `"Beta"`. The
+/// surviving names are then sorted with
+/// `sort_by_key(|name| name.to_lowercase())`, i.e. by their lowercase
+/// key rather than their raw spelling, so `"alpha"` sorts before
+/// `"Beta"`. An empty slice — or one whose names are all blank —
+/// returns an empty `Vec`. Pure: the slice is never mutated.
+pub fn user_preset_names_sorted(presets: &[UserEffectPreset]) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for preset in presets {
+        let trimmed = preset.name.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if names
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+        {
+            continue;
+        }
+        names.push(trimmed.to_string());
+    }
+    names.sort_by_key(|name| name.to_lowercase());
+    names
+}
+
+/// Index of the first user preset called `name`, if any (T1896).
+///
+/// The user-preset counterpart of [`preset_by_name`] (which looks up
+/// built-ins in [`EFFECT_PRESETS`]): matching trims surrounding
+/// whitespace and ignores ASCII case on both sides, so `"beta"`,
+/// `"BETA"` and `"  Beta  "` all find a preset stored as `"Beta"`
+/// (or `"  Beta  "`), mirroring [`remove_user_preset`]. An
+/// empty/whitespace-only `name` never matches — even if a stored
+/// preset's name is blank — and unknown names return `None`. Only
+/// the first matching index is returned (a hand-edited file loaded
+/// via [`load_user_presets`] could contain duplicates). The returned
+/// index can be used to index/mutate/remove the entry, like the
+/// indices [`search_effect_presets`] returns. Pure: the slice is
+/// never mutated.
+pub fn user_preset_by_name(presets: &[UserEffectPreset], name: &str) -> Option<usize> {
+    let needle = name.trim();
+    if needle.is_empty() {
+        return None;
+    }
+    presets
+        .iter()
+        .position(|preset| preset.name.trim().eq_ignore_ascii_case(needle))
+}
+
 /// Indices (in slice order) of the user presets whose `name`
 /// contains `query`, matched like [`filter_effect_presets`]:
 /// trimmed, case-insensitive substring (T1781, AUDIT-EFFECTS-36
@@ -2089,6 +2214,72 @@ mod tests {
     }
 
     #[test]
+    fn sanitize_effect_state_clamps_each_field_table() {
+        // (input, expected) per field: brightness/contrast/saturation
+        // mirror the builder's -100..=100 slider ranges, blur_px 0..=100;
+        // non-finite -> neutral 0.0 per field.
+        let cases: [([f32; 4], [f32; 4]); 4] = [
+            (
+                [150.0, -150.0, 101.0, 250.0],
+                [MAX_ADJUSTMENT, MIN_ADJUSTMENT, MAX_ADJUSTMENT, MAX_BLUR_PX],
+            ),
+            (
+                [-150.0, 150.0, -101.0, -5.0],
+                [MIN_ADJUSTMENT, MAX_ADJUSTMENT, MIN_ADJUSTMENT, MIN_BLUR_PX],
+            ),
+            (
+                [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::NAN],
+                [0.0, 0.0, 0.0, 0.0],
+            ),
+            ([-100.0, 33.5, 100.0, 42.25], [-100.0, 33.5, 100.0, 42.25]),
+        ];
+        for (input, expected) in cases {
+            let mut s = state(input[0], input[1], input[2], input[3]);
+            sanitize_effect_state(&mut s);
+            assert_eq!(
+                s,
+                state(expected[0], expected[1], expected[2], expected[3]),
+                "input {input:?}"
+            );
+        }
+        let mut disabled = state(999.0, 999.0, 999.0, 999.0);
+        disabled.enabled = false;
+        sanitize_effect_state(&mut disabled);
+        assert!(!disabled.enabled);
+    }
+
+    #[test]
+    fn sanitize_effect_state_is_idempotent() {
+        let mut s = state(200.0, f32::NAN, -200.0, 999.0);
+        sanitize_effect_state(&mut s);
+        let once = s.clone();
+        sanitize_effect_state(&mut s);
+        assert_eq!(s, once);
+        assert_eq!(s, state(MAX_ADJUSTMENT, 0.0, MIN_ADJUSTMENT, MAX_BLUR_PX));
+        // The method and the free fn agree (same underlying clamp).
+        let mut via_method = state(200.0, f32::NAN, -200.0, 999.0);
+        via_method.sanitize();
+        assert_eq!(s, via_method);
+    }
+
+    #[test]
+    fn sanitize_effect_state_builder_output_unchanged_for_in_range_state() {
+        let s = state(25.0, 20.0, -30.0, 4.0);
+        let mut sanitized = s.clone();
+        sanitize_effect_state(&mut sanitized);
+        assert_eq!(sanitized, s, "in-range state is unchanged");
+        assert_eq!(build_eq_filter(&sanitized), build_eq_filter(&s));
+        assert_eq!(
+            ffmpeg_filter_chain(&[sanitized]).as_deref(),
+            Some("eq=brightness=0.25:contrast=1.2:saturation=0.7,gblur=sigma=4")
+        );
+        assert_eq!(
+            ffmpeg_filter_chain(&[sanitized]),
+            ffmpeg_filter_chain(&[s])
+        );
+    }
+
+    #[test]
     fn reset_restores_defaults_including_enabled() {
         let mut s = state(80.0, -40.0, 25.0, 12.0);
         s.enabled = false;
@@ -2508,6 +2699,33 @@ mod tests {
                 assert_eq!(effects_fingerprint(effects), effects_fingerprint(&[]));
             }
         }
+    }
+
+    #[test]
+    fn effect_chain_is_active_disabled_and_neutral_are_inactive() {
+        // Disabled is inactive even with non-neutral values.
+        let mut disabled = state(10.0, 0.0, 0.0, 0.0);
+        disabled.enabled = false;
+        assert!(!effect_chain_is_active(&disabled));
+        assert!(!effect_chain_is_active_for(&[disabled]));
+
+        // Enabled-but-neutral is inactive.
+        assert!(!effect_chain_is_active(&EffectState::default()));
+        assert!(!effect_chain_is_active(&state(0.0, 0.0, 0.0, 0.0)));
+        assert!(!effect_chain_is_active_for(&[EffectState::default()]));
+    }
+
+    #[test]
+    fn effect_chain_is_active_enabled_brightness_is_active() {
+        let bright = state(10.0, 0.0, 0.0, 0.0);
+        assert!(effect_chain_is_active(&bright));
+        assert!(effect_chain_is_active_for(std::slice::from_ref(&bright)));
+        assert!(effect_chain_is_active_for(&[bright]));
+    }
+
+    #[test]
+    fn effect_chain_is_active_for_empty_slice_is_inactive() {
+        assert!(!effect_chain_is_active_for(&[]));
     }
 
     #[test]
@@ -3226,6 +3444,87 @@ mod tests {
         assert!(remove_user_preset(&mut presets, "gamma"));
         assert!(presets.is_empty());
         assert!(!remove_user_preset(&mut presets, "Alpha"));
+    }
+
+    #[test]
+    fn user_preset_names_sorted_trims_dedupes_first_spelling_and_sorts_lowercase() {
+        // (input names, expected sorted names): trimming, blank
+        // skipping, case-insensitive de-duplication with the first
+        // spelling winning, and lowercase-key ordering (raw spelling
+        // order would put "Beta"/"Gamma" before "alpha").
+        let cases: &[(&[&str], &[&str])] = &[
+            (&[], &[]),
+            (&["", "   ", "\t\n"], &[]),
+            (&["Only"], &["Only"]),
+            (
+                &["  Beta  ", "alpha", "BETA", "Gamma", "", "Alpha ", "delta"],
+                &["alpha", "Beta", "delta", "Gamma"],
+            ),
+            (&["zebra", "Apple", "banana"], &["Apple", "banana", "zebra"]),
+            // First spelling wins even when a later duplicate differs
+            // in case and surrounding whitespace.
+            (&["  vivid ", "VIVID", "Vivid"], &["vivid"]),
+        ];
+        for (input, expected) in cases {
+            let presets: Vec<UserEffectPreset> = input
+                .iter()
+                .map(|name| user_preset(name, EffectState::default()))
+                .collect();
+            assert_eq!(
+                user_preset_names_sorted(&presets),
+                expected.iter().map(|name| (*name).to_string()).collect::<Vec<_>>(),
+                "input {input:?}"
+            );
+            // The slice is untouched: stored names stay verbatim.
+            assert_eq!(
+                presets
+                    .iter()
+                    .map(|preset| preset.name.as_str())
+                    .collect::<Vec<_>>(),
+                *input,
+                "input {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn user_preset_by_name_is_case_insensitive_trimmed_first_index_table() {
+        let presets = vec![
+            user_preset("  Alpha  ", EffectState::default()),
+            user_preset("Beta", EffectState::default()),
+            user_preset("gamma", EffectState::default()),
+            // Hand-edited duplicate: only the first index is reported.
+            user_preset("BETA", EffectState::default()),
+            user_preset("Soft Focus", EffectState::default()),
+            user_preset("   ", EffectState::default()),
+        ];
+        let cases: &[(&str, Option<usize>)] = &[
+            ("Alpha", Some(0)),
+            ("  alpha ", Some(0)),
+            ("ALPHA", Some(0)),
+            ("beta", Some(1)),
+            ("  BETA  ", Some(1)),
+            ("Gamma", Some(2)),
+            ("GAMMA\n", Some(2)),
+            ("soft focus", Some(4)),
+            ("  SOFT FOCUS\t", Some(4)),
+            ("", None),
+            // A blank query never matches, not even the blank entry.
+            ("   ", None),
+            ("Warm", None),
+            // Exact name (after trim/case), not a substring — unlike
+            // `search_effect_presets`.
+            ("alph", None),
+            ("Beta!", None),
+        ];
+        for (query, expected) in cases {
+            assert_eq!(user_preset_by_name(&presets, query), *expected, "{query:?}");
+        }
+        assert_eq!(user_preset_by_name(&[], "Alpha"), None);
+        assert_eq!(user_preset_by_name(&[], ""), None);
+        // Lookup is pure: stored names stay verbatim.
+        assert_eq!(presets[0].name, "  Alpha  ");
+        assert_eq!(presets.len(), 6);
     }
 
     // --- model::Effect <-> EffectState mapping (T1372) ---------------------

@@ -979,6 +979,71 @@ pub fn move_selected_group(
     }
 }
 
+/// Slice indices, in slice order, of every clip in the linked group
+/// `group_id`: the exact membership test [`move_group_by`] uses
+/// (`clip.group_id.as_deref() == Some(group_id)`), so the indices
+/// returned here are precisely the clips [`move_group_by`] would move
+/// (and [`move_selected_group`] moves via it). Tracks are ignored —
+/// a group spans tracks (see the T880 section docs).
+///
+/// An empty `group_id` yields an empty vec: empty-id clips are
+/// ungrouped, never a group (see [`move_group_by`] / [`group_ids`]),
+/// so `Some("")` clips are not matched either. An unknown id, or an
+/// empty `clips` slice, likewise yields an empty vec. Pure: `clips`
+/// is only read.
+pub fn group_clip_indices(clips: &[TimelineClip], group_id: &str) -> Vec<usize> {
+    if group_id.is_empty() {
+        return Vec::new();
+    }
+    clips
+        .iter()
+        .enumerate()
+        .filter(|(_, clip)| clip.group_id.as_deref() == Some(group_id))
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// Overall `[start, end)` bounds, in `f64` seconds, of the linked
+/// group `group_id`: the minimum member start and the maximum member
+/// end, each member's span taken from [`edit_clip_span_sec`] (stored
+/// starts/durations sanitized, non-finite/negative counting as
+/// `0.0`, so a degenerate member contributes a zero-length span at
+/// its sanitized start rather than poisoning the bounds).
+///
+/// Returns `None` when `group_id` is empty (empty-id clips are
+/// ungrouped, never a group — see [`group_clip_indices`]) or when no
+/// clip carries that id. Pure: `clips` is only read.
+pub fn group_bounds_sec(clips: &[TimelineClip], group_id: &str) -> Option<(f64, f64)> {
+    let mut bounds: Option<(f64, f64)> = None;
+    for index in group_clip_indices(clips, group_id) {
+        let (start_sec, end_sec) = edit_clip_span_sec(&clips[index]);
+        bounds = Some(match bounds {
+            None => (start_sec, end_sec),
+            Some((min_start_sec, max_end_sec)) => {
+                (min_start_sec.min(start_sec), max_end_sec.max(end_sec))
+            }
+        });
+    }
+    bounds
+}
+
+/// The distinct track indices occupied by members of the linked
+/// group `group_id` (see [`group_clip_indices`] for membership),
+/// sorted ascending with duplicates removed.
+///
+/// An empty `group_id` yields an empty vec (empty-id clips are
+/// ungrouped, never a group), as does an unknown id or an empty
+/// `clips` slice. Pure: `clips` is only read.
+pub fn group_tracks(clips: &[TimelineClip], group_id: &str) -> Vec<usize> {
+    let mut tracks: Vec<usize> = group_clip_indices(clips, group_id)
+        .iter()
+        .map(|&index| clips[index].track)
+        .collect();
+    tracks.sort_unstable();
+    tracks.dedup();
+    tracks
+}
+
 // ---------------------------------------------------------------------------
 // T1657 (MIGRATION 3.4.15 partial): undo/redo history panel rendering
 // ---------------------------------------------------------------------------
@@ -1580,6 +1645,170 @@ pub fn ripple_trim_start_at(
     clips[clip_index].duration_sec = clamp_non_negative_to_f32(new_duration_sec);
     ripple_trim_shift_followers(clips, clip_index, track, old_end_sec, delta_sec);
     true
+}
+
+// ---------------------------------------------------------------------------
+// T1942: reusable suffix shift by time / after an anchor clip
+// ---------------------------------------------------------------------------
+//
+// `crate::timeline::ripple_delete_at` already shifts same-track
+// followers left internally when it removes a clip (see the T794
+// wrappers above), but there was no pub "shift everything from
+// time T" helper in this module (no `shift_from` / `shift_clips`
+// existed before this section), so a caller closing or opening a
+// gap at an arbitrary time, or after an arbitrary clip, had to
+// open-code the follower loop itself. The two ops below are that
+// reusable loop:
+//
+// - [`shift_clips_from_time`] — start-based, the general form:
+//   every clip whose sanitized start is at or after `from_sec`
+//   (optionally restricted to one track) shifts.
+// - [`shift_clips_after_index`] — anchor-based: same-track clips
+//   whose sanitized start is strictly after the anchor clip's
+//   sanitized end shift; the anchor itself never moves.
+//
+// Shared rules (mirroring [`nudge_clip`] / [`move_group_by`]):
+// a non-finite `from_sec` or `delta_sec` argument returns `0`
+// with the vec completely untouched (stored unsanitised starts
+// preserved verbatim); a zero delta returns the matched count
+// and likewise rewrites nothing. For a non-zero delta each
+// matched clip's sanitized start (`sanitize_non_negative`:
+// non-finite/negative counts as `0.0`) is shifted in `f64` and
+// clamped per clip to `>= 0.0` via `clamp_non_negative_to_f32`
+// (capped at `f32::MAX`, never infinite) — per clip, not the
+// rigid once-for-the-group clamp of [`move_group_by`] /
+// [`slide_with_followers`], so a large leftward delta can
+// collapse gaps at `0.0` (see [`shift_clips_from_time`]). Only
+// `start_sec` of matched clips changes: durations, tracks and
+// every other field are carried verbatim, matching is by
+// sanitized start (slice order is irrelevant and never
+// reordered), the vec length never changes, and there is no
+// splitting, snapping or collision handling — a shifted clip
+// may land on a neighbour (the caller owns that policy, as
+// with [`nudge_clip`]).
+
+/// Shift every clip whose sanitized `start_sec` is at or after
+/// `from_sec` by `delta_sec` seconds (negative shifts left),
+/// optionally restricted to `track`: each matched clip's start
+/// becomes `clamp(start + delta_sec, >= 0.0)` (see the T1942
+/// section docs for the shared rules). E.g. clips starting at
+/// `0.0`, `4.0` and `6.0` with `from_sec = 4.0`,
+/// `delta_sec = 2.0` end at `0.0`, `6.0` and `8.0` (the clip
+/// starting exactly at `from_sec` is included).
+///
+/// Details:
+///
+/// - Matching is start-based only: a clip starting before
+///   `from_sec` never moves, however far its span extends past
+///   `from_sec` (no split/resize); a clip starting at or after
+///   `from_sec` moves even if it is zero-duration.
+/// - `track: None` matches every track; `Some(track)` matches
+///   only clips with that `track` field.
+/// - A negative finite `from_sec` sanitizes to `0.0` (via
+///   `sanitize_non_negative`, as the T1692 edits sanitize `at`),
+///   so clips at `0.0` match. A stored non-finite/negative
+///   start sanitizes to `0.0` for matching too, so such a clip
+///   matches `from_sec <= 0.0` but not a positive `from_sec`.
+/// - The clamp is **per clip**: a matched clip already at `0.0`
+///   shifted left stays at `0.0` while a matched clip at `3.0`
+///   shifted by `-2.5` lands at `0.5` (gaps near `0.0` can
+///   collapse; use [`slide_with_followers`] when gaps must be
+///   preserved rigidly).
+///
+/// Returns the matched ("moved") count: the number of clips
+/// the shift was applied to. Mirroring [`move_group_by`], a
+/// zero delta returns the full matched count while rewriting
+/// nothing, and for a non-zero delta a matched clip counts
+/// even when clamping keeps it at `0.0`. Returns `0`, leaving
+/// the vec untouched, when `from_sec` or `delta_sec` is
+/// non-finite (`NaN`/±∞), or when nothing matches.
+pub fn shift_clips_from_time(
+    clips: &mut Vec<TimelineClip>,
+    from_sec: f32,
+    delta_sec: f32,
+    track: Option<usize>,
+) -> usize {
+    if !from_sec.is_finite() || !delta_sec.is_finite() {
+        return 0;
+    }
+    let from_sec = sanitize_non_negative(from_sec) as f64;
+    let mut moved_count: usize = 0;
+    for clip in clips.iter_mut() {
+        if matches!(track, Some(track) if clip.track != track) {
+            continue;
+        }
+        let start_sec = sanitize_non_negative(clip.start_sec) as f64;
+        if start_sec < from_sec {
+            continue;
+        }
+        moved_count += 1;
+        if delta_sec != 0.0 {
+            clip.start_sec = clamp_non_negative_to_f32(start_sec + delta_sec as f64);
+        }
+    }
+    moved_count
+}
+
+/// Shift every same-track clip whose sanitized start is
+/// strictly after the sanitized end of `clips[index]` (the
+/// anchor) by `delta_sec` seconds (negative shifts left),
+/// each clamped per clip to `>= 0.0` (see the T1942 section
+/// docs for the shared rules and the per-clip-clamp note).
+/// The anchor itself never moves and is never rewritten (even
+/// an unsanitised stored start/duration is preserved
+/// verbatim); to move the anchor too, nudge it separately or
+/// use [`slide_with_followers`].
+///
+/// Semantics, chosen deliberately:
+///
+/// - **Strictly after the anchor end:** a follower must
+///   satisfy `start > anchor.start + anchor.duration` with
+///   both bounds sanitized (`edit_clip_span_sec`: non-finite/
+///   negative counts as `0.0`, so a `NaN` anchor ends at
+///   `0.0`). A same-track clip starting exactly at the anchor
+///   end (touching it) does **not** move — unlike
+///   [`slide_with_followers`] / ripple delete, whose followers
+///   are `>=` the end — and clips overlapping the anchor span
+///   (start at or before the end) likewise stay. Callers
+///   wanting the inclusive form can call
+///   [`shift_clips_from_time`] from the anchor's end.
+/// - Matching is temporal, not slice order: a follower stored
+///   before the anchor in the vec still moves; other-track
+///   clips never move, however late they start.
+///
+/// Returns the follower count the shift was applied to
+/// (zero-delta and clamped-at-`0.0` counting as in
+/// [`shift_clips_from_time`]). Returns `0`, leaving the vec
+/// untouched, when `index` is out of range (including an
+/// empty vec) or `delta_sec` is non-finite (`NaN`/±∞).
+pub fn shift_clips_after_index(
+    clips: &mut Vec<TimelineClip>,
+    index: usize,
+    delta_sec: f32,
+) -> usize {
+    if !delta_sec.is_finite() {
+        return 0;
+    }
+    let Some(anchor) = clips.get(index) else {
+        return 0;
+    };
+    let track = anchor.track;
+    let (_, anchor_end_sec) = edit_clip_span_sec(anchor);
+    let mut moved_count: usize = 0;
+    for (clip_index, clip) in clips.iter_mut().enumerate() {
+        if clip_index == index || clip.track != track {
+            continue;
+        }
+        let start_sec = sanitize_non_negative(clip.start_sec) as f64;
+        if start_sec <= anchor_end_sec {
+            continue;
+        }
+        moved_count += 1;
+        if delta_sec != 0.0 {
+            clip.start_sec = clamp_non_negative_to_f32(start_sec + delta_sec as f64);
+        }
+    }
+    moved_count
 }
 
 #[cfg(test)]
@@ -2990,6 +3219,87 @@ mod tests {
         approx(lone[1].start_sec, 5.0);
     }
 
+    // --- T1895: group_clip_indices / group_bounds_sec / group_tracks -----------
+
+    #[test]
+    fn group_helpers_multi_clip_bounds_tracks_and_indices() {
+        // "av-1" members (slice order): track 2 at 2..4, track 0 at
+        // 1..2, track 2 again at 6..9. "other", an ungrouped clip and
+        // a Some("") clip span far wider and must not contribute.
+        let mut empty_id = clip_on(5, 0.0, 100.0);
+        empty_id.group_id = Some(String::new());
+        let clips = vec![
+            grouped_on(2, 2.0, 2.0, "av-1"),
+            grouped_on(0, 1.0, 1.0, "av-1"),
+            grouped_on(2, 6.0, 3.0, "av-1"),
+            grouped_on(1, 0.0, 100.0, "other"),
+            clip_on(0, 0.0, 100.0),
+            empty_id,
+        ];
+        let before = clips.clone();
+        assert_eq!(group_clip_indices(&clips, "av-1"), vec![0, 1, 2]);
+        // Min sanitized start is the second member's 1.0; max
+        // sanitized end is the third member's 6.0 + 3.0.
+        assert_eq!(group_bounds_sec(&clips, "av-1"), Some((1.0, 9.0)));
+        // Distinct member tracks, sorted (member order was 2, 0, 2).
+        assert_eq!(group_tracks(&clips, "av-1"), vec![0, 2]);
+        // Pure: reading membership/bounds/tracks changes nothing.
+        assert_eq!(clips, before);
+    }
+
+    #[test]
+    fn group_helpers_blank_and_unknown_are_empty() {
+        // A clip carrying Some("") by direct assignment is ungrouped,
+        // so even it is not a member of the blank group.
+        let mut empty_id = clip_on(3, 4.0, 10.0);
+        empty_id.group_id = Some(String::new());
+        let clips = vec![
+            grouped_on(0, 1.0, 2.0, "av-1"),
+            empty_id,
+            clip_on(1, 5.0, 2.0),
+        ];
+        for group_id in ["", "nope"] {
+            assert!(
+                group_clip_indices(&clips, group_id).is_empty(),
+                "group {group_id:?}"
+            );
+            assert_eq!(group_bounds_sec(&clips, group_id), None, "group {group_id:?}");
+            assert!(group_tracks(&clips, group_id).is_empty(), "group {group_id:?}");
+        }
+        let empty: Vec<TimelineClip> = Vec::new();
+        assert!(group_clip_indices(&empty, "av-1").is_empty());
+        assert_eq!(group_bounds_sec(&empty, "av-1"), None);
+        assert!(group_tracks(&empty, "av-1").is_empty());
+    }
+
+    #[test]
+    fn group_bounds_sec_degenerate_durations_sanitized() {
+        // Degenerate members sanitize via edit_clip_span_sec
+        // (non-finite/negative counts as 0.0): NaN/NaN -> 0..0,
+        // -5/-3 -> 0..0, 3/+inf-duration -> 3..3. Only the last
+        // member spans positively (2..4.5), so the bounds are
+        // (min start 0.0, max end 4.5) instead of NaN/inf.
+        // Assigned directly (as in the move_group_by sanitizing test)
+        // so the degenerate values survive construction and reach
+        // edit_clip_span_sec unsanitised.
+        let mut clips = vec![
+            grouped_on(3, 0.0, 1.0, "g"),
+            grouped_on(1, 0.0, 1.0, "g"),
+            grouped_on(3, 0.0, 1.0, "g"),
+            grouped_on(1, 2.0, 2.5, "g"),
+            grouped_on(0, 0.0, 100.0, "other"),
+        ];
+        clips[0].start_sec = f32::NAN;
+        clips[0].duration_sec = f32::NAN;
+        clips[1].start_sec = -5.0;
+        clips[1].duration_sec = -3.0;
+        clips[2].start_sec = 3.0;
+        clips[2].duration_sec = f32::INFINITY;
+        assert_eq!(group_clip_indices(&clips, "g"), vec![0, 1, 2, 3]);
+        assert_eq!(group_bounds_sec(&clips, "g"), Some((0.0, 4.5)));
+        assert_eq!(group_tracks(&clips, "g"), vec![1, 3]);
+    }
+
     // --- T1657: history panel ------------------------------------------------
 
     fn history_entry(label: &str, is_current: bool, index: usize) -> HistoryEntry {
@@ -3654,5 +3964,235 @@ mod tests {
         assert!(!ripple_trim_end_at(&mut empty, 0, 2.0));
         assert!(!ripple_trim_start_at(&mut empty, 0, 0.0));
         assert!(empty.is_empty());
+    }
+
+    // --- T1942: shift clips from time / after anchor index -------------------
+
+    fn shift_from_base() -> Vec<TimelineClip> {
+        vec![
+            labelled_clip(0, 0.0, 2.0, "a"),
+            labelled_clip(0, 4.0, 2.0, "b"),
+            labelled_clip(1, 4.0, 2.0, "x"),
+            labelled_clip(0, 6.0, 1.0, "c"),
+            labelled_clip(1, 9.0, 1.0, "y"),
+        ]
+    }
+
+    #[test]
+    fn shift_clips_from_time_shifts_at_and_after_inclusive_all_tracks() {
+        // From 4.0 (inclusive) +2: b, x, c, y move on both tracks;
+        // a (starting before) is carried verbatim.
+        let mut clips = shift_from_base();
+        let before_a = clips[0].clone();
+        assert_eq!(shift_clips_from_time(&mut clips, 4.0, 2.0, None), 4);
+        assert_eq!(clips.len(), 5);
+        assert_eq!(clips[0], before_a);
+        approx(find_labelled(&clips, "b").start_sec, 6.0);
+        approx(find_labelled(&clips, "x").start_sec, 6.0);
+        approx(find_labelled(&clips, "c").start_sec, 8.0);
+        approx(find_labelled(&clips, "y").start_sec, 11.0);
+        // Only starts change: durations are verbatim.
+        approx(find_labelled(&clips, "b").duration_sec, 2.0);
+        approx(find_labelled(&clips, "c").duration_sec, 1.0);
+        approx(find_labelled(&clips, "y").duration_sec, 1.0);
+    }
+
+    #[test]
+    fn shift_clips_from_time_track_filter_and_no_matches() {
+        let mut clips = shift_from_base();
+        let other_track = clips[2].clone();
+        let last = clips[4].clone();
+        // Track 0 only: b and c shift left by 1; track-1 clips stay.
+        assert_eq!(shift_clips_from_time(&mut clips, 4.0, -1.0, Some(0)), 2);
+        approx(find_labelled(&clips, "b").start_sec, 3.0);
+        approx(find_labelled(&clips, "c").start_sec, 5.0);
+        assert_eq!(clips[2], other_track);
+        assert_eq!(clips[4], last);
+
+        // Unknown track, and a from past every start: 0, untouched.
+        let before = clips.clone();
+        assert_eq!(shift_clips_from_time(&mut clips, 0.0, 5.0, Some(99)), 0);
+        assert_eq!(shift_clips_from_time(&mut clips, 1000.0, 5.0, None), 0);
+        assert_eq!(clips, before);
+
+        let mut empty: Vec<TimelineClip> = Vec::new();
+        assert_eq!(shift_clips_from_time(&mut empty, 0.0, 1.0, None), 0);
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn shift_clips_from_time_clamps_per_clip_and_zero_or_non_finite() {
+        // Per-clip clamp: 1.0 -> 0.0 (clamped), 3.0 -> 0.5, and a
+        // clip already at 0.0 stays at 0.0 but still counts as
+        // applied (move_group_by's counting rule).
+        let mut clips = vec![
+            clip_on(0, 1.0, 1.0),
+            clip_on(0, 3.0, 1.0),
+            clip_on(0, 0.0, 1.0),
+        ];
+        assert_eq!(shift_clips_from_time(&mut clips, 0.0, -2.5, None), 3);
+        approx(clips[0].start_sec, 0.0);
+        approx(clips[1].start_sec, 0.5);
+        assert_eq!(clips[2].start_sec, 0.0);
+
+        // Zero delta: full matched count, verbatim (like
+        // nudge_clip / move_group_by).
+        let mut clips = shift_from_base();
+        let before = clips.clone();
+        assert_eq!(shift_clips_from_time(&mut clips, 4.0, 0.0, None), 4);
+        assert_eq!(clips, before);
+
+        // Non-finite in either parameter: 0 and untouched.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut clips = shift_from_base();
+            let before = clips.clone();
+            assert_eq!(
+                shift_clips_from_time(&mut clips, bad, 1.0, None),
+                0,
+                "from {bad}"
+            );
+            assert_eq!(
+                shift_clips_from_time(&mut clips, 0.0, bad, None),
+                0,
+                "delta {bad}"
+            );
+            assert_eq!(clips, before);
+        }
+    }
+
+    #[test]
+    fn shift_clips_from_time_sanitizes_starts_and_from_and_skips_straddlers() {
+        // A clip starting before `from` never moves, even when its
+        // span extends far past it (start-based matching, no split).
+        let mut clips = vec![labelled_clip(0, 2.0, 10.0, "straddle")];
+        let before = clips.clone();
+        assert_eq!(shift_clips_from_time(&mut clips, 5.0, 1.0, None), 0);
+        assert_eq!(clips, before);
+
+        // Negative finite `from` sanitizes to 0.0; stored NaN / -5
+        // starts likewise sanitize to 0.0 and match, moving +2.
+        let mut clips = vec![
+            labelled_clip(0, 0.5, 1.0, "b"),
+            labelled_clip(1, 0.0, 1.0, "nan"),
+            labelled_clip(1, 0.0, 1.0, "neg"),
+        ];
+        clips[1].start_sec = f32::NAN;
+        clips[2].start_sec = -5.0;
+        assert_eq!(shift_clips_from_time(&mut clips, -5.0, 2.0, None), 3);
+        approx(clips[0].start_sec, 2.5);
+        approx(clips[1].start_sec, 2.0);
+        approx(clips[2].start_sec, 2.0);
+
+        // A NaN start sanitizes to 0.0, so it is before a positive
+        // `from` and stays verbatim; a zero delta over it is also
+        // verbatim while still returning the matched count.
+        let mut clips = vec![labelled_clip(0, 0.0, 1.0, "nan")];
+        clips[0].start_sec = f32::NAN;
+        assert_eq!(shift_clips_from_time(&mut clips, 1.0, 2.0, None), 0);
+        assert!(clips[0].start_sec.is_nan());
+        assert_eq!(shift_clips_from_time(&mut clips, 0.0, 0.0, None), 1);
+        assert!(clips[0].start_sec.is_nan());
+    }
+
+    fn shift_after_base() -> Vec<TimelineClip> {
+        // Anchor at index 2: track 0, 2..4 (sanitized end 4.0).
+        vec![
+            labelled_clip(0, 8.0, 1.0, "after-gap"),
+            labelled_clip(1, 6.0, 1.0, "other-track"),
+            labelled_clip(0, 2.0, 2.0, "anchor"),
+            labelled_clip(0, 4.0, 1.0, "touching"),
+            labelled_clip(0, 3.0, 1.0, "overlapping"),
+            labelled_clip(0, 0.0, 1.0, "before"),
+            labelled_clip(0, 5.0, 1.0, "just-after"),
+        ]
+    }
+
+    #[test]
+    fn shift_clips_after_index_shifts_strict_followers_same_track_only() {
+        // Strictly after the anchor end (4.0), same track,
+        // temporal not slice order: "after-gap" (index 0) and
+        // "just-after" move; the anchor, a clip touching the
+        // anchor end exactly, an overlapping clip, an earlier
+        // clip and the other track are untouched.
+        let mut clips = shift_after_base();
+        let anchor = clips[2].clone();
+        let touching = clips[3].clone();
+        let other_track = clips[1].clone();
+        assert_eq!(shift_clips_after_index(&mut clips, 2, 1.5), 2);
+        approx(find_labelled(&clips, "after-gap").start_sec, 9.5);
+        approx(find_labelled(&clips, "just-after").start_sec, 6.5);
+        assert_eq!(clips[2], anchor);
+        assert_eq!(clips[3], touching);
+        assert_eq!(clips[1], other_track);
+        approx(find_labelled(&clips, "overlapping").start_sec, 3.0);
+        approx(find_labelled(&clips, "before").start_sec, 0.0);
+        approx(find_labelled(&clips, "just-after").duration_sec, 1.0);
+    }
+
+    #[test]
+    fn shift_clips_after_index_clamps_and_rejects_bad_inputs_untouched() {
+        // Per-clip clamp on a leftward shift: 1.5 -> 0.0, 3.0 -> 1.0;
+        // the clip touching the anchor end (1.0) is excluded.
+        let mut clips = vec![
+            labelled_clip(0, 0.0, 1.0, "anchor"),
+            labelled_clip(0, 1.0, 1.0, "touching"),
+            labelled_clip(0, 1.5, 1.0, "near"),
+            labelled_clip(0, 3.0, 1.0, "far"),
+        ];
+        assert_eq!(shift_clips_after_index(&mut clips, 0, -2.0), 2);
+        approx(find_labelled(&clips, "touching").start_sec, 1.0);
+        approx(find_labelled(&clips, "near").start_sec, 0.0);
+        approx(find_labelled(&clips, "far").start_sec, 1.0);
+
+        // Bad index, non-finite delta: 0 and untouched. Zero delta:
+        // follower count (2 in this layout) and untouched.
+        let mut clips = shift_after_base();
+        let before = clips.clone();
+        assert_eq!(shift_clips_after_index(&mut clips, 99, 1.0), 0);
+        assert_eq!(shift_clips_after_index(&mut clips, usize::MAX, 1.0), 0);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(shift_clips_after_index(&mut clips, 2, bad), 0, "delta {bad}");
+        }
+        assert_eq!(clips, before);
+        assert_eq!(shift_clips_after_index(&mut clips, 2, 0.0), 2);
+        assert_eq!(clips, before);
+
+        let mut empty: Vec<TimelineClip> = Vec::new();
+        assert_eq!(shift_clips_after_index(&mut empty, 0, 1.0), 0);
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn shift_clips_after_index_sanitizes_anchor_span() {
+        // Anchor duration +inf sanitizes to 0.0, so its end is its
+        // start (3.0): the touching clip at 3.0 stays, 3.5 moves.
+        // The anchor is never rewritten (duration stays infinite).
+        let mut clips = vec![
+            labelled_clip(0, 3.0, 1.0, "anchor"),
+            labelled_clip(0, 3.0, 1.0, "touching"),
+            labelled_clip(0, 3.5, 1.0, "after"),
+            labelled_clip(1, 9.0, 1.0, "other"),
+        ];
+        clips[0].duration_sec = f32::INFINITY;
+        assert_eq!(shift_clips_after_index(&mut clips, 0, 1.0), 1);
+        assert!(clips[0].duration_sec.is_infinite());
+        approx(find_labelled(&clips, "touching").start_sec, 3.0);
+        approx(find_labelled(&clips, "after").start_sec, 4.5);
+        approx(find_labelled(&clips, "other").start_sec, 9.0);
+
+        // NaN anchor start/duration sanitize to an end of 0.0: a
+        // follower at 0.0 is not strictly after it and stays, one
+        // at 0.5 moves; the anchor's NaN start survives verbatim.
+        let mut clips = vec![
+            labelled_clip(0, 0.0, 1.0, "anchor"),
+            labelled_clip(0, 0.0, 1.0, "at-end"),
+            labelled_clip(0, 0.5, 1.0, "after"),
+        ];
+        clips[0].start_sec = f32::NAN;
+        clips[0].duration_sec = f32::NAN;
+        assert_eq!(shift_clips_after_index(&mut clips, 0, 2.0), 1);
+        assert!(clips[0].start_sec.is_nan());
+        approx(find_labelled(&clips, "at-end").start_sec, 0.0);
+        approx(find_labelled(&clips, "after").start_sec, 2.5);
     }
 }

@@ -543,6 +543,166 @@ pub fn frame_bytes(width: u32, height: u32) -> Option<usize> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Playback-rate ladder stepping (pure helpers)
+// ---------------------------------------------------------------------------
+
+/// Tolerance for the ladder insertion-point comparisons in
+/// [`next_playback_rate`] / [`prev_playback_rate`]: a rung within this
+/// distance of `current` reads as the current rung (see those helpers).
+const PLAYBACK_RATE_EPSILON: f64 = 1e-9;
+
+/// Sanitised copy of a playback-rate ladder: only finite, strictly
+/// positive entries are kept, sorted ascending with exact duplicates
+/// removed. The caller's slice is never mutated. Dropping `<= 0.0`
+/// matters when reusing the signed shuttle ladder
+/// [`crate::transport::SHUTTLE_LADDER`] (`[-8, …, 0, …, 8]`): its
+/// positive rungs (`[1, 2, 4, 8]`) survive, its pause/reverse rungs do
+/// not — this module steps playback rates, not shuttle direction.
+fn sanitize_playback_rate_ladder(ladder: &[f64]) -> Vec<f64> {
+    let mut rungs: Vec<f64> = ladder
+        .iter()
+        .copied()
+        .filter(|rung| rung.is_finite() && *rung > 0.0)
+        .collect();
+    rungs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    rungs.dedup();
+    rungs
+}
+
+/// Rate returned when the sanitised ladder is empty (documented
+/// fallback): a finite `current` passes through unchanged, a
+/// non-finite `current` (`NaN`/`±inf`) becomes `1.0`.
+fn fallback_rate_for_empty_ladder(current: f64) -> f64 {
+    if current.is_finite() {
+        current
+    } else {
+        1.0
+    }
+}
+
+/// One playback-rate step up `ladder` from `current` (pure). No ladder
+/// is defined in this module — the caller supplies one, reusing an
+/// existing constant instead of copying values: e.g.
+/// [`crate::transport::SHUTTLE_RATE_TIERS`] (`[1.0, 2.0, 4.0]`) or the
+/// positive rungs of [`crate::transport::SHUTTLE_LADDER`] (see
+/// `sanitize_playback_rate_ladder`).
+///
+/// `ladder` is sanitised first (finite, `> 0.0`, sorted, deduplicated
+/// — see `sanitize_playback_rate_ladder`), so unsorted or dirty input
+/// behaves exactly like its clean form. The result is the smallest
+/// sanitised rung strictly greater than `current + 1e-9`
+/// ([`PLAYBACK_RATE_EPSILON`]), or the last rung when there is none.
+/// Consequences: exactly on a rung, next moves one rung up (`1.0` ->
+/// `2.0`); between rungs it snaps up (`1.25` -> `2.0`); at or above
+/// the top rung it clamps to the last rung; below the first rung it
+/// returns the first rung. A `current` within `1e-9` of a rung reads
+/// as that rung. `current` is otherwise used as given: a `NaN`
+/// current matches no rung (`NaN + 1e-9` compares false against
+/// everything), so next clamps to the last rung; `+inf` likewise
+/// clamps to the last rung and `-inf` to the first.
+///
+/// When the sanitised ladder is empty, returns
+/// `fallback_rate_for_empty_ladder(current)`: `current` unchanged
+/// when finite, `1.0` when non-finite.
+pub fn next_playback_rate(current: f64, ladder: &[f64]) -> f64 {
+    let rungs = sanitize_playback_rate_ladder(ladder);
+    if rungs.is_empty() {
+        return fallback_rate_for_empty_ladder(current);
+    }
+    rungs
+        .iter()
+        .copied()
+        .find(|rung| *rung > current + PLAYBACK_RATE_EPSILON)
+        .unwrap_or_else(|| *rungs.last().expect("non-empty ladder"))
+}
+
+/// One playback-rate step down `ladder` from `current` (pure); the
+/// mirror of [`next_playback_rate`] — see it for ladder sanitising,
+/// the caller-supplied-ladder / transport-reuse note, and the
+/// empty-ladder fallback, which are identical here.
+///
+/// The result is the largest sanitised rung strictly less than
+/// `current - 1e-9` ([`PLAYBACK_RATE_EPSILON`]), or the first rung
+/// when there is none. Consequences: exactly on a rung, prev moves
+/// one rung down (`2.0` -> `1.0`); between rungs it snaps down
+/// (`1.25` -> `1.0`); at or below the bottom rung it clamps to the
+/// first rung; above the last rung it returns the last rung. A
+/// `current` within `1e-9` of a rung reads as that rung, and a `NaN`
+/// current matches no rung, so prev clamps to the first rung
+/// (`+inf` clamps to the last rung, `-inf` to the first).
+pub fn prev_playback_rate(current: f64, ladder: &[f64]) -> f64 {
+    let rungs = sanitize_playback_rate_ladder(ladder);
+    if rungs.is_empty() {
+        return fallback_rate_for_empty_ladder(current);
+    }
+    rungs
+        .iter()
+        .rev()
+        .copied()
+        .find(|rung| *rung < current - PLAYBACK_RATE_EPSILON)
+        .unwrap_or_else(|| *rungs.first().expect("non-empty ladder"))
+}
+
+// ---------------------------------------------------------------------------
+// Playback duration labels (pure helpers)
+// ---------------------------------------------------------------------------
+
+/// Sanitised frame rate for the playback duration labels below:
+/// finite, strictly positive values pass through unchanged, everything
+/// else (`0.0`, negative, `NaN`, `±inf`) falls back to [`DEFAULT_FPS`]
+/// (30 fps) — the fallback `preview.rs` uses for an invalid fps in its
+/// `effective_fps` helper and in `format_program_timecode`, so a bogus
+/// rate never divides by zero or renders a nonsensical duration.
+/// Deliberately not [`sanitize_fps`]: that is the pump-config band
+/// (`0.0 < fps <= 240.0`); these labels are display-only and apply the
+/// simpler finite-`> 0.0` rule.
+fn sanitize_duration_label_fps(fps: f64) -> f64 {
+    if fps.is_finite() && fps > 0.0 {
+        fps
+    } else {
+        DEFAULT_FPS
+    }
+}
+
+/// `mm:ss.s` duration label for `frames` frames at `fps` (constant
+/// frame rate assumed): seconds are `frames / fps` with `fps`
+/// sanitised by `sanitize_duration_label_fps` (finite and `> 0.0`
+/// passes through, otherwise [`DEFAULT_FPS`], 30 fps — matching the
+/// 30 fps invalid-fps fallback in `preview.rs`'s `effective_fps` /
+/// `format_program_timecode`), then formatted by delegating to
+/// [`crate::preview::format_timecode`] so the label matches every
+/// other preview/transport timecode exactly (minutes zero-padded and
+/// allowed past 59, tenths rounded as an integer).
+///
+/// Examples: `0` frames is `"00:00.0"` at any (valid) fps, and
+/// `1965` frames at 30 fps (65.5 s) is `"01:05.5"`.
+pub fn playback_duration_label(frames: u64, fps: f64) -> String {
+    crate::preview::format_timecode(frames as f64 / sanitize_duration_label_fps(fps))
+}
+
+/// `-mm:ss.s` time-remaining label from `current_frames` to
+/// `total_frames` at `fps`: the remaining frame count
+/// (`total_frames.saturating_sub(current_frames)`, so a playhead at or
+/// past the end clamps to zero rather than underflowing) labelled
+/// via [`playback_duration_label`] — the same
+/// [`crate::preview::format_timecode`] delegation and fps sanitising —
+/// with a `-` prefix.
+///
+/// Examples: at 30 fps, `0` of `1965` frames remaining is
+/// `"-01:05.5"`, and any `current_frames >= total_frames` is
+/// `"-00:00.0"`.
+pub fn playback_time_remaining_label(
+    current_frames: u64,
+    total_frames: u64,
+    fps: f64,
+) -> String {
+    format!(
+        "-{}",
+        playback_duration_label(total_frames.saturating_sub(current_frames), fps)
+    )
+}
+
 /// argv for the streaming decode behind [`FramePump::start`], built from
 /// the sanitised config. Pure.
 ///
@@ -1664,6 +1824,229 @@ mod tests {
         assert!(!needs_restart_on_eof(PumpLoopMode::Off, false));
         assert!(!needs_restart_on_eof(PumpLoopMode::Repeat, true));
         assert!(needs_restart_on_eof(PumpLoopMode::Repeat, false));
+    }
+
+    // --- playback-rate ladder stepping -------------------------------------
+    // (No ladder constant is defined in playback.rs: these steppers take
+    // the caller's ladder, and the reuse test passes transport's
+    // constants through.)
+
+    #[test]
+    fn next_playback_rate_table_on_between_and_past_the_ends() {
+        let ladder = [0.5, 1.0, 1.5, 2.0, 4.0];
+        let cases: [(f64, f64); 11] = [
+            (0.25, 0.5),  // below the first rung -> first rung
+            (0.0, 0.5),   // below the first rung -> first rung
+            (-2.0, 0.5),  // well below -> first rung
+            (0.5, 1.0),   // exactly on a rung -> one rung up
+            (0.75, 1.0),  // between rungs -> snaps up
+            (1.0, 1.5),   // exactly on a rung
+            (1.25, 1.5),  // between rungs -> snaps up
+            (1.5, 2.0),   // exactly on a rung
+            (3.0, 4.0),   // between rungs -> snaps up to the top
+            (4.0, 4.0),   // on the top rung -> clamps at the last rung
+            (100.0, 4.0), // past the top -> clamps at the last rung
+        ];
+        for (current, expected) in cases {
+            assert_eq!(
+                next_playback_rate(current, &ladder),
+                expected,
+                "next from {current}"
+            );
+        }
+        // Single-rung ladder: every current resolves to that rung.
+        assert_eq!(next_playback_rate(1.0, &[2.0]), 2.0);
+        assert_eq!(next_playback_rate(2.0, &[2.0]), 2.0);
+        assert_eq!(next_playback_rate(99.0, &[2.0]), 2.0);
+    }
+
+    #[test]
+    fn prev_playback_rate_table_on_between_and_past_the_ends() {
+        let ladder = [0.5, 1.0, 1.5, 2.0, 4.0];
+        let cases: [(f64, f64); 11] = [
+            (100.0, 4.0), // past the top -> last rung
+            (4.0, 2.0),   // exactly on the top rung -> one rung down
+            (3.0, 2.0),   // between rungs -> snaps down
+            (2.0, 1.5),   // exactly on a rung
+            (1.5, 1.0),   // exactly on a rung
+            (1.25, 1.0),  // between rungs -> snaps down
+            (1.0, 0.5),   // exactly on a rung
+            (0.75, 0.5),  // between rungs -> snaps down
+            (0.5, 0.5),   // on the bottom rung -> clamps at the first rung
+            (0.25, 0.5),  // below the first rung -> clamps at the first rung
+            (-2.0, 0.5),  // well below -> clamps at the first rung
+        ];
+        for (current, expected) in cases {
+            assert_eq!(
+                prev_playback_rate(current, &ladder),
+                expected,
+                "prev from {current}"
+            );
+        }
+        // Single-rung ladder: every current resolves to that rung.
+        assert_eq!(prev_playback_rate(99.0, &[2.0]), 2.0);
+        assert_eq!(prev_playback_rate(2.0, &[2.0]), 2.0);
+        assert_eq!(prev_playback_rate(1.0, &[2.0]), 2.0);
+    }
+
+    #[test]
+    fn playback_rate_ladder_is_sanitized_before_stepping() {
+        // Unsorted, duplicated and dirty input sanitises to
+        // [0.5, 1.0, 2.0, 4.0]: entries <= 0.0 and non-finite entries
+        // are dropped, the rest sorted and deduplicated.
+        let dirty = [4.0, 1.0, 2.0, 1.0, 0.0, -3.0, f64::NAN, f64::INFINITY, 2.0, 0.5];
+        assert_eq!(next_playback_rate(0.5, &dirty), 1.0);
+        assert_eq!(next_playback_rate(1.0, &dirty), 2.0);
+        assert_eq!(next_playback_rate(2.0, &dirty), 4.0);
+        assert_eq!(next_playback_rate(4.0, &dirty), 4.0);
+        assert_eq!(prev_playback_rate(4.0, &dirty), 2.0);
+        assert_eq!(prev_playback_rate(2.0, &dirty), 1.0);
+        assert_eq!(prev_playback_rate(1.0, &dirty), 0.5);
+        assert_eq!(prev_playback_rate(0.5, &dirty), 0.5);
+        // Identical to stepping on the clean ladder directly.
+        let clean = [0.5, 1.0, 2.0, 4.0];
+        for current in [0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0] {
+            assert_eq!(
+                next_playback_rate(current, &dirty),
+                next_playback_rate(current, &clean),
+                "next from {current}"
+            );
+            assert_eq!(
+                prev_playback_rate(current, &dirty),
+                prev_playback_rate(current, &clean),
+                "prev from {current}"
+            );
+        }
+    }
+
+    #[test]
+    fn playback_rate_empty_or_all_invalid_ladder_falls_back_to_current() {
+        // Documented fallback: finite current unchanged, non-finite
+        // current becomes 1.0.
+        let all_invalid = [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+        let empty: &[f64] = &[];
+        for ladder in [empty, &all_invalid[..]] {
+            assert_eq!(next_playback_rate(2.5, ladder), 2.5);
+            assert_eq!(prev_playback_rate(2.5, ladder), 2.5);
+            assert_eq!(next_playback_rate(0.0, ladder), 0.0);
+            assert_eq!(next_playback_rate(-2.0, ladder), -2.0);
+            assert_eq!(next_playback_rate(f64::NAN, ladder), 1.0);
+            assert_eq!(prev_playback_rate(f64::NAN, ladder), 1.0);
+            assert_eq!(next_playback_rate(f64::INFINITY, ladder), 1.0);
+            assert_eq!(prev_playback_rate(f64::NEG_INFINITY, ladder), 1.0);
+        }
+    }
+
+    #[test]
+    fn playback_rate_rung_within_epsilon_reads_as_on_the_rung() {
+        let ladder = [1.0, 2.0, 4.0];
+        // Within 1e-9 of rung 2.0 (either side): next still steps up
+        // past it and prev still steps down below it, exactly as from
+        // 2.0 itself.
+        for current in [2.0 - 5e-10, 2.0, 2.0 + 5e-10] {
+            assert_eq!(next_playback_rate(current, &ladder), 4.0, "next from {current}");
+            assert_eq!(prev_playback_rate(current, &ladder), 1.0, "prev from {current}");
+        }
+        // Outside the epsilon: ordinary between-rungs snapping.
+        assert_eq!(next_playback_rate(1.5, &ladder), 2.0);
+        assert_eq!(prev_playback_rate(2.5, &ladder), 2.0);
+    }
+
+    #[test]
+    fn playback_rate_non_finite_current_on_non_empty_ladder_clamps_by_formula() {
+        // `current` is used as given against current ± 1e-9: NaN
+        // matches no rung (next -> last, prev -> first), +inf clamps
+        // to the last rung both ways, -inf to the first both ways.
+        let ladder = [0.5, 1.0, 2.0, 4.0];
+        assert_eq!(next_playback_rate(f64::NAN, &ladder), 4.0);
+        assert_eq!(prev_playback_rate(f64::NAN, &ladder), 0.5);
+        assert_eq!(next_playback_rate(f64::INFINITY, &ladder), 4.0);
+        assert_eq!(prev_playback_rate(f64::INFINITY, &ladder), 4.0);
+        assert_eq!(next_playback_rate(f64::NEG_INFINITY, &ladder), 0.5);
+        assert_eq!(prev_playback_rate(f64::NEG_INFINITY, &ladder), 0.5);
+    }
+
+    #[test]
+    fn playback_rate_steppers_reuse_transport_ladder_constants() {
+        // No ladder is copied into playback.rs: transport's pub
+        // constants pass straight through as the `ladder` argument.
+        // SHUTTLE_RATE_TIERS = [1.0, 2.0, 4.0].
+        assert_eq!(
+            next_playback_rate(1.0, &crate::transport::SHUTTLE_RATE_TIERS),
+            2.0
+        );
+        assert_eq!(
+            next_playback_rate(4.0, &crate::transport::SHUTTLE_RATE_TIERS),
+            4.0
+        );
+        assert_eq!(
+            prev_playback_rate(4.0, &crate::transport::SHUTTLE_RATE_TIERS),
+            2.0
+        );
+        assert_eq!(
+            prev_playback_rate(1.0, &crate::transport::SHUTTLE_RATE_TIERS),
+            1.0
+        );
+        // SHUTTLE_LADDER = [-8, -4, -2, -1, 0, 1, 2, 4, 8]: the
+        // sanitiser keeps only its positive rungs [1, 2, 4, 8].
+        assert_eq!(next_playback_rate(4.0, &crate::transport::SHUTTLE_LADDER), 8.0);
+        assert_eq!(next_playback_rate(8.0, &crate::transport::SHUTTLE_LADDER), 8.0);
+        assert_eq!(prev_playback_rate(8.0, &crate::transport::SHUTTLE_LADDER), 4.0);
+        assert_eq!(prev_playback_rate(1.0, &crate::transport::SHUTTLE_LADDER), 1.0);
+        assert_eq!(prev_playback_rate(0.0, &crate::transport::SHUTTLE_LADDER), 1.0);
+    }
+
+    // --- playback duration labels -------------------------------------------
+
+    #[test]
+    fn playback_duration_label_zero_frames_is_zero_timecode() {
+        assert_eq!(playback_duration_label(0, 30.0), "00:00.0");
+        assert_eq!(playback_duration_label(0, 25.0), "00:00.0");
+    }
+
+    #[test]
+    fn playback_duration_label_frames_at_30fps_match_format_timecode() {
+        // 30 fps * 65.5 s = 1965 frames exactly.
+        assert_eq!(playback_duration_label(1965, 30.0), "01:05.5");
+        assert_eq!(
+            playback_duration_label(1965, 30.0),
+            crate::preview::format_timecode(65.5)
+        );
+        // A different valid rate is honoured: 1500 frames at 25 fps = 60 s.
+        assert_eq!(playback_duration_label(1500, 25.0), "01:00.0");
+    }
+
+    #[test]
+    fn playback_duration_label_bad_fps_falls_back_to_30() {
+        // Non-finite / <= 0 fps falls back to 30 fps, so the same
+        // 1965 frames still label as 65.5 s.
+        for fps in [0.0, -30.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                playback_duration_label(1965, fps),
+                "01:05.5",
+                "duration fps {fps}"
+            );
+            assert_eq!(
+                playback_time_remaining_label(0, 1965, fps),
+                "-01:05.5",
+                "remaining fps {fps}"
+            );
+        }
+    }
+
+    #[test]
+    fn playback_time_remaining_label_prefixes_and_clamps_at_zero() {
+        assert_eq!(playback_time_remaining_label(0, 1965, 30.0), "-01:05.5");
+        // 30 frames remaining at 30 fps = 1 s.
+        assert_eq!(playback_time_remaining_label(1935, 1965, 30.0), "-00:01.0");
+        // At the end, and past it (saturating_sub), remaining clamps
+        // to zero instead of underflowing.
+        assert_eq!(playback_time_remaining_label(1965, 1965, 30.0), "-00:00.0");
+        assert_eq!(playback_time_remaining_label(2000, 1965, 30.0), "-00:00.0");
+        assert_eq!(
+            playback_time_remaining_label(u64::MAX, 1965, 30.0),
+            "-00:00.0"
+        );
     }
 
     #[test]

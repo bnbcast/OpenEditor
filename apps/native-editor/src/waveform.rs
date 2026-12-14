@@ -1791,6 +1791,77 @@ pub fn peak_max(peaks: &[f32]) -> f32 {
         .fold(0.0, f32::max)
 }
 
+/// Signed `(min, max)` of the finite entries of `peaks`, or
+/// `(0.0, 0.0)` when `peaks` is empty or has no finite entries.
+///
+/// Unlike [`peak_max`] (the maximum *absolute* value, always
+/// `>= 0.0`), both bounds here are signed: `[-0.75, 0.5]` yields
+/// `(-0.75, 0.5)`, and an all-negative slice's maximum is its least
+/// negative entry. The result is not clamped to `[-1.0, 1.0]`.
+///
+/// Non-finite entries (`NaN`, `±inf`) are ignored entirely: they
+/// neither raise the maximum nor lower the minimum, so the returned
+/// bounds are always finite. The degenerate `(0.0, 0.0)` for empty or
+/// all-non-finite input is therefore indistinguishable from silence
+/// (all finite entries `0.0`) or a single `0.0`; a single finite entry
+/// `v` (possibly beside non-finite ones) yields `(v, v)`.
+pub fn peaks_min_max(peaks: &[f32]) -> (f32, f32) {
+    let mut finite = peaks.iter().copied().filter(|peak| peak.is_finite());
+    match finite.next() {
+        None => (0.0, 0.0),
+        Some(first) => finite.fold((first, first), |(min, max), peak| {
+            (min.min(peak), max.max(peak))
+        }),
+    }
+}
+
+/// Range `max - min` of the finite entries of `peaks`, computed via
+/// [`peaks_min_max`]: `[-0.25, 0.5]` yields `0.75`.
+///
+/// The degenerate cases inherit [`peaks_min_max`]'s `(0.0, 0.0)`
+/// sentinel, so empty or all-non-finite input yields `0.0`, as does a
+/// single finite entry (where `min == max`). Like [`peaks_min_max`],
+/// non-finite entries are ignored entirely and the result is not
+/// clamped; for ordinary peak magnitudes it is always `>= 0.0`.
+pub fn peaks_range(peaks: &[f32]) -> f32 {
+    let (min, max) = peaks_min_max(peaks);
+    max - min
+}
+
+/// Peak magnitude at or above which a peak counts as clipped
+/// (see [`peaks_are_clipped`] / [`clipped_peak_count`]): just below
+/// full scale, so a peak at exactly `1.0` (or above) is clipped while
+/// `0.998` is not.
+pub const PEAKS_CLIP_THRESHOLD: f32 = 0.999;
+
+/// Whether any entry of `peaks` is clipped: some finite entry has
+/// magnitude `|v| >= [`PEAKS_CLIP_THRESHOLD`]` (`0.999`).
+///
+/// Delegates to [`peak_max`]: `peak_max(peaks) >= PEAKS_CLIP_THRESHOLD`.
+/// That is equivalent to the per-entry test because [`peak_max`]
+/// ignores non-finite entries entirely (`NaN`, `±inf` neither raise
+/// the maximum nor make it non-finite) and returns `0.0` for empty or
+/// all-non-finite input — so non-finite entries never count as
+/// clipped, and empty `peaks` yields `false`. Sign is irrelevant:
+/// `-0.999` clips just as `0.999` does.
+pub fn peaks_are_clipped(peaks: &[f32]) -> bool {
+    peak_max(peaks) >= PEAKS_CLIP_THRESHOLD
+}
+
+/// Number of entries of `peaks` that are clipped: finite entries
+/// with magnitude `|v| >= [`PEAKS_CLIP_THRESHOLD`]` (`0.999`).
+///
+/// Non-finite entries (`NaN`, `±inf`) are ignored and never counted
+/// — including `±inf`, whose magnitude would otherwise exceed the
+/// threshold — so `clipped_peak_count(peaks) > 0` exactly when
+/// [`peaks_are_clipped`] holds. Empty `peaks` yields `0`.
+pub fn clipped_peak_count(peaks: &[f32]) -> usize {
+    peaks
+        .iter()
+        .filter(|peak| peak.is_finite() && peak.abs() >= PEAKS_CLIP_THRESHOLD)
+        .count()
+}
+
 /// Returns a copy of `peaks` scaled so the largest absolute finite
 /// entry has magnitude exactly `1.0`, for feeding meter normalization
 /// ([`level_at_time`] / [`meter_rects`]) with quiet material.
@@ -4719,6 +4790,108 @@ mod tests {
         assert_eq!(peak_max(&[f32::NAN, -0.75, f32::INFINITY]), 0.75);
         // No clamping to 1.0: above full scale stays above.
         assert_eq!(peak_max(&[2.0, -1.0]), 2.0);
+    }
+
+    #[test]
+    fn peaks_min_max_is_signed_min_max_of_finite_or_zero() {
+        // Documented degenerate sentinel for empty input.
+        assert_eq!(peaks_min_max(&[]), (0.0, 0.0));
+        assert_eq!(peaks_min_max(&[0.0, 0.0]), (0.0, 0.0));
+        // Non-finite entries are ignored, never a bound.
+        assert_eq!(
+            peaks_min_max(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY]),
+            (0.0, 0.0)
+        );
+        // Signed bounds: negatives lower the min, and an
+        // all-negative slice's max is its least negative entry
+        // (contrast `peak_max`, which is the max absolute value).
+        assert_eq!(peaks_min_max(&[-0.25, 0.5, -0.125]), (-0.25, 0.5));
+        assert_eq!(peaks_min_max(&[-0.5, -0.25]), (-0.5, -0.25));
+        // NaN / +-inf mixed among finite entries change nothing.
+        assert_eq!(
+            peaks_min_max(&[f32::NAN, -0.75, f32::INFINITY, 0.25, f32::NEG_INFINITY]),
+            (-0.75, 0.25)
+        );
+        // No clamping to [-1.0, 1.0]: above full scale stays above.
+        assert_eq!(peaks_min_max(&[2.0, -1.0]), (-1.0, 2.0));
+    }
+
+    #[test]
+    fn peaks_min_max_single_finite_is_degenerate() {
+        assert_eq!(peaks_min_max(&[0.375]), (0.375, 0.375));
+        assert_eq!(peaks_min_max(&[-0.375]), (-0.375, -0.375));
+        // A single finite entry beside non-finite ones is still
+        // the sole bound on both sides.
+        assert_eq!(
+            peaks_min_max(&[f32::NAN, -0.25, f32::INFINITY]),
+            (-0.25, -0.25)
+        );
+    }
+
+    #[test]
+    fn peaks_range_is_max_minus_min_or_zero() {
+        // Degenerate: empty, all-non-finite, and single-entry
+        // inputs all have range 0.0.
+        assert_eq!(peaks_range(&[]), 0.0);
+        assert_eq!(peaks_range(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY]), 0.0);
+        assert_eq!(peaks_range(&[0.375]), 0.0);
+        assert_eq!(peaks_range(&[-0.375]), 0.0);
+        // max - min over the signed finite entries.
+        assert_eq!(peaks_range(&[-0.25, 0.5, -0.125]), 0.75);
+        assert_eq!(peaks_range(&[-0.5, -0.25]), 0.25);
+        // Non-finite entries are ignored via `peaks_min_max`.
+        assert_eq!(peaks_range(&[f32::NAN, -0.5, f32::INFINITY, 0.25]), 0.75);
+        // Agrees with `peaks_min_max` by construction.
+        let peaks = [-0.75, 0.125, 0.5];
+        let (min, max) = peaks_min_max(&peaks);
+        assert_eq!(peaks_range(&peaks), max - min);
+    }
+
+    #[test]
+    fn peaks_are_clipped_boundary_signs_and_empty() {
+        assert_eq!(PEAKS_CLIP_THRESHOLD, 0.999);
+        // Empty and all-non-finite input never clip.
+        assert!(!peaks_are_clipped(&[]));
+        assert!(!peaks_are_clipped(&[0.0, 0.5]));
+        // Boundary is inclusive: exactly the threshold clips,
+        // just below it does not.
+        assert!(peaks_are_clipped(&[0.999]));
+        assert!(!peaks_are_clipped(&[0.998]));
+        assert!(peaks_are_clipped(&[0.5, 1.0]));
+        assert!(peaks_are_clipped(&[2.0]));
+        // Sign is irrelevant: magnitude decides.
+        assert!(peaks_are_clipped(&[-0.999]));
+        assert!(peaks_are_clipped(&[-1.0]));
+        assert!(!peaks_are_clipped(&[-0.998]));
+    }
+
+    #[test]
+    fn peaks_are_clipped_ignores_non_finite() {
+        // `peak_max` filters non-finite entries out, so `NaN` and
+        // even `±inf` never count as clipped.
+        assert!(!peaks_are_clipped(&[f32::NAN]));
+        assert!(!peaks_are_clipped(&[f32::INFINITY, f32::NEG_INFINITY]));
+        assert!(!peaks_are_clipped(&[f32::NAN, 0.5, f32::INFINITY]));
+        // A finite clipped entry beside non-finite ones still clips.
+        assert!(peaks_are_clipped(&[f32::NAN, 0.999]));
+    }
+
+    #[test]
+    fn clipped_peak_count_counts_finite_at_or_above_threshold() {
+        assert_eq!(clipped_peak_count(&[]), 0);
+        assert_eq!(clipped_peak_count(&[0.0, 0.5, 0.998]), 0);
+        // Boundary is inclusive on both signs.
+        assert_eq!(clipped_peak_count(&[0.999]), 1);
+        assert_eq!(clipped_peak_count(&[-0.999]), 1);
+        assert_eq!(clipped_peak_count(&[0.999, -1.0, 0.5, 2.0]), 3);
+        // Non-finite entries are ignored, `±inf` included; the count
+        // agrees with `peaks_are_clipped` (`> 0` iff clipped).
+        let peaks = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.998];
+        assert_eq!(clipped_peak_count(&peaks), 0);
+        assert_eq!(peaks_are_clipped(&peaks), clipped_peak_count(&peaks) > 0);
+        let peaks = [f32::NAN, 0.999, f32::INFINITY, -0.999];
+        assert_eq!(clipped_peak_count(&peaks), 2);
+        assert_eq!(peaks_are_clipped(&peaks), clipped_peak_count(&peaks) > 0);
     }
 
     #[test]

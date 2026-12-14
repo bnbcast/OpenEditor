@@ -309,6 +309,23 @@ pub fn build_anthropic_request(
     }
 }
 
+/// The single-source test-connection ping turn: exactly one
+/// [`ChatRole::User`] message whose text is `"ping"`, for passing to
+/// [`build_openai_request`] / [`build_anthropic_request`] (or their
+/// streaming variants) when probing a connection — the cheapest
+/// reply a provider can be asked for.
+///
+/// Follow-up (not done here): `ai_settings::build_test_connection_request`
+/// should migrate from constructing its own
+/// `[ChatMsg::user(TEST_CONNECTION_PING_MESSAGE)]` turn to calling
+/// this helper, so the ping text/turn has exactly one definition;
+/// until that migration, this helper is the builder-side source and
+/// its `"ping"` literal and `TEST_CONNECTION_PING_MESSAGE` must be
+/// kept in step.
+pub fn ping_chat_messages() -> Vec<crate::ai_chat::ChatMsg> {
+    vec![ChatMsg::user("ping")]
+}
+
 // ---------------------------------------------------------------------------
 // Log-safe header / error redaction
 // ---------------------------------------------------------------------------
@@ -539,6 +556,71 @@ pub fn parse_anthropic_response(json: &str) -> Result<String, AiError> {
         _ => Err(AiError::Transport(
             "unsupported response: missing content".to_string(),
         )),
+    }
+}
+
+/// Strict usage-count field: `Some(n)` only for a JSON number that
+/// is a non-negative integer fitting `u64`. `serde_json`'s
+/// `as_u64` is exactly that gate — negative integers, floats
+/// (including integral floats such as `12.0`), strings, booleans,
+/// and `null` all yield `None`, as does a missing field.
+fn usage_count(usage: &serde_json::Value, field: &str) -> Option<u64> {
+    usage.get(field)?.as_u64()
+}
+
+/// Parse token usage from an OpenAI-wire response body, returning
+/// `(prompt_tokens, completion_tokens)` from the top-level
+/// `usage` object (`usage.prompt_tokens` /
+/// `usage.completion_tokens`, sibling to `choices`). Extra
+/// fields such as `total_tokens` are ignored.
+///
+/// `None` — never a partial or defaulted pair — when the body is
+/// malformed JSON, has no object `usage`, or either count is
+/// missing or is not a non-negative integer (negative, float, or
+/// string counts are rejected; see `usage_count`). Zero is valid.
+pub fn parse_openai_usage(body: &str) -> Option<(u64, u64)> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let usage = value.get("usage")?;
+    Some((
+        usage_count(usage, "prompt_tokens")?,
+        usage_count(usage, "completion_tokens")?,
+    ))
+}
+
+/// Parse token usage from an Anthropic response body, returning
+/// `(input_tokens, output_tokens)` from the top-level `usage`
+/// object (`usage.input_tokens` / `usage.output_tokens`, sibling
+/// to `content`). Extra fields such as cache-token counts are
+/// ignored.
+///
+/// `None` — never a partial or defaulted pair — when the body is
+/// malformed JSON, has no object `usage`, or either count is
+/// missing or is not a non-negative integer (negative, float, or
+/// string counts are rejected; see `usage_count`). Zero is valid.
+pub fn parse_anthropic_usage(body: &str) -> Option<(u64, u64)> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let usage = value.get("usage")?;
+    Some((
+        usage_count(usage, "input_tokens")?,
+        usage_count(usage, "output_tokens")?,
+    ))
+}
+
+/// Parse token usage from a provider response body, dispatching
+/// on `provider` via [`AiProviderKind::from_provider_str`]
+/// (trimmed, ASCII-case-folded): `"anthropic"` →
+/// [`parse_anthropic_usage`]; `"openai"` → [`parse_openai_usage`].
+///
+/// OpenAI is the documented default: every other provider string
+/// — `"compatible"`, preset ids (`"ollama"`, `"google"`,
+/// `"openrouter"`, `"custom"`), unknown strings, and `""` — maps
+/// to [`AiProviderKind::Compatible`] in `from_provider_str` and
+/// therefore takes the OpenAI-wire usage shape, mirroring the
+/// request builders. Same `None` rules as the direct parsers.
+pub fn parse_usage_counts(body: &str, provider: &str) -> Option<(u64, u64)> {
+    match AiProviderKind::from_provider_str(provider) {
+        AiProviderKind::Anthropic => parse_anthropic_usage(body),
+        AiProviderKind::OpenAi | AiProviderKind::Compatible => parse_openai_usage(body),
     }
 }
 
@@ -1540,6 +1622,16 @@ mod tests {
     // -- request builders ----------------------------------------------------
 
     #[test]
+    fn ping_chat_messages_is_single_user_ping_turn() {
+        let messages = ping_chat_messages();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].role, ChatRole::User);
+        assert!(messages[0].is_user());
+        assert_eq!(messages[0].text, "ping");
+        assert_eq!(messages[0], ChatMsg::user("ping"));
+    }
+
+    #[test]
     fn openai_request_is_exact_with_bearer_and_skips_error_rows() {
         let parts = build_openai_request(
             "http://localhost:11434/v1/",
@@ -1984,6 +2076,118 @@ mod tests {
                 Err(AiError::Transport(_)) => {}
                 other => panic!("expected Transport for {raw:?}, got {other:?}"),
             }
+        }
+    }
+
+    // -- usage parsers -----------------------------------------------------------
+
+    #[test]
+    fn parse_openai_usage_golden_body() {
+        // `usage` is a sibling of `choices`, as in the response
+        // fixtures above; `total_tokens` is ignored.
+        assert_eq!(
+            parse_openai_usage(
+                r#"{"choices":[{"message":{"content":"ready"},"finish_reason":"stop"}],"usage":{"prompt_tokens":17,"completion_tokens":42,"total_tokens":59}}"#
+            ),
+            Some((17, 42))
+        );
+        assert_eq!(
+            parse_openai_usage(r#"{"usage":{"prompt_tokens":0,"completion_tokens":0}}"#),
+            Some((0, 0))
+        );
+    }
+
+    #[test]
+    fn parse_anthropic_usage_golden_body() {
+        // `usage` is a sibling of `content`, as in the response
+        // fixtures above.
+        assert_eq!(
+            parse_anthropic_usage(
+                r#"{"content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":11,"output_tokens":7}}"#
+            ),
+            Some((11, 7))
+        );
+        assert_eq!(
+            parse_anthropic_usage(r#"{"usage":{"input_tokens":0,"output_tokens":0}}"#),
+            Some((0, 0))
+        );
+    }
+
+    #[test]
+    fn parse_usage_counts_dispatches_on_provider_with_openai_default() {
+        let openai = r#"{"usage":{"prompt_tokens":17,"completion_tokens":42}}"#;
+        let anthropic = r#"{"usage":{"input_tokens":11,"output_tokens":7}}"#;
+        assert_eq!(parse_usage_counts(openai, "openai"), Some((17, 42)));
+        assert_eq!(parse_usage_counts(anthropic, "anthropic"), Some((11, 7)));
+        // `from_provider_str` trimming/case-folding applies.
+        assert_eq!(parse_usage_counts(anthropic, " ANTHROPIC "), Some((11, 7)));
+        // OpenAI default: compatible/preset/unknown/empty providers
+        // take the OpenAI shape and reject the Anthropic one.
+        for provider in ["compatible", "ollama", "openrouter", "something-else", ""] {
+            assert_eq!(
+                parse_usage_counts(openai, provider),
+                Some((17, 42)),
+                "provider {provider:?}"
+            );
+            assert_eq!(parse_usage_counts(anthropic, provider), None, "provider {provider:?}");
+        }
+        assert_eq!(parse_usage_counts(openai, "anthropic"), None);
+    }
+
+    #[test]
+    fn parse_usage_missing_partial_or_malformed_is_none() {
+        for raw in [
+            "{not json",
+            "",
+            r#"{"choices":[{"message":{"content":"ready"}}]}"#,
+            r#"{"usage":null}"#,
+            r#"{"usage":42}"#,
+            // Missing either count: never a partial pair.
+            r#"{"usage":{"prompt_tokens":17}}"#,
+            r#"{"usage":{"completion_tokens":42}}"#,
+            r#"{"usage":{}}"#,
+        ] {
+            assert_eq!(parse_openai_usage(raw), None, "openai {raw:?}");
+        }
+        for raw in [
+            "{not json",
+            "",
+            r#"{"content":[{"type":"text","text":"ok"}]}"#,
+            r#"{"usage":null}"#,
+            r#"{"usage":"nope"}"#,
+            r#"{"usage":{"input_tokens":11}}"#,
+            r#"{"usage":{"output_tokens":7}}"#,
+            r#"{"usage":{}}"#,
+        ] {
+            assert_eq!(parse_anthropic_usage(raw), None, "anthropic {raw:?}");
+        }
+    }
+
+    #[test]
+    fn parse_usage_rejects_negative_float_and_string_counts() {
+        for raw in [
+            r#"{"usage":{"prompt_tokens":-1,"completion_tokens":42}}"#,
+            r#"{"usage":{"prompt_tokens":17,"completion_tokens":-42}}"#,
+            r#"{"usage":{"prompt_tokens":17.5,"completion_tokens":42}}"#,
+            r#"{"usage":{"prompt_tokens":17,"completion_tokens":42.0}}"#,
+            r#"{"usage":{"prompt_tokens":"17","completion_tokens":42}}"#,
+            r#"{"usage":{"prompt_tokens":17,"completion_tokens":"42"}}"#,
+            r#"{"usage":{"prompt_tokens":true,"completion_tokens":42}}"#,
+            r#"{"usage":{"prompt_tokens":17,"completion_tokens":null}}"#,
+        ] {
+            assert_eq!(parse_openai_usage(raw), None, "openai {raw:?}");
+        }
+        for raw in [
+            r#"{"usage":{"input_tokens":-11,"output_tokens":7}}"#,
+            r#"{"usage":{"input_tokens":11,"output_tokens":-7}}"#,
+            r#"{"usage":{"input_tokens":11.5,"output_tokens":7}}"#,
+            r#"{"usage":{"input_tokens":11,"output_tokens":7.0}}"#,
+            r#"{"usage":{"input_tokens":"11","output_tokens":7}}"#,
+            r#"{"usage":{"input_tokens":11,"output_tokens":"7"}}"#,
+            r#"{"usage":{"input_tokens":false,"output_tokens":7}}"#,
+            r#"{"usage":{"input_tokens":11,"output_tokens":null}}"#,
+        ] {
+            assert_eq!(parse_anthropic_usage(raw), None, "anthropic {raw:?}");
         }
     }
 

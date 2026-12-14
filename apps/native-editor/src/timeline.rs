@@ -9,6 +9,8 @@
 //! Rendering is painter-based only (`egui::Painter` rects/lines/text);
 //! there are no extra dependencies and the pixel/second math lives in
 //! small pure helpers ([`x_at_sec`], [`sec_at_x`], [`seek_from_x`],
+//! [`zoom_at_cursor`]/[`zoom_at_cursor_clamped`] (T1830 cursor-anchored
+//! zoom; wheel wiring is a documented follow-up on [`zoom_at_cursor`]),
 //! [`drag_delta_sec`], [`moved_start_sec`], [`snap_start_sec`],
 //! [`track_at_y`]/[`track_at_y_in_layout`]/[`track_row_top_y`],
 //! [`move_clip_to_track`] (T1740 vertical/cross-track move helpers;
@@ -16,6 +18,9 @@
 //! [`trim_edge_at_x`], [`trim_left_start_sec`], [`trim_right_end_sec`],
 //! [`split_at_playhead`], [`freeze_frame_at`], [`delete_selected`],
 //! [`duplicate_selected`], [`linked_indices`],
+//! [`selection_range_indices`]/[`selection_range_inclusive_count`]/
+//! [`clips_between_indices`] (T1900 range-selection indices;
+//! multi-select state is a follow-up — see those helpers),
 //! [`ripple_delete_at`], [`ripple_delete_selected`], [`ripple_trim_clip`],
 //! [`roll_edit`], [`slide_clip`], [`slip_clip`]/[`SlipState`],
 //! [`keyboard_nudge_delta_sec`], [`keyboard_alt_nudge_delta_sec`],
@@ -191,6 +196,14 @@
 //!   Drags/trims and the delete/duplicate keys still act on the single
 //!   primary selected clip; callers wanting multi-clip edits apply
 //!   [`TimelineState::linked_indices`] themselves.
+//! - Range selection (T1900): the pure [`selection_range_indices`] /
+//!   [`selection_range_inclusive_count`] / [`clips_between_indices`]
+//!   helpers compute the inclusive slice-index range between an
+//!   anchor and a target clip (order-independent), clamped to the
+//!   clips slice in the clip-aware variant. This is indices-only for
+//!   a future shift-click/multi-select: [`TimelineState::selected`]
+//!   remains a single `Option<usize>` and no widget wiring stores an
+//!   anchor or a multi-selection yet.
 //! - Track headers (T616) paint in a left gutter ([`TRACK_HEADER_WIDTH`]
 //!   wide; time zero starts to its right): per track row the header
 //!   name (custom [`TimelineState::track_names`] entry or the
@@ -589,6 +602,66 @@ impl TimelineClip {
             Some(badge) => Cow::Owned(format!("{} {badge}", self.label)),
             None => Cow::Borrowed(&self.label),
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Clip kind label (T1922, pure helper, unit-tested below)
+// ---------------------------------------------------------------------------
+
+/// Human-readable kind label for a [`TimelineClip`]: `"Video"`,
+/// `"Audio"`, `"Image"` or `"Text"` for a recognised kind colour, and
+/// `"Unknown"` otherwise. The four recognised strings are
+/// inspector-identical: they are returned via
+/// `crate::inspector::ClipKind::<variant>::label()`, never re-spelled
+/// here.
+///
+/// Representation note (T1922 finding): [`TimelineClip`] has *no*
+/// kind field — neither an enum nor a string. Its fields are track,
+/// times, `label`, `color`, `peaks`, `thumb`, `keyframe_secs`,
+/// `group_id` and `speed_rate`, so kind survives only implicitly in
+/// `color` at the construction sites: `media_pool` clips take
+/// `media_pool::timeline_color_for_kind(MediaKind)` (`VIDEO_` /
+/// `AUDIO_` / `IMAGE_` / `UNKNOWN_CLIP_COLOR`), while the app's
+/// project mirror takes its private `color_for_kind(ClipKind)`.
+/// There is no `TimelineClip -> ClipKind` (or `-> MediaKind`)
+/// conversion fn to reuse — the only conversions are the reverse,
+/// kind -> colour, at those two call sites — so this helper is an
+/// own match on `clip.color`, not a reuse-via-conversion.
+///
+/// Duplication risk: the two palettes already diverge (Audio is
+/// `AUDIO_CLIP_COLOR` in `media_pool` but `(60, 180, 120)` in
+/// `app.rs`; Image is `IMAGE_CLIP_COLOR` but `(170, 110, 220)`),
+/// `Text` exists only in the app palette and `Unknown` grey only in
+/// the `media_pool` palette, so both spellings are matched below
+/// (the same seven colours enumerated by
+/// `text_color_for_default_kind_colours_meet_wcag_aa`). If either
+/// palette changes, a re-coloured kind silently degrades to
+/// `"Unknown"` here rather than mislabelling — the honest fallback
+/// for the many clips built with arbitrary/custom colours, which
+/// carry no decodable kind at all. `"Unknown"` itself matches
+/// `media_pool::MediaKind::Unknown.label()`; the inspector's
+/// `ClipKind` has no `Unknown` variant. Pure.
+pub fn timeline_clip_kind_label(clip: &TimelineClip) -> &'static str {
+    if clip.color == crate::media_pool::VIDEO_CLIP_COLOR {
+        // Shared by both palettes: (80, 140, 220).
+        crate::inspector::ClipKind::Video.label()
+    } else if clip.color == crate::media_pool::AUDIO_CLIP_COLOR
+        || clip.color == Color32::from_rgb(60, 180, 120)
+    {
+        // `media_pool` Audio, or the app palette's Audio.
+        crate::inspector::ClipKind::Audio.label()
+    } else if clip.color == crate::media_pool::IMAGE_CLIP_COLOR
+        || clip.color == Color32::from_rgb(170, 110, 220)
+    {
+        // `media_pool` Image, or the app palette's Image.
+        crate::inspector::ClipKind::Image.label()
+    } else if clip.color == Color32::from_rgb(240, 200, 80) {
+        // App palette Text (text-clip mirror); no `media_pool` entry.
+        crate::inspector::ClipKind::Text.label()
+    } else {
+        // `UNKNOWN_CLIP_COLOR` grey and every custom colour.
+        crate::media_pool::MediaKind::Unknown.label()
     }
 }
 
@@ -2091,6 +2164,130 @@ pub fn clamp_scroll_x(x: f64, max_scroll: f64) -> f64 {
     sanitize_scroll_x_px(x).min(sanitize_scroll_x_px(max_scroll))
 }
 
+/// Cursor-anchored zoom change (T1830): change the zoom from
+/// `old_px_per_sec` to `new_px_per_sec` while keeping the timeline
+/// time under the cursor fixed.
+///
+/// `cursor_x_px` is the cursor's offset from the **left edge of the
+/// timeline viewport** (the [`egui::ScrollArea`] viewport), in px —
+/// not a screen x. Subtract the viewport's left edge from the
+/// pointer position before calling. With
+/// `t = (old_scroll_x_px + cursor_x_px) / old_px_per_sec` (the time
+/// under the cursor before the zoom), the returned scroll offset is
+/// `t * new_px_per_sec - cursor_x_px`, so reconstructing the time
+/// under the same cursor offset after the zoom,
+/// `(new_scroll_x_px + cursor_x_px) / new_px_per_sec`, yields the
+/// same `t`. Returns `(new_px_per_sec, new_scroll_x_px)`.
+///
+/// Sanitization: every input must be finite and both zooms must be
+/// `> 0.0`; otherwise the old pair
+/// `(old_px_per_sec, old_scroll_x_px)` is returned verbatim (zoom
+/// and scroll both unchanged). The computed scroll is clamped to
+/// `>= 0.0` via `sanitize_scroll_x_px` — when that clamp engages
+/// (zooming out near the start of the timeline) the anchor time can
+/// no longer be held. A computed scroll that overflows to a
+/// non-finite value also returns the old pair. Finite negative
+/// `old_scroll_x_px`/`cursor_x_px` values are not rejected: the
+/// formula applies and the result clamp decides (viewport-relative
+/// cursors and captured scroll offsets are `>= 0.0` in practice).
+///
+/// The new zoom is *not* clamped to
+/// [`MIN_PX_PER_SEC`]..=[`MAX_PX_PER_SEC`] here: this helper is the
+/// pure `f64` anchor math, so a caller storing the result in
+/// [`TimelineState::px_per_sec`] should pass the requested zoom
+/// through [`sanitize_px_per_sec`] first (and note the widget
+/// re-sanitizes the stored zoom every frame, so choosing the
+/// clamped zoom up front keeps the anchor exact).
+///
+/// # Wheel wiring (follow-up, deliberately not done in T1830)
+///
+/// No widget input is wired yet; the integrator adds it inside
+/// `timeline_ui_readonly` (only while the timeline is hovered),
+/// reading the wheel event and the pointer position, then storing
+/// the result through the existing T944 scroll plumbing:
+///
+/// ```ignore
+/// let wheel_delta_y = ui.input(|input| {
+///     input.events.iter().find_map(|event| match event {
+///         egui::Event::MouseWheel { delta, modifiers, .. }
+///             if modifiers.ctrl || modifiers.command =>
+///         {
+///             Some(delta.y)
+///         }
+///         _ => None,
+///     })
+/// });
+/// if let Some(delta_y) = wheel_delta_y {
+///     if let Some(pointer) = ui.input(|input| input.pointer.interact_pos()) {
+///         // `viewport_min_x`: left edge of the scroll viewport in
+///         // scope at the insertion point.
+///         let cursor_x_px = f64::from(pointer.x - viewport_min_x);
+///         let factor = 1.1f64.powf(f64::from(delta_y)); // tune per tick
+///         let new_px_per_sec = f64::from(sanitize_px_per_sec(
+///             (f64::from(state.px_per_sec) * factor) as f32,
+///         ));
+///         // `max_scroll_x_px` recomputed at the new zoom (new
+///         // content width minus viewport width, clamped `>= 0.0`).
+///         let (px_per_sec, scroll_x_px) = zoom_at_cursor_clamped(
+///             f64::from(state.px_per_sec),
+///             state.scroll_x_px,
+///             cursor_x_px,
+///             new_px_per_sec,
+///             max_scroll_x_px,
+///         );
+///         state.px_per_sec = sanitize_px_per_sec(px_per_sec as f32);
+///         state.request_scroll_x(scroll_x_px); // applied next frame
+///     }
+/// }
+/// ```
+///
+/// Pure.
+pub fn zoom_at_cursor(
+    old_px_per_sec: f64,
+    old_scroll_x_px: f64,
+    cursor_x_px: f64,
+    new_px_per_sec: f64,
+) -> (f64, f64) {
+    let old_pair = (old_px_per_sec, old_scroll_x_px);
+    if !old_px_per_sec.is_finite()
+        || !old_scroll_x_px.is_finite()
+        || !cursor_x_px.is_finite()
+        || !new_px_per_sec.is_finite()
+        || old_px_per_sec <= 0.0
+        || new_px_per_sec <= 0.0
+    {
+        return old_pair;
+    }
+    let cursor_time_sec = (old_scroll_x_px + cursor_x_px) / old_px_per_sec;
+    let new_scroll_x_px = cursor_time_sec * new_px_per_sec - cursor_x_px;
+    if !new_scroll_x_px.is_finite() {
+        return old_pair;
+    }
+    (new_px_per_sec, sanitize_scroll_x_px(new_scroll_x_px))
+}
+
+/// Cursor-anchored zoom change clamped to a maximum scroll offset
+/// (T1830): [`zoom_at_cursor`] followed by [`clamp_scroll_x`] against
+/// `max_scroll_x_px` (existing T1814/T944 clamp: both values are
+/// sanitized finite `>= 0.0` first, so a degenerate `max_scroll_x_px`
+/// means "no scrollable range" and the scroll result is `0.0`).
+/// Returns `(new_px_per_sec, new_scroll_x_px)` like
+/// [`zoom_at_cursor`]; on degenerate zoom/scroll/cursor input the
+/// zoom is the old pair's, with the old scroll still passed through
+/// the clamp. When the clamp engages, the cursor-time invariant of
+/// [`zoom_at_cursor`] no longer holds. Pure.
+pub fn zoom_at_cursor_clamped(
+    old_px_per_sec: f64,
+    old_scroll_x_px: f64,
+    cursor_x_px: f64,
+    new_px_per_sec: f64,
+    max_scroll_x_px: f64,
+) -> (f64, f64) {
+    let (new_px_per_sec, new_scroll_x_px) =
+        zoom_at_cursor(old_px_per_sec, old_scroll_x_px, cursor_x_px, new_px_per_sec);
+    (new_px_per_sec, clamp_scroll_x(new_scroll_x_px, max_scroll_x_px))
+}
+
 /// Whether `px_per_sec` is usable for time<->pixel conversion.
 fn px_per_sec_is_valid(px_per_sec: f32) -> bool {
     px_per_sec.is_finite() && px_per_sec > 0.0
@@ -3421,6 +3618,74 @@ pub fn linked_indices(clips: &[TimelineClip], selected: Option<usize>) -> Vec<us
                 (clip.group_id.as_deref() == Some(group_id)).then_some(clip_index)
             })
             .collect(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Range selection indices (T1900, pure helpers, unit-tested below)
+// ---------------------------------------------------------------------------
+
+/// Number of indices in the inclusive range between `anchor` and
+/// `target` (T1900): `abs_diff + 1`, saturating at `usize::MAX`
+/// instead of wrapping — so the widest possible range
+/// (`0..=usize::MAX`, either way round) counts as `usize::MAX`, and
+/// equal endpoints count as `1`. Order-independent. Pure.
+///
+/// This is the count [`selection_range_indices`] would materialize;
+/// check it before calling that helper on untrusted endpoints.
+pub fn selection_range_inclusive_count(anchor: usize, target: usize) -> usize {
+    anchor.abs_diff(target).saturating_add(1)
+}
+
+/// Inclusive, ascending slice-index range between `anchor` and
+/// `target` (T1900), order-independent: `(anchor, target)` and
+/// `(target, anchor)` give the same vec, from
+/// `min(anchor, target)` up to and including `max(anchor, target)`
+/// (a single index when the endpoints are equal). Pure.
+///
+/// No slice is consulted, so the result may contain indices past
+/// any particular clip list — use [`clips_between_indices`] for the
+/// slice-clamped variant. The vec has
+/// [`selection_range_inclusive_count`] entries, so that helper can
+/// be used to sanity-check the allocation before materializing.
+pub fn selection_range_indices(anchor: usize, target: usize) -> Vec<usize> {
+    let lo = anchor.min(target);
+    let hi = anchor.max(target);
+    (lo..=hi).collect()
+}
+
+/// Clip-aware range selection (T1900): the slice indices in
+/// `clips` between `anchor` and `target`, inclusive and ascending —
+/// the intersection of [`selection_range_indices`] with
+/// `0..clips.len()`. Order-independent, like the plain helper.
+///
+/// Indices are slice indices (the same basis as
+/// [`TimelineState::selected`] and [`linked_indices`]), in slice
+/// order — not temporal order, and with no linked-group expansion:
+/// track, times and `group_id` are ignored. An endpoint past the
+/// last clip clamps to that last clip, while endpoints both past
+/// the end (or an empty `clips` slice) yield an empty vec; no
+/// returned index is ever `>= clips.len()`. Clamping happens
+/// before materializing, so a huge `target` cannot force an
+/// allocation larger than `clips.len()` entries. Pure.
+///
+/// Indices only (T1900): this deliberately adds no multi-select
+/// state — [`TimelineState::selected`] remains a single
+/// `Option<usize>`. Storing an anchor / a multi-selection and
+/// wiring e.g. shift-click in the widget to it is a follow-up;
+/// until then callers can keep the anchor themselves and apply
+/// this range when the target click lands.
+pub fn clips_between_indices(clips: &[TimelineClip], anchor: usize, target: usize) -> Vec<usize> {
+    if clips.is_empty() {
+        return Vec::new();
+    }
+    let last = clips.len() - 1;
+    let lo = anchor.min(target);
+    let hi = anchor.max(target).min(last);
+    if lo > hi {
+        Vec::new()
+    } else {
+        selection_range_indices(lo, hi)
     }
 }
 
@@ -6075,6 +6340,139 @@ mod tests {
         assert_eq!(clamp_scroll_x(0.0, 0.0), 0.0);
     }
 
+    // -- cursor-anchored zoom (T1830) --------------------------------------
+
+    #[test]
+    fn zoom_at_cursor_identity_keeps_pair() {
+        // Same zoom in as out: pair unchanged at any cursor/scroll.
+        assert_eq!(zoom_at_cursor(80.0, 320.0, 200.0, 80.0), (80.0, 320.0));
+        assert_eq!(zoom_at_cursor(80.0, 0.0, 0.0, 80.0), (80.0, 0.0));
+        assert_eq!(zoom_at_cursor(80.0, 0.0, 400.0, 80.0), (80.0, 0.0));
+        // Clamped identity (scroll already within range) is identical.
+        assert_eq!(
+            zoom_at_cursor_clamped(80.0, 320.0, 200.0, 80.0, 1_000.0),
+            (80.0, 320.0)
+        );
+    }
+
+    #[test]
+    fn zoom_at_cursor_keeps_cursor_time_at_center_and_edges() {
+        // Zoom-in from 80 to 160 px/s at scroll 400: centre (400px into
+        // an 800px viewport) sees t=10s before and after, as do both
+        // viewport edges (cursor 0 and cursor 800).
+        assert_eq!(zoom_at_cursor(80.0, 400.0, 400.0, 160.0), (160.0, 1_200.0));
+        assert_eq!(zoom_at_cursor(80.0, 400.0, 0.0, 160.0), (160.0, 800.0));
+        assert_eq!(zoom_at_cursor(80.0, 400.0, 800.0, 160.0), (160.0, 1_600.0));
+
+        // Reconstructed-time invariant across zoom-in/out, centre and
+        // edges, including a non-power-of-two zoom/scroll/cursor.
+        let cases = [
+            (80.0, 400.0, 400.0, 160.0),
+            (80.0, 400.0, 0.0, 160.0),
+            (80.0, 400.0, 800.0, 160.0),
+            (80.0, 400.0, 400.0, 40.0),
+            (160.0, 1_200.0, 400.0, 80.0),
+            (80.0, 1_600.0, 800.0, 40.0),
+            (73.0, 123.0, 301.0, 146.0),
+        ];
+        for (old_pps, scroll, cursor, new_pps) in cases {
+            let t_before = (scroll + cursor) / old_pps;
+            let (returned_pps, new_scroll) = zoom_at_cursor(old_pps, scroll, cursor, new_pps);
+            assert_eq!(returned_pps, new_pps, "zoom {old_pps} -> {new_pps}");
+            assert!(new_scroll >= 0.0, "scroll clamped >= 0, got {new_scroll}");
+            let t_after = (new_scroll + cursor) / new_pps;
+            approx64(t_after, t_before);
+        }
+    }
+
+    #[test]
+    fn zoom_at_cursor_clamps_negative_scroll_to_zero() {
+        // Zooming out at the timeline start would need a negative
+        // scroll to hold the anchor (t=1.25s would need -50px); the
+        // result clamps to 0.0 instead of going negative.
+        assert_eq!(zoom_at_cursor(80.0, 0.0, 100.0, 40.0), (40.0, 0.0));
+        assert_eq!(zoom_at_cursor(80.0, 10.0, 100.0, 40.0), (40.0, 0.0));
+    }
+
+    #[test]
+    fn zoom_at_cursor_degenerate_inputs_return_old_pair() {
+        // Degenerate new zoom: old pair verbatim.
+        for new_bad in [0.0, -160.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                zoom_at_cursor(80.0, 320.0, 200.0, new_bad),
+                (80.0, 320.0),
+                "new zoom {new_bad}"
+            );
+        }
+        // Degenerate old zoom (finite cases compare verbatim).
+        for old_bad in [0.0, -80.0, f64::INFINITY] {
+            assert_eq!(
+                zoom_at_cursor(old_bad, 320.0, 200.0, 160.0),
+                (old_bad, 320.0),
+                "old zoom {old_bad}"
+            );
+        }
+        let (pps, scroll) = zoom_at_cursor(f64::NAN, 320.0, 200.0, 160.0);
+        assert!(pps.is_nan());
+        assert_eq!(scroll, 320.0);
+        // Non-finite scroll / cursor: old pair verbatim.
+        let (pps, scroll) = zoom_at_cursor(80.0, f64::NAN, 200.0, 160.0);
+        assert_eq!(pps, 80.0);
+        assert!(scroll.is_nan());
+        assert_eq!(
+            zoom_at_cursor(80.0, f64::INFINITY, 200.0, 160.0),
+            (80.0, f64::INFINITY)
+        );
+        for cursor_bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                zoom_at_cursor(80.0, 320.0, cursor_bad, 160.0),
+                (80.0, 320.0),
+                "cursor {cursor_bad}"
+            );
+        }
+        // Overflow in the anchored-scroll computation: old pair.
+        assert_eq!(
+            zoom_at_cursor(1e-300, 1e308, 0.0, 1e308),
+            (1e-300, 1e308)
+        );
+    }
+
+    #[test]
+    fn zoom_at_cursor_clamped_applies_clamp_scroll_x() {
+        // Within range: identical to `zoom_at_cursor`, anchor holds.
+        let (pps, scroll) = zoom_at_cursor_clamped(80.0, 400.0, 400.0, 160.0, 5_000.0);
+        assert_eq!((pps, scroll), (160.0, 1_200.0));
+        approx64((scroll + 400.0) / pps, (400.0 + 400.0) / 80.0);
+        // Past the maximum: scroll clamps to `max_scroll_x_px`.
+        assert_eq!(
+            zoom_at_cursor_clamped(80.0, 400.0, 400.0, 160.0, 1_000.0),
+            (160.0, 1_000.0)
+        );
+        // Degenerate max (incl. `+INFINITY`, sanitized to 0.0 by
+        // `clamp_scroll_x`): scroll result is 0.0.
+        for max_bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                zoom_at_cursor_clamped(80.0, 400.0, 400.0, 160.0, max_bad),
+                (160.0, 0.0),
+                "max {max_bad}"
+            );
+        }
+        // Degenerate zoom: old zoom, old scroll through the clamp.
+        assert_eq!(
+            zoom_at_cursor_clamped(80.0, 320.0, 200.0, 0.0, 100.0),
+            (80.0, 100.0)
+        );
+        assert_eq!(
+            zoom_at_cursor_clamped(80.0, 320.0, 200.0, f64::NAN, 1_000.0),
+            (80.0, 320.0)
+        );
+        // Zoom-out at the start clamps to 0.0 in the clamped variant too.
+        assert_eq!(
+            zoom_at_cursor_clamped(80.0, 0.0, 100.0, 40.0, 1_000.0),
+            (40.0, 0.0)
+        );
+    }
+
     #[test]
     fn scroll_x_request_take_lifecycle() {
         let mut state = TimelineState::default();
@@ -6663,7 +7061,7 @@ mod tests {
             assert_eq!(blade_split_time_at(click, &clip), None, "click {click}");
         }
         // A zero-duration clip has no inside.
-        let empty = clip(0, 3.0, 0.0);
+        let empty = TimelineClip::new(0, 3.0, 0.0, "clip", Color32::from_rgb(80, 140, 220));
         assert_eq!(blade_split_time_at(3.0, &empty), None);
     }
 
@@ -8701,6 +9099,135 @@ mod tests {
         assert_eq!(linked_indices(&clips, Some(99)), Vec::<usize>::new());
     }
 
+    // -- range selection indices (T1900) -------------------------------------
+
+    #[test]
+    fn selection_range_indices_equal_forward_reversed_and_adjacent_table() {
+        let cases: &[(usize, usize, &[usize])] = &[
+            (0, 0, &[0]),
+            (2, 2, &[2]),
+            (0, 1, &[0, 1]),
+            (1, 0, &[0, 1]),
+            (1, 4, &[1, 2, 3, 4]),
+            (4, 1, &[1, 2, 3, 4]),
+            (4, 5, &[4, 5]),
+            (5, 4, &[4, 5]),
+            (3, 0, &[0, 1, 2, 3]),
+        ];
+        for &(anchor, target, expected) in cases {
+            assert_eq!(
+                selection_range_indices(anchor, target),
+                expected.to_vec(),
+                "anchor {anchor} target {target}"
+            );
+            // Order-independent: swapping the endpoints is identical.
+            assert_eq!(selection_range_indices(target, anchor), expected.to_vec());
+            assert_eq!(
+                selection_range_inclusive_count(anchor, target),
+                expected.len(),
+                "count anchor {anchor} target {target}"
+            );
+        }
+    }
+
+    #[test]
+    fn selection_range_indices_large_and_count_saturates() {
+        let forward = selection_range_indices(0, 999);
+        assert_eq!(forward.len(), 1_000);
+        assert_eq!(forward.first(), Some(&0));
+        assert_eq!(forward.last(), Some(&999));
+        assert_eq!(selection_range_indices(999, 0), forward);
+        // Large offset, not just from zero.
+        let offset = vec![10_000, 10_001, 10_002, 10_003];
+        assert_eq!(selection_range_indices(10_000, 10_003), offset);
+        assert_eq!(selection_range_indices(10_003, 10_000), offset);
+
+        let count_cases = [
+            (0, 0, 1),
+            (2, 2, 1),
+            (1, 4, 4),
+            (4, 1, 4),
+            (0, 999, 1_000),
+            (999, 0, 1_000),
+            (10_000, 10_003, 4),
+            (usize::MAX, usize::MAX, 1),
+            (usize::MAX - 1, usize::MAX, 2),
+            // Widest possible range saturates instead of wrapping to 0.
+            (0, usize::MAX, usize::MAX),
+            (usize::MAX, 0, usize::MAX),
+        ];
+        for (anchor, target, expected) in count_cases {
+            assert_eq!(
+                selection_range_inclusive_count(anchor, target),
+                expected,
+                "count anchor {anchor} target {target}"
+            );
+        }
+    }
+
+    #[test]
+    fn clips_between_indices_table_equal_forward_reversed_and_clamped() {
+        let clips: Vec<TimelineClip> =
+            (0..5).map(|index| clip(0, index as f32 * 2.0, 2.0)).collect();
+        let cases: &[(usize, usize, &[usize])] = &[
+            (0, 0, &[0]),
+            (2, 2, &[2]),
+            (4, 4, &[4]),
+            (1, 3, &[1, 2, 3]),
+            (3, 1, &[1, 2, 3]),
+            (0, 4, &[0, 1, 2, 3, 4]),
+            (4, 0, &[0, 1, 2, 3, 4]),
+            // An endpoint past the last clip clamps to that clip.
+            (2, 99, &[2, 3, 4]),
+            (99, 2, &[2, 3, 4]),
+            (3, usize::MAX, &[3, 4]),
+            (usize::MAX, 3, &[3, 4]),
+            (0, usize::MAX, &[0, 1, 2, 3, 4]),
+            // Both endpoints past the end: no fabricated indices.
+            (99, 99, &[]),
+            (99, 100, &[]),
+            (100, 99, &[]),
+        ];
+        for &(anchor, target, expected) in cases {
+            assert_eq!(
+                clips_between_indices(&clips, anchor, target),
+                expected.to_vec(),
+                "anchor {anchor} target {target}"
+            );
+            assert_eq!(
+                clips_between_indices(&clips, target, anchor),
+                expected.to_vec(),
+                "reversed anchor {anchor} target {target}"
+            );
+        }
+        // An empty slice is always empty.
+        let empty: Vec<TimelineClip> = Vec::new();
+        for (anchor, target) in [(0, 0), (0, 4), (4, 0), (0, usize::MAX)] {
+            assert!(clips_between_indices(&empty, anchor, target).is_empty());
+        }
+    }
+
+    #[test]
+    fn clips_between_indices_large_slice_matches_selection_range_in_range() {
+        let clips: Vec<TimelineClip> =
+            (0..1_000).map(|index| clip(0, index as f32, 1.0)).collect();
+        let between = clips_between_indices(&clips, 999, 0);
+        assert_eq!(between.len(), 1_000);
+        assert_eq!(between.first(), Some(&0));
+        assert_eq!(between.last(), Some(&999));
+        assert_eq!(between, selection_range_indices(0, 999));
+        // In-range endpoints agree with the plain helper either way round.
+        for (anchor, target) in [(0, 0), (2, 5), (5, 2), (999, 999), (500, 502)] {
+            assert_eq!(
+                clips_between_indices(&clips, anchor, target),
+                selection_range_indices(anchor, target),
+                "anchor {anchor} target {target}"
+            );
+        }
+        // A huge target clamps before materializing: bounded by the slice.
+        assert_eq!(clips_between_indices(&clips, 997, usize::MAX), vec![997, 998, 999]);
+    }
+
     // -- speed badge (T603 display label) ------------------------------------
 
     #[test]
@@ -8738,6 +9265,79 @@ mod tests {
         let badge_only =
             TimelineClip::new(0, 0.0, 2.0, "", Color32::BLACK).with_speed_rate(2.0);
         assert!(matches!(badge_only.display_label(), Cow::Owned(s) if s == "×2.0"));
+    }
+
+    // -- clip kind label (T1922) -------------------------------------------
+    // `TimelineClip` carries no kind field; kind is colour-encoded at
+    // construction in two palettes (`media_pool` constants and the
+    // app's private `color_for_kind`), so every recognised colour of
+    // both palettes is exercised, plus the `Unknown` fallback.
+
+    #[test]
+    fn timeline_clip_kind_label_covers_every_kind_variant() {
+        let labelled = |color: Color32| TimelineClip::new(0, 0.0, 1.0, "c", color);
+        // Video: the one colour both palettes share.
+        assert_eq!(
+            timeline_clip_kind_label(&labelled(crate::media_pool::VIDEO_CLIP_COLOR)),
+            crate::inspector::ClipKind::Video.label()
+        );
+        assert_eq!(
+            timeline_clip_kind_label(&labelled(Color32::from_rgb(80, 140, 220))),
+            "Video"
+        );
+        // Audio, in both palette spellings.
+        for color in [
+            crate::media_pool::AUDIO_CLIP_COLOR,
+            Color32::from_rgb(60, 180, 120),
+        ] {
+            assert_eq!(
+                timeline_clip_kind_label(&labelled(color)),
+                crate::inspector::ClipKind::Audio.label()
+            );
+            assert_eq!(timeline_clip_kind_label(&labelled(color)), "Audio");
+        }
+        // Image, in both palette spellings.
+        for color in [
+            crate::media_pool::IMAGE_CLIP_COLOR,
+            Color32::from_rgb(170, 110, 220),
+        ] {
+            assert_eq!(
+                timeline_clip_kind_label(&labelled(color)),
+                crate::inspector::ClipKind::Image.label()
+            );
+            assert_eq!(timeline_clip_kind_label(&labelled(color)), "Image");
+        }
+        // Text: app-palette only (no `media_pool` counterpart).
+        assert_eq!(
+            timeline_clip_kind_label(&labelled(Color32::from_rgb(240, 200, 80))),
+            crate::inspector::ClipKind::Text.label()
+        );
+        assert_eq!(
+            timeline_clip_kind_label(&labelled(Color32::from_rgb(240, 200, 80))),
+            "Text"
+        );
+    }
+
+    #[test]
+    fn timeline_clip_kind_label_unknown_for_grey_and_custom_colours() {
+        let labelled = |color: Color32| TimelineClip::new(0, 0.0, 1.0, "c", color);
+        // `media_pool` Unknown grey: the inspector has no such variant.
+        assert_eq!(
+            timeline_clip_kind_label(&labelled(crate::media_pool::UNKNOWN_CLIP_COLOR)),
+            crate::media_pool::MediaKind::Unknown.label()
+        );
+        assert_eq!(
+            timeline_clip_kind_label(&labelled(Color32::from_rgb(128, 128, 128))),
+            "Unknown"
+        );
+        // Arbitrary/custom fills carry no decodable kind.
+        for color in [Color32::RED, Color32::BLACK, Color32::from_rgb(0, 204, 51)] {
+            assert_eq!(timeline_clip_kind_label(&labelled(color)), "Unknown");
+        }
+        // A kind colour assigned straight into the pub field decodes too.
+        let mut direct = labelled(Color32::BLACK);
+        direct.color = crate::media_pool::VIDEO_CLIP_COLOR;
+        assert_eq!(timeline_clip_kind_label(&direct), "Video");
     }
 
     // -- waveform overview strip layout (T1487) -----------------------------

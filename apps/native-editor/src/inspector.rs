@@ -73,6 +73,15 @@
 //! stabilization controls); other sections keep their direct
 //! rendering and can adopt the helper incrementally.
 //!
+//! Section anchors (T1901, future scroll-to-section):
+//! [`inspector_section_slug`] derives a stable string slug (the
+//! anchor) from a section title and [`inspector_section_id`] wraps
+//! it as `egui::Id::new("inspector.section.{slug}")`. Wiring is a
+//! follow-up: no section header passes
+//! `.id(inspector_section_id(...))` yet — every `CollapsingHeader`
+//! in this file still relies on egui's automatic ids, so adopting
+//! these anchors later does not change today's header behaviour.
+//!
 //! Wire-up in the app crate: declare `mod inspector;` and, in the update
 //! closure, call [`render_inspector_panel`]:
 //!
@@ -480,6 +489,190 @@ fn clamp_rgba(rgba: [f32; 4]) -> [f32; 4] {
         clamp_color_channel(rgba[2], 0.0),
         clamp_color_channel(rgba[3], 1.0),
     ]
+}
+
+/// Absolute tolerance for numeric-draft dirty checks
+/// ([`draft_is_dirty`]) and multi-clip merge equality
+/// ([`merged_scalar`] / [`merged_volume_db`]): two values within
+/// `1e-9` of each other count as equal.
+pub const NUMERIC_EQUALITY_EPSILON: f64 = 1e-9;
+
+/// Sanitize a scalar for numeric-draft use: finite values are kept
+/// verbatim except `-0.0`, which is normalised to `0.0`; non-finite
+/// values (`NaN`, `±inf`) fall back to `0.0`. This mirrors the web
+/// draft hook (`useNumericDraft`: a non-finite current value reads as
+/// `0`).
+fn sanitize_numeric_draft_value(value: f64) -> f64 {
+    if value.is_finite() {
+        if value == 0.0 {
+            0.0
+        } else {
+            value
+        }
+    } else {
+        0.0
+    }
+}
+
+/// Format a value for a numeric draft's text: the trimmed `Display`
+/// form (`{value}`), which never emits trailing zeros or a bare
+/// decimal point (`2.0` -> `"2"`, `2.5` -> `"2.5"`, `100.0` -> `"100"`)
+/// and round-trips through `f64` parsing at full precision (no fixed
+/// decimal-place rounding, unlike the percent/degree widget labels in
+/// this file). Non-finite input and `-0.0` read as `"0"` (see
+/// [`sanitize_numeric_draft_value`]).
+fn format_numeric_draft_value(value: f64) -> String {
+    let value = sanitize_numeric_draft_value(value);
+    if value == 0.0 {
+        "0".to_string()
+    } else {
+        format!("{value}")
+    }
+}
+
+/// Parse numeric-draft text: surrounding whitespace is ignored, then
+/// the remainder must parse as a finite `f64` (`"NaN"`, `"inf"`, and
+/// overflow such as `"1e400"` parse non-finite and are rejected).
+/// Empty/whitespace-only and otherwise unparseable text yields `None`.
+/// A parsed `-0.0` is normalised to `0.0`.
+fn parse_numeric_draft_text(text: &str) -> Option<f64> {
+    let parsed = text.trim().parse::<f64>().ok()?;
+    if parsed.is_finite() {
+        Some(sanitize_numeric_draft_value(parsed))
+    } else {
+        None
+    }
+}
+
+/// In-progress numeric-field text plus its last committed value
+/// (T1831), mirroring the web inspector's `useNumericDraft` draft
+/// state without any egui dependency: a widget binds its text entry
+/// to [`text`](Self::text), calls [`draft_commit`] when editing
+/// finishes, and uses [`draft_is_dirty`] to tell whether the text
+/// still differs from the current value.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NumericDraft {
+    /// The text being edited, verbatim (may be incomplete or
+    /// unparseable while typing, e.g. `""`, `"-"`, `"1."`).
+    pub text: String,
+    /// The last committed (successfully parsed or fallback) value,
+    /// sanitized via [`sanitize_numeric_draft_value`] when set through
+    /// [`draft_from_value`] / [`draft_commit`].
+    pub committed: f64,
+}
+
+/// Start a numeric draft from a current value: `committed` is the
+/// sanitized value (non-finite -> `0.0`, `-0.0` -> `0.0`; see
+/// [`sanitize_numeric_draft_value`]) and `text` is its trimmed
+/// formatting (see [`format_numeric_draft_value`]), so a fresh draft
+/// is never dirty against its own value (see [`draft_is_dirty`]).
+pub fn draft_from_value(value: f64) -> NumericDraft {
+    let committed = sanitize_numeric_draft_value(value);
+    NumericDraft {
+        text: format_numeric_draft_value(committed),
+        committed,
+    }
+}
+
+/// Commit a numeric draft's text, returning the committed value.
+///
+/// On success (the trimmed text parses as a finite `f64`; see
+/// [`parse_numeric_draft_text`]) `committed` becomes the parsed value
+/// and is returned; `text` is left exactly as typed (whitespace,
+/// sign, and trailing zeros included) — reformatting the field after
+/// a successful commit is the caller's choice.
+///
+/// On failure (empty/whitespace-only, unparseable, or non-finite text
+/// such as `"NaN"`/`"inf"`/overflow) the draft resets to `fallback`:
+/// `committed` becomes the sanitized fallback (a non-finite fallback
+/// reads as `0.0`, `-0.0` as `0.0`), `text` is reset to the fallback's
+/// trimmed formatting, and the fallback is returned. Callers thus
+/// always store a finite value and never display stale invalid text.
+pub fn draft_commit(draft: &mut NumericDraft, fallback: f64) -> f64 {
+    if let Some(parsed) = parse_numeric_draft_text(&draft.text) {
+        draft.committed = parsed;
+        return parsed;
+    }
+    let fallback = sanitize_numeric_draft_value(fallback);
+    draft.committed = fallback;
+    draft.text = format_numeric_draft_value(fallback);
+    fallback
+}
+
+/// Whether a numeric draft's text differs from `current`.
+///
+/// If the trimmed text parses as a finite `f64` (see
+/// [`parse_numeric_draft_text`]), the draft is dirty when the parsed
+/// value differs from `current` by more than
+/// [`NUMERIC_EQUALITY_EPSILON`] (`1e-9`); a non-finite `current`
+/// always counts as dirty against a finite parsed value. If the text
+/// does not parse (empty, unparseable, or non-finite such as `"NaN"`),
+/// the draft is dirty exactly when the trimmed text is non-empty —
+/// a cleared/blank field is *not* dirty (committing it falls back via
+/// [`draft_commit`]). The draft's
+/// [`committed`](NumericDraft::committed) value is not consulted;
+/// only `text` vs `current` decides.
+pub fn draft_is_dirty(draft: &NumericDraft, current: f64) -> bool {
+    match parse_numeric_draft_text(&draft.text) {
+        Some(parsed) => {
+            !current.is_finite() || (parsed - current).abs() > NUMERIC_EQUALITY_EPSILON
+        }
+        None => !draft.text.trim().is_empty(),
+    }
+}
+
+/// Merge a multi-clip scalar edit (T1831, future multi-select): the
+/// shared value to show/edit when every selected clip agrees, or
+/// `None` for "mixed" (the caller shows a mixed/blank field).
+///
+/// - Empty input yields `None` (nothing selected, nothing to show).
+/// - If every value is within [`NUMERIC_EQUALITY_EPSILON`] (`1e-9`) of
+///   the *first* value (compared against the first, not chained
+///   pairwise, so `[0, 0.9e-9, 1.8e-9]` is mixed), returns
+///   `Some(first)` sanitized only by `-0.0` normalisation — never an
+///   average, and with no range clamp (this is a generic scalar;
+///   per-field clamps stay with the caller).
+/// - Any non-finite entry (`NaN`/`±inf`, even a single value or
+///   repeated infinities) yields `None`: a non-finite scalar is not a
+///   usable unanimous value and is reported mixed rather than
+///   propagated.
+pub fn merged_scalar(values: &[f64]) -> Option<f64> {
+    let first = *values.first()?;
+    if !values.iter().all(|value| value.is_finite()) {
+        return None;
+    }
+    if values
+        .iter()
+        .all(|value| (value - first).abs() <= NUMERIC_EQUALITY_EPSILON)
+    {
+        Some(sanitize_numeric_draft_value(first))
+    } else {
+        None
+    }
+}
+
+/// Merge a multi-clip volume edit in decibels (T1831): the
+/// [`merged_scalar`] rule for `f32` dB values — empty -> `None`, all
+/// values within `1e-9` (as `f32`, [`NUMERIC_EQUALITY_EPSILON`]) of
+/// the first -> `Some(first)` with `-0.0` normalised to `0.0`, any
+/// mixed values -> `None`, and any non-finite entry -> `None`
+/// (documented exactly as in [`merged_scalar`]).
+///
+/// No range clamp and no linear/decibel conversion are applied: the
+/// caller passes dB values already sanitized for its domain (e.g. the
+/// mixer's `-60..=12` stored-fader clamp), and this helper only
+/// decides unanimity.
+pub fn merged_volume_db(values: &[f32]) -> Option<f32> {
+    let first = *values.first()?;
+    if !values.iter().all(|value| value.is_finite()) {
+        return None;
+    }
+    let tolerance = NUMERIC_EQUALITY_EPSILON as f32;
+    if values.iter().all(|value| (value - first).abs() <= tolerance) {
+        Some(if first == 0.0 { 0.0 } else { first })
+    } else {
+        None
+    }
 }
 
 /// Kind of clip shown in the inspector; gates the kind-specific controls.
@@ -1558,6 +1751,84 @@ pub fn has_unsynced_changes(view: &ClipPropsView, clip: &model::Clip) -> bool {
     !changed_fields(view, clip).is_empty()
 }
 
+/// Names of the model-backed fields whose sanitized value differs
+/// between two inspector views, in the same deterministic order as
+/// [`changed_fields`]. This is the shared core of
+/// [`inspector_view_is_modified`] and [`count_changed_fields`]
+/// (T1923): it reuses exactly the field list, clamp helpers, and
+/// exact-`==` comparison of [`changed_fields`] — `start_sec`,
+/// `duration_sec`, `position_x`, `position_y`, `scale_x_percent`,
+/// `scale_y_percent`, `rotation_degrees`, `opacity`, `volume` —
+/// with `baseline` in place of the model clip. View-only fields
+/// (see [`changed_fields`], including `name`) are never reported.
+fn changed_fields_between_views(
+    current: &ClipPropsView,
+    baseline: &ClipPropsView,
+) -> Vec<&'static str> {
+    let mut changed = Vec::new();
+    if clamp_start_sec(current.start_sec) != clamp_start_sec(baseline.start_sec) {
+        changed.push("start_sec");
+    }
+    if clamp_duration_sec(current.duration_sec) != clamp_duration_sec(baseline.duration_sec) {
+        changed.push("duration_sec");
+    }
+    if sanitize_position_value(current.position_x)
+        != sanitize_position_value(baseline.position_x)
+    {
+        changed.push("position_x");
+    }
+    if sanitize_position_value(current.position_y)
+        != sanitize_position_value(baseline.position_y)
+    {
+        changed.push("position_y");
+    }
+    if clamp_scale_percent(current.scale_x_percent)
+        != clamp_scale_percent(baseline.scale_x_percent)
+    {
+        changed.push("scale_x_percent");
+    }
+    if clamp_scale_percent(current.scale_y_percent)
+        != clamp_scale_percent(baseline.scale_y_percent)
+    {
+        changed.push("scale_y_percent");
+    }
+    if clamp_rotation_degrees(current.rotation_degrees)
+        != clamp_rotation_degrees(baseline.rotation_degrees)
+    {
+        changed.push("rotation_degrees");
+    }
+    if clamp_opacity(current.opacity) != clamp_opacity(baseline.opacity) {
+        changed.push("opacity");
+    }
+    if clamp_volume(current.volume) != clamp_volume(baseline.volume) {
+        changed.push("volume");
+    }
+    changed
+}
+
+/// Whether `current` differs from `baseline` in any model-backed
+/// field — i.e. [`count_changed_fields`] is non-zero (T1923).
+///
+/// Scope is exactly the [`changed_fields`] field list (see
+/// [`changed_fields_between_views`]): view-only edits such as a
+/// `name`-only change do not count, and both sides are sanitized
+/// and compared with exact `==`, so values that sanitize to the
+/// same thing are not a modification. Identical views are never
+/// modified.
+pub fn inspector_view_is_modified(current: &ClipPropsView, baseline: &ClipPropsView) -> bool {
+    !changed_fields_between_views(current, baseline).is_empty()
+}
+
+/// Number of model-backed fields whose sanitized value differs
+/// between `current` and `baseline` (T1923): the length of the
+/// [`changed_fields_between_views`] list shared with
+/// [`inspector_view_is_modified`], covering exactly the
+/// [`changed_fields`] fields. View-only edits such as a
+/// `name`-only change contribute `0`.
+pub fn count_changed_fields(current: &ClipPropsView, baseline: &ClipPropsView) -> usize {
+    changed_fields_between_views(current, baseline).len()
+}
+
 /// Refresh `view`'s model-backed fields from `clip`, but only when
 /// the view has no unsynced changes (see [`has_unsynced_changes`]).
 ///
@@ -2128,6 +2399,69 @@ pub fn load_props_preset(path: impl AsRef<Path>) -> Result<ClipPropsView, String
     let json = std::fs::read_to_string(path)
         .map_err(|e| format!("failed to read preset from {}: {e}", path.display()))?;
     props_from_json(&json).map_err(|e| format!("invalid preset in {}: {e}", path.display()))
+}
+
+/// Stable string slug (anchor) for an inspector section title (T1901).
+///
+/// Rule, applied in order: the title is trimmed and lowercased
+/// (Unicode [`char::to_lowercase`]); every character for which
+/// [`char::is_alphanumeric`] is false becomes a `-`; runs of
+/// separators collapse to a single `-`; and edge `-`s are dropped.
+/// Unicode alphanumeric characters are kept as-is after lowercasing
+/// — the check is `char::is_alphanumeric`, not ASCII-only, and there
+/// is no transliteration — so `"Café Über"` slugs to `"café-über"`,
+/// not `"cafe-uber"`. Digits are alphanumeric and kept.
+///
+/// If nothing alphanumeric remains (empty, whitespace-only, or
+/// punctuation-only titles), the slug is the fixed fallback
+/// `"section"`. Examples: `"Audio effects"` -> `"audio-effects"`,
+/// `"  SPEED  Ramp!! "` -> `"speed-ramp"`, `""` -> `"section"`.
+///
+/// This `String` slug *is* the anchor (built per title at runtime,
+/// so no `&'static str` anchor is possible); titles differing only
+/// by case, whitespace, or punctuation slug identically and so
+/// share an anchor — see [`inspector_section_id`].
+pub fn inspector_section_slug(title: &str) -> String {
+    let mut slug = String::new();
+    for ch in title.trim().chars() {
+        for lowered in ch.to_lowercase() {
+            if lowered.is_alphanumeric() {
+                slug.push(lowered);
+            } else if !slug.is_empty() && !slug.ends_with('-') {
+                slug.push('-');
+            }
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    if slug.is_empty() {
+        "section".to_string()
+    } else {
+        slug
+    }
+}
+
+/// Stable [`egui::Id`] for an inspector section (T1901): the anchor
+/// for future scroll-to-section, delegating to
+/// [`inspector_section_slug`] as
+/// `egui::Id::new(format!("inspector.section.{slug}"))`.
+///
+/// Empty/punctuation-only titles use the slug fallback, i.e.
+/// `"inspector.section.section"`. Titles that differ only by case,
+/// whitespace, or punctuation map to the same id (by design: the id
+/// identifies the section's displayed title, canonically), so this
+/// is not a uniqueness registry for duplicate titles.
+///
+/// Follow-up (not wired): no `CollapsingHeader` in this file passes
+/// `.id(inspector_section_id(...))` yet — the headers still rely on
+/// egui's automatic ids. A scroll-to-section feature can adopt this
+/// id incrementally per section.
+pub fn inspector_section_id(title: &str) -> egui::Id {
+    egui::Id::new(format!(
+        "inspector.section.{}",
+        inspector_section_slug(title)
+    ))
 }
 
 /// Panic-message extraction for [`render_inspector_section_isolated`]:
@@ -5226,6 +5560,43 @@ mod tests {
         assert_eq!(view, before);
     }
 
+    #[test]
+    fn inspector_view_is_modified_identical_views_are_unmodified() {
+        let clip = sample_model_clip();
+        let baseline = ClipPropsView::from_model_clip(&clip);
+        let current = baseline.clone();
+        assert!(!inspector_view_is_modified(&current, &baseline));
+        assert_eq!(count_changed_fields(&current, &baseline), 0);
+    }
+
+    #[test]
+    fn inspector_view_is_modified_detects_one_model_backed_field_change() {
+        let clip = sample_model_clip(); // start 1, vol 0.6
+        let baseline = ClipPropsView::from_model_clip(&clip);
+
+        // `start_sec` is covered by changed_fields, so this counts.
+        let mut current = baseline.clone();
+        current.start_sec = 2.0;
+        assert!(inspector_view_is_modified(&current, &baseline));
+        assert_eq!(count_changed_fields(&current, &baseline), 1);
+
+        current.volume = 0.7;
+        assert!(inspector_view_is_modified(&current, &baseline));
+        assert_eq!(count_changed_fields(&current, &baseline), 2);
+    }
+
+    #[test]
+    fn inspector_view_is_modified_ignores_name_only_change() {
+        // `name` is view-only and absent from the changed_fields
+        // list, so a name-only change is not a modification.
+        let clip = sample_model_clip();
+        let baseline = ClipPropsView::from_model_clip(&clip);
+        let mut current = baseline.clone();
+        current.name = "Renamed".to_string();
+        assert!(!inspector_view_is_modified(&current, &baseline));
+        assert_eq!(count_changed_fields(&current, &baseline), 0);
+    }
+
     // --- speed-ramp key mapping + alignment (T1665) ---
 
     fn sample_speed_keyframe(
@@ -5636,5 +6007,274 @@ mod tests {
         // ...and any other payload type falls back to generic (None).
         let other: Box<dyn std::any::Any + Send> = Box::new(42_i32);
         assert_eq!(inspector_section_panic_message(&other), None);
+    }
+
+    // --- section anchors (T1901) ---
+
+    #[test]
+    fn inspector_section_slug_table() {
+        // (title, expected slug): trim + lowercase, non-alphanumeric
+        // -> '-', runs collapsed, edge '-'s dropped, empty -> "section".
+        // Unicode alphanumeric chars are kept (char::is_alphanumeric,
+        // no transliteration), just lowercased.
+        let cases = [
+            // Spaces and case.
+            ("Audio effects", "audio-effects"),
+            ("  Transform  ", "transform"),
+            ("SPEED RAMP", "speed-ramp"),
+            ("Nested sequence", "nested-sequence"),
+            // Punctuation runs collapse to one separator.
+            ("Audio & Video", "audio-video"),
+            ("Speed--Ramp", "speed-ramp"),
+            ("speed_ramp", "speed-ramp"), // '_' is non-alphanumeric
+            ("Clip's volume", "clip-s-volume"),
+            ("Nested sequence (2)", "nested-sequence-2"),
+            ("--Audio--", "audio"), // edge separators dropped
+            // Digits are alphanumeric and kept.
+            ("3D transform!", "3d-transform"),
+            // Empty / content-free titles fall back to "section".
+            ("", "section"),
+            ("   ", "section"),
+            ("!!!", "section"),
+            (" - ", "section"),
+            // Unicode alphanumeric kept, lowercased, not transliterated.
+            ("Café Über", "café-über"),
+            ("naïve—approach", "naïve-approach"), // em dash separates
+        ];
+        for (title, expected) in cases {
+            assert_eq!(
+                inspector_section_slug(title),
+                expected,
+                "title = {title:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn inspector_section_id_delegates_to_slug() {
+        // Exact construction: Id::new("inspector.section.{slug}").
+        assert_eq!(
+            inspector_section_id("Audio effects"),
+            egui::Id::new(format!("inspector.section.{}", "audio-effects"))
+        );
+        assert_eq!(
+            inspector_section_id(""),
+            egui::Id::new(format!("inspector.section.{}", "section"))
+        );
+        // Canonicalisation: case/whitespace/punctuation-only
+        // differences share the id; different slugs do not.
+        assert_eq!(
+            inspector_section_id("  AUDIO -- effects!! "),
+            inspector_section_id("Audio effects")
+        );
+        assert_eq!(inspector_section_id(""), inspector_section_id("!!!"));
+        assert_ne!(
+            inspector_section_id("Audio"),
+            inspector_section_id("Audio effects")
+        );
+    }
+
+    // --- numeric drafts + multi-clip merge (T1831) ---
+
+    #[test]
+    fn draft_from_value_formats_trimmed_and_sanitizes() {
+        // (input, expected text, expected committed): trimmed Display
+        // formatting — no trailing zeros, full precision kept.
+        let cases = [
+            (2.0, "2", 2.0),
+            (2.5, "2.5", 2.5),
+            (2.50, "2.5", 2.5),
+            (-3.25, "-3.25", -3.25),
+            (0.0, "0", 0.0),
+            (-0.0, "0", 0.0),
+            (100.0, "100", 100.0),
+            (10.10, "10.1", 10.1),
+            (0.5, "0.5", 0.5),
+            (0.000001, "0.000001", 0.000001),
+            (1.23456789, "1.23456789", 1.23456789),
+        ];
+        for (value, expected_text, expected_committed) in cases {
+            let draft = draft_from_value(value);
+            assert_eq!(draft.text, expected_text, "value = {value}");
+            assert_eq!(draft.committed, expected_committed, "value = {value}");
+            if expected_committed == 0.0 {
+                assert!(draft.committed.is_sign_positive(), "value = {value}");
+            }
+            // A fresh draft is never dirty against its own value.
+            assert!(!draft_is_dirty(&draft, value), "value = {value}");
+        }
+
+        // Non-finite input sanitizes to 0 / "0" (web draft semantics).
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let draft = draft_from_value(value);
+            assert_eq!(draft.text, "0", "value = {value}");
+            assert_eq!(draft.committed, 0.0, "value = {value}");
+            assert!(draft.committed.is_sign_positive(), "value = {value}");
+        }
+    }
+
+    #[test]
+    fn draft_commit_success_table_leaves_text_as_typed() {
+        // (text, fallback, expected return/committed, expected text):
+        // success updates only `committed`; the text is untouched.
+        let cases = [
+            ("3.5", 9.0, 3.5, "3.5"),
+            ("  -2.50  ", 9.0, -2.5, "  -2.50  "),
+            ("+4", 0.0, 4.0, "+4"),
+            (".5", 0.0, 0.5, ".5"),
+            ("5.", 0.0, 5.0, "5."),
+            ("1e3", 0.0, 1000.0, "1e3"),
+            ("0", 9.0, 0.0, "0"),
+        ];
+        for (text, fallback, expected, expected_text) in cases {
+            let mut draft = draft_from_value(9.0);
+            draft.text = text.to_string();
+            assert_eq!(draft_commit(&mut draft, fallback), expected, "text = {text:?}");
+            assert_eq!(draft.committed, expected, "text = {text:?}");
+            assert_eq!(draft.text, expected_text, "text = {text:?}");
+        }
+
+        // A parsed -0.0 commits as a positive 0.0.
+        let mut draft = draft_from_value(9.0);
+        draft.text = "-0".to_string();
+        assert_eq!(draft_commit(&mut draft, 9.0), 0.0);
+        assert_eq!(draft.committed, 0.0);
+        assert!(draft.committed.is_sign_positive());
+        assert_eq!(draft.text, "-0");
+    }
+
+    #[test]
+    fn draft_commit_failure_table_resets_to_formatted_fallback() {
+        // (text, fallback, expected return/committed, expected text):
+        // every unparseable/non-finite text resets to the fallback.
+        let cases = [
+            ("", 7.25, 7.25, "7.25"),
+            ("   ", 7.25, 7.25, "7.25"),
+            ("abc", 7.25, 7.25, "7.25"),
+            ("1a", 7.25, 7.25, "7.25"),
+            ("--1", 7.25, 7.25, "7.25"),
+            ("NaN", 7.25, 7.25, "7.25"),
+            ("inf", 7.25, 7.25, "7.25"),
+            ("-inf", 7.25, 7.25, "7.25"),
+            ("1e400", 7.25, 7.25, "7.25"),
+            ("1_000", 7.25, 7.25, "7.25"),
+            ("-", -3.5, -3.5, "-3.5"),
+            ("oops", 2.0, 2.0, "2"),
+        ];
+        for (text, fallback, expected, expected_text) in cases {
+            let mut draft = draft_from_value(9.0);
+            draft.text = text.to_string();
+            assert_eq!(draft_commit(&mut draft, fallback), expected, "text = {text:?}");
+            assert_eq!(draft.committed, expected, "text = {text:?}");
+            assert_eq!(draft.text, expected_text, "text = {text:?}");
+        }
+
+        // A non-finite fallback is sanitized to 0 / "0" on reset.
+        for fallback in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut draft = draft_from_value(9.0);
+            draft.text = "abc".to_string();
+            assert_eq!(draft_commit(&mut draft, fallback), 0.0, "fallback = {fallback}");
+            assert_eq!(draft.committed, 0.0, "fallback = {fallback}");
+            assert!(draft.committed.is_sign_positive(), "fallback = {fallback}");
+            assert_eq!(draft.text, "0", "fallback = {fallback}");
+        }
+    }
+
+    #[test]
+    fn draft_is_dirty_table() {
+        // (text, current, expected dirty). `committed` is pinned to a
+        // stale 999.0 throughout: only text vs current decides.
+        let cases: &[(&str, f64, bool)] = &[
+            ("2.5", 2.5, false),
+            ("2.50", 2.5, false),
+            (" 2.5 ", 2.5, false),
+            ("+2.5", 2.5, false),
+            ("-0", 0.0, false),
+            ("1.0000000005", 1.0, false), // within 1e-9
+            ("1.000000002", 1.0, true),   // beyond 1e-9
+            ("3", 2.5, true),
+            ("2.5", 2.500000002, true),
+            ("", 2.5, false),    // blank: unparseable but empty
+            ("   ", 2.5, false), // whitespace-only counts as empty
+            ("abc", 2.5, true),
+            ("-", 2.5, true),
+            ("NaN", 2.5, true), // parses non-finite: treated unparseable
+            ("inf", 2.5, true),
+            ("2.5", f64::NAN, true),
+            ("2.5", f64::INFINITY, true),
+        ];
+        for (text, current, expected) in cases {
+            let draft = NumericDraft {
+                text: (*text).to_string(),
+                committed: 999.0,
+            };
+            assert_eq!(
+                draft_is_dirty(&draft, *current),
+                *expected,
+                "text = {text:?}, current = {current}"
+            );
+        }
+    }
+
+    #[test]
+    fn merged_scalar_table() {
+        let cases: &[(&[f64], Option<f64>)] = &[
+            (&[], None),
+            (&[1.5], Some(1.5)),
+            (&[2.0, 2.0, 2.0], Some(2.0)),
+            // Within 1e-9 of the first: the first value, not an average.
+            (&[1.0, 1.0000000005], Some(1.0)),
+            (&[2.0, 2.0000000005, 1.9999999995], Some(2.0)),
+            (&[2.0, 2.000000002], None),
+            (&[1.0, 2.0], None),
+            (&[-3.25, -3.25], Some(-3.25)),
+            (&[1000.0, 1000.0], Some(1000.0)), // no range clamp
+            // Compared against the first, not chained pairwise.
+            (&[0.0, 0.0000000009, 0.0000000018], None),
+            // Any non-finite entry -> None, even unanimous infinities.
+            (&[f64::NAN], None),
+            (&[1.0, f64::NAN], None),
+            (&[f64::INFINITY, f64::INFINITY], None),
+            (&[f64::NEG_INFINITY], None),
+            (&[1.0, f64::INFINITY], None),
+        ];
+        for (values, expected) in cases {
+            assert_eq!(merged_scalar(values), *expected, "values = {values:?}");
+        }
+
+        // -0.0 merges with 0.0 and returns a positive zero.
+        let merged = merged_scalar(&[-0.0, 0.0]).expect("unanimous");
+        assert_eq!(merged, 0.0);
+        assert!(merged.is_sign_positive());
+    }
+
+    #[test]
+    fn merged_volume_db_table() {
+        let cases: &[(&[f32], Option<f32>)] = &[
+            (&[], None),
+            (&[-6.5], Some(-6.5)),
+            (&[-6.5, -6.5, -6.5], Some(-6.5)),
+            (&[0.0, 0.0000000005], Some(0.0)), // within 1e-9 of the first
+            (&[0.0, 0.000000002], None),       // beyond 1e-9
+            (&[-12.0, 0.0], None),
+            (&[3.0, 4.0], None),
+            // No -60..=12 clamp and no conversion: dB passes through.
+            (&[20.0, 20.0], Some(20.0)),
+            (&[-70.0, -70.0], Some(-70.0)),
+            // Any non-finite entry -> None, even unanimous infinities.
+            (&[f32::NAN], None),
+            (&[0.0, f32::NAN], None),
+            (&[f32::INFINITY, f32::INFINITY], None),
+            (&[f32::NEG_INFINITY], None),
+            (&[-6.5, f32::INFINITY], None),
+        ];
+        for (values, expected) in cases {
+            assert_eq!(merged_volume_db(values), *expected, "values = {values:?}");
+        }
+
+        // -0.0 merges with 0.0 and returns a positive zero.
+        let merged = merged_volume_db(&[-0.0, 0.0]).expect("unanimous");
+        assert_eq!(merged, 0.0);
+        assert!(merged.is_sign_positive());
     }
 }

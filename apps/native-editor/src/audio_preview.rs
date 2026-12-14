@@ -13,10 +13,13 @@
 //!   reports `Audio: reverse shuttle silent` instead of playing garbage.
 //! - **Default output device only (stream routing).** Enumeration and
 //!   name-resolution helpers ([`enumerate_output_devices`] /
-//!   [`resolve_output_device_name`]) exist (MIGRATION 3.9.5, T1711), but
-//!   the stream builder still probes the default device on each build
-//!   and on the next play after a device loss; routing a stream to a
-//!   selected device and persisting that selection are follow-ups.
+//!   [`resolve_output_device_name`]) exist (MIGRATION 3.9.5, T1711), as
+//!   do the device-object lookups [`find_output_device_by_name`] /
+//!   [`default_output_device_or_err`] (T1861), but the stream builder
+//!   still probes the default device on each build and on the next
+//!   play after a device loss; opening a stream on a selected device
+//!   (in the preview backend) and persisting that selection are
+//!   follow-ups.
 //! - **Audio failure never affects video.** Every failure is a typed
 //!   [`AudioPreviewError`] return or a [`PreviewAudioEvent`]; the worst
 //!   case is labelled silence (the pre-existing behaviour).
@@ -181,6 +184,64 @@ pub fn sanitize_volume(linear: f32) -> f32 {
     } else {
         linear.clamp(0.0, 4.0)
     }
+}
+
+/// Display label for a volume already expressed in decibels, formatted
+/// with one decimal place (`"{:.1} dB"`, e.g. `"-6.0 dB"`).
+///
+/// Sanitization follows this file's clamp helpers (cf.
+/// [`clamp_rate_preview`] / [`clamp_position_sec`], which replace a NaN
+/// input with the numeric `0.0` rather than propagating it) and the
+/// mixer fader's non-finite-to-unity rule noted on [`sanitize_volume`],
+/// applied in the dB domain:
+///
+/// - **NaN -> `"0.0 dB"`**: the NaN is replaced by numeric `0.0` (unity
+///   gain) before formatting; a NaN label must never be shown.
+/// - **`-0.0` -> `"0.0 dB"`**: negative zero is normalized to positive
+///   `0.0`. The same normalization covers any finite value that would
+///   render as `"-0.0"` at one decimal place (e.g. `-0.04`), so a label
+///   never shows a signed zero.
+/// - **Infinities are preserved, not sanitized to a number**: `-inf`
+///   renders as `"-inf dB"` -- the silence label, matching
+///   [`volume_linear_label`] of a `0.0` gain, whose dB value is
+///   `-inf` -- and `+inf` renders as `"inf dB"`. There is no dB-domain
+///   clamp in this file to sanitize them against.
+/// - **Finite values are formatted unclamped** at one decimal place;
+///   this helper imposes no dB range of its own.
+pub fn volume_db_label(volume_db: f32) -> String {
+    let db = if volume_db.is_nan() { 0.0 } else { volume_db };
+    let db = if db.is_finite() && format!("{db:.1}") == "-0.0" {
+        0.0
+    } else {
+        db
+    };
+    format!("{db:.1} dB")
+}
+
+/// Display label for a linear volume gain, converted to decibels first
+/// and then formatted by [`volume_db_label`].
+///
+/// There is no `db_to_linear` / `linear_to_db` helper in this file, so
+/// the conversion is local: amplitude gain in dB is
+/// `20.0 * linear.log10()` (20, not 10 -- this is an amplitude factor,
+/// not a power ratio). The gain is sanitized with [`sanitize_volume`]
+/// first (finite clamps to `0.0..=4.0`, NaN and negative become `0.0`,
+/// `+inf` becomes `4.0`), so the conversion only ever sees
+/// `0.0..=4.0`.
+///
+/// Edge decisions, pinned by tests:
+///
+/// - **Silence is `"-inf dB"`**: a sanitized `0.0` gain gives
+///   `log10(0.0) = -inf`, which [`volume_db_label`] preserves. Silence
+///   is never shown as `0.0 dB` (unity) -- so a linear `NaN`, which
+///   [`sanitize_volume`] fails silent to `0.0` ("a NaN gain must never
+///   reach samples"), labels as `"-inf dB"` here, unlike a direct
+///   [`volume_db_label`] NaN (see its docs for the dB-domain rule).
+/// - Unity (`1.0`) is `"0.0 dB"`; `0.5` is `"-6.0 dB"`; the sanitized
+///   maximum (`4.0`, also reached from `+inf`) is `"12.0 dB"`.
+pub fn volume_linear_label(linear: f32) -> String {
+    let db = 20.0 * sanitize_volume(linear).log10();
+    volume_db_label(db)
 }
 
 /// Ring capacity in frames for a WAV at `sample_rate`: exactly
@@ -1047,6 +1108,41 @@ pub fn pump_status_text_for(
     status_text_for(position_sec, duration_sec, playing, reverse, error)
 }
 
+/// One-line label for the preview backend itself (distinct from the
+/// playback status row in [`status_text_for`]).
+///
+/// There is no backend/status enum in this file: backend state is the
+/// free fields on [`AudioPreviewHandle`] / `SharedState` -- whether the
+/// engine thread has been spawned (`cmd_tx.is_some()`, lazy: probed on
+/// first use, see [`AudioPreviewHandle::new`] /
+/// [`AudioPreviewHandle::try_new`]) and the output device the stream
+/// was built on (`SharedState::device_name`, surfaced by
+/// [`AudioPreviewHandle::device_name`]; `None` until a stream build
+/// records one). This helper composes exactly those two fields:
+///
+/// - `backend_present == false` -> `"Audio preview: not initialized"`,
+///   regardless of `device_name` (a stale device name with no backend
+///   is not ready);
+/// - `backend_present == true` with `device_name` `Some` of a non-blank
+///   name -> `"Audio preview: ready ({name})"`, with surrounding
+///   whitespace on the name trimmed
+///   (e.g. `"Audio preview: ready (Speakers)"`);
+/// - `backend_present == true` with `device_name` `None` or blank ->
+///   `"Audio preview: ready"`.
+///
+/// "Ready" here means only that the backend/engine is present; it does
+/// not assert that a source is loaded or that a device exists -- those
+/// are [`status_text_for`]'s and [`output_device_summary`]'s jobs.
+pub fn preview_backend_label_for(backend_present: bool, device_name: Option<&str>) -> String {
+    if !backend_present {
+        return "Audio preview: not initialized".to_string();
+    }
+    match device_name.and_then(trimmed_nonempty) {
+        Some(name) => format!("Audio preview: ready ({name})"),
+        None => "Audio preview: ready".to_string(),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Audio output device enumeration + selection (MIGRATION 3.9.5 PARTIAL,
 // T1711): lib-side enumeration/resolution only. Routing the preview
@@ -1175,6 +1271,69 @@ pub fn output_device_summary(devices: &[AudioDeviceInfo]) -> String {
         Some(name) => format!("System default: {name}"),
         None => "No output devices".to_string(),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Audio output device object lookup by name (T1861, follow-up to the
+// T1711 enumeration above): resolves a live `cpal::Device` object only.
+// Opening a stream on a named device in the preview backend (and
+// persisting the selection, the T1755 settings field) is the caller's
+// follow-up -- these helpers never open a stream.
+// ---------------------------------------------------------------------------
+
+/// Find a live output device object by name via the default cpal host,
+/// mirroring the voiceover input-device lookup pattern (trimmed
+/// exact-match iteration over the host's devices).
+///
+/// - A blank / whitespace-only `name` yields
+///   `Err("device name must not be empty")` without touching the host.
+/// - Otherwise the request is trimmed and compared (exact,
+///   case-sensitive) against each device's trimmed `name()`; devices
+///   whose `name()` fails are skipped, like [`enumerate_output_devices`].
+/// - The first match yields `Ok(device)`.
+/// - No match -- including no available host or a failed
+///   `output_devices()` enumeration -- yields
+///   `Err(format!("output device not found: {name}"))`.
+///
+/// Never panics and never opens a stream.
+pub fn find_output_device_by_name(name: &str) -> Result<cpal::Device, String> {
+    let wanted = match trimmed_nonempty(name) {
+        Some(wanted) => wanted,
+        None => return Err("device name must not be empty".to_string()),
+    };
+    if cpal::available_hosts().is_empty() {
+        return Err(format!("output device not found: {name}"));
+    }
+    let host = cpal::default_host();
+    let iter = match host.output_devices() {
+        Ok(iter) => iter,
+        Err(_) => return Err(format!("output device not found: {name}")),
+    };
+    for device in iter {
+        if let Ok(device_name) = device.name() {
+            if trimmed_nonempty(&device_name).as_deref() == Some(wanted.as_str()) {
+                return Ok(device);
+            }
+        }
+    }
+    Err(format!("output device not found: {name}"))
+}
+
+/// The system-default output device object, as a `Result`.
+///
+/// Wrapper over the host's `default_output_device()` probe already used
+/// in this file (`enumerate_output_devices` /
+/// `build_preview_output_stream`): `Ok(device)` when the platform
+/// reports a default output device, `Err("no output device")` when no
+/// audio host is available or there is no default. Never panics and
+/// never opens a stream.
+pub fn default_output_device_or_err() -> Result<cpal::Device, String> {
+    if cpal::available_hosts().is_empty() {
+        return Err("no output device".to_string());
+    }
+    let host = cpal::default_host();
+    host.default_output_device()
+        .ok_or_else(|| "no output device".to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -2826,6 +2985,15 @@ impl AudioPreviewHandle {
             self.shared.last_error().as_deref(),
         )
     }
+
+    /// One-line preview-backend label (see
+    /// [`preview_backend_label_for`]), composed from this handle's
+    /// actual free fields: the engine thread has been spawned
+    /// (`cmd_tx.is_some()`) and the device the stream was built on
+    /// ([`Self::device_name`]).
+    pub fn backend_label(&self) -> String {
+        preview_backend_label_for(self.cmd_tx.is_some(), self.device_name().as_deref())
+    }
 }
 
 impl Drop for AudioPreviewHandle {
@@ -2944,6 +3112,67 @@ mod tests {
         assert_eq!(sanitize_volume(f32::NEG_INFINITY), 0.0);
         assert_eq!(sanitize_volume(f32::NAN), 0.0, "NaN must never reach samples");
         assert_eq!(sanitize_volume(f32::INFINITY), 4.0, "design 4.7 table");
+    }
+
+    #[test]
+    fn volume_db_label_table() {
+        assert_eq!(volume_db_label(0.0), "0.0 dB");
+        assert_eq!(volume_db_label(-0.0), "0.0 dB", "-0.0 normalized to 0.0");
+        assert_eq!(volume_db_label(-0.04), "0.0 dB", "renders-'-0.0' normalized");
+        assert_eq!(volume_db_label(0.04), "0.0 dB");
+        assert_eq!(volume_db_label(1.0), "1.0 dB");
+        assert_eq!(volume_db_label(-6.0), "-6.0 dB");
+        assert_eq!(volume_db_label(2.56), "2.6 dB");
+        assert_eq!(volume_db_label(-12.34), "-12.3 dB");
+        assert_eq!(volume_db_label(6.0206), "6.0 dB");
+        assert_eq!(volume_db_label(-60.0), "-60.0 dB");
+        assert_eq!(volume_db_label(100.0), "100.0 dB", "finite: unclamped");
+        assert_eq!(volume_db_label(f32::NAN), "0.0 dB", "NaN -> numeric 0.0");
+        // Silence decision pin: -inf is preserved (see volume_db_label docs),
+        // never sanitized to the unity label.
+        assert_eq!(volume_db_label(f32::NEG_INFINITY), "-inf dB", "silence label");
+        assert_eq!(volume_db_label(f32::INFINITY), "inf dB");
+    }
+
+    #[test]
+    fn volume_linear_label_table() {
+        assert_eq!(volume_linear_label(1.0), "0.0 dB", "unity");
+        assert_eq!(volume_linear_label(0.5), "-6.0 dB");
+        assert_eq!(volume_linear_label(2.0), "6.0 dB");
+        assert_eq!(volume_linear_label(0.25), "-12.0 dB");
+        assert_eq!(volume_linear_label(0.1), "-20.0 dB");
+        assert_eq!(volume_linear_label(0.01), "-40.0 dB");
+        assert_eq!(volume_linear_label(0.001), "-60.0 dB");
+        assert_eq!(volume_linear_label(4.0), "12.0 dB", "sanitized maximum");
+        // sanitize_volume runs first: out-of-range gains clamp to 4.0...
+        assert_eq!(volume_linear_label(5.0), "12.0 dB");
+        assert_eq!(volume_linear_label(f32::INFINITY), "12.0 dB");
+        assert_eq!(volume_linear_label(f32::MAX), "12.0 dB");
+        // ...and silence (incl. the fail-silent NaN/negative sanitizations)
+        // pins to "-inf dB", never the unity label.
+        assert_eq!(volume_linear_label(0.0), "-inf dB", "silence label");
+        assert_eq!(volume_linear_label(-0.0), "-inf dB");
+        assert_eq!(volume_linear_label(-1.0), "-inf dB");
+        assert_eq!(volume_linear_label(f32::NEG_INFINITY), "-inf dB");
+        assert_eq!(
+            volume_linear_label(f32::NAN),
+            "-inf dB",
+            "NaN gain fails silent via sanitize_volume"
+        );
+        // Consistency: the label is the dB conversion (20*log10) formatted
+        // by volume_db_label for every in-range gain.
+        for linear in [0.001_f32, 0.1, 0.25, 0.5, 1.0, 2.0, 4.0] {
+            assert_eq!(
+                volume_linear_label(linear),
+                volume_db_label(20.0 * linear.log10()),
+                "{linear}"
+            );
+        }
+        assert_eq!(
+            volume_linear_label(0.0),
+            volume_db_label(f32::NEG_INFINITY),
+            "silence agrees across both labels"
+        );
     }
 
     #[test]
@@ -3249,6 +3478,50 @@ mod tests {
         );
     }
 
+    #[test]
+    fn preview_backend_label_for_table() {
+        // No backend: not initialized, device name ignored.
+        assert_eq!(
+            preview_backend_label_for(false, None),
+            "Audio preview: not initialized"
+        );
+        assert_eq!(
+            preview_backend_label_for(false, Some("Speakers")),
+            "Audio preview: not initialized",
+            "no backend: device name ignored"
+        );
+        // Backend present, no usable device name recorded yet.
+        assert_eq!(preview_backend_label_for(true, None), "Audio preview: ready");
+        assert_eq!(
+            preview_backend_label_for(true, Some("   ")),
+            "Audio preview: ready",
+            "blank device name is no device name"
+        );
+        assert_eq!(
+            preview_backend_label_for(true, Some("")),
+            "Audio preview: ready",
+            "empty device name is no device name"
+        );
+        // Backend present with a device: ready, name shown trimmed.
+        assert_eq!(
+            preview_backend_label_for(true, Some("Speakers")),
+            "Audio preview: ready (Speakers)"
+        );
+        assert_eq!(
+            preview_backend_label_for(true, Some("  Speakers  ")),
+            "Audio preview: ready (Speakers)",
+            "device name is trimmed"
+        );
+    }
+
+    #[test]
+    fn backend_label_handle_not_initialized() {
+        // A fresh handle has spawned no engine thread (lazy `new()`),
+        // so the composed label is the not-initialized variant.
+        let handle = AudioPreviewHandle::new();
+        assert_eq!(handle.backend_label(), "Audio preview: not initialized");
+    }
+
     // --- Audio output device selection (MIGRATION 3.9.5, T1711) -------------
 
     #[test]
@@ -3386,6 +3659,40 @@ mod tests {
             assert_eq!(output_device_summary(&devices), "No output devices");
         } else {
             assert!(output_device_summary(&devices).starts_with("System default: "));
+        }
+    }
+
+    // --- Audio output device object lookup by name (T1861) ------------------
+
+    #[test]
+    fn find_output_device_by_name_blank_name_err() {
+        // Blank names are rejected before any host is touched.
+        for name in ["", "   ", "\t\n"] {
+            match find_output_device_by_name(name) {
+                Err(err) => assert_eq!(err, "device name must not be empty", "{name:?}"),
+                Ok(_) => panic!("blank device name must be Err: {name:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn find_output_device_by_name_unknown_name_err_contains_name() {
+        // Host may have devices on CI, but this name is guaranteed to miss.
+        let unknown = "OpenReel T1861 device definitely not present 9f3k2";
+        match find_output_device_by_name(unknown) {
+            Err(err) => assert!(err.contains(unknown), "err must contain name: {err}"),
+            Ok(_) => panic!("unknown device name must be Err"),
+        }
+    }
+
+    #[test]
+    fn default_output_device_or_err_shape_only() {
+        // Host-dependent shape test: a default device may or may not
+        // exist on the CI host; either outcome is correct, and neither
+        // may panic.
+        match default_output_device_or_err() {
+            Ok(_device) => {}
+            Err(_err) => {}
         }
     }
 

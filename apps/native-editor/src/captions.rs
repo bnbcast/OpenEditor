@@ -106,6 +106,13 @@
 //! selection valid; the selected-cue inspector wires Split / Merge /
 //! Nudge-left / Nudge-right buttons to the split/merge/shift wrappers.
 //!
+//! Pure translation application ([`apply_translations`] /
+//! [`translated_cues_with_fallback`]) replaces cue texts positionally
+//! with caller-supplied translations, preserving times and speaker (and,
+//! in the fallback variant, an original text wherever a translation is
+//! missing or blank). Producing the translations — the translation
+//! engine — is the caller's follow-up; these helpers only apply them.
+//!
 //! Pure caption find & replace ([`CaptionSearchOptions`] /
 //! [`count_caption_matches`] / [`replace_caption_matches`]) mirrors the
 //! web `createCaptionSearch` in `apps/web/src/utils/caption-search.ts`
@@ -133,6 +140,23 @@
 //! (cps/wpm are skipped for `duration <= 0`, exactly as web's
 //! `duration > 0` guard), and severity is not carried by the native
 //! issue struct.
+//!
+//! Pure CEA-608 SEI builders ([`build_sei_caption_payload`] /
+//! [`build_cc_data_payload`] / [`build_cea608_sei_nal`] /
+//! [`sei_payload_hex`]) mirror web `buildCcDataPayload` /
+//! `buildCea608SeiNal` in `packages/core/src/captions/cea608-sei.ts`
+//! (ATSC A/53 `cc_data` in a `user_data_registered_itu_t_t35` SEI, the
+//! x264 `-a53cc` shape; goldens from `cea608-sei.test.ts`). Adaptation:
+//! the web input is CEA-608 byte pairs ([`Cc608Pair`]), not a cue —
+//! web derives pairs from cue text via its SCC encoder
+//! (`captions/scc.ts`, scheduled per frame by `sccToFrameSchedule`),
+//! which has no native port yet, and [`CaptionCueView`] carries only
+//! text/times/speaker, so these builders take pairs exactly as web
+//! does. Invalid pair counts (0 or > [`CEA608_SEI_MAX_PAIRS`]) yield
+//! an empty payload/NAL/hex instead of web's throw; inserting the NAL
+//! into AVCC samples / MP4 files (`insertSeiIntoAvccSample` in
+//! `cea608-sei.ts`, `export/caption-sei-embed.ts`) is not ported —
+//! the integrator owns sample muxing.
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -1000,6 +1024,92 @@ pub fn merge_cue_sets(
 }
 
 // ---------------------------------------------------------------------------
+// Pure helpers: apply per-cue translations to cue texts
+// ---------------------------------------------------------------------------
+
+/// Apply `translations` to `cues` positionally: `translations[i]`
+/// replaces `cues[i].text` on a clone, preserving each cue's start/end
+/// times and speaker and the slice order/count. The input slice is
+/// untouched. Pure.
+///
+/// This is only the *application* step. Producing one translation per
+/// cue (the translation engine) is the caller's follow-up — this helper
+/// takes the finished `Vec<String>` and pairs it index-for-index.
+///
+/// * Replacement is verbatim: a non-blank translation replaces the text
+///   exactly as given (never trimmed); trimming is used only to decide
+///   blankness (below). Supplying each cue's current text therefore
+///   round-trips: the result equals `cues`.
+/// * Errors are exact `String`s, checked in this order, with no partial
+///   result:
+///   1. Length mismatch: ``translations len {a} != cues len {b}`` where
+///      `a` is `translations.len()` and `b` is `cues.len()` (e.g.
+///      `"translations len 1 != cues len 2"`).
+///   2. Blank translation: `blank translation at index {i}`, where `i`
+///      is the 0-based index of the *first* translation whose trimmed
+///      ([`str::trim`]) text is empty. A blank is an error here — never a
+///      silent keep of the original text (that lenient behaviour is
+///      [`translated_cues_with_fallback`]'s job).
+///
+/// Empty `cues` with empty `translations` is `Ok(vec![])`.
+pub fn apply_translations(
+    cues: &[CaptionCueView],
+    translations: &[String],
+) -> Result<Vec<CaptionCueView>, String> {
+    if translations.len() != cues.len() {
+        return Err(format!(
+            "translations len {} != cues len {}",
+            translations.len(),
+            cues.len()
+        ));
+    }
+    for (index, translation) in translations.iter().enumerate() {
+        if translation.trim().is_empty() {
+            return Err(format!("blank translation at index {index}"));
+        }
+    }
+    Ok(cues
+        .iter()
+        .zip(translations.iter())
+        .map(|(cue, translation)| CaptionCueView {
+            text: translation.clone(),
+            ..cue.clone()
+        })
+        .collect())
+}
+
+/// Lenient variant of [`apply_translations`]: apply `translations`
+/// positionally as there, but never fail. The result always has
+/// `cues.len()` cues (start/end times, speaker, order preserved; inputs
+/// untouched), resolving each cue independently:
+///
+/// * present and non-blank (`translations.get(i)` exists and its
+///   trimmed text is non-empty): the translation, verbatim (never
+///   trimmed), replaces the cue's text;
+/// * missing (a short `translations` slice ends before `i`) or blank
+///   (trimmed-empty, [`str::trim`]): the cue's original text is kept.
+///
+/// Translations beyond `cues.len()` are ignored. When the lengths match
+/// and no translation is blank, this returns exactly the `Ok` value of
+/// [`apply_translations`]; empty `translations` returns a plain clone
+/// of `cues`. Pure.
+pub fn translated_cues_with_fallback(
+    cues: &[CaptionCueView],
+    translations: &[String],
+) -> Vec<CaptionCueView> {
+    cues.iter()
+        .enumerate()
+        .map(|(index, cue)| match translations.get(index) {
+            Some(translation) if !translation.trim().is_empty() => CaptionCueView {
+                text: translation.clone(),
+                ..cue.clone()
+            },
+            _ => cue.clone(),
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
 // Pure helpers: caption find & replace (literal search, web parity)
 // ---------------------------------------------------------------------------
 
@@ -1428,6 +1538,28 @@ pub fn caption_qc_visible_rows(text: &str) -> Vec<String> {
         .map(|row| row.trim().to_string())
         .filter(|row| !row.is_empty())
         .collect()
+}
+
+/// Number of words in one cue, counted over its visible rows via
+/// [`caption_qc_visible_rows`]: `<...>` markup tags and `{\...}`
+/// override blocks are stripped first (so they are never counted as
+/// words), blank rows drop out, and words are the whitespace-separated
+/// runs across the rows joined with one space. This matches the word
+/// count [`run_caption_qc`] uses internally for its WPM check, so
+/// e.g. `"<b>hello world</b>"` counts as 2. Only `text` is measured;
+/// the speaker is ignored. Empty or markup-only text counts as 0.
+/// Pure.
+pub fn cue_word_count(cue: &CaptionCueView) -> usize {
+    caption_qc_visible_rows(&cue.text)
+        .join(" ")
+        .split_whitespace()
+        .count()
+}
+
+/// Total number of words across `cues`: the sum of [`cue_word_count`]
+/// over every cue. Empty slice counts as 0. Pure.
+pub fn cues_total_words(cues: &[CaptionCueView]) -> usize {
+    cues.iter().map(cue_word_count).sum()
 }
 
 /// JS `Math.round(n * 10^places) / 10^places` (`caption-qc.ts:77-80`):
@@ -2547,6 +2679,143 @@ pub fn build_ass_with_style(cues: &[CaptionCueView], style: &AssStyle) -> String
         ));
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// Pure CEA-608 SEI payload builders (ATSC A/53 cc_data, web parity)
+// ---------------------------------------------------------------------------
+
+/// One CEA-608 field-1 (CC1) byte pair: the two bytes sent with one
+/// video frame, each already carrying its odd-parity bit as produced
+/// by an SCC encoder. Mirrors web `Cc608Pair`
+/// (`packages/core/src/captions/cea608-sei.ts:20`). Pure type alias.
+pub type Cc608Pair = (u8, u8);
+
+/// Maximum byte pairs one `cc_data` payload can carry: the count
+/// rides in the 5-bit `cc_count` field (`0x40 | count`), so 31 is
+/// the ceiling. Mirrors web's guard in `buildCcDataPayload`
+/// (`cea608-sei.ts:80`, "cc_data carries 1 to 31 byte pairs").
+pub const CEA608_SEI_MAX_PAIRS: usize = 31;
+
+/// Build the ATSC A/53 `cc_data()` payload (the bytes inside the
+/// T.35 wrapper) for `pairs`, mirroring web `buildCcDataPayload`
+/// (`cea608-sei.ts:79-100`) byte for byte:
+///
+/// `B5 00 31 'G' 'A' '9' '4' 03 (0x40 | count) FF`, then per pair
+/// `FC a b` (marker bits + cc_valid + cc_type 0 = NTSC line 21,
+/// field 1; the pair bytes are copied verbatim, parity included),
+/// then a trailing `FF` marker byte. The result is
+/// `11 + 3 * pairs.len()` bytes.
+///
+/// * Input is byte pairs, not a [`CaptionCueView`]: web derives the
+///   pairs from cue text through its SCC encoder and schedules one
+///   pair per frame (`sccToFrameSchedule`, `cea608-sei.ts:39-76`);
+///   native has no SCC encoder yet and the view carries only
+///   text/times/speaker, so — like web — this builder takes the
+///   pairs directly. Callers embedding into video send one pair per
+///   frame as its own payload (see [`build_cea608_sei_nal`]).
+/// * Invalid counts (0 pairs, or more than [`CEA608_SEI_MAX_PAIRS`])
+///   yield an empty vec: web throws `"cc_data carries 1 to 31 byte
+///   pairs."` (`cea608-sei.ts:80`); this module's pure builders
+///   return empty instead of panicking — callers must chunk longer
+///   pair runs into payloads of at most 31 pairs. Pure; writes no
+///   files.
+pub fn build_sei_caption_payload(pairs: &[Cc608Pair]) -> Vec<u8> {
+    if pairs.is_empty() || pairs.len() > CEA608_SEI_MAX_PAIRS {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(11 + pairs.len() * 3);
+    // itu_t_t35_country_code 0xB5 (United States), provider_code
+    // 0x00 0x31 (ATSC), 'G' 'A' '9' '4', user_data_type_code 0x03
+    // (cc_data) — the T.35 header web writes at cea608-sei.ts:83-90.
+    out.extend_from_slice(&[0xb5, 0x00, 0x31, 0x47, 0x41, 0x39, 0x34, 0x03]);
+    out.push(0x40 | pairs.len() as u8); // process_cc_data_flag + cc_count
+    out.push(0xff); // em_data
+    for &(a, b) in pairs {
+        out.push(0xfc); // marker bits + cc_valid + cc_type 0 (field 1)
+        out.push(a);
+        out.push(b);
+    }
+    out.push(0xff); // marker_bits
+    out
+}
+
+/// The ATSC A/53 `cc_data()` payload for `pairs` under web's name
+/// (`buildCcDataPayload`, `cea608-sei.ts:79`). Delegates to
+/// [`build_sei_caption_payload`] unchanged. Pure.
+pub fn build_cc_data_payload(pairs: &[Cc608Pair]) -> Vec<u8> {
+    build_sei_caption_payload(pairs)
+}
+
+/// Lowercase hex (two chars per byte, no separators) of the
+/// [`build_sei_caption_payload`] bytes for `pairs` — e.g. the web
+/// golden pair `[(0x94, 0x2c), (0xc8, 0xc5)]` renders as
+/// `"b50031474139340342fffc942cfcc8c5ff"`. Web has no payload-hex
+/// helper (its `hex4` in `scc.ts` formats single SCC words); this
+/// is the native convenience over the same payload bytes, not a
+/// second wire format. Empty for invalid pair counts, exactly like
+/// the payload builder. Pure.
+pub fn sei_payload_hex(pairs: &[Cc608Pair]) -> String {
+    let payload = build_sei_caption_payload(pairs);
+    let mut hex = String::with_capacity(payload.len() * 2);
+    for byte in payload {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    hex
+}
+
+/// RBSP -> NAL payload: insert an emulation-prevention `0x03` after
+/// two consecutive zero bytes when the next byte is `<= 0x03`, so no
+/// start code can appear inside the NAL. Port of web `escapeRbsp`
+/// (`cea608-sei.ts:103-115`). Pure.
+fn escape_rbsp(rbsp: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rbsp.len());
+    let mut zeros = 0usize;
+    for &byte in rbsp {
+        if zeros >= 2 && byte <= 3 {
+            out.push(0x03);
+            zeros = 0;
+        }
+        out.push(byte);
+        zeros = if byte == 0 { zeros + 1 } else { 0 };
+    }
+    out
+}
+
+/// Build one complete SEI NAL unit (header `0x06`, no length prefix
+/// or start code) carrying the [`build_sei_caption_payload`] for
+/// `pairs`, mirroring web `buildCea608SeiNal` (`cea608-sei.ts:118-128`):
+/// payloadType `0x04` (`user_data_registered_itu_t_t35`), the
+/// payloadSize in the 255-run encoding (a `0xFF` byte per full 255,
+/// then the remainder — unreachable for valid payloads here, whose
+/// 14..=104 byte sizes fit one byte, but kept for web parity), the
+/// payload, `0x80` rbsp_trailing_bits, and emulation-prevention
+/// escaping via `escape_rbsp`.
+///
+/// Invalid pair counts yield an empty vec (see
+/// [`build_sei_caption_payload`]). Inserting the NAL before the
+/// first VCL NAL of an AVCC sample is *not* included — web's
+/// `insertSeiIntoAvccSample` / file-level embed pass remain the
+/// integrator's muxing step. Pure; writes no files.
+pub fn build_cea608_sei_nal(pairs: &[Cc608Pair]) -> Vec<u8> {
+    let payload = build_sei_caption_payload(pairs);
+    if payload.is_empty() {
+        return Vec::new();
+    }
+    let mut rbsp = Vec::with_capacity(payload.len() + 3);
+    rbsp.push(0x04); // payloadType: user_data_registered_itu_t_t35
+    let mut size = payload.len();
+    while size >= 255 {
+        rbsp.push(0xff);
+        size -= 255;
+    }
+    rbsp.push(size as u8);
+    rbsp.extend_from_slice(&payload);
+    rbsp.push(0x80); // rbsp_trailing_bits
+    let mut nal = Vec::with_capacity(rbsp.len() + 1);
+    nal.push(0x06); // SEI NAL unit header (forbidden_zero_bit 0, nal_ref_idc 0, type 6)
+    nal.extend_from_slice(&escape_rbsp(&rbsp));
+    nal
 }
 
 // ---------------------------------------------------------------------------
@@ -4974,6 +5243,83 @@ mod tests {
         assert_eq!(fields.len(), 23, "V4+ Style field count: {fields:?}");
     }
 
+    // -- CEA-608 SEI payload (web cea608-sei.test.ts goldens) ------------------
+
+    #[test]
+    fn sei_payload_matches_web_golden_and_hex() {
+        // Golden from cea608-sei.test.ts:32-41 (buildCcDataPayload): the
+        // B5 00 31 'GA94' 03 header, count byte 0x42 (0x40 | 2), em_data
+        // 0xFF, one FC triplet per pair, trailing 0xFF marker.
+        let expected: Vec<u8> = vec![
+            0xb5, 0x00, 0x31, 0x47, 0x41, 0x39, 0x34, 0x03, 0x42, 0xff, 0xfc, 0x94, 0x2c, 0xfc,
+            0xc8, 0xc5, 0xff,
+        ];
+        let pairs = [(0x94, 0x2c), (0xc8, 0xc5)];
+        assert_eq!(build_sei_caption_payload(&pairs), expected);
+        // The web name delegates unchanged.
+        assert_eq!(build_cc_data_payload(&pairs), expected);
+        assert_eq!(
+            sei_payload_hex(&pairs),
+            "b50031474139340342fffc942cfcc8c5ff"
+        );
+    }
+
+    #[test]
+    fn cea608_sei_nal_matches_web_golden() {
+        // Golden from cea608-sei.test.ts:43-49 (buildCea608SeiNal with
+        // [[0x94, 0x2c]]): NAL header 0x06, payload type 4, payload size
+        // 14 (11 + 3), the cc_data payload, rbsp trailing bits 0x80.
+        let nal = build_cea608_sei_nal(&[(0x94, 0x2c)]);
+        assert_eq!(
+            nal,
+            vec![
+                0x06, 0x04, 0x0e, 0xb5, 0x00, 0x31, 0x47, 0x41, 0x39, 0x34, 0x03, 0x41, 0xff,
+                0xfc, 0x94, 0x2c, 0xff, 0x80,
+            ]
+        );
+        assert_eq!(nal[0], 0x06);
+        assert_eq!(nal[1], 0x04);
+        assert_eq!(nal[2], 14);
+        assert_eq!(*nal.last().unwrap(), 0x80);
+    }
+
+    #[test]
+    fn cea608_sei_nal_has_no_start_code_sequence_like_web() {
+        // Port of cea608-sei.test.ts:51-56: emulation prevention means
+        // no 00 00 0x00..=0x03 triple may appear inside the NAL, and
+        // the 0x03 user_data_type_code byte is present in the payload.
+        let nal = build_cea608_sei_nal(&[(0x00, 0x00), (0x00, 0x01)]);
+        assert!(
+            !nal.windows(3).any(|w| w[0] == 0 && w[1] == 0 && w[2] <= 3),
+            "{nal:?}"
+        );
+        assert!(nal.contains(&0x03), "{nal:?}");
+        assert_eq!(nal[2], 17, "payload size 11 + 2*3: {nal:?}");
+    }
+
+    #[test]
+    fn sei_payload_pair_count_limits_match_web_throw() {
+        // Web throws "cc_data carries 1 to 31 byte pairs."
+        // (cea608-sei.ts:80, asserted at cea608-sei.test.ts:40);
+        // native builders yield empty instead of panicking.
+        assert!(build_sei_caption_payload(&[]).is_empty());
+        assert!(build_cc_data_payload(&[]).is_empty());
+        assert!(build_cea608_sei_nal(&[]).is_empty());
+        assert_eq!(sei_payload_hex(&[]), "");
+        // The 31-pair ceiling is exact: 11 + 31*3 = 104 bytes and
+        // the count byte is 0x40 | 31 = 0x5f.
+        let max_pairs = vec![(0x00u8, 0x00u8); CEA608_SEI_MAX_PAIRS];
+        let payload = build_sei_caption_payload(&max_pairs);
+        assert_eq!(payload.len(), 104);
+        assert_eq!(payload[8], 0x5f);
+        assert_eq!(build_cea608_sei_nal(&max_pairs).len(), 104 + 4);
+        // 32 pairs exceed the 5-bit cc_count: empty everywhere.
+        let too_many = vec![(0x00u8, 0x00u8); CEA608_SEI_MAX_PAIRS + 1];
+        assert!(build_sei_caption_payload(&too_many).is_empty());
+        assert!(build_cea608_sei_nal(&too_many).is_empty());
+        assert_eq!(sei_payload_hex(&too_many), "");
+    }
+
     // -- cue timing: shift ----------------------------------------------------
 
     #[test]
@@ -6316,6 +6662,39 @@ mod tests {
     }
 
     #[test]
+    fn cue_word_count_and_cues_total_words() {
+        // Plain text: whitespace runs across the cue.
+        assert_eq!(cue_word_count(&cue(0.0, 1.0, "hello world")), 2);
+        assert_eq!(cue_word_count(&cue(0.0, 1.0, "one")), 1);
+        assert_eq!(cue_word_count(&cue(0.0, 1.0, "")), 0);
+        assert_eq!(cue_word_count(&cue(0.0, 1.0, "  \n\t  ")), 0);
+        // Runs of whitespace (incl. newlines) split words, never
+        // produce empty ones; all visible rows contribute.
+        assert_eq!(cue_word_count(&cue(0.0, 1.0, "a  b\nc\r\nd")), 4);
+        // Markup tags are not words: counting goes through
+        // `caption_qc_visible_rows`, as the QC WPM check does.
+        assert_eq!(cue_word_count(&cue(0.0, 1.0, "<b>hello world</b>")), 2);
+        assert_eq!(
+            cue_word_count(&cue(0.0, 1.0, "<i>hello</i> {\\an8}world\nagain")),
+            3
+        );
+        assert_eq!(cue_word_count(&cue(0.0, 1.0, "<b></b>")), 0);
+        // Speaker is never counted, matching QC.
+        let spoken = CaptionCueView::new(0.0, 1.0, "hello", Some("Ada Lovelace".to_string()));
+        assert_eq!(cue_word_count(&spoken), 1);
+
+        // Total is the sum over cues; empty slice is 0.
+        assert_eq!(cues_total_words(&[]), 0);
+        assert_eq!(cues_total_words(&[cue(0.0, 1.0, "hello world")]), 2);
+        let cues = vec![
+            cue(0.0, 1.0, "<b>hello world</b>"),
+            cue(1.0, 2.0, ""),
+            cue(2.0, 3.0, "one\ntwo three"),
+        ];
+        assert_eq!(cues_total_words(&cues), 5);
+    }
+
+    #[test]
     fn caption_qc_cps_threshold_boundary_and_message() {
         // 36 chars / 2s = 18cps > 17 (web warning fixture, minus the
         // severity the native struct does not carry).
@@ -6440,7 +6819,8 @@ mod tests {
             cue(1.0, 2.0, "two"),
             cue(5.0, 6.0, "three"),
         ];
-        let overlaps: Vec<&str> = run_caption_qc(&long)
+        let binding = run_caption_qc(&long);
+        let overlaps: Vec<&str> = binding
             .iter()
             .filter(|i| i.kind == CaptionQcKind::OverlappingCues)
             .map(|i| i.message.as_str())
@@ -6515,5 +6895,146 @@ mod tests {
         let lines = caption_qc_display_lines(&cues, &issues);
         assert_eq!(lines.len(), CAPTION_QC_MAX_LISTED_ISSUES);
         assert!(lines[0].starts_with(&cues[0].timecode_range()));
+    }
+
+    // -- translation application -------------------------------------------
+
+    #[test]
+    fn apply_translations_replaces_text_preserving_times_and_speaker() {
+        let cues = vec![
+            CaptionCueView::new(1.0, 2.5, "Hello", Some("Ada".to_string())),
+            CaptionCueView::new(3.0, 4.0, "World", None),
+        ];
+        let translations = vec!["Bonjour".to_string(), "  Monde  ".to_string()];
+        let applied = apply_translations(&cues, &translations).expect("valid translations");
+        assert_eq!(applied.len(), 2);
+        // Verbatim replacement (no trimming); times/speaker preserved.
+        assert_eq!(applied[0].text, "Bonjour");
+        assert_eq!(applied[1].text, "  Monde  ");
+        assert_eq!(applied[0].start_sec, 1.0);
+        assert_eq!(applied[0].end_sec, 2.5);
+        assert_eq!(applied[0].speaker, Some("Ada".to_string()));
+        assert_eq!(applied[1].start_sec, 3.0);
+        assert_eq!(applied[1].end_sec, 4.0);
+        assert_eq!(applied[1].speaker, None);
+        // Pure: the input slice is untouched.
+        assert_eq!(cues[0].text, "Hello");
+        assert_eq!(cues[1].text, "World");
+    }
+
+    #[test]
+    fn apply_translations_roundtrips_current_texts_and_empty() {
+        let cues = vec![
+            cue(0.0, 1.0, "Hello"),
+            CaptionCueView::new(1.0, 2.0, "World", Some("Ada".to_string())),
+        ];
+        let translations: Vec<String> = cues.iter().map(|cue| cue.text.clone()).collect();
+        assert_eq!(apply_translations(&cues, &translations), Ok(cues.clone()));
+        assert_eq!(apply_translations(&[], &[]), Ok(vec![]));
+    }
+
+    #[test]
+    fn apply_translations_length_mismatch_exact_error() {
+        let cues = vec![cue(0.0, 1.0, "one"), cue(1.0, 2.0, "two")];
+        assert_eq!(
+            apply_translations(&cues, &["only".to_string()]),
+            Err("translations len 1 != cues len 2".to_string())
+        );
+        assert_eq!(
+            apply_translations(
+                &cues,
+                &["a".to_string(), "b".to_string(), "c".to_string()]
+            ),
+            Err("translations len 3 != cues len 2".to_string())
+        );
+        assert_eq!(
+            apply_translations(&[], &["extra".to_string()]),
+            Err("translations len 1 != cues len 0".to_string())
+        );
+    }
+
+    #[test]
+    fn apply_translations_blank_exact_error_no_silent_keep() {
+        let cues = vec![
+            cue(0.0, 1.0, "one"),
+            cue(1.0, 2.0, "two"),
+            cue(2.0, 3.0, "three"),
+        ];
+        assert_eq!(
+            apply_translations(
+                &cues,
+                &["uno".to_string(), "".to_string(), "tres".to_string()]
+            ),
+            Err("blank translation at index 1".to_string())
+        );
+        // Whitespace-only counts as blank; the first blank wins.
+        assert_eq!(
+            apply_translations(
+                &cues,
+                &[" \t\n".to_string(), "".to_string(), "tres".to_string()]
+            ),
+            Err("blank translation at index 0".to_string())
+        );
+        // Length is checked before blankness.
+        assert_eq!(
+            apply_translations(&cues, &["".to_string()]),
+            Err("translations len 1 != cues len 3".to_string())
+        );
+    }
+
+    #[test]
+    fn translated_cues_with_fallback_matches_strict_when_complete() {
+        let cues = vec![
+            CaptionCueView::new(0.0, 1.0, "Hello", Some("Ada".to_string())),
+            cue(1.0, 2.0, "World"),
+        ];
+        let translations = vec!["Bonjour".to_string(), "Monde".to_string()];
+        assert_eq!(
+            translated_cues_with_fallback(&cues, &translations),
+            apply_translations(&cues, &translations).expect("valid translations")
+        );
+        // Identity translations round-trip to the original cues.
+        let identity: Vec<String> = cues.iter().map(|cue| cue.text.clone()).collect();
+        assert_eq!(translated_cues_with_fallback(&cues, &identity), cues);
+    }
+
+    #[test]
+    fn translated_cues_with_fallback_per_index_on_mismatch_and_blank() {
+        let cues = vec![
+            CaptionCueView::new(0.0, 1.0, "one", Some("Ada".to_string())),
+            cue(1.0, 2.0, "two"),
+            cue(2.0, 3.0, "three"),
+        ];
+        // Blank at 0 keeps the original, valid at 1 replaces, and the
+        // missing translation at 2 (short slice) keeps the original.
+        let applied =
+            translated_cues_with_fallback(&cues, &["  ".to_string(), "dos".to_string()]);
+        assert_eq!(applied.len(), 3);
+        assert_eq!(applied[0].text, "one");
+        assert_eq!(applied[1].text, "dos");
+        assert_eq!(applied[2].text, "three");
+        assert_eq!(applied[0].start_sec, 0.0);
+        assert_eq!(applied[0].end_sec, 1.0);
+        assert_eq!(applied[0].speaker, Some("Ada".to_string()));
+        assert_eq!(applied[1].start_sec, 1.0);
+        assert_eq!(applied[2].end_sec, 3.0);
+        // Extra translations beyond the cue count are ignored.
+        let extra = translated_cues_with_fallback(
+            &cues,
+            &[
+                "uno".to_string(),
+                "dos".to_string(),
+                "tres".to_string(),
+                "cuatro".to_string(),
+            ],
+        );
+        assert_eq!(extra.len(), 3);
+        assert_eq!(
+            extra.iter().map(|cue| cue.text.as_str()).collect::<Vec<_>>(),
+            vec!["uno", "dos", "tres"]
+        );
+        // No translations at all is a plain clone; input untouched.
+        assert_eq!(translated_cues_with_fallback(&cues, &[]), cues);
+        assert_eq!(cues[1].text, "two");
     }
 }

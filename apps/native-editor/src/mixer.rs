@@ -280,6 +280,36 @@ pub fn pan_label(pan: f32) -> String {
     }
 }
 
+/// Format the master fader gain for display: `"{:.1} dB"` of the
+/// sanitized [`MixerState::master_gain_db`] — e.g. `0.0` is
+/// `"0.0 dB"`, `-6.0` is `"-6.0 dB"`, and `2.5` is `"2.5 dB"` (no
+/// explicit `+` sign on positive gains).
+///
+/// The stored gain is sanitized first via [`clamp_gain_db`], so a
+/// dirty directly-written value saturates at `-60..=12` dB,
+/// non-finite input (`NaN`, `+inf`, `-inf`) reads as unity
+/// (`"0.0 dB"`), and `-0.0` is normalised to `0.0` (`"0.0 dB"`,
+/// never `"-0.0 dB"`). Pure: `state` is not mutated.
+pub fn master_gain_label(state: &MixerState) -> String {
+    format!("{:.1} dB", clamp_gain_db(state.master_gain_db))
+}
+
+/// Format one track's fader gain for display: `"{:.1} dB"` of the
+/// sanitized [`TrackMixerState::gain_db`] — e.g. `0.0` is
+/// `"0.0 dB"`, `-12.5` is `"-12.5 dB"`, and `2.5` is `"2.5 dB"` (no
+/// explicit `+` sign on positive gains).
+///
+/// The stored gain is sanitized first via [`clamp_gain_db`], so a
+/// dirty directly-written value saturates at `-60..=12` dB,
+/// non-finite input (`NaN`, `+inf`, `-inf`) reads as unity
+/// (`"0.0 dB"`), and `-0.0` is normalised to `0.0` (`"0.0 dB"`,
+/// never `"-0.0 dB"`). This is the track's own fader gain: mute/solo
+/// state does not affect the label (a muted track still shows its
+/// fader position, not silence). Pure: `track` is not mutated.
+pub fn track_gain_label(track: &TrackMixerState) -> String {
+    format!("{:.1} dB", clamp_gain_db(track.gain_db))
+}
+
 /// Convert a gain in dB to a linear amplitude multiplier:
 /// `10^(db/20)` (so `0` dB -> `1.0`, `+6.02` dB -> `2.0`, `-6.02` dB ->
 /// `0.5`).
@@ -2242,6 +2272,77 @@ mod tests {
         assert_eq!(pan_label(f32::NAN), "Center");
         assert_eq!(pan_label(f32::INFINITY), "Center");
         assert_eq!(pan_label(f32::NEG_INFINITY), "Center");
+    }
+
+    #[test]
+    fn master_gain_label_formats_master_gain_db() {
+        let cases = [
+            (0.0, "0.0 dB"),
+            (-6.0, "-6.0 dB"),
+            (2.5, "2.5 dB"),
+            (-3.26, "-3.3 dB"),
+            (12.0, "12.0 dB"),
+            (-60.0, "-60.0 dB"),
+        ];
+        for (gain_db, expected) in cases {
+            let mut state = MixerState::default();
+            state.master_gain_db = gain_db;
+            assert_eq!(master_gain_label(&state), expected, "gain = {gain_db}");
+            // Pure: the stored gain is not rewritten.
+            assert_eq!(state.master_gain_db, gain_db, "gain = {gain_db}");
+        }
+    }
+
+    #[test]
+    fn master_gain_label_sanitizes_input() {
+        // Out-of-range saturates via `clamp_gain_db`; pure (no mutation).
+        let mut state = MixerState::default();
+        state.master_gain_db = 999.0;
+        assert_eq!(master_gain_label(&state), "12.0 dB");
+        assert_eq!(state.master_gain_db, 999.0);
+        state.master_gain_db = -999.0;
+        assert_eq!(master_gain_label(&state), "-60.0 dB");
+        assert_eq!(state.master_gain_db, -999.0);
+        // Non-finite falls back to unity; `-0.0` is normalised.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            state.master_gain_db = bad;
+            assert_eq!(master_gain_label(&state), "0.0 dB", "gain = {bad}");
+        }
+        state.master_gain_db = -0.0;
+        assert_eq!(master_gain_label(&state), "0.0 dB");
+    }
+
+    #[test]
+    fn track_gain_label_formats_track_gain_db() {
+        let cases = [
+            (0.0, "0.0 dB"),
+            (-12.5, "-12.5 dB"),
+            (2.5, "2.5 dB"),
+            (1.26, "1.3 dB"),
+            (12.0, "12.0 dB"),
+            (-60.0, "-60.0 dB"),
+        ];
+        for (gain_db, expected) in cases {
+            // Muted/soloed on purpose: the label is the fader gain,
+            // unaffected by mute/solo state.
+            let track = track(gain_db, true, true);
+            assert_eq!(track_gain_label(&track), expected, "gain = {gain_db}");
+            assert_eq!(track.gain_db, gain_db, "gain = {gain_db}");
+        }
+    }
+
+    #[test]
+    fn track_gain_label_sanitizes_input() {
+        assert_eq!(track_gain_label(&track(999.0, false, false)), "12.0 dB");
+        assert_eq!(track_gain_label(&track(-999.0, false, false)), "-60.0 dB");
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(
+                track_gain_label(&track(bad, false, false)),
+                "0.0 dB",
+                "gain = {bad}"
+            );
+        }
+        assert_eq!(track_gain_label(&track(-0.0, false, false)), "0.0 dB");
     }
 
     #[test]

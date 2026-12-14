@@ -110,6 +110,7 @@
 //! driving the state without rendering.
 
 use std::fmt;
+use std::io::{Cursor, File, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use egui::{Button, Checkbox, Color32, ProgressBar, Slider, TextEdit, Ui};
@@ -186,6 +187,24 @@ pub fn format_duration(duration_sec: f64) -> String {
     let mins = (sec / 60.0).floor();
     let rem = sec - mins * 60.0;
     format!("{}:{:05.2}", mins as u64, rem)
+}
+
+/// `mm:ss.s` label for the recording timer (T1928), e.g. `65.5` ->
+/// `"01:05.5"`. Pure delegate to [`crate::preview::format_timecode`]:
+/// that delegate sanitizes negative/non-finite input to 0, so such
+/// input naturally yields `"00:00.0"` here with no extra guard.
+pub fn recording_elapsed_label(elapsed_sec: f64) -> String {
+    crate::preview::format_timecode(elapsed_sec)
+}
+
+/// Seconds elapsed since `started_instant` (T1928): the wall-clock
+/// counterpart of [`recording_elapsed_label`]'s input, for callers
+/// timing a take from a stored `Instant` rather than accumulating
+/// frame dt into the state. Distinct from the
+/// `VoiceoverState::recording_elapsed_sec` accessor, which reads the
+/// accumulated elapsed stored in the state.
+pub fn recording_elapsed_sec(started_instant: std::time::Instant) -> f64 {
+    started_instant.elapsed().as_secs_f64()
 }
 
 // ---------------------------------------------------------------------------
@@ -1307,6 +1326,290 @@ pub fn silence_ratio(samples: &[f32], threshold: f32) -> f32 {
         .filter(|&&sample| !(sample.abs() >= threshold))
         .count();
     (silent as f32) / (samples.len() as f32)
+}
+
+// ---------------------------------------------------------------------------
+// WAV take duration (T1906): RIFF header parser for take files on disk
+//
+// [`RecordedTake::duration_sec`] is the duration reported while recording
+// (frames written / sample rate); this is the pure file/header counterpart
+// for when only the finished take file is at hand -- listing or importing
+// takes, or cross-checking the reported value against what is on disk.
+// Duration is `data_bytes / (sample_rate * channels * bits_per_sample / 8)`
+// (the `data` chunk size divided by the `fmt ` chunk's byte rate), computed
+// in `f64` throughout so no integer division truncates it.
+// ---------------------------------------------------------------------------
+
+/// Sample-format fields this parser needs from a `fmt ` chunk.
+struct WavFmtChunk {
+    sample_rate: u32,
+    channels: u16,
+    bits_per_sample: u16,
+}
+
+fn wav_duration_from_parts(fmt: &WavFmtChunk, data_bytes: u64) -> Result<f64, String> {
+    if fmt.sample_rate == 0 {
+        return Err("zero sample rate in fmt chunk".to_string());
+    }
+    if fmt.channels == 0 {
+        return Err("zero channels in fmt chunk".to_string());
+    }
+    if fmt.bits_per_sample == 0 {
+        return Err("zero bits per sample in fmt chunk".to_string());
+    }
+    let bytes_per_second =
+        fmt.sample_rate as f64 * fmt.channels as f64 * fmt.bits_per_sample as f64 / 8.0;
+    Ok(data_bytes as f64 / bytes_per_second)
+}
+
+/// Core chunk walk shared by [`wav_duration_sec`] (a `File`) and
+/// [`wav_duration_sec_from_bytes`] (a `Cursor` over the slice): walks RIFF
+/// subchunks by seeking, reads only chunk headers and the first 16 `fmt `
+/// bytes, and returns as soon as both `fmt ` and `data` sizes are known
+/// (in either order). The declared RIFF total size is not trusted -- the
+/// walk is bounded by the actual stream length, which is also what makes
+/// a chunk whose declared size runs past the end a truncation error.
+fn wav_duration_sec_from_reader<R: Read + Seek>(reader: &mut R) -> Result<f64, String> {
+    let len = reader
+        .seek(SeekFrom::End(0))
+        .map_err(|error| format!("failed to seek to end of WAV stream: {error}"))?;
+    reader.seek(SeekFrom::Start(0)).map_err(|error| {
+        format!("failed to seek to start of WAV stream: {error}")
+    })?;
+    if len < 12 {
+        return Err(format!(
+            "truncated WAV header: expected at least 12 bytes, found {len}"
+        ));
+    }
+    let mut header = [0u8; 12];
+    reader.read_exact(&mut header).map_err(|error| {
+        format!("truncated WAV header: failed to read the 12-byte RIFF header: {error}")
+    })?;
+    if &header[0..4] != b"RIFF" {
+        return Err(format!(
+            "not a RIFF file (found {:?})",
+            String::from_utf8_lossy(&header[0..4])
+        ));
+    }
+    if &header[8..12] != b"WAVE" {
+        return Err(format!(
+            "not a WAVE file (found {:?})",
+            String::from_utf8_lossy(&header[8..12])
+        ));
+    }
+
+    let mut fmt: Option<WavFmtChunk> = None;
+    let mut data_bytes: Option<u64> = None;
+    let mut offset: u64 = 12;
+    while offset + 8 <= len {
+        reader
+            .seek(SeekFrom::Start(offset))
+            .map_err(|error| format!("failed to seek to chunk at byte {offset}: {error}"))?;
+        let mut chunk_header = [0u8; 8];
+        reader.read_exact(&mut chunk_header).map_err(|error| {
+            format!("truncated chunk header at byte {offset}: {error}")
+        })?;
+        let chunk_size = u32::from_le_bytes([
+            chunk_header[4],
+            chunk_header[5],
+            chunk_header[6],
+            chunk_header[7],
+        ]) as u64;
+        let payload_start = offset + 8;
+        let Some(payload_end) = payload_start.checked_add(chunk_size) else {
+            return Err(format!(
+                "truncated chunk {:?} at byte {offset}: declared size {chunk_size} overflows the stream",
+                String::from_utf8_lossy(&chunk_header[0..4])
+            ));
+        };
+        if payload_end > len {
+            return Err(format!(
+                "truncated chunk {:?} at byte {offset}: declared {chunk_size} payload bytes but only {} remain",
+                String::from_utf8_lossy(&chunk_header[0..4]),
+                len - payload_start
+            ));
+        }
+        if &chunk_header[0..4] == b"fmt " && fmt.is_none() {
+            if chunk_size < 16 {
+                return Err(format!(
+                    "truncated fmt chunk at byte {offset}: size {chunk_size} is less than the 16-byte PCM fmt chunk"
+                ));
+            }
+            reader.seek(SeekFrom::Start(payload_start)).map_err(|error| {
+                format!("failed to seek to fmt chunk at byte {payload_start}: {error}")
+            })?;
+            let mut fmt_bytes = [0u8; 16];
+            reader.read_exact(&mut fmt_bytes).map_err(|error| {
+                format!("truncated fmt chunk at byte {offset}: {error}")
+            })?;
+            // PCM fmt layout: audio_format (0..2), channels (2..4),
+            // sample_rate (4..8), byte_rate (8..12), block_align (12..14),
+            // bits_per_sample (14..16). Any fmt extension bytes past the
+            // first 16 are skipped by the chunk walk below.
+            fmt = Some(WavFmtChunk {
+                channels: u16::from_le_bytes([fmt_bytes[2], fmt_bytes[3]]),
+                sample_rate: u32::from_le_bytes([
+                    fmt_bytes[4],
+                    fmt_bytes[5],
+                    fmt_bytes[6],
+                    fmt_bytes[7],
+                ]),
+                bits_per_sample: u16::from_le_bytes([fmt_bytes[14], fmt_bytes[15]]),
+            });
+            if let (Some(fmt_chunk), Some(data)) = (&fmt, data_bytes) {
+                return wav_duration_from_parts(fmt_chunk, data);
+            }
+        } else if &chunk_header[0..4] == b"data" && data_bytes.is_none() {
+            data_bytes = Some(chunk_size);
+            if let Some(fmt_chunk) = &fmt {
+                return wav_duration_from_parts(fmt_chunk, chunk_size);
+            }
+        }
+        // Chunks are word-aligned: an odd-sized payload is followed by
+        // one pad byte, which the next chunk starts after.
+        offset = payload_end + (chunk_size % 2);
+    }
+    if offset < len {
+        return Err(format!(
+            "truncated chunk header at byte {offset}: only {} of 8 header bytes remain",
+            len - offset
+        ));
+    }
+    let Some(fmt_chunk) = &fmt else {
+        return Err("missing fmt chunk".to_string());
+    };
+    let Some(data) = data_bytes else {
+        return Err("missing data chunk".to_string());
+    };
+    wav_duration_from_parts(fmt_chunk, data)
+}
+
+/// Duration in seconds of the WAV take at `path`, parsed from its RIFF
+/// header: the `fmt ` chunk's sample rate / channels / bits-per-sample and
+/// the `data` chunk size give
+/// `data_bytes / (sample_rate * channels * bits_per_sample / 8)`.
+///
+/// Streaming: the file is chunk-walked with `Seek`, so audio payloads --
+/// including the usually-large `data` chunk -- are skipped by seeking
+/// rather than read, and only the 12-byte RIFF header, each 8-byte chunk
+/// header, and the first 16 `fmt ` bytes ever enter memory. A take of any
+/// size therefore costs O(chunk count), not O(file size). (Use
+/// [`wav_duration_sec_from_bytes`] only for buffers already in memory,
+/// e.g. tests; never load a whole take just to measure it.)
+///
+/// Errors name `path` and cover: open failure, not `RIFF`/`WAVE`, a
+/// missing `fmt `/`data` chunk, zero sample rate / channels /
+/// bits-per-sample in the `fmt ` chunk, and any truncated header or chunk
+/// (including a chunk whose declared size runs past the end of the file).
+pub fn wav_duration_sec(path: &Path) -> Result<f64, String> {
+    let mut file = File::open(path)
+        .map_err(|error| format!("{}: failed to open WAV file: {error}", path.display()))?;
+    wav_duration_sec_from_reader(&mut file)
+        .map_err(|error| format!("{}: {error}", path.display()))
+}
+
+/// In-memory sibling of [`wav_duration_sec`]: the same RIFF chunk walk over
+/// a byte slice (via a `Cursor`, so the walk still seeks instead of copying
+/// payloads). Intended for tests and small/already-loaded buffers; for
+/// take files on disk prefer [`wav_duration_sec`], which never loads the
+/// audio payload into memory. Error messages match the file variant minus
+/// the path prefix.
+pub fn wav_duration_sec_from_bytes(bytes: &[u8]) -> Result<f64, String> {
+    let mut cursor = Cursor::new(bytes);
+    wav_duration_sec_from_reader(&mut cursor)
+}
+
+// ---------------------------------------------------------------------------
+// Level in dBFS (T1837): pure peak/RMS conversions for meter UI. These
+// are distinct from the linear helpers above/below ([`peak_level`] over
+// u8 samples and `rms_level_f32`, both clamped to `0.0..=1.0`): the
+// dBFS results are unclamped, so a sample above full scale (`|s| > 1.0`)
+// yields a positive dBFS value. Use [`level_dbfs_to_display`] to map a
+// dBFS value onto a meter range.
+// ---------------------------------------------------------------------------
+
+/// Convert a linear amplitude to decibels full-scale (`20 * log10`).
+/// An amplitude of `0.0` (or below, or NaN, defensively) is silence and
+/// yields `f32::NEG_INFINITY`; an infinite amplitude yields
+/// `f32::INFINITY`.
+fn amplitude_to_dbfs(amplitude: f64) -> f32 {
+    if !(amplitude > 0.0) {
+        return f32::NEG_INFINITY;
+    }
+    (20.0 * amplitude.log10()) as f32
+}
+
+/// Peak level in dBFS: `20 * log10(max |s|)` over `samples`.
+///
+/// Rules:
+/// - Empty input, all-silence input (peak `0.0`), and all-NaN input
+///   yield `f32::NEG_INFINITY` (there is no finite log of `0`).
+/// - NaN samples are ignored: they never raise the peak and never
+///   poison the result, so `[NaN, 0.5]` peaks at `0.5`.
+/// - An infinite-magnitude sample yields `f32::INFINITY`
+///   (`20 * log10(inf)`); magnitudes above `1.0` yield positive dBFS.
+///   The result is not clamped -- see [`level_dbfs_to_display`].
+pub fn peak_level_dbfs(samples: &[f32]) -> f32 {
+    let mut peak = 0.0f64;
+    for &sample in samples {
+        let magnitude = sample.abs();
+        if magnitude.is_nan() {
+            continue;
+        }
+        if (magnitude as f64) > peak {
+            peak = magnitude as f64;
+        }
+    }
+    amplitude_to_dbfs(peak)
+}
+
+/// RMS level in dBFS: `20 * log10(sqrt(mean(s^2)))` over `samples`,
+/// accumulated in `f64`.
+///
+/// Rules mirror [`peak_level_dbfs`]: empty input, silence, and all-NaN
+/// input yield `f32::NEG_INFINITY`; NaN samples are ignored entirely
+/// (excluded from both the sum of squares and the sample count, so
+/// `[0.5, NaN, -0.5]` has the RMS of `[0.5, -0.5]`); an
+/// infinite-magnitude sample yields `f32::INFINITY`; magnitudes above
+/// full scale yield positive dBFS. The result is not clamped -- see
+/// [`level_dbfs_to_display`].
+pub fn rms_level_dbfs(samples: &[f32]) -> f32 {
+    let mut sum_sq = 0.0f64;
+    let mut count = 0u64;
+    for &sample in samples {
+        if sample.is_nan() {
+            continue;
+        }
+        let value = sample as f64;
+        sum_sq += value * value;
+        count += 1;
+    }
+    if count == 0 {
+        return f32::NEG_INFINITY;
+    }
+    amplitude_to_dbfs((sum_sq / count as f64).sqrt())
+}
+
+/// Map a dBFS value onto a meter display range, clamped to
+/// `-60.0..=0.0`: values above `0.0` (at/above full scale) display as
+/// `0.0`, values below `-60.0` display as `-60.0`, and values in range
+/// pass through unchanged.
+///
+/// Non-finite inputs are defined rather than propagated (a meter must
+/// never render NaN): NaN displays as resting `-60.0`,
+/// `f32::NEG_INFINITY` (silence) as `-60.0`, and `f32::INFINITY` as
+/// full-scale `0.0`.
+pub fn level_dbfs_to_display(db: f32) -> f32 {
+    if db.is_nan() {
+        return -60.0;
+    }
+    if db == f32::INFINITY {
+        return 0.0;
+    }
+    if db == f32::NEG_INFINITY {
+        return -60.0;
+    }
+    db.clamp(-60.0, 0.0)
 }
 
 // ---------------------------------------------------------------------------
@@ -4510,6 +4813,36 @@ mod tests {
     }
 
     #[test]
+    fn recording_elapsed_label_matches_format_timecode() {
+        // Exact delegate behavior (`crate::preview::format_timecode`):
+        // `mm:ss.s`, negative/non-finite sanitizing to `"00:00.0"`.
+        for (elapsed_sec, expected) in [
+            (0.0, "00:00.0"),
+            (65.5, "01:05.5"),
+            (600.0, "10:00.0"),
+            (-2.0, "00:00.0"),
+            (f64::NAN, "00:00.0"),
+            (f64::INFINITY, "00:00.0"),
+            (f64::NEG_INFINITY, "00:00.0"),
+        ] {
+            assert_eq!(
+                recording_elapsed_label(elapsed_sec),
+                expected,
+                "elapsed {elapsed_sec}"
+            );
+        }
+    }
+
+    #[test]
+    fn recording_elapsed_sec_from_instant_is_small_and_nonnegative() {
+        let elapsed = recording_elapsed_sec(std::time::Instant::now());
+        assert!(
+            (0.0..1.0).contains(&elapsed),
+            "just-started instant should be < 1s in, got {elapsed}"
+        );
+    }
+
+    #[test]
     fn render_panel_smoke_idle_and_recording() {
         use egui::{Context, RawInput};
 
@@ -5556,6 +5889,70 @@ mod tests {
         // Non-power-of-two denominator: 1 of 3 silent.
         let third = silence_ratio(&[0.0, 0.5, -0.5], 0.1);
         assert!((third - 1.0 / 3.0).abs() < 1e-6, "1/3 ratio, got {third}");
+    }
+
+    // --- T1837: peak/RMS level in dBFS + meter display clamp -------------
+
+    #[test]
+    fn peak_level_dbfs_silence_full_scale_half_and_nan() {
+        // Silence and empty input have no finite log: -infinity.
+        assert_eq!(peak_level_dbfs(&[]), f32::NEG_INFINITY);
+        assert_eq!(peak_level_dbfs(&[0.0, -0.0, 0.0]), f32::NEG_INFINITY);
+        assert_eq!(peak_level_dbfs(&[f32::NAN, f32::NAN]), f32::NEG_INFINITY);
+        // Full scale (either sign) is exactly 0 dBFS.
+        assert_eq!(peak_level_dbfs(&[1.0]), 0.0);
+        assert_eq!(peak_level_dbfs(&[0.25, -1.0, 0.5]), 0.0);
+        // Half scale: 20 * log10(0.5) ~= -6.02 dB.
+        let half = peak_level_dbfs(&[0.1, -0.5, 0.25]);
+        assert!((half - -6.0206).abs() < 1e-4, "half scale, got {half}");
+        // NaN samples are ignored, not poisonous.
+        let mixed = peak_level_dbfs(&[f32::NAN, -0.5, f32::NAN, 0.25]);
+        assert!((mixed - -6.0206).abs() < 1e-4, "NaN mixed, got {mixed}");
+        // Above full scale is unclamped; infinity stays infinity.
+        let hot = peak_level_dbfs(&[2.0]);
+        assert!((hot - 6.0206).abs() < 1e-4, "2.0 peak, got {hot}");
+        assert_eq!(peak_level_dbfs(&[f32::INFINITY]), f32::INFINITY);
+        assert_eq!(peak_level_dbfs(&[f32::NEG_INFINITY]), f32::INFINITY);
+    }
+
+    #[test]
+    fn rms_level_dbfs_silence_full_scale_constant_and_nan() {
+        assert_eq!(rms_level_dbfs(&[]), f32::NEG_INFINITY);
+        assert_eq!(rms_level_dbfs(&[0.0, 0.0]), f32::NEG_INFINITY);
+        assert_eq!(rms_level_dbfs(&[f32::NAN]), f32::NEG_INFINITY);
+        // Full-scale square wave / constant: RMS 1.0 -> 0 dBFS.
+        assert_eq!(rms_level_dbfs(&[1.0, -1.0, 1.0, -1.0]), 0.0);
+        assert_eq!(rms_level_dbfs(&[-1.0]), 0.0);
+        // Constant 0.5 (either sign): RMS 0.5 -> ~-6.02 dBFS.
+        let constant = rms_level_dbfs(&[0.5, 0.5, 0.5, 0.5]);
+        assert!((constant - -6.0206).abs() < 1e-4, "constant 0.5, got {constant}");
+        let signed = rms_level_dbfs(&[0.5, -0.5, 0.5, -0.5]);
+        assert!((signed - -6.0206).abs() < 1e-4, "signed 0.5, got {signed}");
+        // NaN ignored entirely: excluded from sum AND count, so this
+        // averages the two 0.5-magnitude samples only.
+        let mixed = rms_level_dbfs(&[0.5, f32::NAN, -0.5, f32::NAN]);
+        assert!((mixed - -6.0206).abs() < 1e-4, "NaN mixed, got {mixed}");
+        // Infinite sample -> infinite RMS -> +infinity dBFS.
+        assert_eq!(rms_level_dbfs(&[0.0, f32::INFINITY]), f32::INFINITY);
+    }
+
+    #[test]
+    fn level_dbfs_to_display_clamps_and_defines_non_finite() {
+        // In range: unchanged.
+        assert_eq!(level_dbfs_to_display(0.0), 0.0);
+        assert_eq!(level_dbfs_to_display(-60.0), -60.0);
+        assert_eq!(level_dbfs_to_display(-6.0206), -6.0206);
+        assert_eq!(level_dbfs_to_display(-30.0), -30.0);
+        // Finite out of range: clamped to the meter ends.
+        assert_eq!(level_dbfs_to_display(3.0), 0.0);
+        assert_eq!(level_dbfs_to_display(-90.0), -60.0);
+        // Non-finite: NaN and -inf rest at -60, +inf pins full-scale 0.
+        assert_eq!(level_dbfs_to_display(f32::NAN), -60.0);
+        assert_eq!(level_dbfs_to_display(f32::NEG_INFINITY), -60.0);
+        assert_eq!(level_dbfs_to_display(f32::INFINITY), 0.0);
+        // Composition: silence (-inf dBFS) rests the meter, full scale pins it.
+        assert_eq!(level_dbfs_to_display(peak_level_dbfs(&[0.0])), -60.0);
+        assert_eq!(level_dbfs_to_display(rms_level_dbfs(&[1.0])), 0.0);
     }
 
     #[test]
@@ -7017,5 +7414,213 @@ mod tests {
         }
         backend.cancel();
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    // --- T1906: WAV RIFF header duration parser ---------------------------
+
+    fn wav_push_chunk(out: &mut Vec<u8>, id: &[u8; 4], payload: &[u8]) {
+        out.extend_from_slice(id);
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(payload);
+        if payload.len() % 2 == 1 {
+            out.push(0);
+        }
+    }
+
+    fn wav_fmt_payload(sample_rate: u32, channels: u16, bits_per_sample: u16) -> Vec<u8> {
+        let mut payload = vec![0u8; 16];
+        payload[0..2].copy_from_slice(&1u16.to_le_bytes()); // PCM
+        payload[2..4].copy_from_slice(&channels.to_le_bytes());
+        payload[4..8].copy_from_slice(&sample_rate.to_le_bytes());
+        let byte_rate = sample_rate * u32::from(channels) * u32::from(bits_per_sample) / 8;
+        payload[8..12].copy_from_slice(&byte_rate.to_le_bytes());
+        let block_align = channels * bits_per_sample / 8;
+        payload[12..14].copy_from_slice(&block_align.to_le_bytes());
+        payload[14..16].copy_from_slice(&bits_per_sample.to_le_bytes());
+        payload
+    }
+
+    fn synthetic_wav_with_chunks(chunks: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
+        let mut body = Vec::from(&b"WAVE"[..]);
+        for (id, payload) in chunks {
+            wav_push_chunk(&mut body, id, payload);
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        // RIFF size = "WAVE" (4) + all subchunks; the parser does not
+        // trust it, but keep the synthetic file well-formed anyway.
+        out.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
+        out.extend_from_slice(&body);
+        out
+    }
+
+    fn synthetic_wav(
+        sample_rate: u32,
+        channels: u16,
+        bits_per_sample: u16,
+        data_bytes: usize,
+    ) -> Vec<u8> {
+        synthetic_wav_with_chunks(&[
+            (*b"fmt ", wav_fmt_payload(sample_rate, channels, bits_per_sample)),
+            (*b"data", vec![0u8; data_bytes]),
+        ])
+    }
+
+    fn assert_wav_duration_err(bytes: &[u8], needle: &str) {
+        match wav_duration_sec_from_bytes(bytes) {
+            Ok(duration) => {
+                panic!("expected WAV error containing {needle:?}, got Ok({duration})")
+            }
+            Err(error) => assert!(
+                error.contains(needle),
+                "error {error:?} should contain {needle:?}"
+            ),
+        }
+    }
+
+    #[test]
+    fn wav_duration_stereo_48k_16bit_math_is_exact() {
+        // 48_000 frames/s * 2 channels * 16 bits / 8 = 192_000 bytes/s.
+        assert_eq!(
+            wav_duration_sec_from_bytes(&synthetic_wav(48_000, 2, 16, 192_000))
+                .expect("one second of stereo 48k/16 takes"),
+            1.0
+        );
+        assert_eq!(
+            wav_duration_sec_from_bytes(&synthetic_wav(48_000, 2, 16, 96_000))
+                .expect("half a second of stereo 48k/16 takes"),
+            0.5
+        );
+        assert_eq!(
+            wav_duration_sec_from_bytes(&synthetic_wav(48_000, 2, 16, 0))
+                .expect("empty data chunk is a zero-length take"),
+            0.0
+        );
+    }
+
+    #[test]
+    fn wav_duration_other_sample_formats() {
+        // Mono 44.1k/16: 88_200 bytes/s.
+        assert_eq!(
+            wav_duration_sec_from_bytes(&synthetic_wav(44_100, 1, 16, 88_200))
+                .expect("one second of mono 44.1k/16"),
+            1.0
+        );
+        // Stereo 48k/24: 48_000 * 2 * 24 / 8 = 288_000 bytes/s.
+        assert_eq!(
+            wav_duration_sec_from_bytes(&synthetic_wav(48_000, 2, 24, 144_000))
+                .expect("half a second of stereo 48k/24"),
+            0.5
+        );
+    }
+
+    #[test]
+    fn wav_duration_skips_unknown_odd_chunks_and_long_fmt() {
+        let mut long_fmt = wav_fmt_payload(48_000, 2, 16);
+        long_fmt.extend_from_slice(&[0, 0]); // 18-byte fmt (extra cbSize)
+        let bytes = synthetic_wav_with_chunks(&[
+            (*b"JUNK", vec![1, 2, 3]), // odd payload + pad byte, before fmt
+            (*b"fmt ", long_fmt),
+            (*b"LIST", vec![9, 9, 9, 9, 9]), // odd payload + pad, before data
+            (*b"data", vec![0u8; 192_000]),
+        ]);
+        assert_eq!(
+            wav_duration_sec_from_bytes(&bytes).expect("chunks around fmt/data are skipped"),
+            1.0
+        );
+    }
+
+    #[test]
+    fn wav_duration_data_chunk_before_fmt() {
+        let bytes = synthetic_wav_with_chunks(&[
+            (*b"data", vec![0u8; 192_000]),
+            (*b"fmt ", wav_fmt_payload(48_000, 2, 16)),
+        ]);
+        assert_eq!(
+            wav_duration_sec_from_bytes(&bytes).expect("data before fmt still parses"),
+            1.0
+        );
+    }
+
+    #[test]
+    fn wav_duration_malformed_bytes_errors() {
+        let valid = synthetic_wav(48_000, 2, 16, 192_000);
+
+        assert_wav_duration_err(&[], "truncated");
+        assert_wav_duration_err(b"RIFF", "truncated");
+        assert_wav_duration_err(&valid[..11], "truncated");
+
+        let mut not_riff = valid.clone();
+        not_riff[0..4].copy_from_slice(b"RIFX");
+        assert_wav_duration_err(&not_riff, "not a RIFF");
+
+        let mut not_wave = valid.clone();
+        not_wave[8..12].copy_from_slice(b"WVAE");
+        assert_wav_duration_err(&not_wave, "not a WAVE");
+
+        assert_wav_duration_err(
+            &synthetic_wav_with_chunks(&[(*b"data", vec![0u8; 16])]),
+            "missing fmt",
+        );
+        assert_wav_duration_err(
+            &synthetic_wav_with_chunks(&[(*b"fmt ", wav_fmt_payload(48_000, 2, 16))]),
+            "missing data",
+        );
+
+        assert_wav_duration_err(&synthetic_wav(0, 2, 16, 192_000), "zero sample rate");
+        assert_wav_duration_err(&synthetic_wav(48_000, 0, 16, 192_000), "zero channels");
+        assert_wav_duration_err(
+            &synthetic_wav(48_000, 2, 0, 192_000),
+            "zero bits per sample",
+        );
+
+        // Cut mid-data-payload: the data chunk declares more than remains.
+        assert_wav_duration_err(&valid[..valid.len() - 10], "truncated");
+        // fmt chunk shorter than the 16-byte PCM minimum.
+        assert_wav_duration_err(
+            &synthetic_wav_with_chunks(&[
+                (*b"fmt ", vec![0u8; 10]),
+                (*b"data", vec![0u8; 16]),
+            ]),
+            "fmt",
+        );
+        // Trailing partial chunk header after a complete fmt chunk.
+        let mut partial = synthetic_wav_with_chunks(&[(*b"fmt ", wav_fmt_payload(48_000, 2, 16))]);
+        partial.extend_from_slice(b"dat");
+        assert_wav_duration_err(&partial, "truncated");
+    }
+
+    #[test]
+    fn wav_duration_sec_reads_file_and_names_path_in_errors() {
+        let path = std::env::temp_dir().join(format!(
+            "openreel-voiceover-t1906-{}.wav",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        let bytes = synthetic_wav(48_000, 2, 16, 192_000);
+        std::fs::write(&path, &bytes).expect("write synthetic take");
+        let from_file = wav_duration_sec(&path);
+        let from_bytes = wav_duration_sec_from_bytes(&bytes);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(from_file.expect("valid take file"), 1.0);
+        assert_eq!(from_bytes.expect("valid synthetic wav"), 1.0);
+
+        std::fs::write(&path, b"not a wav file at all").expect("write garbage take");
+        let error = wav_duration_sec(&path).expect_err("garbage is not RIFF");
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            error.contains(&path.display().to_string()),
+            "error {error:?} should name {}",
+            path.display()
+        );
+        assert!(error.contains("not a RIFF"), "error {error:?}");
+
+        let missing_error = wav_duration_sec(&path).expect_err("removed take cannot open");
+        assert!(
+            missing_error.contains(&path.display().to_string()),
+            "error {missing_error:?} should name {}",
+            path.display()
+        );
     }
 }

@@ -98,6 +98,20 @@
 //! caller-supplied canvas size; unsupported kinds return `None`
 //! (see its docs).
 //!
+//! Rect overlap (T1855): [`shape_rects_overlap`] /
+//! [`shape_overlap_area_fraction`] test `[x, y, w, h]` rects for
+//! positive-area intersection, and [`overlapping_shape_indices`]
+//! lists the clips overlapping a given clip.
+//!
+//! Clip bounds (T1886): [`shape_clips_bounds`] unions the valid
+//! clips' `[x, y, w, h]` rects into `[min_x, min_y, max_x, max_y]`
+//! (distinct from the point hull [`svg_path_bounds`]), and
+//! [`shape_bounds_area`] measures such a bounds box.
+//!
+//! Point hit-testing (T1934): [`topmost_shape_at_point`] /
+//! [`shapes_at_point`] test a picture-fraction point against the
+//! clips' `rect_frac` boxes (half-open, spatial only).
+//!
 //! ```ignore
 //! // Next to the text overlay call in `app.rs`, over the same
 //! // resolved picture rect:
@@ -1781,6 +1795,230 @@ pub fn shape_rect(picture: Rect, clip: &ShapeOverlayClip) -> Rect {
     Rect::from_min_max(Pos2::new(left, top), Pos2::new(right, bottom))
 }
 
+/// A `[x, y, w, h]` rect as `f64`s, or `None` when any component is
+/// non-finite or a dimension is non-positive. Converting to `f64`
+/// first keeps `x + w` from overflowing for huge (but finite) `f32`
+/// components.
+fn validated_rect_frac(rect: &[f32; 4]) -> Option<(f64, f64, f64, f64)> {
+    let [x, y, w, h] = *rect;
+    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0
+    {
+        return None;
+    }
+    Some((f64::from(x), f64::from(y), f64::from(w), f64::from(h)))
+}
+
+/// Positive intersection `(width, height, area_of_a)` of two
+/// `[x, y, w, h]` rects, or `None` when either rect is invalid (see
+/// [`validated_rect_frac`]) or the rects are disjoint / only touch
+/// (zero overlap on either axis).
+fn shape_rect_overlap_dims(a: &[f32; 4], b: &[f32; 4]) -> Option<(f64, f64, f64)> {
+    let (ax, ay, aw, ah) = validated_rect_frac(a)?;
+    let (bx, by, bw, bh) = validated_rect_frac(b)?;
+    let width = (ax + aw).min(bx + bw) - ax.max(bx);
+    let height = (ay + ah).min(by + bh) - ay.max(by);
+    if width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    Some((width, height, aw * ah))
+}
+
+/// Whether two `[x, y, w, h]` rects (the [`ShapeOverlayClip::rect_frac`]
+/// layout) intersect with positive area. Pure and symmetric.
+///
+/// Only a positive-area intersection counts: rects that merely share
+/// an edge or a corner (touching) do not overlap, and neither do
+/// disjoint rects. Any non-finite component, or a non-positive
+/// width/height, in either rect yields `false`. Coordinates are used
+/// as-is — no clamping to `0..=1` or to a picture — so rects partly
+/// or wholly outside the unit square still test geometrically.
+pub fn shape_rects_overlap(a: &[f32; 4], b: &[f32; 4]) -> bool {
+    shape_rect_overlap_dims(a, b).is_some()
+}
+
+/// Intersection area of two `[x, y, w, h]` rects as a fraction of
+/// `a`'s area: `intersection / area_a`, in `0..=1`. Pure.
+///
+/// Asymmetric: a fully inside `b` gives `1.0` whatever `b`'s size,
+/// while `b` fully inside `a` gives `area_b / area_a` (identical
+/// rects give `1.0`). Disjoint or merely touching rects, an invalid
+/// `b` (non-finite component or non-positive dimension), and a
+/// degenerate/non-finite `a` (no area to divide by) all give `0.0`.
+pub fn shape_overlap_area_fraction(a: &[f32; 4], b: &[f32; 4]) -> f64 {
+    shape_rect_overlap_dims(a, b).map_or(0.0, |(width, height, area_a)| {
+        (width * height / area_a).clamp(0.0, 1.0)
+    })
+}
+
+/// Indices, in slice order, of the clips whose `rect_frac`
+/// positively overlaps `clips[index]`'s (per [`shape_rects_overlap`]).
+/// Pure and spatial only: time visibility and kind are ignored, and
+/// `index` itself is never included.
+///
+/// An out-of-bounds `index` yields an empty vec, as does a degenerate
+/// target rect; degenerate neighbours never appear in the result.
+pub fn overlapping_shape_indices(clips: &[ShapeOverlayClip], index: usize) -> Vec<usize> {
+    let Some(target) = clips.get(index) else {
+        return Vec::new();
+    };
+    clips
+        .iter()
+        .enumerate()
+        .filter(|(other, clip)| {
+            *other != index && shape_rects_overlap(&target.rect_frac, &clip.rect_frac)
+        })
+        .map(|(other, _)| other)
+        .collect()
+}
+
+/// Union bounds `[min_x, min_y, max_x, max_y]` of the clips'
+/// [`ShapeOverlayClip::rect_frac`] boxes, or `None` when there is
+/// nothing valid to bound. Pure and spatial only: time visibility
+/// and kind are ignored, and coordinates are used as-is — no
+/// clamping to `0..=1` or to a picture (like
+/// [`shape_rects_overlap`]), so rects partly or wholly outside the
+/// unit square still widen the union.
+///
+/// Each rect contributes the box `[x, y, x + w, y + h]` after
+/// validation by `validated_rect_frac`: a clip with any non-finite
+/// `rect_frac` component or a non-positive width/height is skipped
+/// (not fatal) when at least one other clip is valid. `None` is
+/// returned for an empty slice and when every clip is degenerate /
+/// invalid by that rule. Edges are computed in `f64`, so a huge but
+/// finite `x + w`/`y + h` saturates onto the `f32` range instead of
+/// overflowing to a non-finite result.
+pub fn shape_clips_bounds(clips: &[ShapeOverlayClip]) -> Option<[f32; 4]> {
+    let mut bounds: Option<(f64, f64, f64, f64)> = None;
+    for clip in clips {
+        let Some((x, y, w, h)) = validated_rect_frac(&clip.rect_frac) else {
+            continue;
+        };
+        let (rect_min_x, rect_min_y, rect_max_x, rect_max_y) = (x, y, x + w, y + h);
+        bounds = Some(match bounds {
+            None => (rect_min_x, rect_min_y, rect_max_x, rect_max_y),
+            Some((min_x, min_y, max_x, max_y)) => (
+                min_x.min(rect_min_x),
+                min_y.min(rect_min_y),
+                max_x.max(rect_max_x),
+                max_y.max(rect_max_y),
+            ),
+        });
+    }
+    bounds.map(|(min_x, min_y, max_x, max_y)| {
+        [
+            min_x.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32,
+            min_y.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32,
+            max_x.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32,
+            max_y.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32,
+        ]
+    })
+}
+
+/// Area of a `[min_x, min_y, max_x, max_y]` bounds box (as returned
+/// by [`shape_clips_bounds`]): `(max_x - min_x) * (max_y - min_y)`,
+/// computed in `f64`. Pure.
+///
+/// Returns `0.0` when any component is non-finite, or when the box
+/// is degenerate or inverted on either axis (`max <= min`, so a
+/// zero-width or zero-height box has no area). A finite area beyond
+/// the `f32` range saturates at `f32::MAX` instead of overflowing.
+pub fn shape_bounds_area(bounds: [f32; 4]) -> f32 {
+    let [min_x, min_y, max_x, max_y] = bounds;
+    if !min_x.is_finite() || !min_y.is_finite() || !max_x.is_finite() || !max_y.is_finite() {
+        return 0.0;
+    }
+    let width = (f64::from(max_x) - f64::from(min_x)).max(0.0);
+    let height = (f64::from(max_y) - f64::from(min_y)).max(0.0);
+    (width * height).clamp(0.0, f64::from(f32::MAX)) as f32
+}
+
+// ---------------------------------------------------------------------------
+// Point hit-testing (T1934)
+// ---------------------------------------------------------------------------
+
+/// Whether the finite point `(px, py)` (picture fractions) lies in
+/// the `[x, y, w, h]` rect's half-open box `x <= px < x + w`,
+/// `y <= py < y + h`. The left/top edges are inclusive and the
+/// right/bottom edges exclusive — the same convention as the
+/// positive-area test in [`shape_rects_overlap`] (T1855), where
+/// rects touching at `x + w` share no area — so a point on a shared
+/// edge belongs to the rect starting there, not the one ending
+/// there. Degenerate rects (see [`validated_rect_frac`]: any
+/// non-finite component, or a non-positive width/height) contain
+/// nothing. Callers pass a point already checked finite; a
+/// non-finite `px`/`py` also contains nothing here.
+fn shape_rect_contains_point(rect: &[f32; 4], px: f64, py: f64) -> bool {
+    if !px.is_finite() || !py.is_finite() {
+        return false;
+    }
+    let Some((rx, ry, rw, rh)) = validated_rect_frac(rect) else {
+        return false;
+    };
+    px >= rx && px < rx + rw && py >= ry && py < ry + rh
+}
+
+/// Index of the topmost clip whose `rect_frac` box contains the
+/// picture-fraction point `(x, y)`, or `None` when no clip does.
+/// Pure and spatial only: time visibility and kind are ignored (a
+/// `circle`'s bounding box counts, corner points included — this is
+/// box hit-testing, not per-kind geometry), and coordinates are used
+/// as-is with no clamping to `0..=1`, like [`shape_rects_overlap`].
+///
+/// Containment is half-open per axis: `rx <= x < rx + w` and
+/// `ry <= y < ry + h` (left/top inclusive, right/bottom exclusive;
+/// see `shape_rect_contains_point`), computed in `f64` after
+/// `validated_rect_frac` validation. A non-finite `x` or `y`
+/// yields `None`; degenerate/non-finite rects are skipped (not
+/// fatal), as are clips whose box simply misses the point.
+///
+/// "Topmost" follows the vec z-order of [`topmost_shape_at_time`]
+/// (T1785): the painter paints slice order, so the front is the last
+/// entry and the scan runs in reverse — the result is the containing
+/// clip with the highest index.
+pub fn topmost_shape_at_point(clips: &[ShapeOverlayClip], x: f32, y: f32) -> Option<usize> {
+    if !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    let (px, py) = (f64::from(x), f64::from(y));
+    clips
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(index, clip)| {
+            shape_rect_contains_point(&clip.rect_frac, px, py).then_some(index)
+        })
+}
+
+/// Indices, front-to-back, of every clip whose `rect_frac` box
+/// contains the picture-fraction point `(x, y)`. Pure and spatial
+/// only: time visibility and kind are ignored (bounding-box
+/// containment for every [`ShapeKind`], not per-kind geometry), and
+/// coordinates are used as-is with no clamping to `0..=1`.
+///
+/// Containment is half-open per axis (`rx <= x < rx + w`,
+/// `ry <= y < ry + h`; left/top inclusive, right/bottom exclusive),
+/// computed in `f64` after `validated_rect_frac` validation. A
+/// non-finite `x` or `y` yields an empty vec; degenerate/non-finite
+/// rects never appear in the result.
+///
+/// Front-to-back order: the front of the z-order is the last entry
+/// of the slice (see [`topmost_shape_at_time`]), so indices are
+/// returned in descending order — `shapes_at_point(...).first()` is
+/// exactly [`topmost_shape_at_point`]'s result.
+pub fn shapes_at_point(clips: &[ShapeOverlayClip], x: f32, y: f32) -> Vec<usize> {
+    if !x.is_finite() || !y.is_finite() {
+        return Vec::new();
+    }
+    let (px, py) = (f64::from(x), f64::from(y));
+    clips
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, clip)| shape_rect_contains_point(&clip.rect_frac, px, py))
+        .map(|(index, _)| index)
+        .collect()
+}
+
 /// The 10 points of a 5-point star around `center`: outer radius at
 /// even indices, inner radius at odd ones, stepping PI/5 per point
 /// (core `drawStar` in `graphics-engine.ts`). With `rotation == 0`
@@ -3324,6 +3562,369 @@ mod tests {
             assert_eq!(rect, Rect::ZERO, "picture {bad_picture:?}");
             assert!(!rect.is_positive() && rect.is_finite(), "picture {bad_picture:?}");
         }
+    }
+
+    // --- rect overlap (T1855) -------------------------------------------------
+
+    #[test]
+    fn shape_rects_overlap_table() {
+        // (a, b, expected): positive-area intersection only.
+        let cases: [([f32; 4], [f32; 4], bool); 12] = [
+            // Identical rects.
+            ([0.0, 0.0, 0.5, 0.5], [0.0, 0.0, 0.5, 0.5], true),
+            // Partial overlap on both axes.
+            ([0.0, 0.0, 0.5, 0.5], [0.25, 0.25, 0.5, 0.5], true),
+            // Containment: small inside big, and the symmetric order.
+            ([0.0, 0.0, 1.0, 1.0], [0.25, 0.25, 0.5, 0.5], true),
+            ([0.25, 0.25, 0.5, 0.5], [0.0, 0.0, 1.0, 1.0], true),
+            // Touching edges (right, bottom) and a touching corner.
+            ([0.0, 0.0, 0.5, 0.5], [0.5, 0.0, 0.5, 0.5], false),
+            ([0.0, 0.0, 0.5, 0.5], [0.0, 0.5, 0.5, 0.5], false),
+            ([0.0, 0.0, 0.5, 0.5], [0.5, 0.5, 0.5, 0.5], false),
+            // Disjoint on x, on y, and overlapping only on x.
+            ([0.0, 0.0, 0.5, 0.5], [0.75, 0.0, 0.5, 0.5], false),
+            ([0.0, 0.0, 0.5, 0.5], [0.0, 0.75, 0.5, 0.5], false),
+            ([0.0, 0.0, 0.5, 0.5], [0.25, 0.75, 0.5, 0.5], false),
+            // Coordinates are used as-is (no 0..=1 clamping).
+            ([-0.5, -0.5, 0.5, 0.5], [-0.25, -0.25, 0.5, 0.5], true),
+            ([2.0, 2.0, 0.5, 0.5], [2.25, 2.25, 0.5, 0.5], true),
+        ];
+        for (a, b, expected) in cases {
+            assert_eq!(shape_rects_overlap(&a, &b), expected, "{a:?} vs {b:?}");
+            assert_eq!(
+                shape_rects_overlap(&b, &a),
+                expected,
+                "symmetric: {b:?} vs {a:?}"
+            );
+            assert_eq!(
+                shape_overlap_area_fraction(&a, &b) > 0.0,
+                expected,
+                "fraction agrees with overlap: {a:?} vs {b:?}"
+            );
+        }
+
+        // Any degenerate/non-finite rect never overlaps, in either seat.
+        let valid = [0.0, 0.0, 0.5, 0.5];
+        for degenerate in [
+            [0.0, 0.0, 0.0, 0.5],
+            [0.0, 0.0, 0.5, 0.0],
+            [0.0, 0.0, -0.5, 0.5],
+            [0.0, 0.0, 0.5, -1.0],
+            [f32::NAN, 0.0, 0.5, 0.5],
+            [0.0, f32::INFINITY, 0.5, 0.5],
+            [0.0, 0.0, f32::NAN, 0.5],
+            [0.0, 0.0, 0.5, f32::NEG_INFINITY],
+        ] {
+            assert!(
+                !shape_rects_overlap(&degenerate, &valid),
+                "degenerate a: {degenerate:?}"
+            );
+            assert!(
+                !shape_rects_overlap(&valid, &degenerate),
+                "degenerate b: {degenerate:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn shape_overlap_area_fraction_table() {
+        // (a, b, expected intersection-area / area_a); dyadic values
+        // keep the f64 results exact.
+        let cases: [([f32; 4], [f32; 4], f64); 10] = [
+            // Identical rects cover all of a.
+            ([0.0, 0.0, 0.5, 0.5], [0.0, 0.0, 0.5, 0.5], 1.0),
+            // Partial: half of a's width shared -> 0.5 of its area.
+            ([0.0, 0.0, 0.5, 0.5], [0.25, 0.0, 0.5, 0.5], 0.5),
+            // Partial on both axes: a quarter of the unit square.
+            ([0.0, 0.0, 1.0, 1.0], [0.5, 0.5, 1.0, 1.0], 0.25),
+            // Asymmetric containment: small b in big a -> area ratio;
+            // a inside big b -> all of a.
+            ([0.0, 0.0, 1.0, 1.0], [0.25, 0.25, 0.5, 0.5], 0.25),
+            ([0.25, 0.25, 0.5, 0.5], [0.0, 0.0, 1.0, 1.0], 1.0),
+            // Disjoint and merely touching share no area.
+            ([0.0, 0.0, 0.5, 0.5], [0.75, 0.0, 0.5, 0.5], 0.0),
+            ([0.0, 0.0, 0.5, 0.5], [0.5, 0.25, 0.5, 0.5], 0.0),
+            // Degenerate a has no area to divide by; degenerate or
+            // non-finite b intersects nothing.
+            ([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0], 0.0),
+            ([0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 1.0, 0.0], 0.0),
+            ([f32::NAN, 0.0, 1.0, 1.0], [0.0, 0.0, 1.0, 1.0], 0.0),
+        ];
+        for (a, b, expected) in cases {
+            let got = shape_overlap_area_fraction(&a, &b);
+            assert!(
+                (got - expected).abs() < 1e-12,
+                "{a:?} vs {b:?}: got {got}, expected {expected}"
+            );
+        }
+        // Non-finite / non-positive b against a valid a is also 0.
+        let valid = [0.0, 0.0, 1.0, 1.0];
+        for bad_b in [
+            [0.0, 0.0, -1.0, 1.0],
+            [0.0, f32::NAN, 1.0, 1.0],
+            [0.0, 0.0, 1.0, f32::INFINITY],
+        ] {
+            assert_eq!(
+                shape_overlap_area_fraction(&valid, &bad_b),
+                0.0,
+                "bad b: {bad_b:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn overlapping_shape_indices_table() {
+        let rects: [[f32; 4]; 7] = [
+            [0.0, 0.0, 0.5, 0.5],       // 0: target
+            [0.25, 0.25, 0.5, 0.5],     // 1: partial overlap with 0
+            [0.5, 0.0, 0.5, 0.5],       // 2: touches 0's right edge only
+            [0.1, 0.1, 0.1, 0.1],       // 3: contained in 0
+            [2.0, 2.0, 0.5, 0.5],       // 4: disjoint from 0
+            [0.0, 0.0, 0.0, 0.5],       // 5: degenerate (zero width)
+            [f32::NAN, 0.0, 0.5, 0.5],  // 6: non-finite
+        ];
+        let clips: Vec<ShapeOverlayClip> = rects
+            .iter()
+            .map(|rect| overlay_clip(ShapeKind::Rect, *rect))
+            .collect();
+
+        // Slice order, self excluded, touching/degenerate excluded.
+        assert_eq!(overlapping_shape_indices(&clips, 0), vec![1, 3]);
+        // From clip 2: touches 0 (excluded) but overlaps 1.
+        assert_eq!(overlapping_shape_indices(&clips, 2), vec![1]);
+        // Degenerate targets overlap nothing.
+        assert_eq!(overlapping_shape_indices(&clips, 5), Vec::<usize>::new());
+        assert_eq!(overlapping_shape_indices(&clips, 6), Vec::<usize>::new());
+        // Out-of-bounds index, and any index into an empty slice.
+        assert_eq!(overlapping_shape_indices(&clips, 99), Vec::<usize>::new());
+        assert_eq!(
+            overlapping_shape_indices(&[], 0),
+            Vec::<usize>::new(),
+            "empty slice"
+        );
+    }
+
+    // --- clip bounds (T1886) ---------------------------------------------------
+
+    #[test]
+    fn shape_clips_bounds_single_and_union() {
+        // Single clip: its `[x, y, w, h]` becomes `[x, y, x+w, y+h]`.
+        let single = [overlay_clip(ShapeKind::Rect, [0.25, 0.25, 0.5, 0.5])];
+        assert_eq!(
+            shape_clips_bounds(&single),
+            Some([0.25, 0.25, 0.75, 0.75])
+        );
+        assert_eq!(
+            shape_bounds_area(shape_clips_bounds(&single).expect("bounds")),
+            0.25
+        );
+
+        // Disjoint rects: the union spans the gaps between them, and
+        // the extremes come from different clips on different axes.
+        let disjoint = [
+            overlay_clip(ShapeKind::Rect, [0.5, 0.0, 0.25, 0.5]),
+            overlay_clip(ShapeKind::Rect, [0.0, 0.75, 0.25, 0.25]),
+            overlay_clip(ShapeKind::Rect, [0.25, 0.25, 0.25, 0.25]),
+        ];
+        assert_eq!(
+            shape_clips_bounds(&disjoint),
+            Some([0.0, 0.0, 0.75, 1.0])
+        );
+        assert_eq!(
+            shape_bounds_area(shape_clips_bounds(&disjoint).expect("bounds")),
+            0.75
+        );
+    }
+
+    #[test]
+    fn shape_clips_bounds_skips_degenerate_and_empty_is_none() {
+        // Degenerate / non-finite rects are skipped, however far out
+        // their coordinates sit; only the one valid rect bounds.
+        let mixed = [
+            overlay_clip(ShapeKind::Rect, [0.25, 0.25, 0.5, 0.5]),
+            overlay_clip(ShapeKind::Rect, [2.0, 2.0, 0.0, 0.5]),
+            overlay_clip(ShapeKind::Rect, [-1.0, -1.0, 0.5, -0.5]),
+            overlay_clip(ShapeKind::Rect, [f32::NAN, 0.0, 0.5, 0.5]),
+            overlay_clip(ShapeKind::Rect, [0.0, f32::INFINITY, 0.5, 0.5]),
+        ];
+        assert_eq!(
+            shape_clips_bounds(&mixed),
+            Some([0.25, 0.25, 0.75, 0.75])
+        );
+
+        // Empty slice, and a slice whose every rect is degenerate /
+        // non-finite, both have nothing to bound.
+        assert_eq!(shape_clips_bounds(&[]), None, "empty slice");
+        let all_degenerate = [
+            overlay_clip(ShapeKind::Rect, [0.0, 0.0, 0.0, 0.5]),
+            overlay_clip(ShapeKind::Rect, [0.0, 0.0, 0.5, 0.0]),
+            overlay_clip(ShapeKind::Rect, [0.0, 0.0, -0.5, 0.5]),
+            overlay_clip(ShapeKind::Rect, [0.0, f32::NAN, 0.5, 0.5]),
+        ];
+        assert_eq!(shape_clips_bounds(&all_degenerate), None);
+    }
+
+    #[test]
+    fn shape_bounds_area_table() {
+        // (bounds, expected); dyadic values keep the f32 results exact.
+        let cases: [([f32; 4], f32); 8] = [
+            ([0.0, 0.0, 0.5, 0.25], 0.125),
+            ([0.25, 0.25, 0.75, 0.75], 0.25),
+            ([0.0, 0.0, 1.0, 1.0], 1.0),
+            // Negative coordinates are fine; only the span matters.
+            ([-0.5, -0.5, 0.5, 0.5], 1.0),
+            // Degenerate: zero width / zero height.
+            ([0.25, 0.25, 0.25, 0.75], 0.0),
+            ([0.0, 0.5, 1.0, 0.5], 0.0),
+            // Inverted on either axis.
+            ([0.75, 0.0, 0.25, 1.0], 0.0),
+            ([0.0, 1.0, 1.0, 0.0], 0.0),
+        ];
+        for (bounds, expected) in cases {
+            assert_eq!(shape_bounds_area(bounds), expected, "{bounds:?}");
+        }
+        // Any non-finite component yields no area.
+        for bad in [
+            [f32::NAN, 0.0, 1.0, 1.0],
+            [0.0, f32::NEG_INFINITY, 1.0, 1.0],
+            [0.0, 0.0, f32::INFINITY, 1.0],
+            [0.0, 0.0, 1.0, f32::NAN],
+        ] {
+            assert_eq!(shape_bounds_area(bad), 0.0, "{bad:?}");
+        }
+    }
+
+    // --- point hit-testing (T1934) ---------------------------------------------
+
+    #[test]
+    fn shape_at_point_half_open_boundaries_and_nonfinite_point() {
+        // Box [0.25, 0.25) .. [0.75, 0.75): left/top inclusive,
+        // right/bottom exclusive, on both axes independently.
+        let clips = [overlay_clip(ShapeKind::Rect, [0.25, 0.25, 0.5, 0.5])];
+        for (x, y) in [
+            (0.25, 0.25),
+            (0.25, 0.5),
+            (0.5, 0.25),
+            (0.5, 0.5),
+            (0.625, 0.625),
+        ] {
+            assert_eq!(topmost_shape_at_point(&clips, x, y), Some(0), "{x}, {y}");
+            assert_eq!(shapes_at_point(&clips, x, y), vec![0], "{x}, {y}");
+        }
+        for (x, y) in [
+            (0.75, 0.25),
+            (0.25, 0.75),
+            (0.75, 0.75),
+            (0.75, 0.5),
+            (0.5, 0.75),
+            (0.125, 0.5),
+            (0.5, 0.125),
+            (0.0, 0.0),
+        ] {
+            assert_eq!(topmost_shape_at_point(&clips, x, y), None, "{x}, {y}");
+            assert_eq!(shapes_at_point(&clips, x, y), Vec::<usize>::new(), "{x}, {y}");
+        }
+
+        // A shared edge belongs to the rect starting there: x=0.5 is
+        // clip 0's exclusive right edge but clip 1's inclusive left.
+        let adjacent = [
+            overlay_clip(ShapeKind::Rect, [0.0, 0.0, 0.5, 0.5]),
+            overlay_clip(ShapeKind::Rect, [0.5, 0.0, 0.5, 0.5]),
+        ];
+        assert_eq!(shapes_at_point(&adjacent, 0.5, 0.25), vec![1]);
+        assert_eq!(topmost_shape_at_point(&adjacent, 0.5, 0.25), Some(1));
+
+        // Coordinates are used as-is: boxes outside the unit square
+        // still hit (no clamping), at their exact edges too.
+        let outside = [
+            overlay_clip(ShapeKind::Rect, [-1.0, -1.0, 0.5, 0.5]),
+            overlay_clip(ShapeKind::Rect, [2.0, 2.0, 0.5, 0.5]),
+        ];
+        assert_eq!(shapes_at_point(&outside, -0.75, -0.75), vec![0]);
+        assert_eq!(shapes_at_point(&outside, -1.0, -1.0), vec![0]);
+        assert_eq!(shapes_at_point(&outside, -0.5, -0.75), Vec::<usize>::new());
+        assert_eq!(shapes_at_point(&outside, 2.25, 2.25), vec![1]);
+
+        // A non-finite point on either axis hits nothing, however
+        // large the box.
+        let big = [overlay_clip(ShapeKind::Rect, [0.0, 0.0, 1.0, 1.0])];
+        for (x, y) in [
+            (f32::NAN, 0.5),
+            (0.5, f32::NAN),
+            (f32::INFINITY, 0.5),
+            (0.5, f32::INFINITY),
+            (f32::NEG_INFINITY, 0.5),
+            (0.5, f32::NEG_INFINITY),
+        ] {
+            assert_eq!(topmost_shape_at_point(&big, x, y), None, "{x}, {y}");
+            assert_eq!(shapes_at_point(&big, x, y), Vec::<usize>::new(), "{x}, {y}");
+        }
+        assert_eq!(topmost_shape_at_point(&[], 0.5, 0.5), None, "empty slice");
+        assert_eq!(shapes_at_point(&[], 0.5, 0.5), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn shape_at_point_front_to_back_order_and_topmost() {
+        let mut clips = vec![
+            overlay_clip(ShapeKind::Rect, [0.0, 0.0, 1.0, 1.0]), // 0: back, contains all below
+            overlay_clip(ShapeKind::Rect, [0.75, 0.75, 0.25, 0.25]), // 1: misses (0.25, 0.25)
+            overlay_clip(ShapeKind::Circle, [0.0, 0.0, 0.5, 0.5]), // 2: contains (0.25, 0.25)
+            overlay_clip(ShapeKind::Rect, [0.0, 0.0, 0.0, 1.0]), // 3: degenerate, front of 2
+            overlay_clip(ShapeKind::MeshCube, [0.125, 0.125, 0.5, 0.5]), // 4: front, contains it
+        ];
+        // Spatial only: even a clip far outside any plausible
+        // playhead window still hit-tests (there is no time input).
+        clips[4].start_sec = 999.0;
+        clips[4].duration_sec = 1.0;
+
+        // Front-to-back: descending index, misses/degenerates omitted.
+        assert_eq!(shapes_at_point(&clips, 0.25, 0.25), vec![4, 2, 0]);
+        assert_eq!(topmost_shape_at_point(&clips, 0.25, 0.25), Some(4));
+        assert_eq!(
+            shapes_at_point(&clips, 0.25, 0.25).first().copied(),
+            topmost_shape_at_point(&clips, 0.25, 0.25),
+            "topmost is the first of shapes_at_point"
+        );
+        // Only clip 1 (front-most of these) and the back clip contain it.
+        assert_eq!(shapes_at_point(&clips, 0.875, 0.875), vec![1, 0]);
+        assert_eq!(topmost_shape_at_point(&clips, 0.875, 0.875), Some(1));
+        // Nothing contains a point past every right/bottom edge.
+        assert_eq!(topmost_shape_at_point(&clips, 1.0, 0.5), None);
+        assert_eq!(shapes_at_point(&clips, 2.0, 2.0), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn shape_at_point_kind_agnostic_and_skips_degenerate_rects() {
+        // Every kind hit-tests by its box alone: the same rect in
+        // every ShapeKind at a bbox-corner point (outside a circle's
+        // or star's painted geometry) is a hit for all fifteen.
+        let box_rect = [0.0, 0.0, 0.5, 0.5];
+        let clips: Vec<ShapeOverlayClip> = SHAPE_KINDS
+            .iter()
+            .map(|kind| overlay_clip(*kind, box_rect))
+            .collect();
+        let expected: Vec<usize> = (0..SHAPE_KINDS.len()).rev().collect();
+        assert_eq!(shapes_at_point(&clips, 0.0625, 0.0625), expected);
+        assert_eq!(
+            topmost_shape_at_point(&clips, 0.0625, 0.0625),
+            Some(SHAPE_KINDS.len() - 1)
+        );
+
+        // Degenerate/non-finite rects are skipped, not fatal: the
+        // one valid clip behind them still wins from the front scan.
+        let mixed = [
+            overlay_clip(ShapeKind::Rect, [0.0, 0.0, 1.0, 1.0]), // 0: the only valid rect
+            overlay_clip(ShapeKind::Rect, [0.0, 0.0, 0.0, 1.0]),
+            overlay_clip(ShapeKind::Rect, [0.0, 0.0, 1.0, 0.0]),
+            overlay_clip(ShapeKind::Rect, [0.0, 0.0, -1.0, 1.0]),
+            overlay_clip(ShapeKind::Rect, [0.0, 0.0, 1.0, -1.0]),
+            overlay_clip(ShapeKind::Rect, [f32::NAN, 0.0, 1.0, 1.0]),
+            overlay_clip(ShapeKind::Rect, [0.0, f32::INFINITY, 1.0, 1.0]),
+            overlay_clip(ShapeKind::Rect, [0.0, 0.0, f32::NAN, 1.0]),
+            overlay_clip(ShapeKind::Rect, [0.0, 0.0, 1.0, f32::NEG_INFINITY]),
+        ];
+        assert_eq!(shapes_at_point(&mixed, 0.25, 0.25), vec![0]);
+        assert_eq!(topmost_shape_at_point(&mixed, 0.25, 0.25), Some(0));
     }
 
     #[test]

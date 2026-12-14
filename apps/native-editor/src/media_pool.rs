@@ -434,6 +434,15 @@ pub struct MediaItem {
     /// ASCII-case-insensitively; see [`sanitize_tags`],
     /// [`MediaItem::add_tag`]). Empty for newly imported items.
     pub tags: Vec<String>,
+    /// Waveform peak amplitudes for this item (AUDIT-MEDIA-37):
+    /// normalized samples in `0.0..=1.0`, attached via
+    /// [`MediaPool::attach_peaks`] (which sanitizes). `None` for
+    /// newly imported items and after
+    /// [`MediaPool::clear_peaks`]. Runtime-only cache on the item
+    /// itself -- this type carries no serde derive (the pool is not
+    /// serializable), so peaks are never persisted; they die with
+    /// the item on [`MediaPool::remove`] / [`MediaPool::clear`].
+    pub peaks: Option<Vec<f32>>,
 }
 
 // Manual Debug: `egui::TextureHandle` has no `Debug` impl.
@@ -452,6 +461,7 @@ impl fmt::Debug for MediaItem {
             .field("has_video", &self.has_video)
             .field("has_audio", &self.has_audio)
             .field("tags", &self.tags)
+            .field("peaks", &self.peaks)
             .field("thumb_present", &self.thumb.is_some())
             .finish()
     }
@@ -473,6 +483,7 @@ impl PartialEq for MediaItem {
             && self.has_video == other.has_video
             && self.has_audio == other.has_audio
             && self.tags == other.tags
+            && self.peaks == other.peaks
             && self.thumb.as_ref().map(|t| t.id()) == other.thumb.as_ref().map(|t| t.id())
     }
 }
@@ -493,6 +504,7 @@ impl Clone for MediaItem {
             has_audio: self.has_audio,
             thumb: self.thumb.clone(),
             tags: self.tags.clone(),
+            peaks: self.peaks.clone(),
         }
     }
 }
@@ -520,6 +532,7 @@ impl MediaItem {
             has_audio: None,
             thumb: None,
             tags: Vec::new(),
+            peaks: None,
         }
     }
 
@@ -619,6 +632,29 @@ where
         sanitized.push(tag.to_string());
     }
     sanitized
+}
+
+/// Sanitize waveform peaks for [`MediaItem::peaks`] (AUDIT-MEDIA-37):
+/// an empty input stores `None` (no peaks), otherwise each sample is
+/// mapped to `0.0` when non-finite (`NaN`, `+/-inf` -- so `+inf`
+/// becomes `0.0`, not a clamped `1.0`) and finite samples are clamped
+/// to `0.0..=1.0`. Pure.
+fn sanitize_peaks(peaks: Vec<f32>) -> Option<Vec<f32>> {
+    if peaks.is_empty() {
+        return None;
+    }
+    Some(
+        peaks
+            .into_iter()
+            .map(|peak| {
+                if peak.is_finite() {
+                    peak.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
+            })
+            .collect(),
+    )
 }
 
 /// Effective source path for `item`: its proxy path when `use_proxy`
@@ -2850,8 +2886,10 @@ impl MediaPool {
     }
 
     /// Remove an item (and its probe bookkeeping and bin assignment).
-    /// A late probe result for the id is ignored. Returns whether the
-    /// item was present.
+    /// Waveform peaks need no side-map pruning: they live on the item
+    /// ([`MediaItem::peaks`]), so they die with it and a re-added
+    /// same-path item starts with no peaks. A late probe result for
+    /// the id is ignored. Returns whether the item was present.
     pub fn remove(&mut self, id: MediaId) -> bool {
         let before = self.items.len();
         self.items.retain(|item| item.id != id);
@@ -2930,6 +2968,80 @@ impl MediaPool {
             return false;
         };
         item.remove_tag(tag)
+    }
+
+    /// Attach waveform peaks to pooled item `id` (AUDIT-MEDIA-37;
+    /// see [`MediaItem::peaks`]), replacing any previously attached
+    /// peaks. Samples are sanitized via `sanitize_peaks`: non-finite
+    /// values become `0.0` and finite values are clamped to
+    /// `0.0..=1.0`; an empty `peaks` vec stores `None` (it clears
+    /// any previously attached peaks). Returns `false` for an
+    /// unknown `id` (nothing is stored, so no stale peaks can later
+    /// attach to a re-added same-path item), and `true` otherwise --
+    /// including for an empty vec, whose stored form is `None`.
+    pub fn attach_peaks(&mut self, id: &MediaId, peaks: Vec<f32>) -> bool {
+        let Some(item) = self.items.iter_mut().find(|item| item.id == *id) else {
+            return false;
+        };
+        item.peaks = sanitize_peaks(peaks);
+        true
+    }
+
+    /// The waveform peaks attached to pooled item `id` (see
+    /// [`Self::attach_peaks`] / [`MediaItem::peaks`]), or `None` when
+    /// the item is unknown or has no peaks attached.
+    pub fn peaks_for(&self, id: &MediaId) -> Option<&[f32]> {
+        self.get(*id)?.peaks.as_deref()
+    }
+
+    /// Clear the waveform peaks of pooled item `id` (see
+    /// [`Self::attach_peaks`]). Returns `true` only when the item
+    /// existed and had peaks to clear; `false` for an unknown `id`
+    /// or an item that already has no peaks.
+    pub fn clear_peaks(&mut self, id: &MediaId) -> bool {
+        let Some(item) = self.items.iter_mut().find(|item| item.id == *id) else {
+            return false;
+        };
+        item.peaks.take().is_some()
+    }
+
+    /// Total usable probed duration across the pool (T1916), in
+    /// seconds: the sum of every item's [`MediaItem::duration_sec`]
+    /// that is `Some` and usable. Unprobed items (`None`) contribute
+    /// nothing, and a `Some` value that is non-finite (`NaN`,
+    /// `+/-inf`) or negative is *skipped* (contributes nothing
+    /// rather than poisoning the sum) -- probing already sanitizes
+    /// via [`duration_from_probe`], so a skipped value can only
+    /// arise from a directly hand-set field. Pure.
+    pub fn total_probed_duration_sec(&self) -> f64 {
+        self.items
+            .iter()
+            .filter_map(|item| item.duration_sec)
+            .filter(|duration| duration.is_finite() && *duration >= 0.0)
+            .sum()
+    }
+
+    /// Number of pooled items carrying a probed duration (T1916):
+    /// items whose [`MediaItem::duration_sec`] is `Some`, whether or
+    /// not the value is usable by [`Self::total_probed_duration_sec`]
+    /// (a hand-set non-finite/negative `Some` counts here but is
+    /// skipped there; probing never produces one -- see
+    /// [`duration_from_probe`]). Pure.
+    pub fn probed_item_count(&self) -> usize {
+        self.items
+            .iter()
+            .filter(|item| item.duration_sec.is_some())
+            .count()
+    }
+
+    /// [`Self::total_probed_duration_sec`] formatted for display
+    /// (T1916) via the file's existing [`format_duration`] helper
+    /// (`MM:SS.cc`, or `H:MM:SS.cc` past an hour), so the pool total
+    /// reads exactly like the per-item durations the panel already
+    /// shows. An empty/unprobed pool therefore labels as
+    /// `"00:00.00"`. Pure.
+    pub fn total_probed_duration_label(&self) -> String {
+        format_duration(self.total_probed_duration_sec())
     }
 
     /// Drop all items, bins and bin assignments, and probe
@@ -3358,6 +3470,7 @@ impl MediaPool {
                                         .map(|(_, bin_name)| bin_name.clone())
                                         .unwrap_or_else(|| bin_id.clone()),
                                 };
+                                let mut add_clicked = false;
                                 ui.horizontal(|ui| {
                                     Self::render_thumb_placeholder(ui, *item);
                                     ui.label(format!("[{}]", item.kind.label()));
@@ -3404,10 +3517,9 @@ impl MediaPool {
                                                 }
                                             }
                                         });
-                                    Self::render_add_to_timeline_button(
-                                        ui, *item, &mut *actions,
-                                    );
+                                    add_clicked = ui.button("Add to timeline").clicked();
                                 });
+                                if add_clicked { actions.push(MediaPoolAction::AddToTimeline(item_id)); }
                             }
                             pending_bin_assignments
                         }
@@ -5689,6 +5801,132 @@ mod tests {
         assert!(!pool.remove_tag(MediaId(999), "x"));
     }
 
+    #[test]
+    fn pool_peaks_attach_get_clear_roundtrip_and_unknown_id() {
+        // New items start with no peaks; peaks participate in
+        // Clone/equality like the other pooled fields.
+        let mut item = MediaItem::new("/media/clip.mp4");
+        assert_eq!(item.peaks, None);
+        item.peaks = Some(vec![0.5]);
+        let mut cloned = item.clone();
+        assert_eq!(cloned, item);
+        cloned.peaks = None;
+        assert_ne!(cloned, item);
+
+        let mut pool = MediaPool::new();
+        let id = pool.add_path("/media/clip.mp4");
+        assert_eq!(pool.peaks_for(&id), None);
+        // Unknown id: attach/clear fail and store nothing.
+        assert!(!pool.attach_peaks(&MediaId(999), vec![0.5]));
+        assert_eq!(pool.peaks_for(&MediaId(999)), None);
+        assert!(!pool.clear_peaks(&MediaId(999)));
+        // Nothing to clear yet.
+        assert!(!pool.clear_peaks(&id));
+
+        assert!(pool.attach_peaks(&id, vec![0.0, 0.25, 1.0]));
+        assert_eq!(pool.peaks_for(&id), Some([0.0, 0.25, 1.0].as_slice()));
+        assert_eq!(
+            pool.get(id).and_then(|item| item.peaks.as_deref()),
+            Some([0.0, 0.25, 1.0].as_slice())
+        );
+        // Attaching again replaces the previous peaks.
+        assert!(pool.attach_peaks(&id, vec![0.75]));
+        assert_eq!(pool.peaks_for(&id), Some([0.75].as_slice()));
+
+        // Clear roundtrip: `true` only when peaks were present.
+        assert!(pool.clear_peaks(&id));
+        assert_eq!(pool.peaks_for(&id), None);
+        assert!(!pool.clear_peaks(&id));
+
+        // An empty vec attaches successfully (known id) but stores
+        // `None`, clearing any previously attached peaks.
+        assert!(pool.attach_peaks(&id, vec![0.5]));
+        assert!(pool.attach_peaks(&id, Vec::new()));
+        assert_eq!(pool.peaks_for(&id), None);
+        assert_eq!(pool.get(id).map(|item| item.peaks.clone()), Some(None));
+    }
+
+    #[test]
+    fn pool_peaks_sanitize_clamps_and_maps_non_finite_to_zero() {
+        let mut pool = MediaPool::new();
+        let id = pool.add_path("/media/clip.mp4");
+        assert!(pool.attach_peaks(
+            &id,
+            vec![-0.5, 0.5, 1.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY],
+        ));
+        // Finite samples clamp to `0.0..=1.0`; every non-finite
+        // sample (including `+inf`) becomes `0.0`.
+        assert_eq!(
+            pool.peaks_for(&id),
+            Some([0.0, 0.5, 1.0, 0.0, 0.0, 0.0].as_slice())
+        );
+    }
+
+    #[test]
+    fn pool_peaks_do_not_resurrect_after_remove_and_readd() {
+        // Mirror of the T1664 bins resurrection check: `remove`
+        // prunes the item, and peaks (a field on the item) die with
+        // it, so re-adding the same path (same id) has no peaks.
+        let mut pool = MediaPool::new();
+        let id = pool.add_path("/media/clip.mp4");
+        assert!(pool.attach_peaks(&id, vec![0.25, 0.75]));
+        assert!(pool.remove(id));
+        assert_eq!(pool.peaks_for(&id), None);
+        let again = pool.add_path("/media/clip.mp4");
+        assert_eq!(again, id);
+        assert_eq!(pool.peaks_for(&again), None);
+        assert_eq!(pool.get(again).map(|item| item.peaks.clone()), Some(None));
+        assert!(!pool.clear_peaks(&again));
+    }
+
+    #[test]
+    fn pool_total_probed_duration_sums_some_and_skips_unprobed() {
+        // T1916: an empty pool totals zero in every view.
+        let pool = MediaPool::new();
+        assert_eq!(pool.total_probed_duration_sec(), 0.0);
+        assert_eq!(pool.probed_item_count(), 0);
+        assert_eq!(pool.total_probed_duration_label(), "00:00.00");
+
+        // `pooled_item` (above) seeds durations directly, as probing
+        // would leave them.
+        let mut pool = MediaPool::new();
+        pool.items.push(pooled_item("/media/clip.mp4", Some(12.5)));
+        pool.items.push(pooled_item("/media/song.mp3", Some(4.25)));
+        pool.items.push(pooled_item("/media/photo.png", None));
+        // A probed zero-length item counts but adds nothing.
+        pool.items.push(pooled_item("/media/empty.mp4", Some(0.0)));
+        assert_eq!(pool.total_probed_duration_sec(), 16.75);
+        assert_eq!(pool.probed_item_count(), 3);
+        assert_eq!(pool.total_probed_duration_label(), "00:16.75");
+    }
+
+    #[test]
+    fn pool_total_probed_duration_skips_non_finite_and_negative() {
+        let mut pool = MediaPool::new();
+        pool.items.push(pooled_item("/media/clip.mp4", Some(2.0)));
+        pool.items.push(pooled_item("/media/nan.mp4", Some(f64::NAN)));
+        pool.items.push(pooled_item("/media/positive-inf.mp4", Some(f64::INFINITY)));
+        pool.items.push(pooled_item("/media/negative-inf.mp4", Some(f64::NEG_INFINITY)));
+        pool.items.push(pooled_item("/media/negative.mp4", Some(-5.0)));
+        pool.items.push(pooled_item("/media/unprobed.mp4", None));
+        // Only the usable `Some(2.0)` reaches the sum: every
+        // non-finite/negative `Some` is skipped (see
+        // `total_probed_duration_sec`), while `probed_item_count`
+        // still counts each `Some`, as documented there.
+        assert_eq!(pool.total_probed_duration_sec(), 2.0);
+        assert_eq!(pool.probed_item_count(), 5);
+        assert_eq!(pool.total_probed_duration_label(), "00:02.00");
+
+        // Past an hour the shared `format_duration` helper switches
+        // to `H:MM:SS.cc`.
+        let mut pool = MediaPool::new();
+        pool.items.push(pooled_item("/media/long.mp4", Some(3600.0)));
+        pool.items.push(pooled_item("/media/tail.mp4", Some(61.5)));
+        assert_eq!(pool.total_probed_duration_sec(), 3661.5);
+        assert_eq!(pool.probed_item_count(), 2);
+        assert_eq!(pool.total_probed_duration_label(), "1:01:01.50");
+    }
+
     // -- media thumbnail sidecar (T903) ------------------------------
 
     /// Unique empty directory under the OS temp dir for one test
@@ -7045,10 +7283,10 @@ mod tests {
         assert!(pool.assign_to_bin(&a, Some(selects.as_str())));
         assert!(pool.assign_to_bin(&b, Some(selects.as_str())));
 
-        let names = |pool: &MediaPool| -> Vec<&str> {
+        let names = |pool: &MediaPool| -> Vec<String> {
             pool.visible_items_for_filter()
                 .into_iter()
-                .map(|item| item.name.as_str())
+                .map(|item| item.name.clone())
                 .collect()
         };
 

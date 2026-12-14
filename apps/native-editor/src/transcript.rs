@@ -140,15 +140,22 @@
 //! active cue changes (`last_sync_cue` on the state; no scroll while the
 //! active cue is filtered out by search).
 //!
-//! Measured word timings follow-up (T1732): the sidecar can return them
-//! (`whisper_sidecar::SegmentWithWords` via
-//! `WhisperSidecarBackend::transcribe_with_words`, T1229), but this
-//! module has no `SegmentWithWords -> SubtitleWord` mapping and the
-//! app-side worker currently calls the trait `transcribe()` (backend
-//! `word_timings` defaults to `false`), so generated cues carry the
-//! synthetic evenly-spaced words from [`segments_to_cues`]
-//! (`has_word_timing: false`). Threading real words through the worker
-//! channel is the documented follow-up; nothing here fabricates them.
+//! Measured word timings (T1732 follow-up, T1833): the sidecar can
+//! return them (`whisper_sidecar::SegmentWithWords` via
+//! `WhisperSidecarBackend::transcribe_with_words`, T1229), and this
+//! module now maps them onto the model —
+//! [`subtitle_words_from_timed_words`] converts one segment's timed
+//! words to `model::SubtitleWord`s (trimmed, times through
+//! `sanitize_sec`, degenerate words dropped) and
+//! [`apply_timed_words_to_subtitles`] attaches them to
+//! `model::Subtitle`s by index. The app-side worker still calls the
+//! trait `transcribe()` (backend `word_timings` defaults to
+//! `false`), so generated panel cues still carry the synthetic
+//! evenly-spaced words from [`segments_to_cues`]
+//! (`has_word_timing: false`); switching the worker channel to
+//! `transcribe_with_words` is the app follow-up documented on
+//! [`apply_timed_words_to_subtitles`]. Nothing here fabricates
+//! timings.
 //!
 //! Wire-up (integrator owns transport/file IO): hold a
 //! [`TranscriptPanelState`] seeded via [`TranscriptPanelState::from_model`]
@@ -184,13 +191,14 @@
 //! the same selectable-cue selection and speaker/text sanitizers as SRT.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::ops::Range;
 
 use egui::Ui;
 
 use crate::model;
+use crate::whisper_sidecar::SegmentWithWords;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -967,6 +975,43 @@ pub fn matching_word_count(cues: &[TranscriptCueView], query: &str) -> usize {
         .filter(|cue| cue_speaker_matches(cue, speaker.as_deref()))
         .map(|cue| cue.word_match_count(&text))
         .sum()
+}
+
+/// Indices of the cues that count as search matches for `query`, in slice
+/// order (T1925).
+///
+/// Matching rule — mirrors the file's existing legacy substring search
+/// exactly, via [`cue_is_highlighted`] / [`cue_matches_search`]: the query
+/// is trimmed and Unicode-lower-cased ([`normalize_search_query`]), then
+/// tested as a case-insensitive substring (`text_matches_normalized`)
+/// against the cue text, each word's text, and the speaker name. This is
+/// the legacy substring path, **not** the phrase token matcher
+/// ([`search_transcript_words`]): no tokenization or punctuation
+/// stripping, so `"hell"` matches `"Hello"` and an interior space in the
+/// query is part of the substring. A `speaker:` prefix is honoured the
+/// same way as elsewhere (see [`parse_speaker_query`]), including a
+/// speaker-only query such as `speaker:Ada`, which matches every cue by
+/// that speaker.
+///
+/// Unlike [`matching_cue_indices`] (where an empty query matches every
+/// cue / means "no filter"), a blank or whitespace-only query — and a
+/// bare `speaker:` with no name or text — is inactive and yields no
+/// indices, mirroring [`highlighted_cue_count`]'s empty-query `0`. Pure.
+pub fn search_match_cue_indices(cues: &[TranscriptCueView], query: &str) -> Vec<usize> {
+    cues.iter()
+        .enumerate()
+        .filter(|(_, cue)| cue_is_highlighted(cue, query))
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// Number of cues that count as search matches for `query` (T1925):
+/// `search_match_cue_indices(cues, query).len()`. Case-insensitive,
+/// trimmed substring matching mirroring [`cue_matches_search`] (see
+/// [`search_match_cue_indices`] for the full rule); a blank or
+/// whitespace-only query counts `0` cues. Pure.
+pub fn count_search_matches(cues: &[TranscriptCueView], query: &str) -> usize {
+    search_match_cue_indices(cues, query).len()
 }
 
 /// One phrase-accurate search hit from [`search_transcript_words`]:
@@ -2111,6 +2156,39 @@ fn cue_sanitized_speaker(cue: &TranscriptCueView) -> Option<String> {
     cue.speaker.as_deref().and_then(sanitized_speaker_name)
 }
 
+/// Fallback speaker label (T1929) returned by [`segment_speaker_label`]
+/// and [`cue_speaker_label`] when the segment/cue carries no usable
+/// speaker (`None`, empty, or blank after sanitizing).
+pub const FALLBACK_SPEAKER_LABEL: &str = "Speaker";
+
+/// Speaker-only display label for a transcribed `segment` (T1929):
+/// the segment's speaker through `sanitized_speaker_name` (trimmed;
+/// `\r`/`\n` flattened to spaces; casing preserved), or
+/// [`FALLBACK_SPEAKER_LABEL`] when `segment.speaker` is `None` or blank
+/// after sanitizing. Deliberately speaker-only — the segment text is
+/// NOT included (callers wanting a `"{speaker}: {text}"` line format
+/// that themselves from this label plus `segment.text`). Works on
+/// hand-built unsanitized segments too (the sanitizer runs here, so
+/// [`TranscriptSegment::sanitized`] need not have been called). Pure.
+pub fn segment_speaker_label(segment: &TranscriptSegment) -> String {
+    segment
+        .speaker
+        .as_deref()
+        .and_then(sanitized_speaker_name)
+        .unwrap_or_else(|| FALLBACK_SPEAKER_LABEL.to_string())
+}
+
+/// Speaker-only display label for a panel `cue` (T1929): the cue's
+/// speaker through `sanitized_speaker_name` (via
+/// `cue_sanitized_speaker`; trimmed, `\r`/`\n` flattened, casing
+/// preserved), or [`FALLBACK_SPEAKER_LABEL`] when `cue.speaker` is
+/// `None` or blank after sanitizing. Deliberately speaker-only —
+/// the cue text is NOT included (see [`segment_speaker_label`] for
+/// the rationale). Pure.
+pub fn cue_speaker_label(cue: &TranscriptCueView) -> String {
+    cue_sanitized_speaker(cue).unwrap_or_else(|| FALLBACK_SPEAKER_LABEL.to_string())
+}
+
 /// Group `cues` into maximal consecutive same-speaker [`SpeakerRun`]s,
 /// for display/search grouping.
 ///
@@ -2305,6 +2383,56 @@ pub fn build_vtt(cues: &[TranscriptCueView]) -> String {
 /// Build a WebVTT document directly from persistence-model subtitles. Pure.
 pub fn build_vtt_from_model(subtitles: &[model::Subtitle]) -> String {
     build_vtt(&views_from_model(subtitles))
+}
+
+/// Project transcript cues onto caption cues for the captions-module
+/// exporters (T1903): field-for-field via
+/// `crate::captions::CaptionCueView::new(start_sec, end_sec, text,
+/// speaker)`. `id`, `language`, `words`, and `has_word_timing` have no
+/// counterpart on [`crate::captions::CaptionCueView`] and are dropped;
+/// the cue `text` is the export payload, never a `words` join. Pure.
+fn caption_cues_from_transcript(
+    cues: &[TranscriptCueView],
+) -> Vec<crate::captions::CaptionCueView> {
+    cues.iter()
+        .map(|cue| {
+            crate::captions::CaptionCueView::new(
+                cue.start_sec,
+                cue.end_sec,
+                cue.text.clone(),
+                cue.speaker.clone(),
+            )
+        })
+        .collect()
+}
+
+/// Serialize transcript cues as SRT via the captions-module exporter
+/// (T1903): maps each cue to a [`crate::captions::CaptionCueView`] (see
+/// `caption_cues_from_transcript`) and delegates unchanged to
+/// `crate::captions::to_srt` (T1661), so cue selection, sorting,
+/// timestamps, and speaker handling are exactly that builder's. In
+/// particular a non-blank speaker becomes a lossy `Speaker: ` plain-text
+/// prefix (trimmed, CR/LF flattened) — unlike [`build_srt`], which omits
+/// speakers by default; `captions::parse_srt` does not recover the
+/// prefix as `speaker`. No selectable cues yields `""`. Pure; writes no
+/// files.
+pub fn transcript_cues_to_srt(cues: &[TranscriptCueView]) -> String {
+    crate::captions::to_srt(&caption_cues_from_transcript(cues))
+}
+
+/// Serialize transcript cues as WebVTT via the captions-module exporter
+/// (T1903): maps each cue to a [`crate::captions::CaptionCueView`] (see
+/// `caption_cues_from_transcript`) and delegates unchanged to
+/// `crate::captions::to_vtt` (T1661), so cue selection, sorting,
+/// timestamps, escaping, and speaker handling are exactly that
+/// builder's. In particular a non-blank speaker wraps the payload in a
+/// `<v Speaker>` voice tag (CR/LF flattened and `&`/`<`/`>` escaped, but
+/// the name is *not* trimmed by the captions builder — unlike
+/// [`build_vtt`]/`sanitized_speaker_name`), which `captions::parse_vtt`
+/// recovers as `speaker`. No selectable cues yields `"WEBVTT\n\n"`.
+/// Pure; writes no files.
+pub fn transcript_cues_to_vtt(cues: &[TranscriptCueView]) -> String {
+    crate::captions::to_vtt(&caption_cues_from_transcript(cues))
 }
 
 /// Build a plain-text transcript from `cues`: one entry per selectable cue
@@ -2726,6 +2854,123 @@ pub fn apply_transcription(
     state.transcribe_error = None;
     state.transcribe_message = Some(format!("Added {added} transcribed cue(s)."));
     added
+}
+
+// ---------------------------------------------------------------------------
+// Measured word timings (T1833, T1732 follow-up): Whisper segment
+// words -> model subtitle words.
+// ---------------------------------------------------------------------------
+
+/// Map one segment's measured Whisper word timings to persistence-model
+/// words (T1833): `words` is the actual word shape carried by
+/// [`crate::whisper_sidecar::SegmentWithWords`] — a tuple per word,
+/// `(text, start_sec, end_sec)` — and each surviving tuple becomes a
+/// [`model::SubtitleWord`] (`text` / `start_time` / `end_time`, empty
+/// `extra`).
+///
+/// Sanitizing, in input order (the output is never re-sorted, so
+/// overlapping or out-of-order measured words stay exactly as
+/// reported):
+/// - text is trimmed and blank-after-trimming words are dropped
+///   (interior whitespace is preserved);
+/// - start/end each pass through [`sanitize_sec`] (negative or
+///   non-finite becomes `0.0`) — so e.g. a negative or `NaN` start
+///   becomes `0.0` and survives when the end is after it, while a
+///   `NaN`/infinite end becomes `0.0` and drops below;
+/// - words whose sanitized end is not strictly after their start are
+///   dropped (never clamped — no duration is invented, matching
+///   [`TranscriptSegment::sanitized`]).
+///
+/// Words are not checked against any cue/segment span here; span
+/// coherence is the backend's measured output and the caller's
+/// placement logic. Pure.
+pub fn subtitle_words_from_timed_words(
+    words: &[(String, f64, f64)],
+) -> Vec<model::SubtitleWord> {
+    words
+        .iter()
+        .filter_map(|(text, start_sec, end_sec)| {
+            let text = text.trim();
+            if text.is_empty() {
+                return None;
+            }
+            let start_time = sanitize_sec(*start_sec);
+            let end_time = sanitize_sec(*end_sec);
+            if end_time <= start_time {
+                return None;
+            }
+            Some(model::SubtitleWord {
+                text: text.to_string(),
+                start_time,
+                end_time,
+                extra: BTreeMap::new(),
+            })
+        })
+        .collect()
+}
+
+/// Attach measured Whisper word timings to model subtitles **by
+/// index** (T1833): segment `i`'s words are mapped with
+/// [`subtitle_words_from_timed_words`] and stored as
+/// `subtitles[i].words`, replacing whatever words the subtitle
+/// carried. Only the `words` field is mutated — cue id/text/times and
+/// every other field are untouched. Returns the number of subtitles
+/// that actually received (non-empty) measured words.
+///
+/// Index pairing is the whole contract, and keeping the two slices
+/// aligned is the caller's job: `subtitles[i]` must be the cue built
+/// from `segments[i]` (e.g. both taken in `transcribe_with_words`
+/// output order, before any sorting — note [`segments_to_cues`]
+/// sorts, so a slice built through it no longer aligns with raw
+/// segment order unless the segments were sorted the same way).
+/// There is deliberately no text/time matching or fuzzy pairing:
+/// a mismatched pairing is a caller bug, not something to guess
+/// around.
+///
+/// Mismatch handling: only the first `min(subtitles.len(),
+/// segments.len())` indices are considered. Subtitles beyond
+/// `segments.len()` are left completely untouched (any existing
+/// `words` preserved); segments beyond `subtitles.len()` are
+/// ignored. Within the paired range, a segment with no surviving
+/// words (empty list, or every word dropped by
+/// [`subtitle_words_from_timed_words`]) leaves its subtitle untouched
+/// — prior `words`, if any, are preserved — does not count toward
+/// the return value, and does **not** shift later pairings: segment
+/// `i` still pairs with subtitle `i`. Pure state update.
+///
+/// App-side worker follow-up (not wired here; this module is
+/// state-only): switch the worker from the trait `transcribe()`
+/// path — which drops the measured words — to
+/// `transcribe_with_words`, carry `Vec<SegmentWithWords>` back over
+/// the channel, build the plain segments for the existing
+/// `apply_transcription*` path from `segment.segment`, and attach
+/// the words to the model subtitles built in the same order:
+///
+/// ```ignore
+/// // worker (app follow-up): backend must request word timings
+/// let backend =
+///     WhisperSidecarBackend::new().with_word_timings(true);
+/// let segments = backend.transcribe_with_words(&req)?;
+/// // existing panel path unchanged, words stripped:
+/// let plain: Vec<TranscriptSegment> =
+///     segments.iter().map(|s| s.segment.clone()).collect();
+/// // model subtitles in the SAME order as `segments`:
+/// let attached =
+///     apply_timed_words_to_subtitles(&mut subtitles, &segments);
+/// ```
+pub fn apply_timed_words_to_subtitles(
+    subtitles: &mut [model::Subtitle],
+    segments: &[SegmentWithWords],
+) -> usize {
+    let mut attached = 0;
+    for (subtitle, segment) in subtitles.iter_mut().zip(segments.iter()) {
+        let words = subtitle_words_from_timed_words(&segment.words);
+        if !words.is_empty() {
+            subtitle.words = Some(words);
+            attached += 1;
+        }
+    }
+    attached
 }
 
 // ---------------------------------------------------------------------------
@@ -4478,6 +4723,83 @@ mod tests {
     }
 
     #[test]
+    fn count_search_matches_trims_and_matches_case_insensitive_substring() {
+        let cues = search_fixture();
+        // Trimmed, case-insensitive substring over the cue text.
+        assert_eq!(search_match_cue_indices(&cues, "  WORLD "), vec![0, 1]);
+        assert_eq!(count_search_matches(&cues, "  WORLD "), 2);
+        // Partial-word substring (legacy rule, not token equality).
+        assert_eq!(search_match_cue_indices(&cues, "hell"), vec![0]);
+        assert_eq!(count_search_matches(&cues, "wor"), 2);
+        assert_eq!(search_match_cue_indices(&cues, "zzz"), Vec::<usize>::new());
+        assert_eq!(count_search_matches(&cues, "zzz"), 0);
+        // Count is per cue, not per occurrence.
+        let repeated = vec![TranscriptCueView::new(
+            "r",
+            0.0,
+            1.0,
+            "world world world",
+            None,
+            Vec::new(),
+        )];
+        assert_eq!(search_match_cue_indices(&repeated, "world"), vec![0]);
+        assert_eq!(count_search_matches(&repeated, "world"), 1);
+        // Empty slice never matches.
+        let none: Vec<TranscriptCueView> = Vec::new();
+        assert_eq!(search_match_cue_indices(&none, "world"), Vec::<usize>::new());
+        assert_eq!(count_search_matches(&none, "world"), 0);
+    }
+
+    #[test]
+    fn count_search_matches_blank_query_is_zero_not_all_cues() {
+        let cues = search_fixture();
+        for query in ["", "   ", "\t\n"] {
+            assert_eq!(search_match_cue_indices(&cues, query), Vec::<usize>::new());
+            assert_eq!(count_search_matches(&cues, query), 0);
+        }
+        // Contrast: the no-filter count treats blank as "every cue".
+        assert_eq!(matching_cue_count(&cues, ""), 3);
+        // A bare `speaker:` activates nothing either.
+        assert_eq!(search_match_cue_indices(&cues, "speaker:"), Vec::<usize>::new());
+        assert_eq!(count_search_matches(&cues, "speaker:"), 0);
+    }
+
+    #[test]
+    fn count_search_matches_mirrors_legacy_speaker_and_word_fields() {
+        let cues = search_fixture();
+        // Speaker-name substring (legacy `cue_matches_search` field).
+        assert_eq!(search_match_cue_indices(&cues, "ada"), vec![0]);
+        assert_eq!(count_search_matches(&cues, "ADA"), 1);
+        // `speaker:` prefix restricts to that speaker, then substring.
+        assert_eq!(search_match_cue_indices(&cues, "speaker:Ada world"), vec![0]);
+        assert_eq!(count_search_matches(&cues, "speaker:Bob world"), 0);
+        // Speaker-only query matches every cue by that speaker.
+        assert_eq!(search_match_cue_indices(&cues, "speaker:Bob"), vec![2]);
+        // Word texts are searched even when the cue text differs.
+        let edited = vec![TranscriptCueView::new(
+            "c9",
+            0.0,
+            1.0,
+            "edited text",
+            None,
+            vec![view_word("original", 0.0, 1.0)],
+        )];
+        assert_eq!(search_match_cue_indices(&edited, "ORIGINAL"), vec![0]);
+        assert_eq!(count_search_matches(&edited, "original"), 1);
+        // Substring, not the phrase token matcher: interior spacing is
+        // part of the needle, so a double space does not match.
+        assert_eq!(search_match_cue_indices(&cues, "hello world"), vec![0]);
+        assert_eq!(search_match_cue_indices(&cues, "hello  world"), Vec::<usize>::new());
+        // Count always agrees with the indices helper.
+        for query in ["world", "ada", "speaker:Ada", "zzz", ""] {
+            assert_eq!(
+                count_search_matches(&cues, query),
+                search_match_cue_indices(&cues, query).len()
+            );
+        }
+    }
+
+    #[test]
     fn state_search_counts_follow_search_text() {
         let mut state = TranscriptPanelState::new(search_fixture());
         assert!(state.is_search_empty());
@@ -5566,6 +5888,80 @@ mod tests {
         );
     }
 
+    // -- Captions-module delegates (T1903): transcript_cues_to_srt / _vtt -----------
+
+    #[test]
+    fn transcript_cues_to_srt_golden_delegates_to_captions() {
+        // Two cues: one spoken, one not. `id`/`words` drop in the mapping
+        // to `CaptionCueView` (text is the payload, never a words join).
+        let cues = vec![
+            TranscriptCueView::new(
+                "a",
+                0.5,
+                1.5,
+                "Hello",
+                Some("Ada".to_string()),
+                vec![TranscriptWordView::new("ignored", 0.5, 1.5)],
+            ),
+            TranscriptCueView::new("b", 2.0, 4.0, "World", None, vec![]),
+        ];
+        // Captions-builder semantics (T1661): SRT speaker handling is a
+        // lossy `Speaker: ` plain-text prefix (`parse_srt` reads it back
+        // as ordinary text, not `speaker`).
+        assert_eq!(
+            transcript_cues_to_srt(&cues),
+            "1\n00:00:00,500 --> 00:00:01,500\nAda: Hello\n\n\
+             2\n00:00:02,000 --> 00:00:04,000\nWorld\n"
+        );
+        // Pin the delegate directly against a manually built caption vec.
+        let mapped = vec![
+            crate::captions::CaptionCueView::new(
+                0.5,
+                1.5,
+                "Hello",
+                Some("Ada".to_string()),
+            ),
+            crate::captions::CaptionCueView::new(2.0, 4.0, "World", None),
+        ];
+        assert_eq!(transcript_cues_to_srt(&cues), crate::captions::to_srt(&mapped));
+        assert_eq!(transcript_cues_to_srt(&[]), "");
+    }
+
+    #[test]
+    fn transcript_cues_to_vtt_golden_delegates_to_captions() {
+        let cues = vec![
+            TranscriptCueView::new(
+                "a",
+                0.5,
+                1.5,
+                "Hello",
+                Some("Ada".to_string()),
+                vec![TranscriptWordView::new("ignored", 0.5, 1.5)],
+            ),
+            TranscriptCueView::new("b", 2.0, 4.0, "World", None, vec![]),
+        ];
+        // Captions-builder semantics (T1661): the speaker is carried
+        // structurally in a `<v Speaker>` voice tag, which `parse_vtt`
+        // recovers as `speaker` (unlike the lossy SRT prefix).
+        assert_eq!(
+            transcript_cues_to_vtt(&cues),
+            "WEBVTT\n\n1\n00:00:00.500 --> 00:00:01.500\n<v Ada>Hello</v>\n\n\
+             2\n00:00:02.000 --> 00:00:04.000\nWorld\n"
+        );
+        // Pin the delegate directly against a manually built caption vec.
+        let mapped = vec![
+            crate::captions::CaptionCueView::new(
+                0.5,
+                1.5,
+                "Hello",
+                Some("Ada".to_string()),
+            ),
+            crate::captions::CaptionCueView::new(2.0, 4.0, "World", None),
+        ];
+        assert_eq!(transcript_cues_to_vtt(&cues), crate::captions::to_vtt(&mapped));
+        assert_eq!(transcript_cues_to_vtt(&[]), "WEBVTT\n\n");
+    }
+
     // -- TXT builder --------------------------------------------------------------
 
     #[test]
@@ -6054,6 +6450,192 @@ mod tests {
                 "transcribed-2",
                 "transcribed-2-2"
             ]
+        );
+    }
+
+    // -- T1833: measured word timings -> model subtitle words -------------
+
+    /// One `SegmentWithWords` for the T1833 tests: the wrapped segment
+    /// span is irrelevant to the index attach (only `words` is read),
+    /// so it is a fixed placeholder.
+    fn timed_segment(
+        words: Vec<(&str, f64, f64)>,
+    ) -> crate::whisper_sidecar::SegmentWithWords {
+        crate::whisper_sidecar::SegmentWithWords::new(
+            segment(0.0, 10.0, "segment", None),
+            words
+                .into_iter()
+                .map(|(text, start_sec, end_sec)| (text.to_string(), start_sec, end_sec))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn subtitle_words_from_timed_words_trims_sanitizes_and_drops() {
+        // T1833 mapping table: tuple (text, start_sec, end_sec) ->
+        // SubtitleWord. Trim ends only; times through sanitize_sec
+        // (negative/NaN start -> 0.0 and survives when end > 0;
+        // negative/NaN/inf end -> 0.0 and drops); blank text and
+        // end <= start drop; input order preserved (no sorting, so
+        // the trailing "earlier" word stays last).
+        let words: Vec<(String, f64, f64)> = vec![
+            ("  hello ".to_string(), 0.0, 0.5),
+            ("world".to_string(), 0.5, 1.25),
+            ("   ".to_string(), 1.25, 1.5),
+            (String::new(), 1.5, 2.0),
+            ("flat".to_string(), 2.0, 2.0),
+            ("backwards".to_string(), 3.0, 2.5),
+            ("neg-start".to_string(), -1.0, 0.75),
+            ("neg-end".to_string(), 1.0, -1.0),
+            ("nan-start".to_string(), f64::NAN, 2.0),
+            ("nan-end".to_string(), 1.0, f64::NAN),
+            ("inf".to_string(), f64::INFINITY, f64::INFINITY),
+            ("  spaced  out ".to_string(), 2.0, 3.0),
+            ("earlier".to_string(), 0.1, 0.2),
+        ];
+        assert_eq!(
+            subtitle_words_from_timed_words(&words),
+            vec![
+                model_word("hello", 0.0, 0.5),
+                model_word("world", 0.5, 1.25),
+                model_word("neg-start", 0.0, 0.75),
+                model_word("nan-start", 0.0, 2.0),
+                model_word("spaced  out", 2.0, 3.0),
+                model_word("earlier", 0.1, 0.2),
+            ]
+        );
+        assert!(subtitle_words_from_timed_words(&[]).is_empty());
+    }
+
+    #[test]
+    fn apply_timed_words_attaches_by_index_and_replaces() {
+        let mut subtitles = vec![
+            model_subtitle("s1", 0.0, 2.0, "hello world", None, None),
+            model_subtitle(
+                "s2",
+                2.0,
+                4.0,
+                "again now",
+                Some("Ada"),
+                Some(vec![model_word("stale", 2.0, 4.0)]),
+            ),
+        ];
+        let segments = vec![
+            timed_segment(vec![("hello", 0.0, 1.0), ("world", 1.0, 2.0)]),
+            timed_segment(vec![("again", 2.0, 3.0), ("now", 3.0, 4.0)]),
+        ];
+        assert_eq!(apply_timed_words_to_subtitles(&mut subtitles, &segments), 2);
+        assert_eq!(
+            subtitles[0].words,
+            Some(vec![
+                model_word("hello", 0.0, 1.0),
+                model_word("world", 1.0, 2.0),
+            ])
+        );
+        // Segment 1 replaces the stale words wholesale.
+        assert_eq!(
+            subtitles[1].words,
+            Some(vec![
+                model_word("again", 2.0, 3.0),
+                model_word("now", 3.0, 4.0),
+            ])
+        );
+        // Only `words` is mutated.
+        assert_eq!(
+            (
+                subtitles[1].id.as_str(),
+                subtitles[1].text.as_str(),
+                subtitles[1].start_time,
+                subtitles[1].end_time,
+            ),
+            ("s2", "again now", 2.0, 4.0)
+        );
+        assert_eq!(subtitles[1].speaker.as_deref(), Some("Ada"));
+    }
+
+    #[test]
+    fn apply_timed_words_mismatch_attaches_min_and_leaves_rest() {
+        // More subtitles than segments: only index 0 pairs; the rest
+        // keep exactly their prior words (Some(..) and None alike).
+        let mut subtitles = vec![
+            model_subtitle("s1", 0.0, 1.0, "one", None, None),
+            model_subtitle(
+                "s2",
+                1.0,
+                2.0,
+                "two",
+                None,
+                Some(vec![model_word("keep", 1.0, 2.0)]),
+            ),
+            model_subtitle("s3", 2.0, 3.0, "three", None, None),
+        ];
+        let segments = vec![timed_segment(vec![("one", 0.0, 1.0)])];
+        assert_eq!(apply_timed_words_to_subtitles(&mut subtitles, &segments), 1);
+        assert_eq!(
+            subtitles[0].words,
+            Some(vec![model_word("one", 0.0, 1.0)])
+        );
+        assert_eq!(
+            subtitles[1].words,
+            Some(vec![model_word("keep", 1.0, 2.0)])
+        );
+        assert_eq!(subtitles[2].words, None);
+
+        // More segments than subtitles: extra segments are ignored
+        // and index 0 still pairs with segment 0.
+        let mut subtitles =
+            vec![model_subtitle("s1", 0.0, 1.0, "one", None, None)];
+        let segments = vec![
+            timed_segment(vec![("one", 0.0, 1.0)]),
+            timed_segment(vec![("ignored", 1.0, 2.0)]),
+            timed_segment(vec![("also-ignored", 2.0, 3.0)]),
+        ];
+        assert_eq!(apply_timed_words_to_subtitles(&mut subtitles, &segments), 1);
+        assert_eq!(
+            subtitles[0].words,
+            Some(vec![model_word("one", 0.0, 1.0)])
+        );
+
+        // Empty slices on either side attach nothing, never panic.
+        let mut subtitles =
+            vec![model_subtitle("s1", 0.0, 1.0, "one", None, None)];
+        assert_eq!(apply_timed_words_to_subtitles(&mut subtitles, &[]), 0);
+        assert_eq!(subtitles[0].words, None);
+        let mut none: Vec<model::Subtitle> = Vec::new();
+        assert_eq!(apply_timed_words_to_subtitles(&mut none, &segments), 0);
+    }
+
+    #[test]
+    fn apply_timed_words_empty_segment_leaves_subtitle_and_keeps_index() {
+        // Segment 0 has words but none survive sanitizing: its
+        // subtitle keeps prior words, is not counted, and segment 1
+        // still pairs with subtitle 1 (no shifting).
+        let mut subtitles = vec![
+            model_subtitle(
+                "s1",
+                0.0,
+                2.0,
+                "hello world",
+                None,
+                Some(vec![model_word("prior", 0.0, 2.0)]),
+            ),
+            model_subtitle("s2", 2.0, 4.0, "again now", None, None),
+        ];
+        let segments = vec![
+            timed_segment(vec![("  ", 0.0, 1.0), ("flat", 1.0, 1.0)]),
+            timed_segment(vec![("again", 2.0, 3.0), ("now", 3.0, 4.0)]),
+        ];
+        assert_eq!(apply_timed_words_to_subtitles(&mut subtitles, &segments), 1);
+        assert_eq!(
+            subtitles[0].words,
+            Some(vec![model_word("prior", 0.0, 2.0)])
+        );
+        assert_eq!(
+            subtitles[1].words,
+            Some(vec![
+                model_word("again", 2.0, 3.0),
+                model_word("now", 3.0, 4.0),
+            ])
         );
     }
 
@@ -7013,6 +7595,50 @@ mod tests {
         // run end is the maximum sanitized end (1.0 from the first cue).
         assert_eq!(runs[0].start_sec, 0.0);
         assert_eq!(runs[0].end_sec, 1.0);
+    }
+
+    // -- T1929: speaker labels -------------------------------------------------
+
+    #[test]
+    fn segment_speaker_label_none_blank_and_present() {
+        // None and every blank spelling fall back to the const.
+        assert_eq!(
+            segment_speaker_label(&segment(0.0, 1.0, "hi", None)),
+            FALLBACK_SPEAKER_LABEL
+        );
+        for blank in ["", "   ", "\n\r", " \t "] {
+            assert_eq!(
+                segment_speaker_label(&segment(0.0, 1.0, "hi", Some(blank))),
+                FALLBACK_SPEAKER_LABEL,
+                "speaker={blank:?}"
+            );
+        }
+        // Present: sanitized via sanitized_speaker_name (trimmed, newline
+        // flattened), and speaker-only — the segment text is not included.
+        assert_eq!(
+            segment_speaker_label(&segment(0.0, 1.0, "hi there", Some(" Ada\nLovelace "))),
+            "Ada Lovelace"
+        );
+    }
+
+    #[test]
+    fn cue_speaker_label_none_blank_and_present() {
+        assert_eq!(
+            cue_speaker_label(&run_cue("n", 0.0, 1.0, None, &["hi"])),
+            FALLBACK_SPEAKER_LABEL
+        );
+        for blank in ["", "   ", "\n\r"] {
+            assert_eq!(
+                cue_speaker_label(&run_cue("b", 0.0, 1.0, Some(blank), &["hi"])),
+                FALLBACK_SPEAKER_LABEL,
+                "speaker={blank:?}"
+            );
+        }
+        // Present: trimmed, casing preserved, cue text not included.
+        assert_eq!(
+            cue_speaker_label(&run_cue("a", 0.0, 1.0, Some(" Ada "), &["hi", "there"])),
+            "Ada"
+        );
     }
 
     #[test]

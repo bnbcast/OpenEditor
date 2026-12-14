@@ -59,6 +59,15 @@
 //! no dependencies). [`NotWiredAiBackend`] is the honest placeholder
 //! backend until then.
 //!
+//! Incremental application (additive): [`append_ai_chunk`] /
+//! [`append_ai_chunks`] fold a single streamed [`AiChunk`] (or a slice
+//! of them) directly into `messages` as each chunk arrives — text
+//! merges into a trailing assistant message or opens a new one,
+//! [`AiChunk::Done`] is a no-op acknowledgement, and
+//! [`AiChunk::Error`] appends a [`ChatRole::Error`] message — unlike
+//! [`run_reply`]'s buffered finalize-or-replace-partial semantics.
+//! See their docs for the exact rules (empty text is a `false` no-op).
+//!
 //! Non-blocking send (additive): [`ChatSendWorker`] +
 //! [`spawn_backend_reply`] move the blocking
 //! [`AiBackend::stream_reply`] call onto a thread named
@@ -877,6 +886,28 @@ pub fn message_count_by_role(state: &ChatState) -> (usize, usize, usize) {
     counts
 }
 
+/// Count messages carrying a [`ToolCallCard`] (see
+/// [`tool_card_for_message`]). Pure: never mutates `state`.
+pub fn chat_tool_call_count(state: &ChatState) -> usize {
+    state
+        .messages
+        .iter()
+        .filter(|&msg| tool_card_for_message(msg).is_some())
+        .count()
+}
+
+/// `(msg_index, card)` for every message carrying a [`ToolCallCard`],
+/// in stored order; the card references borrow from `state`. Pure:
+/// never mutates `state`.
+pub fn chat_tool_calls<'a>(state: &'a ChatState) -> Vec<(usize, &'a ToolCallCard)> {
+    state
+        .messages
+        .iter()
+        .enumerate()
+        .filter_map(|(index, msg)| tool_card_for_message(msg).map(|card| (index, card)))
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // Conversation export (pure serialisation; no I/O)
 // ---------------------------------------------------------------------------
@@ -1070,6 +1101,82 @@ pub enum AiChunk {
     /// returned [`AiError`]; [`run_reply`] maps it to
     /// [`AiError::Transport`].
     Error(String),
+}
+
+/// Fold one streamed [`AiChunk`] into `state.messages` immediately,
+/// returning whether the chunk was applied (acknowledged).
+///
+/// This is the incremental/live counterpart to [`run_reply`]'s
+/// buffered collector: instead of buffering text until the stream
+/// ends and finalizing one assistant message then, each chunk lands
+/// in the conversation as it arrives. Per variant:
+///
+/// - [`AiChunk::Text`]: if the trailing message is an assistant
+///   message ([`ChatMsg::is_assistant`]), the text is appended to it
+///   in place (preserving any [`ToolCallCard`] it carries); otherwise
+///   — the last message is a user or error turn, or there is none —
+///   a new [`ChatMsg::assistant`] message is pushed. Merging is
+///   unconditional, so the caller should only feed the chunks of the
+///   in-flight reply while its (possibly just-opened) assistant
+///   message is trailing. Text is appended verbatim (never trimmed):
+///   whitespace-only text is a real streaming chunk (e.g. `" world"`),
+///   but an *empty* string is a no-op returning `false` and changing
+///   nothing.
+/// - [`AiChunk::Done`]: a finalize no-op returning `true`. Text has
+///   already been appended incrementally, so there is nothing
+///   buffered to flush and no message is created or modified —
+///   `Done` alone opens no empty assistant message (mirroring
+///   [`run_reply`]). It still returns `true` for the successful
+///   terminal chunk, so [`append_ai_chunks`] counts it as applied.
+/// - [`AiChunk::Error`]: pushes a [`ChatMsg::error`] message and
+///   returns `true`, leaving any already-streamed partial assistant
+///   text untouched (unlike [`run_reply`], which discards buffered
+///   partial text in favour of the error). The stored text is
+///   `AiError::Transport(message).to_string()` — the same mapping
+///   [`run_reply`] applies to a terminal error chunk — so a blank
+///   detail surfaces as the generic `"AI transport failed."` instead
+///   of an empty error bubble.
+///
+/// No other state is touched (`draft`, `ai_error`, connection fields
+/// all stay as they were). There is also no stream-closed tracking:
+/// a chunk fed after `Done`/`Error` is applied by the same rules as
+/// any other, so the caller owns stopping at the terminal chunk.
+pub fn append_ai_chunk(state: &mut ChatState, chunk: &AiChunk) -> bool {
+    match chunk {
+        AiChunk::Text(text) => {
+            if text.is_empty() {
+                return false;
+            }
+            match state.messages.last_mut() {
+                Some(last) if last.is_assistant() => last.text.push_str(text),
+                _ => state.messages.push(ChatMsg::assistant(text.clone())),
+            }
+            true
+        }
+        AiChunk::Done => true,
+        AiChunk::Error(message) => {
+            state.messages.push(ChatMsg::error(
+                AiError::Transport(message.clone()).to_string(),
+            ));
+            true
+        }
+    }
+}
+
+/// Apply `chunks` to `state` in order via [`append_ai_chunk`],
+/// returning how many were applied (returned `true`): every
+/// non-empty [`AiChunk::Text`], [`AiChunk::Done`], and
+/// [`AiChunk::Error`] counts; an empty `Text("")` does not, and an
+/// empty slice is `0` with nothing changed. See
+/// [`append_ai_chunk`] for the per-chunk rules.
+pub fn append_ai_chunks(state: &mut ChatState, chunks: &[AiChunk]) -> usize {
+    let mut applied = 0usize;
+    for chunk in chunks {
+        if append_ai_chunk(state, chunk) {
+            applied += 1;
+        }
+    }
+    applied
 }
 
 /// Typed AI-backend failure. `code()` gives the stable machine code
@@ -2616,6 +2723,135 @@ mod tests {
         }
     }
 
+    // -- append_ai_chunk / append_ai_chunks (incremental) ------------------
+
+    #[test]
+    fn append_ai_chunk_text_merges_into_trailing_assistant() {
+        let mut state = state_with(vec![ChatMsg::user("hi"), ChatMsg::assistant("Hel")]);
+
+        assert!(append_ai_chunk(
+            &mut state,
+            &AiChunk::Text("lo".to_string())
+        ));
+        assert!(append_ai_chunk(
+            &mut state,
+            &AiChunk::Text(" world".to_string())
+        ));
+
+        assert_eq!(
+            state.messages,
+            vec![ChatMsg::user("hi"), ChatMsg::assistant("Hello world")]
+        );
+
+        // Merging into a card-carrying assistant keeps its tool card.
+        let card = ToolCallCard::new("lookup", "id 1", ToolCallStatus::Running);
+        let mut state = state_with(vec![ChatMsg::assistant("Hel").with_tool_card(card.clone())]);
+        assert!(append_ai_chunk(
+            &mut state,
+            &AiChunk::Text("lo".to_string())
+        ));
+        assert_eq!(
+            state.messages,
+            vec![ChatMsg::assistant("Hello").with_tool_card(card)]
+        );
+    }
+
+    #[test]
+    fn append_ai_chunk_text_creates_assistant_when_last_is_user() {
+        let mut state = state_with(vec![ChatMsg::user("hi")]);
+
+        assert!(append_ai_chunk(
+            &mut state,
+            &AiChunk::Text("reply".to_string())
+        ));
+
+        assert_eq!(
+            state.messages,
+            vec![ChatMsg::user("hi"), ChatMsg::assistant("reply")]
+        );
+
+        // Empty conversation: likewise opens a new assistant message.
+        let mut state = ChatState::new();
+        assert!(append_ai_chunk(
+            &mut state,
+            &AiChunk::Text("first".to_string())
+        ));
+        assert_eq!(state.messages, vec![ChatMsg::assistant("first")]);
+    }
+
+    #[test]
+    fn append_ai_chunk_error_pushes_error_message() {
+        let mut state = state_with(vec![ChatMsg::user("hi"), ChatMsg::assistant("partial")]);
+
+        assert!(append_ai_chunk(
+            &mut state,
+            &AiChunk::Error("boom".to_string())
+        ));
+
+        // Unlike run_reply's buffering, already-streamed text stays;
+        // the error message is appended after it.
+        assert_eq!(
+            state.messages,
+            vec![
+                ChatMsg::user("hi"),
+                ChatMsg::assistant("partial"),
+                ChatMsg::error("boom"),
+            ]
+        );
+
+        // Blank error detail: generic fallback (AiError::Transport
+        // display, as run_reply maps a terminal error chunk).
+        let mut state = state_with(vec![ChatMsg::user("hi")]);
+        assert!(append_ai_chunk(&mut state, &AiChunk::Error(String::new())));
+        assert_eq!(
+            state.messages,
+            vec![ChatMsg::user("hi"), ChatMsg::error("AI transport failed.")]
+        );
+    }
+
+    #[test]
+    fn append_ai_chunk_done_is_noop_true_and_empty_text_is_noop_false() {
+        let mut state = state_with(vec![ChatMsg::user("hi"), ChatMsg::assistant("done")]);
+        let before = state.clone();
+
+        // Done acknowledges the finished reply but changes nothing.
+        assert!(append_ai_chunk(&mut state, &AiChunk::Done));
+        assert_eq!(state, before);
+
+        // Empty text delta: not applied, nothing changes.
+        assert!(!append_ai_chunk(&mut state, &AiChunk::Text(String::new())));
+        assert_eq!(state, before);
+
+        // Done alone creates no empty assistant message.
+        let mut state = state_with(vec![ChatMsg::user("hi")]);
+        assert!(append_ai_chunk(&mut state, &AiChunk::Done));
+        assert_eq!(state.messages, vec![ChatMsg::user("hi")]);
+    }
+
+    #[test]
+    fn append_ai_chunks_applies_in_order_and_counts_applied() {
+        let mut state = state_with(vec![ChatMsg::user("hi")]);
+        let chunks = vec![
+            AiChunk::Text("Hel".to_string()),
+            AiChunk::Text(String::new()),
+            AiChunk::Text("lo".to_string()),
+            AiChunk::Done,
+        ];
+
+        // Empty text is skipped; the other three count as applied.
+        assert_eq!(append_ai_chunks(&mut state, &chunks), 3);
+        assert_eq!(
+            state.messages,
+            vec![ChatMsg::user("hi"), ChatMsg::assistant("Hello")]
+        );
+
+        assert_eq!(append_ai_chunks(&mut state, &[]), 0);
+        assert_eq!(
+            state.messages,
+            vec![ChatMsg::user("hi"), ChatMsg::assistant("Hello")]
+        );
+    }
+
     #[test]
     fn run_reply_error_before_any_chunk_stores_ai_error() {
         let mut state = state_with(vec![ChatMsg::user("hi")]);
@@ -3169,6 +3405,53 @@ mod tests {
         // (user, assistant, error), in that order.
         assert_eq!(message_count_by_role(&state), (3, 2, 1));
         assert_eq!(state.message_count_by_role(), (3, 2, 1));
+        assert_eq!(state, before, "counting is pure");
+    }
+
+    #[test]
+    fn chat_tool_calls_mixed_fixture_and_empty() {
+        // Empty conversation: 0 / no calls.
+        assert_eq!(chat_tool_call_count(&ChatState::default()), 0);
+        assert!(chat_tool_calls(&ChatState::default()).is_empty());
+
+        let state = state_with(vec![
+            ChatMsg::user("Make it vertical"),
+            ChatMsg::assistant("").with_tool_card(ToolCallCard::new(
+                "apply_vertical_crop",
+                "crop to 9:16",
+                ToolCallStatus::Done,
+            )),
+            ChatMsg::assistant("plain reply, no card"),
+            ChatMsg::assistant("Resizing.").with_tool_card(ToolCallCard::new(
+                "resize_frame",
+                "",
+                ToolCallStatus::Running,
+            )),
+            ChatMsg::error("plain error, no card"),
+        ]);
+        let before = state.clone();
+
+        assert_eq!(chat_tool_call_count(&state), 2);
+        let calls = chat_tool_calls(&state);
+        assert_eq!(calls.len(), chat_tool_call_count(&state));
+        assert_eq!(calls.len(), 2);
+        // Message indices skip the card-less turns; refs borrow the
+        // cards stored on those messages.
+        assert_eq!(calls[0].0, 1);
+        assert_eq!(calls[0].1.name, "apply_vertical_crop");
+        assert_eq!(calls[0].1.status, ToolCallStatus::Done);
+        assert!(std::ptr::eq(
+            calls[0].1,
+            tool_card_for_message(&state.messages[1]).unwrap()
+        ));
+        assert_eq!(calls[1].0, 3);
+        assert_eq!(calls[1].1.name, "resize_frame");
+        assert_eq!(calls[1].1.status, ToolCallStatus::Running);
+        assert!(std::ptr::eq(
+            calls[1].1,
+            tool_card_for_message(&state.messages[3]).unwrap()
+        ));
+        drop(calls);
         assert_eq!(state, before, "counting is pure");
     }
 
