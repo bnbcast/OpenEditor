@@ -13556,6 +13556,23 @@ impl NativeEditorApp {
                     }
                 }
             }
+            // T2465: seed the Transition section's snapshot pair
+            // from the stored pair transition on the cut AFTER this
+            // clip (the clip's outgoing boundary, resolved by model
+            // id on its owning typed track — `from_model_clip*` has
+            // no track context, so this is the app-boundary seed,
+            // like the effects/speed seeds above). No outgoing cut
+            // (last clip on the track, or no typed track clip)
+            // leaves the pair unseeded (`None`/`None`), the
+            // section's placeholder state. Seeding alone never
+            // dirties; write-back lives in
+            // `apply_inspector_to_model_clip`.
+            if let Some(cid) = meta.as_ref().and_then(|m| m.model_clip_id.as_deref()) {
+                if let Some((_, pos, stored)) = self.transition_snapshot_for_model_clip(cid) {
+                    props.transition = stored;
+                    props.transition_cut_index = Some(pos);
+                }
+            }
             self.inspector_props = Some(props);
             self.inspector_synced_to = Some(idx);
             self.inspector_seeded_for = identity;
@@ -13690,6 +13707,44 @@ impl NativeEditorApp {
         Some((mirror.track, idx, id_key))
     }
 
+    /// Resolve a model clip id to its typed track + position and the
+    /// stored pair transition on the cut AFTER it (T2465, inspector
+    /// Transition section): `(track_idx, clip_pos, stored_cut)`.
+    /// Cut `clip_pos` is the pair between `clips[clip_pos]` and
+    /// `clips[clip_pos + 1]` — the clip's outgoing boundary — read
+    /// via `transition_cuts_from_track` (pair entries only; explicit
+    /// edge transitions are invisible here, as in the panel).
+    /// `None` when the id is in no typed track, or the clip is the
+    /// track's last clip (no outgoing cut exists to seed/edit).
+    /// First match wins, the `apply_inspector_to_model_clip`
+    /// flat_map-by-id precedent (shared ids from split/duplicate
+    /// clones resolve to the first clip).
+    fn transition_snapshot_for_model_clip(
+        &self,
+        cid: &str,
+    ) -> Option<(usize, usize, Option<crate::transitions::CutTransition>)> {
+        let f = self.project_file.as_ref()?;
+        for (track_idx, track) in f.project.timeline.tracks.iter().enumerate() {
+            if let Some(pos) = track.clips.iter().position(|c| c.id == cid) {
+                if pos + 1 >= track.clips.len() {
+                    return None;
+                }
+                let stored = crate::transitions::transition_cuts_from_track(track)
+                    .into_iter()
+                    .find(|(index, _, _, _)| *index == pos)
+                    .map(|(_, kind, duration_sec, alignment)| {
+                        crate::transitions::CutTransition {
+                            kind,
+                            duration_sec,
+                            alignment,
+                        }
+                    });
+                return Some((track_idx, pos, stored));
+            }
+        }
+        None
+    }
+
     /// Write the inspector view back to the typed model clip (T1817,
     /// AUDIT-INSPECTOR-35): `apply_to_model_clip` on the selected
     /// clip resolved by mirror `model_clip_id`, then sync the mirror
@@ -13703,7 +13758,8 @@ impl NativeEditorApp {
     /// keep the reconcile text path), or the view holds no unsynced
     /// model-backed change (`inspector::has_unsynced_changes` —
     /// view-only edits like pan/mute/name do not dirty here; name
-    /// still flows through reconcile). The model write lands BEFORE
+    /// still flows through reconcile) and no changed seeded
+    /// Transition snapshot (T2465, below). The model write lands BEFORE
     /// `mark_dirty` (T1248 §0.2, autosave snapshot order). Undo: the
     /// reconcile name/text path records no undo command and no
     /// clip-props command type exists in `undo` (only move/trim/
@@ -13717,6 +13773,17 @@ impl NativeEditorApp {
     /// drag (mirror-only until save) made after seeding is not
     /// reflected until reseeding, so an inspector edit then writes
     /// the seeded timing back to model + mirror.
+    ///
+    /// T2465: a changed Transition-section snapshot (the
+    /// `transition`/`transition_cut_index` pair) persists here too,
+    /// even when it is the only edit (it is deliberately absent
+    /// from `inspector::changed_fields`, which compares against a
+    /// `model::Clip` — transitions live on the track). The view cut
+    /// is diffed against the stored pair transition on the cut
+    /// after the selected clip and, on a diff, upserted through
+    /// `transitions_state` + `write_back_transition_edits_if_changed`
+    /// (the T2303 guards/clamp apply; `mark_dirty` inside it lands
+    /// after both writes when combined with a clip edit).
     fn apply_inspector_to_model_clip(&mut self) -> bool {
         let Some(idx) = self.selected_clip else {
             return false;
@@ -13734,6 +13801,27 @@ impl NativeEditorApp {
         else {
             return false;
         };
+        // T2465: the Transition section snapshot is model-backed at
+        // this app boundary (like `font_family`, T2311): diff the
+        // sanitized view cut against the stored pair transition on
+        // the cut after the selected clip, resolved by the same
+        // model id. Only a seeded index (`transition_cut_index` ==
+        // the resolved outgoing cut) may write — an unseeded view's
+        // placeholder cut-0 draft never lands. Stored `None` vs a
+        // dragged `Some` creates the pair transition; view `None`
+        // never removes one (the panel has no remove-cut UI
+        // either; upsert-only).
+        let transition_snapshot = self.transition_snapshot_for_model_clip(&cid);
+        let view_transition = view.transition.map(|mut cut| {
+            cut.sanitize_per_kind();
+            cut
+        });
+        let transition_changed = matches!(
+            (transition_snapshot, view_transition, view.transition_cut_index),
+            (Some((_, pos, stored)), Some(cut), Some(cut_index))
+                if cut_index == pos && Some(cut) != stored
+        );
+        let mut clip_changed = false;
         {
             let Some(f) = self.project_file.as_mut() else {
                 return false;
@@ -13748,19 +13836,64 @@ impl NativeEditorApp {
             else {
                 return false;
             };
-            if !inspector::has_unsynced_changes(&view, clip) {
-                return false;
+            if inspector::has_unsynced_changes(&view, clip) {
+                view.apply_to_model_clip(clip);
+                clip_changed = true;
             }
-            view.apply_to_model_clip(clip);
         }
-        if let Some(mirror) = self.timeline_clips.get_mut(idx) {
-            mirror.label = view.name.clone();
-            mirror.start_sec = inspector::clamp_start_sec(view.start_sec) as f32;
-            mirror.duration_sec = inspector::clamp_duration_sec(view.duration_sec) as f32;
+        // T2465: persist a changed Transition-section cut through
+        // the panel's own state/write-back (T2303) so the
+        // materialized-default guard and the T2457 neighbour clamp
+        // apply identically, and the panel state stays in sync with
+        // the model. Reseed the panel state first when it is not
+        // showing this clip's track (mirroring
+        // `transitions_window`'s reseed; panel edits write back
+        // every frame while open, so the other track's state is
+        // already model-true modulo unpersisted materialized
+        // defaults). The before-snapshot is taken here, before the
+        // upsert, so `write_back_transition_edits_if_changed` diffs
+        // exactly this edit; `transitions_window` runs later this
+        // frame with no reseed and only further panel edits diff.
+        let mut transition_applied = false;
+        if transition_changed {
+            if let (Some((track_idx, pos, _)), Some(cut)) =
+                (transition_snapshot, view_transition)
+            {
+                if self.transitions_track != Some(track_idx) {
+                    let seeded = self
+                        .project_file
+                        .as_ref()
+                        .and_then(|f| f.project.timeline.tracks.get(track_idx))
+                        .map(|typed_track| {
+                            crate::transitions::seed_transitions_state_from_track_cuts(
+                                &crate::transitions::transition_cuts_from_track(typed_track),
+                            )
+                        })
+                        .unwrap_or_default();
+                    self.transitions_state = seeded;
+                    self.transitions_track = Some(track_idx);
+                }
+                let cuts_before = self.transitions_state.cuts.clone();
+                self.transitions_state.set_cut(pos, cut);
+                transition_applied =
+                    self.write_back_transition_edits_if_changed(&cuts_before, Some(track_idx));
+            }
         }
-        self.sync_undo_clips_from_timeline();
-        self.mark_dirty();
-        true
+        if clip_changed {
+            if let Some(mirror) = self.timeline_clips.get_mut(idx) {
+                mirror.label = view.name.clone();
+                mirror.start_sec = inspector::clamp_start_sec(view.start_sec) as f32;
+                mirror.duration_sec = inspector::clamp_duration_sec(view.duration_sec) as f32;
+            }
+            self.sync_undo_clips_from_timeline();
+            // A transition write above already dirtied (its
+            // autosave snapshot includes the clip apply, which ran
+            // first); only dirty here when it did not.
+            if !transition_applied {
+                self.mark_dirty();
+            }
+        }
+        clip_changed || transition_applied
     }
 
     // -- editing actions -----------------------------------------------
@@ -17938,6 +18071,205 @@ mod tests {
         assert!(
             !app.apply_inspector_to_model_clip(),
             "in-sync view must not re-apply"
+        );
+    }
+
+    /// Blank app rebuilt from a typed project with two clips on
+    /// track 0 (`clip-ta` 0–4s, `clip-tb` 4–8s) and a stored pair
+    /// transition at cut 0 (wipe, 0.75s, Start) — T2465 fixture for
+    /// the inspector Transition-section write-back. Durations are
+    /// wide so the T2457 neighbour clamp leaves test durations
+    /// untouched.
+    fn app_with_inspector_transition_clip() -> NativeEditorApp {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state = welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        let mut file = minimal_project_file(&state);
+        let track_id = file.project.timeline.tracks[0].id.clone();
+        file.project.timeline.tracks[0].clips.push(model_clip_for_pool(
+            "clip-ta".to_string(),
+            "media-1".to_string(),
+            track_id.clone(),
+            "TA".to_string(),
+            0.0,
+            4.0,
+        ));
+        file.project.timeline.tracks[0].clips.push(model_clip_for_pool(
+            "clip-tb".to_string(),
+            "media-1".to_string(),
+            track_id,
+            "TB".to_string(),
+            4.0,
+            4.0,
+        ));
+        crate::transitions::apply_transition_cuts_to_track(
+            &mut file.project.timeline.tracks[0],
+            &[(
+                0,
+                crate::transitions::TransitionKind::Wipe,
+                0.75,
+                crate::transitions::TransitionAlignment::Start,
+            )],
+        );
+        app.project_file = Some(file);
+        app.rebuild_from_project();
+        app
+    }
+
+    /// Stored pair-transition quadruples on track 0 of the T2465
+    /// fixture.
+    fn inspector_transition_model_cuts(
+        app: &NativeEditorApp,
+    ) -> Vec<(
+        usize,
+        crate::transitions::TransitionKind,
+        f64,
+        crate::transitions::TransitionAlignment,
+    )> {
+        crate::transitions::transition_cuts_from_track(
+            &app.project_file
+                .as_ref()
+                .expect("typed project")
+                .project
+                .timeline
+                .tracks[0],
+        )
+    }
+
+    #[test]
+    fn inspector_transition_seeds_from_track_cut_and_unchanged_apply_is_noop() {
+        // T2465: reconcile seeds the Transition snapshot pair from
+        // the stored pair transition on the cut AFTER the selected
+        // clip; the last clip has no outgoing cut and stays
+        // unseeded. Seeding and an unchanged apply never write or
+        // dirty.
+        let mut app = app_with_inspector_transition_clip();
+        app.selected_clip = Some(0);
+        app.reconcile_inspector();
+        let props = app.inspector_props.as_ref().expect("seeded view");
+        assert_eq!(
+            props.transition,
+            Some(crate::transitions::CutTransition {
+                kind: crate::transitions::TransitionKind::Wipe,
+                duration_sec: 0.75,
+                alignment: crate::transitions::TransitionAlignment::Start,
+            })
+        );
+        assert_eq!(props.transition_cut_index, Some(0));
+        assert!(!app.dirty, "seeding alone must not dirty");
+        assert!(
+            !app.apply_inspector_to_model_clip(),
+            "unchanged view must not apply"
+        );
+        assert!(!app.dirty, "unchanged apply must not dirty");
+        assert_eq!(
+            inspector_transition_model_cuts(&app),
+            vec![(
+                0,
+                crate::transitions::TransitionKind::Wipe,
+                0.75,
+                crate::transitions::TransitionAlignment::Start,
+            )]
+        );
+
+        // Last clip on the track: no outgoing cut to seed.
+        app.selected_clip = Some(1);
+        app.reconcile_inspector();
+        let props = app.inspector_props.as_ref().expect("reseeded view");
+        assert_eq!(props.transition, None);
+        assert_eq!(props.transition_cut_index, None);
+        assert!(!app.dirty);
+    }
+
+    #[test]
+    fn inspector_transition_edit_persists_to_track_and_syncs_panel_state() {
+        // T2465: a Transition-section-only edit (duration, then
+        // alignment — neither is in `changed_fields`, so the clip
+        // gate alone would drop it) persists to the typed track's
+        // pair transition via `transitions_state` + the T2303
+        // write-back, syncs the panel state, and dirties; once
+        // applied, a second pump is a no-op. An unseeded index
+        // (placeholder cut) never writes.
+        let mut app = app_with_inspector_transition_clip();
+        app.selected_clip = Some(0);
+        app.reconcile_inspector();
+        {
+            let props = app.inspector_props.as_mut().expect("seeded view");
+            let cut = props.transition.as_mut().expect("seeded cut");
+            cut.duration_sec = 1.25;
+        }
+        assert!(
+            app.apply_inspector_to_model_clip(),
+            "transition-only edit must apply"
+        );
+        assert!(app.dirty, "transition write-back must dirty");
+        assert_eq!(
+            inspector_transition_model_cuts(&app),
+            vec![(
+                0,
+                crate::transitions::TransitionKind::Wipe,
+                1.25,
+                crate::transitions::TransitionAlignment::Start,
+            )],
+            "edited duration upserted on the model track"
+        );
+        assert_eq!(
+            app.transitions_state.get(0),
+            Some(crate::transitions::CutTransition {
+                kind: crate::transitions::TransitionKind::Wipe,
+                duration_sec: 1.25,
+                alignment: crate::transitions::TransitionAlignment::Start,
+            }),
+            "panel state stays in sync with the model"
+        );
+        // In sync now: no re-write, no re-dirty.
+        app.dirty = false;
+        assert!(!app.apply_inspector_to_model_clip());
+        assert!(!app.dirty);
+
+        // Alignment-only edit round-trips through params.alignment.
+        app.inspector_props
+            .as_mut()
+            .expect("seeded view")
+            .transition
+            .as_mut()
+            .expect("seeded cut")
+            .alignment = crate::transitions::TransitionAlignment::End;
+        assert!(app.apply_inspector_to_model_clip());
+        assert!(app.dirty);
+        assert_eq!(
+            inspector_transition_model_cuts(&app),
+            vec![(
+                0,
+                crate::transitions::TransitionKind::Wipe,
+                1.25,
+                crate::transitions::TransitionAlignment::End,
+            )]
+        );
+
+        // Unseeded placeholder index: a drafted cut with no seeded
+        // `transition_cut_index` must never write to cut 0.
+        let mut app = app_with_inspector_transition_clip();
+        app.selected_clip = Some(0);
+        app.reconcile_inspector();
+        {
+            let props = app.inspector_props.as_mut().expect("seeded view");
+            props.transition = Some(crate::transitions::CutTransition::new(
+                crate::transitions::TransitionKind::Zoom,
+                0.5,
+            ));
+            props.transition_cut_index = None;
+        }
+        assert!(!app.apply_inspector_to_model_clip());
+        assert!(!app.dirty);
+        assert_eq!(
+            inspector_transition_model_cuts(&app),
+            vec![(
+                0,
+                crate::transitions::TransitionKind::Wipe,
+                0.75,
+                crate::transitions::TransitionAlignment::Start,
+            )],
+            "placeholder draft must not reach the model"
         );
     }
 

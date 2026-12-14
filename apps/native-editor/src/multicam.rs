@@ -10,7 +10,7 @@
 //! `m` is at shared time `m + offset` on every angle
 //! (`source.ts:7-9, 80-89`).
 //!
-//! Scope (spec §3.2 steps 1-4, adapted — see Deviations):
+//! Scope (spec §3.2 steps 1-4 + step-5 creation, adapted — see Deviations):
 //! - §3.2.1 tag parse/get: [`clip_multicam_tag`],
 //!   [`clip_multicam_audio_tag`], [`get_multicam_source`],
 //!   [`multicam_sources_from_value`].
@@ -21,13 +21,23 @@
 //!   locked-track refusal.
 //! - §3.2.4 [`flatten_multicam_clips`], [`delete_multicam_source`].
 //! - Sync arithmetic: [`compute_angle_offsets`] (spec §3.6 S-half).
+//! - §3.2.5 creation (T2464): [`create_multicam_source`]
+//!   (`source.ts:227-270`), [`set_multicam_angle_offsets`]
+//!   (`:273-280`), and the clip-values core of [`insert_multicam_clip`]
+//!   (`:304-367` minus track placement / fixed-audio rebuild).
 //!
 //! Explicitly NOT here (spec §3.2 step 5 "Later" / §5 deferred):
-//! `createMulticamSource`, `insertMulticamClip`,
-//! `recordMulticamCuts`, `rebuild/reconcileMulticamAudio`, the grid
-//! monitor, and retime-correct (speed/reverse/ramp) shared-time
-//! mapping — [`multicam_clip_at_time`] is the linear 1x path only,
-//! matching the spec's minimal first slice (§5.2). This module has
+//! `recordMulticamCuts` (needs a split op, the nonlinear-retime
+//! refusal on speed-ramp/freeze fields `PlainClip` does not carry,
+//! and fixed-audio rebuild), `rebuild/reconcileMulticamAudio` +
+//! `setMulticamAudioMode` (needs clip `volume` and audio tracks by
+//! type/name, also absent from `PlainClip`), the grid monitor, and
+//! retime-correct (speed/reverse/ramp) shared-time mapping —
+//! [`multicam_clip_at_time`] is the linear 1x path only, matching
+//! the spec's minimal first slice (§5.2). There is no web
+//! insert-angle-into-an-existing-source op to port: angles are fixed
+//! at creation (2..9) and afterwards only offsets can be replaced
+//! ([`set_multicam_angle_offsets`]). This module has
 //! no `model.rs` dependency on purpose: the typed
 //! `Project.multicam_sources` field lands separately (spec §3.1) and
 //! the app commit path (flush mirror -> apply -> reseed) is future
@@ -69,6 +79,25 @@
 //!   plain-data stand-ins for web's whole-`Project` walks; externally
 //!   observable results (atomic locked refusal, fixed-audio strip)
 //!   match `source.ts:553-602`.
+//! - Creation deviations (forced by the plain-data shape): web mints
+//!   `angle_<uuid>` / `mcsrc_<uuid>` ids and `Date.now()`, reads
+//!   `project.mediaLibrary.items`, and appends to
+//!   `project.multicamSources` (`source.ts:233,241,261,267,269`);
+//!   here the caller supplies the source/angle ids and `created_at`
+//!   (no uuid/clock dep in this module), a [`PlainMedia`] slice
+//!   stands in for the media library, existing sources are read only
+//!   for the default `Multicam N` name (their count), and the new
+//!   source is returned for the caller to append.
+//! - [`insert_multicam_clip`] deviations: web resolves/creates the
+//!   target track (`resolveTimelinePlacement` stack-above,
+//!   `source.ts:319-344`) and, for fixed-audio sources, rebuilds the
+//!   derived audio (`:365`) — both timeline/audio-layer work with no
+//!   plain-data stand-in here. The caller supplies the resolved
+//!   target track; a locked one yields web's placement translation
+//!   `"Unlock the target track first."` (`:336`), and the
+//!   fixed-audio rebuild stays with the deferred audio ops above.
+//!   The returned clip carries `PlainClip` fields only (no
+//!   transform/effects/volume web stamps on the inserted clip).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -824,6 +853,342 @@ pub fn compute_angle_offsets(
         .collect())
 }
 
+// ---------------------------------------------------------------------------
+// Creating a source / inserting a clip (spec §3.2 step 5; `source.ts:227-367`)
+// ---------------------------------------------------------------------------
+
+/// Plain media-library stand-in carrying exactly the fields creation
+/// reads (web `mediaLibrary.items` entries, `source.ts:233-238`):
+/// `type === "video"` becomes `is_video`, and `metadata.duration`
+/// becomes `duration`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlainMedia {
+    pub id: String,
+    pub name: String,
+    pub is_video: bool,
+    /// Media duration (seconds).
+    pub duration: f64,
+}
+
+/// One angle requested at creation (`NewMulticamAngle`,
+/// `source.ts:204-209`), plus the caller-minted `id` web generates as
+/// `angle_<uuid>` (`:241`; see module deviations).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewMulticamAngle {
+    pub id: String,
+    pub media_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Offset on the shared timeline (use [`compute_angle_offsets`]).
+    pub offset: f64,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// Creation-time audio choice (`source.ts:220`): a fixed audio angle
+/// is named by its media id because angle ids do not exist yet.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum NewMulticamAudioMode {
+    #[serde(rename = "follow")]
+    Follow,
+    #[serde(rename = "fixed")]
+    Fixed { media_id: String },
+}
+
+/// `CreateMulticamSourceOptions` (`source.ts:211-221`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateMulticamSourceOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub angles: Vec<NewMulticamAngle>,
+    /// `"audio" | "timecode" | "in-points" | "markers" | "manual"`.
+    pub sync_method: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<Vec<f64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<NewMulticamAudioMode>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+impl CreateMulticamSourceOptions {
+    pub fn new(sync_method: impl Into<String>, angles: Vec<NewMulticamAngle>) -> Self {
+        Self {
+            name: None,
+            angles,
+            sync_method: sync_method.into(),
+            confidence: None,
+            audio: None,
+            extra: BTreeMap::new(),
+        }
+    }
+}
+
+/// Media name without its extension (web
+/// `media.name.replace(/\.[^.]+$/, "")`, `source.ts:242`): the last
+/// dot and everything after it go, but only when at least one
+/// non-dot character follows (`"cam1."` and `"clip"` stay whole).
+fn media_name_without_extension(name: &str) -> String {
+    match name.rfind('.') {
+        Some(position) if position + 1 < name.len() => name[..position].to_string(),
+        _ => name.to_string(),
+    }
+}
+
+/// Build a new multicam source (`createMulticamSource`,
+/// `source.ts:227-270`). Validation order and messages are web's,
+/// verbatim: angle count 2..9, then per angle missing media,
+/// non-video media, duplicate media, non-finite offset, unknown
+/// duration, and finally the synced-overlap check. Web's generated
+/// ids/clock and its append to `project.multicamSources` are the
+/// caller's (see module deviations); `existing_sources` is read
+/// only for the default `Multicam N` name. A requested fixed audio
+/// angle whose media is not an angle falls back to the first angle,
+/// exactly as web (`?? angles[0]`, `:255`).
+pub fn create_multicam_source(
+    media: &[PlainMedia],
+    existing_sources: &[MulticamSource],
+    options: &CreateMulticamSourceOptions,
+    source_id: &str,
+    created_at: i64,
+) -> Result<MulticamSource, String> {
+    if options.angles.len() < 2 {
+        return Err("A multi-camera source needs at least two angles.".to_string());
+    }
+    if options.angles.len() > MAX_MULTICAM_ANGLES {
+        return Err(format!(
+            "A multi-camera source supports at most {} angles (one per number key).",
+            MAX_MULTICAM_ANGLES
+        ));
+    }
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut angles: Vec<MulticamAngle> = Vec::with_capacity(options.angles.len());
+    for (index, entry) in options.angles.iter().enumerate() {
+        let Some(media) = media.iter().find(|item| item.id == entry.media_id) else {
+            return Err(format!("Angle {}: its media is missing.", index + 1));
+        };
+        if !media.is_video {
+            return Err(format!(
+                "Angle {} ({}) is not a video clip.",
+                index + 1,
+                media.name
+            ));
+        }
+        if seen.contains(media.id.as_str()) {
+            return Err(format!("{} is used for two angles.", media.name));
+        }
+        if !entry.offset.is_finite() {
+            return Err(format!(
+                "Angle {} has an invalid sync offset.",
+                index + 1
+            ));
+        }
+        if !(media.duration > 0.0) {
+            return Err(format!("{} has no known duration.", media.name));
+        }
+        seen.insert(media.id.clone());
+        let name = entry
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| media_name_without_extension(&media.name));
+        angles.push(MulticamAngle {
+            id: entry.id.clone(),
+            name,
+            media_id: media.id.clone(),
+            offset: entry.offset,
+            duration: media.duration,
+            color: MULTICAM_ANGLE_COLORS[index % MULTICAM_ANGLE_COLORS.len()].to_string(),
+            extra: BTreeMap::new(),
+        });
+    }
+    if multicam_common_range(&angles).is_none() {
+        return Err("The synced angles do not overlap in time.".to_string());
+    }
+    let name = options
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("Multicam {}", existing_sources.len() + 1));
+    let audio = match &options.audio {
+        Some(NewMulticamAudioMode::Fixed { media_id }) => MulticamAudioMode::Fixed {
+            angle_id: angles
+                .iter()
+                .find(|angle| &angle.media_id == media_id)
+                .map(|angle| angle.id.clone())
+                .unwrap_or_else(|| angles[0].id.clone()),
+        },
+        _ => MulticamAudioMode::Follow,
+    };
+    let confidence = options.confidence.as_ref().map(|values| {
+        angles
+            .iter()
+            .enumerate()
+            .map(|(index, angle)| (angle.id.clone(), values.get(index).copied().unwrap_or(0.0)))
+            .collect::<BTreeMap<String, f64>>()
+    });
+    Ok(MulticamSource {
+        id: source_id.to_string(),
+        name,
+        angles,
+        sync_method: options.sync_method.clone(),
+        confidence,
+        audio,
+        created_at,
+        extra: BTreeMap::new(),
+    })
+}
+
+/// Replace the stored offsets of a source (manual nudge / re-sync,
+/// `setMulticamAngleOffsets`, `source.ts:273-280`). Refusals are
+/// web's, in web's order: unknown source, clips still using it,
+/// then the synced-overlap check on the replaced angles. Offset
+/// keys that are not angle ids are ignored, angles without a key
+/// keep their offset, and on error the returned source is not
+/// produced (the stored one is untouched).
+pub fn set_multicam_angle_offsets(
+    sources: &[MulticamSource],
+    source_id: &str,
+    offsets: &BTreeMap<String, f64>,
+    clips: &[PlainClip],
+) -> Result<MulticamSource, String> {
+    let source = get_multicam_source(sources, source_id)
+        .ok_or_else(|| "That multi-camera source no longer exists.".to_string())?;
+    if !list_multicam_clips(clips, sources, Some(source_id)).is_empty() {
+        return Err(
+            "Flatten or delete the clips that use this source before changing its sync."
+                .to_string(),
+        );
+    }
+    let angles: Vec<MulticamAngle> = source
+        .angles
+        .iter()
+        .map(|angle| {
+            let mut next = angle.clone();
+            if let Some(offset) = offsets.get(&angle.id) {
+                next.offset = *offset;
+            }
+            next
+        })
+        .collect();
+    if multicam_common_range(&angles).is_none() {
+        return Err("The synced angles do not overlap in time.".to_string());
+    }
+    let mut updated = source.clone();
+    updated.angles = angles;
+    Ok(updated)
+}
+
+/// `InsertMulticamOptions` (`source.ts:288-298`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct InsertMulticamClipOptions {
+    pub source_id: String,
+    pub start_time: f64,
+    /// First angle shown; default the source's first angle.
+    pub angle_id: Option<String>,
+    /// Shared-time range to place; default the whole common range.
+    pub shared_start: Option<f64>,
+    pub shared_end: Option<f64>,
+}
+
+/// Caller-resolved target track for [`insert_multicam_clip`] (web's
+/// `resolveTimelinePlacement` result, `source.ts:330-343`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct InsertTargetTrack {
+    pub track_id: String,
+    pub track_index: usize,
+    pub track_locked: bool,
+}
+
+fn snap_to_frame(value: f64, fps: f64) -> f64 {
+    (value * fps).round() / fps
+}
+
+/// JS `Math.max`: a NaN operand poisons the result (Rust `f64::max`
+/// would silently drop it), which the insert range math relies on.
+fn js_max(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else {
+        a.max(b)
+    }
+}
+
+/// JS `Math.min` (see [`js_max`]).
+fn js_min(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else {
+        a.min(b)
+    }
+}
+
+/// The clip `insertMulticamClip` places (`source.ts:304-367`), as a
+/// plain value: web's validation order and messages verbatim —
+/// unknown source, empty common range, unknown angle, frame-floored
+/// duration over the (clamped) shared range, non-finite start time —
+/// then `in_point = shared_start - angle.offset`, so the clip's
+/// first frame is the same shared moment on every angle. Track
+/// placement and the fixed-audio rebuild are the caller's (see
+/// module deviations); a locked target track yields web's
+/// `"Unlock the target track first."` (`:336`).
+pub fn insert_multicam_clip(
+    sources: &[MulticamSource],
+    options: &InsertMulticamClipOptions,
+    frame_rate: f64,
+    clip_id: &str,
+    target_track: &InsertTargetTrack,
+) -> Result<PlainClip, String> {
+    let source = get_multicam_source(sources, &options.source_id)
+        .ok_or_else(|| "That multi-camera source no longer exists.".to_string())?;
+    let range = multicam_common_range(&source.angles)
+        .ok_or_else(|| "The synced angles do not overlap in time.".to_string())?;
+    let angle = match &options.angle_id {
+        Some(angle_id) => source.angles.iter().find(|angle| &angle.id == angle_id),
+        None => source.angles.first(),
+    }
+    .ok_or_else(|| "That angle is not part of the source.".to_string())?;
+    let fps = if frame_rate > 0.0 { frame_rate } else { 30.0 };
+    let shared_start = js_max(range.start, options.shared_start.unwrap_or(range.start));
+    let shared_end = js_min(range.end, options.shared_end.unwrap_or(range.end));
+    let duration = ((shared_end - shared_start) * fps + 1e-6).floor() / fps;
+    if !(duration > 0.0) {
+        return Err("There is no footage shared by every angle in that range.".to_string());
+    }
+    if !options.start_time.is_finite() {
+        return Err("The start time is not a number.".to_string());
+    }
+    let start_time = snap_to_frame(options.start_time, fps).max(0.0);
+    if target_track.track_locked {
+        return Err("Unlock the target track first.".to_string());
+    }
+    let in_point = shared_start - angle.offset;
+    let mut metadata = json!({});
+    with_multicam_tag(
+        &mut metadata,
+        &ClipMulticamTag::new(source.id.clone(), angle.id.clone()),
+    );
+    Ok(PlainClip {
+        id: clip_id.to_string(),
+        track_id: target_track.track_id.clone(),
+        track_index: target_track.track_index,
+        track_locked: target_track.track_locked,
+        media_id: angle.media_id.clone(),
+        start_time,
+        duration,
+        in_point,
+        out_point: in_point + duration,
+        metadata: Some(metadata),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1265,5 +1630,396 @@ mod tests {
             "Unlock the multicam track before flattening.".to_string()
         );
         assert_eq!(clips, before);
+    }
+
+    // --- create source (source.ts:227-270, source.test.ts:41-55,79-86) ---
+
+    fn plain_media(id: &str, duration: f64) -> PlainMedia {
+        PlainMedia {
+            id: id.into(),
+            name: format!("{id}.mp4"),
+            is_video: true,
+            duration,
+        }
+    }
+
+    fn media_library() -> Vec<PlainMedia> {
+        vec![plain_media("cam1", 20.0), plain_media("cam2", 20.0), plain_media("cam3", 20.0)]
+    }
+
+    fn new_angle(id: &str, media_id: &str, offset: f64) -> NewMulticamAngle {
+        NewMulticamAngle {
+            id: id.into(),
+            media_id: media_id.into(),
+            name: None,
+            offset,
+            extra: BTreeMap::new(),
+        }
+    }
+
+    /// The `withSource` fixture (source.test.ts:42-55): cam2 started
+    /// 1.5 s after cam1, cam3 0.5 s after.
+    fn created_take1() -> MulticamSource {
+        let mut options = CreateMulticamSourceOptions::new(
+            "audio",
+            vec![
+                new_angle("a1", "cam1", 0.0),
+                new_angle("a2", "cam2", 1.5),
+                new_angle("a3", "cam3", 0.5),
+            ],
+        );
+        options.name = Some("Take 1".to_string());
+        create_multicam_source(&media_library(), &[], &options, "mcsrc_1", 1).unwrap()
+    }
+
+    #[test]
+    fn create_builds_source_like_with_source_fixture() {
+        let source = created_take1();
+        assert_eq!(source.id, "mcsrc_1");
+        assert_eq!(source.name, "Take 1");
+        assert_eq!(source.sync_method, "audio");
+        assert_eq!(source.confidence, None);
+        assert_eq!(source.audio, MulticamAudioMode::Follow);
+        assert_eq!(source.created_at, 1);
+        let summary: Vec<(&str, &str, &str, f64, f64, &str)> = source
+            .angles
+            .iter()
+            .map(|a| (a.id.as_str(), a.name.as_str(), a.media_id.as_str(), a.offset, a.duration, a.color.as_str()))
+            .collect();
+        // Default angle names strip the media extension (source.ts:242);
+        // colours cycle MULTICAM_ANGLE_COLORS by index (:246).
+        assert_eq!(
+            summary,
+            vec![
+                ("a1", "cam1", "cam1", 0.0, 20.0, "#ef4444"),
+                ("a2", "cam2", "cam2", 1.5, 20.0, "#f97316"),
+                ("a3", "cam3", "cam3", 0.5, 20.0, "#eab308"),
+            ]
+        );
+    }
+
+    #[test]
+    fn create_validates_the_angle_set() {
+        // source.test.ts:80-86 (asserting web's exact messages).
+        let one = CreateMulticamSourceOptions::new("manual", vec![new_angle("a1", "cam1", 0.0)]);
+        assert_eq!(
+            create_multicam_source(&media_library(), &[], &one, "s", 0).unwrap_err(),
+            "A multi-camera source needs at least two angles.".to_string()
+        );
+        let duplicate = CreateMulticamSourceOptions::new(
+            "manual",
+            vec![new_angle("a1", "cam1", 0.0), new_angle("a2", "cam1", 0.0)],
+        );
+        assert_eq!(
+            create_multicam_source(&media_library(), &[], &duplicate, "s", 0).unwrap_err(),
+            "cam1.mp4 is used for two angles.".to_string()
+        );
+        let missing = CreateMulticamSourceOptions::new(
+            "manual",
+            vec![new_angle("a1", "cam1", 0.0), new_angle("a2", "nope", 0.0)],
+        );
+        assert_eq!(
+            create_multicam_source(&media_library(), &[], &missing, "s", 0).unwrap_err(),
+            "Angle 2: its media is missing.".to_string()
+        );
+        // No overlap: second angle starts after the first ends.
+        let disjoint = CreateMulticamSourceOptions::new(
+            "manual",
+            vec![new_angle("a1", "cam1", 0.0), new_angle("a2", "cam2", 25.0)],
+        );
+        assert_eq!(
+            create_multicam_source(&media_library(), &[], &disjoint, "s", 0).unwrap_err(),
+            "The synced angles do not overlap in time.".to_string()
+        );
+        // Remaining creation refusals (source.ts:229,235,237,238).
+        let ten = CreateMulticamSourceOptions::new(
+            "manual",
+            (0..10).map(|i| new_angle(&format!("a{i}"), "cam1", 0.0)).collect(),
+        );
+        assert_eq!(
+            create_multicam_source(&media_library(), &[], &ten, "s", 0).unwrap_err(),
+            "A multi-camera source supports at most 9 angles (one per number key).".to_string()
+        );
+        let mut not_video = media_library();
+        not_video[1].is_video = false;
+        let pair = CreateMulticamSourceOptions::new(
+            "manual",
+            vec![new_angle("a1", "cam1", 0.0), new_angle("a2", "cam2", 0.0)],
+        );
+        assert_eq!(
+            create_multicam_source(&not_video, &[], &pair, "s", 0).unwrap_err(),
+            "Angle 2 (cam2.mp4) is not a video clip.".to_string()
+        );
+        let nan_offset = CreateMulticamSourceOptions::new(
+            "manual",
+            vec![new_angle("a1", "cam1", 0.0), new_angle("a2", "cam2", f64::NAN)],
+        );
+        assert_eq!(
+            create_multicam_source(&media_library(), &[], &nan_offset, "s", 0).unwrap_err(),
+            "Angle 2 has an invalid sync offset.".to_string()
+        );
+        let mut no_duration = media_library();
+        no_duration[1].duration = 0.0;
+        assert_eq!(
+            create_multicam_source(&no_duration, &[], &pair, "s", 0).unwrap_err(),
+            "cam2.mp4 has no known duration.".to_string()
+        );
+    }
+
+    #[test]
+    fn create_defaults_fixed_audio_by_media_and_confidence() {
+        let angles = || {
+            vec![
+                new_angle("a1", "cam1", 0.0),
+                new_angle("a2", "cam2", 0.0),
+                new_angle("a3", "cam3", 0.0),
+            ]
+        };
+        // Default source name counts existing sources (source.ts:251);
+        // a blank name falls back the same way.
+        let unnamed = CreateMulticamSourceOptions::new("manual", angles());
+        let source = create_multicam_source(&media_library(), &[take1()], &unnamed, "s", 0).unwrap();
+        assert_eq!(source.name, "Multicam 2");
+        let mut blank = unnamed.clone();
+        blank.name = Some("  ".to_string());
+        let source = create_multicam_source(&media_library(), &[], &blank, "s", 0).unwrap();
+        assert_eq!(source.name, "Multicam 1");
+
+        // Fixed audio angle is the chosen media, not always angle 1
+        // (source.test.ts:160-169); explicit angle names are trimmed.
+        let mut fixed = CreateMulticamSourceOptions::new("manual", angles());
+        fixed.angles[1].name = Some("  Wide  ".to_string());
+        fixed.audio = Some(NewMulticamAudioMode::Fixed {
+            media_id: "cam3".to_string(),
+        });
+        fixed.confidence = Some(vec![1.0, 0.5]);
+        let source = create_multicam_source(&media_library(), &[], &fixed, "s", 0).unwrap();
+        assert_eq!(
+            source.audio,
+            MulticamAudioMode::Fixed {
+                angle_id: "a3".to_string()
+            }
+        );
+        assert_eq!(source.angles[1].name, "Wide");
+        // Short confidence arrays pad with 0 (source.ts:258).
+        assert_eq!(
+            source.confidence,
+            Some(BTreeMap::from([
+                ("a1".to_string(), 1.0),
+                ("a2".to_string(), 0.5),
+                ("a3".to_string(), 0.0),
+            ]))
+        );
+
+        // A fixed media that is not an angle falls back to angle 1
+        // in web too (`?? angles[0]`, source.ts:255).
+        let mut stray = fixed.clone();
+        stray.audio = Some(NewMulticamAudioMode::Fixed {
+            media_id: "nope".to_string(),
+        });
+        let source = create_multicam_source(&media_library(), &[], &stray, "s", 0).unwrap();
+        assert_eq!(
+            source.audio,
+            MulticamAudioMode::Fixed {
+                angle_id: "a1".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn create_from_computed_offsets_like_the_dialog() {
+        // Dialog flow (MulticamSourceDialog.tsx:122,152-155):
+        // computeAngleOffsets feeds the creation angles' offsets.
+        let mut b = AngleSyncInput::new("cam2");
+        b.audio_offset = Some(-2.0);
+        let mut c = AngleSyncInput::new("cam3");
+        c.audio_offset = Some(1.0);
+        let computed = compute_angle_offsets(
+            MulticamSyncMethod::Audio,
+            &[AngleSyncInput::new("cam1"), b, c],
+        )
+        .unwrap();
+        let angles = computed
+            .iter()
+            .zip(["a1", "a2", "a3"])
+            .map(|(offset, id)| new_angle(id, &offset.angle_id, offset.offset_sec))
+            .collect();
+        let mut options = CreateMulticamSourceOptions::new("audio", angles);
+        options.confidence = Some(vec![1.0, 0.9, 0.8]);
+        let source = create_multicam_source(&media_library(), &[], &options, "s", 0).unwrap();
+        assert_eq!(
+            source.angles.iter().map(|a| a.offset).collect::<Vec<_>>(),
+            vec![2.0, 0.0, 3.0]
+        );
+        assert_eq!(multicam_common_range(&source.angles), Some(CommonRange { start: 3.0, end: 20.0 }));
+    }
+
+    // --- setMulticamAngleOffsets (source.ts:273-280; no web test) ---
+
+    #[test]
+    fn set_offsets_replaces_named_angles_and_guards_use() {
+        let sources = vec![take1()];
+        assert_eq!(
+            set_multicam_angle_offsets(&sources, "gone", &BTreeMap::new(), &[]).unwrap_err(),
+            "That multi-camera source no longer exists.".to_string()
+        );
+        let clips = vec![tagged_clip("c1", "cam1", "a1", 1.5, 20.0, 0.0)];
+        assert_eq!(
+            set_multicam_angle_offsets(&sources, "mcsrc_1", &BTreeMap::new(), &clips).unwrap_err(),
+            "Flatten or delete the clips that use this source before changing its sync.".to_string()
+        );
+        let disjoint = BTreeMap::from([("a1".to_string(), 100.0)]);
+        assert_eq!(
+            set_multicam_angle_offsets(&sources, "mcsrc_1", &disjoint, &[]).unwrap_err(),
+            "The synced angles do not overlap in time.".to_string()
+        );
+        assert_eq!(sources[0].angles[0].offset, 0.0);
+
+        let offsets = BTreeMap::from([("a2".to_string(), 2.5), ("unknown".to_string(), 9.0)]);
+        let updated = set_multicam_angle_offsets(&sources, "mcsrc_1", &offsets, &[]).unwrap();
+        assert_eq!(
+            updated.angles.iter().map(|a| a.offset).collect::<Vec<_>>(),
+            vec![0.0, 2.5, 0.5]
+        );
+        assert_eq!(updated.angles.len(), 3);
+        assert_eq!(updated.id, "mcsrc_1");
+    }
+
+    // --- insertMulticamClip core (source.ts:304-367, source.test.ts:95-107,175-182) ---
+
+    fn insert_options(
+        source_id: &str,
+        start_time: f64,
+        angle_id: Option<&str>,
+    ) -> InsertMulticamClipOptions {
+        InsertMulticamClipOptions {
+            source_id: source_id.to_string(),
+            start_time,
+            angle_id: angle_id.map(str::to_string),
+            shared_start: None,
+            shared_end: None,
+        }
+    }
+
+    fn target_track(locked: bool) -> InsertTargetTrack {
+        InsertTargetTrack {
+            track_id: "track1".to_string(),
+            track_index: 0,
+            track_locked: locked,
+        }
+    }
+
+    #[test]
+    fn insert_places_one_clip_whose_frames_line_up_on_every_angle() {
+        let source = created_take1();
+        // source.test.ts:95-107: angle 2 at shared 1.5 is its media time 0.
+        let clip = insert_multicam_clip(
+            &[source.clone()],
+            &insert_options("mcsrc_1", 0.0, Some("a2")),
+            30.0,
+            "clip1",
+            &target_track(false),
+        )
+        .unwrap();
+        assert_eq!(clip.id, "clip1");
+        assert_eq!(clip.media_id, "cam2");
+        assert!(clip.in_point.abs() < 1e-9);
+        assert_eq!(clip.duration, 18.5);
+        assert_eq!(clip.out_point, 18.5);
+        assert_eq!(clip.start_time, 0.0);
+        assert_eq!(clip.track_id, "track1");
+        let refs = list_multicam_clips(&[clip], &[source], None);
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].angle.id, "a2");
+    }
+
+    #[test]
+    fn insert_at_time_shared_range_snap_and_fps_fallback() {
+        let sources = vec![created_take1()];
+        // source.test.ts:111: placed at timeline 2 on angle 1, the
+        // first shared moment is 1.5 so inPoint is 1.5.
+        let clip = insert_multicam_clip(
+            &sources,
+            &insert_options("mcsrc_1", 2.0, Some("a1")),
+            30.0,
+            "c",
+            &target_track(false),
+        )
+        .unwrap();
+        assert_eq!(clip.in_point, 1.5);
+        assert_eq!(clip.start_time, 2.0);
+
+        // Sub-frame start times snap to the frame grid (source.ts:286,317).
+        let clip = insert_multicam_clip(
+            &sources,
+            &insert_options("mcsrc_1", 2.004, None),
+            30.0,
+            "c",
+            &target_track(false),
+        )
+        .unwrap();
+        assert_eq!(clip.start_time, 2.0);
+        assert_eq!(clip.media_id, "cam1");
+
+        // Explicit shared range clamps into the common range.
+        let mut options = insert_options("mcsrc_1", 0.0, Some("a1"));
+        options.shared_start = Some(3.0);
+        options.shared_end = Some(5.0);
+        let clip = insert_multicam_clip(&sources, &options, 30.0, "c", &target_track(false)).unwrap();
+        assert_eq!(clip.in_point, 3.0);
+        assert_eq!(clip.duration, 2.0);
+        assert_eq!(clip.out_point, 5.0);
+
+        // frameRate <= 0 falls back to 30 fps (source.ts:311).
+        let clip = insert_multicam_clip(
+            &sources,
+            &insert_options("mcsrc_1", 0.0, Some("a2")),
+            0.0,
+            "c",
+            &target_track(false),
+        )
+        .unwrap();
+        assert_eq!(clip.duration, 18.5);
+    }
+
+    #[test]
+    fn insert_refusals_carry_web_messages() {
+        let sources = vec![created_take1()];
+        let track = target_track(false);
+        assert_eq!(
+            insert_multicam_clip(&sources, &insert_options("gone", 0.0, None), 30.0, "c", &track)
+                .unwrap_err(),
+            "That multi-camera source no longer exists.".to_string()
+        );
+        assert_eq!(
+            insert_multicam_clip(&sources, &insert_options("mcsrc_1", 0.0, Some("zz")), 30.0, "c", &track)
+                .unwrap_err(),
+            "That angle is not part of the source.".to_string()
+        );
+        let mut beyond = insert_options("mcsrc_1", 0.0, None);
+        beyond.shared_start = Some(25.0);
+        assert_eq!(
+            insert_multicam_clip(&sources, &beyond, 30.0, "c", &track).unwrap_err(),
+            "There is no footage shared by every angle in that range.".to_string()
+        );
+        // source.test.ts:177-178: NaN/Infinity start times never write clips.
+        for start_time in [f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                insert_multicam_clip(&sources, &insert_options("mcsrc_1", start_time, None), 30.0, "c", &track)
+                    .unwrap_err(),
+                "The start time is not a number.".to_string()
+            );
+        }
+        assert_eq!(
+            insert_multicam_clip(
+                &sources,
+                &insert_options("mcsrc_1", 0.0, None),
+                30.0,
+                "c",
+                &target_track(true)
+            )
+            .unwrap_err(),
+            "Unlock the target track first.".to_string()
+        );
     }
 }

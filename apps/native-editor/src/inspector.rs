@@ -83,11 +83,14 @@
 //! track seed them (see the field docs).
 //! [`ClipPropsView::apply_to_model_clip`] deliberately has no
 //! transition write-back (it takes a `&mut model::Clip`, which has
-//! nowhere to store a transition) — edits here are view-only and
-//! excluded from both `changed_fields` lists, and persisting a cut
-//! remains the Transitions window's job
-//! (`crate::transitions::apply_transition_cuts_to_track` at the app
-//! boundary, T2303). No preset row is rendered: the lib preset fns
+//! nowhere to store a transition) and the snapshot is excluded
+//! from both `changed_fields` lists — but the app host seeds the
+//! pair in `reconcile_inspector` and persists duration edits at
+//! apply time by upserting the cut after the selected clip on its
+//! track (`crate::transitions::apply_transition_cuts_to_track` via
+//! the Transitions window's state/write-back, T2303/T2465), so a
+//! seeded section's edits save; an unseeded view's placeholder
+//! draft does not. No preset row is rendered: the lib preset fns
 //! (`crate::transitions::apply_preset_to_state`) operate on a
 //! caller-supplied preset list (per-user config via
 //! `crate::transitions::load_presets`), and there is no built-in
@@ -325,14 +328,17 @@ pub const ALIGN_POSITION_MAX: f32 = 1.0;
 /// (`crate::speed::render_speed_panel`).
 pub const SPEED_RAMP_SUMMARY_NOTE: &str =
     "Ramp preview only — edit speed ramps in the Speed panel; presets set the base speed";
-/// Honest scope note shown in the Transition section (T2331):
-/// transitions are stored on the track (`model::Track::transitions`),
-/// not on the clip, so this section's edits are view state only —
-/// persisting a cut is the Transitions window's job (its track
-/// upsert at the app boundary, T2303; see
-/// [`ClipPropsView::transition`]).
+/// Honest scope note shown in the Transition section (T2331;
+/// persistence T2465): transitions are stored on the track
+/// (`model::Track::transitions`), not on the clip — the section
+/// edits the snapshot pair seeded by the app host
+/// (`reconcile_inspector`), which upserts the cut after the
+/// selected clip on apply via the Transitions window's
+/// state/write-back (T2303; see [`ClipPropsView::transition`]).
+/// The lib section edits duration only, so kind/alignment changes
+/// are made in the Transitions window.
 pub const TRANSITION_VIEW_ONLY_NOTE: &str =
-    "View-only — transitions live on the track; edit them in the Transitions window";
+    "Transitions live on the track — duration edits save to the cut after this clip";
 /// Media-id prefix marking a nest (compound) clip in the TS model: a
 /// clip whose `media_id` is `compound:<sequenceId>` nests that
 /// sequence (`packages/core/src/timeline/sequences.ts`). Mirrored by
@@ -1521,9 +1527,9 @@ pub struct ClipPropsView {
     /// Sanitized per-kind by [`sanitize`](Self::sanitize) via
     /// `CutTransition::sanitize_per_kind`.
     ///
-    /// View-only seam (T2331, like `speed_keyframes`/`font_family` —
-    /// unlike `speed_rate`, which is model-backed since T2335): the
-    /// Transition section edits this field only (via a transient
+    /// App-boundary seam (T2331, persistence added T2465; unlike
+    /// `speed_keyframes`, but like `font_family`): the Transition
+    /// section edits this field only (via a transient
     /// `TransitionsState` copied back after the section renders —
     /// see [`render_transition_snapshot_section`]), and
     /// [`apply_to_model_clip`](Self::apply_to_model_clip)
@@ -1531,9 +1537,16 @@ pub struct ClipPropsView {
     /// `&mut model::Clip`, which has no transition storage, while a
     /// real write-back must upsert a `model::Transition` on the
     /// owning track (`crate::transitions::apply_transition_cuts_to_track`,
-    /// app boundary, T2303). Rebuilding the view therefore reseeds
-    /// it to `None`, and it is never reported by either
-    /// `changed_fields` list.
+    /// app boundary, T2303). The app host therefore seeds this pair
+    /// from the stored pair transition on the cut after the
+    /// selected clip (`reconcile_inspector`) and, on apply, diffs
+    /// the sanitized view cut against that stored cut and upserts
+    /// it through the Transitions window's state/write-back — a
+    /// seeded duration edit persists; an unseeded placeholder
+    /// draft (no seeded `transition_cut_index`) never writes. It
+    /// is never reported by either `changed_fields` list (those
+    /// compare against a `model::Clip`, which has no transition to
+    /// compare against); the host diff is against the track cut.
     pub transition: Option<crate::transitions::CutTransition>,
     /// Cut index of [`transition`](Self::transition) on its owning
     /// track (cut `i` sits between clips `i` and `i + 1`), or `None`
@@ -1548,10 +1561,11 @@ pub struct ClipPropsView {
     /// duration drag on an unseeded view records a view-only draft
     /// at cut `0` (see [`TRANSITION_VIEW_ONLY_NOTE`]); that
     /// copy-back is the only way this field becomes `Some` inside
-    /// the inspector. Like [`transition`](Self::transition), it is
-    /// view-only: never written back by
-    /// [`apply_to_model_clip`](Self::apply_to_model_clip) and never
-    /// reported by either `changed_fields` list. No sanitize clamp
+    /// the inspector. Like [`transition`](Self::transition),
+    /// `apply_to_model_clip` never writes it; the app host writes
+    /// only when it still names the resolved outgoing cut (T2465),
+    /// and it is never reported by either `changed_fields` list.
+    /// No sanitize clamp
     /// applies (any `usize` is a valid label index; the lib section
     /// saturating-adds it).
     pub transition_cut_index: Option<usize>,
@@ -2252,8 +2266,10 @@ impl ClipPropsView {
     /// transition storage and this adapter takes no track, so a cut
     /// can only be persisted by upserting a `model::Transition` on
     /// the owning track at the app boundary
-    /// (`crate::transitions::apply_transition_cuts_to_track`, T2303);
-    /// the model's track transitions are untouched here. All other
+    /// (`crate::transitions::apply_transition_cuts_to_track`, T2303;
+    /// T2465: the app host does exactly that for a seeded snapshot
+    /// pair — this adapter still does not); the model's track
+    /// transitions are untouched by this adapter. All other
     /// model fields (identity, in/out points, anchor, other
     /// effects, ...) are left untouched.
     ///
@@ -3057,18 +3073,18 @@ pub fn render_speed_ramp_section(
 /// render, so a caller-seeded index for an unstored cut is
 /// preserved.
 ///
-/// Honest scope: this is view state only (see
-/// [`TRANSITION_VIEW_ONLY_NOTE`], always shown). `model::Clip` has
-/// no transition storage and [`ClipPropsView::apply_to_model_clip`]
-/// takes no track, so nothing here is persisted — a real edit
-/// upserts a `model::Transition` on the owning track at the app
-/// boundary (the Transitions window, T2303). The inspector also
-/// does not know which track (or cut order) the clip sits on:
-/// `from_model_clip*` seeds neither field (see
-/// [`ClipPropsView::transition`]), so an unseeded section's
+/// Honest scope (see [`TRANSITION_VIEW_ONLY_NOTE`], always
+/// shown): this fn only edits view state. `model::Clip` has no
+/// transition storage and [`ClipPropsView::apply_to_model_clip`]
+/// takes no track, so persistence is the app host's job (T2465):
+/// it seeds the snapshot pair from the cut after the selected
+/// clip and upserts an edited cut on the owning track at apply
+/// time through the Transitions window's state/write-back
+/// (T2303). The inspector still does not know which track (or cut
+/// order) the clip sits on: `from_model_clip*` seeds neither field
+/// (see [`ClipPropsView::transition`]), so an unseeded section's
 /// `"Cut 1"` label and any duration draft it records are
-/// placeholders until a caller holding the owning track seeds the
-/// snapshot pair. No preset row: the lib preset fns
+/// placeholders the host will not write. No preset row: the lib preset fns
 /// (`crate::transitions::apply_preset_to_state`) need a
 /// caller-supplied preset list (per-user config,
 /// `crate::transitions::load_presets`) and the lib has no built-in
@@ -4138,12 +4154,14 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
             // show. The wrapper seeds a transient
             // `TransitionsState` from the view's snapshot pair,
             // renders the lib section, and copies the selected cut
-            // back — view state only, unlike the Speed rate above:
-            // `apply_to_model_clip` has no transition write-back (a
-            // clip has nowhere to store a transition; see
-            // `transition`), persistence stays with the Transitions
-            // window's track upsert (T2303), and the section's own
-            // `TRANSITION_VIEW_ONLY_NOTE` says as much in-panel.
+            // back — view state here, persisted at the app
+            // boundary (T2465): `apply_to_model_clip` has no
+            // transition write-back (a clip has nowhere to store a
+            // transition; see `transition`), so the host seeds the
+            // pair and upserts the cut after this clip through the
+            // Transitions window's track upsert (T2303) on apply;
+            // the section's own `TRANSITION_VIEW_ONLY_NOTE` says
+            // as much in-panel.
             if matches!(clip.kind, ClipKind::Video | ClipKind::Audio) {
                 if pending_inspector_tab_scroll(pending_tab_scroll, "Transition") {
                     ui.scroll_to_cursor(Some(egui::Align::TOP));
