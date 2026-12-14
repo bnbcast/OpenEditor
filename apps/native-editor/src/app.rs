@@ -798,6 +798,24 @@ fn model_effects_equal_ignoring_ids(
     })
 }
 
+/// Seed conversion for the speed panel (T2244, MIGRATION 3.4.10 +
+/// 3.5.10): a typed clip's `speed` / `reversed` / `pitch_correction`
+/// model fields onto the pure panel state `speed::render_speed_panel`
+/// edits. The model spells absence as `None`, the panel as its
+/// neutral defaults (`1.0×`, forward, pitch-corrected —
+/// `SpeedState::default`), so `None` maps to exactly those defaults;
+/// [`crate::speed::SpeedState::new`] clamps the rate into `0.1..=4.0`
+/// (non-finite -> `1.0×`), so an out-of-range stored rate seeds as its
+/// clamped value. Inverse writes live in
+/// `NativeEditorApp::write_back_speed_if_changed`. Pure; no I/O.
+fn speed_state_for_model_clip(clip: &model::Clip) -> crate::speed::SpeedState {
+    crate::speed::SpeedState::new(
+        clip.speed.unwrap_or(crate::speed::DEFAULT_RATE),
+        clip.reversed.unwrap_or(false),
+        clip.pitch_correction.unwrap_or(true),
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Pure helpers (unit-tested below)
 // ---------------------------------------------------------------------------
@@ -840,6 +858,12 @@ const COLLAB_PRESENCE_MIN_INTERVAL: Duration = Duration::from_millis(100);
 /// enough not to linger over the next edit (`status_line` keeps the
 /// same message persistently after the toast expires).
 const EXPORT_TOAST_TTL_SECS: i64 = 8;
+
+/// Seconds a failure-status toast stays up (T2245, audit finding
+/// (d)): the same 8 s budget as [`EXPORT_TOAST_TTL_SECS`] — long
+/// enough to read, short enough not to linger (`status_line` in
+/// the bottom status bar keeps the message persistently).
+const STATUS_ERROR_TOAST_TTL_SECS: i64 = 8;
 
 /// P0 dev default share base (T1263 §B3; == web dev `OPENREEL_CLOUD_URL`).
 const SHARE_BASE_URL_ENV: &str = "OPENREEL_SHARE_URL";
@@ -1035,6 +1059,54 @@ pub(crate) fn move_change(
     post_track: usize,
 ) -> bool {
     (post_start - orig_start).abs() > 1e-6 || post_track != orig_track
+}
+
+/// Normalized log-scale position `t` in `0.0..=1.0` for a timeline
+/// zoom (T2247, ui-audit-timeline #4): `t = ln(px/min) / ln(max/min)`,
+/// so equal slider travel multiplies/divides the zoom by a constant
+/// factor instead of the old linear 1..=1000 travel (the default
+/// 80 px/s sat at ~8% of that travel). Clamped to `0.0..=1.0`; a
+/// NaN or non-positive `px_per_sec`, or an invalid range (`min <= 0`,
+/// `max <= min`, non-finite bounds), reads as `0.0` (`+inf` reads as
+/// the max, `1.0`). Pure inverse of [`px_per_sec_for_t`].
+pub(crate) fn zoom_slider_t(px_per_sec: f64, min_px_per_sec: f64, max_px_per_sec: f64) -> f64 {
+    if !min_px_per_sec.is_finite()
+        || !max_px_per_sec.is_finite()
+        || min_px_per_sec <= 0.0
+        || max_px_per_sec <= min_px_per_sec
+        || px_per_sec.is_nan()
+        || px_per_sec <= 0.0
+    {
+        return 0.0;
+    }
+    if px_per_sec == f64::INFINITY {
+        return 1.0;
+    }
+    ((px_per_sec / min_px_per_sec).ln() / (max_px_per_sec / min_px_per_sec).ln())
+        .clamp(0.0, 1.0)
+}
+
+/// Zoom in px/s for a normalized log-slider position `t` (T2247):
+/// `min * (max/min)^t`, clamped to `min..=max`. `t` is clamped to
+/// `0.0..=1.0` (NaN reads as `0.0`, i.e. `min`); an invalid range
+/// (see [`zoom_slider_t`]) falls back to a usable `min`, else to
+/// [`timeline::DEFAULT_PX_PER_SEC`]. Pure inverse of
+/// [`zoom_slider_t`].
+pub(crate) fn px_per_sec_for_t(t: f64, min_px_per_sec: f64, max_px_per_sec: f64) -> f64 {
+    if !min_px_per_sec.is_finite()
+        || !max_px_per_sec.is_finite()
+        || min_px_per_sec <= 0.0
+        || max_px_per_sec <= min_px_per_sec
+    {
+        return if min_px_per_sec.is_finite() && min_px_per_sec > 0.0 {
+            min_px_per_sec
+        } else {
+            f64::from(timeline::DEFAULT_PX_PER_SEC)
+        };
+    }
+    let t = if t.is_nan() { 0.0 } else { t.clamp(0.0, 1.0) };
+    (min_px_per_sec * (max_px_per_sec / min_px_per_sec).powf(t))
+        .clamp(min_px_per_sec, max_px_per_sec)
 }
 
 /// App-level file/edit chord (T750; SHORTCUTS-AUDIT-T744 P0-2/P0-3),
@@ -2010,6 +2082,14 @@ pub struct NativeEditorApp {
     /// `captions_panel` with `changed` latched for its write-back).
     captions_panel: crate::captions::CaptionsPanelState,
     captions_open: bool,
+    /// Caption export format picked in `captions_window`'s file row
+    /// (T2250, MIGRATION 3.8.6 / audit T2207 #4): the
+    /// `crate::captions::CaptionFileFormat` the Export… save dialog
+    /// writes via `write_cues_file_with_format`. `CaptionsPanelState`
+    /// carries no export-format state (only the ASS `ass_style` for
+    /// its clipboard row), so the choice lives app-side; SRT by
+    /// default in `blank`.
+    captions_export_format: crate::captions::CaptionFileFormat,
     transcript_panel: crate::transcript::TranscriptPanelState,
     transcript_open: bool,
     /// Result channel of the in-flight transcription worker (T1293
@@ -2055,6 +2135,15 @@ pub struct NativeEditorApp {
     /// edits with no resolved typed clip stay in-memory and are
     /// clobbered by the next clip-switch seed.
     effect_state: crate::effects::EffectState,
+    /// Clip speed panel state (T2244, MIGRATION 3.4.10 + 3.5.10):
+    /// rate / reverse / pitch-correction edited by the speed window
+    /// (`speed_window`, hosting `speed::render_speed_panel`). Seeded
+    /// per selected clip in `reconcile_inspector` from the clip's
+    /// `speed` / `reversed` / `pitch_correction` model fields (the
+    /// T2098 effects pattern); panel edits write back to those model
+    /// fields via `write_back_speed_if_changed` (snapshot-gated in
+    /// `update`, the T2155 pattern).
+    speed_state: crate::speed::SpeedState,
     /// White-balance panel state (T1280): Kelvin/tint sliders edited
     /// beside `effect_state` in the color window; daylight-neutral by
     /// default, so adoption is behaviour-neutral until touched.
@@ -2088,6 +2177,7 @@ pub struct NativeEditorApp {
     /// the `params_changed` limitation in `central_preview_ui`).
     pub lut_applied_params: Option<(String, u64)>,
     effects_open: bool,
+    speed_open: bool,
     color_open: bool,
     /// AI chat state (T757); panel Send routes to the worker below
     /// (`send_mode = Worker`, T1490 seam in `ai_chat.rs`).
@@ -2271,6 +2361,7 @@ impl NativeEditorApp {
             mixer_open: false,
             captions_panel: crate::captions::CaptionsPanelState::default(),
             captions_open: false,
+            captions_export_format: crate::captions::CaptionFileFormat::Srt,
             transcript_panel: {
                 let mut panel = crate::transcript::TranscriptPanelState::default();
                 panel.set_whisper_model_path(whisper_model_path);
@@ -2286,12 +2377,14 @@ impl NativeEditorApp {
             transitions_state: crate::transitions::TransitionsState::default(),
             transitions_open: false,
             effect_state: crate::effects::EffectState::default(),
+            speed_state: crate::speed::SpeedState::default(),
             color_wb: crate::color::ColorPanelState::default(),
             lut_picker: crate::color::LutPickerState::default(),
             lut_applied_source_fp: None,
             lut_applied_graded_fp: None,
             lut_applied_params: None,
             effects_open: false,
+            speed_open: false,
             color_open: false,
             ai_chat_state: {
                 let mut state = crate::ai_chat::ChatState::default();
@@ -3093,13 +3186,33 @@ impl NativeEditorApp {
                     // T750: plain `ui.button` items have no shortcut-hint
                     // field in egui 0.29, so the chord is appended to the
                     // label text (after translation, so lookup is intact).
-                    if ui
-                        .button(format!("{}  Ctrl+O", self.i18n.t("Open...", &[])))
-                        .clicked()
+                    // T2251: on Android `open_project_dialog` is a
+                    // cfg stub returning `None` (project_io.rs), so
+                    // an enabled Open here would silently no-op;
+                    // render it disabled with the reason instead
+                    // (T2190 Cut/Copy/Paste pattern). Desktop
+                    // branch below is unchanged.
+                    #[cfg(not(target_os = "android"))]
                     {
-                        if let Some(path) = project_io::open_project_dialog() {
-                            self.open_project_path(path);
+                        if ui
+                            .button(format!("{}  Ctrl+O", self.i18n.t("Open...", &[])))
+                            .clicked()
+                        {
+                            if let Some(path) = project_io::open_project_dialog() {
+                                self.open_project_path(path);
+                            }
                         }
+                    }
+                    #[cfg(target_os = "android")]
+                    {
+                        ui.add_enabled(
+                            false,
+                            egui::Button::new(format!(
+                                "{} (unavailable on Android)",
+                                self.i18n.t("Open...", &[])
+                            )),
+                        )
+                        .on_hover_text("File picker not available on Android yet");
                     }
                     if ui
                         .button(format!("{}  Ctrl+S", self.i18n.t("Save", &[])))
@@ -3249,6 +3362,9 @@ impl NativeEditorApp {
                     if ui.button(self.i18n.t("Effects", &[])).clicked() {
                         self.effects_open = true;
                     }
+                    if ui.button(self.i18n.t("Speed", &[])).clicked() {
+                        self.speed_open = true;
+                    }
                     if ui.button(self.i18n.t("Color", &[])).clicked() {
                         self.color_open = true;
                     }
@@ -3308,8 +3424,10 @@ impl NativeEditorApp {
                 {
                     self.screen = welcome::AppScreen::Editor;
                 }
+                // T2245: `status_line` moved out of the menu bar into
+                // the bottom status bar in `editor_ui` (audit finding
+                // (d)) — rendering it here too would duplicate it.
                 ui.separator();
-                ui.label(self.status_line.as_str());
                 // T1403: pump stats as its own label beside the status
                 // line (never overwriting `status_line`, which carries
                 // transient action messages) — `Pump N.N fps` while the
@@ -3525,7 +3643,7 @@ impl NativeEditorApp {
     /// keeps the error's Display text; `code()` survives only in the
     /// status line.
     fn voiceover_fail(&mut self, err: crate::voiceover::VoiceoverError) {
-        self.status_line = format!("Voiceover failed ({}): {err}", err.code());
+        self.set_status_error(format!("Voiceover failed ({}): {err}", err.code()));
         self.voiceover.fail_with(err);
     }
 
@@ -3662,7 +3780,7 @@ impl NativeEditorApp {
                 }
                 Err(msg) => {
                     self.voiceover_backend_cancel();
-                    self.status_line = format!("Voiceover failed: {msg}");
+                    self.set_status_error(format!("Voiceover failed: {msg}"));
                     self.voiceover.fail(msg);
                 }
             }
@@ -3755,7 +3873,7 @@ impl NativeEditorApp {
             Err(msg) => {
                 // Backend already tore the stream down; WAV-writer /
                 // zero-frame failures land here (T1085 F1.3/F5.1).
-                self.status_line = format!("Voiceover failed: {msg}");
+                self.set_status_error(format!("Voiceover failed: {msg}"));
                 self.voiceover.fail(msg);
             }
         }
@@ -4270,6 +4388,177 @@ impl NativeEditorApp {
         }
     }
 
+    /// Display label for a caption export format in the file-row
+    /// ComboBox (T2250). Pure.
+    fn captions_export_label(format: crate::captions::CaptionFileFormat) -> &'static str {
+        match format {
+            crate::captions::CaptionFileFormat::Srt => "SRT",
+            crate::captions::CaptionFileFormat::Vtt => "VTT",
+            crate::captions::CaptionFileFormat::Ass => "ASS",
+            crate::captions::CaptionFileFormat::Txt => "TXT",
+        }
+    }
+
+    /// File extension for a caption export format (T2250), used by
+    /// the save dialog's filter/default name and by
+    /// `captions_export_path_for_format`. Pure.
+    fn captions_export_extension(format: crate::captions::CaptionFileFormat) -> &'static str {
+        match format {
+            crate::captions::CaptionFileFormat::Srt => "srt",
+            crate::captions::CaptionFileFormat::Vtt => "vtt",
+            crate::captions::CaptionFileFormat::Ass => "ass",
+            crate::captions::CaptionFileFormat::Txt => "txt",
+        }
+    }
+
+    /// Default save-dialog file name for `format` (T2250):
+    /// `"captions.<extension>"`. Pure.
+    fn captions_export_default_name(format: crate::captions::CaptionFileFormat) -> String {
+        format!("captions.{}", Self::captions_export_extension(format))
+    }
+
+    /// Path actually written for an export in `format` (T2250):
+    /// `path` unchanged when its extension already matches `format`
+    /// (ASCII case-insensitively), else `path` re-extensioned to the
+    /// format's (a missing extension gains it, a mismatched one is
+    /// replaced), so the written bytes always match the name's
+    /// format. Pure; no I/O.
+    fn captions_export_path_for_format(
+        path: &std::path::Path,
+        format: crate::captions::CaptionFileFormat,
+    ) -> PathBuf {
+        let extension = Self::captions_export_extension(format);
+        let matches = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(extension));
+        if matches {
+            path.to_path_buf()
+        } else {
+            path.with_extension(extension)
+        }
+    }
+
+    /// Replace the captions panel's cues with the cues loaded from
+    /// `path` (T2250, MIGRATION 3.8.6 / audit T2207 #4): dispatch is
+    /// `crate::captions::cues_from_file` (SRT/VTT/ASS by extension;
+    /// TXT is write-only there and rejected). On success the panel
+    /// cues are REPLACED, the selection cleared (it indexed the old
+    /// list), `changed` latched so `captions_window`'s existing
+    /// `take_changed` write-back applies the imported cues to the
+    /// typed model in the same pass (the `poll_transcribe` REPLACE
+    /// path), and `pending_word_segments` cleared — measured words
+    /// retained for a transcription do not match manually imported
+    /// cues and must never attach to them. The status line reports
+    /// the import count + path. On error nothing is replaced and
+    /// the status line carries the loader's error verbatim; the
+    /// same string is returned.
+    fn import_captions_from_path(&mut self, path: &std::path::Path) -> Result<(), String> {
+        let cues = crate::captions::cues_from_file(path).map_err(|err| {
+            self.status_line = err.clone();
+            err
+        })?;
+        let count = cues.len();
+        self.captions_panel.cues = cues;
+        self.captions_panel.selected = None;
+        self.captions_panel.changed = true;
+        self.pending_word_segments = None;
+        self.status_line = format!("Imported {count} captions from {}", path.display());
+        Ok(())
+    }
+
+    /// Write the captions panel's cues to `path` in `format`
+    /// (T2250): `crate::captions::write_cues_file_with_format` (the
+    /// explicit-format sibling of the extension-dispatching
+    /// `write_cues_file`) at the extension-adjusted path from
+    /// `captions_export_path_for_format`. The status line reports
+    /// the export on success and the writer's error verbatim on
+    /// failure; the same string is returned on error.
+    fn export_captions_to_path(
+        &mut self,
+        path: &std::path::Path,
+        format: crate::captions::CaptionFileFormat,
+    ) -> Result<(), String> {
+        let target = Self::captions_export_path_for_format(path, format);
+        let count = self.captions_panel.cues.len();
+        crate::captions::write_cues_file_with_format(&target, &self.captions_panel.cues, format)
+            .map_err(|err| {
+                self.status_line = err.clone();
+                err
+            })?;
+        self.status_line = format!("Exported {count} captions to {}", target.display());
+        Ok(())
+    }
+
+    /// Import… dialog (T2250): the native open picker over caption
+    /// files (SRT/VTT/ASS), seeded from `settings.last_open_dir`
+    /// (the welcome Browse pattern at the
+    /// `pick_open_project_with_dir` call site) — the project picker
+    /// itself is `.oreel`-filtered, so this mirrors the app-side
+    /// rfd sites (LUT/share) directly, Android stub included. A
+    /// pick feeds `import_captions_from_path`; a cancel leaves
+    /// state untouched.
+    fn pick_and_import_captions(&mut self) {
+        #[cfg(not(target_os = "android"))]
+        {
+            let mut dialog = rfd::FileDialog::new()
+                .set_title("Import captions")
+                .add_filter("Caption files", &["srt", "vtt", "ass"]);
+            if let Some(dir) = self
+                .settings
+                .last_open_dir
+                .as_deref()
+                .map(std::path::Path::new)
+            {
+                dialog = dialog.set_directory(dir);
+            }
+            if let Some(path) = dialog.pick_file() {
+                let _ = self.import_captions_from_path(&path);
+            }
+        }
+        #[cfg(target_os = "android")]
+        {
+            self.status_line = "File picker not available on Android yet".to_string();
+        }
+    }
+
+    /// Export… dialog (T2250): the native save picker for the
+    /// combo-chosen `captions_export_format` (filter + default name
+    /// follow the format), seeded from `settings.last_open_dir`
+    /// like the import picker. `project_io`'s save helpers are
+    /// `.oreel`-project-specific, so this mirrors the export
+    /// dialog's own rfd save site (`save_export_dialog_for_format`)
+    /// instead, Android stub included. A pick feeds
+    /// `export_captions_to_path`; a cancel leaves state untouched.
+    fn pick_and_export_captions(&mut self) {
+        #[cfg(not(target_os = "android"))]
+        {
+            let format = self.captions_export_format;
+            let mut dialog = rfd::FileDialog::new()
+                .set_title("Export captions")
+                .add_filter(
+                    Self::captions_export_label(format),
+                    &[Self::captions_export_extension(format)],
+                )
+                .set_file_name(Self::captions_export_default_name(format));
+            if let Some(dir) = self
+                .settings
+                .last_open_dir
+                .as_deref()
+                .map(std::path::Path::new)
+            {
+                dialog = dialog.set_directory(dir);
+            }
+            if let Some(path) = dialog.save_file() {
+                let _ = self.export_captions_to_path(&path, format);
+            }
+        }
+        #[cfg(target_os = "android")]
+        {
+            self.status_line = "File picker not available on Android yet".to_string();
+        }
+    }
+
     /// Captions panel (T757): toggled window hosting
     /// `render_captions_panel`, seeded from the project's subtitles
     /// in `rebuild_from_project`. A clicked cue seeks the transport.
@@ -4277,6 +4566,14 @@ impl NativeEditorApp {
     /// `take_changed` signal (T1248 §1), BEFORE `mark_dirty()` (§0.2).
     /// Queued style cards (`pending_style_cards`, T2229) write back in
     /// the same pass via `apply_pending_style_cards`.
+    /// T2250: an app-side Import…/Export… file row (format ComboBox
+    /// over `captions_export_format`, Export… disabled while the cue
+    /// list is empty) renders above the lib-side panel — the panel
+    /// owns only clipboard copy, file dialogs are app services. The
+    /// row's clicks latch flags consumed after the render closure
+    /// (`pick_and_import_captions` / `pick_and_export_captions`,
+    /// before the `take_changed` pass), so an import replaces the
+    /// cues + latches `changed` through this same write-back.
     fn captions_window(&mut self, ctx: &egui::Context) {
         if !self.captions_open {
             return;
@@ -4284,10 +4581,44 @@ impl NativeEditorApp {
         let playhead_sec = self.transport.playhead_sec;
         let mut open = self.captions_open;
         let mut seek_target: Option<f64> = None;
+        let mut import_captions = false;
+        let mut export_captions = false;
         egui::Window::new(self.i18n.t("Captions", &[]))
             .id(egui::Id::new("openeditor.captions"))
             .open(&mut open)
             .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button("Import…").clicked() {
+                        import_captions = true;
+                    }
+                    egui::ComboBox::from_label("Caption format")
+                        .selected_text(Self::captions_export_label(
+                            self.captions_export_format,
+                        ))
+                        .show_ui(ui, |ui| {
+                            for format in [
+                                crate::captions::CaptionFileFormat::Srt,
+                                crate::captions::CaptionFileFormat::Vtt,
+                                crate::captions::CaptionFileFormat::Ass,
+                                crate::captions::CaptionFileFormat::Txt,
+                            ] {
+                                ui.selectable_value(
+                                    &mut self.captions_export_format,
+                                    format,
+                                    Self::captions_export_label(format),
+                                );
+                            }
+                        });
+                    if ui
+                        .add_enabled(
+                            !self.captions_panel.cues.is_empty(),
+                            egui::Button::new("Export…"),
+                        )
+                        .clicked()
+                    {
+                        export_captions = true;
+                    }
+                });
                 seek_target = crate::captions::render_captions_panel(
                     ui,
                     &mut self.captions_panel,
@@ -4297,6 +4628,12 @@ impl NativeEditorApp {
         self.captions_open = open;
         if let Some(sec) = seek_target {
             self.transport.seek_clamped(sec);
+        }
+        if import_captions {
+            self.pick_and_import_captions();
+        }
+        if export_captions {
+            self.pick_and_export_captions();
         }
         // T1248 §1.3 primary: `take_changed()` (verified present).
         // Apply BEFORE `mark_dirty()` (§0.2); with no typed project,
@@ -4774,6 +5111,34 @@ impl NativeEditorApp {
         self.effects_open = open;
     }
 
+    /// Speed panel (T2244, MIGRATION 3.4.10 + 3.5.10): toggled window
+    /// hosting `render_speed_panel` over `speed_state`. `speed_state`
+    /// is seeded per selected clip by `reconcile_inspector` from the
+    /// clip's `speed` / `reversed` / `pitch_correction` model fields
+    /// (`speed_state_for_model_clip`, the T2098 effects pattern).
+    /// `render_speed_panel` returns `()` (no changed signal), so
+    /// per-clip write-back is the `update()` snapshot-compare around
+    /// this window (T2155 pattern, `write_back_speed_if_changed`).
+    /// Honest scope: this hosts the constant-rate panel only — ramp
+    /// keys (`speed_keyframes`) keep their inspector summary section
+    /// and are not edited here, and the timeline mirror's duration is
+    /// not re-stretched (`timeline_ops::rate_stretch_clip` remains a
+    /// separate seam; the mirror's `speed_rate` is not seeded from the
+    /// model on rebuild today).
+    fn speed_window(&mut self, ctx: &egui::Context) {
+        if !self.speed_open {
+            return;
+        }
+        let mut open = self.speed_open;
+        egui::Window::new(self.i18n.t("Speed", &[]))
+            .id(egui::Id::new("openeditor.speed"))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                crate::speed::render_speed_panel(ui, &mut self.speed_state);
+            });
+        self.speed_open = open;
+    }
+
     /// Color panel (T757 + T1280 + T1658): toggled window hosting
     /// `render_color_panel_with_scopes_and_dimensions` over the
     /// shared `effect_state` plus the `color_wb` white-balance
@@ -4835,9 +5200,9 @@ impl NativeEditorApp {
                 // no dialog, so the app-side picker lives here,
                 // mirroring the share-window rfd pattern (`pick_file`
                 // + filter) with its Android cfg stub.
-                if ui.button("Choose LUT file…").clicked() {
-                    #[cfg(not(target_os = "android"))]
-                    {
+                #[cfg(not(target_os = "android"))]
+                {
+                    if ui.button("Choose LUT file…").clicked() {
                         let picked = rfd::FileDialog::new()
                             .set_title("Choose LUT file")
                             .add_filter("3D LUT (.cube)", &["cube"])
@@ -4849,11 +5214,19 @@ impl NativeEditorApp {
                             let _ = self.lut_picker.set_selected_path(path);
                         }
                     }
-                    #[cfg(target_os = "android")]
-                    {
-                        self.status_line =
-                            "File picker not available on Android yet".to_string();
-                    }
+                }
+                // T2251: rfd has no Android backend, so render the
+                // picker disabled with the reason instead of an
+                // enabled button that only explains itself after a
+                // click (T2190 pattern). Desktop branch above is
+                // unchanged.
+                #[cfg(target_os = "android")]
+                {
+                    ui.add_enabled(
+                        false,
+                        egui::Button::new("Choose LUT file… (unavailable on Android)"),
+                    )
+                    .on_hover_text("File picker not available on Android yet");
                 }
                 crate::color::render_lut_picker_section(ui, &mut self.lut_picker);
             });
@@ -4953,6 +5326,86 @@ impl NativeEditorApp {
             for clip in &mut track.clips {
                 if clip.id == clip_id {
                     clip.effects = std::mem::take(&mut fresh);
+                    written = true;
+                    break;
+                }
+            }
+            if written {
+                break;
+            }
+        }
+        if !written {
+            return false;
+        }
+        self.mark_dirty();
+        true
+    }
+
+    /// Per-clip speed write-back (T2244, MIGRATION 3.4.10 + 3.5.10):
+    /// persist the speed panel state (`speed_state`) into the selected
+    /// typed clip's `speed` / `reversed` / `pitch_correction` model
+    /// fields, returning whether a write landed.
+    ///
+    /// Change detection mirrors the T2155 effects write-back:
+    /// `render_speed_panel` returns `()` (no changed signal), so
+    /// `update()` snapshot-compares `speed_state` before and after
+    /// `speed_window` and calls this only on a panel diff; this helper
+    /// then compares the panel state (sanitized — the panel sanitizes
+    /// in place during render, and direct field writes in tests get
+    /// the same clamp) against the canonical seeded state for the
+    /// clip's currently stored fields (`speed_state_for_model_clip`,
+    /// the seed source), so a representation-only difference (`None`
+    /// vs the neutral `Some(1.0)` / `Some(false)` / `Some(true)`
+    /// spelling, or an out-of-range stored rate vs its clamped seed)
+    /// never writes or dirties. Both sides pass through
+    /// `SpeedState::new`/`sanitize` clamping and the fields are plain
+    /// `f64`/`bool`s, so exact `PartialEq` is sound here (unlike the
+    /// effects JSON round-trip, no tolerance is needed). On a real
+    /// difference the three model fields are replaced wholesale with
+    /// `Some(..)` spellings of the panel state, and only then
+    /// `mark_dirty` (the T1248 §0.2 autosave-snapshot ordering: the
+    /// snapshot must already contain the edit). Only those three
+    /// fields are written — `speed_keyframes` and every other field
+    /// are untouched.
+    ///
+    /// Identity resolution mirrors the T2098 seed exactly
+    /// (`selected_model_clip_id`, then the same track-then-clip `id`
+    /// find over `project_file`). `false` — nothing written, no
+    /// dirty — when there is no selection, no `model_clip_id`, no
+    /// typed project, or no matching track clip.
+    pub(crate) fn write_back_speed_if_changed(&mut self) -> bool {
+        let Some(clip_id) = self.selected_model_clip_id() else {
+            return false;
+        };
+        let mut panel_state = self.speed_state;
+        panel_state.sanitize();
+        let existing_state = match self.project_file.as_ref() {
+            Some(file) => file
+                .project
+                .timeline
+                .tracks
+                .iter()
+                .flat_map(|track| track.clips.iter())
+                .find(|clip| clip.id == clip_id)
+                .map(speed_state_for_model_clip),
+            None => None,
+        };
+        let Some(existing_state) = existing_state else {
+            return false;
+        };
+        if panel_state == existing_state {
+            return false;
+        }
+        let Some(file) = self.project_file.as_mut() else {
+            return false;
+        };
+        let mut written = false;
+        for track in &mut file.project.timeline.tracks {
+            for clip in &mut track.clips {
+                if clip.id == clip_id {
+                    clip.speed = Some(panel_state.rate);
+                    clip.reversed = Some(panel_state.reverse);
+                    clip.pitch_correction = Some(panel_state.pitch_correction);
                     written = true;
                     break;
                 }
@@ -5095,7 +5548,7 @@ impl NativeEditorApp {
         {
             // Fresh stub error with no transition above (no-URL Connect).
             if let Some(error) = self.collab_session.state.error.clone() {
-                self.status_line = format!("Collaboration: {error}");
+                self.set_status_error(format!("Collaboration: {error}"));
             }
         }
         // !was && !now with no new error: no click, nothing to do.
@@ -5133,16 +5586,20 @@ impl NativeEditorApp {
     fn collab_connect(&mut self) {
         let Some(url) = self.collab_session.state.server_url.clone() else {
             self.collab_session.state.connected = false;
-            self.status_line =
-                format!("Collaboration: {}", crate::collab::CLOUD_NOT_CONFIGURED);
+            self.set_status_error(format!(
+                "Collaboration: {}",
+                crate::collab::CLOUD_NOT_CONFIGURED
+            ));
             return;
         };
         let after_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or("");
         if !after_scheme.contains('/') {
             self.collab_session.state.connected = false;
-            self.status_line = "Collaboration needs a full room URL \
+            self.set_status_error(
+                "Collaboration needs a full room URL \
                 ending /v1/collab/rooms/<room>/ws"
-                .to_string();
+                    .to_string(),
+            );
             return;
         }
         if self.collab_session.state.self_participant().is_none() {
@@ -5163,7 +5620,7 @@ impl NativeEditorApp {
             }
             Err(error) => {
                 self.collab_active = false;
-                self.status_line = format!("Collaboration: {error}");
+                self.set_status_error(format!("Collaboration: {error}"));
             }
         }
     }
@@ -5202,7 +5659,7 @@ impl NativeEditorApp {
         // errors were already surfaced by `collab_after_panel`/connect.
         if !had_error {
             if let Some(error) = self.collab_session.state.error.clone() {
-                self.status_line = format!("Collaboration: {error}");
+                self.set_status_error(format!("Collaboration: {error}"));
             }
         }
         // Slice-1 inbound doc-sync intercept (spec §3.2): apply
@@ -5309,9 +5766,10 @@ impl NativeEditorApp {
                                 );
                             }
                             None => {
-                                self.status_line =
+                                self.set_status_error(
                                     "Collaboration snapshot ignored: unparsable project payload"
-                                        .to_string();
+                                        .to_string(),
+                                );
                                 continue;
                             }
                         }
@@ -5377,8 +5835,9 @@ impl NativeEditorApp {
             return empty;
         }
         let Some(file) = self.project_file.as_mut() else {
-            self.status_line =
-                "Collaboration: remote op ignored — no project loaded".to_string();
+            self.set_status_error(
+                "Collaboration: remote op ignored — no project loaded".to_string(),
+            );
             return empty;
         };
         let outcome =
@@ -5387,15 +5846,16 @@ impl NativeEditorApp {
             .set_remote_confirmed_seq(outcome.confirmed_seq);
         match outcome.stopped {
             Some(crate::collab_ops::SeqDecision::Gap) => {
-                self.status_line = format!(
+                self.set_status_error(format!(
                     "Collaboration: sequence gap — {context} dropped until resync (confirmed seq {:?})",
                     outcome.confirmed_seq
-                );
+                ));
             }
             Some(crate::collab_ops::SeqDecision::NoBase) => {
-                self.status_line =
+                self.set_status_error(
                     "Collaboration: remote op ignored — no snapshot applied yet on this connection"
-                        .to_string();
+                        .to_string(),
+                );
             }
             _ => {}
         }
@@ -5487,13 +5947,12 @@ impl NativeEditorApp {
             .id(egui::Id::new("openeditor.share"))
             .open(&mut open)
             .show(ctx, |ui| {
-                if ui.button("Upload exported file…").clicked() {
-                    // PR-A (T1460/T1492): rfd has no Android backend
-                    // (SAF is P1), so the picker call is cfg-gated
-                    // with an honest status fallback; desktop
-                    // behaviour is byte-identical.
-                    #[cfg(not(target_os = "android"))]
-                    {
+                // PR-A (T1460/T1492): rfd has no Android backend
+                // (SAF is P1), so the picker call is cfg-gated;
+                // desktop behaviour is byte-identical.
+                #[cfg(not(target_os = "android"))]
+                {
+                    if ui.button("Upload exported file…").clicked() {
                         let picked = rfd::FileDialog::new()
                             .set_title("Share exported file")
                             .add_filter(
@@ -5508,11 +5967,17 @@ impl NativeEditorApp {
                             self.start_share_upload(path);
                         }
                     }
-                    #[cfg(target_os = "android")]
-                    {
-                        self.status_line =
-                            "File picker not available on Android yet".to_string();
-                    }
+                }
+                // T2251: on Android render the picker disabled with
+                // the reason instead of an enabled button that only
+                // explains itself after a click (T2190 pattern).
+                #[cfg(target_os = "android")]
+                {
+                    ui.add_enabled(
+                        false,
+                        egui::Button::new("Upload exported file… (unavailable on Android)"),
+                    )
+                    .on_hover_text("File picker not available on Android yet");
                 }
                 if let Some(path) = &self.share_upload_path {
                     ui.label(format!("Exported file: {}", path.display()));
@@ -5565,7 +6030,7 @@ impl NativeEditorApp {
         }
         if let Some(error) = self.share_state.last_error.clone() {
             if prev_error.as_deref() != Some(error.as_str()) {
-                self.status_line = format!("Share failed: {error}");
+                self.set_status_error(format!("Share failed: {error}"));
             }
         }
     }
@@ -5910,6 +6375,50 @@ impl NativeEditorApp {
         // a render frame, so without this the picker would show
         // stale (or, first open, no) names.
         self.export_dialog.refresh_presets();
+        // T2255 (T2208 (d)): seed the frame total the dialog renders
+        // its range/estimate rows (and Export enablement) from,
+        // instead of leaving the stale `0` until a start path assigns
+        // it. Mirrors the typed-project start exactly: the duration
+        // is the no-range duration pass of
+        // `crate::export::export_specs_from_project` (the larger of
+        // the sanitized stored `timeline.duration` and the sanitized
+        // `timeline.max_clip_end()`), the fps is the dialog fps
+        // (seeded from the transport above) falling back to the
+        // transport rate, and the count is
+        // `crate::export_dialog::frame_count_for_duration` — the
+        // helper `start_native_export` assigns into
+        // `export_total_frames`. With no typed project the field is
+        // left untouched (still `0` on a blank app), like the legacy
+        // fallback until `start_export` runs. This runs after
+        // `refresh_presets` above; the two are independent (preset
+        // names come from disk, this reads only the in-memory typed
+        // timeline and fps), so either order would give the same seed.
+        let seeded_total_frames = self.project_file.as_ref().map(|file| {
+            let stored_duration = file.project.timeline.duration;
+            let stored = if stored_duration.is_finite() && stored_duration > 0.0 {
+                stored_duration
+            } else {
+                0.0
+            };
+            let clip_end = file.project.timeline.max_clip_end();
+            let clip_end = if clip_end.is_finite() && clip_end > 0.0 {
+                clip_end
+            } else {
+                0.0
+            };
+            let fps = {
+                let dialog_fps = self.export_dialog.settings.fps;
+                if dialog_fps.is_finite() && dialog_fps > 0.0 {
+                    dialog_fps
+                } else {
+                    self.transport.frame_rate()
+                }
+            };
+            crate::export_dialog::frame_count_for_duration(stored.max(clip_end), fps)
+        });
+        if let Some(total_frames) = seeded_total_frames {
+            self.export_total_frames = total_frames;
+        }
         self.export_open = true;
     }
 
@@ -7007,6 +7516,24 @@ impl NativeEditorApp {
         self.toasts.push(severity, message.to_owned(), now, ttl_secs);
     }
 
+    /// Record a failure on `status_line` AND queue it as an Error
+    /// toast (T2245, audit finding (d)): the bottom status bar is
+    /// the persistent channel, the toast (rendered bottom-right by
+    /// [`crate::crash::render_toasts`] in `editor_ui`) is the
+    /// transient one a user watching the timeline cannot miss.
+    /// Call sites pass the exact string they previously assigned
+    /// to `status_line` — no new message logic. Successes never
+    /// route here.
+    fn set_status_error(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        self.status_line = message.clone();
+        self.push_toast(
+            crate::crash::ToastSeverity::Error,
+            &message,
+            STATUS_ERROR_TOAST_TTL_SECS,
+        );
+    }
+
     /// Per-frame export polling (T709): mirror the in-flight job into
     /// the dialog ([`crate::export_dialog::ExportDialogState::sync_from_queue`]),
     /// keep `status_line` on the progress percentage, and on a
@@ -7779,6 +8306,16 @@ impl NativeEditorApp {
             }
             ui.add_space(16.0);
             action = welcome::show_welcome(ui, &mut self.welcome);
+            // T2269: `status_line`'s persistent channel on Welcome
+            // (the editor bottom status bar does not exist here):
+            // an open failure from Browse/Open lands here from the
+            // next frame and stays until replaced, complementing
+            // the transient toast rendered in `update`'s Welcome
+            // arm. The non-empty guard keeps an empty line invisible.
+            if !self.status_line.is_empty() {
+                ui.add_space(8.0);
+                ui.weak(self.status_line.as_str());
+            }
         });
         if create_with_form_spec {
             action = welcome::WelcomeAction::NewProject(welcome::sanitize_spec(
@@ -7977,7 +8514,7 @@ impl NativeEditorApp {
                 true
             }
             Err(e) => {
-                self.status_line = format!("Open failed: {e}");
+                self.set_status_error(format!("Open failed: {e}"));
                 false
             }
         }
@@ -8081,6 +8618,10 @@ impl NativeEditorApp {
         self.transitions_state = crate::transitions::TransitionsState::default();
         self.keyframes_panel = crate::keyframes::KeyframesPanelState::default();
         self.effect_state = crate::effects::EffectState::default();
+        // T2244: the speed panel state resets with the effects state
+        // on project switch (it reseeds per selected clip in
+        // `reconcile_inspector`).
+        self.speed_state = crate::speed::SpeedState::default();
         // T1280: WB resets with the shared effect state on project
         // switch (symmetry decision, APP-BUNDLE-3B-SEQUENCE §S6).
         self.color_wb = crate::color::ColorPanelState::default();
@@ -8443,9 +8984,10 @@ impl NativeEditorApp {
 
     fn save_project_inner(&mut self, force_dialog: bool) -> bool {
         if self.project.is_none() && self.project_file.is_none() {
-            self.status_line =
+            self.set_status_error(
                 "No project to save. Use File > Open or create one from the welcome screen."
-                    .to_string();
+                    .to_string(),
+            );
             return false;
         }
         self.sync_typed_from_mirror();
@@ -8453,7 +8995,7 @@ impl NativeEditorApp {
             Some(f) => match serde_json::to_value(f) {
                 Ok(v) => v,
                 Err(e) => {
-                    self.status_line = format!("Save failed (serialize): {e}");
+                    self.set_status_error(format!("Save failed (serialize): {e}"));
                     return false;
                 }
             },
@@ -8506,7 +9048,10 @@ impl NativeEditorApp {
             .as_ref()
             .is_some_and(|guard| guard.lost());
         if target_is_current && save_blocked_by_lock(self.project_lock.is_some(), guard_lost) {
-            self.status_line = "Project lock lost - save blocked (another editor may have taken over this project)".to_string();
+            self.set_status_error(
+                "Project lock lost - save blocked (another editor may have taken over this project)"
+                    .to_string(),
+            );
             return false;
         }
         let target_lock_path = project_io::lock_path_for(&path);
@@ -8524,10 +9069,10 @@ impl NativeEditorApp {
                 Err(crate::project_io::LockAcquireError::HeldBy(info)) => {
                     let holder = describe_lock_holder(&info);
                     self.project_lock_readonly = Some(holder.clone());
-                    self.status_line = format!(
+                    self.set_status_error(format!(
                         "{} is open elsewhere ({holder}). Choose another name or close it there first.",
                         path.display()
-                    );
+                    ));
                     return false;
                 }
                 Err(crate::project_io::LockAcquireError::Io(_)) => {}
@@ -8572,7 +9117,7 @@ impl NativeEditorApp {
                 // T1720 (design §6 step 5): no transfer on failure —
                 // dropping the probe guard releases its lock file.
                 drop(pending_lock);
-                self.status_line = format!("Save failed: {e}");
+                self.set_status_error(format!("Save failed: {e}"));
                 false
             }
         }
@@ -9515,12 +10060,17 @@ impl NativeEditorApp {
     /// panel state (`effect_state`) from the selected clip's stored
     /// model effects, under the same identity gate; no selection
     /// resets it to the neutral default (no clip, no clip effects).
+    /// T2244: the same gate also seeds the speed panel state
+    /// (`speed_state`) from the selected clip's stored
+    /// `speed` / `reversed` / `pitch_correction` fields; no selection
+    /// (or an out-of-range one) resets it to the neutral default.
     fn reconcile_inspector(&mut self) {
         let Some(idx) = self.selected_clip else {
             self.inspector_props = None;
             self.inspector_synced_to = None;
             self.inspector_seeded_for = None;
             self.effect_state = crate::effects::EffectState::default();
+            self.speed_state = crate::speed::SpeedState::default();
             return;
         };
         if idx >= self.timeline_clips.len() {
@@ -9529,6 +10079,7 @@ impl NativeEditorApp {
             self.inspector_synced_to = None;
             self.inspector_seeded_for = None;
             self.effect_state = crate::effects::EffectState::default();
+            self.speed_state = crate::speed::SpeedState::default();
             return;
         }
         let identity = self.inspector_seed_identity(idx);
@@ -9605,6 +10156,19 @@ impl NativeEditorApp {
                         .and_then(|f| crate::effects::effect_state_for_clip(f, &cid))
                 })
                 .unwrap_or_default();
+            // T2244 per-clip speed seeding: same identity gate and
+            // resolved typed clip as the effects seed above; a clip
+            // with no speed fields (or no typed clip) seeds the
+            // neutral default (`1.0×`, forward, pitch-corrected).
+            // Write-back (landed): `update()` snapshot-compares
+            // `speed_state` around `speed_window` and, on a diff,
+            // calls `write_back_speed_if_changed`, which resolves the
+            // same selected clip and replaces its `speed` /
+            // `reversed` / `pitch_correction`, then `mark_dirty`.
+            let seeded_speed_state = model_clip
+                .as_ref()
+                .map(speed_state_for_model_clip)
+                .unwrap_or_default();
             let mut props = match &model_clip {
                 Some(model_clip) => {
                     inspector::ClipPropsView::from_model_clip_with_context(
@@ -9640,6 +10204,8 @@ impl NativeEditorApp {
             self.inspector_seeded_for = identity;
             // T2098: seed the effects panel state with the view.
             self.effect_state = seeded_effect_state;
+            // T2244: seed the speed panel state with the view.
+            self.speed_state = seeded_speed_state;
             return;
         }
         if self.inspector_seeded_for.is_none() {
@@ -10112,10 +10678,15 @@ impl NativeEditorApp {
     /// [`Self::open_export_dialog`], [`Self::do_undo`]/[`Self::do_redo`]),
     /// so `status_line` and `dirty` behaviour matches the menus.
     ///
-    /// Focus guard: returns immediately while any text field wants
-    /// keyboard input — with no exceptions — so e.g. egui's in-field
+    /// Focus guard (T2272): returns immediately only while a *text*
+    /// edit has focus — with no exceptions — so e.g. egui's in-field
     /// text undo keeps working; this mirrors
-    /// `transport::handle_shortcuts`. At most one chord fires per
+    /// `transport::handle_shortcuts`. The probe is
+    /// [`shortcuts_help::focused_widget_is_text_edit`], not
+    /// `ctx.wants_keyboard_input()`: in egui 0.29.1 that is simply
+    /// `focused().is_some()` for *any* widget, so the old guard also
+    /// suppressed every chord while a button/slider/canvas held focus
+    /// after a click. At most one chord fires per
     /// call (the first matching press in event order), OS key-repeat
     /// is ignored, and the matched press is consumed from the input
     /// events (the `transport` consume pattern) so no widget also
@@ -10123,7 +10694,9 @@ impl NativeEditorApp {
     /// menu bar) before the screen match; the transport/timeline
     /// handlers ignore command combos, so there is no overlap.
     fn handle_app_shortcuts(&mut self, ctx: &egui::Context) {
-        if ctx.wants_keyboard_input() {
+        // T2272: text-edit-only guard (see doc above) — a focused
+        // button/slider/canvas must not suppress these chords.
+        if shortcuts_help::focused_widget_is_text_edit(ctx) {
             return;
         }
         let chord = ctx.input_mut(|input| {
@@ -10196,11 +10769,14 @@ impl NativeEditorApp {
         }
     }
 
-    /// `?` opens the shortcuts help (T793/T1240): plain
-    /// `Key::Questionmark` per [`shortcuts_help::help_open_key_pressed`],
-    /// gated on `!ctx.wants_keyboard_input()` (via
-    /// [`shortcuts_help::should_block_help_key`]) so typing `?` into a
-    /// text field stays ordinary text. OS key-repeat is ignored.
+    /// `?` opens the shortcuts help (T793/T1240; gate fixed T2272):
+    /// plain `Key::Questionmark` per
+    /// [`shortcuts_help::help_open_key_pressed`], gated on
+    /// [`shortcuts_help::should_block_help_key`] (text-edit focus only,
+    /// not egui 0.29's any-widget `wants_keyboard_input`) so typing `?`
+    /// into a text field stays ordinary text while a focused
+    /// button/slider/canvas no longer suppresses `?`. OS key-repeat is
+    /// ignored.
     /// Polled from `update()`; read-only (the press is not consumed).
     fn poll_help_open_key(&mut self, ctx: &egui::Context) {
         if shortcuts_help::should_block_help_key(ctx) {
@@ -10221,10 +10797,10 @@ impl NativeEditorApp {
 
     fn editor_ui(&mut self, ctx: &egui::Context) {
         // Toasts (AUDIT-LAYOUT-3x, T1870): rendered once per frame
-        // at the top level here — `update()` already rendered the
-        // `TopBottomPanel` menu bar (its `status_line` label is the
-        // persistent channel; toasts are the transient overlay it
-        // now complements). A toast pushed later in the frame (e.g.
+        // at the top level here — the bottom status bar below is
+        // the persistent channel (`status_line`); toasts are the
+        // transient overlay it now complements. A toast pushed
+        // later in the frame (e.g.
         // by `poll_export_job` via `export_window`) shows on the
         // next frame. No-op while the queue is empty.
         crate::crash::render_toasts(ctx, &mut self.toasts, now_unix_secs());
@@ -10278,6 +10854,11 @@ impl NativeEditorApp {
 
         // Left: media pool (panel first; actions applied right after).
         let mut pool_actions: Vec<media_pool::MediaPoolAction> = Vec::new();
+        // T2251: set by the Android `pick_files` stub below when the
+        // panel's Import button is clicked, so the click surfaces
+        // `status_line` instead of silently no-opping.
+        #[cfg(target_os = "android")]
+        let mut pool_import_unavailable = false;
         egui::SidePanel::left("media_pool_panel")
             .default_width(260.0)
             .resizable(true)
@@ -10285,9 +10866,14 @@ impl NativeEditorApp {
                 // rfd 0.15 blocking pick_files -> Vec<PathBuf> (see the
                 // note in project_io.rs on the blocking dialog API).
                 // PR-A: cfg-gated on Android (no rfd backend; SAF is
-                // P1) — the Android stub is the existing None path
-                // (`unwrap_or_default` -> empty vec), so the import
-                // button is a no-op there until SAF lands.
+                // P1) — the Android stub returns an empty vec, but
+                // T2251: it also flags the click so `status_line`
+                // explains the unavailable picker instead of the
+                // Import button silently no-opping (the button
+                // widget itself is rendered in
+                // `media_pool::MediaPool::show_panel`, outside this
+                // file, so it cannot be `add_enabled(false)`-ed
+                // from here).
                 let mut pick_files = || -> Vec<PathBuf> {
                     #[cfg(not(target_os = "android"))]
                     {
@@ -10298,11 +10884,19 @@ impl NativeEditorApp {
                     }
                     #[cfg(target_os = "android")]
                     {
+                        pool_import_unavailable = true;
                         Vec::new()
                     }
                 };
                 pool_actions = self.media_pool.show_panel(ui, &mut pick_files);
             });
+        #[cfg(target_os = "android")]
+        {
+            if pool_import_unavailable {
+                self.status_line =
+                    "File picker not available on Android yet".to_string();
+            }
+        }
         for action in pool_actions {
             if let media_pool::MediaPoolAction::AddToTimeline(id) = action {
                 self.add_pool_item(id);
@@ -10347,6 +10941,20 @@ impl NativeEditorApp {
         if effect_state_before != self.effect_state {
             self.write_back_effects_if_changed();
         }
+        // T2244 per-clip speed write-back: `speed_window` mutates
+        // `speed_state` through the `()`-returning
+        // `render_speed_panel` (no changed signal), so snapshot the
+        // small `Clone` state before it and diff after — one clone
+        // per frame. On a diff, persist to the selected typed clip
+        // (canonical-compare + dirty inside the helper); identity
+        // resolves here, before the timeline below can change the
+        // selection, so an edit always lands on the clip it was made
+        // on (same ordering guarantee as the effects block above).
+        let speed_state_before = self.speed_state.clone();
+        self.speed_window(ctx);
+        if speed_state_before != self.speed_state {
+            self.write_back_speed_if_changed();
+        }
         self.ai_chat_window(ctx);
         self.collab_window(ctx);
         self.share_window(ctx);
@@ -10354,6 +10962,45 @@ impl NativeEditorApp {
         self.templates_window(ctx);
         self.history_window(ctx);
         self.shapes_window(ctx);
+
+        // Bottom status bar (T2245, audit finding (d)): `status_line`
+        // on the left, project/dirty + clip count on the right. Shown
+        // BEFORE `timeline_panel` on purpose: egui 0.29 allocates
+        // each bottom panel from the then-current available rect
+        // (the first bottom panel claims the bottom edge, later
+        // ones stack above it), so this order puts the thin bar at
+        // the very bottom with the timeline above it. Default
+        // panel height is a single interact row + frame margins;
+        // non-resizable. Editor-only: this panel exists solely
+        // here, so the welcome screen has no status bar — it
+        // renders `status_line` as a weak label plus toasts in
+        // `update` instead (T2269).
+        // Values are snapshotted at this point in the frame;
+        // status changes made by the timeline handling below
+        // appear on the next frame.
+        egui::TopBottomPanel::bottom("status_bar")
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(self.status_line.as_str());
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            // Same name/dirty derivation as
+                            // `sync_window_title` (incl. the `*`
+                            // dirty suffix from `window_title`).
+                            ui.label(window_title(
+                                self.project_display_name().as_deref(),
+                                self.dirty,
+                            ));
+                            ui.label(format!("{} clips", self.timeline_clips.len()));
+                            if let Some(idx) = self.selected_clip {
+                                ui.label(format!("clip {idx} selected"));
+                            }
+                        },
+                    );
+                });
+            });
 
         // Bottom: timeline.
         self.timeline.selected = self.selected_clip;
@@ -10382,14 +11029,73 @@ impl NativeEditorApp {
             .min_height(120.0)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
+                    // T2247 (ui-audit-timeline #4): log-scale zoom
+                    // slider. Captured before any row widget consumes
+                    // width: the panel inner width, used for Fit below.
+                    let panel_width_px = ui.available_width();
                     ui.heading(self.i18n.t("Timeline", &[]));
-                    ui.add(
-                        egui::Slider::new(
-                            &mut self.timeline.px_per_sec,
-                            timeline::MIN_PX_PER_SEC..=timeline::MAX_PX_PER_SEC,
-                        )
-                        .text("px/s"),
+                    let zoom_min = f64::from(timeline::MIN_PX_PER_SEC);
+                    let zoom_max = f64::from(timeline::MAX_PX_PER_SEC);
+                    // The slider binds normalized `t` (derived from the
+                    // current px/s each frame, so cursor/wheel zoom,
+                    // which sets px_per_sec directly, is reflected);
+                    // its own value display is hidden because a raw
+                    // `t` would read 0..=1, and the readout label
+                    // below shows the px/s value instead.
+                    let mut zoom_t = zoom_slider_t(
+                        f64::from(timeline::sanitize_px_per_sec(self.timeline.px_per_sec)),
+                        zoom_min,
+                        zoom_max,
                     );
+                    let zoom_response = ui.add(
+                        egui::Slider::new(&mut zoom_t, 0.0..=1.0)
+                            .clamping(egui::SliderClamping::Always)
+                            .show_value(false),
+                    );
+                    if zoom_response.changed() {
+                        self.timeline.px_per_sec = timeline::sanitize_px_per_sec(
+                            px_per_sec_for_t(zoom_t, zoom_min, zoom_max) as f32,
+                        );
+                    }
+                    let readout_px_per_sec =
+                        f64::from(timeline::sanitize_px_per_sec(self.timeline.px_per_sec));
+                    ui.label(format!("{readout_px_per_sec:.0} px/s")).on_hover_text(
+                        "Timeline zoom (pixels per second) — drag slider or click Fit",
+                    );
+                    if ui.button("Fit").clicked() {
+                        // `apply_zoom_to_fit` expects the viewport
+                        // width the timeline canvas actually shows.
+                        // That rect is only created by `timeline_ui`
+                        // below (inside its ScrollArea), so at this
+                        // header site approximate it from the panel
+                        // inner width minus the track-header gutter —
+                        // the same subtraction `timeline_ui_readonly`
+                        // uses for its visible width
+                        // (`available_width - TRACK_HEADER_WIDTH`).
+                        // Padding 0: the gutter is already excluded.
+                        // Guarded so an empty duration / too-narrow
+                        // panel no-ops instead of the helper's
+                        // invalid-input fallback (reset to the default
+                        // zoom). The stored zoom syncs to
+                        // `timeline_view` after this panel (below).
+                        let viewport_width_px =
+                            (panel_width_px - timeline::TRACK_HEADER_WIDTH).max(0.0) as f64;
+                        let duration_sec = f64::from(timeline::effective_duration_sec(
+                            self.timeline.duration_sec,
+                            &self.timeline_clips,
+                        ));
+                        if duration_sec.is_finite()
+                            && duration_sec > 0.0
+                            && viewport_width_px > 0.0
+                        {
+                            timeline::apply_zoom_to_fit(
+                                &mut self.timeline,
+                                duration_sec,
+                                viewport_width_px,
+                                0.0,
+                            );
+                        }
+                    }
                     ui.label(format!("{} clips", self.timeline_clips.len()));
                 });
                 outcome =
@@ -11050,6 +11756,18 @@ impl eframe::App for NativeEditorApp {
                         self.handle_welcome_action(action);
                     }
                 }
+                // T2269: toasts on Welcome, mirroring `editor_ui`
+                // (exact same call): an open failure from
+                // Browse/Open pushes an Error toast via
+                // `set_status_error`, which previously expired
+                // unseen here — this screen had no status
+                // rendering. Placed after the welcome render +
+                // action handling above so a toast pushed by
+                // this frame's open attempt shows this frame;
+                // `render_toasts` prunes expired entries and
+                // no-ops while empty. Covers the onboarding
+                // sub-branch above too.
+                crate::crash::render_toasts(ctx, &mut self.toasts, now_unix_secs());
             }
             welcome::AppScreen::Editor => {
                 self.menu_bar(ctx);
@@ -11668,6 +12386,64 @@ mod tests {
     }
 
     #[test]
+    fn zoom_slider_log_mapping_endpoints_mean_clamp_and_roundtrip() {
+        // T2247 (ui-audit-timeline #4): the timeline header slider is
+        // bound to normalized t in 0..=1 and mapped log-wise between
+        // the timeline zoom bounds, so equal travel is a constant
+        // factor — the default 80 px/s sits at ~63% of travel, not
+        // the ~8% a linear 1..=1000 slider gave it.
+        let min = f64::from(timeline::MIN_PX_PER_SEC);
+        let max = f64::from(timeline::MAX_PX_PER_SEC);
+        assert_eq!((min, max), (1.0, 1000.0));
+
+        // Endpoints.
+        assert_eq!(px_per_sec_for_t(0.0, min, max), min);
+        assert!((px_per_sec_for_t(1.0, min, max) - max).abs() < 1e-9);
+        assert_eq!(zoom_slider_t(min, min, max), 0.0);
+        assert_eq!(zoom_slider_t(max, min, max), 1.0);
+
+        // Geometric mean at t = 0.5, and the default zoom round-trips
+        // through its t.
+        let geometric_mean = (min * max).sqrt();
+        assert!((px_per_sec_for_t(0.5, min, max) - geometric_mean).abs() < 1e-9);
+        assert!((zoom_slider_t(geometric_mean, min, max) - 0.5).abs() < 1e-12);
+        let default_px = f64::from(timeline::DEFAULT_PX_PER_SEC);
+        let default_t = zoom_slider_t(default_px, min, max);
+        assert!(default_t > 0.6 && default_t < 0.67, "default t={default_t}");
+        assert!((px_per_sec_for_t(default_t, min, max) - default_px).abs() < 1e-9);
+
+        // Clamp: out-of-range t / px saturate at the bounds.
+        assert_eq!(px_per_sec_for_t(-0.25, min, max), min);
+        assert!((px_per_sec_for_t(1.25, min, max) - max).abs() < 1e-9);
+        assert_eq!(px_per_sec_for_t(f64::NAN, min, max), min);
+        assert_eq!(zoom_slider_t(min * 0.5, min, max), 0.0);
+        assert_eq!(zoom_slider_t(max * 2.0, min, max), 1.0);
+        assert_eq!(zoom_slider_t(f64::NAN, min, max), 0.0);
+        assert_eq!(zoom_slider_t(0.0, min, max), 0.0);
+        assert_eq!(zoom_slider_t(f64::INFINITY, min, max), 1.0);
+
+        // Round-trip across the usable range.
+        for px in [1.0, 2.0, 10.0, 80.0, 250.0, 999.0, 1000.0] {
+            let round_tripped = px_per_sec_for_t(zoom_slider_t(px, min, max), min, max);
+            assert!(
+                (round_tripped - px).abs() < 1e-9 * px.max(1.0),
+                "px={px} round_tripped={round_tripped}"
+            );
+        }
+
+        // Generic bounds (not just the timeline consts) + invalid range.
+        assert!((px_per_sec_for_t(0.5, 2.0, 200.0) - 20.0).abs() < 1e-9);
+        assert!((zoom_slider_t(20.0, 2.0, 200.0) - 0.5).abs() < 1e-12);
+        assert_eq!(
+            px_per_sec_for_t(0.5, 0.0, 100.0),
+            f64::from(timeline::DEFAULT_PX_PER_SEC)
+        );
+        assert_eq!(px_per_sec_for_t(0.5, 5.0, 5.0), 5.0);
+        assert_eq!(zoom_slider_t(10.0, 0.0, 100.0), 0.0);
+        assert_eq!(zoom_slider_t(10.0, 100.0, 100.0), 0.0);
+    }
+
+    #[test]
     fn hex_color_parsing() {
         let parsed = parse_hex_color("#ff8000").expect("valid hex");
         assert!((parsed[0] - 1.0).abs() < 1e-6);
@@ -11967,6 +12743,60 @@ mod tests {
     }
 
     /// Blank app rebuilt from a typed project with three track clips
+    /// (T2244 fixture, T2098 pattern): `clip-sp-a` / `clip-sp-b` carry
+    /// distinct stored `speed` / `reversed` / `pitch_correction`
+    /// fields, `clip-sp-c` carries none (`None` spellings).
+    /// Returns the app plus the two clips' expected seeded states.
+    fn app_with_speed_model_clips() -> (
+        NativeEditorApp,
+        crate::speed::SpeedState,
+        crate::speed::SpeedState,
+    ) {
+        let state_a = crate::speed::SpeedState::new(2.0, true, false);
+        let state_b = crate::speed::SpeedState::new(0.5, false, true);
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state = welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        let mut file = minimal_project_file(&state);
+        let track_id = file.project.timeline.tracks[0].id.clone();
+        let mut clip_a = model_clip_for_pool(
+            "clip-sp-a".to_string(),
+            "media-1".to_string(),
+            track_id.clone(),
+            "SpA".to_string(),
+            0.0,
+            3.0,
+        );
+        clip_a.speed = Some(state_a.rate);
+        clip_a.reversed = Some(state_a.reverse);
+        clip_a.pitch_correction = Some(state_a.pitch_correction);
+        let mut clip_b = model_clip_for_pool(
+            "clip-sp-b".to_string(),
+            "media-1".to_string(),
+            track_id.clone(),
+            "SpB".to_string(),
+            3.0,
+            3.0,
+        );
+        clip_b.speed = Some(state_b.rate);
+        clip_b.reversed = Some(state_b.reverse);
+        clip_b.pitch_correction = Some(state_b.pitch_correction);
+        let clip_c = model_clip_for_pool(
+            "clip-sp-c".to_string(),
+            "media-1".to_string(),
+            track_id,
+            "SpC".to_string(),
+            6.0,
+            3.0,
+        );
+        file.project.timeline.tracks[0].clips.push(clip_a);
+        file.project.timeline.tracks[0].clips.push(clip_b);
+        file.project.timeline.tracks[0].clips.push(clip_c);
+        app.project_file = Some(file);
+        app.rebuild_from_project();
+        (app, state_a, state_b)
+    }
+
+    /// Blank app rebuilt from a typed project with three track clips
     /// (T2098 fixture, T1817 pattern): `clip-fx-a` / `clip-fx-b` carry
     /// distinct stored effects (built through the read-only
     /// `model_effects_from_state` bridge), `clip-fx-c` carries none.
@@ -12250,6 +13080,235 @@ mod tests {
     }
 
     #[test]
+    fn speed_state_seed_helper_maps_defaults_and_clamps() {
+        // T2244: `speed_state_for_model_clip` maps the model's
+        // `None` spellings onto the panel defaults, passes stored
+        // fields through, and clamps out-of-range / non-finite rates
+        // via `SpeedState::new`.
+        let mut clip = model_clip_for_pool(
+            "clip-sp-x".to_string(),
+            "media-1".to_string(),
+            "t".to_string(),
+            "X".to_string(),
+            0.0,
+            3.0,
+        );
+        assert_eq!(
+            speed_state_for_model_clip(&clip),
+            crate::speed::SpeedState::default(),
+            "all-None fields seed the neutral default"
+        );
+        clip.speed = Some(2.5);
+        clip.reversed = Some(true);
+        clip.pitch_correction = Some(false);
+        assert_eq!(
+            speed_state_for_model_clip(&clip),
+            crate::speed::SpeedState::new(2.5, true, false)
+        );
+        clip.speed = Some(100.0);
+        assert_eq!(
+            speed_state_for_model_clip(&clip).rate, 4.0,
+            "out-of-range stored rate seeds clamped"
+        );
+        clip.speed = Some(f64::NAN);
+        assert_eq!(
+            speed_state_for_model_clip(&clip).rate,
+            crate::speed::DEFAULT_RATE,
+            "non-finite stored rate seeds the default rate"
+        );
+    }
+
+    #[test]
+    fn speed_state_seeds_per_clip_on_selection_change() {
+        // T2244: the seeding branch (same T1817 identity gate as the
+        // inspector view and the T2098 effects seed) replaces the
+        // speed panel state with the selected clip's stored
+        // speed/reversed/pitch-correction fields; a clip with no
+        // stored fields and no selection both seed the neutral
+        // default. Seeding alone never dirties.
+        let (mut app, state_a, state_b) = app_with_speed_model_clips();
+        // Stale panel state is clobbered by the seed.
+        app.speed_state = crate::speed::SpeedState::new(3.0, true, false);
+        app.selected_clip = Some(0);
+        app.inspector_synced_to = None;
+        app.reconcile_inspector();
+        assert_eq!(app.speed_state, state_a, "clip A speed seeded");
+        assert!(!app.dirty, "speed seeding alone must not dirty");
+        // Same identity: reconcile must not clobber same-clip panel
+        // edits (model write-back is the helper below).
+        app.speed_state.set_rate(1.5);
+        app.reconcile_inspector();
+        assert_eq!(
+            app.speed_state.rate, 1.5,
+            "same-identity reconcile keeps panel edits"
+        );
+        // Selection change to clip B reseeds with B's stored fields.
+        app.selected_clip = Some(1);
+        app.reconcile_inspector();
+        assert_eq!(app.speed_state, state_b, "clip B speed seeded");
+        // Clip C has no stored fields -> neutral default.
+        app.selected_clip = Some(2);
+        app.reconcile_inspector();
+        assert_eq!(
+            app.speed_state,
+            crate::speed::SpeedState::default(),
+            "clip without stored speed fields seeds the default"
+        );
+        // Back to clip A: seeded speed switches again.
+        app.selected_clip = Some(0);
+        app.reconcile_inspector();
+        assert_eq!(app.speed_state, state_a, "reselecting A reseeds A");
+        // No clip selected -> default (no clip, no clip speed).
+        app.selected_clip = None;
+        app.reconcile_inspector();
+        assert_eq!(
+            app.speed_state,
+            crate::speed::SpeedState::default(),
+            "no selection seeds the default"
+        );
+        assert!(!app.dirty, "selection seeding must not dirty");
+    }
+
+    #[test]
+    fn speed_seed_on_blank_app_stays_default() {
+        // T2244 blank-unaffected (mirror of the T2098 effects
+        // blank test): a blank app (no typed project, no selection)
+        // reconciles to the neutral default, clean.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.reconcile_inspector();
+        assert_eq!(app.speed_state, crate::speed::SpeedState::default());
+        assert!(!app.dirty);
+    }
+
+    #[test]
+    fn speed_write_back_persists_panel_edit_to_model_clip() {
+        // T2244: mutating the panel state and running the write-back
+        // helper persists it into the selected typed clip's
+        // `speed` / `reversed` / `pitch_correction` (dirty), leaves
+        // other clips untouched, round-trips back through the seed
+        // helper to the same panel state, and is idempotent (a
+        // second run writes nothing).
+        let (mut app, state_a, state_b) = app_with_speed_model_clips();
+        app.selected_clip = Some(0);
+        app.inspector_synced_to = None;
+        app.reconcile_inspector();
+        assert_eq!(app.speed_state, state_a, "clip A seeded");
+        assert!(!app.dirty);
+
+        app.speed_state.set_rate(3.0);
+        app.speed_state.pitch_correction = true;
+        assert!(app.write_back_speed_if_changed());
+        assert!(app.dirty, "write-back must dirty");
+
+        let file = app.project_file.as_ref().expect("typed project");
+        let clip_a = file
+            .project
+            .timeline
+            .tracks
+            .iter()
+            .flat_map(|track| track.clips.iter())
+            .find(|clip| clip.id == "clip-sp-a")
+            .expect("clip A present");
+        assert_eq!(clip_a.speed, Some(3.0));
+        assert_eq!(clip_a.reversed, Some(true));
+        assert_eq!(clip_a.pitch_correction, Some(true));
+        let mut expected_a = state_a;
+        expected_a.set_rate(3.0);
+        expected_a.pitch_correction = true;
+        assert_eq!(
+            speed_state_for_model_clip(clip_a),
+            expected_a,
+            "write-back round-trips through the seed helper"
+        );
+        let clip_b = file
+            .project
+            .timeline
+            .tracks
+            .iter()
+            .flat_map(|track| track.clips.iter())
+            .find(|clip| clip.id == "clip-sp-b")
+            .expect("clip B present");
+        assert_eq!(clip_b.speed, Some(state_b.rate), "clip B untouched");
+        assert_eq!(clip_b.reversed, Some(state_b.reverse));
+        assert_eq!(clip_b.pitch_correction, Some(state_b.pitch_correction));
+
+        // Idempotent: canonical equality on the second run means no
+        // write and no dirty churn.
+        assert!(!app.write_back_speed_if_changed());
+    }
+
+    #[test]
+    fn speed_write_back_no_change_is_false_and_clean() {
+        // T2244: with the panel state exactly as seeded, write-back
+        // is a no-op (false, clean, model untouched) — including the
+        // all-`None` clip, whose canonical seed is the neutral
+        // default the panel still holds, so no `Some(1.0)` /
+        // `Some(false)` / `Some(true)` spelling is forced onto it.
+        let (mut app, state_a, _state_b) = app_with_speed_model_clips();
+        app.selected_clip = Some(0);
+        app.inspector_synced_to = None;
+        app.reconcile_inspector();
+        assert_eq!(app.speed_state, state_a);
+        assert!(!app.write_back_speed_if_changed());
+        assert!(!app.dirty, "no-change write-back must not dirty");
+
+        app.selected_clip = Some(2);
+        app.reconcile_inspector();
+        assert_eq!(
+            app.speed_state,
+            crate::speed::SpeedState::default()
+        );
+        assert!(!app.write_back_speed_if_changed());
+        assert!(!app.dirty);
+        let file = app.project_file.as_ref().expect("typed project");
+        let clip_c = file
+            .project
+            .timeline
+            .tracks
+            .iter()
+            .flat_map(|track| track.clips.iter())
+            .find(|clip| clip.id == "clip-sp-c")
+            .expect("clip C present");
+        assert_eq!(clip_c.speed, None);
+        assert_eq!(clip_c.reversed, None);
+        assert_eq!(clip_c.pitch_correction, None);
+    }
+
+    #[test]
+    fn speed_write_back_without_resolved_clip_is_false() {
+        // T2244: no selection (or a selection whose mirror has no
+        // `model_clip_id`) -> false, no dirty, the model keeps its
+        // stored fields, and the in-memory panel edit is left
+        // untouched (a later clip-switch seed clobbers it, per the
+        // T2098 semantics this mirrors).
+        let (mut app, state_a, _state_b) = app_with_speed_model_clips();
+        app.selected_clip = Some(0);
+        app.inspector_synced_to = None;
+        app.reconcile_inspector();
+        app.speed_state.set_rate(1.5);
+
+        app.selected_clip = None;
+        assert!(!app.write_back_speed_if_changed());
+        assert!(!app.dirty);
+        assert_eq!(app.speed_state.rate, 1.5);
+        let file = app.project_file.as_ref().expect("typed project");
+        let clip_a = file
+            .project
+            .timeline
+            .tracks
+            .iter()
+            .flat_map(|track| track.clips.iter())
+            .find(|clip| clip.id == "clip-sp-a")
+            .expect("clip A present");
+        assert_eq!(speed_state_for_model_clip(clip_a), state_a);
+
+        app.selected_clip = Some(0);
+        app.clip_media[0].model_clip_id = None;
+        assert!(!app.write_back_speed_if_changed());
+        assert!(!app.dirty);
+    }
+
+    #[test]
     fn blank_export_fields_start_idle() {
         let app = NativeEditorApp::blank(settings::Settings::default());
         assert!(!app.export_open);
@@ -12415,6 +13474,48 @@ mod tests {
     }
 
     #[test]
+    fn open_export_dialog_without_project_leaves_total_frames_zero() {
+        // T2255 (T2208 (d)): no typed project -> the seeding in
+        // `open_export_dialog` is skipped, so a blank app's
+        // `export_total_frames` stays 0 on open.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.open_export_dialog();
+        assert!(app.export_open);
+        assert_eq!(app.export_total_frames, 0);
+    }
+
+    #[test]
+    fn open_export_dialog_seeds_total_frames_from_typed_project() {
+        // T2255 (T2208 (d)): with a typed project, opening seeds
+        // `export_total_frames` with the same count the typed start
+        // path assigns (`start_native_export`):
+        // `frame_count_for_duration(max(stored timeline duration,
+        // max clip end), fps)`. The minimal fixture's stored duration
+        // is 0.0, so the 4 s clip end is the max; the fps is seeded
+        // from the transport (25.0) at the top of `open_export_dialog`.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.transport.set_fps(25.0);
+        let state =
+            welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        let mut file = minimal_project_file(&state);
+        file.project.timeline.tracks[0].clips.push(model_clip_for_pool(
+            "clip-1".to_string(),
+            "media-1".to_string(),
+            "track-1".to_string(),
+            "clip one".to_string(),
+            0.0,
+            4.0,
+        ));
+        app.project_file = Some(file);
+        app.open_export_dialog();
+        assert!(app.export_open);
+        assert_eq!(
+            app.export_total_frames,
+            crate::export_dialog::frame_count_for_duration(4.0, 25.0)
+        );
+    }
+
+    #[test]
     fn blank_panel_fields_start_idle() {
         let app = NativeEditorApp::blank(settings::Settings::default());
         assert!(!app.keyframes_open);
@@ -12431,8 +13532,10 @@ mod tests {
         assert!(!app.transitions_open);
         assert!(app.transitions_state.is_empty());
         assert!(!app.effects_open);
+        assert!(!app.speed_open);
         assert!(!app.color_open);
         assert_eq!(app.effect_state, crate::effects::EffectState::default());
+        assert_eq!(app.speed_state, crate::speed::SpeedState::default());
         assert!(!app.ai_chat_open);
         assert!(app.ai_chat_state.messages.is_empty());
         assert!(!app.collab_open);
@@ -12629,6 +13732,106 @@ mod tests {
     }
 
     #[test]
+    fn set_status_error_sets_line_and_queues_error_toast() {
+        // T2245 (audit finding (d)): a failure routed through
+        // `set_status_error` lands on BOTH channels — the
+        // persistent `status_line` (bottom status bar) and one
+        // Error toast with the status-error TTL — reusing the
+        // exact message, mirroring the export-terminal dual
+        // surfacing in `poll_export_job`.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        assert!(app.toasts.is_empty());
+        app.set_status_error("Save failed: disk full".to_string());
+        assert_eq!(app.status_line, "Save failed: disk full");
+        assert_eq!(app.toasts.len(), 1);
+        let now = now_unix_secs();
+        let active = app.toasts.active(now);
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].severity, crate::crash::ToastSeverity::Error);
+        assert_eq!(active[0].message, app.status_line);
+        assert_eq!(active[0].ttl_secs, STATUS_ERROR_TOAST_TTL_SECS);
+        assert!(
+            app.toasts
+                .active(now + STATUS_ERROR_TOAST_TTL_SECS + 1)
+                .is_empty(),
+            "error toast must expire once now passes created + ttl"
+        );
+    }
+
+    #[test]
+    fn welcome_render_shows_status_line_and_live_error_toast() {
+        // T2269: Welcome had no status rendering, so an
+        // open-failure Error toast from `set_status_error`
+        // expired unseen (8 s TTL). There is no `update()`
+        // harness — it needs an `eframe::Frame` and no test
+        // calls `app.update(` (grep over this file) — so this
+        // mirrors the Welcome arm's frame sequence with the
+        // `ctx.run` component harness the neighbouring render
+        // smokes use: the welcome wrapper (weak `status_line`
+        // label) then `crash::render_toasts` with the exact
+        // `editor_ui` args. The welcome state is pointed at an
+        // empty temp dir (the `welcome.rs` smoke pattern) so
+        // the render never scans the real projects dir.
+        let dir = std::env::temp_dir().join(format!(
+            "openreel-t2269-welcome-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.welcome = welcome::WelcomeState::with_dir(&dir);
+        assert!(app.screen.is_welcome());
+        app.set_status_error("Open failed: bad project".to_string());
+        let now = now_unix_secs();
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = app.show_welcome_with_new_project_form(ctx);
+                crate::crash::render_toasts(ctx, &mut app.toasts, now);
+            },
+        );
+        assert_eq!(app.status_line, "Open failed: bad project");
+        assert_eq!(
+            app.toasts.len(),
+            1,
+            "live toast must survive its welcome render frame"
+        );
+        assert_eq!(app.toasts.active(now).len(), 1);
+        // Expired behaviour unchanged: a frame past the TTL
+        // prunes the toast on the welcome branch too.
+        let expired_now = now + STATUS_ERROR_TOAST_TTL_SECS + 1;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = app.show_welcome_with_new_project_form(ctx);
+                crate::crash::render_toasts(ctx, &mut app.toasts, expired_now);
+            },
+        );
+        assert!(
+            app.toasts.is_empty(),
+            "expired toast must be pruned once now passes created + ttl"
+        );
+        assert_eq!(app.status_line, "Open failed: bad project");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn mcp_allowed_roots_copy_into_live_state_and_live_update() {
         // T2239: `apply_mcp_allowed_roots` (the settings-save copy
         // `start_mcp` also seeds from) pushes
@@ -12766,6 +13969,11 @@ mod tests {
     /// Two-clip MCP drain fixture (mirrors the `mcp_select_clip_*`
     /// tests): `Intro` @0s/4s and `Outro` @4s/4s on track 0, with
     /// index-aligned `clip_media` rows, plus a fresh MCP state.
+    /// Unlike `queue_select_clip` (label-only, no mirror check), the
+    /// index-addressed `queue_delete_clip` / `queue_trim_clip` /
+    /// `queue_split_clip` validate against the state's clip mirror —
+    /// which production fills via `update_mcp` before any snapshot is
+    /// taken — so prime it once here or every index is out of range.
     fn mcp_two_clip_app() -> (NativeEditorApp, Arc<Mutex<mcp_server::NativeMcpState>>) {
         let mut app = NativeEditorApp::blank(settings::Settings::default());
         for (label, start, id) in [("Intro", 0.0, "clip-1"), ("Outro", 4.0, "clip-2")] {
@@ -12786,6 +13994,9 @@ mod tests {
         }
         let state = Arc::new(Mutex::new(mcp_server::NativeMcpState::default()));
         app.mcp_state = Some(state.clone());
+        // Prime the clip mirror (empty queue: mirrors only, no drain,
+        // no dirty) so the `queue_*_clip` snapshot validation passes.
+        app.update_mcp();
         (app, state)
     }
 
@@ -13921,6 +15132,270 @@ mod tests {
     }
 
     #[test]
+    fn import_captions_from_path_replaces_cues_clears_words_and_applies_to_model() {
+        // T2250 (MIGRATION 3.8.6 / audit T2207 #4): a manual file
+        // import REPLACES the panel cues (dispatch via
+        // `cues_from_file`), latches `changed` for the existing
+        // captions write-back, and clears retained transcription
+        // words (they do not match the imported cues); the model
+        // then receives the imported cues through the existing
+        // `captions_window` run, exactly like a poll_transcribe
+        // replacement. Temp-dir pattern mirrors the queue_path
+        // persistence test above.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        // `blank` seeds the export format SRT (T2250 default).
+        assert_eq!(
+            app.captions_export_format,
+            crate::captions::CaptionFileFormat::Srt
+        );
+        let state =
+            welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        app.project_file = Some(minimal_project_file(&state));
+        // Stale seed: panel cue + selection + retained words + one
+        // old model subtitle, all to be replaced/cleared.
+        app.captions_panel.cues = vec![crate::captions::CaptionCueView::new(
+            9.0,
+            10.0,
+            "stale caption",
+            Some("Ada".to_string()),
+        )];
+        app.captions_panel.selected = Some(0);
+        app.pending_word_segments = Some(vec![
+            crate::whisper_sidecar::SegmentWithWords::new(
+                crate::transcript::TranscriptSegment::new(9.0, 10.0, "stale caption", None)
+                    .expect("valid segment"),
+                vec![("stale".to_string(), 9.0, 9.5)],
+            ),
+        ]);
+        let mut old =
+            crate::captions::CaptionCueView::new(9.0, 10.0, "old model", None).to_model();
+        old.id = "old-1".to_string();
+        app.project_file
+            .as_mut()
+            .expect("typed project")
+            .project
+            .timeline
+            .subtitles
+            .push(old);
+
+        let dir = std::env::temp_dir().join(format!(
+            "openreel-t2250-captions-import-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("imported.srt");
+        std::fs::write(
+            &path,
+            "1\n00:00:01,000 --> 00:00:02,000\nHello imported\n\n\
+             2\n00:00:03,000 --> 00:00:04,500\nSecond imported\n",
+        )
+        .expect("write temp SRT");
+
+        app.import_captions_from_path(&path)
+            .expect("import succeeds");
+        assert_eq!(app.captions_panel.cues.len(), 2);
+        assert_eq!(app.captions_panel.cues[0].text, "Hello imported");
+        assert_eq!(app.captions_panel.cues[0].start_sec, 1.0);
+        assert_eq!(app.captions_panel.cues[0].end_sec, 2.0);
+        assert_eq!(app.captions_panel.cues[1].text, "Second imported");
+        assert_eq!(app.captions_panel.cues[1].start_sec, 3.0);
+        assert_eq!(app.captions_panel.cues[1].end_sec, 4.5);
+        assert_eq!(app.captions_panel.selected, None);
+        assert!(app.captions_panel.changed, "write-back signal latched");
+        assert!(
+            app.pending_word_segments.is_none(),
+            "stale transcription words must not attach to imported cues"
+        );
+        assert_eq!(
+            app.status_line,
+            format!("Imported 2 captions from {}", path.display())
+        );
+
+        // Existing window write-back applies the imported cues to
+        // the typed model (and consumes the latched signal).
+        app.captions_open = true;
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.captions_window(ctx),
+        );
+        assert!(app.dirty, "caption write-back must dirty");
+        assert!(
+            !app.captions_panel.changed,
+            "changed consumed by write-back"
+        );
+        assert!(app.pending_word_segments.is_none());
+        let file = app.project_file.as_ref().expect("typed project");
+        let subtitles = &file.project.timeline.subtitles;
+        assert_eq!(subtitles.len(), 2);
+        assert_eq!(subtitles[0].text, "Hello imported");
+        assert_eq!(subtitles[0].start_time, 1.0);
+        assert_eq!(subtitles[0].end_time, 2.0);
+        assert_eq!(subtitles[1].text, "Second imported");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_captions_from_path_error_preserves_cues_and_surfaces_verbatim() {
+        // T2250: a rejected import (TXT is write-only in
+        // `cues_from_file`) replaces nothing and the status line
+        // carries the loader error verbatim.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.captions_panel.cues = vec![crate::captions::CaptionCueView::new(
+            9.0,
+            10.0,
+            "keep me",
+            None,
+        )];
+        app.captions_panel.selected = Some(0);
+        app.status_line = "previous status".to_string();
+
+        let dir = std::env::temp_dir().join(format!(
+            "openreel-t2250-captions-import-error-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("imported.txt");
+        std::fs::write(&path, "[00:00:01] hello\n").expect("write temp TXT");
+
+        let err = app
+            .import_captions_from_path(&path)
+            .expect_err("txt import is rejected (write-only format)");
+        assert_eq!(err, "unsupported caption file extension: txt");
+        assert_eq!(app.status_line, err);
+        assert_eq!(app.captions_panel.cues.len(), 1);
+        assert_eq!(app.captions_panel.cues[0].text, "keep me");
+        assert_eq!(app.captions_panel.selected, Some(0));
+        assert!(!app.captions_panel.changed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn captions_export_path_and_default_name_follow_format() {
+        // T2250 pure seams: label/extension/default-name per format,
+        // and the export path choice (missing extension gains the
+        // format's, a mismatched one is replaced, a matching one —
+        // any case — is kept verbatim).
+        use crate::captions::CaptionFileFormat as Format;
+        assert_eq!(NativeEditorApp::captions_export_label(Format::Srt), "SRT");
+        assert_eq!(NativeEditorApp::captions_export_label(Format::Vtt), "VTT");
+        assert_eq!(NativeEditorApp::captions_export_label(Format::Ass), "ASS");
+        assert_eq!(NativeEditorApp::captions_export_label(Format::Txt), "TXT");
+        assert_eq!(
+            NativeEditorApp::captions_export_extension(Format::Ass),
+            "ass"
+        );
+        assert_eq!(
+            NativeEditorApp::captions_export_default_name(Format::Srt),
+            "captions.srt"
+        );
+        assert_eq!(
+            NativeEditorApp::captions_export_default_name(Format::Txt),
+            "captions.txt"
+        );
+        assert_eq!(
+            NativeEditorApp::captions_export_path_for_format(
+                std::path::Path::new("out"),
+                Format::Vtt
+            ),
+            std::path::PathBuf::from("out.vtt")
+        );
+        assert_eq!(
+            NativeEditorApp::captions_export_path_for_format(
+                std::path::Path::new("out.srt"),
+                Format::Vtt
+            ),
+            std::path::PathBuf::from("out.vtt")
+        );
+        assert_eq!(
+            NativeEditorApp::captions_export_path_for_format(
+                std::path::Path::new("out.VTT"),
+                Format::Vtt
+            ),
+            std::path::PathBuf::from("out.VTT")
+        );
+        assert_eq!(
+            NativeEditorApp::captions_export_path_for_format(
+                std::path::Path::new("out.srt"),
+                Format::Srt
+            ),
+            std::path::PathBuf::from("out.srt")
+        );
+    }
+
+    #[test]
+    fn export_captions_to_path_writes_formatted_file_and_reports_errors_verbatim() {
+        // T2250: the export helper writes the panel cues in the
+        // chosen format at the extension-adjusted path (real file
+        // IO in a temp dir, queue_path-test pattern) and reports
+        // success / failure on the status line, errors verbatim.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.captions_panel.cues = vec![
+            crate::captions::CaptionCueView::new(1.0, 2.0, "Hello exported", None),
+            crate::captions::CaptionCueView::new(
+                3.0,
+                4.5,
+                "Second exported",
+                Some("Ada".to_string()),
+            ),
+        ];
+        let dir = std::env::temp_dir().join(format!(
+            "openreel-t2250-captions-export-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+
+        // Extension-less pick gains `.srt` and lands a real SRT.
+        let picked = dir.join("exported");
+        app.export_captions_to_path(&picked, crate::captions::CaptionFileFormat::Srt)
+            .expect("SRT export succeeds");
+        let written = dir.join("exported.srt");
+        let text = std::fs::read_to_string(&written).expect("exported SRT readable");
+        assert!(text.contains("Hello exported"), "srt body: {text}");
+        assert!(text.contains("-->"), "srt timing arrow: {text}");
+        assert_eq!(
+            app.status_line,
+            format!("Exported 2 captions to {}", written.display())
+        );
+
+        // A mismatched `.srt` pick for VTT is re-extensioned.
+        app.export_captions_to_path(&written, crate::captions::CaptionFileFormat::Vtt)
+            .expect("VTT export succeeds");
+        let vtt = std::fs::read_to_string(dir.join("exported.vtt"))
+            .expect("exported VTT readable");
+        assert!(vtt.contains("WEBVTT"), "vtt header: {vtt}");
+        assert!(vtt.contains("Hello exported"), "vtt body: {vtt}");
+
+        // Failure (target is a directory) surfaces verbatim.
+        let blocked = dir.join("blocked.srt");
+        std::fs::create_dir_all(&blocked).expect("blocked target dir");
+        let err = app
+            .export_captions_to_path(&blocked, crate::captions::CaptionFileFormat::Srt)
+            .expect_err("directory target is rejected");
+        assert_eq!(app.status_line, err);
+        assert!(err.contains("blocked.srt"), "error names path: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn transcript_word_edit_writeback_persists_to_captions_and_model() {
         // T2228 (T2207 audit #1): a word edit in the transcript panel
         // (headless state mutation through the same `edit_word_text`
@@ -14165,6 +15640,155 @@ mod tests {
             Some(tid.as_str())
         );
         assert!(!app.status_line.contains("not yet persisted"));
+    }
+
+    #[test]
+    fn place_voiceover_take_lands_at_take_start_on_audio_track_and_persists() {
+        // MIGRATION 3.9.1: a finished take must land on the timeline
+        // (mirror + typed model), not only in the media pool. The
+        // minimal fixture is [Video, Audio], so the take stacks on
+        // the audio track at the take-start snapshot.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state = welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        app.project_file = Some(minimal_project_file(&state));
+        app.transport.set_duration(20.0);
+        app.voiceover_take_start_sec = 3.0;
+        let id = app
+            .media_pool
+            .add_path(std::path::Path::new("voiceover-take-1.wav"));
+        app.media_pool
+            .rename_item(id, &crate::voiceover::take_name(1));
+
+        let placed = app
+            .place_voiceover_take(id, 4.0)
+            .expect("take places at the take-start playhead");
+
+        assert_eq!(placed.start_sec, 3.0);
+        assert_eq!(placed.duration_sec, 4.0);
+        assert_eq!(app.timeline_clips.len(), 1);
+        let mirror = &app.timeline_clips[0];
+        assert_eq!(mirror.track, 1, "audio track of the minimal fixture");
+        assert_eq!(mirror.start_sec, 3.0);
+        assert_eq!(mirror.duration_sec, 4.0);
+        assert_eq!(mirror.label, crate::voiceover::take_name(1));
+        assert_eq!(app.selected_clip, Some(0));
+        assert!(app.dirty, "placement marks the project dirty");
+        assert_eq!(
+            app.clip_media.last().map(|m| m.kind),
+            Some(inspector::ClipKind::Audio)
+        );
+        let file = app.project_file.as_ref().expect("typed project");
+        assert_eq!(file.project.timeline.tracks.len(), 2, "no new track needed");
+        let clips = &file.project.timeline.tracks[1].clips;
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].start_time, 3.0);
+        assert_eq!(clips[0].duration, 4.0);
+        assert_eq!(
+            app.clip_media.last().and_then(|m| m.model_clip_id.as_deref()),
+            Some(clips[0].id.as_str())
+        );
+        assert_eq!(
+            file.project
+                .media_library
+                .items
+                .iter()
+                .filter(|m| m.name == crate::voiceover::take_name(1))
+                .count(),
+            1,
+            "take media item persisted in the model library"
+        );
+    }
+
+    #[test]
+    fn place_voiceover_take_punch_truncates_to_punch_range() {
+        // Enabled punch gate: placement starts at punch-In and is
+        // capped at the punch length, ignoring the playhead snapshot.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state = welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        app.project_file = Some(minimal_project_file(&state));
+        app.transport.set_duration(20.0);
+        app.voiceover_take_start_sec = 9.0;
+        app.voiceover.punch = crate::voiceover::PunchSettings::new(true, 2.0, 5.0);
+        let id = app
+            .media_pool
+            .add_path(std::path::Path::new("voiceover-take-2.wav"));
+
+        let placed = app
+            .place_voiceover_take(id, 10.0)
+            .expect("punched take places at punch-In");
+
+        assert_eq!(placed.start_sec, 2.0);
+        assert_eq!(placed.duration_sec, 3.0, "capped at the punch length");
+        let file = app.project_file.as_ref().expect("typed project");
+        let clips = &file.project.timeline.tracks[1].clips;
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].start_time, 2.0);
+        assert_eq!(clips[0].duration, 3.0);
+        assert_eq!(clips[0].out_point, 3.0);
+    }
+
+    #[test]
+    fn place_voiceover_take_occupied_range_stacks_on_new_voice_over_track() {
+        // Web parity (`chooseTakeTrack` "occupied"): a re-take over
+        // an already-placed range must not overwrite/overlap the
+        // earlier take — it stacks on a new "Voice Over" track.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state = welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        app.project_file = Some(minimal_project_file(&state));
+        app.transport.set_duration(20.0);
+        app.voiceover.prefs.target_track = Some(1);
+        app.voiceover_take_start_sec = 3.0;
+        let first = app
+            .media_pool
+            .add_path(std::path::Path::new("voiceover-take-1.wav"));
+        app.place_voiceover_take(first, 4.0).expect("first take places");
+
+        let second = app
+            .media_pool
+            .add_path(std::path::Path::new("voiceover-take-2.wav"));
+        let placed = app
+            .place_voiceover_take(second, 4.0)
+            .expect("re-take at the same range still places");
+
+        assert_eq!(placed.start_sec, 3.0);
+        assert_eq!(app.timeline_clips.len(), 2);
+        assert_eq!(app.timeline_clips[1].track, 2, "stacked on the new track");
+        let file = app.project_file.as_ref().expect("typed project");
+        assert_eq!(file.project.timeline.tracks.len(), 3);
+        let stacked = &file.project.timeline.tracks[2];
+        assert_eq!(stacked.track_type, model::TrackType::Audio);
+        assert_eq!(stacked.name, crate::voiceover::VOICE_OVER_TRACK_NAME);
+        assert_eq!(stacked.clips.len(), 1);
+        assert_eq!(stacked.clips[0].start_time, 3.0);
+        assert_eq!(
+            file.project.timeline.tracks[1].clips.len(),
+            1,
+            "the earlier take is untouched (no overwrite)"
+        );
+    }
+
+    #[test]
+    fn place_voiceover_take_at_timeline_end_is_not_placed() {
+        // Start at/after a bounded timeline end: the placement
+        // helper yields `None`, so nothing is created and the
+        // project is not dirtied (the take stays pool-only and the
+        // stop-flow status line says so).
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state = welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        app.project_file = Some(minimal_project_file(&state));
+        app.transport.set_duration(10.0);
+        app.voiceover_take_start_sec = 10.0;
+        let id = app
+            .media_pool
+            .add_path(std::path::Path::new("voiceover-take-1.wav"));
+
+        assert_eq!(app.place_voiceover_take(id, 4.0), None);
+        assert!(app.timeline_clips.is_empty());
+        assert!(app.clip_media.is_empty());
+        assert!(!app.dirty);
+        let file = app.project_file.as_ref().expect("typed project");
+        assert_eq!(file.project.timeline.tracks.len(), 2);
+        assert!(file.project.timeline.tracks.iter().all(|t| t.clips.is_empty()));
     }
 
     #[test]

@@ -3,8 +3,10 @@
 //! track rows of coloured
 //! clips, a playhead, click-to-seek, click-to-select, horizontal
 //! drag-to-move with simple snapping, edge-drag trim, and
-//! split/delete/duplicate editing, inside a horizontal
-//! [`egui::ScrollArea`].
+//! split/delete/duplicate editing, inside a bi-directional
+//! [`egui::ScrollArea`] (T2246: track headers are counter-translated
+//! so they stay frozen at the left edge while the ruler/track lanes
+//! scroll beneath them, and rows scroll vertically).
 //!
 //! Rendering is painter-based only (`egui::Painter` rects/lines/text);
 //! there are no extra dependencies and the pixel/second math lives in
@@ -298,17 +300,27 @@
 //!   [`SNAP_THRESHOLD_PX`] worth of seconds ([`snap_start_sec`]). With
 //!   snapping disabled the drag passes a zero threshold, so only
 //!   clamping applies.
-//! - Horizontal scrolling is the [`egui::ScrollArea`]; there is no
-//!   vertical scrolling and no follow-playhead behaviour. Content width
-//!   is `effective_duration * px_per_sec`, but at least the viewport
-//!   width so a short timeline still fills the panel. The scroll
-//!   offset is plumbed through [`TimelineState`] (T944):
-//!   [`TimelineState::scroll_x_px`] captures the offset egui ended
-//!   the last frame with, and
+//! - Scrolling is a both-axis [`egui::ScrollArea`] (T2246): ruler
+//!   and track lanes scroll horizontally *and* vertically together,
+//!   so rows beyond the panel height are reachable (the ruler
+//!   scrolls away vertically with the rows — it is not pinned). The
+//!   track-header gutter is counter-translated by the horizontal
+//!   offset egui applies at `begin` (see
+//!   [`frozen_header_scroll_offset_px`]), so headers stay frozen at
+//!   the viewport's left edge and scroll only vertically, with their
+//!   rows. Content width is `effective_duration * px_per_sec`, but
+//!   at least the viewport width so a short timeline still fills the
+//!   panel; ruler *ticks* stay bounded by the real duration (see
+//!   [`ruler_tick_end_sec`]). The horizontal offset is plumbed
+//!   through [`TimelineState`] (T944): [`TimelineState::scroll_x_px`]
+//!   captures the offset egui ended the last frame with, and
 //!   [`TimelineState::request_scroll_x`] queues a pending offset
-//!   (see [`clamp_scroll_x`]) that the widget applies via
-//!   `scroll_offset` on the next frame — the app-side feed that
-//!   drives it (e.g. follow-playhead) is a follow-up.
+//!   (see [`clamp_scroll_x`]) that the widget applies on the next
+//!   frame — the app-side feed that drives it (e.g. follow-playhead)
+//!   is a follow-up. There is deliberately no stored vertical
+//!   offset: headers share the rows' content coordinates, so egui's
+//!   own persisted vertical state keeps them aligned with no
+//!   counter-offset needed.
 //! - One timeline instance per window: egui ids for the ruler/clips are
 //!   fixed strings, which is fine for a single bottom panel.
 
@@ -355,9 +367,12 @@ pub const MIN_CLIP_DURATION_SEC: f32 = 0.1;
 /// Width of the left track-header gutter, in points. The gutter holds
 /// one header per track row (name + M/S/Lock/Eye mini buttons, see
 /// [`track_header_button_rect`]); the ruler/track area to its right
-/// starts at time zero. Inside the horizontal scroll area, so it
-/// scrolls with the content like everything else in this prototype.
-/// The ruler's left strip above the gutter is the header corner.
+/// starts at time zero. The gutter's *content* rects live inside the
+/// both-axis scroll area but are counter-translated by the frame's
+/// horizontal scroll offset ([`frozen_track_header_rect`], T2246), so
+/// the painted gutter stays frozen at the viewport's left edge while
+/// the timeline scrolls beneath it; vertically it scrolls with its
+/// rows. The ruler's left strip above the gutter is the header corner.
 pub const TRACK_HEADER_WIDTH: f32 = 176.0;
 /// Height of one track-header mini button (M/S/Lock/Eye), in points.
 pub const TRACK_HEADER_BUTTON_HEIGHT: f32 = 18.0;
@@ -825,6 +840,47 @@ pub fn track_header_rect(canvas_min: Pos2, track: usize) -> Rect {
         Pos2::new(canvas_min.x, track_row_top_y(canvas_min.y, track)),
         Vec2::new(TRACK_HEADER_WIDTH, TRACK_HEIGHT),
     )
+}
+
+/// Horizontal counter-offset (px) that keeps the track-header gutter
+/// frozen at the scroll viewport's left edge (T2246,
+/// ui-audit-timeline #1): the offset egui applies when it *begins*
+/// the scroll area this frame — a pending
+/// [`TimelineState::request_scroll_x`] request if one was just taken,
+/// else the captured [`TimelineState::scroll_x_px`] (last frame's end
+/// offset, which egui persisted and reloads at `begin`). Translating
+/// header rects by `+offset` in content coordinates cancels the
+/// scroll translation egui applies to the content, so they paint and
+/// hit-test at the viewport's left edge regardless of `offset`.
+/// Sanitized like [`clamp_scroll_x`] (non-finite/negative reads as
+/// `0.0`) and saturated to `f32::MAX` so the widget's cast matches
+/// the builder's. Pure.
+pub(crate) fn frozen_header_scroll_offset_px(
+    pending_scroll_x_px: Option<f64>,
+    captured_scroll_x_px: f64,
+) -> f32 {
+    let offset = sanitize_scroll_x_px(pending_scroll_x_px.unwrap_or(captured_scroll_x_px));
+    offset.min(f64::from(f32::MAX)) as f32
+}
+
+/// Frozen-header paint/hit rect for `track` (T2246): the ordinary
+/// [`track_header_rect`] in content coordinates, translated right by
+/// `header_offset_x_px` (see [`frozen_header_scroll_offset_px`]) so
+/// the header stays pinned to the scroll viewport's left edge while
+/// the ruler/track lanes scroll horizontally beneath it. The y
+/// coordinate is untouched: headers scroll *vertically* with their
+/// rows inside the both-axis area, so no vertical counter-offset
+/// (and no stored `scroll_y`) is needed. A non-finite/negative
+/// offset reads as `0.0` (the ordinary scrolling rect); a
+/// non-finite canvas origin keeps [`track_header_rect`]'s
+/// empty-at-the-origin result (translated, still empty). Pure.
+pub fn frozen_track_header_rect(canvas_min: Pos2, track: usize, header_offset_x_px: f32) -> Rect {
+    let offset = if header_offset_x_px.is_finite() && header_offset_x_px > 0.0 {
+        header_offset_x_px
+    } else {
+        0.0
+    };
+    track_header_rect(canvas_min, track).translate(Vec2::new(offset, 0.0))
 }
 
 /// Paint rect for the waveform overview strip (T1487): from
@@ -1322,7 +1378,7 @@ pub struct TimelineState {
     /// Pending horizontal scroll request in px (T944), set via
     /// [`Self::request_scroll_x`] (sanitized to finite `>= 0.0`) and
     /// applied by the widget before its next
-    /// [`egui::ScrollArea::show`] (`scroll_offset`). `None` when no
+    /// [`egui::ScrollArea::show`] (`horizontal_scroll_offset`). `None` when no
     /// request is outstanding; the widget clears it after the apply
     /// attempt, whether or not egui's own end-of-frame clamp kept
     /// the requested offset in range.
@@ -1376,7 +1432,7 @@ impl TimelineState {
     /// i.e. scroll to the start). No upper clamp is applied here —
     /// the widget does not know the scrollable maximum before egui
     /// lays the content out; the next [`timeline_ui_readonly`] call
-    /// applies the request via `ScrollArea::scroll_offset`, egui
+    /// applies the request via `ScrollArea::horizontal_scroll_offset`, egui
     /// clamps its persisted offset to the scrollable range at the
     /// end of the frame, and the resulting offset is captured into
     /// [`Self::scroll_x_px`]. Does not itself change `scroll_x_px`;
@@ -2642,7 +2698,7 @@ pub fn zoom_to_fit_px_per_sec(
 /// needed: `request_scroll_x` alone does not change `scroll_x_px`
 /// (see its docs), so the direct assignment makes the reset read
 /// back immediately, while the pending request is what the widget
-/// applies via `scroll_offset` at the next frame to move egui's
+/// applies via `horizontal_scroll_offset` at the next frame to move egui's
 /// persisted offset. The reset happens on every call, including
 /// the invalid-input fallback path.
 ///
@@ -5120,6 +5176,37 @@ pub fn choose_tick_step_sec(px_per_sec: f32) -> f32 {
     STEPS[STEPS.len() - 1]
 }
 
+/// Half-width of the playhead triangle handle painted on the ruler,
+/// in points (its apex sits on the playhead x; see the paint pass in
+/// `timeline_ui_readonly`).
+pub const PLAYHEAD_TRIANGLE_HALF_WIDTH_PX: f32 = 5.0;
+/// Height of the playhead triangle handle on the ruler, in points.
+pub const PLAYHEAD_TRIANGLE_HEIGHT_PX: f32 = 9.0;
+/// Clearance left between the playhead triangle's edge and a shifted
+/// ruler label, in points (see [`ruler_tick_label_x`]).
+pub const PLAYHEAD_LABEL_CLEARANCE_PX: f32 = 2.0;
+
+/// X at which a ruler tick's timecode label paints (T2246,
+/// ui-audit-timeline #8): normally `tick_x + 3.0` (just right of the
+/// tick), but when the tick lies within the playhead triangle's
+/// half-width of the playhead x, the label shifts right so its first
+/// glyph clears the triangle (triangle edge plus
+/// [`PLAYHEAD_LABEL_CLEARANCE_PX`]) instead of being struck through
+/// by it — the `00:00` label at `t = 0` in the audit screenshot.
+/// Non-finite inputs fall back to `tick_x + 3.0` verbatim (painting
+/// clips it away). Pure.
+pub fn ruler_tick_label_x(tick_x: f32, playhead_x: f32) -> f32 {
+    let base_x = tick_x + 3.0;
+    if tick_x.is_finite()
+        && playhead_x.is_finite()
+        && (tick_x - playhead_x).abs() <= PLAYHEAD_TRIANGLE_HALF_WIDTH_PX
+    {
+        base_x.max(playhead_x + PLAYHEAD_TRIANGLE_HALF_WIDTH_PX + PLAYHEAD_LABEL_CLEARANCE_PX)
+    } else {
+        base_x
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Viewport culling for ruler/clip/marker painting (PERF-AUDIT-T742 §1;
 // pure helpers, unit-tested below)
@@ -5525,6 +5612,22 @@ pub fn effective_duration_sec(declared_sec: f32, clips: &[TimelineClip]) -> f32 
         duration = duration.max(sanitize_non_negative(clip.effective_end()));
     }
     duration
+}
+
+/// Last tick time the ruler paints tick marks/labels at (T2246,
+/// ui-audit-timeline #3): the real timeline end — the declared
+/// duration widened to the largest clip end ([`effective_duration_sec`],
+/// so `0.0` for an empty/zero-duration timeline) — sanitized to
+/// finite `>= 0.0`. Unlike the scroll content width (which stays
+/// viewport-wide so a short timeline fills the panel), the tick
+/// loops bound at this end, so an empty timeline paints only the
+/// `00:00` tick instead of phantom labels out to the viewport edge,
+/// and a 10s timeline in a wider viewport paints no ticks past
+/// `00:10`. The ruler background fill still spans the full painted
+/// ruler rect, and the `<=` loop bound admits tick `0.0` at an end
+/// of `0.0`. Pure.
+pub fn ruler_tick_end_sec(declared_duration_sec: f32) -> f32 {
+    sanitize_non_negative(declared_duration_sec)
 }
 
 /// Number of track rows to paint: highest used track + 1, and at least
@@ -5938,9 +6041,11 @@ pub fn timeline_ui_readonly(
     let declared_duration = effective_duration_sec(state.duration_sec, clips);
     // Clamp to what will actually be painted below: the declared/clip
     // duration, widened to at least the visible viewport (the scroll
-    // content is never narrower than the panel). Clamping only to the
-    // declared duration here would snap the playhead back after a
-    // ruler seek into that wider-than-declared area.
+    // content is never narrower than the panel). This entry clamp
+    // deliberately stays viewport-wide (T2246 #3 only bounds the
+    // ruler *ticks* and ruler *scrubbing* at the real end): a
+    // transport-driven playhead past the clip end must not snap back
+    // here.
     let viewport_duration = declared_duration.max(
         (ui.available_width() - TRACK_HEADER_WIDTH).max(0.0) / px_per_sec,
     );
@@ -5948,23 +6053,47 @@ pub fn timeline_ui_readonly(
         sanitize_non_negative(state.playhead_sec).min(viewport_duration.max(1.0));
 
     // T944: consume a pending horizontal scroll request (if any) and
-    // apply it to the builder before `show`. egui 0.29's
-    // `ScrollArea::scroll_offset` copies the given offset into the
-    // persisted scroll `State` when the area begins, and the area
-    // clamps that state to the scrollable range when it ends, so an
-    // out-of-range request lands on the nearest edge instead of
-    // sticking. The y component is `0.0` (this is a horizontal-only
-    // area). The taken request is sanitized again so a value poked
-    // directly into the pub `pending_scroll_x_px` field (bypassing
-    // `request_scroll_x`) cannot inject a non-finite offset.
+    // apply it to the builder before `show`. egui 0.29 copies a
+    // builder offset into the persisted scroll `State` when the area
+    // begins, and clamps that state to the scrollable range when it
+    // ends, so an out-of-range request lands on the nearest edge
+    // instead of sticking. The taken request is sanitized again so a
+    // value poked directly into the pub `pending_scroll_x_px` field
+    // (bypassing `request_scroll_x`) cannot inject a non-finite
+    // offset.
+    //
+    // T2246 (#1/#2): the area is now `both()` — ruler/track lanes
+    // scroll horizontally *and* vertically (rows beyond the panel
+    // height become reachable; the ruler scrolls vertically with
+    // them, the documented tradeoff of a single both-axis area —
+    // pinning it would need a second, synchronised scroll area).
+    // Only the x builder offset is set (`horizontal_scroll_offset`),
+    // so a pending horizontal request no longer resets the vertical
+    // offset to `0.0` the way the old `scroll_offset(Vec2::new(x,
+    // 0.0))` would have inside a both-axis area; the y offset lives
+    // in egui's persisted state across frames. Headers are frozen
+    // horizontally by counter-translating them by the x offset egui
+    // will apply at `begin` this frame (pending if just taken, else
+    // last frame's captured offset — see
+    // [`frozen_header_scroll_offset_px`]); vertically they share the
+    // rows' content coordinates, so they stay aligned with no stored
+    // `scroll_y` and no interaction-math change (every pointer/time
+    // conversion still derives from the allocated `canvas` rect).
+    // Known transient: touch drag-to-scroll/kinetic motion applied
+    // inside egui's `begin`, after our offset estimate, can leave
+    // the frozen headers one frame behind until the captured offset
+    // catches up — the same one-frame lag egui itself applies to
+    // wheel scrolling.
     let pending_scroll_x_px = state.take_pending_scroll_x().map(sanitize_scroll_x_px);
-    let mut scroll_area = egui::ScrollArea::horizontal();
+    let header_offset_x_px =
+        frozen_header_scroll_offset_px(pending_scroll_x_px, state.scroll_x_px);
+    let mut scroll_area = egui::ScrollArea::both();
     if let Some(pending) = pending_scroll_x_px {
         // Clamp to `f32::MAX` before the cast so a huge finite `f64`
         // request saturates instead of becoming non-finite `f32`
         // infinity (egui then clamps it to the scrollable range).
-        scroll_area = scroll_area
-            .scroll_offset(Vec2::new(pending.min(f64::from(f32::MAX)) as f32, 0.0));
+        scroll_area =
+            scroll_area.horizontal_scroll_offset(pending.min(f64::from(f32::MAX)) as f32);
     }
     let scroll_output = scroll_area.show(ui, |ui| {
         let available_width = ui.available_width();
@@ -6023,6 +6152,26 @@ pub fn timeline_ui_readonly(
         // gutter; the strip above the gutter is the header corner.
         let origin_x = canvas.min.x + TRACK_HEADER_WIDTH;
         let timeline_width = (content_width - TRACK_HEADER_WIDTH).max(0.0);
+        // T2246 (#3): ruler ticks/labels bound at the real timeline
+        // end (declared duration widened to the largest clip end),
+        // not at the viewport-wide `content_duration` used for the
+        // scroll content — an empty timeline paints only `00:00`.
+        let ruler_end_sec = ruler_tick_end_sec(declared_duration);
+        // Screen x of the frozen header gutter's right edge (time
+        // zero at zero scroll): content passing left of this x is
+        // underneath the frozen headers, so paint/hit guards below
+        // clip playhead/markers/labels at it.
+        let frozen_header_right_x = canvas.min.x + header_offset_x_px + TRACK_HEADER_WIDTH;
+        // Timeline-only screen region (right of the frozen gutter):
+        // clip/ruler hit rects are intersected with it below so
+        // content passing *under* the frozen headers cannot be
+        // clicked/dragged through the header name/corner area
+        // (dragged/focused/menu-open clips are exempt — see the clip
+        // interaction loop).
+        let timeline_area_rect = Rect::from_min_max(
+            Pos2::new(frozen_header_right_x, canvas.min.y),
+            canvas.max,
+        );
         // Waveform overview strip (T1487) at the very top; the ruler
         // starts below it.
         let overview_rect = overview_strip_rect(canvas.min, origin_x, timeline_width);
@@ -6093,35 +6242,9 @@ pub fn timeline_ui_readonly(
         // Zero when snapping is disabled, so `snap_start_sec` only clamps.
         let snap_threshold_sec = state.snap_threshold_sec(px_per_sec);
 
-        // ---- interaction: track headers (M/S/Lock/Eye) ----
-        // One header per track row in the left gutter; clicking a mini
-        // button applies the matching `toggle_track_*` toggle to
-        // `state` and reports the press in the outcome (the caller
-        // mirrors it into the project/mixer model). Buttons are painted
-        // in the painting pass below, from the same state.
-        state.ensure_track_headers(rows);
-        for track in 0..rows {
-            let header_rect = track_header_rect(canvas.min, track);
-            for button in TrackHeaderButton::ALL {
-                let button_rect = track_header_button_rect(header_rect, button);
-                let header_response = ui.interact(
-                    button_rect,
-                    Id::new(("timeline.track_header", track, button.index())),
-                    Sense::click(),
-                );
-                if header_response.has_focus() {
-                    any_timeline_widget_focused = true;
-                }
-                let pressed = header_response.clicked();
-                header_response.on_hover_text(button.tooltip());
-                if pressed {
-                    state.toggle_track_header_button(track, button);
-                    outcome.header_toggled = Some(TrackHeaderPress { track, button });
-                }
-            }
-        }
-
         // ---- interaction: clips (select + drag move / edge trim) ----
+        // (Track-header interaction runs after this loop — see the
+        // T2246 note at its new site below.)
         // Painted ranges for this frame, after interaction. A drag
         // that ended this frame is recorded here so the release frame
         // still paints the clip at its final range.
@@ -6147,20 +6270,47 @@ pub fn timeline_ui_readonly(
             // for a clip with no drag activity, and the paint pass
             // applies its own cull to the fallback range.
             let clip_id = Id::new(("timeline.clip", index));
+            let clip_is_dragged = state.dragging_clip() == Some(index);
+            let clip_has_open_context_menu = state.selected == Some(index)
+                && context_menu_owner_id == Some(clip_id);
+            let clip_is_focused = focused_widget_id == Some(clip_id);
             if !clip_interaction_needed(
                 rect_start,
                 rect_start + rect_duration,
                 view_time_range,
-                state.dragging_clip() == Some(index),
+                clip_is_dragged,
                 state.selected == Some(index),
                 context_menu_owner_id == Some(clip_id),
-                focused_widget_id == Some(clip_id),
+                clip_is_focused,
             ) {
                 continue;
             }
             // Hit rect stays on `clip.track` even mid-cross-track-drag
             // (T2188): only the painted preview moves rows.
             let clip_rect = clip_pixel_rect(rect_start, rect_duration, clip.track);
+            // T2246 (#1): the *interact* rect (only) is clipped to the
+            // timeline area right of the frozen gutter, so the part
+            // of a clip scrolled underneath the headers cannot be
+            // clicked/dragged/blade-cut through the header name area
+            // — that area falls through to the canvas (focus) and the
+            // header buttons, as in the old disjoint layout. The
+            // three `clip_interaction_needed` exemptions keep the
+            // full rect: a dragged clip must keep responding while
+            // its preview passes under the gutter, a focused clip
+            // keeps its widget (D1(ii)), and an open context menu
+            // must stay alive. Edge/trim detection below still uses
+            // the full `clip_rect`, so no phantom trim edge appears
+            // at the gutter boundary. An empty clipped rect (clip
+            // fully under the gutter, not exempt) skips exactly like
+            // the interaction cull above.
+            let clip_interact_rect = if clip_is_dragged || clip_is_focused || clip_has_open_context_menu {
+                clip_rect
+            } else {
+                clip_rect.intersect(timeline_area_rect)
+            };
+            if clip_interact_rect.width() <= 0.0 || clip_interact_rect.height() <= 0.0 {
+                continue;
+            }
             // Edge grab zones are judged on the rect painted this frame;
             // once a trim drag starts its mode is latched in `ClipDrag`,
             // so the moving edge does not need re-detection mid-drag.
@@ -6189,7 +6339,7 @@ pub fn timeline_ui_readonly(
             if !blade_mode && (active_trim || hovered_edge.is_some()) {
                 ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
             }
-            let response = ui.interact(clip_rect, clip_id, Sense::click_and_drag());
+            let response = ui.interact(clip_interact_rect, clip_id, Sense::click_and_drag());
             if blade_mode && response.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
             }
@@ -6457,6 +6607,49 @@ pub fn timeline_ui_readonly(
             }
         }
 
+        // ---- interaction: track headers (M/S/Lock/Eye) ----
+        // T2246 (#1): moved from before the clip loop to *after* it.
+        // With headers frozen at the viewport's left edge, a clip
+        // scrolled horizontally passes *underneath* the gutter on
+        // screen; creating the header widgets after the clips makes
+        // the (later-created) header buttons win egui hit-testing
+        // over any clip rect overlapping the gutter, exactly as the
+        // unfrozen disjoint layout did. They still run before the
+        // editing-key gate below, so a focused header button still
+        // seeds `any_timeline_widget_focused` (T1039) in the same
+        // frame. A header toggle cannot affect this frame's clip
+        // interaction: one pointer cannot be over a header button
+        // and a clip at once. Header rects are counter-translated by
+        // `header_offset_x_px` ([`frozen_track_header_rect`]) so they
+        // stay at the viewport's left edge; the y coordinates are the
+        // rows' content coordinates, scrolling vertically with them.
+        // Clicking a mini button applies the matching
+        // `toggle_track_*` toggle to `state` and reports the press in
+        // the outcome (the caller mirrors it into the
+        // project/mixer model). Buttons are painted in the painting
+        // pass below, from the same state.
+        state.ensure_track_headers(rows);
+        for track in 0..rows {
+            let header_rect = frozen_track_header_rect(canvas.min, track, header_offset_x_px);
+            for button in TrackHeaderButton::ALL {
+                let button_rect = track_header_button_rect(header_rect, button);
+                let header_response = ui.interact(
+                    button_rect,
+                    Id::new(("timeline.track_header", track, button.index())),
+                    Sense::click(),
+                );
+                if header_response.has_focus() {
+                    any_timeline_widget_focused = true;
+                }
+                let pressed = header_response.clicked();
+                header_response.on_hover_text(button.tooltip());
+                if pressed {
+                    state.toggle_track_header_button(track, button);
+                    outcome.header_toggled = Some(TrackHeaderPress { track, button });
+                }
+            }
+        }
+
         // ---- interaction: ruler (seek) ----
         // T1487 click decision: the waveform overview strip is
         // paint-only — it gets no `interact`/id of its own, and its
@@ -6470,8 +6663,13 @@ pub fn timeline_ui_readonly(
         // the strip seek exactly like ruler clicks through the same
         // `seek_from_x` path and widget below. Painting still uses
         // `ruler_rect` alone, so ticks/markers stay on the ruler.
-        let ruler_interact_rect =
-            Rect::from_min_max(Pos2::new(origin_x, canvas.min.y), ruler_rect.max);
+        // T2246 (#1): the seek rect starts at the frozen gutter's
+        // right edge, not at the (scrolled) time-zero x, so the
+        // header corner above the gutter never seeks.
+        let ruler_interact_rect = Rect::from_min_max(
+            Pos2::new(origin_x.max(frozen_header_right_x), canvas.min.y),
+            ruler_rect.max,
+        );
         let ruler_response = ui.interact(
             ruler_interact_rect,
             Id::new("timeline.ruler"),
@@ -6482,7 +6680,22 @@ pub fn timeline_ui_readonly(
         }
         if ruler_response.clicked() || ruler_response.dragged() {
             if let Some(pos) = ui.input(|input| input.pointer.interact_pos()) {
-                let sec = seek_from_x(pos.x, origin_x, px_per_sec, content_duration);
+                // T2246 (#3): scrubbing clamps to the real timeline
+                // end (`ruler_end_sec`), not the viewport-wide
+                // content width — clicking the blank ruler past the
+                // last labelled tick lands on the end, and an empty
+                // timeline (end `0.0`) stays at `0.0` instead of
+                // seeking into phantom time. (`seek_from_x` itself
+                // treats a `0.0` duration as unbounded, hence the
+                // explicit empty branch; its pure-helper contract is
+                // unchanged.) The entry playhead clamp above stays
+                // viewport-wide, so a transport-driven playhead past
+                // the clip end is not snapped back here.
+                let sec = if ruler_end_sec > 0.0 {
+                    seek_from_x(pos.x, origin_x, px_per_sec, ruler_end_sec)
+                } else {
+                    0.0
+                };
                 state.playhead_sec = sec;
                 outcome.seeked_to = Some(sec);
             }
@@ -6747,77 +6960,8 @@ pub fn timeline_ui_readonly(
                 );
             }
 
-            // Track headers in the left gutter (name + M/S/Lock/Eye mini
-            // buttons; clicks are handled in the interaction pass above),
-            // the header corner above them, and the gutter separator at
-            // time zero.
-            // Header corner: gutter-width block above the headers,
-            // spanning both the overview strip and the ruler heights
-            // (T1487) so no canvas background shows beside either strip.
-            // Paints `ruler_bg` (the legacy corner colour, distinct
-            // from the track-header `header_bg` rows below).
-            painter.rect_filled(
-                Rect::from_min_size(
-                    canvas.min,
-                    Vec2::new(TRACK_HEADER_WIDTH, OVERVIEW_HEIGHT + RULER_HEIGHT),
-                ),
-                Rounding::ZERO,
-                palette.ruler_bg,
-            );
-            for track in 0..rows {
-                let header_rect = track_header_rect(canvas.min, track);
-                painter.rect_filled(
-                    header_rect,
-                    Rounding::ZERO,
-                    palette.header_bg,
-                );
-                painter.rect_stroke(
-                    header_rect,
-                    Rounding::ZERO,
-                    Stroke::new(1.0_f32, Color32::from_black_alpha(90)),
-                );
-                painter.text(
-                    Pos2::new(
-                        header_rect.min.x + TRACK_HEADER_PADDING_PX,
-                        header_rect.min.y + 2.0,
-                    ),
-                    Align2::LEFT_TOP,
-                    header_name_text(&state.track_name(track)),
-                    FontId::proportional(11.0),
-                    palette.header_text,
-                );
-                for button in TrackHeaderButton::ALL {
-                    let button_rect = track_header_button_rect(header_rect, button);
-                    let active = state.track_header_button_active(track, button);
-                    let fill = if active {
-                        // Semantic indicator hues (mute/solo/lock/eye)
-                        // stay fixed in both themes.
-                        track_header_button_active_color(button)
-                    } else {
-                        palette.header_button_inactive
-                    };
-                    painter.rect_filled(button_rect, Rounding::same(2.0), fill);
-                    painter.rect_stroke(
-                        button_rect,
-                        Rounding::same(2.0),
-                        Stroke::new(1.0_f32, Color32::from_black_alpha(120)),
-                    );
-                    painter.text(
-                        button_rect.center(),
-                        Align2::CENTER_CENTER,
-                        button.label(),
-                        FontId::proportional(10.0),
-                        text_color_for(fill),
-                    );
-                }
-            }
-            painter.line_segment(
-                [
-                    Pos2::new(origin_x, canvas.min.y),
-                    Pos2::new(origin_x, canvas.max.y),
-                ],
-                Stroke::new(1.0_f32, palette.border),
-            );
+            // (Track headers/corner/separator paint after the clips
+            // and overview below — see the T2246 note at that site.)
 
             // Visible time range for painting culling
             // (PERF-AUDIT-T742 §1): computed once before the interaction
@@ -6833,19 +6977,25 @@ pub fn timeline_ui_readonly(
             // loop starts at the first tick at/after the view start
             // (aligned up to its step multiple) and stops past the view
             // end, instead of accumulating from 0 over the full content;
-            // the `content_duration` bound and the `MAX_TICKS` hard cap
-            // remain as safety bounds (the cap still binds when the view
-            // is the unbounded full range of an invalid zoom).
+            // the `ruler_end_sec` bound (T2246 #3: the real timeline
+            // end, not the viewport-wide content width, so an empty
+            // timeline paints only the `00:00` tick) and the
+            // `MAX_TICKS` hard cap remain as safety bounds (the cap
+            // still binds when the view is the unbounded full range of
+            // an invalid zoom).
             let major_step = choose_tick_step_sec(px_per_sec);
             let minor_step = if major_step > 1.0 && px_per_sec >= 10.0 {
                 1.0
             } else {
                 major_step
             };
+            // Playhead x for the label-clearance shift (T2246 #8);
+            // the playhead block below recomputes it for its own paint.
+            let playhead_x = x_at_sec(state.playhead_sec, origin_x, px_per_sec);
             if minor_step < major_step {
                 let mut tick = first_tick_at_or_after(view_start_sec, minor_step);
                 let mut count = 0usize;
-                while tick <= view_end_sec && tick <= content_duration && count < MAX_TICKS {
+                while tick <= view_end_sec && tick <= ruler_end_sec && count < MAX_TICKS {
                     let x = x_at_sec(tick, origin_x, px_per_sec);
                     painter.line_segment(
                         [
@@ -6861,7 +7011,7 @@ pub fn timeline_ui_readonly(
             {
                 let mut tick = first_tick_at_or_after(view_start_sec, major_step);
                 let mut count = 0usize;
-                while tick <= view_end_sec && tick <= content_duration && count < MAX_TICKS {
+                while tick <= view_end_sec && tick <= ruler_end_sec && count < MAX_TICKS {
                     let x = x_at_sec(tick, origin_x, px_per_sec);
                     painter.line_segment(
                         [
@@ -6870,13 +7020,22 @@ pub fn timeline_ui_readonly(
                         ],
                         Stroke::new(1.0_f32, palette.major_tick),
                     );
-                    painter.text(
-                        Pos2::new(x + 3.0, ruler_rect.min.y + 3.0),
-                        Align2::LEFT_TOP,
-                        format_timecode(tick),
-                        FontId::monospace(10.0),
-                        palette.tick_label,
-                    );
+                    // T2246 (#8/#1): shift the label clear of the
+                    // playhead triangle when the tick is under the
+                    // playhead, and skip labels whose tick is hidden
+                    // under the frozen header gutter (their glyphs
+                    // would otherwise fragment into the timeline at
+                    // the gutter edge).
+                    let label_x = ruler_tick_label_x(x, playhead_x);
+                    if label_x >= frozen_header_right_x {
+                        painter.text(
+                            Pos2::new(label_x, ruler_rect.min.y + 3.0),
+                            Align2::LEFT_TOP,
+                            format_timecode(tick),
+                            FontId::monospace(10.0),
+                            palette.tick_label,
+                        );
+                    }
                     tick += major_step;
                     count += 1;
                 }
@@ -6903,7 +7062,14 @@ pub fn timeline_ui_readonly(
                     continue;
                 }
                 let x = marker_x(marker, origin_x, px_per_sec);
-                if !x.is_finite() || x < ruler_rect.min.x || x > ruler_rect.max.x {
+                // `x < frozen_header_right_x` (T2246 #1): a marker
+                // scrolled under the frozen gutter must not paint or
+                // hover there (its diamond would sit on the headers).
+                if !x.is_finite()
+                    || x < ruler_rect.min.x
+                    || x > ruler_rect.max.x
+                    || x < frozen_header_right_x
+                {
                     continue;
                 }
                 let fill = marker_paint_color(marker);
@@ -7144,28 +7310,124 @@ pub fn timeline_ui_readonly(
             crate::waveform::paint_waveform_overview_in_rect(ui, overview_rect, &[], 0.0, 0.0);
         }
 
+        // Track headers in the left gutter (name + M/S/Lock/Eye mini
+        // buttons; clicks are handled in the interaction pass above),
+        // the header corner above them, and the gutter separator at
+        // time zero. T2246 (#1): painted *after* the clips and the
+        // overview strip above — with the gutter frozen at the
+        // viewport's left edge, content (clip fills, overview, ruler
+        // ticks) scrolls underneath it on screen, and painting the
+        // headers last (but for the playhead) covers that underlay
+        // exactly as the old disjoint layout did. Header rects are
+        // counter-translated by `header_offset_x_px`
+        // ([`frozen_track_header_rect`]); the corner translates by the
+        // same offset; the separator pins to the gutter's right edge
+        // once time zero has scrolled left of it.
+        {
+            let painter = ui.painter();
+            // Header corner: gutter-width block above the headers,
+            // spanning both the overview strip and the ruler heights
+            // (T1487) so no canvas background shows beside either strip.
+            // Paints `ruler_bg` (the legacy corner colour, distinct
+            // from the track-header `header_bg` rows below).
+            painter.rect_filled(
+                Rect::from_min_size(
+                    canvas.min,
+                    Vec2::new(TRACK_HEADER_WIDTH, OVERVIEW_HEIGHT + RULER_HEIGHT),
+                )
+                .translate(Vec2::new(header_offset_x_px, 0.0)),
+                Rounding::ZERO,
+                palette.ruler_bg,
+            );
+            for track in 0..rows {
+                let header_rect = frozen_track_header_rect(canvas.min, track, header_offset_x_px);
+                painter.rect_filled(header_rect, Rounding::ZERO, palette.header_bg);
+                painter.rect_stroke(
+                    header_rect,
+                    Rounding::ZERO,
+                    Stroke::new(1.0_f32, Color32::from_black_alpha(90)),
+                );
+                painter.text(
+                    Pos2::new(
+                        header_rect.min.x + TRACK_HEADER_PADDING_PX,
+                        header_rect.min.y + 2.0,
+                    ),
+                    Align2::LEFT_TOP,
+                    header_name_text(&state.track_name(track)),
+                    FontId::proportional(11.0),
+                    palette.header_text,
+                );
+                for button in TrackHeaderButton::ALL {
+                    let button_rect = track_header_button_rect(header_rect, button);
+                    let active = state.track_header_button_active(track, button);
+                    let fill = if active {
+                        // Semantic indicator hues (mute/solo/lock/eye)
+                        // stay fixed in both themes.
+                        track_header_button_active_color(button)
+                    } else {
+                        palette.header_button_inactive
+                    };
+                    painter.rect_filled(button_rect, Rounding::same(2.0), fill);
+                    painter.rect_stroke(
+                        button_rect,
+                        Rounding::same(2.0),
+                        Stroke::new(1.0_f32, Color32::from_black_alpha(120)),
+                    );
+                    painter.text(
+                        button_rect.center(),
+                        Align2::CENTER_CENTER,
+                        button.label(),
+                        FontId::proportional(10.0),
+                        text_color_for(fill),
+                    );
+                }
+            }
+            let separator_x = origin_x.max(frozen_header_right_x);
+            painter.line_segment(
+                [
+                    Pos2::new(separator_x, canvas.min.y),
+                    Pos2::new(separator_x, canvas.max.y),
+                ],
+                Stroke::new(1.0_f32, palette.border),
+            );
+        }
+
         // Playhead line + ruler marker, painted last (on top).
+        // T2246 (#1): a playhead scrolled left of the frozen gutter
+        // (`playhead_x < frozen_header_right_x`, i.e. its time is
+        // before the visible timeline start) paints nothing instead
+        // of striking through the header buttons; at zero scroll the
+        // playhead sits exactly on `frozen_header_right_x` (the
+        // gutter boundary) and still paints.
         {
             let painter = ui.painter();
             let playhead_x = x_at_sec(state.playhead_sec, origin_x, px_per_sec);
-            let playhead_color = Color32::from_rgb(255, 64, 64);
-            painter.line_segment(
-                [
-                    Pos2::new(playhead_x, canvas.min.y),
-                    Pos2::new(playhead_x, canvas.max.y),
-                ],
-                Stroke::new(2.0_f32, playhead_color),
-            );
-            let marker = Shape::convex_polygon(
-                vec![
-                    Pos2::new(playhead_x - 5.0, ruler_rect.min.y),
-                    Pos2::new(playhead_x + 5.0, ruler_rect.min.y),
-                    Pos2::new(playhead_x, ruler_rect.min.y + 9.0),
-                ],
-                playhead_color,
-                Stroke::NONE,
-            );
-            painter.add(marker);
+            if playhead_x >= frozen_header_right_x {
+                let playhead_color = Color32::from_rgb(255, 64, 64);
+                painter.line_segment(
+                    [
+                        Pos2::new(playhead_x, canvas.min.y),
+                        Pos2::new(playhead_x, canvas.max.y),
+                    ],
+                    Stroke::new(2.0_f32, playhead_color),
+                );
+                let marker = Shape::convex_polygon(
+                    vec![
+                        Pos2::new(
+                            playhead_x - PLAYHEAD_TRIANGLE_HALF_WIDTH_PX,
+                            ruler_rect.min.y,
+                        ),
+                        Pos2::new(
+                            playhead_x + PLAYHEAD_TRIANGLE_HALF_WIDTH_PX,
+                            ruler_rect.min.y,
+                        ),
+                        Pos2::new(playhead_x, ruler_rect.min.y + PLAYHEAD_TRIANGLE_HEIGHT_PX),
+                    ],
+                    playhead_color,
+                    Stroke::NONE,
+                );
+                painter.add(marker);
+            }
         }
     });
 
@@ -7856,6 +8118,25 @@ mod tests {
     }
 
     #[test]
+    fn ruler_tick_label_x_clears_playhead_triangle() {
+        // T2246 (#8): a tick under the playhead shifts its label
+        // right of the triangle (edge at playhead +/- 5, plus 2px
+        // clearance); ticks clear of the playhead keep `tick + 3`.
+        approx(ruler_tick_label_x(100.0, 100.0), 107.0);
+        approx(ruler_tick_label_x(103.0, 100.0), 107.0);
+        approx(ruler_tick_label_x(97.0, 100.0), 107.0);
+        // Just outside the triangle half-width: unshifted.
+        approx(ruler_tick_label_x(106.0, 100.0), 109.0);
+        approx(ruler_tick_label_x(94.0, 100.0), 97.0);
+        approx(ruler_tick_label_x(100.0, 200.0), 103.0);
+        // t=0 case from the audit screenshot.
+        approx(ruler_tick_label_x(0.0, 0.0), 7.0);
+        // Non-finite playhead/tick fall back to `tick + 3` verbatim.
+        approx(ruler_tick_label_x(100.0, f32::NAN), 103.0);
+        assert!(ruler_tick_label_x(f32::NAN, 0.0).is_nan());
+    }
+
+    #[test]
     fn sanitize_px_per_sec_clamps_and_falls_back() {
         approx(sanitize_px_per_sec(80.0), 80.0);
         approx(sanitize_px_per_sec(0.5), MIN_PX_PER_SEC);
@@ -8101,6 +8382,27 @@ mod tests {
         approx(effective_duration_sec(0.0, &clips), 12.5);
         approx(effective_duration_sec(-1.0, &[]), 0.0);
         approx(effective_duration_sec(f32::NAN, &[]), 0.0);
+    }
+
+    #[test]
+    fn ruler_tick_end_is_real_duration_zero_when_empty() {
+        // T2246 (#3): the tick bound is the real end (declared
+        // widened to the max clip end) — 0.0 when empty, so only
+        // the `00:00` tick paints; sanitized like the durations.
+        approx(ruler_tick_end_sec(0.0), 0.0);
+        approx(ruler_tick_end_sec(10.0), 10.0);
+        approx(ruler_tick_end_sec(-3.0), 0.0);
+        approx(ruler_tick_end_sec(f32::NAN), 0.0);
+        approx(ruler_tick_end_sec(f32::INFINITY), 0.0);
+        let clips = vec![clip(0, 2.0, 4.0), clip(1, 10.0, 2.5)];
+        approx(
+            ruler_tick_end_sec(effective_duration_sec(0.0, &clips)),
+            12.5,
+        );
+        approx(
+            ruler_tick_end_sec(effective_duration_sec(0.0, &[])),
+            0.0,
+        );
     }
 
     #[test]
@@ -11571,6 +11873,46 @@ mod tests {
         );
     }
 
+    #[test]
+    fn frozen_header_offset_and_rect_counter_horizontal_scroll() {
+        // T2246 (#1): the counter-offset is the pending request when
+        // one was just taken, else the last captured offset (the one
+        // egui reloads at `begin`); sanitized + saturated like the
+        // builder cast.
+        approx(frozen_header_scroll_offset_px(None, 120.0), 120.0);
+        approx(frozen_header_scroll_offset_px(Some(45.0), 999.0), 45.0);
+        approx(frozen_header_scroll_offset_px(Some(0.0), 120.0), 0.0);
+        approx(frozen_header_scroll_offset_px(None, -5.0), 0.0);
+        approx(frozen_header_scroll_offset_px(None, f64::NAN), 0.0);
+        approx(frozen_header_scroll_offset_px(None, f64::INFINITY), 0.0);
+        approx(
+            frozen_header_scroll_offset_px(Some(1e300), 0.0),
+            f32::MAX,
+        );
+        // The frozen rect is the ordinary header rect translated
+        // right by the offset (y untouched, so headers scroll
+        // vertically with their rows); zero/bad offsets are the
+        // ordinary rect.
+        let plain = track_header_rect(Pos2::new(10.0, 20.0), 1);
+        let frozen = frozen_track_header_rect(Pos2::new(10.0, 20.0), 1, 120.0);
+        approx(frozen.min.x, plain.min.x + 120.0);
+        approx(frozen.min.y, plain.min.y);
+        approx(frozen.width(), TRACK_HEADER_WIDTH);
+        approx(frozen.height(), TRACK_HEIGHT);
+        assert_eq!(
+            frozen_track_header_rect(Pos2::new(10.0, 20.0), 1, 0.0),
+            plain
+        );
+        assert_eq!(
+            frozen_track_header_rect(Pos2::new(10.0, 20.0), 1, f32::NAN),
+            plain
+        );
+        assert_eq!(
+            frozen_track_header_rect(Pos2::new(10.0, 20.0), 1, -30.0),
+            plain
+        );
+    }
+
     // -- track headers (T616) -------------------------------------------------
 
     #[test]
@@ -11687,6 +12029,43 @@ mod tests {
             },
         );
         assert!(empty_timeline_hint(clips.len()).is_some());
+    }
+
+    #[test]
+    fn timeline_widget_paints_many_rows_in_short_panel_without_panic() {
+        use egui::{Context, RawInput};
+
+        let ctx = Context::default();
+        // 10 rows of content (60 + 10 * 40 = 460pt) in a 120pt-tall
+        // panel: the both-axis scroll area (T2246 #2) must clip and
+        // scroll vertically instead of overflowing/panicking, and
+        // the frozen-header paint after the clips must not panic.
+        let clips = vec![clip(9, 0.0, 10.0)];
+        let mut state = TimelineState::default();
+        state.request_scroll_x(120.0);
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(400.0, 120.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    timeline_ui_readonly(ui, &mut state, &clips);
+                });
+            },
+        );
+        assert_eq!(
+            state.pending_scroll_x_px, None,
+            "pending request consumed by the widget apply attempt"
+        );
+        assert!(
+            state.scroll_x_px.is_finite() && state.scroll_x_px >= 0.0,
+            "captured scroll_x_px finite and >= 0, got {}",
+            state.scroll_x_px
+        );
     }
 
     // -- clip context menu (T617 pure mapping) --------------------------------

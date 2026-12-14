@@ -153,7 +153,9 @@
 //! Colour scopes panel (T1738; MIGRATION 3.3.8 mount): [`paint_scopes`]
 //! (alias [`render_scopes_panel`]) builds the histogram, waveform, and
 //! vectorscope data from that retained frame via the landed builders in
-//! `crate::color` / `crate::waveform` and paints each enabled scope,
+//! `crate::color` / `crate::waveform` (over a frame centre-sampled to
+//! [`SCOPES_MAX_DIMENSION`] when larger, T2268 — the builders take no
+//! stride) and paints each enabled scope,
 //! gated by [`ScopesPanelState`]. [`PreviewPane::ui`] does not call it
 //! yet — the app mount (beside/below the pane, fed by
 //! [`PreviewPane::frame_rgba`]) is a documented follow-up on
@@ -1292,6 +1294,30 @@ pub(crate) fn pump_config_needs_restart(want: &FramePumpConfig, cur: &FramePumpC
         || want.fps != cur.fps
         || want.loop_mode != cur.loop_mode
         || want.vf_chain_fingerprint() != cur.vf_chain_fingerprint()
+}
+
+/// Whether the transport bar in [`PreviewPane::ui`] changed the
+/// pump-relevant transport state between the frame's `tick` pump
+/// synchronisation and the end of the pane (T2268, perf audit #3):
+/// the pane-owned `playing` flag flipped (Play/Pause button) or the
+/// sanitised playhead moved (Step −/+, seek slider). Snapshots are
+/// taken immediately after `tick` and compared after the bar;
+/// playheads are sanitised first, so NaN/negative spellings of the
+/// same position compare equal. When this is `false` the post-bar
+/// `sync_pump` would only rebuild the identical wanted config
+/// (source/path/dims/fps/effects cannot change during `ui` — the
+/// app sets them before calling it, and the bar touches only
+/// `transport` plus the grab trackers) and re-poll the pump against
+/// the same playhead, so `ui` skips it; when `true` the post-bar
+/// sync runs exactly as before. Pure.
+fn pump_sync_needed_after_transport_bar(
+    before_playing: bool,
+    before_playhead_sec: f64,
+    after_playing: bool,
+    after_playhead_sec: f64,
+) -> bool {
+    before_playing != after_playing
+        || sanitize_sec(before_playhead_sec) != sanitize_sec(after_playhead_sec)
 }
 
 /// Delay (in playhead seconds) before a failed/dead pump is retried at
@@ -2482,13 +2508,15 @@ impl PreviewPane {
     /// which the cleared trackers then supersede with a fresh grab.
     /// Does not itself restart the decode pump — this setter has no
     /// egui `Context`, which `sync_pump` needs — but none is needed
-    /// here: `sync_pump` is called on every [`Self::tick`] and twice
-    /// per [`Self::ui`] (once via `tick`, once after the transport
-    /// bar), so the next one compares the wanted config (built with
-    /// the new effects) against the running pump's and restarts it
-    /// when the vf fingerprint changed (see
-    /// [`pump_config_needs_restart`]); while paused, the cleared
-    /// trackers let the effected still grab instead.
+    /// here: `sync_pump` is called on every [`Self::tick`] (and,
+    /// per T2268, once more after [`Self::ui`]'s transport bar only
+    /// when the bar changed `playing`/the playhead; embedders set
+    /// effects before `ui`, so `tick`'s sync already sees them), so
+    /// the next one compares the wanted config (built with the new
+    /// effects) against the running pump's and restarts it when the
+    /// vf fingerprint changed (see [`pump_config_needs_restart`]);
+    /// while paused, the cleared trackers let the effected still
+    /// grab instead.
     pub fn set_effects(&mut self, effects: Vec<crate::effects::EffectState>) {
         let changed = effects_fingerprint_local(&effects)
             != effects_fingerprint_local(&self.effects);
@@ -3432,10 +3460,12 @@ impl PreviewPane {
 
     /// Synchronise pump lifecycle with the transport — the single
     /// decision point used by [`Self::tick`] (with the tick's `dt` as
-    /// `expected_advance_sec`) and by [`Self::ui`] after its transport
-    /// bar (with `0.0`). Returns `true` if the pump path supplies this
-    /// frame (caller must not also spawn a grab); `false` to fall back
-    /// to the grab path.
+    /// `expected_advance_sec`) and, when the transport bar changed
+    /// `playing`/the playhead (T2268), by [`Self::ui`] after its
+    /// transport bar (with `0.0`); an unchanged bar needs no second
+    /// sync because effects/source cannot change mid-`ui`. Returns
+    /// `true` if the pump path supplies this frame (caller must not
+    /// also spawn a grab); `false` to fall back to the grab path.
     ///
     /// - Effectively paused (neither `transport.playing` nor the T860
     ///   external mirror; see [`Self::effective_playing`]) / no valid
@@ -3872,6 +3902,17 @@ impl PreviewPane {
         let now = ui.input(|i| i.time);
         let dt = self.delta_from_input_time(now);
         self.tick(dt, ui.ctx());
+        // Post-`tick` pump-relevant snapshot (T2268): `tick` already
+        // synchronised the pump once this frame. The only `ui`
+        // mutation of pump-relevant state after this point is the
+        // transport bar below (Play/Pause toggle, Step, seek), so
+        // the post-bar re-sync at the end of `ui` runs only when
+        // this snapshot changed (see
+        // `pump_sync_needed_after_transport_bar`) instead of
+        // rebuilding the wanted pump config / re-polling twice per
+        // frame.
+        let bar_before_playing = self.transport.playing;
+        let bar_before_playhead_sec = sanitize_sec(self.transport.playhead_sec);
 
         let has_source = self.source.is_some();
         // Duration comes from a pub field that callers write directly every
@@ -4058,14 +4099,34 @@ impl PreviewPane {
             });
         });
 
-        // Re-synchronise the pump after the transport bar above may
-        // have toggled play/pause, stepped, or seeked (expected advance
-        // 0: `tick` already updated the observed playhead this frame):
-        // starting/pausing/seek-restarting the pump here primes the
-        // next frame, and the grab fallback below covers every case
-        // the pump is not supplying (paused stills, pump failure/EOF).
-        let pump_used = self.sync_pump(ui.ctx(), 0.0);
-        if !pump_used {
+        // Re-synchronise the pump only when the transport bar above
+        // toggled play/pause, stepped, or seeked (T2268): when it
+        // did, this second sync (expected advance 0: `tick` already
+        // updated the observed playhead this frame) starts/pauses/
+        // seek-restarts the pump here to prime the next frame, and
+        // the grab fallback covers every case the pump is not
+        // supplying (paused stills, pump failure/EOF). When the bar
+        // changed nothing pump-relevant, `tick`'s sync earlier this
+        // frame already applied — rebuild + re-poll would be a pure
+        // duplicate (same wanted config, same playhead) — so only
+        // the grab fallback runs, which re-checks `should_use_pump`
+        // / `should_grab` / in-flight internally and therefore
+        // covers the paused/external branch (whose `tick` path
+        // returns right after syncing, without requesting) exactly
+        // as the old second sync's fallback did. A pump frame that
+        // lands during painting is picked up by the next frame's
+        // poll instead of this duplicate one.
+        if pump_sync_needed_after_transport_bar(
+            bar_before_playing,
+            bar_before_playhead_sec,
+            self.transport.playing,
+            self.transport.playhead_sec,
+        ) {
+            let pump_used = self.sync_pump(ui.ctx(), 0.0);
+            if !pump_used {
+                self.request_frame_if_needed(ui.ctx());
+            }
+        } else {
             self.request_frame_if_needed(ui.ctx());
         }
     }
@@ -4098,6 +4159,28 @@ pub const SCOPES_WAVEFORM_BIN_HEIGHT: u32 = 96;
 /// gets the same 96pt track as the histogram rather than the taller
 /// vectorscope's 160pt.
 pub const SCOPES_WAVEFORM_HEIGHT: f32 = 96.0;
+
+/// Largest frame dimension (either axis, pixels) fed to the scope
+/// builders by [`paint_scopes`] (T2268, perf audit #1): frames with
+/// either axis above this are centre-sampled down to fit before any
+/// builder runs, so 1080p/4K retained frames cost a ~320px scan per
+/// enabled scope instead of a full-resolution one.
+///
+/// API evidence for downscaling here rather than striding inside the
+/// builders: none of the three builders accepts a stride/step/sample
+/// parameter — `crate::color::histogram_from_rgba(rgba, width,
+/// height)`, `crate::color::vectorscope_from_rgba(rgba, width,
+/// height, grid)` and
+/// `crate::waveform::waveform_scope_from_rgba(rgba, width, height,
+/// scope_width, scope_height)` each scan every one of `width *
+/// height` pixels (the waveform builder folds columns into its bin
+/// grid only *after* visiting each pixel). There is also no existing
+/// RGBA downscale/resize helper in this crate to reuse (the preview's
+/// thumbnail upload takes caller-sized bytes as-is), so
+/// [`scopes_downscale_nearest`] is the one small pure downscaler.
+/// Frames already within this cap are passed to the builders
+/// borrowed, byte-for-byte, so small frames keep exact counts.
+pub const SCOPES_MAX_DIMENSION: u32 = 320;
 
 /// Which scopes [`paint_scopes`] paints, as plain opt-in flags the
 /// app owns (checkboxes bind the fields directly; the `toggle_*`
@@ -4169,6 +4252,132 @@ fn scopes_input_usable(rgba: &[u8], width: u32, height: u32) -> bool {
     }
 }
 
+/// Downscaled dimensions for a `width` x `height` frame capped so
+/// neither axis exceeds `max_dimension`, preserving aspect ratio
+/// (integer floor per axis, each axis at least 1 for a nonzero
+/// input axis): `1920x1080` at cap 320 is `320x180`. A frame already
+/// within the cap — or a zero dimension, or a zero cap — is returned
+/// unchanged. Pure.
+fn scopes_downscaled_dimensions(width: u32, height: u32, max_dimension: u32) -> (u32, u32) {
+    if width == 0 || height == 0 || max_dimension == 0 {
+        return (width, height);
+    }
+    if width <= max_dimension && height <= max_dimension {
+        return (width, height);
+    }
+    let longest = u64::from(width.max(height));
+    let cap = u64::from(max_dimension);
+    let scaled = |axis: u32| -> u32 {
+        ((u64::from(axis) * cap) / longest).max(1) as u32
+    };
+    (scaled(width), scaled(height))
+}
+
+/// Centre-sampled nearest-neighbour downscale of the `width` x
+/// `height` packed RGBA frame in `rgba` to
+/// [`scopes_downscaled_dimensions`] at `max_dimension` (T2268):
+/// output pixel `(dx, dy)` copies the source pixel nearest its cell
+/// centre, `src = ((2*d + 1) * src_dim) / (2 * dst_dim)` per axis
+/// (clamped to the last source pixel), so only one source pixel per
+/// output pixel is read — the cost is O(dst pixels), not O(src
+/// pixels), unlike a box average which must visit every source
+/// pixel. Colour values are copied verbatim (alpha byte included,
+/// though the scope builders ignore it); the result is exactly
+/// `dst_width * dst_height * 4` bytes (trailing input bytes beyond
+/// one frame are dropped, matching the builders).
+///
+/// Returns `None` when the input is not [`scopes_input_usable`],
+/// when `max_dimension` is `0`, or when the output byte count
+/// overflows. A frame already within the cap returns an owned copy
+/// at its original dimensions (callers that want the zero-copy path
+/// use [`scope_compute_frame`]). Pure.
+fn scopes_downscale_nearest(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    max_dimension: u32,
+) -> Option<(Vec<u8>, u32, u32)> {
+    if max_dimension == 0 || !scopes_input_usable(rgba, width, height) {
+        return None;
+    }
+    let (dst_width, dst_height) = scopes_downscaled_dimensions(width, height, max_dimension);
+    let byte_len = expected_rgba_bytes(dst_width, dst_height)?;
+    let mut out = vec![0u8; byte_len];
+    for dy in 0..dst_height {
+        let src_y = (((2 * u64::from(dy) + 1) * u64::from(height)) / (2 * u64::from(dst_height)))
+            .min(u64::from(height - 1)) as u32;
+        for dx in 0..dst_width {
+            let src_x =
+                (((2 * u64::from(dx) + 1) * u64::from(width)) / (2 * u64::from(dst_width)))
+                    .min(u64::from(width - 1)) as u32;
+            let src = (u64::from(src_y) * u64::from(width) + u64::from(src_x)) as usize * 4;
+            let dst = (dy as usize * dst_width as usize + dx as usize) * 4;
+            out[dst..dst + 4].copy_from_slice(&rgba[src..src + 4]);
+        }
+    }
+    Some((out, dst_width, dst_height))
+}
+
+/// The frame [`paint_scopes`] actually feeds the scope builders:
+/// the caller's own bytes borrowed when the frame fits
+/// [`SCOPES_MAX_DIMENSION`] (exact, zero-copy), otherwise one shared
+/// [`scopes_downscale_nearest`] copy reused by every enabled scope
+/// (one sampled pass, not one per scope). See [`ScopeComputeFrame`].
+enum ScopeComputeFrame<'a> {
+    /// Original frame, within the cap: borrowed, truncated to
+    /// exactly `width * height * 4` bytes.
+    Borrowed(&'a [u8], u32, u32),
+    /// Downscaled copy above the cap.
+    Owned(Vec<u8>, u32, u32),
+}
+
+impl ScopeComputeFrame<'_> {
+    fn rgba(&self) -> &[u8] {
+        match self {
+            ScopeComputeFrame::Borrowed(rgba, ..) => rgba,
+            ScopeComputeFrame::Owned(rgba, ..) => rgba,
+        }
+    }
+
+    fn width(&self) -> u32 {
+        match self {
+            ScopeComputeFrame::Borrowed(_, width, _) => *width,
+            ScopeComputeFrame::Owned(_, width, _) => *width,
+        }
+    }
+
+    fn height(&self) -> u32 {
+        match self {
+            ScopeComputeFrame::Borrowed(_, _, height) => *height,
+            ScopeComputeFrame::Owned(_, _, height) => *height,
+        }
+    }
+}
+
+/// Builds the [`ScopeComputeFrame`] for `paint_scopes` from the
+/// `width` x `height` packed RGBA frame in `rgba`, or `None` for
+/// the same degenerate inputs [`paint_scopes`] already rejects
+/// (see [`scopes_input_usable`]). Pure apart from the one downscale
+/// allocation above the cap.
+fn scope_compute_frame(rgba: &[u8], width: u32, height: u32) -> Option<ScopeComputeFrame<'_>> {
+    let expected = expected_rgba_bytes(width, height)?;
+    if rgba.len() < expected {
+        return None;
+    }
+    let (dst_width, dst_height) =
+        scopes_downscaled_dimensions(width, height, SCOPES_MAX_DIMENSION);
+    if dst_width == width && dst_height == height {
+        Some(ScopeComputeFrame::Borrowed(
+            &rgba[..expected],
+            width,
+            height,
+        ))
+    } else {
+        scopes_downscale_nearest(rgba, width, height, SCOPES_MAX_DIMENSION)
+            .map(|(bytes, w, h)| ScopeComputeFrame::Owned(bytes, w, h))
+    }
+}
+
 /// Paints each enabled scope of `state` from the `width` x `height`
 /// packed RGBA frame in `rgba` (stride 4, byte order R, G, B, A;
 /// alpha ignored), stacked vertically in histogram, waveform,
@@ -4189,6 +4398,21 @@ fn scopes_input_usable(rgba: &[u8], width: u32, height: u32) -> bool {
 ///   [`crate::color::SCOPES_VECTORSCOPE_GRID`], painted by
 ///   [`crate::color::paint_vectorscope`] at
 ///   [`crate::color::VECTORSCOPE_HEIGHT`] points tall.
+///
+/// Scope-compute input is downscaled first (T2268): none of the
+/// three builders takes a stride/step, and each scans every input
+/// pixel, so a frame with either axis above
+/// [`SCOPES_MAX_DIMENSION`] (320) is centre-sampled down to fit
+/// ([`scopes_downscale_nearest`]) once and the one shared copy feeds
+/// every enabled builder; frames within the cap are borrowed
+/// byte-for-byte (exact counts). Only builder *totals* / bin counts
+/// scale with the sample count — every scope painter normalises by
+/// its own maximum, so shapes are unaffected. Painter rect counts
+/// are already bounded by the builders' grids, which the downscale
+/// does not change: the vectorscope builds at grid 64 (4,096 bins,
+/// and `paint_vectorscope` in `crate::color` stride-caps any finer
+/// grid's painted blocks at 128x128) and the waveform at 128x96
+/// bins (at most three channel rects per nonzero bin).
 ///
 /// Every scope paints at the full available width (0 when the
 /// available width is non-finite/non-positive, which the paint
@@ -4228,6 +4452,15 @@ pub fn paint_scopes(
         let _ = ui.allocate_exact_size(Vec2::ZERO, Sense::hover());
         return;
     }
+    // One compute frame for every enabled scope (T2268): borrowed
+    // exact bytes within `SCOPES_MAX_DIMENSION`, else a single
+    // shared centre-sampled downscale — never a full-resolution
+    // scan per scope, and never a copy per scope.
+    let Some(frame) = scope_compute_frame(rgba, width, height) else {
+        let _ = ui.allocate_exact_size(Vec2::ZERO, Sense::hover());
+        return;
+    };
+    let (rgba, width, height) = (frame.rgba(), frame.width(), frame.height());
     let width_points = {
         let available = ui.available_width();
         if available.is_finite() && available > 0.0 {
@@ -7014,6 +7247,24 @@ mod tests {
     }
 
     #[test]
+    fn pump_sync_needed_after_transport_bar_only_on_playing_or_playhead_change() {
+        // No bar interaction (steady playback sheet-by-sheet, paused
+        // stills): the post-bar sync is a pure duplicate of tick's.
+        assert!(!pump_sync_needed_after_transport_bar(true, 2.0, true, 2.0));
+        assert!(!pump_sync_needed_after_transport_bar(false, 2.0, false, 2.0));
+        // Sanitised spellings of the same position are not a change.
+        assert!(!pump_sync_needed_after_transport_bar(false, f64::NAN, false, 0.0));
+        assert!(!pump_sync_needed_after_transport_bar(false, -3.0, false, 0.0));
+        // Play/Pause toggle, a frame step, and a slider seek each
+        // re-arm the post-bar sync exactly as before (T2268).
+        assert!(pump_sync_needed_after_transport_bar(true, 2.0, false, 2.0));
+        assert!(pump_sync_needed_after_transport_bar(false, 2.0, true, 2.0));
+        assert!(pump_sync_needed_after_transport_bar(true, 2.0, true, 2.0 + 1.0 / 30.0));
+        assert!(pump_sync_needed_after_transport_bar(false, 2.0, false, 9.5));
+        assert!(pump_sync_needed_after_transport_bar(false, 2.0, false, 1.0));
+    }
+
+    #[test]
     fn pump_seek_detected_only_beyond_expected_advance_plus_tolerance() {
         // 30 fps tolerance is 0.75 frame = 0.025s.
         assert!(!pump_seek_detected(None, 100.0, 0.0, 30.0), "no previous");
@@ -7988,6 +8239,98 @@ mod tests {
     }
 
     #[test]
+    fn scopes_downscaled_dimensions_table() {
+        // Within the cap (including exactly at it) and degenerate
+        // axes/caps pass through unchanged.
+        assert_eq!(scopes_downscaled_dimensions(320, 180, 320), (320, 180));
+        assert_eq!(scopes_downscaled_dimensions(100, 50, 320), (100, 50));
+        assert_eq!(scopes_downscaled_dimensions(0, 100, 320), (0, 100));
+        assert_eq!(scopes_downscaled_dimensions(100, 0, 320), (100, 0));
+        assert_eq!(scopes_downscaled_dimensions(1920, 1080, 0), (1920, 1080));
+        // Aspect-preserving shrink to the cap on the longest axis.
+        assert_eq!(scopes_downscaled_dimensions(1920, 1080, 320), (320, 180));
+        assert_eq!(scopes_downscaled_dimensions(1080, 1920, 320), (180, 320));
+        assert_eq!(scopes_downscaled_dimensions(3840, 2160, 320), (320, 180));
+        assert_eq!(scopes_downscaled_dimensions(321, 100, 320), (320, 99));
+        // Extreme aspect: the short axis floors to 0 and clamps to 1.
+        assert_eq!(scopes_downscaled_dimensions(1, 10000, 320), (1, 320));
+        assert_eq!(scopes_downscaled_dimensions(10000, 1, 320), (320, 1));
+        assert_eq!(SCOPES_MAX_DIMENSION, 320);
+    }
+
+    #[test]
+    fn scopes_downscale_nearest_centre_samples_and_copies_verbatim() {
+        // 4x4 frame whose R channel encodes the source pixel index.
+        let mut rgba = vec![0u8; 4 * 4 * 4];
+        for i in 0..16 {
+            rgba[i * 4] = i as u8;
+            rgba[i * 4 + 3] = 255;
+        }
+        // Cap 2 -> 2x2; cell centres pick source (1,1),(3,1),(1,3),(3,3).
+        let (out, w, h) = scopes_downscale_nearest(&rgba, 4, 4, 2).expect("4x4 downscales");
+        assert_eq!((w, h), (2, 2));
+        let picked: Vec<u8> = out.iter().skip(3).step_by(4).copied().collect();
+        assert_eq!(picked, vec![255, 255, 255, 255], "alpha copied verbatim");
+        let reds: Vec<u8> = out.iter().step_by(4).copied().collect();
+        assert_eq!(reds, vec![5, 7, 13, 15]);
+        // 4x1 to cap 2 -> 2x1 picking source x=1 and x=3.
+        let (out, w, h) = scopes_downscale_nearest(&rgba[..16], 4, 1, 2).expect("4x1 downscales");
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(out, vec![1, 0, 0, 255, 3, 0, 0, 255]);
+        // Already within the cap: identity content at original dims,
+        // trailing bytes beyond one frame dropped.
+        let mut with_tail = rgba.clone();
+        with_tail.extend_from_slice(&[9, 9, 9, 9]);
+        let (out, w, h) = scopes_downscale_nearest(&with_tail, 4, 4, 320).expect("identity");
+        assert_eq!((w, h), (4, 4));
+        assert_eq!(out, rgba);
+    }
+
+    #[test]
+    fn scopes_downscale_nearest_rejects_degenerate_inputs() {
+        assert!(scopes_downscale_nearest(&[], 0, 0, 320).is_none());
+        assert!(scopes_downscale_nearest(&[0u8; 16], 0, 2, 320).is_none());
+        assert!(scopes_downscale_nearest(&[0u8; 15], 2, 2, 320).is_none(), "short buffer");
+        assert!(scopes_downscale_nearest(&[0u8; 16], 2, 2, 0).is_none(), "zero cap");
+        assert!(
+            scopes_downscale_nearest(&[0u8; 16], u32::MAX, u32::MAX, 320).is_none(),
+            "overflowing dims"
+        );
+    }
+
+    #[test]
+    fn scope_compute_frame_borrows_small_frames_and_downscales_large_ones() {
+        // Within the cap: borrowed, exact bytes/dims (exact counts
+        // for the builders, zero copy).
+        let small = [7u8; 16];
+        let frame = scope_compute_frame(&small, 2, 2).expect("small frame usable");
+        assert!(matches!(frame, ScopeComputeFrame::Borrowed(..)));
+        assert_eq!(frame.rgba(), &small);
+        assert_eq!((frame.width(), frame.height()), (2, 2));
+
+        // Above the cap: one owned downscale to 320x240, shared by
+        // every enabled scope instead of three full-frame scans.
+        let big = vec![200u8; 640 * 480 * 4];
+        let frame = scope_compute_frame(&big, 640, 480).expect("large frame usable");
+        assert!(matches!(frame, ScopeComputeFrame::Owned(..)));
+        assert_eq!((frame.width(), frame.height()), (320, 240));
+        assert_eq!(frame.rgba().len(), 320 * 240 * 4);
+        // The builders now scan the sampled frame: histogram totals
+        // count sampled pixels, not source pixels (painters
+        // normalise by each channel's max, so shapes are unaffected).
+        let hist =
+            crate::color::histogram_from_rgba(frame.rgba(), frame.width(), frame.height())
+                .expect("sampled frame builds a histogram");
+        assert_eq!(hist.total_pixels, 320 * 240);
+        assert_eq!(hist.red[200], 320 * 240);
+
+        // Degenerate inputs stay `None` (paint_scopes' existing gate).
+        assert!(scope_compute_frame(&[], 0, 0).is_none());
+        assert!(scope_compute_frame(&small[..15], 2, 2).is_none());
+        assert!(scope_compute_frame(&small, u32::MAX, u32::MAX).is_none());
+    }
+
+    #[test]
     fn paint_scopes_smoke_headless_tiny_frame() {
         // 2x2 frame: red, green, blue, white (alpha opaque).
         let rgba: [u8; 16] = [
@@ -8039,6 +8382,24 @@ mod tests {
                 // a usable frame, and a 1x1 frame builds every scope.
                 paint_scopes(ui, &rgba, 2, 2, &ScopesPanelState::default());
                 paint_scopes(ui, &rgba[..4], 1, 1, &all_on);
+            });
+        });
+    }
+
+    #[test]
+    fn paint_scopes_headless_frame_above_scope_cap() {
+        // 640x360 (> SCOPES_MAX_DIMENSION): exercises the shared
+        // downscaled compute frame through all three painters.
+        let rgba = vec![128u8; 640 * 360 * 4];
+        let all_on = ScopesPanelState {
+            show_histogram: true,
+            show_waveform: true,
+            show_vectorscope: true,
+        };
+        let ctx = Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                paint_scopes(ui, &rgba, 640, 360, &all_on);
             });
         });
     }
