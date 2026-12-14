@@ -7258,5 +7258,14 @@
   "Could not share the export": "Could not share the export",
   "The file is saved in the app cache.": "The file is saved in the app cache.",
   "Could not save the export": "Could not save the export",
-  "The exported file is still in the export queue. Try again.": "The exported file is still in the export queue. Try again."
+  "The exported file is still in the export queue. Try again.": "The exported file is still in the export queue. Try again.",
+  "Open...": "Open…",
+  "Export MP4...": "Export MP4…",
+  "About OpenEditor": "About OpenEditor",
+  "Add Text Clip": "Add Text Clip",
+  "Back to Editor": "Back to Editor",
+  "Reset Zoom": "Reset Zoom",
+  "Shortcut": "Shortcut",
+  "The current project has unsaved changes. Save before closing?": "The current project has unsaved changes. Save before closing?",
+  "Save As...": "Save As…"
 }

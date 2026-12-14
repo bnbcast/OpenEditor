@@ -7258,5 +7258,14 @@
   "Could not share the export": "Không thể chia sẻ bản xuất",
   "The file is saved in the app cache.": "Tệp đã được lưu trong bộ nhớ đệm ứng dụng.",
   "Could not save the export": "Không thể lưu bản xuất",
-  "The exported file is still in the export queue. Try again.": "Tệp đã xuất vẫn còn trong hàng đợi xuất. Hãy thử lại."
+  "The exported file is still in the export queue. Try again.": "Tệp đã xuất vẫn còn trong hàng đợi xuất. Hãy thử lại.",
+  "Open...": "Open…",
+  "Export MP4...": "Export MP4…",
+  "About OpenEditor": "About OpenEditor",
+  "Add Text Clip": "Add Text Clip",
+  "Back to Editor": "Back to Editor",
+  "Reset Zoom": "Reset Zoom",
+  "Shortcut": "Shortcut",
+  "The current project has unsaved changes. Save before closing?": "The current project has unsaved changes. Save before closing?",
+  "Save As...": "Save As…"
 }

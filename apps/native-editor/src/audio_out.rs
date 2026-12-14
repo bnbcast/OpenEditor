@@ -460,7 +460,7 @@ impl AudioPreviewHandle {
     /// Fails with [`AudioPreviewError::Spawn`] when the handle has no
     /// live stdin (already stopped) or the write fails.
     pub fn pause_toggle(&mut self) -> Result<(), AudioPreviewError> {
-        self.write_command(b" ", "pause/resume (space)")
+        self.write_command(b' ', "pause/resume (space)")
     }
 
     /// Stop the preview: write `b"q"` (ffplay's quit key) to stdin,
@@ -476,7 +476,7 @@ impl AudioPreviewHandle {
             return Ok(());
         }
         // Graceful path: ask ffplay to quit, then close stdin.
-        let _ = self.write_command(b"q", "quit (q)");
+        let _ = self.write_command(b'q', "quit (q)");
         self.stdin = None;
         // Poll briefly for the graceful exit.
         let deadline = Instant::now() + STOP_GRACE;

@@ -7258,5 +7258,14 @@
   "Could not share the export": "Export se nepodařilo sdílet",
   "The file is saved in the app cache.": "Soubor je uložen v mezipaměti aplikace.",
   "Could not save the export": "Export se nepodařilo uložit",
-  "The exported file is still in the export queue. Try again.": "Exportovaný soubor je stále ve frontě exportu. Zkuste to znovu."
+  "The exported file is still in the export queue. Try again.": "Exportovaný soubor je stále ve frontě exportu. Zkuste to znovu.",
+  "Open...": "Open…",
+  "Export MP4...": "Export MP4…",
+  "About OpenEditor": "About OpenEditor",
+  "Add Text Clip": "Add Text Clip",
+  "Back to Editor": "Back to Editor",
+  "Reset Zoom": "Reset Zoom",
+  "Shortcut": "Shortcut",
+  "The current project has unsaved changes. Save before closing?": "The current project has unsaved changes. Save before closing?",
+  "Save As...": "Save As…"
 }

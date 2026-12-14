@@ -7258,5 +7258,14 @@
   "Could not share the export": "无法分享导出文件",
   "The file is saved in the app cache.": "文件已保存在应用缓存中。",
   "Could not save the export": "无法保存导出文件",
-  "The exported file is still in the export queue. Try again.": "导出文件仍在导出队列中。请重试。"
+  "The exported file is still in the export queue. Try again.": "导出文件仍在导出队列中。请重试。",
+  "Open...": "Open…",
+  "Export MP4...": "Export MP4…",
+  "About OpenEditor": "About OpenEditor",
+  "Add Text Clip": "Add Text Clip",
+  "Back to Editor": "Back to Editor",
+  "Reset Zoom": "Reset Zoom",
+  "Shortcut": "Shortcut",
+  "The current project has unsaved changes. Save before closing?": "The current project has unsaved changes. Save before closing?",
+  "Save As...": "Save As…"
 }

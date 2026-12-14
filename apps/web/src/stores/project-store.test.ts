@@ -2322,6 +2322,37 @@ describe("ProjectStore - generated shader registry lifecycle", () => {
     expect(listGeneratedMotionShaders().map((d) => d.id)).toEqual([shaderB.id]);
   });
 
+  // T673 regression: shaderB is an effect shader whose GLSL requires
+  // `u_input` (see fixture above). On the second loadProject the registry
+  // must register B and drop A — not silently drop B or retain A.
+  it("registers the second project's effect shader (with u_input) on second load, replacing the first project's shader", () => {
+    expect(shaderB.glsl).toContain("u_input");
+
+    useProjectStore.getState().loadProject(projectWith("A", [shaderA]));
+    expect(getMotionShaderDef(shaderA.id)?.id).toBe(shaderA.id);
+    expect(getMotionShaderDef(shaderB.id)).toBeUndefined();
+    expect(listGeneratedMotionShaders().map((d) => d.id)).toEqual([shaderA.id]);
+
+    useProjectStore.getState().loadProject(projectWith("B", [shaderB]));
+
+    expect(getMotionShaderDef(shaderB.id)?.id).toBe(shaderB.id);
+    expect(getMotionShaderDef(shaderA.id)).toBeUndefined();
+    expect(listGeneratedMotionShaders().map((d) => d.id)).toEqual([shaderB.id]);
+  });
+
+  it("restores the first project's shader on third load (reload A), removing the second project's", () => {
+    useProjectStore.getState().loadProject(projectWith("A", [shaderA]));
+    useProjectStore.getState().loadProject(projectWith("B", [shaderB]));
+    expect(getMotionShaderDef(shaderB.id)?.id).toBe(shaderB.id);
+    expect(getMotionShaderDef(shaderA.id)).toBeUndefined();
+
+    useProjectStore.getState().loadProject(projectWith("A", [shaderA]));
+
+    expect(getMotionShaderDef(shaderA.id)?.id).toBe(shaderA.id);
+    expect(getMotionShaderDef(shaderB.id)).toBeUndefined();
+    expect(listGeneratedMotionShaders().map((d) => d.id)).toEqual([shaderA.id]);
+  });
+
   it("clears the prior project's shaders on createNewProject", () => {
     useProjectStore.getState().loadProject(projectWith("A", [shaderA]));
     expect(getMotionShaderDef(shaderA.id)?.id).toBe(shaderA.id);
