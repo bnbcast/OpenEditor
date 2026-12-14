@@ -1889,10 +1889,11 @@ pub fn transition_window_at_cut(
 // ---------------------------------------------------------------------------
 
 /// Available transition handles on both sides of one cut, in seconds:
-/// how far a transition centred on the cut may extend into the
+/// how far the cut's transition window may extend into the
 /// previous clip (`before_sec`, from the cut back to the previous
 /// clip's start) and into the next clip (`after_sec`, from the cut
-/// forward to the next clip's end) — see [`transition_handles`].
+/// forward to the next clip's end) — see [`transition_handles`] /
+/// [`transition_handles_aligned`].
 ///
 /// Pure data: nothing here is drawn or dragged on a timeline. A side
 /// whose neighbour span is unknown is *unbounded* and reads as
@@ -2179,6 +2180,21 @@ impl TransitionsState {
         cut.duration_sec = clamp_transition_duration(kind, duration_sec);
     }
 
+    /// Set the selected cut's alignment (T2421, completing the
+    /// T2413 core): inserts the selected cut when absent (via
+    /// [`Self::selected_mut`], which also re-sanitises the duration
+    /// into the global `0.1..=2.0`s range) and sets only
+    /// [`CutTransition::alignment`] — kind and duration are otherwise
+    /// untouched. There is deliberately NO per-alignment handle
+    /// clamp here (Start `<=` clip-B duration, End `<=` clip-A,
+    /// Center `<=` twice the smaller handle): [`TransitionsState`]
+    /// carries no neighbour spans, so that clamp belongs to callers
+    /// that know the spans, via [`transition_handles_aligned`] /
+    /// [`handles_fit_aligned`] (T2413).
+    pub fn set_selected_alignment(&mut self, alignment: TransitionAlignment) {
+        self.selected_mut().alignment = alignment;
+    }
+
     /// Set the kind-picker search text, stored verbatim (the filter
     /// trims and lowercases it; see [`filter_transition_kinds`]).
     pub fn set_query(&mut self, query: impl Into<String>) {
@@ -2449,7 +2465,7 @@ pub fn remove_selected_transition(state: &mut TransitionsState) -> bool {
 /// progress; apply [`ease_transition`] to it if easing is wanted.
 /// (For the older clip-edge form — eased `f32` progress through a
 /// [`transition_window`], clamped to `0.0..=1.0` and never `None` —
-/// see [`transition_progress_at`]; this centred query is
+/// see [`transition_progress_at`]; this cut query is
 /// `cut_`-prefixed precisely because that name is taken and Rust
 /// has no overloading.) Pure.
 pub fn cut_transition_progress_at_aligned(
@@ -3486,9 +3502,12 @@ pub fn selected_transition_title(state: &TransitionsState) -> String {
 /// an index slider), a kind-search box (T1074, bound to
 /// [`TransitionsState::query`]) filtering a grid of kind buttons, a
 /// duration slider + drag value bounded by the SELECTED kind's own
-/// `[min, max]` range (T1743, via [`clamp_transition_duration`]),
-/// and an "Apply to all cuts" button copying the selected cut's
-/// kind+duration everywhere.
+/// `[min, max]` range (T1743, via [`clamp_transition_duration`]), a
+/// Start/Center/End alignment radio for the selected cut (T2421,
+/// via [`TransitionsState::set_selected_alignment`]; pair cuts
+/// only — see the radio at `cut_count > 0` below), and an "Apply
+/// to all cuts" button copying the selected cut's kind+duration
+/// everywhere.
 ///
 /// `cut_count` is the number of cuts on the edited track
 /// (`clips.len().saturating_sub(1)`); the state is synced to it first
@@ -3610,6 +3629,43 @@ pub fn render_transitions_panel(ui: &mut Ui, state: &mut TransitionsState, cut_c
             );
         });
         cut.duration_sec = clamp_transition_duration(cut.kind, cut.duration_sec);
+    }
+
+    // Alignment radio (T2421, T2413 follow-up): Start/Center/End
+    // selectable labels in web radio order
+    // (`TransitionAlignment::ALL`). Pair cuts only: this panel is
+    // reached only past the `cut_count == 0` early return above and
+    // edits cuts between clips `i`/`i + 1` (synced by
+    // `sync_cut_count`), never clip-edge transitions — matching the
+    // web inspector hiding alignment for edge transitions. On
+    // switch only `cut.alignment` is set (via
+    // `set_selected_alignment`): `TransitionsState` carries no
+    // neighbour spans, so the per-alignment max (Start = clip-B
+    // duration, End = clip-A, Center = min handle * 2) cannot be
+    // clamped here; callers with spans clamp via
+    // `transition_handles_aligned` / `handles_fit_aligned` (T2413).
+    // Collect the click and apply it after the row so no borrow is
+    // held across the closure (kind-grid pattern above).
+    {
+        let current_alignment = state.selected().alignment;
+        let mut clicked_alignment: Option<TransitionAlignment> = None;
+        ui.horizontal(|ui| {
+            ui.label("Alignment:");
+            for alignment in TransitionAlignment::ALL.iter().copied() {
+                let selected = alignment == current_alignment;
+                let label = match alignment {
+                    TransitionAlignment::Start => "Start",
+                    TransitionAlignment::Center => "Center",
+                    TransitionAlignment::End => "End",
+                };
+                if ui.selectable_label(selected, label).clicked() {
+                    clicked_alignment = Some(alignment);
+                }
+            }
+        });
+        if let Some(alignment) = clicked_alignment {
+            state.set_selected_alignment(alignment);
+        }
     }
     ui.label(format!("Type: {}", state.selected().kind.as_str()));
 
@@ -3859,6 +3915,51 @@ mod tests {
         assert_eq!(state.selected().kind, TransitionKind::Zoom);
         state.set_selected_duration(99.0);
         assert_eq!(state.selected().duration_sec, MAX_DURATION_SEC);
+    }
+
+    #[test]
+    fn set_selected_alignment_sets_only_alignment_and_inserts_when_absent() {
+        // T2421: absent selected cut is inserted as the default
+        // (crossfade, 1s) carrying the requested alignment.
+        let mut state = TransitionsState::new();
+        state.set_selected_alignment(TransitionAlignment::Start);
+        assert_eq!(state.len(), 1);
+        assert_eq!(
+            state.selected(),
+            CutTransition::new_with_alignment(
+                TransitionKind::Crossfade,
+                DEFAULT_DURATION_SEC,
+                TransitionAlignment::Start,
+            )
+        );
+
+        // Stored cut: switching alignment leaves kind/duration and
+        // every other cut untouched (no neighbour-span clamp here).
+        state.set_cut(
+            0,
+            CutTransition::new_with_alignment(
+                TransitionKind::Wipe,
+                0.5,
+                TransitionAlignment::End,
+            ),
+        );
+        state.set_cut(
+            1,
+            CutTransition::new_with_alignment(
+                TransitionKind::Zoom,
+                0.75,
+                TransitionAlignment::Start,
+            ),
+        );
+        state.set_selected_alignment(TransitionAlignment::Center);
+        assert_eq!(state.selected().kind, TransitionKind::Wipe);
+        assert_eq!(state.selected().duration_sec, 0.5);
+        assert_eq!(state.selected().alignment, TransitionAlignment::Center);
+        assert_eq!(
+            state.get(1).map(|cut| cut.alignment),
+            Some(TransitionAlignment::Start),
+            "non-selected cuts are untouched"
+        );
     }
 
     // --- state: track identity label (T1371) --------------------------------
@@ -6669,6 +6770,41 @@ mod tests {
     }
 
     #[test]
+    fn render_transitions_panel_no_click_smoke_keeps_alignment() {
+        // T2421 smoke (mirrors the section smoke above; no prior
+        // headless harness covered `render_transitions_panel`):
+        // rendering the panel for one pair cut — including the
+        // Start/Center/End alignment radio — with no pointer input
+        // must not panic and must not mutate state, in particular
+        // the stored cut's alignment.
+        let mut state = TransitionsState::default();
+        state.set_cut(
+            0,
+            CutTransition::new_with_alignment(
+                TransitionKind::Crossfade,
+                DEFAULT_DURATION_SEC,
+                TransitionAlignment::Start,
+            ),
+        );
+        let before = state.clone();
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_transitions_panel(ui, &mut state, 1);
+            });
+        });
+        assert_eq!(
+            state, before,
+            "no-click panel render must not mutate state"
+        );
+        assert_eq!(
+            state.selected().alignment,
+            TransitionAlignment::Start,
+            "radio renders without a click, so alignment is unchanged"
+        );
+    }
+
+    #[test]
     fn cut_transition_progress_at_table() {
         // (cut_time_sec, duration_sec, time_sec, expected). All
         // offsets are binary-exact fractions, so equality is exact.
@@ -7101,6 +7237,323 @@ mod tests {
             transition_pixel_rects(&[1e37], &one, 100.0, 0.0, 1e40),
             Vec::<(usize, f32, f32)>::new()
         );
+    }
+
+    // --- aligned cut windows (T2413) ---------------------------------------
+
+    #[test]
+    fn transition_window_at_cut_places_window_per_alignment() {
+        // Web getTransitionWindow (transition-engine.test.ts):
+        // cut 5, duration 1 -> start [5,6], center [4.5,5.5], end [4,5].
+        assert_eq!(
+            transition_window_at_cut(5.0, 1.0, TransitionAlignment::Start),
+            (5.0, 6.0)
+        );
+        assert_eq!(
+            transition_window_at_cut(5.0, 1.0, TransitionAlignment::Center),
+            (4.5, 5.5)
+        );
+        assert_eq!(
+            transition_window_at_cut(5.0, 1.0, TransitionAlignment::End),
+            (4.0, 5.0)
+        );
+        assert_eq!(
+            transition_window_at_cut(5.0, 2.0, TransitionAlignment::Start),
+            (5.0, 7.0)
+        );
+        assert_eq!(
+            transition_window_at_cut(5.0, 2.0, TransitionAlignment::End),
+            (3.0, 5.0)
+        );
+        // Degenerate: zero/negative/non-finite duration is empty at
+        // the cut; a non-finite cut is empty at 0.0.
+        for alignment in TransitionAlignment::ALL.iter().copied() {
+            assert_eq!(
+                transition_window_at_cut(5.0, 0.0, alignment),
+                (5.0, 5.0),
+                "{alignment:?}"
+            );
+            assert_eq!(
+                transition_window_at_cut(5.0, -1.0, alignment),
+                (5.0, 5.0),
+                "{alignment:?}"
+            );
+            assert_eq!(
+                transition_window_at_cut(5.0, f64::NAN, alignment),
+                (5.0, 5.0),
+                "{alignment:?}"
+            );
+            assert_eq!(
+                transition_window_at_cut(f64::NAN, 1.0, alignment),
+                (0.0, 0.0),
+                "{alignment:?}"
+            );
+            assert_eq!(
+                transition_window_at_cut(f64::INFINITY, 1.0, alignment),
+                (0.0, 0.0),
+                "{alignment:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cut_transition_progress_at_aligned_table_and_center_delegate() {
+        // (alignment, duration, time, expected) at cut 5.0. Windows:
+        // Start [5,6], Center [4.5,5.5], End [4,5] (duration 1).
+        // Endpoints inclusive (0.0/1.0), as in the centred form.
+        let cases: [(TransitionAlignment, f64, Option<f64>); 16] = [
+            (TransitionAlignment::Start, 5.0, Some(0.0)),
+            (TransitionAlignment::Start, 5.25, Some(0.25)),
+            (TransitionAlignment::Start, 5.5, Some(0.5)),
+            (TransitionAlignment::Start, 6.0, Some(1.0)),
+            (TransitionAlignment::Start, 4.75, None),
+            (TransitionAlignment::Start, 6.25, None),
+            (TransitionAlignment::End, 4.0, Some(0.0)),
+            (TransitionAlignment::End, 4.5, Some(0.5)),
+            (TransitionAlignment::End, 5.0, Some(1.0)),
+            (TransitionAlignment::End, 3.75, None),
+            (TransitionAlignment::End, 5.25, None),
+            (TransitionAlignment::Center, 4.5, Some(0.0)),
+            (TransitionAlignment::Center, 5.0, Some(0.5)),
+            (TransitionAlignment::Center, 5.5, Some(1.0)),
+            (TransitionAlignment::Center, 4.25, None),
+            (TransitionAlignment::Center, 5.75, None),
+        ];
+        for (alignment, time_sec, expected) in cases {
+            assert_eq!(
+                cut_transition_progress_at_aligned(5.0, 1.0, alignment, time_sec),
+                expected,
+                "{alignment:?} time={time_sec}"
+            );
+        }
+        // Degenerate aligned queries are None at every alignment.
+        for alignment in TransitionAlignment::ALL.iter().copied() {
+            assert_eq!(cut_transition_progress_at_aligned(5.0, 0.0, alignment, 5.0), None);
+            assert_eq!(cut_transition_progress_at_aligned(5.0, f64::NAN, alignment, 5.0), None);
+            assert_eq!(cut_transition_progress_at_aligned(f64::NAN, 1.0, alignment, 5.0), None);
+            assert_eq!(cut_transition_progress_at_aligned(5.0, 1.0, alignment, f64::NAN), None);
+        }
+        // The pre-T2413 name delegates at Center on the old table's
+        // binary-exact points (cut 5, duration 2 -> [4,6]).
+        for (time_sec, expected) in [
+            (4.0, Some(0.0)),
+            (4.5, Some(0.25)),
+            (5.0, Some(0.5)),
+            (5.5, Some(0.75)),
+            (6.0, Some(1.0)),
+            (3.5, None),
+            (6.5, None),
+        ] {
+            assert_eq!(cut_transition_progress_at(5.0, 2.0, time_sec), expected);
+            assert_eq!(
+                cut_transition_progress_at(5.0, 2.0, time_sec),
+                cut_transition_progress_at_aligned(
+                    5.0,
+                    2.0,
+                    TransitionAlignment::Center,
+                    time_sec
+                ),
+            );
+        }
+    }
+
+    #[test]
+    fn transitions_at_time_honours_each_cuts_alignment() {
+        // Cut 0 Start at 5 (window (5,7) strict), cut 1 End at 10
+        // (window (8,10)), cut 2 Center at 20 (window (19.5,20.5)).
+        let mut state = TransitionsState::new();
+        state.set_cut(
+            0,
+            CutTransition::new_with_alignment(
+                TransitionKind::Crossfade,
+                2.0,
+                TransitionAlignment::Start,
+            ),
+        );
+        state.set_cut(
+            1,
+            CutTransition::new_with_alignment(
+                TransitionKind::Crossfade,
+                2.0,
+                TransitionAlignment::End,
+            ),
+        );
+        state.set_cut(
+            2,
+            CutTransition::new_with_alignment(
+                TransitionKind::Crossfade,
+                1.0,
+                TransitionAlignment::Center,
+            ),
+        );
+        let cut_times = [5.0, 10.0, 20.0];
+        // Start: the cut itself and before it are NOT active.
+        assert_eq!(transitions_at_time(&state, &cut_times, 5.0), Vec::<usize>::new());
+        assert_eq!(transitions_at_time(&state, &cut_times, 4.5), Vec::<usize>::new());
+        assert_eq!(transitions_at_time(&state, &cut_times, 5.5), vec![0]);
+        assert_eq!(transitions_at_time(&state, &cut_times, 7.0), Vec::<usize>::new());
+        // End: the cut itself and after it are NOT active.
+        assert_eq!(transitions_at_time(&state, &cut_times, 10.0), Vec::<usize>::new());
+        assert_eq!(transitions_at_time(&state, &cut_times, 10.5), Vec::<usize>::new());
+        assert_eq!(transitions_at_time(&state, &cut_times, 9.0), vec![1]);
+        assert_eq!(transitions_at_time(&state, &cut_times, 8.0), Vec::<usize>::new());
+        // Center cut keeps the pre-T2413 strict half-duration form.
+        assert_eq!(transitions_at_time(&state, &cut_times, 20.0), vec![2]);
+        assert_eq!(transitions_at_time(&state, &cut_times, 19.5), Vec::<usize>::new());
+        assert_eq!(transitions_at_time(&state, &cut_times, 20.5), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn transition_pixel_rects_honour_each_cuts_alignment() {
+        let aligned = |duration_sec: f64, alignment: TransitionAlignment| CutTransition {
+            kind: TransitionKind::Crossfade,
+            duration_sec,
+            alignment,
+        };
+        let cuts: BTreeMap<usize, CutTransition> = [
+            (0, aligned(2.0, TransitionAlignment::Start)),
+            (1, aligned(1.0, TransitionAlignment::End)),
+            (2, aligned(0.5, TransitionAlignment::Center)),
+        ]
+        .into_iter()
+        .collect();
+        // px=100, scroll=0: cut0 centre 500, Start left = 500 (w200);
+        // cut1 centre 1000, End left = 1000-100 = 900 (w100);
+        // cut2 centre 2000, Center left = 2000-25 = 1975 (w50).
+        assert_eq!(
+            transition_pixel_rects(&[5.0, 10.0, 20.0], &cuts, 100.0, 0.0, 3000.0),
+            vec![(0, 500.0, 200.0), (1, 900.0, 100.0), (2, 1975.0, 50.0)]
+        );
+        // A Start rect sitting wholly past the viewport's left edge
+        // is excluded like any other edge-touch (right == 0).
+        assert_eq!(
+            transition_pixel_rects(&[5.0, 10.0, 20.0], &cuts, 100.0, 700.0, 3000.0),
+            vec![(1, 200.0, 100.0), (2, 1275.0, 50.0)]
+        );
+    }
+
+    #[test]
+    fn transition_handles_aligned_clamp_only_reached_sides() {
+        // Cut 10, prev (0,10) -> before 10; next (10,16) -> after 6.
+        let prev = Some((0.0, 10.0));
+        let next = Some((10.0, 16.0));
+        // Duration 14: Start limited by after (6), End by before
+        // (10), Center by 2*after (12).
+        assert_eq!(
+            transition_handles_aligned(10.0, 14.0, TransitionAlignment::Start, prev, next),
+            TransitionHandles {
+                before_sec: 10.0,
+                after_sec: 6.0,
+                clamped_duration_sec: 6.0,
+            }
+        );
+        assert_eq!(
+            transition_handles_aligned(10.0, 14.0, TransitionAlignment::End, prev, next),
+            TransitionHandles {
+                before_sec: 10.0,
+                after_sec: 6.0,
+                clamped_duration_sec: 10.0,
+            }
+        );
+        assert_eq!(
+            transition_handles_aligned(10.0, 14.0, TransitionAlignment::Center, prev, next),
+            TransitionHandles {
+                before_sec: 10.0,
+                after_sec: 6.0,
+                clamped_duration_sec: 12.0,
+            }
+        );
+        // The unaligned name is the Center form (pre-T2413 golden).
+        assert_eq!(
+            transition_handles(10.0, 14.0, prev, next),
+            transition_handles_aligned(10.0, 14.0, TransitionAlignment::Center, prev, next)
+        );
+        // A short window untouched by any alignment's missing-side
+        // limit passes through (missing spans stay unbounded).
+        for alignment in TransitionAlignment::ALL.iter().copied() {
+            assert_eq!(
+                transition_handles_aligned(10.0, 2.0, alignment, None, None)
+                    .clamped_duration_sec,
+                2.0,
+                "{alignment:?}"
+            );
+        }
+        // Fit checks mirror the clamps.
+        let handles = transition_handles(10.0, 14.0, prev, next);
+        assert!(handles_fit_aligned(&handles, 6.0, TransitionAlignment::Start));
+        assert!(!handles_fit_aligned(&handles, 6.5, TransitionAlignment::Start));
+        assert!(handles_fit_aligned(&handles, 10.0, TransitionAlignment::End));
+        assert!(!handles_fit_aligned(&handles, 10.5, TransitionAlignment::End));
+        assert!(handles_fit_aligned(&handles, 12.0, TransitionAlignment::Center));
+        assert!(!handles_fit_aligned(&handles, 12.5, TransitionAlignment::Center));
+        assert!(handles_fit(&handles, 12.0));
+        assert!(!handles_fit(&handles, 13.0));
+        assert!(!handles_fit_aligned(&handles, -1.0, TransitionAlignment::Start));
+        assert!(!handles_fit_aligned(&handles, f64::NAN, TransitionAlignment::End));
+        assert!(handles_fit_aligned(&handles, 0.0, TransitionAlignment::Start));
+    }
+
+    #[test]
+    fn cut_alignment_round_trips_through_model_params() {
+        // Center (the ::new default): empty params, as pre-T2413.
+        let centered = CutTransition::new(TransitionKind::Wipe, 0.75);
+        assert_eq!(centered.alignment, TransitionAlignment::Center);
+        let model = centered.to_model("t", "a", Some("b"));
+        assert!(model.params.is_empty(), "center writes no alignment param");
+        assert_eq!(model.alignment(), TransitionAlignment::Center);
+        assert_eq!(CutTransition::from_model(&model), Some(centered));
+
+        // Start/End write params.alignment (never a top-level key).
+        for (alignment, wire) in [
+            (TransitionAlignment::Start, "start"),
+            (TransitionAlignment::End, "end"),
+        ] {
+            let cut = CutTransition::new_with_alignment(
+                TransitionKind::Wipe,
+                0.75,
+                alignment,
+            );
+            let model = cut.to_model("t", "a", Some("b"));
+            assert_eq!(
+                model.params.get("alignment"),
+                Some(&serde_json::Value::String(wire.to_string())),
+                "{wire}"
+            );
+            assert_eq!(model.alignment(), alignment, "{wire}");
+            assert_eq!(CutTransition::from_model(&model), Some(cut), "{wire}");
+            let json = serde_json::to_string(&model).unwrap();
+            assert!(json.contains(&format!("\"alignment\":\"{wire}\"")), "{json}");
+            // Edge models carry it too (clip-edge windows ignore it).
+            let edge_model = cut.to_model("t", "a", None);
+            assert_eq!(edge_model.alignment(), alignment, "{wire} edge");
+            assert_eq!(CutTransition::from_model(&edge_model), Some(cut), "{wire} edge");
+        }
+
+        // Unknown params.alignment reads Center (web else-branch),
+        // like a model built by hand with no alignment key.
+        let mut unknown = centered.to_model("t", "a", Some("b"));
+        unknown
+            .params
+            .insert("alignment".to_string(), serde_json::Value::String("bogus".to_string()));
+        assert_eq!(unknown.alignment(), TransitionAlignment::Center);
+        assert_eq!(
+            CutTransition::from_model(&unknown).map(|cut| cut.alignment),
+            Some(TransitionAlignment::Center)
+        );
+
+        // Panel-state JSON: pre-T2413 payloads (no alignment key)
+        // load Center; the aligned spelling loads Start.
+        let legacy: CutTransition =
+            serde_json::from_str(r#"{"kind":"wipe","durationSec":0.5}"#)
+                .expect("legacy cut JSON must parse");
+        assert_eq!(legacy.alignment, TransitionAlignment::Center);
+        assert_eq!(legacy.duration_sec, 0.5);
+        let aligned_json: CutTransition =
+            serde_json::from_str(r#"{"kind":"wipe","durationSec":0.5,"alignment":"start"}"#)
+                .expect("aligned cut JSON must parse");
+        assert_eq!(aligned_json.alignment, TransitionAlignment::Start);
+        let serialized = serde_json::to_string(&aligned_json).unwrap();
+        assert!(serialized.contains("\"alignment\":\"start\""), "{serialized}");
     }
 
     // --- clearing + counting stored cuts (T2082) ---------------------------

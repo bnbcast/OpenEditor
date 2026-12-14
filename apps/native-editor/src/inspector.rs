@@ -8253,6 +8253,7 @@ mod tests {
         dirty.transition = Some(crate::transitions::CutTransition {
             kind: crate::transitions::TransitionKind::Flash,
             duration_sec: 2.0,
+            alignment: crate::transitions::TransitionAlignment::Center,
         });
         dirty.transition_cut_index = Some(3);
         dirty.sanitize();
@@ -8261,6 +8262,7 @@ mod tests {
             Some(crate::transitions::CutTransition {
                 kind: crate::transitions::TransitionKind::Flash,
                 duration_sec: 1.0,
+                alignment: crate::transitions::TransitionAlignment::Center,
             })
         );
         assert_eq!(dirty.transition_cut_index, Some(3));
@@ -8268,6 +8270,7 @@ mod tests {
         dirty.transition = Some(crate::transitions::CutTransition {
             kind: crate::transitions::TransitionKind::FilmBurn,
             duration_sec: 0.1,
+            alignment: crate::transitions::TransitionAlignment::Center,
         });
         dirty.sanitize();
         assert_eq!(dirty.transition.map(|cut| cut.duration_sec), Some(0.25));
@@ -8287,6 +8290,7 @@ mod tests {
         view.transition = Some(crate::transitions::CutTransition {
             kind: crate::transitions::TransitionKind::DipToBlack,
             duration_sec: 0.5,
+            alignment: crate::transitions::TransitionAlignment::Center,
         });
         view.transition_cut_index = Some(2);
         assert!(
@@ -8324,6 +8328,7 @@ mod tests {
         let seeded = crate::transitions::CutTransition {
             kind: crate::transitions::TransitionKind::Crossfade,
             duration_sec: 1.5,
+            alignment: crate::transitions::TransitionAlignment::Center,
         };
         for kind in [
             ClipKind::Video,

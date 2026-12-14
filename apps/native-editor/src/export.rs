@@ -2357,22 +2357,78 @@ fn format_concat_sec(sec: f64) -> String {
 /// the already-resolved ffmpeg `xfade` name; [`xfade_join_filter`]
 /// validates it against the same allowlist (see
 /// `XFADE_JOIN_TRANSITIONS`).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct XfadeJoin {
-    /// Cumulative timeline position, in seconds, at which this
-    /// transition starts within the joined stream (finite, `>= 0`;
-    /// `-0.0` is a valid zero). The caller computes it; this value is
-    /// emitted verbatim, never clamped.
-    pub offset_sec: f64,
+    /// Cumulative timeline position, in seconds, of the cut this
+    /// transition sits on within the joined stream (finite, `>= 0`;
+    /// `-0.0` is a valid zero). This is the cut itself, NOT the
+    /// `xfade` offset: the offset emitted by [`xfade_join_filter`] is
+    /// the aligned window start derived from it (see
+    /// [`Self::offset_sec`], T2413 follow-up) -- callers must not
+    /// pre-shift it by half the duration, which is only the
+    /// `Center` case.
+    pub cut_sec: f64,
     /// Transition duration in seconds (finite, `> 0`). Emitted
     /// verbatim: there is no per-kind clamp here, because the ffmpeg
     /// name carries no [`crate::transitions::TransitionKind`] to clamp
     /// against -- an invalid duration is rejected instead.
     pub duration_sec: f64,
+    /// Where the transition window sits on the cut (T2413): `Start`
+    /// `[cut, cut + D]`, `Center` `[cut - D/2, cut + D/2]` (the
+    /// default, [`crate::transitions::TransitionAlignment::Center`]),
+    /// `End` `[cut - D, cut]`. Threaded from the cut's data type --
+    /// [`crate::transitions::CutTransition::alignment`] or
+    /// `model::Transition::alignment()` -- never re-derived from a
+    /// caller-shifted offset. (The project extractor still rejects
+    /// track transitions outright -- cuts-only P0 -- so no extractor
+    /// population site exists yet; this field is what a future one
+    /// fills from the model.)
+    pub alignment: crate::transitions::TransitionAlignment,
     /// ffmpeg `xfade` transition name (e.g. `"fade"`, `"wipeleft"`);
     /// must be in `XFADE_JOIN_TRANSITIONS` or [`xfade_join_filter`]
     /// rejects it by name.
     pub transition: String,
+}
+
+impl XfadeJoin {
+    /// A join at `cut_sec` with the aligned window start for
+    /// `alignment` derived by [`Self::offset_sec`] -- the
+    /// construction site for callers holding a cut time (e.g. from a
+    /// [`crate::transitions::CutTransition`] or a
+    /// `model::Transition` via its `alignment()` accessor) instead
+    /// of a precomputed `xfade` offset. Nothing is validated or
+    /// clamped here; [`xfade_join_filter`] rejects invalid values.
+    pub fn at_cut(
+        cut_sec: f64,
+        duration_sec: f64,
+        alignment: crate::transitions::TransitionAlignment,
+        transition: impl Into<String>,
+    ) -> Self {
+        Self {
+            cut_sec,
+            duration_sec,
+            alignment,
+            transition: transition.into(),
+        }
+    }
+
+    /// The `xfade` offset this join emits: the aligned window start
+    /// for (`cut_sec`, `duration_sec`, `alignment`) -- Start:
+    /// `cut`, Center: `cut - D/2`, End: `cut - D` -- via
+    /// `crate::transitions::transition_window_at_cut(...).0`. Pure
+    /// arithmetic with that helper's sanitising (a non-finite cut
+    /// reads as `0`, a non-finite/non-positive duration as an empty
+    /// window at the cut); [`xfade_join_filter`] validates `cut_sec`
+    /// and `duration_sec` before deriving, so only a genuinely
+    /// negative aligned start reaches its check.
+    pub fn offset_sec(&self) -> f64 {
+        crate::transitions::transition_window_at_cut(
+            self.cut_sec,
+            self.duration_sec,
+            self.alignment,
+        )
+        .0
+    }
 }
 
 /// ffmpeg `xfade` transition names accepted by [`xfade_join_filter`],
@@ -2435,15 +2491,29 @@ fn xfade_join_label(name: &str, label: &str) -> Result<String, String> {
 /// `TransitionKind`; chaining beyond two streams stays with the
 /// caller (or that builder).
 ///
+/// The emitted `offset=` is NOT caller-computed (T2413 follow-up):
+/// it is the aligned window start for the cut,
+/// `crate::transitions::transition_window_at_cut(join.cut_sec,
+/// join.duration_sec, join.alignment).0` (see [`XfadeJoin::offset_sec`]) --
+/// Start: `cut`, Center: `cut - D/2`, End: `cut - D`. A caller that
+/// pre-centres the offset (`cut - D/2` for every alignment) would
+/// misplace Start/End windows by half/whole durations; carrying
+/// `cut_sec` + `alignment` on the spec makes that impossible here.
+///
 /// Pure: `join` is only read, and nothing is clamped. Validation
 /// (every failure is an `Err` naming the offending field/value):
 ///
 /// - `join.transition` not in `XFADE_JOIN_TRANSITIONS` -- the exact
 ///   allowlist of `crate::transitions::XFADE_TRANSITIONS`, see that
 ///   const's docs. Rejected by name, never coerced to a substitute;
-/// - `join.offset_sec` negative or non-finite (`-0.0` is a valid
-///   zero and renders as `0`);
+/// - `join.cut_sec` negative or non-finite (`-0.0` is a valid
+///   zero);
 /// - `join.duration_sec` non-finite or `<= 0.0`;
+/// - the derived aligned offset negative or non-finite (a
+///   Center/End window starting before the joined stream, e.g.
+///   `cut_sec < duration_sec / 2` centred or `cut_sec <
+///   duration_sec` end-aligned -- rejected by name, never clamped
+///   to `0`);
 /// - any label empty (after stripping one `[...]` pair) or
 ///   containing whitespace, `[`, `]`, `;` or `,`.
 ///
@@ -2463,11 +2533,11 @@ pub fn xfade_join_filter(
             XFADE_JOIN_TRANSITIONS.join(", ")
         ));
     }
-    if !join.offset_sec.is_finite() || join.offset_sec < 0.0 {
+    if !join.cut_sec.is_finite() || join.cut_sec < 0.0 {
         return Err(format!(
-            "xfade_join_filter: offset_sec must be finite and >= 0, got {} \
+            "xfade_join_filter: cut_sec must be finite and >= 0, got {} \
              for transition {:?}",
-            join.offset_sec, join.transition
+            join.cut_sec, join.transition
         ));
     }
     if !join.duration_sec.is_finite() || join.duration_sec <= 0.0 {
@@ -2477,6 +2547,17 @@ pub fn xfade_join_filter(
             join.duration_sec, join.transition
         ));
     }
+    // Aligned window start (T2413): derived here from cut +
+    // alignment, never a caller-precomputed (centred) offset.
+    let offset_sec = join.offset_sec();
+    if !offset_sec.is_finite() || offset_sec < 0.0 {
+        return Err(format!(
+            "xfade_join_filter: offset_sec (aligned window start for cut_sec {} \
+             with alignment {:?}) must be finite and >= 0, got {} \
+             for transition {:?}",
+            join.cut_sec, join.alignment, offset_sec, join.transition
+        ));
+    }
     let left_label = xfade_join_label("left_label", left_label)?;
     let right_label = xfade_join_label("right_label", right_label)?;
     let out_label = xfade_join_label("out_label", out_label)?;
@@ -2484,7 +2565,7 @@ pub fn xfade_join_filter(
         "[{left_label}][{right_label}]xfade=transition={}:duration={}:offset={}[{out_label}]",
         join.transition,
         format_concat_sec(join.duration_sec),
-        format_concat_sec(join.offset_sec)
+        format_concat_sec(offset_sec)
     ))
 }
 
@@ -10179,9 +10260,12 @@ mod tests {
 
     #[test]
     fn xfade_join_filter_exact_string() {
+        // Center (the default alignment) at cut 5 with D=1 keeps the
+        // pre-T2413 golden: offset = cut - D/2 = 4.5.
         let join = XfadeJoin {
-            offset_sec: 4.5,
+            cut_sec: 5.0,
             duration_sec: 1.0,
+            alignment: crate::transitions::TransitionAlignment::Center,
             transition: "fade".to_string(),
         };
         assert_eq!(
@@ -10198,16 +10282,55 @@ mod tests {
             xfade_join_filter(&join, "[0:v]", "[1:v]", "[v]"),
             Ok("[0:v][1:v]xfade=transition=fade:duration=1:offset=4.5[v]".to_string())
         );
-        // `-0.0` is a valid zero offset and renders as `0` via the
-        // existing seconds formatter.
+        // A Start-aligned window at cut 0 starts at offset 0, which
+        // renders as `0` via the existing seconds formatter.
         let zero = XfadeJoin {
-            offset_sec: -0.0,
+            cut_sec: 0.0,
             duration_sec: 0.75,
+            alignment: crate::transitions::TransitionAlignment::Start,
             transition: "wipeleft".to_string(),
         };
         assert_eq!(
             xfade_join_filter(&zero, "0:v", "1:v", "v"),
             Ok("[0:v][1:v]xfade=transition=wipeleft:duration=0.75:offset=0[v]".to_string())
+        );
+    }
+
+    #[test]
+    fn xfade_join_filter_aligned_offset_per_alignment() {
+        // T2413 follow-up: the emitted offset is the ALIGNED window
+        // start for the cut, derived via
+        // `transition_window_at_cut(cut, D, alignment).0` -- mirroring
+        // the `build_xfade_args` golden tests in `transitions.rs`.
+        // Cut 5, D=1: Start -> offset=5 (cut), Center -> offset=4.5
+        // (cut - D/2, unchanged), End -> offset=4 (cut - D). A caller
+        // pre-centring every offset would emit 4.5 for all three.
+        use crate::transitions::TransitionAlignment;
+        for (alignment, expected_offset) in [
+            (TransitionAlignment::Start, "5"),
+            (TransitionAlignment::Center, "4.5"),
+            (TransitionAlignment::End, "4"),
+        ] {
+            let join = XfadeJoin::at_cut(5.0, 1.0, alignment, "fade");
+            assert_eq!(
+                join.offset_sec(),
+                crate::transitions::transition_window_at_cut(5.0, 1.0, alignment).0,
+                "{alignment:?}"
+            );
+            assert_eq!(
+                xfade_join_filter(&join, "0:v", "1:v", "v"),
+                Ok(format!(
+                    "[0:v][1:v]xfade=transition=fade:duration=1:offset={expected_offset}[v]"
+                )),
+                "{alignment:?}"
+            );
+        }
+        // The default alignment is Center: a default-constructed
+        // join's window is the centred one.
+        assert_eq!(
+            XfadeJoin::default().alignment,
+            TransitionAlignment::Center,
+            "alignment defaults to Center"
         );
     }
 
@@ -10228,9 +10351,12 @@ mod tests {
         );
 
         for name in mirrored {
+            // Start alignment: offset = cut = 2 (the pre-T2413 golden
+            // offset, now expressed as cut + alignment).
             let join = XfadeJoin {
-                offset_sec: 2.0,
+                cut_sec: 2.0,
                 duration_sec: 1.0,
+                alignment: crate::transitions::TransitionAlignment::Start,
                 transition: name.to_string(),
             };
             let out = xfade_join_filter(&join, "0:v", "1:v", "v")
@@ -10261,8 +10387,9 @@ mod tests {
             "",
         ] {
             let join = XfadeJoin {
-                offset_sec: 0.0,
+                cut_sec: 0.0,
                 duration_sec: 1.0,
+                alignment: crate::transitions::TransitionAlignment::Start,
                 transition: bad.to_string(),
             };
             let err = xfade_join_filter(&join, "0:v", "1:v", "v")
@@ -10276,21 +10403,45 @@ mod tests {
 
     #[test]
     fn xfade_join_filter_rejects_bad_numbers_and_labels() {
-        let ok = |offset_sec: f64, duration_sec: f64| XfadeJoin {
-            offset_sec,
+        let ok = |cut_sec: f64, duration_sec: f64| XfadeJoin {
+            cut_sec,
             duration_sec,
+            alignment: crate::transitions::TransitionAlignment::Start,
             transition: "fade".to_string(),
         };
 
-        for bad_offset in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let err = xfade_join_filter(&ok(bad_offset, 1.0), "0:v", "1:v", "v")
-                .expect_err("bad offset must be rejected");
-            assert!(err.contains("offset_sec"), "{err}");
+        for bad_cut in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let err = xfade_join_filter(&ok(bad_cut, 1.0), "0:v", "1:v", "v")
+                .expect_err("bad cut must be rejected");
+            assert!(err.contains("cut_sec"), "{err}");
         }
         for bad_duration in [0.0, -0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             let err = xfade_join_filter(&ok(0.0, bad_duration), "0:v", "1:v", "v")
                 .expect_err("bad duration must be rejected");
             assert!(err.contains("duration_sec"), "{err}");
+        }
+        // A Center/End window that would start before the joined
+        // stream (derived offset < 0) is rejected by name, never
+        // clamped to 0: End at cut 0.5 with D=1 -> offset -0.5;
+        // Center at cut 0 with D=1 -> offset -0.5.
+        for alignment in [
+            crate::transitions::TransitionAlignment::End,
+            crate::transitions::TransitionAlignment::Center,
+        ] {
+            let join = XfadeJoin {
+                cut_sec: if alignment == crate::transitions::TransitionAlignment::End {
+                    0.5
+                } else {
+                    0.0
+                },
+                duration_sec: 1.0,
+                alignment,
+                transition: "fade".to_string(),
+            };
+            let err = xfade_join_filter(&join, "0:v", "1:v", "v")
+                .expect_err("negative aligned offset must be rejected");
+            assert!(err.contains("offset_sec"), "{err}");
+            assert!(err.contains("cut_sec"), "{err}");
         }
 
         let join = ok(0.0, 1.0);

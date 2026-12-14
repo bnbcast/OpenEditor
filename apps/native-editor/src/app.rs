@@ -13885,13 +13885,12 @@ impl NativeEditorApp {
                 // T2329 (MIGRATION 3.6.4): pass the seeded track's
                 // transition zones into the widget so they paint on
                 // the timeline instead of being invisible between
-                // clips. `transitions.rs` has no spans-from-state
-                // helper; its centred-window semantics
-                // (`transition_handles`, `cut_transition_progress_at`
-                // and the timeline-overlay helper
-                // `transition_pixel_rects` all define a cut's span as
-                // `[cut_time - duration / 2, cut_time + duration / 2]`,
-                // and `transitions_at_time` takes `cut_times[i]` from
+                // clips. Per T2413/T2421 each span is the aligned
+                // window (`transitions::transition_window_at_cut`
+                // with the cut's stored `alignment`: Start
+                // `[cut, cut + D]`, Center `[cut - D / 2, cut + D / 2]`,
+                // End `[cut - D, cut]`), and `transitions_at_time`
+                // takes `cut_times[i]` from
                 // the clip ends) give each span here: stored cut `i`
                 // of `transitions_state` (seeded from
                 // `transitions_track`, T2303) sits between clips
@@ -13924,10 +13923,15 @@ impl NativeEditorApp {
                                 if !cut_time_sec.is_finite() {
                                     return None;
                                 }
-                                let half_sec = duration_sec / 2.0;
+                                let (span_start_sec, span_end_sec) =
+                                    crate::transitions::transition_window_at_cut(
+                                        cut_time_sec,
+                                        duration_sec,
+                                        cut.alignment,
+                                    );
                                 Some((
-                                    (cut_time_sec - half_sec) as f32,
-                                    (cut_time_sec + half_sec) as f32,
+                                    span_start_sec as f32,
+                                    span_end_sec as f32,
                                     track,
                                 ))
                             })

@@ -136,8 +136,11 @@
 //!   amber overlays (with edge lines at both ends) on their track
 //!   rows, after the clips and before the playhead (see
 //!   [`transition_span_rect`]). The caller derives the spans, e.g.
-//!   the centred window `[cut - duration / 2, cut + duration / 2]`
-//!   of `crate::transitions`; empty (the default) paints nothing.
+//!   via `crate::transitions::transition_window_at_cut` per each
+//!   stored cut's alignment (centred
+//!   `[cut - duration / 2, cut + duration / 2]` for Center cuts,
+//!   `[cut, cut + duration]` for Start, `[cut - duration, cut]`
+//!   for End — T2413); empty (the default) paints nothing.
 //! - Peer playheads (T2383): `(name, sec)` entries in
 //!   [`TimelineState::peer_playheads`] paint as a 1.5px coloured line
 //!   down the track rows (below the ruler) plus a playhead-sized
@@ -1340,10 +1343,13 @@ pub struct TimelineState {
     /// clips and before the playhead (see [`transition_span_rect`]).
     /// Empty by default (nothing painted, exactly the pre-T2329
     /// behaviour); the caller owns the list and may set/replace it
-    /// between frames (e.g. `app.rs` derives one centred span
-    /// `[cut - duration / 2, cut + duration / 2]` per stored cut of
-    /// `crate::transitions::TransitionsState`, mirroring that
-    /// module's centred-window semantics). Spans are sanitized when
+    /// between frames (e.g. `app.rs` derives one aligned span per
+    /// stored cut of `crate::transitions::TransitionsState` via
+    /// `crate::transitions::transition_window_at_cut(cut, duration,
+    /// cut.alignment)` — centred
+    /// `[cut - duration / 2, cut + duration / 2]` for Center cuts,
+    /// `[cut, cut + duration]` for Start, `[cut - duration, cut]`
+    /// for End; T2413). Spans are sanitized when
     /// painted: a span on a track at/past the painted row count, or
     /// with non-finite/empty/inverted bounds, is skipped, and the
     /// painted rect is clipped to the widget canvas — so no
@@ -5889,9 +5895,10 @@ pub fn transition_span_edge_color() -> Color32 {
 /// the span is empty/inverted (`end_sec <= start_sec`), both bounds
 /// clamp to the same x (e.g. a span wholly before time zero), or
 /// the rect does not intersect `canvas` with positive area. Times
-/// before zero clamp to `origin_x` via [`x_at_sec`], so a centred
-/// span `[cut - duration / 2, cut + duration / 2]` reaching before
-/// the timeline start still paints its in-range part. The `track`
+/// before zero clamp to `origin_x` via [`x_at_sec`], so a span
+/// reaching before the timeline start (e.g. a centred
+/// `[cut - duration / 2, cut + duration / 2]` or End-aligned span)
+/// still paints its in-range part. The `track`
 /// row itself is not range-checked here (this helper knows no row
 /// count); the paint pass skips spans on tracks at/past the
 /// painted rows.
