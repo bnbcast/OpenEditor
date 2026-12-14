@@ -210,33 +210,151 @@ pub enum VideoInputSpec {
 }
 
 /// One line of ffmpeg stderr, with whatever progress fields could be parsed
-/// from it. Lines without `frame=`/`fps=` carry `None`s and just the raw
-/// text. [`run_export`] invokes its callback once per stderr line with this
-/// struct, so callers that only care about progress can ignore lines where
-/// both fields are `None`.
+/// from it. Lines without `frame=`/`fps=`/`time=` carry `None`s and just the
+/// raw text. [`run_export`] invokes its callback once per stderr line with
+/// this struct, so callers that only care about progress can ignore lines
+/// where every parsed field is `None`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExportProgress {
     /// Value of `frame=` on this line, if present and parseable.
     pub frame: Option<u64>,
     /// Value of `fps=` on this line, if present and parseable.
     pub fps: Option<f64>,
-    /// The stderr line itself, without its trailing newline.
+    /// Media time processed on this line, in seconds: the parsed value of
+    /// a boundary `time=HH:MM:SS.cc` token, falling back to `out_time=`
+    /// (`-progress` blocks). ffmpeg's early negative timestamps
+    /// (`time=-00:00:00.04`) clamp to `0.0`.
+    pub processed_sec: Option<f64>,
+    /// `processed_sec / duration`, clamped to `0.0..=1.0`, when a duration
+    /// was supplied to the parser. `None` from [`parse_progress_line`]
+    /// (which knows no duration) and from [`parse_ffmpeg_progress_line`]
+    /// with a non-positive/non-finite duration.
+    pub percent_opt: Option<f32>,
+    /// The stderr line itself, without its trailing newline. For
+    /// [`parse_ffmpeg_progress_line`] this is the last `\r`/`\n` segment of
+    /// the input (the segment that actually carries the progress).
     pub raw_line: String,
 }
 
-/// Parse `frame=` / `fps=` out of one ffmpeg stderr line.
+/// Parse `frame=` / `fps=` / `time=` out of one ffmpeg stderr line.
 ///
 /// Handles both ffmpeg shapes: `-progress` blocks (`frame=42`, `fps=29.97`)
 /// and stats lines (`frame=  182 fps= 29 ...`), including the space ffmpeg
 /// puts after `fps=` (and `frame=`) before the number in stats output. A
 /// key only matches at the start of the line or after whitespace, so e.g.
-/// `stream_0_0_q=` values are never mistaken for progress.
+/// `stream_0_0_q=` values are never mistaken for progress. No duration is
+/// known here, so `percent_opt` is always `None`.
 pub fn parse_progress_line(line: &str) -> ExportProgress {
+    parse_line_with_duration(line, f64::NAN)
+}
+
+/// Parse one ffmpeg progress update for an export of known duration.
+///
+/// `line` may carry several `\r`-separated updates (ffmpeg's stats redraws
+/// its status line with carriage returns instead of newlines) and/or a
+/// trailing newline; only the last non-empty `\r`/`\n` segment is parsed,
+/// since it is the newest update. The authoritative field is
+/// `time=HH:MM:SS.cc` (falling back to the `-progress` spelling
+/// `out_time=`): when it parses, `percent_opt` is
+/// `processed_sec / duration_sec` clamped to `0.0..=1.0` (or `None` when
+/// `duration_sec` is non-positive/non-finite). `frame=`/`fps=`-only segments
+/// still yield `Some` progress (with `processed_sec`/`percent_opt` unset);
+/// lines with no parseable `time=`/`out_time=`/`frame=`/`fps=` at all --
+/// banners, `progress=end`, malformed times such as `time=abc` -- yield
+/// `None`.
+pub fn parse_ffmpeg_progress_line(line: &str, duration_sec: f64) -> Option<ExportProgress> {
+    let segment = line
+        .split(['\r', '\n'])
+        .filter(|segment| !segment.trim().is_empty())
+        .last()?;
+    let progress = parse_line_with_duration(segment, duration_sec);
+    if progress.frame.is_none()
+        && progress.fps.is_none()
+        && progress.processed_sec.is_none()
+    {
+        return None;
+    }
+    Some(progress)
+}
+
+fn parse_line_with_duration(line: &str, duration_sec: f64) -> ExportProgress {
+    let processed_sec = extract_time_sec(line);
+    let percent_opt = match processed_sec {
+        Some(processed) if duration_sec.is_finite() && duration_sec > 0.0 => {
+            Some((processed / duration_sec).clamp(0.0, 1.0) as f32)
+        }
+        _ => None,
+    };
     ExportProgress {
         frame: extract_u64_after_key(line, "frame="),
         fps: extract_f64_after_key(line, "fps="),
+        processed_sec,
+        percent_opt,
         raw_line: line.to_string(),
     }
+}
+
+/// Parse an ffmpeg `HH:MM:SS.cc` time token into seconds.
+///
+/// Accepts an optional leading `-` (ffmpeg emits small negative timestamps
+/// before the first frame; the result clamps to `0.0`), a fraction of any
+/// length, and hours of any width. Minutes/seconds must be `< 60`. Anything
+/// else (missing fields, non-numeric text) is `None`.
+pub fn parse_ffmpeg_time_token(token: &str) -> Option<f64> {
+    let (negative, rest) = match token.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, token),
+    };
+    let mut fields = rest.split(':');
+    let hours: u64 = fields.next()?.parse().ok()?;
+    let minutes: u32 = fields.next()?.parse().ok()?;
+    let seconds: f64 = fields.next()?.parse().ok()?;
+    if fields.next().is_some() || minutes >= 60 || !seconds.is_finite() || !(0.0..60.0).contains(&seconds) {
+        return None;
+    }
+    let total = hours as f64 * 3600.0 + minutes as f64 * 60.0 + seconds;
+    if negative {
+        Some(0.0)
+    } else {
+        Some(total)
+    }
+}
+
+/// The `time=` media time of a line, in seconds, falling back to the
+/// `-progress` spelling `out_time=`. `out_time_ms=`/`out_time_us=` are
+/// deliberately not matched: the `=` in those keys is not the `=` of
+/// `out_time=`, and `time=` inside `out_time=` is not at a token boundary.
+fn extract_time_sec(line: &str) -> Option<f64> {
+    extract_token_after_key(line, "time=")
+        .and_then(parse_ffmpeg_time_token)
+        .or_else(|| {
+            extract_token_after_key(line, "out_time=").and_then(parse_ffmpeg_time_token)
+        })
+}
+
+/// Find `key` at a token boundary (start of line or after whitespace) and
+/// return the run of time-token characters (`0-9`, `:`, `.`, `-`) that
+/// follows it.
+fn extract_token_after_key<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let bytes = line.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = line[start..].find(key) {
+        let at = start + rel;
+        let boundary_ok = at == 0 || bytes[at - 1].is_ascii_whitespace();
+        if boundary_ok {
+            let rest = &line[at + key.len()..];
+            let end = rest
+                .find(|c: char| !(c.is_ascii_digit() || c == ':' || c == '.' || c == '-'))
+                .unwrap_or(rest.len());
+            let token = &rest[..end];
+            if token.is_empty() {
+                return None;
+            }
+            return Some(token);
+        }
+        start = at + key.len();
+    }
+    None
 }
 
 /// Find `key` at a token boundary (start of line or after whitespace) and
@@ -472,6 +590,40 @@ fn ffmpeg_program_from<F: Fn(&str) -> Option<OsString>>(get: F) -> OsString {
     OsString::from("ffmpeg")
 }
 
+/// Assemble the `ffmpeg` [`Command`] for `args`: program plus argv only, no
+/// stdio configuration. Callers set stdin/stdout/stderr explicitly (the
+/// queue runner pipes all three; [`run_export`] discards stdout), which
+/// keeps this pure assembly unit-testable via `Command::get_program` /
+/// `Command::get_args` without spawning anything.
+pub fn assembled_command(program: &OsStr, args: &[OsString]) -> Command {
+    let mut command = Command::new(program);
+    command.args(args);
+    command
+}
+
+/// Verify a finished export produced a real output file: it must exist, be
+/// a regular file, and be non-empty. Every "ffmpeg exited 0" path must run
+/// this before reporting success -- a zero-exit encode that wrote nothing
+/// (or only an empty file) is a failure, not a completed export. Named
+/// errors only; never panics.
+pub fn check_output_file(path: &Path) -> Result<(), String> {
+    match std::fs::metadata(path) {
+        Err(error) => Err(format!(
+            "ffmpeg reported success but output file '{}' is missing or unreadable: {error}",
+            path.display()
+        )),
+        Ok(metadata) if !metadata.is_file() => Err(format!(
+            "ffmpeg reported success but output file '{}' is not a regular file",
+            path.display()
+        )),
+        Ok(metadata) if metadata.len() == 0 => Err(format!(
+            "ffmpeg reported success but output file '{}' is empty (0 bytes)",
+            path.display()
+        )),
+        Ok(_) => Ok(()),
+    }
+}
+
 /// Spawn ffmpeg with `args`, drain its stderr to `on_progress`, and wait for
 /// it to exit.
 ///
@@ -505,7 +657,7 @@ where
 
 /// Exact byte count of one 8-bit RGBA frame, or `None` for zero/overflowing
 /// dimensions.
-fn expected_rgba_frame_bytes(width: u32, height: u32) -> Option<usize> {
+pub(crate) fn expected_rgba_frame_bytes(width: u32, height: u32) -> Option<usize> {
     if width == 0 || height == 0 {
         return None;
     }
@@ -516,7 +668,7 @@ fn expected_rgba_frame_bytes(width: u32, height: u32) -> Option<usize> {
 
 /// Validate one provider-supplied frame buffer against the expected RGBA
 /// size for `width`x`height`.
-fn validate_rgba_frame_len(
+pub(crate) fn validate_rgba_frame_len(
     frame_index: u64,
     actual_len: usize,
     expected_len: usize,
@@ -582,8 +734,7 @@ where
         )
     })?;
     let program = ffmpeg_program();
-    let mut child = Command::new(&program)
-        .args(&args)
+    let mut child = assembled_command(&program, &args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -685,11 +836,15 @@ where
             Ok(0) | Err(_) => break,
             Ok(_) => {
                 let owned = line.trim_end_matches(&['\n', '\r'][..]).to_string();
-                tail.push_back(owned.clone());
-                if tail.len() > 20 {
-                    tail.pop_front();
+                // ffmpeg stats redraws with `\r`, so one `\n` line can carry
+                // several updates: report each non-empty segment separately.
+                for segment in owned.split('\r').filter(|segment| !segment.is_empty()) {
+                    tail.push_back(segment.to_string());
+                    if tail.len() > 20 {
+                        tail.pop_front();
+                    }
+                    on_progress(parse_progress_line(segment));
                 }
-                on_progress(parse_progress_line(&owned));
             }
         }
     }
@@ -707,8 +862,7 @@ fn spawn_and_wait<F>(
 where
     F: FnMut(ExportProgress),
 {
-    let mut child = Command::new(program)
-        .args(args)
+    let mut child = assembled_command(program, args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -1236,5 +1390,145 @@ mod tests {
         let err = run_export(&s, &VideoInputSpec::Pipe, None, |_p: ExportProgress| {})
             .expect_err("invalid settings must fail before spawn");
         assert!(err.contains("width"), "{err}");
+    }
+
+    #[test]
+    fn ffmpeg_progress_parser_extracts_time_and_percent() {
+        // Stats line carrying every field at once (duration 10s).
+        let p = parse_ffmpeg_progress_line(
+            "frame=  182 fps= 29 q=28.0 size=     512KiB time=00:00:05.00 bitrate= 695.4kbits/s speed=1.02x",
+            10.0,
+        )
+        .expect("stats line parses");
+        assert_eq!(p.frame, Some(182));
+        assert_eq!(p.fps, Some(29.0));
+        assert_eq!(p.processed_sec, Some(5.0));
+        assert_eq!(p.percent_opt, Some(0.5));
+
+        // `-progress` block spelling: `out_time=` for the media time.
+        let p = parse_ffmpeg_progress_line("out_time=00:00:02.500000", 10.0)
+            .expect("out_time line parses");
+        assert_eq!(p.processed_sec, Some(2.5));
+        assert_eq!(p.percent_opt, Some(0.25));
+        assert_eq!(p.frame, None);
+
+        // Hours beyond 24 and long fractions keep working.
+        let p = parse_ffmpeg_progress_line("time=25:00:00.000000", 180_000.0)
+            .expect("25h line parses");
+        assert_eq!(p.processed_sec, Some(90_000.0));
+        assert_eq!(p.percent_opt, Some(0.5));
+
+        // Time past the supplied duration clamps instead of overflowing.
+        let p = parse_ffmpeg_progress_line("time=00:00:30.00", 10.0).expect("overrun parses");
+        assert_eq!(p.percent_opt, Some(1.0));
+
+        // ffmpeg's early negative timestamps clamp to zero.
+        let p = parse_ffmpeg_progress_line("time=-00:00:00.04", 10.0)
+            .expect("negative time parses");
+        assert_eq!(p.processed_sec, Some(0.0));
+        assert_eq!(p.percent_opt, Some(0.0));
+
+        // No (usable) duration: processed time still parses, percent unset.
+        for duration in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let p = parse_ffmpeg_progress_line("time=00:00:01.50", duration)
+                .expect("time parses without duration");
+            assert_eq!(p.processed_sec, Some(1.5), "duration={duration}");
+            assert_eq!(p.percent_opt, None, "duration={duration}");
+        }
+    }
+
+    #[test]
+    fn ffmpeg_progress_parser_takes_last_cr_segment_and_frame_only_lines() {
+        // `\r` redraws: only the last update counts.
+        let p = parse_ffmpeg_progress_line(
+            "frame=1 time=00:00:01.00\rframe=2 time=00:00:02.00",
+            10.0,
+        )
+        .expect("cr-separated updates parse");
+        assert_eq!(p.frame, Some(2));
+        assert_eq!(p.processed_sec, Some(2.0));
+        assert_eq!(p.raw_line, "frame=2 time=00:00:02.00");
+
+        // Trailing `\r\n` (segment terminators) does not hide the update.
+        let p = parse_ffmpeg_progress_line("frame=9 fps=30 time=00:00:03.00\r\n", 10.0)
+            .expect("crlf line parses");
+        assert_eq!(p.frame, Some(9));
+        assert_eq!(p.processed_sec, Some(3.0));
+
+        // `-progress` blocks are one key per line: a frame-only line is
+        // still progress, just without a media time yet.
+        let p = parse_ffmpeg_progress_line("frame=42", 10.0).expect("frame-only line parses");
+        assert_eq!(p.frame, Some(42));
+        assert_eq!(p.processed_sec, None);
+        assert_eq!(p.percent_opt, None);
+
+        // The legacy parser fills `time=` too, but never a percent.
+        let p = parse_progress_line("frame=7 time=00:00:07.25");
+        assert_eq!(p.processed_sec, Some(7.25));
+        assert_eq!(p.percent_opt, None);
+    }
+
+    #[test]
+    fn ffmpeg_progress_parser_rejects_malformed_lines() {
+        for line in [
+            "",
+            "   ",
+            "hello world",
+            "Input #0, image2, from 'frame-%06d.png':",
+            "progress=end",
+            "time=abc",
+            "time=",
+            "time=00:00",
+            "time=00:99:00",
+            "time=00:00:99.0",
+            "out_time_ms=6030000",
+            "out_time_us=6030000000",
+            "stream_0_0_q=42",
+        ] {
+            assert_eq!(
+                parse_ffmpeg_progress_line(line, 10.0),
+                None,
+                "line={line:?}"
+            );
+        }
+        assert_eq!(parse_ffmpeg_time_token("00:00:06.03"), Some(6.03));
+        assert_eq!(parse_ffmpeg_time_token("1:02:03"), Some(3723.0));
+        assert_eq!(parse_ffmpeg_time_token("00:00:06:03"), None);
+        assert_eq!(parse_ffmpeg_time_token("abc"), None);
+    }
+
+    #[test]
+    fn assembled_command_carries_program_and_args_without_spawning() {
+        let args: Vec<OsString> = ["-y", "out file.mp4"]
+            .iter()
+            .map(OsString::from)
+            .collect();
+        let command = assembled_command(OsStr::new("ffmpeg"), &args);
+        assert_eq!(command.get_program(), OsStr::new("ffmpeg"));
+        let got: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(got, vec!["-y".to_string(), "out file.mp4".to_string()]);
+    }
+
+    #[test]
+    fn check_output_file_rejects_missing_and_empty_and_accepts_nonempty() {
+        let dir = std::env::temp_dir();
+        let missing = dir.join("openreel-t687-definitely-missing-output.mp4");
+        let _ = std::fs::remove_file(&missing);
+        let err = check_output_file(&missing).expect_err("missing output must fail");
+        assert!(err.contains("missing"), "{err}");
+
+        let empty = dir.join(format!(
+            "openreel-t687-empty-output-{}.mp4",
+            std::process::id()
+        ));
+        std::fs::write(&empty, b"").expect("write empty fixture");
+        let err = check_output_file(&empty).expect_err("empty output must fail");
+        assert!(err.contains("empty"), "{err}");
+        std::fs::write(&empty, b"video-bytes").expect("write nonempty fixture");
+        assert!(check_output_file(&empty).is_ok());
+        let _ = std::fs::remove_file(&empty);
     }
 }

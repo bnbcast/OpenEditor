@@ -31,6 +31,14 @@
 //! - Voiceover (T669): `voiceover::render_voiceover_panel` hosted in a
 //!   toggled `egui::Window` (View menu, `voiceover_open` bool, mirroring
 //!   the settings/about windows); capture backend not wired yet.
+//! - Export (T709): `export_dialog::ExportDialogState` hosted in a
+//!   toggled `egui::Window` (File > Export MP4..., `export_open` bool,
+//!   mirroring the voiceover window); confirming enqueues on the shared
+//!   `export_queue::ExportQueue` and starts its real ffmpeg runner on a
+//!   background thread, fed by a per-frame synchronous preview grab of
+//!   the selected (else first visual) clip's source — single-clip only,
+//!   no timeline compositing and no audio WAV mixdown yet (see
+//!   `start_export`).
 //! - Undo: [`undo::CommandStack`] over a shared-handle mirror of the
 //!   timeline clips (`undo::MoveClipCommand` with an index-based apply
 //!   fn); timeline drags are recorded on release.
@@ -89,6 +97,47 @@ struct ClipMediaRef {
     kind: inspector::ClipKind,
     /// `text_clip::TextClip.id` for text mirror clips.
     text_id: Option<String>,
+}
+
+/// Source of the frames an export renders (T709): one visual clip's
+/// media file plus the timeline/source offset mapping for it. Captured
+/// by value into the export frame provider, so a later selection change
+/// cannot mutate a running export.
+#[derive(Debug, Clone, PartialEq)]
+struct ExportSource {
+    path: PathBuf,
+    /// Timeline start of the source clip, seconds.
+    clip_start_sec: f64,
+    /// Source in-point of the clip (`model::Clip.in_point`), seconds.
+    in_point_sec: f64,
+}
+
+/// Source-media time for export frame `frame_index` (T709):
+/// `in_point + (frame_index / fps - clip_start)`, clamped at the
+/// in-point so frames before the clip's timeline start hold its first
+/// source frame instead of seeking before the clip. A non-finite /
+/// non-positive `fps` falls back to 30, as elsewhere in the app. Times
+/// past the source's end are *not* clamped: the per-frame grab then
+/// fails honestly and the export job reports the grab error instead of
+/// encoding invented hold frames.
+fn export_source_time_sec(
+    frame_index: u64,
+    fps: f64,
+    clip_start_sec: f64,
+    in_point_sec: f64,
+) -> f64 {
+    let fps = if fps.is_finite() && fps > 0.0 { fps } else { 30.0 };
+    let clip_start = if clip_start_sec.is_finite() && clip_start_sec > 0.0 {
+        clip_start_sec
+    } else {
+        0.0
+    };
+    let in_point = if in_point_sec.is_finite() && in_point_sec > 0.0 {
+        in_point_sec
+    } else {
+        0.0
+    };
+    (in_point + frame_index as f64 / fps - clip_start).max(in_point)
 }
 
 // ---------------------------------------------------------------------------
@@ -558,6 +607,30 @@ pub struct NativeEditorApp {
     voiceover: crate::voiceover::VoiceoverPanelState,
     /// Whether the toggled voiceover window is showing (View menu).
     voiceover_open: bool,
+    /// Native export dialog state (T709): settings being edited plus
+    /// progress/result mirrored from the shared queue each frame.
+    export_dialog: crate::export_dialog::ExportDialogState,
+    /// Whether the toggled export window is showing (File menu).
+    export_open: bool,
+    /// Shared export queue the dialog enqueues on and the runner
+    /// claims from (`Arc<Mutex<>>` is what the dialog helpers take).
+    export_queue: Arc<Mutex<crate::export_queue::ExportQueue>>,
+    /// Queue id of the in-flight export job, when one is running.
+    /// Cleared once the job reaches a terminal state and its worker
+    /// handle has been joined (see `poll_export_job`).
+    export_job_id: Option<crate::export_queue::ExportJobId>,
+    /// Runner of the in-flight export, kept to cancel it
+    /// (`export_queue::cancel_export`); the worker thread holds its
+    /// own `Arc` clone while it runs.
+    export_runner: Option<Arc<crate::export_queue::ExportRunner>>,
+    /// Worker handle of the in-flight export. `confirm_and_start_export`
+    /// returns `JoinHandle<ExportJobId>` (the claimed job id is also
+    /// its join yield); joined in `poll_export_job` once finished so
+    /// no thread handle dangles.
+    export_handle: Option<std::thread::JoinHandle<crate::export_queue::ExportJobId>>,
+    /// `total_frames` of the in-flight (or last) export, for the
+    /// dialog's progress fraction; `0` before the first export.
+    export_total_frames: u64,
     status_line: String,
     /// Native text clips (overlay + inspector text sync). Not yet
     /// persisted to the typed model on save (see `save_project`).
@@ -609,6 +682,13 @@ impl NativeEditorApp {
             shortcuts_open: false,
             voiceover: crate::voiceover::VoiceoverPanelState::default(),
             voiceover_open: false,
+            export_dialog: crate::export_dialog::ExportDialogState::default(),
+            export_open: false,
+            export_queue: Arc::new(Mutex::new(crate::export_queue::ExportQueue::new())),
+            export_job_id: None,
+            export_runner: None,
+            export_handle: None,
+            export_total_frames: 0,
             status_line: "Welcome".to_string(),
             text_clips: Vec::new(),
             undo_stack: undo::CommandStack::new(),
@@ -730,10 +810,7 @@ impl NativeEditorApp {
                     }
                     ui.separator();
                     if ui.button(self.i18n.t("Export MP4...", &[])).clicked() {
-                        self.status_line = "Export stub: export::run_export exists, but its \
-                            Pipe input is closed empty (no compositor frame feeder yet) \
-                            — see export.rs"
-                            .to_string();
+                        self.open_export_dialog();
                     }
                     if ui.button(self.i18n.t("Settings", &[])).clicked() {
                         self.settings_open = true;
@@ -796,6 +873,13 @@ impl NativeEditorApp {
                         self.about_open = true;
                     }
                 });
+                // T709: cancel operates even with the export window
+                // closed; the dialog window has its own Cancel button.
+                if self.export_job_id.is_some()
+                    && ui.button(self.i18n.t("Cancel export", &[])).clicked()
+                {
+                    self.cancel_export_job();
+                }
                 // Escape hatch from the welcome screen when a project is
                 // already loaded (the welcome screen itself has no cancel).
                 if self.screen.is_welcome()
@@ -894,6 +978,371 @@ impl NativeEditorApp {
             if let Some(path) = path {
                 self.status_line = format!("Voiceover take recorded: {path}");
             }
+        }
+    }
+
+    // -- export (T709) ---------------------------------------------------
+
+    /// Open the export dialog (File > Export MP4...), seeding its
+    /// width/height/fps from the project composition / transport rate
+    /// (the same sources the preview uses: [`Self::composition_dims`])
+    /// so the defaults match what is on screen. The output path and
+    /// bitrates keep whatever the dialog already holds.
+    fn open_export_dialog(&mut self) {
+        let (width, height) = self.composition_dims();
+        self.export_dialog.settings.width = width;
+        self.export_dialog.settings.height = height;
+        let fps = self.transport.frame_rate();
+        if fps.is_finite() && fps > 0.0 {
+            self.export_dialog.settings.fps = fps;
+        }
+        self.export_open = true;
+    }
+
+    /// Export duration in seconds: the transport duration widened by
+    /// the furthest clip end (as in `voiceover_window`), or `0.0` when
+    /// unknown — a zero total then fails the job honestly in the
+    /// runner instead of encoding nothing.
+    fn export_duration_sec(&self) -> f64 {
+        let content_end = self
+            .timeline_clips
+            .iter()
+            .map(|c| c.end_sec() as f64)
+            .fold(0.0, f64::max);
+        let duration = self.transport.duration_sec.max(content_end);
+        if duration.is_finite() && duration > 0.0 {
+            duration
+        } else {
+            0.0
+        }
+    }
+
+    /// The clip an export renders frames from: the selected clip when
+    /// it is a visual clip with a media path, else the first visual
+    /// clip with a path (mirroring `rebuild_from_project`'s preview
+    /// pick), else the preview pane's source (the preview-spike path,
+    /// which has a source but no timeline clips), else `None`. The
+    /// source in-point comes from the typed model clip when the
+    /// mirror clip carries a model id.
+    fn export_source(&self) -> Option<ExportSource> {
+        fn is_visual(meta: &ClipMediaRef) -> bool {
+            meta.path.is_some()
+                && matches!(
+                    meta.kind,
+                    inspector::ClipKind::Video | inspector::ClipKind::Image
+                )
+        }
+        let idx = self
+            .selected_clip
+            .filter(|&i| self.clip_media.get(i).is_some_and(is_visual))
+            .or_else(|| self.clip_media.iter().position(is_visual));
+        if let Some(idx) = idx {
+            let meta = &self.clip_media[idx];
+            let path = meta.path.clone()?;
+            let clip_start_sec = self
+                .timeline_clips
+                .get(idx)
+                .map(|c| c.start_sec as f64)
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(0.0);
+            let in_point_sec = meta
+                .model_clip_id
+                .as_deref()
+                .and_then(|clip_id| {
+                    self.project_file.as_ref().and_then(|f| {
+                        f.project
+                            .timeline
+                            .tracks
+                            .iter()
+                            .flat_map(|t| t.clips.iter())
+                            .find(|c| c.id == clip_id)
+                            .map(|c| c.in_point)
+                    })
+                })
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(0.0);
+            return Some(ExportSource {
+                path,
+                clip_start_sec,
+                in_point_sec,
+            });
+        }
+        let source = self.preview.source()?;
+        if source.path.as_os_str().is_empty() {
+            return None;
+        }
+        Some(ExportSource {
+            path: source.path.clone(),
+            clip_start_sec: 0.0,
+            in_point_sec: 0.0,
+        })
+    }
+
+    /// Start the export the dialog just confirmed (T709): enqueue via
+    /// [`crate::export_dialog::ExportDialogState::confirm_and_start_export`]
+    /// and keep the runner/handle for polling and cancellation.
+    ///
+    /// Frame provider: per-frame *synchronous* grabs via the public
+    /// [`crate::preview::grab_frame_rgba_with`] (one ffmpeg spawn +
+    /// seek per frame, scaled to the dialog's width/height). That is
+    /// slow, but it is the simplest correct source: every frame index
+    /// seeks independently, so correctness does not depend on call
+    /// order. The streaming alternative, `playback::FramePump`, was
+    /// rejected for this sync `FnMut` provider: its only public poll
+    /// is `poll_latest`, which *drops* stale frames — wrong for a
+    /// sequential provider that must emit every frame in order — and
+    /// its receiver is private, so no blocking next-frame read exists
+    /// to bridge to. The runner calls the provider sequentially in
+    /// frame order on its writer thread regardless.
+    ///
+    /// Limitations (documented here and in the dialog/status text):
+    /// only the selected/first visual clip's source is rendered — no
+    /// timeline compositing (later clips, text overlays, transforms,
+    /// gaps) — and no audio: `wav` is `None` because no native mixdown
+    /// is rendered yet (the runner config supports a WAV later).
+    /// With no source media the provider returns
+    /// `Err("no source media for export")`, so the job fails honestly
+    /// instead of encoding invented frames.
+    fn start_export(&mut self) {
+        if self.export_job_id.is_some() {
+            return;
+        }
+        let source = self.export_source();
+        let width = self.export_dialog.settings.width;
+        let height = self.export_dialog.settings.height;
+        let fps = {
+            let dialog_fps = self.export_dialog.settings.fps;
+            if dialog_fps.is_finite() && dialog_fps > 0.0 {
+                dialog_fps
+            } else {
+                self.transport.frame_rate()
+            }
+        };
+        let duration_sec = self.export_duration_sec();
+        let total_frames =
+            crate::export_dialog::frame_count_for_duration(duration_sec, fps);
+        self.export_total_frames = total_frames;
+        let output = self
+            .export_dialog
+            .settings
+            .output_path
+            .to_string_lossy()
+            .into_owned();
+        // Consistent with the runner's own ffmpeg lookup
+        // (`export::ffmpeg_program`), not preview's wider env chain.
+        let ffmpeg = PathBuf::from(crate::export::ffmpeg_program());
+        // `confirm_and_start_export` enqueues internally and does not
+        // return the job id, so snapshot the queue's ids first: the
+        // claimed job is the one new id afterwards (the claim is
+        // synchronous inside the confirm call).
+        let known_ids: Vec<_> = {
+            let queue = self
+                .export_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            queue.jobs.iter().map(|job| job.id).collect()
+        };
+        let provider = move |frame_index: u64| -> Result<Vec<u8>, String> {
+            let Some(source) = source.as_ref() else {
+                return Err("no source media for export".to_string());
+            };
+            let time_sec = export_source_time_sec(
+                frame_index,
+                fps,
+                source.clip_start_sec,
+                source.in_point_sec,
+            );
+            crate::preview::grab_frame_rgba_with(
+                &ffmpeg,
+                &source.path,
+                time_sec,
+                width,
+                height,
+            )
+        };
+        // Audio: no WAV (see the limitation notes above).
+        let started = self.export_dialog.confirm_and_start_export(
+            Arc::clone(&self.export_queue),
+            provider,
+            total_frames,
+            duration_sec,
+            None,
+        );
+        match started {
+            Some((runner, handle)) => {
+                self.export_runner = Some(runner);
+                self.export_handle = Some(handle);
+                self.export_job_id = {
+                    let queue = self
+                        .export_queue
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    // The claimed job reads `Running` synchronously;
+                    // fall back to the one new id if it already
+                    // finished (or failed) before this lookup.
+                    queue
+                        .jobs
+                        .iter()
+                        .find(|job| {
+                            matches!(job.state, crate::export_queue::JobState::Running { .. })
+                        })
+                        .map(|job| job.id)
+                        .or_else(|| {
+                            queue
+                                .jobs
+                                .iter()
+                                .find(|job| !known_ids.contains(&job.id))
+                                .map(|job| job.id)
+                        })
+                };
+                self.status_line = format!(
+                    "Exporting {output} ({total_frames} frames @ {fps:.2} fps, \
+                     single-clip source, no audio)"
+                );
+            }
+            None => {
+                // Validation/start failure: the dialog already records
+                // the error in its `result` (shown in the window).
+                let message = match &self.export_dialog.result {
+                    Some(Err(error)) => format!("Export failed: {error}"),
+                    _ => "Export failed to start".to_string(),
+                };
+                self.status_line = message;
+            }
+        }
+    }
+
+    /// Cancel the in-flight export (toolbar/dialog Cancel, T709):
+    /// both halves via [`crate::export_queue::cancel_export`] — the
+    /// runner flag (kills ffmpeg at its next poll) and the queue
+    /// state. The terminal sync happens in [`Self::poll_export_job`].
+    fn cancel_export_job(&mut self) {
+        let (Some(job_id), Some(runner)) = (self.export_job_id, self.export_runner.as_ref())
+        else {
+            return;
+        };
+        if crate::export_queue::cancel_export(&self.export_queue, job_id, runner) {
+            self.status_line = "Cancelling export…".to_string();
+        }
+    }
+
+    /// Per-frame export polling (T709): mirror the in-flight job into
+    /// the dialog ([`crate::export_dialog::ExportDialogState::sync_from_queue`]),
+    /// keep `status_line` on the progress percentage, and on a
+    /// terminal state reflect the dialog result on the status line
+    /// and join the worker handle once it has finished (never
+    /// blocking the UI on a thread that is still winding down; the
+    /// next poll reaps it). Runs even while the dialog is closed.
+    fn poll_export_job(&mut self, ctx: &egui::Context) {
+        if self.export_job_id.is_none() {
+            let finished = self
+                .export_handle
+                .as_ref()
+                .is_some_and(|handle| handle.is_finished());
+            if finished {
+                if let Some(handle) = self.export_handle.take() {
+                    let _ = handle.join();
+                }
+                self.export_runner = None;
+            }
+            return;
+        }
+        let Some(job_id) = self.export_job_id else {
+            return;
+        };
+        let job_state = {
+            let queue = self
+                .export_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let state = queue.get(job_id).map(|job| job.state.clone());
+            self.export_dialog.sync_from_queue(&queue, job_id);
+            state
+        };
+        match job_state {
+            Some(crate::export_queue::JobState::Running { progress01 }) => {
+                self.status_line = format!("Exporting… {:.0}%", progress01 * 100.0);
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            }
+            Some(crate::export_queue::JobState::Queued) => {
+                self.status_line = "Export queued…".to_string();
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            }
+            Some(state) => {
+                // Remaining variants are exactly the terminal ones
+                // (`Done` / `Failed` / `Cancelled`); the guard keeps
+                // this arm honest if a state is ever added.
+                if state.is_terminal() {
+                    let message = match &self.export_dialog.result {
+                        Some(Ok(path)) => format!("Exported {path}"),
+                        Some(Err(error)) => format!("Export failed: {error}"),
+                        None => "Export finished".to_string(),
+                    };
+                    self.status_line = message;
+                    let finished = self
+                        .export_handle
+                        .as_ref()
+                        .is_some_and(|handle| handle.is_finished());
+                    if finished {
+                        if let Some(handle) = self.export_handle.take() {
+                            let _ = handle.join();
+                        }
+                        self.export_runner = None;
+                        self.export_job_id = None;
+                    }
+                }
+            }
+            None => {
+                // The job vanished from the queue (this app never
+                // clears it; defensive only): stop tracking it and
+                // let the finished-handle reap above join the worker.
+                self.status_line = "Export job no longer in queue".to_string();
+                self.export_job_id = None;
+                self.export_runner = None;
+            }
+        }
+    }
+
+    /// Export dialog window (T709): the voiceover-window pattern — a
+    /// toggled `egui::Window` (File > Export MP4...) hosting
+    /// [`crate::export_dialog::ExportDialogState::ui`], plus a Cancel
+    /// button while a job is running. The job is polled every frame
+    /// (before the open check, so progress/status keep moving with
+    /// the window closed); closing the window does not cancel the
+    /// export — reopening shows the mirrored progress/result.
+    fn export_window(&mut self, ctx: &egui::Context) {
+        self.poll_export_job(ctx);
+        if !self.export_open {
+            return;
+        }
+        let total_frames = self.export_total_frames;
+        let running = self.export_job_id.is_some();
+        let title = self.i18n.t("Export", &[]);
+        let cancel_label = self.i18n.t("Cancel export", &[]);
+        let mut open = self.export_open;
+        let mut export_clicked = false;
+        let mut cancel_clicked = false;
+        egui::Window::new(title)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                export_clicked = self.export_dialog.ui(ui, total_frames);
+                // Single-clip limitation (see `start_export`): the
+                // dialog itself renders settings/progress only.
+                ui.label(
+                    "Exports the selected (else first visual) clip only — \
+                     no timeline compositing, and no audio yet.",
+                );
+                if running && ui.button(cancel_label.as_str()).clicked() {
+                    cancel_clicked = true;
+                }
+            });
+        self.export_open = open;
+        if cancel_clicked {
+            self.cancel_export_job();
+            self.poll_export_job(ctx);
+        }
+        if export_clicked {
+            self.start_export();
         }
     }
 
@@ -2149,6 +2598,11 @@ impl eframe::App for NativeEditorApp {
             }
         }
 
+        // T709: export window + per-frame job polling on both screens
+        // (the File menu is shown on both; polling also runs while
+        // the dialog window is closed).
+        self.export_window(ctx);
+
         // T619: reflect `dirty` edits made this frame in the window title,
         // then show the unsaved-changes dialog if a close is pending.
         self.sync_window_title(ctx);
@@ -2156,18 +2610,64 @@ impl eframe::App for NativeEditorApp {
     }
 }
 
-/// Run the editor with default window options. Used by the thin
-/// `main.rs` (which only adapts the optional preview-spike CLI args).
-pub fn run_native() -> eframe::Result<()> {
+/// Run the editor with an explicit `renderer` (single attempt).
+///
+/// Each call builds a fresh `AppCreator` closure: eframe's creator is
+/// a boxed `FnOnce` consumed by `run_native`, so a retry cannot reuse
+/// it. [`NativeEditorApp::new`] takes only `&CreationContext` (and
+/// ignores it), so the closure captures nothing consumed and can be
+/// reconstructed for every attempt.
+fn launch_native(renderer: eframe::Renderer) -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1440.0, 900.0]),
+        renderer,
         ..Default::default()
     };
     eframe::run_native(
         "OpenEditor Native",
         options,
-        Box::new(|cc| Ok(Box::new(NativeEditorApp::new(cc)))),
+        Box::new(|cc| {
+            let app = NativeEditorApp::new(cc);
+            eprintln!("openeditor-native: app created, entering event loop");
+            Ok(Box::new(app))
+        }),
     )
+}
+
+/// Run the editor, trying the wgpu renderer first and falling back to
+/// the glow renderer if wgpu launch fails.
+///
+/// Why the fallback exists: when both backends are compiled, eframe's
+/// default renderer is wgpu, and wgpu adapter initialization can fail
+/// (e.g. `NoSuitableAdapterFound`) inside window creation — before the
+/// app creator ever runs — on GPU-less/headless runners (CI) or with
+/// broken DX12/Vulkan drivers. The glow backend is already compiled in
+/// via eframe's default features (this crate adds the `wgpu` feature
+/// without disabling defaults), so retrying with glow needs no Cargo
+/// change. Stage lines go to stderr so headless logs show how far
+/// launch got. If both attempts fail, the glow attempt's error is
+/// returned (printed by `main`'s `Termination` impl as today).
+pub fn run_native_with_fallback() -> eframe::Result<()> {
+    eprintln!("openeditor-native: starting eframe (wgpu renderer)");
+    match launch_native(eframe::Renderer::Wgpu) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            eprintln!(
+                "openeditor-native: wgpu renderer failed ({e:?}); retrying with glow renderer"
+            );
+            eprintln!("openeditor-native: starting eframe (glow renderer)");
+            launch_native(eframe::Renderer::Glow)
+        }
+    }
+}
+
+/// Run the editor with default window options. Used by the thin
+/// `main.rs` (which only adapts the optional preview-spike CLI args).
+///
+/// Retained entry point; delegates to [`run_native_with_fallback`] so
+/// existing callers get the same wgpu-then-glow launch.
+pub fn run_native() -> eframe::Result<()> {
+    run_native_with_fallback()
 }
 
 /// Run an already-constructed app (preview-spike CLI path in `main.rs`).
@@ -2394,5 +2894,141 @@ mod tests {
         assert!(app.dirty, "inspector rename must mark dirty");
         assert_eq!(app.timeline_clips[0].label, "new");
         assert_eq!(close_guard(app.dirty), CloseGuard::Prompt);
+    }
+
+    #[test]
+    fn blank_export_fields_start_idle() {
+        let app = NativeEditorApp::blank(settings::Settings::default());
+        assert!(!app.export_open);
+        assert!(!app.export_dialog.started);
+        assert_eq!(app.export_dialog.result, None);
+        assert_eq!(app.export_job_id, None);
+        assert!(app.export_runner.is_none());
+        assert!(app.export_handle.is_none());
+        assert_eq!(app.export_total_frames, 0);
+        assert!(app
+            .export_queue
+            .lock()
+            .expect("export queue lock")
+            .is_empty());
+    }
+
+    #[test]
+    fn open_export_dialog_seeds_settings_from_project() {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.transport.set_fps(24.0);
+        app.open_export_dialog();
+        assert!(app.export_open);
+        assert_eq!(
+            (app.export_dialog.settings.width, app.export_dialog.settings.height),
+            (1920, 1080)
+        );
+        assert_eq!(app.export_dialog.settings.fps, 24.0);
+
+        // Project composition wins over the defaults once one is loaded.
+        let state =
+            welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        app.project_file = Some(minimal_project_file(&state));
+        app.open_export_dialog();
+        assert_eq!(
+            (app.export_dialog.settings.width, app.export_dialog.settings.height),
+            (1080, 1920)
+        );
+    }
+
+    #[test]
+    fn export_source_time_maps_frames_onto_source_times() {
+        assert_eq!(export_source_time_sec(0, 30.0, 0.0, 0.0), 0.0);
+        assert!((export_source_time_sec(45, 30.0, 0.0, 0.0) - 1.5).abs() < 1e-12);
+        // Clip at timeline 2s with a 10s in-point: timeline 3.5s -> 11.5s.
+        assert!((export_source_time_sec(105, 30.0, 2.0, 10.0) - 11.5).abs() < 1e-12);
+        // Before the clip's timeline start, hold the in-point frame.
+        assert_eq!(export_source_time_sec(0, 30.0, 2.0, 10.0), 10.0);
+        // Invalid fps falls back to 30.
+        assert!((export_source_time_sec(30, f64::NAN, 0.0, 0.0) - 1.0).abs() < 1e-12);
+        assert_eq!(export_source_time_sec(0, 30.0, f64::NAN, -5.0), 0.0);
+    }
+
+    #[test]
+    fn export_source_picks_selected_visual_else_first_visual_else_preview() {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        assert_eq!(app.export_source(), None, "no clips and no preview source");
+
+        let media = |path: Option<&str>, kind: inspector::ClipKind| ClipMediaRef {
+            model_clip_id: None,
+            model_media_id: None,
+            path: path.map(PathBuf::from),
+            kind,
+            text_id: None,
+        };
+        app.timeline_clips.push(timeline::TimelineClip::new(
+            0,
+            0.0,
+            3.0,
+            "audio",
+            egui::Color32::GRAY,
+        ));
+        app.clip_media
+            .push(media(Some("a.mp3"), inspector::ClipKind::Audio));
+        app.timeline_clips.push(timeline::TimelineClip::new(
+            0,
+            3.0,
+            4.0,
+            "first",
+            egui::Color32::RED,
+        ));
+        app.clip_media
+            .push(media(Some("first.mp4"), inspector::ClipKind::Video));
+        app.timeline_clips.push(timeline::TimelineClip::new(
+            0,
+            7.0,
+            2.0,
+            "second",
+            egui::Color32::GREEN,
+        ));
+        app.clip_media
+            .push(media(Some("second.mp4"), inspector::ClipKind::Image));
+
+        // No selection -> first visual clip (the audio clip is skipped).
+        let source = app.export_source().expect("first visual clip");
+        assert_eq!(source.path, PathBuf::from("first.mp4"));
+        assert_eq!(source.clip_start_sec, 3.0);
+        assert_eq!(source.in_point_sec, 0.0);
+
+        // A selected non-visual clip also falls back to the first visual.
+        app.selected_clip = Some(0);
+        assert_eq!(
+            app.export_source().expect("fallback").path,
+            PathBuf::from("first.mp4")
+        );
+
+        // A selected visual clip wins.
+        app.selected_clip = Some(2);
+        let source = app.export_source().expect("selected visual clip");
+        assert_eq!(source.path, PathBuf::from("second.mp4"));
+        assert_eq!(source.clip_start_sec, 7.0);
+
+        // Preview-spike path: no clips, but the preview pane has a source.
+        let mut spike = NativeEditorApp::blank(settings::Settings::default());
+        spike.preview.set_source(PathBuf::from("spike.mov"), 640, 360);
+        let source = spike.export_source().expect("preview source");
+        assert_eq!(source.path, PathBuf::from("spike.mov"));
+        assert_eq!(source.clip_start_sec, 0.0);
+    }
+
+    #[test]
+    fn export_duration_widens_by_furthest_clip_end() {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        assert_eq!(app.export_duration_sec(), 0.0);
+        app.timeline_clips.push(timeline::TimelineClip::new(
+            0,
+            5.0,
+            4.0,
+            "clip",
+            egui::Color32::RED,
+        ));
+        assert_eq!(app.export_duration_sec(), 9.0);
+        app.transport.set_duration(20.0);
+        assert_eq!(app.export_duration_sec(), 20.0);
     }
 }

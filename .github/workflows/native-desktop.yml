@@ -119,6 +119,19 @@ jobs:
       - name: Build native exe (release)
         run: cargo build --release --manifest-path apps/native-editor/Cargo.toml
 
+      # GPU probe (diagnostic only): windows-latest runners may have no
+      # suitable GPU adapter, which would make the native exe exit before
+      # showing a window. Log the video controllers so a smoke failure can
+      # be attributed to the runner GPU; never fail the job on probe errors.
+      - name: Probe runner GPU
+        shell: pwsh
+        run: |
+          try {
+            Get-CimInstance Win32_VideoController | Select-Object Name, PNPDeviceID, DriverVersion, Status, AdapterRAM | Format-List | Out-String | Write-Host
+          } catch {
+            Write-Warning "GPU probe failed: $($_.Exception.Message)"
+          }
+
       # Smoke launch of the raw built exe. windows-latest only — process/
       # window-title polling only, deliberately no screenshot harness.
       # Adapted from tauri-desktop.yml's smoke block; the differences are
@@ -131,6 +144,8 @@ jobs:
       - name: Smoke launch built exe (process/title only, no screenshot)
         shell: powershell
         timeout-minutes: 2
+        env:
+          RUST_BACKTRACE: "1"
         run: |
           $ErrorActionPreference = "Stop"
           $releaseDir = "apps/native-editor/target/release"
@@ -227,6 +242,15 @@ jobs:
           } else {
             Write-Host "no crash log found (process died without panic hook entry)"
           }
+          # MCP endpoint discriminator: present only if the app creator ran
+          # (and MCP was enabled) far enough to write the endpoint file.
+          $mcpEndpoint = "$env:USERPROFILE\.openreel\mcp-endpoint.json"
+          Write-Host "--- MCP endpoint file: $mcpEndpoint ---"
+          if (Test-Path "$env:USERPROFILE\.openreel\mcp-endpoint.json") {
+            Get-Content -Path $mcpEndpoint -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_ }
+          } else {
+            Write-Host "no MCP endpoint file (app creator never ran or MCP disabled)"
+          }
           # Copy logs into workspace-relative smoke-diagnostics/ for the
           # following always() upload step (upload-artifact needs paths).
           $diagDir = "smoke-diagnostics"
@@ -234,6 +258,7 @@ jobs:
           if (Test-Path $smokeStdout) { Copy-Item -Path $smokeStdout -Destination (Join-Path $diagDir "smoke-stdout.log") -Force -ErrorAction SilentlyContinue }
           if (Test-Path $smokeStderr) { Copy-Item -Path $smokeStderr -Destination (Join-Path $diagDir "smoke-stderr.log") -Force -ErrorAction SilentlyContinue }
           if (Test-Path $crashLog) { Copy-Item -Path $crashLog -Destination (Join-Path $diagDir "crash.log") -Force -ErrorAction SilentlyContinue }
+          if (Test-Path $mcpEndpoint) { Copy-Item -Path $mcpEndpoint -Destination (Join-Path $diagDir "mcp-endpoint.json") -Force -ErrorAction SilentlyContinue }
           if ($failure) {
             Write-Host "::error::$failure"
             exit 1

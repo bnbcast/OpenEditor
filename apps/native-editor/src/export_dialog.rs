@@ -5,13 +5,19 @@
 //! [`ExportDialogState::window`] renders the settings fields and output
 //! path; clicking Export sets [`ExportDialogState::started`] and returns
 //! `true` for that frame -- the dialog itself does not run a blocking
-//! encode on the UI thread. The caller then spawns a worker thread
-//! running [`run_export_png_frames`] with a frame provider, relays
-//! progress back with [`ExportDialogState::note_progress`], and finishes
-//! with [`ExportDialogState::finish`]. [`ExportDialogState::run`] is a
-//! blocking convenience combining those steps for a caller that already
-//! owns a worker thread (e.g. a test, or a state moved onto that
-//! thread); do not call it from the egui `update()` handler.
+//! encode on the UI thread. The caller then either (a) spawns a worker
+//! thread running [`run_export_png_frames`] with a frame provider,
+//! relaying progress back with [`ExportDialogState::note_progress`] and
+//! finishing with [`ExportDialogState::finish`], or (b) -- the queued
+//! path -- calls [`ExportDialogState::confirm_and_start_export`] on that
+//! same click frame, which validates the settings, enqueues them on the
+//! shared [`crate::export_queue::ExportQueue`], and starts the real
+//! ffmpeg [`crate::export_queue::ExportRunner`] on a background thread
+//! with the caller's frame provider; progress/result are then read back
+//! with [`ExportDialogState::sync_from_queue`]. [`ExportDialogState::run`]
+//! is a blocking convenience combining the direct steps for a caller
+//! that already owns a worker thread (e.g. a test, or a state moved onto
+//! that thread); do not call it from the egui `update()` handler.
 //!
 //! Despite the historical name, [`run_export_png_frames`] writes no PNG
 //! files and needs no PNG encoder (this crate has no image-encoder
@@ -20,18 +26,27 @@
 //! optional WAV is a mixdown the caller has already rendered; this module
 //! does not render audio, composite timeline frames, or spawn parallel /
 //! segmented encodes (single serial ffmpeg process, provider called
-//! synchronously in frame order on the writer thread), and there is no
-//! cancellation token -- closing the window does not stop an export the
-//! caller's thread is running.
+//! synchronously in frame order on the writer thread). The direct
+//! ([`run_export_png_frames`]) path has no cancellation token -- closing
+//! the window does not stop an export the caller's thread is running --
+//! but the queued path does: the [`ExportRunner`] returned by
+//! [`ExportDialogState::confirm_and_start_export`] can be cancelled via
+//! `crate::export_queue::cancel_export`, which kills the ffmpeg child.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use egui::{Button, Context, DragValue, Grid, ProgressBar, TextEdit, Ui};
 
 use crate::export::{
-    build_ffmpeg_args, run_export_pipe_frames, ExportFormat, ExportProgress, ExportSettings,
-    VideoInputSpec,
+    build_ffmpeg_args, check_output_file, ffmpeg_program, run_export_pipe_frames, ExportFormat,
+    ExportProgress, ExportSettings, VideoInputSpec,
+};
+use crate::export_queue::{
+    run_next_in_background_with_runner, ExportJobId, ExportQueue, ExportRunner,
+    ExportRunnerConfig, JobState, EXPORT_CANCELLED_ERROR,
 };
 
 /// Default file name offered by [`save_export_dialog`].
@@ -151,12 +166,14 @@ pub fn save_export_dialog(default_name: &str) -> Option<PathBuf> {
 /// caller has already rendered and joins as the second ffmpeg input.
 ///
 /// On success returns the output path as a (lossy) string -- the same
-/// `Ok` payload [`ExportDialogState::finish`] / `result` carries. On
-/// failure the error names the failing step (provider, frame size,
-/// stdin write, or ffmpeg exit with its stderr tail). There is no
-/// cancellation token and no parallel/segmented encoding: this is one
-/// serial ffmpeg process, and the call blocks until it exits, so call
-/// it from a worker thread.
+/// `Ok` payload [`ExportDialogState::finish`] / `result` carries -- but
+/// only after [`check_output_file`] proves the output exists and is
+/// non-empty. On failure the error names the failing step (provider,
+/// frame size, stdin write, ffmpeg exit with its stderr tail, or the
+/// missing/empty output). There is no cancellation token on this direct
+/// path and no parallel/segmented encoding: this is one serial ffmpeg
+/// process, and the call blocks until it exits, so call it from a
+/// worker thread.
 pub fn run_export_png_frames<F, P>(
     settings: &ExportSettings,
     frame_provider: F,
@@ -176,8 +193,19 @@ where
             settings.width, settings.height
         ));
     }
-    run_export_pipe_frames(settings, total_frames, frame_provider, wav.as_deref(), on_progress)
-        .map(|_status| settings.output_path.to_string_lossy().into_owned())
+    match run_export_pipe_frames(
+        settings,
+        total_frames,
+        frame_provider,
+        wav.as_deref(),
+        on_progress,
+    ) {
+        Ok(_status) => {
+            check_output_file(&settings.output_path)?;
+            Ok(settings.output_path.to_string_lossy().into_owned())
+        }
+        Err(error) => Err(error),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -235,6 +263,109 @@ impl ExportDialogState {
         self.started = false;
         self.progress = None;
         self.result = None;
+    }
+
+    /// Enqueue this dialog's settings on the shared queue and return the
+    /// allocated job id (label: the output file name). Pure queue state:
+    /// nothing runs until a runner claims the job -- pair with
+    /// [`Self::confirm_and_start_export`] (which enqueues itself) or
+    /// `export_queue::run_next_in_background_with_runner` directly.
+    pub fn enqueue_to_queue(&self, queue: &Arc<Mutex<ExportQueue>>) -> ExportJobId {
+        let label = self
+            .settings
+            .output_path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.settings.output_path.to_string_lossy().into_owned());
+        queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .enqueue(self.settings.clone(), label)
+    }
+
+    /// Confirm an export into the queue and start executing it: the
+    /// dialog-confirm -> enqueue -> runner-start wiring.
+    ///
+    /// Validates the settings first (invalid settings record
+    /// `result = Err(..)`, enqueue nothing, and return `None`), then
+    /// enqueues a clone of them, marks the dialog started, and claims
+    /// the next queued job on a background thread with a fresh
+    /// [`ExportRunner`] fed by `frame_provider`. Returns the runner and
+    /// the worker handle: keep the runner `Arc` to cancel
+    /// (`export_queue::cancel_export` with the job id from
+    /// [`Self::enqueue_to_queue`]-style bookkeeping -- note the handle's
+    /// `join` also yields the claimed job id), and poll
+    /// [`Self::sync_from_queue`] from the UI thread to mirror progress
+    /// and the terminal outcome into this state. `frame_provider` is the
+    /// caller's timeline renderer: one raw RGBA frame per index
+    /// `0..total_frames`, called in order on the writer thread.
+    pub fn confirm_and_start_export<F>(
+        &mut self,
+        queue: Arc<Mutex<ExportQueue>>,
+        frame_provider: F,
+        total_frames: u64,
+        duration_sec: f64,
+        wav: Option<PathBuf>,
+    ) -> Option<(Arc<ExportRunner>, JoinHandle<ExportJobId>)>
+    where
+        F: FnMut(u64) -> Result<Vec<u8>, String> + Send + 'static,
+    {
+        if let Some(error) = settings_error(&self.settings) {
+            self.result = Some(Err(error));
+            return None;
+        }
+        let _job_id = self.enqueue_to_queue(&queue);
+        self.started = true;
+        self.progress = None;
+        self.result = None;
+
+        let runner = Arc::new(ExportRunner::new(ExportRunnerConfig {
+            ffmpeg_program: ffmpeg_program(),
+            wav_path: wav,
+            duration_sec,
+            total_frames,
+        }));
+        match run_next_in_background_with_runner(queue, Arc::clone(&runner), frame_provider) {
+            Some(handle) => Some((runner, handle)),
+            None => {
+                self.result = Some(Err(
+                    "failed to start the export worker thread".to_string()
+                ));
+                None
+            }
+        }
+    }
+
+    /// Mirror one queued job's state back into this dialog: a running
+    /// job updates `progress` (percent only), `Done`/`Failed` record the
+    /// result, `Cancelled` records [`EXPORT_CANCELLED_ERROR`], and a
+    /// queued/unknown job leaves the dialog untouched. Call from the UI
+    /// thread while polling the shared queue.
+    pub fn sync_from_queue(&mut self, queue: &ExportQueue, id: ExportJobId) {
+        let Some(job) = queue.get(id) else {
+            return;
+        };
+        match &job.state {
+            JobState::Queued => {}
+            JobState::Running { progress01 } => {
+                self.progress = Some(ExportProgress {
+                    frame: None,
+                    fps: None,
+                    processed_sec: None,
+                    percent_opt: Some(*progress01),
+                    raw_line: String::new(),
+                });
+            }
+            JobState::Done { path } => {
+                self.finish(Ok(path.to_string_lossy().into_owned()));
+            }
+            JobState::Failed { error } => {
+                self.finish(Err(error.clone()));
+            }
+            JobState::Cancelled => {
+                self.finish(Err(EXPORT_CANCELLED_ERROR.to_string()));
+            }
+        }
     }
 
     /// Run the export synchronously, recording progress and result into
@@ -402,6 +533,11 @@ impl ExportDialogState {
                 if let Some(progress) = &self.progress {
                     if let Some(fraction) = progress_fraction(progress.frame, total_frames) {
                         ui.add(ProgressBar::new(fraction));
+                    } else if let Some(percent) = progress.percent_opt {
+                        // Queued-runner progress arrives as a percent
+                        // (from ffmpeg `time=`), with no frame count.
+                        ui.add(ProgressBar::new(percent));
+                        ui.label(format!("{:.0}%", percent * 100.0));
                     }
                     if let Some(frame) = progress.frame {
                         if total_frames > 0 {
@@ -550,6 +686,8 @@ mod tests {
         state.note_progress(ExportProgress {
             frame: Some(7),
             fps: Some(30.0),
+            processed_sec: None,
+            percent_opt: None,
             raw_line: "frame=7".to_string(),
         });
         assert_eq!(state.progress.as_ref().and_then(|p| p.frame), Some(7));
@@ -645,6 +783,104 @@ mod tests {
         match &state.result {
             Some(Err(recorded)) => assert!(recorded.contains("total_frames"), "{recorded}"),
             other => panic!("expected recorded Err, got {other:?}"),
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "provider must not be called");
+    }
+
+    #[test]
+    fn enqueue_to_queue_clones_settings_with_filename_label() {
+        let mut state = ExportDialogState::default();
+        state.settings.output_path = PathBuf::from("renders/final cut.mp4");
+        let queue = Arc::new(Mutex::new(ExportQueue::new()));
+
+        let id = state.enqueue_to_queue(&queue);
+        assert_eq!(id, ExportJobId(1));
+        let queue = queue.lock().expect("queue lock");
+        let job = queue.get(id).expect("enqueued job");
+        assert_eq!(job.label, "final cut.mp4");
+        assert_eq!(job.settings, state.settings);
+        assert_eq!(job.state, JobState::Queued);
+    }
+
+    #[test]
+    fn sync_from_queue_mirrors_running_done_failed_and_cancelled() {
+        let mut state = ExportDialogState::default();
+        state.started = true;
+        let mut queue = ExportQueue::new();
+        let running = queue.enqueue(ExportSettings::new("a.mp4"), "a");
+        let done = queue.enqueue(ExportSettings::new("b.mp4"), "b");
+        let failed = queue.enqueue(ExportSettings::new("c.mp4"), "c");
+        let cancelled = queue.enqueue(ExportSettings::new("d.mp4"), "d");
+        queue.jobs[0].state = JobState::Running { progress01: 0.5 };
+        queue.jobs[1].state = JobState::Done {
+            path: PathBuf::from("b.mp4"),
+        };
+        queue.jobs[2].state = JobState::Failed {
+            error: "encode exploded".to_string(),
+        };
+        queue.jobs[3].state = JobState::Cancelled;
+
+        // Queued leaves the dialog untouched.
+        let queued = queue.enqueue(ExportSettings::new("e.mp4"), "e");
+        state.sync_from_queue(&queue, queued);
+        assert_eq!(state.result, None);
+        assert_eq!(state.progress, None);
+
+        state.sync_from_queue(&queue, running);
+        assert_eq!(state.result, None);
+        assert_eq!(
+            state.progress.as_ref().and_then(|p| p.percent_opt),
+            Some(0.5)
+        );
+
+        state.sync_from_queue(&queue, done);
+        assert_eq!(state.result, Some(Ok("b.mp4".to_string())));
+
+        state.reset();
+        state.sync_from_queue(&queue, failed);
+        assert_eq!(
+            state.result,
+            Some(Err("encode exploded".to_string()))
+        );
+
+        state.reset();
+        state.sync_from_queue(&queue, cancelled);
+        assert_eq!(
+            state.result,
+            Some(Err(EXPORT_CANCELLED_ERROR.to_string()))
+        );
+
+        // Unknown ids are a no-op.
+        state.reset();
+        state.sync_from_queue(&queue, ExportJobId(999));
+        assert_eq!(state.result, None);
+    }
+
+    #[test]
+    fn confirm_and_start_export_rejects_invalid_settings_without_enqueue_or_spawn() {
+        // Odd width fails dialog validation up front: nothing enqueues,
+        // the provider is never called, and no ffmpeg can be spawned.
+        let mut state = ExportDialogState::default();
+        state.settings.width = 1081;
+        let queue = Arc::new(Mutex::new(ExportQueue::new()));
+        let calls = Arc::new(AtomicU64::new(0));
+        let provider_calls = Arc::clone(&calls);
+
+        let started = state.confirm_and_start_export(
+            Arc::clone(&queue),
+            move |_index: u64| -> Result<Vec<u8>, String> {
+                provider_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Vec::new())
+            },
+            90,
+            3.0,
+            None,
+        );
+        assert!(started.is_none());
+        assert!(queue.lock().expect("queue lock").is_empty());
+        match &state.result {
+            Some(Err(recorded)) => assert!(recorded.contains("even"), "{recorded}"),
+            other => panic!("expected recorded validation Err, got {other:?}"),
         }
         assert_eq!(calls.load(Ordering::SeqCst), 0, "provider must not be called");
     }

@@ -1612,11 +1612,16 @@ pub fn split_at_playhead(clips: &mut Vec<TimelineClip>, playhead_sec: f32) -> bo
     // clip's peaks verbatim (`None` stays `None`), its group_id (so both
     // pieces stay linked to the same group) and its `thumb` id (the
     // `Copy` texture id repeats on both pieces). The left piece keeps
-    // its peaks/thumb untouched in `clips[index]`.
+    // its peaks/thumb untouched in `clips[index]`. Keyframes are not
+    // copied verbatim: they split at the cut (clip-local), the right
+    // piece's rebased to its own local 0 at the cut (see the helpers).
     right_piece.peaks = original.peaks.clone();
     right_piece.thumb = original.thumb;
     right_piece.group_id = original.group_id.clone();
-    clips[index].duration_sec = playhead - start_sec;
+    let cut_local_sec = playhead - start_sec;
+    right_piece.keyframe_secs = keyframe_secs_from(&original.keyframe_secs, cut_local_sec);
+    clips[index].keyframe_secs = keyframe_secs_before(&original.keyframe_secs, cut_local_sec);
+    clips[index].duration_sec = cut_local_sec;
     clips.insert(index + 1, right_piece);
     true
 }
@@ -1642,7 +1647,7 @@ pub fn split_at_playhead(clips: &mut Vec<TimelineClip>, playhead_sec: f32) -> bo
 /// positive duration). A same-duration trim applies (`true`) and
 /// shifts nothing.
 pub fn ripple_trim_clip(
-    clips: &mut Vec<TimelineClip>,
+    clips: &mut [TimelineClip],
     clip_index: usize,
     new_duration_sec: f32,
 ) -> bool {
@@ -1685,6 +1690,16 @@ pub fn ripple_trim_clip(
 /// clip lasting `hold_sec` seconds and return `true`. The held copy
 /// starts at `at_sec`, keeps the clip's track/colour/peaks/thumb, and is
 /// labelled with the `"(freeze)"` suffix (see `derived_freeze_label`).
+/// `at_sec` is absolute timeline time; the freeze's clip-local time is
+/// `at_sec - start_sec`. Keyframes are clip-local, so they follow the
+/// split mapping at that local cut: the held copy gets empty
+/// `keyframe_secs` (a frozen frame has no keyframed animation over its
+/// hold), a truncated left piece keeps `keyframe_secs_before`, and a
+/// remainder piece gets `keyframe_secs_from` rebased to its own local
+/// zero. At the start edge the remainder is the same clip shifted later
+/// (local cut `0.0`, so its valid keyframes carry over unchanged); at
+/// the end edge there is no remainder and the intact clip keeps its
+/// keyframes verbatim.
 ///
 /// In the middle of the clip (`start < at_sec < end`) this mirrors
 /// [`split_at_playhead`] targeted at `clip_idx` (that helper splits the
@@ -1740,6 +1755,11 @@ pub fn freeze_frame_at(
     if !resume_sec.is_finite() {
         return false;
     }
+    // `at_sec` is absolute timeline time (validated against the
+    // sanitized `[start_sec, end_sec]` above); keyframes are clip-local,
+    // so the freeze cut in local time is `at_sec - start_sec`, exactly
+    // as in `split_at_playhead`.
+    let freeze_local_sec = at_sec - start_sec;
 
     let mut freeze = TimelineClip::new(
         original.track,
@@ -1754,16 +1774,29 @@ pub fn freeze_frame_at(
     freeze.peaks = original.peaks.clone();
     freeze.thumb = original.thumb;
     freeze.group_id = original.group_id.clone();
+    // Deliberately NOT copied: a frozen frame has no keyframed animation
+    // over its hold, so the held copy's `keyframe_secs` stays empty (the
+    // `TimelineClip::new` default, stated explicitly here).
+    freeze.keyframe_secs = Vec::new();
 
     if at_sec == end_sec {
         // End edge: no right piece to split off; the freeze simply
-        // extends the clip by `hold_sec`.
+        // extends the clip by `hold_sec`. The clip itself is intact (not
+        // truncated or rebased), so its keyframes are left verbatim; only
+        // the held copy above is empty.
         clips.insert(clip_idx + 1, freeze);
         return true;
     }
     if at_sec == start_sec {
         // Start edge: hold the first frame before the clip plays; the
         // clip itself is unchanged apart from starting `hold_sec` later.
+        // That shifted clip is the remainder (same clip, not a new
+        // piece): its local origin is unchanged and the local freeze cut
+        // is `0.0`, so `keyframe_secs_from(.., 0.0)` carries its valid
+        // keyframes over verbatim (the helper drops non-finite/negative
+        // times, as for a split's right piece).
+        clips[clip_idx].keyframe_secs =
+            keyframe_secs_from(&original.keyframe_secs, freeze_local_sec);
         clips[clip_idx].start_sec = start_sec + hold_sec;
         clips.insert(clip_idx, freeze);
         return true;
@@ -1781,6 +1814,13 @@ pub fn freeze_frame_at(
     right_piece.peaks = original.peaks.clone();
     right_piece.thumb = original.thumb;
     right_piece.group_id = original.group_id.clone();
+    // Split-style keyframe mapping at the local freeze cut (as in
+    // `split_at_playhead`): the truncated left piece keeps only times
+    // before the cut, and the remainder keeps times at/after it rebased
+    // to its own local zero (a keyframe exactly at the cut lands at
+    // `0.0`). The held copy inserted between them stays empty (above).
+    right_piece.keyframe_secs = keyframe_secs_from(&original.keyframe_secs, freeze_local_sec);
+    clips[clip_idx].keyframe_secs = keyframe_secs_before(&original.keyframe_secs, freeze_local_sec);
     clips[clip_idx].duration_sec = at_sec - start_sec;
     clips.insert(clip_idx + 1, freeze);
     clips.insert(clip_idx + 2, right_piece);
@@ -2107,8 +2147,11 @@ pub fn ripple_delete_selected(
 }
 
 /// Duplicate the selected clip: insert a same-track copy (same colour,
-/// peaks and duration, derived `"… copy"` label) starting where the
-/// original ends, select the copy, and return its index. The copy is
+/// peaks, duration and `keyframe_secs` verbatim, derived `"… copy"`
+/// label) starting where the original ends, select the copy, and return
+/// its index. Keyframes carry over unchanged — unlike a split or freeze
+/// — because the copy has the same duration and clip-local timing, so
+/// its animation is identical to the original's. The copy is
 /// not collision-checked against following neighbours on the track, in
 /// keeping with drag moves. Returns `None` (and clears a stale
 /// selection) when nothing valid is selected.
@@ -2131,10 +2174,13 @@ pub fn duplicate_selected(
     // `new` defaults peaks/group_id/thumb to None; the copy keeps the
     // original's peaks, group and `thumb` id verbatim (`None` stays
     // `None`), so a duplicated clip stays linked to its group and keeps
-    // its filmstrip.
+    // its filmstrip. Keyframes are also copied verbatim: the copy has
+    // the same duration/timing (clip-local times need no rebasing), so
+    // the animation repeats identically.
     copy.peaks = original.peaks.clone();
     copy.thumb = original.thumb;
     copy.group_id = original.group_id.clone();
+    copy.keyframe_secs = original.keyframe_secs.clone();
     let new_index = index + 1;
     clips.insert(new_index, copy);
     adjust_drag_after_insert(state, new_index);
@@ -4221,6 +4267,43 @@ mod tests {
         assert!(empty.is_empty());
     }
 
+    #[test]
+    fn split_at_playhead_splits_keyframes_at_cut_and_rebases_right_piece() {
+        let color = Color32::from_rgb(10, 20, 30);
+        // Clip starts at t=1 and lasts 3s; the playhead at t=3 is a
+        // clip-local cut of 2s, so 2.5 rebases to 0.5 on the right piece.
+        let mut clips = vec![
+            TimelineClip::new(0, 1.0, 3.0, "KF", color).with_keyframes(vec![0.5, 1.5, 2.5]),
+        ];
+        assert!(split_at_playhead(&mut clips, 3.0));
+        assert_eq!(clips.len(), 2);
+        approx(clips[0].duration_sec, 2.0);
+        assert_eq!(clips[0].keyframe_secs, vec![0.5, 1.5]);
+        approx(clips[1].start_sec, 3.0);
+        approx(clips[1].duration_sec, 1.0);
+        assert_eq!(clips[1].keyframe_secs, vec![0.5]);
+    }
+
+    #[test]
+    fn split_at_playhead_keyframe_exactly_at_cut_goes_to_right_piece_at_zero() {
+        let color = Color32::from_rgb(10, 20, 30);
+        let mut clips = vec![
+            TimelineClip::new(0, 0.0, 3.0, "KF", color).with_keyframes(vec![0.5, 2.0, 2.5]),
+        ];
+        assert!(split_at_playhead(&mut clips, 2.0));
+        assert_eq!(clips[0].keyframe_secs, vec![0.5]);
+        assert_eq!(clips[1].keyframe_secs, vec![0.0, 0.5]);
+    }
+
+    #[test]
+    fn split_at_playhead_without_keyframes_leaves_both_pieces_empty() {
+        let mut clips = vec![clip(0, 0.0, 3.0)];
+        assert!(split_at_playhead(&mut clips, 1.0));
+        assert_eq!(clips.len(), 2);
+        assert!(clips[0].keyframe_secs.is_empty());
+        assert!(clips[1].keyframe_secs.is_empty());
+    }
+
     // -- editing: freeze-frame (T555) -----------------------------------------
 
     #[test]
@@ -4331,6 +4414,84 @@ mod tests {
         let zero_before = zero.clone();
         assert!(!freeze_frame_at(&mut zero, 0, 2.0, 1.0));
         assert_eq!(zero, zero_before);
+    }
+
+    #[test]
+    fn freeze_frame_at_middle_splits_keyframes_and_held_copy_is_empty() {
+        let color = Color32::from_rgb(10, 20, 30);
+        // Clip starts at t=1 and lasts 3s; freezing at t=3 is a
+        // clip-local cut of 2s, so 2.5 rebases to 0.5 on the remainder.
+        let mut clips = vec![
+            TimelineClip::new(0, 1.0, 3.0, "KF", color).with_keyframes(vec![0.5, 1.5, 2.5]),
+        ];
+        assert!(freeze_frame_at(&mut clips, 0, 3.0, 1.0));
+        assert_eq!(clips.len(), 3);
+        // Left piece is truncated at the freeze point, split-style.
+        approx(clips[0].duration_sec, 2.0);
+        assert_eq!(clips[0].keyframe_secs, vec![0.5, 1.5]);
+        // Held copy: a frozen frame has no keyframed animation.
+        approx(clips[1].start_sec, 3.0);
+        approx(clips[1].duration_sec, 1.0);
+        assert!(clips[1].keyframe_secs.is_empty());
+        // Remainder resumes after the hold, keyframes rebased.
+        approx(clips[2].start_sec, 4.0);
+        approx(clips[2].duration_sec, 1.0);
+        assert_eq!(clips[2].keyframe_secs, vec![0.5]);
+    }
+
+    #[test]
+    fn freeze_frame_at_keyframe_exactly_at_freeze_goes_to_remainder_at_zero() {
+        let color = Color32::from_rgb(10, 20, 30);
+        let mut clips = vec![
+            TimelineClip::new(0, 0.0, 3.0, "KF", color).with_keyframes(vec![0.5, 2.0, 2.5]),
+        ];
+        assert!(freeze_frame_at(&mut clips, 0, 2.0, 0.5));
+        assert_eq!(clips.len(), 3);
+        assert_eq!(clips[0].keyframe_secs, vec![0.5]);
+        assert!(clips[1].keyframe_secs.is_empty());
+        assert_eq!(clips[2].keyframe_secs, vec![0.0, 0.5]);
+    }
+
+    #[test]
+    fn freeze_frame_at_start_edge_held_empty_and_remainder_keeps_keyframes() {
+        let color = Color32::from_rgb(10, 20, 30);
+        // Freeze at the clip start (local 0): the remainder is the same
+        // clip shifted later by the hold, so its keyframes carry over.
+        let mut clips = vec![
+            TimelineClip::new(0, 2.0, 4.0, "KF", color).with_keyframes(vec![0.5, 1.5, 2.5]),
+        ];
+        assert!(freeze_frame_at(&mut clips, 0, 2.0, 1.0));
+        assert_eq!(clips.len(), 2);
+        approx(clips[0].start_sec, 2.0);
+        approx(clips[0].duration_sec, 1.0);
+        assert!(clips[0].keyframe_secs.is_empty());
+        approx(clips[1].start_sec, 3.0);
+        approx(clips[1].duration_sec, 4.0);
+        assert_eq!(clips[1].keyframe_secs, vec![0.5, 1.5, 2.5]);
+    }
+
+    #[test]
+    fn freeze_frame_at_end_edge_held_empty_and_original_keeps_keyframes() {
+        let color = Color32::from_rgb(10, 20, 30);
+        // Freeze at the clip end: no remainder piece is produced and the
+        // intact clip keeps its keyframes; only the held copy is empty.
+        let mut clips = vec![
+            TimelineClip::new(0, 2.0, 4.0, "KF", color).with_keyframes(vec![0.5, 1.5, 2.5]),
+        ];
+        assert!(freeze_frame_at(&mut clips, 0, 6.0, 1.0));
+        assert_eq!(clips.len(), 2);
+        approx(clips[0].duration_sec, 4.0);
+        assert_eq!(clips[0].keyframe_secs, vec![0.5, 1.5, 2.5]);
+        approx(clips[1].start_sec, 6.0);
+        assert!(clips[1].keyframe_secs.is_empty());
+    }
+
+    #[test]
+    fn freeze_frame_at_without_keyframes_leaves_all_pieces_empty() {
+        let mut clips = vec![clip(0, 0.0, 3.0)];
+        assert!(freeze_frame_at(&mut clips, 0, 1.0, 1.0));
+        assert_eq!(clips.len(), 3);
+        assert!(clips.iter().all(|clip| clip.keyframe_secs.is_empty()));
     }
 
     // -- editing: freeze-frame on the project model (T605) --------------------
@@ -4801,6 +4962,33 @@ mod tests {
         assert_eq!(duplicate_selected(&mut state, &mut clips), None);
         assert_eq!(clips, before);
         assert_eq!(state.selected, None);
+    }
+
+    #[test]
+    fn duplicate_selected_preserves_keyframes_exactly() {
+        let color = Color32::from_rgb(200, 40, 40);
+        // Unsorted with a duplicate on purpose: the copy is a verbatim
+        // clone (same duration/timing, no rebasing or filtering).
+        let keyframes = vec![2.5, 0.5, 0.5, 1.5];
+        let mut clips = vec![
+            TimelineClip::new(1, 2.0, 3.0, "Intro", color).with_keyframes(keyframes.clone()),
+        ];
+        let mut state = TimelineState::default();
+        state.selected = Some(0);
+        assert_eq!(duplicate_selected(&mut state, &mut clips), Some(1));
+        assert_eq!(clips.len(), 2);
+        assert_eq!(clips[0].keyframe_secs, keyframes);
+        assert_eq!(clips[1].keyframe_secs, keyframes);
+    }
+
+    #[test]
+    fn duplicate_selected_without_keyframes_leaves_copy_empty() {
+        let mut clips = vec![clip(0, 0.0, 3.0)];
+        let mut state = TimelineState::default();
+        state.selected = Some(0);
+        assert_eq!(duplicate_selected(&mut state, &mut clips), Some(1));
+        assert!(clips[0].keyframe_secs.is_empty());
+        assert!(clips[1].keyframe_secs.is_empty());
     }
 
     // -- editing: roll / slide / slip (T557) ------------------------------
@@ -5824,5 +6012,15 @@ mod tests {
         let mut empty: Vec<TimelineClip> = Vec::new();
         assert!(!ripple_trim_clip(&mut empty, 0, 2.0));
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn ripple_trim_clip_accepts_a_slice() {
+        // The signature takes `&mut [TimelineClip]`, so an array (like a
+        // `&mut Vec` at the other call sites, via coercion) works.
+        let mut clips = [clip(0, 0.0, 4.0), clip(0, 4.0, 2.0)];
+        assert!(ripple_trim_clip(&mut clips, 0, 2.0));
+        approx(clips[0].duration_sec, 2.0);
+        approx(clips[1].start_sec, 2.0);
     }
 }

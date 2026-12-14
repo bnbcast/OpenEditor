@@ -12,7 +12,9 @@
 //! screen. ffmpeg is looked up via `OPENREEL_FFMPEG` (see
 //! `preview::ffmpeg_path`).
 
-use openreel_native_editor::app::{run_native, run_native_with_app, NativeEditorApp};
+use openreel_native_editor::app::{
+    run_native_with_app, run_native_with_fallback, NativeEditorApp,
+};
 use std::env;
 
 fn main() -> eframe::Result<()> {
@@ -34,5 +36,5 @@ fn main() -> eframe::Result<()> {
              (probe dimensions are required; starting the full editor)"
         );
     }
-    run_native()
+    run_native_with_fallback()
 }
